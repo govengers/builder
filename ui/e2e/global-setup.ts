@@ -6,7 +6,7 @@
 // cookie on localhost, so the cookie is tested as it ships.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -65,7 +65,8 @@ export interface Server { base: string; adminKey: string; stop: () => Promise<vo
  * Starts the server binary on a scratch database of its own, with a data directory of its own, on
  * a port the system picks, and waits until it serves. `server` executes the runs itself (M1's
  * executor over the fake runtime, E2E_FAKEDOCKER); `agent` leaves them to agents (B80), whose
- * hello a `server` server refuses with 4410, so a journey that connects an agent needs one.
+ * hello a `server` server refuses with 4410, so a journey that connects an agent needs one. Its
+ * stop removes its temporary directories after the server ended.
  */
 export async function startServer(execution: 'server' | 'agent'): Promise<Server> {
   const binary = process.env['E2E_SERVER']
@@ -77,18 +78,20 @@ export async function startServer(execution: 'server' | 'agent'): Promise<Server
   const database = spawnSync(resolve(import.meta.dirname, '..', scratch), [], { encoding: 'utf8' })
   if (database.status !== 0) throw new Error(`no scratch database: ${database.stderr}`)
   const adminKey = `e2e-admin-${randomBytes(24).toString('hex')}`
-  const runtime = execution === 'server'
-    ? {
-        DOCKER_BINARY: resolve(import.meta.dirname, '..', fakeDocker),
-        FAKEDOCKER_STATE: mkdtempSync(join(tmpdir(), 'builder-ui-e2e-docker-')),
-      }
-    : {}
+  const data = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-data-'))
+  const directories = [data]
+  let runtime = {}
+  if (execution === 'server') {
+    const state = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-docker-'))
+    directories.push(state)
+    runtime = { DOCKER_BINARY: resolve(import.meta.dirname, '..', fakeDocker), FAKEDOCKER_STATE: state }
+  }
   const server = spawn(resolve(import.meta.dirname, '..', binary), [], {
     env: {
       ...process.env,
       DATABASE_URL: database.stdout.trim(), BOOTSTRAP_ADMIN_KEY: adminKey,
       LISTEN_ADDRESS: '127.0.0.1:0', METRICS_ADDRESS: '127.0.0.1:0', READINESS_DELAY_SECONDS: '0',
-      DATA_DIRECTORY: mkdtempSync(join(tmpdir(), 'builder-ui-e2e-data-')),
+      DATA_DIRECTORY: data,
       ...runtime,
       // explicit either way: the server's default is agent (W8g), the journeys' runs need M1's executor
       EXECUTION: execution,
@@ -96,9 +99,11 @@ export async function startServer(execution: 'server' | 'agent'): Promise<Server
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   const stop = async (): Promise<void> => {
-    if (server.exitCode !== null || server.signalCode !== null) return
-    server.kill('SIGTERM')
-    await new Promise((done) => server.once('exit', done))
+    if (server.exitCode === null && server.signalCode === null) {
+      server.kill('SIGTERM')
+      await new Promise((done) => server.once('exit', done))
+    }
+    for (const directory of directories) rmSync(directory, { recursive: true, force: true })
   }
   try {
     const base = `http://localhost:${await started(server)}`

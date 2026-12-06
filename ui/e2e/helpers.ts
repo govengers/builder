@@ -3,7 +3,7 @@
 import { expect, request as playwrightRequest, test, type APIRequestContext, type Page, type WebSocketRoute } from '@playwright/test'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { startServer, type Server } from './global-setup'
@@ -48,7 +48,8 @@ export async function createProject(client: APIRequestContext, name: string, com
 /**
  * Runs `builder run check --no-follow` (the built CLI, E2E_BUILDER) in a fresh git repository
  * against the journeys' server: the CLI snapshots the tree, requests the run and pushes it
- * (B10, B11). Answers the run's id from the CLI's JSON events.
+ * (B10, B11). Answers the run's id from the CLI's JSON events; removes the repository and the CLI's
+ * home afterwards.
  */
 export function builderRun(project: string, key = adminKey()): string {
   const work = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-checkout-'))
@@ -63,15 +64,19 @@ export function builderRun(project: string, key = adminKey()): string {
     expect(result.status, `${command} ${arguments_.join(' ')}: ${result.stdout}${result.stderr}`).toBe(0)
     return result.stdout
   }
-  writeFileSync(join(work, 'README'), 'a checkout of the journeys\n')
-  run('git', 'init', '--quiet')
-  run('git', 'add', 'README')
-  run('git', 'commit', '--quiet', '-m', 'start')
-  const events = run(resolve(import.meta.dirname, '..', process.env['E2E_BUILDER']!), 'run', 'check', '--no-follow', '--json')
-    .split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as { event?: string; run?: string })
-  const requested = events.find((event) => event.event === 'requested')
-  expect(requested?.run, events.map((event) => JSON.stringify(event)).join('\n')).toBeDefined()
-  return requested!.run!
+  try {
+    writeFileSync(join(work, 'README'), 'a checkout of the journeys\n')
+    run('git', 'init', '--quiet')
+    run('git', 'add', 'README')
+    run('git', 'commit', '--quiet', '-m', 'start')
+    const events = run(resolve(import.meta.dirname, '..', process.env['E2E_BUILDER']!), 'run', 'check', '--no-follow', '--json')
+      .split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as { event?: string; run?: string })
+    const requested = events.find((event) => event.event === 'requested')
+    expect(requested?.run, events.map((event) => JSON.stringify(event)).join('\n')).toBeDefined()
+    return requested!.run!
+  } finally {
+    for (const directory of [work, home]) rmSync(directory, { recursive: true, force: true })
+  }
 }
 
 /** Requests a run; with a ref it is queued at once, without one it waits for its push. */
