@@ -33,14 +33,16 @@ func openJobDirectory(workspace, relative string) (*os.File, error) {
 	descriptor, err := unix.Openat2(int(base.Fd()), name, &unix.OpenHow{
 		Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,
 	})
-	if err != nil {
-		if errors.Is(err, unix.ENOSYS) {
-			return nil, errors.New("open the job's directory: the kernel has no openat2 (Linux 5.6 or later)")
-		}
+	switch {
+	case errors.Is(err, unix.ELOOP), errors.Is(err, unix.ENOENT), errors.Is(err, unix.ENOTDIR), errors.Is(err, unix.EXDEV):
 		return nil, fmt.Errorf("%w: %q changed since its check", errDirectory, relative)
+	case errors.Is(err, unix.ENOSYS):
+		return nil, errors.New("open the job's directory: the kernel has no openat2 (Linux 5.6 or later)")
+	case err != nil: // EPERM from a seccomp profile that does not know openat2, for example
+		return nil, fmt.Errorf("open the job's directory with openat2: %w", err)
 	}
 	directory := os.NewFile(uintptr(descriptor), name)
-	if unix.Access(dirPath(directory), unix.X_OK) != nil {
+	if unix.Faccessat(descriptor, ".", unix.X_OK, 0) != nil {
 		_ = directory.Close()
 		return nil, fmt.Errorf("%w: %q cannot be entered", errDirectory, relative)
 	}

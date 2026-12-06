@@ -3,12 +3,16 @@
 package runner
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/runner/protocol"
 )
 
 // A component swapped for a link out of the workspace after the check, by a writer of the
@@ -20,8 +24,10 @@ func TestASwappedComponentNeverMovesTheJobOut(t *testing.T) {
 	workspace, outside := t.TempDir(), t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(outside, "b"), 0o750))
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "a", "b"), 0o750))
+	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "other", "b"), 0o750))
 	require.NoError(t, os.Rename(filepath.Join(workspace, "a"), filepath.Join(workspace, "a.real")))
 	require.NoError(t, os.Symlink(outside, filepath.Join(workspace, "a.link")))
+	require.NoError(t, os.Symlink("other", filepath.Join(workspace, "a.inside"))) // a link inside the tree: RESOLVE_NO_SYMLINKS refuses it too
 	done := make(chan struct{})
 	swapped := make(chan struct{})
 	go func() { // swaps "a" between the real directory and the link out, as fast as it can
@@ -36,9 +42,11 @@ func TestASwappedComponentNeverMovesTheJobOut(t *testing.T) {
 			_ = os.Rename(filepath.Join(workspace, "a"), filepath.Join(workspace, "a.real"))
 			_ = os.Rename(filepath.Join(workspace, "a.link"), filepath.Join(workspace, "a"))
 			_ = os.Rename(filepath.Join(workspace, "a"), filepath.Join(workspace, "a.link"))
+			_ = os.Rename(filepath.Join(workspace, "a.inside"), filepath.Join(workspace, "a"))
+			_ = os.Rename(filepath.Join(workspace, "a"), filepath.Join(workspace, "a.inside"))
 		}
 	}()
-	opened, escaped := 0, 0
+	opened, escaped, linked := 0, 0, 0
 	for range 2000 {
 		directory, err := openJobDirectory(workspace, "a/b")
 		if err != nil {
@@ -50,11 +58,43 @@ func TestASwappedComponentNeverMovesTheJobOut(t *testing.T) {
 		if !strings.HasPrefix(target, workspace+"/") {
 			escaped++
 		}
+		if strings.HasPrefix(target, filepath.Join(workspace, "other")) {
+			linked++ // reached through the link inside the tree
+		}
 		require.NoError(t, directory.Close())
 	}
 	close(done)
 	<-swapped
 	require.Zero(t, escaped, "of %d opened, none outside the workspace", opened)
+	require.Zero(t, linked, "of %d opened, none through a link inside the tree", opened)
+}
+
+// The command starts in the directory the runner opened, by its descriptor: the directory renamed
+// aside and a link out of the workspace put at its path after the open, the command still runs in
+// the renamed directory, inside the workspace (B130).
+func TestTheCommandStartsThroughTheDescriptor(t *testing.T) {
+	t.Parallel()
+	if _, err := os.Stat("/proc/self/fd"); err != nil {
+		t.Skip("no /proc: the descriptor has no path")
+	}
+	workspace, outside := t.TempDir(), t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "d"), 0o750))
+	directory, err := openJobDirectory(workspace, "d")
+	require.NoError(t, err)
+	defer func() { _ = directory.Close() }()
+	require.NoError(t, os.Rename(filepath.Join(workspace, "d"), filepath.Join(workspace, "d.aside")))
+	require.NoError(t, os.Symlink(outside, filepath.Join(workspace, "d")))
+	command, err := start(protocol.Job{Command: []string{"pwd", "-P"}}, dirPath(directory), []string{"PATH=/usr/bin:/bin"})
+	require.NoError(t, err)
+	output, err := io.ReadAll(command.output)
+	require.NoError(t, err)
+	_ = command.output.Close()
+	var status syscall.WaitStatus
+	_, err = syscall.Wait4(command.pid, &status, 0, nil)
+	require.NoError(t, err)
+	resolved, err := filepath.EvalSymlinks(filepath.Join(workspace, "d.aside"))
+	require.NoError(t, err)
+	require.Equal(t, resolved+"\n", string(output), "the renamed directory, not the link's target")
 }
 
 // A directory the job's user cannot enter is refused with a reason that names it, not the command.
