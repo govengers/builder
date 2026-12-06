@@ -49,7 +49,7 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 	limits := options.Limits
 	return &executions{
 		executor: options.Executor, runtime: options.Runtime, objects: options.Objects, unpins: unpins,
-		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes)},
+		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
 		probeImage: options.ProbeImage,
 	}
 }
@@ -59,11 +59,13 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 // when nil; the checkout's UnpinningCheckout queues on the same one), the sandboxes' limits and
 // the agent's own image for B88's probe.
 type ExecutionsOptions struct {
-	Executor   *execute.Executor
-	Runtime    execute.Runtime
-	Objects    hostshare.Objects
-	Unpins     *Unpinner
-	Limits     protocol.Limits
+	Executor *execute.Executor
+	Runtime  execute.Runtime
+	Objects  hostshare.Objects
+	Unpins   *Unpinner
+	Limits   protocol.Limits
+	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
+	TmpfsBytes int64
 	ProbeImage string
 }
 
@@ -99,7 +101,7 @@ const (
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
 	pin := assign.Run.String()
-	unpin := func() { e.unpins.Queue(assign.Project, pin) } // in the background: no run waits for it
+	unpin := func() { e.unpins.QueueReleased(assign.Project, pin) } // in the background: no run waits for it
 	began := time.Now()
 	budget := began.Add(preparationBudget)
 	err := e.fetch(ctx, budget, assign.Project, pin, assign.Commit)
@@ -125,7 +127,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			if err := result.Release(ctx); err != nil {
 				return runs.Release{}, err
 			}
-			unpin() // what the checkout left pinned, once the sandbox is gone; the slot does not wait for it
+			unpin() // unless the checkout's success queued it: a failed checkout's pin, once the sandbox is gone; the slot does not wait for it
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
 	}
@@ -179,7 +181,7 @@ func UnpinningCheckout(unpins *Unpinner, checkout execute.Checkout) execute.Chec
 		if err := checkout(ctx, assignment, workspace); err != nil {
 			return err
 		}
-		unpins.Queue(assignment.Project, assignment.Run.String())
+		unpins.QueueCheckedOut(assignment.Project, assignment.Run.String())
 		return nil
 	}
 }

@@ -196,8 +196,8 @@ func TestReceivePacksKeepalivesReachTheClientWhileTheServerWorks(t *testing.T) {
 	go func() {
 		defer func() { _, _ = fifo.WriteString("go\n") }() // the hook goes on
 		// The wait for a keepalive starts once the hook holds the push, not with the push: on a
-		// loaded host git's start, the upload and index-pack may take longer than receive-pack's
-		// first keepalive (5 s of silence) leaves.
+		// loaded host git's start, the upload and index-pack may eat a wait that began before them;
+		// receive-pack sends its first keepalive after 1 s of silence (receive.keepAlive=1).
 		started := make(chan struct{})
 		go func() {
 			_, _ = holds.Read(make([]byte, 1))

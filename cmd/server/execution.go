@@ -42,6 +42,9 @@ func (c executionConfiguration) validate() error {
 	if c.runsAtOnce < 1 || c.sandboxCPUs < 1 || c.sandboxMemoryMebibytes < 1 || c.sandboxProcesses < 1 || c.packMaximumMebibytes < 1 || c.workspaceMaximumMebibytes < 1 || c.workspaceMaximumFiles < 1 || c.waitingDeadlineSeconds < 1 {
 		return errors.New("RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES, PACK_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_FILES and WAITING_DEADLINE_SECONDS must be at least 1")
 	}
+	if err := model.CheckSandboxTmpfs(int64(c.sandboxTmpfsMebibytes)*mebibyte, int64(c.sandboxMemoryMebibytes)*mebibyte); err != nil {
+		return fmt.Errorf("SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w", c.sandboxTmpfsMebibytes, c.sandboxMemoryMebibytes, err)
+	}
 	if c.answerMaximumAgeHours < 1 || c.answerMaximumAgeHours > maximumAnswerAgeHours {
 		return fmt.Errorf("ANSWER_MAXIMUM_AGE_HOURS must be 1 to %d", maximumAnswerAgeHours)
 	}
@@ -92,6 +95,7 @@ func newClients(values executionConfiguration, installation uuid.UUID, metrics p
 	created.sandboxes, err = docker.New(&docker.Options{
 		Runner: process.Exec{}, Program: values.dockerProgram, Socket: socket, Instance: installation.String(), CPUs: values.sandboxCPUs,
 		MemoryBytes: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
+		TmpfsBytes: int64(values.sandboxTmpfsMebibytes) * mebibyte,
 	})
 	if err != nil {
 		return nil, err
@@ -192,7 +196,7 @@ const lockFile = "lock"
 // lockDataDirectory takes the data directory's lock (datadir.Lock): two servers on one directory
 // would remove each other's sandboxes and write the same repositories (B81 (1)). A second server
 // waits for the lock, a standby, and says so on a wide event of its own, emitted before the wait.
-func lockDataDirectory(ctx context.Context, dataDirectory string, emitter wideevent.Emitter) (*os.File, error) {
+func lockDataDirectory(ctx context.Context, dataDirectory string, emitter wideevent.Emitter) (*datadir.Held, error) {
 	return datadir.Lock(ctx, dataDirectory, lockFile, func(path string) {
 		we := wideevent.Begin(emitter, "startup.data_lock")
 		we.String("data_lock.file", path).String("data_lock.state", "another builder server uses the data directory; waiting for it to end").Success()
