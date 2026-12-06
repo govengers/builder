@@ -145,7 +145,7 @@ func writableUppers(sandbox string) error {
 func emptyUppersAsSandbox(t *testing.T, directory string) {
 	t.Helper()
 	command := exec.CommandContext(context.Background(), "docker", "run", "--rm", "--user", "1000:1000", "--network", "none", //nolint:gosec // G204: the test's own directory
-		"--volume", directory+":/directory", image, "sh", "-c", "chmod -R u+rwX /directory/*/upper && rm -rf /directory/*/upper/*/* /directory/*/upper/*/.[!.]*")
+		"--volume", directory+":/directory", image, "sh", "-c", "find /directory/*/upper -mindepth 2 -type d -user 1000 -exec chmod u+rwx {} + ; rm -rf /directory/*/upper/*/* /directory/*/upper/*/.[!.]*")
 	output, err := command.CombinedOutput()
 	require.NoError(t, err, "empty the uppers below %s: %s", directory, output)
 }
