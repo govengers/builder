@@ -29,7 +29,7 @@ import (
 )
 
 func validOrigin() originConfiguration {
-	return originConfiguration{fetchIntervalSeconds: 10, packMaximumMebibytes: 1024, maximumBranches: 10000, fetchesAtOnce: 2, repositoryMaximumMebibytes: 8192}
+	return originConfiguration{fetchIntervalSeconds: 10, packMaximumMebibytes: 1024, maximumBranches: 10000, fetchesAtOnce: 2, repositoryMaximumMebibytes: 8192, trustPerBranch: 50000, trustPerProject: 200000}
 }
 
 func TestTheOriginSettingsAreChecked(t *testing.T) {
@@ -57,6 +57,9 @@ func TestTheOriginSettingsAreChecked(t *testing.T) {
 	zero := validOrigin()
 	zero.fetchesAtOnce = 0
 	require.Error(t, zero.validate())
+	narrow := validOrigin()
+	narrow.trustPerProject = narrow.trustPerBranch - 1
+	require.ErrorContains(t, narrow.validate(), "TRUST_MAXIMUM_COMMITS", "the project holds at least one branch's marks")
 	limits := validOrigin()
 	require.Equal(t, int64(1<<30), limits.limits().PackBytes)
 }
