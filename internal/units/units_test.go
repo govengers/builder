@@ -352,12 +352,23 @@ func TestExtraPathsAreTreePaths(t *testing.T) {
 	for logged, expected := range map[string]string{
 		"/workspace/shared/data.txt": "shared/data.txt", "testdata/x": "a/testdata/x", "../b/b.go": "a/../b/b.go", "/workspace": "", "./x//y": "a/x/y",
 	} {
-		treePath, inside := units.TreePath(logged, "a")
+		treePath, inside, err := units.TreePath(logged, "a")
+		require.NoError(t, err, logged)
 		require.True(t, inside, logged)
 		require.Equal(t, expected, treePath, logged)
 	}
 	for _, logged := range []string{"/etc/passwd", "/workspacex/y"} {
-		_, inside := units.TreePath(logged, "a")
+		_, inside, err := units.TreePath(logged, "a")
+		require.NoError(t, err, logged)
+		require.False(t, inside, logged)
+	}
+	for _, logged := range []string{"/proc/self/cwd/shared/data.txt", "/proc/self/root/workspace/a", "/../proc/1/task/2/cwd", "/dev/fd/3/x"} {
+		_, _, err := units.TreePath(logged, "a")
+		require.ErrorIs(t, err, units.ErrUnkeyedPath, "%s may read the tree", logged)
+	}
+	for _, logged := range []string{"/proc/self/status", "/proc/self/fd", "/dev/fd"} {
+		_, inside, err := units.TreePath(logged, "a")
+		require.NoError(t, err, logged)
 		require.False(t, inside, logged)
 	}
 	layout := read(t, module())
@@ -385,7 +396,8 @@ func TestALoggedReadKeepsItsDotDotForTheResolver(t *testing.T) {
 		return changed
 	}
 	links := map[string]string{"x": "static/sub", "assets": "shared/assets"}
-	through, inside := units.TreePath("x/../img.txt", "")
+	through, inside, err := units.TreePath("x/../img.txt", "")
+	require.NoError(t, err)
 	require.True(t, inside)
 	require.Equal(t, "x/../img.txt", through)
 	require.NotEqual(t, keyOfTree(t, files("one\n"), links, units.Inputs{Extra: []string{through}}), keyOfTree(t, files("two\n"), links, units.Inputs{Extra: []string{through}}),
@@ -401,7 +413,8 @@ func TestALoggedReadKeepsItsDotDotForTheResolver(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, isDirectory)
 	require.Equal(t, "shared/assets", workingDirectory, "a chdir into a link works where it leads")
-	afterChdir, inside := units.TreePath("../config.yaml", workingDirectory)
+	afterChdir, inside, err := units.TreePath("../config.yaml", workingDirectory)
+	require.NoError(t, err)
 	require.True(t, inside)
 	require.NotEqual(t, keyOfTree(t, files("one\n"), links, units.Inputs{Extra: []string{afterChdir}}), keyOfTree(t, files("two\n"), links, units.Inputs{Extra: []string{afterChdir}}),
 		"../config.yaml after chdir(assets) reads shared/config.yaml")
@@ -646,6 +659,55 @@ func TestTheLinkBoundAndTheMountPoint(t *testing.T) {
 	require.NotEqual(t, keyOfTree(t, files, upLink, units.Inputs{}), keyOfTree(t, changed, upLink, units.Inputs{}), "a link that climbs past the root to /workspace")
 }
 
+// A path that leaves the tree and goes on by a way the image decides, with a ".." (an outside
+// link "/etc" followed by "../workspace/docs") or through a process's links (/proc/self/root), may
+// land in the tree again: its read cannot be keyed, so the unit is not cached. A link to "/" or the
+// mount point followed by "workspace" leads into the tree and is keyed there; a path that only
+// leaves, or climbs back at the mount point itself, is keyed as before.
+func TestAPathThatLeavesTheTreeAndClimbsIsUncached(t *testing.T) {
+	t.Parallel()
+	links := map[string]string{
+		"away": "/etc", "dotted": "/etc/../workspace/docs", "up": "../../etc", "inside": "/workspace/docs",
+		"root": "/", "slashes": "//", "dot": "/.", "kernel": "/proc/self/root", "init": "/proc/1/root/workspace",
+		"cwd": "/proc/self/cwd", "task": "/proc/self/task/7/root", "descriptor": "/dev/fd/3", "relative": "../proc/self/root",
+		"fds": "/proc/self/fd",
+	}
+	layout := func(readme string) *units.Layout {
+		files := module()
+		files["docs/readme.md"] = readme
+		tree := treeOf(files)
+		for link, text := range links {
+			tree.files[link] = file{content: text, mode: units.ModeSymlink}
+		}
+		layout, err := units.Read(t.Context(), tree)
+		require.NoError(t, err)
+		return layout
+	}
+	before, after := layout("one\n"), layout("two\n")
+	for _, extra := range []string{
+		"away/../workspace/docs/readme.md", "dotted", "up/../workspace/docs", "../tmp/../workspace/docs",
+		"kernel/workspace/docs/readme.md", "init/docs/readme.md", "cwd/readme.md", "task/workspace/docs", "descriptor", "relative/workspace", "kernel",
+	} {
+		_, err := before.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
+		require.ErrorIs(t, err, units.ErrUnkeyedPath, extra)
+	}
+	_, _, err := before.ResolveDirectory(t.Context(), "away/../workspace/docs")
+	require.ErrorIs(t, err, units.ErrUnkeyedPath, "a working directory too")
+
+	for _, extra := range []string{"root/workspace/docs/readme.md", "slashes/workspace/docs/readme.md", "dot/workspace/docs/readme.md", "root/../workspace/docs/readme.md"} {
+		key := func(layout *units.Layout) string {
+			part, err := layout.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
+			require.NoError(t, err, extra)
+			return units.FullKey("static", part, nil)
+		}
+		require.NotEqual(t, key(before), key(after), "%s leads into the tree", extra)
+	}
+	for _, extra := range []string{"away/passwd", "../workspace/docs/readme.md", "inside/../go.mod", "up", "root/etc", "fds"} {
+		_, err := before.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
+		require.NoError(t, err, extra)
+	}
+}
+
 // An absence is keyed at the first component the tree does not hold.
 func TestAnAbsenceIsKeyedAtItsFirstMissingComponent(t *testing.T) {
 	t.Parallel()
@@ -790,11 +852,13 @@ func TestPathsAboveTheRootComeBackThroughTheMountPoint(t *testing.T) {
 		require.NotEqual(t, keyOfTree(t, files, links, units.Inputs{}), keyOfTree(t, changed, links, units.Inputs{}), "%v", links)
 	}
 	for logged, expected := range map[string]string{"//workspace/x": "x", "/../workspace/x": "x", "/workspace//a/../b": "a/../b"} {
-		treePath, inside := units.TreePath(logged, "")
+		treePath, inside, err := units.TreePath(logged, "")
+		require.NoError(t, err, logged)
 		require.True(t, inside, logged)
 		require.Equal(t, expected, treePath, logged)
 	}
-	_, inside := units.TreePath("//etc/passwd", "")
+	_, inside, err := units.TreePath("//etc/passwd", "")
+	require.NoError(t, err)
 	require.False(t, inside)
 }
 
