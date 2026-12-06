@@ -324,19 +324,39 @@ func (f *projectsFeed) Run(ctx context.Context, onChange func(livewire.Change), 
 type generationsProjects struct {
 	mutex       sync.Mutex
 	generations map[uuid.UUID]int64
+	secrets     map[uuid.UUID]model.OriginSecrets
+	failing     bool // every read fails, as with the record down
 }
 
 func (p *generationsProjects) ByID(_ context.Context, id uuid.UUID) (*model.Project, error) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	if p.failing {
+		return nil, errors.New("the record is down")
+	}
 	generation, found := p.generations[id]
 	if !found {
 		return nil, model.ErrNotFound
 	}
 	return &model.Project{
 		ID: id, Name: id.String(), OriginURL: new("https://example.com/x.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
-		OriginGeneration: generation,
+		OriginGeneration: generation, Secrets: p.secrets[id],
 	}, nil
+}
+
+func (p *generationsProjects) setSecrets(id uuid.UUID, secrets model.OriginSecrets) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.secrets == nil {
+		p.secrets = map[uuid.UUID]model.OriginSecrets{}
+	}
+	p.secrets[id] = secrets
+}
+
+func (p *generationsProjects) fail(failing bool) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.failing = failing
 }
 
 func (p *generationsProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) {
@@ -362,7 +382,7 @@ func (p *generationsProjects) remove(id uuid.UUID) {
 }
 
 // newFollowingOrigins runs an origin service on the feed, telling each fetch's end.
-func newFollowingOrigins(t *testing.T, projects *generationsProjects, feed *projectsFeed) (*service.OriginService, <-chan uuid.UUID) {
+func newFollowingOrigins(t *testing.T, projects *generationsProjects, feed *projectsFeed, configure ...func(*service.OriginServiceOptions)) (*service.OriginService, <-chan uuid.UUID) {
 	t.Helper()
 	requested := make(chan uuid.UUID, 16)
 	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: &fetches{}})
@@ -371,7 +391,7 @@ func newFollowingOrigins(t *testing.T, projects *generationsProjects, feed *proj
 		Repositories: &mirrorStore{heads: map[string]string{}}, Fence: fence{}, Locks: service.NewProjectLocks(), Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
 	})
 	require.NoError(t, err)
-	origins, err := service.NewOriginService(&service.OriginServiceOptions{
+	options := &service.OriginServiceOptions{
 		Projects: projects, Repositories: &cleaningRepositories{}, Fetcher: fetcher, Publisher: publisher,
 		Relay: func(context.Context, origin.Target) (service.RelaySession, error) {
 			return nil, errors.New("no origin in this test")
@@ -380,7 +400,11 @@ func newFollowingOrigins(t *testing.T, projects *generationsProjects, feed *proj
 		Room: service.NewRoomLedgerOf(func() (int64, error) { return 1 << 40, nil }), Emitter: &testapplication.Events{}, ChangeFeed: feed,
 		RetryLadder: []time.Duration{time.Hour},
 		Ended:       func(project uuid.UUID, _ service.OriginFetch) { requested <- project },
-	})
+	}
+	for _, change := range configure {
+		change(options)
+	}
+	origins, err := service.NewOriginService(options)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
@@ -449,4 +473,167 @@ func awaitFetch(t *testing.T, ended <-chan uuid.UUID) uuid.UUID {
 		t.Fatal("no fetch")
 		return uuid.Nil
 	}
+}
+
+// currentSecret answers the webhook secret a target verifies with now, empty without a target.
+func currentSecret(t *testing.T, origins *service.OriginService, project uuid.UUID) (string, string) {
+	t.Helper()
+	target, found, err := origins.WebhookTarget(project.String())
+	if err != nil || !found {
+		return "", ""
+	}
+	return target.Keys.Valid(time.Now())
+}
+
+func TestTheWebhookKeysFollowARotationAndAClearThroughTheFeed(t *testing.T) {
+	secrets := newSecrets(t)
+	mirrored := uuid.New()
+	projects := &generationsProjects{generations: map[uuid.UUID]int64{mirrored: 1}}
+	first, err := secrets.RotateWebhookSecret(model.Project{ID: mirrored}, time.Now())
+	require.NoError(t, err)
+	projects.setSecrets(mirrored, first.Secrets)
+	feed := &projectsFeed{changes: make(chan livewire.Change)}
+	origins, requested := newFollowingOrigins(t, projects, feed, func(options *service.OriginServiceOptions) { options.Secrets = secrets })
+	awaitFetch(t, requested)
+	current, _ := currentSecret(t, origins, mirrored)
+	require.Equal(t, first.Secret, current)
+
+	second, err := secrets.RotateWebhookSecret(model.Project{ID: mirrored, Secrets: first.Secrets}, time.Now())
+	require.NoError(t, err)
+	projects.setSecrets(mirrored, second.Secrets)
+	feed.changes <- livewire.Change{Table: "projects", ID: mirrored.String()}
+	require.Eventually(t, func() bool {
+		current, former := currentSecret(t, origins, mirrored)
+		return current == second.Secret && former == first.Secret
+	}, 10*time.Second, 5*time.Millisecond, "a rotation reaches the verifier: the new secret, the former one within its day")
+
+	projects.setSecrets(mirrored, model.OriginSecrets{}) // clearOriginWebhookSecret
+	feed.changes <- livewire.Change{Table: "projects", ID: mirrored.String()}
+	require.Eventually(t, func() bool {
+		current, former := currentSecret(t, origins, mirrored)
+		return current == "" && former == ""
+	}, 10*time.Second, 5*time.Millisecond, "a cleared secret stops verifying")
+}
+
+func TestAFailedReadDropsTheProjectsKeysAndIsTriedAgain(t *testing.T) {
+	secrets := newSecrets(t)
+	mirrored := uuid.New()
+	projects := &generationsProjects{generations: map[uuid.UUID]int64{mirrored: 1}}
+	rotated, err := secrets.RotateWebhookSecret(model.Project{ID: mirrored}, time.Now())
+	require.NoError(t, err)
+	projects.setSecrets(mirrored, rotated.Secrets)
+	feed := &projectsFeed{changes: make(chan livewire.Change)}
+	origins, requested := newFollowingOrigins(t, projects, feed, func(options *service.OriginServiceOptions) {
+		options.Secrets, options.RetryLadder = secrets, []time.Duration{50 * time.Millisecond}
+	})
+	awaitFetch(t, requested)
+
+	projects.fail(true)
+	projects.setSecrets(mirrored, model.OriginSecrets{}) // cleared while the record is down
+	feed.changes <- livewire.Change{Table: "projects", ID: mirrored.String()}
+	require.Eventually(t, func() bool {
+		current, _ := currentSecret(t, origins, mirrored)
+		return current == ""
+	}, 10*time.Second, 5*time.Millisecond, "fail closed: no key verifies while the project cannot be read")
+	again, err := secrets.RotateWebhookSecret(model.Project{ID: mirrored}, time.Now())
+	require.NoError(t, err)
+	projects.setSecrets(mirrored, again.Secrets)
+	projects.fail(false)
+
+	require.Eventually(t, func() bool {
+		current, _ := currentSecret(t, origins, mirrored)
+		return current == again.Secret
+	}, 10*time.Second, 5*time.Millisecond, "the read is tried again without another change")
+}
+
+func TestAResyncDropsTheTargetsItDidNotList(t *testing.T) {
+	secrets := newSecrets(t)
+	kept, dropped := uuid.New(), uuid.New()
+	projects := &generationsProjects{generations: map[uuid.UUID]int64{kept: 1, dropped: 1}}
+	for _, id := range []uuid.UUID{kept, dropped} {
+		rotated, err := secrets.RotateWebhookSecret(model.Project{ID: id}, time.Now())
+		require.NoError(t, err)
+		projects.setSecrets(id, rotated.Secrets)
+	}
+	feed := &askedResyncs{resyncs: make(chan struct{})}
+	origins, requested := newFollowingOrigins(t, projects, &projectsFeed{changes: make(chan livewire.Change)}, func(options *service.OriginServiceOptions) {
+		options.Secrets, options.ChangeFeed = secrets, feed
+	})
+	awaitFetch(t, requested)
+	awaitFetch(t, requested)
+	_, found, err := origins.WebhookTarget(dropped.String())
+	require.NoError(t, err)
+	require.True(t, found)
+
+	projects.remove(dropped) // no longer mirrored while the feed was down: no change arrives
+	feed.resyncs <- struct{}{}
+
+	require.Eventually(t, func() bool {
+		_, found, _ := origins.WebhookTarget(dropped.String())
+		return !found
+	}, 10*time.Second, 5*time.Millisecond)
+	_, found, err = origins.WebhookTarget(kept.String())
+	require.NoError(t, err)
+	require.True(t, found)
+}
+
+// askedResyncs resyncs at its connect and whenever the test asks, as after a lost connection.
+type askedResyncs struct {
+	resyncs chan struct{}
+}
+
+func (f *askedResyncs) Run(ctx context.Context, _ func(livewire.Change), onResync func()) error {
+	onResync()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-f.resyncs:
+			onResync()
+		}
+	}
+}
+
+// gatedFeed resyncs once per connect the test lets through, each leading period's Run connecting
+// anew.
+type gatedFeed struct {
+	connects chan struct{}
+}
+
+func (f *gatedFeed) Run(ctx context.Context, _ func(livewire.Change), onResync func()) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-f.connects:
+	}
+	onResync()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestTheEndOfALeadingPeriodDropsTheTargetsAndTheNextLoadsThemAfresh(t *testing.T) {
+	mirrored := uuid.New()
+	projects := &generationsProjects{generations: map[uuid.UUID]int64{mirrored: 1}}
+	periods := &leadingPeriods{}
+	feed := &gatedFeed{connects: make(chan struct{})}
+	origins, requested := newFollowingOrigins(t, projects, &projectsFeed{changes: make(chan livewire.Change)}, func(options *service.OriginServiceOptions) {
+		options.ChangeFeed, options.Leadership = feed, periods
+	})
+	feed.connects <- struct{}{}
+	awaitFetch(t, requested)
+	_, found, err := origins.WebhookTarget(mirrored.String())
+	require.NoError(t, err)
+	require.True(t, found)
+
+	periods.pauseOnce()
+
+	require.Eventually(t, func() bool {
+		_, _, err := origins.WebhookTarget(mirrored.String())
+		return errors.Is(err, service.ErrTargetsLoading)
+	}, 10*time.Second, 5*time.Millisecond, "the next period verifies nothing before its first resync")
+	feed.connects <- struct{}{}
+	require.Eventually(t, func() bool {
+		_, found, err := origins.WebhookTarget(mirrored.String())
+		return err == nil && found
+	}, 10*time.Second, 5*time.Millisecond)
 }

@@ -51,6 +51,16 @@ func (c *projectChanges) onResync() {
 	c.wake()
 }
 
+// retry marks projects whose read failed as changed again.
+func (c *projectChanges) retry(projects []uuid.UUID) {
+	c.mutex.Lock()
+	for _, project := range projects {
+		c.changed[project] = true
+	}
+	c.mutex.Unlock()
+	c.wake()
+}
+
 func (c *projectChanges) wake() {
 	select {
 	case c.signal <- struct{}{}:
@@ -84,24 +94,36 @@ func (s *OriginService) follow(ctx context.Context) {
 			return
 		case <-changes.signal:
 		}
-		changed, resync := changes.take()
-		listed := false
-		if resync {
-			ids := s.mirroredIDs(ctx, "origin.resync") // retried until it succeeds or the period ends
-			for _, id := range ids {
-				changed[id] = true
-			}
-			listed = ctx.Err() == nil
+		s.compareChanges(ctx, changes)
+	}
+}
+
+// compareChanges compares the changed projects, and on a resync every mirrored one, whose targets
+// alone are then kept; a project whose read failed is compared again after the retry ladder's
+// first rung.
+func (s *OriginService) compareChanges(ctx context.Context, changes *projectChanges) {
+	changed, resync := changes.take()
+	listed := false
+	if resync {
+		for _, id := range s.mirroredIDs(ctx, "origin.resync") { // retried until it succeeds or the period ends
+			changed[id] = true
 		}
-		if listed {
-			s.keepTargets(changed)
+		listed = ctx.Err() == nil
+	}
+	if listed {
+		s.keepTargets(changed)
+	}
+	var unread []uuid.UUID
+	for project := range changed {
+		if !s.compare(ctx, project) {
+			unread = append(unread, project)
 		}
-		for project := range changed {
-			s.compare(ctx, project)
-		}
-		if listed {
-			s.targetsLoaded()
-		}
+	}
+	if len(unread) > 0 {
+		time.AfterFunc(s.ladder[0], func() { changes.retry(unread) })
+	}
+	if listed {
+		s.targetsLoaded()
 	}
 }
 
@@ -126,11 +148,17 @@ func (s *OriginService) mirroredIDs(ctx context.Context, name string) []uuid.UUI
 
 // compare requests a fetch of a project whose mirrored origin the service has not seen at its
 // current origin generation; a project gone or no longer mirrored loses its retries and stale
-// status.
-func (s *OriginService) compare(ctx context.Context, id uuid.UUID) {
+// status. A failed read answers false: the project's webhook target is dropped until a read
+// succeeds (fail closed: a rotated or cleared secret must not keep verifying), and the caller
+// compares it again.
+func (s *OriginService) compare(ctx context.Context, id uuid.UUID) bool {
 	project, err := s.projects.ByID(ctx, id)
 	if err != nil && !errors.Is(err, model.ErrNotFound) {
-		return // the next change or resync compares again
+		s.forgetTarget(id)
+		if ctx.Err() == nil {
+			s.record(ctx, "origin.compare", id, err)
+		}
+		return ctx.Err() != nil
 	}
 	if err != nil || !project.Mirrored() || project.DefaultBranch == nil {
 		s.forgetTarget(id) // gone, or not mirrored (anymore): nothing to fetch, no webhook
@@ -140,7 +168,7 @@ func (s *OriginService) compare(ctx context.Context, id uuid.UUID) {
 			s.forget(id, state)
 		}
 		s.mutex.Unlock()
-		return
+		return true
 	}
 	s.rememberTarget(ctx, project)
 	s.mutex.Lock()
@@ -151,6 +179,7 @@ func (s *OriginService) compare(ctx context.Context, id uuid.UUID) {
 	if !seen {
 		s.Request(id)
 	}
+	return true
 }
 
 // targetRegistry is the mirrored projects by name as the webhook route verifies against them,

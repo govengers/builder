@@ -275,3 +275,48 @@ func TestBothSecretsVerifyAndAOneByteChangeOfEitherSignatureIsRefused(t *testing
 		}
 	}
 }
+
+func TestADeliverySignedWithTheStandInOrAnEmptyKeyIsRefused(t *testing.T) {
+	harness := newWebhookHarness(t, currentKey) // no former secret: its slot holds the stand-in
+	standIn := harness.service.StandInKey()
+
+	for name, header := range map[string]func(body string) http.Header{
+		"github, the stand-in": func(body string) http.Header { return gitHub(string(standIn), body) },
+		"github, an empty key": func(body string) http.Header { return gitHub("", body) },
+		"standard, the stand-in": func(body string) http.Header {
+			return standard(t, "whsec_"+base64.StdEncoding.EncodeToString(standIn), "msg_s", body, time.Now())
+		},
+	} {
+		body := push("refs/heads/main", false)
+		require.Equal(t, service.WebhookUnauthenticated, harness.receive(t, header(body), "mirrored", body), name)
+	}
+	require.Empty(t, harness.fetches.requested)
+	other := newWebhookHarness(t, currentKey)
+	require.NotEqual(t, standIn, other.service.StandInKey(), "drawn at random, never a constant of the repository")
+}
+
+func TestOnlyAWellFormedSignatureVerifies(t *testing.T) {
+	harness := newWebhookHarness(t, currentKey)
+	deliveries := 0
+	body := func() string {
+		deliveries++
+		return push("refs/heads/feature-"+strconv.Itoa(deliveries), false)
+	}
+
+	unprefixed := body()
+	header := gitHub(harness.secret, unprefixed)
+	header.Set("X-Hub-Signature-256", strings.TrimPrefix(header.Get("X-Hub-Signature-256"), "sha256="))
+	require.Equal(t, service.WebhookUnauthenticated, harness.receive(t, header, "mirrored", unprefixed), "the sha256= prefix is required")
+	header.Set("X-Hub-Signature-256", "sha1="+header.Get("X-Hub-Signature-256"))
+	require.Equal(t, service.WebhookUnauthenticated, harness.receive(t, header, "mirrored", unprefixed), "a sha1= signature is none")
+
+	labelled := body()
+	header = standard(t, harness.secret, "msg_label", labelled, time.Now())
+	header.Set("Webhook-Signature", strings.Replace(header.Get("Webhook-Signature"), "v1,", "v2,", 1))
+	require.Equal(t, service.WebhookUnauthenticated, harness.receive(t, header, "mirrored", labelled), "only the v1 label counts")
+
+	second := body()
+	header = standard(t, harness.secret, "msg_second", second, time.Now())
+	header.Set("Webhook-Signature", "v1,"+base64.StdEncoding.EncodeToString(make([]byte, 32))+" "+header.Get("Webhook-Signature"))
+	require.Equal(t, service.WebhookAccepted, harness.receive(t, header, "mirrored", second), "every signature is tried, the valid one second")
+}

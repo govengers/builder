@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -58,10 +59,6 @@ const (
 	replayLifetime = time.Hour
 )
 
-// dummyWebhookKey stands in for a secret a path does not name, so that every delivery costs the
-// same work, two HMACs over its body, whether its project exists, has a mirror or was rotated (B112).
-var dummyWebhookKey = []byte("builder: no webhook secret here, the delivery is unauthenticated")
-
 // webhookTargets answer the project a webhook path names: its id, its secrets and what it protects.
 // The origin service keeps them current from the projects' change feed (B112).
 // Before the leader's first resync loaded them it answers ErrTargetsLoading.
@@ -90,6 +87,11 @@ type WebhookService struct {
 	spool       string
 	metrics     *prometheus.CounterVec
 	now         func() time.Time
+
+	// standIn stands in for a secret a path does not name, so that every delivery costs the same
+	// work, two HMACs over its body, whether its project exists, has a mirror or was rotated (B112).
+	// It is drawn at random per process: nobody can sign with it, whatever the code around it does.
+	standIn []byte
 
 	mutex  sync.Mutex
 	replay map[uuid.UUID]*replayState
@@ -130,7 +132,12 @@ func NewWebhookService(options *WebhookServiceOptions) (*WebhookService, error) 
 	if err := options.Registerer.Register(metrics); err != nil {
 		return nil, fmt.Errorf("webhook service: register metrics: %w", err)
 	}
+	standIn := make([]byte, 32)
+	if _, err := rand.Read(standIn); err != nil {
+		return nil, fmt.Errorf("webhook service: the stand-in key: %w", err)
+	}
 	return &WebhookService{
+		standIn: standIn,
 		targets: options.Targets, fetches: options.Fetches, withdrawals: options.Withdrawals, spool: options.SpoolDirectory,
 		metrics: metrics, now: time.Now, replay: map[uuid.UUID]*replayState{},
 	}, nil
@@ -155,7 +162,7 @@ func (s *WebhookService) receive(header http.Header, name string, format Webhook
 	}
 	now := s.now()
 	current, former := target.Keys.Valid(now)
-	signing := newWebhookSigning(format, header, current, former)
+	signing := newWebhookSigning(format, header, [2]string{current, former}, s.standIn)
 	stored, err := s.read(body, signing)
 	if err != nil {
 		return "", err
@@ -190,7 +197,7 @@ func webhookFormat(header http.Header) WebhookFormat {
 }
 
 // webhookSigning computes, while the body is read, the two HMACs (the current and the former
-// secret, or the dummy key for a secret that is absent) and the body's sha256, GitHub's
+// secret, or the stand-in key for a secret that is absent) and the body's sha256, GitHub's
 // deduplication key.
 type webhookSigning struct {
 	format  WebhookFormat
@@ -199,10 +206,10 @@ type webhookSigning struct {
 	digest  hash.Hash
 }
 
-func newWebhookSigning(format WebhookFormat, header http.Header, current, former string) *webhookSigning {
+func newWebhookSigning(format WebhookFormat, header http.Header, secrets [2]string, standIn []byte) *webhookSigning {
 	signing := &webhookSigning{format: format, digest: sha256.New()}
-	for index, secret := range []string{current, former} {
-		key, present := signingKey(format, secret)
+	for index, secret := range secrets {
+		key, present := signingKey(format, secret, standIn)
 		signing.present[index] = present
 		signing.macs[index] = hmac.New(sha256.New, key)
 		if format == WebhookStandard {
@@ -214,17 +221,17 @@ func newWebhookSigning(format WebhookFormat, header http.Header, current, former
 }
 
 // signingKey is a secret's HMAC key in the format: GitHub keys with the secret's text, Standard
-// Webhooks with the bytes its whsec_ form encodes. An absent or undecodable secret is the dummy key.
-func signingKey(format WebhookFormat, secret string) ([]byte, bool) {
+// Webhooks with the bytes its whsec_ form encodes. An absent or undecodable secret is the stand-in.
+func signingKey(format WebhookFormat, secret string, standIn []byte) ([]byte, bool) {
 	if secret == "" {
-		return dummyWebhookKey, false
+		return standIn, false
 	}
 	if format != WebhookStandard {
 		return []byte(secret), true
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(secret, "whsec_"))
 	if err != nil {
-		return dummyWebhookKey, false
+		return standIn, false
 	}
 	return decoded, true
 }
