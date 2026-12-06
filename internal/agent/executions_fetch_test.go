@@ -49,7 +49,7 @@ func (o *objectsFailing) Unpin(_ context.Context, _ uuid.UUID, pin string) error
 func TestTheRunsObjectsAreFetchedFirst(t *testing.T) {
 	t.Parallel()
 	objects := &objectsFailing{failures: []error{hostshare.ErrCommitMissing, hostshare.ErrNoRepository}}
-	executions := agent.ExecutionsOf(nil, objects, protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64})
+	executions := agent.ExecutionsOf(nil, nil, objects, protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, "example.com/agent:1")
 	run, commit := uuid.New(), "0123456789abcdef0123456789abcdef01234567"
 	execution := executions.Execute(t.Context(), protocol.Assign{Run: run, Fence: 1, Project: uuid.New(), Commit: commit}, func(time.Time) {})
 	require.Equal(t, "errored", execution.Outcome.Verdict)

@@ -1,6 +1,7 @@
 package controller_test
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
@@ -28,10 +29,23 @@ func agentApplication(t *testing.T) *testapplication.Application {
 	})
 }
 
-// agents is the live resource agents as an admin reads it.
+// revocationApplication is agentApplication for a test that revokes a key between a dial and its
+// hello: the revocation, an API call, takes longer than the 300 ms hello deadline on a loaded host,
+// and a dial that closed for its missing hello says nothing of the revocation.
+func revocationApplication(t *testing.T) *testapplication.Application {
+	t.Helper()
+	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, AgentRhythm: controller.AgentRhythm{HelloTimeout: 30 * time.Second, IdleTimeout: 2 * time.Second, PingInterval: 500 * time.Millisecond},
+	})
+}
+
+// agents is the live resource agents as an admin reads it, within 10 s: Eventually waits look with
+// it, and a hung look must not outlive them.
 func agents(t *testing.T, application *testapplication.Application) []api.AgentItem {
 	t.Helper()
-	list, err := application.Client(t, testapplication.AdminKey).GetAgents(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	list, err := application.Client(t, testapplication.AdminKey).GetAgents(ctx)
 	require.NoError(t, err)
 	return list.Items
 }
@@ -192,7 +206,7 @@ func TestAnAgentKeyMayDoNothingButDialTheAgentsSocket(t *testing.T) {
 // takes the hello only of an active agent key (B82).
 func TestAKeyRevokedBeforeItsHelloGetsNoConnection(t *testing.T) {
 	t.Parallel()
-	application := agentApplication(t)
+	application := revocationApplication(t)
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
@@ -221,7 +235,7 @@ func TestAHelloInSeveralFramesIsOneHello(t *testing.T) {
 // pending one both close with 4401 (B82).
 func TestARevocationThatRacesAReplacementLeavesNoConnection(t *testing.T) {
 	t.Parallel()
-	application := agentApplication(t)
+	application := revocationApplication(t)
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	connected := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	connected.Hello(testapplication.NewHello())

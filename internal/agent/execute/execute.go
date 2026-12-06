@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/model"
@@ -42,6 +43,12 @@ const (
 	// a release still failing then is the caller's to retry, its slot occupied (B86, B90).
 	releaseAttempts = 3
 	releaseBackoff  = time.Second
+	// killBound bounds each call of a stopped execution's kill and its confirmation: the
+	// runtime's worst measured call (B85); killBackoffFirst and killBackoffCap the wait between
+	// attempts.
+	killBound        = 21 * time.Second
+	killBackoffFirst = 100 * time.Millisecond
+	killBackoffCap   = 5 * time.Second
 	// endTimeout bounds the slow path's wait for a killed container's die event; the runtime's
 	// worst measured lag is 21 s (B85), beyond it the container's state decides.
 	endTimeout = 30 * time.Second
@@ -51,7 +58,8 @@ const (
 // B90), the commit and tree its workspace is checked out at (B69, B92), the image's reference
 // (the executor looks its id up and creates the sandbox from the id, never the reference, B74,
 // B91), the command, its timeout and the job's environment (B87). Started, optional, is told the
-// runner's acknowledgement of exec (`started.at`) when it comes.
+// runner's acknowledgement of exec (`started.at`) when it comes; it runs in the execution's
+// supervision and must return at once.
 type Assignment struct {
 	Run         uuid.UUID
 	Fence       int64
@@ -90,11 +98,19 @@ type Options struct {
 	Logs          *runlog.Logs
 	Checkout      Checkout
 	Labels        map[string]string
+	// Shutdown ends with the agent's shutdown: a release's removals run on it, detached from the
+	// caller's cancel (B86). Required, so production cannot forget the bound; a test that wants no
+	// bound passes context.Background() explicitly.
+	Shutdown context.Context //nolint:containedctx // the host's lifetime, the one bound of every removal
+	// Emitter, optional, says each failed kill of a stopped execution on a wide event.
+	Emitter wideevent.Emitter
 
 	// startTimeout and releaseBackoff are startTimeout's and releaseBackoff's values; the tests
-	// shorten them (export_test.go).
+	// shorten them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
 	startTimeout   time.Duration
 	releaseBackoff time.Duration
+	openLog        func(run uuid.UUID) (logFile, error)
+	diedTaken      func() // told when the supervision takes a die event before `exited`; a test's handshake
 }
 
 // Executor executes assignments in cold sandboxes (B86 to B90).
@@ -102,20 +118,31 @@ type Executor struct {
 	options Options
 
 	mutex   sync.Mutex
-	writers map[uuid.UUID]*runlog.Writer // by run: the logs being written
-	boxes   map[string]*sandbox          // by container id: where the agent's one event stream routes
-	held    map[string]bool              // by sandbox id, from the start of prepare to a complete release
+	writers map[uuid.UUID]logFile // by run: the logs being written
+	boxes   map[string]*sandbox   // by container id: where the agent's one event stream routes
+	held    map[string]bool       // by sandbox id, from the start of prepare to a complete release
 }
 
 // New checks the options.
 func New(options Options) (*Executor, error) {
 	if options.DataDirectory == "" || options.Instance == "" || options.RunnerBinary == "" || options.Runtime == nil ||
-		options.Cgroups == nil || options.Logs == nil || options.Checkout == nil {
-		return nil, errors.New("execute: DataDirectory, Instance, RunnerBinary, Runtime, Cgroups, Logs and Checkout are required")
+		options.Cgroups == nil || options.Logs == nil || options.Checkout == nil || options.Shutdown == nil {
+		return nil, errors.New("execute: DataDirectory, Instance, RunnerBinary, Runtime, Cgroups, Logs, Checkout and Shutdown are required")
+	}
+	if options.openLog == nil {
+		logs := options.Logs
+		options.openLog = func(run uuid.UUID) (logFile, error) { return logs.Create(run) }
 	}
 	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
 	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)
-	return &Executor{options: options, writers: map[uuid.UUID]*runlog.Writer{}, boxes: map[string]*sandbox{}, held: map[string]bool{}}, nil
+	return &Executor{options: options, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{}}, nil
+}
+
+// logFile is a run's log as the executor writes it: runlog's Writer.
+type logFile interface {
+	Write(data []byte) (int, error)
+	Size() int64
+	CloseDurably() error
 }
 
 // Checkout writes the run's workspace (B69, B92) into workspace, an empty directory (0755) of
@@ -203,7 +230,7 @@ func (e *Executor) Resync(ctx context.Context) {
 // safeguard only, a sandbox is held from the start of its prepare, before it creates anything,
 // and the held set is read after the listings. Each leftover sandbox
 // goes in the release's order, its container, then its network, then its directory, and a step
-// that fails keeps the ones after it for the next call.
+// that fails keeps the ones after it for the next call. Orphaned logs go with RemoveOrphanLogs.
 func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	containers, err := e.options.Runtime.ListOwnContainers(ctx)
 	if err != nil {
@@ -246,6 +273,38 @@ func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// RemoveOrphanLogs removes every run's log that no kept outcome names, no execution writes and
+// held does not keep (the runs the agent's state machine holds a pair of): an agent that ended
+// between a pair's end and its relay's removal left it, and no hook names it again. The agent
+// calls it at its start with the leftovers, before it offers a slot (B86, B89). A run's release
+// file stays (B84).
+func (e *Executor) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
+	root := filepath.Join(e.options.DataDirectory, "agent", "runs")
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("list the runs' directories: %w", err)
+	}
+	var errs []error
+	for _, entry := range entries {
+		run, parseErr := uuid.Parse(entry.Name())
+		if !entry.IsDir() || parseErr != nil {
+			continue
+		}
+		e.mutex.Lock()
+		_, writing := e.writers[run]
+		e.mutex.Unlock()
+		directory := filepath.Join(root, entry.Name())
+		if _, err := os.Stat(filepath.Join(directory, outcomeFile)); writing || held(run) || !errors.Is(err, os.ErrNotExist) {
+			continue // executing, held by the state machine, or its outcome names it (or cannot be read: kept)
+		}
+		errs = append(errs, removeDurably(directory, "log"))
+	}
+	return errors.Join(errs...)
+}
+
 // leftover is what a sandbox of an earlier agent left.
 type leftover struct {
 	containers []string
@@ -277,7 +336,8 @@ type Result struct {
 	Outcome model.Outcome
 	// Digest is the id of the image the sandbox ran, looked up from the assignment's reference
 	// (B74, B91), empty when the lookup failed; LogBytes the length of the run's log file, closed
-	// with B71's bound applied: `finished`'s logBytes (B89).
+	// with B71's bound applied and synced: `finished`'s logBytes (B89), 0 when the durable close
+	// failed, since an outcome names only a durable prefix.
 	Digest   string
 	LogBytes int64
 	Stages   Stages
@@ -286,10 +346,13 @@ type Result struct {
 
 // Release lets the runner go and removes the sandbox (B88): after the verdict was saved and
 // `finished` sent, never before; the verdict does not wait for the removal. It removes the
-// container, its network and its directory on a context of its own, the caller's end does not
-// cut it short, each removal bounded and tried releaseAttempts times. An error leaves what was
-// not removed recorded: the caller keeps the slot occupied and calls Release again, and writes
-// B84's release file only after a Release that answered nil (B86, B90).
+// container, its network and its directory on the agent's shutdown context (Options.Shutdown),
+// detached from the caller's: a cancelled run or the self-fence never cuts a removal short, the
+// agent's shutdown does, within its stop's bound (B86). Each removal is bounded and tried
+// releaseAttempts times; ctx ends only the wait between attempts. An error leaves what was not
+// removed recorded: the caller keeps the slot occupied and calls Release again, or the next
+// start's RemoveLeftovers takes it, and writes B84's release file only after a Release that
+// answered nil (B86, B90).
 func (r Result) Release(ctx context.Context) error {
 	if r.release == nil {
 		return nil
@@ -301,9 +364,15 @@ func (r Result) Release(ctx context.Context) error {
 // sent, the evidence of its end read. A sandbox that could not be prepared is `errored`. The
 // caller saves the outcome, sends `finished`, then calls Result.Release.
 func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
-	writer, err := e.options.Logs.Create(assignment.Run)
+	e.mutex.Lock()
+	e.writers[assignment.Run] = nil // the run writes its log from now on: no sweep removes it (B89)
+	e.mutex.Unlock()
+	writer, err := e.options.openLog(assignment.Run)
 	if err != nil {
-		return Result{Outcome: errored("the run's log could not be opened: " + model.SummaryLine(err.Error()))}
+		e.mutex.Lock()
+		delete(e.writers, assignment.Run)
+		e.mutex.Unlock()
+		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
 	}
 	e.mutex.Lock()
 	e.writers[assignment.Run] = writer
@@ -319,6 +388,9 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 		result.Outcome = prepareFailed(err)
 	} else {
 		evidence, follow := e.supervise(ctx, box, assignment, writer)
+		if evidence.Stopped {
+			e.terminate(box) // the self-fence and the stop: the sandbox ends before any log I/O (B85, B86)
+		}
 		collected := time.Now()
 		result.Outcome = Verdict(evidence)
 		if follow != nil {
@@ -328,13 +400,22 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 			logErr = follow.logErr
 		}
 	}
-	logErr = errors.Join(logErr, writer.Close()) // the cut line and the last mebibyte go in now (B71)
+	// The cut line and the last mebibyte go in now (B71), and the log is synced with its path
+	// before the caller keeps the outcome that names its length: the log is the original, and an
+	// outcome only ever names a durable prefix of it (B89). Nothing is synced along the way, so a
+	// close or a sync that fails leaves 0 durable.
+	closeErr := writer.CloseDurably()
+	if closeErr == nil {
+		closeErr = syncUp(e.options.Logs.Directory(assignment.Run))
+	}
 	e.mutex.Lock()
 	delete(e.writers, assignment.Run)
 	e.mutex.Unlock()
-	result.LogBytes = writer.Size()
-	if logErr != nil && result.Outcome.Verdict != model.VerdictErrored { // the log is the original (B89)
-		result.Outcome = errored("the run's log could not be written: " + model.SummaryLine(logErr.Error()))
+	if closeErr == nil {
+		result.LogBytes = writer.Size()
+	}
+	if logErr = errors.Join(logErr, closeErr); logErr != nil && result.Outcome.Verdict != model.VerdictErrored {
+		result.Outcome = errored("the run's log could not be written: " + logErr.Error())
 	}
 	return result
 }
@@ -343,9 +424,9 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 // summary, else the generic one.
 func prepareFailed(err error) model.Outcome {
 	if summarized, ok := errors.AsType[*SummaryError](err); ok {
-		return errored(model.SummaryLine(summarized.Summary))
+		return errored(summarized.Summary)
 	}
-	return errored("the sandbox could not be prepared: " + model.SummaryLine(err.Error()))
+	return errored("the sandbox could not be prepared: " + err.Error())
 }
 
 // sandbox is one prepared sandbox. Its names and its container's id are set while it is
@@ -522,7 +603,7 @@ func (e *Executor) cacheDirectory(project uuid.UUID, cache model.Cache) string {
 func (e *Executor) release(ctx context.Context, box *sandbox) error {
 	box.releasing.Lock()
 	defer box.releasing.Unlock()
-	removing := context.WithoutCancel(ctx)
+	removing := e.options.Shutdown
 	if box.session != nil {
 		_ = box.session.Send(protocol.Release{}, time.Now().Add(sendTimeout)) // the runner may be gone already
 		_ = box.session.Close()
@@ -536,6 +617,9 @@ func (e *Executor) release(ctx context.Context, box *sandbox) error {
 			case <-ctx.Done():
 				backoff.Stop()
 				return err // the caller retries later, or the next agent's RemoveLeftovers
+			case <-removing.Done():
+				backoff.Stop()
+				return err // the agent shuts down: the next start's RemoveLeftovers takes what is left
 			}
 		}
 		if err = e.remove(removing, box); err == nil {
@@ -713,7 +797,7 @@ func readBatch(root *os.Root, name string) ([]os.DirEntry, error) {
 
 // supervise gives the runner its job and follows it to the command's end, then reads the evidence
 // (B87, B88).
-func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assignment, writer *runlog.Writer) (Evidence, *following) {
+func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assignment, writer logFile) (Evidence, *following) {
 	if _, err := box.session.Accept(ctx, time.Now().Add(connectTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
@@ -741,7 +825,7 @@ type following struct {
 	executor   *Executor
 	box        *sandbox
 	assignment Assignment
-	writer     *runlog.Writer
+	writer     logFile
 	startedAt  time.Time // the runner's `started.at`
 	exitedAt   time.Time // the runner's `exited.at`
 	exitedSeen time.Time // when `exited` reached the agent
@@ -811,6 +895,9 @@ func (f *following) run(ctx context.Context) Evidence {
 			evidence.NoStart = true
 			return evidence
 		case <-f.box.died:
+			if f.executor.options.diedTaken != nil {
+				f.executor.options.diedTaken()
+			}
 			return f.executor.untilEnded(ctx, f)
 		case <-session.Ended():
 			return f.executor.drained(ctx, f)
@@ -917,6 +1004,58 @@ func (e *Executor) echoes(session *Session) bool {
 			return false
 		}
 	}
+}
+
+// terminate ends a stopped execution's sandbox before anything of its log is written or synced
+// (B85): the runner's connection closes at once, then the container is killed and its end
+// confirmed by the runtime, again with backoff while a kill or the runtime fails, each failure
+// said on a wide event, until it is confirmed or the agent shuts down. The execution, and with it
+// its slot, lasts until then (B84).
+func (e *Executor) terminate(box *sandbox) {
+	if box.session != nil {
+		_ = box.session.Close() // the job loses its runner at once; the release closes it again
+	}
+	if box.container == "" {
+		return
+	}
+	wait := killBackoffFirst
+	for attempt := 1; ; attempt++ {
+		err := e.killConfirmed(box)
+		if err == nil {
+			return
+		}
+		if e.options.Emitter != nil {
+			we := wideevent.Begin(e.options.Emitter, "execute.kill")
+			we.String("sandbox.id", box.id).Int("execute.kill.attempt", attempt).Bool("degraded", true).Failure(err)
+			we.Emit()
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-e.options.Shutdown.Done():
+			timer.Stop()
+			return // the next start's RemoveLeftovers takes the container (B86)
+		}
+		wait = min(2*wait, killBackoffCap)
+	}
+}
+
+// killConfirmed kills the box's container and asks the runtime whether it still runs, each call
+// bounded by killBound on the agent's shutdown context.
+func (e *Executor) killConfirmed(box *sandbox) error {
+	killing, cancel := context.WithTimeout(e.options.Shutdown, killBound)
+	defer cancel()
+	killErr := e.options.Runtime.KillContainer(killing, box.container)
+	state, err := e.options.Runtime.InspectContainer(killing, box.container)
+	switch {
+	case errors.Is(err, engine.ErrNotFound):
+		return nil // gone: removed behind the agent's back
+	case err != nil:
+		return errors.Join(killErr, fmt.Errorf("inspect the killed container: %w", err))
+	case state.Running:
+		return errors.Join(killErr, errors.New("the container still runs after its kill"))
+	}
+	return nil
 }
 
 // slowPath kills the container, waits for its end and adds the runtime's word on memory (B88):

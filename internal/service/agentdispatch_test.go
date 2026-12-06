@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,16 +31,30 @@ func onAgents(t *testing.T) *testapplication.Application {
 	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true})
 }
 
+// awaitRun looks at the run every 10 ms, each look bounded at 5 s (a slow look is looked at
+// again), until done says so, at most 20 s; a failure names the last state it read.
 func awaitRun(t *testing.T, application *testapplication.Application, id uuid.UUID, done func(model.Run) bool) model.Run {
 	t.Helper()
-	var current *model.Run
-	require.Eventually(t, func() bool {
-		var err error
-		current, err = application.Runs.ByID(t.Context(), id)
-		require.NoError(t, err)
-		return done(*current)
-	}, 20*time.Second, 10*time.Millisecond)
-	return *current
+	const bound = 20 * time.Second
+	deadline := time.Now().Add(bound)
+	last := "no look answered within 5 s"
+	for {
+		look, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		read, err := application.Runs.ByID(look, id)
+		answered := look.Err() == nil
+		cancel()
+		if answered {
+			require.NoError(t, err)
+			if done(*read) {
+				return *read
+			}
+			last = "the record held it " + string(read.State)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("run %s never got there within %s; %s", id, bound, last)
+		}
+		time.Sleep(10 * time.Millisecond) //nolint:forbidigo // the record has no event for a test's look
+	}
 }
 
 func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
@@ -343,14 +359,25 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 }
 
 // A verdict whose writes keep failing is tried again for as long as its agent stays connected:
-// a row lock held across many attempts delays it, never drops it (B66). The backoff is a test's
-// 100 ms: the server's doubles to 16 s within a few attempts, and the next try after the lock's end
-// could then land past any bound a loaded runner keeps.
+// a row lock held across many attempts delays it, never drops it (B66). The lock goes once three
+// attempts failed on it: the backoff, asked after each failed attempt, counts them, so no wall
+// clock decides how many failed. The attempt bound of a second also bounds the welcome's reads
+// of the record, which a loaded runner must finish within it. The backoff is a test's 100 ms: the
+// server's doubles to 16 s within a few attempts, and the next try after the lock's end could
+// then land past any bound a loaded runner keeps.
 func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
 	t.Parallel()
+	const failedOnTheLock = 3
+	var failed atomic.Int64
+	thirdFailed := make(chan struct{})
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, RecordAttemptTimeout: 200 * time.Millisecond,
-		AgentVerdictBackoff: func(int) time.Duration { return 100 * time.Millisecond },
+		OnAgents: true, RecordAttemptTimeout: time.Second,
+		AgentVerdictBackoff: func(int) time.Duration {
+			if failed.Add(1) == failedOnTheLock {
+				close(thirdFailed)
+			}
+			return 100 * time.Millisecond
+		},
 	})
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
@@ -368,7 +395,11 @@ func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
 
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
-	time.Sleep(3 * time.Second) //nolint:forbidigo // fifteen attempt bounds pass while the row is locked
+	select {
+	case <-thirdFailed:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%d attempts of the verdict failed on the lock, not %d", failed.Load(), failedOnTheLock)
+	}
 	require.NoError(t, locking.Rollback(t.Context()))
 
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
@@ -376,7 +407,7 @@ func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
 	written := application.Events.AwaitFields(t, map[string]string{"name": "run.agent_finish", "run.id": run.String()})
 	attempts, err := strconv.Atoi(fmt.Sprint(written["run"].(map[string]any)["finish_attempts"]))
 	require.NoError(t, err)
-	require.Greater(t, attempts, 1, "tried again across the lock, not dropped")
+	require.Greater(t, attempts, failedOnTheLock, "tried again across the lock, not dropped")
 }
 
 // A welcome that cannot wait for the agent's assignments in flight within the agent's dial window
@@ -407,10 +438,16 @@ func TestAWelcomeThatCannotWaitForTheAssignmentsClosesWith1013(t *testing.T) {
 // pausedLeading is a leading application with agents whose pause a test starts and ends.
 func pausedLeading(t *testing.T) (*testapplication.Application, *pgx.Conn, gate) {
 	t.Helper()
+	return pausedLeadingWith(t, testapplication.ExecutionOptions{OnAgents: true})
+}
+
+// pausedLeadingWith is pausedLeading with the execution's options.
+func pausedLeadingWith(t *testing.T, execution testapplication.ExecutionOptions) (*testapplication.Application, *pgx.Conn, gate) {
+	t.Helper()
 	url := postgres.Database(t)
 	resumes := make(gate)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{OnAgents: true},
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: execution,
 	})
 	return application, connect(t, url), resumes
 }
@@ -441,10 +478,16 @@ func TestARunCancelledDuringAPauseIsSettledAtTheResume(t *testing.T) {
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: assign.Fence, State: "cancelled"}, settled)
 }
 
-// A verdict waiting in its backoff is tried at once at the resume (B81).
+// A verdict waiting in its backoff is tried at once at the resume (B81). Its backoff is an hour:
+// only the resume's wake can write it within the test.
 func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
 	t.Parallel()
-	application, observer, resumes := pausedLeading(t)
+	backingOff := make(chan struct{})
+	var once sync.Once
+	application, observer, resumes := pausedLeadingWith(t, testapplication.ExecutionOptions{OnAgents: true, AgentVerdictBackoff: func(int) time.Duration {
+		once.Do(func() { close(backingOff) }) // an attempt failed on the pause; the verdict waits
+		return time.Hour
+	}})
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	agent.Hello(testapplication.NewHello())
@@ -458,13 +501,15 @@ func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
-	time.Sleep(3500 * time.Millisecond) //nolint:forbidigo // three attempts fail on the pause; the next waits about 4 s
+	select {
+	case <-backingOff:
+	case <-time.After(30 * time.Second):
+		t.Fatal("no attempt of the verdict failed on the pause")
+	}
 	resumes <- struct{}{}
-	resumed := time.Now()
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 
 	awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
-	require.Less(t, time.Since(resumed), 2*time.Second, "not after the backoff")
 }
 
 // Another agent's report of a run never stops its owner's pending verdict: the owner's write,

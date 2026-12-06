@@ -33,6 +33,9 @@ export interface CreateProjectRequest {
   image: string
   originUrl?: string
   recipes?: Recipe[]
+  defaultBranch?: string
+  protectedBranches?: string[]
+  warmRecipes?: string[]
 }
 
 /** github.com/govengers/builder/pkg/api.HousekeepingItem */
@@ -92,6 +95,9 @@ export interface ProjectItem {
   image: string
   originUrl: string | null
   recipes: Recipe[] | null
+  defaultBranch: string | null
+  protectedBranches: string[] | null
+  warmRecipes: string[] | null
   createdBy: string
   updatedBy: string
   createdAt: string
@@ -234,6 +240,9 @@ export interface UpdateProjectRequest {
   originUrl?: string
   clearOriginUrl?: boolean
   recipes?: Recipe[]
+  defaultBranch?: string
+  protectedBranches?: string[] | null
+  warmRecipes?: string[] | null
 }
 
 /** github.com/govengers/builder/pkg/api.Verdict */

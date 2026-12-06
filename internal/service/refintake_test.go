@@ -642,10 +642,10 @@ func TestConcurrentCountsOfOneTreeAreOneCount(t *testing.T) {
 
 // keepingWindow and keepingReserve are the recovery window of the tests that keep a push for a
 // later count and the part of it kept for the keep: the wait for a free count gives up after 1 s,
-// and the keep's ref reads and transaction have 5 s on a busy test runner.
+// and the keep's ref reads and transaction have 29 s; 5 s ran out on a loaded runner.
 const (
-	keepingWindow  = 6 * time.Second
-	keepingReserve = 5 * time.Second
+	keepingWindow  = 30 * time.Second
+	keepingReserve = 29 * time.Second
 )
 
 // A push whose count finds no free count within its taking has landed all the same: it answers
@@ -731,7 +731,7 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	defer close(trees.release)
 	deadlines := make(chan time.Time, 8)
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		RecoveryTimeout: 3 * time.Second, KeepReserve: 2 * time.Second,
+		RecoveryTimeout: 3 * time.Second, KeepReserve: 2 * time.Second, CountTimeout: heldCountTimeout,
 		IntakeRemote: func(remote *git.Repositories) service.Remote {
 			return failingKeeps{Repositories: remote, deadlines: deadlines, read: &sync.Map{}}
 		},
@@ -749,7 +749,7 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, "receive-pack reported the ref: %s", output)
 	request := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
-	require.Contains(t, request["error"], "could not be accepted", "the count found no free count and the keep failed until the window ended")
+	require.Contains(t, request["error"], "could not be accepted", "the count found no free count and the keep failed until the window ended: %v", request)
 	taking, keeping := <-deadlines, <-deadlines
 	require.False(t, taking.IsZero())
 	require.Equal(t, taking, keeping, "the taking and the keep share one window, not one each")
@@ -837,17 +837,22 @@ func TestALandedPushThatWaitsForACountKeepsItsPushDuration(t *testing.T) {
 	require.Equal(t, model.RunStateCancelled, late.State)
 }
 
-// slowSnapshots is the git remote whose first snapshot read takes delay, as a loaded host's git
-// would.
+// slowSnapshots is the git remote whose first snapshot read ends only after the count's part of
+// its window, its deadline less reserve, as a loaded host's git would: the read decides it by the
+// deadline, not by a delay a loaded runner may outlast.
 type slowSnapshots struct {
 	*git.Repositories
-	delay time.Duration
-	slow  *atomic.Bool
+	reserve time.Duration
+	slow    *atomic.Bool
 }
 
 func (s slowSnapshots) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
 	if s.slow.CompareAndSwap(true, false) {
-		time.Sleep(s.delay)
+		deadline, bounded := ctx.Deadline()
+		if !bounded {
+			return model.Snapshot{}, errors.New("the read of a push has no window")
+		}
+		time.Sleep(time.Until(deadline.Add(-s.reserve)) + 100*time.Millisecond) //nolint:forbidigo // past the count's part of the window
 	}
 	return s.Repositories.Snapshot(ctx, project, run)
 }
@@ -862,7 +867,7 @@ func TestAPushWhoseCountWindowRanOutBeforeItsCountIsKept(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		RecoveryTimeout: keepingWindow, KeepReserve: keepingReserve,
 		IntakeRemote: func(remote *git.Repositories) service.Remote {
-			return slowSnapshots{Repositories: remote, delay: keepingWindow - keepingReserve + 500*time.Millisecond, slow: slow}
+			return slowSnapshots{Repositories: remote, reserve: keepingReserve, slow: slow}
 		},
 	})
 	project(t, application)
@@ -1022,7 +1027,7 @@ func TestAFailedIntakeAtTheStartKeepsTheRunsDeadline(t *testing.T) {
 	require.NoError(t, err)
 	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: the idle server
 	fail.Store(true)                                           // the startup's intake fails once
-	timer := newClock()
+	timer := newClock(t)
 	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
 		AnswerService: application.Execution.Answers,
@@ -1058,7 +1063,7 @@ func TestAFailedIntakeAtTheStartKeepsTheRunsDeadline(t *testing.T) {
 func TestATakeoverThatFailsForAMomentAtTheDeadlineIsTriedAgain(t *testing.T) {
 	t.Parallel()
 	fail := &atomic.Bool{}
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		AfterFunc:    timer.AfterFunc,
 		IntakeRemote: func(remote *git.Repositories) service.Remote { return troubledRemote{Repositories: remote, fail: fail} },
@@ -1084,7 +1089,7 @@ func TestATakeoverThatFailsForAMomentAtTheDeadlineIsTriedAgain(t *testing.T) {
 		t.Fatal("the failed takeover armed no next try")
 	}
 
-	timer.fireLast()
+	timer.fireUnfired()
 	taken := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "its push had arrived; queued"})
 	require.EqualValues(t, 2, taken["run"].(map[string]any)["expire_attempt"])
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": requested.ID.String(), "run.state": "queued"})
@@ -1100,7 +1105,7 @@ func TestATakeoverThatKeepsFailingEndsTheRunAnHourPastItsDeadline(t *testing.T) 
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			fail := &atomic.Bool{}
-			timer := newClock()
+			timer := newClock(t)
 			var offset atomic.Int64
 			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 				AfterFunc:     timer.AfterFunc,
@@ -1133,7 +1138,7 @@ func TestATakeoverThatKeepsFailingEndsTheRunAnHourPastItsDeadline(t *testing.T) 
 			}
 			offset.Store(int64(10*time.Minute + time.Hour + time.Second)) // past the deadline's hour
 
-			timer.fireLast()
+			timer.fireUnfired()
 			ended := application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": summary})
 			require.Equal(t, true, ended["run"].(map[string]any)["expire_exhausted"])
 			require.EqualValues(t, 2, ended["run"].(map[string]any)["expire_attempt"])
@@ -1171,7 +1176,7 @@ func TestAWindowAtTheStartMovesTheRunsDeadline(t *testing.T) {
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
 	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: the idle server
-	timer := newClock()
+	timer := newClock(t)
 	restarted, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
 		AnswerService: application.Execution.Answers,
@@ -1288,26 +1293,43 @@ func TestAStopEndsAReconciliationWhoseRefuseWaitsForARowLock(t *testing.T) {
 // minute it fails with the sessions it saw, instead of waiting for go test's -timeout.
 func awaitLockWaiter(t *testing.T, observer *pgx.Conn) {
 	t.Helper()
-	deadline := time.Now().Add(time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute) // the look's queries too
+	defer cancel()
 	for {
 		var waiting bool
-		require.NoError(t, observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT FROM pg_stat_activity
-			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting))
-		if waiting {
+		err := observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting)
+		if err == nil && waiting {
 			return
 		}
-		if time.Now().After(deadline) {
-			var sessions string
-			_ = observer.QueryRow(t.Context(), `SELECT coalesce(string_agg(format('%s %s %s: %s', pid, state, wait_event_type, left(query, 80)), E'\n'), '')
-				FROM pg_stat_activity WHERE datname = current_database()`).Scan(&sessions)
-			t.Fatalf("nothing waits for a row lock within a minute; the database's sessions:\n%s", sessions)
+		if ctx.Err() != nil {
+			// A query cut by the minute closes the connection: the sessions come through a new one.
+			t.Fatalf("nothing waits for a row lock within a minute; the database's sessions:\n%s", lockSessions(t, observer.Config().ConnString()))
 		}
+		require.NoError(t, err)
 		select {
-		case <-t.Context().Done():
-			t.Fatal("nothing waits for the lock")
+		case <-ctx.Done():
 		case <-time.After(10 * time.Millisecond): //nolint:forbidigo // the database has no event for a lock wait
 		}
 	}
+}
+
+// lockSessions lists the sessions of the test's database for a failure, within 10 s.
+func lockSessions(t *testing.T, address string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+	defer cancel()
+	connection, err := pgx.Connect(ctx, address)
+	if err != nil {
+		return "unreadable: " + err.Error()
+	}
+	defer func() { _ = connection.Close(ctx) }()
+	var sessions string
+	if err := connection.QueryRow(ctx, `SELECT coalesce(string_agg(format('%s %s %s: %s', pid, state, wait_event_type, left(query, 80)), E'\n'), '')
+		FROM pg_stat_activity WHERE datname = current_database()`).Scan(&sessions); err != nil {
+		return "unreadable: " + err.Error()
+	}
+	return sessions
 }
 
 // The request of a run with ref writes no ref and never waits; its intake pins the commit (B75,

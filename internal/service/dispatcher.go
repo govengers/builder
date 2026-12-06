@@ -39,8 +39,11 @@ type Dispatcher struct {
 	feed       livewire.ChangeFeed
 	emitter    wideevent.Emitter
 	deadline   time.Duration
-	// lookupDeadline bounds one lookup of an answer from the record (B74).
+	// lookupDeadline bounds one lookup of an answer from the record (B74); lookupTimer arms it,
+	// the host's timer when nil, as in production; a lookup test that orders the deadline against
+	// the claim fires it itself.
 	lookupDeadline time.Duration
+	lookupTimer    func(delay time.Duration, work func()) (stop func() bool)
 	now            func() time.Time
 	afterFunc      func(delay time.Duration, work func()) (stop func() bool)
 	// agents execute the runs the record did not answer (B80).
@@ -108,7 +111,7 @@ type Dispatcher struct {
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
 // ChangeFeed and Emitter are required; Slots and WaitingDeadline are positive; Now and AfterFunc
-// replace the clock in tests.
+// replace the clock in tests. The lookup's deadline always runs on the host's timer (lookupTimer).
 type DispatcherOptions struct {
 	RunService       *RunService
 	IntakeService    *IntakeService
@@ -138,6 +141,11 @@ type DispatcherOptions struct {
 	// start's reconciliation, and its writes are fenced by the leadership. Without one, Run
 	// reconciles at its start and nothing pauses.
 	Leadership Leadership
+}
+
+// hostAfterFunc runs work after delay on the host's clock; its stop is time.Timer's.
+func hostAfterFunc(delay time.Duration, work func()) (stop func() bool) {
+	return time.AfterFunc(delay, work).Stop
 }
 
 // NewDispatcher checks the options and builds its Scheduler.
@@ -174,7 +182,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		dispatcher.lookupDeadline = defaultLookupDeadline
 	}
 	if dispatcher.afterFunc == nil {
-		dispatcher.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
+		dispatcher.afterFunc = hostAfterFunc
 	}
 	dispatcher.agents = options.Agents
 	if dispatcher.agents == nil {
@@ -1073,9 +1081,13 @@ func (d *Dispatcher) startLookups(ctx context.Context) {
 // answer was claimed first.
 func (d *Dispatcher) lookUp(ctx context.Context, current *lookup) {
 	answered := false
-	deadline := time.AfterFunc(d.lookupDeadline, func() { d.goOwned(func() { d.giveUp(current) }) })
+	arm := d.lookupTimer
+	if arm == nil {
+		arm = hostAfterFunc
+	}
+	stopDeadline := arm(d.lookupDeadline, func() { d.goOwned(func() { d.giveUp(current) }) })
 	defer func() {
-		deadline.Stop()
+		stopDeadline()
 		d.mutex.Lock()
 		d.lookingUp--
 		d.mutex.Unlock()

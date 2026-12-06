@@ -30,11 +30,13 @@ const (
 )
 
 // Options configures the Logs; DataDirectory is required and absolute. Head and Tail override
-// HeadBytes and TailBytes, for tests.
+// HeadBytes and TailBytes, for tests. Sync, nil outside tests, replaces the file's sync of a
+// durable close (Writer.CloseDurably) and sees the file it syncs.
 type Options struct {
 	DataDirectory string
 	Head          int
 	Tail          int
+	Sync          func(file *os.File) error
 }
 
 // Logs are the logs of the runs under <data>/runs.
@@ -42,6 +44,7 @@ type Logs struct {
 	directory string
 	head      int
 	tail      int
+	sync      func(file *os.File) error
 	mutex     sync.Mutex
 	entries   map[uuid.UUID]*entry
 	// pruning are the runs whose prune housekeeping announced and whose mark has not committed
@@ -77,6 +80,10 @@ func New(options *Options) (*Logs, error) {
 	if options.Tail > 0 {
 		logs.tail = options.Tail
 	}
+	logs.sync = options.Sync
+	if logs.sync == nil {
+		logs.sync = (*os.File).Sync
+	}
 	return logs, nil
 }
 
@@ -100,7 +107,9 @@ func (l *Logs) Create(run uuid.UUID) (*Writer, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Writer{logs: l, run: run, file: file, written: size, head: l.head, tail: newWindow(l.tail)}, nil
+	writer := &Writer{logs: l, run: run, file: file, head: l.head, tail: newWindow(l.tail)}
+	writer.written.Store(size)
+	return writer, nil
 }
 
 // open opens the run's log for its one writer and answers its size.

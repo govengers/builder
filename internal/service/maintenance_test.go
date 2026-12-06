@@ -84,7 +84,7 @@ func postBody(t *testing.T, application *testapplication.Application, requested 
 // deadline moves past it plus the drain's bound, and a push after the window lands (B66, B117).
 func TestAPushAWindowRefusesIsAnswered503AndMovesItsDeadline(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
 	})
@@ -127,7 +127,7 @@ func TestAPushAWindowRefusesIsAnswered503AndMovesItsDeadline(t *testing.T) {
 // its summary naming the window's end, never cancelled "no push received" (B66, B117).
 func TestARunWhoseDeadlineAWindowMovedEndsErroredUnderMaintenance(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
 	})
@@ -157,14 +157,16 @@ func TestARunWhoseDeadlineAWindowMovedEndsErroredUnderMaintenance(t *testing.T) 
 // end and waits it out: the run is taken once the window ended (B117).
 func TestARefRunsIntakeWaitsOutAWindow(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc})
 	projectID, commit := project(t, application)
 	end, finish := openWindow(t, application, projectID)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		run, err := application.Runs.ByID(t.Context(), requested.ID)
+		look, cancel := context.WithTimeout(t.Context(), 5*time.Second) // a look of the pool, never one left behind
+		defer cancel()
+		run, err := application.Runs.ByID(look, requested.ID)
 		return err == nil && run.MaintenanceUntil != nil && run.MaintenanceUntil.Equal(end)
 	}, 10*time.Second, 20*time.Millisecond, "the intake moved the deadline")
 	run, err := application.Runs.ByID(t.Context(), requested.ID)
@@ -179,7 +181,7 @@ func TestARefRunsIntakeWaitsOutAWindow(t *testing.T) {
 // (B66, B117).
 func TestAMovedDeadlineOutlastsARestart(t *testing.T) {
 	t.Parallel()
-	timer := newClock()
+	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		AfterFunc: timer.AfterFunc, PushHoldTimeout: 200 * time.Millisecond, WaitingDeadline: time.Minute,
 	})
@@ -193,7 +195,7 @@ func TestAMovedDeadlineOutlastsARestart(t *testing.T) {
 	<-timer.armed // moved
 	finish()
 
-	restarted := newClock()
+	restarted := newClock(t)
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{ // the next start
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
 		Sandboxes: application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
@@ -341,9 +343,12 @@ func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
 
 	timer.fire(0) // the first deadline's timer, fired before its stop
 	timer.fire(0)
-	ctx := context.WithoutCancel(t.Context()) // the check may outlive the test by one tick
 	require.Never(t, func() bool {
-		run, err := application.Runs.ByID(ctx, requested.ID)
+		// The look may outlive the test by one tick (require.Never leaves its last one running), so
+		// not the test's context, but a bound of its own: the pool's close in the cleanup waits for it.
+		look, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
+		defer cancel()
+		run, err := application.Runs.ByID(look, requested.ID)
 		return err == nil && run.State != model.RunStateWaiting
 	}, 500*time.Millisecond, 50*time.Millisecond, "the later deadline decides")
 	require.Equal(t, model.RunStateWaiting, mustRun(t, application, requested.ID).State)

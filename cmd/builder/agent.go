@@ -65,6 +65,8 @@ type agentSettings struct {
 	sandboxCPUs            int
 	sandboxMemoryMebibytes int
 	sandboxProcesses       int
+	agentImage             string
+	cgroupRoot             string
 }
 
 // metricsAddressSetting is the agent's internal listener (MET-001), which the probe reads alone.
@@ -85,6 +87,8 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.sandboxProcesses),
+		config.String("CGROUP_ROOT").Default("/sys/fs/cgroup").Into(&values.cgroupRoot), // the host's, read-only (B88)
+		config.String("AGENT_IMAGE").NotEmpty().Into(&values.agentImage),                // the agent's own image, B88's cgroup probe
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
@@ -93,6 +97,11 @@ func loadAgentSettings() (*agentSettings, error) {
 		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES and SANDBOX_PROCESSES must be at least 1")
 	}
 	return &values, nil
+}
+
+// limits are the sandboxes' limits the agent offers and runs under (SANDBOX_*).
+func (s *agentSettings) limits() protocol.Limits {
+	return protocol.Limits{CPUs: float64(s.sandboxCPUs), Memory: int64(s.sandboxMemoryMebibytes) * mebibyte, Processes: s.sandboxProcesses}
 }
 
 // mebibyte is the bytes of a MiB.
@@ -118,13 +127,10 @@ func serveAgent() error {
 	if err != nil {
 		return err
 	}
-	limits := protocol.Limits{
-		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
-	}
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
+		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: values.limits(),
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
-		Executions: executionsOf(values.dataDirectory, limits, logs, objects, noWorkspaceCheckoutYet), Store: agent.NewFileStore(agentDirectory, emitter),
+		Executions: executionsOf(values, logs, objects, noWorkspaceCheckoutYet, emitter), Store: agent.NewFileStore(agentDirectory, emitter),
 	})
 	if err != nil {
 		return err
@@ -156,23 +162,24 @@ func objectStore(agentDirectory, dataDirectory string, registry prometheus.Regis
 
 // executionsOf builds the agent's executions once it holds its directory and knows its instance:
 // its runner installed (B87), W8f's executor on the runtime's client with the host's cgroups
-// (B88) and checkout's workspaces, each sandbox under limits, each run's objects fetched first.
+// (B88) and checkout's workspaces, each sandbox under the agent's limits, each run's objects
+// fetched first.
 func executionsOf(
-	dataDirectory string, limits protocol.Limits, logs *runlog.Logs, objects hostshare.Objects, checkout execute.Checkout,
-) func(agent.Identity, *engine.Engine) (agent.Executions, error) {
-	return func(identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
-		runner, err := agent.InstallRunner(filepath.Join(dataDirectory, "agent"), version)
+	values *agentSettings, logs *runlog.Logs, objects hostshare.Objects, checkout execute.Checkout, emitter wideevent.Emitter,
+) func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
+	return func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
+		runner, err := agent.InstallRunner(filepath.Join(values.dataDirectory, "agent"), version)
 		if err != nil {
 			return nil, err
 		}
 		executor, err := execute.New(execute.Options{
-			DataDirectory: dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: runtime,
-			Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: checkout,
+			DataDirectory: values.dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: runtime,
+			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logs, Checkout: checkout, Shutdown: shutdown, Emitter: emitter,
 		})
 		if err != nil {
 			return nil, err
 		}
-		return agent.ExecutionsOf(executor, objects, limits), nil
+		return agent.ExecutionsOf(executor, runtime, objects, values.limits(), values.agentImage), nil
 	}
 }
 

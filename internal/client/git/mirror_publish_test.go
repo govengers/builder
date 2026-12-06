@@ -1,15 +1,18 @@
 package git_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/process"
 )
 
 func TestAFetchedStepIsImportedAndPublishedUnderTheMirrorsGeneration(t *testing.T) {
@@ -275,4 +278,83 @@ func TestAFailedTransactionsTextIsBounded(t *testing.T) {
 	require.Error(t, err, "a deletion of a ref that does not exist")
 	require.NotContains(t, err.Error(), long, "the origin chose the name: its text is bounded (B111)")
 	require.Less(t, len(err.Error()), 700)
+}
+
+func TestAMarkerAWindowDeletedIsWrittenAgainByTheNextMark(t *testing.T) {
+	t.Parallel()
+	repositories, project := newMirror(t)
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err)
+	path := repositories.Path(project)
+	marker := runGit(t, path, "rev-parse", "refs/origin/generation")
+	require.NoError(t, os.Remove(filepath.Join(path, "objects", marker[:2], marker[2:])), "the marker is a loose object")
+
+	emptied, err := repositories.MarkMirror(t.Context(), project, 1)
+
+	require.NoError(t, err)
+	require.False(t, emptied, "the same generation: nothing to empty")
+	require.Equal(t, "blob", runGit(t, path, "cat-file", "-t", marker), "the marker is back under its ref")
+}
+
+func TestALockFileAKilledTransactionLeftIsRemovedByTheNext(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	first := served.commitFile("README", "first\n")
+	second := served.commitFile("README", "second\n")
+	repositories, project := newMirror(t)
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err)
+	publish(t, repositories, project, served)
+	stale := filepath.Join(repositories.Path(project), "refs", "origin", "heads", "main.lock")
+	// A push's lock is no business of the mirror's: only refs/origin/ is the server's alone.
+	pushing := filepath.Join(repositories.Path(project), "refs", "accepted", "run.lock")
+	require.NoError(t, os.MkdirAll(filepath.Dir(pushing), 0o750))
+	require.NoError(t, os.WriteFile(pushing, nil, 0o600))
+
+	require.NoError(t, os.WriteFile(stale, []byte(first+"\n"), 0o600), "a publication's transaction killed mid-way")
+	require.NoError(t, repositories.PublishMirror(t.Context(), project, 1, []git.MirrorRefUpdate{{Branch: "main", Old: second, New: first}}))
+	require.NoFileExists(t, stale)
+	require.FileExists(t, pushing)
+
+	require.NoError(t, os.WriteFile(stale, []byte(second+"\n"), 0o600), "a reset killed mid-way")
+	require.NoError(t, repositories.ResetMirror(t.Context(), project, 2))
+	require.NoFileExists(t, stale)
+	heads, err := repositories.MirrorHeads(t.Context(), project)
+	require.NoError(t, err)
+	require.Empty(t, heads)
+}
+
+func TestAMirrorTransactionEndedByItsContextIsAskedToEnd(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	served.commitFile("README", "first\n")
+	repositories, project := newMirror(t)
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err)
+	publish(t, repositories, project, served)
+	// A git whose ref transaction holds packed-refs.lock, as a deletion does, until it is asked to
+	// end: SIGTERM lets it remove the lock, which no cleanup of refs/origin/ would.
+	program := filepath.Join(t.TempDir(), "git")
+	writeExecutable(t, program, `#!/bin/sh
+directory=""; previous=""; transaction=""
+for argument in "$@"; do
+	[ "$previous" = "-C" ] && directory="$argument"
+	[ "$argument" = "update-ref" ] && transaction=1
+	previous="$argument"
+done
+if [ -n "$transaction" ]; then
+	trap 'rm -f "$directory/packed-refs.lock"; exit 143' TERM
+	touch "$directory/packed-refs.lock"
+	while :; do sleep 0.05; done
+fi
+exec git "$@"
+`)
+	slow, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: filepath.Dir(filepath.Dir(repositories.Path(project))), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+
+	require.Error(t, slow.ResetMirror(ctx, project, 2))
+
+	require.NoFileExists(t, filepath.Join(repositories.Path(project), "packed-refs.lock"), "interrupted, never killed mid-transaction")
 }

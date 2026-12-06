@@ -25,6 +25,8 @@ type Executions interface {
 	runs.Executor
 	LogBytes(pair runs.Pair) int64
 	RemoveLeftovers(ctx context.Context) error
+	RemoveOrphanLogs(held func(run uuid.UUID) bool) error
+	ProveCgroups(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
 	Resync(ctx context.Context)
@@ -34,19 +36,33 @@ type Executions interface {
 // agent's store first (stage `fetch`, B80, B92, B99), pinned by the run's id until the execution
 // ended; then it runs in a sandbox of its own id (never reused, B90) under the agent's limits, with
 // the job's environment of B87. The workspace's checkout reads the store itself: the execution,
-// and with it the checkout, starts only once the run's fetch succeeded.
-func ExecutionsOf(executor *execute.Executor, objects hostshare.Objects, limits protocol.Limits) Executions {
+// and with it the checkout, starts only once the run's fetch succeeded. The start check of B88
+// probes the runtime's cgroups with probeImage, the agent's own image, by the id the runtime
+// answers for it (B74).
+func ExecutionsOf(executor *execute.Executor, runtime execute.Runtime, objects hostshare.Objects, limits protocol.Limits, probeImage string) Executions {
 	return &executions{
-		executor: executor,
-		objects:  objects,
-		limits:   execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes)},
+		executor:   executor,
+		runtime:    runtime,
+		objects:    objects,
+		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes)},
+		probeImage: probeImage,
 	}
 }
 
 type executions struct {
-	executor *execute.Executor
-	objects  hostshare.Objects
-	limits   execute.Limits
+	executor   *execute.Executor
+	runtime    execute.Runtime
+	objects    hostshare.Objects
+	limits     execute.Limits
+	probeImage string
+}
+
+func (e *executions) ProveCgroups(ctx context.Context) error {
+	id, err := e.runtime.Digest(ctx, e.probeImage)
+	if err != nil {
+		return fmt.Errorf("look the agent's image %s up: %w", e.probeImage, err)
+	}
+	return e.executor.ProveCgroups(ctx, id)
 }
 
 // The fetch's retries of a commit the server's repository lacks for now (B117: a collection's
@@ -118,6 +134,10 @@ func (e *executions) fetch(ctx context.Context, project uuid.UUID, pin, commit s
 }
 
 func (e *executions) LogBytes(pair runs.Pair) int64 { return e.executor.LogBytes(pair.Run) }
+
+func (e *executions) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
+	return e.executor.RemoveOrphanLogs(held)
+}
 
 func (e *executions) RemoveLeftovers(ctx context.Context) error {
 	return e.executor.RemoveLeftovers(ctx)

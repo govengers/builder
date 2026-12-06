@@ -199,11 +199,16 @@ session is new at every start (B82). It dials the server's agents' socket at `BU
 its key `BUILDER_AGENT_KEY` (an API key of the role `agent`), says hello with its slots
 (`RUNS_AT_ONCE`, default 4) and its sandboxes' limits (`SANDBOX_CPUS` 4, `SANDBOX_MEMORY_MEBIBYTES`
 8192, `SANDBOX_PROCESSES` 4096), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
-(default `/var/run/docker.sock`). `METRICS_ADDRESS` (default `:9091`) serves `/metrics`,
-`/api/health` and `/api/ready`: ready once its socket is up and its runtime answers (B101); an
-unready agent says why on the wide event `health.check`. `builder agent probe` asks `/api/ready`
-and exits 0 when the agent is ready, 1 otherwise, for a container's healthcheck. Until W8e's state
-machine and W8f it executes nothing.
+(default `/var/run/docker.sock`). Before it offers a slot it removes what an earlier process left,
+proves the runtime's cgroups with a probe of its own image (`AGENT_IMAGE`, required) read below
+`CGROUP_ROOT` (default `/sys/fs/cgroup`, the host's, read-only), and refuses to start when they
+are not the systemd driver on cgroup v2 (B88). `METRICS_ADDRESS` (default `:9091`) serves
+`/metrics`, `/api/health` and `/api/ready`: ready once its socket is up, its runtime answers and
+it holds no leftover (B101); an unready agent says why on the wide event `health.check`.
+`builder agent probe` asks `/api/ready` and exits 0 when the agent is ready, 1 otherwise, for a
+container's healthcheck. It executes each assignment in a cold sandbox (B86 to B90); until W9a's
+workspace checkout every run on an agent ends `errored` "the sandbox could not be prepared: no
+workspace checkout yet (W9a A3)", and production executes on the server (`EXECUTION=server`).
 
 ## JSON events
 

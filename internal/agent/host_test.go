@@ -36,7 +36,21 @@ func runtimeAnswering(t *testing.T) (string, func()) {
 // runtimeCounting is runtimeAnswering that also counts the event streams opened.
 func runtimeCounting(t *testing.T) (string, func(), *atomic.Int32) {
 	t.Helper()
-	var streams atomic.Int32
+	return runtimeStreaming(t, true)
+}
+
+// runtimeWithoutEvents is a runtime that answers but never opens an event stream.
+func runtimeWithoutEvents(t *testing.T) string {
+	t.Helper()
+	path, _, _ := runtimeStreaming(t, false)
+	return path
+}
+
+// runtimeStreaming is a runtime that answers its ping and opens event streams if streams says so,
+// else refuses them; it counts the streams asked for.
+func runtimeStreaming(t *testing.T, streams bool) (string, func(), *atomic.Int32) {
+	t.Helper()
+	var asked atomic.Int32
 	directory, err := os.MkdirTemp("/tmp", "runtime") // a unix socket's path is short
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(directory) })
@@ -49,7 +63,11 @@ func runtimeCounting(t *testing.T) (string, func(), *atomic.Int32) {
 		case strings.HasSuffix(request.URL.Path, "/_ping"):
 			_, _ = writer.Write([]byte("OK"))
 		case strings.HasSuffix(request.URL.Path, "/events"):
-			streams.Add(1)
+			asked.Add(1)
+			if !streams {
+				http.Error(writer, "the daemon is busy", http.StatusInternalServerError)
+				return
+			}
 			writer.Header().Set("Content-Type", "application/json")
 			writer.WriteHeader(http.StatusOK)
 			writer.(http.Flusher).Flush()
@@ -61,7 +79,7 @@ func runtimeCounting(t *testing.T) (string, func(), *atomic.Int32) {
 	go func() { _ = server.Serve(listener) }()
 	stop := func() { _ = server.Close() }
 	t.Cleanup(stop)
-	return path, stop, &streams
+	return path, stop, &asked
 }
 
 // The agent connects to the leading server with its key, says hello as its session with its

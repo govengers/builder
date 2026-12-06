@@ -31,3 +31,14 @@ export function formatClockTime(value: DateInput): string {
   if (date === undefined) return '-'
   return `${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
+
+/**
+ * A calendar day the server names (`YYYY-MM-DD`, a day of its TIME_ZONE): `dd.MM.yyyy`, or
+ * `dd.MM.` without the year. Read as written, never as an instant, so no time zone moves it; an
+ * invalid input is `-`.
+ */
+export function formatCalendarDay(day: string, withYear = true): string {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day)
+  if (parts === null) return '-'
+  return withYear ? `${parts[3]}.${parts[2]}.${parts[1]}` : `${parts[3]}.${parts[2]}.`
+}
