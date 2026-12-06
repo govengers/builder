@@ -637,10 +637,24 @@ func TestTheDeadlineHoldsWhileTheExitIsAwaited(t *testing.T) {
 // awaitedRun runs a sandbox whose attachment fails at once while the runtime first reports the
 // container running and then each of later, one per inspect (the last one repeated); its event
 // stream shows the create and then stays open without a die until ctx ends, unless closeAfter.
-func awaitedRun(ctx context.Context, t *testing.T, timeout, closeAfter time.Duration, later ...string) (model.Termination, *fakeRuntime) {
+// awaited is how awaitedRun's job runs: its timeout, when the events stream closes without a die
+// (zero: never), and, when set, what is called once the container started and the run waits for
+// its exit.
+type awaited struct {
+	timeout, closeAfter time.Duration
+	started             func()
+}
+
+// awaitedRun runs a job whose start's attachment breaks and waits for its exit.
+func awaitedRun(ctx context.Context, t *testing.T, how awaited, later ...string) (model.Termination, *fakeRuntime) {
+	timeout, closeAfter, waiting := how.timeout, how.closeAfter, how.started
 	t.Helper()
 	runtime := newFakeRuntime()
-	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
+	runtime.set("start", answer{exit: 1, stderr: "the attachment broke", run: func(context.Context, process.Invocation) {
+		if waiting != nil {
+			waiting() // the container started: the run waits for its exit from here on
+		}
+	}})
 	states := append([]string{`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`}, later...)
 	var next func(context.Context, process.Invocation)
 	next = func(context.Context, process.Invocation) {
@@ -672,7 +686,7 @@ func awaitedRun(ctx context.Context, t *testing.T, timeout, closeAfter time.Dura
 // the deadline: timed out by the runtime's own time, not green (B63).
 func TestAnExitAfterTheDeadlineIsTimedOutByItsOwnTime(t *testing.T) {
 	t.Parallel()
-	termination, runtime := awaitedRun(t.Context(), t, 300*time.Millisecond, 50*time.Millisecond,
+	termination, runtime := awaitedRun(t.Context(), t, awaited{timeout: 300 * time.Millisecond, closeAfter: 50 * time.Millisecond},
 		`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`,
 		`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z","FinishedAt":"2999-01-01T00:00:00Z"}`)
 	require.Equal(t, model.Termination{Kind: model.TerminationTimedOut}, termination)
@@ -683,7 +697,7 @@ func TestAnExitAfterTheDeadlineIsTimedOutByItsOwnTime(t *testing.T) {
 // shows the exit, stamped before it, and the exit decides: green, nothing stopped (B63).
 func TestAnExitBeforeTheDeadlineWithoutItsDieIsTheVerdict(t *testing.T) {
 	t.Parallel()
-	termination, runtime := awaitedRun(t.Context(), t, 200*time.Millisecond, 0,
+	termination, runtime := awaitedRun(t.Context(), t, awaited{timeout: 200 * time.Millisecond},
 		`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z","FinishedAt":"2000-01-01T00:00:00Z"}`)
 	require.Equal(t, model.Termination{Kind: model.TerminationExited}, termination)
 	require.Empty(t, runtime.commandsStartingWith("stop"))
@@ -694,9 +708,11 @@ func TestAnExitBeforeTheDeadlineWithoutItsDieIsTheVerdict(t *testing.T) {
 func TestACancelEndsTheWaitForTheExit(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
-	time.AfterFunc(100*time.Millisecond, cancel)
+	defer cancel()
 	began := time.Now()
-	termination, runtime := awaitedRun(ctx, t, time.Minute, 0)
+	// The cancel comes once the container started, not after a fixed 100 ms: a creation slower than
+	// that on a loaded host cancelled the run before its start, with nothing to remove.
+	termination, runtime := awaitedRun(ctx, t, awaited{timeout: time.Minute, started: cancel})
 	require.Equal(t, model.Termination{Kind: model.TerminationCancelled}, termination)
 	require.Less(t, time.Since(began), 5*time.Second, "not the 30 s bound")
 	require.NotEmpty(t, runtime.commandsStartingWith("rm"), "the container is removed")
