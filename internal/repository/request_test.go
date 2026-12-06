@@ -36,7 +36,7 @@ func refOf(commit string) ask {
 	return ask{recipe: "check", commit: new(commit)}
 }
 
-// requester sends requests of runs of project builder under one key, either looked up by their
+// requester sends requests of runs of a project (builder unless set) under one key, either looked up by their
 // request id first (as the service does) or straight into the insert, whose conflict is what two
 // first requests at once meet (B131).
 type requester struct {
@@ -44,6 +44,7 @@ type requester struct {
 	runs     *repository.RunRepository
 	caller   uuid.UUID
 	lookedUp bool
+	project  string
 }
 
 func newRequester(t *testing.T, repositories *testapplication.Repositories, lookedUp bool) (requester, context.Context) {
@@ -55,7 +56,7 @@ func newRequester(t *testing.T, repositories *testapplication.Repositories, look
 		Name: "builder", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe(), {Name: "lint", Command: []string{"just", "lint"}, Timeout: checkRecipe().Timeout, Kind: model.RecipeKindCheck}},
 	})
 	require.NoError(t, err)
-	return requester{t: t, runs: repositories.Runs, caller: caller.KeyID, lookedUp: lookedUp}, ctx
+	return requester{t: t, runs: repositories.Runs, caller: caller.KeyID, lookedUp: lookedUp, project: "builder"}, ctx
 }
 
 func (r requester) request(ctx context.Context, requestID uuid.UUID, asked ask) (repository.CreatedRun, error) {
@@ -63,7 +64,7 @@ func (r requester) request(ctx context.Context, requestID uuid.UUID, asked ask) 
 	if r.lookedUp {
 		repeat = &repository.Repeat{RequestedBy: r.caller, RequestID: requestID, Recipe: asked.recipe, Fresh: asked.fresh, Commit: asked.commit, PushTokenHash: asked.token}
 	}
-	return r.runs.Request(ctx, "builder", repeat, func(project model.Project) (repository.NewRunParameters, error) {
+	return r.runs.Request(ctx, r.project, repeat, func(project model.Project) (repository.NewRunParameters, error) {
 		recipe, found := project.Recipe(asked.recipe)
 		require.True(r.t, found)
 		return repository.NewRunParameters{
@@ -165,6 +166,44 @@ func TestARepeatAnswersItsRunAndReplacesOnlyAWaitingToken(t *testing.T) {
 				{"project": "builder", "run": ref.Run.ID.String()},
 				{"project": "builder", "run": ref.Run.ID.String(), "repeated": "true", "pushTokenReplaced": "false"},
 			}, requestAudits(t, pool), "each audit row names the run, a repeat as such")
+		})
+	}
+}
+
+// A request id belongs to its key and its project: the same id sent by another key, or for
+// another project, makes a run of its own and leaves the first run's token alone (B131).
+func TestARequestIDIsTheKeysAndTheProjects(t *testing.T) {
+	t.Parallel()
+	for _, path := range bothPaths {
+		t.Run(path.name, func(t *testing.T) {
+			t.Parallel()
+			repositories, _ := testapplication.NewRepositories(t, postgres)
+			requests, ctx := newRequester(t, repositories, path.lookedUp)
+			requestID := uuid.New()
+			asked := pushOf("check")
+			first, err := requests.request(ctx, requestID, asked)
+			require.NoError(t, err)
+
+			otherKeyContext := asAdmin(t, repositories.Keys)
+			otherKey, err := actor.Caller(otherKeyContext)
+			require.NoError(t, err)
+			byOtherKey := requests
+			byOtherKey.caller = otherKey.KeyID
+			fromOtherKey, err := byOtherKey.request(otherKeyContext, requestID, pushOf("check"))
+			require.NoError(t, err)
+
+			_, err = repositories.Projects.Create(ctx, model.NewProject{Name: "other", Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}})
+			require.NoError(t, err)
+			inOtherProject := requests
+			inOtherProject.project = "other"
+			fromOtherProject, err := inOtherProject.request(ctx, requestID, pushOf("check"))
+			require.NoError(t, err)
+
+			for name, created := range map[string]repository.CreatedRun{"another key": fromOtherKey, "another project": fromOtherProject} {
+				require.NotEqual(t, first.Run.ID, created.Run.ID, name)
+				require.False(t, created.Repeated, name)
+			}
+			requireHash(t, repositories, first.Run.ID, asked.token)
 		})
 	}
 }
