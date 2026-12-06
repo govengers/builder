@@ -2,12 +2,15 @@
 // command is an argument list kept exactly as stored, an argument per field, never split, joined
 // or trimmed; an update sends only the fields that changed, so editing the image leaves the
 // recipes untouched. The origin's settings (its default branch, the protected patterns and the
-// warm recipes) are edited one per line.
-import type { CreateProjectRequest, ProjectItem, Recipe, RecipeKind, UpdateProjectRequest } from '@/api/types'
+// warm recipes) are edited one per line. A recipe with units (B119) is shown and kept as stored:
+// its declaration is not edited here yet, and its command stays null.
+import type { CreateProjectRequest, ProjectItem, Recipe, RecipeKind, RecipeUnits, UpdateProjectRequest } from '@/api/types'
 
 export interface RecipeDraft {
   name: string
   arguments: string[]
+  /** The recipe's units declaration, kept exactly as stored; none for a command recipe. */
+  units?: RecipeUnits
   timeoutSeconds: number | null
   kind: RecipeKind
 }
@@ -33,13 +36,39 @@ export function draftOf(project: ProjectItem | undefined): ProjectDraft {
   return {
     name: project.name, image: project.image, origin: project.originUrl ?? '', defaultBranch: project.defaultBranch ?? '',
     protectedBranches: (project.protectedBranches ?? []).join('\n'), warmRecipes: (project.warmRecipes ?? []).join('\n'),
-    recipes: (project.recipes ?? []).map((recipe) => ({ name: recipe.name, arguments: [...(recipe.command ?? [])], timeoutSeconds: recipe.timeoutSeconds, kind: recipe.kind })),
+    recipes: (project.recipes ?? []).map((recipe) => ({
+      name: recipe.name, arguments: [...(recipe.command ?? [])], ...(recipe.units ? { units: recipe.units } : {}),
+      timeoutSeconds: recipe.timeoutSeconds, kind: recipe.kind,
+    })),
   }
 }
 
-/** The recipes of a draft as the API takes them: the arguments exactly as typed. */
+/** The recipes of a draft as the API takes them: the arguments exactly as typed, or the units as stored with no command. */
 export function recipesOf(draft: ProjectDraft): Recipe[] {
-  return draft.recipes.map((recipe) => ({ name: recipe.name.trim(), command: [...recipe.arguments], timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind }))
+  return draft.recipes.map((recipe) => recipe.units
+    ? { name: recipe.name.trim(), command: null, units: recipe.units, timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind }
+    : { name: recipe.name.trim(), command: [...recipe.arguments], timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind })
+}
+
+/**
+ * What the form says beside a units recipe's timeout when it falls below the stored unit timeout,
+ * which the form cannot change (B119: a unit never outlasts its run); undefined otherwise.
+ */
+export function unitTimeoutConflict(recipe: RecipeDraft): string | undefined {
+  const unit = recipe.units?.timeoutSeconds
+  if (unit === undefined || recipe.timeoutSeconds === null || recipe.timeoutSeconds >= unit) return undefined
+  return `At least ${unit} s: this recipe's unit timeout, which is set through the API.`
+}
+
+/** A units declaration in one line, as the project's pages show it: "go ./... (tags a, b; -race; 600 s a unit)". */
+export function unitsSummary(units: RecipeUnits): string {
+  const details = [
+    ...((units.tags ?? []).length > 0 ? [`tags ${(units.tags ?? []).join(', ')}`] : []),
+    ...(units.flags ?? []),
+    ...(units.timeoutSeconds ? [`${units.timeoutSeconds} s a unit`] : []),
+    ...((units.uncached ?? []).length > 0 ? [`uncached ${(units.uncached ?? []).join(', ')}`] : []),
+  ]
+  return `${units.kind} ${(units.packages ?? []).join(' ')}${details.length > 0 ? ` (${details.join('; ')})` : ''}`
 }
 
 /** The entries of a one-per-line field: each line trimmed, the empty ones dropped. */
@@ -95,7 +124,7 @@ export function updateRequest(project: ProjectItem, draft: ProjectDraft): Update
     if (JSON.stringify(warmRecipes) !== JSON.stringify(project.warmRecipes ?? [])) request.warmRecipes = warmRecipes
   }
   const recipes = recipesOf(draft)
-  const stored = (project.recipes ?? []).map((recipe) => ({ ...recipe, command: recipe.command ?? [] }))
+  const stored = (project.recipes ?? []).map((recipe) => (recipe.units ? recipe : { ...recipe, command: recipe.command ?? [] }))
   if (JSON.stringify(recipes) !== JSON.stringify(stored)) request.recipes = recipes
   return request
 }

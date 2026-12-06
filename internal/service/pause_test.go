@@ -132,9 +132,9 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	// The waiting run first: it is the only run, so the first deadline captured is its own.
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	expire := <-deadlines // the waiting run's deadline
+	expire := testapplication.Receive(t, deadlines, 30*time.Second, "the waiting run's deadline")
 	run := requestRef(t, application, commit)
-	require.Equal(t, run, <-command.started)
+	require.Equal(t, run, testapplication.Receive(t, command.started, 30*time.Second, "the run's start"))
 	select { // the run with ref's, if the dispatcher saw it waiting before its intake queued it
 	case <-deadlines:
 	default:
@@ -253,7 +253,7 @@ func TestAnAssignmentInFlightAcrossAPauseHasEndedBeforeTheResumedLeaderReconcile
 	})
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
-	assignment := <-inFlight
+	assignment := testapplication.Receive(t, inFlight, 30*time.Second, "the assignment's commit in flight")
 
 	// The leader loses its lock session while the assignment's commit is in flight.
 	terminateLockSession(t, observer, application.Leader)
@@ -271,7 +271,7 @@ func TestAnAssignmentInFlightAcrossAPauseHasEndedBeforeTheResumedLeaderReconcile
 	require.Equal(t, string(model.RunStateQueued), state, "its move never committed")
 	require.NoError(t, holding.Rollback(t.Context()))
 
-	require.Equal(t, run, <-command.started, "the assignment is made again")
+	require.Equal(t, run, testapplication.Receive(t, command.started, time.Minute, "the run's start after the resume"), "the assignment is made again")
 	close(command.release)
 	finished := awaitExecution(t, application, run)
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the run is not lost")
@@ -308,6 +308,7 @@ func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice
 	require.NoError(t, err)
 	var mutex sync.Mutex
 	armed := false
+	var starting *pgx.Conn // the session that wrote the assignment's move, whose commit is held
 	held := make(chan *withholding, 1)
 	resumes := make(gate)
 	close(resumes)
@@ -316,9 +317,14 @@ func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice
 		BeforeStatement: func(connection *pgx.Conn, statement string) {
 			mutex.Lock()
 			defer mutex.Unlock()
-			if statement == "commit" && armed {
+			switch {
+			case armed && strings.HasPrefix(statement, "-- name: MoveRun "):
+				// The run's first move after its sandbox's creation is the assignment's; any other
+				// session's commit (a fact's, a figure's) goes through untouched.
+				armed, starting = false, connection
+			case statement == "commit" && connection == starting:
 				// The assignment's commit goes out; its answer is held back from the client.
-				armed = false
+				starting = nil
 				socket := connection.PgConn().Conn().(*withholding) //nolint:forcetypeassert // the test's dialer made every connection
 				socket.hold()
 				held <- socket
@@ -335,11 +341,11 @@ func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
 
-	socket := <-held
+	socket := testapplication.Receive(t, held, 30*time.Second, "the assignment's commit on the held socket")
 	awaitRunState(t, observer, run, model.RunStateRunning) // the commit landed, seen from outside
 	socket.fail()                                          // and only now the client loses its answer
 
-	require.Equal(t, run, <-command.started, "the assignment that committed is read back once the server leads again")
+	require.Equal(t, run, testapplication.Receive(t, command.started, time.Minute, "the run's start after the resume"), "the assignment that committed is read back once the server leads again")
 	close(command.release)
 	finished := awaitExecution(t, application, run)
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
@@ -442,7 +448,7 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
 
-	require.Equal(t, run, <-command.started)
+	require.Equal(t, run, testapplication.Receive(t, command.started, time.Minute, "the run's start after the resume"))
 	close(command.release)
 	finished := awaitExecution(t, application, run)
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "not left running without an executor")
@@ -635,12 +641,12 @@ func TestAClientPushThatMeetsAPauseWaitsForTheResume(t *testing.T) {
 		pushed <- errors.Join(err, errorOf(err, output))
 	}()
 
-	<-paused
+	testapplication.Receive(t, paused, time.Minute, "the pause")
 	var state string
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT state FROM runs WHERE id = $1", requested.ID).Scan(&state))
 	require.Equal(t, string(model.RunStateWaiting), state, "a paused server writes nothing (B81)")
 	resumes <- struct{}{}
-	require.NoError(t, <-pushed, "the push waited for the resume")
+	require.NoError(t, testapplication.Receive(t, pushed, time.Minute, "the push's answer"), "the push waited for the resume")
 	queued, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, queued.State)
@@ -743,7 +749,7 @@ func TestAMutationWhoseSocketClosesDuringItsCommitLeavesTheServerLeading(t *test
 	_, err := observer.Exec(t.Context(), "SELECT pg_advisory_unlock(4242)")
 	require.NoError(t, err)
 
-	require.NoError(t, <-called, "the mutation answers: its commit landed")
+	require.NoError(t, testapplication.Receive(t, called, 30*time.Second, "the mutation's answer"), "the mutation answers: its commit landed")
 	var projects int
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM projects").Scan(&projects))
 	require.Equal(t, 1, projects, "the commit ran on to its answer")
@@ -850,7 +856,7 @@ func TestTheEndOfALogWhoseVerdictCommittedBeforeAPauseWaitsForTheResume(t *testi
 		ended <- current
 	}()
 	resumes <- struct{}{}
-	require.Equal(t, model.VerdictGreen, (<-ended).Verdict, "and gets the verdict once the server leads again")
+	require.Equal(t, model.VerdictGreen, testapplication.Receive(t, ended, time.Minute, "the reader's end after the resume").Verdict, "and gets the verdict once the server leads again")
 }
 
 func TestAResumeWhoseAttemptEndedLeavesTheDispatcherPaused(t *testing.T) {
@@ -962,7 +968,7 @@ func TestAFilterSaveWhoseClientGoesDuringItsCommitLeavesTheServerLeading(t *test
 	awaitHeldCommit(t, observer)
 
 	cancel() // the client drops the request
-	require.Error(t, <-saved)
+	require.Error(t, testapplication.Receive(t, saved, 30*time.Second, "the dropped save's answer"))
 	// The server notices the dropped connection by its own read of it; give it that moment.
 	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // a request's end has no event before its handler returns
 	_, err := observer.Exec(t.Context(), "SELECT pg_advisory_unlock(4242)")
