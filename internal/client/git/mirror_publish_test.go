@@ -306,7 +306,8 @@ func TestALockFileAKilledTransactionLeftIsRemovedByTheNext(t *testing.T) {
 	require.NoError(t, err)
 	publish(t, repositories, project, served)
 	stale := filepath.Join(repositories.Path(project), "refs", "origin", "heads", "main.lock")
-	// A push's lock is no business of the mirror's: only refs/origin/ is the server's alone.
+	// Under the refs lock held exclusive no git of the server holds any ref lock: a push's that a
+	// killed transaction left is stale too, and goes with the mirror's (B75).
 	pushing := filepath.Join(repositories.Path(project), "refs", "accepted", "run.lock")
 	require.NoError(t, os.MkdirAll(filepath.Dir(pushing), 0o750))
 	require.NoError(t, os.WriteFile(pushing, nil, 0o600))
@@ -314,7 +315,7 @@ func TestALockFileAKilledTransactionLeftIsRemovedByTheNext(t *testing.T) {
 	require.NoError(t, os.WriteFile(stale, []byte(first+"\n"), 0o600), "a publication's transaction killed mid-way")
 	require.NoError(t, repositories.PublishMirror(t.Context(), project, 1, []git.MirrorRefUpdate{{Branch: "main", Old: second, New: first}}))
 	require.NoFileExists(t, stale)
-	require.FileExists(t, pushing)
+	require.NoFileExists(t, pushing)
 
 	require.NoError(t, os.WriteFile(stale, []byte(second+"\n"), 0o600), "a reset killed mid-way")
 	require.NoError(t, repositories.ResetMirror(t.Context(), project, 2))
@@ -322,6 +323,29 @@ func TestALockFileAKilledTransactionLeftIsRemovedByTheNext(t *testing.T) {
 	heads, err := repositories.MirrorHeads(t.Context(), project)
 	require.NoError(t, err)
 	require.Empty(t, heads)
+}
+
+// A mirror transaction never removes a live writer's lock: a writer that holds the refs lock and
+// its ref locks keeps them, the mirror's transaction fails without touching them, and the writer
+// commits (B75).
+func TestAMirrorTransactionLeavesALiveWritersLocks(t *testing.T) {
+	t.Parallel()
+	served := newOrigin(t)
+	served.commitFile("README", "first\n")
+	repositories, project := newMirror(t)
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+	require.NoError(t, err)
+	publish(t, repositories, project, served)
+	path := repositories.Path(project)
+	heads, err := repositories.MirrorHeads(t.Context(), project)
+	require.NoError(t, err)
+	commit := preparedTransaction(t, path, "update refs/origin/heads/main "+heads["main"]+"\n")
+	live := filepath.Join(path, "refs", "origin", "heads", "main.lock")
+	require.FileExists(t, live)
+
+	require.Error(t, repositories.ResetMirror(t.Context(), project, 2), "the live writer's lock keeps the reset out")
+	require.FileExists(t, live, "a live writer's lock is never removed")
+	require.NoError(t, commit(), "the live writer commits")
 }
 
 func TestAMirrorTransactionEndedByItsContextIsAskedToEnd(t *testing.T) {

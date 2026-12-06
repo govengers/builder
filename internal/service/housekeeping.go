@@ -17,6 +17,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 )
@@ -39,6 +40,7 @@ type HousekeepingRemote interface {
 	Projects() ([]uuid.UUID, error)
 	RunRefs(ctx context.Context, project uuid.UUID) ([]uuid.UUID, error)
 	DeleteRunRefs(ctx context.Context, project uuid.UUID, runs []uuid.UUID) error
+	RemoveStaleRefLocks(ctx context.Context, project uuid.UUID, within time.Duration) (git.StaleRefLocks, error)
 	ExpireRetired(ctx context.Context, project uuid.UUID, before time.Time) (int, error)
 	Consolidate(ctx context.Context, project uuid.UUID) error
 	Collect(ctx context.Context, project uuid.UUID, options model.CollectOptions) model.Collection
@@ -65,6 +67,10 @@ const (
 	// RetiredBaseLife is how long a retired base ref stays (B68, B75): longer than any push that
 	// may lean on it lives (PushDuration, B66), with a margin.
 	RetiredBaseLife = 2 * time.Hour
+	// refsLockWait bounds a pass's wait for a repository's refs lock before it removes the stale
+	// ref locks (B75): its writers hold it shared while one git runs (a push for its upload); a
+	// repository still busy then is named and skipped, no failure.
+	refsLockWait = 10 * time.Second
 )
 
 // The results of a pass, the closed label set of its duration.
@@ -482,6 +488,20 @@ func (s *HousekeepingService) deleteRefs(ctx context.Context, report *passReport
 // deleteProjectRefs deletes the run refs of the project's repository that model.RefAction lets
 // go, and the retired base refs no push can lean on any more.
 func (s *HousekeepingService) deleteProjectRefs(ctx context.Context, project uuid.UUID, report *passReport) error {
+	// The ref locks a killed git left would fail every deletion below (B75): removed while
+	// the pass holds the repository's refs lock exclusive, so no git of the server holds it.
+	removed, err := s.remote.RemoveStaleRefLocks(ctx, project, refsLockWait)
+	switch {
+	case errors.Is(err, git.ErrRefsBusy):
+		// A live writer (a push holds the lock for its whole upload), no fault: named, and the
+		// deletions below recover on their own should they meet a stale lock.
+		report.refLocksBusy = append(report.refLocksBusy, project.String())
+	case err != nil:
+		report.failures = append(report.failures, fmt.Errorf("the stale ref locks of project %s: %w", project, err))
+	}
+	if removed.Files > 0 {
+		report.staleLocks = append(report.staleLocks, staleLock{project: project, removed: removed})
+	}
 	runs, err := s.remote.RunRefs(ctx, project)
 	if err != nil {
 		return err
@@ -643,6 +663,71 @@ type passReport struct {
 	// the pass requested.
 	collections    []collectionReport
 	collectionJobs int
+	// staleLocks are the stale ref locks the pass removed, per repository; refLocksBusy the
+	// repositories whose refs lock a live writer held past the pass's wait (B75).
+	staleLocks   []staleLock
+	refLocksBusy []string
+}
+
+// StaleLockRemote is what the start's removal of stale ref locks needs of the repositories.
+type StaleLockRemote interface {
+	Projects() ([]uuid.UUID, error)
+	RemoveStaleRefLocks(ctx context.Context, project uuid.UUID, within time.Duration) (git.StaleRefLocks, error)
+}
+
+// RemoveStaleRefLocks removes the stale ref locks (packed-refs.lock, refs/**/*.lock) of every
+// project's repository at the leader's start, before it admits a push or a fetch, a unit of work
+// with its own wide event (B75). Each removal holds the repository's refs lock exclusive, taken only if it is free at
+// once: a git that outlived the previous server holds it shared, and its repository is skipped and
+// named on the event (degraded), as is one whose lock cannot be removed. Only a data directory
+// whose repositories cannot be listed fails the start.
+func RemoveStaleRefLocks(ctx context.Context, remote StaleLockRemote, emitter wideevent.Emitter) error {
+	we := wideevent.Begin(emitter, "startup.ref_locks")
+	defer we.Emit()
+	projects, err := remote.Projects()
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
+	var removed []staleLock
+	var skipped []string
+	var failures []error
+	for _, project := range projects {
+		gone, err := remote.RemoveStaleRefLocks(ctx, project, 0)
+		switch {
+		case errors.Is(err, git.ErrRefsBusy):
+			skipped = append(skipped, project.String())
+		case err != nil:
+			failures = append(failures, err) // what it removed before the failure is reported too
+		}
+		if gone.Files > 0 {
+			removed = append(removed, staleLock{project: project, removed: gone})
+		}
+	}
+	we.Int("git.repositories", len(projects)).Set("git.stale_ref_locks", staleLockFields(removed)).Set("git.ref_locks_busy", skipped)
+	if err := errors.Join(failures...); err != nil {
+		we.Err("git.ref_lock_error", err)
+	}
+	if len(skipped) > 0 || len(failures) > 0 {
+		we.Bool("degraded", true)
+	}
+	we.Success()
+	return nil
+}
+
+// staleLock are the stale ref locks removed from a project's repository.
+type staleLock struct {
+	project uuid.UUID
+	removed git.StaleRefLocks
+}
+
+// staleLockFields are the removed locks as a wide event's field: repository and age.
+func staleLockFields(locks []staleLock) []map[string]any {
+	fields := make([]map[string]any, 0, len(locks))
+	for _, lock := range locks {
+		fields = append(fields, map[string]any{"repository": lock.project.String(), "files": lock.removed.Files, "oldest_seconds": int64(lock.removed.Oldest.Seconds())})
+	}
+	return fields
 }
 
 func newPassReport() *passReport {
@@ -689,6 +774,7 @@ func (r *passReport) record(we *wideevent.Event, result string, duration time.Du
 		collections = append(collections, collection.fields())
 	}
 	we.Set("housekeeping.collections", collections).Int("housekeeping.collection_jobs", r.collectionJobs)
+	we.Set("housekeeping.stale_ref_locks", staleLockFields(r.staleLocks)).Set("housekeeping.ref_locks_busy", r.refLocksBusy)
 }
 
 // housekeepingMetrics are the metrics of the passes (B75): closed label sets only (MET-004).
