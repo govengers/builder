@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/engine"
 	agentexecute "github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -145,7 +146,8 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 	instance := uuid.New()
 	emitter := wideevent.EmitterFunc(func(*wideevent.Event) {})
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: leader.server.URL, Key: "a key", DockerSocket: dockerSocket, Runs: 1, Limits: limits, Version: "test",
+		WorkspaceBounds: &checkout.Bounds{},
+		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: dockerSocket, Runs: 1, Limits: limits, Version: "test",
 		Emitter: emitter, Registerer: telemetry.NewRegistry(), Namespace: "builder", StopBound: 5 * time.Second,
 		Store: agent.NewFileStore(filepath.Join(data, "agent"), emitter),
 		Executions: func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
