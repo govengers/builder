@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -102,10 +104,11 @@ func TestTheEvidenceRules(t *testing.T) {
 	require.Equal(t, []units.TestResult{{Name: "TestA", Result: "PASS", Elapsed: 250_000_000}}, evidence.Tests)
 
 	for stream, reason := range map[string]string{
-		"\x16=== RUN   TestA\n\x16=== RUN   TestB\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n": `test "TestB" started and never ended`,
-		"\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16=== RUN   TestA\n\x16PASS\n": `test "TestA" started and never ended`, // a second run (-test.count)
-		"\x16=== RUN\n\x16PASS\n": `test "" started and never ended`,
-		"\x16=== RUN   TestA\nout \x1b\x16--- PASS: TestA (0.00s)\n\x16PASS\n":  `test "TestA" started and never ended`, // an escaped marker is output
+		"\x16=== RUN   TestA\n\x16=== RUN   TestB\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n": "runs of tests started and never ended",
+		"\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16=== RUN   TestA\n\x16PASS\n": "runs of tests started and never ended", // a second run (-test.count)
+		"\x16=== RUN   TestA\n\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n": "runs of tests started and never ended", // two runs open, one ended: per run
+		"\x16=== RUN\n\x16PASS\n": "runs of tests started and never ended",
+		"\x16=== RUN   TestA\nout \x1b\x16--- PASS: TestA (0.00s)\n\x16PASS\n":  "runs of tests started and never ended", // an escaped marker is output
 		pass + "\x16=== RUN   TestLate\n":                                       "after its PASS or FAIL",
 		"\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\nPASS\n":              "no PASS or FAIL line", // unframed: a test's output
 		`{"Action":"pass","Test":"TestA"}` + "\n":                               "no PASS or FAIL line", // a converter's event
@@ -123,38 +126,107 @@ func TestTheEvidenceRules(t *testing.T) {
 	require.True(t, evidence.Complete, evidence.Reason)
 }
 
-// A unit's stream of any size, or of any number of tests, costs the parser bounded memory: output
-// is read past and the open tests and results are capped, past which the evidence is incomplete.
+// peak calls read while a sampler watches the heap, and answers what it returned, the highest heap
+// above the start and the bytes allocated across the call: output read past, never held, shows in
+// both.
+func peak(t *testing.T, read func() (units.Evidence, error)) (units.Evidence, uint64, uint64) {
+	t.Helper()
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	var highest atomic.Uint64
+	stop := make(chan struct{})
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		var stats runtime.MemStats
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(2 * time.Millisecond):
+				runtime.ReadMemStats(&stats)
+				if stats.HeapAlloc > before.HeapAlloc && stats.HeapAlloc-before.HeapAlloc > highest.Load() {
+					highest.Store(stats.HeapAlloc - before.HeapAlloc)
+				}
+			}
+		}
+	}()
+	evidence, err := read()
+	close(stop)
+	<-sampled
+	require.NoError(t, err)
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	return evidence, highest.Load(), after.TotalAlloc - before.TotalAlloc
+}
+
+// A unit's stream of any size, of any number of tests or of any length of names costs the parser
+// bounded memory, at its peak and in all it allocates: output is read past, open runs are held by
+// hash, and the results are summarised past their bytes.
 func TestTheEvidenceHoldsBoundedMemory(t *testing.T) {
-	heap := func(stream io.Reader) (units.Evidence, int64) {
-		runtime.GC()
-		var before runtime.MemStats
-		runtime.ReadMemStats(&before)
-		evidence, err := units.ReadEvidence(stream, 0)
-		require.NoError(t, err)
-		runtime.GC()
-		var after runtime.MemStats
-		runtime.ReadMemStats(&after)
-		return evidence, int64(after.HeapAlloc) - int64(before.HeapAlloc) //nolint:gosec // G115: heap sizes far below 2^63
-	}
 	output := io.MultiReader(strings.NewReader("\x16=== RUN   TestA\n"), io.LimitReader(repeating("output of a test, line after line\n"), 64<<20),
 		strings.NewReader("\x16--- PASS: TestA (1.00s)\n\x16PASS\n"))
-	evidence, held := heap(output)
+	evidence, highest, allocated := peak(t, func() (units.Evidence, error) { return units.ReadEvidence(output, 0) })
 	require.True(t, evidence.Complete, evidence.Reason)
-	require.Less(t, held, int64(4<<20), "64 MiB of output read past")
+	require.Less(t, highest, uint64(8<<20), "64 MiB of output: the peak")
+	require.Less(t, allocated, uint64(8<<20), "64 MiB of output: read past, never buffered")
 
-	var many strings.Builder
-	for index := range 300_000 {
-		fmt.Fprintf(&many, "\x16=== RUN   Test%d\n\x16--- PASS: Test%d (0.00s)\n", index, index)
+	padding := strings.Repeat("n", 60<<10)
+	long := &generated{count: 9_999, line: func(buffer []byte, index int) []byte {
+		for _, frame := range []string{"\x16=== RUN   ", "\x16--- PASS: "} {
+			buffer = fmt.Appendf(append(buffer, frame...), "Test%05d", index)
+			buffer = append(buffer, padding...)
+			if frame[1] == '-' {
+				buffer = append(buffer, " (0.00s)"...)
+			}
+			buffer = append(buffer, '\n')
+		}
+		return buffer
+	}}
+	evidence, highest, allocated = peak(t, func() (units.Evidence, error) { return units.ReadEvidence(long, 0) })
+	require.True(t, evidence.Complete, evidence.Reason)
+	require.Equal(t, 9_999, evidence.Passed)
+	require.True(t, evidence.Tests[0].Truncated)
+	require.LessOrEqual(t, len(evidence.Tests[0].Name), 256)
+	require.Less(t, highest, uint64(16<<20), "9 999 tests of 60 KiB names: the peak")
+	require.Less(t, allocated, uint64(16<<20), "9 999 tests of 60 KiB names: no line copied whole")
+
+	many := &generated{count: 300_000, line: func(buffer []byte, index int) []byte {
+		return fmt.Appendf(buffer, "\x16=== RUN   Test%d\n\x16--- PASS: Test%d (0.00s)\n", index, index)
+	}}
+	evidence, highest, _ = peak(t, func() (units.Evidence, error) { return units.ReadEvidence(many, 0) })
+	require.True(t, evidence.Complete, "past the results' bytes the results are summarised, not incomplete: %s", evidence.Reason)
+	require.True(t, evidence.Summarised)
+	require.Equal(t, 300_000, evidence.Passed)
+	require.Less(t, highest, uint64(16<<20), "300 000 tests: the peak")
+}
+
+// The parser's defensive rules, one stream each: the open runs' bound, the stream's last line
+// without its newline, a carriage return before it, an escape that escapes an escape, and runs
+// counted per run, so each end closes one.
+func TestTheEvidencesDefensiveRules(t *testing.T) {
+	t.Parallel()
+	var open strings.Builder
+	for index := range 100_001 {
+		fmt.Fprintf(&open, "\x16=== RUN   Test%d\n", index)
 	}
-	many.WriteString("\x16PASS\n")
-	forged := many.String()
-	many.Reset()
-	evidence, held = heap(strings.NewReader(forged))
+	open.WriteString("\x16PASS\n")
+	evidence, err := units.ReadEvidence(strings.NewReader(open.String()), 0)
+	require.NoError(t, err)
 	require.False(t, evidence.Complete)
-	require.Contains(t, evidence.Reason, "test results")
-	require.Len(t, evidence.Tests, 10_000)
-	require.Less(t, held, int64(8<<20), "300 000 tests, at most 10 000 results kept")
+	require.Contains(t, evidence.Reason, "open at once")
+
+	for stream, name := range map[string]string{
+		"\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16PASS":                                                     "the last line without its newline",
+		"\x16=== RUN   TestA\r\n\x16--- PASS: TestA (0.00s)\r\n\x16PASS\r\n":                                             "carriage returns",
+		"\x16=== RUN   TestA\nout \x1b\x1b\x16--- PASS: TestA (0.00s)\n\x16PASS\n":                                       "an escaped escape, then a marker",
+		"\x16=== RUN   TestA\n\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n": "two runs open at once, both ended",
+	} {
+		evidence, err := units.ReadEvidence(strings.NewReader(stream), 0)
+		require.NoError(t, err)
+		require.True(t, evidence.Complete, "%s: %s", name, evidence.Reason)
+	}
 }
 
 // repeating reads a line again and again.
@@ -165,4 +237,31 @@ func (r repeating) Read(buffer []byte) (int, error) {
 		buffer[index] = r[index%len(r)]
 	}
 	return len(buffer), nil
+}
+
+// generated reads count lines, each made into one reused buffer, then the bare PASS line: a stream
+// of any size that the test neither holds whole nor allocates per line.
+type generated struct {
+	count, next int
+	line        func(buffer []byte, index int) []byte
+	buffer      []byte
+	pending     []byte
+}
+
+func (g *generated) Read(buffer []byte) (int, error) {
+	for len(g.pending) == 0 {
+		switch {
+		case g.next < g.count:
+			g.buffer = g.line(g.buffer[:0], g.next)
+		case g.next == g.count:
+			g.buffer = append(g.buffer[:0], "\x16PASS\n"...)
+		default:
+			return 0, io.EOF
+		}
+		g.pending = g.buffer
+		g.next++
+	}
+	count := copy(buffer, g.pending)
+	g.pending = g.pending[count:]
+	return count, nil
 }
