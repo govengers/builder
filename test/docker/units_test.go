@@ -81,7 +81,6 @@ func TestAUnitRunOnTheRuntime(t *testing.T) {
 	require.NoError(t, err)
 
 	kept := filepath.Join(side.data, "agent", "runs", build.Assignment.String(), "bin", units.BinaryName(0))
-	require.NoError(t, os.Chmod(kept, 0o555)) //nolint:gosec // G302: the sandbox's uid 1000 runs it, whatever user runs the suite
 	unit := protocol.Assign{
 		Type: protocol.TypeAssign, Assignment: uuid.New(), Fence: 1, Kind: protocol.KindUnit, Run: run, Project: project, Image: goImage,
 		Unit: &protocol.UnitAssignment{

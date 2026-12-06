@@ -61,6 +61,9 @@ func TestTheAgentKeepsABuildsBinariesAndAnswersItsResults(t *testing.T) {
 		names = append(names, binary.Name())
 	}
 	require.Equal(t, []string{"0.test", "2.test"}, names, "only the binaries stay")
+	kept, err := os.Stat(filepath.Join(agent.data, "agent", "runs", build.String(), "bin", "0.test"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o555), kept.Mode().Perm(), "a unit runs it whatever user the agent runs as")
 
 	path, err := agent.executor.BuildBinary(build, 2, shaOf("binary two"))
 	require.NoError(t, err)

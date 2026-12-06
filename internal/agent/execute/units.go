@@ -61,7 +61,7 @@ func (e *Executor) RemovePlan(build uuid.UUID) error {
 
 // KeepBuild copies a build's outputs into the agent's directory of the build within bytes and the
 // build's 10 000 entries (B120, B123), keeps every test binary there in bin/ by the sha256 the copy
-// took, and answers the build's results: its report as the job wrote it (null when it wrote none, or
+// took, readable and executable by everyone (0555), and answers the build's results: its report as the job wrote it (null when it wrote none, or
 // not JSON), its binaries, and its compile logs cut to their bounds. Any other file the job left
 // goes. A copy over its bounds or failing is its error; the caller decides the outcome.
 func (e *Executor) KeepBuild(ctx context.Context, build uuid.UUID, outputs string, bytes int64) (units.BuildResults, error) {
@@ -80,6 +80,11 @@ func (e *Executor) KeepBuild(ctx context.Context, build uuid.UUID, outputs strin
 		path := filepath.Join(into, filepath.FromSlash(name))
 		switch index, kind := outputIndex(name); {
 		case kind == ".test":
+			// executable by the sandbox's user 1000 whatever user the agent runs as: a unit's job runs
+			// it from the read-only inputs, and it holds no secret
+			if err := os.Chmod(path, 0o555); err != nil { //nolint:gosec // G302: see above
+				return units.BuildResults{}, err
+			}
 			results.Binaries = append(results.Binaries, units.BuiltBinary{Index: index, SHA256: hex.EncodeToString(output.SHA256[:]), Bytes: output.Size})
 			continue
 		case name == units.ReportName:
