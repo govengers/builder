@@ -3,6 +3,7 @@ package service_test
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"net/http"
 	"os"
@@ -226,4 +227,51 @@ func TestTheSpoolOfAFormerServerIsEmptiedAtTheStart(t *testing.T) {
 	require.Empty(t, entries)
 	_, err = service.NewWebhookService(&service.WebhookServiceOptions{})
 	require.Error(t, err)
+}
+
+// flipped is a signature header with one byte of its HMAC changed: the same length, so only a
+// comparison of every byte refuses it.
+func flipped(t *testing.T, header http.Header) http.Header {
+	t.Helper()
+	changed := header.Clone()
+	if signature := changed.Get("X-Hub-Signature-256"); signature != "" {
+		last := signature[len(signature)-1]
+		replacement := byte('0')
+		if last == '0' {
+			replacement = '1'
+		}
+		changed.Set("X-Hub-Signature-256", signature[:len(signature)-1]+string(replacement))
+		return changed
+	}
+	version, encoded, _ := strings.Cut(changed.Get("Webhook-Signature"), ",")
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	require.NoError(t, err)
+	decoded[len(decoded)-1] ^= 1
+	changed.Set("Webhook-Signature", version+","+base64.StdEncoding.EncodeToString(decoded))
+	return changed
+}
+
+func TestBothSecretsVerifyAndAOneByteChangeOfEitherSignatureIsRefused(t *testing.T) {
+	var former string
+	harness := newWebhookHarness(t, func(secret string) service.WebhookKeys {
+		former = events.NewSecret()
+		return service.WebhookKeys{Current: secret, Former: former, FormerUntil: time.Now().Add(time.Hour)}
+	})
+	deliveries := 0
+	signed := func(format, secret string) (http.Header, string) {
+		deliveries++
+		body := push("refs/heads/feature-"+strconv.Itoa(deliveries), false)
+		if format == "github" {
+			return gitHub(secret, body), body
+		}
+		return standard(t, secret, "msg_"+strconv.Itoa(deliveries), body, time.Now()), body
+	}
+
+	for _, format := range []string{"github", "standard"} {
+		for name, secret := range map[string]string{"current": harness.secret, "former": former} {
+			header, body := signed(format, secret)
+			require.Equal(t, service.WebhookUnauthenticated, harness.receive(t, flipped(t, header), "mirrored", body), "%s, %s secret, one byte changed", format, name)
+			require.Equal(t, service.WebhookAccepted, harness.receive(t, header, "mirrored", body), "%s, %s secret", format, name)
+		}
+	}
 }
