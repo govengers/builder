@@ -479,18 +479,20 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 	return reached{entry: l.entryOf(current), path: l.pathOf(current), found: true, directory: current}, nil
 }
 
-// climb applies a ".." to the directory reached: its parent, or at the root, when "workspace"
-// follows, the mount point and so the root again ("/" then "workspace"); false when it leaves the
-// tree.
+// climb applies a ".." to the directory reached: its parent, or at the root "/", where further
+// ".." stay, and when "workspace" follows, the mount point and so the root again; false when it
+// leaves the tree.
 func (l *Layout) climb(current int32, components []string) (int32, []string, bool) {
-	switch {
-	case current != 0:
+	if current != 0 {
 		return l.dirs[current].parent, components, true
-	case len(components) > 0 && components[0] == strings.TrimPrefix(workspace, "/"):
-		return 0, components[1:], true
-	default:
-		return 0, components, false
 	}
+	for len(components) > 0 && components[0] == ".." { // "/.." is "/": more climbing stays there
+		components = components[1:]
+	}
+	if len(components) > 0 && components[0] == strings.TrimPrefix(workspace, "/") {
+		return 0, components[1:], true
+	}
+	return 0, components, false
 }
 
 // linkText reads a symbolic link's text once.

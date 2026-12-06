@@ -6,9 +6,11 @@ import (
 	"sync"
 )
 
-// Layouts keeps the layouts of the trees read last, at most size of them, by the tree's id: the
-// units of a tree planned again, or of several runs of one tree, read its listing once. A layout
-// is safe for several plans at once.
+// Layouts keeps the layouts of the trees read last, at most size of them, by the project and the
+// tree's id: the units of a tree planned again, or of several runs of one tree, read its listing
+// once. Nothing crosses projects: a layout reads later blobs lazily through its own project's
+// repository, whose objects another project's collection (B117) never touches. A layout is safe
+// for several plans at once.
 type Layouts struct {
 	mutex  sync.Mutex
 	size   int
@@ -21,10 +23,10 @@ func NewLayouts(size int) *Layouts {
 	return &Layouts{size: max(1, size), byTree: map[string]*Layout{}}
 }
 
-// Read answers the tree's layout, from the cache when it holds the tree's id. Two reads of one
-// tree at once may both list it; the later one is kept.
-func (c *Layouts) Read(ctx context.Context, tree Tree) (*Layout, error) {
-	id := tree.Root()
+// Read answers the layout of a project's tree, from the cache when it holds the project and the
+// tree's id. Two reads of one tree at once may both list it; the later one is kept.
+func (c *Layouts) Read(ctx context.Context, project string, tree Tree) (*Layout, error) {
+	id := project + "\x00" + tree.Root()
 	c.mutex.Lock()
 	if layout, held := c.byTree[id]; held {
 		c.touch(id)

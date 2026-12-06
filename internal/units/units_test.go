@@ -638,6 +638,8 @@ func TestTheLinkBoundAndTheMountPoint(t *testing.T) {
 	files = module()
 	files["shared/dir/data.txt"] = "data\n"
 	require.NotEqual(t, keyOf(t, files, "b", climbing), keyOf(t, changed, "b", climbing), "/ then workspace is the tree's root")
+	twice := units.Inputs{Extra: []string{"../../workspace/shared/dir/data.txt"}}
+	require.NotEqual(t, keyOf(t, files, "b", twice), keyOf(t, changed, "b", twice), "/.. is / again, then workspace")
 	upLink := map[string]string{"b/up": "../../workspace/shared/dir/data.txt"}
 	require.NotEqual(t, keyOfTree(t, files, upLink, units.Inputs{}), keyOfTree(t, changed, upLink, units.Inputs{}), "a link that climbs past the root to /workspace")
 }
@@ -674,20 +676,23 @@ func TestNamesAreInternedAndLayoutsCached(t *testing.T) {
 
 	cache := units.NewLayouts(2)
 	counting := &countingTree{fakeTree: treeOf(module())}
-	first, err := cache.Read(t.Context(), counting)
+	first, err := cache.Read(t.Context(), "project", counting)
 	require.NoError(t, err)
-	again, err := cache.Read(t.Context(), counting)
+	again, err := cache.Read(t.Context(), "project", counting)
 	require.NoError(t, err)
 	require.Same(t, first, again)
 	require.Equal(t, 1, counting.listings, "listed once")
 	for index := range 2 {
 		other := treeOf(map[string]string{"go.mod": "module example.com/m\n", fmt.Sprintf("x%d.go", index): "package m\n"})
-		_, err := cache.Read(t.Context(), other)
+		_, err := cache.Read(t.Context(), "project", other)
 		require.NoError(t, err)
 	}
-	_, err = cache.Read(t.Context(), counting)
+	_, err = cache.Read(t.Context(), "project", counting)
 	require.NoError(t, err)
 	require.Equal(t, 2, counting.listings, "evicted past the cache's size, listed again")
+	_, err = cache.Read(t.Context(), "another project", counting)
+	require.NoError(t, err)
+	require.Equal(t, 3, counting.listings, "another project's tree of the same id is its own layout")
 }
 
 // sameNamesTree is many directories that each hold a file of one long name.
@@ -736,4 +741,21 @@ type countingTree struct {
 func (c *countingTree) Entries(ctx context.Context, visit func(units.Entry) error) error {
 	c.listings++
 	return c.fakeTree.Entries(ctx, visit)
+}
+
+// A link below a directory a key reaches is resolved once: 5 001 such links stay below the bound
+// of 10 000, which a second resolution of each would pass.
+func TestALinkBelowAReachedDirectoryCountsOnce(t *testing.T) {
+	t.Parallel()
+	files := module()
+	files["shared/data.txt"] = "data\n"
+	tree := treeOf(files)
+	tree.files["b/testdata/dir"] = file{content: "../../shared/links", mode: units.ModeSymlink}
+	for index := range 5_001 {
+		tree.files[fmt.Sprintf("shared/links/l%05d", index)] = file{content: "../data.txt", mode: units.ModeSymlink}
+	}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+	_, err = layout.TreePart(t.Context(), []string{"b"}, units.Inputs{})
+	require.NoError(t, err, "5 001 links, each counted once")
 }
