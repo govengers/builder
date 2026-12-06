@@ -91,11 +91,11 @@ func (d *AgentDispatch) track(run model.Run) {
 
 // event takes the agent's accepted and started of its assignment (B83, B87): the receipt of the
 // assign and its sandbox, and the launch's end.
-func (d *AgentDispatch) event(key uuid.UUID, event protocol.RunEvent) {
+func (d *AgentDispatch) event(key uuid.UUID, event protocol.AssignmentEvent) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	owner, owned := d.running[event.Run]
-	current := d.tracks[event.Run]
+	owner, owned := d.running[event.Assignment]
+	current := d.tracks[event.Assignment]
 	if !owned || owner.agent != key || owner.fence != event.Fence || current == nil {
 		return
 	}
