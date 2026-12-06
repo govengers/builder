@@ -15,6 +15,7 @@ it came from.
 - Alerts (W8b): a server paused or standby for minutes (`builder_leadership_state`) wants an alert in `deploy/prometheus` once that directory exists (pull request #12).
 - Locks: "unlock, then close" of an `flock`ed file is written six times besides `datadir.Held.Unlock` (`internal/agent/hostshare/hold.go`, `internal/client/git/hold.go`, `housekeeping.go`, `refs.go`, `collection.go`, `internal/testdatabase/port.go`); one shared helper would keep the order (unlock first, so a forked child's copy of the descriptor holds no lock) in one place (review of pull request #153).
 - Alerts: a `promtool test rules` file for `deploy/prometheus/alerts.yml` with a firing and a recovering series per rule, run by `just check` once promtool is in the toolchain; `internal/service/alerts_test.go` proves only that the rules use registered metrics and labels (review of pull request #12, round 2).
+- Unit results (W11 slice 2): the leader takes a `finished` without `unitResults` for any assignment, since it cannot yet tell a unit run's; once it can, a unit run's `finished` that names no results must break the protocol (1007), or a unit run is recorded without its results (`internal/service/agentresults.go`, `resultsMatch`; review of pull request #155).
 
 ## For the shared workflow (govengers/.github go-service.yml), to its owner
 
