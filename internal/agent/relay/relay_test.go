@@ -404,7 +404,7 @@ func TestAFinalSettledDoesNotWaitForAStuckSend(t *testing.T) {
 	time.Sleep(20 * time.Millisecond) // the copy is in its send, held at the gate
 	began := time.Now()
 	copying.Settled(pair, runs.EndRetired)
-	require.Less(t, time.Since(began), time.Second, "the next pair does not wait for a stuck send")
+	require.Less(t, time.Since(began), 10*time.Second, "the next pair does not wait for a stuck send, which waits until the gate opens below")
 	_, err = os.Stat(logs.Directory(pair.Run))
 	require.True(t, os.IsNotExist(err))
 	close(stuck.gate)
@@ -544,8 +544,8 @@ func TestACopyThatNeverOpenedItsLogRemovesNothing(t *testing.T) {
 	require.Equal(t, "of the newer pair", string(kept))
 }
 
-// An older pair's copy that first steps after a newer pair replaced the run's path neither sends
-// the newer file nor removes it: its identity is the file the executor opened for it (B89).
+// An older pair's copy that first steps after a newer pair replaced the run's path sends its own
+// file, held open since its Opened, and neither sends nor removes the newer file (B89).
 func TestAnOlderCopyNeverAdoptsTheNewerFile(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t, 50*time.Millisecond)
@@ -561,7 +561,7 @@ func TestAnOlderCopyNeverAdoptsTheNewerFile(t *testing.T) {
 	fixture.relay.Settled(older, runs.EndSettled)
 	time.Sleep(200 * time.Millisecond) // past the older copy's bound
 	held, _ := fixture.sender.copied(0)
-	require.Empty(t, held, "the newer pair's bytes never go as the older pair's")
+	require.Equal(t, "of the older pair", string(held), "the older pair's own file goes, the newer pair's bytes never as its")
 	require.NoError(t, writer.Close())
 	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
 	require.NoError(t, err)

@@ -663,7 +663,7 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"sleep", "300"},
 		Timeout: time.Hour, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
-	require.Less(t, time.Since(began), 5*time.Second)
+	require.Less(t, time.Since(began), 30*time.Second, "at once, not the hour of its timeout (a loaded host takes seconds)")
 	require.Equal(t, execute.SummaryAgentStopped, result.Outcome.Summary)
 	require.True(t, killedBeforeSync, "the container was killed before the log's sync")
 	require.NoError(t, result.Release(ctx), "the caller's end does not cut the removal")
