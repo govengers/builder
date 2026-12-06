@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -72,12 +73,36 @@ type Relay struct {
 	progressed chan struct{}           // closed and replaced whenever a copy's backlog changed: Flush waits on it
 }
 
-// logState is what is known of a pair's log: opened, with the identity of the file the executor
-// opened (or the restored file), and its length once ended, -1 before.
+// logState is what is known of a pair's log: opened, with the file the executor opened for it (or
+// the restored file) held open, and its length once ended, -1 before. Holding the file keeps its
+// identity (a removed file's inode number is reused at once on Linux) and is what the copy reads,
+// never the run's path, which a newer pair may have taken.
 type logState struct {
 	opened   bool
-	identity os.FileInfo // nil when the file was gone already: then nothing is read or removed
+	file     *os.File    // nil when the file was gone already: then nothing is read or removed
+	identity os.FileInfo // file's
 	ended    int64
+}
+
+// openLogState opens the pair's file at the run's path into log.
+func (r *Relay) openLogState(run uuid.UUID, log *logState) {
+	file, err := os.Open(r.options.Logs.Path(run))
+	if err != nil {
+		return
+	}
+	identity, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return
+	}
+	log.file, log.identity = file, identity
+}
+
+// closeLogState lets the pair's file go.
+func closeLogState(log *logState) {
+	if log.file != nil {
+		_ = log.file.Close()
+	}
 }
 
 // New checks the options; the relay copies until Close.
@@ -121,8 +146,9 @@ func (r *Relay) Follow(pair runs.Pair, restored bool) {
 	}
 	if restored {
 		known.opened, known.ended = true, 0
-		if information, err := os.Stat(r.options.Logs.Path(pair.Run)); err == nil {
-			known.identity, known.ended = information, information.Size()
+		r.openLogState(pair.Run, known)
+		if known.identity != nil {
+			known.ended = known.identity.Size()
 		}
 	}
 	copying := &copier{relay: r, pair: pair, log: *known, sentGeneration: -1}
@@ -135,11 +161,12 @@ func (r *Relay) Follow(pair runs.Pair, restored bool) {
 // is called right after the open, before the executor writes, so the file at the path now is the
 // pair's: its identity is taken here, and a copy reads, and its removal takes, only that file.
 func (r *Relay) Opened(run uuid.UUID, fence int64) {
-	identity, err := os.Stat(r.options.Logs.Path(run))
-	if err != nil {
-		identity = nil
-	}
-	r.logEvent(runs.Pair{Run: run, Fence: fence}, func(log *logState) { log.opened, log.identity = true, identity })
+	var opened logState
+	r.openLogState(run, &opened)
+	r.logEvent(runs.Pair{Run: run, Fence: fence}, func(log *logState) {
+		closeLogState(log) // an Opened twice keeps the later file
+		log.opened, log.file, log.identity = true, opened.file, opened.identity
+	})
 }
 
 // Ended says the executor closed the pair's log, size its length the outcome names
@@ -171,7 +198,10 @@ func (r *Relay) logEvent(pair runs.Pair, change func(log *logState)) {
 // returns, since the run's next pair writes the same path (B89). An unknown pair is ignored.
 func (r *Relay) Settled(pair runs.Pair, why runs.Ending) {
 	r.mutex.Lock()
-	delete(r.logged, pair)
+	if known := r.logged[pair]; known != nil {
+		closeLogState(known)
+		delete(r.logged, pair)
+	}
 	copying := r.copies[pair]
 	if copying == nil {
 		r.mutex.Unlock()
@@ -270,6 +300,12 @@ func (r *Relay) Flush(ctx context.Context) error {
 func (r *Relay) Close() {
 	r.close.Do(func() { close(r.closing) })
 	r.wait.Wait()
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	for pair, known := range r.logged {
+		closeLogState(known)
+		delete(r.logged, pair)
+	}
 }
 
 func (r *Relay) closed() bool {
@@ -315,7 +351,7 @@ type copier struct {
 	settledAt time.Time
 
 	// the copy's own
-	follower       *runlog.Follower // opened once the pair's log is, on the pair's file only
+	follower       *runlog.Follower // the run's log entry, for its growth only: the bytes come from log.file
 	sentGeneration int64            // the generation offset counts for
 	offset         int64            // the next byte to send
 	ended          bool             // logEnd went out on sentGeneration
@@ -360,6 +396,9 @@ func (c *copier) run() {
 		if c.follower != nil {
 			_ = c.follower.Close()
 		}
+		c.relay.mutex.Lock()
+		closeLogState(&c.log)
+		c.relay.mutex.Unlock()
 	}()
 	defer func() {
 		recovered := recover() // a panic ends this copy, never the agent (CON-001); the log stays for the next process
@@ -418,30 +457,27 @@ const (
 // once all of that is sent.
 func (c *copier) step(generation int64, log logState) int {
 	defer c.report()
+	if log.file == nil {
+		return waitChange // the pair's file was gone at its open: nothing to copy
+	}
 	if c.follower == nil {
-		if log.identity == nil {
-			return waitChange // the pair's file was gone at its open: nothing to copy
-		}
 		follower, err := c.relay.options.Logs.Follow(c.pair.Run)
 		if err != nil {
 			return waitChange // housekeeping took it: nothing to copy
 		}
-		if read, err := follower.Stat(); err != nil || !os.SameFile(read, log.identity) {
-			_ = follower.Close()
-			return waitChange // a newer pair's file took the path: the pair's log is gone, nothing to copy
-		}
 		c.follower = follower
 	}
-	size, _, err := c.follower.Wait(context.Background(), -1) // answers at once: every log holds more than -1 bytes
+	information, err := log.file.Stat() // the pair's own file, whoever holds the path now
 	if err != nil {
 		return waitChange
 	}
+	size := information.Size()
 	if log.ended >= 0 {
 		size = min(size, log.ended) // the outcome names only a durable prefix: nothing beyond it goes
 	}
 	switch {
 	case size > c.offset:
-		return c.send(generation, size)
+		return c.send(generation, log.file, size)
 	case log.ended < 0:
 		return waitGrowth
 	case c.ended:
@@ -455,11 +491,14 @@ func (c *copier) step(generation int64, log logState) int {
 	return sendMore // a settled pair goes now
 }
 
-// send sends one frame of the log from the offset, at most up to size.
-func (c *copier) send(generation int64, size int64) int {
+// send sends one frame of the pair's file from the offset, at most up to size.
+func (c *copier) send(generation int64, file *os.File, size int64) int {
 	data := make([]byte, min(size-c.offset, chunkBytes))
-	read, err := c.follower.ReadAt(data, c.offset)
-	if err != nil || read == 0 {
+	read, err := file.ReadAt(data, c.offset)
+	if read == 0 {
+		return waitChange
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
 		return waitChange
 	}
 	frame := protocol.EncodeLog(protocol.LogBytes{Run: c.pair.Run, Fence: c.pair.Fence, Offset: c.offset, Data: data[:read]})
@@ -495,7 +534,10 @@ func (c *copier) behind() bool {
 	case log.ended >= 0:
 		return log.ended > sent || !sentEnd
 	}
-	information, err := os.Stat(c.relay.options.Logs.Path(c.pair.Run))
+	if log.file == nil {
+		return false
+	}
+	information, err := log.file.Stat()
 	return err == nil && information.Size() > sent
 }
 
@@ -524,7 +566,8 @@ func (c *copier) wait(current state, next int) {
 }
 
 // remove removes the pair's log. It runs after the leader's settled, apart from the machine's
-// worker: only the pair's file goes, the one the executor opened (or the restored one). A log at the
+// worker: only the pair's file goes, the one the executor opened (or the restored one), held open
+// so its identity is its own. A log at the
 // run's path that is not that file belongs to a newer pair of the run, maybe with its writer open,
 // and stays; a pair whose log was never opened removes nothing and leaves the path to the next
 // start's orphan sweep; the run's directory goes only when empty (B89).
