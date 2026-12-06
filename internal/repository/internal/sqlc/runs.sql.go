@@ -958,20 +958,20 @@ UPDATE runs SET
     server_version = $33,
     answered_from = $34, saved_seconds = $35,
     workspace_commit = $36, execution_policy = $37,
-    agent_id = $38, agent_session = $39, assignment_fence = $40,
+    agent_id = $38,
     queued_at = CASE WHEN $1::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
     -- an agent's run assigned again keeps its start (B83)
-    started_at = CASE WHEN $1::text = 'running' AND $41::text <> 'running' THEN clock_timestamp() ELSE started_at END,
+    started_at = CASE WHEN $1::text = 'running' AND $39::text <> 'running' THEN clock_timestamp() ELSE started_at END,
     -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
     -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
     -- before it (design B74).
     finished_at = CASE WHEN $1::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
     -- an executed run the recipe judged takes its place in the key's order while it holds the
     -- key's lock (design B74)
-    judged_order = CASE WHEN $42::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
+    judged_order = CASE WHEN $40::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
     cancelled_at = CASE WHEN $1::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
-WHERE id = $43 AND state = $41 AND assignment_fence = $44
-    AND (NOT $45::boolean OR maintenance_until IS NOT DISTINCT FROM $46::timestamptz)
+WHERE id = $41 AND state = $39
+    AND (NOT $42::boolean OR maintenance_until IS NOT DISTINCT FROM $43::timestamptz)
 `
 
 type MoveRunParams struct {
@@ -1013,12 +1013,9 @@ type MoveRunParams struct {
 	WorkspaceCommit          *string
 	ExecutionPolicy          *string
 	AgentID                  *uuid.UUID
-	AgentSession             *uuid.UUID
-	AssignmentFence          int64
 	ExpectedState            string
 	Judged                   bool
 	ID                       uuid.UUID
-	ExpectedFence            int64
 	GuardMaintenance         bool
 	ExpectedMaintenanceUntil *time.Time
 }
@@ -1030,7 +1027,7 @@ type MoveRunParams struct {
 // stages a run passed before it (B8) travel with the transition, never in a statement of their
 // own (B5). A waiting deadline's end is guarded besides, when guard_maintenance says so, on the
 // deadline it expired for: a collection's window that moved it meanwhile wins (B66, B117).
-// the fence too (B83): an agent's frame about an earlier assignment of the run changes nothing
+// (an agent's run's assignment is written and guarded beside it: WriteAssignment, B83)
 func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error) {
 	result, err := q.db.Exec(ctx, moveRun,
 		arg.State,
@@ -1071,12 +1068,9 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 		arg.WorkspaceCommit,
 		arg.ExecutionPolicy,
 		arg.AgentID,
-		arg.AgentSession,
-		arg.AssignmentFence,
 		arg.ExpectedState,
 		arg.Judged,
 		arg.ID,
-		arg.ExpectedFence,
 		arg.GuardMaintenance,
 		arg.ExpectedMaintenanceUntil,
 	)

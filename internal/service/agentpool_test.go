@@ -87,7 +87,7 @@ func TestAStaleAssignsTheRunAgainUntilTheImagesKeptMoving(t *testing.T) {
 		require.Equal(t, []protocol.ManifestImage{{Reference: "example.com/sandbox:1", Digest: moved}}, assign.Manifest)
 		again, err := application.Runs.ByID(t.Context(), run)
 		require.NoError(t, err)
-		require.Equal(t, fence+1, again.AssignmentFence)
+		require.Equal(t, fence+1, again.Fence())
 		require.Equal(t, moved, again.ImageDigest)
 		require.Equal(t, first.StartedAt, again.StartedAt, "an assignment again keeps the run's start")
 	}
@@ -98,7 +98,7 @@ func TestAStaleAssignsTheRunAgainUntilTheImagesKeptMoving(t *testing.T) {
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 4, State: "finished"}, settled)
 	ended, err := application.Runs.ByID(t.Context(), run)
 	require.NoError(t, err)
-	require.Equal(t, int64(4), ended.AssignmentFence, "the earlier fence's stale changed nothing")
+	require.Equal(t, int64(4), ended.Fence(), "the earlier fence's stale changed nothing")
 	require.Equal(t, "errored", string(ended.Verdict))
 	require.Equal(t, "the images kept moving", ended.Summary)
 }

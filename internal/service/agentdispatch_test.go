@@ -315,6 +315,43 @@ func TestTheRecordAnswersNothingUnderAgents(t *testing.T) {
 	require.Contains(t, event["answer"].(map[string]any)["reason"], "agents")
 }
 
+// A run a server of the release before 00041 assigned after the migration (a rollback, then the
+// roll forward) has no assignment row: the resume adopts it from the run's own columns, so it is
+// delivered and its verdict ends it (B83, B86).
+func TestAResumeAdoptsARunningRunWithoutItsAssignment(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{OnAgents: true},
+	})
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(hello)
+	agent.Capacity(2, 0, 1) // no free slot: the run stays queued until the pause
+	_, commit := project(t, application)
+	old := requestRef(t, application, commit)
+
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+	_, err := observer.Exec(t.Context(), `UPDATE runs SET state = 'running', agent_id = $2, agent_session = $3,
+		assignment_fence = 1 WHERE id = $1`, old, keyID, hello.Session) // as the release before 00041 assigns
+	require.NoError(t, err)
+
+	resumes <- struct{}{}
+	awaitLeaderState(t, application.Leader, leadership.StateLeading)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, old, assign.Assignment, "delivered at the resume")
+	require.Equal(t, int64(1), assign.Fence)
+	exit := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: old, Fence: 1, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	finished := awaitRun(t, application, old, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict, "its verdict ends it")
+}
+
 // A run that went to running on the agent's session while the server was paused (an assignment
 // whose commit's answer was lost) is the agent's after the resume: never finished as a leftover,
 // delivered before anything is dispatched; a verdict sent during the pause is written after it
@@ -342,8 +379,10 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 	terminateLockSession(t, observer, application.Leader)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
 	// The assignment's commit landed, its answer did not (the server's pool is paused).
-	_, err := observer.Exec(t.Context(), `UPDATE runs SET state = 'running', agent_id = $2, agent_session = $3,
-		assignment_fence = assignment_fence + 1 WHERE id = $1`, lost, keyID, hello.Session)
+	_, err := observer.Exec(t.Context(), `
+		WITH assigned AS (UPDATE runs SET state = 'running', agent_id = $2 WHERE id = $1 RETURNING id)
+		INSERT INTO assignments (id, run_id, kind, agent_id, agent_session, fence, state, assigned_at)
+		SELECT id, id, 'command', $2, $3, 1, 'assigned', clock_timestamp() FROM assigned`, lost, keyID, hello.Session)
 	require.NoError(t, err)
 	exit := 0
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: delivered, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})

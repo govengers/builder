@@ -315,7 +315,7 @@ func TestARunWhoseImageMovedIsAssignedAgainAtMostThreeTimes(t *testing.T) {
 	running, err := queued.Assigned(agent, session, time.Now(), imageDigest)
 	require.NoError(t, err)
 	require.Equal(t, imageDigest, running.ImageDigest)
-	require.Equal(t, int64(1), running.AssignmentFence)
+	require.Equal(t, int64(1), running.Fence())
 
 	_, err = running.ImageMoved(uuid.New(), 1, imageDigest)
 	require.ErrorIs(t, err, model.ErrConflict, "another agent")
@@ -328,7 +328,7 @@ func TestARunWhoseImageMovedIsAssignedAgainAtMostThreeTimes(t *testing.T) {
 		running, err = running.ImageMoved(agent, fence, moved)
 		require.NoError(t, err)
 		require.Equal(t, model.RunStateRunning, running.State)
-		require.Equal(t, fence+1, running.AssignmentFence)
+		require.Equal(t, fence+1, running.Fence())
 		require.Equal(t, moved, running.ImageDigest)
 	}
 	ended, err := running.ImageMoved(agent, model.MaximumReassignments+1, moved)

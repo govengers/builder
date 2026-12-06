@@ -43,19 +43,19 @@ func (d *AgentDispatch) imageMoved(ctx context.Context, key uuid.UUID, generatio
 		we.Failure(err)
 		return
 	}
-	we.String("run.state", string(moved.State)).Int64("run.next_fence", moved.AssignmentFence).String("run.digest", moved.ImageDigest)
+	we.String("run.state", string(moved.State)).Int64("run.next_fence", moved.Fence()).String("run.digest", moved.ImageDigest)
 	if moved.State.Ended() { // "the images kept moving": the feed's withdraw settles it
 		d.mutex.Unlock()
 		we.Success()
 		return
 	}
 	if owner, owned := d.running[moved.ID]; owned && owner.agent == key && owner.fence == stale.Fence {
-		d.running[moved.ID] = assignment{agent: key, fence: moved.AssignmentFence}
-		d.rebindCopy(moved.ID, key, stale.Fence, moved.AssignmentFence)
+		d.running[moved.ID] = assignment{agent: key, fence: moved.Fence()}
+		d.rebindCopy(moved.ID, key, stale.Fence, moved.Fence())
 		d.armBackstop(*moved)
 	}
 	agent := d.agents[key]
-	if agent == nil || moved.AgentSession == nil || agent.session != *moved.AgentSession {
+	if agent == nil || !moved.TakenBy(agent.session) {
 		d.mutex.Unlock() // the session's next welcome delivers it from the record
 		we.Success()
 		return

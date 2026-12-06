@@ -1211,6 +1211,6 @@ func TestTheAgentsPoolBindsTheRunAndAStaleAssignsItAgain(t *testing.T) {
 	run := requestRef(t, application, commit)
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
-	require.Equal(t, int64(2), finished.AssignmentFence, "assigned again once")
+	require.Equal(t, int64(2), finished.Fence(), "assigned again once")
 	require.Equal(t, moved, finished.ImageDigest, "it ran on the digest it read")
 }

@@ -75,12 +75,12 @@ func TestARotatedWebhookSecretKeepsTheFormerOneForADay(t *testing.T) {
 	project.Secrets = second.Secrets
 	require.Equal(t, now.Add(24*time.Hour), *second.FormerUntil)
 
-	current, former, err := secrets.OpenWebhookSecrets(project, now.Add(time.Hour))
+	keys, err := secrets.OpenWebhookKeys(project)
 	require.NoError(t, err)
+	current, former := keys.Valid(now.Add(time.Hour))
 	require.Equal(t, second.Secret, current)
 	require.Equal(t, first.Secret, former)
-	_, former, err = secrets.OpenWebhookSecrets(project, now.Add(25*time.Hour))
-	require.NoError(t, err)
+	_, former = keys.Valid(now.Add(25 * time.Hour))
 	require.Empty(t, former, "the former secret is valid 24 hours more")
 	require.NotEqual(t, first.Secret, second.Secret)
 }
@@ -196,13 +196,13 @@ func TestAWebhookSecretOpensOnlyForItsProject(t *testing.T) {
 	rotated, err := secrets.RotateWebhookSecret(project, time.Now())
 	require.NoError(t, err)
 	project.Secrets = rotated.Secrets
-	current, _, err := secrets.OpenWebhookSecrets(project, time.Now())
+	keys, err := secrets.OpenWebhookKeys(project)
 	require.NoError(t, err)
-	require.Equal(t, rotated.Secret, current)
+	require.Equal(t, rotated.Secret, keys.Current)
 
 	other := project
 	other.ID = uuid.New()
-	_, _, err = secrets.OpenWebhookSecrets(other, time.Now())
+	_, err = secrets.OpenWebhookKeys(other)
 	require.Error(t, err, "a value moved to another project does not open")
 }
 
@@ -216,9 +216,10 @@ func TestAFormerWebhookSecretThatDoesNotOpenHoldsNothingBack(t *testing.T) {
 	until := time.Now().Add(time.Hour)
 	project.Secrets.FormerWebhookSecret, project.Secrets.FormerWebhookSecretUntil = new("v1.gone.AAAA"), &until
 
-	current, former, err := secrets.OpenWebhookSecrets(project, time.Now())
+	keys, err := secrets.OpenWebhookKeys(project)
 
 	require.NoError(t, err)
+	current, former := keys.Valid(time.Now())
 	require.Equal(t, rotated.Secret, current)
 	require.Empty(t, former, "its key left SEAL_KEYS: no former secret")
 }

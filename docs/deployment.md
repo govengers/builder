@@ -67,6 +67,7 @@ ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.
 | `/api/v1/version` | `LISTEN_ADDRESS` | none |
 | `/api/v1/runs/{id}/log?offset=N` (WebSocket, design B72) | `LISTEN_ADDRESS` | `Authorization: Bearer <API key>` |
 | `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
+| `POST /api/v1/hooks/projects/{project}/origin` (design B112) | `LISTEN_ADDRESS` | the delivery's signature under the project's webhook secret: GitHub's `X-Hub-Signature-256` or Standard Webhooks; 401 for every failure, 503 from a standby |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
 
@@ -309,6 +310,11 @@ agent's store until it runs version 2 again, whose sweep removes them.
   image's working directory may be unreadable for uid 1000, which fails the start.
 - Behind a reverse proxy the WebSocket and git pushes need no request timeout, no idle timeout on upgraded
   connections and no body limit.
+- A rollback past migration 00041 (the agents' `assignments`, design B123) keeps the table, and the server
+  of the earlier release reads the runs' own columns: a run the newer server assigned to an agent reads to
+  it as another session's, so the agent's next hello ends it `errored` "the agent restarted"; its verdict is
+  refused until then. Rolled forward again, the server adopts at its start every running agent run the
+  earlier release assigned meanwhile, from the run's columns, so its verdict ends it.
 - Upgrade the server before its agents. An agent newer than its leader refuses every run at its checkout
   until the leader's welcome names the workspace bounds (design B82); a leader newer than its agents is
   served by them as before.
