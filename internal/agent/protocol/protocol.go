@@ -34,8 +34,11 @@ const (
 	CloseUnauthorized = 4401 // not an active agent key, or its key was revoked
 	CloseNoHello      = 4408 // no hello within HelloTimeout
 	CloseVersion      = 4409 // another protocol version
-	CloseNotLeader    = 4503 // the server does not lead its installation now
-	CloseTryAgain     = 1013 // the server could not check the agent's key: dial again
+	// CloseServerExecutes is a server that executes the runs itself (EXECUTION=server, W8g): it takes
+	// no agent until its host switches (docs/deployment.md, "Switching to agents").
+	CloseServerExecutes = 4410
+	CloseNotLeader      = 4503 // the server does not lead its installation now
+	CloseTryAgain       = 1013 // the server could not check the agent's key: dial again
 )
 
 // The frame types of version 2 this package decodes.

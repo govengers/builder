@@ -67,3 +67,20 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $value }} fetches of the origins' protected branches failed in an hour"
+      - alert: BuilderNoAgentConnected
+        # A leading server with the agents (EXECUTION=agent) and none connected executes nothing: the runs wait,
+        # and an agent's runs are given away after its grace (design B80, B85).
+        expr: builder_agents_connected == 0 and on() builder_execution{mode="agent"} == 1 and on() builder_leadership_state{state="leading"} == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "no agent has been connected to the leading server for 5 minutes"
+      - alert: BuilderRunsLost
+        # Runs the leader ended errored without their agent's verdict: a lost agent, a restart, a revoked key
+        # (design B85, B86); the reason label names which.
+        expr: sum by (reason) (increase(builder_runs_lost_total[30m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} runs lost their agent ({{ $labels.reason }}) in 30 minutes"

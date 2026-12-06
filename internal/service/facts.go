@@ -8,6 +8,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -59,6 +60,8 @@ type FactService struct {
 	rollups   *repository.RollupRepository
 	timeZone  *time.Location
 	rollupLag rollupLag
+	// units, nil without, reads the decided unit attempts written with a run's fact (B129).
+	units UnitFacts
 }
 
 // FactServiceOptions are the dependencies of a FactService. FactRepository and Emitter are
@@ -78,6 +81,9 @@ type FactServiceOptions struct {
 	// Registerer, when set, takes the gauge <Namespace>_rollup_stuck_day_seconds (B118).
 	Registerer prometheus.Registerer
 	Namespace  string
+	// UnitFacts, when set, gives the decided unit attempts of finished runs, written with their
+	// run's fact (B129).
+	UnitFacts UnitFacts
 }
 
 // NewFactService fails without a dependency or a positive retention.
@@ -96,7 +102,7 @@ func NewFactService(options *FactServiceOptions) (*FactService, error) {
 		facts: options.FactRepository, emitter: options.Emitter, retentionDays: options.RetentionDays, now: now,
 		maintenanceBatch: cmp.Or(options.MaintenanceBatch, factMaintenanceBatch),
 		queue:            make(chan []model.Run, factQueueLength), catchUp: make(chan struct{}, 1),
-		rollups: options.RollupRepository, timeZone: cmp.Or(options.TimeZone, time.UTC),
+		rollups: options.RollupRepository, timeZone: cmp.Or(options.TimeZone, time.UTC), units: options.UnitFacts,
 	}
 	if options.Registerer != nil {
 		stuck := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
@@ -192,7 +198,7 @@ func (s *FactService) record(ctx context.Context, runs []model.Run) (recorded, a
 	delay := factFirstRetryDelay
 	for attempts = 1; ; attempts++ {
 		attempt, cancel := context.WithTimeout(ctx, factAttemptTimeout)
-		recorded, err = s.facts.Record(attempt, runs)
+		recorded, err = s.recordWithUnits(attempt, runs)
 		cancel()
 		if err == nil || attempts == factAttempts {
 			return recorded, attempts, err
@@ -271,7 +277,30 @@ func (s *FactService) recordPage(ctx context.Context, runs []model.Run) (recorde
 func (s *FactService) recordOnce(ctx context.Context, runs []model.Run) (int, error) {
 	bounded, cancel := context.WithTimeout(ctx, factAttemptTimeout)
 	defer cancel()
-	return s.facts.Record(bounded, runs)
+	return s.recordWithUnits(bounded, runs)
+}
+
+// UnitFacts are the decided unit attempts of finished runs, for their facts (B129): the run's
+// units as the units run recorded them (run_units), by run; none for a run without units.
+type UnitFacts interface {
+	UnitFacts(ctx context.Context, runs []uuid.UUID) (map[uuid.UUID][]model.UnitAttemptFact, error)
+}
+
+// recordWithUnits writes runs' facts with their units' facts, read first: a run fact is never
+// written without them (a failed read fails the write, and the catch-up writes them later).
+func (s *FactService) recordWithUnits(ctx context.Context, runs []model.Run) (int, error) {
+	var units map[uuid.UUID][]model.UnitAttemptFact
+	if s.units != nil {
+		ids := make([]uuid.UUID, 0, len(runs))
+		for _, run := range runs {
+			ids = append(ids, run.ID)
+		}
+		var err error
+		if units, err = s.units.UnitFacts(ctx, ids); err != nil {
+			return 0, fmt.Errorf("read the units of %d runs: %w", len(runs), err)
+		}
+	}
+	return s.facts.Record(ctx, runs, units)
 }
 
 // Housekeep keeps the fact partitions (Maintain), writes the facts still missing (CatchUp) and
@@ -285,12 +314,23 @@ func (s *FactService) Housekeep(ctx context.Context) error {
 	return err
 }
 
-// Maintain creates the fact partitions of the next days and drops those past the retention, a
-// few days a run at most; false when another maintenance was running and this one did nothing.
+// Maintain creates the partitions of every fact table (run_facts and B129's) for the next days and
+// drops those past the one retention (D3), a few days a run at most; false when another maintenance
+// was running on run_facts and this one did nothing. A table that fails keeps the others going.
 func (s *FactService) Maintain(ctx context.Context) (bool, error) {
-	return s.facts.Maintain(ctx, repository.RunFacts, repository.MaintenancePolicy{
+	policy := repository.MaintenancePolicy{
 		DaysAhead: factDaysAhead, FirstDay: s.retained(s.now()).FirstPartition, MaximumDrops: factMaximumDrops, BatchSize: s.maintenanceBatch,
-	})
+	}
+	var maintained bool
+	var failures []error
+	for _, table := range repository.FactTables {
+		done, err := s.facts.Maintain(ctx, table, policy)
+		if table == repository.RunFacts {
+			maintained = done
+		}
+		failures = append(failures, err)
+	}
+	return maintained, errors.Join(failures...)
 }
 
 // retained is what the retention keeps at now (B118): the facts' and the rollups' one cutoff, in

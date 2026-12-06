@@ -333,6 +333,100 @@ type RunRollupsThrough struct {
 	TimeZone string
 }
 
+type TestFact struct {
+	RunID                uuid.UUID
+	FinishedOn           pgtype.Date
+	ProjectID            uuid.UUID
+	Unit                 string
+	Attempt              int64
+	Test                 string
+	Outcome              string
+	DurationMilliseconds int64
+}
+
+type TestFactsDefault struct {
+	RunID                uuid.UUID
+	FinishedOn           pgtype.Date
+	ProjectID            uuid.UUID
+	Unit                 string
+	Attempt              int64
+	Test                 string
+	Outcome              string
+	DurationMilliseconds int64
+}
+
+type TestFactsStaged struct {
+	Day pgtype.Date
+}
+
+type UnitAttemptFact struct {
+	RunID                uuid.UUID
+	FinishedOn           pgtype.Date
+	FinishedAt           time.Time
+	ProjectID            uuid.UUID
+	Project              string
+	Recipe               string
+	Unit                 string
+	Directory            string
+	Attempt              int64
+	Source               string
+	Outcome              string
+	DurationMilliseconds *int64
+	Retry                bool
+	Notice               *string
+	FullKey              []byte
+	AssignmentID         *uuid.UUID
+	AgentID              *uuid.UUID
+	AgentSession         *uuid.UUID
+	QueueMilliseconds    *int64
+	DeliverMilliseconds  *int64
+	FetchMilliseconds    *int64
+	ClaimMilliseconds    *int64
+	FixturesMilliseconds *int64
+	ApplyMilliseconds    *int64
+	HandoffMilliseconds  *int64
+	CommandMilliseconds  *int64
+	CollectMilliseconds  *int64
+	ReportMilliseconds   *int64
+	TestsOmitted         int64
+}
+
+type UnitAttemptFactsDefault struct {
+	RunID                uuid.UUID
+	FinishedOn           pgtype.Date
+	FinishedAt           time.Time
+	ProjectID            uuid.UUID
+	Project              string
+	Recipe               string
+	Unit                 string
+	Directory            string
+	Attempt              int64
+	Source               string
+	Outcome              string
+	DurationMilliseconds *int64
+	Retry                bool
+	Notice               *string
+	FullKey              []byte
+	AssignmentID         *uuid.UUID
+	AgentID              *uuid.UUID
+	AgentSession         *uuid.UUID
+	QueueMilliseconds    *int64
+	DeliverMilliseconds  *int64
+	FetchMilliseconds    *int64
+	ClaimMilliseconds    *int64
+	FixturesMilliseconds *int64
+	ApplyMilliseconds    *int64
+	HandoffMilliseconds  *int64
+	CommandMilliseconds  *int64
+	CollectMilliseconds  *int64
+	ReportMilliseconds   *int64
+	TestsOmitted         int64
+}
+
+type UnitAttemptFactsStaged struct {
+	Day pgtype.Date
+}
+
 type UnitInputSet struct {
 	ID          uuid.UUID
 	ProjectID   uuid.UUID

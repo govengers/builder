@@ -89,6 +89,9 @@ func NewAnswerService(options *AnswerServiceOptions) (*AnswerService, error) {
 		options.Logs == nil || options.Emitter == nil || options.MaximumAge <= 0 || options.Registerer == nil {
 		return nil, errors.New("answer service: the services, repository, Remote, Executors, Logs, Emitter, Registerer and a positive MaximumAge are required")
 	}
+	if server, ok := options.Executors.(ServerExecutors); ok && (server.Images == nil || server.Policy == "") {
+		return nil, errors.New("answer service: M1's Executors need the Images and the Policy")
+	}
 	service := &AnswerService{
 		runs: options.RunService, records: options.RunRepository, remote: options.Remote, executors: options.Executors, logs: options.Logs,
 		emitter: options.Emitter, maximumAge: options.MaximumAge, now: options.Now,

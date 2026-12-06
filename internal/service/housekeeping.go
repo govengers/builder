@@ -148,9 +148,9 @@ type HousekeepingServiceOptions struct {
 
 // NewHousekeepingService fails without a dependency or when its metrics are registered already.
 func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingService, error) {
-	if options == nil || options.Record == nil || options.Remote == nil || options.Sandboxes == nil || options.ExecutionService == nil || options.Logs == nil ||
-		options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.Registerer == nil || options.Room == nil {
-		return nil, errors.New("housekeeping service: Record, Remote, Sandboxes, ExecutionService, Logs, Reconciled, an absolute DataDirectory, " +
+	if options == nil || options.Record == nil || options.Remote == nil || (options.ServerExecutes && options.Sandboxes == nil) || options.ExecutionService == nil ||
+		options.Logs == nil || options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.Registerer == nil || options.Room == nil {
+		return nil, errors.New("housekeeping service: Record, Remote, Sandboxes (when the server executes), ExecutionService, Logs, Reconciled, an absolute DataDirectory, " +
 			"a positive Retention, the Room and the Registerer are required")
 	}
 	service := &HousekeepingService{
@@ -465,14 +465,16 @@ func (s *HousekeepingService) sweepRun(ctx context.Context, sweep *runSweep, id 
 // installation exists (whatever its state: the executor's own removal may still be at it), or
 // nil while the runtime cannot be asked.
 func (s *HousekeepingService) runsInUse(ctx context.Context, report *passReport) map[uuid.UUID]bool {
-	leftovers, err := s.sandboxes.Leftovers(ctx)
-	if err != nil {
-		report.failures = append(report.failures, fmt.Errorf("ask the runtime for the containers of runs: %w", err))
-		return nil
-	}
 	inUse := map[uuid.UUID]bool{}
-	for _, leftover := range leftovers {
-		inUse[leftover.Run] = true
+	if s.sandboxes != nil { // with the agents the server has no runtime and no sandbox of its own (W8g)
+		leftovers, err := s.sandboxes.Leftovers(ctx)
+		if err != nil {
+			report.failures = append(report.failures, fmt.Errorf("ask the runtime for the containers of runs: %w", err))
+			return nil
+		}
+		for _, leftover := range leftovers {
+			inUse[leftover.Run] = true
+		}
 	}
 	for _, run := range s.executions.Executing() {
 		inUse[run] = true

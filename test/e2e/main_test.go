@@ -14,6 +14,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -128,6 +130,7 @@ type startupEvent struct {
 // event of its start it waits.
 type launch struct {
 	environment []string // variables (KEY=value) added to the suite\'s own
+	without     []string // variables the server starts without, the suite's own among them
 	database    string
 	data        string
 	until       string // startup.listen, startup.data_lock or startup.lead
@@ -181,10 +184,15 @@ func serverCommand(t *testing.T, options launch) *exec.Cmd {
 	command.Env = append(os.Environ(),
 		"DATABASE_URL="+options.database, "BOOTSTRAP_ADMIN_KEY="+adminKey,
 		"LISTEN_ADDRESS=127.0.0.1:0", "METRICS_ADDRESS=127.0.0.1:0", "READINESS_DELAY_SECONDS=0",
-		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker).
-		"DATA_DIRECTORY="+options.data, "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(),
+		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker), under
+		// M1's executor, which the default no longer is (W8g); a test's environment may name the agents.
+		"DATA_DIRECTORY="+options.data, "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(), "EXECUTION=server",
 	)
 	command.Env = append(command.Env, options.environment...)
+	command.Env = slices.DeleteFunc(command.Env, func(variable string) bool {
+		name, _, _ := strings.Cut(variable, "=")
+		return slices.Contains(options.without, name)
+	})
 	return command
 }
 
