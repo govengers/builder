@@ -14,15 +14,53 @@ const ExecutionPolicyVersion = 1
 
 // ExecutionPolicy is everything of a run's execution that can change its verdict and is not the
 // tree, the image or the recipe (B74): the sandbox's limits and fixed settings as the runtime gets
-// them (B70), the bounds of the workspace and of the log (B71), and the caches (B70); its
-// fingerprint includes ExecutionPolicyVersion.
+// them (B70), the bounds of the workspace and of the log (B71), and the caches (B70); for a run
+// with units, its Go environment (B120, B130), nil for a command recipe's run, whose fingerprint
+// stays what it was before units. Its fingerprint includes ExecutionPolicyVersion.
 type ExecutionPolicy struct {
-	Sandbox        []string `json:"sandbox"`
-	WorkspaceBytes int64    `json:"workspaceBytes"`
-	WorkspaceFiles int64    `json:"workspaceFiles"`
-	LogHead        int      `json:"logHead"`
-	LogTail        int      `json:"logTail"`
-	Caches         []Cache  `json:"caches"`
+	Sandbox        []string       `json:"sandbox"`
+	WorkspaceBytes int64          `json:"workspaceBytes"`
+	WorkspaceFiles int64          `json:"workspaceFiles"`
+	LogHead        int            `json:"logHead"`
+	LogTail        int            `json:"logTail"`
+	Caches         []Cache        `json:"caches"`
+	Go             *GoEnvironment `json:"go,omitempty"`
+}
+
+// FrozenGoSettings are B120's fixed settings of a unit run's listing, compiles and units, the same
+// for every run: no user go env file, no other toolchain, no flags, no workspace file, the
+// toolchain's own experiments.
+func FrozenGoSettings() []string {
+	return []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off", "GOEXPERIMENT="}
+}
+
+// GoEnvironment is what a unit run's Go environment holds beyond FrozenGoSettings (B120, B130): the
+// run's architecture and its level as the agent's hello reports them (GoAMD64 for amd64, GoARM64
+// for arm64), and the server's UNIT_CGO_ENABLED, empty while unset (the toolchain then decides per
+// image, which the image digest keys).
+type GoEnvironment struct {
+	GoArch     string
+	GoAMD64    string
+	GoARM64    string
+	CGOEnabled string
+}
+
+// Variables answers the whole Go environment as variables: the frozen settings, then GOARCH, the
+// level and CGO_ENABLED, each only when set. The fingerprint holds exactly these.
+func (e GoEnvironment) Variables() []string {
+	variables := FrozenGoSettings()
+	for _, setting := range [][2]string{{"GOARCH", e.GoArch}, {"GOAMD64", e.GoAMD64}, {"GOARM64", e.GoARM64}, {"CGO_ENABLED", e.CGOEnabled}} {
+		if setting[1] != "" {
+			variables = append(variables, setting[0]+"="+setting[1])
+		}
+	}
+	return variables
+}
+
+// MarshalJSON encodes the environment as its variables, so a change of the frozen settings changes
+// every unit run's fingerprint.
+func (e GoEnvironment) MarshalJSON() ([]byte, error) {
+	return json.Marshal(e.Variables())
 }
 
 // Fingerprint is the policy's hash, "sha256:<hex>": equal policies have equal fingerprints, and
