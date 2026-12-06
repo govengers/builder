@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/runner/protocol"
@@ -141,6 +142,8 @@ type Executor struct {
 	writers map[uuid.UUID]logFile // by run: the logs being written
 	boxes   map[string]*sandbox   // by container id: where the agent's one event stream routes
 	held    map[string]bool       // by sandbox id, from the start of prepare to a complete release
+
+	cacheUses *imagecache.Uses // the image caches the sandboxes mount, which SweepCaches leaves alone
 }
 
 // New checks the options.
@@ -159,7 +162,10 @@ func New(options Options) (*Executor, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Executor{options: options, metrics: metrics, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{}}, nil
+	return &Executor{
+		options: options, metrics: metrics, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{},
+		cacheUses: imagecache.New(),
+	}, nil
 }
 
 // LogEvents are a pair's log as the executor writes it, for the log relay (B89): Opened once its
@@ -517,6 +523,7 @@ func prepareFailed(err error) model.Outcome {
 // prepared, before the event stream can route to it, and never change; what its release removed
 // is recorded apart, under releasing.
 type sandbox struct {
+	sandbox   uuid.UUID
 	id        string
 	directory string
 	// network and containerName are recorded before their create: a create whose answer was lost
@@ -544,7 +551,7 @@ func (e *Executor) newSandbox(id uuid.UUID) *sandbox {
 	defer e.mutex.Unlock()
 	e.held[id.String()] = true
 	return &sandbox{
-		id: id.String(), directory: filepath.Join(e.options.DataDirectory, "agent", "sandboxes", id.String()), died: make(chan struct{}),
+		sandbox: id, id: id.String(), directory: filepath.Join(e.options.DataDirectory, "agent", "sandboxes", id.String()), died: make(chan struct{}),
 	}
 }
 
@@ -569,6 +576,11 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 		return box, fmt.Errorf("look the image up: %w", err)
 	}
 	box.image = imageID
+	// The sandbox uses its image's caches from here until its container is gone: the sweep leaves
+	// them alone, and one it is removing is waited for and made afresh (B70).
+	if err := e.cacheUses.Acquire(ctx, assignment.Sandbox, imagecache.Key(assignment.Project, model.ImageCacheName(imageID))); err != nil {
+		return box, fmt.Errorf("wait for the removal of the image's caches: %w", err)
+	}
 	if err := e.layOut(box, assignment); err != nil {
 		return box, err
 	}
@@ -749,6 +761,7 @@ func (e *Executor) remove(ctx context.Context, box *sandbox) error {
 		e.mutex.Unlock()
 		box.containerRemoved = true
 	}
+	e.cacheUses.Release(box.sandbox) // no container mounts its image's caches any more
 	if box.network != "" && !box.networkRemoved {
 		if err := e.options.Runtime.RemoveNetwork(ctx, box.network); err != nil {
 			return fmt.Errorf("remove the sandbox's network: %w", err)

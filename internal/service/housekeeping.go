@@ -3,8 +3,6 @@ package service
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +18,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 )
@@ -576,7 +575,7 @@ func (s *HousekeepingService) Consolidate(ctx context.Context, project uuid.UUID
 }
 
 // sweepCaches removes the cache directories of projects the record does not hold, and of the
-// projects it holds the image caches no run used for imageCacheLife (sweepImageCaches).
+// projects it holds the image caches no run used for imagecache.Life (sweepImageCaches).
 func (s *HousekeepingService) sweepCaches(ctx context.Context, removing remover, report *passReport) error {
 	caches, _, err := removing.openDirectory(removing.data, cachesDirectory, false)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -625,15 +624,9 @@ func (s *HousekeepingService) removeProjectCaches(ctx context.Context, removing 
 	report.discard(ctx, removing, cachesDirectory+"/"+project.String(), inspected, model.RemovedCache)
 }
 
-// imageCacheLife is how long the caches of an image the project left stay after their last use
-// (B70). A cache a run uses is never removed whatever its time (imageCacheUse); the life keeps a
-// cache for a project that switches back. The image a run used last, the project's newest, always
-// stays.
-const imageCacheLife = 2 * 24 * time.Hour
-
 // sweepImageCaches removes the caches of images the project left: each image's caches
 // (cache/<project>/images/<name>, a name the server writes, 64 hex digits) whose last use (their
-// modification time, set at every mount) lies more than imageCacheLife back, but the newest one;
+// modification time, set at every mount) lies more than imagecache.Life back, but the newest one;
 // and the caches of what the tools made that a server before B70's split kept for every image
 // (cache/<project>/<name>), which nothing mounts any more. Each removal is on the pass's event.
 func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing remover, caches *os.Root, project uuid.UUID, report *passReport) error {
@@ -655,19 +648,16 @@ func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing rem
 		return ignoreMissing(err)
 	}
 	defer func() { _ = images.Close() }() // a directory handle
-	inspected, newest, err := imageCachesByUse(ctx, images)
+	now := s.now()
+	expired, err := imagecache.Expired(ctx, images, now)
 	if err != nil {
 		return err
 	}
-	expired := s.now().Add(-imageCacheLife)
-	for name, information := range inspected {
-		if name == newest || !information.ModTime().Before(expired) {
-			continue
-		}
+	for name, information := range expired {
 		// Claimed under the lock the executor takes for a run's use, after a second look: a run
 		// that started since the decision, or that uses it still, keeps it.
-		removed, claimed := s.executions.cacheUse.claim(imageCacheKey(project, name), func() bool {
-			return stillUnused(images, name, information, expired)
+		removed, claimed := s.executions.cacheUse.Claim(imagecache.Key(project, name), func() bool {
+			return imagecache.StillUnused(images, name, information, now)
 		})
 		if !claimed {
 			continue
@@ -678,34 +668,6 @@ func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing rem
 	}
 	// What is left is bounded: the oldest entries go while the project holds more than its bound.
 	return s.boundImageCaches(ctx, images, project, report)
-}
-
-// imageCachesByUse answers a project's image caches as inspected, by name, and the newest by use.
-func imageCachesByUse(ctx context.Context, images *os.Root) (map[string]fs.FileInfo, string, error) {
-	names, err := directoryNames(ctx, images, isImageCacheName)
-	if err != nil {
-		return nil, "", err
-	}
-	inspected := make(map[string]fs.FileInfo, len(names))
-	newest := ""
-	for _, name := range names {
-		information, err := images.Lstat(name)
-		if err != nil || !information.IsDir() {
-			continue
-		}
-		inspected[name] = information
-		if newest == "" || information.ModTime().After(inspected[newest].ModTime()) {
-			newest = name
-		}
-	}
-	return inspected, newest, nil
-}
-
-// stillUnused says whether the image's caches name of images are still the directory inspected
-// and still unused since before expired.
-func stillUnused(images *os.Root, name string, inspected fs.FileInfo, expired time.Time) bool {
-	again, err := images.Lstat(name)
-	return err == nil && os.SameFile(inspected, again) && again.ModTime().Before(expired)
 }
 
 // projectCache is a cache directory of a project, by its name below cache/<project>/, as
@@ -741,12 +703,6 @@ func (r *passReport) discardCacheThen(ctx context.Context, removing remover, cac
 	r.cacheRemovals = append(r.cacheRemovals, map[string]any{
 		"project": cache.project.String(), "cache": cache.name, "unused_seconds": int64(cache.unused.Seconds()),
 	})
-}
-
-// isImageCacheName says whether name is one ensureCaches writes: 64 lower-case hex digits.
-func isImageCacheName(name string) bool {
-	decoded, err := hex.DecodeString(name)
-	return err == nil && len(decoded) == sha256.Size && hex.EncodeToString(decoded) == name
 }
 
 // measure records the sizes of git/, runs/ and cache/ and the age of the oldest run whose files

@@ -466,6 +466,9 @@ func TestAnAssignWithoutAFreeSlotWaits(t *testing.T) {
 	require.Equal(t, 0, lastCapacity(sent).Free)
 	require.Eventually(t, func() bool { return len(agent.executions.callsOf()) > 0 }, 5*time.Second, 5*time.Millisecond)
 	require.Equal(t, []runs.Pair{{Assignment: first, Fence: 1}}, agent.executions.callsOf(), "only the first executes")
+	// and it still waits while the first holds the slot: a start that comes later is caught too
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
+	require.Zero(t, count(agent.wire.sent(), acceptedOf(second)), "the second still waits")
 	agent.executions.end(runs.Pair{Assignment: first, Fence: 1})
 	agent.wire.await(t, func(frame any) bool {
 		e, ok := frame.(protocol.AssignmentEvent)
