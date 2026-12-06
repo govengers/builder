@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // G505: git names its objects by SHA-1
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -736,7 +737,8 @@ func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
 // context.Canceled beside the read that then fails on the killed git's pipe, wherever the cancel
 // cuts the answer: in an object's header, in a tree's entries, in a blob's content, in the
 // listing of a tree. The readers drop only their own kill of git, never a caller's cancel, and a
-// listing that fails on its own while its caller waits does not end as a cancel.
+// listing that fails on its own (a malformed record, a visitor's refusal) while its caller waits
+// does not end as a cancel.
 func TestACancelledReadEndsWithTheCancel(t *testing.T) {
 	t.Parallel()
 	scratch := t.TempDir()
@@ -839,5 +841,21 @@ func TestACancelledReadEndsWithTheCancel(t *testing.T) {
 		require.NotErrorIs(t, err, context.Canceled, "the listing's own kill")
 	case <-time.After(time.Minute):
 		require.FailNow(t, "the malformed listing did not end")
+	}
+
+	// a visitor that refuses an entry while the caller still waits: its error comes back, the
+	// listing's own kill of git is no cancel of the caller's
+	require.NoError(t, os.Remove(malformed))
+	require.NoError(t, os.WriteFile(answered, []byte("1000"), 0o600)) // a few records, then git waits
+	refused := errors.New("the visitor refuses the entry")
+	go func() {
+		ended <- repositories.Tree(project, wide).Entries(t.Context(), func(units.Entry) error { return refused })
+	}()
+	select {
+	case err := <-ended:
+		require.ErrorIs(t, err, refused)
+		require.NotErrorIs(t, err, context.Canceled, "the listing's own kill")
+	case <-time.After(time.Minute):
+		require.FailNow(t, "the refused listing did not end")
 	}
 }
