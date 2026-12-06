@@ -47,7 +47,10 @@ func TestStageDurations(t *testing.T) {
 		stages = append(stages, duration.Stage)
 		byStage[duration.Stage] = duration.Duration
 	}
-	agentStages := []model.Stage{model.StageAssign, model.StageDeliver, model.StageReport}
+	agentStages := []model.Stage{
+		model.StageAssign, model.StageDeliver, model.StageFetch, model.StageClaim, model.StageFixtures, model.StageApply, model.StageHandoff,
+		model.StageCollect, model.StageReport,
+	}
 	require.Equal(t, slices.DeleteFunc(model.AllStages(), func(stage model.Stage) bool { return slices.Contains(agentStages, stage) }), stages,
 		"every stage of a run of M1, in the order a run passes them")
 	require.Equal(t, map[model.Stage]time.Duration{
