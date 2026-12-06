@@ -252,7 +252,7 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 	}
 	businessServices.origins.origins.Store(origins)
 	webhooks, err := service.NewWebhookService(&service.WebhookServiceOptions{
-		Targets: origins, Fetches: origins, SpoolDirectory: service.SpoolDirectory(options.Execution.dataDirectory),
+		Targets: origins, Fetches: origins,
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {

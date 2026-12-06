@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,19 +60,18 @@ type webhookHarness struct {
 	withdrawn *withdrawn
 	project   uuid.UUID
 	secret    string
-	spool     string
 }
 
 func newWebhookHarness(t *testing.T, keys func(secret string) service.WebhookKeys) *webhookHarness {
 	t.Helper()
-	harness := &webhookHarness{fetches: &requestedFetches{}, withdrawn: &withdrawn{}, project: uuid.New(), secret: events.NewSecret(), spool: t.TempDir()}
+	harness := &webhookHarness{fetches: &requestedFetches{}, withdrawn: &withdrawn{}, project: uuid.New(), secret: events.NewSecret()}
 	targets := fixedTargets{"mirrored": {
 		Project: harness.project, Keys: keys(harness.secret),
 		Selection: service.MirrorSelection{DefaultBranch: "main", Patterns: []model.BranchPattern{"main"}},
 	}}
 	var err error
 	harness.service, err = service.NewWebhookService(&service.WebhookServiceOptions{
-		Targets: targets, Fetches: harness.fetches, Withdrawals: harness.withdrawn, SpoolDirectory: harness.spool,
+		Targets: targets, Fetches: harness.fetches, Withdrawals: harness.withdrawn,
 		Registerer: prometheus.NewRegistry(), Namespace: "builder",
 	})
 	require.NoError(t, err)
@@ -127,7 +125,7 @@ func TestEveryUnauthenticatedDeliveryIsTheSameAnswer(t *testing.T) {
 
 func TestALeaderStillLoadingItsTargetsAnswersLikeAStandby(t *testing.T) {
 	webhooks, err := service.NewWebhookService(&service.WebhookServiceOptions{
-		Targets: fixedTargets(nil), Fetches: &requestedFetches{}, SpoolDirectory: t.TempDir(), Registerer: prometheus.NewRegistry(),
+		Targets: fixedTargets(nil), Fetches: &requestedFetches{}, Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
 	body := push("refs/heads/main", false)
@@ -199,33 +197,35 @@ func TestAStandardWebhooksDeliveryIsVerifiedWithItsIdAndTime(t *testing.T) {
 	require.Equal(t, service.WebhookUnauthenticated, harness.receive(t, header, "mirrored", body), "the id is signed")
 }
 
-func TestALargeDeliveryIsSpooledAndTheSpoolEmptied(t *testing.T) {
+func TestALargeDeliveryIsReadAsItStreams(t *testing.T) {
 	harness := newWebhookHarness(t, currentKey)
 	commits := strings.Repeat(`{"message":"`+strings.Repeat("m", 1000)+`","added":["a"]},`, 2100)
 	body := `{"ref":"refs/heads/main","commits":[` + strings.TrimSuffix(commits, ",") + `],"before":"` + strings.Repeat("a", 40) +
-		`","after":"` + strings.Repeat("b", 40) + `","forced":false}`
-	require.Greater(t, len(body), 2<<20)
+		`","after":"` + strings.Repeat("b", 40) + `","head_commit":{"message":"` + strings.Repeat("x", 3<<20) + `"},"forced":false}`
+	require.Greater(t, len(body), 5<<20)
 
-	require.Equal(t, service.WebhookAccepted, harness.receive(t, gitHub(harness.secret, body), "mirrored", body))
-
-	entries, err := os.ReadDir(harness.spool)
-	require.NoError(t, err)
-	require.Empty(t, entries, "the spool file is removed")
+	require.Equal(t, service.WebhookAccepted, harness.receive(t, gitHub(harness.secret, body), "mirrored", body), "fields after a large value are read")
+	require.Equal(t, []uuid.UUID{harness.project}, harness.fetches.requested)
 }
 
-func TestTheSpoolOfAFormerServerIsEmptiedAtTheStart(t *testing.T) {
-	spool := t.TempDir()
-	require.NoError(t, os.WriteFile(spool+"/delivery-left", []byte("x"), 0o600))
+func TestOnlyAPushOfBoundedFieldsAsksForAFetch(t *testing.T) {
+	harness := newWebhookHarness(t, currentKey)
+	sha := func(c string) string { return strings.Repeat(c, 40) }
+	for body, want := range map[string]service.WebhookOutcome{
+		`{"ref":"refs\/heads\/main","before":"` + sha("a") + `","after":"` + sha("b") + `"}`:                                       service.WebhookAccepted,
+		` { "ref" : "refs/heads/m\u00e4in" , "before":"` + sha("a") + `","after":"` + sha("c") + `","n":[1,{"x":"}"}],"z":null } `: service.WebhookAccepted,
+		`{"ref":"refs/heads/` + strings.Repeat("r", 2000) + `","before":"` + sha("a") + `","after":"` + sha("d") + `"}`:            service.WebhookIgnored,
+		`{"zen":"Keep it logically awesome.","hook_id":1}`:                                                                         service.WebhookIgnored,
+		`["ref","refs/heads/main"]`:                            service.WebhookIgnored,
+		`{"ref":"refs/heads/main","before":"` + sha("a") + `"`: service.WebhookIgnored,
+	} {
+		require.Equal(t, want, harness.receive(t, gitHub(harness.secret, body), "mirrored", body), body[:min(len(body), 60)])
+	}
+	require.Len(t, harness.fetches.requested, 2)
+}
 
-	_, err := service.NewWebhookService(&service.WebhookServiceOptions{
-		Targets: fixedTargets{}, Fetches: &requestedFetches{}, SpoolDirectory: spool, Registerer: prometheus.NewRegistry(),
-	})
-
-	require.NoError(t, err)
-	entries, err := os.ReadDir(spool)
-	require.NoError(t, err)
-	require.Empty(t, entries)
-	_, err = service.NewWebhookService(&service.WebhookServiceOptions{})
+func TestNewWebhookServiceNeedsItsDependencies(t *testing.T) {
+	_, err := service.NewWebhookService(&service.WebhookServiceOptions{})
 	require.Error(t, err)
 }
 

@@ -140,7 +140,6 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
   cache/<project id>/<name>    the download caches go-mod and bun, at /cache/<name>
   cache/<project id>/images/<sha256 of the image's digest>/<name>
                                the caches go-build and golangci-lint of one image, at /cache/<name> (design B70)
-  tmp/hooks/                   a webhook delivery over 1 MiB while it is verified (design B112)
   trash/<id>                   what housekeeping removes, moved here first and removed here (design B75)
   ```
 

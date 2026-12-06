@@ -40,7 +40,7 @@ func (noFetches) Request(uuid.UUID) {}
 func webhookRouter(t *testing.T, targets webhookTargets) *gin.Engine {
 	t.Helper()
 	webhooks, err := service.NewWebhookService(&service.WebhookServiceOptions{
-		Targets: targets, Fetches: noFetches{}, SpoolDirectory: t.TempDir(), Registerer: prometheus.NewRegistry(),
+		Targets: targets, Fetches: noFetches{}, Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
 	webhookController, err := controller.NewWebhookController(&controller.WebhookControllerOptions{WebhookService: webhooks})
