@@ -47,9 +47,12 @@ var (
 
 // The day maintenance taken from run_facts' own functions to the ones that take the parent (00040)
 // leaves the same tables, rows, marks and CHECKs after the same steps on the same facts, and every
-// step answers the same: deleting the default partition's expired rows, the days due, staging,
-// draining in batches, sealing, validating, attaching, a row of a staged day rerouted into its
-// table, the staged rows read through run_facts_all, and dropping the expired days.
+// step answers the same: deleting the default partition's expired rows (a fact on the retention's
+// first day kept), the days due (a day drained empty and sealed is due by its mark alone), staging,
+// draining in batches, sealing (its CHECK not valid until validated), validating, attaching, a row
+// of a staged day rerouted into its table, a fact in both its staged day's table and the default
+// partition read once through run_facts_all, and dropping the expired days (the table on the first
+// day kept).
 func TestTheFactMaintenanceByParentDoesWhatRunFactsOwnDid(t *testing.T) {
 	t.Parallel()
 	before := maintainSeededRunFacts(t, 37, runFactsByName)
@@ -101,6 +104,7 @@ func maintainSeededRunFacts(t *testing.T, version int64, steps factMaintenance) 
 		fact(10+index, day(40)) // past the retention
 	}
 	fact(20, day(3))
+	fact(60, firstDay) // on the retention's first day: kept
 
 	answer("deleted", steps.deleteExpired, firstDay)
 	answer("deleted", steps.deleteExpired, firstDay)
@@ -115,14 +119,27 @@ func maintainSeededRunFacts(t *testing.T, version int64, steps factMaintenance) 
 		answer("attach", steps.attach, attached)
 	}
 	fact(21, day(5)) // into its partition now
+	// a day drained empty and sealed, not attached: due by its mark alone, its CHECK not valid yet
+	fact(50, day(4))
+	answer("stage", steps.stage, day(4))
+	for range 2 {
+		answer("drain", steps.drain, day(4))
+	}
+	answer("seal", steps.seal, day(4))
+	answer("sealed", `SELECT conname::text, convalidated FROM pg_constraint WHERE conrelid = 'run_facts_default'::regclass AND contype = 'c'
+		AND conname LIKE 'run\_facts\_default\_not\_%' ORDER BY 1`)
 	// a day staged and not attached: a row written meanwhile goes to its table, not the default partition
 	fact(30, day(2))
 	answer("stage", steps.stage, day(2))
 	fact(31, day(2))
+	// written again while its first copy is still in the default partition: rerouted, so in both
+	// places, and read once
+	fact(30, day(2))
 	answer("due", steps.daysDue, firstDay)
 	// a day past the retention whose table exists goes
 	fact(40, day(35))
 	answer("stage", steps.stage, day(35))
+	answer("stage", steps.stage, firstDay) // a table on the retention's first day: kept
 	answer("expired", steps.expired, firstDay)
 	var expired []string
 	require.NoError(t, pool.QueryRow(ctx, "SELECT coalesce(array_agg(name ORDER BY name), '{}') FROM ("+steps.expired+") AS expired", firstDay).Scan(&expired))
@@ -139,6 +156,71 @@ func maintainSeededRunFacts(t *testing.T, version int64, steps factMaintenance) 
 	answer("all", `SELECT finished_on::text, verdict_milliseconds FROM run_facts_all ORDER BY 2`)
 	answer("check", `SELECT conname::text, convalidated FROM pg_constraint WHERE conrelid = 'run_facts_default'::regclass AND contype = 'c' ORDER BY 1`)
 	return record.String()
+}
+
+// A day staged before the upgrade goes on after it where it stood (00040): at version 39 the old
+// functions stage day A and drain part of it, a row of A is rerouted by the old trigger, and day B
+// is staged, drained and sealed; after the upgrade a row of A is rerouted by the new trigger, and
+// the new functions finish both. Every row is in its day's partition, none in the default
+// partition, and no mark is left.
+func TestADayStagedBeforeTheUpgradeGoesOnAfterIt(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pool, err := database.NewPool(ctx, empty.Database(t), 4)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	require.NoError(t, database.MigrateTo(ctx, pool, 39))
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	dayA, dayB := today.AddDate(0, 0, -5).Format(time.DateOnly), today.AddDate(0, 0, -4).Format(time.DateOnly)
+	exec := func(query string, arguments ...any) {
+		_, err := pool.Exec(ctx, query, arguments...)
+		require.NoError(t, err, query)
+	}
+	fact := func(day string) {
+		exec(`INSERT INTO run_facts (run_id, finished_on, finished_at, project_id, project, recipe, kind, requested_by, verdict, replayed,
+			verdict_milliseconds) VALUES (gen_random_uuid(), $1::date, $1::date + time '12:00', gen_random_uuid(), 'builder', 'check', 'check',
+			gen_random_uuid(), 'green', false, 1)`, day)
+	}
+	for range 5 {
+		fact(dayA)
+		fact(dayB)
+	}
+	exec(runFactsByName.stage, dayA)
+	exec(runFactsByName.drain, dayA) // two of its five rows
+	fact(dayA)                       // rerouted by the old trigger
+	exec(runFactsByName.stage, dayB)
+	for range 3 {
+		exec(runFactsByName.drain, dayB)
+	}
+	var sealed bool
+	require.NoError(t, pool.QueryRow(ctx, runFactsByName.seal, dayB).Scan(&sealed))
+	require.True(t, sealed)
+
+	require.NoError(t, database.Migrate(ctx, pool))
+	fact(dayA) // rerouted by the new trigger
+	for range 3 {
+		exec(runFactsByParent.drain, dayA)
+	}
+	require.NoError(t, pool.QueryRow(ctx, runFactsByParent.seal, dayA).Scan(&sealed))
+	require.True(t, sealed)
+	for _, day := range []string{dayA, dayB} {
+		exec(runFactsByParent.validate, day)
+		exec(runFactsByParent.attach, day)
+	}
+
+	count := func(query string, arguments ...any) int {
+		var counted int
+		require.NoError(t, pool.QueryRow(ctx, query, arguments...).Scan(&counted), query)
+		return counted
+	}
+	partitionOf := func(day string) string { return "run_facts_" + strings.ReplaceAll(day, "-", "") }
+	require.Equal(t, 7, count("SELECT count(*) FROM "+partitionOf(dayA)), "five, one rerouted before and one after the upgrade")
+	require.Equal(t, 5, count("SELECT count(*) FROM "+partitionOf(dayB)))
+	require.Zero(t, count("SELECT count(*) FROM run_facts_default"))
+	require.Zero(t, count("SELECT count(*) FROM run_facts_staged"), "no mark left")
+	require.Equal(t, 2, count(`SELECT count(*) FROM pg_inherits WHERE inhparent = 'run_facts'::regclass AND inhrelid IN ($1::regclass, $2::regclass)`,
+		partitionOf(dayA), partitionOf(dayB)), "both attached")
+	require.Equal(t, 12, count("SELECT count(*) FROM run_facts_all"))
 }
 
 // stagedTable names the table of a staged day, checked to exist.
