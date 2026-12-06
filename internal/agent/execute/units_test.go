@@ -8,11 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/units"
 )
 
@@ -165,4 +167,22 @@ func TestAPlacedInputIsCheckedByItsHash(t *testing.T) {
 	err := execute.PlaceInputs(other, []execute.Input{{Name: "0.test", Path: source, SHA256: shaOf("another binary")}})
 	require.ErrorIs(t, err, execute.ErrInputChanged)
 	require.Contains(t, err.Error(), "0.test")
+}
+
+// A placed input whose bytes are not its hash's ends the execution errored before any container,
+// its summary naming the input (B123).
+func TestAChangedInputIsErroredByName(t *testing.T) {
+	t.Parallel()
+	agent := newCachedAgent(t)
+	binary := filepath.Join(agent.data, "build", "3.test")
+	require.NoError(t, os.MkdirAll(filepath.Dir(binary), 0o750))
+	require.NoError(t, os.WriteFile(binary, []byte("a test binary"), 0o555)) //nolint:gosec // G306: executable
+	result := agent.executor.Execute(t.Context(), execute.Assignment{
+		ID: uuid.New(), Fence: 1, Project: agent.project, Sandbox: uuid.New(), Image: "golang:old", Command: []string{"/opt/builder/inputs/3.test"},
+		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+		Inputs: []execute.Input{{Name: "3.test", Path: binary, SHA256: shaOf("another binary")}},
+	})
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Equal(t, "the input is not the file its hash names: 3.test", result.Outcome.Summary)
+	require.NoError(t, result.Release(t.Context()))
 }
