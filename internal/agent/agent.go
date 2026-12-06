@@ -260,11 +260,11 @@ func (a *Agent) establish(ctx context.Context) establishment {
 		we.String("agent.instance_file", path).Bool("degraded", true).Err("agent.instance_error", errors.New("the instance id file holds no id; a new one replaces it"))
 	})
 	if err != nil {
-		_ = lock.Close() // the id is the error to report
+		_ = datadir.Unlock(lock) // the id is the error to report
 		we.Failure(err)
 		return establishment{err: err}
 	}
 	identity := Identity{Instance: instance, Session: uuid.New()}
 	we.UUID("agent.instance", identity.Instance).UUID("agent.session", identity.Session).Success()
-	return establishment{identity: identity, unlock: func() { _ = lock.Close() }}
+	return establishment{identity: identity, unlock: func() { _ = datadir.Unlock(lock) }}
 }
