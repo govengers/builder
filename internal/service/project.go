@@ -28,6 +28,14 @@ type ProjectService struct {
 	rowLockTimeout   time.Duration
 	fetches          fetchRequests
 	secrets          *OriginSecrets
+	trust            trustDrops
+}
+
+// trustDrops drop a project's trust index in a change of its origin generation, before the change
+// takes effect for trust, and rebuild it once the change is through (TrustService, B114).
+type trustDrops interface {
+	Drop(project uuid.UUID)
+	Rebuild(project uuid.UUID)
 }
 
 // resetFence ends a mirror's reset when the server stops leading (leadership.Leader): a reset under
@@ -76,6 +84,8 @@ type ProjectServiceOptions struct {
 	Fetches fetchRequests
 	// Secrets seal the origin's credential and webhook secret; without SEAL_KEYS they refuse both.
 	Secrets *OriginSecrets
+	// Trust is the trust index (B114); nil keeps none.
+	Trust trustDrops
 }
 
 // NewProjectService fails without the ProjectRepository, and with a Mirror but no Locks.
@@ -87,7 +97,7 @@ func NewProjectService(options *ProjectServiceOptions) (*ProjectService, error) 
 		projects: options.ProjectRepository, mirror: options.Mirror, locks: options.Locks, leadership: options.Leadership,
 		mirrorResetBound: cmp.Or(options.MirrorResetBound, defaultMirrorResetBound),
 		rowLockTimeout:   cmp.Or(options.RowLockTimeout, defaultRowLockTimeout),
-		fetches:          options.Fetches, secrets: cmp.Or(options.Secrets, NewOriginSecrets(nil)),
+		fetches:          options.Fetches, secrets: cmp.Or(options.Secrets, NewOriginSecrets(nil)), trust: options.Trust,
 	}, nil
 }
 
@@ -235,6 +245,12 @@ func (s *ProjectService) updateOrigin(ctx context.Context, name string, change m
 		if err := s.resetMirror(ctx, current.ID, raised.OriginURLGeneration); err != nil {
 			return nil, fmt.Errorf("remove the former origin's mirror: %w", err)
 		}
+	}
+	if s.trust != nil && raised.OriginGeneration != current.OriginGeneration {
+		// The index goes in the change's own step, before the change takes effect for trust; it is
+		// built again once the change is through, from the row as the commit leaves it (B114).
+		s.trust.Drop(current.ID)
+		defer s.trust.Rebuild(current.ID)
 	}
 	defer s.locks.Unknown(current.ID)
 	return s.projects.UpdateWaitingAtMost(ctx, name, s.rowLockTimeout, func(locked model.Project) (model.Project, error) {
