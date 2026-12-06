@@ -196,10 +196,30 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 	}
 	defer release()
 	_, err = r.git(ctx, "", gitCall{
-		configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
+		refs: r.Path(project), configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
 		environment: []string{"BUILDER_PUSH_REF=" + runRefs + run.String()}, stdin: input, stdout: output,
 	})
+	// The push's answer is written, and the client may have gone with it, ending the request's
+	// context: the recovery runs on its own, bounded by recoveryWait. One that fails is on the
+	// event only (recoverRefLocks), and the next push or pass tries again.
+	r.recoverPush(context.WithoutCancel(ctx), project, run)
 	return err
+}
+
+// recoverPush heals the repository after a push whose ref a stale lock kept out (B75):
+// receive-pack reports that in its answer and exits 0, and its input cannot be read again, so the
+// push is not run again. When the run's ref is not there and its lock is, the stale ref locks are
+// removed under the refs lock held exclusive (recoverRefLocks), so the client's next push passes.
+func (r *Repositories) recoverPush(ctx context.Context, project, run uuid.UUID) {
+	path := r.Path(project)
+	ref := filepath.Join(path, filepath.FromSlash(runRefs+run.String()))
+	if _, err := os.Lstat(ref); err == nil {
+		return
+	}
+	if _, err := os.Lstat(ref + ".lock"); err != nil {
+		return
+	}
+	_ = recoverRefLocks(ctx, path) // on the event
 }
 
 // receiveConfiguration is what receive-pack runs with (B65, B68).
@@ -329,7 +349,7 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 		fmt.Fprintf(&commands, "delete %s%s\n", runRefs, run)
 	}
 	commands.WriteString("prepare\ncommit\n")
-	_, err = r.git(ctx, path, gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	_, err = r.git(ctx, path, gitCall{refs: path, arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
 	return err
 }
 
@@ -412,7 +432,7 @@ func (r *Repositories) RetireBases(ctx context.Context, project uuid.UUID, open 
 		return err
 	}
 	defer release()
-	_, err = r.git(ctx, path, gitCall{arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	_, err = r.git(ctx, path, gitCall{refs: path, arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
 	return err
 }
 
@@ -489,7 +509,7 @@ func (r *Repositories) SnapshotCommit(ctx context.Context, project uuid.UUID, tr
 func (r *Repositories) Discard(ctx context.Context, project, run uuid.UUID) error {
 	var failures []error
 	for _, ref := range []string{runRefs, acceptedRefs, baseRefs} {
-		_, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"update-ref", "-d", ref + run.String()}})
+		_, err := r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"update-ref", "-d", ref + run.String()}})
 		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
@@ -554,6 +574,9 @@ type gitCall struct {
 	extraFiles []*os.File
 	// limits run git through limit-exec (B111), when the Repositories have its executable.
 	limits *model.FetchLimits
+	// refs is the repository whose refs git writes: it runs under that repository's refs lock,
+	// shared and inherited (refs.go, B75). Empty for a git that writes no project's refs.
+	refs string
 	// interrupt ends git with SIGTERM when ctx ends, so a ref transaction removes its lock files.
 	interrupt bool
 }
@@ -564,6 +587,29 @@ const mirrorStderrBytes = 64 << 10
 // git runs one git process in directory with an empty configuration (package comment), no
 // hooks unless the configuration names them, no submodules and no prompts.
 func (r *Repositories) git(ctx context.Context, directory string, call gitCall) ([]byte, error) {
+	if call.refs != "" {
+		return r.gitWritingRefs(ctx, directory, call)
+	}
+	return r.run(ctx, directory, call)
+}
+
+// errUnfencedRefWriter is a git that would write a project repository's refs without its refs
+// lock, or with limits that would drop the lock's descriptor: refused, never run (B75).
+var errUnfencedRefWriter = errors.New("git: a ref writer of a project repository runs under its refs lock, without limits")
+
+// run runs one git process as git says. It refuses a git that writes a project repository's refs
+// (writesProjectRefs) without call.refs, and call.refs together with limits: limit-exec hands its
+// child descriptors 0 to 2 only, so the refs lock would be lost.
+func (r *Repositories) run(ctx context.Context, directory string, call gitCall) ([]byte, error) {
+	if err := hiddenTarget(call); err != nil {
+		return nil, err
+	}
+	if repository, writes := r.writesProjectRefs(directory, call.arguments); writes && call.refs == "" {
+		return nil, fmt.Errorf("%w: %s in %s without its refs lock", errUnfencedRefWriter, call.arguments[0], repository)
+	}
+	if call.refs != "" && call.limits != nil {
+		return nil, fmt.Errorf("%w: %s with limits", errUnfencedRefWriter, call.arguments[0])
+	}
 	arguments := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "submodule.recurse=false"}
 	for _, entry := range call.configuration {
 		arguments = append(arguments, "-c", entry)
@@ -591,6 +637,92 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 		return nil, fmt.Errorf("git %s: %w", call.arguments[0], err)
 	}
 	return result.Stdout, nil
+}
+
+// errHiddenTarget is a git whose subcommand or repository the package could not tell from its
+// call: refused, never run (B75).
+var errHiddenTarget = errors.New("git: a call names its subcommand first, its repository by its directory, and no alias")
+
+// hiddenTarget refuses a call that could hide what it writes from writesProjectRefs: a global
+// option in its arguments (the package passes them only as the directory and the configuration;
+// an option that takes a separate value would hide the subcommand), an alias in its
+// configuration, or a repository named by the environment (GIT_DIR, GIT_COMMON_DIR).
+func hiddenTarget(call gitCall) error {
+	switch {
+	case len(call.arguments) == 0:
+		return fmt.Errorf("%w: no subcommand", errHiddenTarget)
+	case strings.HasPrefix(call.arguments[0], "-"):
+		return fmt.Errorf("%w: the global option %s", errHiddenTarget, call.arguments[0])
+	}
+	for _, entry := range call.configuration {
+		if strings.HasPrefix(strings.ToLower(entry), "alias.") {
+			return fmt.Errorf("%w: the alias %s", errHiddenTarget, entry)
+		}
+	}
+	for _, variable := range call.environment {
+		if strings.HasPrefix(variable, "GIT_DIR=") || strings.HasPrefix(variable, "GIT_COMMON_DIR=") {
+			return fmt.Errorf("%w: %s", errHiddenTarget, variable)
+		}
+	}
+	return nil
+}
+
+// refWriters are the git subcommands known to write a repository's refs (B75): run on a project
+// repository, each needs its refs lock. receive-pack's advertisement writes none; push writes the
+// repository it names.
+var refWriters = []string{
+	"update-ref", "receive-pack", "fetch", "branch", "tag", "symbolic-ref", "pack-refs", "gc", "reflog", "maintenance", "push", "notes", "replace",
+}
+
+// writesProjectRefs answers the project repository whose refs the git writes, if it writes any: a
+// subcommand of refWriters (its first argument, hiddenTarget), in its directory (receive-pack and
+// push in the repository they name), compared with <data>/git after both are resolved through
+// their links. A git in a repository outside <data>/git (a fetch's scratch repository, a
+// workspace) is none.
+func (r *Repositories) writesProjectRefs(directory string, arguments []string) (string, bool) {
+	if len(arguments) == 0 || !slices.Contains(refWriters, arguments[0]) {
+		return "", false
+	}
+	repository := directory
+	switch {
+	case arguments[0] == "receive-pack" && slices.Contains(arguments, "--advertise-refs"):
+		return "", false
+	case arguments[0] == "receive-pack":
+		repository = joinPath(directory, arguments[len(arguments)-1])
+	case arguments[0] == "push":
+		remote := slices.IndexFunc(arguments[1:], func(argument string) bool { return !strings.HasPrefix(argument, "-") })
+		if remote < 0 {
+			return "", false
+		}
+		repository = joinPath(directory, arguments[1+remote])
+	}
+	resolved, base := resolvedPath(repository), resolvedPath(r.repositories)
+	inside, err := filepath.Rel(base, resolved)
+	return repository, err == nil && inside != ".." && !strings.HasPrefix(inside, ".."+string(filepath.Separator))
+}
+
+// joinPath is path taken from directory, as git takes -C: an absolute path stands alone.
+func joinPath(directory, path string) string {
+	if filepath.IsAbs(path) || directory == "" {
+		return path
+	}
+	return filepath.Join(directory, path)
+}
+
+// resolvedPath is path absolute and through its links, as far as it exists (a repository not
+// created yet is compared by its parent).
+func resolvedPath(path string) string {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
+		return resolved
+	}
+	if filepath.Dir(absolute) == absolute {
+		return absolute
+	}
+	return filepath.Join(resolvedPath(filepath.Dir(absolute)), filepath.Base(absolute))
 }
 
 // isolatedEnvironment is built from nothing (B111): the path, an empty home of the server's own,

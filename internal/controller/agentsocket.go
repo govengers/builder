@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -50,6 +51,9 @@ type AgentSocketController struct {
 	mutex    sync.Mutex
 	closed   bool
 	sockets  sync.WaitGroup
+	// keyRead, when a test set it, hears that a dial's key was read and found active, before its
+	// hello is read: the moment a revocation races the hub's Connect (B82).
+	keyRead atomic.Pointer[func()]
 }
 
 // AgentSocketControllerOptions configures the controller; AgentHub and KeyService are required,
@@ -157,6 +161,9 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		wideevent.FromContext(ctx).Err("agent.key_error", err)
 		socket.Close(websocket.CloseTryAgainLater, "the key could not be read")
 		return uuid.Nil, 0, service.ConnectionFailed
+	}
+	if heard := c.keyRead.Load(); heard != nil {
+		(*heard)()
 	}
 	if socket.connection.Subprotocol() != protocol.Subprotocol {
 		socket.Close(protocol.CloseVersion, "the server speaks "+protocol.Subprotocol)

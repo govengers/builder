@@ -515,7 +515,7 @@ func TestAForgottenSessionIsReconciledOnce(t *testing.T) {
 	t.Parallel()
 	afterFunc, _ := deadlines()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 300 * time.Millisecond,
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: time.Second,
 	})
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	hello := testapplication.NewHello()
@@ -531,7 +531,7 @@ func TestAForgottenSessionIsReconciledOnce(t *testing.T) {
 	require.NoError(t, err)
 
 	back := application.DialAgent(t, testapplication.AgentDial{Key: key})
-	require.Empty(t, back.Hello(hello).Assignments) // the forgotten session; its give-up waits for the lock
+	require.Empty(t, back.Hello(hello).Assignments) // the forgotten session; its give-up's first attempt waits for the lock, which goes within its bound
 	green := 0
 	back.Send(protocol.Finished{Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
 	back.Capacity(2, 2, 0)
@@ -560,7 +560,7 @@ func TestOverlappingForgottenHellosAndARepeatedForget(t *testing.T) {
 	t.Parallel()
 	afterFunc, _ := deadlines()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 300 * time.Millisecond,
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: time.Second,
 	})
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	admin := application.Client(t, testapplication.AdminKey)

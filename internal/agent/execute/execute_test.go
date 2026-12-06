@@ -16,10 +16,13 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
+	agentprotocol "github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/runner/protocol"
@@ -55,12 +58,13 @@ type fakeRuntime struct {
 	checkErr error                                 // what the checkout answers
 	options  func(execute.Options) execute.Options // shapes the executor's options last, if set
 
-	failKills    int  // the next kills that fail
-	kills        int  // the kills asked for
-	runsUntil    bool // the container runs until a kill succeeds, as inspected
-	failRemovals int  // the next container removals that fail
-	loseCreate   bool // the container's create answers an error after it made the container
-	gone         bool // an inspection finds no container
+	failKills    int           // the next kills that fail
+	kills        int           // the kills asked for
+	runsUntil    bool          // the container runs until a kill succeeds, as inspected
+	killGate     chan struct{} // a successful kill waits for it, at most 5 s
+	failRemovals int           // the next container removals that fail
+	loseCreate   bool          // the container's create answers an error after it made the container
+	gone         bool          // an inspection finds no container
 	networks     []string
 	leftovers    []engine.ContainerSummary
 	leftNetworks []engine.NetworkSummary
@@ -167,6 +171,14 @@ func (r *fakeRuntime) KillContainer(_ context.Context, id string) error {
 		r.failKills--
 		r.mutex.Unlock()
 		return errors.New("the daemon does not answer")
+	}
+	if gate := r.killGate; gate != nil { // the kill succeeds only once the gate opened, or 5 s on
+		r.mutex.Unlock()
+		select {
+		case <-gate:
+		case <-time.After(5 * time.Second):
+		}
+		r.mutex.Lock()
 	}
 	r.killed = true
 	r.state.FinishedAt = time.Now()
@@ -727,10 +739,10 @@ func TestTheStagesAreAFlatObjectOfMilliseconds(t *testing.T) {
 		return &duration
 	}
 	stages := execute.Stages{
-		Claim: took(40), Image: took(19), Network: took(5), Checkout: took(9), Container: took(6), Events: took(0), Handoff: took(10), Command: took(1500),
+		Fetch: took(3), Claim: took(40), Image: took(19), Network: took(5), Checkout: took(9), Container: took(6), Events: took(0), Handoff: took(10), Command: took(1500),
 	}
-	require.JSONEq(t, `{"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()))
-	require.Equal(t, `{"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()), "in B99's order")
+	require.JSONEq(t, `{"fetch":3,"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()))
+	require.Equal(t, `{"fetch":3,"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()), "in B99's order")
 	require.Equal(t, `{}`, string(execute.Stages{}.JSON()))
 }
 
@@ -862,6 +874,85 @@ func TestALogWhosePathCannotBeSyncedErrorsTheRun(t *testing.T) { //nolint:parall
 	require.Zero(t, result.LogBytes, "a log whose entry is not durable is no durable prefix")
 }
 
+// The executor counts the evidence of every run's end by kind, every kind at 0 from the start,
+// and the runs it executes (B88).
+func TestTheEvidenceIsCountedByKind(t *testing.T) {
+	t.Parallel()
+	registry := prometheus.NewRegistry()
+	registered := func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			options.Registerer, options.Namespace = registry, "builder"
+			return options
+		}
+	}
+	executesOn(t, time.Minute, greenScript, registered)
+	value := func(kind string) float64 {
+		families, err := registry.Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() != "builder_agent_evidence_total" {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				if metric.GetLabel()[0].GetValue() == kind {
+					return metric.GetCounter().GetValue()
+				}
+			}
+		}
+		return -1
+	}
+	require.InDelta(t, 1, value("fast"), 0)
+	for _, kind := range []string{"slow", "events_lost", "memory_gone", "memory_missing", "no_report", "no_start", "stopped"} {
+		require.InDelta(t, 0, value(kind), 0, "%s registered at 0", kind)
+	}
+	problems, err := testutil.GatherAndLint(registry)
+	require.NoError(t, err)
+	require.Empty(t, problems)
+	require.InDelta(t, 0, testutil.ToFloat64(gaugeOf(t, registry, "builder_agent_runs_executing")), 0, "none executes after the run")
+}
+
+// gaugeOf is the registry's one gauge of that name.
+func gaugeOf(t *testing.T, registry *prometheus.Registry, name string) prometheus.Gauge {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == name {
+			gauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: "copy"})
+			gauge.Set(family.GetMetric()[0].GetGauge().GetValue())
+			return gauge
+		}
+	}
+	t.Fatalf("no gauge %s", name)
+	return nil
+}
+
+// An execution's log starts empty: an earlier fence's log of the run that a crash left is not
+// appended to, and LogBytes is the new log's alone (B89).
+func TestAnExecutionsLogStartsEmpty(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: outputScript}
+	logs := logsOf(t, data)
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		Logs: logs, Checkout: runtime.checkout, Shutdown: context.Background(),
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	run := uuid.New()
+	require.NoError(t, os.MkdirAll(logs.Directory(run), 0o750))
+	require.NoError(t, os.WriteFile(logs.Path(run), []byte("an earlier fence's log, left by a crash\n"), 0o600))
+	result := executor.Execute(t.Context(), execute.Assignment{
+		Run: run, Fence: 2, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+	})
+	require.NoError(t, result.Release(t.Context()))
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	require.Equal(t, "some output", string(readLog(data, run)))
+	require.Equal(t, int64(len("some output")), result.LogBytes)
+}
+
 // The agent's shutdown ends a release's removals within its bound and leaves what is left recorded
 // as a leftover, which the next start's RemoveLeftovers removes (B86, B91).
 func TestAShutdownEndsARemovalAndTheNextStartTakesTheLeftover(t *testing.T) {
@@ -912,7 +1003,8 @@ func TestAnExecutorNeedsTheShutdownContext(t *testing.T) {
 func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 	t.Parallel()
 	data := shortDirectory(t)
-	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, failKills: 1, runsUntil: true}
+	eof := make(chan struct{}) // the runner saw its connection end: only then may a kill succeed
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, failKills: 1, runsUntil: true, killGate: eof}
 	started, closed := make(chan struct{}), make(chan bool, 1)
 	runtime.script = func(_ *testing.T, runner *fakeRunner) {
 		runner.started()
@@ -921,6 +1013,7 @@ func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 		runtime.mutex.Lock()
 		closed <- runtime.killed // B87: a runner whose connection ends kills its sandbox's job
 		runtime.mutex.Unlock()
+		close(eof)
 	}
 	syncing, stalled := make(chan struct{}), make(chan struct{})
 	var killsAtSync int
@@ -973,4 +1066,89 @@ func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 	}
 	close(stalled)
 	require.Equal(t, execute.SummaryAgentStopped, (<-done).Outcome.Summary)
+}
+
+// The start removes every run's log that no kept outcome names and the state machine does not
+// hold: an agent that ended between a pair's end and its relay's removal left it (B89). A kept
+// outcome's log, a held run's log and an orphan's release file stay (B84).
+func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	kept, held, orphan := uuid.New(), uuid.New(), uuid.New()
+	for _, run := range []uuid.UUID{kept, held, orphan} {
+		directory := execute.RunDirectory(filepath.Join(data, "agent"), run)
+		require.NoError(t, os.MkdirAll(directory, 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(directory, "log"), []byte("output\n"), 0o600))
+	}
+	require.NoError(t, execute.WriteOutcome(execute.RunDirectory(filepath.Join(data, "agent"), kept), agentprotocol.Held{Run: kept, Fence: 1}))
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder",
+		Runtime: runtime, Cgroups: runtime.cgroups, Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	orphanDirectory := execute.RunDirectory(filepath.Join(data, "agent"), orphan)
+	require.NoError(t, execute.WriteReleased(orphanDirectory, agentprotocol.Released{Type: agentprotocol.TypeReleased, Run: orphan, Fence: 1}))
+	require.NoError(t, executor.RemoveOrphanLogs(func(run uuid.UUID) bool { return run == held }))
+	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), kept), "log"))
+	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), held), "log"), "a held run's log stays")
+	require.NoFileExists(t, filepath.Join(orphanDirectory, "log"))
+	require.FileExists(t, filepath.Join(orphanDirectory, "released"), "the orphan's release file stays")
+}
+
+// A preparation past the assignment's PrepareBy is errored: the agent's fetch and preparation share
+// one budget before the command (B85, B92).
+func TestAPreparationPastItsBudgetIsErrored(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder",
+		Runtime: runtime, Cgroups: runtime.cgroups,
+		Checkout: func(ctx context.Context, _ execute.Assignment, _ string) error { return ctx.Err() }, // the checkout keeps the deadline
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	result := executor.Execute(t.Context(), execute.Assignment{
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, PrepareBy: time.Now(),
+	})
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Contains(t, result.Outcome.Summary, "the sandbox could not be prepared")
+	require.NoError(t, result.Release(t.Context()))
+}
+
+// logEvents records the executor's word of each pair's log.
+type logEvents struct {
+	mutex  sync.Mutex
+	events []string
+}
+
+func (l *logEvents) Opened(run uuid.UUID, fence int64) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.events = append(l.events, "opened "+strconv.FormatInt(fence, 10))
+}
+
+func (l *logEvents) Ended(run uuid.UUID, fence int64, size int64) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.events = append(l.events, "ended "+strconv.FormatInt(fence, 10)+" "+strconv.FormatInt(size, 10))
+}
+
+// The executor tells the relay its pair's log: opened fresh, then ended at the length the outcome
+// names (B89).
+func TestTheExecutorTellsThePairsLog(t *testing.T) {
+	t.Parallel()
+	logged := &logEvents{}
+	result, _, _ := executesOn(t, time.Minute, outputScript, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			options.Logged = logged
+			return options
+		}
+	})
+	logged.mutex.Lock()
+	defer logged.mutex.Unlock()
+	require.Equal(t, []string{"opened 1", "ended 1 " + strconv.FormatInt(result.LogBytes, 10)}, logged.events)
+	require.Equal(t, int64(len("some output")), result.LogBytes)
 }
