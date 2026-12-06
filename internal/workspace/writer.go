@@ -63,17 +63,22 @@ type session struct {
 	// its time once the listing leaves it (timeDirectories).
 	open            []entry
 	timeDirectories bool
-	beforeWrite     func(entry)
-	stop            func()
-	done            []<-chan error
+	// maximumBytes, 0 for none, bounds the bytes of every blob written together (B71); written
+	// counts them.
+	maximumBytes, written int64
+	beforeWrite           func(entry)
+	stop                  func()
+	done                  []<-chan error
 }
 
 // target is what a session writes: the object store it reads, the workspace and the tree (its
 // object format). With timeDirectories each directory gets its time once the listing has left it,
-// which a listing in git's order (a directory before its entries) allows.
+// which a listing in git's order (a directory before its entries) allows. MaximumBytes, 0 for
+// none, bounds the bytes of the blobs written, each counted at its header, before its content.
 type target struct {
 	source, directory, tree string
 	timeDirectories         bool
+	maximumBytes            int64
 }
 
 // openSession starts the session's two git processes on the source's objects and the workspace's
@@ -87,7 +92,7 @@ func (w *Workspaces) openSession(ctx context.Context, root *os.Root, writing tar
 	running, stop := context.WithCancel(ctx)
 	opened := &session{
 		root: root, directory: writing.directory, requests: catFileInput.writer, answers: catFileOutput.reader,
-		index: indexInput.writer, timeDirectories: writing.timeDirectories, stop: stop, beforeWrite: w.beforeWrite,
+		index: indexInput.writer, timeDirectories: writing.timeDirectories, maximumBytes: writing.maximumBytes, stop: stop, beforeWrite: w.beforeWrite,
 		blobs: &blobReader{reader: bufio.NewReaderSize(catFileOutput.reader, 64<<10)},
 	}
 	opened.done = append(opened.done, w.start(running, gitCall{
@@ -181,6 +186,9 @@ func (s *session) writeBlob(listed entry) error {
 	}
 	if id != listed.id {
 		return fmt.Errorf("workspace: cat-file answered %s for %s", id, listed.id)
+	}
+	if s.written += size; s.maximumBytes > 0 && s.written > s.maximumBytes {
+		return fmt.Errorf("%w: more than %d bytes", ErrTree, s.maximumBytes)
 	}
 	if listed.mode == modeSymlink {
 		return s.writeLink(listed, size)
