@@ -1,6 +1,8 @@
 package execute
 
 import (
+	"context"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -67,3 +69,81 @@ func OnDiedTaken(options Options, taken func()) Options {
 
 // DirectoryMade is the seam between a run's directory and its temporary file.
 var DirectoryMade = &directoryMade
+
+// CopyInput copies an input into directory as placeInputs does where it cannot link.
+func CopyInput(directory string, input Input) error {
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	return copyInput(root, input)
+}
+
+// CopyOutputFile copies one named entry of from into into as CopyOutputs does for a listed file:
+// the defences against an entry swapped since the listing.
+func CopyOutputFile(ctx context.Context, from, into, name string) ([]Output, error) {
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 10}, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer copying.close()
+	err = copying.file(&outputDirectory{}, name)
+	return copying.copied, err
+}
+
+// CopyOutputDirectory lists one named entry of from as CopyOutputs does for a listed directory:
+// the defences against a directory swapped since the listing.
+func CopyOutputDirectory(ctx context.Context, from, into, name string) error {
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 10}, nil)
+	if err != nil {
+		return err
+	}
+	defer copying.close()
+	_, err = copying.directory((&outputDirectory{}).child(name))
+	return err
+}
+
+// CopyOutputsFailing is CopyOutputs whose opens of the source fail with fault where fails says so:
+// the agent's own faults, which no job can cause.
+func CopyOutputsFailing(ctx context.Context, from, into string, fails func(name string) bool, fault error) ([]Output, error) {
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 100}, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer copying.close()
+	open := copying.open
+	copying.open = func(name string, flag int) (*os.File, error) {
+		if fails(name) {
+			return nil, &os.PathError{Op: "openat", Path: name, Err: fault}
+		}
+		return open(name, flag)
+	}
+	err = copying.walk()
+	return copying.copied, err
+}
+
+// CopyOutputsFaulted is CopyOutputs whose step on the target ("into", "mkdir", "create" or
+// "write") fails with fault: the agent's own disk.
+func CopyOutputsFaulted(ctx context.Context, from, into, step string, fault error) error {
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 100}, func(at string) error {
+		if at == step {
+			return &os.PathError{Op: step, Path: into, Err: fault}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	defer copying.close()
+	return copying.walk()
+}
+
+// JobFault and DiskFull are the copy's split of a failure between the job and the agent.
+var (
+	JobFault = jobFault
+	DiskFull = diskFull
+)
+
+// Discard is the sweep's removal of one cache directory.
+var Discard = discard

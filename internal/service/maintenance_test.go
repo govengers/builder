@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -37,12 +38,17 @@ func openWindow(t *testing.T, application *testapplication.Application, project 
 			Admit: func(context.Context, int64, int64) (func(), error) { return func() {}, nil },
 		})
 	}()
-	var end time.Time
+	// The window notes its end before it closes the gate: open means a hold is refused, so a push
+	// cannot take its hold between the two (the test's own intake hold keeps the lock, not the gate).
 	require.Eventually(t, func() bool {
-		var running bool
-		end, running = remote.WindowEnd(project)
-		return running
-	}, 10*time.Second, 10*time.Millisecond)
+		_, released, err := remote.TryHold(t.Context(), project, model.HoldIntake)
+		if err == nil {
+			released()
+		}
+		return errors.Is(err, model.ErrObjectsCollected)
+	}, 10*time.Second, 10*time.Millisecond, "the window closes the gate")
+	end, running := remote.WindowEnd(project)
+	require.True(t, running, "the window notes its end before it closes the gate")
 	ended := false
 	finish := func() {
 		if !ended {
@@ -90,7 +96,7 @@ func TestAPushAWindowRefusesIsAnswered503AndMovesItsDeadline(t *testing.T) {
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	end, finish := openWindow(t, application, projectID)
 
 	status, header := postPack(t, application, requested)
@@ -106,7 +112,7 @@ func TestAPushAWindowRefusesIsAnswered503AndMovesItsDeadline(t *testing.T) {
 	require.Equal(t, model.RunStateWaiting, run.State)
 	require.NotNil(t, run.MaintenanceUntil)
 	require.True(t, end.Equal(*run.MaintenanceUntil), "the run records the window's end")
-	moved := <-timer.armed
+	moved := testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	require.InDelta(t, time.Until(end.Add(30*time.Second)).Seconds(), moved.Seconds(), 2, "the deadline moved past the window's end and the drain")
 	item, err := application.Client(t, testapplication.AdminKey).GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
 	require.NoError(t, err)
@@ -133,11 +139,11 @@ func TestARunWhoseDeadlineAWindowMovedEndsErroredUnderMaintenance(t *testing.T) 
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	end, finish := openWindow(t, application, projectID)
 	status, _ := postPack(t, application, requested)
 	require.Equal(t, http.StatusServiceUnavailable, status)
-	<-timer.armed // moved
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed") // moved
 	finish()
 
 	timer.fireAll()
@@ -187,11 +193,11 @@ func TestAMovedDeadlineOutlastsARestart(t *testing.T) {
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	end, finish := openWindow(t, application, projectID)
 	status, _ := postPack(t, application, requested)
 	require.Equal(t, http.StatusServiceUnavailable, status)
-	<-timer.armed // moved
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed") // moved
 	finish()
 
 	restarted := newClock(t)
@@ -205,9 +211,9 @@ func TestAMovedDeadlineOutlastsARestart(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- dispatcher.Run(ctx) }()
-	armed := <-restarted.armed
+	armed := testapplication.Receive(t, restarted.armed, testapplication.AwaitDeadline, "restarted.armed")
 	cancel()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 	require.InDelta(t, time.Until(end.Add(30*time.Second)).Seconds(), armed.Seconds(), 2, "armed at the moved deadline")
 }
 
@@ -329,11 +335,11 @@ func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	openWindow(t, application, projectID)
 	status, _ := postPack(t, application, requested)
 	require.Equal(t, http.StatusServiceUnavailable, status)
-	<-timer.armed // the later deadline
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed") // the later deadline
 
 	timer.fire(0) // the first deadline's timer, fired before its stop
 	timer.fire(0)
@@ -370,7 +376,7 @@ func TestAStaleDeadlineLeavesAQueuedOrRunningRunAlone(t *testing.T) {
 	started := make(chan uuid.UUID, 1)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
 	running := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	_, err := application.Runs.ExpireWaiting(t.Context(), running, model.SummaryNotTaken, nil)
 	require.ErrorIs(t, err, model.ErrConflict)
 	require.NotErrorIs(t, err, service.ErrDeadlineMoved)

@@ -330,6 +330,8 @@ func reconcileHello(hello model.AgentConnection, running []model.Run) helloActio
 		})
 		sameSession := run.AgentSession != nil && *run.AgentSession == hello.Session
 		switch {
+		case held >= 0 && hello.Holding[held].Verdict != nil && hello.Holding[held].ResultsFollow:
+			actions.excluded[run.ID] = true // its finished comes again with its results (B123)
 		case held >= 0 && hello.Holding[held].Verdict != nil:
 			actions.verdicts = append(actions.verdicts, finishedOf(run.ID, *hello.Holding[held].Verdict))
 			actions.excluded[run.ID] = true
@@ -347,7 +349,7 @@ func reconcileHello(hello model.AgentConnection, running []model.Run) helloActio
 // finishedOf is the `finished` a held outcome stands for.
 func finishedOf(run uuid.UUID, verdict model.AgentVerdict) protocol.Finished {
 	return protocol.Finished{
-		Type: protocol.TypeFinished, Run: run, Fence: verdict.Fence, Digest: verdict.Digest, LogBytes: verdict.LogBytes, Stages: verdict.AgentStages,
+		Type: protocol.TypeFinished, Assignment: run, Fence: verdict.Fence, Digest: verdict.Digest, LogBytes: verdict.LogBytes, Stages: verdict.AgentStages,
 		Outcome: protocol.Outcome{Verdict: string(verdict.Outcome.Verdict), ExitCode: verdict.Outcome.ExitCode, Summary: verdict.Outcome.Summary},
 	}
 }

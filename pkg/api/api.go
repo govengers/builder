@@ -187,6 +187,9 @@ type UpdateProjectRequest struct {
 	// OriginCredential sets a private origin's credential; clearOriginCredential removes it.
 	OriginCredential      *OriginCredential `json:"originCredential,omitempty"`
 	ClearOriginCredential bool              `json:"clearOriginCredential,omitempty"`
+	// ClearOriginWebhookSecret removes the webhook secret and the former one; rotateOriginWebhookSecret
+	// makes a new one.
+	ClearOriginWebhookSecret bool `json:"clearOriginWebhookSecret,omitempty"`
 }
 
 // ProjectParameters name one project.

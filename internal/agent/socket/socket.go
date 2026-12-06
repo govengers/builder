@@ -40,6 +40,9 @@ type Rhythm struct {
 	// FenceAfter is the self-fence's bound: the age of the last frame from the leader at which the
 	// agent stops its running sandboxes.
 	FenceAfter time.Duration
+	// CloseTimeout bounds the stop's close handshake: how long the agent waits for the leader's
+	// close after its own before it ends the connection anyway (B86, B89).
+	CloseTimeout time.Duration
 }
 
 // The defaults of Rhythm (B82, B85).
@@ -51,6 +54,7 @@ const (
 	defaultBackoffCap     = 30 * time.Second
 	defaultHoldingCap     = time.Second
 	defaultFenceAfter     = 45 * time.Second
+	defaultCloseTimeout   = 10 * time.Second
 	// writeTimeout bounds one write of a frame.
 	writeTimeout = 10 * time.Second
 )
@@ -60,7 +64,7 @@ func (r Rhythm) withDefaults() Rhythm {
 		PingInterval: or(r.PingInterval, defaultPingInterval), IdleTimeout: or(r.IdleTimeout, defaultIdleTimeout),
 		WelcomeTimeout: or(r.WelcomeTimeout, defaultWelcomeTimeout), BackoffFirst: or(r.BackoffFirst, defaultBackoffFirst),
 		BackoffCap: or(r.BackoffCap, defaultBackoffCap), HoldingCap: or(r.HoldingCap, defaultHoldingCap),
-		FenceAfter: or(r.FenceAfter, defaultFenceAfter),
+		FenceAfter: or(r.FenceAfter, defaultFenceAfter), CloseTimeout: or(r.CloseTimeout, defaultCloseTimeout),
 	}
 }
 
@@ -96,21 +100,26 @@ type Options struct {
 
 // Socket is the agent's connection to the leading server, dialled again after every loss.
 type Socket struct {
-	url        string
-	header     http.Header
-	hello      func() protocol.Hello
-	welcomed   func(welcome protocol.Welcome)
-	frame      func(frameType string, data []byte) error
-	delivering func()
-	holding    func() bool
-	emitter    wideevent.Emitter
-	rhythm     Rhythm
-	fence      *fenceClock
+	// versionSaid is when a refusal for another protocol version was last said; only Run's
+	// goroutine reads and writes it.
+	versionSaid time.Time
+	url         string
+	header      http.Header
+	hello       func() protocol.Hello
+	welcomed    func(welcome protocol.Welcome)
+	frame       func(frameType string, data []byte) error
+	delivering  func()
+	holding     func() bool
+	emitter     wideevent.Emitter
+	rhythm      Rhythm
+	fence       *fenceClock
 
 	reconnects prometheus.Counter
 
 	mutex   sync.Mutex
 	current *connection // the connection that delivers, nil without one
+	// stopped says the agent's stop closed the connection (Stop): Run dials no more.
+	stopped atomic.Bool
 
 	greeted     chan struct{} // closed once the first hello was written
 	greetedOnce sync.Once
@@ -227,6 +236,9 @@ func (s *Socket) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		if s.stopped.Load() {
+			return nil // the stop closed the connection: no dial follows
+		}
 		if errors.Is(ended.err, errNoWelcome) {
 			continue // the next dial starts at once (B82)
 		}
@@ -243,8 +255,9 @@ func (s *Socket) Run(ctx context.Context) error {
 }
 
 // healable says whether a leader's return can heal a loss that ended with code: not a refused key
-// (4401) or another version (4409), which wait for an admin, nor another connection of the key
-// that replaced this one (4000), whatever the agent holds.
+// (4401), which waits for an admin, nor another version (4409), which waits for an upgrade, nor
+// another connection of the key that replaced this one (4000), whatever the agent holds. Each is
+// dialled again at the backoff, without the holding cap.
 func healable(code int) bool {
 	return code != protocol.CloseUnauthorized && code != protocol.CloseVersion && code != protocol.CloseReplaced
 }
@@ -282,12 +295,15 @@ type ending struct {
 // deadline, WelcomeTimeout from its start, through the handshake, the hello and the welcome (B82).
 func (s *Socket) connect(ctx context.Context) ending {
 	we := wideevent.Begin(s.emitter, "agent.connection")
-	defer we.Emit()
 	ended := s.dialAndServe(ctx, we)
 	var closed *websocket.CloseError
 	if errors.As(ended.err, &closed) {
 		ended.code = closed.Code
 		we.Int("agent.close_code", closed.Code)
+	}
+	if errors.Is(ended.err, errStopped) && !leadersClose(ended.err) {
+		// The stop's close went unanswered: the leader may lack what it had not read (B89).
+		we.Bool("agent.close_unanswered", true).Bool("degraded", true)
 	}
 	switch {
 	case ended.welcomed:
@@ -295,7 +311,27 @@ func (s *Socket) connect(ctx context.Context) ending {
 	default:
 		we.Failure(ended.err)
 	}
+	if s.sayRefusal(ended.code, time.Now()) {
+		we.Emit()
+	}
 	return ended
+}
+
+// versionSayInterval is how often a refusal for another protocol version is said: the agent dials
+// on at its backoff's cap, as a server's upgrade heals it (B130), but one line a minute tells it.
+const versionSayInterval = time.Minute
+
+// sayRefusal says whether a connection that ended with code goes on a wide event: every one but a
+// refusal for another version, which only once per versionSayInterval.
+func (s *Socket) sayRefusal(code int, now time.Time) bool {
+	if code != protocol.CloseVersion {
+		return true
+	}
+	if !s.versionSaid.IsZero() && now.Sub(s.versionSaid) < versionSayInterval {
+		return false
+	}
+	s.versionSaid = now
+	return true
 }
 
 // dialAndServe is connect's work.
@@ -329,7 +365,7 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 		return ending{err: err}
 	}
 	defer func() { _ = conn.Close() }()
-	current := &connection{conn: conn, deadline: deadline}
+	current := &connection{conn: conn, deadline: deadline, ended: make(chan struct{})}
 	s.listen(current)
 	welcome, err := s.greet(current, deadline)
 	if err != nil {
@@ -355,7 +391,19 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	s.mutex.Lock()
 	s.current = nil
 	s.mutex.Unlock()
+	current.end(we)
 	return ending{welcomed: true, err: err}
+}
+
+// refuseAnotherVersion closes a connection whose server chose another subprotocol with 4409, before
+// the hello, as the leader refuses an agent of another version (B130); the error carries the code.
+func refuseAnotherVersion(conn *websocket.Conn, deadline time.Time) error {
+	if conn.Subprotocol() == protocol.Subprotocol {
+		return nil
+	}
+	refusal := &websocket.CloseError{Code: protocol.CloseVersion, Text: "the agent speaks " + protocol.Subprotocol}
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(refusal.Code, refusal.Text), deadline)
+	return fmt.Errorf("the server speaks %q: %w", conn.Subprotocol(), refusal)
 }
 
 // listen installs the connection's ping and pong handlers before its greeting. Before the welcome
@@ -366,25 +414,46 @@ func (s *Socket) listen(current *connection) {
 	conn := current.conn
 	conn.SetPongHandler(func(string) error { return s.alive(current) })
 	conn.SetPingHandler(func(data string) error {
+		if current.closing.Load() {
+			return nil // the agent's close went out: nothing more is written, and the read goes on to the leader's close
+		}
 		if err := s.alive(current); err != nil {
 			return err
 		}
-		return conn.WriteControl(websocket.PongMessage, []byte(data), current.controlDeadline())
+		// The stop's close can go out between the check above and this write (closeAtStop runs on
+		// another goroutine): gorilla then answers ErrCloseSent, which is the same "nothing more is
+		// written" and must not end the read before the leader's close. Gorilla's own default ping
+		// handler never lets a pong's write error end the read either; keep this case.
+		err := conn.WriteControl(websocket.PongMessage, []byte(data), current.controlDeadline())
+		if errors.Is(err, websocket.ErrCloseSent) {
+			return nil
+		}
+		return err
 	})
 }
 
 // alive notes a frame from the server on a delivering connection: the self-fence's clock and a
 // fresh idle bound. Before the welcome the dial's deadline stays and the clock runs on.
 func (s *Socket) alive(current *connection) error {
-	if !current.delivering.Load() {
-		return nil
+	if !current.delivering.Load() || current.closing.Load() {
+		return nil // nothing counts once the agent's close went out: the close's own deadline holds
 	}
 	s.fence.frame()
-	return current.conn.SetReadDeadline(time.Now().Add(s.rhythm.IdleTimeout))
+	if err := current.conn.SetReadDeadline(time.Now().Add(s.rhythm.IdleTimeout)); err != nil {
+		return err
+	}
+	if current.closing.Load() { // the close came between the check and the set: its deadline stands
+		return current.conn.SetReadDeadline(current.closeDeadline())
+	}
+	return nil
 }
 
-// greet sends the hello and reads the welcome by deadline, the dial's.
+// greet sends the hello and reads the welcome by deadline, the dial's; a server of another version
+// gets no hello.
 func (s *Socket) greet(current *connection, deadline time.Time) (*protocol.Welcome, error) {
+	if err := refuseAnotherVersion(current.conn, deadline); err != nil {
+		return nil, err
+	}
 	if err := current.writeBy(s.hello(), deadline); err != nil {
 		return nil, s.closeCause(current, deadline, noWelcomeIfLate(fmt.Errorf("hello: %w", err)))
 	}
@@ -440,11 +509,14 @@ func (s *Socket) serve(ctx context.Context, current *connection) error {
 	}
 	done := make(chan struct{})
 	defer close(done)
-	go s.ping(ctx, conn, done)
+	go s.ping(ctx, current, done)
 	for {
 		kind, data, err := conn.ReadMessage()
 		if err != nil {
-			return err
+			return current.readEnded(err)
+		}
+		if current.closing.Load() {
+			continue // after the agent's close the leader's frames are read only to reach its close
 		}
 		if err := s.alive(current); err != nil {
 			return err
@@ -465,8 +537,10 @@ func (s *Socket) serve(ctx context.Context, current *connection) error {
 	}
 }
 
-// ping pings every PingInterval until done or ctx ends, and closes the connection at ctx's end.
-func (s *Socket) ping(ctx context.Context, conn *websocket.Conn, done <-chan struct{}) {
+// ping pings every PingInterval until done or ctx ends. At ctx's end, the agent's stop, it starts
+// the close handshake (closeAtStop).
+func (s *Socket) ping(ctx context.Context, current *connection, done <-chan struct{}) {
+	conn := current.conn
 	ticker := time.NewTicker(s.rhythm.PingInterval)
 	defer ticker.Stop()
 	for {
@@ -474,17 +548,106 @@ func (s *Socket) ping(ctx context.Context, conn *websocket.Conn, done <-chan str
 		case <-done:
 			return
 		case <-ctx.Done():
-			closing := websocket.FormatCloseMessage(websocket.CloseGoingAway, "the agent stops")
-			_ = conn.WriteControl(websocket.CloseMessage, closing, time.Now().Add(writeTimeout))
-			_ = conn.Close() // ends the read
+			s.closeAtStop(current, time.Now().Add(s.rhythm.CloseTimeout))
 			return
 		case <-ticker.C:
-			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+			if current.closing.Load() {
+				continue // after the stop's close nothing is written; the close's own deadline bounds the wait
+			}
+			err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout))
+			if errors.Is(err, websocket.ErrCloseSent) {
+				continue // Stop's close went out after the check above: its own deadline bounds the wait
+			}
+			if err != nil {
 				_ = conn.Close() // a write that fails ends the connection
 				return
 			}
 		}
 	}
+}
+
+// closeAtStop starts the close handshake at the agent's stop (B86, B89): it writes 1001 and leaves
+// the connection open for serve to read on until the leader's close, within CloseTimeout. The
+// leader answers a close only after it read every frame before it, so a run's last log bytes are
+// the leader's once its close came. Closing the socket at once would not do: a socket closed while
+// the leader's frames sit unread, or one the leader writes to after the close (its ping, a
+// `settled`), answers with a reset, which on Linux discards whatever the leader had not read yet,
+// a cancelled run's log tail among it. A close that cannot be written ends the connection at once.
+func (s *Socket) closeAtStop(current *connection, deadline time.Time) {
+	if current.closing.Load() {
+		return // the stop's close went out already, with its own deadline
+	}
+	current.closeBy.Store(deadline.UnixNano()) // before closing: whoever sees closing finds its deadline
+	if current.closing.Swap(true) {
+		return
+	}
+	closing := websocket.FormatCloseMessage(websocket.CloseGoingAway, "the agent stops")
+	err := current.conn.WriteControl(websocket.CloseMessage, closing, earlier(deadline, time.Now().Add(writeTimeout)))
+	if err == nil {
+		err = current.conn.SetReadDeadline(deadline)
+	}
+	if err != nil {
+		_ = current.conn.Close() // ends the read
+	}
+}
+
+// earlier is the earlier of two times.
+func earlier(one, other time.Time) time.Time {
+	if other.Before(one) {
+		return other
+	}
+	return one
+}
+
+// leadersClose says whether err is the leader's close frame: gorilla reports a connection that
+// ended without one as a close too, with 1006 (abnormal closure), which no peer sends.
+func leadersClose(err error) bool {
+	var closed *websocket.CloseError
+	return errors.As(err, &closed) && closed.Code != websocket.CloseAbnormalClosure
+}
+
+// errStopped is the end of a connection the agent's stop closed.
+var errStopped = errors.New("the agent stopped")
+
+// The outcomes of Stop.
+const (
+	StopAnswered     = "answered"      // the leader answered the close: it read every frame before it
+	StopTimedOut     = "timed out"     // the bound passed first: the connection ended without the answer
+	StopEnded        = "ended"         // the connection ended otherwise first (a reset, an EOF): no answer
+	StopNoConnection = "no connection" // nothing delivered: nothing to close
+)
+
+// Stop closes the delivering connection at the agent's stop and waits for its end, by ctx's
+// deadline and at most CloseTimeout (B86's bound): it writes 1001 and reads on until the leader's
+// close, so the frames written before it, a run's last log bytes among them, are the leader's
+// (closeAtStop); then Run dials no more. It answers how the connection ended.
+func (s *Socket) Stop(ctx context.Context) string {
+	s.stopped.Store(true)
+	s.mutex.Lock()
+	current := s.current
+	s.mutex.Unlock()
+	if current == nil {
+		return StopNoConnection
+	}
+	deadline := time.Now().Add(s.rhythm.CloseTimeout)
+	if bound, ok := ctx.Deadline(); ok {
+		deadline = earlier(deadline, bound)
+	}
+	s.closeAtStop(current, deadline)
+	select {
+	case <-current.ended:
+	case <-ctx.Done():
+		current.timedOut.Store(true) // the stop's bound: the read ends now
+		_ = current.conn.Close()
+		<-current.ended
+	}
+	switch {
+	case current.answered.Load():
+		return StopAnswered
+	case current.timedOut.Load():
+		return StopTimedOut
+	}
+	return StopEnded
 }
 
 // isTimeout says whether err is a read deadline that passed.
@@ -499,9 +662,43 @@ type connection struct {
 	conn       *websocket.Conn
 	writing    sync.Mutex
 	delivering atomic.Bool
+	// closing says the agent's close went out at its stop: the read only waits for the leader's;
+	// answered says the leader's close came; ended is closed once the connection's serve ended.
+	closing  atomic.Bool
+	answered atomic.Bool
+	timedOut atomic.Bool // the close's wait ended by a deadline, the read's or the stop's
+	ended    chan struct{}
+	// closeBy is the close's read deadline, in Unix nanoseconds, stored before closing is set.
+	closeBy    atomic.Int64
 	deadline   time.Time
 	generation int64 // the welcome's, set before the connection is published
 }
+
+// readEnded is the end of the connection's read with err. After the stop's close it notes how
+// the wait ended, the leader's close or a deadline, and keeps the read's own error (its close code
+// for connect's event) with errStopped.
+func (c *connection) readEnded(err error) error {
+	if !c.closing.Load() {
+		return err
+	}
+	c.answered.Store(leadersClose(err))
+	if isTimeout(err) {
+		c.timedOut.Store(true)
+	}
+	return errors.Join(err, errStopped)
+}
+
+// end ends the connection's serve: a close that waited out its deadline says so on the
+// connection's event, and the stop's wait (Stop) ends here.
+func (c *connection) end(we *wideevent.Event) {
+	if c.timedOut.Load() {
+		we.Bool("agent.close_timed_out", true)
+	}
+	close(c.ended)
+}
+
+// closeDeadline is the read deadline of the stop's close.
+func (c *connection) closeDeadline() time.Time { return time.Unix(0, c.closeBy.Load()) }
 
 // controlDeadline bounds a control frame's write: the dial's deadline before the welcome,
 // writeTimeout after it.

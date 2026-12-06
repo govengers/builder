@@ -43,7 +43,7 @@ func TestACheckoutPreparesTheFetchedTreeAndKeepsItsPin(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "b\n", string(content))
 	require.Equal(t, commit, git(t, filepath.Join(directory, ".git"), "rev-parse", "HEAD"))
-	require.NotEmpty(t, git(t, fixture.store.GitDirectory(fixture.project), "for-each-ref", "refs/pins/"+assignment.Run.String()+"/"), "the run's pin stays")
+	require.NotEmpty(t, git(t, fixture.store.GitDirectory(fixture.project), "for-each-ref", "refs/pins/"+assignment.ID.String()+"/"), "the run's pin stays")
 }
 
 func TestACheckoutNamesB92sSummaries(t *testing.T) {
@@ -69,7 +69,7 @@ func TestACheckoutBeforeTheLeadersBoundsIsRefused(t *testing.T) {
 	run, err := checkout.New(&checkout.Options{Store: fixture.store, Home: t.TempDir(), Bounds: &checkout.Bounds{}})
 	require.NoError(t, err)
 
-	err = run(t.Context(), execute.Assignment{Run: uuid.New(), Project: fixture.project}, t.TempDir())
+	err = run(t.Context(), execute.Assignment{ID: uuid.New(), Project: fixture.project}, t.TempDir())
 
 	require.ErrorIs(t, err, checkout.ErrNoBounds)
 	summarized, ok := errors.AsType[*execute.SummaryError](err)
@@ -102,7 +102,7 @@ func TestAFailedCheckoutNamesNoPathOfTheHost(t *testing.T) {
 	fixture := newFixture(t)
 	commit := fixture.commit(map[string]string{"a.txt": "a\n"})
 	assignment := execute.Assignment{ // a commit no fetch brought into the agent's store
-		Run: uuid.New(), Project: fixture.project, Commit: commit, Tree: gitInput(fixture.repository, "", "rev-parse", commit+"^{tree}"),
+		ID: uuid.New(), Project: fixture.project, Commit: commit, Tree: gitInput(fixture.repository, "", "rev-parse", commit+"^{tree}"),
 	}
 
 	err := fixture.checkout(t, model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 20})(t.Context(), assignment, filepath.Join(t.TempDir(), "workspace"))
@@ -153,7 +153,7 @@ func (f *fixture) fetched(t *testing.T, commit string) execute.Assignment {
 	run := uuid.New()
 	_, err := f.store.Fetch(t.Context(), f.project, run.String(), commit)
 	require.NoError(t, err)
-	return execute.Assignment{Run: run, Project: f.project, Commit: commit, Tree: gitInput(f.repository, "", "rev-parse", commit+"^{tree}")}
+	return execute.Assignment{ID: run, Project: f.project, Commit: commit, Tree: gitInput(f.repository, "", "rev-parse", commit+"^{tree}")}
 }
 
 func (f *fixture) checkout(t *testing.T, bounds model.TreeBounds) execute.Checkout {

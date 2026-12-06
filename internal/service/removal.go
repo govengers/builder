@@ -75,6 +75,12 @@ func (m remover) close() error {
 // quarantined (B75): nothing is ever moved back over a name another entry may hold by then. It
 // answers the bytes of the regular files the entry held; a missing entry holds none.
 func (m remover) discard(ctx context.Context, path string, inspected fs.FileInfo) (int64, error) {
+	return m.discardThen(ctx, path, inspected, func() {})
+}
+
+// discardThen is discard, calling moved once the entry left its path for the trash, before the
+// trash is emptied of it: whoever waits for the path may have it from then on.
+func (m remover) discardThen(ctx context.Context, path string, inspected fs.FileInfo, moved func()) (int64, error) {
 	if m.trash == nil {
 		return 0, errNoTrash
 	}
@@ -91,6 +97,7 @@ func (m remover) discard(ctx context.Context, path string, inspected fs.FileInfo
 	if err := m.data.Rename(path, trashDirectory+"/"+pending); err != nil {
 		return 0, ignoreMissing(err)
 	}
+	moved()
 	return m.settle(ctx, pending)
 }
 

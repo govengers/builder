@@ -16,13 +16,18 @@ import (
 	"github.com/google/uuid"
 )
 
+// Held is a lock Lock took; Unlock is its only release.
+type Held struct {
+	file *os.File
+}
+
 // Lock takes an exclusive lock on the file name in directory, which it creates with the
-// directory, held until the returned file is closed or the process ends. A second process waits
+// directory, held until its Unlock releases it or the process ends. A second process waits
 // for it, a standby: waiting is told once, before the wait, so an operator and the tests see the
 // standby at once; the first one's end, not a timer, lets it go on (B1). The wait ends when ctx
 // ends; its flock then stays blocked on the open file until the lock is free or the process
 // exits, which follows.
-func Lock(ctx context.Context, directory, name string, waiting func(path string)) (*os.File, error) {
+func Lock(ctx context.Context, directory, name string, waiting func(path string)) (*Held, error) {
 	if err := os.MkdirAll(directory, 0o750); err != nil {
 		return nil, fmt.Errorf("create %s: %w", directory, err)
 	}
@@ -44,7 +49,16 @@ func Lock(ctx context.Context, directory, name string, waiting func(path string)
 		_ = file.Close() // the lock is the error to report
 		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
-	return file, nil
+	return &Held{file: file}, nil
+}
+
+// Unlock releases the lock and closes its file. The lock belongs to the open file, not to this
+// descriptor: a child forked meanwhile holds a copy of the descriptor until it execs (Go opens
+// every file close-on-exec, but the fork comes first), and a close alone would leave the lock
+// held through that copy. The explicit unlock releases it at once for every copy.
+func (h *Held) Unlock() error {
+	unlockError := syscall.Flock(int(h.file.Fd()), syscall.LOCK_UN)
+	return errors.Join(unlockError, h.file.Close())
 }
 
 // waitForLock waits for the lock another process holds, or for ctx's end.

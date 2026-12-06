@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/govengers/auth/seal"
 	"github.com/govengers/events/safehttp"
 	"github.com/govengers/livewire/postgresadapter"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -143,25 +145,38 @@ func newOriginSecrets(values *originConfiguration) (*service.OriginSecrets, erro
 	return service.NewOriginSecrets(sealer), nil
 }
 
-// sealedProjects count the projects that hold a sealed origin secret (repository.ProjectRepository).
+// sealedProjects answer one sealed origin secret per key ID in use (repository.ProjectRepository).
 type sealedProjects interface {
-	CountWithSecrets(ctx context.Context) (int64, error)
+	SealedSecrets(ctx context.Context) ([]model.SealedSecret, error)
 }
 
-// requireSealKeys fails the start of a server without SEAL_KEYS while a project holds a sealed
-// origin secret: it could open none of them (B116). The count runs on the start's context, as the
-// start's other reads do: a start that cannot count within it fails anyway.
-func requireSealKeys(ctx context.Context, values *originConfiguration, projects sealedProjects) error {
-	if len(values.keys) > 0 {
-		return nil
-	}
-	count, err := projects.CountWithSecrets(ctx)
-	if err != nil {
+// requireSealKeys fails the start of a server whose SEAL_KEYS cannot open every current origin
+// secret stored: it opens one per key ID in use and names the IDs it lacks, never a key (B116); a
+// key only former webhook secrets name is reported degraded on the event startup.seal_keys. The
+// read runs on the start's context, as the start's other reads do, and a failed read fails the
+// start.
+func requireSealKeys(ctx context.Context, secrets *service.OriginSecrets, projects sealedProjects, emitter wideevent.Emitter) error {
+	we := wideevent.Begin(emitter, "startup.seal_keys")
+	defer we.Emit()
+	sealed, err := projects.SealedSecrets(ctx)
+	if err != nil && ctx.Err() != nil {
+		we.Bool("seal_keys.stopped", true) // the server stops: no failure of its start
 		return err
 	}
-	if count > 0 {
-		return fmt.Errorf("SEAL_KEYS is required: %d projects hold sealed origin secrets", count)
+	if err != nil {
+		we.Err("seal_keys.error", err)
+		return err
 	}
+	we.Int("seal_keys.key_ids", len(sealed))
+	degraded, err := secrets.CheckKeys(sealed)
+	if len(degraded) > 0 {
+		we.String("seal_keys.former_unopened", strings.Join(degraded, ", ")).Bool("degraded", true)
+	}
+	if err != nil {
+		we.Err("seal_keys.error", err)
+		return err
+	}
+	we.Success()
 	return nil
 }
 

@@ -123,12 +123,43 @@ func (c *checkout) run(arguments ...string) (string, error) {
 }
 
 func (c *checkout) runInput(input string, arguments ...string) (string, error) {
+	if len(arguments) > 0 && arguments[0] == "push" {
+		// as testapplication's checkout does (localReceivePack): a local receive-pack takes neither
+		// -c nor GIT_CONFIG_*, and git's default receive.autogc detaches a maintenance into the
+		// repository under test, holding objects/maintenance.lock past the push
+		arguments = append([]string{"push", "--receive-pack=git -c receive.autogc=false receive-pack"}, arguments[1:]...)
+	}
 	command := exec.CommandContext(c.t.Context(), "git", append([]string{"-C", c.directory}, arguments...)...)
 	command.Stdin = strings.NewReader(input)
 	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=builder", "GIT_AUTHOR_EMAIL=builder@example.com", "GIT_COMMITTER_NAME=builder", "GIT_COMMITTER_EMAIL=builder@example.com")
 	output, err := command.CombinedOutput()
 	return string(output), err
+}
+
+// A test's local push runs receive-pack with receive.autogc=false, as the server's does: a hook of
+// the receiving repository reads the configuration receive-pack runs with.
+func TestAFixturePushRunsReceivePackWithoutAutoMaintenance(t *testing.T) {
+	t.Parallel()
+	requireReceivePackWithoutAutoGC(t, func(remote string) {
+		caller := newCheckout(t)
+		caller.write("main.go", "package main\n")
+		caller.git("push", "--quiet", remote, caller.snapshot()+":refs/heads/main")
+	})
+}
+
+// requireReceivePackWithoutAutoGC has push push into a bare repository whose post-receive hook
+// records receive.autogc as receive-pack sees it, and requires false.
+func requireReceivePackWithoutAutoGC(t *testing.T, push func(remote string)) {
+	t.Helper()
+	remote, seen := filepath.Join(t.TempDir(), "remote.git"), filepath.Join(t.TempDir(), "seen")
+	output, err := exec.CommandContext(t.Context(), "git", "init", "--quiet", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(output))
+	writeExecutable(t, filepath.Join(remote, "hooks", "post-receive"), "#!/bin/sh\ngit config --get receive.autogc > "+seen+"\n")
+	push(remote)
+	recorded, err := os.ReadFile(seen) //nolint:gosec // G304: the test's own temporary file
+	require.NoError(t, err)
+	require.Equal(t, "false", strings.TrimSpace(string(recorded)), "receive-pack runs with receive.autogc=false")
 }
 
 func (c *checkout) write(name, content string) {

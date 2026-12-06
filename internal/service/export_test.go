@@ -201,6 +201,12 @@ func (s *FactService) RollUp(ctx context.Context) {
 	s.rollUp(ctx)
 }
 
+// UsesImageCaches says whether the run's use of its image's caches is noted (imagecache.Uses).
+func (s *ExecutionService) UsesImageCaches(run uuid.UUID) bool {
+	used := s.cacheUse.Uses(run)
+	return used
+}
+
 // NewRoomLedgerOf is a ledger of a volume whose free space free answers, with no memory bound.
 func NewRoomLedgerOf(free func() (int64, error)) *RoomLedger {
 	return &RoomLedger{free: free, memory: func() (int64, bool) { return 0, false }}

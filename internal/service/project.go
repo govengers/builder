@@ -278,12 +278,17 @@ func (s *ProjectService) applied(change model.ProjectChange, base model.Project)
 	return s.applyCredential(changed, base, change.Credential)
 }
 
-// applyCredential clears a credential whose origin's scheme, host or port changed, so that it is
-// only ever sent to the origin it was given for, and seals a new one for the changed origin (B110).
+// applyCredential clears the credential of an origin whose scheme, host or port changed, so that it
+// is only ever sent to the origin it was given for, and the webhook secrets with every change of the
+// origin's URL, since they belong to the former repository's hook; it seals a new credential for
+// the changed origin (B110).
 func (s *ProjectService) applyCredential(changed, before model.Project, credential *model.OriginCredential) (model.Project, error) {
 	now := time.Now()
 	if model.CredentialOrigin(changed.OriginURL) != model.CredentialOrigin(before.OriginURL) {
 		changed.Secrets = changed.Secrets.WithoutCredential(model.CredentialClearedOriginChange, now)
+	}
+	if !equalURL(changed.OriginURL, before.OriginURL) {
+		changed.Secrets = changed.Secrets.WithoutWebhookSecrets()
 	}
 	if credential == nil {
 		return changed, nil
@@ -335,4 +340,9 @@ func (s *ProjectService) RotateWebhookSecret(ctx context.Context, name string) (
 		return nil, err
 	}
 	return &WebhookSecret{Project: updated, Secret: rotated.Secret, FormerUntil: rotated.FormerUntil}, nil
+}
+
+// equalURL says whether two origin URLs are the same, both absent included.
+func equalURL(left, right *string) bool {
+	return (left == nil) == (right == nil) && (left == nil || *left == *right)
 }

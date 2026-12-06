@@ -150,7 +150,7 @@ func (r *Relay) Follow(pair runs.Pair, restored bool) {
 	}
 	if restored {
 		known.opened, known.ended = true, 0
-		r.openLogState(pair.Run, known)
+		r.openLogState(pair.Assignment, known)
 		if known.identity != nil {
 			known.ended = known.identity.Size()
 		}
@@ -167,7 +167,7 @@ func (r *Relay) Follow(pair runs.Pair, restored bool) {
 func (r *Relay) Opened(run uuid.UUID, fence int64) {
 	var opened logState
 	r.openLogState(run, &opened)
-	r.logEvent(runs.Pair{Run: run, Fence: fence}, func(log *logState) {
+	r.logEvent(runs.Pair{Assignment: run, Fence: fence}, func(log *logState) {
 		closeLogState(log) // an Opened twice keeps the later file
 		log.opened, log.file, log.identity, log.openErr = true, opened.file, opened.identity, opened.openErr
 	}, false)
@@ -176,7 +176,7 @@ func (r *Relay) Opened(run uuid.UUID, fence int64) {
 // Ended says the executor closed the pair's log, size its length the outcome names
 // (execute.LogEvents); Opened came before it.
 func (r *Relay) Ended(run uuid.UUID, fence int64, size int64) {
-	r.logEvent(runs.Pair{Run: run, Fence: fence}, func(log *logState) { log.ended = size }, true)
+	r.logEvent(runs.Pair{Assignment: run, Fence: fence}, func(log *logState) { log.ended = size }, true)
 }
 
 func (r *Relay) logEvent(pair runs.Pair, change func(log *logState), ending bool) {
@@ -244,8 +244,8 @@ func (r *Relay) Settled(pair runs.Pair, why runs.Ending) {
 	if identity == nil {
 		return
 	}
-	if current, err := os.Stat(r.options.Logs.Path(pair.Run)); err == nil && os.SameFile(identity, current) {
-		_ = execute.RemoveLog(r.options.Logs.Directory(pair.Run))
+	if current, err := os.Stat(r.options.Logs.Path(pair.Assignment)); err == nil && os.SameFile(identity, current) {
+		_ = execute.RemoveLog(r.options.Logs.Directory(pair.Assignment))
 	}
 }
 
@@ -257,7 +257,7 @@ func (r *Relay) Welcomed(welcome protocol.Welcome) {
 	r.welcomed, r.delivering = welcome.Generation, 0
 	r.offsets = map[uuid.UUID]int64{}
 	for _, assignment := range welcome.Assignments {
-		r.offsets[assignment.Run] = assignment.LogBytes
+		r.offsets[assignment.Assignment] = assignment.LogBytes
 	}
 	r.changeLocked()
 }
@@ -281,7 +281,7 @@ func (r *Relay) Resend(data []byte) error {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	for pair, copying := range r.copies {
-		if pair.Run == resend.Run {
+		if pair.Assignment == resend.Assignment {
 			copying.resend = &resend.Offset
 		}
 	}
@@ -401,7 +401,7 @@ func (c *copier) state() state {
 	c.resend = nil
 	if current.generation != 0 && current.generation != c.sentGeneration {
 		c.sentGeneration, c.ended = current.generation, false
-		if offset, named := c.relay.offsets[c.pair.Run]; named {
+		if offset, named := c.relay.offsets[c.pair.Assignment]; named {
 			c.offset = offset // a redelivered assignment: the leader's copy ends there
 		}
 		c.sent, c.sentEnd = c.offset, false
@@ -413,7 +413,7 @@ func (c *copier) state() state {
 // goes on a wide event.
 func (c *copier) run() {
 	we := wideevent.Begin(c.relay.options.Emitter, "relay.copy")
-	we.String("run.id", c.pair.Run.String())
+	we.String("assignment.id", c.pair.Assignment.String())
 	ending := "closed"
 	defer c.relay.wait.Done()
 	defer func() {
@@ -492,7 +492,7 @@ func (c *copier) step(generation int64, log logState) int {
 		return waitChange // the pair's file was gone at its open: nothing to copy
 	}
 	if c.follower == nil {
-		follower, err := c.relay.options.Logs.Follow(c.pair.Run)
+		follower, err := c.relay.options.Logs.Follow(c.pair.Assignment)
 		if err != nil {
 			return waitChange // housekeeping took it: nothing to copy
 		}
@@ -514,7 +514,7 @@ func (c *copier) step(generation int64, log logState) int {
 	case c.ended:
 		return waitChange
 	}
-	end := protocol.LogEnd{Type: protocol.TypeLogEnd, Run: c.pair.Run, Fence: c.pair.Fence, Bytes: log.ended}
+	end := protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: c.pair.Assignment, Fence: c.pair.Fence, Bytes: log.ended}
 	if c.relay.options.Sender.Send(generation, end) != nil {
 		return waitChange
 	}
@@ -532,7 +532,7 @@ func (c *copier) send(generation int64, file *os.File, size int64) int {
 	if err != nil && !errors.Is(err, io.EOF) {
 		return waitChange
 	}
-	frame := protocol.EncodeLog(protocol.LogBytes{Run: c.pair.Run, Fence: c.pair.Fence, Offset: c.offset, Data: data[:read]})
+	frame := protocol.EncodeLog(protocol.LogBytes{Assignment: c.pair.Assignment, Fence: c.pair.Fence, Offset: c.offset, Data: data[:read]})
 	if c.relay.options.Sender.SendBinary(generation, frame) != nil {
 		return waitChange // the connection changed: the next welcome says where to go on
 	}
@@ -605,9 +605,9 @@ func (c *copier) remove(log logState) {
 	if log.identity == nil {
 		return
 	}
-	current, err := os.Stat(c.relay.options.Logs.Path(c.pair.Run))
+	current, err := os.Stat(c.relay.options.Logs.Path(c.pair.Assignment))
 	if err == nil && os.SameFile(log.identity, current) {
 		// A removal that fails leaves the file to the start's orphan sweep or the run's next execution.
-		_ = execute.RemoveLog(c.relay.options.Logs.Directory(c.pair.Run))
+		_ = execute.RemoveLog(c.relay.options.Logs.Directory(c.pair.Assignment))
 	}
 }

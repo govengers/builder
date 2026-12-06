@@ -60,7 +60,7 @@ func (a *dispatchedAgent) freeSlots() int {
 
 // settle sends `settled` of the run, after the welcome (B83, B86).
 func (a *dispatchedAgent) settle(run uuid.UUID, fence int64, state model.RunState) {
-	a.send(protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: fence, State: string(state)})
+	a.send(protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: fence, State: string(state)})
 }
 
 // send writes a frame to the agent in order with its assignments, or keeps it until the welcome
@@ -206,12 +206,12 @@ func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holdin
 		switch {
 		case errors.Is(err, model.ErrNotFound):
 			d.unknownRun(key, held, "the record has no such run")
-			settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Run: held.Run, Fence: held.Fence})
+			settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Assignment: held.Run, Fence: held.Fence})
 			continue
 		case err != nil:
 			return nil, err
 		}
-		settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Run: run.ID, Fence: held.Fence, State: string(run.State)})
+		settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Assignment: run.ID, Fence: held.Fence, State: string(run.State)})
 		if !run.State.Ended() { // an ended one only lost its settled, or the grace gave it away
 			d.unknownRun(key, held, "the record shows it "+string(run.State)+", not as this agent's assignment of this fence")
 		}
@@ -234,7 +234,7 @@ func settledOf(run model.Run, key uuid.UUID, fence int64) (protocol.Settled, boo
 	if ours || (!run.State.Ended() && run.AssignmentFence <= fence) {
 		return protocol.Settled{}, false
 	}
-	return protocol.Settled{Type: protocol.TypeSettled, Run: run.ID, Fence: fence, State: string(run.State)}, true
+	return protocol.Settled{Type: protocol.TypeSettled, Assignment: run.ID, Fence: fence, State: string(run.State)}, true
 }
 
 // Disconnected implements AgentObserver: the agent's slots go with its connection; its runs stay
@@ -253,6 +253,7 @@ func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
 			d.dropVerdict(registered)
 		}
 	}
+	d.dropResults(key, generation)
 }
 
 // Received implements AgentObserver: the frames of a current connection. A capacity or finished
@@ -265,14 +266,23 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 			return err
 		}
 		d.counted(key, generation, capacity)
+	case protocol.TypeUnitResults:
+		var results protocol.UnitResults
+		if err := protocol.Decode(frame, &results); err != nil {
+			return err
+		}
+		return d.resultsArrived(key, generation, results)
 	case protocol.TypeFinished:
 		var finished protocol.Finished
 		if err := protocol.Decode(frame, &finished); err != nil {
 			return err
 		}
+		if err := d.resultsMatch(key, generation, finished); err != nil {
+			return err
+		}
 		d.report(key, generation, finished)
 	case protocol.TypeAccepted, protocol.TypeStarted:
-		var event protocol.RunEvent
+		var event protocol.AssignmentEvent
 		if err := protocol.Decode(frame, &event); err != nil {
 			return err
 		}

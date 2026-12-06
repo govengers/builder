@@ -13,6 +13,8 @@ import (
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // The calls of sandboxes the metrics name (W8f).
@@ -59,6 +61,8 @@ type ContainerSpec struct {
 	CPUs       float64
 	Memory     int64 // and its swap: the same bound
 	Processes  int64
+	// Tmpfs is the size of the tmpfs at /tmp, 0 for none (B90).
+	Tmpfs int64
 }
 
 // Mount is a bind mount of a host path below the data directory (B80: the agent mounts its paths
@@ -119,6 +123,10 @@ func (e *Engine) CreateContainer(ctx context.Context, spec ContainerSpec) (strin
 		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: bind.Source, Target: bind.Target, ReadOnly: bind.ReadOnly})
 	}
 	processes := spec.Processes
+	var tmpfs map[string]string
+	if spec.Tmpfs > 0 {
+		tmpfs = map[string]string{model.SandboxTmpfsPath: model.SandboxTmpfsOptions(spec.Tmpfs)}
+	}
 	options := client.ContainerCreateOptions{
 		Name: spec.Name,
 		Config: &container.Config{
@@ -126,7 +134,7 @@ func (e *Engine) CreateContainer(ctx context.Context, spec ContainerSpec) (strin
 			Healthcheck: &container.HealthConfig{Test: []string{"NONE"}},
 		},
 		HostConfig: &container.HostConfig{
-			Mounts: mounts, NetworkMode: container.NetworkMode(spec.Network), CapDrop: []string{"ALL"},
+			Mounts: mounts, Tmpfs: tmpfs, NetworkMode: container.NetworkMode(spec.Network), CapDrop: []string{"ALL"},
 			SecurityOpt: []string{"no-new-privileges"},
 			Resources: container.Resources{
 				NanoCPUs: int64(spec.CPUs * 1e9), Memory: spec.Memory, MemorySwap: spec.Memory, PidsLimit: &processes,

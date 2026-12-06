@@ -119,6 +119,7 @@ type executionConfiguration struct {
 	sandboxCPUs               int
 	sandboxMemoryMebibytes    int
 	sandboxProcesses          int
+	sandboxTmpfsMebibytes     int
 	packMaximumMebibytes      int
 	workspaceMaximumMebibytes int
 	workspaceMaximumFiles     int
@@ -219,6 +220,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.execution.sandboxProcesses),
+		config.Int("SANDBOX_TMPFS_MEBIBYTES").Default(4096).Into(&values.execution.sandboxTmpfsMebibytes), // B70; a literal for the deployment check, model.DefaultSandboxTmpfsMebibytes by test
 		config.Int("PACK_MAXIMUM_MEBIBYTES").Default(500).Into(&values.execution.packMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
@@ -229,6 +231,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
 		config.Int("RUN_RETENTION_DAYS").Default(30).Into(&values.housekeeping.retentionDays),
 		config.String("HOUSEKEEPING_AT").Default("03:30").Into(&values.housekeeping.at),
+		config.Int("CACHE_PROJECT_MAXIMUM_GIBIBYTES").Default(10).Into(&values.housekeeping.cacheProjectMaximumGibibytes),
 		config.String("SEAL_KEYS").Default("").Sensitive().Into(&values.origin.sealKeys),                // required once a project holds an origin secret (B116)
 		config.StringArray("ORIGIN_ALLOWED_NETWORKS").Default(nil).Into(&values.origin.allowedNetworks), // empty: every public address, no private one (B110)
 		config.Int("ORIGIN_FETCH_INTERVAL_SECONDS").Default(10).Into(&values.origin.fetchIntervalSeconds),
@@ -555,10 +558,10 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 	if created.fetcher, created.publisher, err = newMirror(&options.Origin, remote, projectRepository, housekeepingRepository, locks); err != nil {
 		return nil, err
 	}
-	if err := requireSealKeys(ctx, &options.Origin, projectRepository); err != nil {
+	if created.secrets, err = newOriginSecrets(&options.Origin); err != nil {
 		return nil, err
 	}
-	if created.secrets, err = newOriginSecrets(&options.Origin); err != nil {
+	if err := requireSealKeys(ctx, created.secrets, projectRepository, options.Emitter); err != nil {
 		return nil, err
 	}
 	var failures [6]error

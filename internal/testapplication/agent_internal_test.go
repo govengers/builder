@@ -33,7 +33,7 @@ func TestAFrameBeforeTheCloseIsTakenWhenBothArriveWhileAReadWaits(t *testing.T) 
 	connection, response, err := websocket.DefaultDialer.DialContext(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
 	require.NoError(t, err)
 	_ = response.Body.Close()
-	agent := newFakeAgent(t, connection, false)
+	agent := newFakeAgent(t, connection, AgentDial{})
 	var once sync.Once
 	agent.waiting = func() { // the frame, the end and its wake all land before this read waits
 		once.Do(func() {

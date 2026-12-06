@@ -109,6 +109,17 @@ type OriginSecrets struct {
 	FormerWebhookSecretUntil *time.Time
 }
 
+// SealedSecret is one sealed origin secret of a project, which the start opens to prove that
+// SEAL_KEYS holds the key it names (B116).
+type SealedSecret struct {
+	KeyID     string
+	Project   uuid.UUID
+	OriginURL *string
+	Webhook   bool // a webhook secret; the credential otherwise
+	Former    bool // a former webhook secret, which the server can do without (B110)
+	Value     string
+}
+
 // The reasons a credential was cleared (B110).
 const (
 	CredentialClearedByAdmin      = "cleared by an admin"       //nolint:gosec // G101: a reason, no credential
@@ -179,6 +190,13 @@ func (s OriginSecrets) WithoutCredential(reason string, clearedAt time.Time) Ori
 
 func (s OriginSecrets) withoutCredential(reason string) OriginSecrets {
 	return s.WithoutCredential(reason, time.Now())
+}
+
+// WithoutWebhookSecrets drops the webhook secret and the former one: the origin they were made for
+// is gone, or another host now (B110).
+func (s OriginSecrets) WithoutWebhookSecrets() OriginSecrets {
+	s.WebhookSecret, s.WebhookSecretRotatedAt, s.FormerWebhookSecret, s.FormerWebhookSecretUntil = nil, nil, nil, nil
+	return s
 }
 
 // FieldChange is one changed field of a project, with its value before and after, for the
@@ -299,6 +317,9 @@ type ProjectChange struct {
 	// Credential sets the origin's credential, which the service seals; ClearCredential removes it.
 	Credential      *OriginCredential
 	ClearCredential bool
+	// ClearWebhookSecret removes the webhook secret and the former one, so an installation can
+	// leave SEAL_KEYS once no project holds a sealed value (B110).
+	ClearWebhookSecret bool
 }
 
 func credentialPart(value string) bool {
@@ -352,6 +373,9 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	}
 	if c.ClearOriginURL {
 		changed.OriginURL, changed.OriginSettings = nil, OriginSettings{}
+	}
+	if c.ClearOriginURL || c.ClearWebhookSecret {
+		changed.Secrets = changed.Secrets.WithoutWebhookSecrets() // a later origin gets a secret of its own
 	}
 	if c.ClearCredential || c.ClearOriginURL {
 		changed.Secrets = changed.Secrets.withoutCredential(CredentialClearedByAdmin)

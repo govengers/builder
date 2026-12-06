@@ -13,41 +13,62 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 )
 
-// The files of a run in the agent's directory `<data>/agent/runs/<run id>/` (B84, B86, B89).
+// The files of an assignment in the agent's directory `<data>/agent/runs/<assignment id>/` (B84,
+// B86, B89, B130).
 const (
 	outcomeFile  = "outcome.json"
+	resultsFile  = "units.json"
 	releasedFile = "released"
 	logName      = "log" // runlog's, rooted at the agent's directory
 )
 
-// RunDirectory is the run's directory in the agent's directory.
-func RunDirectory(agentDirectory string, run uuid.UUID) string {
-	return filepath.Join(agentDirectory, "runs", run.String())
+// RunDirectory is the assignment's directory in the agent's directory.
+func RunDirectory(agentDirectory string, assignment uuid.UUID) string {
+	return filepath.Join(agentDirectory, "runs", assignment.String())
 }
 
 // WriteOutcome keeps the run's decided verdict durably until `settled` (B86), as the hello holds
 // it after a restart: written to a temporary file, synced, renamed over outcome.json and the path
 // synced, so a crash leaves either none or the whole of it.
 func WriteOutcome(directory string, outcome protocol.Held) error {
-	return writeDurably(directory, outcomeFile, outcome)
+	return writeDurably(directory, outcomeFile, struct {
+		protocol.Held
+		Run uuid.UUID `json:"run"`
+	}{outcome, outcome.Assignment})
 }
 
 // ReadOutcome reads the run's kept outcome; os.ErrNotExist when there is none.
 func ReadOutcome(directory string) (protocol.Held, error) {
 	var outcome protocol.Held
-	return outcome, readJSON(filepath.Join(directory, outcomeFile), &outcome)
+	return outcome, readKept(filepath.Join(directory, outcomeFile), &outcome, &outcome.Assignment)
+}
+
+// WriteUnitResults keeps an assignment's results durably before its outcome names them (B123), as
+// WriteOutcome does.
+func WriteUnitResults(directory string, results protocol.UnitResults) error {
+	return writeDurably(directory, resultsFile, results)
+}
+
+// ReadUnitResults reads the assignment's kept results; os.ErrNotExist when there are none.
+func ReadUnitResults(directory string) (protocol.UnitResults, error) {
+	var results protocol.UnitResults
+	_, err := readJSON(filepath.Join(directory, resultsFile), &results)
+	return results, err
 }
 
 // WriteReleased keeps the sandbox's removal durably until the leader acknowledges it (B84), as
 // WriteOutcome does.
 func WriteReleased(directory string, released protocol.Released) error {
-	return writeDurably(directory, releasedFile, released)
+	return writeDurably(directory, releasedFile, struct {
+		protocol.Released
+		Run uuid.UUID `json:"run"`
+	}{released, released.Assignment})
 }
 
 // ReadReleased reads the run's kept release; os.ErrNotExist when there is none.
 func ReadReleased(directory string) (protocol.Released, error) {
 	var released protocol.Released
-	return released, readJSON(filepath.Join(directory, releasedFile), &released)
+	return released, readKept(filepath.Join(directory, releasedFile), &released, &released.Assignment)
 }
 
 func writeDurably(directory, name string, value any) error {
@@ -137,20 +158,52 @@ func syncDirectoryEntries(directory string) error {
 	return errors.Join(handle.Sync(), handle.Close())
 }
 
-func readJSON(path string, value any) error {
-	data, err := os.ReadFile(path) //nolint:gosec // G304: the agent's own directory
-	if err != nil {
+// WriteOutcome and WriteReleased also write the assignment's id as "run", the field a version-1
+// agent reads: while an assignment's id is its run's (M3, B130) a downgrade finds its kept files.
+// W11's assignments of units have ids of their own; their files drop the field.
+
+// readKept reads a kept file into value, whose assignment id is at assignment. A file a version-1
+// agent wrote names it "run" (B130): an M3 assignment's id is its run's, so it reads unchanged.
+func readKept(path string, value any, assignment *uuid.UUID) error {
+	data, err := readJSON(path, value)
+	if err != nil || *assignment != uuid.Nil {
 		return err
 	}
-	if err := json.Unmarshal(data, value); err != nil {
+	var legacy struct {
+		Run uuid.UUID `json:"run"`
+	}
+	if err := json.Unmarshal(data, &legacy); err != nil {
 		return fmt.Errorf("decode %s: %w", path, err)
 	}
+	if legacy.Run == uuid.Nil { // a hello holding it would be refused with 1007 at every dial
+		return fmt.Errorf("decode %s: it names no assignment", path)
+	}
+	*assignment = legacy.Run
 	return nil
+}
+
+func readJSON(path string, value any) ([]byte, error) {
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the agent's own directory
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, value); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", path, err)
+	}
+	return data, nil
 }
 
 // RemoveOutcome removes the run's kept outcome once the leader settled it (B86); none is no error.
 func RemoveOutcome(directory string) error {
 	return removeDurably(directory, outcomeFile)
+}
+
+// RemoveUnitResults removes the assignment's kept results with its outcome (B123); none is no
+// error. Either order recovers from an end between the two: an outcome without its results is not
+// restored and is removed at the next start, results without an outcome go with the start's sweep
+// (Executor.RemoveOrphanLogs).
+func RemoveUnitResults(directory string) error {
+	return removeDurably(directory, resultsFile)
 }
 
 // RemoveReleased removes the run's kept release once a delivered capacity reflected it (B84); none

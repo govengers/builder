@@ -69,7 +69,7 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	run := requestRef(t, application, commit)
 	var assign protocol.Assign
 	agent.Read(protocol.TypeAssign, &assign)
-	require.Equal(t, run, assign.Run)
+	require.Equal(t, run, assign.Assignment)
 	require.Equal(t, int64(1), assign.Fence)
 	require.Equal(t, int64(1), assign.Seq, "the connection's first assignment")
 	require.Equal(t, commit, assign.Commit)
@@ -92,9 +92,9 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	require.Equal(t, run, held.Items[0].ID)
 
 	exit := 0
-	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: 2, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: 2, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
 	agent.Send(protocol.Finished{
-		Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
+		Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
 		Digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
 	})
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
@@ -104,7 +104,7 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	require.Empty(t, held.Items, "a finished run leaves the agents' running runs")
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "finished"}, settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 1, State: "finished"}, settled)
 }
 
 // A capacity count that crosses an assignment counts nothing twice: the leader subtracts the
@@ -120,7 +120,7 @@ func TestACapacityThatCrossesAnAssignmentFreesNoSlotTwice(t *testing.T) {
 	first := requestRef(t, application, commit)
 	var assign protocol.Assign
 	agent.Read(protocol.TypeAssign, &assign)
-	require.Equal(t, first, assign.Run)
+	require.Equal(t, first, assign.Assignment)
 
 	second := requestRef(t, application, commit)
 	agent.Capacity(2, 1, 0)            // counted before it processed seq 1: still one free in its eyes
@@ -130,7 +130,7 @@ func TestACapacityThatCrossesAnAssignmentFreesNoSlotTwice(t *testing.T) {
 
 	agent.Capacity(2, 1, 1) // processed seq 1, one slot still free
 	agent.Read(protocol.TypeAssign, &assign)
-	require.Equal(t, second, assign.Run)
+	require.Equal(t, second, assign.Assignment)
 	require.Equal(t, int64(2), assign.Seq)
 }
 
@@ -152,11 +152,11 @@ func TestARunningRunIsDeliveredAgainInTheWelcomeOfItsSession(t *testing.T) {
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	welcome := again.Hello(hello) // the same session: the assign was lost with the socket
 	require.Len(t, welcome.Assignments, 1)
-	require.Equal(t, run, welcome.Assignments[0].Run)
+	require.Equal(t, run, welcome.Assignments[0].Assignment)
 	require.Equal(t, assign.Fence, welcome.Assignments[0].Fence)
 
 	holding := hello
-	holding.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + run.String() + `","fence":1}`)}
+	holding.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + run.String() + `","fence":1}`)}
 	third := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	require.Empty(t, third.Hello(holding).Assignments, "a run it holds is not delivered again")
 }
@@ -182,7 +182,7 @@ func TestACancelledRunIsSettledOnItsAgent(t *testing.T) {
 	require.NoError(t, err)
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "cancelled"}, settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 1, State: "cancelled"}, settled)
 	held, err = admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
 	require.NoError(t, err)
 	require.Empty(t, held.Items, "a cancelled run leaves the agents' running runs")
@@ -216,7 +216,7 @@ func TestAnAssignmentCommittedAcrossAReconnectIsInTheWelcome(t *testing.T) {
 	select {
 	case welcome := <-welcomes:
 		require.Len(t, welcome.Assignments, 1, "the commit is the new connection's")
-		require.Equal(t, run, welcome.Assignments[0].Run)
+		require.Equal(t, run, welcome.Assignments[0].Assignment)
 	case <-time.After(20 * time.Second):
 		t.Fatal("no welcome")
 	}
@@ -240,10 +240,10 @@ func TestAnotherAgentCannotFinishARun(t *testing.T) {
 	owner.Read(protocol.TypeAssign, &assign)
 
 	red, green := 1, 0
-	other.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
+	other.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
 	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
 	require.Equal(t, model.RunStateRunning, awaitRun(t, application, run, func(model.Run) bool { return true }).State)
-	owner.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	owner.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the owner's report")
 }
@@ -263,21 +263,21 @@ func TestARepeatedFinishedAndAHeldEndedRunAreSettled(t *testing.T) {
 	var assign protocol.Assign
 	agent.Read(protocol.TypeAssign, &assign)
 	exit := 0
-	finished := protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}}
+	finished := protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}}
 	agent.Send(finished)
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
 
 	agent.Send(finished) // its settled was lost: the agent sends it again
 	agent.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: assign.Fence, State: "finished"}, settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: assign.Fence, State: "finished"}, settled)
 
 	holding := hello
-	holding.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + run.String() + `","fence":1}`)}
+	holding.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + run.String() + `","fence":1}`)}
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	again.Hello(holding)
 	again.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "finished"}, settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 1, State: "finished"}, settled)
 }
 
 // A capacity that does not decode closes the connection with 1007 (B82).
@@ -346,13 +346,13 @@ func TestAResumeDeliversTheAssignmentsTheRecordHoldsAndWritesTheVerdicts(t *test
 		assignment_fence = assignment_fence + 1 WHERE id = $1`, lost, keyID, hello.Session)
 	require.NoError(t, err)
 	exit := 0
-	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: delivered, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: delivered, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
 	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // the verdict's first attempts fail on the pause
 
 	resumes <- struct{}{}
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 	agent.Read(protocol.TypeAssign, &assign)
-	require.Equal(t, lost, assign.Run, "delivered at the resume")
+	require.Equal(t, lost, assign.Assignment, "delivered at the resume")
 	require.Equal(t, model.RunStateRunning, awaitRun(t, application, lost, func(model.Run) bool { return true }).State, "not finished as a leftover")
 	finished := awaitRun(t, application, delivered, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
@@ -394,7 +394,7 @@ func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
 	require.NoError(t, err)
 
 	exit := 0
-	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
 	select {
 	case <-thirdFailed:
 	case <-time.After(30 * time.Second):
@@ -475,7 +475,7 @@ func TestARunCancelledDuringAPauseIsSettledAtTheResume(t *testing.T) {
 
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: assign.Fence, State: "cancelled"}, settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: assign.Fence, State: "cancelled"}, settled)
 }
 
 // A verdict waiting in its backoff is tried at once at the resume (B81). Its backoff is an hour:
@@ -500,7 +500,7 @@ func TestAResumeTriesAWaitingVerdictAtOnce(t *testing.T) {
 	terminateLockSession(t, observer, application.Leader)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
 	exit := 0
-	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
 	select {
 	case <-backingOff:
 	case <-time.After(30 * time.Second):
@@ -555,13 +555,13 @@ func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 	require.NoError(t, err)
 
 	green, red := 0, 1
-	owner.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	owner.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
 	select {
 	case <-ownerFailed:
 	case <-time.After(30 * time.Second):
 		t.Fatal("the owner's first attempt never failed on the lock")
 	}
-	other.Send(protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
+	other.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
 	application.Events.AwaitFields(t, map[string]string{"name": "run.agent_finish", "run.id": run.String(), "agent.key": otherID.String()}) // refused
 	require.NoError(t, locking.Rollback(t.Context()))
 	release()

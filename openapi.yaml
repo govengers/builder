@@ -4610,6 +4610,9 @@
           "clearOriginUrl": {
             "type": "boolean"
           },
+          "clearOriginWebhookSecret": {
+            "type": "boolean"
+          },
           "defaultBranch": {
             "type": "string"
           },
@@ -5587,7 +5590,7 @@
         }
       },
       "patch": {
-        "description": "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110).",
+        "description": "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings, its credential and its webhook secrets; clearOriginCredential and clearOriginWebhookSecret remove one of them. A change of an https origin needs its defaultBranch (design B110).",
         "operationId": "updateProject",
         "parameters": [
           {

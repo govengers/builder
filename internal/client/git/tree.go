@@ -640,6 +640,8 @@ func (e treeEntry) after(position int) byte {
 // no goroutine copies them: when ctx ends or the reader closes, git is killed, its ends of the
 // pipes close with it, and a read or write blocked on the other ends returns.
 type objectReader struct {
+	// ctx is the caller's: close tells its own kill from the caller's cancel by it.
+	ctx      context.Context //nolint:containedctx // the caller's, read by close
 	requests *os.File
 	answers  *bufio.Reader
 	answered *os.File
@@ -664,7 +666,7 @@ func (r *Repositories) openObjects(ctx context.Context, project uuid.UUID) (*obj
 		return nil, errors.Join(err, gitInput.Close(), requests.Close())
 	}
 	reading, stop := context.WithCancel(ctx)
-	reader := &objectReader{requests: requests, answers: bufio.NewReaderSize(answered, answerBuffer), answered: answered, stop: stop, done: make(chan error, 1)}
+	reader := &objectReader{ctx: ctx, requests: requests, answers: bufio.NewReaderSize(answered, answerBuffer), answered: answered, stop: stop, done: make(chan error, 1)}
 	go func() {
 		defer func() { // CON-001: a panic here ends the reader, not the server
 			if recovered := recover(); recovered != nil {
@@ -681,12 +683,14 @@ func (r *Repositories) openObjects(ctx context.Context, project uuid.UUID) (*obj
 // close ends the cat-file: its input closes (it ends by itself once it answered), it is killed
 // if it does not, and the reader's own ends close, so nothing stays blocked on them.
 func (o *objectReader) close() error {
+	// read before the stop: a caller's cancel after it ends nothing the close did not end already
+	cancelled := o.ctx.Err() != nil
 	failures := []error{o.requests.Close()}
 	o.stop()
 	failures = append(failures, o.answered.Close())
 	err := <-o.done
-	if errors.Is(err, context.Canceled) {
-		err = nil // killed by close itself, its work done
+	if errors.Is(err, context.Canceled) && !cancelled {
+		err = nil // killed by close itself, its work done; a caller's cancel is the caller's error
 	}
 	return errors.Join(append(failures, err)...)
 }

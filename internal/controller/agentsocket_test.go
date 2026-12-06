@@ -92,6 +92,20 @@ func TestAnAgentSaysHelloAndIsWelcomedWithItsGeneration(t *testing.T) {
 	require.Equal(t, float64(2), connections(t, application, "accepted"))
 }
 
+// The leader says the architecture a hello names on the connection's event, which goes out at its end
+// (B130).
+func TestTheLeaderSaysTheAgentsArchitecture(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	hello := testapplication.NewHello()
+	hello.Architecture = protocol.Architecture{GoArch: "arm64", GoARM64: "v8.0,lse"}
+	agent.Hello(hello)
+	require.NoError(t, agent.Connection.Close()) // the connection's event goes out at its end
+	application.Events.AwaitFields(t, map[string]string{"agent.goarch": "arm64", "agent.go_level": "v8.0,lse"})
+}
+
 func TestADialIsRefusedWithItsCloseCode(t *testing.T) {
 	t.Parallel()
 	application := agentApplication(t)
@@ -105,17 +119,25 @@ func TestADialIsRefusedWithItsCloseCode(t *testing.T) {
 		"no key":                        {dial: testapplication.AgentDial{}, code: protocol.CloseUnauthorized},
 		"an unknown key":                {dial: testapplication.AgentDial{Key: "bld_unknown"}, code: protocol.CloseUnauthorized},
 		"a member's key":                {dial: testapplication.AgentDial{Key: memberKey}, code: protocol.CloseUnauthorized},
-		"another version":               {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.2"}}, code: protocol.CloseVersion},
+		"another version":               {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.1"}}, code: protocol.CloseVersion},
 		"no hello in time":              {dial: testapplication.AgentDial{Key: agentKey}, code: protocol.CloseNoHello},
 		"a malformed first frame":       {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":`, code: websocket.CloseInvalidFramePayloadData},
 		"a first frame of another type": {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":"capacity"}`, code: websocket.CloseInvalidFramePayloadData},
 		"a key that does not authenticate with another version": {
-			dial: testapplication.AgentDial{Key: memberKey, Subprotocols: []string{"builder-agent.2"}}, code: protocol.CloseUnauthorized,
+			dial: testapplication.AgentDial{Key: memberKey, Subprotocols: []string{"builder-agent.1"}}, code: protocol.CloseUnauthorized,
 		},
 		"a first frame that is not UTF-8": {dial: testapplication.AgentDial{Key: agentKey}, hello: "{\"type\":\"hello\",\"version\":\"\xff\"}", code: websocket.CloseInvalidFramePayloadData},
 		"a version with a NUL": {
 			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
 			hello: `{"type":"hello","session":"` + uuid.NewString() + `","version":"1\u0000","limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":2,"free":0}}`,
+		},
+		"a hello without an architecture (B130)": {
+			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
+			hello: `{"type":"hello","session":"` + uuid.NewString() + `","version":"1","limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":2,"free":0}}`,
+		},
+		"a hello of an architecture the agents do not run on (B130)": {
+			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
+			hello: `{"type":"hello","session":"` + uuid.NewString() + `","version":"1","goarch":"riscv64","limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":2,"free":0}}`,
 		},
 		"a hello with free slots": {
 			dial: testapplication.AgentDial{Key: agentKey}, code: websocket.CloseInvalidFramePayloadData,
@@ -192,8 +214,9 @@ func TestARevokedKeyClosesItsAgentsConnection(t *testing.T) {
 	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
 	require.NoError(t, err)
 	require.Equal(t, protocol.CloseUnauthorized, agent.AwaitClose(), "at once, through the keys' change feed (B82)")
-	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
-	require.Equal(t, protocol.CloseUnauthorized, again.AwaitClose(), "its later dials are refused")
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key}) // its key is read after the revocation
+	require.Equal(t, protocol.CloseUnauthorized, again.AwaitClose(), "its later dials are refused, before any hello")
+	requireNoConnection(t, application, keyID)
 }
 
 func TestAnAgentKeyMayDoNothingButDialTheAgentsSocket(t *testing.T) {
@@ -256,23 +279,6 @@ func TestARevocationThatRacesAReplacementLeavesNoConnection(t *testing.T) {
 	require.NoError(t, err)
 	pending.Send(testapplication.NewHello()) // the server waits for it: the dial is open
 	require.Equal(t, protocol.CloseUnauthorized, pending.AwaitClose())
-	require.Equal(t, protocol.CloseUnauthorized, connected.AwaitClose())
-	requireNoConnection(t, application, keyID)
-}
-
-// A revocation that commits before the server read a dial's key refuses the dial before its
-// hello: it closes with 4401, and the key keeps no connection (B82).
-func TestARevocationBeforeTheKeysReadRefusesTheDial(t *testing.T) {
-	t.Parallel()
-	application := revocationApplication(t)
-	keyID, key := application.IssueAgentKey(t, "agent-1")
-	connected := application.DialAgent(t, testapplication.AgentDial{Key: key})
-	connected.Hello(testapplication.NewHello())
-	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
-	require.NoError(t, err)
-
-	pending := application.DialAgent(t, testapplication.AgentDial{Key: key}) // its key is read after the revocation
-	require.Equal(t, protocol.CloseUnauthorized, pending.AwaitClose(), "refused before any hello")
 	require.Equal(t, protocol.CloseUnauthorized, connected.AwaitClose())
 	requireNoConnection(t, application, keyID)
 }
@@ -349,4 +355,71 @@ func TestAnAgentWhoseDisconnectWasLostIsForgotten(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, forgotten.DisconnectedAt)
 	require.NotNil(t, forgotten.ForgottenAt)
+}
+
+// An agent that does not answer the server's close is left after CloseTimeout, said unanswered and
+// degraded: one that says nothing, one that keeps pinging (a frame never extends the close's
+// deadline), and one that drops TCP without a close frame (gorilla's 1006 is no answer). The stop
+// waits no longer (B89).
+func TestAnAgentThatDoesNotAnswerTheStopsCloseIsLeftByTheCloseTimeout(t *testing.T) {
+	t.Parallel()
+	for name, behave := range map[string]func(agent *testapplication.FakeAgent, stopped <-chan struct{}){
+		"silent": func(*testapplication.FakeAgent, <-chan struct{}) {},
+		"pinging": func(agent *testapplication.FakeAgent, stopped <-chan struct{}) {
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopped:
+					return
+				case <-ticker.C:
+					if agent.Connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
+						return
+					}
+				}
+			}
+		},
+		"dropping TCP": func(agent *testapplication.FakeAgent, _ <-chan struct{}) { _ = agent.Connection.NetConn().Close() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+				Idle: true, TreeBounds: agentBounds(),
+				AgentRhythm: controller.AgentRhythm{HelloTimeout: 2 * time.Second, IdleTimeout: 5 * time.Second, PingInterval: time.Second, CloseTimeout: time.Second},
+			})
+			_, key := application.IssueAgentKey(t, "agent-1")
+			agent := application.DialAgent(t, testapplication.AgentDial{Key: key, WithholdClose: true})
+			agent.Hello(testapplication.NewHello())
+
+			closed, stopped := make(chan error, 1), make(chan struct{})
+			// the close's 1 s, not the idle bound's 5 s: a stop past 4 s fails NoError below, not hangs
+			bounded, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+			defer cancel()
+			go func() { closed <- application.AgentSockets.Close(bounded); close(stopped) }()
+			agent.CloseHeard()
+			behave(agent, stopped)
+			require.NoError(t, <-closed)
+			application.Events.AwaitFields(t, map[string]string{"agent.close_answered": "false", "degraded": "true", "agent.disconnect": "shutdown"})
+		})
+	}
+}
+
+// A stop whose own bound ends first ends the connections still waiting for their agents' answers
+// then, and says so (LAY-003, B89).
+func TestTheStopsBoundEndsTheConnectionsStillWaitingForAnAnswer(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t) // the default CloseTimeout, 10 s
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key, WithholdClose: true})
+	agent.Hello(testapplication.NewHello())
+
+	bounded, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	require.ErrorIs(t, application.AgentSockets.Close(bounded), context.DeadlineExceeded)
+	require.Less(t, time.Since(began), 5*time.Second)
+	agent.CloseHeard()
+	require.Eventually(t, func() bool { return len(application.Events.Matching("agent.close_answered", false)) == 1 }, 3*time.Second, 10*time.Millisecond,
+		"the connection ended with the stop's bound, not its own 10 s")
+	application.Events.AwaitFields(t, map[string]string{"agent.close_answered": "false", "degraded": "true"})
 }

@@ -9,9 +9,10 @@ image := "ghcr.io/govengers/builder"
 version := `git describe --tags --always --dirty 2>/dev/null || echo dev`
 gotestsum := "go tool gotestsum"
 # One PostgreSQL for the whole run, at an address stable per checkout (TST-016, TST-019)
-postgrestest := "go tool postgrestest"
+# The launcher, behind hack/postgrestest.sh: it makes the tmpfs target of the sandbox image's link first (B70, B90)
+postgrestest := "hack/postgrestest.sh"
 coverage_threshold := "80"
-coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testdatabase/|/internal/testapplication/|/internal/runner/runnertest/|/test/|/pkg/"
+coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testdatabase/|/internal/testapplication/|/internal/testprocess/|/internal/runner/runnertest/|/test/|/pkg/"
 # Per-test budget: a test over it is reported with a warning, never failed (TST-017)
 test_budget := "5s"
 e2e_inputs := "test/e2e"
@@ -49,6 +50,7 @@ lint: sandbox-versions
     go vet -tags e2e ./test/e2e/...
     go vet -tags docker ./test/docker/...
     go vet -tags outage ./internal/service/...
+    go vet -tags outputsheap ./internal/agent/execute/...
     golangci-lint run --allow-serial-runners ./...
 
 # The PostgreSQL the sandbox image bakes in belongs to the postgrestest of go.mod: a bump of one without
@@ -365,6 +367,7 @@ ci-checks: generate-check db-check openapi-check script-test
 # The decisions of the CI scripts that need no network: hack/fetch-postgres.sh's Retry-After, try budget, modes
 script-test:
     hack/fetch-postgres_test.sh
+    hack/postgrestest_test.sh
 
 # Everything CI runs on a change, in one go
 check: lint generate-check db-check openapi-check script-test test test-e2e test-typescript ui-e2e vulncheck

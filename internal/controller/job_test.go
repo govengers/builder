@@ -95,3 +95,18 @@ func TestAWaitingPassDoesNotAbsorbTheDailyPass(t *testing.T) {
 	require.Len(t, enqueued, 1)
 	require.NotEqual(t, requested, enqueued[0], "two passes wait, the daily one apart")
 }
+
+// The image caches are bounded every CacheBoundInterval, between the daily passes (B70).
+func TestTheCacheBoundRunsEveryFewMinutes(t *testing.T) {
+	t.Parallel()
+	var bound jobs.Schedule
+	for _, schedule := range schedules() {
+		if schedule.Name == model.CacheBoundKind.Name() {
+			bound = schedule
+		}
+	}
+	require.NotNil(t, bound.Next, "the cache bound has a schedule")
+	now := time.Date(2026, 12, 3, 3, 30, 0, 0, time.UTC)
+	require.Equal(t, now.Add(model.CacheBoundInterval), bound.Next(now))
+	require.Equal(t, 15*time.Minute, model.CacheBoundInterval)
+}

@@ -38,14 +38,26 @@ func NewFileStore(agentDirectory string, emitter wideevent.Emitter) *FileStore {
 func (s *FileStore) WriteOutcome(held protocol.Held) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return execute.WriteOutcome(execute.RunDirectory(s.directory, held.Run), held)
+	return execute.WriteOutcome(execute.RunDirectory(s.directory, held.Assignment), held)
 }
 
 // RemoveOutcome implements runs.Store: only the outcome of the pair's fence.
 func (s *FileStore) RemoveOutcome(pair runs.Pair) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	directory := execute.RunDirectory(s.directory, pair.Run)
+	directory := execute.RunDirectory(s.directory, pair.Assignment)
+	// The results first, each file by its own fence: a late removal of an older fence never takes
+	// the next fence's (B123).
+	results, err := execute.ReadUnitResults(directory)
+	removable, guarded := guard(err, results.Fence, pair)
+	if guarded != nil {
+		return guarded
+	}
+	if removable {
+		if err := execute.RemoveUnitResults(directory); err != nil {
+			return err
+		}
+	}
 	held, err := execute.ReadOutcome(directory)
 	if removable, guarded := guard(err, held.Fence, pair); !removable {
 		return guarded
@@ -66,18 +78,32 @@ func (s *FileStore) Outcomes() ([]protocol.Held, error) {
 	return outcomes, err
 }
 
+// WriteUnitResults implements runs.Store.
+func (s *FileStore) WriteUnitResults(results protocol.UnitResults) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return execute.WriteUnitResults(execute.RunDirectory(s.directory, results.Assignment), results)
+}
+
+// UnitResults implements runs.Store.
+func (s *FileStore) UnitResults(pair runs.Pair) (protocol.UnitResults, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return execute.ReadUnitResults(execute.RunDirectory(s.directory, pair.Assignment))
+}
+
 // WriteReleased implements runs.Store.
 func (s *FileStore) WriteReleased(released protocol.Released) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return execute.WriteReleased(execute.RunDirectory(s.directory, released.Run), released)
+	return execute.WriteReleased(execute.RunDirectory(s.directory, released.Assignment), released)
 }
 
 // RemoveReleased implements runs.Store: only the release of the pair's fence.
 func (s *FileStore) RemoveReleased(pair runs.Pair) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	directory := execute.RunDirectory(s.directory, pair.Run)
+	directory := execute.RunDirectory(s.directory, pair.Assignment)
 	released, err := execute.ReadReleased(directory)
 	if removable, guarded := guard(err, released.Fence, pair); !removable {
 		return guarded
@@ -129,13 +155,13 @@ func (s *FileStore) each(name string, read func(directory string) error) error {
 		return fmt.Errorf("list the runs' directories: %w", err)
 	}
 	for _, entry := range entries {
-		run, parseErr := uuid.Parse(entry.Name())
+		assignment, parseErr := uuid.Parse(entry.Name())
 		if !entry.IsDir() || parseErr != nil {
 			continue
 		}
 		if err := read(filepath.Join(root, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 			we := wideevent.Begin(s.emitter, name)
-			we.UUID("run.id", run).Bool("degraded", true).Failure(err)
+			we.UUID("assignment.id", assignment).Bool("degraded", true).Failure(err)
 			we.Emit()
 		}
 	}

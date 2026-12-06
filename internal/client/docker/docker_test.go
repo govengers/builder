@@ -138,7 +138,10 @@ func (c *clock) fire() {
 
 func newSandboxes(t *testing.T, runtime *fakeRuntime, timer *clock) *docker.Sandboxes {
 	t.Helper()
-	options := &docker.Options{Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512, Labels: map[string]string{"builder.test": "1"}}
+	options := &docker.Options{
+		Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512, TmpfsBytes: 256 << 20,
+		Labels: map[string]string{"builder.test": "1"},
+	}
 	if timer != nil {
 		options.AfterFunc = timer.AfterFunc
 	}
@@ -185,6 +188,7 @@ func TestCreateAppliesTheSandboxRules(t *testing.T) {
 		"--env BUN_INSTALL_CACHE_DIR=/cache/bun", "--env GOLANGCI_LINT_CACHE=/cache/golangci-lint", "--env CI=true",
 		"--mount type=bind,source=/var/lib/builder/cache/p/golangci-lint,target=/cache/golangci-lint", "--env BUILDER_RUN_ID=" + job.Run.String(),
 		"--label builder.run=" + job.Run.String(), "--label builder.instance=test", "--label builder.test=1",
+		"--tmpfs /tmp:rw,exec,nosuid,nodev,size=268435456,mode=1777",
 	} {
 		require.Contains(t, arguments, flag)
 	}
@@ -193,6 +197,28 @@ func TestCreateAppliesTheSandboxRules(t *testing.T) {
 	require.NotContains(t, arguments, "docker.sock")
 	require.NotContains(t, arguments, "--privileged")
 	require.Len(t, runtime.commandsStartingWith("network", "create"), 1)
+}
+
+// Image answers the image's id, pulling it when missing; a job that names the id runs that image
+// and Create asks the runtime nothing more about it, so the image a job's caches were chosen for
+// is the image that runs (B70).
+func TestAJobWithItsImagesIDRunsThatImage(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	sandboxes := newSandboxes(t, runtime, nil)
+	digest, err := sandboxes.Image(t.Context(), "example.com/sandbox:1", io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, "sha256:feed", digest)
+
+	runtime.set("image inspect", answer{stdout: `[{"Id":"sha256:moved"}]`}) // the tag moved since
+	job := newJob()
+	job.ImageDigest = digest
+	sandbox, err := sandboxes.Create(t.Context(), job, io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, "sha256:feed", sandbox.ImageDigest)
+	created := runtime.commandsStartingWith("create")
+	require.Len(t, created, 1)
+	require.Contains(t, strings.Join(created[0], " "), "--entrypoint just sha256:feed check")
 }
 
 func TestCreatePullsAMissingImageAndFailsWhenThereIsNone(t *testing.T) {
@@ -399,6 +425,8 @@ func TestNewNeedsItsOptions(t *testing.T) {
 	t.Parallel()
 	_, err := docker.New(&docker.Options{Runner: newFakeRuntime(), Program: "docker"})
 	require.Error(t, err)
+	_, err = docker.New(&docker.Options{Runner: newFakeRuntime(), Program: "docker", Instance: "test", CPUs: 1, MemoryBytes: 1 << 30, Processes: 1, TmpfsBytes: 1<<29 + 1})
+	require.ErrorContains(t, err, "tmpfs", "more than half of the sandbox's memory (B70)")
 }
 
 func TestLeftoversAreTheIDsOfThisInstancesRunsAndOnlyTheyAreRemoved(t *testing.T) {
@@ -615,13 +643,29 @@ func TestTheDeadlineHoldsWhileTheExitIsAwaited(t *testing.T) {
 // awaitedRun runs a sandbox whose attachment fails at once while the runtime first reports the
 // container running and then each of later, one per inspect (the last one repeated); its event
 // stream shows the create and then stays open without a die until ctx ends, unless closeAfter.
-func awaitedRun(ctx context.Context, t *testing.T, timeout, closeAfter time.Duration, later ...string) (model.Termination, *fakeRuntime) {
+// awaited is how awaitedRun's job runs: its timeout, when the events stream closes without a die
+// (zero: never), and, when set, what is called at the verdict's first state read, once the run saw
+// the container running and waits for its exit.
+type awaited struct {
+	timeout, closeAfter time.Duration
+	waiting             func()
+}
+
+// awaitedRun runs a job whose start's attachment breaks and waits for its exit.
+func awaitedRun(ctx context.Context, t *testing.T, how awaited, later ...string) (model.Termination, *fakeRuntime) {
+	timeout, closeAfter, waiting := how.timeout, how.closeAfter, how.waiting
 	t.Helper()
 	runtime := newFakeRuntime()
 	runtime.set("start", answer{exit: 1, stderr: "the attachment broke"})
 	states := append([]string{`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`}, later...)
 	var next func(context.Context, process.Invocation)
 	next = func(context.Context, process.Invocation) {
+		if waiting != nil {
+			// The verdict's first state read: the run saw the container running and waits for
+			// its exit from here on.
+			waiting()
+			waiting = nil
+		}
 		if len(states) > 1 {
 			states = states[1:]
 		}
@@ -650,7 +694,7 @@ func awaitedRun(ctx context.Context, t *testing.T, timeout, closeAfter time.Dura
 // the deadline: timed out by the runtime's own time, not green (B63).
 func TestAnExitAfterTheDeadlineIsTimedOutByItsOwnTime(t *testing.T) {
 	t.Parallel()
-	termination, runtime := awaitedRun(t.Context(), t, 300*time.Millisecond, 50*time.Millisecond,
+	termination, runtime := awaitedRun(t.Context(), t, awaited{timeout: 300 * time.Millisecond, closeAfter: 50 * time.Millisecond},
 		`{"Status":"running","Running":true,"StartedAt":"2026-12-03T01:00:00Z"}`,
 		`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z","FinishedAt":"2999-01-01T00:00:00Z"}`)
 	require.Equal(t, model.Termination{Kind: model.TerminationTimedOut}, termination)
@@ -661,7 +705,7 @@ func TestAnExitAfterTheDeadlineIsTimedOutByItsOwnTime(t *testing.T) {
 // shows the exit, stamped before it, and the exit decides: green, nothing stopped (B63).
 func TestAnExitBeforeTheDeadlineWithoutItsDieIsTheVerdict(t *testing.T) {
 	t.Parallel()
-	termination, runtime := awaitedRun(t.Context(), t, 200*time.Millisecond, 0,
+	termination, runtime := awaitedRun(t.Context(), t, awaited{timeout: 200 * time.Millisecond},
 		`{"Status":"exited","ExitCode":0,"StartedAt":"2026-12-03T01:00:00Z","FinishedAt":"2000-01-01T00:00:00Z"}`)
 	require.Equal(t, model.Termination{Kind: model.TerminationExited}, termination)
 	require.Empty(t, runtime.commandsStartingWith("stop"))
@@ -672,9 +716,12 @@ func TestAnExitBeforeTheDeadlineWithoutItsDieIsTheVerdict(t *testing.T) {
 func TestACancelEndsTheWaitForTheExit(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
-	time.AfterFunc(100*time.Millisecond, cancel)
+	defer cancel()
 	began := time.Now()
-	termination, runtime := awaitedRun(ctx, t, time.Minute, 0)
+	// The cancel comes with the verdict's first state read, so the run is inside the wait for the
+	// exit when it sees it, not after a fixed 100 ms: a creation slower than that on a loaded host
+	// cancelled the run before its start, with nothing to remove.
+	termination, runtime := awaitedRun(ctx, t, awaited{timeout: time.Minute, waiting: cancel})
 	require.Equal(t, model.Termination{Kind: model.TerminationCancelled}, termination)
 	require.Less(t, time.Since(began), 5*time.Second, "not the 30 s bound")
 	require.NotEmpty(t, runtime.commandsStartingWith("rm"), "the container is removed")

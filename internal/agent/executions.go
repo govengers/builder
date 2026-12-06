@@ -1,12 +1,16 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,7 +31,7 @@ type Executions interface {
 	RemoveLeftovers(ctx context.Context) error
 	RemoveOrphanLogs(held func(run uuid.UUID) bool) error
 	Background(ctx context.Context) error
-	UnpinStale(ctx context.Context, held func(run uuid.UUID) bool) error
+	UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) (malformed []string, err error)
 	ProveCgroups(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
@@ -35,7 +39,7 @@ type Executions interface {
 }
 
 // ExecutionsOf adapts W8f's executor to Executions: each assignment's objects are fetched into the
-// agent's store first (stage `fetch`, B80, B92, B99), pinned by the run's id until the execution
+// agent's store first (stage `fetch`, B80, B92, B99), pinned by the pair (pairPin) until the execution
 // ended; then it runs in a sandbox of its own id (never reused, B90) under the agent's limits, with
 // the job's environment of B87. The workspace's checkout reads the store itself: the execution,
 // and with it the checkout, starts only once the run's fetch succeeded. The start check of B88
@@ -49,8 +53,8 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 	limits := options.Limits
 	return &executions{
 		executor: options.Executor, runtime: options.Runtime, objects: options.Objects, unpins: unpins,
-		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes)},
-		probeImage: options.ProbeImage,
+		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
+		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
 	}
 }
 
@@ -59,25 +63,38 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 // when nil; the checkout's UnpinningCheckout queues on the same one), the sandboxes' limits and
 // the agent's own image for B88's probe.
 type ExecutionsOptions struct {
-	Executor   *execute.Executor
-	Runtime    execute.Runtime
-	Objects    hostshare.Objects
-	Unpins     *Unpinner
-	Limits     protocol.Limits
+	Executor *execute.Executor
+	Runtime  execute.Runtime
+	Objects  hostshare.Objects
+	Unpins   *Unpinner
+	Limits   protocol.Limits
+	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
+	TmpfsBytes int64
 	ProbeImage string
+	// SweepInterval is how often Background sweeps the caches, execute.CacheSweepInterval when 0.
+	SweepInterval time.Duration
 }
 
 type executions struct {
-	executor   *execute.Executor
-	runtime    execute.Runtime
-	objects    hostshare.Objects
-	unpins     *Unpinner
-	limits     execute.Limits
-	probeImage string
+	executor      *execute.Executor
+	runtime       execute.Runtime
+	objects       hostshare.Objects
+	unpins        *Unpinner
+	limits        execute.Limits
+	probeImage    string
+	sweepInterval time.Duration
 }
 
-// Background removes the runs' pins until ctx, the agent's shutdown, ends.
-func (e *executions) Background(ctx context.Context) error { return e.unpins.Run(ctx) }
+// Background removes the runs' pins and sweeps the caches of images the sandboxes left (B70, B90)
+// until ctx, the agent's shutdown, ends.
+func (e *executions) Background(ctx context.Context) error {
+	var sweeping sync.WaitGroup
+	var swept error
+	sweeping.Go(func() { swept = e.executor.SweepCachesEvery(ctx, e.sweepInterval) })
+	unpinned := e.unpins.Run(ctx)
+	sweeping.Wait()
+	return errors.Join(unpinned, swept)
+}
 
 func (e *executions) ProveCgroups(ctx context.Context) error {
 	id, err := e.runtime.Digest(ctx, e.probeImage)
@@ -98,8 +115,8 @@ const (
 )
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
-	pin := assign.Run.String()
-	unpin := func() { e.unpins.Queue(assign.Project, pin) } // in the background: no run waits for it
+	pin := pairPin(runs.Pair{Assignment: assign.Assignment, Fence: assign.Fence})
+	unpin := func() { e.unpins.QueueReleased(assign.Project, pin) } // in the background: no run waits for it
 	began := time.Now()
 	budget := began.Add(preparationBudget)
 	err := e.fetch(ctx, budget, assign.Project, pin, assign.Commit)
@@ -113,9 +130,10 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	}
 	sandbox := uuid.New()
 	result := e.executor.Execute(ctx, execute.Assignment{
-		Run: assign.Run, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
+		ID: assign.Assignment, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
 		Image: assign.Image, Command: assign.Command, Timeout: time.Duration(assign.Timeout) * time.Second,
-		Environment: []string{"BUILDER_RUN_ID=" + assign.Run.String()}, Limits: e.limits, Started: started, PrepareBy: budget,
+		Environment: jobEnvironment(assign),
+		Limits:      e.limits, Started: started, PrepareBy: budget,
 	})
 	result.Stages.Fetch = &fetched
 	return runs.Execution{
@@ -125,10 +143,17 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			if err := result.Release(ctx); err != nil {
 				return runs.Release{}, err
 			}
-			unpin() // what the checkout left pinned, once the sandbox is gone; the slot does not wait for it
+			unpin() // unless the checkout's success queued it: a failed checkout's pin, once the sandbox is gone; the slot does not wait for it
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
 	}
+}
+
+// jobEnvironment is what the job's frame adds to the sandbox's environment (B87, B90): the run's id and
+// the assignment's. BUILDER_RUN_ID is the run's, which an M3 assignment's id is; W11's units carry
+// their run in the assign (B130).
+func jobEnvironment(assign protocol.Assign) []string {
+	return []string{"BUILDER_RUN_ID=" + assign.Assignment.String(), "BUILDER_ASSIGNMENT_ID=" + assign.Assignment.String()}
 }
 
 // fetch copies the commit's objects into the store under pin by budget, again with backoff while
@@ -179,18 +204,72 @@ func UnpinningCheckout(unpins *Unpinner, checkout execute.Checkout) execute.Chec
 		if err := checkout(ctx, assignment, workspace); err != nil {
 			return err
 		}
-		unpins.Queue(assignment.Project, assignment.Run.String())
+		unpins.QueueCheckedOut(assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}))
 		return nil
 	}
 }
 
-func (e *executions) LogBytes(pair runs.Pair) int64 { return e.executor.LogBytes(pair.Run) }
+func (e *executions) LogBytes(pair runs.Pair) int64 { return e.executor.LogBytes(pair.Assignment) }
 
-func (e *executions) UnpinStale(ctx context.Context, held func(run uuid.UUID) bool) error {
-	return e.objects.UnpinAllBut(ctx, func(pin string) bool {
-		run, err := uuid.Parse(pin)
-		return err != nil || held(run) // a pin that names no run is none of the runs path's
+// pairPin is the pin of a pair's objects (B92): its assignment's id and its fence, so a pair's unpin
+// still queued never takes the pin of the assignment's next fence (an M3 assignment's id is its
+// run's, which a reassignment keeps).
+func pairPin(pair runs.Pair) string {
+	return pair.Assignment.String() + "-" + strconv.FormatInt(pair.Fence, 10)
+}
+
+// pinKind is what a pin in the agent's object store names.
+type pinKind int
+
+const (
+	pinOther     pinKind = iota // none of the runs path's: kept
+	pinOfPair                   // a pair's, pairPin
+	pinBare                     // a bare id: a version-1 agent's pin of a run (B130) or a sandbox's of an earlier process
+	pinMalformed                // an id with a suffix that is no fence: kept, and said
+)
+
+// pinnedPair reads a pin: the pair pairPin named, or what else it is. The fence is the suffix after
+// the last '-' (a UUID has dashes of its own), a positive number in pairPin's spelling.
+func pinnedPair(pin string) (runs.Pair, pinKind) {
+	if isCanonicalID(pin) {
+		return runs.Pair{}, pinBare
+	}
+	cut := strings.LastIndexByte(pin, '-')
+	if cut < 0 || !isCanonicalID(pin[:cut]) {
+		return runs.Pair{}, pinOther
+	}
+	fence, err := strconv.ParseInt(pin[cut+1:], 10, 64)
+	if err != nil || fence <= 0 || strconv.FormatInt(fence, 10) != pin[cut+1:] {
+		return runs.Pair{}, pinMalformed
+	}
+	return runs.Pair{Assignment: uuid.MustParse(pin[:cut]), Fence: fence}, pinOfPair
+}
+
+// isCanonicalID says whether text is a UUID in the form uuid.UUID.String writes.
+func isCanonicalID(text string) bool {
+	id, err := uuid.Parse(text)
+	return err == nil && id.String() == text
+}
+
+// UnpinStale removes every pin of a pair held does not answer for and every bare id's; it keeps
+// every other pin and answers those that name an id with a suffix that is no fence, for the
+// caller to say.
+func (e *executions) UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) ([]string, error) {
+	var malformed []string
+	err := e.objects.UnpinAllBut(ctx, func(pin string) bool {
+		switch pair, kind := pinnedPair(pin); kind {
+		case pinOfPair:
+			return held(pair)
+		case pinBare:
+			return false
+		case pinMalformed:
+			malformed = append(malformed, pin)
+			return true
+		default:
+			return true
+		}
 	})
+	return malformed, err
 }
 
 func (e *executions) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {

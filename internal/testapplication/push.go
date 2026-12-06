@@ -48,7 +48,16 @@ func (c *Checkout) Run(configuration []string, arguments ...string) (string, err
 	return c.run(nil, configuration, arguments...)
 }
 
+// localReceivePack is the receive-pack a checkout's push runs in a local repository: git passes
+// neither -c nor GIT_CONFIG_* to it, and with git's default receive.autogc it detaches a maintenance
+// into the repository under test that holds objects/maintenance.lock past the push. The server's
+// own receive-pack runs with receive.autogc=false as well.
+const localReceivePack = "--receive-pack=git -c receive.autogc=false receive-pack"
+
 func (c *Checkout) run(input io.Reader, configuration []string, arguments ...string) (string, error) {
+	if len(arguments) > 0 && arguments[0] == "push" {
+		arguments = append([]string{"push", localReceivePack}, arguments[1:]...)
+	}
 	full := []string{"-C", c.Directory}
 	for _, entry := range configuration {
 		full = append(full, "-c", entry)

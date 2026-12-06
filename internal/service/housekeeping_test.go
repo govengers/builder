@@ -190,6 +190,62 @@ func TestAPassPrunesTheFilesAndTheRefOfARunPastTheRetentionOnly(t *testing.T) {
 	require.InDelta(t, 1, removed(t, application, model.RemovedLog), 0)
 }
 
+// The caches of an image the project left go once no run used them for two days, but the
+// project's newest; the per-project build and lint caches of a server before the split go at
+// once; a name the server does not write is never touched; each removal is on the pass's event
+// (B70, B75).
+func TestAPassRemovesTheCachesOfImagesTheProjectLeft(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	project := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String())
+	images := filepath.Join(project, "images")
+	namespace := func(fill byte, age time.Duration) string {
+		directory := filepath.Join(images, strings.Repeat(string(fill), 64))
+		require.NoError(t, os.MkdirAll(filepath.Join(directory, "go-build"), 0o750))
+		require.NoError(t, os.WriteFile(filepath.Join(directory, "go-build", "entry"), []byte("x"), 0o600))
+		used := clock.now().Add(-age)
+		require.NoError(t, os.Chtimes(directory, used, used))
+		return directory
+	}
+	left := namespace('a', 10*24*time.Hour)
+	justLeft := namespace('b', 3*24*time.Hour)
+	recent := namespace('c', 24*time.Hour)
+	newest := namespace('d', time.Hour)
+	foreign := filepath.Join(images, "not-ours")
+	require.NoError(t, os.MkdirAll(foreign, 0o750))
+	old := clock.now().Add(-30 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(foreign, old, old))
+	legacy := filepath.Join(project, "go-build")
+	require.NoError(t, os.MkdirAll(legacy, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(legacy, "entry"), []byte("a result of every image"), 0o600))
+	downloads := filepath.Join(project, "go-mod")
+	require.NoError(t, os.MkdirAll(downloads, 0o750))
+
+	fields := pass(t, application)
+
+	require.NoDirExists(t, left)
+	require.NoDirExists(t, justLeft)
+	require.DirExists(t, recent, "used within two days: a run may still mount it")
+	require.DirExists(t, newest)
+	require.DirExists(t, foreign, "a name the server does not write")
+	require.NoDirExists(t, legacy, "the build cache of every image, from before the split")
+	require.DirExists(t, downloads, "downloads are the project's")
+	removals := fields["housekeeping"].(map[string]any)["cache_removals"].([]map[string]any)
+	removed := map[string]bool{}
+	for _, removal := range removals {
+		require.Equal(t, projectID.String(), removal["project"])
+		require.Contains(t, removal, "unused_seconds")
+		removed[removal["cache"].(string)] = true
+	}
+	require.Equal(t, map[string]bool{"go-build": true, "images/" + filepath.Base(left): true, "images/" + filepath.Base(justLeft): true}, removed)
+
+	clock.offset.Store(int64(30 * 24 * time.Hour))
+	pass(t, application)
+	require.DirExists(t, newest, "the image a run used last stays, however old")
+	require.NoDirExists(t, recent)
+}
+
 // A packed-refs.lock a killed git left would fail every deletion of a ref: a pass removes it
 // under the repository's refs lock before it deletes the refs, and says so on its event (B75).
 func TestAPassRemovesAStalePackedRefsLockBeforeItDeletesRefs(t *testing.T) {
@@ -271,6 +327,102 @@ func TestTheStartsRemovalOfStaleRefLocksSkipsABusyRepository(t *testing.T) {
 	require.NotContains(t, events[0], "degraded", "a removal alone is no degradation")
 }
 
+// A pass bounds a living project's image caches: over the bound, the oldest entries go and the
+// eviction is on the pass's event (B70).
+func TestAPassEvictsTheOldestEntriesOfAProjectOverItsCacheBound(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	// Two entries of one 4 KiB block each against a bound of 6000 bytes: one must go.
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{CacheProjectMaximumBytes: 6000})
+	image := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "images", strings.Repeat("a", 64))
+	entry := func(name string, age time.Duration) string {
+		file := filepath.Join(image, "go-build", name[:2], name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o750))
+		require.NoError(t, os.WriteFile(file, []byte(strings.Repeat("x", 600)), 0o600))
+		used := clock.now().Add(-age)
+		require.NoError(t, os.Chtimes(file, used, used))
+		return file
+	}
+	oldest, newer := entry("aa-d", 30*time.Hour), entry("bb-d", 2*time.Hour)
+	now := clock.now()
+	require.NoError(t, os.Chtimes(image, now, now)) // the image a run used last: no sweep removes it
+
+	fields := pass(t, application)
+
+	require.NoFileExists(t, oldest)
+	require.FileExists(t, newer)
+	evictions := fields["housekeeping"].(map[string]any)["cache_evictions"].([]map[string]any)
+	require.Len(t, evictions, 1)
+	require.Equal(t, projectID.String(), evictions[0]["project"])
+	require.Equal(t, 1, evictions[0]["files"])
+}
+
+// The cache bound's own job bounds the image caches between the daily passes, and says so on its
+// event and in the housekeeping metrics (B70).
+func TestTheCacheBoundJobEvictsBetweenThePasses(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{CacheProjectMaximumBytes: 6000})
+	image := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "images", strings.Repeat("a", 64))
+	entry := func(name string, age time.Duration) string {
+		file := filepath.Join(image, "go-build", name[:2], name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o750))
+		require.NoError(t, os.WriteFile(file, []byte(strings.Repeat("x", 600)), 0o600))
+		used := clock.now().Add(-age)
+		require.NoError(t, os.Chtimes(file, used, used))
+		return file
+	}
+	oldest, newer := entry("aa-d", 30*time.Hour), entry("bb-d", 2*time.Hour)
+
+	name := "test.cache_bound." + uuid.NewString()
+	we := wideevent.Begin(application.Events, name)
+	require.NoError(t, application.Execution.Housekeeping.BoundCaches(wideevent.NewContext(t.Context(), we)))
+	we.Emit()
+
+	require.NoFileExists(t, oldest)
+	require.FileExists(t, newer)
+	fields := application.Events.Await(t, "name", name)
+	evictions := fields["housekeeping"].(map[string]any)["cache_evictions"].([]map[string]any)
+	require.Len(t, evictions, 1)
+	require.Equal(t, projectID.String(), evictions[0]["project"])
+	require.InDelta(t, 1, removed(t, application, model.RemovedCacheEntry), 0)
+}
+
+// With agents executing (EXECUTION=agent) the living projects' caches are the agents': their
+// executor mounts cache/<project>/<name>, and the server sees none of their sandboxes, so the
+// pass touches none of them (B70, B90).
+func TestAPassLeavesTheAgentsCachesAlone(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{AgentExecution: true, CacheProjectMaximumBytes: 1})
+	project := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String())
+	var directories []string
+	for _, name := range []string{"go-build", "golangci-lint", "go-mod", "bun", "images/" + strings.Repeat("a", 64)} {
+		directory := filepath.Join(project, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(directory, 0o750))
+		old := clock.now().Add(-30 * 24 * time.Hour)
+		require.NoError(t, os.Chtimes(directory, old, old))
+		directories = append(directories, directory)
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(project, "images", strings.Repeat("b", 64)), 0o750))
+	entry := filepath.Join(project, "images", strings.Repeat("a", 64), "go-build", "aa", "aa-d")
+	require.NoError(t, os.MkdirAll(filepath.Dir(entry), 0o750))
+	require.NoError(t, os.WriteFile(entry, []byte("an entry over a bound of 1 byte"), 0o600))
+	old := clock.now().Add(-30 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(entry, old, old))
+
+	fields := pass(t, application)
+
+	for _, directory := range directories {
+		require.DirExists(t, directory, "the agents' cache stays")
+	}
+	require.FileExists(t, entry, "no bound applies to the agents' caches")
+	require.NoError(t, application.Execution.Housekeeping.BoundCaches(t.Context()))
+	require.FileExists(t, entry, "nor does the cache bound's job")
+	require.Empty(t, fields["housekeeping"].(map[string]any)["cache_removals"])
+	require.Empty(t, fields["housekeeping"].(map[string]any)["cache_evictions"])
+}
+
 func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}
@@ -303,7 +455,7 @@ func TestOpenRunsAndTheCommitsTheyUseAreKept(t *testing.T) {
 	started := make(chan uuid.UUID, 1)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("busy\n", started))
 	running := requestRef(t, application, oldCommit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	queued := requestRef(t, application, oldCommit)
 	runs := filepath.Join(application.Execution.DataDirectory, "runs")
 	require.DirExists(t, filepath.Join(runs, running.String(), "workspace"))
@@ -350,7 +502,7 @@ func TestOrphansAndLeftoversGoWithoutFollowingALink(t *testing.T) {
 	require.NoError(t, os.MkdirAll(foreign, 0o750))
 	goneProject := filepath.Join(caches, uuid.NewString(), "go-build")
 	require.NoError(t, os.MkdirAll(goneProject, 0o750))
-	livingProject := filepath.Join(caches, projectID.String(), "go-build")
+	livingProject := filepath.Join(caches, projectID.String(), "go-mod")
 	require.NoError(t, os.MkdirAll(livingProject, 0o750))
 
 	pass(t, application)
@@ -445,7 +597,7 @@ func TestPushesAndRunsDuringAConsolidationLoseNothing(t *testing.T) {
 			}
 		}
 	})
-	<-first
+	testapplication.Receive(t, first, testapplication.AwaitDeadline, "first")
 	var commit string
 	for range 6 {
 		_, commit = pushedRun(t, application, "package during\n// "+uuid.NewString()+"\n")
@@ -484,7 +636,7 @@ func TestAPassReportsItsMeasures(t *testing.T) {
 	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
 	run, _ := pushedRun(t, application, "package measured\n")
 	endedAgo(t, application, run, 10*24*time.Hour)
-	cache := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "go-build")
+	cache := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "go-mod")
 	require.NoError(t, os.WriteFile(filepath.Join(cache, "entry"), []byte("cached"), 0o600))
 
 	fields := pass(t, application)
@@ -717,12 +869,12 @@ func TestAnAcceptThatNeverHealsCancelsTheRunAtItsDeadline(t *testing.T) {
 	t.Parallel()
 	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, scripted(&scriptedTrees{instant: true}, testapplication.ExecutionOptions{
-		AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second, KeepReserve: 100 * time.Millisecond, // the count keeps its 0.9 s
+		AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second, KeepReserve: 100 * time.Millisecond, // the accept's retries keep the window's 0.9 s
 	}))
 	projectID, seed := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	blockAccept(t, application, projectID, requested.ID, seed)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
@@ -1047,7 +1199,7 @@ func TestAMarkWhoseCommitIsStillInFlightIsSettledOnlyOnceItLanded(t *testing.T) 
 	commit := sync.OnceFunc(func() { close(record.commit) })
 	t.Cleanup(func() {
 		commit() // a failed assertion must not leave the transaction open under the database's teardown
-		<-record.committed
+		testapplication.Receive(t, record.committed, testapplication.AwaitDeadline, "record.committed")
 	})
 
 	// The client failed while the mark's transaction still holds its update: a plain read would
@@ -1059,7 +1211,7 @@ func TestAMarkWhoseCommitIsStillInFlightIsSettledOnlyOnceItLanded(t *testing.T) 
 	require.ErrorIs(t, err, model.ErrFilesPruning, "neither a verdict nor a final refusal while the commit is in flight")
 
 	commit()
-	<-record.committed
+	testapplication.Receive(t, record.committed, testapplication.AwaitDeadline, "record.committed")
 	settling := hookedHousekeeping(t, application, application.Execution.HousekeepingRecords)
 	require.NoError(t, settling.Pass(t.Context()), "the next pass settles it")
 	require.Empty(t, application.Execution.Logs.Pending())

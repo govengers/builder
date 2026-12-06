@@ -92,11 +92,11 @@ func TestTheGraceGivesTheRunsOfAnAgentThatDidNotComeBackAway(t *testing.T) {
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	again.Hello(hello)
 	early.work() // the agent came back: nothing is given away
-	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Run, func(model.Run) bool { return true }).State)
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).State)
 
 	require.NoError(t, again.Connection.Close())
 	awaitTimer(t, armed, isGrace).work()
-	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent)
 }
 
 // A verdict the agent kept through its fence, of a run the grace gave away meanwhile, lands
@@ -111,9 +111,9 @@ func TestAVerdictOfARunGivenAwayIsSettledAndChangesNothing(t *testing.T) {
 	agent, assign := assigned(t, application, key, hello)
 	require.NoError(t, agent.Connection.Close())
 	awaitTimer(t, armed, isGrace).work()
-	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent)
 
-	green := `{"run":"` + assign.Run.String() + `","fence":` + strconv.FormatInt(assign.Fence, 10) +
+	green := `{"assignment":"` + assign.Assignment.String() + `","fence":` + strconv.FormatInt(assign.Fence, 10) +
 		`,"outcome":{"verdict":"green","exitCode":0,"summary":""},"digest":"","logBytes":0,"stages":{}}`
 	back := hello
 	back.Holding = []json.RawMessage{json.RawMessage(green)}
@@ -121,13 +121,13 @@ func TestAVerdictOfARunGivenAwayIsSettledAndChangesNothing(t *testing.T) {
 	again.Hello(back)
 	var settled protocol.Settled
 	again.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: assign.Run, Fence: assign.Fence, State: "finished"}, settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: assign.Assignment, Fence: assign.Fence, State: "finished"}, settled)
 
 	exit := 0
-	again.Send(protocol.Finished{Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	again.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
 	again.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, assign.Run, settled.Run)
-	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	require.Equal(t, assign.Assignment, settled.Assignment)
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent)
 }
 
 // A run still running at its backstop is errored "the agent did not report", and its agent gets
@@ -140,10 +140,10 @@ func TestTheBackstopEndsARunItsAgentNeverReported(t *testing.T) {
 	agent, assign := assigned(t, application, key, testapplication.NewHello())
 
 	awaitTimer(t, armed, isBackstop).work()
-	endedWith(t, application, assign.Run, model.SummaryAgentDidNotReport)
+	endedWith(t, application, assign.Assignment, model.SummaryAgentDidNotReport)
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, assign.Run, settled.Run)
+	require.Equal(t, assign.Assignment, settled.Assignment)
 }
 
 // At a hello: an abandoned run is errored "lost the agent" and not delivered again (B85); a
@@ -163,21 +163,21 @@ func TestAHelloDecidesAboutAbandonedHeldAndForeignSessionRuns(t *testing.T) {
 	for range runs {
 		var assign protocol.Assign
 		agent.Read(protocol.TypeAssign, &assign)
-		fences[assign.Run] = assign.Fence
+		fences[assign.Assignment] = assign.Fence
 	}
 	abandoned, held, lost := runs[0], runs[1], runs[2]
 
 	sameSession := hello
-	sameSession.Abandoned = []protocol.RunFence{{Run: abandoned, Fence: fences[abandoned]}}
+	sameSession.Abandoned = []protocol.AssignmentFence{{Assignment: abandoned, Fence: fences[abandoned]}}
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	welcome := again.Hello(sameSession)
 	for _, delivered := range welcome.Assignments {
-		require.NotEqual(t, abandoned, delivered.Run, "an abandoned run is not delivered again")
+		require.NotEqual(t, abandoned, delivered.Assignment, "an abandoned run is not delivered again")
 	}
 	endedWith(t, application, abandoned, model.SummaryLostAgent)
 
 	restarted := testapplication.NewHello() // a new session
-	restarted.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + held.String() + `","fence":1,` +
+	restarted.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + held.String() + `","fence":1,` +
 		`"outcome":{"verdict":"green","exitCode":0,"summary":""},"digest":"","logBytes":0,"stages":{}}`)}
 	third := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	require.Empty(t, third.Hello(restarted).Assignments)
@@ -193,13 +193,13 @@ func TestAHeldRunTheRecordDoesNotKnowIsSettledAndReported(t *testing.T) {
 	_, key := application.IssueAgentKey(t, "agent-1")
 	unknown := uuid.New()
 	hello := testapplication.NewHello()
-	hello.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + unknown.String() + `","fence":3}`)}
+	hello.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + unknown.String() + `","fence":3}`)}
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	agent.Hello(hello)
 
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, unknown, settled.Run)
+	require.Equal(t, unknown, settled.Assignment)
 	application.Events.AwaitFields(t, map[string]string{"name": "agent.unknown_run", "run.id": unknown.String()})
 }
 
@@ -215,7 +215,7 @@ func TestARevokedAgentsRunsEndAtOnce(t *testing.T) {
 
 	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
 	require.NoError(t, err)
-	endedWith(t, application, assign.Run, model.SummaryAgentRevoked)
+	endedWith(t, application, assign.Assignment, model.SummaryAgentRevoked)
 }
 
 // A resume arms the grace of an agent without a connection again from the leader's acquisition
@@ -239,10 +239,10 @@ func TestAResumeArmsTheGraceOfAnAgentWithoutAConnection(t *testing.T) {
 	awaitTimer(t, armed, isGrace).work() // expires in the pause: given up only from the resume's grace
 	resumes <- struct{}{}
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
-	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Run, func(model.Run) bool { return true }).State)
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).State)
 
 	awaitTimer(t, armed, isGrace).work()
-	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent)
 }
 
 // The hello of a session an admin forgot records nothing it holds: its running run is errored
@@ -278,14 +278,14 @@ func TestAForgottenSessionsHelloStopsWhatItHolds(t *testing.T) {
 	require.NoError(t, err)
 
 	back := hello // the stopped agent wakes up, with an outcome of its run
-	back.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + assign.Run.String() + `","fence":1,` +
+	back.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + assign.Assignment.String() + `","fence":1,` +
 		`"outcome":{"verdict":"green","exitCode":0,"summary":""},"digest":"","logBytes":0,"stages":{}}`)}
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	require.Empty(t, again.Hello(back).Assignments)
-	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent)
 	var settled protocol.Settled
 	again.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, assign.Run, settled.Run)
+	require.Equal(t, assign.Assignment, settled.Assignment)
 }
 
 // A grace callback that fired before a hello, or before a newer grace was armed, acts on nothing:
@@ -307,10 +307,10 @@ func TestAStaleGraceCallbackActsOnNothing(t *testing.T) {
 	second := awaitTimer(t, armed, isGrace)
 	first.work()                       // again, after a newer grace was armed
 	time.Sleep(200 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
-	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Run, func(model.Run) bool { return true }).State)
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).State)
 
 	second.work()
-	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent)
 }
 
 // A revocation of an agent without a connection that no feed delivered (the server was paused) is
@@ -337,7 +337,7 @@ func TestARevocationMissedInAPauseEndsTheRunsAtTheResume(t *testing.T) {
 	resumes <- struct{}{}
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 
-	endedWith(t, application, assign.Run, model.SummaryAgentRevoked)
+	endedWith(t, application, assign.Assignment, model.SummaryAgentRevoked)
 }
 
 // A held run whose record went back to queued under a lower fence is told to stop and reported:
@@ -349,13 +349,13 @@ func TestAHeldRunTheRecordHasQueuedIsSettledAndReported(t *testing.T) {
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit) // queued, fence 0: no agent has a free slot
 	hello := testapplication.NewHello()
-	hello.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + run.String() + `","fence":1}`)}
+	hello.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + run.String() + `","fence":1}`)}
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	agent.Hello(hello)
 
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "queued"}, settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 1, State: "queued"}, settled)
 	application.Events.AwaitFields(t, map[string]string{"name": "agent.unknown_run", "run.id": run.String()})
 }
 
@@ -377,11 +377,11 @@ func TestAnAbandonedRunIsNotDeliveredAgainByAResume(t *testing.T) {
 	holder := connect(t, url)
 	locking, err := holder.Begin(t.Context())
 	require.NoError(t, err)
-	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Assignment)
 	require.NoError(t, err)
 
 	abandoning := hello
-	abandoning.Abandoned = []protocol.RunFence{{Run: assign.Run, Fence: assign.Fence}}
+	abandoning.Abandoned = []protocol.AssignmentFence{{Assignment: assign.Assignment, Fence: assign.Fence}}
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	require.Empty(t, again.Hello(abandoning).Assignments)
 	awaitLockWaiter(t, holder) // the end's write waits
@@ -391,10 +391,10 @@ func TestAnAbandonedRunIsNotDeliveredAgainByAResume(t *testing.T) {
 	resumes <- struct{}{}
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 
-	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent)
 	var settled protocol.Settled
 	again.Read(protocol.TypeSettled, &settled) // the first frame after the welcome: no assign came
-	require.Equal(t, assign.Run, settled.Run)
+	require.Equal(t, assign.Assignment, settled.Assignment)
 }
 
 // A grace write held back by a lock does not outlive a hello: the hello waits for the attempt in
@@ -416,7 +416,7 @@ func TestAGraceWriteInFlightDoesNotOutliveAHello(t *testing.T) {
 	holder := connect(t, application.Pool.Config().ConnString())
 	locking, err := holder.Begin(t.Context())
 	require.NoError(t, err)
-	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Assignment)
 	require.NoError(t, err)
 	ended := make(chan struct{})
 	go func() { defer close(ended); first.work() }() // its write waits for the row lock
@@ -431,10 +431,10 @@ func TestAGraceWriteInFlightDoesNotOutliveAHello(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the first grace's give-up went on")
 	}
-	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Run, func(model.Run) bool { return true }).State)
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).State)
 
 	second.work()
-	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent)
 }
 
 // A held run that ended is settled without a report: only its settled was lost (B86).
@@ -444,13 +444,13 @@ func TestAHeldRunThatEndedIsSettledWithoutAReport(t *testing.T) {
 	_, key := application.IssueAgentKey(t, "agent-1")
 	hello := testapplication.NewHello()
 	agent, assign := assigned(t, application, key, hello)
-	_, err := application.Runs.Cancel(asAdmin(t, application), assign.Run)
+	_, err := application.Runs.Cancel(asAdmin(t, application), assign.Assignment)
 	require.NoError(t, err)
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
 
 	holding := hello
-	holding.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + assign.Run.String() + `","fence":1}`)}
+	holding.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + assign.Assignment.String() + `","fence":1}`)}
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	again.Hello(holding)
 	again.Read(protocol.TypeSettled, &settled)
@@ -498,7 +498,7 @@ func TestAHelloThatWaitsForAGiveUpClosesWith1013(t *testing.T) {
 	locking, err := holder.Begin(t.Context())
 	require.NoError(t, err)
 	defer func() { _ = locking.Rollback(context.WithoutCancel(t.Context())) }()
-	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Assignment)
 	require.NoError(t, err)
 	go grace.work() // its attempt holds the agent's lock while its write waits
 	awaitLockWaiter(t, holder)
@@ -527,30 +527,30 @@ func TestAForgottenSessionIsReconciledOnce(t *testing.T) {
 	holder := connect(t, application.Pool.Config().ConnString())
 	locking, err := holder.Begin(t.Context())
 	require.NoError(t, err)
-	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Assignment)
 	require.NoError(t, err)
 
 	back := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	require.Empty(t, back.Hello(hello).Assignments) // the forgotten session; its give-up's first attempt waits for the lock, which goes within its bound
 	green := 0
-	back.Send(protocol.Finished{Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	back.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
 	back.Capacity(2, 2, 0)
 	queued := requestRef(t, application, assign.Commit)
 	time.Sleep(500 * time.Millisecond) //nolint:forbidigo // nothing is assigned or recorded is what the test shows
 	require.Equal(t, model.RunStateQueued, awaitRun(t, application, queued, func(model.Run) bool { return true }).State, "no assignment while pending")
 	require.NoError(t, locking.Rollback(t.Context()))
-	endedWith(t, application, assign.Run, model.SummaryLostAgent) // not the refused green
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent) // not the refused green
 
 	var next protocol.Assign
 	back.Read(protocol.TypeAssign, &next) // an ordinary session now
-	require.Equal(t, queued, next.Run)
+	require.Equal(t, queued, next.Assignment)
 	require.NoError(t, back.Connection.Close())
 	holding := hello
-	holding.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + next.Run.String() + `","fence":` + strconv.FormatInt(next.Fence, 10) + `}`)}
+	holding.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + next.Assignment.String() + `","fence":` + strconv.FormatInt(next.Fence, 10) + `}`)}
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	again.Hello(holding)
-	again.Send(protocol.Finished{Type: protocol.TypeFinished, Run: next.Run, Fence: next.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
-	recorded := awaitRun(t, application, next.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	again.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: next.Assignment, Fence: next.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	recorded := awaitRun(t, application, next.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, recorded.Verdict, "kept across the reconnect")
 }
 
@@ -583,7 +583,7 @@ func TestOverlappingForgottenHellosAndARepeatedForget(t *testing.T) {
 	holder := connect(t, application.Pool.Config().ConnString())
 	locking, err := holder.Begin(t.Context())
 	require.NoError(t, err)
-	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Run)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", assign.Assignment)
 	require.NoError(t, err)
 
 	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
@@ -591,13 +591,13 @@ func TestOverlappingForgottenHellosAndARepeatedForget(t *testing.T) {
 	second := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	second.Hello(hello) // the same session again, while the first is pending
 	require.NoError(t, locking.Rollback(t.Context()))
-	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent)
 
 	second.Capacity(2, 2, 0)
 	later := requestRef(t, application, assign.Commit)
 	var next protocol.Assign
 	second.Read(protocol.TypeAssign, &next) // an ordinary session after the reconciliation
-	require.Equal(t, later, next.Run)
+	require.Equal(t, later, next.Assignment)
 	forget(second)          // forgotten again, the same session
 	time.Sleep(time.Second) //nolint:forbidigo // a superseded reconciliation, if any, would clear now
 

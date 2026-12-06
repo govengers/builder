@@ -56,3 +56,28 @@ func TestReceiveAnswersAClosedChannelWithItsZeroValue(t *testing.T) {
 	close(numbers)
 	require.Zero(t, Receive(t, numbers, time.Second, "the close"))
 }
+
+func TestSendHandsTheValueToItsReader(t *testing.T) {
+	t.Parallel()
+	values := make(chan int)
+	go func() { Send(t, values, 7, time.Second, "the value") }()
+	require.Equal(t, 7, Receive(t, values, time.Second, "the value"))
+}
+
+func TestSendFailsOnceNobodyTookItWithinItsBound(t *testing.T) {
+	t.Parallel()
+	recorder := &failures{TB: t}
+	ended := make(chan struct{})
+	started := time.Now()
+	go func() {
+		defer close(ended)
+		Send(recorder, make(chan struct{}), struct{}{}, 50*time.Millisecond, "the resume")
+	}()
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Send waited past its bound")
+	}
+	require.Equal(t, "the resume: nobody took it within 50ms", recorder.failed)
+	require.GreaterOrEqual(t, time.Since(started), 50*time.Millisecond, "not before its bound")
+}

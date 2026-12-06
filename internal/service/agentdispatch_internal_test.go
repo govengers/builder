@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 	key, run := uuid.New(), uuid.New()
 	dispatch := &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{run: key},
-		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{}, endedMeanwhile: map[uuid.UUID]bool{},
+		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]protocol.ResultsReference{}, settling: map[uuid.UUID]assignment{}, endedMeanwhile: map[uuid.UUID]bool{},
 	}
 	agent := &dispatchedAgent{key: key, pending: 1}
 	drained := dispatch.drained
@@ -78,7 +79,7 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 	return &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
-		verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
+		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]protocol.ResultsReference{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
 		tracks:    map[uuid.UUID]*runTrack{},
 		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
@@ -114,8 +115,8 @@ func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
 	agent.open()
 
 	require.Len(t, connection.frames, 2)
-	require.Equal(t, first, connection.frames[0].(protocol.Settled).Run)
-	require.Equal(t, second, connection.frames[1].(protocol.Settled).Run)
+	require.Equal(t, first, connection.frames[0].(protocol.Settled).Assignment)
+	require.Equal(t, second, connection.frames[1].(protocol.Settled).Assignment)
 }
 
 // A report of an older connection of the agent never touches the pending verdict of its newer
@@ -128,7 +129,7 @@ func TestAnOlderConnectionsReportLeavesThePendingVerdict(t *testing.T) {
 	pending := &pendingVerdict{key: agent.key, generation: 2, wake: make(chan struct{}, 1), stop: make(chan struct{})}
 	dispatch.verdicts[verdictKey{run: run, agent: agent.key}] = pending
 
-	dispatch.report(agent.key, 1, protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: 1})
+	dispatch.report(agent.key, 1, protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: 1})
 
 	require.Same(t, pending, dispatch.verdicts[verdictKey{run: run, agent: agent.key}])
 	select {
@@ -161,7 +162,7 @@ func TestAnAssignmentWhoseEndCannotBeReadYetIsSettledLater(t *testing.T) {
 
 	require.Empty(t, dispatch.settleEnded(context.Background()))
 	require.Empty(t, dispatch.settling)
-	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "cancelled"}, connection.frames[0])
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 1, State: "cancelled"}, connection.frames[0])
 }
 
 // Failed settlements arm one retry, however many resumes failed, and none once the server stops.
@@ -315,4 +316,55 @@ func TestARunFoundEndedKeepsItsBoundFromItsEnd(t *testing.T) {
 	require.Contains(t, dispatch.copies, recent)
 	require.Len(t, delays, 1)
 	require.InDelta(t, (50 * time.Second).Seconds(), delays[0].Seconds(), 1)
+}
+
+// A held outcome that names unit results is not recorded from the hello: its finished comes again
+// with its results (B123); the run is the agent's still, so no welcome delivers it again.
+func TestAHeldOutcomeWithResultsWaitsForItsFinished(t *testing.T) {
+	t.Parallel()
+	session := uuid.New()
+	run := model.Run{ID: uuid.New(), AssignmentFence: 3, AgentSession: &session}
+	verdict := &model.AgentVerdict{Fence: 3, Outcome: model.Outcome{Verdict: model.VerdictGreen}}
+	actions := reconcileHello(model.AgentConnection{
+		Session: uuid.New(), Holding: []model.HeldRun{{Run: run.ID, Fence: 3, Verdict: verdict, ResultsFollow: true}},
+	}, []model.Run{run})
+	require.Empty(t, actions.verdicts)
+	require.Empty(t, actions.giveUps, "held by the agent: no restart's end")
+	require.True(t, actions.excluded[run.ID])
+}
+
+// A connection holds at most maximumPendingResults unitResults without their finished, then breaks
+// the protocol (1007); its end drops what it held, another connection's stays (B123).
+func TestPendingResultsAreBoundedPerConnectionAndGoWithIt(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	results := func(generation int64) error {
+		frame, _, err := protocol.NewUnitResults(uuid.New(), 1, json.RawMessage(`{}`))
+		require.NoError(t, err)
+		return dispatch.resultsArrived(agent.key, generation, frame)
+	}
+	for range maximumPendingResults {
+		require.NoError(t, results(1))
+	}
+	require.ErrorIs(t, results(1), protocol.ErrMalformed, "one past the bound")
+	require.NoError(t, results(2), "another connection's own bound")
+
+	dispatch.Disconnected(agent.key, 1)
+	require.Len(t, dispatch.pendingResults, 1, "the ended connection's results went, the other's stayed")
+}
+
+// A finished takes its pending results with it: a later finished of the same pair that names none
+// (a resend of a decided pair without units, or the next report) finds nothing left (B123).
+func TestAFinishedTakesItsPendingResults(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	assignment := uuid.New()
+	results, reference, err := protocol.NewUnitResults(assignment, 1, json.RawMessage(`{"units":1}`))
+	require.NoError(t, err)
+	require.NoError(t, dispatch.resultsArrived(agent.key, 1, results))
+	finished := protocol.Finished{Type: protocol.TypeFinished, Assignment: assignment, Fence: 1, UnitResults: &reference}
+	require.NoError(t, dispatch.resultsMatch(agent.key, 1, finished))
+	require.Empty(t, dispatch.pendingResults)
+	finished.UnitResults = nil
+	require.NoError(t, dispatch.resultsMatch(agent.key, 1, finished), "nothing pending is left to break the protocol")
 }

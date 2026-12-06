@@ -12,18 +12,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const countProjectsWithSecrets = `-- name: CountProjectsWithSecrets :one
-SELECT count(*) FROM projects WHERE origin_credential IS NOT NULL OR origin_webhook_secret IS NOT NULL
-`
-
-// How many projects hold a sealed origin secret, which only a server with SEAL_KEYS can open (B116).
-func (q *Queries) CountProjectsWithSecrets(ctx context.Context) (int64, error) {
-	row := q.db.QueryRow(ctx, countProjectsWithSecrets)
-	var count int64
-	err := row.Scan(&count)
-	return count, err
-}
-
 const deleteRecipes = `-- name: DeleteRecipes :exec
 DELETE FROM recipes WHERE project_id = $1
 `
@@ -286,6 +274,61 @@ func (q *Queries) ListRecipesByProjectIDs(ctx context.Context, projectIds []uuid
 			&i.TimeoutSeconds,
 			&i.Kind,
 			&i.Units,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSealedOriginSecrets = `-- name: ListSealedOriginSecrets :many
+SELECT DISTINCT ON (key_id) key_id::text AS key_id, id, origin_url, webhook::boolean AS webhook, former::boolean AS former, value::text AS value FROM (
+    SELECT split_part(origin_credential, '.', 2) AS key_id, id, origin_url, false AS webhook, false AS former, origin_credential AS value
+    FROM projects WHERE origin_credential IS NOT NULL
+    UNION ALL
+    SELECT split_part(origin_webhook_secret, '.', 2), id, origin_url, true, false, origin_webhook_secret
+    FROM projects WHERE origin_webhook_secret IS NOT NULL
+    UNION ALL
+    SELECT split_part(origin_webhook_secret_former, '.', 2), id, origin_url, true, true, origin_webhook_secret_former
+    FROM projects WHERE origin_webhook_secret_former IS NOT NULL AND origin_webhook_secret_former_until > now()
+) AS sealed
+ORDER BY key_id, former, id
+LIMIT $1
+`
+
+type ListSealedOriginSecretsRow struct {
+	KeyID     string
+	ID        uuid.UUID
+	OriginUrl *string
+	Webhook   bool
+	Former    bool
+	Value     string
+}
+
+// One sealed origin secret per key ID in use (B116), a former webhook secret only while it is
+// valid, and a current value before a former one of the same key: the start opens each, so a
+// SEAL_KEYS that lost a key a current value needs, or holds another key under its ID, refuses the
+// start; a key only former secrets name is degraded, not needed.
+func (q *Queries) ListSealedOriginSecrets(ctx context.Context, rowLimit int32) ([]ListSealedOriginSecretsRow, error) {
+	rows, err := q.db.Query(ctx, listSealedOriginSecrets, rowLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSealedOriginSecretsRow{}
+	for rows.Next() {
+		var i ListSealedOriginSecretsRow
+		if err := rows.Scan(
+			&i.KeyID,
+			&i.ID,
+			&i.OriginUrl,
+			&i.Webhook,
+			&i.Former,
+			&i.Value,
 		); err != nil {
 			return nil, err
 		}

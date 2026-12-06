@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/auth/seal"
 	"github.com/govengers/jobs"
 	jobsauth "github.com/govengers/jobs/authadapter"
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
@@ -152,6 +153,19 @@ type foundation struct {
 	events *Events
 }
 
+// SealKeys is the test server's SEAL_KEYS: one key, so the API seals and opens origin secrets as
+// a deployed server does (B110, B116).
+const SealKeys = "test:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+
+func newSecrets(t *testing.T) *service.OriginSecrets {
+	t.Helper()
+	keys, err := seal.ParseKeys(SealKeys)
+	require.NoError(t, err)
+	sealer, err := seal.New(&seal.Options{Keys: keys})
+	require.NoError(t, err)
+	return service.NewOriginSecrets(sealer)
+}
+
 // build wires and serves builder on the foundation; a leader leads it as the server's does.
 func build(t *testing.T, base foundation, options ExecutionOptions, changes ...Option) *Application {
 	t.Helper()
@@ -161,7 +175,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	var err error
 	application.Keys, err = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
-	application.Projects, err = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects})
+	application.Projects, err = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Secrets: newSecrets(t)})
 	require.NoError(t, err)
 	prepared := newRemote(t, options)
 	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
@@ -433,8 +447,10 @@ func (a *Application) IssueKey(t *testing.T, name string, role model.Role) (uuid
 }
 
 // NoonZone is a zone in whose day now lies near noon: a fixed offset of whole hours from UTC, so a
-// test that counts today's runs on the real clock meets no midnight within its few seconds.
+// test that counts today's runs on the real clock meets no midnight within its few seconds. The
+// e2e suite's noonZone (test/e2e/stages_test.go) does the same arithmetic for an IANA name. Its
+// name, "noon+5" for five hours east of UTC, is text only: no POSIX TZ string reads it.
 func NoonZone(now time.Time) *time.Location {
 	offset := 12 - now.UTC().Hour() // -11 to +12 hours
-	return time.FixedZone(fmt.Sprintf("UTC%+d", offset), offset*int(time.Hour/time.Second))
+	return time.FixedZone(fmt.Sprintf("noon%+d", offset), offset*int(time.Hour/time.Second))
 }
