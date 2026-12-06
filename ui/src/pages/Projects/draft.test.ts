@@ -85,6 +85,7 @@ test('a recipe with units is kept as stored: no command, its declaration unchang
   const units: RecipeUnits = { kind: 'go', packages: ['./...'], tags: ['integration'], flags: ['-race'], timeoutSeconds: 300 }
   const project = {
     id: '0192f0aa-0000-7000-8000-000000000001', name: 'shop', image: 'example.com/go:1', originUrl: null, defaultBranch: null, protectedBranches: [], warmRecipes: [],
+    originCredential: { set: false, setAt: null, clearedAt: null, reason: null }, originWebhookSecretRotatedAt: null,
     recipes: [{ name: 'units', command: null, units, timeoutSeconds: 1800, kind: 'check' as const }, { name: 'lint', command: ['just', 'lint'], timeoutSeconds: 600, kind: 'check' as const }],
     createdBy: '0192f0aa-0000-7000-8000-000000000002', updatedBy: '0192f0aa-0000-7000-8000-000000000002', createdAt: '2026-12-06T10:00:00Z', updatedAt: '2026-12-06T10:00:00Z',
   }
