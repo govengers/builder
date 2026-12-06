@@ -18,6 +18,9 @@ const maximumPushFieldBytes = 1024
 // maximumPushKeyBytes bounds a top-level key the scanner compares; a longer one is skipped.
 const maximumPushKeyBytes = 16
 
+// simpleEscapes are the characters a one-letter escape stands for.
+var simpleEscapes = map[byte]byte{'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
+
 // errPushSyntax is a body whose JSON the scanner cannot read, or a field over its bound.
 var errPushSyntax = errors.New("the delivery is no push the server reads")
 
@@ -146,8 +149,7 @@ func (s *pushScanner) escaped(value []byte) ([]byte, error) {
 	if err != nil {
 		return value, err
 	}
-	simple := map[byte]byte{'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
-	if replacement, found := simple[character]; found {
+	if replacement, found := simpleEscapes[character]; found {
 		return append(value, replacement), nil
 	}
 	if character != 'u' {

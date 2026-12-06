@@ -335,3 +335,18 @@ func TestTheWholeBodyIsSignedPastTheScannersEnd(t *testing.T) {
 		"bytes after the push's object are signed too")
 	require.Empty(t, harness.fetches.requested)
 }
+
+func TestAPushTheScannerCouldNotReadWholeAsksForNothing(t *testing.T) {
+	harness := newWebhookHarness(t, currentKey)
+	fields := `{"ref":"refs/heads/main","before":"` + strings.Repeat("a", 40) + `","after":"` + strings.Repeat("b", 40) + `","forced":true`
+
+	for name, body := range map[string]string{
+		"truncated after its fields":  fields + `,`,
+		"malformed after its fields":  fields + ` "commits":[]}`,
+		"a second ref over its bound": fields + `,"ref":"` + strings.Repeat("r", 2000) + `"}`,
+	} {
+		require.Equal(t, service.WebhookIgnored, harness.receive(t, gitHub(harness.secret, body), "mirrored", body), name)
+	}
+	require.Empty(t, harness.fetches.requested, "no fetch")
+	require.Empty(t, harness.withdrawn.branches, "no withdrawal of the protected branch")
+}

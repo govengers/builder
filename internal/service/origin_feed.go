@@ -120,7 +120,8 @@ func (s *OriginService) compareChanges(ctx context.Context, changes *projectChan
 		}
 	}
 	if len(unread) > 0 {
-		time.AfterFunc(s.ladder[0], func() { changes.retry(unread) })
+		retry := time.AfterFunc(s.ladder[0], func() { changes.retry(unread) })
+		context.AfterFunc(ctx, func() { retry.Stop() }) // the leading period's end stops it
 	}
 	if listed {
 		s.targetsLoaded()
