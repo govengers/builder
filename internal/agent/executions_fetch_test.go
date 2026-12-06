@@ -121,6 +121,25 @@ func TestTheCheckoutUnpinsOnceItSucceeded(t *testing.T) {
 	}
 }
 
+// A run's pin is unpinned once: after a successful checkout, its release queues no second unpin;
+// a run released without a successful checkout is unpinned at its release (B92).
+func TestARunsPinIsUnpinnedOnce(t *testing.T) {
+	t.Parallel()
+	objects := &objectsFailing{}
+	unpins := agent.NewUnpinner(objects, nil)
+	running(t, unpins.Run)
+	checkedOut, failed, project := uuid.New(), uuid.New(), uuid.New()
+	checkout := agent.UnpinningCheckout(unpins, func(context.Context, execute.Assignment, string) error { return nil })
+	require.NoError(t, checkout(t.Context(), execute.Assignment{Run: checkedOut, Project: project}, t.TempDir()))
+	require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{checkedOut.String()}) }, 5*time.Second, 10*time.Millisecond)
+
+	unpins.QueueReleased(project, checkedOut.String()) // its release, once the first unpin is done
+	unpins.QueueReleased(project, failed.String())
+
+	require.Eventually(t, func() bool { return slices.Contains(objects.unpins(), failed.String()) }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, []string{checkedOut.String(), failed.String()}, objects.unpins(), "the checked-out run's release queued nothing")
+}
+
 // A fetch cut by a collection's window names the maintenance and never the host's paths (B117).
 func TestAFetchsSummaryNamesNoPath(t *testing.T) {
 	t.Parallel()

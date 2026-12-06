@@ -191,6 +191,23 @@ func TestTheTimeOfAnEntryComesFromItsObjectID(t *testing.T) {
 	}
 }
 
+// A file changed behind the writer is a mismatch with the very tree the workspace's .git holds:
+// the index's tree differs from it and git finds the difference (the check a real mismatch meets).
+func TestAFileChangedBehindTheWriterIsAMismatch(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, "sha1")
+	commit := source.commit(map[string]string{"a.txt": "a\n", "b.txt": "b\n"}, "")
+	tree := source.git("rev-parse", commit+"^{tree}")
+	directory := filepath.Join(t.TempDir(), "workspace")
+	require.NoError(t, newWorkspaces(t).Prepare(t.Context(), workspace.Preparation{Source: source.gitDirectory(), Directory: directory, Tree: tree, Commit: commit}))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "a.txt"), []byte("changed\n"), 0o644)) //nolint:gosec // G306: as the writer writes it
+
+	err := workspace.ProveEqual(t.Context(), newWorkspaces(t), directory, tree, []string{"a.txt"})
+
+	require.ErrorIs(t, err, workspace.ErrMismatch)
+}
+
+// A tree the workspace's .git does not hold is a mismatch before any comparison.
 func TestAWorkspaceThatDiffersFromItsIndexIsAMismatch(t *testing.T) {
 	t.Parallel()
 	source := newSource(t, "sha1")

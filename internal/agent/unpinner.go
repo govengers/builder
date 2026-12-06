@@ -16,7 +16,8 @@ import (
 const unpinBound = 2 * time.Minute
 
 // Unpinner removes the pins of runs' objects in the background, in order, each once: no run waits
-// for an unpin, neither its launch nor its slot (B92). A pin it could not remove (its bound ended,
+// for an unpin, neither its launch nor its slot (B92). A run's pin is queued once: after its
+// checkout succeeded (QueueCheckedOut), else at its release (QueueReleased). A pin it could not remove (its bound ended,
 // the agent stopped) stays until the next start's sweep (UnpinStale); a pin held a little longer
 // only keeps its objects from a prune.
 type Unpinner struct {
@@ -26,7 +27,10 @@ type Unpinner struct {
 	mutex   sync.Mutex
 	queued  []pinOf
 	pending map[pinOf]bool
-	wake    chan struct{}
+	// checkedOut are the pins a successful checkout queued, which their run's release then does
+	// not queue again; as many as runs execute at once, each gone at its release.
+	checkedOut map[pinOf]bool
+	wake       chan struct{}
 }
 
 // pinOf is one pin of one project's store.
@@ -37,14 +41,34 @@ type pinOf struct {
 
 // NewUnpinner removes pins of objects; emitter, optional, says each unpin that failed.
 func NewUnpinner(objects hostshare.Objects, emitter wideevent.Emitter) *Unpinner {
-	return &Unpinner{objects: objects, emitter: emitter, pending: map[pinOf]bool{}, wake: make(chan struct{}, 1)}
+	return &Unpinner{objects: objects, emitter: emitter, pending: map[pinOf]bool{}, checkedOut: map[pinOf]bool{}, wake: make(chan struct{}, 1)}
 }
 
-// Queue asks for the pin's removal and returns at once; a pin already queued is queued once.
-func (u *Unpinner) Queue(project uuid.UUID, pin string) {
+// QueueCheckedOut asks for the removal of the pin of a run whose checkout succeeded, the workspace
+// holding its tree, and returns at once; the run's release then queues it no more.
+func (u *Unpinner) QueueCheckedOut(project uuid.UUID, pin string) {
 	u.mutex.Lock()
 	defer u.mutex.Unlock()
 	key := pinOf{project: project, pin: pin}
+	u.checkedOut[key] = true
+	u.queue(key)
+}
+
+// QueueReleased asks for the removal of a released run's pin and returns at once, unless its
+// checkout queued it already: what a failed fetch or a failed checkout left pinned.
+func (u *Unpinner) QueueReleased(project uuid.UUID, pin string) {
+	u.mutex.Lock()
+	defer u.mutex.Unlock()
+	key := pinOf{project: project, pin: pin}
+	if u.checkedOut[key] {
+		delete(u.checkedOut, key)
+		return
+	}
+	u.queue(key)
+}
+
+// queue queues the pin's removal under the mutex; a pin already queued is queued once.
+func (u *Unpinner) queue(key pinOf) {
 	if u.pending[key] {
 		return
 	}
