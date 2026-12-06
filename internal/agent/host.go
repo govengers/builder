@@ -288,7 +288,7 @@ func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) 
 			closed = connection.Stop(bounded)
 		}
 		we.String("agent.close", closed)
-		if closed == socket.StopTimedOut {
+		if closed == socket.StopTimedOut || closed == socket.StopEnded {
 			we.Bool("degraded", true) // the leader may lack what it had not read: the next start sends a kept outcome's log again
 		}
 		we.Success()
