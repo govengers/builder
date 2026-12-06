@@ -24,3 +24,16 @@ func TestTheHousekeepingSettingsAreCheckedAtTheStart(t *testing.T) {
 		require.Error(t, broken.validate(), name)
 	}
 }
+
+// Housekeeping sweeps the living projects' caches only when the server's own executor uses them;
+// with agents they are the agents' (B70, B90).
+func TestHousekeepingSweepsTheCachesOnlyWhenTheServerExecutes(t *testing.T) {
+	t.Parallel()
+	settings := housekeepingConfiguration{retentionDays: 30, at: "03:30"}
+	server := housekeepingSettings(executionConfiguration{executionMode: executionServer, dataDirectory: "/data"}, settings)
+	require.True(t, server.ServerExecutes, "EXECUTION=server")
+	require.Equal(t, "/data", server.DataDirectory)
+	require.Equal(t, 30*24*time.Hour, server.Retention)
+	agent := housekeepingSettings(executionConfiguration{executionMode: executionAgent, dataDirectory: "/data"}, settings)
+	require.False(t, agent.ServerExecutes, "EXECUTION=agent: the agents' caches")
+}
