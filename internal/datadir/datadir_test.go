@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/google/uuid"
@@ -85,4 +86,23 @@ func TestASecondProcessWaitsForTheLock(t *testing.T) {
 	_, err = datadir.Lock(stopping, directory, "lock", func(string) {})
 	require.ErrorIs(t, err, context.Canceled, "a wait stopped by its context ends the call")
 	require.NoError(t, held.Close()) // the stopped wait's flock gets the lock and ends with the process
+}
+
+// Unlock releases the lock at once though another descriptor of the file is still open, as a
+// child forked before its exec holds one: a standby then takes the lock.
+func TestUnlockReleasesTheLockThoughACopyOfItsDescriptorIsOpen(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	lock, err := datadir.Lock(t.Context(), directory, "lock", func(string) {})
+	require.NoError(t, err)
+	copied, err := syscall.Dup(int(lock.Fd())) // a forked child's copy, before its exec closes it
+	require.NoError(t, err)
+	defer func() { require.NoError(t, syscall.Close(copied)) }()
+
+	require.NoError(t, datadir.Unlock(lock))
+
+	standby, err := os.OpenFile(filepath.Join(directory, "lock"), os.O_RDWR, 0) //nolint:gosec // G304: the test's own directory
+	require.NoError(t, err)
+	defer func() { require.NoError(t, standby.Close()) }()
+	require.NoError(t, syscall.Flock(int(standby.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), "the lock is free for a standby")
 }
