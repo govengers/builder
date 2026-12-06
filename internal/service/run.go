@@ -15,6 +15,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/secret"
@@ -600,18 +601,36 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 // manifest recorded (B83): one guarded move.
 func (s *RunService) Assign(ctx context.Context, id uuid.UUID, take AgentTake) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "assignRun", func(current model.Run) (model.Run, error) {
-		assigned, err := current.Assigned(take.Agent, take.Session, take.Taken, take.Digest(current.ProjectID, current.Image))
+		commit, err := workspaceCommit(current)
+		if err != nil {
+			return model.Run{}, err
+		}
+		assigned, err := current.Assigned(model.Take{
+			Agent: take.Agent, Session: take.Session, Taken: take.Taken, ImageDigest: take.Digest(current.ProjectID, current.Image),
+			WorkspaceCommit: commit, ExecutionPolicy: take.Policy,
+		})
 		assigned.ServerVersion = s.version
 		return assigned, err
 	})
 }
 
 // AgentTake is a queued run's assignment to an agent (B83): the agent's key and the session of its
-// current connection, when its slot was taken, and the digest the run's manifest binds its image to.
+// current connection, when its slot was taken, the digest the run's manifest binds its image to,
+// and the agent's execution policy (B74).
 type AgentTake struct {
 	Agent, Session uuid.UUID
 	Taken          time.Time
 	Digest         DigestOf
+	Policy         string
+}
+
+// workspaceCommit is the commit a run's workspace sits at (B67, B74): P(T) of a pushed snapshot's
+// tree, computed without git, else the ref's commit.
+func workspaceCommit(run model.Run) (string, error) {
+	if !run.Pushed {
+		return run.Commit, nil
+	}
+	return git.BaseCommitID(run.Tree)
 }
 
 // DigestOf answers the digest a run's manifest binds a project's image reference to (B83, B91),

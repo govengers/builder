@@ -119,6 +119,9 @@ type Limits struct {
 	CPUs      float64 `json:"cpus"`
 	Memory    int64   `json:"memory"`
 	Processes int     `json:"processes"`
+	// Tmpfs is the bytes of every sandbox's tmpfs at /tmp, 0 for none (B90): part of the agent's
+	// runs' execution policy (B74, B83).
+	Tmpfs int64 `json:"tmpfs"`
 }
 
 // Capacity is an agent's slots: Runs in all, Free of them free (B84).
@@ -214,8 +217,8 @@ func (h *Hello) validate() error {
 		return errors.New("no session")
 	case h.Version == "" || len(h.Version) > maximumVersionLength || !utf8.ValidString(h.Version) || strings.IndexFunc(h.Version, unicode.IsControl) >= 0:
 		return errors.New("version: 1 to 100 bytes of UTF-8 without control characters")
-	case h.Limits.CPUs <= 0 || h.Limits.Memory <= 0 || h.Limits.Processes <= 0:
-		return errors.New("limits: cpus, memory and processes above 0")
+	case h.Limits.CPUs <= 0 || h.Limits.Memory <= 0 || h.Limits.Processes <= 0 || h.Limits.Tmpfs < 0:
+		return errors.New("limits: cpus, memory and processes above 0, tmpfs not below 0")
 	case h.Capacity.Runs < 0:
 		return errors.New("capacity.runs below 0")
 	case h.Capacity.Free != 0:
