@@ -186,3 +186,24 @@ func TestARemovalCallsMovedOnceTheEntryIsInTheTrash(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, moved)
 }
+
+// A claimed cache's claim ends once the directory is in the trash, before the trash is emptied of
+// it: a run waiting for the cache makes a fresh one while gigabytes are deleted (B70).
+func TestAClaimedCachesClaimEndsAtItsMove(t *testing.T) {
+	t.Parallel()
+	caches := newImageCaches(t)
+	information, err := os.Lstat(caches.old)
+	require.NoError(t, err)
+	removing := passRemover(t, caches.data, nil)
+	ended := 0
+	report := newPassReport()
+	caches.housekeeping.discardClaimed(t.Context(), removing, report, func() {
+		ended++
+		require.NoDirExists(t, caches.old, "moved away")
+		pending, err := filepath.Glob(filepath.Join(caches.data, trashDirectory, "pending-*"))
+		require.NoError(t, err)
+		require.Len(t, pending, 1, "still in the trash: the claim ends before the trash is emptied")
+	}, projectCache{project: caches.run.ProjectID, name: imageCachesDirectory + "/" + filepath.Base(caches.old), information: information})
+	require.Equal(t, 1, ended, "the claim ends once")
+	require.Len(t, report.cacheRemovals, 1)
+}

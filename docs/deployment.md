@@ -162,7 +162,7 @@ and its refs, the directories under `runs/` that no run owns, the workspaces end
 projects that no longer exist, and of living projects the caches of images they left: an image's `go-build` and
 `golangci-lint` go 2 days after their last use, never while a run uses them, and never the project's newest (the
 image a run used last); the project-level `go-build` and `golangci-lint` of a server before the split per image
-go at the first pass (design B70). With `EXECUTION=agent`, a living project's caches are the agents' (they mount `cache/<project id>/<name>` for every cache, design B90) and housekeeping leaves them alone. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
+go at the first pass (design B70). With `EXECUTION=agent`, a living project's caches are the agents' (they mount `cache/<project id>/<name>` for every cache, design B90) and housekeeping leaves them alone. After a switch from `EXECUTION=server` to `EXECUTION=agent`, the server's own `cache/<project id>/images/` stays until an operator removes it by hand. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
 its commit until its own files go. The run's record stays and says it with `filesPrunedAt`; `builder log` of such a
 run says the log was pruned and exits 4. An admin starts a pass with `builder api run-housekeeping`; a worker takes it
 within a minute. One pass runs at most 30 minutes and marks at most 10 000 runs; the next pass continues. Every push

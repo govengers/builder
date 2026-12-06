@@ -339,13 +339,22 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	housekeeping, err := service.NewHousekeepingService(&service.HousekeepingServiceOptions{
-		Record: businessServices.housekeepingRecords, Remote: remote, Sandboxes: sandboxes, ExecutionService: executions, Logs: logs, Reconciled: dispatcher.AwaitReconciled,
-		DataDirectory: values.dataDirectory, Retention: options.Housekeeping.retention(), Room: reached.room,
-		Registerer: options.Metrics, Namespace: server.Namespace, ServerExecutes: values.executionMode == executionServer,
-	})
+	housekeepingOptions := housekeepingSettings(values, options.Housekeeping)
+	housekeepingOptions.Record, housekeepingOptions.Remote, housekeepingOptions.Sandboxes = businessServices.housekeepingRecords, remote, sandboxes
+	housekeepingOptions.ExecutionService, housekeepingOptions.Logs, housekeepingOptions.Reconciled = executions, logs, dispatcher.AwaitReconciled
+	housekeepingOptions.Room, housekeepingOptions.Registerer, housekeepingOptions.Namespace = reached.room, options.Metrics, server.Namespace
+	housekeeping, err := service.NewHousekeepingService(&housekeepingOptions)
 	if err != nil {
 		return nil, err
 	}
 	return &execution{git: gitController, logs: logController, dispatcher: dispatcher, housekeeping: housekeeping}, nil
+}
+
+// housekeepingSettings are the housekeeping options the settings decide: the data directory, the
+// retention, and whether the server's own executor uses the living projects' caches
+// (EXECUTION=server); with agents they are the agents' (B70, B90).
+func housekeepingSettings(values executionConfiguration, housekeeping housekeepingConfiguration) service.HousekeepingServiceOptions {
+	return service.HousekeepingServiceOptions{
+		DataDirectory: values.dataDirectory, Retention: housekeeping.retention(), ServerExecutes: values.executionMode == executionServer,
+	}
 }
