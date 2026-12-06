@@ -368,12 +368,15 @@ func TestTheCLIGetsItsRunThoughTheTransportResentItWhileItRan(t *testing.T) {
 }
 
 // requestThrough requests a run through the proxy as the CLI does, on a connection an earlier
-// request opened, as after the CLI's own earlier attempts.
+// request opened, as after the CLI's own earlier attempts. One connection per host at most: the
+// request waits for the earlier one's to be idle again instead of racing it with a new one, so
+// it always reuses it.
 // It answers besides how to ask again under the same request id, as the CLI does once when its
 // push is refused for its token.
 func requestThrough(ctx context.Context, proxy *losingProxy) (cli.RequestedRun, func() (cli.RequestedRun, error), error) {
 	apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{
 		ServerURL: proxy.server.URL, APIKey: testapplication.AdminKey, RetryWait: func(int) time.Duration { return time.Millisecond },
+		Transport: &http.Transport{MaxConnsPerHost: 1},
 	})
 	if err != nil {
 		return cli.RequestedRun{}, nil, err

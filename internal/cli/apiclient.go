@@ -36,6 +36,8 @@ type APIClientOptions struct {
 	// RetryWait replaces the waits between the attempts of a run's request (tests); nil waits
 	// requestRetryWait.
 	RetryWait func(attempt int) time.Duration
+	// Transport replaces Go's default transport (tests); nil takes the default.
+	Transport http.RoundTripper
 }
 
 // defaultRequestTimeout bounds a request of the API when the options name none.
@@ -63,7 +65,7 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 		APIKey:  options.APIKey,
 		// The generated client's RequestTimeout bounds its socket only; the REST calls need a
 		// client of their own whose timeout covers the answer's body.
-		HTTP:           &http.Client{Timeout: timeout},
+		HTTP:           &http.Client{Timeout: timeout, Transport: options.Transport},
 		RequestTimeout: timeout,
 	})
 	if err != nil {
