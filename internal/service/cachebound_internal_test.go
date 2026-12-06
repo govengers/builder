@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/builder/internal/model"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,7 +32,7 @@ func newBoundedCaches(t *testing.T, blocks int64) boundedCaches {
 	project := uuid.Must(uuid.NewV7())
 	now := time.Now().Truncate(time.Hour).Add(30 * time.Minute)
 	caches := boundedCaches{
-		images: filepath.Join(data, cachesDirectory, project.String(), imageCachesDirectory), executions: executions,
+		images: filepath.Join(data, cachesDirectory, project.String(), model.ImageCachesDirName), executions: executions,
 		project: project, now: now,
 	}
 	caches.block = caches.blockOf(t)

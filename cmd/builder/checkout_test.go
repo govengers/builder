@@ -93,7 +93,7 @@ func TestARunBeforeTheWorkspaceBoundsEndsErroredAtItsCheckout(t *testing.T) {
 	require.NoError(t, err)
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objectsAtHand{}, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
 	execution := executions.Execute(t.Context(), protocol.Assign{
-		Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Command: []string{"true"}, Timeout: 60,
+		Type: protocol.TypeAssign, Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Command: []string{"true"}, Timeout: 60,
 	}, func(time.Time) {})
 	require.Equal(t, "errored", execution.Outcome.Verdict)
 	require.Equal(t, "the sandbox could not be prepared: the leader named no workspace bounds; upgrade the server before its agents", execution.Outcome.Summary)
@@ -168,7 +168,7 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 		Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objects, Unpins: unpins,
 		Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1",
 	}).Execute(t.Context(), protocol.Assign{
-		Type: protocol.TypeAssign, Run: run, Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1",
+		Type: protocol.TypeAssign, Assignment: run, Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1",
 		Command: []string{"true"}, Timeout: 60,
 	}, func(time.Time) {})
 
@@ -177,10 +177,12 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 	var stages map[string]int64
 	require.NoError(t, json.Unmarshal(execution.Stages, &stages))
 	require.Contains(t, stages, "fetch")
+	pins := "refs/pins/" + run.String() + "-1/" // the pair's pin (B92)
+	require.NotEmpty(t, git(t, objects.GitDirectory(project), "", "for-each-ref", pins), "the fetch pinned the pair")
 	_, err = execution.Release(t.Context())
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		return git(t, objects.GitDirectory(project), "", "for-each-ref", "refs/pins/"+run.String()+"/") == ""
+		return git(t, objects.GitDirectory(project), "", "for-each-ref", pins) == ""
 	}, 10*time.Second, 20*time.Millisecond, "the release had the background unpin a run whose checkout failed")
 	require.Equal(t, "the tree's file", git(t, objects.GitDirectory(project), "", "cat-file", "blob", blob), "the objects stay until a prune")
 }
@@ -225,7 +227,7 @@ func executedUntilItsCheckout(shutdown context.Context, t *testing.T, runtime ex
 	})
 	require.NoError(t, err)
 	return agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtime, Objects: objectsAtHand{}, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"}).Execute(
-		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
+		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
 		func(time.Time) {})
 }
 
@@ -297,7 +299,7 @@ func TestAVerdictDoesNotWaitForItsUnpin(t *testing.T) {
 	execution := agent.ExecutionsOf(agent.ExecutionsOptions{
 		Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objects, Unpins: unpins,
 		Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1",
-	}).Execute(t.Context(), protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
+	}).Execute(t.Context(), protocol.Assign{Type: protocol.TypeAssign, Assignment: run, Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
 		func(time.Time) {})
 	require.Less(t, time.Since(began), time.Minute, "the verdict came without the unpin, which never ends by itself")
 	require.Equal(t, summaryRefused, execution.Outcome.Summary)
@@ -307,7 +309,7 @@ func TestAVerdictDoesNotWaitForItsUnpin(t *testing.T) {
 	require.Less(t, time.Since(began), time.Minute, "the release frees the slot without the unpin, which never ends by itself")
 	select {
 	case pin := <-objects.asked:
-		require.Equal(t, run.String(), pin, "the release had the background unpin the run")
+		require.Equal(t, run.String()+"-1", pin, "the release had the background unpin the pair")
 	case <-time.After(5 * time.Second):
 		t.Fatal("no unpin came after the release")
 	}
@@ -346,7 +348,7 @@ func TestAFetchWaitsOutACollectionsWindow(t *testing.T) {
 	})
 	require.NoError(t, err)
 	execution := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"}).Execute(
-		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1", Timeout: 60},
+		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Assignment: uuid.New(), Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1", Timeout: 60},
 		func(time.Time) {})
 	require.Equal(t, summaryRefused, execution.Outcome.Summary, "fetched after the window, on to the checkout")
 	_, err = execution.Release(t.Context())

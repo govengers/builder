@@ -100,16 +100,19 @@ type Options struct {
 
 // Socket is the agent's connection to the leading server, dialled again after every loss.
 type Socket struct {
-	url        string
-	header     http.Header
-	hello      func() protocol.Hello
-	welcomed   func(welcome protocol.Welcome)
-	frame      func(frameType string, data []byte) error
-	delivering func()
-	holding    func() bool
-	emitter    wideevent.Emitter
-	rhythm     Rhythm
-	fence      *fenceClock
+	// versionSaid is when a refusal for another protocol version was last said; only Run's
+	// goroutine reads and writes it.
+	versionSaid time.Time
+	url         string
+	header      http.Header
+	hello       func() protocol.Hello
+	welcomed    func(welcome protocol.Welcome)
+	frame       func(frameType string, data []byte) error
+	delivering  func()
+	holding     func() bool
+	emitter     wideevent.Emitter
+	rhythm      Rhythm
+	fence       *fenceClock
 
 	reconnects prometheus.Counter
 
@@ -252,8 +255,9 @@ func (s *Socket) Run(ctx context.Context) error {
 }
 
 // healable says whether a leader's return can heal a loss that ended with code: not a refused key
-// (4401) or another version (4409), which wait for an admin, nor another connection of the key
-// that replaced this one (4000), whatever the agent holds.
+// (4401), which waits for an admin, nor another version (4409), which waits for an upgrade, nor
+// another connection of the key that replaced this one (4000), whatever the agent holds. Each is
+// dialled again at the backoff, without the holding cap.
 func healable(code int) bool {
 	return code != protocol.CloseUnauthorized && code != protocol.CloseVersion && code != protocol.CloseReplaced
 }
@@ -291,7 +295,6 @@ type ending struct {
 // deadline, WelcomeTimeout from its start, through the handshake, the hello and the welcome (B82).
 func (s *Socket) connect(ctx context.Context) ending {
 	we := wideevent.Begin(s.emitter, "agent.connection")
-	defer we.Emit()
 	ended := s.dialAndServe(ctx, we)
 	var closed *websocket.CloseError
 	if errors.As(ended.err, &closed) {
@@ -308,7 +311,27 @@ func (s *Socket) connect(ctx context.Context) ending {
 	default:
 		we.Failure(ended.err)
 	}
+	if s.sayRefusal(ended.code, time.Now()) {
+		we.Emit()
+	}
 	return ended
+}
+
+// versionSayInterval is how often a refusal for another protocol version is said: the agent dials
+// on at its backoff's cap, as a server's upgrade heals it (B130), but one line a minute tells it.
+const versionSayInterval = time.Minute
+
+// sayRefusal says whether a connection that ended with code goes on a wide event: every one but a
+// refusal for another version, which only once per versionSayInterval.
+func (s *Socket) sayRefusal(code int, now time.Time) bool {
+	if code != protocol.CloseVersion {
+		return true
+	}
+	if !s.versionSaid.IsZero() && now.Sub(s.versionSaid) < versionSayInterval {
+		return false
+	}
+	s.versionSaid = now
+	return true
 }
 
 // dialAndServe is connect's work.
@@ -372,6 +395,17 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	return ending{welcomed: true, err: err}
 }
 
+// refuseAnotherVersion closes a connection whose server chose another subprotocol with 4409, before
+// the hello, as the leader refuses an agent of another version (B130); the error carries the code.
+func refuseAnotherVersion(conn *websocket.Conn, deadline time.Time) error {
+	if conn.Subprotocol() == protocol.Subprotocol {
+		return nil
+	}
+	refusal := &websocket.CloseError{Code: protocol.CloseVersion, Text: "the agent speaks " + protocol.Subprotocol}
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(refusal.Code, refusal.Text), deadline)
+	return fmt.Errorf("the server speaks %q: %w", conn.Subprotocol(), refusal)
+}
+
 // listen installs the connection's ping and pong handlers before its greeting. Before the welcome
 // a pong is written by the dial's deadline and nothing counts for the self-fence's clock (the
 // server has not shown that it leads, B85); from the welcome on every frame feeds it and keeps the
@@ -406,8 +440,12 @@ func (s *Socket) alive(current *connection) error {
 	return nil
 }
 
-// greet sends the hello and reads the welcome by deadline, the dial's.
+// greet sends the hello and reads the welcome by deadline, the dial's; a server of another version
+// gets no hello.
 func (s *Socket) greet(current *connection, deadline time.Time) (*protocol.Welcome, error) {
+	if err := refuseAnotherVersion(current.conn, deadline); err != nil {
+		return nil, err
+	}
 	if err := current.writeBy(s.hello(), deadline); err != nil {
 		return nil, s.closeCause(current, deadline, noWelcomeIfLate(fmt.Errorf("hello: %w", err)))
 	}

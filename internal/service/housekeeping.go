@@ -650,7 +650,7 @@ func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing rem
 			report.discardCache(ctx, removing, projectCache{project: project, name: cache.Name, information: information, unused: s.now().Sub(information.ModTime())})
 		}
 	}
-	images, _, err := removing.openDirectory(projectCaches, imageCachesDirectory, false)
+	images, _, err := removing.openDirectory(projectCaches, model.ImageCachesDirName, false)
 	if err != nil {
 		return ignoreMissing(err)
 	}
@@ -673,7 +673,7 @@ func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing rem
 			continue
 		}
 		s.discardClaimed(ctx, removing, report, removed, projectCache{
-			project: project, name: imageCachesDirectory + "/" + name, information: information, unused: s.now().Sub(information.ModTime()),
+			project: project, name: model.ImageCachesDirName + "/" + name, information: information, unused: s.now().Sub(information.ModTime()),
 		})
 	}
 	// What is left is bounded: the oldest entries go while the project holds more than its bound.
