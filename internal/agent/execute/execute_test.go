@@ -49,6 +49,7 @@ type fakeRuntime struct {
 	state   engine.ContainerState
 
 	image    string                                // the assignment's image reference, reference if empty
+	digests  map[string]string                     // an image reference's id, imageID for any other
 	job      protocol.Job                          // the job frame the runner received
 	shapeJob func(*execute.Assignment)             // shapes the assignment before it executes, if set
 	run      uuid.UUID                             // the assignment's run
@@ -79,6 +80,9 @@ func (r *fakeRuntime) Digest(_ context.Context, image string) (string, error) {
 	r.lookups = append(r.lookups, image)
 	if image == missingImage {
 		return "", model.ErrImageMissing
+	}
+	if digest, found := r.digests[image]; found {
+		return digest, nil
 	}
 	return imageID, nil
 }
@@ -1182,5 +1186,67 @@ func TestTheJobsDirectoryAndEnvironmentAreTheJobFramesAlone(t *testing.T) {
 	require.Equal(t, "internal/service", runtime.job.Directory)
 	for _, variable := range runtime.specs[0].Env {
 		require.NotRegexp(t, `^GO(ENV|TOOLCHAIN|FLAGS|WORK)=`, variable, "the container's environment is B90's fixed one")
+	}
+}
+
+// A sandbox's caches of what its image's tools made are the image's (B70, B90): an image switch on
+// the agent starts with fresh ones, the same image keeps its own across runs, and the downloads
+// stay the project's whatever the image.
+func TestTheCachesOfAnImageAreItsOwn(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{
+		t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: greenScript,
+		digests: map[string]string{"golang:old": "sha256:" + strings.Repeat("a", 64), "golang:new": "sha256:" + strings.Repeat("b", 64)},
+	}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		Logs: logsOf(t, data), Checkout: runtime.checkout, Shutdown: t.Context(),
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	project := uuid.New()
+	mounts := func(image string) map[string]string {
+		result := executor.Execute(t.Context(), execute.Assignment{
+			Run: uuid.New(), Fence: 1, Project: project, Sandbox: uuid.New(), Image: image, Command: []string{"true"},
+			Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+		})
+		require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+		require.NoError(t, result.Release(t.Context()))
+		runtime.mutex.Lock()
+		defer runtime.mutex.Unlock()
+		sources := map[string]string{}
+		for _, mount := range runtime.specs[len(runtime.specs)-1].Mounts {
+			if strings.HasPrefix(mount.Target, "/cache/") {
+				sources[mount.Target] = mount.Source
+			}
+		}
+		return sources
+	}
+
+	old := mounts("golang:old")
+	require.Equal(t, model.CacheDirectory(filepath.Join(data, "cache"), project, "sha256:"+strings.Repeat("a", 64), model.SandboxCaches[0]),
+		old["/cache/go-build"], "the server's layout")
+	require.NoError(t, os.WriteFile(filepath.Join(old["/cache/go-build"], "result"), []byte("of the old tools"), 0o600))
+	imageCaches, longAgo := filepath.Dir(old["/cache/go-build"]), time.Now().Add(-72*time.Hour)
+	require.NoError(t, os.Chtimes(imageCaches, longAgo, longAgo))
+	again := mounts("golang:old")
+	used, err := os.Stat(imageCaches)
+	require.NoError(t, err)
+	require.WithinDuration(t, time.Now(), used.ModTime(), time.Minute, "each use marks the image's caches, as the server's sweep reads them")
+	require.Equal(t, old, again, "the same image keeps its caches")
+	require.FileExists(t, filepath.Join(again["/cache/go-build"], "result"))
+
+	switched := mounts("golang:new")
+	for _, cache := range model.SandboxCaches {
+		target := "/cache/" + cache.Name
+		if cache.PerImage {
+			require.NotEqual(t, old[target], switched[target], "%s is the image's", cache.Name)
+			entries, err := os.ReadDir(switched[target])
+			require.NoError(t, err)
+			require.Empty(t, entries, "%s starts fresh for another image", cache.Name)
+		} else {
+			require.Equal(t, old[target], switched[target], "%s stays the project's", cache.Name)
+		}
 	}
 }
