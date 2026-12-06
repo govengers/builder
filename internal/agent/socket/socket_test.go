@@ -664,7 +664,7 @@ func TestTheStopWaitsForTheLeadersCloseBeforeItEndsTheConnection(t *testing.T) {
 	close(pingNow) // the agent's close is on its way; the leader pings before it reads any of it
 	<-pinged
 	close(reading)
-	require.Equal(t, websocket.CloseGoingAway, <-closed, "the stop's 1001, after every frame")
+	require.Equal(t, websocket.CloseGoingAway, testapplication.Receive(t, closed, 5*time.Second, "the stop's 1001, after every frame"))
 	select {
 	case err := <-ended:
 		t.Fatalf("the agent ended the connection before the leader answered its close: %v", err)
