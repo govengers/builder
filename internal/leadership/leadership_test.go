@@ -34,6 +34,11 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(postgres.Main(m))
 }
 
+// leaderEvent bounds a test's wait for a pause, a resume or a leader's end: a loss is noticed
+// within the lock session's keepalive, a resume backs off up to 18 s with jitter plus up to 10 s
+// of lock wait.
+const leaderEvent = time.Minute
+
 // resumes is a Wait the test opens: each attempt to resume waits for a value.
 type resumes chan struct{}
 
@@ -99,12 +104,12 @@ func lead(t *testing.T, leader *candidate, resume func(ctx context.Context) erro
 	started.stop = func() {
 		stopping.Do(func() {
 			stop()
-			require.NoError(t, <-started.ended)
+			require.NoError(t, testapplication.Receive(t, started.ended, leaderEvent, "the leader's end"))
 			leader.Close()
 		})
 	}
 	t.Cleanup(started.stop)
-	<-started.resumed // the start's establishment
+	testapplication.Receive(t, started.resumed, leaderEvent, "the start's establishment") // the start's establishment
 	awaitState(t, leader, leadership.StateLeading)
 	return started
 }
@@ -321,13 +326,13 @@ func TestALeaderThatFindsTheEpochRaisedOnItsReturnExits(t *testing.T) {
 	test := administration(t, url)
 
 	terminate(t, test, lockSession(t, test, leader.candidate)) // the database's side of a lost lock session
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	awaitState(t, leader.candidate, leadership.StatePaused)
 	_, err := test.Exec(t.Context(), "UPDATE leadership SET epoch = epoch + 1 WHERE singleton") // another process led meanwhile
 	require.NoError(t, err)
 	leader.resumes <- struct{}{}
 
-	require.ErrorIs(t, <-leader.ended, leadership.ErrDeposed, "fail-stop (B81)")
+	require.ErrorIs(t, testapplication.Receive(t, leader.ended, leaderEvent, "the leader's end"), leadership.ErrDeposed, "fail-stop (B81)")
 	leader.ended <- nil // for the cleanup
 	require.Empty(t, leader.resumed, "a deposed leader reconciles nothing")
 }
@@ -345,7 +350,7 @@ func TestAPausedLeaderAdmitsNoSessionAndResumesWithItsEpoch(t *testing.T) {
 	epoch := leader.Epoch()
 
 	terminate(t, test, lockSession(t, test, leader.candidate))
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	awaitState(t, leader.candidate, leadership.StatePaused)
 	_, err := pool.Exec(t.Context(), "SELECT 1")
 	require.ErrorIs(t, err, leadership.ErrNotLeading, "no new statement starts while paused")
@@ -359,7 +364,7 @@ func TestAPausedLeaderAdmitsNoSessionAndResumesWithItsEpoch(t *testing.T) {
 	require.ErrorIs(t, leader.Ready(t.Context()), leadership.ErrNotLeading)
 
 	leader.resumes <- struct{}{}
-	<-leader.resumed
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 	require.Equal(t, epoch, leader.Epoch(), "a resume keeps the epoch")
 	require.NoError(t, pool.QueryRow(t.Context(), "SELECT 1").Scan(&one), "and admits the pool's sessions again")
@@ -409,11 +414,11 @@ func TestAStatementWhoseCurrentSessionWasLostPausesTheLeader(t *testing.T) {
 	_, err = connection.Exec(t.Context(), "SELECT 1")
 	require.Error(t, err)
 	connection.Release()
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	require.Equal(t, 1.0, metric(t, leader.candidate, "builder_leadership_pauses_total", "statement"), "any write's loss pauses (B81)")
 
 	leader.resumes <- struct{}{}
-	<-leader.resumed
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 }
 
@@ -432,13 +437,13 @@ func TestAResumeWhoseReconciliationFailsStaysPausedAndTriesAgain(t *testing.T) {
 	failures <- errors.New("the reconciliation failed")
 	test := administration(t, url)
 	terminate(t, test, lockSession(t, test, leader.candidate))
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 
 	leader.resumes <- struct{}{}
-	<-leader.resumed
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	require.Equal(t, leadership.StatePaused, state(leader.candidate), "a failed reconciliation leads nothing")
 	leader.resumes <- struct{}{}
-	<-leader.resumed
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 	require.NotZero(t, lockSession(t, test, leader.candidate), "on a lock session of its own")
 }
@@ -459,19 +464,19 @@ func TestALockSessionLostWhileTheServerEstablishesLeadsNothing(t *testing.T) {
 		return nil // the reconciliation's own work succeeded, but the lock went meanwhile
 	})
 	terminate(t, test, lockSession(t, test, leader.candidate))
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	leader.resumes <- struct{}{}
-	<-leader.resumed
-	establishing := <-held
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
+	establishing := testapplication.Receive(t, held, leaderEvent, "the establishing reconciliation")
 	terminate(t, test, lockSession(t, test, leader.candidate)) // lost while it establishes
-	<-establishing.Done()
+	testapplication.Receive(t, establishing.Done(), 30*time.Second, "the end of the establishing work")
 	require.ErrorIs(t, context.Cause(establishing), leadership.ErrNotLeading, "the loss ends the attempt's work at once (B81)")
 	close(release)
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	require.NotEqual(t, leadership.StateLeading, state(leader.candidate), "never leading without the lock")
 
 	leader.resumes <- struct{}{}
-	<-leader.resumed
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 }
 
@@ -517,7 +522,7 @@ func TestACommitOfUnknownOutcomePausesKeepsTheLockAndIsSettledByTheDrain(t *test
 	defer cancel()
 	require.Error(t, transaction.Commit(committing), "the commit was sent and timed out: it may still land")
 	require.Equal(t, leadership.StatePaused, state(leader.candidate), "paused before the commit's error reached its caller (B81)")
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	require.Equal(t, 1.0, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
 	require.ErrorIs(t, context.Cause(fenced), leadership.ErrNotLeading, "the pause ends the work of the generation")
 	require.Equal(t, locking, lockSession(t, test, leader.candidate), "a pause the lock session did not cause keeps it, and the lock")
@@ -525,7 +530,7 @@ func TestACommitOfUnknownOutcomePausesKeepsTheLockAndIsSettledByTheDrain(t *test
 	require.ErrorIs(t, err, leadership.ErrLeaderRunning, "no migration while the paused server holds the lock")
 
 	leader.resumes <- struct{}{}
-	<-leader.resumed
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 	require.Equal(t, locking, lockSession(t, test, leader.candidate), "the resume drained on the kept lock session")
 	require.Zero(t, marks(t, test), "the drain ended the commit's session before the server led again: it never landed")
@@ -549,12 +554,12 @@ func TestATransactionBorrowedBeforeAWithdrawalCannotCommitAfterIt(t *testing.T) 
 	require.NoError(t, err)
 
 	terminate(t, test, lockSession(t, test, leader.candidate))
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	require.ErrorIs(t, transaction.Commit(detached), leadership.ErrNotLeading, "the session sends nothing after the withdrawal (B81)")
 	require.Zero(t, marks(t, test), "the write never committed")
 
 	leader.resumes <- struct{}{}
-	<-leader.resumed
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 	require.Zero(t, marks(t, test))
 	require.Equal(t, 1.0, metric(t, leader.candidate, "builder_leadership_pauses_total", "lock_session"), "a refused commit is no loss of its own")
@@ -628,13 +633,13 @@ func TestAStartWhoseReconciliationFailsPausesInsteadOfExiting(t *testing.T) {
 			},
 		})
 	}()
-	<-paused
+	testapplication.Receive(t, paused, leaderEvent, "the pause")
 	require.Equal(t, leadership.StatePaused, state(leader), "the start pauses like any loss (B81), the server does not exit")
 	leader.resumes <- struct{}{}
 	awaitState(t, leader, leadership.StateLeading)
 	require.Len(t, attempts, 2)
 	stop()
-	require.NoError(t, <-ended)
+	require.NoError(t, testapplication.Receive(t, ended, leaderEvent, "the leader's end"))
 }
 
 func TestATransactionBorrowedBeforeAPauseCommitsNothingAfterIt(t *testing.T) {
@@ -651,7 +656,7 @@ func TestATransactionBorrowedBeforeAPauseCommitsNothingAfterIt(t *testing.T) {
 
 	test := administration(t, url)
 	terminate(t, test, lockSession(t, test, leader.candidate))
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	require.Error(t, transaction.Commit(work), "the pause ended the work: its commit is never sent (B81)")
 	var rows int
 	require.NoError(t, test.QueryRow(t.Context(), "SELECT count(*) FROM api_keys WHERE name = 'borrowed'").Scan(&rows))
@@ -739,9 +744,9 @@ func TestACommitItsCallerCutPausesUnlessTheTransactionWasReadOnly(t *testing.T) 
 
 	require.Error(t, cutCommit(pgx.TxOptions{}), "a transaction that may write")
 	require.Equal(t, leadership.StatePaused, state(leader.candidate), "what it changed is not read from its statements: it may have written")
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	leader.resumes <- struct{}{}
-	<-leader.resumed
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 }
 
@@ -769,7 +774,7 @@ func TestACommitOnCommitContextOutlivesItsCaller(t *testing.T) {
 	leader.stop() // and the server stops meanwhile (SIGTERM)
 	_, err := test.Exec(t.Context(), "SELECT pg_advisory_unlock(4242)")
 	require.NoError(t, err)
-	require.NoError(t, <-committed, "the commit ran on to its answer")
+	require.NoError(t, testapplication.Receive(t, committed, 30*time.Second, "the commit's answer"), "the commit ran on to its answer")
 	require.Equal(t, 1, marks(t, test))
 	require.Empty(t, leader.events.Matching("name", "leadership.lost"), "a clean stop with a commit in flight loses nothing")
 	require.Zero(t, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
@@ -818,7 +823,7 @@ func TestAStoppingServerPausesForNoCommitOfUnknownOutcome(t *testing.T) {
 
 	leader.stopRun() // SIGTERM
 	cutWorker()      // the stop ends the worker's context, and the commit with it
-	require.Error(t, <-committed, "the commit's outcome is unknown")
+	require.Error(t, testapplication.Receive(t, committed, 30*time.Second, "the commit's answer"), "the commit's outcome is unknown")
 	require.NotEqual(t, leadership.StatePaused, state(leader.candidate), "a stopping server keeps its leadership while it drains")
 	require.Empty(t, leader.events.Matching("name", "leadership.lost"))
 	require.Zero(t, metric(t, leader.candidate, "builder_leadership_pauses_total", "unsettled"))
@@ -873,9 +878,9 @@ func TestACommitOfAHiddenWriteItsCallerCutPauses(t *testing.T) {
 
 			require.Error(t, transaction.Commit(ctx))
 			require.Equal(t, leadership.StatePaused, state(leader.candidate), "its commit without an answer may have landed")
-			<-leader.paused
+			testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 			leader.resumes <- struct{}{}
-			<-leader.resumed
+			testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 			awaitState(t, leader.candidate, leadership.StateLeading)
 		})
 	}
@@ -925,9 +930,9 @@ func TestAFactWriteWhoseConnectionIsLostAfterItsCommitPausesTheServer(t *testing
 	_, err = facts.Record(t.Context(), []model.Run{run})
 	require.Error(t, err, "the write's outcome is unknown, never a success")
 	require.Equal(t, leadership.StatePaused, state(leader.candidate), "paused before the write's error returned")
-	<-leader.paused
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
 	leader.resumes <- struct{}{}
-	<-leader.resumed
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
 	awaitState(t, leader.candidate, leadership.StateLeading)
 }
 
