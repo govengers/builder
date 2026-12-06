@@ -110,6 +110,26 @@ func TestUpdateProject(t *testing.T) {
 	requireRefusal(t, err, http.StatusNotFound)
 }
 
+func TestFetchOriginAnswersItsRefusals(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres) // a server that fetches no origin
+	admin := application.Client(t, testapplication.AdminKey)
+	ctx := t.Context()
+	_, err := admin.CreateProject(ctx, projectRequest("mirrored"), nil)
+	require.NoError(t, err)
+	pushed := projectRequest("pushed")
+	pushed.OriginURL, pushed.DefaultBranch = nil, nil
+	_, err = admin.CreateProject(ctx, pushed, nil)
+	require.NoError(t, err)
+
+	_, err = admin.FetchOrigin(ctx, apiclient.FetchOriginParameters{Name: "missing"}, nil)
+	requireRefusal(t, err, http.StatusNotFound)
+	_, err = admin.FetchOrigin(ctx, apiclient.FetchOriginParameters{Name: "pushed"}, nil)
+	require.Contains(t, requireRefusal(t, err, http.StatusBadRequest), "name")
+	_, err = admin.FetchOrigin(ctx, apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
+	requireRefusal(t, err, http.StatusConflict)
+}
+
 func TestAClientClearsAListWithAnEmptyOneAndLeavesItWithNone(t *testing.T) {
 	t.Parallel()
 	application := testapplication.New(t, postgres)

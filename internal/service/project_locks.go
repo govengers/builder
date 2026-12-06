@@ -1,6 +1,8 @@
 package service
 
 import (
+	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -16,22 +18,21 @@ import (
 // holder that waited for a hold under the lock would deadlock with a publication that holds them
 // and waits for the lock. The one exception is a change that moves the origin's generations (its
 // URL, default branch or protected patterns), an admin's and rare: it holds the lock across the
-// mirror's reset, which takes no hold and is bounded to two minutes (and ends at the server's
-// shutdown), and its row's transaction, bounded to 5 s, and the settling read after a commit that
-// did not answer, another 5 s at most.
+// mirror's reset, which takes no hold and is bounded to two minutes (and ends when the server
+// stops leading), and its row's statements in the mutation's transaction.
 //
 // Beside the locks, the origin generation each project's last such change left, as far as this
 // server knows it: a publication that waited for the lock compares its fetch's generation with it
 // under the lock, without a database read (B111: a fetch whose generation moved publishes nothing).
 type ProjectLocks struct {
-	locks       sync.Map // uuid.UUID -> *sync.Mutex
+	locks       sync.Map // uuid.UUID -> chan struct{}, holding one token while the lock is taken
 	generations sync.Map // uuid.UUID -> generationNote
 	versions    atomic.Uint64
 }
 
-// generationNote is what this server knows of a project's origin generation: the one a change
-// committed or a locking read found, or that a change's outcome is unknown (its commit was
-// attempted, no answer came and no locking read settled it). version orders the notes: only a
+// generationNote is what this server knows of a project's origin generation: the one a locking
+// read found, or that a change's outcome is unknown (its statements ran in a transaction the
+// engine commits, or rolls back, after the change answered, and no locking read settled it since). version orders the notes: only a
 // publication that observed a note of unknown and then read the row with a lock may settle it.
 type generationNote struct {
 	generation int64
@@ -44,34 +45,42 @@ func NewProjectLocks() *ProjectLocks {
 	return &ProjectLocks{}
 }
 
-// Lock takes the project's lock and answers its release.
-func (l *ProjectLocks) Lock(project uuid.UUID) (unlock func()) {
-	held, _ := l.locks.LoadOrStore(project, &sync.Mutex{})
-	mutex := held.(*sync.Mutex) //nolint:forcetypeassert // the map holds these only
-	mutex.Lock()
-	return mutex.Unlock
+// Lock takes the project's lock and answers its release, or ctx's error when ctx ends first: a
+// caller waits no longer than its request, so no wait for the lock outlives the call that asked.
+func (l *ProjectLocks) Lock(ctx context.Context, project uuid.UUID) (unlock func(), err error) {
+	held, _ := l.locks.LoadOrStore(project, make(chan struct{}, 1))
+	token := held.(chan struct{}) //nolint:forcetypeassert // the map holds these only
+	select {
+	case token <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-token }) }, nil
+	case <-ctx.Done():
+		return nil, fmt.Errorf("the project's lock: %w", ctx.Err())
+	}
 }
 
-// Committed notes the origin generation a change of the project committed, or that its row holds
-// as read after a change; under the project's lock.
+// Committed notes the origin generation the project's row holds, as a locking read found it after
+// a change; under the project's lock.
 func (l *ProjectLocks) Committed(project uuid.UUID, originGeneration int64) {
 	l.generations.Store(project, generationNote{generation: originGeneration, version: l.versions.Add(1)})
 }
 
-// Unknown notes that the outcome of a change of the project is unknown: its commit was attempted,
-// no answer came, and no locking read of the row settled it since. Under the project's lock.
+// Unknown notes that the outcome of a change of the project is unknown: its statements ran in the
+// engine's transaction, which commits or rolls back after the change answered. Under the
+// project's lock.
 func (l *ProjectLocks) Unknown(project uuid.UUID) {
 	l.generations.Store(project, generationNote{unknown: true, version: l.versions.Add(1)})
 }
 
 // Observe answers the version of the project's note now and whether it is unknown, which a
 // publication takes before it reads the project's row (its fence): with an unknown note it reads
-// the row with a lock (generationFence.SettledOriginGeneration).
+// the row with a lock (generationFence.SettledOriginGeneration). No note is unknown too: a change
+// before this server's start, or on another server, may still be in flight.
 func (l *ProjectLocks) Observe(project uuid.UUID) (version uint64, unknown bool) {
 	if note, found := l.note(project); found {
 		return note.version, note.unknown
 	}
-	return 0, false
+	return 0, true
 }
 
 // FenceRead is a publication's read of the project's origin generation: the version of the note
@@ -90,7 +99,10 @@ type FenceRead struct {
 func (l *ProjectLocks) CheckGeneration(project uuid.UUID, read FenceRead, fetchGeneration int64) error {
 	note, found := l.note(project)
 	if !found {
-		return nil // no change on this server since its start: the fence's read decides
+		if read.Settled && read.Observed == 0 { // a locking read observed no note: it decides
+			l.Committed(project, read.Generation)
+		}
+		return nil // the fence's read compared the generation
 	}
 	if note.unknown {
 		if !read.Settled || note.version != read.Observed {
