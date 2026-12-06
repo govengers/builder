@@ -217,3 +217,13 @@ func TestTheEndShowsTheServersStageTable(t *testing.T) {
 	newJSONReporter(&stdout, io.Discard, &outputFailures{}).ended(runOutcome{Run: Run{ID: "run-2", State: RunStateCancelled}})
 	require.Contains(t, stdout.String(), `"stages":[]`, "no stages is an empty list, never null")
 }
+
+// The waits between the attempts of a run's request: 1, 2 and 4 s, then the 5 s of a paused
+// server's Retry-After (B131).
+func TestRequestRetryWait(t *testing.T) {
+	var waits []time.Duration
+	for attempt := 1; attempt < maximumRequestAttempts; attempt++ {
+		waits = append(waits, requestRetryWait(attempt))
+	}
+	require.Equal(t, []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second, 5 * time.Second}, waits)
+}

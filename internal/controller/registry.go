@@ -301,7 +301,9 @@ func replacement(list *[]string) []string {
 }
 
 func (c *controllers) requestRun(ctx context.Context, _ *livewire.NoParameters, body *api.RequestRunRequest) (*api.RequestedRunItem, error) {
-	requested, err := c.runs.Request(ctx, model.NewRun{Project: body.Project, Recipe: body.Recipe, Ref: body.Ref, Fresh: body.Fresh != nil && *body.Fresh})
+	requested, err := c.runs.Request(ctx, model.NewRun{
+		Project: body.Project, Recipe: body.Recipe, Ref: body.Ref, Fresh: body.Fresh != nil && *body.Fresh, RequestID: body.RequestID,
+	})
 	if err != nil {
 		return nil, responseError(err)
 	}

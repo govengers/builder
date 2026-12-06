@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/urfave/cli/v3"
 	"golang.org/x/sync/errgroup"
 
@@ -67,8 +68,10 @@ type runVerb struct {
 	noFollow          bool
 	cancelOnInterrupt bool
 	fresh             bool
-	started           time.Time
-	measured          durations
+	// requestID names this verb's request of its run in every attempt and repeat (B131).
+	requestID uuid.UUID
+	started   time.Time
+	measured  durations
 }
 
 func (c *CLI) newRunVerb(command *cli.Command) (*runVerb, error) {
@@ -88,10 +91,14 @@ func (c *CLI) newRunVerb(command *cli.Command) (*runVerb, error) {
 	if err != nil {
 		return nil, err
 	}
+	requestID, err := uuid.NewV7()
+	if err != nil {
+		return nil, fmt.Errorf("make a request id: %w", err)
+	}
 	return &runVerb{
 		cli: c, api: api, follower: follower, reporter: c.reporterFor(command), settings: resolved,
 		recipe: recipe, ref: command.String(flagRef), noFollow: command.Bool(flagNoFollow),
-		cancelOnInterrupt: command.Bool(flagCancelOnInterrupt), fresh: command.Bool(flagFresh), started: started,
+		cancelOnInterrupt: command.Bool(flagCancelOnInterrupt), fresh: command.Bool(flagFresh), requestID: requestID, started: started,
 	}, nil
 }
 
@@ -161,7 +168,7 @@ func (r *runVerb) snapshotWhileRequesting(ctx context.Context) (snapshot.Snapsho
 	}))
 	group.Go(recovering(func() error {
 		var err error
-		requested, err = r.requestRun(ctx, RunRequest{Project: r.settings.Project, Recipe: r.recipe, Fresh: r.fresh})
+		requested, err = r.requestRun(ctx, r.pushRunRequest())
 		if err != nil {
 			return fmt.Errorf("request a run of %s: %w", r.recipe, err)
 		}
@@ -178,11 +185,19 @@ const recoveryReadTimeout = 5 * time.Second
 // (design B66), so a collection's window that ends within it is waited out (B117).
 const pushBudget = 30 * time.Minute
 
-// push pushes the snapshot and decides what a failed push means. A push the server's object
-// collection refused is tried again once its window ended, while that lies within the push's
-// budget from began; beyond it the CLI stops with ExitMaintenance and leaves the run, which the
-// server ends errored with that time (B117).
+// pushRunRequest is the request of a run the working tree is pushed to.
+func (r *runVerb) pushRunRequest() RunRequest {
+	return RunRequest{Project: r.settings.Project, Recipe: r.recipe, Fresh: r.fresh}
+}
+
+// push pushes the snapshot and decides what a failed push means. A push refused for its token
+// asks for the run once more: an attempt of the request that reached the server after the
+// answered one replaced the token (B131), and the repeat answers the same run with a new one. A
+// push the server's object collection refused is tried again once its window ended, while that
+// lies within the push's budget from began; beyond it the CLI stops with ExitMaintenance and
+// leaves the run, which the server ends errored with that time (B117).
 func (r *runVerb) push(ctx context.Context, requested RequestedRun, taken snapshot.Snapshot, began time.Time) (string, error) {
+	askedAgain := false
 	for {
 		attempt := time.Now()
 		target := push.Target{
@@ -196,6 +211,13 @@ func (r *runVerb) push(ctx context.Context, requested RequestedRun, taken snapsh
 		if err == nil {
 			return pushed, nil
 		}
+		if errors.Is(err, push.ErrTokenRefused) && !askedAgain && ctx.Err() == nil {
+			askedAgain = true
+			if token, renewed := r.renewPushToken(ctx, requested.Run.ID); renewed {
+				requested.PushToken = token
+				continue
+			}
+		}
 		until, err := r.recoverPush(ctx, requested, taken.Tree, attempt, err)
 		if err != nil || until.IsZero() {
 			return pushed, err
@@ -208,6 +230,16 @@ func (r *runVerb) push(ctx context.Context, requested RequestedRun, taken snapsh
 			return "", r.abandon(ctx, requested, err)
 		}
 	}
+}
+
+// renewPushToken repeats the run's request and answers the new push token, when the server
+// answered with the same run still waiting for its push.
+func (r *runVerb) renewPushToken(ctx context.Context, runID string) (string, bool) {
+	repeated, err := r.requestRun(ctx, r.pushRunRequest())
+	if err != nil || repeated.Run.ID != runID || repeated.PushToken == "" {
+		return "", false
+	}
+	return repeated.PushToken, true
 }
 
 // recoverPush decides what a push that failed at attempt means (B66). It goes on (nil) when the
@@ -262,6 +294,7 @@ func waitUntil(ctx context.Context, until time.Time) error {
 // must answer, so the CLI knows the run and can cancel or report it, instead of leaving a run
 // nobody knows waiting for a push.
 func (r *runVerb) requestRun(ctx context.Context, request RunRequest) (RequestedRun, error) {
+	request.RequestID, request.Retrying = r.requestID, r.reporter.retrying
 	detached, stop := context.WithTimeout(context.WithoutCancel(ctx), requestTimeout)
 	defer stop()
 	return r.api.RequestRun(detached, request)

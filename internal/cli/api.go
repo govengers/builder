@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // API is what the verbs need of the server's API ("API of M1" in docs/design.md).
@@ -78,6 +80,12 @@ type RunRequest struct {
 	Recipe  string
 	Ref     string
 	Fresh   bool
+	// RequestID names the request in all its attempts and repeats: the server answers every
+	// request with one id with the run the first one created (B131). It is required.
+	RequestID uuid.UUID
+	// Retrying, when set, is told of each attempt sent again: its number, the wait before it and
+	// the failure of the one before.
+	Retrying func(attempt int, wait time.Duration, failure error)
 }
 
 // RequestedRun is a run just requested: the ref its snapshot goes to and the push token, which

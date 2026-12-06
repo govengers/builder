@@ -412,6 +412,9 @@ type NewRun struct {
 	Recipe  string
 	Ref     *string
 	Fresh   bool // execute whatever the record holds (B74)
+	// RequestID is the client's id of this request, nil without one: a request repeated with the
+	// same key, project and request id answers the run the first one created (B131).
+	RequestID *uuid.UUID
 }
 
 // Validate names the fields of the run that break a rule.
@@ -425,6 +428,9 @@ func (r NewRun) Validate() error {
 	}
 	if r.Ref != nil && !objectIDPattern.MatchString(*r.Ref) {
 		broken.add("ref", "a commit hash: 40 or 64 lower-case hex digits")
+	}
+	if r.RequestID != nil && *r.RequestID == uuid.Nil {
+		broken.add("requestId", "a UUID other than the nil UUID")
 	}
 	return broken.err()
 }
