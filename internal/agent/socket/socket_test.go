@@ -422,8 +422,12 @@ func TestRefusalsAfterTheUpgradeBackOffAsTheirCodeSays(t *testing.T) {
 	refused := run(t, revoked.server.URL, "bld_key", rhythm)
 	refused.holding.Store(true)
 	time.Sleep(3 * time.Second)
+	// The wiring only: the exact bound is nextWait's (TestTheWaitBeforeTheNextDialKeepsItsCaps).
+	// Measured between dials, a wait of the 0.1 s holding cap can run late on a loaded host by the
+	// timer's wake; without the cap the backoff grows to 0.8 s and past within these 3 s, so 0.5 s
+	// tells capped from uncapped with room on both sides.
 	gap, dials := standby.largestGap()
-	require.LessOrEqual(t, gap, rhythm.HoldingCap+150*time.Millisecond, "at most the holding cap between dials while holding: %d dials", dials)
+	require.Less(t, gap, 500*time.Millisecond, "the holding cap between dials while holding, not the backoff: %d dials", dials)
 	gap, _ = revoked.largestGap()
 	require.Greater(t, gap, 500*time.Millisecond, "a refused key backs off past the holding cap")
 	require.LessOrEqual(t, gap, rhythm.BackoffCap+150*time.Millisecond, "never past the cap, jitter included")
