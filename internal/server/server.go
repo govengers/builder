@@ -247,6 +247,10 @@ func (w *pauseWriter) WriteHeader(status int) {
 	_, _ = w.ResponseWriter.Write(encoded)
 }
 
+// Unwrap is the writer it wraps: http.ResponseController reaches the connection through it (a
+// push's read deadlines, B81), as through gin's own.
+func (w *pauseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
 func (w *pauseWriter) WriteHeaderNow() {
 	if !w.replaced {
 		w.ResponseWriter.WriteHeaderNow()
