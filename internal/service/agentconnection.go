@@ -161,7 +161,7 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 			agent.delivered[run.ID] = true
 		}
 		if run.AgentSession != nil && *run.AgentSession == hello.Session && !agent.delivered[run.ID] {
-			assignments = append(assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
+			assignments = append(assignments, d.assignFrame(agent.key, run, 0, d.copySizeLocked(run.ID)))
 			agent.delivered[run.ID] = true
 		}
 	}

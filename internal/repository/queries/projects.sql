@@ -48,6 +48,13 @@ SELECT * FROM projects WHERE name = @name FOR SHARE;
 -- name: GetProjectByID :one
 SELECT * FROM projects WHERE id = @id;
 
+-- name: ListProjectImages :many
+-- One page of every project's image, the pool's targets (B91), after the id the former page ended at.
+SELECT id, image FROM projects
+WHERE id > @after
+ORDER BY id
+LIMIT @page_size;
+
 -- name: ListMirroredProjectIDs :many
 -- One page of the projects whose origin the server mirrors (B110): an https origin, its scheme in
 -- any case as model.MirroredOrigin parses it, with its default branch, after the id the former

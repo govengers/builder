@@ -609,7 +609,7 @@ func (d *AgentDispatch) assignedBefore(ctx context.Context, id uuid.UUID, agent 
 // turn is taken, so the frames go out in the order of the commits.
 func (d *AgentDispatch) sendAssign(agent *dispatchedAgent, run model.Run) int64 {
 	agent.seq++
-	frame := assignFrame(run, agent.seq, d.copySizeLocked(run.ID))
+	frame := d.assignFrame(agent.key, run, agent.seq, d.copySizeLocked(run.ID))
 	agent.assigned = append(agent.assigned, agent.seq)
 	agent.delivered[run.ID] = true
 	agent.sending.Lock()
@@ -645,11 +645,17 @@ func (d *AgentDispatch) retryLater() {
 }
 
 // assignFrame is the `assign` of a run (B83), with where the leader's copy of its log ends (B89);
-// seq 0 for welcome's.
-func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
+// seq 0 for welcome's. Its manifest names the digest the agent last reported for the run's image
+// (B91), which binds the execution to it; none without a report: the agent's current digest.
+func (d *AgentDispatch) assignFrame(agent uuid.UUID, run model.Run, seq, logBytes int64) protocol.Assign {
+	digest := ""
+	if d.hub != nil { // a dispatch of a test without its hub: no reports
+		digest = d.hub.PoolDigest(agent, run.ProjectID, run.Image)
+	}
 	return protocol.Assign{
 		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.AssignmentFence, Seq: seq, Project: run.ProjectID, Commit: run.Commit,
 		Tree: run.Tree, Image: run.Image, Command: run.Recipe.Command, Timeout: int64(run.Recipe.Timeout / time.Second),
-		Manifest: []protocol.ManifestImage{{Reference: run.Image}}, Fixtures: []json.RawMessage{}, LogBytes: logBytes,
+		Manifest: []protocol.ManifestImage{{Reference: run.Image, Digest: digest}},
+		Fixtures: []json.RawMessage{}, LogBytes: logBytes,
 	}
 }

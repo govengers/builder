@@ -127,6 +127,8 @@ type AgentHub struct {
 
 	// observer follows the connections; nil until SetObserver.
 	observer AgentObserver
+	// pool is the agents' pool: its targets and the agents' reports (B91, agentpool.go).
+	pool *agentPool
 
 	mutex   sync.Mutex
 	current map[uuid.UUID]*agentLink
@@ -153,6 +155,8 @@ type agentLink struct {
 	connection AgentConnection
 	generation int64
 	session    uuid.UUID
+	// welcomed says the welcome went out: only then may the pool's frames follow it (B82, B91).
+	welcomed bool
 }
 
 // AgentHubOptions configure an AgentHub. AgentRecords, AgentKeys, ChangeFeed (the record's
@@ -165,6 +169,8 @@ type AgentHubOptions struct {
 	ChangeFeed   livewire.ChangeFeed
 	Emitter      wideevent.Emitter
 	Grace        time.Duration
+	// PoolProjects reads the pool's targets, every project's image (B91).
+	PoolProjects PoolProjects
 	Registerer   prometheus.Registerer
 	Namespace    string
 }
@@ -172,12 +178,12 @@ type AgentHubOptions struct {
 // NewAgentHub checks the options and registers the hub's metrics.
 func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	if options == nil || options.AgentRecords == nil || options.AgentKeys == nil || options.ChangeFeed == nil || options.Emitter == nil ||
-		options.Registerer == nil || options.Grace <= 0 {
-		return nil, errors.New("agent hub: AgentRecords, AgentKeys, ChangeFeed, Emitter, Registerer and a Grace are required")
+		options.Registerer == nil || options.Grace <= 0 || options.PoolProjects == nil {
+		return nil, errors.New("agent hub: AgentRecords, AgentKeys, ChangeFeed, Emitter, Registerer, PoolProjects and a Grace are required")
 	}
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
-		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{},
+		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects),
 		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
 		retrying: map[uuid.UUID]bool{},
 	}
@@ -221,7 +227,13 @@ func (h *AgentHub) SetObserver(observer AgentObserver) { h.observer = observer }
 // Receive hands a frame of an agent's connection to the observer, in order, if it is the agent's
 // current connection; a frame of an older connection is dropped (B82).
 func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, frame []byte) error {
-	if h.observer == nil || !h.Current(key, generation) {
+	if !h.Current(key, generation) {
+		return nil
+	}
+	if frameType == protocol.TypePool { // the hub's own: the pool's reports (B91)
+		return h.receivePool(key, frame)
+	}
+	if h.observer == nil {
 		return nil
 	}
 	return h.observer.Received(key, generation, frameType, frame)
@@ -427,6 +439,7 @@ func (h *AgentHub) Disconnect(ctx context.Context, key uuid.UUID, generation int
 	if !current {
 		return
 	}
+	h.pool.forget(key) // its runtime may change before it says hello again
 	h.disconnect.WithLabelValues(reason).Inc()
 	if h.observer != nil {
 		h.observer.Disconnected(key, generation)
@@ -445,8 +458,11 @@ func (h *AgentHub) Disconnect(ctx context.Context, key uuid.UUID, generation int
 func (h *AgentHub) Run(ctx context.Context) error {
 	checkAll := make(chan struct{}, 1)
 	reconcile := make(chan struct{}, 1)
+	refreshPool := make(chan struct{}, 1)
 	checking, stopChecking := context.WithCancel(ctx)
 	var workers sync.WaitGroup
+	// The pool's targets have a worker of their own: a read of the projects never holds a key's check.
+	workers.Go(func() { h.refreshPoolUntil(checking, refreshPool) })
 	// The key checks have a worker of their own: a revocation never waits behind a
 	// reconciliation's batch (B82); the two meet only on one agent's lock.
 	workers.Go(func() {
@@ -476,6 +492,10 @@ func (h *AgentHub) Run(ctx context.Context) error {
 		}
 	})
 	err := h.feed.Run(ctx, func(change livewire.Change) {
+		if change.Table == "projects" { // a project's image may have changed: the pool's targets (B91)
+			signal(refreshPool)
+			return
+		}
 		if change.Table != "api_keys" {
 			return
 		}
@@ -490,6 +510,7 @@ func (h *AgentHub) Run(ctx context.Context) error {
 		// server leads, B81). Rows a lost disconnect left are marked, every key is checked.
 		signal(reconcile)
 		signal(checkAll)
+		signal(refreshPool)
 	})
 	stopChecking()
 	workers.Wait()

@@ -45,7 +45,7 @@ func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm
 	a.AgentMetrics = prometheus.NewRegistry()
 	a.Agents, err = service.NewAgentHub(&service.AgentHubOptions{
 		AgentRecords: repositories.Agents, AgentKeys: repositories.Keys, Leadership: leader, ChangeFeed: a.feed(listener),
-		Emitter: a.Events, Grace: AgentGrace, Registerer: a.AgentMetrics, Namespace: server.Namespace,
+		Emitter: a.Events, Grace: AgentGrace, PoolProjects: repositories.Projects, Registerer: a.AgentMetrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 	a.AgentSockets, err = controller.NewAgentSocketController(&controller.AgentSocketControllerOptions{
