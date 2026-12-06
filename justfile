@@ -240,10 +240,11 @@ test-typescript: ui-check _ui-bundle
 
 # Changed paths: the arguments, one each, or else git's: with BASE_SHA (CI) its diff against the checkout, without it
 # the merge base with origin/${BASE_REF:-main} against the working tree plus untracked files. A spec selects itself and
-# is selected by a path at or below one it claims (a `// covers: <path> ...` line, the path must exist); a path the
-# journeys run through, which is at or below a package the binaries of browser_binaries compile (go list -deps, not a
-# _test.go file or testdata), or go.mod and go.sum, selects all: a server change reaches the journeys; any other path
-# below browser_unaffected adds nothing; FULL=true, CI without BASE_SHA, a base that is not a commit of a full clone,
+# is selected by a path at or below one it claims (a `// covers: <path> ...` line, the path must exist); before any
+# claim, a path the journeys run through, which is at or below a package the binaries of browser_binaries compile on
+# this system (go list -deps, not a _test.go file or testdata), or go.mod and go.sum, selects all: a server change
+# reaches every journey, and a claim adds, never narrows; a go list that fails selects all; any other path below
+# browser_unaffected adds nothing; FULL=true, CI without BASE_SHA, a base that is not a commit of a full clone,
 # or any other path: all.
 # The browser journeys a change needs (TST-020): prints `all` or the --grep pattern `@smoke|<spec>\.spec\.ts|...`
 [positional-arguments]
@@ -294,8 +295,10 @@ browser-select *paths:
     runs_through() {
         case "$1" in go.mod | go.sum) return 0 ;; *_test.go | testdata/* | */testdata/*) return 1 ;; esac
         if [ "$journey_packages_read" = false ]; then
-            module=$(go list -m)
-            journey_packages=$(go list -deps -f '{{{{if .Module}}{{{{if eq .Module.Path "'"$module"'"}}{{{{.Dir}}{{{{end}}{{{{end}}' {{browser_binaries}} | sed -e "s#^$PWD/##" -e '/^$/d')
+            # a go list that fails selects every journey: no answer is no proof that the journeys are unaffected
+            module=$(go list -m) || every "go list -m failed"
+            listed=$(go list -deps -f '{{{{if .Module}}{{{{if eq .Module.Path "'"$module"'"}}{{{{.Dir}}{{{{end}}{{{{end}}' {{browser_binaries}}) || every "go list -deps of the journeys' binaries failed"
+            journey_packages=$(sed -e "s#^$PWD/##" -e '/^$/d' <<< "$listed")
             journey_packages_read=true
         fi
         while IFS= read -r directory; do
@@ -307,6 +310,8 @@ browser-select *paths:
     while IFS= read -r path; do
         path="${path#./}"
         [ -n "$path" ] || continue
+        # first: a claim adds to the selection, never narrows it
+        if runs_through "$path"; then every "$path goes into the journeys' binaries"; fi
         found=""
         spec="${path#"$specs_directory"/}"
         if [ "$spec" != "$path" ] && grep -qxF -- "$spec" <<< "$specs"; then found+="$spec"$'\n'; fi
@@ -318,7 +323,6 @@ browser-select *paths:
             selected+="$found"
             continue
         fi
-        if runs_through "$path"; then every "$path goes into the journeys' binaries"; fi
         for unaffected in {{browser_unaffected}}; do
             case "$path" in "$unaffected" | "$unaffected"/*) continue 2 ;; esac
         done
