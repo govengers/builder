@@ -124,6 +124,9 @@ type MaintenancePolicy struct {
 // One maintenance runs at a time (a session's advisory lock): it answers false at once when
 // another holds it.
 func (r *FactRepository) Maintain(ctx context.Context, table FactTable, policy MaintenancePolicy) (bool, error) {
+	if !factTables[table] {
+		return false, fmt.Errorf("maintain %q: not a fact table", table)
+	}
 	connection, err := r.pool.Acquire(ctx)
 	if err != nil {
 		return false, fmt.Errorf("maintain %s: %w", table, err)
@@ -143,11 +146,16 @@ func (r *FactRepository) Maintain(ctx context.Context, table FactTable, policy M
 	return true, nil
 }
 
+// factTables are the fact tables Maintain keeps; any other FactTable is refused before its name goes
+// into SQL.
+var factTables = map[FactTable]bool{RunFacts: true}
+
 // maintenanceLock names the session lock of one table's maintenance: builder_run_facts_maintain
 // for run_facts, as before 00040. Lock and unlock write it into their SQL as a literal, as they did
-// before (the table is one of this package's constants): passed as a parameter, a stalled unlock's
-// session was not always closed in time (TestAStalledUnlockOfTheFactMaintenanceEndsWithinItsBound,
-// 2 of 10).
+// before (the table is one of factTables): a query without arguments goes out as one simple query,
+// which the database runs on receipt even when its answer stalls; with an argument pgx prepares it
+// first, and a stalled prepare never runs the unlock, which leaves the lock to the session's
+// asynchronous close, after Maintain returned.
 func (t FactTable) maintenanceLock() string { return "builder_" + string(t) + "_maintain" }
 
 // unlockTimeout bounds the maintenance's unlock and, when that fails, the close of its session:

@@ -20,9 +20,10 @@ import (
 	"github.com/govengers/builder/internal/repository"
 )
 
-// stallingConnection is a socket whose answer to the maintenance's unlock never arrives: once the
-// unlock went out, its reads wait, as a silent peer's do, until the socket is closed or its read
-// deadline passes (pgx's cancel sets one).
+// stallingConnection is a socket to a silent peer: the maintenance's unlock never reaches the
+// database (its message is swallowed), so only the close of the session can end the lock, and from
+// then on its reads wait until the socket is closed or its read deadline passes (pgx's cancel sets
+// one).
 type stallingConnection struct {
 	net.Conn
 	mutex    sync.Mutex
@@ -37,6 +38,7 @@ func (c *stallingConnection) Write(message []byte) (int, error) {
 		c.mutex.Lock()
 		c.stalled = true
 		c.mutex.Unlock()
+		return len(message), nil // the unlock never reaches the database
 	}
 	written, err := c.Conn.Write(message)
 	if bytes.Equal(message, []byte{'X', 0, 0, 0, 4}) {
@@ -147,15 +149,34 @@ func TestAStalledUnlockOfTheFactMaintenanceEndsWithinItsBound(t *testing.T) { //
 	case <-time.After(10 * time.Second):
 		t.Fatal("the stalled unlock held the maintenance")
 	}
-	var locked bool
-	require.NoError(t, pool.QueryRow(t.Context(), "SELECT pg_try_advisory_lock(hashtext('builder_run_facts_maintain'))").Scan(&locked))
-	require.True(t, locked, "the closed session took the lock with it")
+	// pgx closes a stalled session asynchronously (a cancel request, then Terminate): the lock goes
+	// with it, shortly after Maintain returned.
+	require.Eventually(t, func() bool {
+		var locked bool
+		require.NoError(t, pool.QueryRow(t.Context(), "SELECT pg_try_advisory_lock(hashtext('builder_run_facts_maintain'))").Scan(&locked))
+		return locked
+	}, 5*time.Second, 10*time.Millisecond, "the closed session took the lock with it")
 	// The pool destroys a closed connection on its own goroutine once it is released.
 	require.Eventually(t, func() bool {
 		mutex.Lock()
 		defer mutex.Unlock()
 		return len(open) == int(pool.Stat().TotalConns())
 	}, 5*time.Second, 10*time.Millisecond, "the closed session went through the pool's BeforeClose: nothing keeps a dead entry")
+}
+
+// Maintain keeps only the fact tables it knows: any other name is refused before it goes into SQL,
+// without a connection.
+func TestMaintainRefusesATableThatIsNoFactTable(t *testing.T) {
+	t.Parallel()
+	pool, err := pgxpool.New(t.Context(), "postgres://example.invalid/none") // connects lazily: never here
+	require.NoError(t, err)
+	defer pool.Close()
+	facts, err := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
+	require.NoError(t, err)
+	for _, table := range []repository.FactTable{"runs", "run_facts'); SELECT ('"} {
+		_, err := facts.Maintain(t.Context(), table, repository.MaintenancePolicy{DaysAhead: 1, FirstDay: time.Now(), MaximumDrops: 1, BatchSize: 1})
+		require.ErrorContains(t, err, "not a fact table", table)
+	}
 }
 
 // An agent's run's fact keeps its stages summing to its time to verdict: until W11 gives the
