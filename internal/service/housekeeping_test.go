@@ -190,13 +190,16 @@ func TestAPassPrunesTheFilesAndTheRefOfARunPastTheRetentionOnly(t *testing.T) {
 	require.InDelta(t, 1, removed(t, application, model.RemovedLog), 0)
 }
 
-// An image's caches of a project go once no run used them for a week, but the project's newest;
-// a name the server does not write is never touched (B70, B75).
-func TestAPassRemovesTheImageCachesNoRunUsedForAWeek(t *testing.T) {
+// The caches of an image the project left go once no run used them for two days, but the
+// project's newest; the per-project build and lint caches of a server before the split go at
+// once; a name the server does not write is never touched; each removal is on the pass's event
+// (B70, B75).
+func TestAPassRemovesTheCachesOfImagesTheProjectLeft(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}
 	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
-	images := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "images")
+	project := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String())
+	images := filepath.Join(project, "images")
 	namespace := func(fill byte, age time.Duration) string {
 		directory := filepath.Join(images, strings.Repeat(string(fill), 64))
 		require.NoError(t, os.MkdirAll(filepath.Join(directory, "go-build"), 0o750))
@@ -205,26 +208,41 @@ func TestAPassRemovesTheImageCachesNoRunUsedForAWeek(t *testing.T) {
 		require.NoError(t, os.Chtimes(directory, used, used))
 		return directory
 	}
-	expired := namespace('a', 10*24*time.Hour)
-	justExpired := namespace('b', 8*24*time.Hour)
-	recent := namespace('c', 2*24*time.Hour)
+	left := namespace('a', 10*24*time.Hour)
+	justLeft := namespace('b', 3*24*time.Hour)
+	recent := namespace('c', 24*time.Hour)
 	newest := namespace('d', time.Hour)
 	foreign := filepath.Join(images, "not-ours")
 	require.NoError(t, os.MkdirAll(foreign, 0o750))
 	old := clock.now().Add(-30 * 24 * time.Hour)
 	require.NoError(t, os.Chtimes(foreign, old, old))
+	legacy := filepath.Join(project, "go-build")
+	require.NoError(t, os.MkdirAll(legacy, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(legacy, "entry"), []byte("a result of every image"), 0o600))
+	downloads := filepath.Join(project, "go-mod")
+	require.NoError(t, os.MkdirAll(downloads, 0o750))
 
-	pass(t, application)
+	fields := pass(t, application)
 
-	require.NoDirExists(t, expired)
-	require.NoDirExists(t, justExpired)
-	require.DirExists(t, recent, "used within the week")
+	require.NoDirExists(t, left)
+	require.NoDirExists(t, justLeft)
+	require.DirExists(t, recent, "used within two days: a run may still mount it")
 	require.DirExists(t, newest)
 	require.DirExists(t, foreign, "a name the server does not write")
+	require.NoDirExists(t, legacy, "the build cache of every image, from before the split")
+	require.DirExists(t, downloads, "downloads are the project's")
+	removals := fields["housekeeping"].(map[string]any)["cache_removals"].([]map[string]any)
+	removed := map[string]bool{}
+	for _, removal := range removals {
+		require.Equal(t, projectID.String(), removal["project"])
+		require.Contains(t, removal, "unused_seconds")
+		removed[removal["cache"].(string)] = true
+	}
+	require.Equal(t, map[string]bool{"go-build": true, "images/" + filepath.Base(left): true, "images/" + filepath.Base(justLeft): true}, removed)
 
 	clock.offset.Store(int64(30 * 24 * time.Hour))
 	pass(t, application)
-	require.DirExists(t, newest, "the project's newest stays, however old")
+	require.DirExists(t, newest, "the image a run used last stays, however old")
 	require.NoDirExists(t, recent)
 }
 
@@ -307,7 +325,7 @@ func TestOrphansAndLeftoversGoWithoutFollowingALink(t *testing.T) {
 	require.NoError(t, os.MkdirAll(foreign, 0o750))
 	goneProject := filepath.Join(caches, uuid.NewString(), "go-build")
 	require.NoError(t, os.MkdirAll(goneProject, 0o750))
-	livingProject := filepath.Join(caches, projectID.String(), "go-build")
+	livingProject := filepath.Join(caches, projectID.String(), "go-mod")
 	require.NoError(t, os.MkdirAll(livingProject, 0o750))
 
 	pass(t, application)

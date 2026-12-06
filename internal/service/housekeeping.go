@@ -577,20 +577,31 @@ func (s *HousekeepingService) sweepCaches(ctx context.Context, removing remover,
 	return nil
 }
 
-// imageCacheLife is how long an image's caches of a project stay after their last use (B70): far
-// longer than a run that mounts them lives (a recipe's timeout is at most a day, B61), so no
-// sandbox still writes into one that goes. The newest of a project always stays.
-const imageCacheLife = 7 * 24 * time.Hour
+// imageCacheLife is how long the caches of an image the project left stay after their last use
+// (B70): longer than a run that mounts them lives (a recipe's timeout is at most a day, B61), so
+// no sandbox still writes into one that goes. The image a run used last, the project's newest,
+// always stays.
+const imageCacheLife = 2 * 24 * time.Hour
 
-// sweepImageCaches removes the image caches of the project (cache/<project>/images/<name>, a
-// name the server writes, 64 hex digits) whose last use (their modification time, set at every
-// mount) lies more than imageCacheLife back, but the newest one.
+// sweepImageCaches removes the caches of images the project left: each image's caches
+// (cache/<project>/images/<name>, a name the server writes, 64 hex digits) whose last use (their
+// modification time, set at every mount) lies more than imageCacheLife back, but the newest one;
+// and the caches of what the tools made that a server before B70's split kept for every image
+// (cache/<project>/<name>), which nothing mounts any more. Each removal is on the pass's event.
 func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing remover, caches *os.Root, project uuid.UUID, report *passReport) error {
 	projectCaches, _, err := removing.openDirectory(caches, project.String(), false)
 	if err != nil {
 		return ignoreMissing(err)
 	}
 	defer func() { _ = projectCaches.Close() }() // a directory handle
+	for _, cache := range model.SandboxCaches {
+		if !cache.PerImage {
+			continue
+		}
+		if information, err := projectCaches.Lstat(cache.Name); err == nil {
+			report.discardCache(ctx, removing, projectCache{project: project, name: cache.Name, information: information, unused: s.now().Sub(information.ModTime())})
+		}
+	}
 	images, _, err := removing.openDirectory(projectCaches, imageCachesDirectory, false)
 	if err != nil {
 		return ignoreMissing(err)
@@ -615,10 +626,30 @@ func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing rem
 	expired := s.now().Add(-imageCacheLife)
 	for name, information := range inspected {
 		if name != newest && information.ModTime().Before(expired) {
-			report.discard(ctx, removing, cachesDirectory+"/"+project.String()+"/"+imageCachesDirectory+"/"+name, information, model.RemovedCache)
+			report.discardCache(ctx, removing, projectCache{
+				project: project, name: imageCachesDirectory + "/" + name, information: information, unused: s.now().Sub(information.ModTime()),
+			})
 		}
 	}
 	return nil
+}
+
+// projectCache is a cache directory of a project, by its name below cache/<project>/, as
+// inspected, unused for that long.
+type projectCache struct {
+	project     uuid.UUID
+	name        string
+	information fs.FileInfo
+	unused      time.Duration
+}
+
+// discardCache removes the project's cache directory and notes it for the pass's event: the
+// project, the directory and how long it was unused.
+func (r *passReport) discardCache(ctx context.Context, removing remover, cache projectCache) {
+	r.discard(ctx, removing, cachesDirectory+"/"+cache.project.String()+"/"+cache.name, cache.information, model.RemovedCache)
+	r.cacheRemovals = append(r.cacheRemovals, map[string]any{
+		"project": cache.project.String(), "cache": cache.name, "unused_seconds": int64(cache.unused.Seconds()),
+	})
 }
 
 // isImageCacheName says whether name is one ensureCaches writes: 64 lower-case hex digits.
@@ -717,6 +748,8 @@ type passReport struct {
 	// the pass requested.
 	collections    []collectionReport
 	collectionJobs int
+	// cacheRemovals are the project caches the pass removed (B70): project, cache, unused seconds.
+	cacheRemovals []map[string]any
 }
 
 func newPassReport() *passReport {
@@ -763,6 +796,7 @@ func (r *passReport) record(we *wideevent.Event, result string, duration time.Du
 		collections = append(collections, collection.fields())
 	}
 	we.Set("housekeeping.collections", collections).Int("housekeeping.collection_jobs", r.collectionJobs)
+	we.Set("housekeeping.cache_removals", append([]map[string]any{}, r.cacheRemovals...))
 }
 
 // housekeepingMetrics are the metrics of the passes (B75): closed label sets only (MET-004).
