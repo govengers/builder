@@ -191,3 +191,87 @@ func removeAside(directory string) error {
 	}
 	return errors.Join(failures...)
 }
+
+// CacheBoundInterval is how often the agent bounds its image caches (BoundCachesEvery), as the
+// server's housekeeping job does for its own (B70, B90).
+const CacheBoundInterval = 15 * time.Minute
+
+// cacheBoundTimeout bounds one BoundCaches, so a slow disk never holds the next one back for long.
+const cacheBoundTimeout = 10 * time.Minute
+
+// BoundCachesEvery bounds the agent's image caches every interval until ctx ends; a failed bound
+// is said on its wide event and stops nothing.
+func (e *Executor) BoundCachesEvery(ctx context.Context, interval time.Duration) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			_, _ = e.BoundCaches(ctx, time.Now()) // said on its event; the next bound tries again
+		}
+	}
+}
+
+// BoundCaches bounds every project's image caches below <data>/cache/ to the agent's
+// CACHE_PROJECT_MAXIMUM_GIBIBYTES by the server's rule (imagecache.Bound, B70): the oldest entries
+// untouched for an hour go, oldest first across the project's images, down to 90 % of the bound,
+// under the executor's record of uses, so an entry stays while it is younger than an hour before
+// the start of every sandbox that mounts its image. A project measured far under the bound within
+// the last hour is not walked. What it evicted is on its wide event.
+func (e *Executor) BoundCaches(ctx context.Context, now time.Time) ([]imagecache.Eviction, error) {
+	we := wideevent.Begin(e.options.Emitter, "execute.cache_bound")
+	ctx, cancel := context.WithTimeout(ctx, cacheBoundTimeout)
+	defer cancel()
+	evictions, err := e.boundCaches(ctx, now)
+	we.Set("execute.cache_bound.evictions", imagecache.EvictionFields(evictions))
+	if err != nil {
+		we.Bool("degraded", true).Failure(err)
+	} else {
+		we.Success()
+	}
+	we.Emit()
+	return evictions, err
+}
+
+func (e *Executor) boundCaches(ctx context.Context, now time.Time) ([]imagecache.Eviction, error) {
+	entries, err := os.ReadDir(e.cachesDirectory())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	bound := imagecache.Bound{Bytes: e.cacheBound, Uses: e.cacheUses, Sizes: &e.cacheSizes}
+	var evictions []imagecache.Eviction
+	var failures []error
+	for _, entry := range entries {
+		project, err := uuid.Parse(entry.Name())
+		if err != nil || !entry.IsDir() {
+			continue
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if e.cacheSizes.FarUnder(project, e.cacheBound, now) {
+			evictions = append(evictions, imagecache.Eviction{Project: project.String(), Skipped: true})
+			continue
+		}
+		images, err := os.OpenRoot(filepath.Join(e.cachesDirectory(), project.String(), model.ImageCachesDirName))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("the image caches of project %s: %w", project, err))
+			continue
+		}
+		eviction, err := bound.Evict(ctx, images, project, now)
+		_ = images.Close() // a directory handle
+		evictions = append(evictions, eviction)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("the image caches of project %s: %w", project, err))
+		}
+	}
+	return evictions, errors.Join(append(failures, ctx.Err())...)
+}

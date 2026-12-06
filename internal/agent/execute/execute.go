@@ -121,6 +121,9 @@ type Options struct {
 	Shutdown context.Context //nolint:containedctx // the host's lifetime, the one bound of every removal
 	// Emitter, optional, says each failed kill of a stopped execution on a wide event.
 	Emitter wideevent.Emitter
+	// CacheProjectMaximumBytes bounds each project's image caches (BoundCaches, B70);
+	// imagecache.DefaultProjectMaximumBytes when 0.
+	CacheProjectMaximumBytes int64
 	// Logged, optional, learns each execution's log: opened (fresh at the run's path) and then ended
 	// with the length its outcome names; the log relay copies a pair's log by it (B89).
 	Logged LogEvents
@@ -144,6 +147,10 @@ type Executor struct {
 	held    map[string]bool       // by sandbox id, from the start of prepare to a complete release
 
 	cacheUses *imagecache.Uses // the image caches the sandboxes mount, which SweepCaches leaves alone
+	// cacheBound is each project's bound of its image caches, cacheSizes what BoundCaches measured
+	// last.
+	cacheBound int64
+	cacheSizes imagecache.Sizes
 }
 
 // New checks the options.
@@ -164,7 +171,7 @@ func New(options Options) (*Executor, error) {
 	}
 	return &Executor{
 		options: options, metrics: metrics, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{},
-		cacheUses: imagecache.New(),
+		cacheUses: imagecache.New(), cacheBound: cmp.Or(options.CacheProjectMaximumBytes, imagecache.DefaultProjectMaximumBytes),
 	}, nil
 }
 

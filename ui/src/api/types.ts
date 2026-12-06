@@ -156,6 +156,7 @@ export interface RequestRunRequest {
   recipe: string
   ref?: string
   fresh?: boolean
+  requestId?: string
 }
 
 /** github.com/govengers/builder/pkg/api.RequestedRunItem */

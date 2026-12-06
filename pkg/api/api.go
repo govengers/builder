@@ -416,12 +416,16 @@ type StageTotal struct {
 
 // RequestRunRequest requests a run of a project's recipe; ref is a commit on the project's
 // origin, which queues the run at once (design B11). Fresh executes the run even when the record
-// could answer it (design B74).
+// could answer it (design B74). RequestID is the client's id of this request, made once per
+// request and sent again with each retry: a repeat with the same key, project and request id
+// answers the run the first one created, with a new push token while it waits for its push
+// (design B131).
 type RequestRunRequest struct {
-	Project string  `json:"project" validate:"required"`
-	Recipe  string  `json:"recipe" validate:"required"`
-	Ref     *string `json:"ref,omitempty"`
-	Fresh   *bool   `json:"fresh,omitempty"`
+	Project   string     `json:"project" validate:"required"`
+	Recipe    string     `json:"recipe" validate:"required"`
+	Ref       *string    `json:"ref,omitempty"`
+	Fresh     *bool      `json:"fresh,omitempty"`
+	RequestID *uuid.UUID `json:"requestId,omitempty"`
 }
 
 // RequestedRunItem is a run just requested: the run, the ref its snapshot is pushed to and,

@@ -212,7 +212,7 @@ its key `BUILDER_AGENT_KEY` (an API key of the role `agent`), says hello with it
 `v1`, or `UNIT_GOARM64`, default `v8.0`, the level unit runs' binaries are built for; it refuses to
 start on a level its processor lacks, naming both, B130), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
 (default `/var/run/docker.sock`). Before it offers a slot it removes what an earlier process left,
-proves the runtime's cgroups with a probe of its own image (`AGENT_IMAGE`, required) read below
+bounds each project's image caches to `CACHE_PROJECT_MAXIMUM_GIBIBYTES` (default 10, B70) every 15 minutes, proves the runtime's cgroups with a probe of its own image (`AGENT_IMAGE`, required) read below
 `CGROUP_ROOT` (default `/sys/fs/cgroup`, the host's, read-only), and refuses to start when they
 are not the systemd driver on cgroup v2 (B88). `METRICS_ADDRESS` (default `:9091`) serves
 `/metrics`, `/api/health` and `/api/ready`: ready once its socket is up, its runtime answers and

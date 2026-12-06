@@ -55,6 +55,7 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 		executor: options.Executor, runtime: options.Runtime, objects: options.Objects, unpins: unpins,
 		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
 		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
+		boundInterval: cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
 	}
 }
 
@@ -71,8 +72,10 @@ type ExecutionsOptions struct {
 	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
 	TmpfsBytes int64
 	ProbeImage string
-	// SweepInterval is how often Background sweeps the caches, execute.CacheSweepInterval when 0.
+	// SweepInterval is how often Background sweeps the caches, execute.CacheSweepInterval when 0;
+	// BoundInterval how often it bounds their size, execute.CacheBoundInterval when 0.
 	SweepInterval time.Duration
+	BoundInterval time.Duration
 }
 
 type executions struct {
@@ -83,17 +86,19 @@ type executions struct {
 	limits        execute.Limits
 	probeImage    string
 	sweepInterval time.Duration
+	boundInterval time.Duration
 }
 
-// Background removes the runs' pins and sweeps the caches of images the sandboxes left (B70, B90)
-// until ctx, the agent's shutdown, ends.
+// Background removes the runs' pins, sweeps the caches of images the sandboxes left and bounds the
+// size of every project's image caches (B70, B90) until ctx, the agent's shutdown, ends.
 func (e *executions) Background(ctx context.Context) error {
-	var sweeping sync.WaitGroup
-	var swept error
-	sweeping.Go(func() { swept = e.executor.SweepCachesEvery(ctx, e.sweepInterval) })
+	var caching sync.WaitGroup
+	var swept, bounded error
+	caching.Go(func() { swept = e.executor.SweepCachesEvery(ctx, e.sweepInterval) })
+	caching.Go(func() { bounded = e.executor.BoundCachesEvery(ctx, e.boundInterval) })
 	unpinned := e.unpins.Run(ctx)
-	sweeping.Wait()
-	return errors.Join(unpinned, swept)
+	caching.Wait()
+	return errors.Join(unpinned, swept, bounded)
 }
 
 func (e *executions) ProveCgroups(ctx context.Context) error {

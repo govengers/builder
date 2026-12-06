@@ -137,6 +137,8 @@ func newWireServer(t *testing.T) *wireServer {
 func (w *wireServer) requestRun(writer http.ResponseWriter, request *http.Request) {
 	var body map[string]any
 	require.NoError(w.t, json.NewDecoder(request.Body).Decode(&body))
+	require.NotEmpty(w.t, body["requestId"], "a request id per request (B131)")
+	delete(body, "requestId")
 	require.Equal(w.t, map[string]any{"project": "project", "recipe": "check"}, body)
 	writer.WriteHeader(http.StatusCreated)
 	_, _ = io.WriteString(writer, `{"id":"`+runID+`","run":{"id":"`+runID+`","project":"project","recipe":"check","state":"waiting","verdict":null,"createdAt":"2026-12-01T10:00:00Z"},"refName":"refs/runs/`+runID+`","pushToken":"`+pushToken+`"}`)
