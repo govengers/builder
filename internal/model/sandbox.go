@@ -105,12 +105,19 @@ func SandboxTmpfsOptions(size int64) string {
 	return fmt.Sprintf("rw,exec,nosuid,nodev,size=%d,mode=1777", size)
 }
 
-// CheckSandboxTmpfs refuses a tmpfs that does not fit the sandbox's memory: its pages count
-// against the container's memory limit, so one of memory or more leaves its processes nothing.
-// A size of 0 is no tmpfs.
+// DefaultSandboxTmpfsMebibytes is SANDBOX_TMPFS_MEBIBYTES' default, the server's and the agent's
+// (B70, B90): half of SANDBOX_MEMORY_MEBIBYTES' default.
+const DefaultSandboxTmpfsMebibytes = 4096
+
+// errSandboxTmpfs is a tmpfs that does not leave the sandbox's processes half of its memory.
+var errSandboxTmpfs = errors.New("a sandbox's tmpfs must be 0 or more and at most half of its memory: its pages count against the memory")
+
+// CheckSandboxTmpfs refuses a tmpfs larger than half of the sandbox's memory, in any one unit: its
+// pages count against the container's memory limit, and a job that keeps the tmpfs full has only the
+// rest for its processes (B70, B90). A size of 0 is no tmpfs.
 func CheckSandboxTmpfs(tmpfs, memory int64) error {
-	if tmpfs < 0 || tmpfs >= memory {
-		return fmt.Errorf("the sandbox's tmpfs of %d bytes must be at least 0 and below its memory of %d bytes: its pages count against it", tmpfs, memory)
+	if tmpfs < 0 || tmpfs > memory/2 {
+		return errSandboxTmpfs
 	}
 	return nil
 }

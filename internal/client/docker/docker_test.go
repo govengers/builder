@@ -425,8 +425,8 @@ func TestNewNeedsItsOptions(t *testing.T) {
 	t.Parallel()
 	_, err := docker.New(&docker.Options{Runner: newFakeRuntime(), Program: "docker"})
 	require.Error(t, err)
-	_, err = docker.New(&docker.Options{Runner: newFakeRuntime(), Program: "docker", Instance: "test", CPUs: 1, MemoryBytes: 1 << 30, Processes: 1, TmpfsBytes: 1 << 30})
-	require.ErrorContains(t, err, "tmpfs", "a tmpfs of the sandbox's whole memory leaves its processes nothing (B70)")
+	_, err = docker.New(&docker.Options{Runner: newFakeRuntime(), Program: "docker", Instance: "test", CPUs: 1, MemoryBytes: 1 << 30, Processes: 1, TmpfsBytes: 1<<29 + 1})
+	require.ErrorContains(t, err, "tmpfs", "more than half of the sandbox's memory (B70)")
 }
 
 func TestLeftoversAreTheIDsOfThisInstancesRunsAndOnlyTheyAreRemoved(t *testing.T) {

@@ -220,7 +220,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.execution.sandboxProcesses),
-		config.Int("SANDBOX_TMPFS_MEBIBYTES").Default(4096).Into(&values.execution.sandboxTmpfsMebibytes), // B70: /tmp in memory, 0 for none
+		config.Int("SANDBOX_TMPFS_MEBIBYTES").Default(4096).Into(&values.execution.sandboxTmpfsMebibytes), // B70; a literal for the deployment check, model.DefaultSandboxTmpfsMebibytes by test
 		config.Int("PACK_MAXIMUM_MEBIBYTES").Default(500).Into(&values.execution.packMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),

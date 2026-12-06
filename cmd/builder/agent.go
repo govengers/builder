@@ -95,9 +95,9 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.sandboxProcesses),
-		config.Int("SANDBOX_TMPFS_MEBIBYTES").Default(4096).Into(&values.sandboxTmpfsMebibytes), // B90: /tmp in memory, 0 for none
-		config.String("CGROUP_ROOT").Default("/sys/fs/cgroup").Into(&values.cgroupRoot),         // the host's, read-only (B88)
-		config.String("AGENT_IMAGE").NotEmpty().Into(&values.agentImage),                        // the agent's own image, B88's cgroup probe
+		config.Int("SANDBOX_TMPFS_MEBIBYTES").Default(model.DefaultSandboxTmpfsMebibytes).Into(&values.sandboxTmpfsMebibytes), // B90: /tmp in memory, 0 for none
+		config.String("CGROUP_ROOT").Default("/sys/fs/cgroup").Into(&values.cgroupRoot),                                       // the host's, read-only (B88)
+		config.String("AGENT_IMAGE").NotEmpty().Into(&values.agentImage),                                                      // the agent's own image, B88's cgroup probe
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
@@ -106,7 +106,8 @@ func loadAgentSettings() (*agentSettings, error) {
 		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES and SANDBOX_PROCESSES must be at least 1")
 	}
 	if err := model.CheckSandboxTmpfs(int64(values.sandboxTmpfsMebibytes)*mebibyte, int64(values.sandboxMemoryMebibytes)*mebibyte); err != nil {
-		return nil, fmt.Errorf("the agent's settings: SANDBOX_TMPFS_MEBIBYTES must be 0 or more and below SANDBOX_MEMORY_MEBIBYTES: %w", err)
+		return nil, fmt.Errorf("the agent's settings: SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w",
+			values.sandboxTmpfsMebibytes, values.sandboxMemoryMebibytes, err)
 	}
 	return &values, nil
 }

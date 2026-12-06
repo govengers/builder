@@ -43,7 +43,7 @@ func (c executionConfiguration) validate() error {
 		return errors.New("RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES, PACK_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_FILES and WAITING_DEADLINE_SECONDS must be at least 1")
 	}
 	if err := model.CheckSandboxTmpfs(int64(c.sandboxTmpfsMebibytes)*mebibyte, int64(c.sandboxMemoryMebibytes)*mebibyte); err != nil {
-		return fmt.Errorf("SANDBOX_TMPFS_MEBIBYTES must be 0 or more and below SANDBOX_MEMORY_MEBIBYTES: %w", err)
+		return fmt.Errorf("SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w", c.sandboxTmpfsMebibytes, c.sandboxMemoryMebibytes, err)
 	}
 	if c.answerMaximumAgeHours < 1 || c.answerMaximumAgeHours > maximumAnswerAgeHours {
 		return fmt.Errorf("ANSWER_MAXIMUM_AGE_HOURS must be 1 to %d", maximumAnswerAgeHours)

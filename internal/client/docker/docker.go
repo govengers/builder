@@ -61,7 +61,7 @@ type Options struct {
 	MemoryBytes int64
 	Processes   int
 	// TmpfsBytes is the size of the tmpfs every sandbox mounts at /tmp, 0 for none (B70); it must fit
-	// MemoryBytes (model.CheckSandboxTmpfs).
+	// half of MemoryBytes (model.CheckSandboxTmpfs).
 	TmpfsBytes int64
 	Instance   string
 	Labels     map[string]string
@@ -87,8 +87,8 @@ func New(options *Options) (*Sandboxes, error) {
 	if options == nil || options.Runner == nil || options.Program == "" || options.Instance == "" || options.CPUs < 1 || options.MemoryBytes < 1 || options.Processes < 1 {
 		return nil, errors.New("docker: Options needs the Runner, the Program, the Instance and positive CPUs, MemoryBytes and Processes")
 	}
-	if err := model.CheckSandboxTmpfs(options.TmpfsBytes, options.MemoryBytes); err != nil {
-		return nil, fmt.Errorf("docker: %w", err)
+	if err := model.CheckSandboxTmpfs(options.TmpfsBytes, options.MemoryBytes); err != nil { // bytes as the caller set them
+		return nil, fmt.Errorf("docker: TmpfsBytes %d of MemoryBytes %d: %w", options.TmpfsBytes, options.MemoryBytes, err)
 	}
 	resolved := *options
 	if resolved.AfterFunc == nil {

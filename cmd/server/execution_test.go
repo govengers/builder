@@ -162,8 +162,9 @@ func TestTheEngineAPIRefusesAnEngineItCannotPin(t *testing.T) { //nolint:paralle
 	require.Equal(t, "/run/builder-test.sock", socket)
 }
 
-// SANDBOX_TMPFS_MEBIBYTES is refused at the start when the tmpfs does not fit the sandbox's
-// memory, whose limit its pages count against (B70); 0 is no tmpfs.
+// SANDBOX_TMPFS_MEBIBYTES is refused at the start when the tmpfs is more than half of the sandbox's
+// memory, whose limit its pages count against (B70): the default 4096 of 8192 is the edge; 0 is no
+// tmpfs.
 func TestASandboxTmpfsMustFitTheSandboxsMemory(t *testing.T) {
 	t.Parallel()
 	valid := executionConfiguration{
@@ -175,9 +176,9 @@ func TestASandboxTmpfsMustFitTheSandboxsMemory(t *testing.T) {
 	none := valid
 	none.sandboxTmpfsMebibytes = 0
 	require.NoError(t, none.validate(), "0 is no tmpfs")
-	for _, size := range []int{8192, 9000, -1} {
+	for _, size := range []int{4097, 8192, -1} {
 		broken := valid
 		broken.sandboxTmpfsMebibytes = size
-		require.ErrorContains(t, broken.validate(), "SANDBOX_TMPFS_MEBIBYTES", "%d MiB", size)
+		require.ErrorContains(t, broken.validate(), fmt.Sprintf("SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES 8192", size), "in the operator's MiB")
 	}
 }

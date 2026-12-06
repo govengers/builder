@@ -35,12 +35,14 @@ func TestTheTerminationDecidesTheVerdict(t *testing.T) {
 	}
 }
 
-// A sandbox's tmpfs fits its memory, whose limit its pages count against; 0 is none (B70, B90).
+// A sandbox's tmpfs is at most half of its memory, whose limit its pages count against; 0 is none
+// (B70, B90).
 func TestASandboxsTmpfsFitsItsMemory(t *testing.T) {
 	t.Parallel()
 	require.NoError(t, model.CheckSandboxTmpfs(0, 1<<30))
-	require.NoError(t, model.CheckSandboxTmpfs(1<<30-1, 1<<30))
-	require.Error(t, model.CheckSandboxTmpfs(1<<30, 1<<30))
+	require.NoError(t, model.CheckSandboxTmpfs(1<<29, 1<<30), "half of the memory, the edge")
+	require.Error(t, model.CheckSandboxTmpfs(1<<29+1, 1<<30))
 	require.Error(t, model.CheckSandboxTmpfs(-1, 1<<30))
+	require.NoError(t, model.CheckSandboxTmpfs(model.DefaultSandboxTmpfsMebibytes, 8192), "the defaults, in MiB")
 	require.Equal(t, "rw,exec,nosuid,nodev,size=1024,mode=1777", model.SandboxTmpfsOptions(1024))
 }
