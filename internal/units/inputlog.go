@@ -53,8 +53,8 @@ type InputLog struct {
 // ReadInputLog reads a unit's input log, the binary's `-test.testlogfile` (B121): `getenv`, `open`,
 // `stat` and `chdir` lines after the framework's header. A relative path is read behind the working
 // directory, which starts at the unit's directory (the tree path its job runs in, B130's B87) and
-// follows each `chdir`, out of the tree and back; a chdir into the tree also reads every link that
-// leads to where it went (inputReading.chdir). A path outside /workspace is keyed by the image
+// follows each `chdir`, out of the tree and back; a chdir also reads every link of the tree
+// (inputReading.chdir). A path outside /workspace is keyed by the image
 // digest and left out. A read of the closure's
 // own entries (Layout.InClosure) is keyed by the closure already; every other read of the tree is
 // in the set, a directory's and an absent path's too, so its listing or its absence is keyed.
@@ -112,9 +112,8 @@ type inputReading struct {
 	inTree      bool
 	paths       map[string]bool
 	environment map[string]bool
-	// linked are the tree's symbolic links that lead to a directory of it, with that directory,
-	// read at the first chdir into the tree.
-	linked map[string]int32
+	// linksRead says the first chdir read every link of the tree.
+	linksRead bool
 }
 
 // line takes one line of the log; the framework never writes an empty one or an empty name.
@@ -196,16 +195,20 @@ func outside(base, logged string) (string, error) {
 }
 
 // throughProcess says whether a path goes through a process's links to its directories and files:
-// /proc/<self, thread-self or a pid>/<cwd, root or fd> and /dev/fd.
+// /proc/<self, thread-self or a pid>/cwd or /root, or past its fd directory (a descriptor), and
+// past /dev/fd. The fd directories' own listings lead nowhere and stay readable.
 func throughProcess(components []string) bool {
-	if len(components) >= 2 && components[0] == "dev" && components[1] == "fd" {
+	if len(components) > 2 && components[0] == "dev" && components[1] == "fd" {
 		return true
 	}
-	if len(components) < 3 || components[0] != "proc" || !slices.Contains([]string{"cwd", "root", "fd"}, components[2]) {
+	if len(components) < 3 || components[0] != "proc" {
 		return false
 	}
 	process := components[1]
-	return process == "self" || process == "thread-self" || strings.Trim(process, "0123456789") == ""
+	if process != "self" && process != "thread-self" && strings.Trim(process, "0123456789") != "" {
+		return false
+	}
+	return components[2] == "cwd" || components[2] == "root" || components[2] == "fd" && len(components) > 3
 }
 
 // read adds a read of the tree to the set unless the closure keys it already.
@@ -218,10 +221,20 @@ func (r *inputReading) read(treePath string) {
 // chdir moves the working directory to the directory a chdir reached, which is itself a read: into
 // the tree, to where the tree resolves it (the path as logged when the tree holds no such
 // directory, one the test made); outside it, to the logged path. Go logs the reached directory,
-// never the path given, so the links a chdir crossed are not in the log: every link of the tree
-// that leads to the reached directory or to one above it is read too (B121), which keys more
-// than the test may have crossed, never less.
+// never the path given, and the links a chdir crossed may lead anywhere before a ".." climbs back,
+// in or out of the tree: the first chdir reads every link of the tree (B121), which keys more than
+// the test may have crossed, never less.
 func (r *inputReading) chdir(ctx context.Context, logged string) error {
+	if !r.linksRead {
+		links, err := r.layout.symbolicLinks()
+		if err != nil {
+			return err
+		}
+		for _, link := range links {
+			r.read(link)
+		}
+		r.linksRead = true
+	}
 	treePath, inside, err := r.treePath(logged)
 	if err != nil {
 		return err
@@ -240,66 +253,25 @@ func (r *inputReading) chdir(ctx context.Context, logged string) error {
 		resolved = treePath
 	}
 	r.working, r.inTree = resolved, true
-	if r.linked == nil {
-		if r.linked, err = r.layout.linkedDirectories(ctx); err != nil {
-			return err
-		}
-	}
-	above := r.layout.directoriesAbove(resolved)
-	for link, directory := range r.linked {
-		if above[directory] {
-			r.read(link)
-		}
-	}
 	return nil
 }
 
-// linkedDirectories answers every symbolic link of the tree that resolves to a directory of it,
-// with that directory; ErrTooManyLinks when the tree holds more than maximumLinksFollowed links,
-// so the unit is not cached.
-func (l *Layout) linkedDirectories(ctx context.Context) (map[string]int32, error) {
+// symbolicLinks answers every symbolic link of the tree by its path; ErrTooManyLinks when the
+// tree holds more than maximumLinksFollowed, so the unit is not cached.
+func (l *Layout) symbolicLinks() ([]string, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
 	var links []string
 	for index := range l.dirs {
 		for name, found := range l.dirs[index].children {
-			if found.mode == ModeSymlink {
-				links = append(links, join(l.pathOf(int32(index)), name))
+			if found.mode != ModeSymlink {
+				continue
 			}
+			if len(links) == maximumLinksFollowed {
+				return nil, ErrTooManyLinks
+			}
+			links = append(links, join(l.pathOf(int32(index)), name))
 		}
 	}
-	if len(links) > maximumLinksFollowed {
-		return nil, ErrTooManyLinks
-	}
-	linked := make(map[string]int32, len(links))
-	for _, link := range links {
-		followed := 0
-		reached, err := l.resolve(ctx, link, map[string]KeyEntry{}, &followed)
-		if err != nil {
-			return nil, err
-		}
-		if reached.found && reached.directory >= 0 {
-			linked[link] = reached.directory
-		}
-	}
-	return linked, nil
-}
-
-// directoriesAbove answers the directories from the deepest one of the tree a resolved tree path
-// lies in up to the root, each by its index.
-func (l *Layout) directoriesAbove(treePath string) map[int32]bool {
-	current := int32(0)
-	for _, name := range splitPath(treePath) {
-		next, holds := l.dirs[current].children[name]
-		if !holds || next.dir < 0 {
-			break
-		}
-		current = next.dir
-	}
-	above := map[int32]bool{current: true}
-	for current != 0 {
-		current = l.dirs[current].parent
-		above[current] = true
-	}
-	return above
+	return links, nil
 }
