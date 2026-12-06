@@ -5,7 +5,12 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
+	"os"
+	"regexp"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -125,4 +130,29 @@ func TestTheRelaysClientRefusesLoopbackAndAllowsNoRedirect(t *testing.T) {
 
 	require.True(t, errors.Is(err, safehttp.ErrBlockedAddress), "%v", err)
 	require.Equal(t, values.limits().Budget, client.Timeout, "the fetch's budget, not safehttp's 30 s")
+}
+
+// TestTheDeploymentGuidesAllowlistIsAccepted reads the example of docs/deployment.md, every public
+// address plus one internal network, and proves the start takes it and it means what it says.
+func TestTheDeploymentGuidesAllowlistIsAccepted(t *testing.T) {
+	t.Parallel()
+	guide, err := os.ReadFile("../../docs/deployment.md")
+	require.NoError(t, err)
+	example := regexp.MustCompile(`(?m)^ORIGIN_ALLOWED_NETWORKS=(\S+)$`).FindSubmatch(guide)
+	require.NotNil(t, example, "the guide's example")
+	values := validOrigin()
+	values.allowedNetworks = strings.Split(string(example[1]), ",")
+
+	require.NoError(t, values.validate())
+
+	allowed := func(address string) bool {
+		return slices.ContainsFunc(values.allowed, func(prefix netip.Prefix) bool { return prefix.Contains(netip.MustParseAddr(address)) })
+	}
+	for _, public := range []string{"8.8.8.8", "140.82.112.3", "172.32.0.1", "192.169.0.1", "198.20.0.1", "100.128.0.1", "2001:db8::1"} {
+		require.True(t, allowed(public), public)
+	}
+	require.True(t, allowed("10.20.0.7"), "the internal network")
+	for _, private := range []string{"10.0.0.1", "10.21.0.1", "172.16.0.1", "192.168.0.1", "100.64.0.1", "198.18.0.1", "fd00::1"} {
+		require.False(t, allowed(private), private)
+	}
 }
