@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
@@ -201,13 +202,15 @@ func hosted(t *testing.T, application *testapplication.Application, key string, 
 	hostedAs(t, application, key, hosting{session: session, store: store})
 }
 
-// hosting is how a test's Host runs: its session, its store and its removal of an earlier
-// process's leftovers (none when nil).
+// hosting is how a test's Host runs: its session, its store, its removal of an earlier process's
+// leftovers (none when nil) and where it keeps the welcomes' bounds of a workspace (its own when
+// nil).
 type hosting struct {
 	runtime         string // the runtime's socket, runtimeAnswering's if empty
 	session         uuid.UUID
 	store           runs.Store
 	removeLeftovers func(context.Context) error
+	bounds          *checkout.Bounds
 }
 
 // hostedAs runs a Host as hosts says until the test ends, with greenRuns.
@@ -227,8 +230,13 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 	if runtimeSocket == "" {
 		runtimeSocket, _ = runtimeAnswering(t)
 	}
+	bounds := hosts.bounds
+	if bounds == nil {
+		bounds = &checkout.Bounds{}
+	}
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
+		WorkspaceBounds: bounds,
+		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, hosts.removeLeftovers), Store: hosts.store,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -241,18 +249,23 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 }
 
 // The agent takes a run the leader assigns, runs it and reports its verdict, which the record
-// writes; the leader's settled ends what the agent keeps (B83, B84, B86).
+// writes; the leader's settled ends what the agent keeps (B83, B84, B86). It keeps the bounds of a
+// workspace the welcome named for its checkouts (B82).
 func TestTheAgentRunsAnAssignmentToItsVerdict(t *testing.T) {
 	t.Parallel()
 	application := onAgents(t)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	commit := project(t, application)
 	store := newMemoryStore()
-	hosted(t, application, key, uuid.New(), store)
+	bounds := &checkout.Bounds{}
+	hostedAs(t, application, key, hosting{session: uuid.New(), store: store, bounds: bounds})
 	run := requestRef(t, application, commit)
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
 	require.Eventually(t, store.empty, liveness, 10*time.Millisecond, "settled: the outcome and the release go")
+	welcomed, known := bounds.Get()
+	require.True(t, known, "the welcome named the bounds")
+	require.Equal(t, model.TreeBounds{MaximumFiles: 10000, MaximumBytes: testapplication.MaximumPackBytes}, welcomed)
 }
 
 // assignedTo dials a fake agent of session, takes one assignment of a run of commit and leaves
@@ -340,7 +353,8 @@ func TestTheAgentsStopFinishesItsRunsErrored(t *testing.T) {
 	runtimeSocket, _ := runtimeAnswering(t)
 	executor := blockingRuns{started: make(chan uuid.UUID, 1)}
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
+		WorkspaceBounds: &checkout.Bounds{},
+		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -478,7 +492,7 @@ func newLeaderFake(t *testing.T, run uuid.UUID, settles bool, after ...any) *lea
 		if _, _, err := conn.ReadMessage(); err != nil { // the hello
 			return
 		}
-		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
+		_ = conn.WriteJSON(protocol.Welcome{WorkspaceBounds: protocol.WorkspaceBounds{MaximumFiles: 10, MaximumBytes: 1 << 20}, Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
 		_ = conn.WriteJSON(protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: 1, Seq: 1, Project: uuid.New(), Command: []string{"true"}})
 		for _, frame := range after {
 			_ = conn.WriteJSON(frame)
@@ -543,7 +557,8 @@ func stopsLastFramesReachTheLeader(t *testing.T, settles bool) {
 	runtimeSocket, _ := runtimeAnswering(t)
 	executor := blockingRuns{started: make(chan uuid.UUID, 1)}
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		WorkspaceBounds: &checkout.Bounds{},
+		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: 2 * time.Second,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -582,7 +597,8 @@ func TestABlockedRemovalEndsWithTheStopsBound(t *testing.T) {
 	runtimeSocket, _ := runtimeAnswering(t)
 	executor := blockedRemovals{started: make(chan uuid.UUID, 1)}
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		WorkspaceBounds: &checkout.Bounds{},
+		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: time.Second,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -665,7 +681,8 @@ func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 	runtimeSocket, _ := runtimeAnswering(t)
 	relay := &relayFake{}
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		WorkspaceBounds: &checkout.Bounds{},
+		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		Relay:  relay,
@@ -698,7 +715,8 @@ func TestUnprovenCgroupsRefuseTheStart(t *testing.T) {
 	_, key := application.IssueAgentKey(t, "agent-1")
 	runtimeSocket, _ := runtimeAnswering(t)
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		WorkspaceBounds: &checkout.Bounds{},
+		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(),
 		Executions: func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
@@ -754,7 +772,8 @@ func TestAStopDuringTheProbesRemovalKeepsItsBound(t *testing.T) {
 	runtimeSocket, _ := runtimeAnswering(t)
 	proving := make(chan struct{})
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		WorkspaceBounds: &checkout.Bounds{},
+		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(), StopBound: time.Second,
 		Executions: func(shutdown context.Context, _ agent.Identity, _ *engine.Engine) (agent.Executions, error) {

@@ -16,14 +16,17 @@ import (
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/probe"
 	"github.com/govengers/builder/internal/runlog"
+	"github.com/govengers/builder/internal/workspace"
 )
 
 // agentUsage is the agent's command line: no argument runs the agent, `probe` checks a running one.
@@ -120,10 +123,12 @@ func serveAgent() error {
 	limits := protocol.Limits{
 		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	}
+	bounds := &checkout.Bounds{} // each welcome's (B82), read by every checkout
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
-		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
-		Executions: executionsOf(values, limits, logs, noWorkspaceCheckoutYet, emitter), Store: agent.NewFileStore(agentDirectory, emitter),
+		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
+		Executions: executionsOf(&executionsOptions{values: values, limits: limits, logs: logs, bounds: bounds, registerer: registry, emitter: emitter}),
+		Store:      agent.NewFileStore(agentDirectory, emitter),
 	})
 	if err != nil {
 		return err
@@ -145,38 +150,59 @@ func serveAgent() error {
 
 // executionsOf builds the agent's executions once it holds its directory and knows its instance:
 // its runner installed (B87), W8f's executor on the runtime's client with the host's cgroups
-// (B88) and checkout's workspaces, each sandbox under limits.
-func executionsOf(
-	values *agentSettings, limits protocol.Limits, logs *runlog.Logs, checkout execute.Checkout, emitter wideevent.Emitter,
-) func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
+// (B88) and W9a's workspaces checked out of the agent's object store (B92) within the bounds the
+// welcomes name, each sandbox under limits.
+func executionsOf(options *executionsOptions) func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
 	return func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
-		runner, err := agent.InstallRunner(filepath.Join(values.dataDirectory, "agent"), version)
+		agentDirectory := filepath.Join(options.values.dataDirectory, "agent")
+		runner, err := agent.InstallRunner(agentDirectory, version)
+		if err != nil {
+			return nil, err
+		}
+		workspaces, err := checkoutOf(options.values.dataDirectory, options.bounds, options.registerer)
 		if err != nil {
 			return nil, err
 		}
 		executor, err := execute.New(execute.Options{
-			DataDirectory: values.dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: runtime,
-			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logs, Checkout: checkout, Shutdown: shutdown, Emitter: emitter,
+			DataDirectory: options.values.dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: runtime,
+			Cgroups: execute.Cgroups{Root: options.values.cgroupRoot}, Logs: options.logs, Checkout: workspaces, Shutdown: shutdown, Emitter: options.emitter,
 		})
 		if err != nil {
 			return nil, err
 		}
-		return agent.ExecutionsOf(executor, runtime, limits, values.agentImage), nil
+		return agent.ExecutionsOf(executor, runtime, options.limits, options.values.agentImage), nil
 	}
 }
 
-// summaryNoWorkspaceCheckoutYet is the verdict of every run on an agent until W9a's workspace
-// checkout (A3) replaces noWorkspaceCheckoutYet.
-const summaryNoWorkspaceCheckoutYet = "the sandbox could not be prepared: no workspace checkout yet (W9a A3)"
+// executionsOptions are what executionsOf builds the executions of: the agent's settings, each
+// sandbox's limits, the runs' logs, the welcomes' bounds of a workspace, the registry and the
+// emitter.
+type executionsOptions struct {
+	values     *agentSettings
+	limits     protocol.Limits
+	logs       *runlog.Logs
+	bounds     *checkout.Bounds
+	registerer prometheus.Registerer
+	emitter    wideevent.Emitter
+}
 
-// errNoWorkspaceCheckoutYet is noWorkspaceCheckoutYet's cause.
-var errNoWorkspaceCheckoutYet = errors.New("the agent has no workspace checkout before W9a A3")
-
-// noWorkspaceCheckoutYet is the agent's checkout until W9a A3 brings the workspace writer: it
-// writes nothing and refuses, so every run on an agent ends errored with
-// summaryNoWorkspaceCheckoutYet. A3 removes it.
-func noWorkspaceCheckoutYet(context.Context, execute.Assignment, string) error {
-	return &execute.SummaryError{Summary: summaryNoWorkspaceCheckoutYet, Err: errNoWorkspaceCheckoutYet}
+// checkoutOf is W9a's checkout over the agent's object store (B80, B92), refused on a file system
+// that takes two names for one (the workspace writer's package comment); every git process of
+// both runs in <data>/agent/home, an empty home of the agent's own (B111).
+func checkoutOf(dataDirectory string, bounds *checkout.Bounds, registerer prometheus.Registerer) (execute.Checkout, error) {
+	agentDirectory := filepath.Join(dataDirectory, "agent")
+	if err := workspace.RequireExactNames(agentDirectory); err != nil {
+		return nil, err
+	}
+	home := filepath.Join(agentDirectory, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		return nil, fmt.Errorf("create the agent's git home: %w", err)
+	}
+	store, err := hostshare.New(&hostshare.Options{DataDirectory: dataDirectory, Home: home, Registerer: registerer, Namespace: "builder"})
+	if err != nil {
+		return nil, err
+	}
+	return checkout.New(&checkout.Options{Store: store, Home: home, Bounds: bounds})
 }
 
 // probeAgent asks the agent in the same container for /api/ready and answers the exit code: 0 when it

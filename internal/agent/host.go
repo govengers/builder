@@ -14,10 +14,12 @@ import (
 	"github.com/moby/moby/api/types/events"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/agent/socket"
+	"github.com/govengers/builder/internal/model"
 )
 
 // HostOptions are what the agent runs as who it is: its connection to the server and to the
@@ -45,6 +47,8 @@ type HostOptions struct {
 	Executions func(shutdown context.Context, identity Identity, runtime *engine.Engine) (Executions, error)
 	Store      runs.Store
 	Relay      Relay
+	// WorkspaceBounds takes the bounds of a workspace each welcome names (B82), the checkout's.
+	WorkspaceBounds *checkout.Bounds
 }
 
 // Relay copies the runs' logs to the leader (B89, W8f-2b): it answers the leader's `resend`,
@@ -75,9 +79,9 @@ type Host struct {
 func NewHost(options *HostOptions) (*Host, error) {
 	if options == nil || options.ServerURL == "" || options.Key == "" || options.DockerSocket == "" || options.Runs < 0 ||
 		options.Limits.CPUs <= 0 || options.Limits.Memory <= 0 || options.Limits.Processes <= 0 || options.Version == "" ||
-		options.Emitter == nil || options.Registerer == nil || options.Executions == nil || options.Store == nil {
+		options.Emitter == nil || options.Registerer == nil || options.Executions == nil || options.Store == nil || options.WorkspaceBounds == nil {
 		return nil, errors.New("agent: the ServerURL, the Key, the DockerSocket, Runs, positive Limits, the Version, the Emitter, the Registerer, " +
-			"Executions and the Store are required")
+			"Executions, the Store and the WorkspaceBounds are required")
 	}
 	if _, err := socket.URL(options.ServerURL); err != nil {
 		return nil, fmt.Errorf("agent: %w", err) // before the lock: a typo takes no directory
@@ -168,7 +172,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	connection, err = socket.New(&socket.Options{
 		ServerURL: h.options.ServerURL, Key: h.options.Key,
 		Hello:    func() protocol.Hello { return machine.Hello(identity.Session, h.options.Version, h.options.Limits) },
-		Welcomed: welcomedOf(machine, relay), Frame: frameOf(machine, relay), Delivering: deliveringOf(machine, relay),
+		Welcomed: welcomedOf(machine, relay, h.options.WorkspaceBounds), Frame: frameOf(machine, relay), Delivering: deliveringOf(machine, relay),
 		Holding: machine.Holding, Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter,
 		Registerer: h.options.Registerer, Namespace: h.options.Namespace, Rhythm: h.options.Rhythm,
 	})
@@ -268,10 +272,12 @@ func frameOf(machine *runs.Machine, relay Relay) func(frameType string, data []b
 	}
 }
 
-// welcomedOf tells the machine of a welcome, then the relay, which only reads it: the connection
-// delivers nothing yet.
-func welcomedOf(machine *runs.Machine, relay Relay) func(welcome protocol.Welcome) {
+// welcomedOf keeps a welcome's bounds of a workspace for the checkout, then tells the machine of
+// the welcome and the relay, which only reads it: the connection delivers nothing yet. The bounds
+// come first, so no assignment of the welcome runs a checkout before them.
+func welcomedOf(machine *runs.Machine, relay Relay, bounds *checkout.Bounds) func(welcome protocol.Welcome) {
 	return func(welcome protocol.Welcome) {
+		bounds.Set(model.TreeBounds{MaximumFiles: welcome.WorkspaceBounds.MaximumFiles, MaximumBytes: welcome.WorkspaceBounds.MaximumBytes})
 		machine.Welcomed(welcome)
 		if relay != nil {
 			relay.Welcomed(welcome)

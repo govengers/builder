@@ -303,7 +303,7 @@ func newMachineWith(t *testing.T, slots int, kept *store, change func(options *r
 // welcome welcomes the machine on a connection of generation.
 func (m *machine) welcome(generation int64) {
 	m.wire.welcomed(generation)
-	m.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: generation})
+	m.Welcomed(protocol.Welcome{WorkspaceBounds: protocol.WorkspaceBounds{MaximumFiles: 10, MaximumBytes: 1 << 20}, Type: protocol.TypeWelcome, Generation: generation})
 }
 
 func assignFrame(t *testing.T, run uuid.UUID, fence, seq int64) []byte {
@@ -830,7 +830,7 @@ func TestNothingStartsWhileTheAgentCleans(t *testing.T) {
 	agent := newMachineWith(t, 2, nil, func(options *runs.Options) { options.Cleaning = true })
 	delivered, assigned := uuid.New(), uuid.New()
 	agent.welcome(1)
-	agent.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{
+	agent.Welcomed(protocol.Welcome{WorkspaceBounds: protocol.WorkspaceBounds{MaximumFiles: 10, MaximumBytes: 1 << 20}, Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{
 		{Type: protocol.TypeAssign, Run: delivered, Fence: 1, Project: uuid.New(), Command: []string{"true"}},
 	}})
 	agent.Deliver()

@@ -27,8 +27,9 @@ import (
 // AgentGrace is the grace of a test application's hub (B85's lower bound).
 const AgentGrace = 75 * time.Second
 
-// newAgents wires the hub on a change feed of its own and the agents' socket, as the server does.
-func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm controller.AgentRhythm) {
+// newAgents wires the hub on a change feed of its own and the agents' socket, as the server does;
+// the socket's welcome names the application's bounds of a workspace.
+func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm controller.AgentRhythm, bounds model.TreeBounds) {
 	t.Helper()
 	pool := a.Pool
 	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
@@ -48,7 +49,7 @@ func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm
 	})
 	require.NoError(t, err)
 	a.AgentSockets, err = controller.NewAgentSocketController(&controller.AgentSocketControllerOptions{
-		AgentHub: a.Agents, KeyService: a.Keys, Rhythm: rhythm,
+		AgentHub: a.Agents, KeyService: a.Keys, Rhythm: rhythm, WorkspaceBounds: bounds,
 	})
 	require.NoError(t, err)
 }

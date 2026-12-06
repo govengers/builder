@@ -174,7 +174,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	})
 	require.NoError(t, err)
 	application.Identities = identities
-	application.newAgents(t, repositories, options.AgentRhythm) // before the dispatcher: EXECUTION=agent dispatches on the hub
+	application.newAgents(t, repositories, options.AgentRhythm, treeBounds(options)) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	application.Execution = newExecution(t, application, repositories, options, prepared)
 	application.Engine = newEngine(t, application, identities)
 	identities.AttachSockets(application.Engine)

@@ -30,3 +30,25 @@ func TestARunEventWithoutItsTimeIsMalformed(t *testing.T) {
 		require.ErrorIs(t, protocol.Decode(without, &protocol.RunEvent{}), protocol.ErrMalformed, frameType)
 	}
 }
+
+// A welcome without the workspace bounds is malformed (B82): the agent could not bound the
+// workspaces it writes (B92).
+func TestAWelcomeWithoutTheWorkspaceBoundsIsMalformed(t *testing.T) {
+	t.Parallel()
+	welcome := protocol.Welcome{
+		Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{}, PoolTargets: []json.RawMessage{},
+		WorkspaceBounds: protocol.WorkspaceBounds{MaximumFiles: 2, MaximumBytes: 3},
+	}
+	data, err := json.Marshal(welcome)
+	require.NoError(t, err)
+	var decoded protocol.Welcome
+	require.NoError(t, protocol.Decode(data, &decoded))
+	require.Equal(t, welcome.WorkspaceBounds, decoded.WorkspaceBounds)
+
+	for _, bounds := range []protocol.WorkspaceBounds{{MaximumBytes: 3}, {MaximumFiles: 2}, {}} {
+		welcome.WorkspaceBounds = bounds
+		data, err := json.Marshal(welcome)
+		require.NoError(t, err)
+		require.ErrorIs(t, protocol.Decode(data, &protocol.Welcome{}), protocol.ErrMalformed, bounds)
+	}
+}

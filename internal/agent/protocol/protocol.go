@@ -181,6 +181,15 @@ type Welcome struct {
 	GraceSeconds int               `json:"graceSeconds"`
 	Assignments  []Assign          `json:"assignments"`
 	PoolTargets  []json.RawMessage `json:"poolTargets"`
+	// WorkspaceBounds are the leader's configured bounds of a workspace (B71, B82): the agent's
+	// writer refuses a tree past them (B92), and takes no assignment before a welcome named them.
+	WorkspaceBounds WorkspaceBounds `json:"workspaceBounds"`
+}
+
+// WorkspaceBounds are B71's bounds of a workspace: its files and its bytes.
+type WorkspaceBounds struct {
+	MaximumFiles int64 `json:"maximumFiles"`
+	MaximumBytes int64 `json:"maximumBytes"`
 }
 
 func (w *Welcome) validate() error {
@@ -189,6 +198,8 @@ func (w *Welcome) validate() error {
 		return fmt.Errorf("type %q, not %q", w.Type, TypeWelcome)
 	case w.Generation <= 0:
 		return errors.New("generation 0")
+	case w.WorkspaceBounds.MaximumFiles <= 0 || w.WorkspaceBounds.MaximumBytes <= 0:
+		return errors.New("no workspace bounds")
 	}
 	return nil
 }

@@ -22,10 +22,13 @@ import (
 
 // The agents' socket (design B82) is driven by a fake agent over a real socket.
 
+// agentBounds are the agent application's bounds of a workspace, which each welcome names (B82).
+func agentBounds() model.TreeBounds { return model.TreeBounds{MaximumFiles: 7, MaximumBytes: 1 << 20} }
+
 func agentApplication(t *testing.T) *testapplication.Application {
 	t.Helper()
 	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		Idle: true, AgentRhythm: controller.AgentRhythm{HelloTimeout: 300 * time.Millisecond, IdleTimeout: 2 * time.Second, PingInterval: 500 * time.Millisecond},
+		Idle: true, TreeBounds: agentBounds(), AgentRhythm: controller.AgentRhythm{HelloTimeout: 300 * time.Millisecond, IdleTimeout: 2 * time.Second, PingInterval: 500 * time.Millisecond},
 	})
 }
 
@@ -66,6 +69,7 @@ func TestAnAgentSaysHelloAndIsWelcomedWithItsGeneration(t *testing.T) {
 	require.Equal(t, int64(1), welcome.Generation)
 	require.Equal(t, int(testapplication.AgentGrace/time.Second), welcome.GraceSeconds)
 	require.Empty(t, welcome.Assignments)
+	require.Equal(t, protocol.WorkspaceBounds{MaximumFiles: agentBounds().MaximumFiles, MaximumBytes: agentBounds().MaximumBytes}, welcome.WorkspaceBounds)
 	listed := agents(t, application)
 	require.Len(t, listed, 1)
 	require.Equal(t, keyID, listed[0].ID)
