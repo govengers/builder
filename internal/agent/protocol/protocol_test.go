@@ -46,6 +46,7 @@ func TestAHelloNamesAnArchitectureGoAccepts(t *testing.T) {
 		{GoArch: "arm64", GoARM64: "v9.6"}:                false,
 		{GoArch: "arm64", GoARM64: "v8.0,sve"}:            false,
 		{GoArch: "arm64", GoAMD64: "v1"}:                  false,
+		{GoArch: "arm64", GoARM64: "v8.0", GoAMD64: "v1"}: false,
 		{GoArch: "riscv64"}:                               false,
 		{}:                                                false,
 	} {

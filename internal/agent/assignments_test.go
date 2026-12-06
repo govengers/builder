@@ -1042,6 +1042,25 @@ func TestTheRelayClosesAfterItsLastHook(t *testing.T) {
 // slots all the same (B92).
 func TestAFailedPinSweepStopsNothing(t *testing.T) {
 	t.Parallel()
+	for name, sweep := range map[string]error{"failed": errors.New("the store cannot be read"), "succeeded": nil} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			said := pinSweepSaid(t, sweep)
+			require.Equal(t, map[string]any{"pins_malformed": 2, "pins_malformed_names": "a-x,b-0"}, said["agent"], "the pins kept as malformed are said")
+			if sweep != nil {
+				require.Equal(t, true, said["degraded"])
+			} else {
+				require.Nil(t, said["degraded"], "a sweep that kept malformed pins succeeded")
+				require.Equal(t, "success", said["outcome"])
+			}
+		})
+	}
+}
+
+// pinSweepSaid starts an agent whose start's sweep answers sweep and two malformed pins, runs one run
+// to its verdict, and answers the sweep's event.
+func pinSweepSaid(t *testing.T, sweep error) map[string]any {
+	t.Helper()
 	application := onAgents(t)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	commit := project(t, application)
@@ -1054,7 +1073,7 @@ func TestAFailedPinSweepStopsNothing(t *testing.T) {
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: events.emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(),
 		Executions: func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
-			return fakeExecutions{Executor: greenRuns{}, unpinStaleError: errors.New("the store cannot be read"), malformedPins: []string{"a-x", "b-0"}}, nil
+			return fakeExecutions{Executor: greenRuns{}, unpinStaleError: sweep, malformedPins: []string{"a-x", "b-0"}}, nil
 		},
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
@@ -1064,10 +1083,9 @@ func TestAFailedPinSweepStopsNothing(t *testing.T) {
 	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
 	run := requestRef(t, application, commit)
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
-	require.Equal(t, model.VerdictGreen, finished.Verdict, "the agent took runs despite the failed sweep")
+	require.Equal(t, model.VerdictGreen, finished.Verdict, "the agent took runs whatever the sweep did")
 	said := events.await(t, "agent.unpin_stale")
-	require.Equal(t, true, said["degraded"])
-	require.Equal(t, map[string]any{"pins_malformed": 2, "pins_malformed_names": "a-x,b-0"}, said["agent"], "the pins kept as malformed are said too")
 	cancel()
 	require.NoError(t, <-ended)
+	return said
 }

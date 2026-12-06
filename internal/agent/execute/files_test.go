@@ -65,6 +65,20 @@ func TestAVersion1AgentsKeptFilesReadUnchanged(t *testing.T) {
 	require.Equal(t, "s", released.Sandbox)
 }
 
+// A kept file that names no assignment is an error, never the nil id a hello would be refused for
+// (B86, B130).
+func TestAKeptFileWithoutAnIDIsAnError(t *testing.T) {
+	t.Parallel()
+	directory := execute.RunDirectory(t.TempDir(), uuid.New())
+	require.NoError(t, os.MkdirAll(directory, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "outcome.json"), []byte(`{"fence":2}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "released"), []byte(`{"type":"released","fence":2}`), 0o600))
+	_, err := execute.ReadOutcome(directory)
+	require.ErrorContains(t, err, "names no assignment")
+	_, err = execute.ReadReleased(directory)
+	require.ErrorContains(t, err, "names no assignment")
+}
+
 // A version-2 agent's kept files of an M3 assignment name it "run" as well, so a version-1 agent
 // reads them after a downgrade (B130).
 func TestAVersion2AgentsKeptFilesReadAsVersion1(t *testing.T) {

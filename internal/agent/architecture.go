@@ -3,6 +3,7 @@ package agent
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/cpu"
@@ -30,6 +31,7 @@ func architectureOf(goarch, goamd64, goarm64 string, lacks func(goarch, level st
 			return protocol.Architecture{}, fmt.Errorf("the agent's settings: %w", err)
 		}
 	}
+	goarm64 = canonicalGOARM64(goarm64)
 	architecture := protocol.Architecture{GoArch: goarch}
 	setting, level := "", ""
 	switch goarch {
@@ -45,6 +47,22 @@ func architectureOf(goarch, goamd64, goarm64 string, lacks func(goarch, level st
 		return protocol.Architecture{}, fmt.Errorf("%s is %s, but the host's processor %s", setting, level, lacked)
 	}
 	return architecture, nil
+}
+
+// canonicalGOARM64 writes a GOARM64 level as one string per level (B120's fingerprint takes the
+// string): its version, then ",lse" and ",crypto", each once, as Go reads them in any order and number.
+func canonicalGOARM64(level string) string {
+	version, suffixes, _ := strings.Cut(level, ",")
+	features := strings.Split(suffixes, ",")
+	for _, feature := range []string{"lse", "crypto"} {
+		if slices.Contains(features, feature) {
+			version += "," + feature
+		}
+	}
+	if suffixes != "" && slices.ContainsFunc(features, func(feature string) bool { return feature != "lse" && feature != "crypto" }) {
+		return level // not Go's: CheckArchitecture refuses it as written
+	}
+	return version
 }
 
 // processor is what the agent knows of its host's processor from x/sys/cpu: the highest GOAMD64
@@ -77,23 +95,37 @@ func (p processor) lacks(goarch, level string) string {
 	return ""
 }
 
-// amd64Level is the highest GOAMD64 level this host's processor runs, by the features Go's
-// toolchain requires of each (cmd/internal/objabi, the x86-64 psABI levels).
-func amd64Level() int {
-	features := cpu.X86
-	level2 := features.HasCX16 && features.HasLAHF && features.HasPOPCNT && features.HasSSE3 && features.HasSSE41 && features.HasSSE42 &&
-		features.HasSSSE3
-	level3 := level2 && features.HasAVX && features.HasAVX2 && features.HasBMI1 && features.HasBMI2 && features.HasF16C && features.HasFMA &&
-		features.HasLZCNT && features.HasMOVBE && features.HasOSXSAVE
-	level4 := level3 && features.HasAVX512F && features.HasAVX512BW && features.HasAVX512CD && features.HasAVX512DQ && features.HasAVX512VL
-	switch {
-	case level4:
-		return 4
-	case level3:
-		return 3
-	case level2:
-		return 2
-	default:
-		return 1
+// amd64LevelFeatures are the features Go's start check requires of each GOAMD64 level above v1, by
+// level (runtime/asm_amd64.s, the x86-64 psABI levels); a level needs its own and every lower one's.
+var amd64LevelFeatures = map[int][]string{
+	2: {"CX16", "LAHF", "POPCNT", "SSE3", "SSE41", "SSE42", "SSSE3"},
+	3: {"AVX", "AVX2", "BMI1", "BMI2", "F16C", "FMA", "LZCNT", "MOVBE", "OSXSAVE"},
+	4: {"AVX512F", "AVX512BW", "AVX512CD", "AVX512DQ", "AVX512VL"},
+}
+
+// amd64LevelOf is the highest GOAMD64 level a processor with features runs.
+func amd64LevelOf(features map[string]bool) int {
+	level := 1
+	for next := 2; next <= 4; next++ {
+		for _, feature := range amd64LevelFeatures[next] {
+			if !features[feature] {
+				return level
+			}
+		}
+		level = next
 	}
+	return level
+}
+
+// amd64Level is the highest GOAMD64 level this host's processor runs. x/sys/cpu reports AVX, AVX2
+// and AVX-512 only with the operating system's support of their state, which is the start check's
+// part about the system.
+func amd64Level() int {
+	host := cpu.X86
+	return amd64LevelOf(map[string]bool{
+		"CX16": host.HasCX16, "LAHF": host.HasLAHF, "POPCNT": host.HasPOPCNT, "SSE3": host.HasSSE3, "SSE41": host.HasSSE41, "SSE42": host.HasSSE42,
+		"SSSE3": host.HasSSSE3, "AVX": host.HasAVX, "AVX2": host.HasAVX2, "BMI1": host.HasBMI1, "BMI2": host.HasBMI2, "F16C": host.HasF16C, "FMA": host.HasFMA,
+		"LZCNT": host.HasLZCNT, "MOVBE": host.HasMOVBE, "OSXSAVE": host.HasOSXSAVE, "AVX512F": host.HasAVX512F, "AVX512BW": host.HasAVX512BW,
+		"AVX512CD": host.HasAVX512CD, "AVX512DQ": host.HasAVX512DQ, "AVX512VL": host.HasAVX512VL,
+	})
 }

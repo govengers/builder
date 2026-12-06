@@ -161,6 +161,9 @@ func readKept(path string, value any, assignment *uuid.UUID) error {
 	if err := json.Unmarshal(data, &legacy); err != nil {
 		return fmt.Errorf("decode %s: %w", path, err)
 	}
+	if legacy.Run == uuid.Nil { // a hello holding it would be refused with 1007 at every dial
+		return fmt.Errorf("decode %s: it names no assignment", path)
+	}
 	*assignment = legacy.Run
 	return nil
 }

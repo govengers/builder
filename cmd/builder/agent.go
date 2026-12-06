@@ -75,6 +75,8 @@ type agentSettings struct {
 	cgroupRoot             string
 	unitGoAMD64            string
 	unitGoARM64            string
+	// architecture is what the hello names, from the two levels and this host (B130).
+	architecture protocol.Architecture
 }
 
 // metricsAddressSetting is the agent's internal listener (MET-001), which the probe reads alone.
@@ -106,6 +108,10 @@ func loadAgentSettings() (*agentSettings, error) {
 	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 {
 		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES and SANDBOX_PROCESSES must be at least 1")
 	}
+	// before the lock: a level the host cannot run, or Go does not read, takes no directory
+	if values.architecture, err = agent.HostArchitecture(values.unitGoAMD64, values.unitGoARM64); err != nil {
+		return nil, err
+	}
 	return &values, nil
 }
 
@@ -132,10 +138,6 @@ func serveAgent() error {
 	limits := protocol.Limits{
 		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	}
-	architecture, err := agent.HostArchitecture(values.unitGoAMD64, values.unitGoARM64) // before the lock: a wrong level takes no directory
-	if err != nil {
-		return err
-	}
 	home := filepath.Join(agentDirectory, "home") // every git process's, empty (B111)
 	objects, err := objectStore(home, values.dataDirectory, registry)
 	if err != nil {
@@ -148,7 +150,7 @@ func serveAgent() error {
 	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
-		Architecture: architecture,
+		Architecture: values.architecture,
 		Version:      version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
 		Executions: executionsOf(values, limits, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),

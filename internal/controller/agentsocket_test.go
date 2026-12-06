@@ -92,6 +92,20 @@ func TestAnAgentSaysHelloAndIsWelcomedWithItsGeneration(t *testing.T) {
 	require.Equal(t, float64(2), connections(t, application, "accepted"))
 }
 
+// The leader says the architecture a hello names on the connection's event, which goes out at its end
+// (B130).
+func TestTheLeaderSaysTheAgentsArchitecture(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	hello := testapplication.NewHello()
+	hello.Architecture = protocol.Architecture{GoArch: "arm64", GoARM64: "v8.0,lse"}
+	agent.Hello(hello)
+	require.NoError(t, agent.Connection.Close()) // the connection's event goes out at its end
+	application.Events.AwaitFields(t, map[string]string{"agent.goarch": "arm64", "agent.go_level": "v8.0,lse"})
+}
+
 func TestADialIsRefusedWithItsCloseCode(t *testing.T) {
 	t.Parallel()
 	application := agentApplication(t)

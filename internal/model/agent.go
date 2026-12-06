@@ -35,20 +35,12 @@ type AgentLimits struct {
 	Processes   int
 }
 
-// AgentArchitecture is the Go architecture a hello names (B130): GOARCH and its level, GOAMD64's on
-// amd64 or GOARM64's on arm64.
-type AgentArchitecture struct {
-	GoArch string
-	Level  string
-}
-
 // AgentConnection is what a hello declares about the agent's process.
 type AgentConnection struct {
-	Session      uuid.UUID
-	Version      string
-	Architecture AgentArchitecture
-	Limits       AgentLimits
-	Capacity     int
+	Session  uuid.UUID
+	Version  string
+	Limits   AgentLimits
+	Capacity int
 	// Holding are the runs the agent holds an outcome or a running sandbox of (B86): welcome does
 	// not deliver them again. Abandoned are the runs it stopped for a lost leader (B85).
 	Holding   []HeldRun

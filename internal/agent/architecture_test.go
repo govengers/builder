@@ -69,3 +69,51 @@ func TestTheHostRunsTheBaselineLevels(t *testing.T) {
 	_, err := HostArchitecture("v1", "v8.0")
 	require.NoError(t, err)
 }
+
+// A processor's GOAMD64 level is the highest whose features it has, each level needing every lower
+// one's: Go's own start check (B130).
+func TestAnAmd64ProcessorsLevelIsTheHighestItsFeaturesProve(t *testing.T) {
+	t.Parallel()
+	with := func(levels ...int) map[string]bool {
+		features := map[string]bool{}
+		for _, level := range levels {
+			for _, feature := range amd64LevelFeatures[level] {
+				features[feature] = true
+			}
+		}
+		return features
+	}
+	withoutAVX512VL := with(2, 3, 4)
+	delete(withoutAVX512VL, "AVX512VL")
+	withoutPOPCNT := with(2, 3, 4)
+	delete(withoutPOPCNT, "POPCNT")
+	for name, test := range map[string]struct {
+		features map[string]bool
+		level    int
+	}{
+		"baseline":                   {with(), 1},
+		"v2":                         {with(2), 2},
+		"v3":                         {with(2, 3), 3},
+		"v4":                         {with(2, 3, 4), 4},
+		"AVX-512 without AVX512VL":   {withoutAVX512VL, 3},
+		"all but POPCNT":             {withoutPOPCNT, 1},
+		"v3's features without v2's": {with(3), 1},
+	} {
+		require.Equal(t, test.level, amd64LevelOf(test.features), name)
+	}
+}
+
+// A GOARM64 level is written one way however its features are ordered or repeated, so equal
+// settings give one fingerprint (B120); what Go does not read stays as written and is refused.
+func TestAGOARM64LevelIsWrittenOneWay(t *testing.T) {
+	t.Parallel()
+	for written, canonical := range map[string]string{
+		"v8.0": "v8.0", "v8.0,lse": "v8.0,lse", "v8.0,crypto,lse": "v8.0,lse,crypto", "v8.0,lse,crypto": "v8.0,lse,crypto",
+		"v9.1,lse,lse": "v9.1,lse", "v8.0,crypto,crypto,lse": "v8.0,lse,crypto", "v8.0,sve": "v8.0,sve",
+	} {
+		require.Equal(t, canonical, canonicalGOARM64(written), written)
+	}
+	architecture, err := architectureOf("arm64", "v1", "v8.0,crypto,lse", func(string, string) string { return "" })
+	require.NoError(t, err)
+	require.Equal(t, "v8.0,lse,crypto", architecture.GoARM64, "the hello names the canonical level")
+}

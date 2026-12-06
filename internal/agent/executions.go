@@ -117,7 +117,9 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	result := e.executor.Execute(ctx, execute.Assignment{
 		ID: assign.Assignment, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
 		Image: assign.Image, Command: assign.Command, Timeout: time.Duration(assign.Timeout) * time.Second,
-		Environment: []string{"BUILDER_RUN_ID=" + assign.Assignment.String()}, Limits: e.limits, Started: started, PrepareBy: budget,
+		// BUILDER_RUN_ID is the run's id, which an M3 assignment's id is; W11's units carry their run in the assign (B90, B130).
+		Environment: []string{"BUILDER_RUN_ID=" + assign.Assignment.String(), "BUILDER_ASSIGNMENT_ID=" + assign.Assignment.String()},
+		Limits:      e.limits, Started: started, PrepareBy: budget,
 	})
 	result.Stages.Fetch = &fetched
 	return runs.Execution{
