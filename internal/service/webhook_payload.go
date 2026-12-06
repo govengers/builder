@@ -256,19 +256,25 @@ func (s *pushScanner) skip() error {
 	}
 }
 
-// literal reads a number, true, false or null, up to the byte that ends it.
+// literal reads a number, true, false or null, up to the byte that ends it, of any length; it
+// keeps at most the length of "false", and answers empty for a longer one (a number, never kept).
 func (s *pushScanner) literal() (string, error) {
 	var literal []byte
+	long := false
 	for {
 		character, err := s.reader.ReadByte()
 		if err != nil {
 			return "", err
 		}
 		if character == ',' || character == '}' || character == ']' || isSpace(character) {
+			if long {
+				literal = nil
+			}
 			return string(literal), s.reader.UnreadByte()
 		}
-		if len(literal) == maximumPushKeyBytes*4 {
-			return "", errPushSyntax
+		if len(literal) == len("false") {
+			long = true
+			continue
 		}
 		literal = append(literal, character)
 	}

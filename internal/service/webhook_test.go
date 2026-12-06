@@ -320,3 +320,18 @@ func TestOnlyAWellFormedSignatureVerifies(t *testing.T) {
 	header.Set("Webhook-Signature", "v1,"+base64.StdEncoding.EncodeToString(make([]byte, 32))+" "+header.Get("Webhook-Signature"))
 	require.Equal(t, service.WebhookAccepted, harness.receive(t, header, "mirrored", second), "every signature is tried, the valid one second")
 }
+
+func TestTheWholeBodyIsSignedPastTheScannersEnd(t *testing.T) {
+	harness := newWebhookHarness(t, currentKey)
+	ping := `[` + strings.Repeat(`"zen",`, 4000) + `"end"]` // the scanner stops at its first byte
+	require.Greater(t, len(ping), 16<<10)
+
+	require.Equal(t, service.WebhookIgnored, harness.receive(t, gitHub(harness.secret, ping), "mirrored", ping),
+		"verified over every byte, though the scanner read only the first")
+
+	pushed := push("refs/heads/main", false)
+	appended := pushed + strings.Repeat(" ", 16<<10) + `{"junk":true}`
+	require.Equal(t, service.WebhookUnauthenticated, harness.receive(t, gitHub(harness.secret, pushed), "mirrored", appended),
+		"bytes after the push's object are signed too")
+	require.Empty(t, harness.fetches.requested)
+}

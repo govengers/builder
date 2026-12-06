@@ -78,6 +78,8 @@ func FuzzScanPush(f *testing.F) {
 		"{\"ref\":\"\xff\xfe invalid utf-8\"}",
 		`{"ref":"` + strings.Repeat("r", maximumPushFieldBytes+1) + `"}`,
 		` {} `, `[]`, `"ref"`, `{"ref":"r"`, `{"ref":"r",}`, `{"a":1e400,"b":-0.0,"c":[[[]]]}`,
+		`{"size":` + strings.Repeat("1", 70) + `,"ref":"r","forced":true}`,
+		`{"ref":"r","n":1` + strings.Repeat("0", 64) + `e-3,"after":"a"}`,
 	} {
 		f.Add([]byte(seed))
 	}

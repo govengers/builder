@@ -515,7 +515,7 @@ func TestTheWebhookKeysFollowARotationAndAClearThroughTheFeed(t *testing.T) {
 	}, 10*time.Second, 5*time.Millisecond, "a cleared secret stops verifying")
 }
 
-func TestAFailedReadDropsTheProjectsKeysAndIsTriedAgain(t *testing.T) {
+func TestAFailedReadDropsTheWebhookTargetAndIsTriedAgain(t *testing.T) {
 	secrets := newSecrets(t)
 	mirrored := uuid.New()
 	projects := &generationsProjects{generations: map[uuid.UUID]int64{mirrored: 1}}
@@ -532,9 +532,9 @@ func TestAFailedReadDropsTheProjectsKeysAndIsTriedAgain(t *testing.T) {
 	projects.setSecrets(mirrored, model.OriginSecrets{}) // cleared while the record is down
 	feed.changes <- livewire.Change{Table: "projects", ID: mirrored.String()}
 	require.Eventually(t, func() bool {
-		current, _ := currentSecret(t, origins, mirrored)
-		return current == ""
-	}, 10*time.Second, 5*time.Millisecond, "fail closed: no key verifies while the project cannot be read")
+		_, found, err := origins.WebhookTarget(mirrored.String())
+		return err == nil && !found
+	}, 10*time.Second, 5*time.Millisecond, "fail closed: the target is gone while the project cannot be read")
 	again, err := secrets.RotateWebhookSecret(model.Project{ID: mirrored}, time.Now())
 	require.NoError(t, err)
 	projects.setSecrets(mirrored, again.Secrets)
