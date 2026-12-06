@@ -41,12 +41,12 @@ func TestTheServerSaysWhenItReplacesItsIDAndWhenItWaits(t *testing.T) {
 	go func() {
 		lock, err := lockDataDirectory(t.Context(), directory, emitter)
 		if err == nil {
-			err = lock.Close()
+			err = lock.Unlock()
 		}
 		second <- err
 	}()
 	require.Equal(t, "startup.data_lock", <-waiting, "the second server says it waits, a standby (B81)")
-	require.NoError(t, first.Close())
+	require.NoError(t, first.Unlock())
 	require.NoError(t, <-second)
 }
 

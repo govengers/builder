@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,7 +42,7 @@ type front struct {
 	leadership *leadership.Metrics
 
 	mutex    sync.Mutex
-	dataLock *os.File // held until the process ends; closed by close
+	dataLock *datadir.Held // held until the process ends; released by close
 	leader   *leadership.Leader
 	pool     *pgxpool.Pool
 }
@@ -223,7 +222,12 @@ func (f *front) close() {
 		f.leader.Close()
 	}
 	if f.dataLock != nil {
-		_ = datadir.Unlock(f.dataLock) // the process ends; the lock goes at once, a forked child's copy of its descriptor or not
+		// the process ends; the lock goes at once, a forked child's copy of its descriptor or not
+		if err := f.dataLock.Unlock(); err != nil {
+			we := wideevent.Begin(f.emitter, "shutdown.data_lock")
+			we.Err("data_lock.unlock_error", err).Bool("degraded", true).Success()
+			we.Emit()
+		}
 	}
 }
 

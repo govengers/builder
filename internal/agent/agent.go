@@ -260,11 +260,23 @@ func (a *Agent) establish(ctx context.Context) establishment {
 		we.String("agent.instance_file", path).Bool("degraded", true).Err("agent.instance_error", errors.New("the instance id file holds no id; a new one replaces it"))
 	})
 	if err != nil {
-		_ = datadir.Unlock(lock) // the id is the error to report
+		if unlockError := lock.Unlock(); unlockError != nil { // the id is the error to report
+			we.Err("agent.unlock_error", unlockError).Bool("degraded", true)
+		}
 		we.Failure(err)
 		return establishment{err: err}
 	}
 	identity := Identity{Instance: instance, Session: uuid.New()}
 	we.UUID("agent.instance", identity.Instance).UUID("agent.session", identity.Session).Success()
-	return establishment{identity: identity, unlock: func() { _ = datadir.Unlock(lock) }}
+	return establishment{identity: identity, unlock: func() { a.unlock(lock) }}
+}
+
+// unlock releases the data directory's lock; a release that failed is told on an event of its
+// own, degraded: the establishment's event went out long before.
+func (a *Agent) unlock(lock *datadir.Held) {
+	if err := lock.Unlock(); err != nil {
+		we := wideevent.Begin(a.emitter, "agent.unlock")
+		we.Err("agent.unlock_error", err).Bool("degraded", true).Success()
+		we.Emit()
+	}
 }
