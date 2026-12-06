@@ -147,13 +147,13 @@ func (s *agentSide) executeJob(t *testing.T, job agentexecute.Assignment) (agent
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	assignment := agentexecute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: job.Image, Command: job.Command, Timeout: job.Timeout,
-		Limits: agentexecute.Limits{CPUs: 1, Memory: job.Limits.Memory, Processes: 128}, Directory: job.Directory,
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: job.Image, Command: job.Command, Timeout: job.Timeout,
+		Limits: agentexecute.Limits{CPUs: 1, Memory: job.Limits.Memory, Processes: 128, Tmpfs: job.Limits.Tmpfs}, Directory: job.Directory,
 	}
 	result := s.executor.Execute(ctx, assignment)
 	require.NoError(t, result.Release(ctx))
 	require.NoDirExists(t, filepath.Join(s.data, "agent", "sandboxes", assignment.Sandbox.String()), "the release removes the sandbox's directory")
-	output, err := os.ReadFile(filepath.Join(s.data, "agent", "runs", assignment.Run.String(), "log"))
+	output, err := os.ReadFile(filepath.Join(s.data, "agent", "runs", assignment.ID.String(), "log"))
 	if !errors.Is(err, os.ErrNotExist) {
 		require.NoError(t, err)
 	}
@@ -205,6 +205,19 @@ func TestARunEndsByItsStatus(t *testing.T) {
 	missing, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "just", "check")
 	require.Equal(t, model.VerdictErrored, missing.Outcome.Verdict)
 	require.Contains(t, missing.Outcome.Summary, "the command did not start")
+}
+
+// An agent's sandbox mounts /tmp as a tmpfs of the configured size (B90): a program built there runs,
+// and a job that fills it is red, not errored.
+func TestAnAgentsSandboxTmpIsATmpfsOfItsSize(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	result, output := side.executeJob(t, agentexecute.Assignment{
+		Image: side.imageID, Command: tmpfsJob, Timeout: time.Minute, Limits: agentexecute.Limits{Memory: 256 << 20, Tmpfs: 16 << 20},
+	})
+	require.Equal(t, model.VerdictRed, result.Outcome.Verdict, result.Outcome.Summary)
+	require.Equal(t, 4, *result.Outcome.ExitCode)
+	requireTmpfs(t, output, 16<<10)
 }
 
 // A command past its timeout is stopped and red (B88).
@@ -293,7 +306,7 @@ func TestAJobsInputsAndOutputsOnTheRuntime(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	result := side.executor.Execute(ctx, agentexecute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: side.imageID, Timeout: time.Minute,
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: side.imageID, Timeout: time.Minute,
 		Limits: agentexecute.Limits{CPUs: 1, Memory: 256 << 20, Processes: 128},
 		Inputs: []agentexecute.Input{{Name: "plan.json", Path: input}},
 		Command: []string{"sh", "-c", `cat /opt/builder/inputs/plan.json > /opt/builder/outputs/seen &&

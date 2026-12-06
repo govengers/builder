@@ -22,9 +22,9 @@ func TestTheFileStoreKeepsWhatARestartNeeds(t *testing.T) {
 	directory := t.TempDir()
 	store := agent.NewFileStore(directory, newEvents().emitter())
 	run := uuid.New()
-	outcome := protocol.Held{Run: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green"}, LogBytes: 7, Stages: json.RawMessage(`{"command":5}`)}
+	outcome := protocol.Held{Assignment: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green"}, LogBytes: 7, Stages: json.RawMessage(`{"command":5}`)}
 	require.NoError(t, store.WriteOutcome(outcome))
-	require.NoError(t, store.WriteReleased(protocol.Released{Type: protocol.TypeReleased, Run: run, Fence: 2, Sandbox: "s"}))
+	require.NoError(t, store.WriteReleased(protocol.Released{Type: protocol.TypeReleased, Assignment: run, Fence: 2, Sandbox: "s"}))
 
 	again := agent.NewFileStore(directory, newEvents().emitter())
 	outcomes, err := again.Outcomes()
@@ -34,13 +34,13 @@ func TestTheFileStoreKeepsWhatARestartNeeds(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, releases, 1)
 
-	require.NoError(t, again.RemoveOutcome(runs.Pair{Run: run, Fence: 1}), "another fence's: nothing")
+	require.NoError(t, again.RemoveOutcome(runs.Pair{Assignment: run, Fence: 1}), "another fence's: nothing")
 	outcomes, err = again.Outcomes()
 	require.NoError(t, err)
 	require.Len(t, outcomes, 1)
-	require.NoError(t, again.RemoveOutcome(runs.Pair{Run: run, Fence: 2}))
-	require.NoError(t, again.RemoveReleased(runs.Pair{Run: run, Fence: 2}))
-	require.NoError(t, again.RemoveReleased(runs.Pair{Run: run, Fence: 2}), "none left: no error")
+	require.NoError(t, again.RemoveOutcome(runs.Pair{Assignment: run, Fence: 2}))
+	require.NoError(t, again.RemoveReleased(runs.Pair{Assignment: run, Fence: 2}))
+	require.NoError(t, again.RemoveReleased(runs.Pair{Assignment: run, Fence: 2}), "none left: no error")
 	_, err = os.Stat(execute.RunDirectory(directory, run))
 	require.ErrorIs(t, err, os.ErrNotExist, "the run's directory goes with its last file")
 }
@@ -53,13 +53,13 @@ func TestADamagedOutcomeIsLeftOut(t *testing.T) {
 	events := newEvents()
 	store := agent.NewFileStore(directory, events.emitter())
 	healthy, damaged := uuid.New(), uuid.New()
-	require.NoError(t, store.WriteOutcome(protocol.Held{Run: healthy, Fence: 1, Outcome: &protocol.Outcome{Verdict: "red"}}))
+	require.NoError(t, store.WriteOutcome(protocol.Held{Assignment: healthy, Fence: 1, Outcome: &protocol.Outcome{Verdict: "red"}}))
 	require.NoError(t, os.MkdirAll(execute.RunDirectory(directory, damaged), 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(execute.RunDirectory(directory, damaged), "outcome.json"), []byte("{"), 0o600))
 	outcomes, err := store.Outcomes()
 	require.NoError(t, err)
 	require.Len(t, outcomes, 1)
-	require.Equal(t, healthy, outcomes[0].Run)
+	require.Equal(t, healthy, outcomes[0].Assignment)
 	said := events.await(t, "agent.store.outcome")
 	require.Equal(t, true, said["degraded"])
 }
@@ -73,11 +73,11 @@ func TestAnUnreadableFileIsNotRemovedBlind(t *testing.T) {
 	directory := t.TempDir()
 	store := agent.NewFileStore(directory, newEvents().emitter())
 	run := uuid.New()
-	require.NoError(t, store.WriteOutcome(protocol.Held{Run: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	require.NoError(t, store.WriteOutcome(protocol.Held{Assignment: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green"}}))
 	file := filepath.Join(execute.RunDirectory(directory, run), "outcome.json")
 	require.NoError(t, os.Chmod(file, 0))
 	t.Cleanup(func() { _ = os.Chmod(file, 0o600) })
-	require.Error(t, store.RemoveOutcome(runs.Pair{Run: run, Fence: 1}))
+	require.Error(t, store.RemoveOutcome(runs.Pair{Assignment: run, Fence: 1}))
 	require.FileExists(t, file)
 }
 
@@ -89,7 +89,7 @@ func TestARemovalAfterAFailedSyncFinishesTheDirectory(t *testing.T) {
 	store := agent.NewFileStore(directory, newEvents().emitter())
 	run := uuid.New()
 	require.NoError(t, os.MkdirAll(execute.RunDirectory(directory, run), 0o750)) // its file removed, the directory left
-	require.NoError(t, store.RemoveOutcome(runs.Pair{Run: run, Fence: 1}))
+	require.NoError(t, store.RemoveOutcome(runs.Pair{Assignment: run, Fence: 1}))
 	_, err := os.Stat(execute.RunDirectory(directory, run))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
@@ -110,11 +110,11 @@ func TestOnlyAFileThatIsNotJSONGoesBlind(t *testing.T) {
 			run := uuid.New()
 			file := filepath.Join(execute.RunDirectory(directory, run), name)
 			require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o750))
-			require.NoError(t, os.WriteFile(file, []byte(`{"run":"`+run.String()+`","fence":"two"}`), 0o600))
-			require.Error(t, remove(runs.Pair{Run: run, Fence: 1}), "its fence cannot be verified")
+			require.NoError(t, os.WriteFile(file, []byte(`{"assignment":"`+run.String()+`","fence":"two"}`), 0o600))
+			require.Error(t, remove(runs.Pair{Assignment: run, Fence: 1}), "its fence cannot be verified")
 			require.FileExists(t, file)
 			require.NoError(t, os.WriteFile(file, []byte("{"), 0o600))
-			require.NoError(t, remove(runs.Pair{Run: run, Fence: 1}))
+			require.NoError(t, remove(runs.Pair{Assignment: run, Fence: 1}))
 			require.NoFileExists(t, file)
 		})
 	}

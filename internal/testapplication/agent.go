@@ -202,8 +202,9 @@ func (f *FakeAgent) Next(within time.Duration) ([]byte, error) {
 // NewHello is a valid hello of a fresh session with two slots.
 func NewHello() protocol.Hello {
 	return protocol.Hello{
-		Type: protocol.TypeHello, Session: uuid.New(), Version: "test", Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
-		Capacity: protocol.Capacity{Runs: 2}, Occupied: []uuid.UUID{}, Holding: []json.RawMessage{}, Abandoned: []protocol.RunFence{},
+		Type: protocol.TypeHello, Session: uuid.New(), Version: "test", Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
+		Limits:   protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
+		Capacity: protocol.Capacity{Runs: 2}, Occupied: []uuid.UUID{}, Holding: []json.RawMessage{}, Abandoned: []protocol.AssignmentFence{},
 	}
 }
 

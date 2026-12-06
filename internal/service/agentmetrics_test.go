@@ -38,11 +38,11 @@ func TestAnAgentsRunRecordsItsStagesAndItsLaunch(t *testing.T) {
 	agent, assign := assigned(t, application, key, testapplication.NewHello())
 	delivered := time.Now().UTC().Truncate(time.Microsecond)
 
-	agent.Send(protocol.RunEvent{Type: protocol.TypeAccepted, Run: assign.Run, Fence: assign.Fence, Sandbox: "ready", At: delivered})
-	agent.Send(protocol.RunEvent{Type: protocol.TypeStarted, Run: assign.Run, Fence: assign.Fence, At: delivered.Add(time.Millisecond)})
+	agent.Send(protocol.AssignmentEvent{Type: protocol.TypeAccepted, Assignment: assign.Assignment, Fence: assign.Fence, Sandbox: "ready", At: delivered})
+	agent.Send(protocol.AssignmentEvent{Type: protocol.TypeStarted, Assignment: assign.Assignment, Fence: assign.Fence, At: delivered.Add(time.Millisecond)})
 	exit := 0
-	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
-	finished := awaitRun(t, application, assign.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	finished := awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
 
 	require.NotNil(t, finished.Stages.SlotGranted, "the queue ends when its agent is taken")
 	require.Equal(t, delivered, finished.Stages.Delivered.UTC())
@@ -73,7 +73,7 @@ func TestARunGivenUpIsCountedByItsReason(t *testing.T) {
 	agent, assign := assigned(t, application, key, testapplication.NewHello())
 	require.NoError(t, agent.Connection.Close())
 	awaitTimer(t, armed, isGrace).work()
-	endedWith(t, application, assign.Run, model.SummaryLostAgent)
+	endedWith(t, application, assign.Assignment, model.SummaryLostAgent)
 
 	require.InDelta(t, 1, agentMetric(t, application, "builder_runs_lost_total", map[string]string{"reason": "lost_agent"}).GetCounter().GetValue(), 0)
 }
@@ -87,10 +87,10 @@ func TestAnAgentsOwnStagesAreRecordedWithItsVerdict(t *testing.T) {
 	agent, assign := assigned(t, application, key, testapplication.NewHello())
 	exit := 0
 	agent.Send(protocol.Finished{
-		Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
+		Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
 		Stages: json.RawMessage(`{"fetch":3,"claim":40,"image":19,"handoff":10,"command":1500,"collect":2}`),
 	})
-	finished := awaitRun(t, application, assign.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	finished := awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
 
 	require.Equal(t, model.AgentStages{
 		model.StageFetch: 3 * time.Millisecond, model.StageClaim: 40 * time.Millisecond, model.StageImage: 19 * time.Millisecond,
@@ -116,7 +116,7 @@ func TestAnAgentsOwnStagesAreRecordedWithItsVerdict(t *testing.T) {
 			coalesce(request_milliseconds, 0) + coalesce(push_milliseconds, 0) + coalesce(intake_milliseconds, 0) + coalesce(queue_milliseconds, 0)
 			+ coalesce(assign_milliseconds, 0) + coalesce(deliver_milliseconds, 0) + coalesce(command_milliseconds, 0)
 			+ coalesce(report_milliseconds, 0) + coalesce(record_milliseconds, 0), verdict_milliseconds
-			FROM run_facts WHERE run_id = $1`, assign.Run).Scan(&stagesSum, &verdict)
+			FROM run_facts WHERE run_id = $1`, assign.Assignment).Scan(&stagesSum, &verdict)
 		return err == nil
 	}, time.Minute, 50*time.Millisecond, "the run's fact is recorded")
 	require.InDelta(t, verdict, stagesSum, 9, "no agent stage's time is lost from the fact, but each stage's rounding to whole milliseconds")

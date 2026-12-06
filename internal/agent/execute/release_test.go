@@ -174,7 +174,7 @@ func TestASandboxBeingPreparedIsNoLeftover(t *testing.T) {
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
 	result := executor.Execute(t.Context(), execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: sandbox, Image: reference, Command: []string{"true"},
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: sandbox, Image: reference, Command: []string{"true"},
 		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
 	require.NoError(t, during)
@@ -195,7 +195,7 @@ func TestTheCallersEndEndsAReleasesBackoff(t *testing.T) {
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
 	result := executor.Execute(t.Context(), execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
 		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
 	runtime.mutex.Lock()

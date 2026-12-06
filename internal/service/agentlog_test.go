@@ -27,16 +27,16 @@ func TestTheLogIsCopiedAtItsEndAndAGapIsAskedFor(t *testing.T) {
 	hello := testapplication.NewHello()
 	agent, assign := assigned(t, application, key, hello)
 
-	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 0, Data: []byte("hello ")})
-	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence + 1, Offset: 6, Data: []byte("other fence")})
-	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 12, Data: []byte("later")})
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 0, Data: []byte("hello ")})
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence + 1, Offset: 6, Data: []byte("other fence")})
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 12, Data: []byte("later")})
 	var resend protocol.Resend
 	agent.Read(protocol.TypeResend, &resend)
-	require.Equal(t, protocol.Resend{Type: protocol.TypeResend, Run: assign.Run, Offset: 6}, resend)
-	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 3, Data: []byte("lo world")}) // overlaps
+	require.Equal(t, protocol.Resend{Type: protocol.TypeResend, Assignment: assign.Assignment, Offset: 6}, resend)
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 3, Data: []byte("lo world")}) // overlaps
 
 	require.Eventually(t, func() bool {
-		data, err := os.ReadFile(application.Execution.Logs.Path(assign.Run))
+		data, err := os.ReadFile(application.Execution.Logs.Path(assign.Assignment))
 		return err == nil && string(data) == "hello world"
 	}, 5*time.Second, 10*time.Millisecond)
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
@@ -52,23 +52,23 @@ func TestAVerdictWaitsForItsLogAndTheLogEndsWithLogEnd(t *testing.T) {
 	application := onAgents(t)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent, assign := assigned(t, application, key, testapplication.NewHello())
-	follower, err := application.Execution.Logs.Follow(assign.Run)
+	follower, err := application.Execution.Logs.Follow(assign.Assignment)
 	require.NoError(t, err)
 	defer func() { _ = follower.Close() }()
 
 	exit := 0
 	agent.Send(protocol.Finished{
-		Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, LogBytes: 4, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
+		Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, LogBytes: 4, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
 	})
 	var resend protocol.Resend
 	agent.Read(protocol.TypeResend, &resend)
 	require.Equal(t, int64(0), resend.Offset)
 	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing is written without the log is what the test shows
-	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Run, func(model.Run) bool { return true }).State)
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).State)
 
-	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Data: []byte("done")})
-	awaitRun(t, application, assign.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
-	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Run: assign.Run, Fence: assign.Fence, Bytes: 4})
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("done")})
+	awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence, Bytes: 4})
 	waiting, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	for {
@@ -88,10 +88,10 @@ func TestAnEndedRunsLogClosesWithoutLogEndAfterItsBound(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: afterFunc})
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent, assign := assigned(t, application, key, testapplication.NewHello())
-	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Data: []byte("partial")})
-	_, err := application.Runs.Cancel(asAdmin(t, application), assign.Run)
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("partial")})
+	_, err := application.Runs.Cancel(asAdmin(t, application), assign.Assignment)
 	require.NoError(t, err)
-	follower, err := application.Execution.Logs.Follow(assign.Run)
+	follower, err := application.Execution.Logs.Follow(assign.Assignment)
 	require.NoError(t, err)
 	defer func() { _ = follower.Close() }()
 
@@ -114,15 +114,15 @@ func TestAHeldOutcomeWaitsForItsLog(t *testing.T) {
 	application := onAgents(t)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent, assign := assigned(t, application, key, testapplication.NewHello())
-	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Data: []byte("hel")})
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("hel")})
 	require.Eventually(t, func() bool {
-		data, err := os.ReadFile(application.Execution.Logs.Path(assign.Run))
+		data, err := os.ReadFile(application.Execution.Logs.Path(assign.Assignment))
 		return err == nil && string(data) == "hel"
 	}, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, agent.Connection.Close()) // the agent dies mid-stream
 
 	restarted := testapplication.NewHello()
-	restarted.Holding = []json.RawMessage{json.RawMessage(`{"run":"` + assign.Run.String() + `","fence":1,` +
+	restarted.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + assign.Assignment.String() + `","fence":1,` +
 		`"outcome":{"verdict":"green","exitCode":0,"summary":""},"digest":"","logBytes":11,"stages":{}}`)}
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	again.Hello(restarted)
@@ -130,10 +130,10 @@ func TestAHeldOutcomeWaitsForItsLog(t *testing.T) {
 	again.Read(protocol.TypeResend, &resend)
 	require.Equal(t, int64(3), resend.Offset)
 	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing is written without the log is what the test shows
-	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Run, func(model.Run) bool { return true }).State)
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, assign.Assignment, func(model.Run) bool { return true }).State)
 
-	again.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 3, Data: []byte("lo world")})
-	finished := awaitRun(t, application, assign.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	again.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 3, Data: []byte("lo world")})
+	finished := awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
 }
 
@@ -145,13 +145,13 @@ func TestNoLogIsAskedForAForeignReportAndAGapIsAskedForOnce(t *testing.T) {
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent, assign := assigned(t, application, key, testapplication.NewHello())
 	exit := 0
-	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Run: uuid.New(), Fence: 1, LogBytes: 10, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
-	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 5, Data: []byte("later")})
-	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Offset: 10, Data: []byte("later")})
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: uuid.New(), Fence: 1, LogBytes: 10, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 5, Data: []byte("later")})
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 10, Data: []byte("later")})
 
 	var resend protocol.Resend
 	agent.Read(protocol.TypeResend, &resend)
-	require.Equal(t, protocol.Resend{Type: protocol.TypeResend, Run: assign.Run, Offset: 0}, resend, "the gap, not the foreign report")
+	require.Equal(t, protocol.Resend{Type: protocol.TypeResend, Assignment: assign.Assignment, Offset: 0}, resend, "the gap, not the foreign report")
 	data, err := agent.Next(700 * time.Millisecond)
 	require.ErrorIs(t, err, testapplication.ErrNoFrame, "no second frame: %s", data)
 }
@@ -163,20 +163,20 @@ func TestALogOfARunEndedInAPauseCompletesAfterTheResume(t *testing.T) {
 	application, observer, resumes := pausedLeading(t)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent, assign := assigned(t, application, key, testapplication.NewHello())
-	agent.SendLog(protocol.LogBytes{Run: assign.Run, Fence: assign.Fence, Data: []byte("bytes")})
-	follower, err := application.Execution.Logs.Follow(assign.Run)
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("bytes")})
+	follower, err := application.Execution.Logs.Follow(assign.Assignment)
 	require.NoError(t, err)
 	defer func() { _ = follower.Close() }()
 
 	terminateLockSession(t, observer, application.Leader)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
-	_, err = observer.Exec(t.Context(), `UPDATE runs SET state = 'cancelled', cancelled_at = now() WHERE id = $1`, assign.Run)
+	_, err = observer.Exec(t.Context(), `UPDATE runs SET state = 'cancelled', cancelled_at = now() WHERE id = $1`, assign.Assignment)
 	require.NoError(t, err)
 	resumes <- struct{}{}
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
-	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Run: assign.Run, Fence: assign.Fence, Bytes: 5})
+	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence, Bytes: 5})
 
 	waiting, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

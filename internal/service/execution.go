@@ -3,8 +3,6 @@ package service
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -677,17 +675,14 @@ func workspaceCommitOf(ctx context.Context, remote Remote, run model.Run) (strin
 // removing is waited for and made afresh), and their directory gets its modification time set at
 // every use.
 func (s *ExecutionService) ensureCaches(ctx context.Context, run *model.Run, digest string) ([]model.Cache, error) {
-	project, name := run.ProjectID, imageCacheName(digest)
-	if err := s.cacheUse.acquire(ctx, run.ID, imageCacheKey(project, name)); err != nil {
+	project := run.ProjectID
+	if err := s.cacheUse.acquire(ctx, run.ID, imageCacheKey(project, model.ImageCacheName(digest))); err != nil {
 		return nil, fmt.Errorf("wait for the removal of the image's caches: %w", err)
 	}
-	namespace := filepath.Join(s.caches, project.String(), imageCachesDirectory, name)
+	namespace := model.ImageCaches(s.caches, project, digest)
 	caches := make([]model.Cache, 0, len(model.SandboxCaches))
 	for _, cache := range model.SandboxCaches {
-		cache.Path = filepath.Join(s.caches, project.String(), cache.Name)
-		if cache.PerImage {
-			cache.Path = filepath.Join(namespace, cache.Name)
-		}
+		cache.Path = model.CacheDirectory(s.caches, project, digest, cache)
 		if err := os.MkdirAll(cache.Path, 0o750); err != nil {
 			return nil, fmt.Errorf("create the cache %s: %w", cache.Name, err)
 		}
@@ -699,16 +694,6 @@ func (s *ExecutionService) ensureCaches(ctx context.Context, run *model.Run, dig
 			"give it back to that user, or remove it, which starts the image's caches afresh)", namespace, err)
 	}
 	return caches, nil
-}
-
-// imageCachesDirectory holds a project's caches per image (ensureCaches).
-const imageCachesDirectory = "images"
-
-// imageCacheName is the directory of an image's caches: the sha256 of its digest, a name the
-// server writes for any runtime's form of the digest.
-func imageCacheName(digest string) string {
-	sum := sha256.Sum256([]byte(digest))
-	return hex.EncodeToString(sum[:])
 }
 
 // CountFailure counts a run that ended errored before its command ran by its failure's class

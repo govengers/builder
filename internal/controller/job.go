@@ -83,6 +83,7 @@ func Schedules(options *ScheduleOptions) []jobs.Schedule {
 			Job: model.HousekeepingPassKind.New(model.HousekeepingPass{Daily: true}, &jobs.EnqueueOptions{UniqueKey: model.HousekeepingDailyPassKey}),
 		},
 		{Name: factsMaintainKind.Name(), Next: options.FactsAt, Job: factsMaintainKind.New(struct{}{}, nil)},
+		{Name: model.CacheBoundKind.Name(), Next: jobs.Every(model.CacheBoundInterval), Job: model.CacheBoundKind.New(struct{}{}, nil)},
 	}
 }
 
@@ -105,6 +106,7 @@ func (c *JobController) Register(worker *jobs.Worker) error {
 		jobs.Handle(worker, model.CollectionKind, func(ctx context.Context, job *jobs.Job[model.CollectionPayload]) error {
 			return c.housekeeping.Collect(ctx, job.Payload)
 		}),
+		jobs.Handle(worker, model.CacheBoundKind, maintenance(c.housekeeping.BoundCaches)),
 		jobs.Handle(worker, model.ConsolidationKind, func(ctx context.Context, job *jobs.Job[model.ConsolidationPayload]) error {
 			return c.housekeeping.Consolidate(ctx, job.Payload.ProjectID)
 		}),
