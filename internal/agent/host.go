@@ -206,6 +206,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
 	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)}, []task{
 		func(running context.Context) error { return h.prepare(running, executions, machine, opened) },
+		executions.Background,
 		runtime.Watch,
 	})
 }
@@ -385,11 +386,13 @@ func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machi
 		if err == nil { // and the logs no kept outcome names, but never one of a run the machine holds (B89)
 			err = executions.RemoveOrphanLogs(machine.Holds)
 		}
+
 		we := wideevent.Begin(h.options.Emitter, "agent.leftovers")
 		we.Int("agent.leftovers.attempts", attempts).Duration("duration", time.Since(began))
 		if err == nil {
 			we.Success()
 			we.Emit()
+			h.unpinStale(ctx, executions, machine)
 			return nil
 		}
 		we.Bool("degraded", true).Failure(err)
@@ -402,6 +405,16 @@ func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machi
 			return ctx.Err()
 		}
 		wait = min(2*wait, 30*time.Second)
+	}
+}
+
+// unpinStale removes the pins of runs the machine does not hold (B92); a failure costs only space,
+// is said on a wide event and stops nothing: the next start tries again.
+func (h *Host) unpinStale(ctx context.Context, executions Executions, machine *runs.Machine) {
+	if err := executions.UnpinStale(ctx, machine.Holds); err != nil {
+		we := wideevent.Begin(h.options.Emitter, "agent.unpin_stale")
+		we.Bool("degraded", true).Failure(err)
+		we.Emit()
 	}
 }
 

@@ -31,6 +31,10 @@ type Objects interface {
 	// Unpin deletes every ref of the pin; the objects stay until a prune (W9b). A pin is a
 	// directory of refs, refs/pins/<pin>/: nothing writes a ref refs/pins/<pin> itself.
 	Unpin(ctx context.Context, project uuid.UUID, pin string) error
+	// UnpinAllBut deletes every pin of every project's store that keep does not keep: the pins an
+	// agent that ended between a fetch and its unpin left behind (B92). The agent calls it at its
+	// start, before it offers a slot.
+	UnpinAllBut(ctx context.Context, keep func(pin string) bool) error
 }
 
 // ErrNoRepository is a project the server has no repository of.

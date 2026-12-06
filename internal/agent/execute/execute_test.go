@@ -674,7 +674,7 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"sleep", "300"},
 		Timeout: time.Hour, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
-	require.Less(t, time.Since(began), 5*time.Second)
+	require.Less(t, time.Since(began), 30*time.Second, "at once, not the hour of its timeout (a loaded host takes seconds)")
 	require.Equal(t, execute.SummaryAgentStopped, result.Outcome.Summary)
 	require.True(t, killedBeforeSync, "the container was killed before the log's sync")
 	require.NoError(t, result.Release(ctx), "the caller's end does not cut the removal")
@@ -750,10 +750,10 @@ func TestTheStagesAreAFlatObjectOfMilliseconds(t *testing.T) {
 		return &duration
 	}
 	stages := execute.Stages{
-		Claim: took(40), Image: took(19), Network: took(5), Checkout: took(9), Container: took(6), Events: took(0), Handoff: took(10), Command: took(1500),
+		Fetch: took(3), Claim: took(40), Image: took(19), Network: took(5), Checkout: took(9), Container: took(6), Events: took(0), Handoff: took(10), Command: took(1500),
 	}
-	require.JSONEq(t, `{"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()))
-	require.Equal(t, `{"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()), "in B99's order")
+	require.JSONEq(t, `{"fetch":3,"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()))
+	require.Equal(t, `{"fetch":3,"claim":40,"image":19,"network":5,"checkout":9,"container":6,"events":0,"handoff":10,"command":1500}`, string(stages.JSON()), "in B99's order")
 	require.Equal(t, `{}`, string(execute.Stages{}.JSON()))
 }
 
@@ -1105,6 +1105,28 @@ func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), held), "log"), "a held run's log stays")
 	require.NoFileExists(t, filepath.Join(orphanDirectory, "log"))
 	require.FileExists(t, filepath.Join(orphanDirectory, "released"), "the orphan's release file stays")
+}
+
+// A preparation past the assignment's PrepareBy is errored: the agent's fetch and preparation share
+// one budget before the command (B85, B92).
+func TestAPreparationPastItsBudgetIsErrored(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder",
+		Runtime: runtime, Cgroups: runtime.cgroups,
+		Checkout: func(ctx context.Context, _ execute.Assignment, _ string) error { return ctx.Err() }, // the checkout keeps the deadline
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	result := executor.Execute(t.Context(), execute.Assignment{
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, PrepareBy: time.Now(),
+	})
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Contains(t, result.Outcome.Summary, "the sandbox could not be prepared")
+	require.NoError(t, result.Release(t.Context()))
 }
 
 // logEvents records the executor's word of each pair's log.

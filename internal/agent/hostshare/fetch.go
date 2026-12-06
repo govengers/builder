@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -246,4 +247,39 @@ func (s *Store) Unpin(ctx context.Context, project uuid.UUID, pin string) error 
 		return fmt.Errorf("hostshare: delete the pins of %s: %w: %s", pin, err, strings.TrimSpace(output.String()))
 	}
 	return nil
+}
+
+// UnpinAllBut implements Objects: every store below `<data>/agent/git/`, every pin of it keep does
+// not keep, one Unpin each.
+func (s *Store) UnpinAllBut(ctx context.Context, keep func(pin string) bool) error {
+	root := filepath.Dir(s.GitDirectory(uuid.Nil))
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("hostshare: list the stores: %w", err)
+	}
+	var errs []error
+	for _, entry := range entries {
+		project, parseErr := uuid.Parse(strings.TrimSuffix(entry.Name(), ".git"))
+		if !entry.IsDir() || !strings.HasSuffix(entry.Name(), ".git") || parseErr != nil {
+			continue // a store being created, or none of the agent's
+		}
+		refs, err := s.git(ctx, s.GitDirectory(project), "for-each-ref", "--format=%(refname)", "refs/pins/")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("hostshare: list the pins of %s: %w", project, err))
+			continue
+		}
+		seen := map[string]bool{}
+		for ref := range strings.SplitSeq(strings.TrimSpace(string(refs)), "\n") {
+			pin, _, found := strings.Cut(strings.TrimPrefix(ref, "refs/pins/"), "/")
+			if ref == "" || !found || seen[pin] || keep(pin) {
+				continue
+			}
+			seen[pin] = true
+			errs = append(errs, s.Unpin(ctx, project, pin))
+		}
+	}
+	return errors.Join(errs...)
 }

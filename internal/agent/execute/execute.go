@@ -79,6 +79,9 @@ type Assignment struct {
 	Directory string
 	Limits    Limits
 	Started   func(at time.Time)
+	// PrepareBy, if set, bounds the sandbox's preparation (B85: the agent's budget before the
+	// command, which its fetch shares, B92); a preparation past it is errored.
+	PrepareBy time.Time
 }
 
 // Limits are a sandbox's limits (B90).
@@ -157,7 +160,8 @@ func New(options Options) (*Executor, error) {
 
 // LogEvents are a pair's log as the executor writes it, for the log relay (B89): Opened once its
 // fresh log is open at the run's path, Ended once it is closed with the length the outcome names
-// (only a durable prefix, 0 when the durable close failed). Both must return at once.
+// (only a durable prefix, 0 when the durable close failed). Every execution ends with Ended, also
+// one whose log could not be opened (then without Opened, at 0). Both must return at once.
 type LogEvents interface {
 	Opened(run uuid.UUID, fence int64)
 	Ended(run uuid.UUID, fence int64, size int64)
@@ -393,10 +397,18 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	defer e.metrics.executing.Dec()
 	writer, err := e.freshLog(assignment)
 	if err != nil {
+		if e.options.Logged != nil {
+			e.options.Logged.Ended(assignment.Run, assignment.Fence, 0) // the pair's last word of its log
+		}
 		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
 	}
 	result := Result{}
-	box, err := e.prepare(ctx, assignment, &result.Stages)
+	preparing, endPreparation := ctx, context.CancelFunc(func() {})
+	if !assignment.PrepareBy.IsZero() {
+		preparing, endPreparation = context.WithDeadline(ctx, assignment.PrepareBy)
+	}
+	box, err := e.prepare(preparing, assignment, &result.Stages)
+	endPreparation()
 	if box != nil {
 		result.Digest = box.image
 		result.release = func(ctx context.Context) error { return e.release(ctx, box) }
@@ -468,7 +480,6 @@ func (e *Executor) closeLog(assignment Assignment, writer logFile) (int64, error
 	if closeErr == nil {
 		closeErr = syncUp(e.options.Logs.Directory(assignment.Run))
 	}
-	e.options.Logs.End(assignment.Run)
 	e.mutex.Lock()
 	delete(e.writers, assignment.Run)
 	e.mutex.Unlock()

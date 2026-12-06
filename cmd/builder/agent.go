@@ -126,10 +126,14 @@ func serveAgent() error {
 	limits := protocol.Limits{
 		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	}
+	objects, err := objectStore(agentDirectory, values.dataDirectory, registry)
+	if err != nil {
+		return err
+	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
-		Executions: executionsOf(values, limits, logged, noWorkspaceCheckoutYet, observers{emitter: emitter, registerer: registry}),
+		Executions: executionsOf(values, limits, logged, noWorkspaceCheckoutYet, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),
 		Relay:      relayOf(logged, registry, emitter),
 	})
@@ -153,10 +157,13 @@ func serveAgent() error {
 
 // executionsOf builds the agent's executions once it holds its directory and knows its instance:
 // its runner installed (B87), W8f's executor on the runtime's client with the host's cgroups
-// (B88) and checkout's workspaces, each sandbox under limits.
+// (B88) and checkout's workspaces, each sandbox under limits, each run's objects fetched first,
+// their pins removed in the background (B92).
 func executionsOf(
 	values *agentSettings, limits protocol.Limits, logged *runLogs, checkout execute.Checkout, observed observers,
 ) func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
+	unpins := agent.NewUnpinner(observed.objects, observed.emitter)
+	checkout = agent.UnpinningCheckout(unpins, checkout) // the checkout's unpin, in the background (B92)
 	return func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
 		runner, err := agent.InstallRunner(filepath.Join(values.dataDirectory, "agent"), version)
 		if err != nil {
@@ -170,14 +177,28 @@ func executionsOf(
 		if err != nil {
 			return nil, err
 		}
-		return agent.ExecutionsOf(executor, runtime, limits, values.agentImage), nil
+		return agent.ExecutionsOf(agent.ExecutionsOptions{
+			Executor: executor, Runtime: runtime, Objects: observed.objects, Unpins: unpins, Limits: limits, ProbeImage: values.agentImage,
+		}), nil
 	}
 }
 
-// observers are where the agent's parts say what they do: its wide events and its metrics.
+// objectStore is the agent's store of the runs' objects (B80, B92), its git processes in an empty
+// home of their own below the agent's directory.
+func objectStore(agentDirectory, dataDirectory string, registry prometheus.Registerer) (*hostshare.Store, error) {
+	home := filepath.Join(agentDirectory, "home")
+	if err := os.MkdirAll(home, 0o750); err != nil {
+		return nil, fmt.Errorf("create the git processes' home: %w", err)
+	}
+	return hostshare.New(&hostshare.Options{DataDirectory: dataDirectory, Home: home, Registerer: registry, Namespace: "builder"})
+}
+
+// observers are where the agent's parts say what they do, its wide events and its metrics, and
+// the agent's object store its executions fetch into (B92).
 type observers struct {
 	emitter    wideevent.Emitter
 	registerer prometheus.Registerer
+	objects    hostshare.Objects
 }
 
 // runLogs are the runs' logs the executor writes and the relay copies (B89): one runlog.Logs, since a
