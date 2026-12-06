@@ -151,3 +151,45 @@ func TestTheAgentsOwnStagesComeBetweenDeliverAndReport(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, none)
 }
+
+// An agent's stages longer than the leader's span from deliver to report are cut to what is left
+// of it: record and report keep the leader's clock, never below 0, and the stages sum to the time
+// to verdict (B99).
+func TestAnAgentsStagesNeverOutrunTheLeadersSpan(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	agent := uuid.New()
+	reported, err := model.ParseAgentStages([]byte(`{"fetch":2000,"command":60000,"collect":5}`))
+	require.NoError(t, err)
+	run := model.Run{
+		CreatedAt: base, QueuedAt: at(base, 1), StartedAt: at(base, 2), FinishedAt: at(base, 14), AgentID: &agent,
+		Stages: model.Stages{SlotGranted: at(base, 1), Delivered: at(base, 3), Reported: at(base, 13), Agent: reported},
+	}
+	durations := run.StageDurations()
+	byStage := map[model.Stage]time.Duration{}
+	var sum time.Duration
+	for _, duration := range durations {
+		byStage[duration.Stage] = duration.Duration
+		if duration.Stage != model.StageTimeToVerdict {
+			sum += duration.Duration
+		}
+	}
+	require.Equal(t, 2*time.Second, byStage[model.StageFetch])
+	require.Equal(t, 8*time.Second, byStage[model.StageCommand], "cut to what is left of the 10 s span")
+	require.Equal(t, time.Duration(0), byStage[model.StageCollect])
+	require.Equal(t, time.Duration(0), byStage[model.StageReport])
+	require.Equal(t, time.Second, byStage[model.StageRecord], "the leader's own clock")
+	require.Equal(t, byStage[model.StageTimeToVerdict], sum, "the stages sum to the time to verdict")
+}
+
+// A stage over the ceiling of a day, or one that would overflow a duration, is refused (B61, B99).
+func TestAnAgentsStageOverADayIsRefused(t *testing.T) {
+	t.Parallel()
+	_, err := model.ParseAgentStages([]byte(`{"command":86400001}`))
+	require.Error(t, err)
+	_, err = model.ParseAgentStages([]byte(`{"command":9220000000000}`))
+	require.Error(t, err)
+	stages, err := model.ParseAgentStages([]byte(`{"command":86400000}`))
+	require.NoError(t, err)
+	require.Equal(t, 24*time.Hour, stages[model.StageCommand])
+}

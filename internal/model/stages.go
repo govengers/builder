@@ -144,8 +144,13 @@ var agentInnerStages = []Stage{StageImage, StageNetwork, StageCheckout, StageCon
 // AgentStages are the stages an agent measured of its run and sent in its `finished`, by name (B99).
 type AgentStages map[Stage]time.Duration
 
+// agentStageCeiling is the longest stage an agent may report: a recipe's longest timeout (B61), and
+// far below what overflows a duration in nanoseconds.
+const agentStageCeiling = 24 * time.Hour
+
 // ParseAgentStages reads a `finished`'s stages, milliseconds by name (B99): a stage it does not
-// know is left out (a newer agent's), a negative or fractional one is an error; none is nil.
+// know is left out (a newer agent's); a negative or fractional one, or one over agentStageCeiling,
+// is an error; none is nil.
 func ParseAgentStages(raw []byte) (AgentStages, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
@@ -160,8 +165,8 @@ func ParseAgentStages(raw []byte) (AgentStages, error) {
 	}
 	stages := AgentStages{}
 	for name, took := range milliseconds {
-		if took < 0 {
-			return nil, fmt.Errorf("an agent's stage %s took %d ms", name, took)
+		if took < 0 || took > agentStageCeiling.Milliseconds() {
+			return nil, fmt.Errorf("an agent's stage %s took %d ms, outside 0 to %d", name, took, agentStageCeiling.Milliseconds())
 		}
 		if known[Stage(name)] {
 			stages[Stage(name)] = time.Duration(took) * time.Millisecond
@@ -253,6 +258,7 @@ func (r Run) StageDurations() []StageDuration {
 		if boundary.stage == StageReport { // the agent's own stages come before it, from its clock
 			for _, stage := range agentStages {
 				if took, found := stages.Agent[stage]; found {
+					took = min(took, max(boundary.at.Sub(previous), 0)) // never past the leader's own report
 					durations = append(durations, StageDuration{Stage: stage, Duration: took})
 					previous = previous.Add(took)
 				}

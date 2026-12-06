@@ -110,4 +110,14 @@ func TestAnAgentsOwnStagesAreRecordedWithItsVerdict(t *testing.T) {
 			return stage != nil && stage.GetHistogram().GetSampleCount() == 1
 		}, 5*time.Second, 10*time.Millisecond, "the stage %s is measured", name)
 	}
+	var stagesSum, verdict int64
+	require.Eventually(t, func() bool { // the fact's stages sum to its time to verdict, the agent's without a column in report (B99)
+		err := application.Pool.QueryRow(t.Context(), `SELECT
+			coalesce(request_milliseconds, 0) + coalesce(push_milliseconds, 0) + coalesce(intake_milliseconds, 0) + coalesce(queue_milliseconds, 0)
+			+ coalesce(assign_milliseconds, 0) + coalesce(deliver_milliseconds, 0) + coalesce(command_milliseconds, 0)
+			+ coalesce(report_milliseconds, 0) + coalesce(record_milliseconds, 0), verdict_milliseconds
+			FROM run_facts WHERE run_id = $1`, assign.Run).Scan(&stagesSum, &verdict)
+		return err == nil
+	}, time.Minute, 50*time.Millisecond, "the run's fact is recorded")
+	require.InDelta(t, verdict, stagesSum, 9, "no agent stage's time is lost from the fact, but each stage's rounding to whole milliseconds")
 }

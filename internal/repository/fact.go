@@ -309,14 +309,20 @@ func toFact(run model.Run) sqlc.InsertRunFactParams {
 		model.StageRecord: &fact.RecordMilliseconds, model.StageAssign: &fact.AssignMilliseconds,
 		model.StageDeliver: &fact.DeliverMilliseconds, model.StageReport: &fact.ReportMilliseconds,
 	}
+	var unkept time.Duration // an agent's own stages without a column of the facts yet (W11 adds them)
 	for _, stage := range run.StageDurations() {
 		if stage.Stage == model.StageTimeToVerdict {
 			fact.VerdictMilliseconds = stage.Duration.Milliseconds()
 			continue
 		}
-		if into, kept := measures[stage.Stage]; kept { // an agent's own stages have no column of the facts yet
+		if into, kept := measures[stage.Stage]; kept {
 			*into = new(stage.Duration.Milliseconds())
+		} else {
+			unkept += stage.Duration
 		}
+	}
+	if fact.ReportMilliseconds != nil && unkept > 0 { // until W11: the stages still sum to the time to verdict (B99)
+		fact.ReportMilliseconds = new(*fact.ReportMilliseconds + unkept.Milliseconds())
 	}
 	return fact
 }
