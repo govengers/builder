@@ -23,11 +23,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
 )
 
 // ErrTree is the tree's own fault: a tree no workspace can hold (a path over 4096 bytes, a name
-// over 255 bytes, a `.git` component, a submodule entry). Its run is `errored` "the tree cannot be
+// over 255 bytes, a `.git` component, a submodule entry, more files, bytes or entries than the
+// bounds). Its run is `errored` "the tree cannot be
 // written: ..."; every other failure of a preparation is the pool's (B91).
 var ErrTree = errors.New("the tree cannot be written")
 
@@ -44,18 +46,19 @@ type Options struct {
 	Home   string
 	Runner process.Runner
 	Git    string
-	// MaximumEntries, required, bounds the files and directories one preparation or apply writes:
-	// the bound intake counts against (model.TreeBounds.MaximumEntries of the configured bounds),
-	// enforced again where intake's difference counts only the new side (B92).
-	MaximumEntries int64
+	// Bounds, required, are the configured bounds of a workspace (B71) that intake counts against.
+	// A preparation refuses a tree past its files, its bytes or its entries (MaximumEntries); an
+	// apply, which writes a difference only, refuses past the entries, where intake's difference
+	// counts only the new side (B92).
+	Bounds model.TreeBounds
 }
 
 // Workspaces prepares workspaces from a git object store.
 type Workspaces struct {
-	home           string
-	runner         process.Runner
-	git            string
-	maximumEntries int64
+	home   string
+	runner process.Runner
+	git    string
+	bounds model.TreeBounds
 	// beforeWrite is a test's seam (export_test.go): it runs before each entry is written, and
 	// before each blob an apply removes.
 	beforeWrite func(entry)
@@ -63,10 +66,10 @@ type Workspaces struct {
 
 // New checks the options.
 func New(options *Options) (*Workspaces, error) {
-	if options == nil || !filepath.IsAbs(options.Home) || options.MaximumEntries <= 0 {
-		return nil, errors.New("workspace: Options needs an absolute Home and MaximumEntries")
+	if options == nil || !filepath.IsAbs(options.Home) || options.Bounds.MaximumFiles <= 0 || options.Bounds.MaximumBytes <= 0 {
+		return nil, errors.New("workspace: Options needs an absolute Home and positive Bounds")
 	}
-	created := &Workspaces{home: options.Home, runner: options.Runner, git: options.Git, maximumEntries: options.MaximumEntries, beforeWrite: func(entry) {}}
+	created := &Workspaces{home: options.Home, runner: options.Runner, git: options.Git, bounds: options.Bounds, beforeWrite: func(entry) {}}
 	if created.runner == nil {
 		created.runner = process.Exec{}
 	}
@@ -128,7 +131,9 @@ func (w *Workspaces) writeTree(ctx context.Context, preparation Preparation) (*o
 	}
 	defer func() { _ = root.Close() }() // nothing is written through it afterwards
 	objects := newObjectList(preparation.Commit, preparation.Tree)
-	writing, err := w.openSession(ctx, root, target{source: preparation.Source, directory: preparation.Directory, tree: preparation.Tree, timeDirectories: true})
+	writing, err := w.openSession(ctx, root, target{
+		source: preparation.Source, directory: preparation.Directory, tree: preparation.Tree, timeDirectories: true, maximumBytes: w.bounds.MaximumBytes,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -138,10 +143,15 @@ func (w *Workspaces) writeTree(ctx context.Context, preparation Preparation) (*o
 			_ = writing.close(errPanicked)
 		}
 	}()
-	entries := int64(0)
+	entries, files := int64(0), int64(0)
 	listed := w.eachEntry(ctx, preparation.Source, preparation.Tree, func(listed entry) error {
-		if entries++; entries > w.maximumEntries {
-			return fmt.Errorf("%w: more than %d files and directories", ErrTree, w.maximumEntries)
+		if entries++; entries > w.bounds.MaximumEntries() {
+			return fmt.Errorf("%w: more than %d files and directories", ErrTree, w.bounds.MaximumEntries())
+		}
+		if !listed.isDirectory() {
+			if files++; files > w.bounds.MaximumFiles {
+				return fmt.Errorf("%w: more than %d files", ErrTree, w.bounds.MaximumFiles)
+			}
 		}
 		objects.add(listed.id)
 		return writing.write(listed)

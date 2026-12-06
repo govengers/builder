@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
@@ -72,18 +73,22 @@ func (runtimeBeforeTheContainer) CgroupDriver(context.Context) (string, string, 
 	return "systemd", "2", nil
 }
 
-// Until W9a A3, every run on an agent ends errored with the placeholder checkout's summary, and
-// its sandbox is released (B88, B90).
-func TestARunOnAnAgentEndsErroredUntilTheWorkspaceCheckout(t *testing.T) {
+// A run on an agent that no welcome named the bounds of a workspace to ends errored at its
+// checkout (B82, B92), and its sandbox is released (B88, B90).
+func TestARunBeforeTheWorkspaceBoundsEndsErroredAtItsCheckout(t *testing.T) {
 	t.Parallel()
 	data, err := os.MkdirTemp("/tmp", "builder-") // short: a sandbox's runner socket lives below it
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(data) })
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
 	require.NoError(t, err)
+	store, err := hostshare.New(&hostshare.Options{DataDirectory: data, Home: t.TempDir(), Registerer: prometheus.NewRegistry()})
+	require.NoError(t, err)
+	workspaces, err := checkout.New(&checkout.Options{Store: store, Home: t.TempDir(), Bounds: &checkout.Bounds{}})
+	require.NoError(t, err)
 	executor, err := execute.New(execute.Options{
 		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"), Runtime: runtimeBeforeTheContainer{},
-		Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: noWorkspaceCheckoutYet,
+		Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: workspaces,
 	})
 	require.NoError(t, err)
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objectsAtHand{}, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
@@ -91,7 +96,7 @@ func TestARunOnAnAgentEndsErroredUntilTheWorkspaceCheckout(t *testing.T) {
 		Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Command: []string{"true"}, Timeout: 60,
 	}, func(time.Time) {})
 	require.Equal(t, "errored", execution.Outcome.Verdict)
-	require.Equal(t, summaryNoWorkspaceCheckoutYet, execution.Outcome.Summary)
+	require.Equal(t, "the sandbox could not be prepared: the leader named no workspace bounds; upgrade the server before its agents", execution.Outcome.Summary)
 	var stages map[string]int64
 	require.NoError(t, json.Unmarshal(execution.Stages, &stages))
 	require.Contains(t, stages, "fetch", "the objects were fetched before the claim")
@@ -140,7 +145,7 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 	tree := git(t, repository, "100644 blob "+blob+"\tfile.txt\n", "mktree")
 	commit := git(t, repository, "", "commit-tree", tree, "-m", "the run's commit")
 
-	objects, err := objectStore(filepath.Join(data, "agent"), data, prometheus.NewRegistry())
+	objects, err := objectStore(filepath.Join(data, "agent", "home"), data, prometheus.NewRegistry())
 	require.NoError(t, err)
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
 	require.NoError(t, err)
@@ -197,8 +202,16 @@ func (r removalsThatWait) RemoveNetwork(ctx context.Context, name string) error 
 	}
 }
 
-// executedUntilItsCheckout is one run on an agent whose shutdown context is shutdown, ended by the
-// placeholder checkout with its sandbox's network made: its execution, to release.
+// summaryRefused is refusedCheckout's summary.
+const summaryRefused = "the tree cannot be written"
+
+// refusedCheckout is a checkout that writes nothing and refuses.
+func refusedCheckout(context.Context, execute.Assignment, string) error {
+	return &execute.SummaryError{Summary: summaryRefused, Err: errors.New("refused")}
+}
+
+// executedUntilItsCheckout is one run on an agent whose shutdown context is shutdown, ended by a
+// refused checkout with its sandbox's network made: its execution, to release.
 func executedUntilItsCheckout(shutdown context.Context, t *testing.T, runtime execute.Runtime) runs.Execution {
 	t.Helper()
 	data, err := os.MkdirTemp("/tmp", "builder-")
@@ -208,7 +221,7 @@ func executedUntilItsCheckout(shutdown context.Context, t *testing.T, runtime ex
 	require.NoError(t, err)
 	executor, err := execute.New(execute.Options{
 		DataDirectory: data, Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"), Runtime: runtime,
-		Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: noWorkspaceCheckoutYet, Shutdown: shutdown,
+		Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: refusedCheckout, Shutdown: shutdown,
 	})
 	require.NoError(t, err)
 	return agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtime, Objects: objectsAtHand{}, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"}).Execute(
@@ -276,7 +289,7 @@ func TestAVerdictDoesNotWaitForItsUnpin(t *testing.T) {
 	executor, err := execute.New(execute.Options{
 		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"),
 		Runtime: runtimeBeforeTheContainer{}, Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs,
-		Checkout: agent.UnpinningCheckout(unpins, noWorkspaceCheckoutYet),
+		Checkout: agent.UnpinningCheckout(unpins, refusedCheckout),
 	})
 	require.NoError(t, err)
 	began := time.Now()
@@ -287,7 +300,7 @@ func TestAVerdictDoesNotWaitForItsUnpin(t *testing.T) {
 	}).Execute(t.Context(), protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
 		func(time.Time) {})
 	require.Less(t, time.Since(began), time.Minute, "the verdict came without the unpin, which never ends by itself")
-	require.Equal(t, summaryNoWorkspaceCheckoutYet, execution.Outcome.Summary)
+	require.Equal(t, summaryRefused, execution.Outcome.Summary)
 	began = time.Now()
 	_, err = execution.Release(t.Context())
 	require.NoError(t, err)
@@ -323,19 +336,19 @@ func TestAFetchWaitsOutACollectionsWindow(t *testing.T) {
 		time.Sleep(1500 * time.Millisecond) //nolint:forbidigo // the window's length
 		_ = gate.Close()
 	}()
-	objects, err := objectStore(filepath.Join(data, "agent"), data, prometheus.NewRegistry())
+	objects, err := objectStore(filepath.Join(data, "agent", "home"), data, prometheus.NewRegistry())
 	require.NoError(t, err)
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
 	require.NoError(t, err)
 	executor, err := execute.New(execute.Options{
 		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"),
-		Runtime: runtimeBeforeTheContainer{}, Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: noWorkspaceCheckoutYet,
+		Runtime: runtimeBeforeTheContainer{}, Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Checkout: refusedCheckout,
 	})
 	require.NoError(t, err)
 	execution := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeBeforeTheContainer{}, Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"}).Execute(
 		t.Context(), protocol.Assign{Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: project, Commit: commit, Tree: tree, Image: "example.com/sandbox:1", Timeout: 60},
 		func(time.Time) {})
-	require.Equal(t, summaryNoWorkspaceCheckoutYet, execution.Outcome.Summary, "fetched after the window, on to the checkout")
+	require.Equal(t, summaryRefused, execution.Outcome.Summary, "fetched after the window, on to the checkout")
 	_, err = execution.Release(t.Context())
 	require.NoError(t, err)
 }

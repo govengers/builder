@@ -40,7 +40,21 @@ health check of the compose deployment.
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
 | `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
+| `ORIGIN_ALLOWED_NETWORKS` | empty | Comma-separated networks (CIDR) the origin relay may reach (design B110): empty, every public address and no private one; set, only these, private ones among them. An installation with an internal origin and a public one lists both, each network as an entry of its own: an entry that holds private and public addresses at once (`0.0.0.0/0`, `::/0`, `10.0.0.0/7`) is refused at start, the entry named, so no public entry opens a private network. Private here: RFC 1918, unique local (`fc00::/7`), shared address space (`100.64.0.0/10`) and benchmarking (`198.18.0.0/15`); an entry wholly inside them and the reserved ranges is a private one. Loopback, link-local and the metadata addresses stay refused. Every public address plus one internal network: see the example below the table. |
+| `ORIGIN_FETCH_INTERVAL_SECONDS` | `10` | Seconds between two fetch starts of one project (design B112); requests in between set one pending flag. |
+| `ORIGIN_PACK_MAXIMUM_MEBIBYTES` | `1024` | The pack limit P of a fetch (design B111): every limit derives from it: CPU 60 s + 0.75 s/MiB and address space 1 GiB + 4 MiB/MiB per git process, the fetch's budget 240 s + 2 s/MiB, the scratch quota twice P, the relay's answers P + 64 MiB. At the default a first fetch of up to 1 GiB and about 3 million objects of history. |
+| `ORIGIN_MAXIMUM_BRANCHES` | `10000` | Most branches of one step of a fetch (protected, other); more end the step `bounded`. |
+| `ORIGIN_FETCHES_AT_ONCE` | `2` | Fetches running at once over all projects; the others wait in the order they were asked for. Each reserves the scratch quota on the data volume before it starts. |
+| `ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES` | `8192` | Bound of a project's repository's present object bytes for an import (design B111); the unprotected branches' step leaves one pack limit free for the protected one. Raise it until collection (W17b) lowers a repository's size. |
 | `SESSION_INSECURE_COOKIE` | `false` | `true` drops the `Secure` attribute of the UI's session cookie. Only for a UI served over plain HTTP on a host other than `localhost`, where a browser drops a `Secure` cookie and every sign-in loops; behind TLS keep it `false`. |
+
+Every public address plus one internal network (here `10.20.0.0/16`): `0.0.0.0/0` and `::/0` hold the private
+networks too, so the public space is listed as the 46 IPv4 and 7 IPv6 networks around them (the reserved ranges
+among them stay refused by the relay), then the internal network:
+
+```sh
+ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.0.0.0/3,64.0.0.0/3,96.0.0.0/6,100.0.0.0/10,100.128.0.0/9,101.0.0.0/8,102.0.0.0/7,104.0.0.0/5,112.0.0.0/4,128.0.0.0/3,160.0.0.0/5,168.0.0.0/6,172.0.0.0/12,172.32.0.0/11,172.64.0.0/10,172.128.0.0/9,173.0.0.0/8,174.0.0.0/7,176.0.0.0/4,192.0.0.0/9,192.128.0.0/11,192.160.0.0/13,192.169.0.0/16,192.170.0.0/15,192.172.0.0/14,192.176.0.0/12,192.192.0.0/10,193.0.0.0/8,194.0.0.0/7,196.0.0.0/7,198.0.0.0/12,198.16.0.0/15,198.20.0.0/14,198.24.0.0/13,198.32.0.0/11,198.64.0.0/10,198.128.0.0/9,199.0.0.0/8,200.0.0.0/5,208.0.0.0/4,224.0.0.0/3,::/1,8000::/2,c000::/3,e000::/4,f000::/5,f800::/6,fe00::/7,10.20.0.0/16
+```
 
 ## Endpoints
 
@@ -69,6 +83,8 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 | `git_push_bytes` | | the bytes of an accepted push |
 | `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
+| `origin_fetches_total` | `outcome`, `step` | steps of the origins' fetches (design B116): `published`, `unchanged`, `failed`, `bounded`, `discarded`, `no_room`; a fetch refused its start or failed before its steps counts in both steps |
+| `origin_stale_seconds` | `project`, `step` | since when a project's mirror of a step is stale, computed at each scrape: after the retry ladder ran out (B112); no series while it is not, and none for a project whose origin is no longer mirrored |
 
 ## Fact records
 
@@ -117,7 +133,9 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
   lock                         held by the one server that uses the directory; a second one waits for it, a standby
   runs/<run id>/log            the log, kept for RUN_RETENTION_DAYS after the run ended (design B75)
   runs/<run id>/workspace      the checkout, removed after the run
-  cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
+  cache/<project id>/<name>    the download caches go-mod and bun, at /cache/<name>
+  cache/<project id>/images/<sha256 of the image's digest>/<name>
+                               the caches go-build and golangci-lint of one image, at /cache/<name> (design B70)
   trash/<id>                   what housekeeping removes, moved here first and removed here (design B75)
   ```
 
@@ -140,8 +158,11 @@ file system, so put the data directory on a volume of its own, where a full disk
 
 Housekeeping (design B75) keeps the data directory bounded: a pass daily at `HOUSEKEEPING_AT` and after every
 start removes the files of every run that ended more than `RUN_RETENTION_DAYS` ago (`runs/<run id>/` with its log)
-and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, and the caches of
-projects that no longer exist. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
+and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, the caches of
+projects that no longer exist, and of living projects the caches of images they left: an image's `go-build` and
+`golangci-lint` go 2 days after their last use, never while a run uses them, and never the project's newest (the
+image a run used last); the project-level `go-build` and `golangci-lint` of a server before the split per image
+go at the first pass (design B70). With `EXECUTION=agent`, a living project's caches are the agents' (they mount `cache/<project id>/<name>` for every cache, design B90) and housekeeping leaves them alone. After a switch from `EXECUTION=server` to `EXECUTION=agent`, the server's own `cache/<project id>/images/` stays until an operator removes it by hand. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
 its commit until its own files go. The run's record stays and says it with `filesPrunedAt`; `builder log` of such a
 run says the log was pruned and exits 4. An admin starts a pass with `builder api run-housekeeping`; a worker takes it
 within a minute. One pass runs at most 30 minutes and marks at most 10 000 runs; the next pass continues. Every push
@@ -170,11 +191,12 @@ difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git
 `builder_git_hold_failures_total` by kind (a push's 503 counts as `push`) and `builder_git_collection_oldest_failing_seconds` (alert
 `BuilderCollectionFailing` over 3 days; the pass's wide event `housekeeping.collections` names the repository).
 
-What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
-cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`. The result store of units (design B122) grows too
-until its pruning, a follow-up of W17: `unit_results`, one row per full key and trust that was ever stored (rows past
-`ANSWER_MAXIMUM_AGE_HOURS` are never read again), and `unit_input_sets`, one set of up to a megabyte per stored
-execution.
+What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of the image a
+living project uses (`cache/<project id>/`), which Go trims on its own (build and test results unused for 5 days)
+but nothing else bounds yet. Watch `builder_data_directory_bytes{kind="cache"}`. The result store of units (design B122)
+grows too until its pruning, a follow-up of W17: `unit_results`, one row per full key and trust that was ever stored
+(rows past `ANSWER_MAXIMUM_AGE_HOURS` are never read again), and `unit_input_sets`, one set of up to a megabyte per
+stored execution.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
 meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes
@@ -268,6 +290,9 @@ executes a queued one again (design B66). Give the container a grace period of a
   image's working directory may be unreadable for uid 1000, which fails the start.
 - Behind a reverse proxy the WebSocket and git pushes need no request timeout, no idle timeout on upgraded
   connections and no body limit.
+- Upgrade the server before its agents. An agent newer than its leader refuses every run at its checkout
+  until the leader's welcome names the workspace bounds (design B82); a leader newer than its agents is
+  served by them as before.
 
 ## The sandbox image
 
@@ -309,8 +334,10 @@ project's recipe is `["just", "check-sandbox"]`, which runs everything else `che
 stays a CI job. `just lint` fails when the image's `POSTGRESTEST_VERSION` differs from go.mod's postgrestest,
 whose PostgreSQL the image bakes in.
 
-The four caches are directories the server creates per project for uid 1000 (B70): `go-build`, `go-mod`,
-`bun` and `golangci-lint`; the golangci-lint cache keeps the linter from analysing every package anew.
+The four caches are directories the server creates for uid 1000 (B70): `go-mod` and `bun` per project (downloads,
+addressed by content), `go-build` and `golangci-lint` per project and image digest (what the image's tools made: Go
+keys a test's result on its sources, never on the tools it runs, so a new image starts with fresh ones); the
+golangci-lint cache keeps the linter from analysing every package anew.
 
 ### Measured
 

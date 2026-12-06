@@ -73,7 +73,7 @@ func measure(t *testing.T, directory string, cell grid) []workspace.Applied {
 	runGit(t, repository, nil, syntheticTree(count, changed, 1), "fast-import", "--quiet")
 	changedCommit := runGit(t, repository, nil, "", "rev-parse", "refs/heads/changed")
 	tree := func(commit string) string { return runGit(t, repository, nil, "", "rev-parse", commit+"^{tree}") }
-	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), MaximumEntries: 400_000})
+	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Bounds: testBounds()})
 	require.NoError(t, err)
 	target := filepath.Join(directory, "workspace")
 	require.NoError(t, workspaces.Prepare(t.Context(), workspace.Preparation{Source: repository, Directory: target, Tree: tree(baseCommit), Commit: baseCommit}))
