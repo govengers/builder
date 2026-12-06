@@ -128,6 +128,18 @@ func engineSocket(values executionConfiguration) (string, error) {
 // engineReadTimeout bounds the start's one read of the engine's version.
 const engineReadTimeout = 10 * time.Second
 
+// reportExecution says at the start which EXECUTION the server runs and whether the default chose
+// it: since W8g the default is the agents, so a host that left EXECUTION unset switched with its
+// upgrade (docs/deployment.md, "Switching to agents").
+// Its gauge, builder_execution, lets the alerts tell a server with agents from one without
+// (deploy/prometheus: no agent connected).
+func reportExecution(emitter wideevent.Emitter, registerer prometheus.Registerer, values executionConfiguration) error {
+	we := wideevent.Begin(emitter, "startup.execution")
+	we.String("execution.mode", values.executionMode).Bool("execution.defaulted", values.executionDefaulted).Success()
+	we.Emit()
+	return server.RegisterExecution(registerer, values.executionMode)
+}
+
 // reportEngine says once, at the start, whether the runtime's engine reports every kill for
 // memory (B63, docker.MinimumReliableEngine): in a wide event, degraded when it does not, and in
 // the gauge builder_runtime_memory_kills_reported. Readiness does not fail for it: an older engine

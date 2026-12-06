@@ -153,8 +153,9 @@ func startWith(t *testing.T, options launch) *builder {
 	command.Env = append(os.Environ(),
 		"DATABASE_URL="+options.database, "BOOTSTRAP_ADMIN_KEY="+adminKey,
 		"LISTEN_ADDRESS=127.0.0.1:0", "METRICS_ADDRESS=127.0.0.1:0", "READINESS_DELAY_SECONDS=0",
-		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker).
-		"DATA_DIRECTORY="+options.data, "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(),
+		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker), under
+		// M1's executor, which the default no longer is (W8g); a test's environment may name the agents.
+		"DATA_DIRECTORY="+options.data, "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(), "EXECUTION=server",
 	)
 	command.Env = append(command.Env, options.environment...)
 	events, err := command.StderrPipe()

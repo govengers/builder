@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/govengers/config/v2"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -229,4 +230,35 @@ func TestTheServerReachesNoRuntimeWithTheAgents(t *testing.T) {
 	values.executionMode, values.dataDirectory = executionServer, t.TempDir()
 	_, err = newClients(values, uuid.New(), prometheus.NewRegistry(), wideevent.EmitterFunc(func(*wideevent.Event) {}))
 	require.ErrorIs(t, err, docker.ErrEngineUnreachable, "M1's executor needs its engine")
+}
+
+// EXECUTION defaults to the agents since W8g, and the server knows whether the default chose: an
+// unset EXECUTION switched a host with its upgrade, which its start says (docs/deployment.md).
+func TestTheExecutionDefaultsToTheAgentsAndSaysSo(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("DATABASE_URL", "postgres://builder@db.example.com/builder")
+	t.Setenv("EXECUTION", "")
+	require.NoError(t, os.Unsetenv("EXECUTION")) // t.Setenv restores it after the test
+	values, err := loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
+	require.NoError(t, err)
+	require.Equal(t, executionAgent, values.execution.executionMode)
+	require.True(t, values.execution.executionDefaulted)
+
+	t.Setenv("EXECUTION", "server")
+	values, err = loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
+	require.NoError(t, err)
+	require.Equal(t, executionServer, values.execution.executionMode)
+	require.False(t, values.execution.executionDefaulted)
+
+	var said map[string]any
+	registry := prometheus.NewRegistry()
+	require.NoError(t, reportExecution(wideevent.EmitterFunc(func(we *wideevent.Event) { said = we.FieldsMap() }), registry, values.execution))
+	require.Equal(t, map[string]any{"mode": "server", "defaulted": false}, said["execution"])
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	modes := map[string]float64{}
+	for _, metric := range families[0].GetMetric() {
+		modes[metric.GetLabel()[0].GetValue()] = metric.GetGauge().GetValue()
+	}
+	require.Equal(t, "builder_execution", families[0].GetName())
+	require.Equal(t, map[string]float64{"agent": 0, "server": 1}, modes)
 }
