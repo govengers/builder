@@ -1,8 +1,9 @@
 # builder: plan and ledger
 
 Milestones are vertical slices (design B51). A work package is one pull request: implemented,
-reviewed twice (correctness, standards and specification by two independent reviewers), CI green,
-merged. `Status` is `open`, `in progress`, `in review`, `merged` or `deployed`.
+reviewed twice (correctness, standards and specification by two independent reviewers), builder's own
+`check` green on the head and on the merge result (AGENTS.md; GitHub CI gates a release), merged.
+`Status` is `open`, `in progress`, `in review`, `merged` or `deployed`.
 
 ## M1: walking skeleton (caller, snapshot, push, sandbox, log, verdict)
 
@@ -95,10 +96,12 @@ Done when, measured on the deployed host:
 
 ## M4: units
 
+Contracts B119 to B130 of `docs/design.md`. M4 starts after W8f, W9a, W9b and W10a: a unit runs alone in a claimed sandbox with its run's tree applied, and the run's one build goes through the cache program. W11 comes first; W12 and W13 build on its units; W14 reads W12's notices.
+
 | Package | Scope | Status |
 |---------|-------|--------|
-| W11 | Go units: build once, content keys, result store, chunks and the per-run queue (B23, B24). Owns the Tests page (from W15b): every Go test with its duration trend and outcomes, the slowest and regressed tests, tests over budget, from the executed tests' facts (B41). | open |
-| W12 | Retries, no fail-fast, attach and supersede (B6, B25, B26). | open |
+| W11 | Go units (B119 to B124, B128 to B130): units declared by the recipe, the run's one build, which lists and compiles every selected package in the image's toolchain under a frozen environment, the leader's closures from the tree, the content key of whole package closures and declared inputs, the result store and replay (`clean` from `clean` only), one unit per sandbox with its inputs and outputs directories, `unitResults` and protocol version 2, the per-run queue, no fail-fast and its order, the first failure at once, per-unit logs and the run's log as their index, `unit_attempt_facts` and `test_facts`, `runUnits`, B74's key with the units declaration. Depends on W8f (execution on the agent), W9a and W9b (a claimed sandbox with the run's tree per unit, the claim's cost measured against the units' durations) and W10a (the build through the cache program). Owns the Tests page (from W15b): every Go test with its duration trend and outcomes, the slowest and regressed tests, tests over budget, from the executed tests' facts (B41). | open |
+| W12 | Retries, attach and supersede (B125 to B127; B6's order and first failure come with W11's B124): the project's `retries`, a red unit run again in a fresh sandbox ahead of every other unit, flaky and stored-red notices, `retryFailed`; attach to an executing unit of the same full key and trust, `green` or `red` only, the rank of a red run's units; `line` from the CLI (worktree id and branch, hashed) and `--no-supersede`, supersede once both runs' builds reported and their full keys exist, the older run's units cancelled unless attached, its end `cancelled` (superseded). Three slices after W11: retries, attach, supersede. | open |
 | W13 | Bun and Playwright units. Adds the Bun and Playwright tests to the Tests page W11 owns. | open |
 | W14 | Flakiness: flips, context, classes, burn-in, the Flakiness page (B42). | open |
 
@@ -107,5 +110,11 @@ Done when, measured on the deployed host:
 | Package | Scope | Status |
 |---------|-------|--------|
 | W15a | The admin pages for the merged server, three pull requests, merged. S1 Keys (#81): create with a role and a client-chosen id, the secret shown once, a lost answer named by its id and revoked behind a confirmation, revoke one key at a time. S2 Fleet (#84): the live agents (connected, gone, forgotten by the record's chronology), their running runs from one read (`agentRuns`, narrowed by literals so every plan reads a partial index), `forgetAgent` for a gone agent; `agentId` on runs; `test/fakeagent` for the journeys. S3 (#85): the Run page names a run's agent and adds Delivered and Reported to its times; housekeeping on demand on Fleet; the stage-name test against `openapi.yaml`. Along the way: the API's Stage enum gained the agent's stages (#86), and livewire's reads plan with their values (#89, #90). Left open: the Run page's agent and agent times have no browser journey (the journeys' server runs `EXECUTION=server`, so no run has an agent; unit tests cover them), and Live needed no change (its slots come from the agents in agent mode). | merged |
-| W15b | Insights (B118): the rollups of the fact records per day of `TIME_ZONE` and scope, kept by the fact service after its batches, the live read `insights`, and the Insights page (where the time goes by stage, the verdicts, the time to verdict, the fix loops, the time saved by replay). Two pull requests: the server's rollups and read, then the page. The other pages of the former W15 ship with their data: Tests with W11 and W13, Cache with W10a and W10b, the rest of Fleet with W9b. | in progress |
-| W16 | Agents on other hosts: registration, routing by architecture and capacity, remote cache access (B50). | open |
+| W15b | Insights (B118): the rollups of the fact records per day of `TIME_ZONE` and scope, kept by the fact service after its batches, the live read `insights`, and the Insights page (where the time goes by stage, the verdicts, the time to verdict, the fix loops, the time saved by replay). Two pull requests, merged: the server's rollups and read (#93), then the page (#94). The other pages of the former W15 ship with their data: Tests with W11 and W13, Cache with W10a and W10b, the rest of Fleet with W9b. | merged |
+| W16 | Agents on other hosts: registration, routing by architecture and capacity (a unit run's units on the agent that built their binaries, one architecture per run, B130; which architecture a lookup uses when the agents differ), remote cache access (B50). | open |
+
+## Open items
+
+- A commit status `builder/check` on the merged commit, set at the merge from the run that judged the merge result
+  (its id and URL), and required by branch protection on `main` in place of GitHub CI's check: until then the
+  merge rests on the reported run.

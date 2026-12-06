@@ -100,11 +100,11 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 	return registry, registry.Add(
 		declarations.projectResource(),
 		livewire.NewMutation("createProject", http.MethodPost, "/projects", &livewire.MutationOptions[livewire.NoParameters, api.CreateProjectRequest, api.ProjectItem]{
-			Description: "Creates a project with its recipes; the name is a slug that never changes, its name in the git URL /git/<name>.git and in the API.",
+			Description: "Creates a project with its recipes; the name is a slug that never changes, its name in the git URL /git/<name>.git and in the API. An https origin needs its defaultBranch (design B110).",
 			Check:       isAdmin, Status: http.StatusCreated, Handle: declarations.createProject,
 		}),
 		livewire.NewMutation("updateProject", http.MethodPatch, "/projects/{name}", &livewire.MutationOptions[api.ProjectParameters, api.UpdateProjectRequest, api.ProjectItem]{
-			Description: "Changes the image, the origin or the recipes of a project that the body carries; recipes replaces every recipe, clearOriginUrl removes the origin.",
+			Description: "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110).",
 			Check:       isAdmin, Handle: declarations.updateProject,
 		}),
 		declarations.runResource(),
@@ -232,7 +232,10 @@ func (c *controllers) agentRunResource() *livewire.Resource {
 }
 
 func (c *controllers) createProject(ctx context.Context, _ *livewire.NoParameters, body *api.CreateProjectRequest) (*api.ProjectItem, error) {
-	project, err := c.projects.Create(ctx, model.NewProject{Name: body.Name, Image: body.Image, OriginURL: body.OriginURL, Recipes: toRecipes(body.Recipes)})
+	project, err := c.projects.Create(ctx, model.NewProject{
+		Name: body.Name, Image: body.Image, OriginURL: body.OriginURL, Recipes: toRecipes(body.Recipes),
+		OriginSettings: model.OriginSettings{DefaultBranch: body.DefaultBranch, ProtectedBranches: body.ProtectedBranches, WarmRecipes: body.WarmRecipes},
+	})
 	if err != nil {
 		return nil, responseError(err)
 	}
@@ -240,7 +243,10 @@ func (c *controllers) createProject(ctx context.Context, _ *livewire.NoParameter
 }
 
 func (c *controllers) updateProject(ctx context.Context, parameters *api.ProjectParameters, body *api.UpdateProjectRequest) (*api.ProjectItem, error) {
-	change := model.ProjectChange{Image: body.Image, OriginURL: body.OriginURL, ClearOriginURL: body.ClearOriginURL}
+	change := model.ProjectChange{
+		Image: body.Image, OriginURL: body.OriginURL, ClearOriginURL: body.ClearOriginURL,
+		DefaultBranch: body.DefaultBranch, ProtectedBranches: replacement(body.ProtectedBranches), WarmRecipes: replacement(body.WarmRecipes),
+	}
 	if body.Recipes != nil {
 		change.Recipes = toRecipes(body.Recipes)
 	}
@@ -249,6 +255,15 @@ func (c *controllers) updateProject(ctx context.Context, parameters *api.Project
 		return nil, responseError(err)
 	}
 	return new(toProjectItem(*project)), nil
+}
+
+// replacement is a list a change replaces: nil when the request leaves it (absent, or JSON null),
+// the list otherwise, an empty one clearing it.
+func replacement(list *[]string) []string {
+	if list == nil {
+		return nil
+	}
+	return *list
 }
 
 func (c *controllers) requestRun(ctx context.Context, _ *livewire.NoParameters, body *api.RequestRunRequest) (*api.RequestedRunItem, error) {
