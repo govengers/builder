@@ -124,10 +124,9 @@ func (c *checkout) run(arguments ...string) (string, error) {
 
 func (c *checkout) runInput(input string, arguments ...string) (string, error) {
 	if len(arguments) > 0 && arguments[0] == "push" {
-		// A local push's receive-pack runs in the repository under test with its own config: git
-		// passes neither -c nor GIT_CONFIG_* to it. Without receive.autogc=false it detaches a
-		// maintenance there, which holds objects/maintenance.lock past the push; the server's own
-		// receive-pack runs with it too (receiveConfiguration).
+		// as testapplication's checkout does (localReceivePack): a local receive-pack takes neither
+		// -c nor GIT_CONFIG_*, and git's default receive.autogc detaches a maintenance into the
+		// repository under test, holding objects/maintenance.lock past the push
 		arguments = append([]string{"push", "--receive-pack=git -c receive.autogc=false receive-pack"}, arguments[1:]...)
 	}
 	command := exec.CommandContext(c.t.Context(), "git", append([]string{"-C", c.directory}, arguments...)...)
@@ -138,21 +137,29 @@ func (c *checkout) runInput(input string, arguments ...string) (string, error) {
 	return string(output), err
 }
 
-// A test's local push into a project's repository starts no git maintenance there: one detached
-// after the push held objects/maintenance.lock while a test listed the repository's locks, and
-// may race a collection. The server's own receive-pack runs with receive.autogc=false.
-func TestAFixturePushStartsNoMaintenance(t *testing.T) {
+// A test's local push runs receive-pack with receive.autogc=false, as the server's does: a hook of
+// the receiving repository reads the configuration receive-pack runs with.
+func TestAFixturePushRunsReceivePackWithoutAutoMaintenance(t *testing.T) {
 	t.Parallel()
-	repositories := newRepositories(t)
-	project := uuid.Must(uuid.NewV7())
-	require.NoError(t, repositories.Ensure(t.Context(), project))
-	caller := newCheckout(t)
-	for index := range 10 {
-		caller.write("main.go", fmt.Sprintf("package main // %d\n", index))
-		commit := caller.snapshot()
-		caller.git("push", "--quiet", repositories.Path(project), commit+":refs/other/"+strconv.Itoa(index))
-		require.NoFileExists(t, filepath.Join(repositories.Path(project), "objects", "maintenance.lock"), "push %d", index)
-	}
+	requireReceivePackWithoutAutoGC(t, func(remote string) {
+		caller := newCheckout(t)
+		caller.write("main.go", "package main\n")
+		caller.git("push", "--quiet", remote, caller.snapshot()+":refs/heads/main")
+	})
+}
+
+// requireReceivePackWithoutAutoGC has push push into a bare repository whose post-receive hook
+// records receive.autogc as receive-pack sees it, and requires false.
+func requireReceivePackWithoutAutoGC(t *testing.T, push func(remote string)) {
+	t.Helper()
+	remote, seen := filepath.Join(t.TempDir(), "remote.git"), filepath.Join(t.TempDir(), "seen")
+	output, err := exec.CommandContext(t.Context(), "git", "init", "--quiet", "--bare", remote).CombinedOutput()
+	require.NoError(t, err, string(output))
+	writeExecutable(t, filepath.Join(remote, "hooks", "post-receive"), "#!/bin/sh\ngit config --get receive.autogc > "+seen+"\n")
+	push(remote)
+	recorded, err := os.ReadFile(seen) //nolint:gosec // G304: the test's own temporary file
+	require.NoError(t, err)
+	require.Equal(t, "false", strings.TrimSpace(string(recorded)), "receive-pack runs with receive.autogc=false")
 }
 
 func (c *checkout) write(name, content string) {
