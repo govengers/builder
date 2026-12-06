@@ -596,7 +596,7 @@ func (r *Repositories) git(ctx context.Context, directory string, call gitCall) 
 
 // errUnfencedRefWriter is a git that would write a project repository's refs without its refs
 // lock, or with limits that would drop the lock's descriptor: refused, never run (B75).
-var errUnfencedRefWriter = errors.New("git: a ref writer of a project repository runs under its refs lock, without limits")
+var errUnfencedRefWriter = errors.New("git: a ref writer of a project repository runs under its refs lock, without limits or a process group of its own")
 
 // run runs one git process as git says. It refuses a git that writes a project repository's refs
 // (writesProjectRefs) without call.refs, and call.refs together with limits: limit-exec hands its
@@ -610,6 +610,11 @@ func (r *Repositories) run(ctx context.Context, directory string, call gitCall) 
 	}
 	if call.refs != "" && call.limits != nil {
 		return nil, fmt.Errorf("%w: %s with limits", errUnfencedRefWriter, call.arguments[0])
+	}
+	if call.refs != "" && call.ownGroup {
+		// The group's kill would replace the interrupt (process.Exec), and a killed transaction
+		// leaves its locks.
+		return nil, fmt.Errorf("%w: %s in a process group of its own", errUnfencedRefWriter, call.arguments[0])
 	}
 	arguments := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "submodule.recurse=false"}
 	for _, entry := range call.configuration {
