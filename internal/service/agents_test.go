@@ -93,7 +93,7 @@ func TestAnAgentsGenerationNeverGoesBack(t *testing.T) {
 	t.Parallel()
 	records := &scriptedRecords{generations: []int64{2, 1}}
 	hub, err := service.NewAgentHub(&service.AgentHubOptions{
-		PoolProjects: noProjects{},
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
 		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
 		Grace: time.Minute, Registerer: prometheus.NewRegistry(),
 	})
@@ -124,7 +124,7 @@ func (unreadableKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
 func TestAnAgentWhoseKeyCannotBeCheckedIsToldToDialAgain(t *testing.T) {
 	t.Parallel()
 	hub, err := service.NewAgentHub(&service.AgentHubOptions{
-		PoolProjects: noProjects{},
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
 		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: unreadableKeys{}, ChangeFeed: quietFeed{},
 		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
 	})
@@ -150,7 +150,7 @@ func (revokedKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
 func TestARevocationAfterTheConnectsWriteLeavesNoConnection(t *testing.T) {
 	t.Parallel()
 	hub, err := service.NewAgentHub(&service.AgentHubOptions{
-		PoolProjects: noProjects{},
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
 		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: revokedKeys{}, ChangeFeed: quietFeed{},
 		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
 	})
@@ -191,7 +191,7 @@ func TestAReconciliationDoesNotHoldBackAConnect(t *testing.T) {
 	records := &blockedRecords{listing: make(chan struct{}), released: make(chan struct{})}
 	defer close(records.released)
 	hub, err := service.NewAgentHub(&service.AgentHubOptions{
-		PoolProjects: noProjects{},
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
 		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: resyncingFeed{},
 		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
 	})
@@ -232,7 +232,7 @@ func (*cancelledRecords) Connect(ctx context.Context, _ uuid.UUID, _ model.Agent
 func TestAConnectAPauseEndedIsRefusedAsNotTheLeader(t *testing.T) {
 	t.Parallel()
 	hub, err := service.NewAgentHub(&service.AgentHubOptions{
-		PoolProjects: noProjects{},
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
 		AgentRecords: &cancelledRecords{}, AgentKeys: activeKeys{}, Leadership: pausingLeadership{}, ChangeFeed: quietFeed{},
 		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
 	})
@@ -282,7 +282,7 @@ func TestTheReconciliationRunsUntilAPassMarksEveryStaleRow(t *testing.T) {
 	t.Parallel()
 	records := &passingRecords{passes: []reconcilePass{{err: errors.New("the database is away")}, {more: true}, {}}, ran: make(chan time.Time, 8)}
 	hub, err := service.NewAgentHub(&service.AgentHubOptions{
-		PoolProjects: noProjects{},
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
 		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: resyncingFeed{},
 		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
 	})
@@ -344,7 +344,7 @@ func TestARevocationDoesNotWaitForAReconciliation(t *testing.T) {
 	keys := &revocableKeys{}
 	feed := changingFeed{changes: make(chan livewire.Change, 1)}
 	hub, err := service.NewAgentHub(&service.AgentHubOptions{
-		PoolProjects: noProjects{},
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
 		AgentRecords: records, AgentKeys: keys, ChangeFeed: feed,
 		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
 	})
@@ -382,7 +382,7 @@ func (*leadingAgain) FenceContext(ctx context.Context) (context.Context, context
 func TestAKeyReadThatFailedInAPauseRefusesTheDialAsNotTheLeader(t *testing.T) {
 	t.Parallel()
 	hub, err := service.NewAgentHub(&service.AgentHubOptions{
-		PoolProjects: noProjects{},
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
 		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: unreadableKeys{}, Leadership: &leadingAgain{},
 		ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
 	})
@@ -424,7 +424,7 @@ func (r *revocations) Owners() []uuid.UUID                           { return []
 func TestAFailedKeyCheckIsCheckedAgain(t *testing.T) {
 	t.Parallel()
 	hub, err := service.NewAgentHub(&service.AgentHubOptions{
-		PoolProjects: noProjects{},
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
 		AgentRecords: &scriptedRecords{}, AgentKeys: &flakyKeys{}, ChangeFeed: quietFeed{},
 		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
 	})
@@ -448,3 +448,21 @@ func TestAFailedKeyCheckIsCheckedAgain(t *testing.T) {
 type noProjects struct{}
 
 func (noProjects) Images(context.Context) ([]model.ProjectImage, error) { return nil, nil }
+
+// anyPolicy is a hub's policy of a test that answers nothing from the record.
+func anyPolicy(model.AgentConnection) string { return "sha256:test" }
+
+// A hub without the policy of its agents' runs is refused: no agent run would record one, and the
+// record would answer none under the agents, silently (B74, B83).
+func TestAHubNeedsItsAgentsPolicy(t *testing.T) {
+	t.Parallel()
+	options := service.AgentHubOptions{
+		PoolProjects: noProjects{}, AgentRecords: &scriptedRecords{}, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	}
+	_, err := service.NewAgentHub(&options)
+	require.ErrorContains(t, err, "ExecutionPolicy")
+	options.ExecutionPolicy = anyPolicy
+	_, err = service.NewAgentHub(&options)
+	require.NoError(t, err)
+}

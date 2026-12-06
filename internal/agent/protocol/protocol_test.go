@@ -184,3 +184,24 @@ func TestThePoolsFramesCarryWhatTheyNeed(t *testing.T) {
 	stale.Digests = nil
 	require.ErrorIs(t, protocol.Decode(encode(stale), &protocol.Stale{}), protocol.ErrMalformed, "a stale answer names the digests it read")
 }
+
+// A hello's tmpfs is not negative; 0 is none (B90).
+func TestAHellosTmpfsIsNotNegative(t *testing.T) {
+	t.Parallel()
+	for tmpfs, valid := range map[int64]bool{0: true, 256 << 20: true, -1: false} {
+		hello := protocol.Hello{
+			Type: protocol.TypeHello, Session: uuid.New(), Version: "1", Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
+			Limits: protocol.Limits{CPUs: 1, Memory: 1, Processes: 1, Tmpfs: tmpfs},
+		}
+		data, err := json.Marshal(hello)
+		require.NoError(t, err)
+		var decoded protocol.Hello
+		err = protocol.Decode(data, &decoded)
+		if valid {
+			require.NoError(t, err, tmpfs)
+			require.Equal(t, tmpfs, decoded.Limits.Tmpfs)
+		} else {
+			require.Error(t, err, tmpfs)
+		}
+	}
+}

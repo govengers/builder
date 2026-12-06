@@ -11,8 +11,8 @@ import (
 	"github.com/govengers/builder/internal/testapplication"
 )
 
-// The dispatcher needs a container runtime unless the agents execute, and the answer service an
-// image lookup unless it is disabled (W8g): each constructor refuses the one without the other.
+// The dispatcher needs a container runtime unless the agents execute, and the answer service M1's
+// image lookup and policy when M1 executes (W8g, B74): each constructor refuses the one without the other.
 func TestTheConstructorsRefuseM1WithoutItsRuntime(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
@@ -29,14 +29,16 @@ func TestTheConstructorsRefuseM1WithoutItsRuntime(t *testing.T) {
 	require.ErrorContains(t, dispatcher(nil), "Sandboxes (without Agents)", "M1's executor without a runtime")
 	require.NoError(t, dispatcher(execution.Sandboxes))
 
-	answers := func(images service.Images, disabled bool) error {
+	answers := func(executors service.Executors) error {
 		_, err := service.NewAnswerService(&service.AnswerServiceOptions{
-			RunService: application.Runs, RunRepository: records.Runs, Remote: execution.Remote, Images: images, Logs: execution.Logs,
-			ExecutionPolicy: execution.Policy, Emitter: application.Events, MaximumAge: time.Hour, Disabled: disabled, Registerer: prometheus.NewRegistry(),
+			RunService: application.Runs, RunRepository: records.Runs, Remote: execution.Remote, Executors: executors, Logs: execution.Logs,
+			Emitter: application.Events, MaximumAge: time.Hour, Registerer: prometheus.NewRegistry(),
 		})
 		return err
 	}
-	require.ErrorContains(t, answers(nil, false), "Images (unless Disabled)", "answers enabled without an image lookup")
-	require.NoError(t, answers(nil, true), "disabled: no lookup needed")
-	require.NoError(t, answers(execution.Sandboxes, false))
+	require.ErrorContains(t, answers(nil), "Executors", "no executors")
+	require.ErrorContains(t, answers(service.ServerExecutors{Policy: execution.Policy}), "the Images and the Policy", "M1 without an image lookup")
+	require.ErrorContains(t, answers(service.ServerExecutors{Images: execution.Sandboxes}), "the Images and the Policy", "M1 without its policy")
+	require.NoError(t, answers(service.ServerExecutors{Images: execution.Sandboxes, Policy: execution.Policy}))
+	require.NoError(t, answers(application.Agents), "the agents")
 }

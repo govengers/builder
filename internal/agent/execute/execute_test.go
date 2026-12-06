@@ -403,7 +403,12 @@ func TestAnExecutionThatExitsZeroIsGreen(t *testing.T) {
 	require.Equal(t, "1000:1000", spec.User)
 	require.Equal(t, []string{"/opt/builder/builder", "runner"}, spec.Entrypoint)
 	require.Equal(t, "instance-1", spec.Labels["builder.agent"])
-	require.Contains(t, spec.Env, "GOCACHE=/cache/go-build")
+	require.Equal(t, []string{
+		"HOME=/home/builder", "TZ=UTC", "CI=true", "GOCACHE=/cache/go-build", "GOMODCACHE=/cache/go-mod",
+		"BUN_INSTALL_CACHE_DIR=/cache/bun", "GOLANGCI_LINT_CACHE=/cache/golangci-lint",
+	}, spec.Env, "B90's environment, which the agent's runs' policy names (B74)")
+	require.Equal(t, model.AgentSandboxUser, spec.User)
+	require.Equal(t, model.AgentSandboxEntrypoint(), spec.Entrypoint)
 	require.Equal(t, int64(256<<20), spec.Tmpfs, "the limits' tmpfs at /tmp (B90)")
 	require.Len(t, runtime.removed, 1)
 	require.False(t, runtime.killed, "the fast path kills nothing")

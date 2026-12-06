@@ -22,6 +22,33 @@ type Images interface {
 	LocalImageDigest(ctx context.Context, image string) (digest string, present bool, err error)
 }
 
+// Executors answer what a queued run would execute under now, beside its tree and recipe (B74):
+// each executor's digest of the run's image and its execution policy. M1's executor is one
+// (ServerExecutors); the agents are each connected agent that reported the image (AgentHub, B83).
+// No key is no answer: the run executes.
+type Executors interface {
+	ExecutorKeys(ctx context.Context, run model.Run) ([]ExecutorKey, error)
+}
+
+// ServerExecutors are M1's executor as Executors: the digest its runtime holds for the image now
+// (one request, never a pull) and the server's execution policy.
+type ServerExecutors struct {
+	Images Images
+	Policy string
+}
+
+// ExecutorKeys answers M1's one key, none for an image the runtime does not hold.
+func (e ServerExecutors) ExecutorKeys(ctx context.Context, run model.Run) ([]ExecutorKey, error) {
+	digest, present, err := e.Images.LocalImageDigest(ctx, run.Image)
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, fmt.Errorf("%w: the runtime does not hold the image %s", errNoAnswer, run.Image)
+	}
+	return []ExecutorKey{{ImageDigest: digest, ExecutionPolicy: e.Policy}}, nil
+}
+
 // AnswerService answers a queued run from the record (design B3, B74): when the newest executed
 // run of the same key that the recipe judged is green, finished within MaximumAge, and its log is
 // there, the run is finished green at once, without a slot and without a sandbox. Everything else
@@ -30,47 +57,44 @@ type AnswerService struct {
 	runs       *RunService
 	records    *repository.RunRepository
 	remote     Remote
-	images     Images
+	executors  Executors
 	logs       *runlog.Logs
-	policy     string
 	emitter    wideevent.Emitter
 	maximumAge time.Duration
 	now        func() time.Time
-	disabled   bool
 	answered   prometheus.Counter
 	saved      prometheus.Counter
 }
 
 // AnswerServiceOptions are the dependencies of an AnswerService; all are required but Now (nil:
 // time.Now). MaximumAge is how old a source may be, so an answer never outlives its evidence;
-// ExecutionPolicy is the fingerprint the runs execute under now, the ExecutionService's. Disabled
-// answers nothing: under EXECUTION=agent the image digest and the limits a run executes under are
-// the agent's, unknown to the server until the agents report them (B74, B83).
+// Executors say what a run would execute under now: M1's executor (ServerExecutors, under the
+// ExecutionService's policy) or the agents (the AgentHub, B83).
 type AnswerServiceOptions struct {
-	RunService      *RunService
-	RunRepository   *repository.RunRepository
-	Remote          Remote
-	Images          Images
-	Logs            *runlog.Logs
-	ExecutionPolicy string
-	Emitter         wideevent.Emitter
-	MaximumAge      time.Duration
-	Disabled        bool
-	Now             func() time.Time
-	Registerer      prometheus.Registerer
-	Namespace       string
+	RunService    *RunService
+	RunRepository *repository.RunRepository
+	Remote        Remote
+	Executors     Executors
+	Logs          *runlog.Logs
+	Emitter       wideevent.Emitter
+	MaximumAge    time.Duration
+	Now           func() time.Time
+	Registerer    prometheus.Registerer
+	Namespace     string
 }
 
 // NewAnswerService fails without a dependency or when its metrics are registered already.
 func NewAnswerService(options *AnswerServiceOptions) (*AnswerService, error) {
-	if options == nil || options.RunService == nil || options.RunRepository == nil || options.Remote == nil || (!options.Disabled && options.Images == nil) ||
-		options.Logs == nil || options.ExecutionPolicy == "" || options.Emitter == nil || options.MaximumAge <= 0 || options.Registerer == nil {
-		return nil, errors.New("answer service: the services, repository, Remote, Images (unless Disabled), Logs, ExecutionPolicy, Emitter, Registerer and a positive MaximumAge are required")
+	if options == nil || options.RunService == nil || options.RunRepository == nil || options.Remote == nil || options.Executors == nil ||
+		options.Logs == nil || options.Emitter == nil || options.MaximumAge <= 0 || options.Registerer == nil {
+		return nil, errors.New("answer service: the services, repository, Remote, Executors, Logs, Emitter, Registerer and a positive MaximumAge are required")
+	}
+	if server, ok := options.Executors.(ServerExecutors); ok && (server.Images == nil || server.Policy == "") {
+		return nil, errors.New("answer service: M1's Executors need the Images and the Policy")
 	}
 	service := &AnswerService{
-		runs: options.RunService, records: options.RunRepository, remote: options.Remote, images: options.Images, logs: options.Logs,
-		policy:  options.ExecutionPolicy,
-		emitter: options.Emitter, maximumAge: options.MaximumAge, now: options.Now, disabled: options.Disabled,
+		runs: options.RunService, records: options.RunRepository, remote: options.Remote, executors: options.Executors, logs: options.Logs,
+		emitter: options.Emitter, maximumAge: options.MaximumAge, now: options.Now,
 		answered: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: options.Namespace, Subsystem: "runs", Name: "answered_total",
 			Help: "Runs answered from the record (design B74), against runs_finished_total of the runs executed.",
@@ -120,9 +144,6 @@ func (s *AnswerService) Answer(ctx context.Context, run model.Run, claim func() 
 }
 
 func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() bool) (*model.Run, error) {
-	if s.disabled {
-		return nil, fmt.Errorf("%w: the agents execute the runs, under a digest and limits not known yet", errNoAnswer)
-	}
 	if !run.Answerable() {
 		return nil, fmt.Errorf("%w: a full recipe or a fresh run", errNoAnswer)
 	}
@@ -145,28 +166,13 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	key, err := s.keyOf(ctx, run, timed)
+	keys, err := s.keysOf(ctx, run, timed)
 	if err != nil {
 		return nil, err
 	}
 	now := s.now()
-	source, err := s.records.NewestJudgedRun(ctx, key, s.maximumAge)
-	timed("record")
-	if errors.Is(err, model.ErrNotFound) {
-		return nil, fmt.Errorf("%w: no green run of this key within %s", errNoAnswer, s.maximumAge)
-	}
+	key, source, err := s.sourceOf(ctx, keys, timed)
 	if err != nil {
-		return nil, err
-	}
-	if source.Verdict != model.VerdictGreen {
-		// The newest verdict of the key stands: a red after a green is no flake the record hides.
-		return nil, fmt.Errorf("%w: the newest run of this key, %s, was %s", errNoAnswer, source.ID, source.Verdict)
-	}
-	_, err = os.Stat(s.logs.Path(source.ID))
-	timed("source_log")
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("%w: the log of run %s is gone", errNoAnswer, source.ID)
-	} else if err != nil {
 		return nil, err
 	}
 	claimed := claim()
@@ -176,6 +182,49 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	}
 	defer timed("finish")
 	return s.finish(ctx, run, *source, key, now)
+}
+
+// sourceOf answers the newest judged run over all the keys (B74), by judged order, and its key, if
+// it is green and its log is there: with the agents a key per connected agent that reported the
+// image (B83), so a red newer than every green of the other keys is never hidden by one of them.
+func (s *AnswerService) sourceOf(ctx context.Context, keys []model.AnswerKey, timed func(step string)) (model.AnswerKey, *model.Run, error) {
+	var (
+		newest    *model.Run
+		newestKey model.AnswerKey
+	)
+	for _, key := range keys {
+		source, err := s.records.NewestJudgedRun(ctx, key, s.maximumAge)
+		timed("record")
+		switch {
+		case errors.Is(err, model.ErrNotFound):
+			continue
+		case err != nil:
+			return model.AnswerKey{}, nil, err
+		}
+		if newest == nil || judgedAfter(*source, *newest) {
+			newest, newestKey = source, key
+		}
+	}
+	switch {
+	case newest == nil:
+		return model.AnswerKey{}, nil, fmt.Errorf("%w: no green run of this key within %s", errNoAnswer, s.maximumAge)
+	case newest.Verdict != model.VerdictGreen:
+		// The newest verdict stands: a red after a green is no flake the record hides.
+		return model.AnswerKey{}, nil, fmt.Errorf("%w: the newest run of this key, %s, was %s", errNoAnswer, newest.ID, newest.Verdict)
+	}
+	_, err := os.Stat(s.logs.Path(newest.ID))
+	timed("source_log")
+	if errors.Is(err, fs.ErrNotExist) {
+		return model.AnswerKey{}, nil, fmt.Errorf("%w: the log of run %s is gone", errNoAnswer, newest.ID)
+	} else if err != nil {
+		return model.AnswerKey{}, nil, err
+	}
+	return newestKey, newest, nil
+}
+
+// judgedAfter says whether run was judged after other, by their keys' judged order (B74).
+func judgedAfter(run, other model.Run) bool {
+	return run.JudgedOrder != nil && (other.JudgedOrder == nil || *run.JudgedOrder > *other.JudgedOrder)
 }
 
 // stepTimer answers a function that puts the time since its previous call (or since stepTimer)
@@ -190,19 +239,19 @@ func stepTimer(ctx context.Context) func(step string) {
 	}
 }
 
-// keyOf is the run's key (B74): its tree, read from the repository for a run requested with a
-// commit; the commit its workspace would sit at; its image's digest as the runtime holds it now;
-// and the execution policy.
-func (s *AnswerService) keyOf(ctx context.Context, run model.Run, timed func(step string)) (model.AnswerKey, error) {
+// keysOf are the run's keys (B74): its tree, read from the repository for a run requested with a
+// commit; the commit its workspace would sit at; and, per executor that would execute it now, the
+// digest of its image and the execution policy.
+func (s *AnswerService) keysOf(ctx context.Context, run model.Run, timed func(step string)) ([]model.AnswerKey, error) {
 	tree := run.Tree
 	if tree == "" {
 		read, err := s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
 		timed("tree")
 		if errors.Is(err, model.ErrCommitNotFound) {
-			return model.AnswerKey{}, fmt.Errorf("%w: the commit is not in the project's repository", errNoAnswer)
+			return nil, fmt.Errorf("%w: the commit is not in the project's repository", errNoAnswer)
 		}
 		if err != nil {
-			return model.AnswerKey{}, err
+			return nil, err
 		}
 		tree = read
 	}
@@ -214,20 +263,24 @@ func (s *AnswerService) keyOf(ctx context.Context, run model.Run, timed func(ste
 	}
 	timed("commit")
 	if err != nil {
-		return model.AnswerKey{}, err
+		return nil, err
 	}
-	digest, present, err := s.images.LocalImageDigest(ctx, run.Image)
+	executors, err := s.executors.ExecutorKeys(ctx, run)
 	timed("digest")
 	if err != nil {
-		return model.AnswerKey{}, err
+		return nil, err
 	}
-	if !present {
-		return model.AnswerKey{}, fmt.Errorf("%w: the runtime does not hold the image %s", errNoAnswer, run.Image)
+	if len(executors) == 0 {
+		return nil, fmt.Errorf("%w: no executor holds the image %s", errNoAnswer, run.Image)
 	}
-	return model.AnswerKey{
-		Project: run.ProjectID, Tree: tree, WorkspaceCommit: commit, ImageDigest: digest, ExecutionPolicy: s.policy,
-		Command: run.Recipe.Command, Units: run.Recipe.UnitsCanonical(), Kind: run.Recipe.Kind, Timeout: run.Recipe.Timeout,
-	}, nil
+	keys := make([]model.AnswerKey, 0, len(executors))
+	for _, executor := range executors {
+		keys = append(keys, model.AnswerKey{
+			Project: run.ProjectID, Tree: tree, WorkspaceCommit: commit, ImageDigest: executor.ImageDigest, ExecutionPolicy: executor.ExecutionPolicy,
+			Command: run.Recipe.Command, Units: run.Recipe.UnitsCanonical(), Kind: run.Recipe.Kind, Timeout: run.Recipe.Timeout,
+		})
+	}
+	return keys, nil
 }
 
 // finish records the answer in one guarded move and ends the run's log followers. The answered

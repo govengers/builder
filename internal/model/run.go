@@ -135,6 +135,9 @@ type Run struct {
 	// API's reads, which do not need it.
 	AgentID    *uuid.UUID
 	Assignment *Assignment
+	// JudgedOrder is the run's place in the order of its key's judged runs (B74), read with the
+	// newest judged run of a key only: the newest of several keys' is the one that stands.
+	JudgedOrder *int64
 }
 
 // Fence is the fence of the run's assignment, 0 for a run no agent took (B83).
@@ -155,10 +158,23 @@ func (r Run) heldBy(agent uuid.UUID, fence int64) bool {
 	return r.State == RunStateRunning && r.Assignment != nil && r.Assignment.IsOf(agent, fence)
 }
 
-// Assigned answers the queued run running on the agent of key and session (B83): one guarded move
-// with the fence raised. Digest is its manifest's digest of the image, the one the agent last
-// reported for it (B91), recorded as the run's: empty for none, the agent's current digest then.
-func (r Run) Assigned(agent, session uuid.UUID, taken time.Time, digest string) (Run, error) {
+// Take is a queued run's assignment to an agent (B83): the agent's key and the session of its
+// process, when its slot was taken, and what the run executes under there: its manifest's digest
+// of the image, the one the agent last reported for it (B91; empty for none, the agent's current
+// digest then), the commit its workspace sits at and the agent's execution policy (B74).
+type Take struct {
+	Agent, Session  uuid.UUID
+	Taken           time.Time
+	ImageDigest     string
+	WorkspaceCommit string
+	ExecutionPolicy string
+}
+
+// Assigned answers the queued run running on the agent take names (B83): one guarded move with
+// the fence raised, recording its manifest's digest, workspace commit and execution policy, which
+// its key reads once it is judged (B74).
+func (r Run) Assigned(take Take) (Run, error) {
+	agent, session, digest := take.Agent, take.Session, take.ImageDigest
 	if agent == uuid.Nil || session == uuid.Nil {
 		return Run{}, fmt.Errorf("assign run %s without an agent: %w", r.ID, ErrInvalid)
 	}
@@ -176,8 +192,8 @@ func (r Run) Assigned(agent, session uuid.UUID, taken time.Time, digest string) 
 	moved.Assignment = &Assignment{
 		ID: r.ID, Run: r.ID, Kind: AssignmentKindCommand, Agent: agent, Session: session, Fence: r.Fence() + 1, State: AssignmentStateAssigned,
 	}
-	moved.ImageDigest = digest
-	moved.Stages.SlotGranted = &taken // B99: the queue ends when the run's agent is taken
+	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, take.ExecutionPolicy
+	moved.Stages.SlotGranted = &take.Taken // B99: the queue ends when the run's agent is taken
 	return moved, nil
 }
 

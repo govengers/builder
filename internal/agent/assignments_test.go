@@ -253,6 +253,7 @@ type hosting struct {
 	removeLeftovers func(context.Context) error
 	bounds          *checkout.Bounds
 	executor        runs.Executor // greenRuns when nil
+	poolRhythm      time.Duration // the pool's rhythm, the agent's own when zero
 }
 
 // hostedAs runs a Host as hosts says until the test ends, with greenRuns.
@@ -286,7 +287,8 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, hosts.removeLeftovers), Store: hosts.store,
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		PoolRhythm: hosts.poolRhythm,
+		Rhythm:     socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
 	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -1213,4 +1215,28 @@ func TestTheAgentsPoolBindsTheRunAndAStaleAssignsItAgain(t *testing.T) {
 	require.Equal(t, model.VerdictGreen, finished.Verdict)
 	require.Equal(t, int64(2), finished.Fence(), "assigned again once")
 	require.Equal(t, moved, finished.ImageDigest, "it ran on the digest it read")
+}
+
+// The agent's pool reads its targets' digests again at its rhythm: an image pulled again under its
+// tag reaches the leader without a run that reads it (B83), 10 s by default.
+func TestTheAgentsPoolReportsAMovedImageAtItsRhythm(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, 10*time.Second, agent.PoolRhythm, "B83's window")
+	application := onAgents(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	project(t, application)
+	created, err := application.Projects.ByName(t.Context(), "builder")
+	require.NoError(t, err)
+	id := &atomic.Pointer[string]{}
+	id.Store(new(runtimeImageID))
+	runtimeSocket, _, _ := runtimeOfImage(t, true, id)
+	hostedAs(t, application, key, hosting{runtime: runtimeSocket, session: uuid.New(), store: newMemoryStore(), poolRhythm: 50 * time.Millisecond})
+	require.Eventually(t, func() bool {
+		return application.Agents.PoolDigest(keyID, created.ID, "example.com/sandbox:1") == runtimeImageID
+	},
+		liveness, 10*time.Millisecond)
+	moved := "sha256:" + string(make64('e'))
+	id.Store(&moved)
+	require.Eventually(t, func() bool { return application.Agents.PoolDigest(keyID, created.ID, "example.com/sandbox:1") == moved },
+		liveness, 10*time.Millisecond, "reported at the pool's rhythm, no run read it")
 }
