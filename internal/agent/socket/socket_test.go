@@ -3,7 +3,6 @@ package socket_test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -668,11 +667,12 @@ func TestALeaderThatNeverAnswersTheCloseIsLeftAfterTheCloseTimeout(t *testing.T)
 func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 	t.Parallel()
 	for name, testCase := range map[string]struct {
-		answer  bool
-		outcome string
+		answer, drop bool
+		outcome      string
 	}{
-		"the leader answers":       {answer: true, outcome: socket.StopAnswered},
-		"the leader never answers": {answer: false, outcome: socket.StopTimedOut},
+		"the leader answers":          {answer: true, outcome: socket.StopAnswered},
+		"the leader never answers":    {outcome: socket.StopTimedOut},
+		"the leader drops the socket": {drop: true, outcome: socket.StopEnded}, // a reset or an EOF, no deadline
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -680,6 +680,9 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			t.Cleanup(func() { close(hold) })
 			fake := newFrameServer(t, func(conn *websocket.Conn) {
 				conn.SetCloseHandler(func(code int, _ string) error {
+					if testCase.drop {
+						return conn.UnderlyingConn().Close() // no answer: the connection just ends
+					}
 					if !testCase.answer {
 						<-hold
 						return nil
@@ -695,8 +698,8 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			<-side.welcomes
 			require.Eventually(t, side.socket.Connected, 5*time.Second, time.Millisecond)
 			bound := 300 * time.Millisecond
-			if testCase.answer {
-				bound = 5 * time.Second
+			if testCase.answer || testCase.drop {
+				bound = 5 * time.Second // the end comes from the leader, long before this bound
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), bound)
 			defer cancel()
@@ -712,7 +715,11 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			} else {
 				require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
 				require.Equal(t, true, side.connectionEvents()[0]["degraded"])
-				require.Contains(t, fmt.Sprint(agentFields["connection_end"]), "timeout", "the read's own end: the close's bound")
+				if testCase.drop {
+					require.NotContains(t, agentFields, "close_timed_out", "ended by the leader, not by a deadline")
+				} else {
+					require.Equal(t, true, agentFields["close_timed_out"], "the close's bound: %v", agentFields)
+				}
 			}
 			if testCase.answer {
 				time.Sleep(200 * time.Millisecond) // a dial would come within the backoff (50 ms)
