@@ -155,7 +155,7 @@ type foundation struct {
 
 // SealKeys is the test server's SEAL_KEYS: one key, so the API seals and opens origin secrets as
 // a deployed server does (B110, B116).
-const SealKeys = "test:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" //nolint:gosec // G101: a test's key
+const SealKeys = "test:MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 
 func newSecrets(t *testing.T) *service.OriginSecrets {
 	t.Helper()

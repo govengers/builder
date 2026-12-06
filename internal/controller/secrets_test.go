@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	originToken = "t0ken-of-the-private-origin" //nolint:gosec // G101: a test's token
-	sealedValue = "v1."                         // every sealed value's prefix (govengers/auth seal)
+	originToken = "t0ken-of-the-private-origin"
+	sealedValue = "v1." // every sealed value's prefix (govengers/auth seal)
 )
 
 // rawAPI sends a request with the admin's key and answers the status and the raw body.

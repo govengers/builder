@@ -14,9 +14,9 @@ import (
 func TestAStartWithoutTheKeysOfTheStoredSecretsIsRefused(t *testing.T) {
 	t.Parallel()
 	const (
-		material = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=" //nolint:gosec // G101: a test's key
-		other    = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=" //nolint:gosec // G101: a test's key
-		token    = "t0ken-of-the-private-origin"                  //nolint:gosec // G101: a test's token
+		material = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+		other    = "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA="
+		token    = "t0ken-of-the-private-origin"
 	)
 	database, data := postgres.Database(t), t.TempDir()
 	server := startWith(t, launch{database: database, data: data, until: "startup.lead", environment: []string{"SEAL_KEYS=first:" + material}})
