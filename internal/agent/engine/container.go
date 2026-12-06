@@ -34,7 +34,7 @@ const (
 // sandboxCalls are every call of this file, for the metrics' label set.
 var sandboxCalls = []string{
 	callContainerCreate, callContainerStart, callContainerKill, callContainerRemove, callContainerInspect, callContainerList,
-	callNetworkCreate, callNetworkRemove, callNetworkList, callInfo,
+	callNetworkCreate, callNetworkRemove, callNetworkList, callInfo, callVolumeCreate, callVolumeRemove, callVolumeList, callContainerWait,
 }
 
 // removeTimeout bounds a container's removal: its writable layer may take longer than callTimeout
@@ -71,6 +71,8 @@ type Mount struct {
 	Source   string
 	Target   string
 	ReadOnly bool
+	// Volume says Source names a volume of the runtime (an overlay cache, B94), not a host path.
+	Volume bool
 }
 
 // ContainerState is what the runtime says of a container: whether it runs, whether the kernel
@@ -120,7 +122,11 @@ func (e *Engine) CreateContainer(ctx context.Context, spec ContainerSpec) (strin
 	}
 	mounts := make([]mount.Mount, 0, len(spec.Mounts))
 	for _, bind := range spec.Mounts {
-		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: bind.Source, Target: bind.Target, ReadOnly: bind.ReadOnly})
+		kind := mount.TypeBind
+		if bind.Volume {
+			kind = mount.TypeVolume
+		}
+		mounts = append(mounts, mount.Mount{Type: kind, Source: bind.Source, Target: bind.Target, ReadOnly: bind.ReadOnly})
 	}
 	processes := spec.Processes
 	var tmpfs map[string]string

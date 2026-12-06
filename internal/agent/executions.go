@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -56,10 +55,9 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 	limits := options.Limits
 	return &executions{
 		executor: options.Executor, runtime: options.Runtime, objects: options.Objects, unpins: unpins,
-		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
-		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
-		boundInterval: cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
-		architecture:  options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
+		limits:       execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
+		probeImage:   options.ProbeImage,
+		architecture: options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
 	}
 }
 
@@ -76,10 +74,6 @@ type ExecutionsOptions struct {
 	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
 	TmpfsBytes int64
 	ProbeImage string
-	// SweepInterval is how often Background sweeps the caches, execute.CacheSweepInterval when 0;
-	// BoundInterval how often it bounds their size, execute.CacheBoundInterval when 0.
-	SweepInterval time.Duration
-	BoundInterval time.Duration
 	// Architecture is the agent's own (its hello's): a unit run's build or unit that names another
 	// GOARCH is refused (B120, B130).
 	Architecture protocol.Architecture
@@ -92,15 +86,13 @@ type ExecutionsOptions struct {
 const DefaultBuildOutputsBytes = 4 << 30
 
 type executions struct {
-	executor      *execute.Executor
-	runtime       execute.Runtime
-	objects       hostshare.Objects
-	unpins        *Unpinner
-	limits        execute.Limits
-	probeImage    string
-	sweepInterval time.Duration
-	boundInterval time.Duration
-	architecture  protocol.Architecture
+	executor     *execute.Executor
+	runtime      execute.Runtime
+	objects      hostshare.Objects
+	unpins       *Unpinner
+	limits       execute.Limits
+	probeImage   string
+	architecture protocol.Architecture
 	// buildOutputsBytes bounds a build's outputs (B123).
 	buildOutputsBytes int64
 }
@@ -109,16 +101,10 @@ type executions struct {
 // the next start (RemoveOrphanLogs).
 func (e *executions) Settled(pair runs.Pair) { _ = e.executor.RemoveBuild(pair.Assignment) }
 
-// Background removes the runs' pins, sweeps the caches of images the sandboxes left and bounds the
-// size of every project's image caches (B70, B90) until ctx, the agent's shutdown, ends.
+// Background removes the runs' pins until ctx, the agent's shutdown, ends. The caches are overlays
+// whose uppers go with their sandboxes (B94): nothing of them is swept or bounded here.
 func (e *executions) Background(ctx context.Context) error {
-	var caching sync.WaitGroup
-	var swept, bounded error
-	caching.Go(func() { swept = e.executor.SweepCachesEvery(ctx, e.sweepInterval) })
-	caching.Go(func() { bounded = e.executor.BoundCachesEvery(ctx, e.boundInterval) })
-	unpinned := e.unpins.Run(ctx)
-	caching.Wait()
-	return errors.Join(unpinned, swept, bounded)
+	return e.unpins.Run(ctx)
 }
 
 func (e *executions) ProveCgroups(ctx context.Context) error {

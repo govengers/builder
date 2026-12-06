@@ -28,6 +28,9 @@ type sandboxRuntime struct {
 	listed   []map[string]any
 	networks []map[string]any
 	info     map[string]any
+	volume   map[string]any   // the last volume create's body
+	volumes  []map[string]any // what a volume listing answers
+	exit     int64            // a one-shot container's exit code
 }
 
 func (s *sandboxRuntime) serve(writer http.ResponseWriter, request *http.Request, path string) bool {
@@ -48,6 +51,16 @@ func (s *sandboxRuntime) serve(writer http.ResponseWriter, request *http.Request
 		_ = json.Unmarshal(body, &s.created)
 		writer.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(writer).Encode(map[string]any{"Id": "c0ffee", "Warnings": []string{}})
+	case path == "/volumes/create":
+		body, _ := io.ReadAll(request.Body)
+		s.volume = map[string]any{}
+		_ = json.Unmarshal(body, &s.volume)
+		writer.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(writer).Encode(s.volume)
+	case path == "/volumes" && request.Method == http.MethodGet:
+		_ = json.NewEncoder(writer).Encode(map[string]any{"Volumes": s.volumes})
+	case strings.HasSuffix(path, "/wait"):
+		_ = json.NewEncoder(writer).Encode(map[string]any{"StatusCode": s.exit})
 	case path == "/networks/create":
 		writer.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(writer).Encode(map[string]any{"Id": "n1"})
@@ -218,4 +231,82 @@ func TestAMissingContainerAndTheOwnNetworks(t *testing.T) {
 	runtime.mutex.Lock()
 	defer runtime.mutex.Unlock()
 	require.Contains(t, runtime.queries["/networks"], "builder.agent%3Dinstance-1")
+}
+
+// A cache's overlay is a local volume of the runtime with the overlay's options, labelled as its
+// sandbox; a container mounts it by name; a path with a comma or a colon is refused (B94).
+func TestAnOverlayIsAVolumeTheRuntimeMounts(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	overlay := Overlay{Lower: "/data/agent/layers/.empty", Upper: "/data/agent/sandboxes/s/upper/go-mod", Work: "/data/agent/sandboxes/s/work/go-mod"}
+	require.NoError(t, engine.CreateOverlayVolume(t.Context(), "builder-sandbox-s-go-mod", map[string]string{AgentLabel: "instance-1"}, overlay))
+	runtime.mutex.Lock()
+	require.Equal(t, "local", runtime.volume["Driver"])
+	require.Equal(t, map[string]any{
+		"type": "overlay", "device": "overlay",
+		"o": "lowerdir=/data/agent/layers/.empty,upperdir=/data/agent/sandboxes/s/upper/go-mod,workdir=/data/agent/sandboxes/s/work/go-mod",
+	}, runtime.volume["DriverOpts"])
+	require.Equal(t, map[string]any{AgentLabel: "instance-1"}, runtime.volume["Labels"])
+	runtime.mutex.Unlock()
+	require.Error(t, engine.CreateOverlayVolume(t.Context(), "v", nil, Overlay{Lower: "/a,b", Upper: "/u", Work: "/w"}))
+	require.Error(t, engine.CreateOverlayVolume(t.Context(), "v", nil, Overlay{Lower: "/l", Upper: "/u:x", Work: "/w"}))
+
+	_, err := engine.CreateContainer(t.Context(), ContainerSpec{
+		Name: "builder-sandbox-s", Image: image, Mounts: []Mount{{Source: "builder-sandbox-s-go-mod", Target: "/cache/go-mod", Volume: true}},
+	})
+	require.NoError(t, err)
+	runtime.mutex.Lock()
+	defer runtime.mutex.Unlock()
+	mounts := runtime.created["HostConfig"].(map[string]any)["Mounts"].([]any)
+	require.Equal(t, "volume", mounts[0].(map[string]any)["Type"])
+	require.Equal(t, "builder-sandbox-s-go-mod", mounts[0].(map[string]any)["Source"])
+}
+
+// A volume that is gone is removed, and the listing names the agent's own volumes (B86).
+func TestTheOwnVolumesAreListedAndRemoved(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	runtime.status["/volumes/gone"] = http.StatusNotFound
+	require.NoError(t, engine.RemoveVolume(t.Context(), "gone"))
+	runtime.volumes = []map[string]any{{"Name": "builder-sandbox-s-bun", "Labels": map[string]string{AgentLabel: "instance-1", "builder.sandbox": "s"}}}
+	listed, err := engine.ListOwnVolumes(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []VolumeSummary{{Name: "builder-sandbox-s-bun", Labels: map[string]string{AgentLabel: "instance-1", "builder.sandbox": "s"}}}, listed)
+	require.Contains(t, runtime.queries["/volumes"], "builder.agent")
+}
+
+// A one-shot container runs as uid 0 with no capability but the ones it names, no network, a
+// read-only root and its binds at the host's paths; its exit code is answered and it is removed (B101).
+func TestAOneShotContainerRunsWithItsCapabilitiesAlone(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	runtime.exit = 3
+	code, err := engine.RunOneShot(t.Context(), OneShot{
+		Name: "builder-trash-1", Image: image, Capabilities: []string{"CAP_DAC_OVERRIDE"}, Binds: []string{"/data/agent/trash"},
+		Entrypoint: []string{"/builder", "agent", "empty-trash", "/data/agent/trash"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, int64(3), code)
+	runtime.mutex.Lock()
+	defer runtime.mutex.Unlock()
+	var created struct {
+		container.Config
+		HostConfig container.HostConfig
+	}
+	raw, err := json.Marshal(runtime.created)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &created))
+	require.Equal(t, "0:0", created.User)
+	host := created.HostConfig
+	require.Equal(t, []string{"ALL"}, host.CapDrop)
+	require.Equal(t, []string{"CAP_DAC_OVERRIDE"}, host.CapAdd)
+	require.Equal(t, []string{"no-new-privileges"}, host.SecurityOpt)
+	require.True(t, host.ReadonlyRootfs)
+	require.Equal(t, "none", string(host.NetworkMode))
+	require.Len(t, host.Mounts, 1)
+	require.Equal(t, "/data/agent/trash", host.Mounts[0].Source)
+	require.Equal(t, "/data/agent/trash", host.Mounts[0].Target)
+	require.Contains(t, runtime.requests, "DELETE /containers/c0ffee", "removed after its end")
+	_, err = engine.RunOneShot(t.Context(), OneShot{Image: "alpine"})
+	require.Error(t, err, "an image's id only")
 }

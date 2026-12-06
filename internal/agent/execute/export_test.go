@@ -145,11 +145,10 @@ var (
 	DiskFull = diskFull
 )
 
-// Discard is the sweep's removal of one cache directory.
-var Discard = discard
-
 // PlaceInputs places inputs into directory as a sandbox's preparation does.
 func PlaceInputs(directory string, inputs []Input) error {
 	_, err := placeInputs(directory, inputs)
 	return err
 }
+
+var TrashThreshold = trashThreshold

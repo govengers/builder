@@ -33,7 +33,7 @@ are locked down: a read-only root file system with a `/tmp` tmpfs, no capabiliti
 ## First start
 
 ```sh
-sudo mkdir -p /var/lib/builder/agent /var/lib/builder/cache   # or the DATA_DIRECTORY of .env
+sudo mkdir -p /var/lib/builder/agent   # or the DATA_DIRECTORY of .env
 sudo chown -R 1000:1000 /var/lib/builder
 cp .env.example .env && chmod 600 .env
 # fill in .env: BUILDER_TAG (a release tag with its digest), POSTGRES_PASSWORD (openssl rand -hex 32),
