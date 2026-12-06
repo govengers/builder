@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	livewireclient "github.com/govengers/livewire/client"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
@@ -709,11 +710,18 @@ func TestAnAnsweredRunsStagesFactAndFigures(t *testing.T) {
 	require.Nil(t, slot)
 	require.Nil(t, command)
 
-	for pushed := range figures {
+	bound := time.After(testapplication.AwaitDeadline)
+	for {
+		var pushed livewireclient.Push[api.RunFiguresItem]
+		select {
+		case pushed = <-figures:
+		case <-bound:
+			t.Fatalf("the figures never counted two green runs within %s", testapplication.AwaitDeadline)
+		}
 		require.NoError(t, pushed.Err)
 		if pushed.Data.Green == 2 {
 			require.Equal(t, int64(*answered.SavedSeconds), pushed.Data.SavedSeconds, "today's saved seconds are the answered runs'")
-			break
+			return
 		}
 	}
 }

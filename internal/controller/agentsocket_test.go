@@ -188,8 +188,9 @@ func TestARevokedKeyClosesItsAgentsConnection(t *testing.T) {
 	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
 	require.NoError(t, err)
 	require.Equal(t, protocol.CloseUnauthorized, agent.AwaitClose(), "at once, through the keys' change feed (B82)")
-	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
-	require.Equal(t, protocol.CloseUnauthorized, again.AwaitClose(), "its later dials are refused")
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key}) // its key is read after the revocation
+	require.Equal(t, protocol.CloseUnauthorized, again.AwaitClose(), "its later dials are refused, before any hello")
+	requireNoConnection(t, application, keyID)
 }
 
 func TestAnAgentKeyMayDoNothingButDialTheAgentsSocket(t *testing.T) {
@@ -252,23 +253,6 @@ func TestARevocationThatRacesAReplacementLeavesNoConnection(t *testing.T) {
 	require.NoError(t, err)
 	pending.Send(testapplication.NewHello()) // the server waits for it: the dial is open
 	require.Equal(t, protocol.CloseUnauthorized, pending.AwaitClose())
-	require.Equal(t, protocol.CloseUnauthorized, connected.AwaitClose())
-	requireNoConnection(t, application, keyID)
-}
-
-// A revocation that commits before the server read a dial's key refuses the dial before its
-// hello: it closes with 4401, and the key keeps no connection (B82).
-func TestARevocationBeforeTheKeysReadRefusesTheDial(t *testing.T) {
-	t.Parallel()
-	application := revocationApplication(t)
-	keyID, key := application.IssueAgentKey(t, "agent-1")
-	connected := application.DialAgent(t, testapplication.AgentDial{Key: key})
-	connected.Hello(testapplication.NewHello())
-	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
-	require.NoError(t, err)
-
-	pending := application.DialAgent(t, testapplication.AgentDial{Key: key}) // its key is read after the revocation
-	require.Equal(t, protocol.CloseUnauthorized, pending.AwaitClose(), "refused before any hello")
 	require.Equal(t, protocol.CloseUnauthorized, connected.AwaitClose())
 	requireNoConnection(t, application, keyID)
 }

@@ -717,7 +717,7 @@ func TestAnAcceptThatNeverHealsCancelsTheRunAtItsDeadline(t *testing.T) {
 	t.Parallel()
 	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, scripted(&scriptedTrees{instant: true}, testapplication.ExecutionOptions{
-		AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second, KeepReserve: 100 * time.Millisecond, // the count keeps its 0.9 s
+		AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second, KeepReserve: 100 * time.Millisecond, // the accept's retries keep the window's 0.9 s
 	}))
 	projectID, seed := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
