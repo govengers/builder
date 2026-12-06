@@ -25,3 +25,13 @@ WHERE assignments.fence = @expected_fence AND assignments.state = @expected_stat
 -- name: ListAssignmentsByIDs :many
 -- The assignments of these ids: the M3 runs' ones, whose ids are their runs' (B130).
 SELECT * FROM assignments WHERE id = ANY(@ids::uuid[]);
+
+-- name: AdoptRunningAssignments :execrows
+-- The assignments of the running runs a server before 00040 took after the migration (a rollback
+-- and its roll forward): from the runs' own columns, as 00041 fills them, each once.
+INSERT INTO assignments (id, run_id, kind, agent_id, agent_session, fence, state, assigned_at)
+SELECT id, id, 'command', agent_id, agent_session, greatest(assignment_fence, 1), 'assigned', coalesce(started_at, slot_granted_at, created_at)
+FROM runs
+WHERE state = 'running' AND agent_id IS NOT NULL AND agent_session IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM assignments WHERE assignments.id = runs.id)
+ON CONFLICT (id) DO NOTHING;

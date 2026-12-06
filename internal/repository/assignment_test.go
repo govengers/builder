@@ -204,6 +204,10 @@ func TestTheAssignmentsOfEarlierAgentRunsAreFilledIn(t *testing.T) {
 		       CASE WHEN g % 4 = 1 THEN now() END, CASE WHEN g % 4 = 1 THEN now() END, CASE WHEN g % 4 = 1 THEN 7 END
 		FROM runs, generate_series(1, 2500) AS g WHERE id = $1`, template.ID, agent)
 	require.NoError(t, err)
+	var raised uuid.UUID // one run's fence raised past 1, which the backfill keeps
+	require.NoError(t, pool.QueryRow(t.Context(), `
+		UPDATE runs SET assignment_fence = 2
+		WHERE id = (SELECT id FROM runs WHERE agent_session IS NOT NULL AND state = 'running' LIMIT 1) RETURNING id`).Scan(&raised))
 
 	backfill(t, pool)
 
@@ -213,13 +217,16 @@ func TestTheAssignmentsOfEarlierAgentRunsAreFilledIn(t *testing.T) {
 		       count(*) FILTER (WHERE a.state = 'finished' AND a.verdict = 'red' AND a.exit_code = 1 AND a.summary = 'one red'
 		                        AND a.log_bytes = 7 AND a.delivered_at IS NOT NULL AND a.ended_at IS NOT NULL),
 		       count(*) FILTER (WHERE a.state = 'given_up' AND a.ended_at IS NOT NULL),
-		       count(*) FILTER (WHERE a.agent_id <> r.agent_id OR a.agent_session <> r.agent_session OR a.fence <> 1 OR a.run_id <> r.id)
+		       count(*) FILTER (WHERE a.agent_id <> r.agent_id OR a.agent_session <> r.agent_session OR a.fence <> r.assignment_fence OR a.run_id <> r.id)
 		FROM assignments a JOIN runs r ON r.id = a.id WHERE a.id <> $1`, kept.ID).Scan(&filled, &running, &finishedRed, &givenUp, &foreign))
 	require.Equal(t, 1875, filled, "one per run an agent took, none for the queued ones")
 	require.Equal(t, 625, running)
 	require.Equal(t, 625, finishedRed)
 	require.Equal(t, 625, givenUp)
 	require.Zero(t, foreign, "each from its own run's columns")
+	var raisedFence int64
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT fence FROM assignments WHERE id = $1", raised).Scan(&raisedFence))
+	require.Equal(t, int64(2), raisedFence, "a raised fence is kept")
 	read, err := repositories.Runs.ByID(t.Context(), kept.ID)
 	require.NoError(t, err)
 	require.Equal(t, kept.Assignment, read.Assignment, "an assignment that existed is kept")
@@ -292,4 +299,59 @@ func TestAnAssignmentOfAnotherAgentThanTheRunsIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, agent, read.Assignment.Agent)
 	require.Equal(t, model.RunStateRunning, read.State, "nothing written")
+}
+
+// A running run a server before 00040 took after the migration (a rollback and its roll forward)
+// has no assignment: the leader's start adopts it from the run's own columns, once, so its
+// verdict ends it (B83).
+func TestARunningRunWithoutItsAssignmentIsAdopted(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	agent, session := agentKey(t, repositories), uuid.New()
+	run := queuedOf(t, repositories)
+	_, err := pool.Exec(t.Context(), `UPDATE runs SET state = 'running', started_at = now(), agent_id = $2, agent_session = $3,
+		assignment_fence = 1 WHERE id = $1`, run.ID, agent, session) // as the release before 00040 assigns
+	require.NoError(t, err)
+	old, err := repositories.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Nil(t, old.Assignment)
+
+	adopted, err := repositories.Runs.AdoptRunningAssignments(t.Context())
+
+	require.NoError(t, err)
+	require.Equal(t, int64(1), adopted)
+	again, err := repositories.Runs.AdoptRunningAssignments(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, again, "adopted once")
+	read, err := repositories.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.True(t, read.TakenBy(session))
+	require.Equal(t, int64(1), read.Fence())
+	ended, err := finished(t, repositories, read, 1)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, ended.State, "its verdict ends it")
+}
+
+// A move that expects an assignment whose row is gone writes none anew: it is decided again on
+// the record, which no longer holds it (B83).
+func TestAMoveOnAnAssignmentThatIsGoneWritesNoneAnew(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	run := assigned(t, repositories, agentKey(t, repositories), uuid.New())
+	removed := false
+
+	_, err := repositories.Runs.Move(t.Context(), run.ID, "finish", func(current model.Run) (model.Run, error) {
+		if !removed { // the row goes after this move read the run
+			removed = true
+			_, err := pool.Exec(t.Context(), "DELETE FROM assignments WHERE id = $1", run.ID)
+			require.NoError(t, err)
+		}
+		exit := 0
+		return current.FinishedOn(model.AgentVerdict{Agent: *run.AgentID, Fence: 1, Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exit}})
+	})
+
+	require.ErrorIs(t, err, model.ErrConflict)
+	var rows int
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM assignments WHERE id = $1", run.ID).Scan(&rows))
+	require.Zero(t, rows, "no assignment written anew")
 }

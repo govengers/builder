@@ -794,6 +794,18 @@ func (r *RunRepository) EndedOnAgentsSince(ctx context.Context, since time.Time,
 	}
 }
 
+// AdoptRunningAssignments gives each running agent run without an assignment its one, from the
+// run's own columns, and answers how many: the runs a server of the release before 00040 took
+// after the migration, which a rollback and its roll forward leave (00041 runs once). Read
+// through the index of the running agent runs, so a start pays for its running runs only.
+func (r *RunRepository) AdoptRunningAssignments(ctx context.Context) (int64, error) {
+	adopted, err := sqlc.New(r.transactions.database(ctx)).AdoptRunningAssignments(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("adopt the running runs' assignments: %w", mapError(err))
+	}
+	return adopted, nil
+}
+
 // RunningOfAgent answers the running runs of an agent, oldest first, at most 1000 (B83, B86).
 func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
 	queries := sqlc.New(r.transactions.database(ctx))

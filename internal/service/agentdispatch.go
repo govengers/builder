@@ -261,9 +261,9 @@ func (d *AgentDispatch) Pause(paused bool) {
 func (*AgentDispatch) Ready() error { return nil }
 
 // Reconcile implements Agents: the running runs of agents are the dispatch's to settle; it learns
-// them from the record (B85, B86).
+// them from the record (B85, B86), each with its assignment.
 func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
-	running, err := d.runs.InStates(ctx, model.RunStateRunning)
+	running, err := d.runningWithAssignments(ctx)
 	if err != nil {
 		return []error{err}
 	}
@@ -279,6 +279,16 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 	d.mutex.Unlock()
 	d.hub.Check(owners...) // a revocation while no leader followed the keys (B82)
 	return d.recoverCopies(ctx)
+}
+
+// runningWithAssignments reads the running runs at the start of a leading period, after giving
+// every running agent run its assignment: one a server before 00040 took after the migration (a
+// rollback and its roll forward) has none, so no verdict or deadline of it could ever end it.
+func (d *AgentDispatch) runningWithAssignments(ctx context.Context) ([]model.Run, error) {
+	if _, err := d.runs.AdoptRunningAssignments(ctx); err != nil {
+		return nil, err
+	}
+	return d.runs.InStates(ctx, model.RunStateRunning)
 }
 
 // recoverCopies takes up, at the start, the copies of the agents' runs that ended less than
@@ -319,7 +329,7 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 // its write is still in flight, which delivers it itself; the verdicts not written yet are tried
 // at once.
 func (d *AgentDispatch) Resumed(ctx context.Context) []error {
-	running, err := d.runs.InStates(ctx, model.RunStateRunning)
+	running, err := d.runningWithAssignments(ctx)
 	if err != nil {
 		return []error{err}
 	}

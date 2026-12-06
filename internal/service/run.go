@@ -496,6 +496,12 @@ func (s *RunService) InStates(ctx context.Context, states ...model.RunState) ([]
 	return s.runs.InStates(ctx, states...)
 }
 
+// AdoptRunningAssignments gives each running agent run without an assignment its one (B83): the
+// runs a server of the release before 00040 took, after a rollback and its roll forward.
+func (s *RunService) AdoptRunningAssignments(ctx context.Context) (int64, error) {
+	return s.runs.AdoptRunningAssignments(ctx)
+}
+
 // InStatesEachPageWithin answers the runs in the states, oldest first, each page of the read
 // within perPage.
 func (s *RunService) InStatesEachPageWithin(ctx context.Context, perPage time.Duration, states ...model.RunState) ([]model.Run, error) {
