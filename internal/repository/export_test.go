@@ -1,6 +1,10 @@
 package repository
 
-import "time"
+import (
+	"time"
+
+	"github.com/govengers/builder/internal/model"
+)
 
 // SetUnlockTimeout bounds the fact maintenance's unlock for a test; it answers the bound before.
 func SetUnlockTimeout(timeout time.Duration) time.Duration {
@@ -11,6 +15,18 @@ func SetUnlockTimeout(timeout time.Duration) time.Duration {
 
 // RunSQL is what the filterable reads of runs read from, for a test of their plans.
 var RunSQL = runSQL
+
+// FactMilliseconds are the stage columns a run's fact gets, by their stage, and its time to verdict.
+func FactMilliseconds(run model.Run) (map[string]*int64, int64) {
+	fact := toFact(run)
+	return map[string]*int64{
+		"request": fact.RequestMilliseconds, "push": fact.PushMilliseconds, "intake": fact.IntakeMilliseconds, "queue": fact.QueueMilliseconds,
+		"slot": fact.SlotMilliseconds, "checkout": fact.CheckoutMilliseconds, "prepare": fact.PrepareMilliseconds, "image": fact.ImageMilliseconds,
+		"network": fact.NetworkMilliseconds, "container": fact.ContainerMilliseconds, "events": fact.EventsMilliseconds, "start": fact.StartMilliseconds,
+		"launch": fact.LaunchMilliseconds, "command": fact.CommandMilliseconds, "remove": fact.RemoveMilliseconds, "record": fact.RecordMilliseconds,
+		"assign": fact.AssignMilliseconds, "deliver": fact.DeliverMilliseconds, "report": fact.ReportMilliseconds,
+	}, fact.VerdictMilliseconds
+}
 
 // SetMirroredPage sets how many projects one read of the mirrored ones answers.
 func (r *ProjectRepository) SetMirroredPage(size int32) {

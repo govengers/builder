@@ -7,7 +7,8 @@ import { formatBytes } from '@/ui/format'
 export const stageLabels: Record<Stage, string> = {
   request: 'Request', push: 'Push', intake: 'Intake', queue: 'Queue', slot: 'Slot', checkout: 'Checkout',
   prepare: 'Prepare', image: 'Image', network: 'Network', container: 'Container', events: 'Events', start: 'Start',
-  launch: 'Launch', command: 'Command', remove: 'Remove', assign: 'Assign', deliver: 'Deliver to its agent', report: 'Verdict reported',
+  launch: 'Launch', command: 'Command', remove: 'Remove', assign: 'Assign', deliver: 'Deliver to its agent', fetch: 'Fetch',
+  claim: 'Claim a sandbox', fixtures: 'Fixtures', apply: 'Apply the tree', handoff: 'Handoff', collect: 'Collect', report: 'Verdict reported',
   record: 'Record', verdict: 'Request to verdict',
 }
 
