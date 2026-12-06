@@ -1,0 +1,154 @@
+package units_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/units"
+)
+
+func sha(character string) string { return strings.Repeat(character, 64) }
+
+// A build's results carry the job's report as it wrote it, the binaries the agent hashed and the
+// compile logs as any bytes, and decode to what was sent (B120).
+func TestABuildsResultsTravelWhole(t *testing.T) {
+	t.Parallel()
+	sent := units.BuildResults{
+		Report:   json.RawMessage(`[{"directory":".","importPath":"example.com/m","state":"compiled","tests":true,"binary":0}]`),
+		Binaries: []units.BuiltBinary{{Index: 0, SHA256: sha("a"), Bytes: 1 << 20}},
+		Logs:     []units.CompileLog{{Index: 1, Text: []byte("not UTF-8: \xff\xfe")}, {Index: 2, Notice: units.CompileLogDropped}},
+	}
+	encoded, err := json.Marshal(sent)
+	require.NoError(t, err)
+	decoded, err := units.DecodeBuildResults(encoded)
+	require.NoError(t, err)
+	require.Equal(t, sent, decoded, "a log's bytes survive, whatever they are")
+
+	missing, err := units.DecodeBuildResults([]byte(`{"report":null,"binaries":[],"logs":[]}`))
+	require.NoError(t, err, "a build that wrote no report")
+	require.JSONEq(t, "null", string(missing.Report), "null stays null: Check reads it as no report")
+}
+
+// A build's results are refused when a binary or log is named twice or without what it needs, a log
+// passes its cut or the logs their total, or the JSON is not theirs (B120).
+func TestMalformedBuildResultsAreRefused(t *testing.T) {
+	t.Parallel()
+	kept := bytes.Repeat([]byte("x"), 2*units.CompileLogPart)
+	manyLogs := make([]units.CompileLog, 0, units.CompileLogsBytes/len(kept)+1)
+	for index := range cap(manyLogs) {
+		manyLogs = append(manyLogs, units.CompileLog{Index: index, Text: kept})
+	}
+	for name, results := range map[string]units.BuildResults{
+		"a binary twice":         {Binaries: []units.BuiltBinary{{Index: 0, SHA256: sha("a"), Bytes: 1}, {Index: 0, SHA256: sha("b"), Bytes: 1}}},
+		"a binary below 0":       {Binaries: []units.BuiltBinary{{Index: -1, SHA256: sha("a"), Bytes: 1}}},
+		"a binary's bad sha256":  {Binaries: []units.BuiltBinary{{Index: 0, SHA256: sha("A"), Bytes: 1}}},
+		"a binary without bytes": {Binaries: []units.BuiltBinary{{Index: 0, SHA256: sha("a")}}},
+		"a log twice":            {Logs: []units.CompileLog{{Index: 0, Text: []byte("a")}, {Index: 0, Text: []byte("b")}}},
+		"an empty log":           {Logs: []units.CompileLog{{Index: 0}}},
+		"a log past its cut":     {Logs: []units.CompileLog{{Index: 0, Text: bytes.Repeat([]byte("x"), 3*units.CompileLogPart)}}},
+		"a log and its notice":   {Logs: []units.CompileLog{{Index: 0, Text: []byte("a"), Notice: units.CompileLogDropped}}},
+		"another notice":         {Logs: []units.CompileLog{{Index: 0, Notice: "gone"}}},
+		"logs past their total":  {Logs: manyLogs},
+	} {
+		encoded, err := json.Marshal(results)
+		require.NoError(t, err)
+		_, err = units.DecodeBuildResults(encoded)
+		require.ErrorIs(t, err, units.ErrResults, name)
+	}
+	for name, encoded := range map[string]string{
+		"an unknown field": `{"report":null,"binaries":[],"logs":[],"extra":1}`,
+		"trailing data":    `{"report":null,"binaries":[],"logs":[]} {}`,
+		"not an object":    `[]`,
+	} {
+		_, err := units.DecodeBuildResults([]byte(encoded))
+		require.ErrorIs(t, err, units.ErrResults, name)
+	}
+}
+
+// A compile log keeps its first and last 8 KiB, and a short one stays whole (B120).
+func TestACompileLogIsCutToItsHeadAndTail(t *testing.T) {
+	t.Parallel()
+	short := bytes.Repeat([]byte("s"), 2*units.CompileLogPart)
+	require.Equal(t, short, units.CutCompileLog(short))
+	long := append(append(bytes.Repeat([]byte("h"), units.CompileLogPart), bytes.Repeat([]byte("m"), 100)...), bytes.Repeat([]byte("t"), units.CompileLogPart)...)
+	cut := units.CutCompileLog(long)
+	require.True(t, bytes.HasPrefix(cut, bytes.Repeat([]byte("h"), units.CompileLogPart)))
+	require.True(t, bytes.HasSuffix(cut, bytes.Repeat([]byte("t"), units.CompileLogPart)))
+	require.NotContains(t, string(cut), "mm", "the middle is cut")
+	require.NoError(t, units.BuildResults{Logs: []units.CompileLog{{Index: 0, Text: cut}}}.Validate(), "a cut log fits its bound")
+}
+
+func unitResults() units.UnitRunResults {
+	return units.UnitRunResults{
+		ExitStatus: 1,
+		Evidence: units.Evidence{
+			Outcome: units.OutcomeRed, Complete: true, Passed: 1, Failed: 1,
+			Tests: []units.TestResult{{Name: "TestA", Result: "PASS", Elapsed: time.Millisecond}, {Name: "TestB", Result: "FAIL"}},
+		},
+		InputLog: []byte("# test log\nopen /workspace/\xff\n"),
+	}
+}
+
+// A unit's results carry its exit status, its evidence and its raw input log as any bytes, and
+// decode to what was sent; a test's name is display detail, its invalid UTF-8 written as U+FFFD
+// (B123).
+func TestAUnitsResultsTravelWhole(t *testing.T) {
+	t.Parallel()
+	sent := unitResults()
+	encoded, err := json.Marshal(sent)
+	require.NoError(t, err)
+	decoded, err := units.DecodeUnitRunResults(encoded)
+	require.NoError(t, err)
+	require.Equal(t, sent, decoded, "the input log's bytes survive")
+
+	sent.Evidence.Tests[0].Name = "TestA/\xff"
+	encoded, err = json.Marshal(sent)
+	require.NoError(t, err)
+	decoded, err = units.DecodeUnitRunResults(encoded)
+	require.NoError(t, err)
+	require.Equal(t, "TestA/�", decoded.Evidence.Tests[0].Name)
+
+	empty := unitResults()
+	empty.InputLog = []byte{}
+	encoded, err = json.Marshal(empty)
+	require.NoError(t, err)
+	decoded, err = units.DecodeUnitRunResults(encoded)
+	require.NoError(t, err, "a test that read nothing has an empty log, not none")
+	require.NotNil(t, decoded.InputLog)
+}
+
+// A unit's results are refused when the evidence's outcome is not the exit status's, a count or
+// test is what no evidence answers, or the input log passes its bound or is missing without its
+// notice (B123).
+func TestMalformedUnitResultsAreRefused(t *testing.T) {
+	t.Parallel()
+	for name, shape := range map[string]func(*units.UnitRunResults){
+		"green with exit 1":         func(r *units.UnitRunResults) { r.Evidence.Outcome = units.OutcomeGreen },
+		"red with exit 0":           func(r *units.UnitRunResults) { r.ExitStatus = 0 },
+		"an exit below 0":           func(r *units.UnitRunResults) { r.ExitStatus = -1 },
+		"a count below 0":           func(r *units.UnitRunResults) { r.Evidence.Skipped = -1 },
+		"another result":            func(r *units.UnitRunResults) { r.Evidence.Tests[0].Result = "OK" },
+		"a name past 256 bytes":     func(r *units.UnitRunResults) { r.Evidence.Tests[0].Name = strings.Repeat("n", 257) },
+		"a log past 1 MiB":          func(r *units.UnitRunResults) { r.InputLog = make([]byte, units.MaximumInputLogBytes+1) },
+		"no log without its notice": func(r *units.UnitRunResults) { r.InputLog = nil },
+		"a log with the notice":     func(r *units.UnitRunResults) { r.Notice = units.NotCachedNotice },
+	} {
+		results := unitResults()
+		shape(&results)
+		encoded, err := json.Marshal(results)
+		require.NoError(t, err)
+		_, err = units.DecodeUnitRunResults(encoded)
+		require.ErrorIs(t, err, units.ErrResults, name)
+	}
+	notCached := unitResults()
+	notCached.InputLog, notCached.Notice = nil, units.NotCachedNotice
+	encoded, err := json.Marshal(notCached)
+	require.NoError(t, err)
+	_, err = units.DecodeUnitRunResults(encoded)
+	require.NoError(t, err, "past the bound: no log, the notice")
+}

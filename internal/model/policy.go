@@ -4,6 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
 )
 
 // ExecutionPolicyVersion is the version of how the server checks out and executes a run beyond
@@ -61,6 +65,39 @@ func (e GoEnvironment) Variables() []string {
 // every unit run's fingerprint.
 func (e GoEnvironment) MarshalJSON() ([]byte, error) {
 	return json.Marshal(e.Variables())
+}
+
+// UnmarshalJSON reads an environment as MarshalJSON writes it and nothing else: the frozen
+// settings in their order, then GOARCH, the level and CGO_ENABLED, each at most once, in that
+// order and with a value; a level needs GOARCH. An agent runs a unit run's build and units with
+// exactly what the leader keyed (B120, B130).
+func (e *GoEnvironment) UnmarshalJSON(data []byte) error {
+	var variables []string
+	if err := json.Unmarshal(data, &variables); err != nil {
+		return fmt.Errorf("a Go environment is a list of variables: %w", err)
+	}
+	frozen := FrozenGoSettings()
+	if len(variables) < len(frozen) || !slices.Equal(variables[:len(frozen)], frozen) {
+		return fmt.Errorf("a Go environment starts with the frozen settings %q", frozen)
+	}
+	var read GoEnvironment
+	fields := map[string]*string{"GOARCH": &read.GoArch, "GOAMD64": &read.GoAMD64, "GOARM64": &read.GoARM64, "CGO_ENABLED": &read.CGOEnabled}
+	for _, variable := range variables[len(frozen):] {
+		name, value, _ := strings.Cut(variable, "=")
+		field, known := fields[name]
+		if !known || value == "" || *field != "" {
+			return fmt.Errorf("a Go environment's %q is not GOARCH, GOAMD64, GOARM64 or CGO_ENABLED with a value, once", variable)
+		}
+		*field = value
+	}
+	if read.GoArch == "" && (read.GoAMD64 != "" || read.GoARM64 != "") {
+		return errors.New("a Go environment's level needs its GOARCH")
+	}
+	if !slices.Equal(read.Variables(), variables) {
+		return fmt.Errorf("a Go environment's variables are in the order %q", read.Variables())
+	}
+	*e = read
+	return nil
 }
 
 // Fingerprint is the policy's hash, "sha256:<hex>": equal policies have equal fingerprints, and

@@ -139,7 +139,7 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 	require.NoError(t, err)
 	run := uuid.New()
 	leader := newLeaderOfOneRun(t, protocol.Assign{
-		Type: protocol.TypeAssign, Assignment: run, Fence: 1, Seq: 1, Project: uuid.New(), Image: image,
+		Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: run, Fence: 1, Seq: 1, Project: uuid.New(), Image: image,
 		Command: []string{"sh", "-c", command}, Timeout: 60,
 	})
 	seen := &eventsSeen{}

@@ -543,7 +543,7 @@ func newLeaderFake(t *testing.T, run uuid.UUID, settles bool, after ...any) *lea
 			return
 		}
 		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
-		_ = conn.WriteJSON(protocol.Assign{Type: protocol.TypeAssign, Assignment: run, Fence: 1, Seq: 1, Project: uuid.New(), Command: []string{"true"}})
+		_ = conn.WriteJSON(protocol.Assign{Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: run, Fence: 1, Seq: 1, Project: uuid.New(), Command: []string{"true"}})
 		for _, frame := range after {
 			_ = conn.WriteJSON(frame)
 		}

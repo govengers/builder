@@ -54,12 +54,13 @@ var runPrefix = []byte("=== RUN")
 
 // TestResult is one test's end as the framework printed it: its name (a subtest's with its
 // parent's), at most 256 bytes of it with Truncated set past them, PASS, FAIL or SKIP, and its
-// elapsed time.
+// elapsed time. In a unit's results the name is display detail: JSON writes its invalid UTF-8 as
+// U+FFFD (B123).
 type TestResult struct {
-	Name      string
-	Truncated bool
-	Result    string
-	Elapsed   time.Duration
+	Name      string        `json:"name"`
+	Truncated bool          `json:"truncated"`
+	Result    string        `json:"result"`
+	Elapsed   time.Duration `json:"elapsedNanoseconds"`
 }
 
 // Evidence is what a unit's run proves (B122, B123): its outcome from the exit status the runner
@@ -67,14 +68,14 @@ type TestResult struct {
 // complete, the one condition under which its result and input set may be stored. Reason says what
 // made it incomplete; Summarised says the per-test detail was dropped past its bound.
 type Evidence struct {
-	Outcome    Outcome
-	Complete   bool
-	Reason     string
-	Passed     int
-	Failed     int
-	Skipped    int
-	Tests      []TestResult
-	Summarised bool
+	Outcome    Outcome      `json:"outcome"`
+	Complete   bool         `json:"complete"`
+	Reason     string       `json:"reason"`
+	Passed     int          `json:"passed"`
+	Failed     int          `json:"failed"`
+	Skipped    int          `json:"skipped"`
+	Tests      []TestResult `json:"tests"`
+	Summarised bool         `json:"summarised"`
 }
 
 // ReadEvidence reads a unit's test2json-mode stream, its runner-relayed output, with the exit

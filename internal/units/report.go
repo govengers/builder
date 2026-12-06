@@ -156,7 +156,7 @@ func (p Plan) Validate() error {
 	}
 	named := make(map[string]bool, len(p.Candidates))
 	for _, candidate := range p.Candidates {
-		if !validDirectory(candidate) || named[candidate] {
+		if !ValidDirectory(candidate) || named[candidate] {
 			return fmt.Errorf("the plan's candidate %q is not a clean directory named once", candidate)
 		}
 		named[candidate] = true
@@ -164,8 +164,9 @@ func (p Plan) Validate() error {
 	return nil
 }
 
-// validDirectory says whether a candidate is a clean directory relative to the workspace.
-func validDirectory(directory string) bool {
+// ValidDirectory says whether a package's directory is a clean directory relative to the
+// workspace: "." or a clean relative path that does not leave it.
+func ValidDirectory(directory string) bool {
 	return directory == "." || (directory != "" && !strings.HasPrefix(directory, "/") && path.Clean(directory) == directory &&
 		directory != ".." && !strings.HasPrefix(directory, "../"))
 }
