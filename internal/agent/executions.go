@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,7 +29,7 @@ type Executions interface {
 	RemoveLeftovers(ctx context.Context) error
 	RemoveOrphanLogs(held func(run uuid.UUID) bool) error
 	Background(ctx context.Context) error
-	UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) error
+	UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) (malformed []string, err error)
 	ProveCgroups(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
@@ -198,41 +199,54 @@ func pairPin(pair runs.Pair) string {
 type pinKind int
 
 const (
-	pinOther   pinKind = iota // none of the runs path's: kept
-	pinOfPair                 // a pair's, pairPin
-	pinOfRunV1                // a version-1 agent's pin of a run (B130): no pair of this process holds it
+	pinOther     pinKind = iota // none of the runs path's: kept
+	pinOfPair                   // a pair's, pairPin
+	pinBare                     // a bare id: a version-1 agent's pin of a run (B130) or a sandbox's of an earlier process
+	pinMalformed                // an id with a suffix that is no fence: kept, and said
 )
 
-// pinnedPair reads a pin: the pair pairPin named, or what else it is.
+// pinnedPair reads a pin: the pair pairPin named, or what else it is. The fence is the suffix after
+// the last '-' (a UUID has dashes of its own), a positive number in pairPin's spelling.
 func pinnedPair(pin string) (runs.Pair, pinKind) {
-	if _, err := uuid.Parse(pin); err == nil && len(pin) == uuidLength {
-		return runs.Pair{}, pinOfRunV1
+	if isCanonicalID(pin) {
+		return runs.Pair{}, pinBare
 	}
-	if len(pin) <= uuidLength || pin[uuidLength] != '-' {
+	cut := strings.LastIndexByte(pin, '-')
+	if cut < 0 || !isCanonicalID(pin[:cut]) {
 		return runs.Pair{}, pinOther
 	}
-	assignment, err := uuid.Parse(pin[:uuidLength])
-	fence, fenceErr := strconv.ParseInt(pin[uuidLength+1:], 10, 64)
-	if err != nil || fenceErr != nil || fence <= 0 || pairPin(runs.Pair{Assignment: assignment, Fence: fence}) != pin {
-		return runs.Pair{}, pinOther
+	fence, err := strconv.ParseInt(pin[cut+1:], 10, 64)
+	if err != nil || fence <= 0 || strconv.FormatInt(fence, 10) != pin[cut+1:] {
+		return runs.Pair{}, pinMalformed
 	}
-	return runs.Pair{Assignment: assignment, Fence: fence}, pinOfPair
+	return runs.Pair{Assignment: uuid.MustParse(pin[:cut]), Fence: fence}, pinOfPair
 }
 
-// uuidLength is the length of a UUID's canonical form, the one pairPin writes.
-const uuidLength = 36
+// isCanonicalID says whether text is a UUID in the form uuid.UUID.String writes.
+func isCanonicalID(text string) bool {
+	id, err := uuid.Parse(text)
+	return err == nil && id.String() == text
+}
 
-func (e *executions) UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) error {
-	return e.objects.UnpinAllBut(ctx, func(pin string) bool {
+// UnpinStale removes every pin of a pair held does not answer for and every bare id's; it keeps
+// every other pin and answers those that name an id with a suffix that is no fence, for the
+// caller to say.
+func (e *executions) UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) ([]string, error) {
+	var malformed []string
+	err := e.objects.UnpinAllBut(ctx, func(pin string) bool {
 		switch pair, kind := pinnedPair(pin); kind {
 		case pinOfPair:
 			return held(pair)
-		case pinOfRunV1:
+		case pinBare:
 			return false
+		case pinMalformed:
+			malformed = append(malformed, pin)
+			return true
 		default:
 			return true
 		}
 	})
+	return malformed, err
 }
 
 func (e *executions) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {

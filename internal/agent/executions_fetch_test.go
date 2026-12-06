@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -145,16 +146,29 @@ func (p *pinsKept) UnpinAllBut(_ context.Context, keep func(pin string) bool) er
 }
 
 // The start's unpin keeps a held pair's pin and a pin that names no pair, and takes every other
-// pair's, another fence of a held assignment's among them, and a version-1 agent's pin of a run
-// (B92, B130).
+// pair's, another fence of a held assignment's among them, and a bare id's (a version-1 agent's pin
+// of a run). The fence is the suffix after the UUID's last dash; a suffix that is no fence keeps
+// its pin and is answered (B92, B130).
 func TestUnpinStaleKeepsHeldPairs(t *testing.T) {
 	t.Parallel()
 	held, left := uuid.New(), uuid.New()
-	heldPin, otherFence, leftPin := held.String()+"-2", held.String()+"-1", left.String()+"-1"
-	objects := &pinsKept{kept: map[string]bool{heldPin: false, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": false}}
+	heldPin, otherFence, leftPin := held.String()+"-2", held.String()+"-1", left.String()+"-12"
+	malformed := []string{left.String() + "-x", left.String() + "-0", left.String() + "-01", left.String() + "-", left.String() + "-1-2"}
+	objects := &pinsKept{kept: map[string]bool{
+		heldPin: false, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": false, strings.ToUpper(heldPin): false,
+	}}
+	for _, pin := range malformed {
+		objects.kept[pin] = false
+	}
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: nil, Runtime: nil, Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
-	require.NoError(t, executions.UnpinStale(t.Context(), func(pair runs.Pair) bool { return pair == runs.Pair{Assignment: held, Fence: 2} }))
-	require.Equal(t, map[string]bool{heldPin: true, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": true}, objects.kept)
+	answered, err := executions.UnpinStale(t.Context(), func(pair runs.Pair) bool { return pair == runs.Pair{Assignment: held, Fence: 2} })
+	require.NoError(t, err)
+	want := map[string]bool{heldPin: true, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": true, strings.ToUpper(heldPin): true}
+	for _, pin := range malformed {
+		want[pin] = true
+	}
+	require.Equal(t, want, objects.kept)
+	require.ElementsMatch(t, malformed[:4], answered, "an id with a suffix that is no fence, an empty one too, is kept and said; behind a second dash no id stands before the suffix")
 }
 
 // A fetch cut by the budget before the command names that it ran out of its time (B92).

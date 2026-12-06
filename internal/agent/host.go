@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -426,13 +427,23 @@ func (h *Host) removeLeftovers(ctx context.Context, executions Executions, machi
 }
 
 // unpinStale removes the pins of pairs the machine does not hold (B92); a failure costs only space,
-// is said on a wide event and stops nothing: the next start tries again.
+// is said on a wide event and stops nothing: the next start tries again. A pin whose fence cannot
+// be read stays and is named on the same event.
 func (h *Host) unpinStale(ctx context.Context, executions Executions, machine *runs.Machine) {
-	if err := executions.UnpinStale(ctx, machine.HoldsPair); err != nil {
-		we := wideevent.Begin(h.options.Emitter, "agent.unpin_stale")
-		we.Bool("degraded", true).Failure(err)
-		we.Emit()
+	malformed, err := executions.UnpinStale(ctx, machine.HoldsPair)
+	if err == nil && len(malformed) == 0 {
+		return
 	}
+	we := wideevent.Begin(h.options.Emitter, "agent.unpin_stale")
+	defer we.Emit()
+	if len(malformed) > 0 { // kept: a pin whose fence cannot be read is no pair's to take
+		we.Int("agent.pins_malformed", len(malformed)).String("agent.pins_malformed_names", strings.Join(malformed, ","))
+	}
+	if err != nil {
+		we.Bool("degraded", true).Failure(err)
+		return
+	}
+	we.Success()
 }
 
 // fence says that the self-fence stops the running sandboxes and keeps those runs abandoned (B85).

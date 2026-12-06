@@ -41,6 +41,7 @@ type fakeExecutions struct {
 	sweep           func(held func(uuid.UUID) bool) // the orphan logs' sweep, if set
 	unpinStale      func(held func(runs.Pair) bool) // the stale pins' removal, if set
 	unpinStaleError error                           // what it answers
+	malformedPins   []string                        // and the pins it kept as malformed
 }
 
 func (fakeExecutions) LogBytes(runs.Pair) int64 { return 0 }
@@ -54,11 +55,11 @@ func (f fakeExecutions) RemoveLeftovers(ctx context.Context) error {
 
 func (f fakeExecutions) ProveCgroups(context.Context) error { return f.proof }
 
-func (f fakeExecutions) UnpinStale(_ context.Context, held func(runs.Pair) bool) error {
+func (f fakeExecutions) UnpinStale(_ context.Context, held func(runs.Pair) bool) ([]string, error) {
 	if f.unpinStale != nil {
 		f.unpinStale(held)
 	}
-	return f.unpinStaleError
+	return f.malformedPins, f.unpinStaleError
 }
 
 func (f fakeExecutions) RemoveOrphanLogs(held func(uuid.UUID) bool) error {
@@ -1053,7 +1054,7 @@ func TestAFailedPinSweepStopsNothing(t *testing.T) {
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: events.emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(),
 		Executions: func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
-			return fakeExecutions{Executor: greenRuns{}, unpinStaleError: errors.New("the store cannot be read")}, nil
+			return fakeExecutions{Executor: greenRuns{}, unpinStaleError: errors.New("the store cannot be read"), malformedPins: []string{"a-x", "b-0"}}, nil
 		},
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
@@ -1064,7 +1065,9 @@ func TestAFailedPinSweepStopsNothing(t *testing.T) {
 	run := requestRef(t, application, commit)
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the agent took runs despite the failed sweep")
-	require.Equal(t, true, events.await(t, "agent.unpin_stale")["degraded"])
+	said := events.await(t, "agent.unpin_stale")
+	require.Equal(t, true, said["degraded"])
+	require.Equal(t, map[string]any{"pins_malformed": 2, "pins_malformed_names": "a-x,b-0"}, said["agent"], "the pins kept as malformed are said too")
 	cancel()
 	require.NoError(t, <-ended)
 }
