@@ -152,7 +152,7 @@ func (c *controllers) projectDeclarations() []livewire.Declaration {
 			Check:       isAdmin, Status: http.StatusCreated, Handle: c.createProject,
 		}),
 		livewire.NewMutation("updateProject", http.MethodPatch, "/projects/{name}", &livewire.MutationOptions[api.ProjectParameters, api.UpdateProjectRequest, api.ProjectItem]{
-			Description: "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110).",
+			Description: "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings, its credential and its webhook secrets. A change of an https origin needs its defaultBranch (design B110).",
 			Check:       isAdmin, Handle: c.updateProject,
 		}),
 		livewire.NewMutation("rotateOriginWebhookSecret", http.MethodPost, "/projects/{name}/origin-webhook-secret", &livewire.MutationOptions[api.ProjectParameters, livewire.NoBody, api.OriginWebhookSecretItem]{

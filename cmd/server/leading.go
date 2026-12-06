@@ -147,7 +147,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 		AgentGrace:            time.Duration(values.agentGraceSeconds) * time.Second,
 	})
 	if err != nil {
-		return nil, err
+		return nil, stopped(ctx, err) // a stop during the start's reads (the seal keys' check) is no failed start
 	}
 	return running, nil
 }

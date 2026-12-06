@@ -555,10 +555,10 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 	if created.fetcher, created.publisher, err = newMirror(&options.Origin, remote, projectRepository, housekeepingRepository, locks); err != nil {
 		return nil, err
 	}
-	if err := requireSealKeys(ctx, &options.Origin, projectRepository); err != nil {
+	if created.secrets, err = newOriginSecrets(&options.Origin); err != nil {
 		return nil, err
 	}
-	if created.secrets, err = newOriginSecrets(&options.Origin); err != nil {
+	if err := requireSealKeys(ctx, created.secrets, projectRepository); err != nil {
 		return nil, err
 	}
 	var failures [6]error

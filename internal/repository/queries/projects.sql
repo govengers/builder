@@ -57,6 +57,18 @@ WHERE origin_url ILIKE 'https://%' AND default_branch IS NOT NULL AND id > @afte
 ORDER BY id
 LIMIT @page_size;
 
--- name: CountProjectsWithSecrets :one
--- How many projects hold a sealed origin secret, which only a server with SEAL_KEYS can open (B116).
-SELECT count(*) FROM projects WHERE origin_credential IS NOT NULL OR origin_webhook_secret IS NOT NULL;
+-- name: ListSealedOriginSecrets :many
+-- One sealed origin secret per key ID in use (B116), a former webhook secret only while it is
+-- valid: the start opens each, so a SEAL_KEYS that lost a key, or holds another key under its ID,
+-- refuses the start.
+SELECT DISTINCT ON (key_id) key_id::text AS key_id, id, origin_url, webhook::boolean AS webhook, value::text AS value FROM (
+    SELECT split_part(origin_credential, '.', 2) AS key_id, id, origin_url, false AS webhook, origin_credential AS value
+    FROM projects WHERE origin_credential IS NOT NULL
+    UNION ALL
+    SELECT split_part(origin_webhook_secret, '.', 2), id, origin_url, true, origin_webhook_secret
+    FROM projects WHERE origin_webhook_secret IS NOT NULL
+    UNION ALL
+    SELECT split_part(origin_webhook_secret_former, '.', 2), id, origin_url, true, origin_webhook_secret_former
+    FROM projects WHERE origin_webhook_secret_former IS NOT NULL AND origin_webhook_secret_former_until > now()
+) AS sealed
+ORDER BY key_id, id;

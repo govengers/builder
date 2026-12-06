@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/govengers/auth/seal"
@@ -60,23 +61,65 @@ func (s *OriginSecrets) SealCredential(project model.Project, credential model.O
 	return sealed, nil
 }
 
-// OpenCredential opens the project's credential for its origin, nil without one.
-func (s *OriginSecrets) OpenCredential(project model.Project) (*origin.Credential, error) {
+// OpenCredential opens the project's credential for its origin; found is false for a project
+// without one (a public origin).
+func (s *OriginSecrets) OpenCredential(project model.Project) (credential origin.Credential, found bool, err error) {
 	if project.Secrets.Credential == nil {
-		return nil, nil //nolint:nilnil // no credential is a valid answer: a public origin
+		return origin.Credential{}, false, nil
 	}
 	if s.sealer == nil {
-		return nil, ErrSealingUnavailable
+		return origin.Credential{}, false, ErrSealingUnavailable
 	}
 	plaintext, err := s.sealer.Open(credentialData(project), *project.Secrets.Credential)
 	if err != nil {
-		return nil, fmt.Errorf("open the credential: %w", err)
+		return origin.Credential{}, false, fmt.Errorf("open the credential: %w", err)
 	}
-	var credential sealedCredential
-	if err := json.Unmarshal(plaintext, &credential); err != nil {
-		return nil, fmt.Errorf("open the credential: %w", err)
+	var sealed sealedCredential
+	if err := json.Unmarshal(plaintext, &sealed); err != nil {
+		return origin.Credential{}, false, fmt.Errorf("open the credential: %w", err)
 	}
-	return &origin.Credential{User: credential.User, Token: credential.Token}, nil
+	return origin.Credential{User: sealed.User, Token: sealed.Token}, true, nil
+}
+
+// CheckKeys opens one sealed secret per key ID in use (SealedSecrets): nil when SEAL_KEYS opens
+// every one, an error naming the key IDs it lacks or whose key does not open their secrets
+// otherwise, never a key or a secret (B116).
+func (s *OriginSecrets) CheckKeys(sealed []model.SealedSecret) error {
+	if s.sealer == nil && len(sealed) > 0 {
+		ids := make([]string, 0, len(sealed))
+		for _, secret := range sealed {
+			ids = append(ids, secret.KeyID)
+		}
+		return fmt.Errorf("SEAL_KEYS is required: origin secrets are sealed under the keys %s", strings.Join(ids, ", "))
+	}
+	var missing, wrong []string
+	for _, secret := range sealed {
+		err := s.openSealed(secret)
+		switch {
+		case err == nil:
+		case errors.Is(err, seal.ErrUnknownKey):
+			missing = append(missing, secret.KeyID)
+		default:
+			wrong = append(wrong, secret.KeyID)
+		}
+	}
+	switch {
+	case len(missing) > 0:
+		return fmt.Errorf("SEAL_KEYS lacks the keys %s that origin secrets are sealed under: a former key stays in SEAL_KEYS until no secret uses it", strings.Join(missing, ", "))
+	case len(wrong) > 0:
+		return fmt.Errorf("the keys %s of SEAL_KEYS do not open the origin secrets sealed under their IDs", strings.Join(wrong, ", "))
+	}
+	return nil
+}
+
+func (s *OriginSecrets) openSealed(secret model.SealedSecret) error {
+	project := model.Project{ID: secret.Project, OriginURL: secret.OriginURL}
+	data := webhookData(project)
+	if !secret.Webhook {
+		data = credentialData(project)
+	}
+	_, err := s.sealer.Open(data, secret.Value)
+	return err
 }
 
 // credentialData binds a credential to its project and to the origin's scheme, host and port.

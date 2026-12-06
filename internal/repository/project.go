@@ -388,13 +388,17 @@ func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error
 	}
 }
 
-// CountWithSecrets answers how many projects hold a sealed origin secret.
-func (r *ProjectRepository) CountWithSecrets(ctx context.Context) (int64, error) {
-	count, err := sqlc.New(r.transactions.database(ctx)).CountProjectsWithSecrets(ctx)
+// SealedSecrets answers one sealed origin secret per key ID in use (B116), which the start opens.
+func (r *ProjectRepository) SealedSecrets(ctx context.Context) ([]model.SealedSecret, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListSealedOriginSecrets(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("count projects with secrets: %w", mapError(err))
+		return nil, fmt.Errorf("sealed origin secrets: %w", mapError(err))
 	}
-	return count, nil
+	sealed := make([]model.SealedSecret, 0, len(rows))
+	for _, row := range rows {
+		sealed = append(sealed, model.SealedSecret{KeyID: row.KeyID, Project: row.ID, OriginURL: row.OriginUrl, Webhook: row.Webhook, Value: row.Value})
+	}
+	return sealed, nil
 }
 
 // OriginGeneration answers a project's origin generation now (B110), the fence of a fetch's

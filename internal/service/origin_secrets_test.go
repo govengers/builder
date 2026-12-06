@@ -33,28 +33,29 @@ func TestACredentialOpensOnlyForTheOriginAndProjectItWasSealedFor(t *testing.T) 
 	require.NoError(t, err)
 	project.Secrets.Credential = &sealed
 
-	opened, err := secrets.OpenCredential(project)
+	opened, found, err := secrets.OpenCredential(project)
 	require.NoError(t, err)
-	require.Equal(t, &origin.Credential{User: "builder", Token: "t0ken"}, opened)
+	require.True(t, found)
+	require.Equal(t, origin.Credential{User: "builder", Token: "t0ken"}, opened)
 
 	samePlace := project
 	samePlace.OriginURL = new("https://EXAMPLE.com:443/b.git")
-	_, err = secrets.OpenCredential(samePlace)
+	_, _, err = secrets.OpenCredential(samePlace)
 	require.NoError(t, err, "another path on the same scheme, host and port")
 	for _, elsewhere := range []string{"https://example.org/a.git", "https://example.com:8443/a.git", "http://example.com/a.git"} {
 		moved := project
 		moved.OriginURL = new(elsewhere)
-		_, err := secrets.OpenCredential(moved)
+		_, _, err := secrets.OpenCredential(moved)
 		require.Error(t, err, elsewhere)
 	}
 	other := project
 	other.ID = uuid.New()
-	_, err = secrets.OpenCredential(other)
+	_, _, err = secrets.OpenCredential(other)
 	require.Error(t, err, "bound to its row")
 
-	none, err := secrets.OpenCredential(model.Project{ID: uuid.New()})
+	_, found, err = secrets.OpenCredential(model.Project{ID: uuid.New()})
 	require.NoError(t, err)
-	require.Nil(t, none)
+	require.False(t, found, "a public origin has none")
 	_, err = service.NewOriginSecrets(nil).SealCredential(project, model.OriginCredential{User: "u", Token: "t"})
 	require.ErrorIs(t, err, service.ErrSealingUnavailable)
 }
@@ -132,4 +133,23 @@ func TestTheProjectServiceSealsClearsAndRotatesTheOriginsSecrets(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrInvalid, "no SEAL_KEYS, no secret")
 	_, err = unsealed.Update(ctx, "private", model.ProjectChange{Credential: &model.OriginCredential{User: "u", Token: "t"}})
 	require.ErrorIs(t, err, model.ErrInvalid)
+}
+
+func TestTheKeyCheckOpensACredentialForItsOrigin(t *testing.T) {
+	t.Parallel()
+	secrets := newSecrets(t)
+	project := model.Project{ID: uuid.New(), OriginURL: new("https://example.com/a.git")}
+	sealed, err := secrets.SealCredential(project, model.OriginCredential{User: "builder", Token: "t0ken"})
+	require.NoError(t, err)
+	stored := model.SealedSecret{KeyID: "test", Project: project.ID, OriginURL: project.OriginURL, Value: sealed}
+
+	require.NoError(t, secrets.CheckKeys([]model.SealedSecret{stored}))
+
+	moved := stored
+	moved.OriginURL = new("https://example.org/a.git")
+	err = secrets.CheckKeys([]model.SealedSecret{moved})
+	require.ErrorContains(t, err, "the keys test of SEAL_KEYS do not open")
+	require.NotContains(t, err.Error(), "t0ken")
+	require.ErrorContains(t, service.NewOriginSecrets(nil).CheckKeys([]model.SealedSecret{stored}), "SEAL_KEYS is required")
+	require.NoError(t, service.NewOriginSecrets(nil).CheckKeys(nil))
 }

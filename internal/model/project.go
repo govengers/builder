@@ -109,6 +109,16 @@ type OriginSecrets struct {
 	FormerWebhookSecretUntil *time.Time
 }
 
+// SealedSecret is one sealed origin secret of a project, which the start opens to prove that
+// SEAL_KEYS holds the key it names (B116).
+type SealedSecret struct {
+	KeyID     string
+	Project   uuid.UUID
+	OriginURL *string
+	Webhook   bool // a webhook secret; the credential otherwise
+	Value     string
+}
+
 // The reasons a credential was cleared (B110).
 const (
 	CredentialClearedByAdmin      = "cleared by an admin"       //nolint:gosec // G101: a reason, no credential
@@ -179,6 +189,12 @@ func (s OriginSecrets) WithoutCredential(reason string, clearedAt time.Time) Ori
 
 func (s OriginSecrets) withoutCredential(reason string) OriginSecrets {
 	return s.WithoutCredential(reason, time.Now())
+}
+
+// withoutWebhookSecrets drops the webhook secret and the former one.
+func (s OriginSecrets) withoutWebhookSecrets() OriginSecrets {
+	s.WebhookSecret, s.WebhookSecretRotatedAt, s.FormerWebhookSecret, s.FormerWebhookSecretUntil = nil, nil, nil, nil
+	return s
 }
 
 // FieldChange is one changed field of a project, with its value before and after, for the
@@ -352,6 +368,7 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	}
 	if c.ClearOriginURL {
 		changed.OriginURL, changed.OriginSettings = nil, OriginSettings{}
+		changed.Secrets = changed.Secrets.withoutWebhookSecrets() // a later origin gets a secret of its own
 	}
 	if c.ClearCredential || c.ClearOriginURL {
 		changed.Secrets = changed.Secrets.withoutCredential(CredentialClearedByAdmin)

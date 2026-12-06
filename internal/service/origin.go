@@ -442,11 +442,15 @@ func (s *OriginService) fetchSteps(ctx context.Context, id uuid.UUID) OriginFetc
 	if _, err := s.publisher.Mark(ctx, id, project.OriginURLGeneration); err != nil {
 		return fetch.failedBefore(err)
 	}
-	credential, err := s.secrets.OpenCredential(*project)
+	credential, private, err := s.secrets.OpenCredential(*project)
 	if err != nil {
 		return fetch.failedBefore(err)
 	}
-	session, err := s.relay(ctx, origin.Target{URL: address, Credential: credential, MaximumAnswerBytes: s.limits.AnswerBytes})
+	target := origin.Target{URL: address, MaximumAnswerBytes: s.limits.AnswerBytes}
+	if private {
+		target.Credential = &credential
+	}
+	session, err := s.relay(ctx, target)
 	if err != nil {
 		return fetch.failedBefore(err)
 	}
