@@ -86,6 +86,18 @@ type Inputs struct {
 	Extra    []string
 }
 
+// SkeletonMark is the path an input set holds when its binary changed directory (B121): Go logs
+// the directory a chdir reached, not the way there, and that way depends on which names of the
+// tree are directories and which are links, so TreePart keys the tree's skeleton for it. It is
+// absolute, so no tree path is ever the mark.
+const SkeletonMark = "/skeleton"
+
+// The modes of a skeleton's entries: a directory by its path alone, a link by its path and text.
+const (
+	skeletonDirectory = "skeleton-directory"
+	skeletonLink      = "skeleton-link"
+)
+
 // The errors of TreePart.
 var (
 	// errExtraPath is an extra path that is no tree path (TreePath).
@@ -221,8 +233,8 @@ func (k *keyer) absent(treePath string) {
 // component as the file system would (resolve): a link at any component is followed and keyed by
 // its own entry, its text; a directory is keyed by its own entry, whose tree id changes with
 // anything below it, and by what every link below it resolves to; a path the tree does not hold
-// is keyed as absent at its first missing component. Past maximumLinksFollowed it answers
-// ErrTooManyLinks.
+// is keyed as absent at its first missing component; with the SkeletonMark among the extra paths,
+// the tree's skeleton too. Past maximumLinksFollowed it answers ErrTooManyLinks.
 func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) ([]KeyEntry, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
@@ -242,13 +254,9 @@ func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) 
 			return nil, err
 		}
 	}
-	for _, extra := range inputs.Extra {
-		if strings.HasPrefix(extra, "/") || extra != strings.Join(splitPath(extra), "/") {
-			return nil, fmt.Errorf("%w: %q", errExtraPath, extra)
-		}
-		if err := gathered.keyPath(ctx, extra); err != nil {
-			return nil, err
-		}
+	skeleton, err := gathered.keyExtra(ctx, inputs.Extra)
+	if err != nil {
+		return nil, err
 	}
 	if err := gathered.keyLinkTargets(ctx); err != nil {
 		return nil, err
@@ -256,7 +264,58 @@ func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) 
 	if err := gathered.overLinks(); err != nil {
 		return nil, err
 	}
-	return sortedEntries(slices.Collect(maps.Values(gathered.keyed))), nil
+	entries := slices.Collect(maps.Values(gathered.keyed))
+	if skeleton {
+		bones, err := l.skeleton()
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, bones...)
+	}
+	return sortedEntries(entries), nil
+}
+
+// keyExtra keys the extra paths of an input set and says whether it holds the SkeletonMark.
+func (k *keyer) keyExtra(ctx context.Context, extra []string) (bool, error) {
+	skeleton := false
+	for _, treePath := range extra {
+		if treePath == SkeletonMark {
+			skeleton = true
+			continue
+		}
+		if strings.HasPrefix(treePath, "/") || treePath != strings.Join(splitPath(treePath), "/") {
+			return false, fmt.Errorf("%w: %q", errExtraPath, treePath)
+		}
+		if err := k.keyPath(ctx, treePath); err != nil {
+			return false, err
+		}
+	}
+	return skeleton, nil
+}
+
+// skeleton answers the tree's skeleton: every directory by its path, every symbolic link by its
+// path and text, no file. Whether a name is a directory, a link or absent decides where a chdir
+// through it and back with ".." lands; the files' contents do not, so a unit keyed by it still
+// replays across ordinary changes of content. ErrTooManyLinks past maximumLinksFollowed links.
+func (l *Layout) skeleton() ([]KeyEntry, error) {
+	var bones []KeyEntry
+	links := 0
+	for index := range l.dirs {
+		directoryPath := l.pathOf(int32(index))
+		if index > 0 {
+			bones = append(bones, KeyEntry{Path: directoryPath, Mode: skeletonDirectory})
+		}
+		for name, found := range l.dirs[index].children {
+			if found.mode != ModeSymlink {
+				continue
+			}
+			if links++; links > maximumLinksFollowed {
+				return nil, ErrTooManyLinks
+			}
+			bones = append(bones, KeyEntry{Path: join(directoryPath, name), Mode: skeletonLink, ID: found.hex()})
+		}
+	}
+	return bones, nil
 }
 
 // addDirectory keys every file and symbolic link of a directory, and recursively of its

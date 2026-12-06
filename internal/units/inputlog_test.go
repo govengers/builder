@@ -58,34 +58,77 @@ func TestTheInputLogNamesTheReadsOutsideTheClosure(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, units.InputLog{
-		Paths:       []string{"docs", "docs/readme.md", "link/../go.mod", "missing", "nested/go.mod"},
+		Paths:       []string{units.SkeletonMark, "docs", "docs/readme.md", "link/../go.mod", "missing", "nested/go.mod"},
 		Environment: []string{"HOME"},
 	}, got)
 }
 
-// Go logs the directory a chdir reached, never the links it crossed, which may lead anywhere before
-// a ".." climbs back: any chdir, in or out of the tree, reads every link of the tree, once; a log
-// without a chdir reads none.
-func TestAChdirReadsEveryLinkOfTheTree(t *testing.T) {
+// Go logs the directory a chdir reached, never the way there: any chdir, in or out of the tree,
+// marks the set for the tree's skeleton; a log without a chdir does not.
+func TestAChdirMarksTheSetForTheSkeleton(t *testing.T) {
 	t.Parallel()
-	tree := treeOf(module())
-	for link, text := range map[string]string{"link": "docs", "docs/self": "../docs", "broken": "missing", "away": "/etc"} {
-		tree.files[link] = file{content: text, mode: units.ModeSymlink}
-	}
-	layout, err := units.Read(t.Context(), tree)
-	require.NoError(t, err)
+	layout := read(t, module())
 
 	got, err := readLog(t, layout, inputLog("chdir /workspace/docs", "open readme.md", "chdir /workspace/b"))
 	require.NoError(t, err)
-	require.Equal(t, []string{"away", "b", "broken", "docs", "docs/readme.md", "docs/self", "link"}, got.Paths)
+	require.Equal(t, []string{units.SkeletonMark, "b", "docs", "docs/readme.md"}, got.Paths)
 
 	got, err = readLog(t, layout, inputLog("chdir /tmp"))
 	require.NoError(t, err)
-	require.Equal(t, []string{"away", "broken", "docs/self", "link"}, got.Paths, "a chdir out of the tree may have crossed one too")
+	require.Equal(t, []string{units.SkeletonMark}, got.Paths, "a chdir out of the tree may have crossed a link too")
 
 	got, err = readLog(t, layout, inputLog("open /workspace/docs/readme.md"))
 	require.NoError(t, err)
 	require.Equal(t, []string{"docs/readme.md"}, got.Paths)
+}
+
+// Go logs a chdir by os.Getwd, which answers $PWD when that names the directory (t.Chdir sets it),
+// through a link: the working directory is where the tree resolves it, so a ".." read climbs from
+// where the link led, as the kernel climbs.
+func TestAChdirLoggedThroughALinkWorksWhereItLeads(t *testing.T) {
+	t.Parallel()
+	files := module()
+	files["deep/x/keep"], files["deep/docs/readme.md"] = "", "deep\n"
+	tree := treeOf(files)
+	tree.files["link"] = file{content: "deep/x", mode: units.ModeSymlink}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+
+	got, err := readLog(t, layout, inputLog("chdir /workspace/link", "open ../docs/readme.md"))
+
+	require.NoError(t, err)
+	require.Equal(t, []string{units.SkeletonMark, "deep/docs/readme.md", "link"}, got.Paths)
+}
+
+// The skeleton keys every directory by its path and every link by its path and text, never a
+// file's content: a directory made a link, removed or added, a link retargeted, each changes the
+// key; a file's content does not.
+func TestTheSkeletonKeysDirectoriesAndLinksNotContents(t *testing.T) {
+	t.Parallel()
+	key := func(change func(files map[string]string, links map[string]string)) string {
+		files, links := module(), map[string]string{"link": "docs"}
+		files["x/keep"] = ""
+		change(files, links)
+		tree := treeOf(files)
+		for link, text := range links {
+			tree.files[link] = file{content: text, mode: units.ModeSymlink}
+		}
+		layout, err := units.Read(t.Context(), tree)
+		require.NoError(t, err)
+		part, err := layout.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{units.SkeletonMark}})
+		require.NoError(t, err)
+		return units.FullKey("static", part, nil)
+	}
+	base := key(func(map[string]string, map[string]string) {})
+	for name, change := range map[string]func(map[string]string, map[string]string){
+		"a directory made a link": func(files, links map[string]string) { delete(files, "x/keep"); links["x"] = "docs" },
+		"a directory removed":     func(files, _ map[string]string) { delete(files, "x/keep") },
+		"a directory added":       func(files, _ map[string]string) { files["y/keep"] = "" },
+		"a link retargeted":       func(_, links map[string]string) { links["link"] = "b" },
+	} {
+		require.NotEqual(t, base, key(change), name)
+	}
+	require.Equal(t, base, key(func(files, _ map[string]string) { files["docs/readme.md"] = "changed\n" }), "a file's content")
 }
 
 // The set of a chdir through a link keys the link: a tree whose link leads elsewhere has another
@@ -114,19 +157,22 @@ func TestALinkAChdirCrossedChangesTheKey(t *testing.T) {
 	require.NotEqual(t, key("deep/x", "/workspace/deep/docs"), key("other/x", "/workspace/deep/docs"), "chdir link/../docs")
 }
 
-// A tree of more links than one key follows leaves a unit that changes directory uncached (B121).
-func TestAChdirInATreeOfTooManyLinksLeavesTheUnitUncached(t *testing.T) {
+// A tree of more links than one key follows leaves a unit that changed directory uncached (B121);
+// one of exactly the bound is keyed.
+func TestASkeletonOfTooManyLinksLeavesTheUnitUncached(t *testing.T) {
 	t.Parallel()
-	tree := treeOf(module())
-	for index := range 10_001 {
-		tree.files[fmt.Sprintf("docs/link%05d", index)] = file{content: "readme.md", mode: units.ModeSymlink}
+	links := func(count int) error {
+		tree := treeOf(module())
+		for index := range count {
+			tree.files[fmt.Sprintf("docs/link%05d", index)] = file{content: "missing", mode: units.ModeSymlink}
+		}
+		layout, err := units.Read(t.Context(), tree)
+		require.NoError(t, err)
+		_, err = layout.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{units.SkeletonMark}})
+		return err
 	}
-	layout, err := units.Read(t.Context(), tree)
-	require.NoError(t, err)
-
-	_, err = readLog(t, layout, inputLog("chdir /tmp"))
-
-	require.ErrorIs(t, err, units.ErrTooManyLinks)
+	require.NoError(t, links(10_000))
+	require.ErrorIs(t, links(10_001), units.ErrTooManyLinks)
 }
 
 // A relative read behind a working directory outside the tree that climbs back into /workspace
@@ -141,7 +187,7 @@ func TestAReadClimbsBackIntoTheTree(t *testing.T) {
 	))
 
 	require.NoError(t, err)
-	require.Equal(t, []string{"b", "docs/readme.md", "missing"}, got.Paths)
+	require.Equal(t, []string{units.SkeletonMark, "b", "docs/readme.md", "missing"}, got.Paths)
 }
 
 // A read the log cannot place leaves its unit uncached: a ".." outside the tree over a directory
@@ -211,19 +257,28 @@ func TestABrokenOrOverlongInputLogIsRefused(t *testing.T) {
 	require.ErrorIs(t, err, units.ErrInputsOverBound)
 }
 
-// realInputLog runs a real test binary with -test.testlogfile and answers its log with the
-// scratch directory standing for /workspace, so the format is Go's own, not this test's idea of it,
-// and the directory outside the tree its link out leads to.
+// realInputLog runs the probe's real test binary with -test.testlogfile and answers its log with
+// the scratch directory standing for /workspace, so the format is Go's own, not this test's idea
+// of it, and the directory outside the tree its link out leads to.
 func realInputLog(tb testing.TB) (string, string) {
 	tb.Helper()
-	workspace, away := tb.TempDir(), tb.TempDir()
+	away := tb.TempDir()
 	require.NoError(tb, os.WriteFile(filepath.Join(away, "data.txt"), []byte("data\n"), 0o600))
-	for name, content := range probeTree() {
+	return runProbe(tb, probeTree(), map[string]string{"link": "deep/x", "out": away}), away
+}
+
+// runProbe writes files and links into a scratch workspace, runs package a's tests as a real test
+// binary with -test.testlogfile in a, and answers the log with /workspace for the scratch directory.
+func runProbe(tb testing.TB, files, links map[string]string) string {
+	tb.Helper()
+	workspace := tb.TempDir()
+	for name, content := range files {
 		require.NoError(tb, os.MkdirAll(filepath.Dir(filepath.Join(workspace, name)), 0o700))
 		require.NoError(tb, os.WriteFile(filepath.Join(workspace, name), []byte(content), 0o600))
 	}
-	require.NoError(tb, os.Symlink("deep/x", filepath.Join(workspace, "link")))
-	require.NoError(tb, os.Symlink(away, filepath.Join(workspace, "out")))
+	for link, text := range links {
+		require.NoError(tb, os.Symlink(text, filepath.Join(workspace, link)))
+	}
 	binary := filepath.Join(tb.TempDir(), "a.test")
 	build := exec.CommandContext(tb.Context(), "go", "test", "-c", "-o", binary, "./a")
 	build.Dir = workspace
@@ -240,8 +295,57 @@ func realInputLog(tb testing.TB) (string, string) {
 	// the scratch directory as the kernel names it (macOS's /var is /private/var)
 	real, err := filepath.EvalSymlinks(workspace)
 	require.NoError(tb, err)
-	return strings.ReplaceAll(strings.ReplaceAll(string(log), real, "/workspace"), workspace, "/workspace"), away
+	return strings.ReplaceAll(strings.ReplaceAll(string(log), real, "/workspace"), workspace, "/workspace")
 }
+
+// A chdir climbing back from a directory ("../x/../docs") lands elsewhere once x is a link, and
+// fails once x is gone, though Go logs the same directory: the skeleton the set is marked for
+// keys both changes (review of #186, both forms run with a real binary).
+func TestAChdirsWayChangesTheKey(t *testing.T) {
+	t.Parallel()
+	files := map[string]string{
+		"go.mod": "module example.com/m\n\ngo 1.24\n", "a/a_test.go": climbingProbe, "x/keep": "", "docs/readme.md": "one\n",
+		"deep/x/keep": "", "deep/docs/readme.md": "two\n",
+	}
+	log := runProbe(t, files, nil)
+	require.Contains(t, log, "chdir /workspace/docs\n", "Go logs the directory reached")
+	key := func(change func(tree *fakeTree)) string {
+		tree := treeOf(files)
+		change(tree)
+		layout, err := units.Read(t.Context(), tree)
+		require.NoError(t, err)
+		set, err := layout.ReadInputLog(t.Context(), strings.NewReader(log), []string{"a"}, "a")
+		require.NoError(t, err)
+		part, err := layout.TreePart(t.Context(), []string{"a"}, units.Inputs{Extra: set.Paths})
+		require.NoError(t, err)
+		return units.FullKey("static", part, nil)
+	}
+	ran := key(func(*fakeTree) {})
+	linked := key(func(tree *fakeTree) {
+		delete(tree.files, "x/keep")
+		tree.files["x"] = file{content: "deep/x", mode: units.ModeSymlink}
+	})
+	removed := key(func(tree *fakeTree) { delete(tree.files, "x/keep") })
+	require.NotEqual(t, ran, linked, "x made a link: the chdir lands in deep/docs")
+	require.NotEqual(t, ran, removed, "x removed: the chdir fails")
+	require.NotEqual(t, linked, removed)
+}
+
+// climbingProbe changes directory through x and back, and reads there.
+const climbingProbe = `package a
+
+import (
+	"os"
+	"testing"
+)
+
+func TestClimb(t *testing.T) {
+	if err := os.Chdir("../x/../docs"); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = os.ReadFile("readme.md")
+}
+`
 
 // probeTree is the probe's module: its test, files outside its package, a golden file and the
 // directories a link crossed and climbed from leads between; the link to deep/x comes beside it.
@@ -298,7 +402,7 @@ func TestARealTestBinarysInputLogIsRead(t *testing.T) {
 	got, err := probe.ReadInputLog(t.Context(), strings.NewReader(log), []string{"a"}, "a")
 	require.NoError(t, err, log)
 	require.NotContains(t, log, "link", "Go logs where the chdir led, not the link")
-	require.Equal(t, []string{"a/absent", "deep/docs", "deep/docs/readme.md", "docs/readme.md", "go.mod", "link", "out"}, got.Paths, log)
+	require.Equal(t, []string{units.SkeletonMark, "a/absent", "deep/docs", "deep/docs/readme.md", "docs/readme.md", "go.mod"}, got.Paths, log)
 	require.Contains(t, got.Environment, "PROBE_SETTING", log)
 
 	// the link out retargeted: the stored set keys it, so the unit is looked up under another key
@@ -342,7 +446,7 @@ func FuzzReadInputLog(f *testing.F) {
 		require.Len(t, slices.Compact(slices.Clone(got.Paths)), len(got.Paths))
 		require.Len(t, slices.Compact(slices.Clone(got.Environment)), len(got.Environment))
 		for _, treePath := range got.Paths {
-			require.False(t, strings.HasPrefix(treePath, "/"), treePath)
+			require.False(t, strings.HasPrefix(treePath, "/") && treePath != units.SkeletonMark, treePath)
 			require.False(t, layout.InClosure(closure.Directories, treePath), treePath)
 		}
 		require.NotContains(t, got.Environment, "BUILDER_REDIS_URL")

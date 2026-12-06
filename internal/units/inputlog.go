@@ -53,11 +53,11 @@ type InputLog struct {
 // ReadInputLog reads a unit's input log, the binary's `-test.testlogfile` (B121): `getenv`, `open`,
 // `stat` and `chdir` lines after the framework's header. A relative path is read behind the working
 // directory, which starts at the unit's directory (the tree path its job runs in, B130's B87) and
-// follows each `chdir`, out of the tree and back; a chdir also reads every link of the tree
-// (inputReading.chdir). A path outside /workspace is keyed by the image
-// digest and left out. A read of the closure's
-// own entries (Layout.InClosure) is keyed by the closure already; every other read of the tree is
-// in the set, a directory's and an absent path's too, so its listing or its absence is keyed.
+// follows each `chdir`, out of the tree and back; a chdir also marks the set for the tree's
+// skeleton (inputReading.chdir). A path outside /workspace is keyed by the image digest and left
+// out. A read of the closure's own entries (Layout.InClosure) is keyed by the closure already;
+// every other read of the tree is in the set, a directory's and an absent path's too, so its
+// listing or its absence is keyed.
 func (l *Layout) ReadInputLog(ctx context.Context, log io.Reader, closure []string, directory string) (InputLog, error) {
 	content, err := io.ReadAll(io.LimitReader(log, MaximumInputLogBytes+1))
 	if err != nil {
@@ -107,13 +107,11 @@ type inputReading struct {
 	layout  *Layout
 	closure []string
 	// working is the working directory: a tree path while inTree, else the absolute path of a
-	// directory outside the tree, as Go logs it (physical, no link and no "..").
+	// directory outside the tree, as Go logs it (physical, or $PWD: see chdir).
 	working     string
 	inTree      bool
 	paths       map[string]bool
 	environment map[string]bool
-	// linksRead says the first chdir read every link of the tree.
-	linksRead bool
 }
 
 // line takes one line of the log; the framework never writes an empty one or an empty name.
@@ -160,9 +158,10 @@ func (r *inputReading) treePath(logged string) (string, bool, error) {
 	return TreePath(placed, "") // place refused a process's links already
 }
 
-// place answers logged behind base, an absolute directory the log reached physically (Go logs a
-// chdir's directory, which holds no link), as an absolute path. A ".." climbs one directory where
-// that is certain: over a component of base, over /workspace itself (the mount point, never a
+// place answers logged behind base, an absolute directory the log reached (Go logs a chdir's
+// directory physically, or by a $PWD through a link outside the tree, B121's outside-link limit;
+// one in the tree is resolved), as an absolute path. A ".." climbs one directory where that is
+// certain: over a component of base, over /workspace itself (the mount point, never a
 // link) to the root, at the root it stays. A ".." inside the tree over a component of logged stays
 // as logged, for the resolver, which knows the tree's links; one that would climb out of the tree
 // that way, or one outside the tree over a component of logged (either may be a link of the tree
@@ -234,21 +233,14 @@ func (r *inputReading) read(treePath string) {
 
 // chdir moves the working directory to the directory a chdir reached, which is itself a read: into
 // the tree, to where the tree resolves it (the path as logged when the tree holds no such
-// directory, one the test made); outside it, to the logged path. Go logs the reached directory,
-// never the path given, and the links a chdir crossed may lead anywhere before a ".." climbs back,
-// in or out of the tree: the first chdir reads every link of the tree (B121), which keys more than
-// the test may have crossed, never less.
+// directory, one the test made); outside it, to the logged path. Go logs the reached directory as
+// os.Getwd answers it: physical, or $PWD when that names the directory (t.Chdir sets it), through
+// whatever link; resolving it in the tree places a relative read where the kernel does, while a
+// PWD through a link outside the tree is B121's outside-link limit. The way there is not logged and
+// depends on which names are directories and which links (a ".." climbs back from where a link
+// led), so a chdir marks the set for the tree's skeleton (SkeletonMark).
 func (r *inputReading) chdir(ctx context.Context, logged string) error {
-	if !r.linksRead {
-		links, err := r.layout.symbolicLinks()
-		if err != nil {
-			return err
-		}
-		for _, link := range links {
-			r.read(link)
-		}
-		r.linksRead = true
-	}
+	r.paths[SkeletonMark] = true
 	treePath, inside, err := r.treePath(logged)
 	if err != nil {
 		return err
@@ -268,26 +260,4 @@ func (r *inputReading) chdir(ctx context.Context, logged string) error {
 	}
 	r.working, r.inTree = resolved, true
 	return nil
-}
-
-// symbolicLinks answers every symbolic link of the tree by its path, under the layout's lock, once
-// per log at its first chdir; it resolves none: TreePart resolves each link it keys, reading a
-// link's text once per layout. ErrTooManyLinks when the tree holds more than
-// maximumLinksFollowed, so the unit is not cached.
-func (l *Layout) symbolicLinks() ([]string, error) {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	var links []string
-	for index := range l.dirs {
-		for name, found := range l.dirs[index].children {
-			if found.mode != ModeSymlink {
-				continue
-			}
-			if len(links) == maximumLinksFollowed {
-				return nil, ErrTooManyLinks
-			}
-			links = append(links, join(l.pathOf(int32(index)), name))
-		}
-	}
-	return links, nil
 }
