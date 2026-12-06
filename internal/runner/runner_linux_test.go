@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -170,6 +172,25 @@ type testAgent struct {
 	t       *testing.T
 	process *exec.Cmd
 	exited  chan error
+	stderr  *lockedBuffer // the runner's own standard error, also passed on to the test binary's
+}
+
+// lockedBuffer is a buffer the runner's process writes and the test reads.
+type lockedBuffer struct {
+	mutex  sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(data []byte) (int, error) {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	return b.buffer.Write(data)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	return b.buffer.String()
 }
 
 type runnerSettings struct {
@@ -190,7 +211,8 @@ func startRunner(t *testing.T, settings runnerSettings) *testAgent {
 	process.Dir = directory
 	// GORACE: a binary built with -race sleeps 1 s before it exits unless told otherwise
 	process.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", variableSocket+"="+socket, variableDrain+"="+strconv.Itoa(int(settings.drain/time.Millisecond)), variableSpare+"="+settings.spared, variableWrite+"="+strconv.Itoa(int(settings.write/time.Millisecond)))
-	process.Stderr = os.Stderr
+	stderr := &lockedBuffer{}
+	process.Stderr = io.MultiWriter(os.Stderr, stderr) // the parallel tests' runners share os.Stderr: each keeps its own too
 	if settings.inherited != nil {
 		process.ExtraFiles = []*os.File{settings.inherited}
 	}
@@ -204,7 +226,7 @@ func startRunner(t *testing.T, settings runnerSettings) *testAgent {
 	})
 	hello := peer.Accept()
 	require.Equal(t, process.Process.Pid, hello.PID)
-	return &testAgent{Agent: peer, t: t, process: process, exited: exited}
+	return &testAgent{Agent: peer, t: t, process: process, exited: exited, stderr: stderr}
 }
 
 // waitForExit is the runner's own exit status, after the release or the connection's end.
@@ -599,10 +621,10 @@ func TestAStalledAgentIsALostConnection(t *testing.T) {
 		started := runnertest.Expect[protocol.Started](agent.Agent) // the agent reads nothing after it
 		begun := time.Now()
 		require.Equal(t, 1, agent.waitForExit(), testCase.script)
-		// Within its bounds (write and drain, 300 ms each), not the stall's: a runner that waited for
-		// the agent would never end, which waitForExit's 20 s catches. On a loaded sandbox with -race
-		// the end takes seconds (6.1 s seen), so the margin is wide; it still tells a bounded end from
-		// one that waits.
+		// The end is the write bound's: the stalled agent's connection ended in a write's timeout, not
+		// in anything the runner read. TestTheWriteBoundIsEachWritesDeadline proves the bound itself;
+		// the 15 s only says the runner ends at all on a loaded sandbox with -race (6.1 s seen).
+		require.Regexp(t, `the agent's connection ended: write .*i/o timeout`, agent.stderr.String(), testCase.script)
 		require.Less(t, time.Since(begun), 15*time.Second, testCase.script)
 		writer := testCase.writer(agent, started)
 		require.Eventually(t, func() bool { return hasEnded(writer) }, 10*time.Second, 10*time.Millisecond, testCase.script)
