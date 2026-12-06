@@ -41,6 +41,11 @@ const (
 	maximumResultBytes = 1 << 20
 )
 
+// maximumEmptyReads is how many reads in a row may give neither a byte nor an error before the
+// stream counts as stuck, as bufio counts them: a reader that answers (0, nil) for good never
+// spins the parser.
+const maximumEmptyReads = 100
+
 // resultSize is a kept result's bytes beside its name's.
 var resultSize = int(unsafe.Sizeof(TestResult{}))
 
@@ -144,44 +149,57 @@ type frameworkLines struct {
 	afterBare   bool   // a framework line after the bare PASS or FAIL
 	cut         string // the bound passed that leaves the evidence incomplete, "" when none
 	line        []byte // the framework line being read
+	framing     bool   // within a framework line
+	escaped     bool   // the output so far ends in an odd run of escapes
 }
 
-// read scans the stream in chunks: an unescaped marker starts a framework line, a newline ends it;
-// everything else is a test's output and is not kept. It jumps to the next marker or newline rather
-// than looking at each byte, and tells an escaped marker by the escapes right before it.
+// read scans the stream in chunks, and fails on a stream that gives neither bytes nor an error
+// maximumEmptyReads times in a row.
 func (f *frameworkLines) read(stream io.Reader) error {
 	chunk := make([]byte, 32<<10)
-	framing, escaped := false, false // escaped: the output so far ends in an odd run of escapes
+	empty := 0 // the reads in a row that gave neither bytes nor an error
 	for {
 		count, err := stream.Read(chunk)
-		for rest := chunk[:count]; len(rest) > 0; {
-			if framing {
-				end := bytes.IndexByte(rest, '\n')
-				if end < 0 {
-					f.extend(rest)
-					break
-				}
-				f.extend(rest[:end])
-				f.take(f.line)
-				framing, f.line, rest = false, f.line[:0], rest[end+1:]
-				continue
-			}
-			next := bytes.IndexByte(rest, marker)
-			if next < 0 {
-				escaped = escapedAfter(escaped, rest)
-				break
-			}
-			framing, escaped, rest = !escapedAfter(escaped, rest[:next]), false, rest[next+1:]
+		if count > 0 || err != nil {
+			empty = 0
+		} else if empty++; empty == maximumEmptyReads {
+			return fmt.Errorf("units: read a unit's output: %w", io.ErrNoProgress)
 		}
+		f.scan(chunk[:count])
 		switch {
 		case errors.Is(err, io.EOF):
-			if framing {
+			if f.framing {
 				f.take(f.line) // the stream's last line, without its newline
 			}
 			return nil
 		case err != nil:
 			return fmt.Errorf("units: read a unit's output: %w", err)
 		}
+	}
+}
+
+// scan takes one chunk: an unescaped marker starts a framework line, a newline ends it; everything
+// else is a test's output and is not kept. It jumps to the next marker or newline rather than
+// looking at each byte, and tells an escaped marker by the escapes right before it.
+func (f *frameworkLines) scan(rest []byte) {
+	for len(rest) > 0 {
+		if f.framing {
+			end := bytes.IndexByte(rest, '\n')
+			if end < 0 {
+				f.extend(rest)
+				return
+			}
+			f.extend(rest[:end])
+			f.take(f.line)
+			f.framing, f.line, rest = false, f.line[:0], rest[end+1:]
+			continue
+		}
+		next := bytes.IndexByte(rest, marker)
+		if next < 0 {
+			f.escaped = escapedAfter(f.escaped, rest)
+			return
+		}
+		f.framing, f.escaped, rest = !escapedAfter(f.escaped, rest[:next]), false, rest[next+1:]
 	}
 }
 

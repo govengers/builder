@@ -210,6 +210,37 @@ func TestTheEvidenceHoldsBoundedMemory(t *testing.T) {
 	require.Less(t, highest, uint64(16<<20), "300 000 tests: the peak")
 }
 
+// A reader that answers neither a byte nor an error, again and again, ends the read with
+// io.ErrNoProgress: it never spins. A few such answers between bytes are no error.
+func TestAStuckReaderEndsTheRead(t *testing.T) {
+	t.Parallel()
+	_, err := units.ReadEvidence(stuck{}, 0)
+	require.ErrorIs(t, err, io.ErrNoProgress)
+
+	evidence, err := units.ReadEvidence(&stalling{stream: strings.NewReader("\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n")}, 0)
+	require.NoError(t, err)
+	require.True(t, evidence.Complete, evidence.Reason)
+}
+
+// stuck reads nothing, and no error, for good.
+type stuck struct{}
+
+func (stuck) Read([]byte) (int, error) { return 0, nil }
+
+// stalling answers (0, nil) 99 times before each byte of its stream.
+type stalling struct {
+	stream io.Reader
+	empty  int
+}
+
+func (s *stalling) Read(buffer []byte) (int, error) {
+	if s.empty++; s.empty < 100 {
+		return 0, nil
+	}
+	s.empty = 0
+	return s.stream.Read(buffer[:1])
+}
+
 // A name cut at its bound stays valid UTF-8: a character the cut splits is dropped whole.
 func TestATruncatedNameIsValidUTF8(t *testing.T) {
 	t.Parallel()
