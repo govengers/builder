@@ -80,13 +80,12 @@ func TestTheCommandStartsThroughTheDescriptor(t *testing.T) {
 	}
 	workspace, outside := t.TempDir(), t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "d"), 0o750))
-	directory, err := openJobDirectory(workspace, "d")
-	require.NoError(t, err)
-	defer func() { _ = directory.Close() }()
-	require.NoError(t, os.Rename(filepath.Join(workspace, "d"), filepath.Join(workspace, "d.aside")))
-	require.NoError(t, os.Symlink(outside, filepath.Join(workspace, "d")))
 	loop := &eventLoop{runner: &Runner{options: Options{Directory: workspace, Environment: []string{"PATH=/usr/bin:/bin"}}}}
-	command, err := loop.startIn(directory, protocol.Job{Command: []string{"pwd", "-P"}, Directory: "d"})
+	loop.opened = func() { // the swap lands between the loop's open and its start
+		require.NoError(t, os.Rename(filepath.Join(workspace, "d"), filepath.Join(workspace, "d.aside")))
+		require.NoError(t, os.Symlink(outside, filepath.Join(workspace, "d")))
+	}
+	command, err := loop.start(protocol.Job{Command: []string{"pwd", "-P"}, Directory: "d"})
 	require.NoError(t, err)
 	output, err := io.ReadAll(command.output)
 	require.NoError(t, err)
@@ -123,7 +122,10 @@ func TestAFailedOpenIsSplitByItsCause(t *testing.T) {
 		require.ErrorIs(t, err, errDirectory, swapped.Error())
 		require.Contains(t, err.Error(), `"d" changed since its check`)
 	}
-	err := openError("d", unix.ENOSYS)
+	err := openError("d", unix.EACCES)
+	require.ErrorIs(t, err, errDirectory, "a mode changed since the check")
+	require.Contains(t, err.Error(), `"d" cannot be read`)
+	err = openError("d", unix.ENOSYS)
 	require.NotErrorIs(t, err, errDirectory)
 	require.Contains(t, err.Error(), "the kernel has no openat2")
 	err = openError("d", unix.EPERM)

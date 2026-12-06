@@ -22,6 +22,7 @@ type eventLoop struct {
 	frames      <-chan received
 	children    <-chan os.Signal
 	pumpedEarly *pumpResult // the pump's result when it ended before the command
+	opened      func()      // a test's hook between the directory's open and the start; nil otherwise
 }
 
 // errReleased ends the loop early because the agent released the runner: not a failure.
@@ -282,6 +283,9 @@ func (l *eventLoop) start(job protocol.Job) (*command, error) {
 		return nil, err
 	}
 	defer func() { _ = directory.Close() }() // the command's chdir is done once startIn returns
+	if l.opened != nil {
+		l.opened()
+	}
 	return l.startIn(directory, job)
 }
 
