@@ -131,12 +131,24 @@ export interface ProjectItem {
 export interface Recipe {
   name: string
   command: string[] | null
+  units?: RecipeUnits
   timeoutSeconds: number
   kind: RecipeKind
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeKind */
 export type RecipeKind = 'check' | 'full'
+
+/** github.com/govengers/builder/pkg/api.RecipeUnits */
+export interface RecipeUnits {
+  kind: UnitKind
+  packages: string[] | null
+  tags?: string[]
+  flags?: UnitFlag[]
+  timeoutSeconds?: number
+  inputs?: Record<string, string[] | null>
+  uncached?: string[]
+}
 
 /** github.com/govengers/builder/pkg/api.RequestRunRequest */
 export interface RequestRunRequest {
@@ -184,6 +196,7 @@ export interface RunItem {
   project: string
   recipe: string
   command: string[] | null
+  units?: RecipeUnits
   timeoutSeconds: number
   kind: RecipeKind
   image: string
@@ -242,7 +255,7 @@ export interface RunStages {
 export type RunState = 'waiting' | 'queued' | 'running' | 'finished' | 'cancelled'
 
 /** github.com/govengers/builder/pkg/api.Stage */
-export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'assign' | 'deliver' | 'report' | 'record' | 'verdict'
+export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'assign' | 'deliver' | 'fetch' | 'claim' | 'fixtures' | 'apply' | 'handoff' | 'collect' | 'report' | 'record' | 'verdict'
 
 /** github.com/govengers/builder/pkg/api.StageDuration */
 export interface StageDuration {
@@ -256,6 +269,12 @@ export interface StageTotal {
   milliseconds: number
   runs: number
 }
+
+/** github.com/govengers/builder/pkg/api.UnitFlag */
+export type UnitFlag = '-race' | '-shuffle=on' | '-short'
+
+/** github.com/govengers/builder/pkg/api.UnitKind */
+export type UnitKind = 'go'
 
 /** github.com/govengers/builder/pkg/api.UpdateProjectRequest */
 export interface UpdateProjectRequest {

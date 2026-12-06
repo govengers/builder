@@ -17,6 +17,7 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/model"
@@ -61,18 +62,26 @@ const (
 // runner's acknowledgement of exec (`started.at`) when it comes; it runs in the execution's
 // supervision and must return at once.
 type Assignment struct {
-	Run         uuid.UUID
-	Fence       int64
-	Project     uuid.UUID
-	Sandbox     uuid.UUID
-	Commit      string
-	Tree        string
-	Image       string
-	Command     []string
-	Timeout     time.Duration
+	Run     uuid.UUID
+	Fence   int64
+	Project uuid.UUID
+	Sandbox uuid.UUID
+	Commit  string
+	Tree    string
+	Image   string
+	Command []string
+	Timeout time.Duration
+	// Environment is added to the sandbox's fixed one for the job alone, in its job frame (B87): a
+	// unit run's frozen Go environment (B120) never reaches the container's.
 	Environment []string
-	Limits      Limits
-	Started     func(at time.Time)
+	// Directory is where the job runs, a clean path relative to /workspace, empty for /workspace;
+	// the runner refuses any other (B130).
+	Directory string
+	Limits    Limits
+	Started   func(at time.Time)
+	// PrepareBy, if set, bounds the sandbox's preparation (B85: the agent's budget before the
+	// command, which its fetch shares, B92); a preparation past it is errored.
+	PrepareBy time.Time
 }
 
 // Limits are a sandbox's limits (B90).
@@ -98,12 +107,18 @@ type Options struct {
 	Logs          *runlog.Logs
 	Checkout      Checkout
 	Labels        map[string]string
+	// Registerer and Namespace, optional together, take the executor's metrics.
+	Registerer prometheus.Registerer
+	Namespace  string
 	// Shutdown ends with the agent's shutdown: a release's removals run on it, detached from the
 	// caller's cancel (B86). Required, so production cannot forget the bound; a test that wants no
 	// bound passes context.Background() explicitly.
 	Shutdown context.Context //nolint:containedctx // the host's lifetime, the one bound of every removal
 	// Emitter, optional, says each failed kill of a stopped execution on a wide event.
 	Emitter wideevent.Emitter
+	// Logged, optional, learns each execution's log: opened (fresh at the run's path) and then ended
+	// with the length its outcome names; the log relay copies a pair's log by it (B89).
+	Logged LogEvents
 
 	// startTimeout and releaseBackoff are startTimeout's and releaseBackoff's values; the tests
 	// shorten them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
@@ -116,6 +131,7 @@ type Options struct {
 // Executor executes assignments in cold sandboxes (B86 to B90).
 type Executor struct {
 	options Options
+	metrics *metrics
 
 	mutex   sync.Mutex
 	writers map[uuid.UUID]logFile // by run: the logs being written
@@ -135,7 +151,20 @@ func New(options Options) (*Executor, error) {
 	}
 	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
 	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)
-	return &Executor{options: options, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{}}, nil
+	metrics, err := newMetrics(options.Registerer, options.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	return &Executor{options: options, metrics: metrics, writers: map[uuid.UUID]logFile{}, boxes: map[string]*sandbox{}, held: map[string]bool{}}, nil
+}
+
+// LogEvents are a pair's log as the executor writes it, for the log relay (B89): Opened once its
+// fresh log is open at the run's path, Ended once it is closed with the length the outcome names
+// (only a durable prefix, 0 when the durable close failed). Every execution ends with Ended, also
+// one whose log could not be opened (then without Opened, at 0). Both must return at once.
+type LogEvents interface {
+	Opened(run uuid.UUID, fence int64)
+	Ended(run uuid.UUID, fence int64, size int64)
 }
 
 // logFile is a run's log as the executor writes it: runlog's Writer.
@@ -230,7 +259,7 @@ func (e *Executor) Resync(ctx context.Context) {
 // safeguard only, a sandbox is held from the start of its prepare, before it creates anything,
 // and the held set is read after the listings. Each leftover sandbox
 // goes in the release's order, its container, then its network, then its directory, and a step
-// that fails keeps the ones after it for the next call.
+// that fails keeps the ones after it for the next call. Orphaned logs go with RemoveOrphanLogs.
 func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	containers, err := e.options.Runtime.ListOwnContainers(ctx)
 	if err != nil {
@@ -269,6 +298,38 @@ func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	var errs []error
 	for _, left := range leftovers {
 		errs = append(errs, e.removeLeftover(ctx, left))
+	}
+	return errors.Join(errs...)
+}
+
+// RemoveOrphanLogs removes every run's log that no kept outcome names, no execution writes and
+// held does not keep (the runs the agent's state machine holds a pair of): an agent that ended
+// between a pair's end and its relay's removal left it, and no hook names it again. The agent
+// calls it at its start with the leftovers, before it offers a slot (B86, B89). A run's release
+// file stays (B84).
+func (e *Executor) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
+	root := filepath.Join(e.options.DataDirectory, "agent", "runs")
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("list the runs' directories: %w", err)
+	}
+	var errs []error
+	for _, entry := range entries {
+		run, parseErr := uuid.Parse(entry.Name())
+		if !entry.IsDir() || parseErr != nil {
+			continue
+		}
+		e.mutex.Lock()
+		_, writing := e.writers[run]
+		e.mutex.Unlock()
+		directory := filepath.Join(root, entry.Name())
+		if _, err := os.Stat(filepath.Join(directory, outcomeFile)); writing || held(run) || !errors.Is(err, os.ErrNotExist) {
+			continue // executing, held by the state machine, or its outcome names it (or cannot be read: kept)
+		}
+		errs = append(errs, removeDurably(directory, "log"))
 	}
 	return errors.Join(errs...)
 }
@@ -332,15 +393,22 @@ func (r Result) Release(ctx context.Context) error {
 // sent, the evidence of its end read. A sandbox that could not be prepared is `errored`. The
 // caller saves the outcome, sends `finished`, then calls Result.Release.
 func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
-	writer, err := e.options.openLog(assignment.Run)
+	e.metrics.executing.Inc()
+	defer e.metrics.executing.Dec()
+	writer, err := e.freshLog(assignment)
 	if err != nil {
+		if e.options.Logged != nil {
+			e.options.Logged.Ended(assignment.Run, assignment.Fence, 0) // the pair's last word of its log
+		}
 		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
 	}
-	e.mutex.Lock()
-	e.writers[assignment.Run] = writer
-	e.mutex.Unlock()
 	result := Result{}
-	box, err := e.prepare(ctx, assignment, &result.Stages)
+	preparing, endPreparation := ctx, context.CancelFunc(func() {})
+	if !assignment.PrepareBy.IsZero() {
+		preparing, endPreparation = context.WithDeadline(ctx, assignment.PrepareBy)
+	}
+	box, err := e.prepare(preparing, assignment, &result.Stages)
+	endPreparation()
 	if box != nil {
 		result.Digest = box.image
 		result.release = func(ctx context.Context) error { return e.release(ctx, box) }
@@ -355,6 +423,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 		}
 		collected := time.Now()
 		result.Outcome = Verdict(evidence)
+		e.metrics.observe(evidence)
 		if follow != nil {
 			result.Stages.Handoff = between(box.claimed, follow.startedAt)
 			result.Stages.Command = between(follow.startedAt, follow.exitedAt)
@@ -362,10 +431,51 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 			logErr = follow.logErr
 		}
 	}
-	// The cut line and the last mebibyte go in now (B71), and the log is synced with its path
-	// before the caller keeps the outcome that names its length: the log is the original, and an
-	// outcome only ever names a durable prefix of it (B89). Nothing is synced along the way, so a
-	// close or a sync that fails leaves 0 durable.
+	var closeErr error
+	result.LogBytes, closeErr = e.closeLog(assignment, writer)
+	if logErr = errors.Join(logErr, closeErr); logErr != nil && result.Outcome.Verdict != model.VerdictErrored {
+		result.Outcome = errored("the run's log could not be written: " + logErr.Error())
+	}
+	return result
+}
+
+// freshLog opens the pair's log fresh at the run's path and tells Logged. Each execution's log
+// starts empty: a crash, or a leader's settled whose tail the relay still copied, can leave an
+// earlier pair's log of the run, and runlog appends to what it finds (B89). The run counts as
+// written from before the removal, so no orphan sweep takes the log being opened.
+func (e *Executor) freshLog(assignment Assignment) (logFile, error) {
+	e.mutex.Lock()
+	e.writers[assignment.Run] = nil
+	e.mutex.Unlock()
+	forget := func() {
+		e.mutex.Lock()
+		delete(e.writers, assignment.Run)
+		e.mutex.Unlock()
+	}
+	if err := os.Remove(e.options.Logs.Path(assignment.Run)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		forget()
+		return nil, err
+	}
+	writer, err := e.options.openLog(assignment.Run)
+	if err != nil {
+		forget()
+		return nil, err
+	}
+	e.mutex.Lock()
+	e.writers[assignment.Run] = writer
+	e.mutex.Unlock()
+	if e.options.Logged != nil {
+		e.options.Logged.Opened(assignment.Run, assignment.Fence)
+	}
+	return writer, nil
+}
+
+// closeLog closes the pair's log durably and answers the length its outcome names. The cut line
+// and the last mebibyte go in now (B71), and the log is synced with its path before the caller
+// keeps the outcome that names its length: the log is the original, and an outcome only ever names
+// a durable prefix of it (B89). Nothing is synced along the way, so a close or a sync that fails
+// leaves 0 durable. Logged learns the end.
+func (e *Executor) closeLog(assignment Assignment, writer logFile) (int64, error) {
 	closeErr := writer.CloseDurably()
 	if closeErr == nil {
 		closeErr = syncUp(e.options.Logs.Directory(assignment.Run))
@@ -373,13 +483,14 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	e.mutex.Lock()
 	delete(e.writers, assignment.Run)
 	e.mutex.Unlock()
+	var size int64
 	if closeErr == nil {
-		result.LogBytes = writer.Size()
+		size = writer.Size()
 	}
-	if logErr = errors.Join(logErr, closeErr); logErr != nil && result.Outcome.Verdict != model.VerdictErrored {
-		result.Outcome = errored("the run's log could not be written: " + logErr.Error())
+	if e.options.Logged != nil {
+		e.options.Logged.Ended(assignment.Run, assignment.Fence, size)
 	}
-	return result
+	return size, closeErr
 }
 
 // prepareFailed is the verdict of a sandbox that could not be prepared: a SummaryError's own
@@ -763,7 +874,7 @@ func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assig
 	if _, err := box.session.Accept(ctx, time.Now().Add(connectTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
-	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment}, time.Now().Add(sendTimeout)); err != nil {
+	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment, Directory: assignment.Directory}, time.Now().Add(sendTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
 	follow := &following{executor: e, box: box, assignment: assignment, writer: writer}
@@ -1023,6 +1134,7 @@ func (e *Executor) killConfirmed(box *sandbox) error {
 // slowPath kills the container, waits for its end and adds the runtime's word on memory (B88):
 // the counter read before the kill stays decisive above 0.
 func (e *Executor) slowPath(ctx context.Context, box *sandbox, evidence Evidence) Evidence {
+	evidence.SlowPath = true
 	_ = e.options.Runtime.KillContainer(ctx, box.container)
 	bound := time.NewTimer(endTimeout)
 	defer bound.Stop()

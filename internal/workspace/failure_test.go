@@ -56,7 +56,7 @@ func TestACatFileCutOffInABlobFailsThePreparation(t *testing.T) {
 	wrapper := filepath.Join(t.TempDir(), "git")
 	script := "#!/bin/sh\ncase \" $* \" in *\" cat-file \"*) git \"$@\" | head -c 200000; exit 0;; esac\nexec git \"$@\"\n"
 	require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
-	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Git: wrapper, MaximumEntries: testMaximumEntries})
+	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Git: wrapper, Bounds: testBounds()})
 	require.NoError(t, err)
 
 	done := make(chan error, 1)
@@ -87,7 +87,7 @@ func TestAPanicWhileWritingLeavesNoGitRunning(t *testing.T) {
 	}
 	commit := source.git("commit-tree", source.gitInput(listing.String(), "mktree"), "-m", "wide")
 	counting := &countingRunner{linger: "ls-tree"}
-	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: counting, MaximumEntries: testMaximumEntries})
+	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: counting, Bounds: testBounds()})
 	require.NoError(t, err)
 	workspace.PanicBeforeWriting(workspaces, "file-with-a-name-of-some-length-0001.txt")
 
@@ -109,7 +109,7 @@ func TestAPanicWhileGitRunsFailsThePreparation(t *testing.T) {
 			t.Parallel()
 			source := newSource(t, "sha1")
 			commit := source.commit(map[string]string{"a.txt": "a\n"}, "")
-			workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: panickingRunner{program: program}, MaximumEntries: testMaximumEntries})
+			workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: panickingRunner{program: program}, Bounds: testBounds()})
 			require.NoError(t, err)
 
 			done := make(chan error, 1)

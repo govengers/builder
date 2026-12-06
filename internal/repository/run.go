@@ -3,6 +3,7 @@ package repository
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -140,7 +141,7 @@ func (r *RunRepository) Create(ctx context.Context, projectName string, prepare 
 			}
 		}
 		id, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
-			ID: parameters.ID, ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command,
+			ID: parameters.ID, ProjectID: project.ID, Recipe: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe),
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 			CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
@@ -400,7 +401,7 @@ func (r *RunRepository) listPage(ctx context.Context, queries *sqlc.Queries, per
 func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey, maximumAge time.Duration) (*model.Run, error) {
 	row, err := sqlc.New(r.transactions.database(ctx)).NewestJudgedRun(ctx, sqlc.NewestJudgedRunParams{
 		ProjectID: key.Project, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest,
-		WorkspaceCommit: &key.WorkspaceCommit, ExecutionPolicy: &key.ExecutionPolicy, Command: key.Command, Kind: string(key.Kind),
+		WorkspaceCommit: &key.WorkspaceCommit, ExecutionPolicy: &key.ExecutionPolicy, Command: key.Command, Units: keyUnits(key), Kind: string(key.Kind),
 		TimeoutSeconds:    int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 		MaximumAgeSeconds: maximumAge.Seconds(),
 	})
@@ -447,7 +448,7 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 			ID: id, Summary: next.Summary, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest, WorkspaceCommit: &key.WorkspaceCommit,
 			ExecutionPolicy: &key.ExecutionPolicy, AnsweredFrom: next.AnsweredFrom, ServerVersion: optionalText(next.ServerVersion),
 			SavedSeconds: new(int32(*next.SavedSeconds)), //nolint:gosec // G115: model.Run.Answered bounds it to a day
-			ProjectID:    key.Project, Command: key.Command, Kind: string(key.Kind),
+			ProjectID:    key.Project, Command: key.Command, Units: keyUnits(key), Kind: string(key.Kind),
 			TimeoutSeconds:    int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			MaximumAgeSeconds: maximumAge.Seconds(),
 		})
@@ -502,7 +503,7 @@ func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
 		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
 		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
 		SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
-		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported,
+		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported, AgentStages: agentStagesOf(stages.Agent),
 		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
 		AgentID: run.AgentID, AgentSession: run.AgentSession, AssignmentFence: run.AssignmentFence, ExpectedFence: current.AssignmentFence,
@@ -517,6 +518,27 @@ func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
 		parameters.ExitCode = new(int32(*run.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
 	}
 	return parameters
+}
+
+// agentStagesOf is the column of an agent's stages (B99), none without them.
+func agentStagesOf(stages model.AgentStages) []byte {
+	if stages == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(stages)
+	if err != nil {
+		panic(fmt.Sprintf("repository: an agent's stages do not encode: %v", err)) // durations by name only
+	}
+	return encoded
+}
+
+// agentStagesFrom reads the column of an agent's stages; what does not parse reads as none.
+func agentStagesFrom(column []byte) model.AgentStages {
+	stages, err := model.ParseAgentStages(column)
+	if err != nil {
+		return nil // written by agentStagesOf only: never
+	}
+	return stages
 }
 
 // hydrateRuns reads a page's runs by id (postgresadapter.Hydrate).
@@ -543,7 +565,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	run := &model.Run{
 		ID: row.ID, ProjectID: row.ProjectID, Project: project, State: model.RunState(row.State), Image: row.Image,
 		Recipe: model.Recipe{
-			Name: row.Recipe, Command: row.Command, Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
+			Name: row.Recipe, Command: row.Command, Units: unitsOf(row.Units), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		},
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
@@ -556,7 +578,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 			ImageReady: row.ImageReadyAt, NetworkCreated: row.NetworkCreatedAt, ContainerCreated: row.ContainerCreatedAt,
 			SandboxCreated: row.SandboxCreatedAt,
 			CommandStarted: row.CommandStartedAt, CommandEnded: row.CommandEndedAt, SandboxRemoved: row.SandboxRemovedAt,
-			LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt,
+			LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt, Agent: agentStagesFrom(row.AgentStages),
 		},
 	}
 	if row.WorkspaceCommit != nil {
@@ -736,4 +758,13 @@ func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]
 		runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
 	}
 	return runs, nil
+}
+
+// keyUnits is the units declaration of an answer key as the lookup compares it: nil for a
+// command recipe, whose column is null (B130).
+func keyUnits(key model.AnswerKey) []byte {
+	if key.Units == "" {
+		return nil
+	}
+	return []byte(key.Units)
 }

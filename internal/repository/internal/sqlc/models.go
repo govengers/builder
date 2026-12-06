@@ -75,6 +75,7 @@ type Recipe struct {
 	Command        []string
 	TimeoutSeconds int32
 	Kind           string
+	Units          []byte
 }
 
 type Run struct {
@@ -134,6 +135,8 @@ type Run struct {
 	MaintenanceUntil   *time.Time
 	DeliveredAt        *time.Time
 	ReportedAt         *time.Time
+	Units              []byte
+	AgentStages        []byte
 }
 
 type RunFact struct {

@@ -19,3 +19,41 @@ POST /api/v1/runs added the new `report` enum value to the `run/stageDurations/i
 POST /api/v1/runs/{id}/cancel added the new `assign` enum value to the `stageDurations/items/stage` response property for the response status `200`
 POST /api/v1/runs/{id}/cancel added the new `deliver` enum value to the `stageDurations/items/stage` response property for the response status `200`
 POST /api/v1/runs/{id}/cancel added the new `report` enum value to the `stageDurations/items/stage` response property for the response status `200`
+# W8e (design B99): the Stage enum names the agent's own stages (fetch, claim, fixtures, apply, handoff, collect),
+# which the server records from an agent's finished; the generated clients of this repository are regenerated with it.
+GET /api/v1/agent-runs added the new `apply` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/agent-runs added the new `claim` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/agent-runs added the new `collect` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/agent-runs added the new `fetch` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/agent-runs added the new `fixtures` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/agent-runs added the new `handoff` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/insights added the new `apply` enum value to the `days/items/stages/items/stage` response property for the response status `200` (shared schema: `InsightsTotal`, also at `weeks/items/stages/items/stage`)
+GET /api/v1/insights added the new `claim` enum value to the `days/items/stages/items/stage` response property for the response status `200` (shared schema: `InsightsTotal`, also at `weeks/items/stages/items/stage`)
+GET /api/v1/insights added the new `collect` enum value to the `days/items/stages/items/stage` response property for the response status `200` (shared schema: `InsightsTotal`, also at `weeks/items/stages/items/stage`)
+GET /api/v1/insights added the new `fetch` enum value to the `days/items/stages/items/stage` response property for the response status `200` (shared schema: `InsightsTotal`, also at `weeks/items/stages/items/stage`)
+GET /api/v1/insights added the new `fixtures` enum value to the `days/items/stages/items/stage` response property for the response status `200` (shared schema: `InsightsTotal`, also at `weeks/items/stages/items/stage`)
+GET /api/v1/insights added the new `handoff` enum value to the `days/items/stages/items/stage` response property for the response status `200` (shared schema: `InsightsTotal`, also at `weeks/items/stages/items/stage`)
+GET /api/v1/runs added the new `apply` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs added the new `claim` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs added the new `collect` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs added the new `fetch` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs added the new `fixtures` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs added the new `handoff` enum value to the `items/items/stageDurations/items/stage` response property for the response status `200`
+POST /api/v1/runs added the new `apply` enum value to the `run/stageDurations/items/stage` response property for the response status `201`
+POST /api/v1/runs added the new `claim` enum value to the `run/stageDurations/items/stage` response property for the response status `201`
+POST /api/v1/runs added the new `collect` enum value to the `run/stageDurations/items/stage` response property for the response status `201`
+POST /api/v1/runs added the new `fetch` enum value to the `run/stageDurations/items/stage` response property for the response status `201`
+POST /api/v1/runs added the new `fixtures` enum value to the `run/stageDurations/items/stage` response property for the response status `201`
+POST /api/v1/runs added the new `handoff` enum value to the `run/stageDurations/items/stage` response property for the response status `201`
+GET /api/v1/runs/{id} added the new `apply` enum value to the `stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs/{id} added the new `claim` enum value to the `stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs/{id} added the new `collect` enum value to the `stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs/{id} added the new `fetch` enum value to the `stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs/{id} added the new `fixtures` enum value to the `stageDurations/items/stage` response property for the response status `200`
+GET /api/v1/runs/{id} added the new `handoff` enum value to the `stageDurations/items/stage` response property for the response status `200`
+POST /api/v1/runs/{id}/cancel added the new `apply` enum value to the `stageDurations/items/stage` response property for the response status `200`
+POST /api/v1/runs/{id}/cancel added the new `claim` enum value to the `stageDurations/items/stage` response property for the response status `200`
+POST /api/v1/runs/{id}/cancel added the new `collect` enum value to the `stageDurations/items/stage` response property for the response status `200`
+POST /api/v1/runs/{id}/cancel added the new `fetch` enum value to the `stageDurations/items/stage` response property for the response status `200`
+POST /api/v1/runs/{id}/cancel added the new `fixtures` enum value to the `stageDurations/items/stage` response property for the response status `200`
+POST /api/v1/runs/{id}/cancel added the new `handoff` enum value to the `stageDurations/items/stage` response property for the response status `200`

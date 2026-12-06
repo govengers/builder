@@ -1,6 +1,6 @@
 -- name: InsertRun :one
-INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, queued_at)
-VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh,
+INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, queued_at)
+VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh,
         CASE WHEN @state::text = 'queued' THEN now() END)
 RETURNING id;
 
@@ -41,7 +41,8 @@ UPDATE runs SET
     image_ready_at = @image_ready_at, network_created_at = @network_created_at, container_created_at = @container_created_at,
     sandbox_created_at = @sandbox_created_at,
     command_started_at = @command_started_at, command_ended_at = @command_ended_at, sandbox_removed_at = @sandbox_removed_at,
-    log_bytes = @log_bytes, delivered_at = @delivered_at, reported_at = @reported_at, server_version = @server_version,
+    log_bytes = @log_bytes, delivered_at = @delivered_at, reported_at = @reported_at, agent_stages = @agent_stages,
+    server_version = @server_version,
     answered_from = @answered_from, saved_seconds = @saved_seconds,
     workspace_commit = @workspace_commit, execution_policy = @execution_policy,
     agent_id = @agent_id, agent_session = @agent_session, assignment_fence = @assignment_fence,
@@ -153,7 +154,8 @@ FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.project_id = @project_id AND runs.tree_hash = @tree_hash AND runs.image_digest = @image_digest
   AND runs.workspace_commit = @workspace_commit AND runs.execution_policy = @execution_policy
   AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
-  AND runs.command = @command::text[] AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
+  AND runs.command IS NOT DISTINCT FROM sqlc.narg(command)::text[] AND runs.units IS NOT DISTINCT FROM sqlc.narg(units)::jsonb
+  AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
   AND runs.judged_order IS NOT NULL
 ORDER BY runs.judged_order DESC
 LIMIT 1;
@@ -175,7 +177,8 @@ WHERE runs.id = @id AND runs.state = 'queued'
     WHERE judged.project_id = @project_id AND judged.tree_hash = @tree_hash AND judged.image_digest = @image_digest
       AND judged.workspace_commit = @workspace_commit AND judged.execution_policy = @execution_policy
       AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
-      AND judged.command = @command::text[] AND judged.kind = @kind AND judged.timeout_seconds = @timeout_seconds
+      AND judged.command IS NOT DISTINCT FROM sqlc.narg(command)::text[] AND judged.units IS NOT DISTINCT FROM sqlc.narg(units)::jsonb
+      AND judged.kind = @kind AND judged.timeout_seconds = @timeout_seconds
       AND judged.judged_order IS NOT NULL
     ORDER BY judged.judged_order DESC
     LIMIT 1)

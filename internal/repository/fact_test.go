@@ -10,11 +10,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 )
 
@@ -154,4 +156,31 @@ func TestAStalledUnlockOfTheFactMaintenanceEndsWithinItsBound(t *testing.T) { //
 		defer mutex.Unlock()
 		return len(open) == int(pool.Stat().TotalConns())
 	}, 5*time.Second, 10*time.Millisecond, "the closed session went through the pool's BeforeClose: nothing keeps a dead entry")
+}
+
+// An agent's run's fact keeps its stages summing to its time to verdict: until W11 gives the
+// agent's own stages columns, report takes their time, and a stage without a column never panics
+// (B99).
+func TestAnAgentsRunsFactSumsToItsVerdict(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	agent := uuid.New()
+	stages, err := model.ParseAgentStages([]byte(`{"fetch":1000,"claim":2000,"handoff":10,"command":3000,"collect":5}`))
+	require.NoError(t, err)
+	second := func(seconds int) *time.Time { moment := base.Add(time.Duration(seconds) * time.Second); return &moment }
+	run := model.Run{
+		ID: uuid.New(), State: model.RunStateFinished, Verdict: model.VerdictGreen, CreatedAt: base, QueuedAt: second(1), StartedAt: second(2),
+		FinishedAt: second(14), AgentID: &agent,
+		Stages: model.Stages{SlotGranted: second(1), Delivered: second(3), Reported: second(13), Agent: stages},
+	}
+	columns, verdict := repository.FactMilliseconds(run)
+	var sum int64
+	for _, milliseconds := range columns {
+		if milliseconds != nil {
+			sum += *milliseconds
+		}
+	}
+	require.Equal(t, verdict, sum, "the fact's stages sum to its time to verdict")
+	require.Equal(t, int64(3000), *columns["command"], "the agent's command has its column")
+	require.Equal(t, int64(10000-3000), *columns["report"], "report takes the agent's stages without a column")
 }

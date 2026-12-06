@@ -39,8 +39,11 @@ type Dispatcher struct {
 	feed       livewire.ChangeFeed
 	emitter    wideevent.Emitter
 	deadline   time.Duration
-	// lookupDeadline bounds one lookup of an answer from the record (B74).
+	// lookupDeadline bounds one lookup of an answer from the record (B74); lookupTimer arms it,
+	// the host's timer when nil, as in production; a lookup test that orders the deadline against
+	// the claim fires it itself.
 	lookupDeadline time.Duration
+	lookupTimer    func(delay time.Duration, work func()) (stop func() bool)
 	now            func() time.Time
 	afterFunc      func(delay time.Duration, work func()) (stop func() bool)
 	// agents execute the runs the record did not answer (B80).
@@ -108,7 +111,7 @@ type Dispatcher struct {
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
 // ChangeFeed and Emitter are required; Slots and WaitingDeadline are positive; Now and AfterFunc
-// replace the clock in tests.
+// replace the clock in tests. The lookup's deadline always runs on the host's timer (lookupTimer).
 type DispatcherOptions struct {
 	RunService       *RunService
 	IntakeService    *IntakeService
@@ -138,6 +141,11 @@ type DispatcherOptions struct {
 	// start's reconciliation, and its writes are fenced by the leadership. Without one, Run
 	// reconciles at its start and nothing pauses.
 	Leadership Leadership
+}
+
+// hostAfterFunc runs work after delay on the host's clock; its stop is time.Timer's.
+func hostAfterFunc(delay time.Duration, work func()) (stop func() bool) {
+	return time.AfterFunc(delay, work).Stop
 }
 
 // NewDispatcher checks the options and builds its Scheduler.
@@ -174,7 +182,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		dispatcher.lookupDeadline = defaultLookupDeadline
 	}
 	if dispatcher.afterFunc == nil {
-		dispatcher.afterFunc = func(delay time.Duration, work func()) func() bool { return time.AfterFunc(delay, work).Stop }
+		dispatcher.afterFunc = hostAfterFunc
 	}
 	dispatcher.agents = options.Agents
 	if dispatcher.agents == nil {
@@ -477,17 +485,19 @@ func (d *Dispatcher) reconcileKeptStages(ctx context.Context, open []model.Run) 
 // a run with ref gets its deadline and its intake, as at its request (B92).
 func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []model.Run) []error {
 	var failures []error
-	queued := 0
+	queued, ended := 0, 0
 	for _, run := range waiting {
 		if !run.Pushed {
 			d.dispatch(server, run) // its deadline and its intake outlive the attempt
 			continue
 		}
-		taken, err := d.intake.Reconcile(ctx, run)
+		decided, err := d.intake.Reconcile(ctx, run)
 		var maintenance *model.MaintenanceError
 		switch {
-		case taken:
+		case decided.Queued():
 			queued++
+		case decided.Ended():
+			ended++ // its intake ended it: no deadline, nothing to try again
 		case err == nil, errors.Is(err, ErrPushInFlight):
 			d.arm(server, run)
 		case errors.As(err, &maintenance):
@@ -502,7 +512,7 @@ func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []mod
 			failures = append(failures, err)
 		}
 	}
-	wideevent.FromContext(ctx).Int("reconcile.waiting_queued", queued)
+	wideevent.FromContext(ctx).Int("reconcile.waiting_queued", queued).Int("reconcile.waiting_ended", ended)
 	return failures
 }
 
@@ -1073,9 +1083,13 @@ func (d *Dispatcher) startLookups(ctx context.Context) {
 // answer was claimed first.
 func (d *Dispatcher) lookUp(ctx context.Context, current *lookup) {
 	answered := false
-	deadline := time.AfterFunc(d.lookupDeadline, func() { d.goOwned(func() { d.giveUp(current) }) })
+	arm := d.lookupTimer
+	if arm == nil {
+		arm = hostAfterFunc
+	}
+	stopDeadline := arm(d.lookupDeadline, func() { d.goOwned(func() { d.giveUp(current) }) })
 	defer func() {
-		deadline.Stop()
+		stopDeadline()
 		d.mutex.Lock()
 		d.lookingUp--
 		d.mutex.Unlock()
@@ -1353,14 +1367,18 @@ func (d *Dispatcher) expire(server context.Context, run model.Run, current expir
 		d.arm(server, run)
 		return
 	}
-	taken, err := d.intake.Reconcile(ctx, run)
+	decided, err := d.intake.Reconcile(ctx, run)
 	cancel()
 	if err != nil {
 		we.Err("run.reconcile_error", err)
 	}
 	switch {
-	case taken:
+	case decided.Queued():
 		we.String("run.expire", "its push had arrived; queued").Success()
+	case decided.Ended():
+		// The takeover decided the run by ending it (a count out of time, a tree over the
+		// bounds): nothing is left to try again (B66).
+		we.String("run.expire", "its intake ended the run ("+decided.Run.Summary+")").Success()
 	case fenced.Err() != nil:
 		we.String("run.expire", "ended by a pause or the server's stop").Success()
 	case d.deferred(server, we, &run, current, err):

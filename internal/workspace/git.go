@@ -154,13 +154,27 @@ func (w *Workspaces) proveEqual(ctx context.Context, directory, tree string, pat
 
 // requireIndexTree requires `write-tree` to answer the tree: nothing but this package wrote the
 // workspace and every file it wrote was hashed, so the index describes the workspace, and the
-// tree it names proves the workspace equal to the tree.
+// tree it names proves the workspace equal to the tree. A tree whose objects carry a mode git no
+// longer writes (100664, which fsck only warns about) is listed, and so written, with the mode git
+// reads it as (100644), so the index's tree has another id: it is equal when git, which reads
+// both trees' modes that way, finds no difference between them.
 func (w *Workspaces) requireIndexTree(ctx context.Context, directory, tree string) error {
 	written, err := w.run(ctx, gitCall{directory: directory, arguments: []string{"write-tree"}})
 	if err != nil {
 		return fmt.Errorf("workspace: write the index's tree: %w", err)
 	}
-	if got := strings.TrimSpace(string(written)); got != tree {
+	got := strings.TrimSpace(string(written))
+	if got == tree {
+		return nil
+	}
+	if _, err := w.run(ctx, gitCall{directory: directory, arguments: []string{"cat-file", "-e", tree + "^{tree}"}}); err != nil {
+		return fmt.Errorf("%w: the index names %s, and %s is not in the workspace's .git", ErrMismatch, got, tree)
+	}
+	difference, err := w.run(ctx, gitCall{directory: directory, arguments: []string{"diff-tree", "-r", "--no-renames", "--name-only", "-z", got, tree}})
+	if err != nil {
+		return fmt.Errorf("workspace: compare the index's tree with %s: %w", tree, err)
+	}
+	if len(difference) > 0 {
 		return fmt.Errorf("%w: the index names %s, not %s", ErrMismatch, got, tree)
 	}
 	return nil

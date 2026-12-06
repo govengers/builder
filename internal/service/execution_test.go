@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,12 +53,51 @@ func requestRef(t *testing.T, application *testapplication.Application, commit s
 	return application.AwaitIntake(t, requested.ID).ID
 }
 
+// awaitExecution waits for the run's execution to end. Its event comes only at the end, so a
+// failure names where the run stood instead: the record's state and the stages it holds, and the
+// events from the run's request on.
 func awaitExecution(t *testing.T, application *testapplication.Application, run uuid.UUID) *model.Run {
 	t.Helper()
-	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String()})
-	finished, err := application.Runs.ByID(t.Context(), run)
+	waiting, cancel := context.WithTimeout(t.Context(), testapplication.AwaitDeadline)
+	defer cancel()
+	if _, found := application.Events.Next(waiting, map[string]string{"name": "run.execute", "run.id": run.String()}); !found {
+		recorded, err := readRun(t, application, run)
+		if err != nil {
+			t.Fatalf("no execution of run %s ended within %s; its record is unreadable: %v; the events:\n%s",
+				run, testapplication.AwaitDeadline, err, application.Events.Report(time.Time{}))
+		}
+		t.Fatalf("no execution of run %s ended within %s; the record holds it %s, stages %s; the events from its request on:\n%s",
+			run, testapplication.AwaitDeadline, recorded.State, setStages(recorded.Stages), application.Events.Report(recorded.CreatedAt))
+	}
+	finished, err := readRun(t, application, run)
 	require.NoError(t, err)
 	return finished
+}
+
+// readRun reads the run within 10 s, so a slow look never outlives the test's bound.
+func readRun(t *testing.T, application *testapplication.Application, id uuid.UUID) (*model.Run, error) {
+	t.Helper()
+	reading, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
+	defer cancel()
+	return application.Runs.ByID(reading, id)
+}
+
+// setStages is the stages a run holds, the set ones only, for a failure's message.
+func setStages(stages model.Stages) string {
+	encoded, err := json.Marshal(stages)
+	if err != nil {
+		return err.Error()
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		return err.Error()
+	}
+	maps.DeleteFunc(fields, func(_ string, value any) bool { return value == nil })
+	set, err := json.Marshal(fields)
+	if err != nil {
+		return err.Error()
+	}
+	return string(set)
 }
 
 func TestTheVerdictComesFromHowTheSandboxEnded(t *testing.T) {
@@ -457,7 +497,7 @@ func TestAPushToARunCancelledMeanwhileIsDroppedWithoutABase(t *testing.T) {
 
 	taken, err := application.Execution.Intake.Reconcile(t.Context(), *cancelled)
 	require.ErrorIs(t, err, model.ErrConflict)
-	require.False(t, taken)
+	require.False(t, taken.Decided())
 	_, err = application.Execution.Remote.Snapshot(t.Context(), projectID, requested.ID)
 	require.ErrorIs(t, err, model.ErrNotFound, "the ref was dropped")
 	var advertised strings.Builder
@@ -490,7 +530,7 @@ func TestAnExecutionEndsItsLogFollowersWithoutTheChangeFeed(t *testing.T) {
 		}
 		offset = size
 	}
-	ended, err := reader.Ended(t.Context())
+	ended, err := reader.Ended(ctx)
 	require.NoError(t, err)
 	require.Equal(t, model.VerdictGreen, ended.Verdict)
 }
@@ -553,7 +593,7 @@ func TestAPushInFlightIsNotWaitedFor(t *testing.T) {
 	release()
 	taken, err := intake.Reconcile(t.Context(), *run)
 	require.NoError(t, err)
-	require.False(t, taken, "no push landed")
+	require.False(t, taken.Decided(), "no push landed")
 }
 
 // A queued run whose earlier attempt decided a verdict the record never got finishes with that
@@ -692,7 +732,7 @@ func TestAPushIsRegisteredAgainstTheDeadlineFromItsAuthentication(t *testing.T) 
 	require.Error(t, err)
 	taken, err := intake.Reconcile(t.Context(), *run)
 	require.NoError(t, err, "a refused authentication leaves no registration behind")
-	require.False(t, taken)
+	require.False(t, taken.Decided())
 }
 
 // A queued run turned away while its leftover was held is not stranded when the leftover's

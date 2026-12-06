@@ -151,8 +151,8 @@ type IntakeServiceOptions struct {
 	// included; 30 s when zero.
 	RecoveryTimeout time.Duration
 	// KeepReserve is the part of a push's recovery window kept for keeping a push that found no
-	// free count (B92); a tenth of RecoveryTimeout when zero. Tests with a short window set more,
-	// so the keep's git calls never race a busy runner.
+	// free count (B92); defaultKeepReserve of RecoveryTimeout when zero. Tests with a short window
+	// set their own, so the keep's git calls never race a busy runner.
 	KeepReserve time.Duration
 	// Leadership, when set, fences the taking's writes and makes a client's push wait for the
 	// leader before it writes (B81).
@@ -185,7 +185,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	}
 	return &IntakeService{
 		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
-		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, recoveryTimeout/keepShare), pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
+		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, defaultKeepReserve(recoveryTimeout)), pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
 		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership,
 	}, nil
 }
@@ -428,8 +428,11 @@ func (s *IntakeService) answer(ctx context.Context, push Push, queued *model.Run
 		return nil
 	case errors.Is(err, ErrNoCount):
 		// The push landed, but no count was free within its taking: the snapshot is kept, and the
-		// run's intake is taken again later, as a run with ref's is (B92).
+		// run's intake is taken again later, as a run with ref's is (B92). The keep's duration
+		// against its reserve shows whether the reserve holds on the host (B92).
+		keeping := time.Now()
 		err := s.keepForCount(ctx, push)
+		we.Duration("git.keep_duration", time.Since(keeping)).Duration("git.keep_reserve", s.keepReserve())
 		if errors.Is(err, model.ErrConflict) {
 			s.pushes.WithLabelValues("late").Inc()
 			we.String("git.push", "late")
@@ -543,13 +546,29 @@ func countWindow(ctx context.Context, reserve time.Duration) (context.Context, c
 	return context.WithDeadline(ctx, deadline.Add(-reserve))
 }
 
-// keepReserve is the part of a push's recovery window kept for keepForCount: a tenth, 3 s at the
-// default (KeepReserve). The keep is a read of the pushed ref and one ref transaction,
-// milliseconds; the rest is the count's (its slot wait and its 20 s timeout).
+// keepReserve is the part of a push's recovery window kept for keepForCount (KeepReserve), 6 s
+// of the default 30 s; the rest is the count's (its slot wait and its 20 s timeout).
 func (s *IntakeService) keepReserve() time.Duration { return s.reserve }
+
+// defaultKeepReserve is the keep's part of a recovery window: a tenth, but at least keepFloor,
+// and never more than half the window, which stays the count's. The keep is a read of the pushed
+// ref and one ref transaction: milliseconds on an idle host, up to 0.1 s on builder's sandbox
+// under a full test suite, more than 4.5 s once on a CI runner under heavy parallel -race load
+// (B92).
+func defaultKeepReserve(recoveryTimeout time.Duration) time.Duration {
+	return max(recoveryTimeout/keepShare, min(keepFloor, recoveryTimeout/2))
+}
 
 // keepShare: a tenth of the recovery window is kept for keepForCount unless KeepReserve says otherwise.
 const keepShare = 10
+
+// keepFloor is the least a keep gets of a long enough window: above the slowest keep measured,
+// while the default window's count keeps 24 s, its own 20 s timeout and 4 s for the read before
+// it and its wait for a slot (7 s before). A count that fits is never cut for the keep (review of
+// PR #30) outranks a wider margin for a rare slow keep; a slot wait over 4 s ends the count at the
+// window, and the push is kept and counted later with its whole timeout. The push's wide event
+// carries both durations to measure it on real hosts (B92).
+const keepFloor = 6 * time.Second
 
 // defaultRecoveryTimeout bounds taking a push after its client went (B66).
 const defaultRecoveryTimeout = 30 * time.Second
@@ -631,25 +650,43 @@ func (s *IntakeService) admit(ctx context.Context, run uuid.UUID, wait bool) (fu
 	}, nil
 }
 
-// Reconcile takes a waiting run's intake (B66, B92) and says whether it decided the run: a run
-// with ref is counted and queued or errored; a run whose push arrived before the server could
-// queue it is taken; a pushed run without its push is left waiting (false). It never waits for
+// IntakeOutcome is what a run's intake decided: the run as the record holds it after the intake,
+// queued or ended, or none when it decided nothing.
+type IntakeOutcome struct {
+	Run *model.Run
+}
+
+// Decided says whether the intake decided the run.
+func (o IntakeOutcome) Decided() bool { return o.Run != nil }
+
+// Queued says whether the intake queued the run.
+func (o IntakeOutcome) Queued() bool { return o.Run != nil && o.Run.State == model.RunStateQueued }
+
+// Ended says whether the intake ended the run (B92): nothing is left to try again (B66).
+func (o IntakeOutcome) Ended() bool { return o.Run != nil && o.Run.State != model.RunStateQueued }
+
+// Reconcile takes a waiting run's intake (B66, B92) and answers what it decided: the run queued,
+// or ended (a count that ran out of time, a tree over the bounds, a commit the repository lacks),
+// or nothing (a pushed run without its push stays waiting). It never waits for
 // another intake of the run: then it answers ErrPushInFlight and that intake decides. It never
 // waits for the leader either: its callers (the establishment's reconciliation, a deadline, the
 // dispatcher's intake of a run) run on a context the leadership admitted and fenced, and the
 // establishment runs before the server leads (B81); a pause ends it.
-func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, error) {
+func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (IntakeOutcome, error) {
 	unlock, err := s.admit(ctx, run.ID, false)
 	if err != nil {
-		return false, err
+		return IntakeOutcome{}, err
 	}
 	defer unlock()
 	if !run.Pushed {
-		_, err = s.takeRef(ctx, run)
-		return err == nil, err
+		decided, err := s.takeRef(ctx, run)
+		if err != nil {
+			return IntakeOutcome{}, err
+		}
+		return IntakeOutcome{Run: decided}, nil
 	}
 	push := s.waitingCount(run)
-	_, err = s.take(ctx, push, 0, false) // it never keeps: its caller's whole window counts
+	decided, err := s.take(ctx, push, 0, false) // it never keeps: its caller's whole window counts
 	if err == nil {
 		// A push that waited for a count is decided now: its size is recorded once, here; a run
 		// whose push a stopped server left has none.
@@ -661,9 +698,12 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 		s.LeftWaiting(run.ID)
 	}
 	if errors.Is(err, model.ErrNotFound) {
-		return false, nil
+		return IntakeOutcome{}, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return IntakeOutcome{}, err
+	}
+	return IntakeOutcome{Run: decided}, nil
 }
 
 // take reads the run's snapshot from the repository, never from the caller (B12), counts its
@@ -848,7 +888,9 @@ func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot mode
 // record holds the end, or its caller is cancelled (a pause of the establishment, a push's
 // client that went), the server stops (Stop) or pauses (B81). Then the run is still waiting,
 // and its deadline or the next reconciliation takes it again; a retry beyond those would hold up
-// the establishment and the server's stop.
+// the establishment and the server's stop. Once the record holds the end the run is decided: a
+// drop of its refs that fails is logged, degraded, never an error of the intake (its callers
+// would take the run for undecided and try it again); the retention removes them (B75).
 func (s *IntakeService) abandon(ctx context.Context, push Push, commit string, cause error) (*model.Run, error) {
 	stoppable, stop := s.abandoning(ctx)
 	defer stop()
@@ -875,7 +917,10 @@ func (s *IntakeService) abandon(ctx context.Context, push Push, commit string, c
 	}
 	dropping, cancel := context.WithTimeout(lasting, recordAttemptTimeout)
 	defer cancel()
-	return refused, errors.Join(err, s.remote.Discard(dropping, push.Project, push.Run))
+	if discardError := s.remote.Discard(dropping, push.Project, push.Run); discardError != nil {
+		we.Err("run.discard_error", discardError).Bool("degraded", true)
+	}
+	return refused, err
 }
 
 // abandonBudget bounds the tries of one abandon (three attempts and their backoff).

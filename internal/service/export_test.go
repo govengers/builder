@@ -101,6 +101,12 @@ const CountsAtOnce = countsAtOnce
 // DefaultRecoveryTimeout is the recovery window of a push's taking when none is set (B66).
 const DefaultRecoveryTimeout = defaultRecoveryTimeout
 
+// KeepReserve is the part of a push's recovery window the service keeps for keeping it.
+func (s *IntakeService) KeepReserve() time.Duration { return s.keepReserve() }
+
+// DefaultKeepReserve is the keep's part of a recovery window when none is set (B92).
+var DefaultKeepReserve = defaultKeepReserve
+
 // Counts answers how many runs execute and how many wait for a slot.
 func (d *Dispatcher) Counts() (executing, waiting int) {
 	return d.agents.Counts()
@@ -193,4 +199,9 @@ func (d *Dispatcher) ReadChange(ctx context.Context, id uuid.UUID) (model.Run, e
 // RollUp runs the rollup pass the fact service's loop runs after a batch, for tests.
 func (s *FactService) RollUp(ctx context.Context) {
 	s.rollUp(ctx)
+}
+
+// NewRoomLedgerOf is a ledger of a volume whose free space free answers, with no memory bound.
+func NewRoomLedgerOf(free func() (int64, error)) *RoomLedger {
+	return &RoomLedger{free: free, memory: func() (int64, bool) { return 0, false }}
 }

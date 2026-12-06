@@ -160,7 +160,7 @@ func (c *controllers) projectDeclarations() []livewire.Declaration {
 			Check:       isAdmin, SecretResponse: true, Handle: c.rotateOriginWebhookSecret,
 		}),
 		livewire.NewMutation("fetchOrigin", http.MethodPost, "/projects/{name}/fetch-origin", &livewire.MutationOptions[api.ProjectParameters, livewire.NoBody, api.ProjectItem]{
-			Description: "Asks for a fetch of the project's origin now (design B112): it starts at once, or after the fetch or the interval that runs; a project without an https origin and its default branch is refused.",
+			Description: "Asks for a fetch of the project's origin now (design B112): it starts at once, or after the fetch or the interval that runs; a project without an https origin and its default branch is refused (400), as is any project while the server's git cannot mirror (409, design B111).",
 			Check:       isAdmin, Status: http.StatusAccepted, Handle: c.fetchOrigin,
 		}),
 	}
@@ -267,7 +267,7 @@ func (c *controllers) rotateOriginWebhookSecret(ctx context.Context, parameters 
 func (c *controllers) fetchOrigin(ctx context.Context, parameters *api.ProjectParameters, _ *livewire.NoBody) (*api.ProjectItem, error) {
 	project, err := c.projects.FetchOrigin(ctx, parameters.Name)
 	if err != nil {
-		return nil, err
+		return nil, responseError(err)
 	}
 	return new(toProjectItem(*project)), nil
 }

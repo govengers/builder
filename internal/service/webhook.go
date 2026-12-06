@@ -85,7 +85,7 @@ type WebhookTarget struct {
 // a protected branch as an early withdrawal of that branch's trust.
 type WebhookService struct {
 	targets     webhookTargets
-	fetches     fetchRequests
+	fetches     fetchRequester
 	withdrawals TrustWithdrawal
 	spool       string
 	metrics     *prometheus.CounterVec
@@ -98,7 +98,7 @@ type WebhookService struct {
 // WebhookServiceOptions are the dependencies of a WebhookService.
 type WebhookServiceOptions struct {
 	Targets webhookTargets // required
-	Fetches fetchRequests  // required
+	Fetches fetchRequester // required
 	// Withdrawals are told a forced push of a protected branch: W5b2's trust index; nil until then.
 	Withdrawals TrustWithdrawal
 	// SpoolDirectory holds the bodies over 1 MiB while they are verified; emptied at the start.

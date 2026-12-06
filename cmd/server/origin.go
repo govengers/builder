@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/govengers/events/safehttp"
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/client/origin"
@@ -61,13 +63,59 @@ func (c *originConfiguration) validate() error {
 		if err != nil {
 			return fmt.Errorf("ORIGIN_ALLOWED_NETWORKS: %q: %w", network, err)
 		}
-		c.allowed = append(c.allowed, prefix.Masked())
+		prefix = prefix.Masked()
+		if overlapsAny(privateNetworks, prefix) && !insideAny(slices.Concat(privateNetworks, reservedNetworks), prefix) {
+			return fmt.Errorf("ORIGIN_ALLOWED_NETWORKS: %q holds private and public addresses at once: list the private networks as entries of their own", network)
+		}
+		c.allowed = append(c.allowed, prefix)
 	}
 	return nil
 }
 
+// privateNetworks are the networks safehttp opens only with its allowlist (RFC 1918, unique local,
+// shared address space, benchmarking); reservedNetworks are some it refuses whatever the list
+// says (loopback, link-local, multicast, "this network", reserved). An entry of
+// ORIGIN_ALLOWED_NETWORKS holds either no private address or nothing but them, so a public entry
+// never opens a private network (B110).
+var (
+	privateNetworks  = prefixes("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "198.18.0.0/15", "fc00::/7")
+	reservedNetworks = prefixes("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "::/96", "fe80::/10", "fec0::/10", "ff00::/8")
+)
+
+func prefixes(networks ...string) []netip.Prefix {
+	parsed := make([]netip.Prefix, len(networks))
+	for index, network := range networks {
+		parsed[index] = netip.MustParsePrefix(network)
+	}
+	return parsed
+}
+
+func overlapsAny(networks []netip.Prefix, prefix netip.Prefix) bool {
+	return slices.ContainsFunc(networks, prefix.Overlaps)
+}
+
+// insideAny says whether one of the networks holds the whole prefix.
+func insideAny(networks []netip.Prefix, prefix netip.Prefix) bool {
+	return slices.ContainsFunc(networks, func(network netip.Prefix) bool {
+		return network.Bits() <= prefix.Bits() && network.Contains(prefix.Addr())
+	})
+}
+
 func (c *originConfiguration) limits() model.FetchLimits {
 	return model.NewFetchLimits(int64(c.packMaximumMebibytes))
+}
+
+// newOriginRelay is the relay on newOriginUpstream's client, its refusals counted.
+func newOriginRelay(values *originConfiguration, registerer prometheus.Registerer) (*origin.Relay, error) {
+	upstream, err := newOriginUpstream(values)
+	if err != nil {
+		return nil, err
+	}
+	metrics, err := origin.NewMetrics(registerer, server.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	return origin.NewRelay(&origin.Options{Upstream: upstream, Metrics: metrics})
 }
 
 // newOriginUpstream is the relay's client (EVT-005): govengers/events' safehttp, its timeout the
@@ -95,14 +143,18 @@ func newOriginSecrets(values *originConfiguration) (*service.OriginSecrets, erro
 	return service.NewOriginSecrets(sealer), nil
 }
 
+// sealedProjects count the projects that hold a sealed origin secret (repository.ProjectRepository).
+type sealedProjects interface {
+	CountWithSecrets(ctx context.Context) (int64, error)
+}
+
 // requireSealKeys fails the start of a server without SEAL_KEYS while a project holds a sealed
-// origin secret: it could open none of them (B116).
-func requireSealKeys(values *originConfiguration, projects *repository.ProjectRepository) error {
+// origin secret: it could open none of them (B116). The count runs on the start's context, as the
+// start's other reads do: a start that cannot count within it fails anyway.
+func requireSealKeys(ctx context.Context, values *originConfiguration, projects sealedProjects) error {
 	if len(values.keys) > 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	count, err := projects.CountWithSecrets(ctx)
 	if err != nil {
 		return err
@@ -125,6 +177,13 @@ func (r *originRequests) Request(project uuid.UUID) {
 	}
 }
 
+func (r *originRequests) Mirrors() error {
+	if origins := r.origins.Load(); origins != nil {
+		return origins.Mirrors()
+	}
+	return errors.New("the origin service has not started")
+}
+
 // newMirror builds the step fetcher and the publisher, which the project service takes for a
 // change of the origin (B110): its fence is the projects' rows, an import asks the housekeeping
 // queue for a consolidation as an accept does (B75), and its lock is the projects' one.
@@ -144,15 +203,7 @@ func newMirror(
 
 // newOrigins builds the origin service on the relay (B111, B112) and the webhook's controller.
 func newOrigins(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*service.OriginService, *controller.WebhookController, error) {
-	upstream, err := newOriginUpstream(&options.Origin)
-	if err != nil {
-		return nil, nil, err
-	}
-	metrics, err := origin.NewMetrics(options.Metrics, server.Namespace)
-	if err != nil {
-		return nil, nil, err
-	}
-	relay, err := origin.NewRelay(&origin.Options{Upstream: upstream, Metrics: metrics})
+	relay, err := newOriginRelay(&options.Origin, options.Metrics)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -171,7 +222,6 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 	if err != nil {
 		return nil, nil, err
 	}
-	dataDirectory := options.Execution.dataDirectory
 	origins, err := service.NewOriginService(&service.OriginServiceOptions{
 		Projects: businessServices.projectRecords, Repositories: reached.remote, Fetcher: businessServices.fetcher, Publisher: businessServices.publisher,
 		Relay: func(ctx context.Context, target origin.Target) (service.RelaySession, error) {
@@ -179,7 +229,7 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 		},
 		Leadership: options.Leader, Limits: options.Origin.limits(),
 		Interval: time.Duration(options.Origin.fetchIntervalSeconds) * time.Second, AtOnce: options.Origin.fetchesAtOnce,
-		FreeBytes: func() (int64, error) { return freeBytes(dataDirectory) }, Unavailable: reached.mirror,
+		Room: reached.room, Unavailable: reached.mirror,
 		Metrics: originMetrics, Emitter: options.Emitter, ChangeFeed: options.Leader.Feed(feed), Secrets: businessServices.secrets,
 	})
 	if err != nil {
@@ -187,7 +237,7 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 	}
 	businessServices.origins.origins.Store(origins)
 	webhooks, err := service.NewWebhookService(&service.WebhookServiceOptions{
-		Targets: origins, Fetches: origins, SpoolDirectory: service.SpoolDirectory(dataDirectory),
+		Targets: origins, Fetches: origins, SpoolDirectory: service.SpoolDirectory(options.Execution.dataDirectory),
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {

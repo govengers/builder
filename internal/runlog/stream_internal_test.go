@@ -39,3 +39,25 @@ func TestSizeAnswersWhileAWriteIsStalled(t *testing.T) {
 	<-writing
 	require.NoError(t, writer.Close())
 }
+
+// A run's directory removed between its creation and its log's (an agent removing the empty
+// directory of the run's older fence) is made again: the newer fence's log opens (B89).
+func TestALogOpensWhenItsDirectoryWentInBetween(t *testing.T) {
+	t.Parallel()
+	logs, err := New(&Options{DataDirectory: t.TempDir()})
+	require.NoError(t, err)
+	run := uuid.New()
+	removals := 0
+	logs.made = func() {
+		if removals < 2 {
+			removals++
+			require.NoError(t, os.Remove(logs.Directory(run))) // empty: the older fence's last file went
+		}
+	}
+	writer, err := logs.Create(run)
+	require.NoError(t, err)
+	require.Equal(t, 2, removals)
+	_, err = writer.Write([]byte("the newer fence"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+}

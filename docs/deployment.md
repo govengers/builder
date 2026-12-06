@@ -41,13 +41,21 @@ health check of the compose deployment.
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
 | `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
 | `SEAL_KEYS` | empty, sensitive | The key ring that seals the origins' credentials and webhook secrets at rest (design B110, EVT-006): comma-separated `<ID>:<base64 of 32 bytes>`, the first key seals, every key opens; rotate by putting a new key first. Required once a project holds an origin secret: a server without it then refuses to start. Generate a key with `openssl rand -base64 32`. |
-| `ORIGIN_ALLOWED_NETWORKS` | empty | Comma-separated networks (CIDR) the origin relay may reach (design B110): empty, every public address and no private one; set, only these, private ones among them. An installation with an internal origin and a public one lists both. Loopback, link-local and the metadata addresses stay refused. |
+| `ORIGIN_ALLOWED_NETWORKS` | empty | Comma-separated networks (CIDR) the origin relay may reach (design B110): empty, every public address and no private one; set, only these, private ones among them. An installation with an internal origin and a public one lists both, each network as an entry of its own: an entry that holds private and public addresses at once (`0.0.0.0/0`, `::/0`, `10.0.0.0/7`) is refused at start, the entry named, so no public entry opens a private network. Private here: RFC 1918, unique local (`fc00::/7`), shared address space (`100.64.0.0/10`) and benchmarking (`198.18.0.0/15`); an entry wholly inside them and the reserved ranges is a private one. Loopback, link-local and the metadata addresses stay refused. Every public address plus one internal network: see the example below the table. |
 | `ORIGIN_FETCH_INTERVAL_SECONDS` | `10` | Seconds between two fetch starts of one project (design B112); requests in between set one pending flag. |
 | `ORIGIN_PACK_MAXIMUM_MEBIBYTES` | `1024` | The pack limit P of a fetch (design B111): every limit derives from it: CPU 60 s + 0.75 s/MiB and address space 1 GiB + 4 MiB/MiB per git process, the fetch's budget 240 s + 2 s/MiB, the scratch quota twice P, the relay's answers P + 64 MiB. At the default a first fetch of up to 1 GiB and about 3 million objects of history. |
 | `ORIGIN_MAXIMUM_BRANCHES` | `10000` | Most branches of one step of a fetch (protected, other); more end the step `bounded`. |
 | `ORIGIN_FETCHES_AT_ONCE` | `2` | Fetches running at once over all projects; the others wait in the order they were asked for. Each reserves the scratch quota on the data volume before it starts. |
 | `ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES` | `8192` | Bound of a project's repository's present object bytes for an import (design B111); the unprotected branches' step leaves one pack limit free for the protected one. Raise it until collection (W17b) lowers a repository's size. |
 | `SESSION_INSECURE_COOKIE` | `false` | `true` drops the `Secure` attribute of the UI's session cookie. Only for a UI served over plain HTTP on a host other than `localhost`, where a browser drops a `Secure` cookie and every sign-in loops; behind TLS keep it `false`. |
+
+Every public address plus one internal network (here `10.20.0.0/16`): `0.0.0.0/0` and `::/0` hold the private
+networks too, so the public space is listed as the 46 IPv4 and 7 IPv6 networks around them (the reserved ranges
+among them stay refused by the relay), then the internal network:
+
+```sh
+ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.0.0.0/3,64.0.0.0/3,96.0.0.0/6,100.0.0.0/10,100.128.0.0/9,101.0.0.0/8,102.0.0.0/7,104.0.0.0/5,112.0.0.0/4,128.0.0.0/3,160.0.0.0/5,168.0.0.0/6,172.0.0.0/12,172.32.0.0/11,172.64.0.0/10,172.128.0.0/9,173.0.0.0/8,174.0.0.0/7,176.0.0.0/4,192.0.0.0/9,192.128.0.0/11,192.160.0.0/13,192.169.0.0/16,192.170.0.0/15,192.172.0.0/14,192.176.0.0/12,192.192.0.0/10,193.0.0.0/8,194.0.0.0/7,196.0.0.0/7,198.0.0.0/12,198.16.0.0/15,198.20.0.0/14,198.24.0.0/13,198.32.0.0/11,198.64.0.0/10,198.128.0.0/9,199.0.0.0/8,200.0.0.0/5,208.0.0.0/4,224.0.0.0/3,::/1,8000::/2,c000::/3,e000::/4,f000::/5,f800::/6,fe00::/7,10.20.0.0/16
+```
 
 ## Endpoints
 
@@ -77,6 +85,8 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 | `git_push_bytes` | | the bytes of an accepted push |
 | `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
+| `origin_fetches_total` | `outcome`, `step` | steps of the origins' fetches (design B116): `published`, `unchanged`, `failed`, `bounded`, `discarded`, `no_room`; a fetch refused its start or failed before its steps counts in both steps |
+| `origin_stale_seconds` | `project`, `step` | since when a project's mirror of a step is stale, computed at each scrape: after the retry ladder ran out (B112); no series while it is not, and none for a project whose origin is no longer mirrored |
 
 ## Fact records
 
@@ -274,6 +284,9 @@ executes a queued one again (design B66). Give the container a grace period of a
   image's working directory may be unreadable for uid 1000, which fails the start.
 - Behind a reverse proxy the WebSocket and git pushes need no request timeout, no idle timeout on upgraded
   connections and no body limit.
+- Upgrade the server before its agents. An agent newer than its leader refuses every run at its checkout
+  until the leader's welcome names the workspace bounds (design B82); a leader newer than its agents is
+  served by them as before.
 
 ## The sandbox image
 
@@ -286,8 +299,9 @@ docker build --platform linux/amd64 -f docker/sandbox.Dockerfile -t builder-sand
 The image is built for linux/amd64 only, the one host of version 1 (design B50); `--platform linux/amd64`
 builds it on any other host too, under emulation.
 
-It holds user `builder` (uid 1000, home `/home/builder`), git, Go (the toolchain of `go.mod`, with gcc for
-`-race`, `GOTOOLCHAIN=local`), just, Bun, golangci-lint, and PostgreSQL 18 for govengers/postgrestest,
+It holds user `builder` (uid 1000, home `/home/builder`), git 2.50 or later with SHA1_DC (from trixie-backports,
+as the origin mirror's tests need; the build fails on an older one or one without SHA1_DC), Go (the toolchain of
+`go.mod`, with gcc for `-race`, `GOTOOLCHAIN=local`), just, Bun, golangci-lint, and PostgreSQL 18 for govengers/postgrestest,
 unpacked in `~/.embedded-postgres-go`, so a test run neither downloads nor unpacks it. Everything a recipe
 fetches at run time (Go modules, the `go tool` programs of `go.mod`, `bunx` packages, the vulnerability
 database) goes into the caches the server mounts (B70), or over the network.

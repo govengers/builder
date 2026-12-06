@@ -640,8 +640,10 @@ func TestAnExecutionThatPanickedLeavesTheLogToTheNextAttempt(t *testing.T) {
 func readFrom(t *testing.T, reader *service.LogReader, offset int64) string {
 	t.Helper()
 	var read bytes.Buffer
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	for {
-		size, complete, err := reader.Wait(t.Context(), offset)
+		size, complete, err := reader.Wait(ctx, offset)
 		require.NoError(t, err)
 		chunk := make([]byte, size-offset)
 		count, err := reader.ReadAt(chunk, offset)
@@ -671,7 +673,8 @@ func readLogFrom(t *testing.T, application *testapplication.Application, run uui
 // (B8, B41, B43, B74).
 func TestAnAnsweredRunsStagesFactAndFigures(t *testing.T) {
 	t.Parallel()
-	application := testapplication.New(t, postgres)
+	// Today's figures, in a day around noon: two runs a few seconds apart never fall on two days.
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{TimeZone: testapplication.NoonZone(time.Now())})
 	project := newAnswerProject(t, application)
 	commit := project.commit("package main\n")
 	source := project.executed("check", commit)
@@ -731,4 +734,123 @@ func TestTheLookupsEventSplitsItsDuration(t *testing.T) {
 		require.GreaterOrEqual(t, spent, time.Duration(0))
 	}
 	require.NotContains(t, steps, "finish", "no source, no answer written")
+}
+
+// answerSteps answers the step times on the lookup event of run.
+func answerSteps(t *testing.T, application *testapplication.Application, run uuid.UUID) map[string]any {
+	t.Helper()
+	looked := application.Events.AwaitFields(t, map[string]string{"name": "run.answer", "run.id": run.String()})
+	steps, ok := looked["answer"].(map[string]any)["time"].(map[string]any)
+	require.True(t, ok, "%v", looked)
+	return steps
+}
+
+// A lookup that ends at a step still says what it spent there, and nothing of a step it never
+// took: each early end records its step's time before it judges the result (B99).
+func TestALookupThatEndsAtAStepRecordsThatStep(t *testing.T) {
+	t.Parallel()
+	for name, testCase := range map[string]struct {
+		// arrange makes the lookup end early and answers the run to look up and its claim.
+		arrange       func(t *testing.T, application *testapplication.Application, project *answerProject) (model.Run, func() bool)
+		recorded, not string
+	}{
+		"a log an earlier attempt began": {
+			arrange: func(t *testing.T, application *testapplication.Application, project *answerProject) (model.Run, func() bool) {
+				t.Helper()
+				run := queuedRun(t, application, project, project.commit("package main\n"))
+				begun, err := application.Execution.Logs.Create(run.ID)
+				require.NoError(t, err)
+				_, err = io.WriteString(begun, "pulling the image\n")
+				require.NoError(t, err)
+				require.NoError(t, begun.Close())
+				return run, claimed
+			},
+			recorded: "files", not: "commit",
+		},
+		"the tree of a commit the repository lacks": {
+			arrange: func(t *testing.T, application *testapplication.Application, project *answerProject) (model.Run, func() bool) {
+				t.Helper()
+				run := queuedRun(t, application, project, project.commit("package main\n"))
+				run.Tree, run.Commit, run.Pushed = "", strings.Repeat("c", 40), false // a run with ref read before its intake
+				return run, claimed
+			},
+			recorded: "tree", not: "commit",
+		},
+		"an image the runtime does not hold": {
+			arrange: func(t *testing.T, application *testapplication.Application, project *answerProject) (model.Run, func() bool) {
+				t.Helper()
+				run := queuedRun(t, application, project, project.commit("package main\n"))
+				application.Execution.Sandboxes.SetDigest(run.Image, "")
+				return run, claimed
+			},
+			recorded: "digest", not: "record",
+		},
+		"a source whose log is gone": {
+			arrange: func(t *testing.T, application *testapplication.Application, project *answerProject) (model.Run, func() bool) {
+				t.Helper()
+				commit := project.commit("package main\n")
+				source := executedSource(t, application, project, commit)
+				require.NoError(t, os.Remove(application.Execution.Logs.Path(source)))
+				return queuedRun(t, application, project, commit), claimed
+			},
+			recorded: "source_log", not: "claim",
+		},
+		"a claim the deadline took": {
+			arrange: func(t *testing.T, application *testapplication.Application, project *answerProject) (model.Run, func() bool) {
+				t.Helper()
+				commit := project.commit("package main\n")
+				executedSource(t, application, project, commit)
+				return queuedRun(t, application, project, commit), func() bool { return false }
+			},
+			recorded: "claim", not: "finish",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+			project := newAnswerProject(t, application)
+			run, claim := testCase.arrange(t, application, project)
+
+			require.False(t, application.Execution.Answers.Answer(asAdmin(t, application), run, claim))
+			steps := answerSteps(t, application, run.ID)
+			require.Contains(t, steps, testCase.recorded, "the step it ended at")
+			require.NotContains(t, steps, testCase.not, "a step it never took")
+		})
+	}
+}
+
+// queuedRun requests a run of commit and answers it as the record holds it, queued.
+func queuedRun(t *testing.T, application *testapplication.Application, project *answerProject, commit string) model.Run {
+	t.Helper()
+	run, err := application.Runs.ByID(t.Context(), project.request("check", commit, false))
+	require.NoError(t, err)
+	return *run
+}
+
+// executedSource executes a run of commit to its green verdict on the idle application and
+// answers its id: the source a later run's lookup finds.
+func executedSource(t *testing.T, application *testapplication.Application, project *answerProject, commit string) uuid.UUID {
+	t.Helper()
+	source := project.request("check", commit, false)
+	application.Execution.Executions.Execute(t.Context(), source)
+	executed, err := application.Runs.ByID(t.Context(), source)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictGreen, executed.Verdict)
+	return source
+}
+
+// An answered run's lookup records every step it took: its files, the key, the record, the
+// source's log, the claim and the answer's write (B99).
+func TestAnAnsweredLookupRecordsEveryStep(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	project := newAnswerProject(t, application)
+	commit := project.commit("package main\n")
+	project.executed("check", commit)
+	answered := awaitAnswer(t, application, project.request("check", commit, false))
+
+	steps := answerSteps(t, application, answered.ID)
+	for _, step := range []string{"files", "commit", "digest", "record", "source_log", "claim", "finish"} {
+		require.Contains(t, steps, step)
+	}
 }

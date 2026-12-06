@@ -179,13 +179,14 @@ type InsertRecipesParams struct {
 	Name           string
 	Position       int32
 	Command        []string
+	Units          []byte
 	TimeoutSeconds int32
 	Kind           string
 }
 
 const listMirroredProjectIDs = `-- name: ListMirroredProjectIDs :many
 SELECT id FROM projects
-WHERE origin_url LIKE 'https://%' AND default_branch IS NOT NULL AND id > $1
+WHERE origin_url ILIKE 'https://%' AND default_branch IS NOT NULL AND id > $1
 ORDER BY id
 LIMIT $2
 `
@@ -195,8 +196,9 @@ type ListMirroredProjectIDsParams struct {
 	PageSize int32
 }
 
-// One page of the projects whose origin the server mirrors (B110): an https origin with its
-// default branch, after the id the former page ended at.
+// One page of the projects whose origin the server mirrors (B110): an https origin, its scheme in
+// any case as model.MirroredOrigin parses it, with its default branch, after the id the former
+// page ended at.
 func (q *Queries) ListMirroredProjectIDs(ctx context.Context, arg ListMirroredProjectIDsParams) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, listMirroredProjectIDs, arg.After, arg.PageSize)
 	if err != nil {
@@ -264,7 +266,7 @@ func (q *Queries) ListProjectsByIDs(ctx context.Context, ids []uuid.UUID) ([]Pro
 }
 
 const listRecipesByProjectIDs = `-- name: ListRecipesByProjectIDs :many
-SELECT project_id, name, position, command, timeout_seconds, kind FROM recipes WHERE project_id = ANY($1::uuid[]) ORDER BY project_id, position
+SELECT project_id, name, position, command, timeout_seconds, kind, units FROM recipes WHERE project_id = ANY($1::uuid[]) ORDER BY project_id, position
 `
 
 func (q *Queries) ListRecipesByProjectIDs(ctx context.Context, projectIds []uuid.UUID) ([]Recipe, error) {
@@ -283,6 +285,7 @@ func (q *Queries) ListRecipesByProjectIDs(ctx context.Context, projectIds []uuid
 			&i.Command,
 			&i.TimeoutSeconds,
 			&i.Kind,
+			&i.Units,
 		); err != nil {
 			return nil, err
 		}
