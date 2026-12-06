@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -75,4 +76,48 @@ func TestARunGivenUpIsCountedByItsReason(t *testing.T) {
 	endedWith(t, application, assign.Run, model.SummaryLostAgent)
 
 	require.InDelta(t, 1, agentMetric(t, application, "builder_runs_lost_total", map[string]string{"reason": "lost_agent"}).GetCounter().GetValue(), 0)
+}
+
+// The stages an agent sends in its `finished` are recorded on the run with its verdict and
+// measured, between deliver and report (B99).
+func TestAnAgentsOwnStagesAreRecordedWithItsVerdict(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent, assign := assigned(t, application, key, testapplication.NewHello())
+	exit := 0
+	agent.Send(protocol.Finished{
+		Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
+		Stages: json.RawMessage(`{"fetch":3,"claim":40,"image":19,"handoff":10,"command":1500,"collect":2}`),
+	})
+	finished := awaitRun(t, application, assign.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+
+	require.Equal(t, model.AgentStages{
+		model.StageFetch: 3 * time.Millisecond, model.StageClaim: 40 * time.Millisecond, model.StageImage: 19 * time.Millisecond,
+		model.StageHandoff: 10 * time.Millisecond, model.StageCommand: 1500 * time.Millisecond, model.StageCollect: 2 * time.Millisecond,
+	}, finished.Stages.Agent, "read back from the record")
+	var stages []model.Stage
+	for _, stage := range finished.StageDurations() {
+		stages = append(stages, stage.Stage)
+	}
+	require.Equal(t, []model.Stage{
+		model.StageIntake, model.StageQueue, model.StageAssign, model.StageFetch, model.StageClaim, model.StageHandoff, model.StageCommand,
+		model.StageCollect, model.StageReport, model.StageRecord, model.StageTimeToVerdict,
+	}, stages, "the agent's stages between deliver (not reported here) and report")
+	for _, name := range []string{"fetch", "claim", "image", "command"} {
+		require.Eventually(t, func() bool {
+			stage := agentMetric(t, application, "builder_runs_stage_duration_seconds", map[string]string{"stage": name})
+			return stage != nil && stage.GetHistogram().GetSampleCount() == 1
+		}, 5*time.Second, 10*time.Millisecond, "the stage %s is measured", name)
+	}
+	var stagesSum, verdict int64
+	require.Eventually(t, func() bool { // the fact's stages sum to its time to verdict, the agent's without a column in report (B99)
+		err := application.Pool.QueryRow(t.Context(), `SELECT
+			coalesce(request_milliseconds, 0) + coalesce(push_milliseconds, 0) + coalesce(intake_milliseconds, 0) + coalesce(queue_milliseconds, 0)
+			+ coalesce(assign_milliseconds, 0) + coalesce(deliver_milliseconds, 0) + coalesce(command_milliseconds, 0)
+			+ coalesce(report_milliseconds, 0) + coalesce(record_milliseconds, 0), verdict_milliseconds
+			FROM run_facts WHERE run_id = $1`, assign.Run).Scan(&stagesSum, &verdict)
+		return err == nil
+	}, time.Minute, 50*time.Millisecond, "the run's fact is recorded")
+	require.InDelta(t, verdict, stagesSum, 9, "no agent stage's time is lost from the fact, but each stage's rounding to whole milliseconds")
 }

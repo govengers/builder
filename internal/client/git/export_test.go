@@ -114,3 +114,6 @@ const MirrorStderrBytes = mirrorStderrBytes
 func RecoverRefLocks(ctx context.Context, repository string) error {
 	return recoverRefLocks(ctx, repository)
 }
+
+// ReadListing parses an `ls-tree -z` listing as Tree's Entries does.
+var ReadListing = readListing

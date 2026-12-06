@@ -1,0 +1,191 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/govengers/events/safehttp"
+	"github.com/govengers/livewire/postgresadapter"
+	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/client/origin"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
+	"github.com/govengers/builder/internal/server"
+	"github.com/govengers/builder/internal/service"
+)
+
+// originConfiguration is what the origin mirror reads (docs/deployment.md, design B116).
+type originConfiguration struct {
+	allowedNetworks            []string
+	allowed                    []netip.Prefix
+	fetchIntervalSeconds       int
+	packMaximumMebibytes       int
+	maximumBranches            int
+	fetchesAtOnce              int
+	repositoryMaximumMebibytes int
+}
+
+// validate checks the bounds and parses ORIGIN_ALLOWED_NETWORKS.
+func (c *originConfiguration) validate() error {
+	if c.fetchIntervalSeconds < 1 || c.packMaximumMebibytes < 1 || c.maximumBranches < 1 || c.fetchesAtOnce < 1 || c.repositoryMaximumMebibytes < 1 {
+		return errors.New("ORIGIN_FETCH_INTERVAL_SECONDS, ORIGIN_PACK_MAXIMUM_MEBIBYTES, ORIGIN_MAXIMUM_BRANCHES, ORIGIN_FETCHES_AT_ONCE and ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES must be at least 1")
+	}
+	if c.repositoryMaximumMebibytes <= c.packMaximumMebibytes {
+		return errors.New("ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES must be more than ORIGIN_PACK_MAXIMUM_MEBIBYTES: the protected step's reserve is one pack")
+	}
+	c.allowed = nil
+	for _, network := range c.allowedNetworks {
+		prefix, err := netip.ParsePrefix(network)
+		if err != nil {
+			return fmt.Errorf("ORIGIN_ALLOWED_NETWORKS: %q: %w", network, err)
+		}
+		prefix = prefix.Masked()
+		if overlapsAny(privateNetworks, prefix) && !insideAny(slices.Concat(privateNetworks, reservedNetworks), prefix) {
+			return fmt.Errorf("ORIGIN_ALLOWED_NETWORKS: %q holds private and public addresses at once: list the private networks as entries of their own", network)
+		}
+		c.allowed = append(c.allowed, prefix)
+	}
+	return nil
+}
+
+// privateNetworks are the networks safehttp opens only with its allowlist (RFC 1918, unique local,
+// shared address space, benchmarking); reservedNetworks are some it refuses whatever the list
+// says (loopback, link-local, multicast, "this network", reserved). An entry of
+// ORIGIN_ALLOWED_NETWORKS holds either no private address or nothing but them, so a public entry
+// never opens a private network (B110).
+var (
+	privateNetworks  = prefixes("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "198.18.0.0/15", "fc00::/7")
+	reservedNetworks = prefixes("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4", "::/96", "fe80::/10", "fec0::/10", "ff00::/8")
+)
+
+func prefixes(networks ...string) []netip.Prefix {
+	parsed := make([]netip.Prefix, len(networks))
+	for index, network := range networks {
+		parsed[index] = netip.MustParsePrefix(network)
+	}
+	return parsed
+}
+
+func overlapsAny(networks []netip.Prefix, prefix netip.Prefix) bool {
+	return slices.ContainsFunc(networks, prefix.Overlaps)
+}
+
+// insideAny says whether one of the networks holds the whole prefix.
+func insideAny(networks []netip.Prefix, prefix netip.Prefix) bool {
+	return slices.ContainsFunc(networks, func(network netip.Prefix) bool {
+		return network.Bits() <= prefix.Bits() && network.Contains(prefix.Addr())
+	})
+}
+
+func (c *originConfiguration) limits() model.FetchLimits {
+	return model.NewFetchLimits(int64(c.packMaximumMebibytes))
+}
+
+// newOriginRelay is the relay on newOriginUpstream's client, its refusals counted.
+func newOriginRelay(values *originConfiguration, registerer prometheus.Registerer) (*origin.Relay, error) {
+	upstream, err := newOriginUpstream(values)
+	if err != nil {
+		return nil, err
+	}
+	metrics, err := origin.NewMetrics(registerer, server.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	return origin.NewRelay(&origin.Options{Upstream: upstream, Metrics: metrics})
+}
+
+// newOriginUpstream is the relay's client (EVT-005): govengers/events' safehttp, its timeout the
+// fetch's budget and its response bound the session's answers, so neither cuts a fetch the
+// relay's own counts allow; no redirect. ORIGIN_ALLOWED_NETWORKS is safehttp's allowlist (B110):
+// set, the only destinations, private ones among them.
+func newOriginUpstream(values *originConfiguration) (*http.Client, error) {
+	limits := values.limits()
+	return safehttp.New(&safehttp.Options{
+		Timeout: limits.Budget, MaximumResponseBytes: limits.AnswerBytes, MaximumRedirects: 0,
+		AllowPrivateNetworks: len(values.allowed) > 0, AllowedNetworks: values.allowed,
+	})
+}
+
+// originRequests hands the projects' fetch requests to the origin service, which is built after
+// the project service: main sets it before anything runs.
+type originRequests struct {
+	origins atomic.Pointer[service.OriginService]
+}
+
+func (r *originRequests) Request(project uuid.UUID) {
+	if origins := r.origins.Load(); origins != nil {
+		origins.Request(project)
+	}
+}
+
+func (r *originRequests) Mirrors() error {
+	if origins := r.origins.Load(); origins != nil {
+		return origins.Mirrors()
+	}
+	return errors.New("the origin service has not started")
+}
+
+// newMirror builds the step fetcher and the publisher, which the project service takes for a
+// change of the origin (B110): its fence is the projects' rows, an import asks the housekeeping
+// queue for a consolidation as an accept does (B75), and its lock is the projects' one.
+func newMirror(
+	values *originConfiguration, remote *git.Repositories, projects *repository.ProjectRepository, consolidations service.Consolidations, locks *service.ProjectLocks,
+) (*service.MirrorFetcher, *service.MirrorPublisher, error) {
+	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: remote, MaximumBranches: values.maximumBranches})
+	if err != nil {
+		return nil, nil, err
+	}
+	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
+		Repositories: remote, Fence: projects, Locks: locks, Consolidations: consolidations,
+		RepositoryMaximumBytes: int64(values.repositoryMaximumMebibytes) * mebibyte,
+	})
+	return fetcher, publisher, err
+}
+
+// newOrigins builds the origin service on the relay (B111, B112).
+func newOrigins(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*service.OriginService, error) {
+	relay, err := newOriginRelay(&options.Origin, options.Metrics)
+	if err != nil {
+		return nil, err
+	}
+	originMetrics, err := service.NewOriginMetrics(options.Metrics, server.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	// The origins' own LISTEN connection (design B1): the projects' changes after their commits
+	// (B112 (4)); its failures are recorded and counted with the engine's (LOG-002).
+	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
+		Connect: func(ctx context.Context) (*pgx.Conn, error) {
+			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
+		},
+		OnError: feedErrors,
+	})
+	if err != nil {
+		return nil, err
+	}
+	origins, err := service.NewOriginService(&service.OriginServiceOptions{
+		Projects: businessServices.projectRecords, Repositories: reached.remote, Fetcher: businessServices.fetcher, Publisher: businessServices.publisher,
+		Relay: func(ctx context.Context, target origin.Target) (service.RelaySession, error) {
+			return relay.Open(ctx, target)
+		},
+		Leadership: options.Leader, Limits: options.Origin.limits(),
+		Interval: time.Duration(options.Origin.fetchIntervalSeconds) * time.Second, AtOnce: options.Origin.fetchesAtOnce,
+		Room: reached.room, Unavailable: reached.mirror,
+		Metrics: originMetrics, Emitter: options.Emitter, ChangeFeed: options.Leader.Feed(feed),
+	})
+	if err != nil {
+		return nil, err
+	}
+	businessServices.origins.origins.Store(origins)
+	return origins, nil
+}
