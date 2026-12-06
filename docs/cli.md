@@ -218,9 +218,9 @@ are not the systemd driver on cgroup v2 (B88). `METRICS_ADDRESS` (default `:9091
 `/metrics`, `/api/health` and `/api/ready`: ready once its socket is up, its runtime answers and
 it holds no leftover (B101); an unready agent says why on the wide event `health.check`.
 `builder agent probe` asks `/api/ready` and exits 0 when the agent is ready, 1 otherwise, for a
-container's healthcheck. It executes each assignment in a cold sandbox (B86 to B90); until W9a's
-workspace checkout every run on an agent ends `errored` "the sandbox could not be prepared: no
-workspace checkout yet (W9a A3)", and production executes on the server (`EXECUTION=server`).
+container's healthcheck. It executes each assignment in a cold sandbox (B86 to B90). A server that
+executes the runs itself (`EXECUTION=server`) refuses its hello with 4410; the agent dials again at its
+backoff and says so once a minute.
 
 ## JSON events
 

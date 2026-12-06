@@ -96,16 +96,18 @@ var disconnectReasons = []string{DisconnectReplaced, DisconnectRevoked, Disconne
 // The outcomes of a dial, the closed label set of builder_agent_connections_total.
 const (
 	ConnectionAccepted     = "accepted"
-	ConnectionUnauthorized = "unauthorized" // 4401
-	ConnectionNoHello      = "no_hello"     // 4408
-	ConnectionVersion      = "version"      // 4409
-	ConnectionNotLeader    = "not_leader"   // 4503
-	ConnectionMalformed    = "malformed"    // 1007
-	ConnectionFailed       = "failed"       // the record refused the connect
+	ConnectionUnauthorized = "unauthorized"    // 4401
+	ConnectionNoHello      = "no_hello"        // 4408
+	ConnectionVersion      = "version"         // 4409
+	ConnectionExecutes     = "server_executes" // 4410
+	ConnectionNotLeader    = "not_leader"      // 4503
+	ConnectionMalformed    = "malformed"       // 1007
+	ConnectionFailed       = "failed"          // the record refused the connect
 )
 
 var connectionOutcomes = []string{
-	ConnectionAccepted, ConnectionUnauthorized, ConnectionNoHello, ConnectionVersion, ConnectionNotLeader, ConnectionMalformed, ConnectionFailed,
+	ConnectionAccepted, ConnectionUnauthorized, ConnectionNoHello, ConnectionVersion, ConnectionExecutes, ConnectionNotLeader, ConnectionMalformed,
+	ConnectionFailed,
 }
 
 // agentWriteTimeout bounds one write of an agent's row.

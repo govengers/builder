@@ -114,8 +114,11 @@ type executionConfiguration struct {
 	// names, for an answer lookup's image digest (B74).
 	dockerEngineAPI bool
 	runsAtOnce      int
-	// executionMode is EXECUTION: server (M1's executor) or agent (the agents' hub, B80).
+	// executionMode is EXECUTION: agent (the agents' hub, B80), the default since W8g, or server
+	// (M1's executor, the tests' and a developer's); executionDefaulted says that EXECUTION was not
+	// set, so the default decided (said at the start: a host that left it unset changed with W8g).
 	executionMode             string
+	executionDefaulted        bool
 	sandboxCPUs               int
 	sandboxMemoryMebibytes    int
 	sandboxProcesses          int
@@ -186,6 +189,9 @@ func run() error {
 		return err
 	}
 	metrics := telemetry.NewRegistry() // the service's own registry with the runtime collectors (MET-002)
+	if err := reportExecution(emitter, metrics, values.execution); err != nil {
+		return err
+	}
 	front, err := newFront(values, emitter, metrics)
 	if err != nil {
 		return err
@@ -216,7 +222,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.String("DOCKER_BINARY").Default("docker").Into(&values.execution.dockerProgram),
 		config.Bool("DOCKER_ENGINE_API").Default(false).Into(&values.execution.dockerEngineAPI),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.execution.runsAtOnce),
-		config.String("EXECUTION").Default("server").Into(&values.execution.executionMode), // B80: server until W8g, or agent
+		config.String("EXECUTION").Default("agent").Into(&values.execution.executionMode), // B80, W8g: agent, or server (M1's executor)
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.execution.sandboxProcesses),
@@ -243,6 +249,8 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	if err != nil {
 		return nil, err
 	}
+	_, set := os.LookupEnv("EXECUTION") // the dotenv file, read above, sets the process's environment
+	values.execution.executionDefaulted = !set
 	if values.maximumConnections < 1 || values.maximumConnections > maximumConnections {
 		return nil, fmt.Errorf("DATABASE_MAXIMUM_CONNECTIONS must be 1 to %d", maximumConnections)
 	}

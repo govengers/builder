@@ -374,6 +374,8 @@ type ExecutionOptions struct {
 	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
 	OnAgents       bool
 	AgentAfterFunc func(delay time.Duration, work func()) func() bool
+	// ServerExecutes refuses every agent's hello with 4410, as a server with EXECUTION=server does.
+	ServerExecutes bool
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
 	TreeBounds model.TreeBounds
 	// Trees replaces the git remote the run service counts trees in, for a test that holds or
@@ -429,6 +431,23 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	return execution
 }
 
+// serverSandboxes is the server's container runtime as the services get it: none under the
+// agents, as cmd/server wires them (EXECUTION=agent, W8g), so the tested shape is production's.
+func (e *Execution) serverSandboxes(options ExecutionOptions) service.Sandboxes {
+	if options.OnAgents {
+		return nil
+	}
+	return e.Sandboxes
+}
+
+// serverImages is the answers' image lookup: none under the agents, as serverSandboxes.
+func (e *Execution) serverImages(options ExecutionOptions) service.Images {
+	if options.OnAgents {
+		return nil
+	}
+	return e.Sandboxes
+}
+
 // newExecutors builds the services that execute a run and answer one from the record, under one
 // execution policy.
 func (e *Execution) newExecutors(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) {
@@ -441,7 +460,7 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	}
 	var err error
 	e.Executions, err = service.NewExecutionService(&service.ExecutionServiceOptions{
-		RunService: application.Runs, Remote: e.Remote, Sandboxes: e.Sandboxes, Logs: e.Logs, DataDirectory: e.DataDirectory,
+		RunService: application.Runs, Remote: e.Remote, Sandboxes: e.serverSandboxes(options), Logs: e.Logs, DataDirectory: e.DataDirectory,
 		ExecutionPolicy: e.Policy, Leadership: application.leadership(), RecordAttemptTimeout: options.RecordAttemptTimeout,
 		Emitter: application.Events, Registerer: metrics, Namespace: server.Namespace,
 	})
@@ -451,7 +470,7 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 		maximumAge = 7 * 24 * time.Hour
 	}
 	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
-		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Images: e.Sandboxes, Logs: e.Logs,
+		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Images: e.serverImages(options), Logs: e.Logs,
 		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Disabled: options.OnAgents,
 		Registerer: metrics, Namespace: server.Namespace,
 	})
@@ -493,7 +512,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		slots = 4
 	}
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
-		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.Sandboxes,
+		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.serverSandboxes(options),
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, Now: options.DispatcherNow, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options, execution, metrics),
 		Observers: []service.RunObserver{application.Figures, application.Facts}, SlotsChanged: func() {
@@ -514,9 +533,9 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		retention = 30 * 24 * time.Hour
 	}
 	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
-		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
+		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.serverSandboxes(options), ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
-		Room: service.NewRoomLedger(execution.DataDirectory), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes, ServerExecutes: !options.AgentExecution,
+		Room: service.NewRoomLedger(execution.DataDirectory), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes, ServerExecutes: !options.AgentExecution && !options.OnAgents,
 	})
 	require.NoError(t, err)
 	execution.HousekeepingRecords = repositories.Housekeeping
