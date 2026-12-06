@@ -254,6 +254,25 @@ func count(frames []any, match func(any) bool) int {
 	return matched
 }
 
+// capacityAfter waits for the first capacity report written after the frame match takes: the
+// machine queues it after that frame, and its writer sends it a moment later.
+func capacityAfter(t *testing.T, sent *wire, match func(frame any) bool) protocol.CapacityReport {
+	t.Helper()
+	var found protocol.CapacityReport
+	require.Eventually(t, func() bool {
+		seen := false
+		for _, frame := range sent.sent() {
+			if capacity, ok := frame.(protocol.CapacityReport); ok && seen {
+				found = capacity
+				return true
+			}
+			seen = seen || match(frame)
+		}
+		return false
+	}, 5*time.Second, 5*time.Millisecond, "a capacity report after the frame")
+	return found
+}
+
 // lastCapacity is the last capacity sent.
 func lastCapacity(frames []any) protocol.CapacityReport {
 	var last protocol.CapacityReport
@@ -329,9 +348,9 @@ func TestAnAssignmentRunsToItsRelease(t *testing.T) {
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
 	agent.wire.await(t, func(frame any) bool { e, ok := frame.(protocol.RunEvent); return ok && e.Type == protocol.TypeStarted })
 	require.True(t, agent.Holding())
-	capacity := lastCapacity(agent.wire.sent())
-	require.Equal(t, 1, capacity.Free, "its slot taken")
-	require.Equal(t, int64(1), capacity.SeenSeq)
+	// The capacity that acknowledges the assign (its sequence 1) is queued after the start it allows.
+	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).SeenSeq == 1 }, 5*time.Second, 5*time.Millisecond)
+	require.Equal(t, 1, lastCapacity(agent.wire.sent()).Free, "its slot taken")
 
 	agent.executions.end(runs.Pair{Run: run, Fence: 1})
 	agent.wire.await(t, releasedOf(run))
@@ -340,7 +359,7 @@ func TestAnAssignmentRunsToItsRelease(t *testing.T) {
 	finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
 	require.Equal(t, "green", finished.Outcome.Verdict)
 	require.Equal(t, "sha256:aaa", finished.Digest)
-	require.Equal(t, 2, lastCapacity(agent.wire.sent()).Free, "the release frees the slot")
+	require.Equal(t, 2, capacityAfter(t, agent.wire, releasedOf(run)).Free, "the release frees the slot")
 	require.False(t, agent.Holding())
 	require.Less(t, indexOf(frames, finishedOf(run)), indexOf(frames, releasedOf(run)), "finished before released")
 
@@ -404,7 +423,7 @@ func TestASettledActivePairStops(t *testing.T) {
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 1)))
 	agent.wire.await(t, releasedOf(run))
 	require.Zero(t, count(agent.wire.sent(), finishedOf(run)))
-	require.Equal(t, 1, lastCapacity(agent.wire.sent()).Free)
+	require.Equal(t, 1, capacityAfter(t, agent.wire, releasedOf(run)).Free)
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 2)))
 	time.Sleep(50 * time.Millisecond)
 	require.Len(t, agent.executions.callsOf(), 1, "the tombstone runs it never again")
@@ -418,11 +437,10 @@ func TestAnAssignWithoutAFreeSlotWaits(t *testing.T) {
 	first, second := uuid.New(), uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, first, 1, 1)))
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, second, 1, 2)))
-	time.Sleep(50 * time.Millisecond)
+	// The capacity that acknowledges the second assign goes after the starts it allows: none.
+	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).SeenSeq == 2 }, 5*time.Second, 5*time.Millisecond)
 	require.Equal(t, []runs.Pair{{Run: first, Fence: 1}}, agent.executions.callsOf(), "the second waits")
-	capacity := lastCapacity(agent.wire.sent())
-	require.Equal(t, 0, capacity.Free)
-	require.Equal(t, int64(2), capacity.SeenSeq)
+	require.Equal(t, 0, lastCapacity(agent.wire.sent()).Free)
 	agent.executions.end(runs.Pair{Run: first, Fence: 1})
 	agent.wire.await(t, func(frame any) bool {
 		e, ok := frame.(protocol.RunEvent)
@@ -467,7 +485,7 @@ func TestKeptOutcomesAndReleasesOutlastARestart(t *testing.T) {
 	agent.Deliver()
 	agent.wire.await(t, finishedOf(decided))
 	agent.wire.await(t, releasedOf(released))
-	require.Equal(t, 2, lastCapacity(agent.wire.sent()).Free)
+	require.Equal(t, 2, capacityAfter(t, agent.wire, releasedOf(released)).Free, "the capacity queued after the release")
 	require.Eventually(t, func() bool { return !kept.hasReleased(released) }, 5*time.Second, 5*time.Millisecond,
 		"a delivered capacity reflects the release")
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, decided, 4)))
@@ -516,7 +534,7 @@ func TestALeftoverKeepsItsSlotUntilItIsRemoved(t *testing.T) {
 	require.Equal(t, 0, lastCapacity(agent.wire.sent()).Free, "the slot stays occupied")
 	agent.wire.await(t, releasedOf(run))
 	require.Zero(t, agent.Leftovers())
-	require.Equal(t, 1, lastCapacity(agent.wire.sent()).Free)
+	require.Equal(t, 1, capacityAfter(t, agent.wire, releasedOf(run)).Free)
 }
 
 func startedOf(run uuid.UUID, fence int64) func(any) bool {
@@ -999,7 +1017,7 @@ func TestWhatTheStopCouldNotSendTheNextStartSends(t *testing.T) {
 		require.Len(t, hello.HeldRuns(), 1, "the verdict the stop gave is held")
 		require.Equal(t, runs.SummaryAgentStopped, hello.HeldRuns()[0].Outcome.Summary)
 		again.wire.await(t, releasedOf(run))
-		require.Empty(t, lastCapacity(again.wire.sent()).Occupied, "the leader's view of the slot ends right")
+		require.Empty(t, capacityAfter(t, again.wire, releasedOf(run)).Occupied, "the leader's view of the slot ends right")
 	})
 	t.Run("an execution the fence abandoned", func(t *testing.T) {
 		t.Parallel()
@@ -1021,7 +1039,7 @@ func TestWhatTheStopCouldNotSendTheNextStartSends(t *testing.T) {
 		hello, again := restarted(t, kept)
 		require.Empty(t, hello.HeldRuns(), "an abandoned run has no verdict: the leader errs it as restarted")
 		again.wire.await(t, releasedOf(run))
-		require.Empty(t, lastCapacity(again.wire.sent()).Occupied)
+		require.Empty(t, capacityAfter(t, again.wire, releasedOf(run)).Occupied)
 	})
 	t.Run("a removal that succeeds as the machine closes", func(t *testing.T) {
 		t.Parallel()
@@ -1041,7 +1059,7 @@ func TestWhatTheStopCouldNotSendTheNextStartSends(t *testing.T) {
 		hello, again := restarted(t, kept)
 		require.Len(t, hello.HeldRuns(), 1)
 		again.wire.await(t, releasedOf(run))
-		require.Empty(t, lastCapacity(again.wire.sent()).Occupied)
+		require.Empty(t, capacityAfter(t, again.wire, releasedOf(run)).Occupied)
 	})
 	t.Run("a reconnect after the stop", func(t *testing.T) {
 		t.Parallel()
@@ -1062,7 +1080,7 @@ func TestWhatTheStopCouldNotSendTheNextStartSends(t *testing.T) {
 		hello, again := restarted(t, kept)
 		require.Len(t, hello.HeldRuns(), 1, "the verdict is held")
 		again.wire.await(t, finishedOf(run))
-		require.Empty(t, lastCapacity(again.wire.sent()).Occupied)
+		require.Empty(t, capacityAfter(t, again.wire, finishedOf(run)).Occupied)
 	})
 }
 
