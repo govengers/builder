@@ -114,9 +114,9 @@ func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result e
 	case err != nil:
 		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's outputs could not be kept"}
 	}
-	encoded, err := json.Marshal(kept)
+	encoded, err := units.EncodeBuildResults(kept) // the later compile logs as their notice until they fit the frame
 	if err != nil {
-		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's results could not be written"}
+		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's results exceed the frame's bound"}
 	}
 	return encoded, nil
 }
@@ -189,7 +189,8 @@ func unitResults(ctx context.Context, result execute.Result, stream *units.Strea
 	if err != nil {
 		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's outputs could not be read"}
 	}
-	encoded, err := json.Marshal(units.UnitRunResults{ExitStatus: exitStatus, Evidence: evidence, InputLog: log, Notice: notice})
+	// the tests' detail summarised until the results fit the frame, the failed tests first (B123)
+	encoded, err := units.EncodeUnitRunResults(units.UnitRunResults{ExitStatus: exitStatus, Evidence: evidence, InputLog: log, Notice: notice})
 	if err != nil {
 		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's results could not be written"}
 	}

@@ -125,8 +125,8 @@ type Architecture struct {
 
 // The levels Go accepts in GOAMD64 and GOARM64.
 var (
-	goamd64Level = regexp.MustCompile(`^v[1-4]$`)
-	goarm64Level = regexp.MustCompile(`^v(8\.[0-9]|9\.[0-5])(,(lse|crypto))*$`)
+	goamd64Level = model.GoAMD64Level
+	goarm64Level = model.GoARM64Level
 )
 
 // CheckArchitecture refuses an architecture other than amd64 or arm64, or a level Go does not
@@ -459,7 +459,7 @@ func (f *Finished) validate() error {
 // MaximumUnitResultsBytes bounds a unitResults frame's results (B123): a unit's input log is cut
 // at 1 MiB, so its results with its outcome and the optional detail fit, as does a build's index of
 // binaries; the leader's read limit holds the frame.
-const MaximumUnitResultsBytes = 3 << 20
+const MaximumUnitResultsBytes = units.MaximumResultsBytes
 
 // ResultsReference names a unitResults frame's results by their length and SHA-256 (B123): the
 // finished and the hello's holding entry carry it, so the leader takes the results it got only

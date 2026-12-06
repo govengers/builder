@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
+	"sort"
 )
 
 // The bounds of a build's compile logs in its results (B120): each log is cut to its first and
@@ -72,6 +74,81 @@ type UnitRunResults struct {
 	Evidence   Evidence `json:"evidence"`
 	InputLog   []byte   `json:"inputLog"`
 	Notice     string   `json:"notice,omitempty"`
+}
+
+// MaximumResultsBytes bounds a unitResults frame's results (B123), counted as the frame carries them:
+// compact JSON with encoding/json's escapes (a `<` takes six bytes, a log's bytes base64).
+const MaximumResultsBytes = 3 << 20
+
+// resultsBudget is what Encode lets results take of the frame's bound, a margin below it.
+const resultsBudget = MaximumResultsBytes - 64<<10
+
+// ErrResultsTooLarge is results that do not fit the frame even with their optional detail dropped.
+var ErrResultsTooLarge = fmt.Errorf("units: results past the frame's bound of %d bytes", MaximumResultsBytes)
+
+// FrameBytes is the length of encoded results as a unitResults frame carries them.
+func FrameBytes(encoded []byte) int {
+	framed, err := json.Marshal(json.RawMessage(encoded))
+	if err != nil {
+		return len(encoded)
+	}
+	return len(framed)
+}
+
+// EncodeUnitRunResults encodes a unit's results to fit the frame (B123): its exit status, evidence
+// counts and input log are mandatory; past the bound its tests' detail is summarised, the failed
+// tests kept first, the rest in their order, as many as fit, and Summarised set.
+func EncodeUnitRunResults(results UnitRunResults) ([]byte, error) {
+	encoded, err := json.Marshal(results)
+	if err != nil || FrameBytes(encoded) <= resultsBudget {
+		return encoded, err
+	}
+	tests := slices.Clone(results.Evidence.Tests)
+	failedFirst := func(test TestResult) int {
+		if test.Result == "FAIL" {
+			return 0
+		}
+		return 1
+	}
+	slices.SortStableFunc(tests, func(first, second TestResult) int { return failedFirst(first) - failedFirst(second) })
+	results.Evidence.Summarised = true
+	fits := func(kept int) ([]byte, bool) {
+		results.Evidence.Tests = tests[:kept]
+		encoded, err := json.Marshal(results)
+		return encoded, err == nil && FrameBytes(encoded) <= resultsBudget
+	}
+	kept := sort.Search(len(tests)+1, func(count int) bool { _, ok := fits(count); return !ok }) - 1
+	if kept < 0 {
+		return nil, ErrResultsTooLarge
+	}
+	encoded, _ = fits(kept)
+	return encoded, nil
+}
+
+// EncodeBuildResults encodes a build's results to fit the frame (B120): its report and binaries are
+// mandatory; past the bound its compile logs travel as their notice alone, the later ones first.
+func EncodeBuildResults(results BuildResults) ([]byte, error) {
+	encoded, err := json.Marshal(results)
+	if err != nil || FrameBytes(encoded) <= resultsBudget {
+		return encoded, err
+	}
+	logs := slices.Clone(results.Logs)
+	fits := func(kept int) ([]byte, bool) {
+		results.Logs = slices.Clone(logs)
+		for index := range results.Logs[kept:] {
+			if len(results.Logs[kept+index].Text) > 0 {
+				results.Logs[kept+index] = CompileLog{Index: results.Logs[kept+index].Index, Notice: CompileLogDropped}
+			}
+		}
+		encoded, err := json.Marshal(results)
+		return encoded, err == nil && FrameBytes(encoded) <= resultsBudget
+	}
+	kept := sort.Search(len(logs)+1, func(count int) bool { _, ok := fits(count); return !ok }) - 1
+	if kept < 0 {
+		return nil, ErrResultsTooLarge
+	}
+	encoded, _ = fits(kept)
+	return encoded, nil
 }
 
 // sha256Hex is a SHA-256 in lowercase hex.

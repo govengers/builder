@@ -7,9 +7,11 @@ package units
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path"
 	"strings"
+	"unicode/utf8"
 )
 
 // Plan is the build's `inputs/plan.json` (B120): the recipe's package patterns, its build tags,
@@ -154,14 +156,48 @@ func (p Plan) Validate() error {
 	if len(p.Patterns) == 0 || len(p.Candidates) == 0 {
 		return fmt.Errorf("the plan needs patterns and candidates")
 	}
+	if len(p.Candidates) > MaximumCandidates {
+		return fmt.Errorf("%w: %d candidates, at most %d", ErrPlanTooLarge, len(p.Candidates), MaximumCandidates)
+	}
 	named := make(map[string]bool, len(p.Candidates))
 	for _, candidate := range p.Candidates {
 		if !ValidDirectory(candidate) || named[candidate] {
 			return fmt.Errorf("the plan's candidate %q is not a clean directory named once", candidate)
 		}
+		if len(candidate) > MaximumCandidateBytes || !plainJSON(candidate) {
+			return fmt.Errorf("%w: the candidate %q is over %d bytes or holds a character JSON escapes", ErrPlanTooLarge, candidate, MaximumCandidateBytes)
+		}
 		named[candidate] = true
 	}
 	return nil
+}
+
+// The bounds of a build's plan (B120), so its results fit their frame whatever it reports: at most
+// MaximumCandidates candidates, each a directory of at most MaximumCandidateBytes that JSON writes as
+// itself. Each candidate then costs its results at most about 1 KB (its report entry with a module
+// path of up to 256 bytes, its binary, a dropped log's notice), 2 500 of them about 2.6 MB within the
+// frame's 3 MiB, the compile logs fitted into what is left (EncodeBuildResults); at 3 000 the worst
+// case no longer fits.
+const (
+	MaximumCandidates     = 2500
+	MaximumCandidateBytes = 256
+)
+
+// ErrPlanTooLarge is a plan past its bounds: its build ends errored with the bound named.
+var ErrPlanTooLarge = errors.New("the plan exceeds the build's bounds")
+
+// plainJSON says whether JSON writes text as itself: valid UTF-8 without a control character, a
+// quote, a backslash, an HTML character (<, >, &) or U+2028 and U+2029, which encoding/json escapes.
+func plainJSON(text string) bool {
+	if !utf8.ValidString(text) {
+		return false
+	}
+	for _, character := range text {
+		if character < 0x20 || strings.ContainsRune("\"\\<>&\u2028\u2029", character) {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidDirectory says whether a package's directory is a clean directory relative to the
