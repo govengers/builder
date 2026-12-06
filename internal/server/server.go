@@ -251,12 +251,6 @@ func (w *pauseWriter) WriteHeader(status int) {
 // push's read deadlines, B81), as through gin's own.
 func (w *pauseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func (w *pauseWriter) WriteHeaderNow() {
-	if !w.replaced {
-		w.ResponseWriter.WriteHeaderNow()
-	}
-}
-
 func (w *pauseWriter) Write(data []byte) (int, error) {
 	if w.replaced {
 		return len(data), nil // the handler's body of the error it answered is dropped

@@ -2,12 +2,14 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/govengers/livewire"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/leadership"
@@ -47,6 +49,12 @@ func pausing(t *testing.T) *httptest.Server {
 		end(ginContext, context.DeadlineExceeded)
 		ginContext.JSON(http.StatusInternalServerError, gin.H{"code": "internal"})
 	})
+	router.GET("/cut-sized", func(ginContext *gin.Context) {
+		ginContext.Header("Content-Length", "8") // the handler's own length, wrong for the 503's body; its text written as a string
+		pause(ginContext)
+		ginContext.Status(http.StatusInternalServerError)
+		_, _ = ginContext.Writer.WriteString("internal")
+	})
 	router.GET("/cut-refused", func(ginContext *gin.Context) {
 		pause(ginContext)
 		ginContext.JSON(http.StatusConflict, gin.H{"code": "conflict"})
@@ -70,6 +78,10 @@ func pausing(t *testing.T) *httptest.Server {
 // already under way is left alone (B81, B131).
 func TestOnlyARequestThePauseCutAnswers503(t *testing.T) {
 	t.Parallel()
+	_, pauseAnswer := livewire.ResponseFor(leadership.ErrNotLeading)
+	encoded, err := json.Marshal(pauseAnswer)
+	require.NoError(t, err)
+	pauseBody := string(encoded)
 	server := pausing(t)
 	for path, want := range map[string]struct {
 		status     int
@@ -77,7 +89,8 @@ func TestOnlyARequestThePauseCutAnswers503(t *testing.T) {
 		body       string
 	}{
 		"/plain":       {status: http.StatusInternalServerError, body: `{"code":"internal"}`},
-		"/cut":         {status: http.StatusServiceUnavailable, retryAfter: "5"},
+		"/cut":         {status: http.StatusServiceUnavailable, retryAfter: "5", body: pauseBody},
+		"/cut-sized":   {status: http.StatusServiceUnavailable, retryAfter: "5", body: pauseBody}, // the 503's body whole, under its own length
 		"/cancelled":   {status: http.StatusInternalServerError, body: `{"code":"internal"}`},
 		"/deadline":    {status: http.StatusInternalServerError, body: `{"code":"internal"}`},
 		"/cut-refused": {status: http.StatusConflict, body: `{"code":"conflict"}`},
