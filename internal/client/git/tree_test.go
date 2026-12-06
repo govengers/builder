@@ -624,7 +624,7 @@ func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paral
 		cancel()
 		select {
 		case err := <-ended:
-			require.Error(t, err, name)
+			require.ErrorIs(t, err, context.Canceled, name)
 		case <-time.After(time.Minute):
 			require.FailNow(t, "the count did not end", name)
 		}
