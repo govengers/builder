@@ -153,6 +153,7 @@ func serveAgent() error {
 	}
 	limits := protocol.Limits{
 		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
+		Tmpfs: int64(values.sandboxTmpfsMebibytes) * mebibyte,
 	}
 	home := filepath.Join(agentDirectory, "home") // every git process's, empty (B111)
 	objects, err := objectStore(home, values.dataDirectory, registry)
@@ -219,7 +220,7 @@ func executionsOf(
 		}
 		return agent.ExecutionsOf(agent.ExecutionsOptions{
 			Executor: executor, Runtime: runtime, Objects: observed.objects, Unpins: unpins, Limits: limits,
-			TmpfsBytes: int64(values.sandboxTmpfsMebibytes) * mebibyte, ProbeImage: values.agentImage,
+			TmpfsBytes: limits.Tmpfs, ProbeImage: values.agentImage,
 		}), nil
 	}
 }

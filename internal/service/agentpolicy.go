@@ -1,0 +1,79 @@
+package service
+
+import (
+	"cmp"
+	"context"
+	"slices"
+
+	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
+)
+
+// AgentExecutionPolicy answers the execution policy of an agent's runs (B74, B83) from the agent's
+// hello limits: the agent's sandbox (model.AgentSandboxPolicy), the leader's bounds of a workspace,
+// which its welcome names to every agent (B82), the agent's log bounds (runlog's, which the agent
+// takes unchanged) and the caches. A command recipe's run has no Go environment, as M1's (#186's
+// one shape); a units run's adds it with W11.
+func AgentExecutionPolicy(bounds model.TreeBounds) func(limits model.AgentLimits) string {
+	return func(limits model.AgentLimits) string {
+		return model.ExecutionPolicy{
+			Sandbox: model.AgentSandboxPolicy(limits), WorkspaceBytes: bounds.MaximumBytes, WorkspaceFiles: bounds.MaximumFiles,
+			LogHead: runlog.HeadBytes, LogTail: runlog.TailBytes, Caches: model.SandboxCaches,
+		}.Fingerprint()
+	}
+}
+
+// policyOf is the policy of an agent's runs from its hello's limits, empty without a policy.
+func (h *AgentHub) policyOf(limits model.AgentLimits) string {
+	if h.policy == nil {
+		return ""
+	}
+	return h.policy(limits)
+}
+
+// AgentPolicy answers the execution policy of the runs of the agent's current connection, empty
+// without one (B74, B83).
+func (h *AgentHub) AgentPolicy(key uuid.UUID) string {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	if link, found := h.current[key]; found {
+		return link.policy
+	}
+	return ""
+}
+
+// ExecutorKey is what an agent would execute a run under, beside its tree and recipe (B74): the
+// digest it reported for the run's image and its runs' execution policy.
+type ExecutorKey struct {
+	ImageDigest     string
+	ExecutionPolicy string
+}
+
+// ExecutorKeys implements Executors: the distinct keys of the connected agents that reported a
+// digest of the run's image (B74, B83, B91), a run queued now would execute under one of them.
+// An agent that reported none, or whose runs have no policy, gives no key.
+func (h *AgentHub) ExecutorKeys(_ context.Context, run model.Run) ([]ExecutorKey, error) {
+	project, image := run.ProjectID, run.Image
+	h.mutex.Lock()
+	links := make(map[uuid.UUID]string, len(h.current))
+	for key, link := range h.current {
+		links[key] = link.policy
+	}
+	h.mutex.Unlock()
+	keys := []ExecutorKey{}
+	for agent, policy := range links {
+		digest := h.pool.Digest(agent, project, image)
+		if digest == "" || policy == "" {
+			continue
+		}
+		if key := (ExecutorKey{ImageDigest: digest, ExecutionPolicy: policy}); !slices.Contains(keys, key) {
+			keys = append(keys, key)
+		}
+	}
+	slices.SortFunc(keys, func(left, right ExecutorKey) int {
+		return cmp.Or(cmp.Compare(left.ImageDigest, right.ImageDigest), cmp.Compare(left.ExecutionPolicy, right.ExecutionPolicy))
+	})
+	return keys, nil
+}

@@ -714,11 +714,10 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 		{Source: filepath.Join(box.directory, inputsDirectory), Target: "/opt/builder/inputs", ReadOnly: true}, // B123, every sandbox
 		{Source: filepath.Join(box.directory, outputsDirectory), Target: "/opt/builder/outputs"},
 	}
-	environment := []string{"HOME=/home/builder", "TZ=UTC", "CI=true"}
 	for _, cache := range model.SandboxCaches { // M1's directories, as M1 mounts them (B90, B70)
 		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, box.image, cache), Target: "/cache/" + cache.Name})
-		environment = append(environment, cache.Variable+"=/cache/"+cache.Name)
 	}
+	environment := model.SandboxEnvironment() // the agent's runs' policy names it (model.AgentSandboxPolicy, B74)
 	return engine.ContainerSpec{
 		Name: sandboxName(assignment.Sandbox), Image: box.image, Labels: labels, User: "1000:1000",
 		Entrypoint: []string{"/opt/builder/builder", "runner"}, Mounts: mounts, Network: box.network, Env: environment,

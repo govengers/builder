@@ -33,6 +33,8 @@ type AgentLimits struct {
 	CPUs        float64
 	MemoryBytes int64
 	Processes   int
+	// TmpfsBytes is the tmpfs at /tmp of every sandbox, 0 for none (B90).
+	TmpfsBytes int64
 }
 
 // AgentConnection is what a hello declares about the agent's process.

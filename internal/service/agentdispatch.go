@@ -534,7 +534,9 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
-	assigned, err := d.runs.Assign(bounded, waiting.run, AgentTake{Agent: agent.key, Session: agent.session, Taken: taken, Digest: d.reportedDigest(agent.key)})
+	assigned, err := d.runs.Assign(bounded, waiting.run, AgentTake{
+		Agent: agent.key, Session: agent.session, Taken: taken, Digest: d.reportedDigest(agent.key), Policy: d.agentPolicy(agent.key),
+	})
 	if errors.Is(err, model.ErrConflict) {
 		// A commit whose answer was lost (a pause, a cut connection) shows as a conflict on the
 		// next try: the record says whether the run is this agent's.
@@ -659,6 +661,14 @@ func (d *AgentDispatch) reportedDigest(agent uuid.UUID) DigestOf {
 		}
 		return d.hub.PoolDigest(agent, project, reference)
 	}
+}
+
+// agentPolicy is the execution policy of the agent's runs (B74), none without a hub (a test's).
+func (d *AgentDispatch) agentPolicy(agent uuid.UUID) string {
+	if d.hub == nil {
+		return ""
+	}
+	return d.hub.AgentPolicy(agent)
 }
 
 // assignFrame is the `assign` of a run (B83), with where the leader's copy of its log ends (B89);

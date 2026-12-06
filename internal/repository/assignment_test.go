@@ -34,7 +34,7 @@ func assigned(t *testing.T, repositories *testapplication.Repositories, agent, s
 	t.Helper()
 	run := queuedOf(t, repositories)
 	moved, err := repositories.Runs.Move(t.Context(), run.ID, "assign", func(current model.Run) (model.Run, error) {
-		return current.Assigned(agent, session, time.Now(), "")
+		return current.Assigned(model.Take{Agent: agent, Session: session, Taken: time.Now()})
 	})
 	require.NoError(t, err)
 	return moved
@@ -395,7 +395,7 @@ func TestAnAssignOverAnExistingAssignmentWritesNothing(t *testing.T) {
 	require.NoError(t, err)
 
 	_, err = repositories.Runs.Move(t.Context(), run.ID, "assign", func(current model.Run) (model.Run, error) {
-		return current.Assigned(agent, uuid.New(), time.Now(), "")
+		return current.Assigned(model.Take{Agent: agent, Session: uuid.New(), Taken: time.Now()})
 	})
 
 	require.ErrorIs(t, err, model.ErrConflict)

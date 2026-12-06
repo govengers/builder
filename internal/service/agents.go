@@ -129,6 +129,8 @@ type AgentHub struct {
 	observer AgentObserver
 	// pool is the agents' pool: its targets and the agents' reports (B91, agentpool.go).
 	pool *agentPool
+	// policy answers an agent's runs' execution policy from its limits; nil for none (B74).
+	policy func(limits model.AgentLimits) string
 
 	mutex   sync.Mutex
 	current map[uuid.UUID]*agentLink
@@ -157,6 +159,8 @@ type agentLink struct {
 	session    uuid.UUID
 	// welcomed says the welcome went out: only then may the pool's frames follow it (B82, B91).
 	welcomed bool
+	// policy is the execution policy of the agent's runs, from its hello's limits (B74, B83).
+	policy string
 }
 
 // AgentHubOptions configure an AgentHub. AgentRecords, AgentKeys, ChangeFeed (the record's
@@ -171,8 +175,11 @@ type AgentHubOptions struct {
 	Grace        time.Duration
 	// PoolProjects reads the pool's targets, every project's image (B91).
 	PoolProjects PoolProjects
-	Registerer   prometheus.Registerer
-	Namespace    string
+	// ExecutionPolicy answers the execution policy of an agent's runs from its hello's limits (B74,
+	// B83: AgentExecutionPolicy); nil records none, so no agent run answers another.
+	ExecutionPolicy func(limits model.AgentLimits) string
+	Registerer      prometheus.Registerer
+	Namespace       string
 }
 
 // NewAgentHub checks the options and registers the hub's metrics.
@@ -185,7 +192,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
 		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects),
 		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
-		retrying: map[uuid.UUID]bool{},
+		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
 	}
 	hub.connected = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Namespace: options.Namespace, Name: "agents_connected", Help: "Agents with a current connection.",
@@ -315,7 +322,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return generation, AgentWelcome{}, nil
 	}
 	h.seen[key] = generation
-	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session}
+	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello.Limits)}
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {

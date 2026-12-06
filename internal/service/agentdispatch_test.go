@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -19,6 +22,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -291,28 +295,62 @@ func TestAMalformedCapacityCloses(t *testing.T) {
 	require.Equal(t, websocket.CloseInvalidFramePayloadData, agent.AwaitClose())
 }
 
-// Under EXECUTION=agent the record answers nothing: the digest and the limits an agent runs under
-// are not known to the server yet (B74, B83).
-func TestTheRecordAnswersNothingUnderAgents(t *testing.T) {
+// Under EXECUTION=agent a run executed on an agent records the digest its agent reported, its
+// workspace commit and the agent's execution policy, and the same tree again is answered from the
+// record while a connected agent reports that digest; without one it executes (B74, B83, B91).
+func TestTheRecordAnswersUnderAgentsWithTheirDigestAndPolicy(t *testing.T) {
 	t.Parallel()
 	application := onAgents(t)
-	project := newAnswerProject(t, application)
-	commit := project.commit("package main\n")
-	admin := asAdmin(t, application)
-	source := project.request("check", commit, false)
-	tree, err := application.Execution.Remote.TreeOf(t.Context(), project.id, commit)
-	require.NoError(t, err)
-	_, err = application.Runs.Start(admin, source, model.Start{
-		ImageDigest: testapplication.DigestOf(sandboxImage), Tree: tree, WorkspaceCommit: commit, ExecutionPolicy: application.Execution.Policy,
-	}, model.Stages{})
-	require.NoError(t, err)
-	_, err = application.Runs.Finish(admin, source, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)}, model.Stages{})
-	require.NoError(t, err)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	projectID, commit := project(t, application)
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	hello := testapplication.NewHello()
+	hello.Limits.Tmpfs = 256 << 20
+	welcome := agent.Hello(hello)
+	digest := "sha256:" + strings.Repeat("d", 64)
+	agent.Send(protocol.Pool{Type: protocol.TypePool, Generation: welcome.PoolGeneration, Projects: []protocol.PoolProject{
+		{Project: projectID, Digests: map[string]string{"example.com/sandbox:1": digest}},
+	}})
+	require.Eventually(t, func() bool { return application.Agents.PoolDigest(keyID, projectID, "example.com/sandbox:1") == digest },
+		5*time.Second, 10*time.Millisecond)
+	agent.Capacity(2, 1, 0)
 
-	again := project.request("check", commit, false)
-	event := application.Events.AwaitFields(t, map[string]string{"name": "run.answer", "run.id": again.String()})
+	source := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, digest, assign.Manifest[0].Digest)
+	green := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: source, Fence: assign.Fence, Digest: digest, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
+	executed := awaitRun(t, application, source, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, digest, executed.ImageDigest)
+	require.Equal(t, commit, executed.WorkspaceCommit)
+	limits := model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes, TmpfsBytes: hello.Limits.Tmpfs}
+	require.Equal(t, service.AgentExecutionPolicy(model.TreeBounds{MaximumFiles: 10000, MaximumBytes: testapplication.MaximumPackBytes})(limits), executed.ExecutionPolicy)
+	// the source's log, as the leader's copy of the agent's holds it (B89)
+	require.NoError(t, os.MkdirAll(filepath.Dir(application.Execution.Logs.Path(source)), 0o750))
+	require.NoError(t, os.WriteFile(application.Execution.Logs.Path(source), []byte("green\n"), 0o600))
+
+	again := requestRef(t, application, commit)
+	answered := awaitRun(t, application, again, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, &source, answered.AnsweredFrom, "answered from the agent's run")
+	require.Equal(t, digest, answered.ImageDigest)
+	require.Equal(t, executed.ExecutionPolicy, answered.ExecutionPolicy)
+
+	require.NoError(t, agent.Connection.Close())
+	require.Eventually(t, func() bool { return len(mustKeys(t, application, projectID)) == 0 }, 5*time.Second, 10*time.Millisecond,
+		"the report goes with the connection")
+	third := requestRef(t, application, commit)
+	event := application.Events.AwaitFields(t, map[string]string{"name": "run.answer", "run.id": third.String()})
 	require.Equal(t, false, event["answer"].(map[string]any)["found"])
-	require.Contains(t, event["answer"].(map[string]any)["reason"], "agents")
+	require.Contains(t, event["answer"].(map[string]any)["reason"], "no executor holds the image")
+}
+
+// mustKeys are the hub's executor keys of the project's image.
+func mustKeys(t *testing.T, application *testapplication.Application, project uuid.UUID) []service.ExecutorKey {
+	t.Helper()
+	keys, err := application.Agents.ExecutorKeys(t.Context(), model.Run{ProjectID: project, Image: "example.com/sandbox:1"})
+	require.NoError(t, err)
+	return keys
 }
 
 // A run a server of the release before 00041 assigned after the migration (a rollback, then the

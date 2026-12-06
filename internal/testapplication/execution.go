@@ -450,10 +450,13 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	if maximumAge == 0 {
 		maximumAge = 7 * 24 * time.Hour
 	}
+	var executors service.Executors = service.ServerExecutors{Images: e.Sandboxes, Policy: e.Policy}
+	if options.OnAgents { // the connected agents that reported the image, as cmd/server wires them (B83)
+		executors = application.Agents
+	}
 	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
-		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Images: e.Sandboxes, Logs: e.Logs,
-		ExecutionPolicy: e.Policy, Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Disabled: options.OnAgents,
-		Registerer: metrics, Namespace: server.Namespace,
+		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Executors: executors, Logs: e.Logs,
+		Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
 }

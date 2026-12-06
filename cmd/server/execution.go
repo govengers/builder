@@ -295,10 +295,16 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, nil, err
 	}
+	// what a run would execute under now: M1's executor, or the connected agents that reported its
+	// image (B74, B83)
+	var executors service.Executors = service.ServerExecutors{Images: reached.sandboxes, Policy: policy}
+	if values.executionMode == executionAgent {
+		executors = businessServices.agents
+	}
 	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
-		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Images: reached.sandboxes,
-		Logs: reached.logs, ExecutionPolicy: policy, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
-		Disabled: values.executionMode == executionAgent, Registerer: options.Metrics, Namespace: server.Namespace,
+		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Executors: executors,
+		Logs: reached.logs, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
+		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	return executions, answers, err
 }
