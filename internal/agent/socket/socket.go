@@ -40,6 +40,9 @@ type Rhythm struct {
 	// FenceAfter is the self-fence's bound: the age of the last frame from the leader at which the
 	// agent stops its running sandboxes.
 	FenceAfter time.Duration
+	// CloseTimeout bounds the stop's close handshake: how long the agent waits for the leader's
+	// close after its own before it ends the connection anyway (B86, B89).
+	CloseTimeout time.Duration
 }
 
 // The defaults of Rhythm (B82, B85).
@@ -51,6 +54,7 @@ const (
 	defaultBackoffCap     = 30 * time.Second
 	defaultHoldingCap     = time.Second
 	defaultFenceAfter     = 45 * time.Second
+	defaultCloseTimeout   = 10 * time.Second
 	// writeTimeout bounds one write of a frame.
 	writeTimeout = 10 * time.Second
 )
@@ -60,7 +64,7 @@ func (r Rhythm) withDefaults() Rhythm {
 		PingInterval: or(r.PingInterval, defaultPingInterval), IdleTimeout: or(r.IdleTimeout, defaultIdleTimeout),
 		WelcomeTimeout: or(r.WelcomeTimeout, defaultWelcomeTimeout), BackoffFirst: or(r.BackoffFirst, defaultBackoffFirst),
 		BackoffCap: or(r.BackoffCap, defaultBackoffCap), HoldingCap: or(r.HoldingCap, defaultHoldingCap),
-		FenceAfter: or(r.FenceAfter, defaultFenceAfter),
+		FenceAfter: or(r.FenceAfter, defaultFenceAfter), CloseTimeout: or(r.CloseTimeout, defaultCloseTimeout),
 	}
 }
 
@@ -366,6 +370,9 @@ func (s *Socket) listen(current *connection) {
 	conn := current.conn
 	conn.SetPongHandler(func(string) error { return s.alive(current) })
 	conn.SetPingHandler(func(data string) error {
+		if current.closing.Load() {
+			return nil // the agent's close went out: nothing more is written, and the read goes on to the leader's close
+		}
 		if err := s.alive(current); err != nil {
 			return err
 		}
@@ -376,8 +383,8 @@ func (s *Socket) listen(current *connection) {
 // alive notes a frame from the server on a delivering connection: the self-fence's clock and a
 // fresh idle bound. Before the welcome the dial's deadline stays and the clock runs on.
 func (s *Socket) alive(current *connection) error {
-	if !current.delivering.Load() {
-		return nil
+	if !current.delivering.Load() || current.closing.Load() {
+		return nil // nothing counts once the agent's close went out: the close's own deadline holds
 	}
 	s.fence.frame()
 	return current.conn.SetReadDeadline(time.Now().Add(s.rhythm.IdleTimeout))
@@ -440,11 +447,17 @@ func (s *Socket) serve(ctx context.Context, current *connection) error {
 	}
 	done := make(chan struct{})
 	defer close(done)
-	go s.ping(ctx, conn, done)
+	go s.ping(ctx, current, done)
 	for {
 		kind, data, err := conn.ReadMessage()
 		if err != nil {
+			if current.closing.Load() {
+				return ctx.Err() // the leader's close came, or the close's bound passed: the stop's end
+			}
 			return err
+		}
+		if current.closing.Load() {
+			continue // after the agent's close the leader's frames are read only to reach its close
 		}
 		if err := s.alive(current); err != nil {
 			return err
@@ -465,8 +478,10 @@ func (s *Socket) serve(ctx context.Context, current *connection) error {
 	}
 }
 
-// ping pings every PingInterval until done or ctx ends, and closes the connection at ctx's end.
-func (s *Socket) ping(ctx context.Context, conn *websocket.Conn, done <-chan struct{}) {
+// ping pings every PingInterval until done or ctx ends. At ctx's end, the agent's stop, it starts
+// the close handshake (closeAtStop).
+func (s *Socket) ping(ctx context.Context, current *connection, done <-chan struct{}) {
+	conn := current.conn
 	ticker := time.NewTicker(s.rhythm.PingInterval)
 	defer ticker.Stop()
 	for {
@@ -474,9 +489,7 @@ func (s *Socket) ping(ctx context.Context, conn *websocket.Conn, done <-chan str
 		case <-done:
 			return
 		case <-ctx.Done():
-			closing := websocket.FormatCloseMessage(websocket.CloseGoingAway, "the agent stops")
-			_ = conn.WriteControl(websocket.CloseMessage, closing, time.Now().Add(writeTimeout))
-			_ = conn.Close() // ends the read
+			s.closeAtStop(current)
 			return
 		case <-ticker.C:
 			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
@@ -484,6 +497,25 @@ func (s *Socket) ping(ctx context.Context, conn *websocket.Conn, done <-chan str
 				return
 			}
 		}
+	}
+}
+
+// closeAtStop starts the close handshake at the agent's stop (B86, B89): it writes 1001 and leaves
+// the connection open for serve to read on until the leader's close, within CloseTimeout. The
+// leader answers a close only after it read every frame before it, so a run's last log bytes are
+// the leader's once its close came. Closing the socket at once would not do: a socket closed while
+// the leader's frames sit unread, or one the leader writes to after the close (its ping, a
+// `settled`), answers with a reset, which on Linux discards whatever the leader had not read yet,
+// a cancelled run's log tail among it. A close that cannot be written ends the connection at once.
+func (s *Socket) closeAtStop(current *connection) {
+	current.closing.Store(true)
+	closing := websocket.FormatCloseMessage(websocket.CloseGoingAway, "the agent stops")
+	err := current.conn.WriteControl(websocket.CloseMessage, closing, time.Now().Add(writeTimeout))
+	if err == nil {
+		err = current.conn.SetReadDeadline(time.Now().Add(s.rhythm.CloseTimeout))
+	}
+	if err != nil {
+		_ = current.conn.Close() // ends the read
 	}
 }
 
@@ -499,6 +531,8 @@ type connection struct {
 	conn       *websocket.Conn
 	writing    sync.Mutex
 	delivering atomic.Bool
+	// closing says the agent's close went out at its stop: the read only waits for the leader's.
+	closing    atomic.Bool
 	deadline   time.Time
 	generation int64 // the welcome's, set before the connection is published
 }
