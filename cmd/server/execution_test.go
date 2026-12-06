@@ -291,4 +291,6 @@ func TestTheAnswersAskWhoExecutes(t *testing.T) {
 // namedExecutors are Executors told apart by their name.
 type namedExecutors string
 
-func (namedExecutors) ExecutorKeys(context.Context, model.Run) ([]service.ExecutorKey, error) { return nil, nil }
+func (namedExecutors) ExecutorKeys(context.Context, model.Run) ([]service.ExecutorKey, error) {
+	return nil, nil
+}

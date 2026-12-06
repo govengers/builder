@@ -288,7 +288,7 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, hosts.removeLeftovers), Store: hosts.store,
 		PoolRhythm: hosts.poolRhythm,
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm:     socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
 	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -1231,7 +1231,9 @@ func TestTheAgentsPoolReportsAMovedImageAtItsRhythm(t *testing.T) {
 	id.Store(new(runtimeImageID))
 	runtimeSocket, _, _ := runtimeOfImage(t, true, id)
 	hostedAs(t, application, key, hosting{runtime: runtimeSocket, session: uuid.New(), store: newMemoryStore(), poolRhythm: 50 * time.Millisecond})
-	require.Eventually(t, func() bool { return application.Agents.PoolDigest(keyID, created.ID, "example.com/sandbox:1") == runtimeImageID },
+	require.Eventually(t, func() bool {
+		return application.Agents.PoolDigest(keyID, created.ID, "example.com/sandbox:1") == runtimeImageID
+	},
 		liveness, 10*time.Millisecond)
 	moved := "sha256:" + string(make64('e'))
 	id.Store(&moved)
