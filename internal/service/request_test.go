@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -300,4 +302,99 @@ func TestARepeatWhoseRecipeTheProjectLostAnswersItsRun(t *testing.T) {
 	var refusal *client.Error
 	require.ErrorAs(t, err, &refusal)
 	require.Equal(t, http.StatusBadRequest, refusal.Status, "a new request of the lost recipe is refused")
+}
+
+// The CLI's client against the server through a proxy that loses the answer to the first run's
+// request after the server sent it: on the connection the client reused, Go's transport sends the
+// request again by itself under the same Idempotency-Key, which the server refuses to replay (the
+// answer held the push token). The CLI takes that refusal for no answer, asks again under a key
+// of its own, and gets the run by its request id: one run, whose token pushes (B131).
+func TestTheCLIGetsItsRunThoughTheTransportResentIt(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	project(t, application)
+	proxy := newLosingProxy(t, application.Server.URL)
+	apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{
+		ServerURL: proxy.server.URL, APIKey: testapplication.AdminKey, RetryWait: func(int) time.Duration { return time.Millisecond },
+	})
+	require.NoError(t, err)
+	_, err = apiClient.Runs(t.Context(), cli.RunFilter{Project: "builder"}) // a connection the request reuses
+	require.NoError(t, err)
+
+	requested, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "builder", Recipe: "check", RequestID: uuid.New()})
+
+	require.NoError(t, err)
+	require.Contains(t, proxy.answers(), "POST "+strconv.Itoa(http.StatusConflict)+" resent", "the transport sent the lost attempt again by itself")
+	runs, err := apiClient.Runs(t.Context(), cli.RunFilter{Project: "builder"})
+	require.NoError(t, err)
+	require.Len(t, runs, 1, "one run, never two")
+	require.Equal(t, runs[0].ID, requested.Run.ID)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.Run.ID, requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, "its token pushes: %s", output)
+}
+
+// losingProxy forwards every request to the server and its answer back, except the answer to the
+// first POST, which it loses: it closes the client's connection once the server answered.
+type losingProxy struct {
+	server  *httptest.Server
+	mutex   sync.Mutex
+	lost    bool
+	keys    map[string]bool
+	written []string
+}
+
+func newLosingProxy(t *testing.T, target string) *losingProxy {
+	t.Helper()
+	proxy := &losingProxy{keys: map[string]bool{}}
+	proxy.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, err := io.ReadAll(request.Body)
+		require.NoError(t, err)
+		outgoing, err := http.NewRequestWithContext(request.Context(), request.Method, target+request.URL.RequestURI(), bytes.NewReader(body))
+		require.NoError(t, err)
+		outgoing.Header = request.Header.Clone()
+		response, err := http.DefaultTransport.RoundTrip(outgoing)
+		require.NoError(t, err)
+		defer func() { _ = response.Body.Close() }()
+		answer, err := io.ReadAll(response.Body)
+		require.NoError(t, err)
+		if proxy.loses(request, response.StatusCode) {
+			connection, _, err := writer.(http.Hijacker).Hijack()
+			require.NoError(t, err)
+			_ = connection.Close()
+			return
+		}
+		for name, values := range response.Header {
+			writer.Header()[name] = values
+		}
+		writer.WriteHeader(response.StatusCode)
+		_, _ = writer.Write(answer)
+	}))
+	t.Cleanup(proxy.server.Close)
+	return proxy
+}
+
+// loses records the server's answer to request and says whether to lose it.
+func (p *losingProxy) loses(request *http.Request, status int) bool {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	key := request.Header.Get(client.IdempotencyKeyHeader)
+	answer := request.Method + " " + strconv.Itoa(status)
+	if key != "" && p.keys[key] {
+		answer += " resent"
+	}
+	p.keys[key] = true
+	p.written = append(p.written, answer)
+	if request.Method != http.MethodPost || p.lost {
+		return false
+	}
+	p.lost = true
+	return true
+}
+
+func (p *losingProxy) answers() []string {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return append([]string(nil), p.written...)
 }

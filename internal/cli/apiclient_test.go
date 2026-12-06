@@ -207,13 +207,17 @@ func checkRequest() cli.RunRequest {
 	return cli.RunRequest{Project: "project", Recipe: "check", RequestID: uuid.New()}
 }
 
-// neverAnswered is an answer of requestServer that never comes: the client's own timeout ends
-// the attempt. (A connection closed without an answer is no stable case: Go's transport may send
-// a request with an Idempotency-Key again by itself.)
-const neverAnswered = -1
+// Answers of requestServer beside a status. neverAnswered never comes: the client's own timeout
+// ends the attempt. notReplayable is livewire's refusal to replay an answer that held a secret,
+// which an attempt meets when Go's transport sent it again by itself under its Idempotency-Key
+// after its answer was lost on a reused connection.
+const (
+	neverAnswered = -1
+	notReplayable = -2
+)
 
-// requestServer answers a run's request with answers in turn (a status or neverAnswered; the
-// last one repeats) and keeps the request id of every attempt. Each attempt
+// requestServer answers a run's request with answers in turn (a status, neverAnswered or
+// notReplayable; the last one repeats) and keeps the request id of every attempt. Each attempt
 // waits for an answer 200 ms at most.
 func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []string) {
 	t.Helper()
@@ -227,6 +231,9 @@ func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []strin
 		status := answers[min(len(requestIDs), len(answers))-1]
 		mutex.Unlock()
 		switch status {
+		case notReplayable:
+			writer.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(writer, `{"code":"conflict","message":"conflict","fields":{"idempotencyKey":"not_replayable"}}`)
 		case neverAnswered:
 			_, _ = io.Copy(io.Discard, request.Body) // the server sees the client go only after the body
 			<-request.Context().Done()
@@ -274,6 +281,21 @@ func TestARunsRequestIsRetriedWithTheSameRequestID(t *testing.T) {
 		require.Equal(t, request.RequestID.String(), requestID, "one request id for every attempt")
 	}
 	require.Equal(t, []int{2, 3, 4, 5}, retries, "each retry is told")
+}
+
+// An attempt whose answer was lost on a reused connection is sent again by Go's transport under
+// the same Idempotency-Key; the server ran it and refuses to replay its answer, which held the push
+// token. That refusal is no final answer: the next attempt carries a key of its own and gets the
+// run by its request id (B131). The real resend: TestTheCLIGetsItsRunThoughTheTransportResentIt.
+func TestARunsRequestOutlastsARefusalToReplay(t *testing.T) {
+	t.Parallel()
+	apiClient, sent := requestServer(t, notReplayable, http.StatusCreated)
+
+	requested, err := apiClient.RequestRun(t.Context(), checkRequest())
+
+	require.NoError(t, err)
+	require.Equal(t, runID, requested.Run.ID)
+	require.Len(t, sent(), 2)
 }
 
 // An attempt the server never answers is sent again once the client gave up on it: the request
