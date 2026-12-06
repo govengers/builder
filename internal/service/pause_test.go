@@ -437,7 +437,7 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 				// session would have done is settled, so the lock may go now. Asserted on the test's
 				// goroutine below, not here, on the server's.
 				ctx := context.WithoutCancel(t.Context())
-				looked = test.QueryRow(ctx, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted").Scan(&waiters)
+				waiters, looked = heldCommitWaiters(ctx, test)
 				_, unlocked = test.Exec(ctx, "SELECT pg_advisory_unlock(4242)")
 			}
 		},
@@ -939,6 +939,65 @@ func TestAFilteredSubscribeWhoseSocketClosesDuringItsCommitLeavesTheServerLeadin
 	require.Empty(t, application.Events.Matching("name", "leadership.lost"))
 }
 
+// heldCommitWaiters counts the sessions of connection's database that wait for holdCommits'
+// advisory lock 4242. pg_locks shows the locks of every database of the server, and the tests that
+// hold commits in parallel each wait on 4242 in a database of their own: only the database's own
+// waiters count, and only the one-key lock (classid 0, objid 4242, objsubid 1), not the two-key
+// lock (0, 4242), which pg_locks shows with objsubid 2.
+func heldCommitWaiters(ctx context.Context, connection *pgx.Conn) (int, error) {
+	var waiters int
+	err := connection.QueryRow(ctx, `SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+		AND classid = 0 AND objid = 4242 AND objsubid = 1
+		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).Scan(&waiters)
+	return waiters, err
+}
+
+// The held commit's waiters are the test's database's own: a waiter on 4242 in another database of
+// the shared server, on the two-key lock (0, 4242) or on the one-key lock 1<<32 + 4242 in its own,
+// is none.
+func TestTheHeldCommitsWaitersAreTheDatabasesOwn(t *testing.T) {
+	t.Parallel()
+	own, other := postgres.Database(t), postgres.Database(t)
+	observer := connect(t, own)
+	wait(t, other, "pg_advisory_lock(4242)")
+	wait(t, own, "pg_advisory_lock(0, 4242)")
+	wait(t, own, "pg_advisory_lock(4294971538)") // 1<<32 + 4242: classid 1, objid 4242
+	waiters, err := heldCommitWaiters(t.Context(), observer)
+	require.NoError(t, err)
+	require.Zero(t, waiters)
+
+	wait(t, own, "pg_advisory_lock(4242)")
+	waiters, err = heldCommitWaiters(t.Context(), observer)
+	require.NoError(t, err)
+	require.Equal(t, 1, waiters)
+}
+
+// wait takes lock in url's database on one session and lets another wait for it until the test
+// ends, and returns once that session waits.
+func wait(t *testing.T, url, lock string) {
+	t.Helper()
+	holder, waiter := connect(t, url), connect(t, url)
+	_, err := holder.Exec(t.Context(), "SELECT "+lock)
+	require.NoError(t, err)
+	var pid int
+	require.NoError(t, waiter.QueryRow(t.Context(), "SELECT pg_backend_pid()").Scan(&pid))
+	waited := make(chan error, 1)
+	go func() {
+		_, err := waiter.Exec(context.WithoutCancel(t.Context()), "SELECT "+lock)
+		waited <- err
+	}()
+	t.Cleanup(func() {
+		_, err := holder.Exec(context.WithoutCancel(t.Context()), "SELECT pg_advisory_unlock_all()")
+		require.NoError(t, err)
+		require.NoError(t, <-waited)
+	})
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := holder.QueryRow(t.Context(), "SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND pid = $1)", pid).Scan(&waiting)
+		return assert.NoError(t, err) && waiting
+	}, 30*time.Second, 10*time.Millisecond, "no session waits for %s", lock)
+}
+
 // awaitHeldCommit waits until a commit waits for the advisory lock 4242 of holdCommits in the
 // test's database (pg_locks shows every database's locks).
 func awaitHeldCommit(t *testing.T, observer *pgx.Conn) {
@@ -946,10 +1005,9 @@ func awaitHeldCommit(t *testing.T, observer *pgx.Conn) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second) // the look's queries too
 	defer cancel()
 	for {
-		var waiting bool
-		require.NoError(t, observer.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted
-			AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waiting), "no commit waits within 30 s")
-		if waiting {
+		waiters, err := heldCommitWaiters(ctx, observer)
+		require.NoError(t, err, "no commit waits within 30 s")
+		if waiters > 0 {
 			return
 		}
 		select {
