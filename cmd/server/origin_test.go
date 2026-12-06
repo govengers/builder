@@ -175,3 +175,38 @@ func TestSealKeysAreParsedAndChecked(t *testing.T) {
 	short.sealKeys = "k:" + base64.StdEncoding.EncodeToString([]byte("short"))
 	require.Error(t, short.validate())
 }
+
+// countedProjects answer a fixed count of sealed projects and record the context they were
+// asked on.
+type countedProjects struct {
+	count int64
+	asked []context.Context
+}
+
+func (p *countedProjects) CountWithSecrets(ctx context.Context) (int64, error) {
+	p.asked = append(p.asked, ctx)
+	return p.count, nil
+}
+
+func TestAStartWithoutSealKeysFailsWhileAProjectHoldsASealedSecret(t *testing.T) {
+	t.Parallel()
+	type startKey struct{}
+	start := context.WithValue(t.Context(), startKey{}, "the start's")
+	without := validOrigin()
+	require.NoError(t, without.validate())
+
+	none := &countedProjects{}
+	require.NoError(t, requireSealKeys(start, &without, none))
+	sealed := &countedProjects{count: 2}
+	require.ErrorContains(t, requireSealKeys(start, &without, sealed), "SEAL_KEYS is required: 2 projects")
+	require.Equal(t, "the start's", sealed.asked[0].Value(startKey{}), "the count runs on the start's context")
+	_, bounded := sealed.asked[0].Deadline()
+	require.False(t, bounded, "with no bound of its own: the start's budget decides")
+
+	with := validOrigin()
+	with.sealKeys = "2026-12:" + base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef"))
+	require.NoError(t, with.validate())
+	unasked := &countedProjects{count: 2}
+	require.NoError(t, requireSealKeys(start, &with, unasked))
+	require.Empty(t, unasked.asked, "a server with keys opens them all: nothing to count")
+}

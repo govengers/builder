@@ -142,14 +142,18 @@ func newOriginSecrets(values *originConfiguration) (*service.OriginSecrets, erro
 	return service.NewOriginSecrets(sealer), nil
 }
 
+// sealedProjects count the projects that hold a sealed origin secret (repository.ProjectRepository).
+type sealedProjects interface {
+	CountWithSecrets(ctx context.Context) (int64, error)
+}
+
 // requireSealKeys fails the start of a server without SEAL_KEYS while a project holds a sealed
-// origin secret: it could open none of them (B116).
-func requireSealKeys(values *originConfiguration, projects *repository.ProjectRepository) error {
+// origin secret: it could open none of them (B116). The count runs on the start's context, as the
+// start's other reads do: a start that cannot count within it fails anyway.
+func requireSealKeys(ctx context.Context, values *originConfiguration, projects sealedProjects) error {
 	if len(values.keys) > 0 {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
 	count, err := projects.CountWithSecrets(ctx)
 	if err != nil {
 		return err
