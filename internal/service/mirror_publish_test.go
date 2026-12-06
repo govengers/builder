@@ -18,6 +18,7 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/testapplication"
 )
 
 // mirrorStore is a project's repository as the publisher sees it, recording what happens in
@@ -386,11 +387,11 @@ func TestThePublicationTakesTheProjectsLockOnlyInsideItsHold(t *testing.T) {
 
 	unlock := locks.Lock(publication.Project)
 	close(store.holdUntil)
-	<-store.importing
+	testapplication.Receive(t, store.importing, testapplication.AwaitDeadline, "store.importing")
 	time.Sleep(50 * time.Millisecond)
 	require.Equal(t, []string{"hold", "import"}, store.recorded(), "the refs wait for the project's lock")
 	unlock()
-	require.NoError(t, <-done)
+	require.NoError(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"))
 	require.Equal(t, []string{"hold", "import", "transaction", "release"}, store.recorded())
 }
 
@@ -410,7 +411,7 @@ func TestAPublicationWhoseLeaderEndedWhileItWaitedForTheLockPublishesNothing(t *
 	cancel()
 	unlock()
 
-	require.ErrorIs(t, <-done, context.Canceled)
+	require.ErrorIs(t, testapplication.Receive(t, done, testapplication.AwaitDeadline, "done"), context.Canceled)
 	require.Empty(t, store.recorded())
 }
 
@@ -465,7 +466,7 @@ func TestProjectLocksSerialiseAProjectOnly(t *testing.T) {
 	case <-time.After(50 * time.Millisecond):
 	}
 	unlock()
-	<-taken
+	testapplication.Receive(t, taken, testapplication.AwaitDeadline, "taken")
 }
 
 func TestAFailedFirstTransactionKeepsTheWithdrawal(t *testing.T) {

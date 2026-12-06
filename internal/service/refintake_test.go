@@ -120,7 +120,7 @@ func TestRequestsWithARefHoldNoConnectionWhileTheirTreesAreCounted(t *testing.T)
 	all.Wait()
 	require.Len(t, requested, requests, "every request answered, each run waiting for its intake, while no count could end")
 	for range service.CountsAtOnce {
-		<-trees.walking
+		testapplication.Receive(t, trees.walking, testapplication.AwaitDeadline, "trees.walking")
 	}
 	select {
 	case <-trees.walking:
@@ -135,7 +135,7 @@ func TestRequestsWithARefHoldNoConnectionWhileTheirTreesAreCounted(t *testing.T)
 
 	close(trees.released)
 	for range requests {
-		run := <-requested
+		run := testapplication.Receive(t, requested, testapplication.AwaitDeadline, "requested")
 		application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": run.String()})
 		taken, err := application.Runs.ByID(t.Context(), run)
 		require.NoError(t, err)
@@ -255,7 +255,7 @@ func TestACountThatFitsTheTakingsWindowIsTaken(t *testing.T) {
 	began := time.Now()
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
 	require.NoError(t, err, output)
-	counted := <-trees.deadline
+	counted := testapplication.Receive(t, trees.deadline, testapplication.AwaitDeadline, "trees.deadline")
 	window := service.DefaultRecoveryTimeout
 	until := began.Add(window - service.DefaultKeepReserve(window))
 	require.False(t, counted.Before(until), "the count may use the window less the keep's reserve, until %s, not %s", until, counted)
@@ -339,7 +339,7 @@ func TestACountItsCallersDeadlineCutIsNotAnotherRunsAnswer(t *testing.T) {
 		_, err := application.Execution.Intake.Reconcile(t.Context(), leading)
 		led <- err
 	}()
-	<-trees.began
+	testapplication.Receive(t, trees.began, testapplication.AwaitDeadline, "trees.began")
 	waited := make(chan error, 1)
 	go func() {
 		_, err := application.Execution.Intake.Reconcile(t.Context(), waiting)
@@ -349,8 +349,8 @@ func TestACountItsCallersDeadlineCutIsNotAnotherRunsAnswer(t *testing.T) {
 		"the second run waits for the leader's count")
 
 	trees.cut <- fmt.Errorf("%w: %w: not within 1s", model.ErrNotCounted, service.ErrCountCut)
-	require.NoError(t, <-led)
-	require.NoError(t, <-waited)
+	require.NoError(t, testapplication.Receive(t, led, testapplication.AwaitDeadline, "led"))
+	require.NoError(t, testapplication.Receive(t, waited, testapplication.AwaitDeadline, "waited"))
 	cut, err := application.Runs.ByID(t.Context(), leading.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.VerdictErrored, cut.Verdict, "the leader's count was cut")
@@ -394,7 +394,7 @@ func TestACountEndsExactlyAtItsCallersDeadline(t *testing.T) {
 		_, err := application.Execution.Intake.Reconcile(ctx, waiting)
 		cancel()
 		require.NoError(t, err)
-		require.Equal(t, deadline, <-trees.deadlines, "count %d", index)
+		require.Equal(t, deadline, testapplication.Receive(t, trees.deadlines, testapplication.AwaitDeadline, "trees.deadlines"), "count %d", index)
 	}
 }
 
@@ -456,7 +456,7 @@ func TestReconcileCountsWithinItsCallersWholeWindow(t *testing.T) {
 	taken, err := application.Execution.Intake.Reconcile(ctx, *waiting)
 	require.NoError(t, err)
 	require.True(t, taken)
-	require.Equal(t, deadline, <-trees.deadlines, "the count's context ends at the caller's deadline, no reserve kept")
+	require.Equal(t, deadline, testapplication.Receive(t, trees.deadlines, testapplication.AwaitDeadline, "trees.deadlines"), "the count's context ends at the caller's deadline, no reserve kept")
 	queued, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, queued.State)
@@ -486,7 +486,7 @@ func TestAWaitingRunWithARefIsTakenAtTheNextStart(t *testing.T) {
 	// finds it under way.
 	application.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": requested.ID.String(), "run.intake": "decided"})
 	stop()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 
 	taken, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
@@ -768,7 +768,7 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	require.NoError(t, err, "receive-pack reported the ref: %s", output)
 	request := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
 	require.Contains(t, request["error"], "could not be accepted", "the count found no free count and the keep failed until the window ended: %v", request)
-	taking, keeping := <-deadlines, <-deadlines
+	taking, keeping := testapplication.Receive(t, deadlines, testapplication.AwaitDeadline, "deadlines"), testapplication.Receive(t, deadlines, testapplication.AwaitDeadline, "deadlines")
 	require.False(t, taking.IsZero())
 	require.Equal(t, taking, keeping, "the taking and the keep share one window, not one each")
 }
@@ -1089,7 +1089,7 @@ func TestATakeoverThatFailsForAMomentAtTheDeadlineIsTriedAgain(t *testing.T) {
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	pushDirectly(t, application, projectID, requested.RefName) // landed, never taken: no client's push
 	fail.Store(true)                                           // the deadline's takeover fails once
 

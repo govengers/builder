@@ -139,7 +139,7 @@ func TestAResyncWhoseReadFailedIsTriedAgain(t *testing.T) {
 	})
 	runDispatcher(t, dispatcher)
 
-	retry := <-armed // the resync failed: one retry round is armed, nothing is tried in place
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed") // the resync failed: one retry round is armed, nothing is tried in place
 	refusing.Refuse.Store(false)
 	retry()
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict, "the queued run the failed resync left executes")
@@ -159,7 +159,7 @@ func TestAChangeWhoseReadFailedIsReadAgain(t *testing.T) {
 
 	refusing.Refuse.Store(true)
 	changes <- changed(run)
-	retry := <-armed
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
 	refusing.Refuse.Store(false)
 	retry()
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict, "the queued run whose change was not read executes")
@@ -181,11 +181,11 @@ func TestFailedReadsOfOneRunWaitForOneRetryRoundAtATime(t *testing.T) {
 
 	refusing.Refuse.Store(true)
 	changes <- changed(run)
-	retry := <-armed
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
 	changes <- changed(run) // changed again while it waits: kept once, no second round
 	for range 3 {
 		retry() // the round reads it again, and fails again: the next round is armed
-		retry = <-armed
+		retry = testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
 		require.Empty(t, armed, "one round at a time")
 	}
 	refusing.Refuse.Store(false)
@@ -210,7 +210,7 @@ func TestTooManyFailedReadsBecomeOneResynchronisation(t *testing.T) {
 
 	refusing.Refuse.Store(true)
 	changes <- changed(older)
-	retry := <-armed
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
 	changes <- changed(younger) // a second run kept is one too many
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": younger.String(), "outcome": "failure"})
 	refusing.Refuse.Store(false)
@@ -236,7 +236,7 @@ func TestRunsWhoseReadsFailedAreOfferedInQueuedOrder(t *testing.T) {
 
 	refusing.Refuse.Store(true)
 	changes <- changed(younger)
-	retry := <-armed
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
 	changes <- changed(older)
 	application.Events.AwaitFields(t, map[string]string{"name": "run.change", "run.id": older.String(), "outcome": "failure"})
 	refusing.Refuse.Store(false)
@@ -316,7 +316,7 @@ func TestACancelFreesTheSlotOfAnExecutionWhoseReadFails(t *testing.T) {
 	})
 	runDispatcher(t, dispatcher)
 
-	<-refusing.Refused // the first run has the slot; its read fails
+	testapplication.Receive(t, refusing.Refused, testapplication.AwaitDeadline, "refusing.Refused") // the first run has the slot; its read fails
 	require.Eventually(t, func() bool {
 		executing, waiting := dispatcher.Counts()
 		return executing == 1 && waiting == 1
@@ -472,9 +472,9 @@ func TestAnExecutionWhoseReadFailedReadsAgain(t *testing.T) {
 		defer close(executed)
 		executions.Execute(t.Context(), run)
 	}()
-	<-refusing.Refused
+	testapplication.Receive(t, refusing.Refused, testapplication.AwaitDeadline, "refusing.Refused")
 	refusing.Refuse.Store(false)
-	<-executed
+	testapplication.Receive(t, executed, testapplication.AwaitDeadline, "executed")
 	finished, err := application.Runs.ByID(t.Context(), run)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateFinished, finished.State, "the execution read the run again and ran it")
@@ -491,12 +491,12 @@ func TestADeadlineWhoseWriteFailedIsWrittenOnceTheRecordAnswers(t *testing.T) {
 	afterFunc, armed := timers()
 	dispatcher, _ := newDispatcher(t, application, dispatching{runs: refusing.Service, afterFunc: afterFunc, feed: scriptedFeed{}})
 	runDispatcher(t, dispatcher)
-	expire := <-armed
+	expire := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
 	application.Events.Await(t, "name", "run.resync") // the dispatcher reads nothing more on its own
 
 	refusing.Refuse.Store(true)
 	expire() // the deadline is due; its write to the record is refused
-	<-refusing.Refused
+	testapplication.Receive(t, refusing.Refused, testapplication.AwaitDeadline, "refusing.Refused")
 	refusing.Refuse.Store(false)
 	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": model.SummaryNoPush})
 	cancelled, err := application.Runs.ByID(t.Context(), requested.ID)

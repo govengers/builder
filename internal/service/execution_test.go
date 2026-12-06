@@ -194,7 +194,7 @@ func TestAnExecutionOfARunCancelledBeforeItStartedDoesNothing(t *testing.T) {
 	started := make(chan uuid.UUID, 1)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
 	blocking := requestRef(t, application, commit)
-	require.Equal(t, blocking, <-started)
+	require.Equal(t, blocking, testapplication.Receive(t, started, testapplication.AwaitDeadline, "started"))
 	waiting := requestRef(t, application, commit)
 	_, err := application.Runs.Cancel(asAdmin(t, application), waiting)
 	require.NoError(t, err, "a queued run waiting for a slot is cancelled")
@@ -360,7 +360,7 @@ func TestAWaitingRunWithoutPushIsCancelledAtItsDeadline(t *testing.T) {
 	project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	delay := <-timer.armed
+	delay := testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	require.InDelta(t, (10 * time.Minute).Seconds(), delay.Seconds(), 60, "the deadline counts from the request")
 
 	timer.fireAll()
@@ -390,9 +390,9 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 	started := make(chan uuid.UUID, 2)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
 	running := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	decided := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	// the verdict of decided was kept beside its log, its write to the record never happened
 	encoded, err := json.Marshal(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"})
 	require.NoError(t, err)
@@ -419,7 +419,7 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 		"reconcile.leftover_sandboxes": "2",
 	})
 	stop()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 
 	errored, err := application.Runs.ByID(t.Context(), running)
 	require.NoError(t, err)
@@ -475,7 +475,7 @@ func TestADeadlineTakesAPushThatLandedButWasNotTaken(t *testing.T) {
 	projectID, _ := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	commit := pushDirectly(t, application, projectID, requested.RefName)
 
 	timer.fireAll()
@@ -641,14 +641,14 @@ func TestALeftoverThatCannotBeRemovedHoldsASlot(t *testing.T) {
 	go func() { stopped <- dispatcher.Run(ctx) }()
 	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile", "reconcile.leftovers_stuck": "1"})
 	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports the held slot")
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 
 	application.Execution.Sandboxes.LeaveBehind(leftover, nil)
 	timer.fireAll()
 	application.Events.AwaitFields(t, map[string]string{"name": "startup.leftover", "run.id": leftover.String(), "outcome": "success"})
 	require.NoError(t, dispatcher.Ready(t.Context()))
 	stop()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 	run, err := application.Runs.ByID(t.Context(), queued)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, run.State, "the silent feed offered nothing; the slot is free again for the next offer")
@@ -699,7 +699,7 @@ func TestADeadlineThatMeetsAPushIsDecidedWhenThePushEnds(t *testing.T) {
 	project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	release, err := application.Execution.Intake.Admit(t.Context(), requested.ID)
 	require.NoError(t, err)
 	timer.fireAll()
@@ -726,7 +726,7 @@ func TestAPushIsRegisteredAgainstTheDeadlineFromItsAuthentication(t *testing.T) 
 	ended := make(chan struct{})
 	intake.AfterPush(run.ID, func() { close(ended) })
 	intake.Done(push)
-	<-ended
+	testapplication.Receive(t, ended, testapplication.AwaitDeadline, "ended")
 
 	_, err = intake.Authenticate(t.Context(), "builder", requested.ID.String(), "bldpush_wrong", true)
 	require.Error(t, err)
@@ -755,7 +755,7 @@ func TestARunTurnedAwayForItsLeftoverRunsOnceTheLeftoverIsGone(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	stopped := make(chan error, 1)
 	go func() { stopped <- dispatcher.Run(ctx) }()
-	<-timer.armed // the leftover holds a slot and waits for its next removal
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed") // the leftover holds a slot and waits for its next removal
 
 	dispatcher.TakeSlot(run) // a start came; the loop decided to turn it away
 	application.Execution.Sandboxes.LeaveBehind(run, nil)
@@ -764,7 +764,7 @@ func TestARunTurnedAwayForItsLeftoverRunsOnceTheLeftoverIsGone(t *testing.T) {
 	dispatcher.TurnAway(ctx, run) // the turn-away frees the slot
 	application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String(), "run.verdict": "green"})
 	stop()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 }
 
 // A reconciliation that fails while a retry of the dispatcher's is pending ends Run with its
@@ -905,9 +905,9 @@ func TestAnOutcomeFileACrashLeftEmptyOrCutOffIsNoVerdict(t *testing.T) {
 	started := make(chan uuid.UUID, 2)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("", started))
 	empty := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	cutOff := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(empty), "outcome.json"), nil, 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(empty), "outcome.json.new"), []byte(`{"verdict":"green"}`), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(cutOff), "outcome.json"), []byte(`{"verdict":"gre`), 0o600))
@@ -925,7 +925,7 @@ func TestAnOutcomeFileACrashLeftEmptyOrCutOffIsNoVerdict(t *testing.T) {
 		"name": "startup.reconcile", "outcome": "success", "reconcile.running_finished": "2", "reconcile.running_with_verdict": "0",
 	})
 	stop()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 
 	for _, run := range []uuid.UUID{empty, cutOff} {
 		// The first dispatcher sees the run end and stops its execution, which keeps the stages it

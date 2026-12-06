@@ -135,7 +135,7 @@ func TestTheSlotGaugesFollowTheRuns(t *testing.T) {
 		return metricFamily(t, application.Execution.Metrics, name).GetMetric()[0].GetGauge().GetValue()
 	}
 	run := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	require.InDelta(t, 1, gauge("builder_runs_executing"), 0, "the running run holds a slot")
 	require.InDelta(t, 4, gauge("builder_runs_slots"), 0)
 	require.InDelta(t, 0, gauge("builder_runs_waiting_for_slot"), 0)
@@ -150,7 +150,7 @@ func TestACancelledRunKeepsTheStagesItPassed(t *testing.T) {
 	started := make(chan uuid.UUID, 1)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("working\n", started))
 	run := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	_, err := application.Runs.Cancel(asAdmin(t, application), run)
 	require.NoError(t, err)
 	cancelled := awaitExecution(t, application, run)
@@ -197,7 +197,7 @@ func TestTheBacklogGaugesShowASaturatedServer(t *testing.T) {
 		return metricFamily(t, application.Execution.Metrics, name).GetMetric()[0].GetGauge().GetValue()
 	}
 	first := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	requestRef(t, application, commit)
 	// The scheduler announces the run that joins its queue, after the lookup of its answer (B74).
 	bound := time.After(30 * time.Second)
@@ -213,7 +213,7 @@ func TestTheBacklogGaugesShowASaturatedServer(t *testing.T) {
 
 	_, err := application.Runs.Cancel(asAdmin(t, application), first)
 	require.NoError(t, err)
-	second := <-started
+	second := testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	require.NotEqual(t, first, second, "the freed slot went to the waiting run")
 	require.InDelta(t, 0, gauge("builder_runs_waiting_for_slot"), 0, "the backlog is gone")
 	require.InDelta(t, 1, gauge("builder_runs_executing"), 0)
@@ -263,7 +263,7 @@ func TestTheStagesOfACancelOutlastAnOutageAndARestart(t *testing.T) {
 	go func() { stopped <- dispatcher.Run(ctx) }()
 	application.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile", "reconcile.kept_stages": "1"})
 	cancel()
-	require.NoError(t, <-stopped)
+	require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "stopped"))
 	cancelled, err = application.Runs.ByID(t.Context(), run)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateCancelled, cancelled.State)
@@ -346,7 +346,7 @@ func TestAVerdictNeverWaitsForPendingStages(t *testing.T) {
 	started := make(chan uuid.UUID, 1)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("working\n", started))
 	cancelled := requestRef(t, application, commit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	_, err := application.Runs.Cancel(asAdmin(t, application), cancelled)
 	require.NoError(t, err)
 	awaitExecution(t, application, cancelled)

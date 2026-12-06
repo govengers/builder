@@ -134,7 +134,7 @@ func TestAPublicationWaitingWhileTheDefaultBranchChangesPublishesNothing(t *test
 	require.Greater(t, moved.OriginGeneration, created.OriginGeneration)
 	close(store.holdUntil)
 
-	require.ErrorIs(t, <-published, model.ErrMirrorGenerationMoved, "B111: the former selection publishes nothing")
+	require.ErrorIs(t, testapplication.Receive(t, published, testapplication.AwaitDeadline, "published"), model.ErrMirrorGenerationMoved, "B111: the former selection publishes nothing")
 	require.Empty(t, store.transactions)
 }
 
@@ -233,7 +233,7 @@ func TestACommitThatLandsAfterTheBoundIsSettledByTheLockingRead(t *testing.T) {
 	_, err := fixture.projects.Update(fixture.ctx, "mirrored", moveOrigin)
 
 	require.Error(t, err)
-	require.NoError(t, <-landed)
+	require.NoError(t, testapplication.Receive(t, landed, testapplication.AwaitDeadline, "landed"))
 	generation := fixture.created.OriginGeneration
 	require.ErrorIs(t, fixture.locks.CheckGeneration(fixture.created.ID, observed(fixture.locks, fixture.created.ID, generation, false), generation),
 		model.ErrMirrorGenerationMoved, "the settling read waited for the late commit and noted its generation")
@@ -415,7 +415,7 @@ func TestAPublicationReadsTheRowWithALockWhileAnOutcomeIsUnknown(t *testing.T) {
 
 	_, err = newFencedPublisher(t, fixture, &mirrorStore{heads: map[string]string{}}).Publish(t.Context(), fixture.publication(fixture.created.OriginGeneration))
 
-	require.NoError(t, <-committed)
+	require.NoError(t, testapplication.Receive(t, committed, testapplication.AwaitDeadline, "committed"))
 	require.ErrorIs(t, err, model.ErrMirrorGenerationMoved, "the fence waited for the change's commit: a plain read would have answered the row before it")
 }
 
@@ -475,7 +475,7 @@ func TestTheSettleRunsOnItsOwnBoundNotTheRequests(t *testing.T) {
 	_, err := fixture.projects.Update(request, "mirrored", moveOrigin)
 
 	require.Error(t, err)
-	require.NoError(t, <-released)
+	require.NoError(t, testapplication.Receive(t, released, testapplication.AwaitDeadline, "released"))
 	generation := fixture.created.OriginGeneration
 	require.NoError(t, fixture.locks.CheckGeneration(fixture.created.ID, observed(fixture.locks, fixture.created.ID, generation, false), generation),
 		"the settle outlived the request, waited for the row and noted what it holds")
