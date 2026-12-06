@@ -328,6 +328,8 @@ func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice
 				socket := connection.PgConn().Conn().(*withholding) //nolint:forcetypeassert // the test's dialer made every connection
 				socket.hold()
 				held <- socket
+			case statement == "rollback" && connection == starting:
+				starting = nil // the move rolled back: no commit of it to hold
 			}
 		},
 	})
@@ -336,7 +338,7 @@ func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice
 	application.Execution.Sandboxes.OnCreate(func(model.Job) {
 		mutex.Lock()
 		defer mutex.Unlock()
-		armed = true // the next commit is the assignment's
+		armed = true // the run's next move is the assignment's
 	})
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)

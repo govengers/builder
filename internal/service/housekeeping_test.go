@@ -710,12 +710,15 @@ func TestAnAcceptThatHealsQueuesTheRunWithinSeconds(t *testing.T) {
 	require.False(t, refExists(t, application, projectID, requested.RefName), "the push left the advertisement")
 }
 
+// The accept is what never heals here, not the count: the tree is counted at once (scriptedTrees),
+// so a loaded host's walk never runs past the second's window and ends the run errored ("the tree
+// could not be counted in time") before the deadline's takeover.
 func TestAnAcceptThatNeverHealsCancelsTheRunAtItsDeadline(t *testing.T) {
 	t.Parallel()
 	timer := newClock(t)
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+	application := testapplication.NewWithExecution(t, postgres, scripted(&scriptedTrees{instant: true}, testapplication.ExecutionOptions{
 		AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second, KeepReserve: 100 * time.Millisecond, // the count keeps its 0.9 s
-	})
+	}))
 	projectID, seed := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
