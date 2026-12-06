@@ -14,6 +14,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 
@@ -209,6 +210,18 @@ func TestTheEvidenceHoldsBoundedMemory(t *testing.T) {
 	require.Less(t, highest, uint64(16<<20), "300 000 tests: the peak")
 }
 
+// A name cut at its bound stays valid UTF-8: a character the cut splits is dropped whole.
+func TestATruncatedNameIsValidUTF8(t *testing.T) {
+	t.Parallel()
+	name := strings.Repeat("n", 255) + "é" + strings.Repeat("n", 10) // é is bytes 255 and 256
+	evidence, err := units.ReadEvidence(strings.NewReader("\x16=== RUN   "+name+"\n\x16--- PASS: "+name+" (0.00s)\n\x16PASS\n"), 0)
+	require.NoError(t, err)
+	require.True(t, evidence.Complete, evidence.Reason)
+	require.True(t, evidence.Tests[0].Truncated)
+	require.True(t, utf8.ValidString(evidence.Tests[0].Name))
+	require.Equal(t, strings.Repeat("n", 255), evidence.Tests[0].Name)
+}
+
 // The parser's defensive rules, one stream each: the open runs' bound, the stream's last line
 // without its newline, a carriage return before it, an escape that escapes an escape, and runs
 // counted per run, so each end closes one.
@@ -229,6 +242,8 @@ func TestTheEvidencesDefensiveRules(t *testing.T) {
 		"\x16=== RUN   TestA\r\n\x16--- PASS: TestA (0.00s)\r\n\x16PASS\r\n":                                             "carriage returns",
 		"\x16=== RUN   TestA\nout \x1b\x1b\x16--- PASS: TestA (0.00s)\n\x16PASS\n":                                       "an escaped escape, then a marker",
 		"\x16=== RUN   TestA\n\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n": "two runs open at once, both ended",
+		"\x16=== RUN   TestA\nout \x1bx\x16--- PASS: TestA (0.00s)\n\x16PASS\n":                                          "an escape, another byte, then a marker",
+		"\x16=== RUN   TestA\nout \x1b\x16\x16--- PASS: TestA (0.00s)\n\x16PASS\n":                                       "an escaped marker, then a marker",
 	} {
 		for _, reader := range readersOf(stream) {
 			evidence, err := units.ReadEvidence(reader, 0)

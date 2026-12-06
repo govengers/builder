@@ -245,16 +245,17 @@ func (f *frameworkLines) end(result string, rest []byte) {
 		f.counts = map[string]int{}
 	}
 	f.counts[result]++
+	// The bound is checked before the cut, with the cut's longest length: a summarised end costs no
+	// copy of its name.
+	if f.summarised || f.resultBytes+resultSize+min(len(name), maximumNameBytes) > maximumResultBytes {
+		f.summarised = true
+		return
+	}
 	kept, truncated := name, len(name) > maximumNameBytes
 	if truncated {
 		kept = bytes.ToValidUTF8(name[:maximumNameBytes], nil)
 	}
-	size := resultSize + len(kept)
-	if f.summarised || f.resultBytes+size > maximumResultBytes {
-		f.summarised = true
-		return
-	}
-	f.resultBytes += size
+	f.resultBytes += resultSize + len(kept)
 	f.tests = append(f.tests, TestResult{Name: string(kept), Truncated: truncated, Result: result, Elapsed: elapsed})
 }
 
