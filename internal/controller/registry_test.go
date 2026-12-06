@@ -239,7 +239,10 @@ func TestRunsFilterAndSortByTheirEnd(t *testing.T) {
 
 func TestRunsAreLive(t *testing.T) {
 	t.Parallel()
-	application := testapplication.New(t, postgres)
+	// Runs go to agents and none connects: nothing but the test changes the run. livewire pushes the
+	// current state, and changes during a re-run collapse into one, so an executor that finishes the
+	// run first could make the queueing's push read "finished".
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true})
 	admin := application.Client(t, testapplication.AdminKey)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -250,13 +253,13 @@ func TestRunsAreLive(t *testing.T) {
 
 	pushes, err := admin.SubscribeRunsItem(ctx, apiclient.RunsItemParameters{ID: requested.ID})
 	require.NoError(t, err)
-	snapshot := <-pushes
+	snapshot := testapplication.Receive(t, pushes, testapplication.AwaitDeadline, "the run's snapshot")
 	require.NoError(t, snapshot.Err)
 	require.Equal(t, api.RunStateWaiting, snapshot.Data.State)
 
 	_, err = application.Runs.Queue(ctx, requested.ID, model.Snapshot{Commit: commitHash, Tree: commitHash}, model.TreeTotals{}, model.Stages{})
 	require.NoError(t, err)
-	queued := <-pushes
+	queued := testapplication.Receive(t, pushes, testapplication.AwaitDeadline, "the push of the run queued")
 	require.NoError(t, queued.Err)
 	require.Equal(t, api.RunStateQueued, queued.Data.State)
 	require.Equal(t, livewire.PushReplace, queued.Kind)
