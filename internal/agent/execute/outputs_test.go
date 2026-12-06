@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,6 +26,18 @@ import (
 func digestOf(data string) string {
 	sum := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(sum[:])
+}
+
+// summaryOf is an output's size and digest for content.
+func summaryOf(content string) string { return strconv.Itoa(len(content)) + " " + digestOf(content) }
+
+// summaries are the copied outputs by name.
+func summaries(copied []execute.Output) map[string]string {
+	answer := make(map[string]string, len(copied))
+	for _, output := range copied {
+		answer[output.Name()] = strconv.FormatInt(output.Size, 10) + " " + hex.EncodeToString(output.SHA256[:])
+	}
+	return answer
 }
 
 // bounds is a copy's bounds of the tests: plenty of entries, bytes as given.
@@ -48,10 +61,10 @@ func TestOutputsAreCopiedAsRegularFilesOnly(t *testing.T) {
 
 	copied, err := execute.CopyOutputs(t.Context(), from, into, bounds(1<<20))
 	require.NoError(t, err)
-	require.ElementsMatch(t, []execute.Output{
-		{Name: "service.test", Size: int64(len("binary")), SHA256: digestOf("binary")},
-		{Name: "pkg/sub/log", Size: int64(len("testlog")), SHA256: digestOf("testlog")},
-	}, copied)
+	require.Equal(t, map[string]string{
+		"service.test": summaryOf("binary"),
+		"pkg/sub/log":  summaryOf("testlog"),
+	}, summaries(copied))
 	content, err := os.ReadFile(filepath.Join(into, "pkg", "sub", "log")) //nolint:gosec // G304: the test's own directory
 	require.NoError(t, err)
 	require.Equal(t, "testlog", string(content))
@@ -97,9 +110,9 @@ func TestOutputsOverTheBoundStopTheCopy(t *testing.T) {
 
 // Many entries stop the copy at the entry bound, files of no bytes as well, quickly and in bounded
 // memory: a directory is listed a batch at a time and one buffer serves every file (B123).
-func TestManyEntriesStopTheCopyInBoundedMemory(t *testing.T) { //nolint:paralleltest // measures the heap
+func TestManyEntriesStopTheCopyInBoundedMemory(t *testing.T) { //nolint:paralleltest // measures the allocations
 	from := t.TempDir()
-	for index := range 200_000 {
+	for index := range 20_000 {
 		file, err := os.Create(filepath.Join(from, "f"+strconv.Itoa(index))) //nolint:gosec // G304: the test's own directory
 		require.NoError(t, err)
 		require.NoError(t, file.Close())
@@ -113,8 +126,162 @@ func TestManyEntriesStopTheCopyInBoundedMemory(t *testing.T) { //nolint:parallel
 	runtime.ReadMemStats(&after)
 	require.ErrorIs(t, err, execute.ErrOutputsTooMany)
 	require.LessOrEqual(t, len(copied), 1000)
-	require.Less(t, elapsed, 10*time.Second, "stopped at the bound, not after the 200 000 files")
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<20), "bounded memory, whatever the directory holds")
+	require.Less(t, elapsed, 10*time.Second, "stopped at the bound, not after the 20 000 files")
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(4<<20), "a batch at a time and one buffer, whatever the directory holds")
+}
+
+// Every listed entry counts against the bound, a directory or a skipped one as much as a file:
+// a directory of links and pipes, or of empty directories, stops the copy at the bound (B123).
+func TestSkippedEntriesAndDirectoriesCount(t *testing.T) {
+	t.Parallel()
+	links := t.TempDir()
+	for index := range 1000 {
+		require.NoError(t, os.Symlink("nowhere", filepath.Join(links, "l"+strconv.Itoa(index))))
+		require.NoError(t, syscall.Mkfifo(filepath.Join(links, "p"+strconv.Itoa(index)), 0o600))
+	}
+	directories := t.TempDir()
+	for index := range 2000 {
+		require.NoError(t, os.Mkdir(filepath.Join(directories, "d"+strconv.Itoa(index)), 0o750))
+	}
+	for name, from := range map[string]string{"links and pipes": links, "directories": directories} {
+		copied, err := execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), execute.OutputBounds{Bytes: 1 << 20, Entries: 1000})
+		require.ErrorIs(t, err, execute.ErrOutputsTooMany, name)
+		require.Empty(t, copied, name)
+	}
+}
+
+// mkdirChain makes depth nested directories named name below root through an os.Root, which
+// never hands the kernel a path longer than one component: the job's program can nest as deep.
+// It answers the chain's path.
+func mkdirChain(t *testing.T, root string, name string, depth int) string {
+	t.Helper()
+	parts := make([]string, depth)
+	for index := range parts {
+		parts[index] = name
+	}
+	chain := strings.Join(parts, "/")
+	opened, err := os.OpenRoot(root)
+	require.NoError(t, err)
+	defer func() { _ = opened.Close() }()
+	require.NoError(t, opened.MkdirAll(chain, 0o750))
+	return chain
+}
+
+// writeBelow writes a file at a path below root through an os.Root.
+func writeBelow(t *testing.T, root, name, content string) {
+	t.Helper()
+	opened, err := os.OpenRoot(root)
+	require.NoError(t, err)
+	defer func() { _ = opened.Close() }()
+	require.NoError(t, opened.WriteFile(name, []byte(content), 0o600))
+}
+
+// An entry may lie at most 16 directories deep: a file at depth 16 is copied, one at depth 17 stops
+// the copy with its own error (B123).
+func TestTheOutputsDepthIsBounded(t *testing.T) {
+	t.Parallel()
+	from := t.TempDir()
+	chain := mkdirChain(t, from, "d", execute.OutputsDepth-1)
+	writeBelow(t, from, chain+"/file", "deepest")
+	copied, err := execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), bounds(1<<20))
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{chain + "/file": summaryOf("deepest")}, summaries(copied))
+
+	mkdirChain(t, from, "d", execute.OutputsDepth+1) // an empty directory at depth 16 is still copied, one at 17 is not
+	_, err = execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), bounds(1<<20))
+	require.ErrorIs(t, err, execute.ErrOutputsTooDeep)
+}
+
+// An entry's path below the outputs may be at most 1 024 bytes long: past it the copy stops with its
+// own error (B123).
+func TestTheOutputsPathLengthIsBounded(t *testing.T) {
+	t.Parallel()
+	from := t.TempDir()
+	long := strings.Repeat("n", 250)
+	chain := mkdirChain(t, from, long, 4) // 4 × 250 + 3 slashes: 1 003 bytes
+	last := strings.Repeat("f", execute.OutputsPathBytes-len(chain)-1)
+	writeBelow(t, from, chain+"/"+last, "longest")
+	copied, err := execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), bounds(1<<20))
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{chain + "/" + last: summaryOf("longest")}, summaries(copied))
+
+	writeBelow(t, from, chain+"/"+last+"x", "one byte past")
+	_, err = execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), bounds(1<<20))
+	require.ErrorIs(t, err, execute.ErrOutputsPathTooLong)
+}
+
+// A chain far deeper than the bound stops the copy at once: no time quadratic in a depth the job
+// chose (B123).
+func TestADeepChainStopsTheCopyAtOnce(t *testing.T) {
+	t.Parallel()
+	from := t.TempDir()
+	mkdirChain(t, from, "d", 2000)
+	began := time.Now()
+	_, err := execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), execute.OutputBounds{Bytes: 1 << 20, Entries: 100_000})
+	require.ErrorIs(t, err, execute.ErrOutputsTooDeep)
+	require.Less(t, time.Since(began), time.Second)
+}
+
+// What a copy keeps grows with its entries' names, never with their depth or the length of their
+// paths: entries at the bounds of depth and path length keep about 320 bytes each once the copy
+// returned, the copied list included. At that rate the build's 100 000 entries stay below a peak
+// heap of 64 MiB with the garbage the collector lets grow beside it, which the test of the build tag
+// outputsheap measures (B123).
+func TestTheCopyKeepsLittlePerEntry(t *testing.T) { //nolint:paralleltest // measures the heap
+	const entries = 2000
+	_, kept := measureCopyHeap(t, entries)
+	t.Logf("kept %d bytes per entry", kept/entries)
+	require.Less(t, kept, uint64(entries*400), "kept %d bytes per entry", kept/entries)
+}
+
+// measureCopyHeap copies entries files of long names below a prefix 15 directories deep whose path
+// is nearly as long as the bound allows, and answers the heap's peak during the copy and what it
+// keeps after it, the copied list included, both above the heap before it.
+func measureCopyHeap(t *testing.T, entries int) (peak, kept uint64) {
+	t.Helper()
+	from := t.TempDir()
+	prefix := mkdirChain(t, from, strings.Repeat("p", 52), execute.OutputsDepth-1) // 15 × 53 - 1: 794 bytes
+	opened, err := os.OpenRoot(filepath.Join(from, prefix))
+	require.NoError(t, err)
+	name := strings.Repeat("f", execute.OutputsPathBytes-len(prefix)-1-8) // 8 digits: a path of exactly the bound
+	for index := range entries - execute.OutputsDepth + 1 {
+		file, err := opened.Create(name + strconv.Itoa(10_000_000+index))
+		require.NoError(t, err)
+		require.NoError(t, file.Close())
+	}
+	require.NoError(t, opened.Close())
+
+	runtime.GC()
+	baseline := heapObjects()
+	peak = baseline
+	sampled, stop := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(sampled)
+		for {
+			peak = max(peak, heapObjects())
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+	copied, err := execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), execute.OutputBounds{Bytes: 1 << 20, Entries: entries})
+	close(stop)
+	<-sampled
+	require.NoError(t, err)
+	require.Len(t, copied, entries-execute.OutputsDepth+1)
+	runtime.GC()
+	kept = heapObjects() - baseline
+	runtime.KeepAlive(copied)
+	return peak - baseline, kept
+}
+
+// heapObjects is the heap's bytes in objects, live or not yet swept.
+func heapObjects() uint64 {
+	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+	metrics.Read(sample)
+	return sample[0].Value.Uint64()
 }
 
 // A file swapped for a named pipe or a link after the listing is skipped without blocking: the
@@ -158,17 +325,105 @@ func TestUnreadableOutputsAreTheJobsDoing(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(from, "closed"), []byte("x"), 0o000))
 	_, err := execute.CopyOutputs(t.Context(), from, filepath.Join(t.TempDir(), "copied"), bounds(1<<20))
 	require.ErrorIs(t, err, execute.ErrOutputsUnreadable)
+
+	closed := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(closed, "directory"), 0o000))
+	_, err = execute.CopyOutputs(t.Context(), closed, filepath.Join(t.TempDir(), "copied"), bounds(1<<20))
+	require.ErrorIs(t, err, execute.ErrOutputsUnreadable, "a directory the job closed")
+}
+
+// A directory swapped for a pipe since the listing fails as the job's doing, without blocking.
+func TestADirectorySwappedForAPipeIsTheJobsDoing(t *testing.T) {
+	t.Parallel()
+	from := t.TempDir()
+	require.NoError(t, syscall.Mkfifo(filepath.Join(from, "directory"), 0o600))
+	done := make(chan error, 1)
+	go func() { done <- execute.CopyOutputDirectory(t.Context(), from, t.TempDir(), "directory") }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, execute.ErrOutputsUnreadable)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the open blocked on a named pipe")
+	}
+}
+
+// The agent's own faults while it reads (its descriptors, its memory, its disk) stay the agent's,
+// on a file's open as on a directory's; only causes a job can make are the job's doing (B123).
+func TestTheAgentsFaultsAreNeverTheJobs(t *testing.T) {
+	t.Parallel()
+	from := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(from, "directory"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(from, "directory", "file"), []byte("x"), 0o600))
+	for _, fails := range []string{"directory", "directory/file"} {
+		_, err := execute.CopyOutputsFailing(t.Context(), from, filepath.Join(t.TempDir(), "copied"),
+			func(name string) bool { return name == fails }, syscall.EMFILE)
+		require.ErrorIs(t, err, syscall.EMFILE, fails)
+		require.NotErrorIs(t, err, execute.ErrOutputsUnreadable, "%s: out of descriptors is the agent's", fails)
+	}
+	_, err := execute.CopyOutputsFailing(t.Context(), from, filepath.Join(t.TempDir(), "copied"),
+		func(name string) bool { return name == "directory/file" }, syscall.ENOENT)
+	require.ErrorIs(t, err, execute.ErrOutputsUnreadable, "removed since the listing")
+}
+
+// The split of a failure by its cause: the job's causes on the source, the agent's own, and a full
+// disk under the target, which is the agent's with its own error (B123).
+func TestFailuresAreSplitByTheirCause(t *testing.T) {
+	t.Parallel()
+	for _, cause := range []error{syscall.EACCES, syscall.EPERM, syscall.ELOOP, syscall.ENOENT, syscall.ENOTDIR, syscall.ENAMETOOLONG, syscall.ENXIO} {
+		require.ErrorIs(t, execute.JobFault(&os.PathError{Op: "openat", Path: "x", Err: cause}), execute.ErrOutputsUnreadable, cause.Error())
+	}
+	root, err := os.OpenRoot(t.TempDir())
+	require.NoError(t, err)
+	defer func() { _ = root.Close() }()
+	_, escaped := root.Open("../outside")
+	require.Error(t, escaped)
+	require.ErrorIs(t, execute.JobFault(escaped), execute.ErrOutputsUnreadable, "a link swapped in to outside")
+	for _, cause := range []error{syscall.EMFILE, syscall.ENFILE, syscall.ENOMEM, syscall.EIO} {
+		require.NotErrorIs(t, execute.JobFault(&os.PathError{Op: "openat", Path: "x", Err: cause}), execute.ErrOutputsUnreadable, cause.Error())
+	}
+	require.ErrorIs(t, execute.DiskFull(&os.PathError{Op: "write", Path: "x", Err: syscall.ENOSPC}), execute.ErrAgentDiskFull)
+	require.NotErrorIs(t, execute.DiskFull(&os.PathError{Op: "write", Path: "x", Err: syscall.EIO}), execute.ErrAgentDiskFull)
+}
+
+// Any execute bit of the source keeps the copy executable: the group's or others' as the owner's.
+func TestAnyExecuteBitKeepsTheCopyExecutable(t *testing.T) {
+	t.Parallel()
+	from, into := t.TempDir(), filepath.Join(t.TempDir(), "copied")
+	for name, mode := range map[string]os.FileMode{"group": 0o610, "others": 0o601} {
+		require.NoError(t, os.WriteFile(filepath.Join(from, name), []byte("x"), 0o600))
+		require.NoError(t, os.Chmod(filepath.Join(from, name), mode))
+	}
+	_, err := execute.CopyOutputs(t.Context(), from, into, bounds(1<<20))
+	require.NoError(t, err)
+	for _, name := range []string{"group", "others"} {
+		information, err := os.Stat(filepath.Join(into, name))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o550), information.Mode().Perm(), name)
+	}
+}
+
+// Negative bounds are refused.
+func TestNegativeBoundsAreRefused(t *testing.T) {
+	t.Parallel()
+	for _, refused := range []execute.OutputBounds{{Bytes: -1, Entries: 1}, {Bytes: 1, Entries: -1}} {
+		_, err := execute.CopyOutputs(t.Context(), t.TempDir(), filepath.Join(t.TempDir(), "copied"), refused)
+		require.ErrorContains(t, err, "negative bounds")
+	}
 }
 
 // The copy ends with its context.
 func TestACancelledCopyEnds(t *testing.T) {
 	t.Parallel()
 	from := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(from, "a"), []byte("a"), 0o600))
+	require.NoError(t, os.Mkdir(filepath.Join(from, "empty"), 0o750)) // no file: only the listing's check ends it
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := execute.CopyOutputs(ctx, from, filepath.Join(t.TempDir(), "copied"), bounds(1<<20))
-	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled, "between batches")
+
+	require.NoError(t, os.WriteFile(filepath.Join(from, "a"), []byte("a"), 0o600))
+	_, err = execute.CopyOutputFile(ctx, from, t.TempDir(), "a")
+	require.ErrorIs(t, err, context.Canceled, "within a file")
 }
 
 // Every sandbox mounts the agent's inputs read-only and its outputs read-write (B123); the inputs

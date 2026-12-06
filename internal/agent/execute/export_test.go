@@ -83,17 +83,53 @@ func CopyInput(directory string, input Input) error {
 // CopyOutputFile copies one named entry of from into into as CopyOutputs does for a listed file:
 // the defences against an entry swapped since the listing.
 func CopyOutputFile(ctx context.Context, from, into, name string) ([]Output, error) {
-	source, err := os.OpenRoot(from)
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 10})
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = source.Close() }()
-	target, err := os.OpenRoot(into)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = target.Close() }()
-	copying := &outputCopy{ctx: ctx, source: source, target: target, bytesLeft: 1 << 20, entriesLeft: 10, buffer: make([]byte, 64<<10)}
-	err = copying.file(name)
+	defer copying.close()
+	err = copying.file(&outputDirectory{}, name)
 	return copying.copied, err
 }
+
+// CopyOutputDirectory lists one named entry of from as CopyOutputs does for a listed directory:
+// the defences against a directory swapped since the listing.
+func CopyOutputDirectory(ctx context.Context, from, into, name string) error {
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 10})
+	if err != nil {
+		return err
+	}
+	defer copying.close()
+	_, err = copying.directory((&outputDirectory{}).child(name))
+	return err
+}
+
+// CopyOutputsFailing is CopyOutputs whose opens of the source fail with fault where fails says so:
+// the agent's own faults, which no job can cause.
+func CopyOutputsFailing(ctx context.Context, from, into string, fails func(name string) bool, fault error) ([]Output, error) {
+	copying, err := newOutputCopy(ctx, from, into, OutputBounds{Bytes: 1 << 20, Entries: 100})
+	if err != nil {
+		return nil, err
+	}
+	defer copying.close()
+	open := copying.open
+	copying.open = func(name string, flag int) (*os.File, error) {
+		if fails(name) {
+			return nil, &os.PathError{Op: "openat", Path: name, Err: fault}
+		}
+		return open(name, flag)
+	}
+	return copying.copied, copying.walk()
+}
+
+// OutputsDepth and OutputsPathBytes are the outputs' bounds of shape.
+const (
+	OutputsDepth     = outputsDepth
+	OutputsPathBytes = outputsPathBytes
+)
+
+// JobFault and DiskFull are the copy's split of a failure between the job and the agent.
+var (
+	JobFault = jobFault
+	DiskFull = diskFull
+)

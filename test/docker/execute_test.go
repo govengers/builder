@@ -277,14 +277,18 @@ func TestAJobsInputsAndOutputsOnTheRuntime(t *testing.T) {
 		Limits: agentexecute.Limits{CPUs: 1, Memory: 256 << 20, Processes: 128},
 		Inputs: []agentexecute.Input{{Name: "plan.json", Path: input}},
 		Command: []string{"sh", "-c", `cat /opt/builder/inputs/plan.json > /opt/builder/outputs/seen &&
-			! touch /opt/builder/inputs/written 2>/dev/null && head -c 2000 /dev/zero > /opt/builder/outputs/large`},
+			! touch /opt/builder/inputs/written 2>/dev/null && ! sh -c 'echo x >> /opt/builder/inputs/plan.json' 2>/dev/null &&
+			head -c 2000 /dev/zero > /opt/builder/outputs/large`},
 	})
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	placed, err := os.ReadFile(input) //nolint:gosec // G304: the test's own file
+	require.NoError(t, err)
+	require.JSONEq(t, `{"patterns":["./..."]}`, string(placed), "the agent's file is unchanged: the mount refused the append")
 	copied, err := agentexecute.CopyOutputs(ctx, result.Outputs, filepath.Join(t.TempDir(), "copied"), agentexecute.OutputBounds{Bytes: 1 << 20, Entries: 100})
 	require.NoError(t, err)
 	names := map[string]int64{}
 	for _, output := range copied {
-		names[output.Name] = output.Size
+		names[output.Name()] = output.Size
 	}
 	require.Equal(t, map[string]int64{"seen": int64(len(`{"patterns":["./..."]}`)), "large": 2000}, names)
 	_, err = agentexecute.CopyOutputs(ctx, result.Outputs, filepath.Join(t.TempDir(), "bounded"), agentexecute.OutputBounds{Bytes: 1000, Entries: 100})
