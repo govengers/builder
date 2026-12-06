@@ -3,7 +3,6 @@ package controller
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -229,16 +228,17 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		socket.Close(websocket.CloseInternalServerErr, "the record refused the connection")
 		return uuid.Nil, 0, ""
 	}
-	c.welcome(socket, generation, admitted)
+	c.welcome(socket, key.ID, generation, admitted)
 	return key.ID, generation, service.ConnectionAccepted
 }
 
 // welcome sends the welcome and the settled frames that follow it (B82, B86); then the frames
 // the hub kept for the connection go.
-func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, admitted service.AgentWelcome) {
+func (c *AgentSocketController) welcome(socket *agentSocket, key uuid.UUID, generation int64, admitted service.AgentWelcome) {
+	targets, poolGeneration := c.hub.PoolTargets() // the pool's targets as they stand (B91); a change follows as its own frame
 	frames := []any{protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
-		Assignments: admitted.Assignments, PoolTargets: []json.RawMessage{},
+		Assignments: admitted.Assignments, PoolTargets: targets, PoolGeneration: poolGeneration,
 		WorkspaceBounds: &protocol.WorkspaceBounds{MaximumFiles: c.bounds.MaximumFiles, MaximumBytes: c.bounds.MaximumBytes},
 	}}
 	for _, settled := range admitted.Settled {
@@ -250,6 +250,7 @@ func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, a
 			break
 		}
 	}
+	c.hub.PoolWelcomed(key, generation, poolGeneration)
 	if admitted.Sent != nil {
 		admitted.Sent()
 	}
