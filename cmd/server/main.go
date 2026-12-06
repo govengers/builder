@@ -445,8 +445,6 @@ func newApplication(options *applicationOptions) (*application, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The clients before the services that use them (LAY-002): the run service pins commits and
-	// counts trees in the git repositories (B75, B92).
 	reached, businessServices, err := newClientsAndServices(options, livewireStores, jobStore)
 	if err != nil {
 		return nil, err
