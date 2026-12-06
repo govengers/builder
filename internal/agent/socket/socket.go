@@ -298,6 +298,10 @@ func (s *Socket) connect(ctx context.Context) ending {
 		ended.code = closed.Code
 		we.Int("agent.close_code", closed.Code)
 	}
+	if errors.Is(ended.err, errStopped) && closed == nil {
+		// The stop's close went unanswered: the leader may lack what it had not read (B89).
+		we.Bool("agent.close_unanswered", true).Bool("degraded", true)
+	}
 	switch {
 	case ended.welcomed:
 		we.Err("agent.connection_end", ended.err).Success()
@@ -393,7 +397,13 @@ func (s *Socket) alive(current *connection) error {
 		return nil // nothing counts once the agent's close went out: the close's own deadline holds
 	}
 	s.fence.frame()
-	return current.conn.SetReadDeadline(time.Now().Add(s.rhythm.IdleTimeout))
+	if err := current.conn.SetReadDeadline(time.Now().Add(s.rhythm.IdleTimeout)); err != nil {
+		return err
+	}
+	if current.closing.Load() { // the close came between the check and the set: its deadline stands
+		return current.conn.SetReadDeadline(current.closeDeadline())
+	}
+	return nil
 }
 
 // greet sends the hello and reads the welcome by deadline, the dial's.
@@ -460,7 +470,9 @@ func (s *Socket) serve(ctx context.Context, current *connection) error {
 			if current.closing.Load() {
 				var closed *websocket.CloseError
 				current.answered.Store(errors.As(err, &closed))
-				return errors.Join(ctx.Err(), errStopped) // the leader's close came, or the close's bound passed
+				// The read's own end, the leader's close (its code) or the close's bound, stays on the
+				// connection's event (connect); errStopped says it was the stop's.
+				return errors.Join(err, errStopped)
 			}
 			return err
 		}
@@ -519,8 +531,12 @@ func (s *Socket) ping(ctx context.Context, current *connection, done <-chan stru
 // `settled`), answers with a reset, which on Linux discards whatever the leader had not read yet,
 // a cancelled run's log tail among it. A close that cannot be written ends the connection at once.
 func (s *Socket) closeAtStop(current *connection, deadline time.Time) {
+	if current.closing.Load() {
+		return // the stop's close went out already, with its own deadline
+	}
+	current.closeBy.Store(deadline.UnixNano()) // before closing: whoever sees closing finds its deadline
 	if current.closing.Swap(true) {
-		return // the stop's close went out already
+		return
 	}
 	closing := websocket.FormatCloseMessage(websocket.CloseGoingAway, "the agent stops")
 	err := current.conn.WriteControl(websocket.CloseMessage, closing, earlier(deadline, time.Now().Add(writeTimeout)))
@@ -593,12 +609,17 @@ type connection struct {
 	delivering atomic.Bool
 	// closing says the agent's close went out at its stop: the read only waits for the leader's;
 	// answered says the leader's close came; ended is closed once the connection's serve ended.
-	closing    atomic.Bool
-	answered   atomic.Bool
-	ended      chan struct{}
+	closing  atomic.Bool
+	answered atomic.Bool
+	ended    chan struct{}
+	// closeBy is the close's read deadline, in Unix nanoseconds, stored before closing is set.
+	closeBy    atomic.Int64
 	deadline   time.Time
 	generation int64 // the welcome's, set before the connection is published
 }
+
+// closeDeadline is the read deadline of the stop's close.
+func (c *connection) closeDeadline() time.Time { return time.Unix(0, c.closeBy.Load()) }
 
 // controlDeadline bounds a control frame's write: the dial's deadline before the welcome,
 // writeTimeout after it.

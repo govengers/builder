@@ -3,6 +3,7 @@ package socket_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -54,6 +55,22 @@ type agentSide struct {
 	// connectedAtWelcome is whether the socket delivered when it was told a welcome.
 	connectedAtWelcome atomic.Bool
 	stop               func()
+	// events are the fields of every wide event the socket emitted.
+	eventsMutex sync.Mutex
+	events      []map[string]any
+}
+
+// connectionEvents answers the fields of the socket's agent.connection events.
+func (s *agentSide) connectionEvents() []map[string]any {
+	s.eventsMutex.Lock()
+	defer s.eventsMutex.Unlock()
+	var found []map[string]any
+	for _, fields := range s.events {
+		if fields["name"] == "agent.connection" {
+			found = append(found, fields)
+		}
+	}
+	return found
 }
 
 // run runs a socket to serverURL with key and rhythm until the test ends or stop.
@@ -78,7 +95,11 @@ func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm) *agentSide {
 			return protocol.Decode(data, &assign)
 		},
 		Holding: side.holding.Load, Fence: func() { side.fences.Add(1) },
-		Emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}), Registerer: side.registry, Namespace: "builder", Rhythm: rhythm,
+		Emitter: wideevent.EmitterFunc(func(we *wideevent.Event) {
+			side.eventsMutex.Lock()
+			defer side.eventsMutex.Unlock()
+			side.events = append(side.events, we.FieldsMap())
+		}), Registerer: side.registry, Namespace: "builder", Rhythm: rhythm,
 	})
 	require.NoError(t, err)
 	side.socket = created
@@ -541,6 +562,7 @@ func TestTheStopWaitsForTheLeadersCloseBeforeItEndsTheConnection(t *testing.T) {
 	t.Parallel()
 	const frames, frameBytes = 8, 32 << 10
 	reading, closed, answer := make(chan struct{}), make(chan int, 1), make(chan struct{})
+	pingNow, pinged := make(chan struct{}), make(chan struct{})
 	var received atomic.Int64
 	upgrader := websocket.Upgrader{Subprotocols: []string{protocol.Subprotocol}}
 	leader := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -560,6 +582,14 @@ func TestTheStopWaitsForTheLeadersCloseBeforeItEndsTheConnection(t *testing.T) {
 			return
 		}
 		welcome(conn)
+		go func() { // the leader's ping timer runs whatever its reading does (agentsocket.go)
+			defer close(pinged)
+			<-pingNow
+			for range 3 {
+				_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second))
+				time.Sleep(100 * time.Millisecond) //nolint:forbidigo // the pings' spacing
+			}
+		}()
 		<-reading // slow: nothing is read until the test lets it
 		for {
 			kind, data, err := conn.ReadMessage()
@@ -593,6 +623,8 @@ func TestTheStopWaitsForTheLeadersCloseBeforeItEndsTheConnection(t *testing.T) {
 	}
 
 	stop()
+	close(pingNow) // the agent's close is on its way; the leader pings before it reads any of it
+	<-pinged
 	close(reading)
 	require.Equal(t, websocket.CloseGoingAway, <-closed, "the stop's 1001, after every frame")
 	select {
@@ -672,6 +704,16 @@ func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
 			stopping := time.Now()
 			require.Equal(t, testCase.outcome, side.socket.Stop(ctx))
 			require.Less(t, time.Since(stopping), 2*time.Second, "within the stop's bound")
+			require.Eventually(t, func() bool { return len(side.connectionEvents()) == 1 }, 5*time.Second, time.Millisecond)
+			agentFields, _ := side.connectionEvents()[0]["agent"].(map[string]any)
+			if testCase.answer {
+				require.EqualValues(t, websocket.CloseGoingAway, agentFields["close_code"], "the leader's answer, kept on the connection's event: %v", agentFields)
+				require.NotContains(t, agentFields, "close_unanswered")
+			} else {
+				require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
+				require.Equal(t, true, side.connectionEvents()[0]["degraded"])
+				require.Contains(t, fmt.Sprint(agentFields["connection_end"]), "timeout", "the read's own end: the close's bound")
+			}
 			if testCase.answer {
 				time.Sleep(200 * time.Millisecond) // a dial would come within the backoff (50 ms)
 				fake.mutex.Lock()
