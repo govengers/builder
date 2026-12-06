@@ -1,6 +1,7 @@
 package execute
 
 import (
+	"context"
 	"os"
 	"time"
 
@@ -77,4 +78,22 @@ func CopyInput(directory string, input Input) error {
 	}
 	defer func() { _ = root.Close() }()
 	return copyInput(root, input)
+}
+
+// CopyOutputFile copies one named entry of from into into as CopyOutputs does for a listed file:
+// the defences against an entry swapped since the listing.
+func CopyOutputFile(ctx context.Context, from, into, name string) ([]Output, error) {
+	source, err := os.OpenRoot(from)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = source.Close() }()
+	target, err := os.OpenRoot(into)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = target.Close() }()
+	copying := &outputCopy{ctx: ctx, source: source, target: target, bytesLeft: 1 << 20, entriesLeft: 10, buffer: make([]byte, 64<<10)}
+	err = copying.file(name)
+	return copying.copied, err
 }

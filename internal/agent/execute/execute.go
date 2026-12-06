@@ -359,7 +359,7 @@ type Result struct {
 	Outcome model.Outcome
 	// Outputs is the sandbox's outputs directory, what the job wrote to /opt/builder/outputs: the
 	// caller copies from it with CopyOutputs between Execute and Release, which removes it (B123).
-	// Empty when the sandbox was not laid out.
+	// Empty when the sandbox's directories were never made (its image missing, for example).
 	Outputs string
 	// Digest is the id of the image the sandbox ran, looked up from the assignment's reference
 	// (B74, B91), empty when the lookup failed; LogBytes the length of the run's log file, closed
@@ -401,7 +401,9 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	box, err := e.prepare(ctx, assignment, &result.Stages)
 	if box != nil {
 		result.Digest = box.image
-		result.Outputs = filepath.Join(box.directory, outputsDirectory)
+		if box.laidOut {
+			result.Outputs = filepath.Join(box.directory, outputsDirectory)
+		}
 		result.release = func(ctx context.Context) error { return e.release(ctx, box) }
 	}
 	var logErr error
@@ -506,6 +508,7 @@ type sandbox struct {
 	containerName string
 	container     string
 	image         string // the image's id the container was created from
+	laidOut       bool   // its directories exist: Result.Outputs names one
 	session       *Session
 	claimed       time.Time
 
@@ -552,6 +555,7 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 	if err := e.layOut(box, assignment); err != nil {
 		return box, err
 	}
+	box.laidOut = true
 	labels := e.labels(assignment)
 	box.network = sandboxName(assignment.Sandbox)
 	stage := time.Now()
@@ -567,7 +571,12 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 		return box, fmt.Errorf("check out the workspace: %w", err)
 	}
 	stages.Checkout = timed(stage)
-	if err := placeInputs(filepath.Join(box.directory, inputsDirectory), assignment.Inputs); err != nil {
+	copied, err := placeInputs(filepath.Join(box.directory, inputsDirectory), assignment.Inputs)
+	if copied > 0 && e.options.Emitter != nil { // a host that cannot link copies every input again
+		wideevent.Begin(e.options.Emitter, "execute.inputs").Int64("execute.inputs_copied", int64(copied)).
+			Int64("execute.inputs", int64(len(assignment.Inputs))).Success().Emit()
+	}
+	if err != nil {
 		return box, fmt.Errorf("place the job's inputs: %w", err)
 	}
 	if err := e.startContainer(ctx, box, e.spec(assignment, box, labels), stages); err != nil {

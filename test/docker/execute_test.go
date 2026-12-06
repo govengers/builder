@@ -73,7 +73,8 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 		DataDirectory: side.data, Shutdown: context.Background(), Instance: side.instance, RunnerBinary: binaries.builder, Runtime: side.engine,
 		Cgroups: readsThen{Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, side: side}, Labels: map[string]string{"builder.test": "1"},
 		Checkout: func(_ context.Context, _ agentexecute.Assignment, workspace string) error {
-			for _, writable := range []string{workspace, filepath.Join(filepath.Dir(workspace), "outputs")} {
+			// writable by uid 1000 whatever user runs the suite: only a read-only mount refuses a write
+			for _, writable := range []string{workspace, filepath.Join(filepath.Dir(workspace), "outputs"), filepath.Join(filepath.Dir(workspace), "inputs")} {
 				if err := os.Chmod(writable, 0o777); err != nil { //nolint:gosec // G302: the sandbox's user writes it, whatever user runs the suite
 					return err
 				}
@@ -261,7 +262,8 @@ func TestARunByReferenceWithALongLog(t *testing.T) {
 	require.NotNil(t, result.Stages.Image)
 }
 
-// A job reads its inputs, cannot write them, and leaves outputs the agent copies after it exited,
+// A job reads its inputs, cannot write them (the mount is read-only: the directory itself is
+// writable by uid 1000 here), and leaves outputs the agent copies after it exited,
 // bounded as it copies (B123).
 func TestAJobsInputsAndOutputsOnTheRuntime(t *testing.T) {
 	t.Parallel()
@@ -278,14 +280,14 @@ func TestAJobsInputsAndOutputsOnTheRuntime(t *testing.T) {
 			! touch /opt/builder/inputs/written 2>/dev/null && head -c 2000 /dev/zero > /opt/builder/outputs/large`},
 	})
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
-	copied, err := agentexecute.CopyOutputs(result.Outputs, filepath.Join(t.TempDir(), "copied"), 1<<20)
+	copied, err := agentexecute.CopyOutputs(ctx, result.Outputs, filepath.Join(t.TempDir(), "copied"), agentexecute.OutputBounds{Bytes: 1 << 20, Entries: 100})
 	require.NoError(t, err)
 	names := map[string]int64{}
 	for _, output := range copied {
 		names[output.Name] = output.Size
 	}
 	require.Equal(t, map[string]int64{"seen": int64(len(`{"patterns":["./..."]}`)), "large": 2000}, names)
-	_, err = agentexecute.CopyOutputs(result.Outputs, filepath.Join(t.TempDir(), "bounded"), 1000)
+	_, err = agentexecute.CopyOutputs(ctx, result.Outputs, filepath.Join(t.TempDir(), "bounded"), agentexecute.OutputBounds{Bytes: 1000, Entries: 100})
 	require.ErrorIs(t, err, agentexecute.ErrOutputsTooLarge)
 	require.NoError(t, result.Release(ctx))
 	require.NoDirExists(t, result.Outputs)
