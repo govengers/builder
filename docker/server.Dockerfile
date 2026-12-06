@@ -37,7 +37,9 @@ RUN --mount=type=bind,target=/src,rw \
     --mount=type=cache,target=/go/pkg/mod \
     cp -R /ui-dist internal/web/html/dist && \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/server ./cmd/server
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/server ./cmd/server && \
+    CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/builder ./cmd/builder
 
 # The server drives git (its remote's receive-pack, the pre-receive hook in sh, the checkout of a run) and the
 # container runtime's CLI (the sandboxes), so the runtime image is Alpine with git and the Docker client instead
@@ -54,6 +56,10 @@ FROM public.ecr.aws/docker/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6
 # server's exit status through, so the server's drain is unchanged.
 RUN apk add --no-cache git=~2.52 docker-cli=~29.5 tini=~0.19
 COPY --from=build /out/server /server
+# The agent is this image too (design B101, W8g): compose's service `agent` runs `/sbin/tini -- /builder agent`,
+# never the agent as PID 1 (the fetch supervisor refuses PID 1, B117 (6)), and the agent installs this binary as
+# its sandboxes' runner (B87). A second executable in one image is a deviation from DEP-006, as B101 decides.
+COPY --from=build /out/builder /builder
 # uid 1000 has no home in the image and the root file system may be read-only (deploy/compose): git and the
 # Docker client keep what they write under /tmp, a tmpfs there. git reads no global configuration anyway: the
 # server runs it with GIT_CONFIG_GLOBAL=/dev/null and GIT_CONFIG_NOSYSTEM=1.
