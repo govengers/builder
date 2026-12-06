@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -69,7 +70,8 @@ func (e GoEnvironment) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON reads an environment as MarshalJSON writes it and nothing else: the frozen
 // settings in their order, then GOARCH, the level and CGO_ENABLED, each at most once, in that
-// order and with a value; a level needs GOARCH. An agent runs a unit run's build and units with
+// order and with a value, each a value Go means (check): a known GOARCH, a level of its own
+// architecture, CGO_ENABLED 0 or 1. An agent runs a unit run's build and units with
 // exactly what the leader keyed (B120, B130).
 func (e *GoEnvironment) UnmarshalJSON(data []byte) error {
 	var variables []string
@@ -90,13 +92,41 @@ func (e *GoEnvironment) UnmarshalJSON(data []byte) error {
 		}
 		*field = value
 	}
-	if read.GoArch == "" && (read.GoAMD64 != "" || read.GoARM64 != "") {
-		return errors.New("a Go environment's level needs its GOARCH")
+	if err := read.check(); err != nil {
+		return err
 	}
 	if !slices.Equal(read.Variables(), variables) {
 		return fmt.Errorf("a Go environment's variables are in the order %q", read.Variables())
 	}
 	*e = read
+	return nil
+}
+
+// GoArchitectures are the architectures Go builds for (go tool dist list's), the values a unit
+// run's GOARCH may take.
+var GoArchitectures = []string{"386", "amd64", "arm", "arm64", "loong64", "mips", "mips64", "mips64le", "mipsle", "ppc64", "ppc64le", "riscv64", "s390x", "wasm"}
+
+// The levels Go reads (B130): GOAMD64 v1 to v4; GOARM64 v8.0 to v9.5 with lse and crypto.
+var (
+	GoAMD64Level = regexp.MustCompile(`^v[1-4]$`)
+	GoARM64Level = regexp.MustCompile(`^v(8\.[0-9]|9\.[0-5])(,(lse|crypto))*$`)
+)
+
+// check refuses values no unit run's Go environment means: a GOARCH Go does not know, a level of
+// another architecture's or of none, a CGO_ENABLED other than 0 or 1.
+func (e GoEnvironment) check() error {
+	switch {
+	case e.GoArch == "" && (e.GoAMD64 != "" || e.GoARM64 != ""):
+		return errors.New("a Go environment's level needs its GOARCH")
+	case e.GoArch != "" && !slices.Contains(GoArchitectures, e.GoArch):
+		return fmt.Errorf("a Go environment's GOARCH %q is none Go knows", e.GoArch)
+	case e.GoAMD64 != "" && (e.GoArch != "amd64" || !GoAMD64Level.MatchString(e.GoAMD64)):
+		return fmt.Errorf("a Go environment's GOAMD64 %q is v1 to v4 of amd64", e.GoAMD64)
+	case e.GoARM64 != "" && (e.GoArch != "arm64" || !GoARM64Level.MatchString(e.GoARM64)):
+		return fmt.Errorf("a Go environment's GOARM64 %q is v8.0 to v9.5 of arm64", e.GoARM64)
+	case e.CGOEnabled != "" && e.CGOEnabled != "0" && e.CGOEnabled != "1":
+		return fmt.Errorf("a Go environment's CGO_ENABLED %q is 0 or 1", e.CGOEnabled)
+	}
 	return nil
 }
 

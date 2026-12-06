@@ -3,6 +3,8 @@ package units_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -151,4 +153,83 @@ func TestMalformedUnitResultsAreRefused(t *testing.T) {
 	require.NoError(t, err)
 	_, err = units.DecodeUnitRunResults(encoded)
 	require.NoError(t, err, "past the bound: no log, the notice")
+}
+
+// A unit's results fit their frame however its tests are named: past the bound its tests' detail is
+// summarised, the failed ones kept first, while the exit status, the counts and the whole input
+// log stay (B123). The worst case: 30 000 tests whose names are 256 `<`, each six bytes in JSON.
+func TestAUnitsResultsFitTheirFrame(t *testing.T) {
+	t.Parallel()
+	tests := make([]units.TestResult, 30_000)
+	for index := range tests {
+		tests[index] = units.TestResult{Name: strings.Repeat("<", 250) + strconv.Itoa(index%100_000), Result: "PASS", Elapsed: time.Millisecond}
+	}
+	tests[29_999].Result = "FAIL"
+	results := units.UnitRunResults{
+		ExitStatus: 1,
+		Evidence:   units.Evidence{Outcome: units.OutcomeRed, Complete: true, Passed: 29_999, Failed: 1, Tests: tests},
+		InputLog:   bytes.Repeat([]byte("\xff"), units.MaximumInputLogBytes),
+	}
+	encoded, err := units.EncodeUnitRunResults(results)
+	require.NoError(t, err)
+	require.LessOrEqual(t, units.FrameBytes(encoded), units.MaximumResultsBytes)
+	decoded, err := units.DecodeUnitRunResults(encoded)
+	require.NoError(t, err)
+	require.True(t, decoded.Evidence.Summarised)
+	require.Equal(t, 29_999, decoded.Evidence.Passed, "the counts stay whole")
+	require.Equal(t, "FAIL", decoded.Evidence.Tests[0].Result, "the failed test kept first")
+	require.Greater(t, len(decoded.Evidence.Tests), 100)
+	require.Len(t, decoded.InputLog, units.MaximumInputLogBytes, "the input log is mandatory")
+
+	small := unitResults()
+	encoded, err = units.EncodeUnitRunResults(small)
+	require.NoError(t, err)
+	decoded, err = units.DecodeUnitRunResults(encoded)
+	require.NoError(t, err)
+	require.False(t, decoded.Evidence.Summarised, "what fits stays whole")
+	require.Equal(t, small, decoded)
+}
+
+// A build's results fit their frame at the plan's bounds: 2 500 candidates of 256 bytes, every one
+// compiled with a binary, a module path of 256 bytes, and every one with a compile log: the logs
+// past the room left travel as their notice alone (B120).
+func TestABuildsResultsFitTheirFrameAtThePlansBounds(t *testing.T) {
+	t.Parallel()
+	module := strings.Repeat("m", 256)
+	entries := make([]units.ReportEntry, units.MaximumCandidates)
+	results := units.BuildResults{}
+	for index := range entries {
+		directory := fmt.Sprintf("%0*d", units.MaximumCandidateBytes, index)
+		binary := index
+		entries[index] = units.ReportEntry{Directory: directory, ImportPath: module + "/" + directory, State: units.StateCompiled, Tests: true, Binary: &binary}
+		results.Binaries = append(results.Binaries, units.BuiltBinary{Index: index, SHA256: sha("a"), Bytes: 1 << 30})
+		results.Logs = append(results.Logs, units.CompileLog{Index: index, Text: bytes.Repeat([]byte("<"), 2*units.CompileLogPart)})
+	}
+	report, err := json.Marshal(entries)
+	require.NoError(t, err)
+	results.Report = report
+	encoded, err := units.EncodeBuildResults(results)
+	require.NoError(t, err)
+	require.LessOrEqual(t, units.FrameBytes(encoded), units.MaximumResultsBytes)
+	decoded, err := units.DecodeBuildResults(encoded)
+	require.NoError(t, err)
+	require.Len(t, decoded.Binaries, units.MaximumCandidates, "every binary stays")
+	require.Equal(t, units.CompileLogDropped, decoded.Logs[len(decoded.Logs)-1].Notice, "the later logs go first")
+	require.NotEmpty(t, decoded.Logs[0].Text, "the earlier ones while room is left")
+}
+
+// A plan past its bounds is refused: more than 2 500 candidates, a candidate over 256 bytes, or one
+// JSON would escape (B120).
+func TestAPlanPastItsBoundsIsRefused(t *testing.T) {
+	t.Parallel()
+	candidates := make([]string, units.MaximumCandidates+1)
+	for index := range candidates {
+		candidates[index] = "p" + strconv.Itoa(index)
+	}
+	require.ErrorIs(t, units.Plan{Patterns: []string{"./..."}, Candidates: candidates}.Validate(), units.ErrPlanTooLarge)
+	require.NoError(t, units.Plan{Patterns: []string{"./..."}, Candidates: candidates[:units.MaximumCandidates]}.Validate())
+	for _, candidate := range []string{strings.Repeat("d", units.MaximumCandidateBytes+1), "a<b", "a&b", "a\"b", "a\\b", "a b", "a\xffb"} {
+		require.ErrorIs(t, units.Plan{Patterns: []string{"./..."}, Candidates: []string{candidate}}.Validate(), units.ErrPlanTooLarge, "%q", candidate)
+	}
+	require.NoError(t, units.Plan{Patterns: []string{"./..."}, Candidates: []string{"ünï/" + strings.Repeat("d", 200)}}.Validate(), "unicode JSON writes as itself")
 }
