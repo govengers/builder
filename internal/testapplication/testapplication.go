@@ -447,8 +447,10 @@ func (a *Application) IssueKey(t *testing.T, name string, role model.Role) (uuid
 }
 
 // NoonZone is a zone in whose day now lies near noon: a fixed offset of whole hours from UTC, so a
-// test that counts today's runs on the real clock meets no midnight within its few seconds.
+// test that counts today's runs on the real clock meets no midnight within its few seconds. The
+// e2e suite's noonZone (test/e2e/stages_test.go) does the same arithmetic for an IANA name. Its
+// name, "noon+5" for five hours east of UTC, is text only: no POSIX TZ string reads it.
 func NoonZone(now time.Time) *time.Location {
 	offset := 12 - now.UTC().Hour() // -11 to +12 hours
-	return time.FixedZone(fmt.Sprintf("UTC%+d", offset), offset*int(time.Hour/time.Second))
+	return time.FixedZone(fmt.Sprintf("noon%+d", offset), offset*int(time.Hour/time.Second))
 }

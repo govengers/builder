@@ -106,7 +106,10 @@ func New(options *Options) (*Sandboxes, error) {
 // creation carries the steps it attempted.
 func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (model.Sandbox, error) {
 	measured := model.Sandbox{Job: job}
-	digest, err := s.image(ctx, job.Image, log)
+	digest, err := job.ImageDigest, error(nil)
+	if digest == "" {
+		digest, err = s.image(ctx, job.Image, log)
+	}
 	measured.ImageDigest, measured.ImageReady = digest, time.Now()
 	if err != nil {
 		return measured, err
@@ -146,6 +149,13 @@ func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (m
 	}
 	measured.Container = strings.TrimSpace(string(output))
 	return measured, nil
+}
+
+// Image answers the id of an image, the digest of what runs, pulling it when the runtime lacks it:
+// Create's first step, for a caller that needs the digest before the job (B70: a sandbox's
+// tool-dependent caches are the image's), which then names it in model.Job.ImageDigest.
+func (s *Sandboxes) Image(ctx context.Context, image string, log io.Writer) (string, error) {
+	return s.image(ctx, image, log)
 }
 
 // image answers the id of the job's image, the digest of what runs, pulling it when the runtime

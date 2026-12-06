@@ -112,14 +112,15 @@ func newFetchingOrigins(t *testing.T, host *codeHost, project *model.Project, se
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); _ = origins.Run(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
-	<-leadership.leading
+	t.Cleanup(func() { cancel(); testapplication.Receive(t, done, testapplication.AwaitDeadline, "the origin service's end") })
+	testapplication.Receive(t, leadership.leading, testapplication.AwaitDeadline, "leadership.leading")
 	return &fetchingOrigins{repositories: repositories, origins: origins, ended: ended}
 }
 
-func (f *fetchingOrigins) fetch(project uuid.UUID) service.OriginFetch {
+func (f *fetchingOrigins) fetch(t *testing.T, project uuid.UUID) service.OriginFetch {
+	t.Helper()
 	f.origins.Request(project)
-	return <-f.ended
+	return testapplication.Receive(t, f.ended, testapplication.AwaitDeadline, "ended")
 }
 
 func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
@@ -133,7 +134,7 @@ func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
 	}
 	fetching := newFetchingOrigins(t, host, project, nil)
 	repositories := fetching.repositories
-	first := fetching.fetch(project.ID)
+	first := fetching.fetch(t, project.ID)
 
 	require.True(t, first.Succeeded(), "%+v", first)
 	require.Equal(t, service.OutcomePublished, first.Steps[service.MirrorStepProtected].Outcome)
@@ -144,7 +145,7 @@ func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
 
 	next := host.commit("README", "second\n")
 	host.git("branch", "-D", "feature")
-	second := fetching.fetch(project.ID)
+	second := fetching.fetch(t, project.ID)
 
 	require.True(t, second.Succeeded(), "%+v", second)
 	require.Equal(t, []string{"main"}, second.Steps[service.MirrorStepProtected].Published.Moved)
@@ -180,7 +181,7 @@ func TestAPrivateOriginIsFetchedWithItsCredential(t *testing.T) {
 	project.Secrets.Credential = &sealed
 	fetching := newFetchingOrigins(t, host, project, secrets)
 
-	fetched := fetching.fetch(project.ID)
+	fetched := fetching.fetch(t, project.ID)
 
 	require.True(t, fetched.Succeeded(), "%+v", fetched)
 	heads, err := fetching.repositories.MirrorHeads(t.Context(), project.ID)

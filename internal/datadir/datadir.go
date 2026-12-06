@@ -17,7 +17,7 @@ import (
 )
 
 // Lock takes an exclusive lock on the file name in directory, which it creates with the
-// directory, held until the returned file is closed or the process ends. A second process waits
+// directory, held until Unlock releases it or the process ends. A second process waits
 // for it, a standby: waiting is told once, before the wait, so an operator and the tests see the
 // standby at once; the first one's end, not a timer, lets it go on (B1). The wait ends when ctx
 // ends; its flock then stays blocked on the open file until the lock is free or the process
@@ -45,6 +45,15 @@ func Lock(ctx context.Context, directory, name string, waiting func(path string)
 		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
 	return file, nil
+}
+
+// Unlock releases the lock Lock took and closes its file. The lock belongs to the open file, not
+// to this descriptor: a child forked meanwhile holds a copy of the descriptor until it execs (Go
+// opens every file close-on-exec, but the fork comes first), and a close alone would leave the
+// lock held through that copy. The explicit unlock releases it at once for every copy.
+func Unlock(file *os.File) error {
+	unlockError := syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
+	return errors.Join(unlockError, file.Close())
 }
 
 // waitForLock waits for the lock another process holds, or for ctx's end.

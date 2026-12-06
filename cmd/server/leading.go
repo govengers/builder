@@ -19,6 +19,7 @@ import (
 
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
@@ -222,7 +223,7 @@ func (f *front) close() {
 		f.leader.Close()
 	}
 	if f.dataLock != nil {
-		_ = f.dataLock.Close() // the process ends; closing releases the lock
+		_ = datadir.Unlock(f.dataLock) // the process ends; the lock goes at once, a forked child's copy of its descriptor or not
 	}
 }
 
