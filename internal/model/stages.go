@@ -195,11 +195,21 @@ func (a *AgentStages) UnmarshalJSON(raw []byte) error {
 }
 
 // AgentInnerStages answers the stages inside an agent's claim the run reported (B99), in their
-// order; they are part of claim, so StageDurations leaves them out.
+// order; they are part of claim, so StageDurations leaves them out. Each is capped at what is left
+// of claim's duration as StageDurations clamps it, so together they never pass claim; without a
+// claim in StageDurations there are none.
 func (r Run) AgentInnerStages() []StageDuration {
+	durations := r.StageDurations()
+	index := slices.IndexFunc(durations, func(stage StageDuration) bool { return stage.Stage == StageClaim })
+	if index < 0 {
+		return nil
+	}
+	left := durations[index].Duration
 	var inner []StageDuration
 	for _, stage := range agentInnerStages {
 		if took, found := r.Stages.Agent[stage]; found {
+			took = min(took, left)
+			left -= took
 			inner = append(inner, StageDuration{Stage: stage, Duration: took})
 		}
 	}

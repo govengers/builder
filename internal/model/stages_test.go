@@ -145,6 +145,19 @@ func TestTheAgentsOwnStagesComeBetweenDeliverAndReport(t *testing.T) {
 		{Stage: model.StageImage, Duration: 20 * time.Millisecond}, {Stage: model.StageCheckout, Duration: 900 * time.Millisecond},
 	}, run.AgentInnerStages())
 
+	// Inside a claim the leader clamped, the inner stages are capped at what is left of it.
+	long, err := model.ParseAgentStages([]byte(`{"claim":10,"image":86400000,"network":5,"command":5}`))
+	require.NoError(t, err)
+	short := model.Run{
+		CreatedAt: base, QueuedAt: at(base, 1), StartedAt: at(base, 1), FinishedAt: at(base, 2), AgentID: &agent,
+		Stages: model.Stages{SlotGranted: at(base, 1), Delivered: at(base, 1), Reported: at(base, 2), Agent: long},
+	}
+	require.Equal(t, []model.StageDuration{
+		{Stage: model.StageImage, Duration: 10 * time.Millisecond}, {Stage: model.StageNetwork, Duration: 0},
+	}, short.AgentInnerStages(), "a 24 h image on a short run stays within claim's 10 ms")
+	short.Stages.Agent = model.AgentStages{model.StageImage: time.Second}
+	require.Empty(t, short.AgentInnerStages(), "no claim, no inner stages")
+
 	_, err = model.ParseAgentStages([]byte(`{"fetch":-1}`))
 	require.Error(t, err, "a negative stage")
 	none, err := model.ParseAgentStages([]byte(`null`))
