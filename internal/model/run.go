@@ -75,7 +75,8 @@ var (
 )
 
 // Run is one request to judge a tree with a project's recipe. Recipe and Image are copies taken
-// when it was requested (B61); ImageDigest is what the executor started. The times say when it
+// when it was requested (B61); ImageDigest is what the executor started (an agent's run: its
+// manifest's digest from its assignment on, B83). The times say when it
 // entered each state, CreatedAt when it was requested; Verdict is empty unless it finished.
 type Run struct {
 	ID          uuid.UUID
@@ -137,10 +138,14 @@ type Run struct {
 }
 
 // Assigned answers the queued run running on the agent of key and session (B83): one guarded move
-// with the fence raised.
-func (r Run) Assigned(agent, session uuid.UUID, taken time.Time) (Run, error) {
+// with the fence raised. Digest is its manifest's digest of the image, the one the agent last
+// reported for it (B91), recorded as the run's: empty for none, the agent's current digest then.
+func (r Run) Assigned(agent, session uuid.UUID, taken time.Time, digest string) (Run, error) {
 	if agent == uuid.Nil || session == uuid.Nil {
 		return Run{}, fmt.Errorf("assign run %s without an agent: %w", r.ID, ErrInvalid)
+	}
+	if digest != "" && !imageDigestPattern.MatchString(digest) {
+		return Run{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
 	}
 	if r.State != RunStateQueued {
 		return Run{}, fmt.Errorf("assign run %s, which is %s: %w", r.ID, r.State, ErrConflict)
@@ -150,7 +155,34 @@ func (r Run) Assigned(agent, session uuid.UUID, taken time.Time) (Run, error) {
 		return Run{}, err
 	}
 	moved.AgentID, moved.AgentSession, moved.AssignmentFence = &agent, &session, r.AssignmentFence+1
+	moved.ImageDigest = digest
 	moved.Stages.SlotGranted = &taken // B99: the queue ends when the run's agent is taken
+	return moved, nil
+}
+
+// MaximumReassignments bounds how often a run whose image moved is assigned again (B83): its fence
+// counts its assignments, and a run leaves queued once.
+const MaximumReassignments = 3
+
+// SummaryImagesMoved ends a run whose image moved at every assignment (B83).
+const SummaryImagesMoved = "the images kept moving"
+
+// ImageMoved answers the run of agent's assignment of fence, whose image the agent read as digest,
+// not the manifest's (B83): assigned again to the same agent with that digest and its fence raised,
+// or, assigned MaximumReassignments times again already, finished errored "the images kept moving".
+// A run that is not running under that agent and fence any more is model.ErrConflict.
+func (r Run) ImageMoved(agent uuid.UUID, fence int64, digest string) (Run, error) {
+	if r.State != RunStateRunning || r.AgentID == nil || *r.AgentID != agent || r.AssignmentFence != fence {
+		return Run{}, fmt.Errorf("assign run %s of fence %d for agent %s again: it is %s with fence %d: %w", r.ID, fence, agent, r.State, r.AssignmentFence, ErrConflict)
+	}
+	if !imageDigestPattern.MatchString(digest) {
+		return Run{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
+	}
+	if r.AssignmentFence > MaximumReassignments {
+		return r.Finished(Outcome{Verdict: VerdictErrored, Summary: SummaryImagesMoved})
+	}
+	moved := r
+	moved.AssignmentFence, moved.ImageDigest = r.AssignmentFence+1, digest
 	return moved, nil
 }
 

@@ -506,11 +506,7 @@ func (d *AgentDispatch) written(agent *dispatchedAgent, run uuid.UUID) (ended bo
 	ended = d.ended[run]
 	delete(d.ended, run)
 	delete(d.writing, run)
-	if d.inflight[agent.key]--; d.inflight[agent.key] <= 0 {
-		delete(d.inflight, agent.key)
-	}
-	close(d.drained)
-	d.drained = make(chan struct{})
+	d.drain(agent.key)
 	return ended
 }
 
@@ -528,7 +524,7 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
-	assigned, err := d.runs.Assign(bounded, waiting.run, agent.key, agent.session, taken)
+	assigned, err := d.runs.Assign(bounded, waiting.run, AgentTake{Agent: agent.key, Session: agent.session, Taken: taken, Digest: d.reportedDigest(agent.key)})
 	if errors.Is(err, model.ErrConflict) {
 		// A commit whose answer was lost (a pause, a cut connection) shows as a conflict on the
 		// next try: the record says whether the run is this agent's.
@@ -609,7 +605,7 @@ func (d *AgentDispatch) assignedBefore(ctx context.Context, id uuid.UUID, agent 
 // turn is taken, so the frames go out in the order of the commits.
 func (d *AgentDispatch) sendAssign(agent *dispatchedAgent, run model.Run) int64 {
 	agent.seq++
-	frame := d.assignFrame(agent.key, run, agent.seq, d.copySizeLocked(run.ID))
+	frame := d.assignFrame(run, agent.seq, d.copySizeLocked(run.ID))
 	agent.assigned = append(agent.assigned, agent.seq)
 	agent.delivered[run.ID] = true
 	agent.sending.Lock()
@@ -644,18 +640,25 @@ func (d *AgentDispatch) retryLater() {
 	})
 }
 
-// assignFrame is the `assign` of a run (B83), with where the leader's copy of its log ends (B89);
-// seq 0 for welcome's. Its manifest names the digest the agent last reported for the run's image
-// (B91), which binds the execution to it; none without a report: the agent's current digest.
-func (d *AgentDispatch) assignFrame(agent uuid.UUID, run model.Run, seq, logBytes int64) protocol.Assign {
-	digest := ""
-	if d.hub != nil { // a dispatch of a test without its hub: no reports
-		digest = d.hub.PoolDigest(agent, run.ProjectID, run.Image)
+// reportedDigest is the agent's DigestOf at an assignment: the digest it last reported for the
+// image (B91), which the record keeps as the run's manifest; none without a report.
+func (d *AgentDispatch) reportedDigest(agent uuid.UUID) DigestOf {
+	return func(project uuid.UUID, reference string) string {
+		if d.hub == nil { // a dispatch of a test without its hub: no reports
+			return ""
+		}
+		return d.hub.PoolDigest(agent, project, reference)
 	}
+}
+
+// assignFrame is the `assign` of a run (B83), with where the leader's copy of its log ends (B89);
+// seq 0 for welcome's. Its manifest is the record's (the run's image digest, set at its
+// assignment), which binds the execution to it; none: the agent's current digest.
+func (d *AgentDispatch) assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
 	return protocol.Assign{
 		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.AssignmentFence, Seq: seq, Project: run.ProjectID, Commit: run.Commit,
 		Tree: run.Tree, Image: run.Image, Command: run.Recipe.Command, Timeout: int64(run.Recipe.Timeout / time.Second),
-		Manifest: []protocol.ManifestImage{{Reference: run.Image, Digest: digest}},
+		Manifest: []protocol.ManifestImage{{Reference: run.Image, Digest: run.ImageDigest}},
 		Fixtures: []json.RawMessage{}, LogBytes: logBytes,
 	}
 }

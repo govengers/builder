@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,8 +52,53 @@ func TestThePoolsTargetsAndAnAgentsReport(t *testing.T) {
 	require.Equal(t, run, assign.Assignment)
 	require.Equal(t, []protocol.ManifestImage{{Reference: "example.com/sandbox:1", Digest: digest}}, assign.Manifest,
 		"the run is bound to the digest its agent reported (B83)")
+	assigned, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, digest, assigned.ImageDigest, "the record keeps the manifest")
 
 	require.NoError(t, agent.Connection.Close())
 	require.Eventually(t, func() bool { return application.Agents.PoolDigest(keyID, first, "example.com/sandbox:1") == "" },
 		5*time.Second, 10*time.Millisecond, "the report goes with the connection")
+}
+
+// An agent's stale assigns the run again to it with the digest it read, its fence raised and its
+// start kept, at most three times; a fourth ends it errored "the images kept moving" (B83). A stale
+// of an earlier fence changes nothing.
+func TestAStaleAssignsTheRunAgainUntilTheImagesKeptMoving(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	_, commit := project(t, application)
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(2, 1, 0)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, []protocol.ManifestImage{{Reference: "example.com/sandbox:1"}}, assign.Manifest, "no report: the agent's current digest")
+	first, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+
+	for fence := int64(1); fence <= 3; fence++ {
+		moved := "sha256:" + strings.Repeat(string(rune('a'+fence)), 64)
+		agent.Send(protocol.Stale{Type: protocol.TypeStale, Assignment: run, Fence: fence, Digests: map[string]string{"example.com/sandbox:1": moved}})
+		agent.Read(protocol.TypeAssign, &assign)
+		require.Equal(t, fence+1, assign.Fence)
+		require.Equal(t, []protocol.ManifestImage{{Reference: "example.com/sandbox:1", Digest: moved}}, assign.Manifest)
+		again, err := application.Runs.ByID(t.Context(), run)
+		require.NoError(t, err)
+		require.Equal(t, fence+1, again.AssignmentFence)
+		require.Equal(t, moved, again.ImageDigest)
+		require.Equal(t, first.StartedAt, again.StartedAt, "an assignment again keeps the run's start")
+	}
+	agent.Send(protocol.Stale{Type: protocol.TypeStale, Assignment: run, Fence: 1, Digests: map[string]string{"example.com/sandbox:1": "sha256:" + strings.Repeat("f", 64)}})
+	agent.Send(protocol.Stale{Type: protocol.TypeStale, Assignment: run, Fence: 4, Digests: map[string]string{"example.com/sandbox:1": "sha256:" + strings.Repeat("e", 64)}})
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 4, State: "finished"}, settled)
+	ended, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	require.Equal(t, int64(4), ended.AssignmentFence, "the earlier fence's stale changed nothing")
+	require.Equal(t, "errored", string(ended.Verdict))
+	require.Equal(t, "the images kept moving", ended.Summary)
 }

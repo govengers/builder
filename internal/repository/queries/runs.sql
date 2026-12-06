@@ -77,7 +77,8 @@ UPDATE runs SET
     workspace_commit = @workspace_commit, execution_policy = @execution_policy,
     agent_id = @agent_id, agent_session = @agent_session, assignment_fence = @assignment_fence,
     queued_at = CASE WHEN @state::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
-    started_at = CASE WHEN @state::text = 'running' THEN clock_timestamp() ELSE started_at END,
+    -- an agent's run assigned again keeps its start (B83)
+    started_at = CASE WHEN @state::text = 'running' AND @expected_state::text <> 'running' THEN clock_timestamp() ELSE started_at END,
     -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
     -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
     -- before it (design B74).

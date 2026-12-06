@@ -960,16 +960,17 @@ UPDATE runs SET
     workspace_commit = $36, execution_policy = $37,
     agent_id = $38, agent_session = $39, assignment_fence = $40,
     queued_at = CASE WHEN $1::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
-    started_at = CASE WHEN $1::text = 'running' THEN clock_timestamp() ELSE started_at END,
+    -- an agent's run assigned again keeps its start (B83)
+    started_at = CASE WHEN $1::text = 'running' AND $41::text <> 'running' THEN clock_timestamp() ELSE started_at END,
     -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
     -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
     -- before it (design B74).
     finished_at = CASE WHEN $1::text = 'finished' THEN clock_timestamp() ELSE finished_at END,
     -- an executed run the recipe judged takes its place in the key's order while it holds the
     -- key's lock (design B74)
-    judged_order = CASE WHEN $41::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
+    judged_order = CASE WHEN $42::boolean THEN nextval('runs_judged_order') ELSE judged_order END,
     cancelled_at = CASE WHEN $1::text = 'cancelled' THEN clock_timestamp() ELSE cancelled_at END
-WHERE id = $42 AND state = $43 AND assignment_fence = $44
+WHERE id = $43 AND state = $41 AND assignment_fence = $44
     AND (NOT $45::boolean OR maintenance_until IS NOT DISTINCT FROM $46::timestamptz)
 `
 
@@ -1014,9 +1015,9 @@ type MoveRunParams struct {
 	AgentID                  *uuid.UUID
 	AgentSession             *uuid.UUID
 	AssignmentFence          int64
+	ExpectedState            string
 	Judged                   bool
 	ID                       uuid.UUID
-	ExpectedState            string
 	ExpectedFence            int64
 	GuardMaintenance         bool
 	ExpectedMaintenanceUntil *time.Time
@@ -1072,9 +1073,9 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 		arg.AgentID,
 		arg.AgentSession,
 		arg.AssignmentFence,
+		arg.ExpectedState,
 		arg.Judged,
 		arg.ID,
-		arg.ExpectedState,
 		arg.ExpectedFence,
 		arg.GuardMaintenance,
 		arg.ExpectedMaintenanceUntil,
