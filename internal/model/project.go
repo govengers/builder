@@ -116,6 +116,7 @@ type SealedSecret struct {
 	Project   uuid.UUID
 	OriginURL *string
 	Webhook   bool // a webhook secret; the credential otherwise
+	Former    bool // a former webhook secret, which the server can do without (B110)
 	Value     string
 }
 

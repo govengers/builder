@@ -174,4 +174,8 @@ func TestOnlyAnAdminWritesTheOriginSecretsAndOnlyForAnHTTPSOrigin(t *testing.T) 
 	require.Equal(t, http.StatusBadRequest, status, "a credential only with an https origin")
 	require.Contains(t, refused, "originCredential")
 	requireNoSecret(t, "the refusal", refused, originToken)
+	status, _ = rawAPI(t, application, http.MethodPost, "/projects/by-ssh/origin-webhook-secret", nil)
+	require.Equal(t, http.StatusBadRequest, status, "a webhook secret only for an https origin")
+	status, _ = rawAPI(t, application, http.MethodPost, "/projects/missing/origin-webhook-secret", nil)
+	require.Equal(t, http.StatusNotFound, status)
 }

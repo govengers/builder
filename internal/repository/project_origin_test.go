@@ -135,8 +135,9 @@ func TestTheSealedSecretsAreOnePerKeyIDAndAnExpiredFormerOneIsNone(t *testing.T)
 	projects := repositories.Projects
 	past, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
 	for name, secrets := range map[string]model.OriginSecrets{
-		"first":  {Credential: new("v1.a.credential"), WebhookSecret: new("v1.b.webhook"), FormerWebhookSecret: new("v1.c.expired"), FormerWebhookSecretUntil: &past},
+		"first":  {Credential: new("v1.e.credential"), WebhookSecret: new("v1.b.webhook"), FormerWebhookSecret: new("v1.c.expired"), FormerWebhookSecretUntil: &past},
 		"second": {WebhookSecret: new("v1.a.webhook"), FormerWebhookSecret: new("v1.d.former"), FormerWebhookSecretUntil: &future},
+		"third":  {WebhookSecret: new("v1.a.another"), FormerWebhookSecret: new("v1.b.former"), FormerWebhookSecretUntil: &future},
 	} {
 		_, err := projects.Create(ctx, model.NewProject{
 			Name: name, Image: "sandbox:1", OriginURL: new("https://example.com/" + name + ".git"), Recipes: []model.Recipe{checkRecipe()},
@@ -158,8 +159,11 @@ func TestTheSealedSecretsAreOnePerKeyIDAndAnExpiredFormerOneIsNone(t *testing.T)
 		keyIDs = append(keyIDs, secret.KeyID)
 		require.NotNil(t, secret.OriginURL)
 	}
-	require.Equal(t, []string{"a", "b", "d"}, keyIDs, "one per key ID in use; the expired former secret's key c is in use no more")
+	require.Equal(t, []string{"a", "b", "d", "e"}, keyIDs, "one per key ID in use; the expired former secret's key c is in use no more")
 	require.True(t, sealed[1].Webhook, "b seals a webhook secret")
+	require.False(t, sealed[1].Former, "a current value of a key before a former one: the key is needed")
+	require.True(t, sealed[2].Former, "d only seals a former secret")
+	require.False(t, sealed[3].Webhook, "e only seals a credential")
 }
 
 func TestMoreKeyIDsThanTheBoundRefuseTheStartCheck(t *testing.T) {

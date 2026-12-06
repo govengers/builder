@@ -401,7 +401,7 @@ func (r *ProjectRepository) SealedSecrets(ctx context.Context) ([]model.SealedSe
 	}
 	sealed := make([]model.SealedSecret, 0, len(rows))
 	for _, row := range rows {
-		sealed = append(sealed, model.SealedSecret{KeyID: row.KeyID, Project: row.ID, OriginURL: row.OriginUrl, Webhook: row.Webhook, Value: row.Value})
+		sealed = append(sealed, model.SealedSecret{KeyID: row.KeyID, Project: row.ID, OriginURL: row.OriginUrl, Webhook: row.Webhook, Former: row.Former, Value: row.Value})
 	}
 	return sealed, nil
 }

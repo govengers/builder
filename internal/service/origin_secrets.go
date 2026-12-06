@@ -82,34 +82,47 @@ func (s *OriginSecrets) OpenCredential(project model.Project) (credential origin
 }
 
 // CheckKeys opens one sealed secret per key ID in use (SealedSecrets): nil when SEAL_KEYS opens
-// every one, an error naming the key IDs it lacks or whose key does not open their secrets
-// otherwise, never a key or a secret (B116).
-func (s *OriginSecrets) CheckKeys(sealed []model.SealedSecret) error {
-	if s.sealer == nil && len(sealed) > 0 {
-		ids := make([]string, 0, len(sealed))
-		for _, secret := range sealed {
-			ids = append(ids, secret.KeyID)
-		}
-		return fmt.Errorf("SEAL_KEYS is required: origin secrets are sealed under the keys %s", strings.Join(ids, ", "))
-	}
-	var missing, wrong []string
+// every current one, an error naming the key IDs it lacks or whose key does not open their secrets
+// otherwise, never a key or a secret (B116). A key that only former webhook secrets name is not
+// needed (a former secret that does not open counts as none) and is answered as degraded.
+func (s *OriginSecrets) CheckKeys(sealed []model.SealedSecret) (degraded []string, err error) {
+	var required, missing, wrong []string
+	unsealed := false
 	for _, secret := range sealed {
-		err := s.openSealed(secret)
+		opened := s.sealer != nil && s.openSealed(secret) == nil
 		switch {
-		case err == nil:
-		case errors.Is(err, seal.ErrUnknownKey):
+		case opened:
+		case secret.Former:
+			degraded = append(degraded, keyName(secret.KeyID))
+		case secret.KeyID == "":
+			unsealed = true
+		case s.sealer == nil:
+			required = append(required, secret.KeyID)
+		case errors.Is(s.openSealed(secret), seal.ErrUnknownKey):
 			missing = append(missing, secret.KeyID)
 		default:
 			wrong = append(wrong, secret.KeyID)
 		}
 	}
 	switch {
+	case unsealed:
+		return degraded, errors.New("an origin secret in the database is a value that is no sealed value: no key opens it")
+	case len(required) > 0:
+		return degraded, fmt.Errorf("SEAL_KEYS is required: origin secrets are sealed under the keys %s", strings.Join(required, ", "))
 	case len(missing) > 0:
-		return fmt.Errorf("SEAL_KEYS lacks the keys %s that origin secrets are sealed under: a former key stays in SEAL_KEYS until no secret uses it", strings.Join(missing, ", "))
+		return degraded, fmt.Errorf("SEAL_KEYS lacks the keys %s that origin secrets are sealed under: a former key stays in SEAL_KEYS until no secret uses it", strings.Join(missing, ", "))
 	case len(wrong) > 0:
-		return fmt.Errorf("the keys %s of SEAL_KEYS do not open the origin secrets sealed under their IDs", strings.Join(wrong, ", "))
+		return degraded, fmt.Errorf("the keys %s of SEAL_KEYS do not open the origin secrets sealed under their IDs", strings.Join(wrong, ", "))
 	}
-	return nil
+	return degraded, nil
+}
+
+// keyName names a key ID; a value that is no sealed value names none.
+func keyName(keyID string) string {
+	if keyID == "" {
+		return "a value that is no sealed value"
+	}
+	return keyID
 }
 
 func (s *OriginSecrets) openSealed(secret model.SealedSecret) error {

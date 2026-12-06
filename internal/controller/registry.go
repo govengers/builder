@@ -259,7 +259,7 @@ func (c *controllers) createProject(ctx context.Context, _ *livewire.NoParameter
 func (c *controllers) rotateOriginWebhookSecret(ctx context.Context, parameters *api.ProjectParameters, _ *livewire.NoBody) (*api.OriginWebhookSecretItem, error) {
 	rotated, err := c.projects.RotateWebhookSecret(ctx, parameters.Name)
 	if err != nil {
-		return nil, err
+		return nil, responseError(err)
 	}
 	return &api.OriginWebhookSecretItem{Project: rotated.Project.Name, Secret: rotated.Secret, FormerUntil: rotated.FormerUntil}, nil
 }

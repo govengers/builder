@@ -561,7 +561,7 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 	if created.secrets, err = newOriginSecrets(&options.Origin); err != nil {
 		return nil, err
 	}
-	if err := requireSealKeys(ctx, created.secrets, projectRepository); err != nil {
+	if err := requireSealKeys(ctx, created.secrets, projectRepository, options.Emitter); err != nil {
 		return nil, err
 	}
 	var failures [6]error

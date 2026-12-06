@@ -3,8 +3,15 @@
 package e2e
 
 import (
+	"bytes"
+	"context"
+	"os/exec"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/pkg/api"
@@ -36,8 +43,7 @@ func TestAStartWithoutTheKeysOfTheStoredSecretsIsRefused(t *testing.T) {
 		"SEAL_KEYS=second:" + other: "SEAL_KEYS lacks the keys first",
 		"SEAL_KEYS=first:" + other:  "the keys first of SEAL_KEYS do not open",
 	} {
-		command := serverCommand(t, launch{database: database, data: data, environment: []string{keys}})
-		output, err := command.CombinedOutput()
+		output, err := refusedStart(t, launch{database: database, data: data, environment: []string{keys}})
 		require.Error(t, err, "the server refuses to start: %s", keys)
 		require.Contains(t, string(output), want)
 		require.NotContains(t, string(output), material, "no key")
@@ -56,4 +62,68 @@ func TestAStartWithoutTheKeysOfTheStoredSecretsIsRefused(t *testing.T) {
 	require.NoError(t, err)
 	restarted.stop(t)
 	startWith(t, launch{database: database, data: data, until: "startup.lead", environment: []string{"SEAL_KEYS="}}) // no project holds a sealed value: the keys may go
+}
+
+// refusedStart runs a server that is to refuse its start and answers its output and exit; a server
+// that starts instead fails the test within seconds, with its output, rather than hang.
+func refusedStart(t *testing.T, options launch) ([]byte, error) {
+	t.Helper()
+	command := serverCommand(t, options)
+	var output bytes.Buffer
+	command.Stdout, command.Stderr = &output, &output
+	require.NoError(t, command.Start())
+	exited := make(chan error, 1)
+	go func() { exited <- command.Wait() }()
+	select {
+	case err := <-exited:
+		return output.Bytes(), err
+	case <-time.After(20 * time.Second):
+		_ = command.Process.Kill()
+		t.Fatalf("the server did not refuse its start within 20 s (killed: %v):\n%s", <-exited, output.String())
+		return nil, nil
+	}
+}
+
+func TestAStopWhileTheStartReadsTheSealedSecretsIsNoFailedStart(t *testing.T) {
+	t.Parallel()
+	database, data := postgres.Database(t), t.TempDir()
+	startWith(t, launch{database: database, data: data, until: "startup.lead"}).stop(t) // migrated
+	holder, err := pgx.Connect(t.Context(), database)
+	require.NoError(t, err)
+	defer func() { _ = holder.Close(context.WithoutCancel(t.Context())) }()
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = locking.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = locking.Exec(t.Context(), "LOCK TABLE projects IN ACCESS EXCLUSIVE MODE") // the start's read of the sealed secrets waits
+	require.NoError(t, err)
+	observer, err := pgx.Connect(t.Context(), database)
+	require.NoError(t, err)
+	defer func() { _ = observer.Close(context.WithoutCancel(t.Context())) }()
+
+	command := serverCommand(t, launch{database: database, data: data})
+	var output bytes.Buffer
+	command.Stdout, command.Stderr = &output, &output
+	require.NoError(t, command.Start())
+	exited := make(chan error, 1)
+	go func() { exited <- command.Wait() }()
+	require.Eventually(t, func() bool {
+		var waiting int
+		err := observer.QueryRow(t.Context(), `SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND query LIKE '%split_part(origin_credential%'`).Scan(&waiting)
+		return err == nil && waiting > 0
+	}, 30*time.Second, 50*time.Millisecond, "the start waits in its read of the sealed secrets:\n%s", &output)
+	require.NoError(t, command.Process.Signal(syscall.SIGTERM))
+
+	select {
+	case err := <-exited:
+		var exit *exec.ExitError
+		if err != nil {
+			require.ErrorAs(t, err, &exit)
+		}
+		require.NoError(t, err, "a stop during the start's reads ends the server cleanly, no failed start:\n%s", output.String())
+		require.False(t, strings.Contains(output.String(), "sealed origin secrets"), "no error of the read:\n%s", output.String())
+	case <-time.After(stopTimeout):
+		_ = command.Process.Kill()
+		t.Fatalf("the server did not stop:\n%s", output.String())
+	}
 }

@@ -143,18 +143,25 @@ func TestTheKeyCheckOpensACredentialForItsOrigin(t *testing.T) {
 	require.NoError(t, err)
 	stored := model.SealedSecret{KeyID: "test", Project: project.ID, OriginURL: project.OriginURL, Value: sealed}
 
-	require.NoError(t, secrets.CheckKeys([]model.SealedSecret{stored}))
+	_, err = secrets.CheckKeys([]model.SealedSecret{stored})
+	require.NoError(t, err)
 
 	moved := stored
 	moved.OriginURL = new("https://example.org/a.git")
-	err = secrets.CheckKeys([]model.SealedSecret{moved})
+	_, err = secrets.CheckKeys([]model.SealedSecret{moved})
 	require.ErrorContains(t, err, "the keys test of SEAL_KEYS do not open")
 	require.NotContains(t, err.Error(), "t0ken")
-	require.ErrorContains(t, service.NewOriginSecrets(nil).CheckKeys([]model.SealedSecret{stored}), "SEAL_KEYS is required")
-	require.NoError(t, service.NewOriginSecrets(nil).CheckKeys(nil))
+	_, err = service.NewOriginSecrets(nil).CheckKeys([]model.SealedSecret{stored})
+	require.ErrorContains(t, err, "SEAL_KEYS is required")
+	_, err = service.NewOriginSecrets(nil).CheckKeys(nil)
+	require.NoError(t, err)
+	plain := stored
+	plain.KeyID, plain.Value = "", "plain text"
+	_, err = secrets.CheckKeys([]model.SealedSecret{plain})
+	require.ErrorContains(t, err, "a value that is no sealed value", "a key id of none reads as what it is")
 }
 
-func TestAMoveToAnotherHostClearsTheWebhookSecrets(t *testing.T) {
+func TestEveryChangeOfTheOriginsURLClearsTheWebhookSecrets(t *testing.T) {
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Secrets: newSecrets(t)})
@@ -172,14 +179,14 @@ func TestAMoveToAnotherHostClearsTheWebhookSecrets(t *testing.T) {
 	_, err = projects.RotateWebhookSecret(ctx, "hooked") // a former secret too
 	require.NoError(t, err)
 
-	samePlace, err := projects.Update(ctx, "hooked", model.ProjectChange{OriginURL: new("https://example.com/b.git")})
+	unmoved, err := projects.Update(ctx, "hooked", model.ProjectChange{Image: new("sandbox:2")})
 	require.NoError(t, err)
-	require.NotNil(t, samePlace.Secrets.WebhookSecret, "the same scheme, host and port keep it")
-	moved, err := projects.Update(ctx, "hooked", model.ProjectChange{OriginURL: new("https://example.org/a.git")})
+	require.NotNil(t, unmoved.Secrets.WebhookSecret, "a change that leaves the URL keeps it")
+	sameHost, err := projects.Update(ctx, "hooked", model.ProjectChange{OriginURL: new("https://example.com/b.git")})
 
 	require.NoError(t, err)
-	require.Nil(t, moved.Secrets.WebhookSecret, "the former host knows it and could sign deliveries")
-	require.Nil(t, moved.Secrets.FormerWebhookSecret)
+	require.Nil(t, sameHost.Secrets.WebhookSecret, "another repository of the same host: the former hook's admins know the secret")
+	require.Nil(t, sameHost.Secrets.FormerWebhookSecret)
 }
 
 func TestAWebhookSecretOpensOnlyForItsProject(t *testing.T) {
