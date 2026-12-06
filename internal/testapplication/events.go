@@ -11,10 +11,10 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 )
 
-// awaitDeadline bounds an Await: a deadline, never a poll. Generous, because it only ends a test
+// AwaitDeadline bounds an Await, and a test's own wait for an event: a deadline, never a poll. Generous, because it only ends a test
 // that already failed: on a two-core CI runner under -race, a run of the controller tests that
 // shares the processor with the 48 MiB log of the slow-reader test takes over 10 s to be judged.
-const awaitDeadline = 30 * time.Second
+const AwaitDeadline = 30 * time.Second
 
 // Events is a wide-event emitter that keeps what it got, for tests that assert what a unit of
 // work recorded (LOG-014).
@@ -80,7 +80,7 @@ func (e *Events) matching(key string, value any) []map[string]any {
 }
 
 // Await waits until an event whose field key holds value was emitted, pushed by Emit, never
-// polled; it fails the test when none came within awaitDeadline.
+// polled; it fails the test when none came within AwaitDeadline.
 func (e *Events) Await(t *testing.T, key string, value any) map[string]any {
 	t.Helper()
 	return e.await(t, fmt.Sprintf("%s %v", key, value), func(fields map[string]any) bool { return field(fields, key) == value })
@@ -91,7 +91,7 @@ func (e *Events) Await(t *testing.T, key string, value any) map[string]any {
 func (e *Events) AwaitCount(t *testing.T, key string, value any, count int) []map[string]any {
 	t.Helper()
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(t.Context(), awaitDeadline)
+	ctx, cancel := context.WithTimeout(t.Context(), AwaitDeadline)
 	defer cancel()
 	for {
 		e.mutex.Lock()
@@ -107,7 +107,7 @@ func (e *Events) AwaitCount(t *testing.T, key string, value any, count int) []ma
 		select {
 		case <-emitted:
 		case <-ctx.Done():
-			t.Fatalf("fewer than %d events with %s %v within %s; the events that came:\n%s", count, key, value, awaitDeadline, e.report(started))
+			t.Fatalf("fewer than %d events with %s %v within %s; the events that came:\n%s", count, key, value, AwaitDeadline, e.report(started))
 		}
 	}
 }
@@ -119,24 +119,24 @@ func (e *Events) AwaitFields(t *testing.T, values map[string]string) map[string]
 	return e.await(t, fmt.Sprint(values), func(fields map[string]any) bool { return holds(fields, values) })
 }
 
-// await waits for the first event that matches. When none came within awaitDeadline it fails the
+// await waits for the first event that matches. When none came within AwaitDeadline it fails the
 // test with every event that did come and when, relative to the await's start: whether a run was
 // changed, started or executed late tells a slow runner from a lost dispatch.
 func (e *Events) await(t *testing.T, wanted string, matches func(fields map[string]any) bool) map[string]any {
 	t.Helper()
 	started := time.Now()
-	ctx, cancel := context.WithTimeout(t.Context(), awaitDeadline)
+	ctx, cancel := context.WithTimeout(t.Context(), AwaitDeadline)
 	defer cancel()
 	fields, found := e.waitFor(ctx, matches)
 	if !found {
-		t.Fatalf("no event with %s within %s; the events that came:\n%s", wanted, awaitDeadline, e.report(started))
+		t.Fatalf("no event with %s within %s; the events that came:\n%s", wanted, AwaitDeadline, e.report(started))
 	}
 	return fields
 }
 
-// Next waits, until ctx ends, for an event whose fields hold every value, compared as text, as
-// AwaitFields does, but answers false instead of failing: the caller's failure reports what it
-// knows besides the events.
+// Next answers the first event, emitted before the call or until ctx ends, whose fields hold
+// every value, compared as text, as AwaitFields does, but answers false instead of failing: the
+// caller's failure reports what it knows besides the events.
 func (e *Events) Next(ctx context.Context, values map[string]string) (map[string]any, bool) {
 	return e.waitFor(ctx, func(fields map[string]any) bool { return holds(fields, values) })
 }
