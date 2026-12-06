@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -75,4 +76,38 @@ func TestARunGivenUpIsCountedByItsReason(t *testing.T) {
 	endedWith(t, application, assign.Run, model.SummaryLostAgent)
 
 	require.InDelta(t, 1, agentMetric(t, application, "builder_runs_lost_total", map[string]string{"reason": "lost_agent"}).GetCounter().GetValue(), 0)
+}
+
+// The stages an agent sends in its `finished` are recorded on the run with its verdict and
+// measured, between deliver and report (B99).
+func TestAnAgentsOwnStagesAreRecordedWithItsVerdict(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent, assign := assigned(t, application, key, testapplication.NewHello())
+	exit := 0
+	agent.Send(protocol.Finished{
+		Type: protocol.TypeFinished, Run: assign.Run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
+		Stages: json.RawMessage(`{"fetch":3,"claim":40,"image":19,"handoff":10,"command":1500,"collect":2}`),
+	})
+	finished := awaitRun(t, application, assign.Run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+
+	require.Equal(t, model.AgentStages{
+		model.StageFetch: 3 * time.Millisecond, model.StageClaim: 40 * time.Millisecond, model.StageImage: 19 * time.Millisecond,
+		model.StageHandoff: 10 * time.Millisecond, model.StageCommand: 1500 * time.Millisecond, model.StageCollect: 2 * time.Millisecond,
+	}, finished.Stages.Agent, "read back from the record")
+	var stages []model.Stage
+	for _, stage := range finished.StageDurations() {
+		stages = append(stages, stage.Stage)
+	}
+	require.Equal(t, []model.Stage{
+		model.StageIntake, model.StageQueue, model.StageAssign, model.StageFetch, model.StageClaim, model.StageHandoff, model.StageCommand,
+		model.StageCollect, model.StageReport, model.StageRecord, model.StageTimeToVerdict,
+	}, stages, "the agent's stages between deliver (not reported here) and report")
+	for _, name := range []string{"fetch", "claim", "image", "command"} {
+		require.Eventually(t, func() bool {
+			stage := agentMetric(t, application, "builder_runs_stage_duration_seconds", map[string]string{"stage": name})
+			return stage != nil && stage.GetHistogram().GetSampleCount() == 1
+		}, 5*time.Second, 10*time.Millisecond, "the stage %s is measured", name)
+	}
 }

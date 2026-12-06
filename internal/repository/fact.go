@@ -314,7 +314,9 @@ func toFact(run model.Run) sqlc.InsertRunFactParams {
 			fact.VerdictMilliseconds = stage.Duration.Milliseconds()
 			continue
 		}
-		*measures[stage.Stage] = new(stage.Duration.Milliseconds())
+		if into, kept := measures[stage.Stage]; kept { // an agent's own stages have no column of the facts yet
+			*into = new(stage.Duration.Milliseconds())
+		}
 	}
 	return fact
 }

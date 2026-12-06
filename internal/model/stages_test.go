@@ -109,3 +109,42 @@ func TestPercentile(t *testing.T) {
 	require.Equal(t, time.Second, *model.Percentile(durations, 0))
 	require.Equal(t, 5*time.Second, durations[0], "the caller's durations stay in their order")
 }
+
+// An agent's own stages, as it sent them, come between deliver and report, in B99's order; report
+// keeps what is left of the leader's span; the stages inside claim are its own list (B99).
+func TestTheAgentsOwnStagesComeBetweenDeliverAndReport(t *testing.T) {
+	t.Parallel()
+	base := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	agent := uuid.New()
+	reported, err := model.ParseAgentStages([]byte(`{"fetch":1000,"claim":4000,"image":20,"checkout":900,"handoff":10,"command":12000,"collect":5,"later":7}`))
+	require.NoError(t, err)
+	run := model.Run{
+		CreatedAt: base, QueuedAt: at(base, 3), StartedAt: at(base, 5), FinishedAt: at(base, 30), AgentID: &agent,
+		Stages: model.Stages{PushBegan: at(base, 1), PushReceived: at(base, 2), SlotGranted: at(base, 4), Delivered: at(base, 6), Reported: at(base, 29), Agent: reported},
+	}
+	require.Equal(t, []model.StageDuration{
+		{Stage: model.StageRequest, Duration: time.Second},
+		{Stage: model.StagePush, Duration: time.Second},
+		{Stage: model.StageIntake, Duration: time.Second},
+		{Stage: model.StageQueue, Duration: time.Second},
+		{Stage: model.StageAssign, Duration: time.Second},
+		{Stage: model.StageDeliver, Duration: time.Second},
+		{Stage: model.StageFetch, Duration: time.Second},
+		{Stage: model.StageClaim, Duration: 4 * time.Second},
+		{Stage: model.StageHandoff, Duration: 10 * time.Millisecond},
+		{Stage: model.StageCommand, Duration: 12 * time.Second},
+		{Stage: model.StageCollect, Duration: 5 * time.Millisecond},
+		{Stage: model.StageReport, Duration: 23*time.Second - 17015*time.Millisecond},
+		{Stage: model.StageRecord, Duration: time.Second},
+		{Stage: model.StageTimeToVerdict, Duration: 30 * time.Second},
+	}, run.StageDurations())
+	require.Equal(t, []model.StageDuration{
+		{Stage: model.StageImage, Duration: 20 * time.Millisecond}, {Stage: model.StageCheckout, Duration: 900 * time.Millisecond},
+	}, run.AgentInnerStages())
+
+	_, err = model.ParseAgentStages([]byte(`{"fetch":-1}`))
+	require.Error(t, err, "a negative stage")
+	none, err := model.ParseAgentStages([]byte(`null`))
+	require.NoError(t, err)
+	require.Nil(t, none)
+}

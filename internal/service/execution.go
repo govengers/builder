@@ -803,7 +803,7 @@ func finishedAs(run model.Run, outcome model.Outcome) bool {
 // the stage histogram and the log size into its own (B8, LOG-005, MET): the runs of M1 and of the
 // agents alike.
 func (s *ExecutionService) ObserveStages(we *wideevent.Event, run *model.Run) {
-	for _, stage := range run.StageDurations() {
+	for _, stage := range append(run.StageDurations(), run.AgentInnerStages()...) {
 		we.Duration("run.stage."+string(stage.Stage), stage.Duration)
 		s.metrics.stages.WithLabelValues(string(stage.Stage)).Observe(stage.Duration.Seconds())
 	}
