@@ -101,7 +101,7 @@ const (
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
 	pin := pairPin(runs.Pair{Assignment: assign.Assignment, Fence: assign.Fence})
-	unpin := func() { e.unpins.Queue(assign.Project, pin) } // in the background: no run waits for it
+	unpin := func() { e.unpins.QueueReleased(assign.Project, pin) } // in the background: no run waits for it
 	began := time.Now()
 	budget := began.Add(preparationBudget)
 	err := e.fetch(ctx, budget, assign.Project, pin, assign.Commit)
@@ -129,7 +129,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			if err := result.Release(ctx); err != nil {
 				return runs.Release{}, err
 			}
-			unpin() // what the checkout left pinned, once the sandbox is gone; the slot does not wait for it
+			unpin() // unless the checkout's success queued it: a failed checkout's pin, once the sandbox is gone; the slot does not wait for it
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
 	}
@@ -183,7 +183,7 @@ func UnpinningCheckout(unpins *Unpinner, checkout execute.Checkout) execute.Chec
 		if err := checkout(ctx, assignment, workspace); err != nil {
 			return err
 		}
-		unpins.Queue(assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}))
+		unpins.QueueCheckedOut(assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}))
 		return nil
 	}
 }
