@@ -184,36 +184,47 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	return s.finish(ctx, run, *source, key, now)
 }
 
-// sourceOf answers the first of the keys whose newest judged run is green, within the age and with
-// its log (B74): with the agents a key per connected agent that reported the image (B83), so the
-// run is answered when it would get that green on one of them. The newest verdict of each key
-// stands: a red after a green is no flake the record hides.
+// sourceOf answers the newest judged run over all the keys (B74), by judged order, and its key, if
+// it is green and its log is there: with the agents a key per connected agent that reported the
+// image (B83), so a red newer than every green of the other keys is never hidden by one of them.
 func (s *AnswerService) sourceOf(ctx context.Context, keys []model.AnswerKey, timed func(step string)) (model.AnswerKey, *model.Run, error) {
-	reasons := make([]error, 0, len(keys))
+	var (
+		newest    *model.Run
+		newestKey model.AnswerKey
+	)
 	for _, key := range keys {
 		source, err := s.records.NewestJudgedRun(ctx, key, s.maximumAge)
 		timed("record")
 		switch {
 		case errors.Is(err, model.ErrNotFound):
-			reasons = append(reasons, fmt.Errorf("no green run of this key within %s", s.maximumAge))
 			continue
 		case err != nil:
 			return model.AnswerKey{}, nil, err
-		case source.Verdict != model.VerdictGreen:
-			reasons = append(reasons, fmt.Errorf("the newest run of this key, %s, was %s", source.ID, source.Verdict))
-			continue
 		}
-		_, err = os.Stat(s.logs.Path(source.ID))
-		timed("source_log")
-		if errors.Is(err, fs.ErrNotExist) {
-			reasons = append(reasons, fmt.Errorf("the log of run %s is gone", source.ID))
-			continue
-		} else if err != nil {
-			return model.AnswerKey{}, nil, err
+		if newest == nil || judgedAfter(*source, *newest) {
+			newest, newestKey = source, key
 		}
-		return key, source, nil
 	}
-	return model.AnswerKey{}, nil, fmt.Errorf("%w: %w", errNoAnswer, errors.Join(reasons...))
+	switch {
+	case newest == nil:
+		return model.AnswerKey{}, nil, fmt.Errorf("%w: no green run of this key within %s", errNoAnswer, s.maximumAge)
+	case newest.Verdict != model.VerdictGreen:
+		// The newest verdict stands: a red after a green is no flake the record hides.
+		return model.AnswerKey{}, nil, fmt.Errorf("%w: the newest run of this key, %s, was %s", errNoAnswer, newest.ID, newest.Verdict)
+	}
+	_, err := os.Stat(s.logs.Path(newest.ID))
+	timed("source_log")
+	if errors.Is(err, fs.ErrNotExist) {
+		return model.AnswerKey{}, nil, fmt.Errorf("%w: the log of run %s is gone", errNoAnswer, newest.ID)
+	} else if err != nil {
+		return model.AnswerKey{}, nil, err
+	}
+	return newestKey, newest, nil
+}
+
+// judgedAfter says whether run was judged after other, by their keys' judged order (B74).
+func judgedAfter(run, other model.Run) bool {
+	return run.JudgedOrder != nil && (other.JudgedOrder == nil || *run.JudgedOrder > *other.JudgedOrder)
 }
 
 // stepTimer answers a function that puts the time since its previous call (or since stepTimer)

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent/protocol"
 )
 
 // agentReady serves /api/ready with status on a loopback port and points METRICS_ADDRESS at it.
@@ -122,4 +124,19 @@ func TestTheAgentsSettingsNameItsArchitecture(t *testing.T) { //nolint:parallelt
 		require.ErrorContains(t, err, "the agent's settings", setting)
 		t.Setenv(setting, map[string]string{"UNIT_GOAMD64": "v1", "UNIT_GOARM64": "v8.0"}[setting])
 	}
+}
+
+// The hello names the sandboxes' limits as the agent creates them, the tmpfs among them (B83, B90):
+// the leader's policy of the agent's runs reads them.
+func TestTheHelloNamesTheSandboxesLimits(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("BUILDER_URL", "https://builder.example.com")
+	t.Setenv("BUILDER_AGENT_KEY", "bld_key")
+	t.Setenv("AGENT_IMAGE", "example.com/agent:1")
+	t.Setenv("SANDBOX_CPUS", "3")
+	t.Setenv("SANDBOX_MEMORY_MEBIBYTES", "2048")
+	t.Setenv("SANDBOX_PROCESSES", "700")
+	t.Setenv("SANDBOX_TMPFS_MEBIBYTES", "512")
+	values, err := loadAgentSettings()
+	require.NoError(t, err)
+	require.Equal(t, protocol.Limits{CPUs: 3, Memory: 2048 << 20, Processes: 700, Tmpfs: 512 << 20}, values.limits())
 }

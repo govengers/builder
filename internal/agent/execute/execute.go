@@ -719,8 +719,8 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 	}
 	environment := model.SandboxEnvironment() // the agent's runs' policy names it (model.AgentSandboxPolicy, B74)
 	return engine.ContainerSpec{
-		Name: sandboxName(assignment.Sandbox), Image: box.image, Labels: labels, User: "1000:1000",
-		Entrypoint: []string{"/opt/builder/builder", "runner"}, Mounts: mounts, Network: box.network, Env: environment,
+		Name: sandboxName(assignment.Sandbox), Image: box.image, Labels: labels, User: model.AgentSandboxUser,
+		Entrypoint: model.AgentSandboxEntrypoint(), Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
 		Tmpfs: assignment.Limits.Tmpfs,
 	}

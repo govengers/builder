@@ -80,7 +80,7 @@ func TestThePoolReportsTheDigestsOfItsTargets(t *testing.T) {
 	first, second, third := uuid.New(), uuid.New(), uuid.New()
 	runtime := &poolRuntime{digests: map[string]string{"example.com/a:1": digestOf("a"), "example.com/c:1": "unreachable"}}
 	wire := &poolWire{generation: 4}
-	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}))
+	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}), time.Hour)
 	pool.send = wire.send
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
@@ -135,7 +135,7 @@ func TestAnExecutionTellsThePoolTheDigestItRead(t *testing.T) {
 	project := uuid.New()
 	runtime := &poolRuntime{digests: map[string]string{"example.com/a:1": digestOf("b")}}
 	wire := &poolWire{generation: 1}
-	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}))
+	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}), time.Hour)
 	pool.send = wire.send
 	pool.welcomed(protocol.Welcome{Generation: 1, PoolGeneration: 1, PoolTargets: []protocol.PoolTarget{{Project: project, Image: "example.com/a:1"}}})
 	pool.reported = map[uuid.UUID]map[string]string{project: {"example.com/a:1": digestOf("a")}}
@@ -174,4 +174,30 @@ func TestAnExecutorsRefusalIsTheExecutionsStale(t *testing.T) {
 	require.Equal(t, map[string]string{"example.com/a:1": digestOf("b")}, staleOf(assign, execute.Result{Stale: true, Digest: digestOf("b")}))
 	require.Nil(t, staleOf(assign, execute.Result{Digest: digestOf("a")}), "it ran")
 	require.Nil(t, staleOf(assign, execute.Result{Stale: true, Digest: "sha256:short"}), "an id stale cannot carry: errored")
+}
+
+// A tag that moved without an execution reading it is reported within the pool's rhythm; a read
+// that finds what the last report named sends nothing (B83).
+func TestThePoolReportsADigestThatMovedWithinItsRhythm(t *testing.T) {
+	t.Parallel()
+	project := uuid.New()
+	runtime := &poolRuntime{digests: map[string]string{"example.com/a:1": digestOf("a")}}
+	wire := &poolWire{generation: 1}
+	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}), 20*time.Millisecond)
+	pool.send = wire.send
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- pool.run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
+	pool.welcomed(protocol.Welcome{Generation: 1, PoolGeneration: 1, PoolTargets: []protocol.PoolTarget{{Project: project, Image: "example.com/a:1"}}})
+	pool.deliver()
+	require.Eventually(t, func() bool { return len(wire.sent()) == 1 }, 5*time.Second, 5*time.Millisecond)
+	require.Never(t, func() bool { return len(wire.sent()) > 1 }, 200*time.Millisecond, 10*time.Millisecond, "unchanged: nothing sent")
+
+	runtime.set("example.com/a:1", digestOf("b")) // a pull of the same tag, no execution
+	require.Eventually(t, func() bool { return len(wire.sent()) == 2 }, 5*time.Second, 5*time.Millisecond)
+	require.Equal(t, map[string]string{"example.com/a:1": digestOf("b")}, wire.sent()[1].Projects[0].Digests)
 }

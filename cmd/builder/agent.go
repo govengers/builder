@@ -131,6 +131,15 @@ func loadAgentSettings() (*agentSettings, error) {
 	return &values, nil
 }
 
+// limits are the sandboxes' limits as the hello names them, the tmpfs among them (B83, B90): the
+// executor creates every sandbox with them, and the leader's policy of the agent's runs reads them.
+func (s *agentSettings) limits() protocol.Limits {
+	return protocol.Limits{
+		CPUs: float64(s.sandboxCPUs), Memory: int64(s.sandboxMemoryMebibytes) * mebibyte, Processes: s.sandboxProcesses,
+		Tmpfs: int64(s.sandboxTmpfsMebibytes) * mebibyte,
+	}
+}
+
 // mebibyte is the bytes of a MiB.
 const mebibyte = 1 << 20
 
@@ -151,10 +160,7 @@ func serveAgent() error {
 	if err != nil {
 		return err
 	}
-	limits := protocol.Limits{
-		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
-		Tmpfs: int64(values.sandboxTmpfsMebibytes) * mebibyte,
-	}
+	limits := values.limits()
 	home := filepath.Join(agentDirectory, "home") // every git process's, empty (B111)
 	objects, err := objectStore(home, values.dataDirectory, registry)
 	if err != nil {

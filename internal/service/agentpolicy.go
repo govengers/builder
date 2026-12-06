@@ -12,26 +12,22 @@ import (
 )
 
 // AgentExecutionPolicy answers the execution policy of an agent's runs (B74, B83) from the agent's
-// hello limits: the agent's sandbox (model.AgentSandboxPolicy), the leader's bounds of a workspace,
+// hello: the agent's sandbox (model.AgentSandboxPolicy: its version, architecture, limits and fixed
+// settings), the leader's bounds of a workspace,
 // which its welcome names to every agent (B82), the agent's log bounds (runlog's, which the agent
 // takes unchanged) and the caches. A command recipe's run has no Go environment, as M1's (#186's
 // one shape); a units run's adds it with W11.
-func AgentExecutionPolicy(bounds model.TreeBounds) func(limits model.AgentLimits) string {
-	return func(limits model.AgentLimits) string {
+func AgentExecutionPolicy(bounds model.TreeBounds) func(agent model.AgentConnection) string {
+	return func(agent model.AgentConnection) string {
 		return model.ExecutionPolicy{
-			Sandbox: model.AgentSandboxPolicy(limits), WorkspaceBytes: bounds.MaximumBytes, WorkspaceFiles: bounds.MaximumFiles,
+			Sandbox: model.AgentSandboxPolicy(agent), WorkspaceBytes: bounds.MaximumBytes, WorkspaceFiles: bounds.MaximumFiles,
 			LogHead: runlog.HeadBytes, LogTail: runlog.TailBytes, Caches: model.SandboxCaches,
 		}.Fingerprint()
 	}
 }
 
-// policyOf is the policy of an agent's runs from its hello's limits, empty without a policy.
-func (h *AgentHub) policyOf(limits model.AgentLimits) string {
-	if h.policy == nil {
-		return ""
-	}
-	return h.policy(limits)
-}
+// policyOf is the policy of an agent's runs from its hello.
+func (h *AgentHub) policyOf(agent model.AgentConnection) string { return h.policy(agent) }
 
 // AgentPolicy answers the execution policy of the runs of the agent's current connection, empty
 // without one (B74, B83).

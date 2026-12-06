@@ -20,10 +20,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
 
@@ -295,40 +297,95 @@ func TestAMalformedCapacityCloses(t *testing.T) {
 	require.Equal(t, websocket.CloseInvalidFramePayloadData, agent.AwaitClose())
 }
 
-// Under EXECUTION=agent a run executed on an agent records the digest its agent reported, its
-// workspace commit and the agent's execution policy, and the same tree again is answered from the
-// record while a connected agent reports that digest; without one it executes (B74, B83, B91).
-func TestTheRecordAnswersUnderAgentsWithTheirDigestAndPolicy(t *testing.T) {
-	t.Parallel()
-	application := onAgents(t)
-	keyID, key := application.IssueAgentKey(t, "agent-1")
-	projectID, commit := project(t, application)
+// answerAgent is a fake agent of a test of the answers under the agents: connected, with its hello.
+type answerAgent struct {
+	*testapplication.FakeAgent
+	key     uuid.UUID
+	keyOf   string
+	hello   protocol.Hello
+	welcome protocol.Welcome
+}
+
+// connectAnswerAgent dials an agent of a new key that says hello with a tmpfs.
+func connectAnswerAgent(t *testing.T, application *testapplication.Application, name string) *answerAgent {
+	t.Helper()
+	keyID, key := application.IssueAgentKey(t, name)
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	hello := testapplication.NewHello()
 	hello.Limits.Tmpfs = 256 << 20
 	welcome := agent.Hello(hello)
-	digest := "sha256:" + strings.Repeat("d", 64)
-	agent.Send(protocol.Pool{Type: protocol.TypePool, Generation: welcome.PoolGeneration, Projects: []protocol.PoolProject{
-		{Project: projectID, Digests: map[string]string{"example.com/sandbox:1": digest}},
+	return &answerAgent{FakeAgent: agent, key: keyID, keyOf: key, hello: hello, welcome: welcome}
+}
+
+// report sends the agent's pool report of the project's image and waits until the hub has it.
+func (a *answerAgent) report(t *testing.T, application *testapplication.Application, project uuid.UUID, digest string) {
+	t.Helper()
+	a.Send(protocol.Pool{Type: protocol.TypePool, Generation: a.welcome.PoolGeneration, Projects: []protocol.PoolProject{
+		{Project: project, Digests: map[string]string{"example.com/sandbox:1": digest}},
 	}})
-	require.Eventually(t, func() bool { return application.Agents.PoolDigest(keyID, projectID, "example.com/sandbox:1") == digest },
+	require.Eventually(t, func() bool { return application.Agents.PoolDigest(a.key, project, "example.com/sandbox:1") == digest },
 		5*time.Second, 10*time.Millisecond)
+}
+
+// finish takes the agent's next assign and reports it ended with verdict under digest.
+func (a *answerAgent) finish(t *testing.T, digest, verdict string) protocol.Assign {
+	t.Helper()
+	var assign protocol.Assign
+	a.Read(protocol.TypeAssign, &assign)
+	exit := 0
+	if verdict == "red" {
+		exit = 1
+	}
+	a.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, Digest: digest, Outcome: protocol.Outcome{Verdict: verdict, ExitCode: &exit}})
+	a.Capacity(2, 1, assign.Seq) // its slot free again
+	return assign
+}
+
+// policyOf is the policy the leader records for the agent's runs, built from its hello.
+func (a *answerAgent) policyOf() string {
+	return service.AgentExecutionPolicy(model.TreeBounds{MaximumFiles: 10000, MaximumBytes: testapplication.MaximumPackBytes})(model.AgentConnection{
+		Version: a.hello.Version, GoArch: a.hello.GoArch, GoLevel: a.hello.GoAMD64 + a.hello.GoARM64,
+		Limits: model.AgentLimits{CPUs: a.hello.Limits.CPUs, MemoryBytes: a.hello.Limits.Memory, Processes: a.hello.Limits.Processes, TmpfsBytes: a.hello.Limits.Tmpfs},
+	})
+}
+
+// keepLog writes the run's log, as the leader's copy of the agent's holds it (B89).
+func keepLog(t *testing.T, application *testapplication.Application, run uuid.UUID) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(application.Execution.Logs.Path(run)), 0o750))
+	require.NoError(t, os.WriteFile(application.Execution.Logs.Path(run), []byte("green\n"), 0o600))
+}
+
+// answerOf is the lookup's event of the run.
+func answerOf(t *testing.T, application *testapplication.Application, run uuid.UUID) map[string]any {
+	t.Helper()
+	event := application.Events.AwaitFields(t, map[string]string{"name": "run.answer", "run.id": run.String()})
+	return event["answer"].(map[string]any)
+}
+
+// Under EXECUTION=agent a run executed on an agent records the digest its agent reported, its
+// workspace commit and the agent's execution policy, and the same tree again is answered from the
+// record while a connected agent reports that digest. An agent without a report gives no key, and
+// one whose report names another digest (a tag that moved) none that answers: the run executes
+// (B74, B83, B91).
+func TestTheRecordAnswersUnderAgentsWithTheirDigestAndPolicy(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	projectID, commit := project(t, application)
+	agent := connectAnswerAgent(t, application, "agent-1")
+	require.Empty(t, mustKeys(t, application, projectID), "no report yet: no key")
+	digest := "sha256:" + strings.Repeat("d", 64)
+	agent.report(t, application, projectID, digest)
 	agent.Capacity(2, 1, 0)
 
 	source := requestRef(t, application, commit)
-	var assign protocol.Assign
-	agent.Read(protocol.TypeAssign, &assign)
+	assign := agent.finish(t, digest, "green")
 	require.Equal(t, digest, assign.Manifest[0].Digest)
-	green := 0
-	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: source, Fence: assign.Fence, Digest: digest, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
 	executed := awaitRun(t, application, source, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, digest, executed.ImageDigest)
 	require.Equal(t, commit, executed.WorkspaceCommit)
-	limits := model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes, TmpfsBytes: hello.Limits.Tmpfs}
-	require.Equal(t, service.AgentExecutionPolicy(model.TreeBounds{MaximumFiles: 10000, MaximumBytes: testapplication.MaximumPackBytes})(limits), executed.ExecutionPolicy)
-	// the source's log, as the leader's copy of the agent's holds it (B89)
-	require.NoError(t, os.MkdirAll(filepath.Dir(application.Execution.Logs.Path(source)), 0o750))
-	require.NoError(t, os.WriteFile(application.Execution.Logs.Path(source), []byte("green\n"), 0o600))
+	require.Equal(t, agent.policyOf(), executed.ExecutionPolicy)
+	keepLog(t, application, source)
 
 	again := requestRef(t, application, commit)
 	answered := awaitRun(t, application, again, func(run model.Run) bool { return run.State == model.RunStateFinished })
@@ -336,13 +393,91 @@ func TestTheRecordAnswersUnderAgentsWithTheirDigestAndPolicy(t *testing.T) {
 	require.Equal(t, digest, answered.ImageDigest)
 	require.Equal(t, executed.ExecutionPolicy, answered.ExecutionPolicy)
 
+	moved := "sha256:" + strings.Repeat("e", 64)
+	agent.report(t, application, projectID, moved) // the tag moved: the agent's next read reports it
+	third := requestRef(t, application, commit)
+	require.Contains(t, answerOf(t, application, third)["reason"], "no green run", "the moved digest's key has no green")
+	agent.finish(t, moved, "green")
+
 	require.NoError(t, agent.Connection.Close())
 	require.Eventually(t, func() bool { return len(mustKeys(t, application, projectID)) == 0 }, 5*time.Second, 10*time.Millisecond,
 		"the report goes with the connection")
+	fourth := requestRef(t, application, commit)
+	require.Contains(t, answerOf(t, application, fourth)["reason"], "no executor holds the image")
+}
+
+// A pushed snapshot's run under the agents records P(T) as its workspace commit, not the pushed
+// commit, and the same tree pushed again is answered (B67, B74).
+func TestAPushedRunUnderAgentsRecordsItsBaseAndIsAnswered(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	projectID, _ := project(t, application)
+	agent := connectAnswerAgent(t, application, "agent-1")
+	digest := "sha256:" + strings.Repeat("d", 64)
+	agent.report(t, application, projectID, digest)
+	agent.Capacity(2, 1, 0)
+
+	source, pushed := pushSnapshot(t, application, "package main\n")
+	agent.finish(t, digest, "green")
+	executed := awaitRun(t, application, source, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	base, err := git.BaseCommitID(executed.Tree)
+	require.NoError(t, err)
+	require.Equal(t, base, executed.WorkspaceCommit, "P(T)")
+	require.NotEqual(t, pushed, executed.WorkspaceCommit, "not the pushed commit")
+	keepLog(t, application, source)
+
+	again, _ := pushSnapshot(t, application, "package main\n")
+	answered := awaitRun(t, application, again, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, &source, answered.AnsweredFrom)
+}
+
+// With two agents whose keys differ, the newest judged run over both keys stands: a red on one
+// agent after a green on the other is never hidden by that green (B74).
+func TestANewerRedOfAnotherAgentIsNeverHiddenByAGreen(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	projectID, commit := project(t, application)
+	first := connectAnswerAgent(t, application, "agent-1")
+	first.report(t, application, projectID, "sha256:"+strings.Repeat("a", 64))
+	first.Capacity(2, 1, 0)
+	green := requestRef(t, application, commit)
+	first.finish(t, "sha256:"+strings.Repeat("a", 64), "green")
+	awaitRun(t, application, green, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	keepLog(t, application, green)
+	require.NoError(t, first.Connection.Close()) // away while the other agent judges the tree red
+	require.Eventually(t, func() bool { return len(mustKeys(t, application, projectID)) == 0 }, 5*time.Second, 10*time.Millisecond)
+
+	second := connectAnswerAgent(t, application, "agent-2")
+	second.report(t, application, projectID, "sha256:"+strings.Repeat("b", 64))
+	second.Capacity(2, 1, 0)
+	red := requestRef(t, application, commit)
+	second.finish(t, "sha256:"+strings.Repeat("b", 64), "red")
+	awaitRun(t, application, red, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	second.Capacity(2, 0, 1) // no slot: the next run waits
+
+	back := application.DialAgent(t, testapplication.AgentDial{Key: first.keyOf})
+	welcome := back.Hello(first.hello)
+	first.FakeAgent, first.welcome = back, welcome
+	first.report(t, application, projectID, "sha256:"+strings.Repeat("a", 64))
+	require.Len(t, mustKeys(t, application, projectID), 2, "both agents' keys")
 	third := requestRef(t, application, commit)
-	event := application.Events.AwaitFields(t, map[string]string{"name": "run.answer", "run.id": third.String()})
-	require.Equal(t, false, event["answer"].(map[string]any)["found"])
-	require.Contains(t, event["answer"].(map[string]any)["reason"], "no executor holds the image")
+	answer := answerOf(t, application, third)
+	require.Equal(t, false, answer["found"])
+	require.Contains(t, answer["reason"], "was red", "the newest judged run over both keys stands")
+}
+
+// pushSnapshot requests a run of the project "builder" and pushes a snapshot of a tree holding
+// main.go with content to it, as the CLI does; it answers the run and the pushed commit.
+func pushSnapshot(t *testing.T, application *testapplication.Application, content string) (uuid.UUID, string) {
+	t.Helper()
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", content)
+	commit := caller.Snapshot()
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+	require.NoError(t, err, output)
+	return requested.ID, commit
 }
 
 // mustKeys are the hub's executor keys of the project's image.

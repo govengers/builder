@@ -46,8 +46,10 @@ type HostOptions struct {
 	Namespace    string
 	// Rhythm is the socket's timing, zero for B82's and B85's.
 	Rhythm socket.Rhythm
-	// StopBound bounds the agent's stop, zero for B86's 25 s.
+	// StopBound bounds the agent's stop, zero for B86's 25 s; PoolRhythm how often the pool reads
+	// its targets' digests again, zero for PoolRhythm (B83).
 	StopBound  time.Duration
+	PoolRhythm time.Duration
 	Executions func(shutdown context.Context, identity Identity, runtime *engine.Engine) (Executions, error)
 	Store      runs.Store
 	Relay      func(sender *socket.Socket) Relay
@@ -171,7 +173,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	defer func() { _ = runtime.Close() }()
 	var connection *socket.Socket
 	relay := &relayed{} // its relay is built once the socket exists, before anything calls it
-	pool := newPool(runtime.Digest, h.options.Emitter)
+	pool := newPool(runtime.Digest, h.options.Emitter, cmp.Or(h.options.PoolRhythm, PoolRhythm))
 	machine, err := runs.New(runs.Options{
 		Runs: h.options.Runs, Executor: observing{Executor: executions, pool: pool}, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
 		LogBytes: executions.LogBytes, Follow: relay.follow, Settled: relay.settled,

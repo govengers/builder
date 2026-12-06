@@ -131,8 +131,8 @@ type AgentHub struct {
 	observer AgentObserver
 	// pool is the agents' pool: its targets and the agents' reports (B91, agentpool.go).
 	pool *agentPool
-	// policy answers an agent's runs' execution policy from its limits; nil for none (B74).
-	policy func(limits model.AgentLimits) string
+	// policy answers an agent's runs' execution policy from its hello (B74).
+	policy func(agent model.AgentConnection) string
 
 	mutex   sync.Mutex
 	current map[uuid.UUID]*agentLink
@@ -177,9 +177,9 @@ type AgentHubOptions struct {
 	Grace        time.Duration
 	// PoolProjects reads the pool's targets, every project's image (B91).
 	PoolProjects PoolProjects
-	// ExecutionPolicy answers the execution policy of an agent's runs from its hello's limits (B74,
-	// B83: AgentExecutionPolicy); nil records none, so no agent run answers another.
-	ExecutionPolicy func(limits model.AgentLimits) string
+	// ExecutionPolicy answers the execution policy of an agent's runs from its hello (B74, B83:
+	// AgentExecutionPolicy).
+	ExecutionPolicy func(agent model.AgentConnection) string
 	Registerer      prometheus.Registerer
 	Namespace       string
 }
@@ -187,8 +187,8 @@ type AgentHubOptions struct {
 // NewAgentHub checks the options and registers the hub's metrics.
 func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	if options == nil || options.AgentRecords == nil || options.AgentKeys == nil || options.ChangeFeed == nil || options.Emitter == nil ||
-		options.Registerer == nil || options.Grace <= 0 || options.PoolProjects == nil {
-		return nil, errors.New("agent hub: AgentRecords, AgentKeys, ChangeFeed, Emitter, Registerer, PoolProjects and a Grace are required")
+		options.Registerer == nil || options.Grace <= 0 || options.PoolProjects == nil || options.ExecutionPolicy == nil {
+		return nil, errors.New("agent hub: AgentRecords, AgentKeys, ChangeFeed, Emitter, Registerer, PoolProjects, ExecutionPolicy and a Grace are required")
 	}
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
@@ -324,7 +324,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return generation, AgentWelcome{}, nil
 	}
 	h.seen[key] = generation
-	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello.Limits)}
+	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello)}
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {

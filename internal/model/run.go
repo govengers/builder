@@ -135,6 +135,9 @@ type Run struct {
 	// API's reads, which do not need it.
 	AgentID    *uuid.UUID
 	Assignment *Assignment
+	// JudgedOrder is the run's place in the order of its key's judged runs (B74), read with the
+	// newest judged run of a key only: the newest of several keys' is the one that stands.
+	JudgedOrder *int64
 }
 
 // Fence is the fence of the run's assignment, 0 for a run no agent took (B83).
