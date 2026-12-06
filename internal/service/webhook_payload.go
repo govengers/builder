@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -79,16 +80,23 @@ func (s *pushScanner) field(key string) error {
 		return err
 	}
 	targets := map[string]*string{"ref": &s.push.Ref, "before": &s.push.Before, "after": &s.push.After}
-	if target, read := targets[key]; read && next == '"' {
-		_, _ = s.next()
-		value, err := s.text(maximumPushFieldBytes)
-		*target = value
-		return err
+	// The last of duplicate keys counts, as with encoding/json; a value of another kind empties it.
+	if target, read := targets[key]; read {
+		*target = ""
+		if next == '"' {
+			_, _ = s.next()
+			value, err := s.text(maximumPushFieldBytes)
+			*target = validUTF8(value)
+			return err
+		}
 	}
-	if key == "forced" && (next == 't' || next == 'f') {
-		literal, err := s.literal()
-		s.push.Forced = literal == "true"
-		return err
+	if key == "forced" {
+		s.push.Forced = false
+		if next == 't' || next == 'f' {
+			literal, err := s.literal()
+			s.push.Forced = literal == "true"
+			return err
+		}
 	}
 	return s.skip()
 }
@@ -151,19 +159,45 @@ func (s *pushScanner) escaped(value []byte) ([]byte, error) {
 	}
 	code := rune(unit)
 	if utf16.IsSurrogate(code) {
-		if err := s.expectRaw('\\'); err != nil {
-			return value, err
-		}
-		if err := s.expectRaw('u'); err != nil {
-			return value, err
-		}
-		low, err := s.codeUnit()
-		if err != nil {
-			return value, err
-		}
-		code = utf16.DecodeRune(code, rune(low))
+		code = s.pair(code)
 	}
 	return utf8.AppendRune(value, code), nil
+}
+
+// pair completes a surrogate with the escape that follows it; a lone one stands for U+FFFD and
+// leaves what follows, as with encoding/json.
+func (s *pushScanner) pair(high rune) rune {
+	next, err := s.reader.Peek(6)
+	if err != nil || next[0] != '\\' || next[1] != 'u' {
+		return unicode.ReplacementChar
+	}
+	low, err := strconv.ParseUint(string(next[2:]), 16, 16)
+	if err != nil {
+		return unicode.ReplacementChar
+	}
+	code := utf16.DecodeRune(high, rune(low))
+	if code != unicode.ReplacementChar {
+		_, _ = s.reader.Discard(6)
+	}
+	return code
+}
+
+// validUTF8 replaces every byte that is no valid UTF-8 with U+FFFD, as encoding/json does.
+func validUTF8(value string) string {
+	if utf8.ValidString(value) {
+		return value
+	}
+	fixed := make([]byte, 0, len(value)+8)
+	for index := 0; index < len(value); {
+		code, size := utf8.DecodeRuneInString(value[index:])
+		if code == utf8.RuneError && size == 1 {
+			fixed = utf8.AppendRune(fixed, unicode.ReplacementChar)
+		} else {
+			fixed = append(fixed, value[index:index+size]...)
+		}
+		index += size
+	}
+	return string(fixed)
 }
 
 func (s *pushScanner) codeUnit() (uint16, error) {
@@ -261,18 +295,6 @@ func (s *pushScanner) peek() (byte, error) {
 
 func (s *pushScanner) expect(want byte) error {
 	character, err := s.next()
-	if err != nil {
-		return err
-	}
-	if character != want {
-		return errPushSyntax
-	}
-	return nil
-}
-
-// expectRaw reads one byte, white space included.
-func (s *pushScanner) expectRaw(want byte) error {
-	character, err := s.reader.ReadByte()
 	if err != nil {
 		return err
 	}
