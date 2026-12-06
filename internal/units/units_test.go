@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -25,6 +27,7 @@ type file struct {
 type fakeTree struct {
 	files        map[string]file
 	largestAsked int
+	byID         map[string]string
 }
 
 func treeOf(files map[string]string) *fakeTree {
@@ -40,18 +43,25 @@ func idOf(mode, content string) string {
 	return hex.EncodeToString(sum[:20])
 }
 
-func (t *fakeTree) Root() string { return idOf("tree", "") }
+// Root changes with anything in the tree, as git's tree id does.
+func (t *fakeTree) Root() string {
+	var all []string
+	for name, found := range t.files {
+		all = append(all, name+"\x00"+found.mode+"\x00"+found.content)
+	}
+	slices.Sort(all)
+	return idOf("tree", strings.Join(all, "\x01"))
+}
 
 func (t *fakeTree) Entries(_ context.Context, visit func(units.Entry) error) error {
 	directories := map[string]bool{}
+	var entries []units.Entry
 	for name, found := range t.files {
 		mode := found.mode
 		if mode == "" {
 			mode = units.ModeFile
 		}
-		if err := visit(units.Entry{Path: name, Mode: mode, ID: idOf(mode, found.content)}); err != nil {
-			return err
-		}
+		entries = append(entries, units.Entry{Path: name, Mode: mode, ID: idOf(mode, found.content)})
 		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
 			directories[parent] = true
 		}
@@ -65,7 +75,12 @@ func (t *fakeTree) Entries(_ context.Context, visit func(units.Entry) error) err
 			}
 		}
 		slices.Sort(below)
-		if err := visit(units.Entry{Path: directory, Mode: units.ModeDirectory, ID: idOf("tree", strings.Join(below, "\x01"))}); err != nil {
+		entries = append(entries, units.Entry{Path: directory, Mode: units.ModeDirectory, ID: idOf("tree", strings.Join(below, "\x01"))})
+	}
+	// a directory before its entries, as ls-tree -r -t lists them
+	slices.SortFunc(entries, func(a, b units.Entry) int { return strings.Compare(a.Path, b.Path) })
+	for _, entry := range entries {
+		if err := visit(entry); err != nil {
 			return err
 		}
 	}
@@ -74,20 +89,23 @@ func (t *fakeTree) Entries(_ context.Context, visit func(units.Entry) error) err
 
 func (t *fakeTree) Blobs(_ context.Context, ids []string, maximum int, visit func(string, []byte, bool) error) error {
 	t.largestAsked = max(t.largestAsked, maximum)
-	for _, id := range ids {
+	if t.byID == nil {
+		t.byID = map[string]string{}
 		for _, found := range t.files {
 			mode := found.mode
 			if mode == "" {
 				mode = units.ModeFile
 			}
-			if idOf(mode, found.content) != id {
-				continue
-			}
-			content := []byte(found.content)
-			if err := visit(id, content[:min(len(content), maximum)], len(content) <= maximum); err != nil {
-				return err
-			}
-			break
+			t.byID[idOf(mode, found.content)] = found.content
+		}
+	}
+	for _, id := range ids {
+		content, found := t.byID[id]
+		if !found {
+			continue
+		}
+		if err := visit(id, []byte(content)[:min(len(content), maximum)], len(content) <= maximum); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -272,22 +290,25 @@ func TestPathsResolveAsTheFileSystemDoes(t *testing.T) {
 		links  map[string]string
 		inputs units.Inputs
 		read   string // the file the read reaches
+		root   bool   // the walk keys the root, whose id changes with any file
 	}{
-		"an extra path through a linked directory":         {map[string]string{"conf/current": "v2"}, units.Inputs{Extra: []string{"conf/current/app.yaml"}}, "conf/v2/app.yaml"},
-		"a declared input through a linked directory":      {map[string]string{"conf/current": "v2"}, units.Inputs{Declared: []string{"conf/current/app.yaml"}}, "conf/v2/app.yaml"},
-		"a closure link through a linked directory":        {map[string]string{"conf/current": "v2", "b/config": "../conf/current/app.yaml"}, units.Inputs{}, "conf/v2/app.yaml"},
-		"a closure link written absolute below /workspace": {map[string]string{"b/data": "/workspace/shared/data.txt"}, units.Inputs{}, "shared/data.txt"},
-		"an extra path through a closure link to the root": {map[string]string{"b/root": ".."}, units.Inputs{Extra: []string{"b/root/shared/data.txt"}}, "shared/data.txt"},
-		"a chain of links":                         {map[string]string{"b/first": "../shared/second", "shared/second": "third", "shared/third": "data.txt"}, units.Inputs{}, "shared/data.txt"},
-		"a .. after a link":                        {map[string]string{"b/up": "../conf/v2", "b/through": "up/../v1/app.yaml"}, units.Inputs{}, "conf/v1/app.yaml"},
-		"a declared glob below a linked directory": {map[string]string{"conf/current": "v2"}, units.Inputs{Declared: []string{"conf/current/*.yaml"}}, "conf/v2/app.yaml"},
+		"an extra path through a linked directory":         {map[string]string{"conf/current": "v2"}, units.Inputs{Extra: []string{"conf/current/app.yaml"}}, "conf/v2/app.yaml", false},
+		"a declared input through a linked directory":      {map[string]string{"conf/current": "v2"}, units.Inputs{Declared: []string{"conf/current/app.yaml"}}, "conf/v2/app.yaml", false},
+		"a closure link through a linked directory":        {map[string]string{"conf/current": "v2", "b/config": "../conf/current/app.yaml"}, units.Inputs{}, "conf/v2/app.yaml", false},
+		"a closure link written absolute below /workspace": {map[string]string{"b/data": "/workspace/shared/data.txt"}, units.Inputs{}, "shared/data.txt", false},
+		"an extra path through a closure link to the root": {map[string]string{"b/root": ".."}, units.Inputs{Extra: []string{"b/root/shared/data.txt"}}, "shared/data.txt", true},
+		"a chain of links":                         {map[string]string{"b/first": "../shared/second", "shared/second": "third", "shared/third": "data.txt"}, units.Inputs{}, "shared/data.txt", false},
+		"a .. after a link":                        {map[string]string{"b/up": "../conf/v2", "b/through": "up/../v1/app.yaml"}, units.Inputs{}, "conf/v1/app.yaml", false},
+		"a declared glob below a linked directory": {map[string]string{"conf/current": "v2"}, units.Inputs{Declared: []string{"conf/current/*.yaml"}}, "conf/v2/app.yaml", false},
 	}
 	for name, testCase := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			base := keyOfTree(t, withShared(nil), testCase.links, testCase.inputs)
 			require.NotEqual(t, base, keyOfTree(t, withShared(map[string]string{testCase.read: "changed\n"}), testCase.links, testCase.inputs), "the file read")
-			require.Equal(t, base, keyOfTree(t, withShared(map[string]string{"shared/other.txt": "changed\n"}), testCase.links, testCase.inputs), "another file")
+			if !testCase.root {
+				require.Equal(t, base, keyOfTree(t, withShared(map[string]string{"shared/other.txt": "changed\n"}), testCase.links, testCase.inputs), "another file")
+			}
 		})
 	}
 
@@ -320,32 +341,112 @@ func TestADirectoryNamedWithoutItsSubtreeIsKeyedByItsTreeID(t *testing.T) {
 	}
 }
 
-// Extra paths are tree paths: TreePath turns a logged read into one, and TreePart refuses others;
-// InClosure is exactly what TreePart keys of the closure.
+// Extra paths are tree paths: TreePath turns a logged read into one, every ".." kept for the
+// resolver, and TreePart refuses an absolute one; InClosure is exactly what TreePart keys of the
+// closure, reached without a link.
 func TestExtraPathsAreTreePaths(t *testing.T) {
 	t.Parallel()
 	for logged, expected := range map[string]string{
-		"/workspace/shared/data.txt": "shared/data.txt", "testdata/x": "a/testdata/x", "../b/b.go": "b/b.go", "/workspace": "",
+		"/workspace/shared/data.txt": "shared/data.txt", "testdata/x": "a/testdata/x", "../b/b.go": "a/../b/b.go", "/workspace": "", "./x//y": "a/x/y",
 	} {
 		treePath, inside := units.TreePath(logged, "a")
 		require.True(t, inside, logged)
 		require.Equal(t, expected, treePath, logged)
 	}
-	for _, logged := range []string{"/etc/passwd", "../../outside", "/workspacex/y"} {
+	for _, logged := range []string{"/etc/passwd", "/workspacex/y"} {
 		_, inside := units.TreePath(logged, "a")
 		require.False(t, inside, logged)
 	}
 	layout := read(t, module())
-	for _, extra := range []string{"/workspace/a", "../x", "a/../b", "./a"} {
+	for _, extra := range []string{"/workspace/a", "./a", "a//b"} {
 		_, err := layout.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{extra}})
 		require.Error(t, err, extra)
 	}
 	closure := []string{"a", "b"}
 	require.True(t, layout.InClosure(closure, "a/a.go"))
 	require.True(t, layout.InClosure(closure, "a/testdata/golden.txt"))
+	require.False(t, layout.InClosure(closure, "a/../a/a.go"), "a .. on the way")
 	require.False(t, layout.InClosure(closure, "b/sub/sub.go"), "a package of its own")
 	require.False(t, layout.InClosure(closure, "docs/readme.md"))
 	require.False(t, layout.InClosure(closure, "go.mod"), "the root is no closure directory here")
+}
+
+// A logged read with ".." behind a link, or relative to a working directory a chdir into a link
+// left, reaches what the file system reads, and its key changes with that file.
+func TestALoggedReadKeepsItsDotDotForTheResolver(t *testing.T) {
+	t.Parallel()
+	files := func(image string) map[string]string {
+		changed := module()
+		changed["static/sub/x.txt"], changed["static/img.txt"], changed["img.txt"] = "x\n", image, "decoy\n"
+		changed["shared/assets/a.txt"], changed["shared/config.yaml"], changed["config.yaml"] = "a\n", image, "decoy\n"
+		return changed
+	}
+	links := map[string]string{"x": "static/sub", "assets": "shared/assets"}
+	through, inside := units.TreePath("x/../img.txt", "")
+	require.True(t, inside)
+	require.Equal(t, "x/../img.txt", through)
+	require.NotEqual(t, keyOfTree(t, files("one\n"), links, units.Inputs{Extra: []string{through}}), keyOfTree(t, files("two\n"), links, units.Inputs{Extra: []string{through}}),
+		"x/../img.txt reads static/img.txt")
+
+	tree := treeOf(files("one\n"))
+	for link, text := range links {
+		tree.files[link] = file{content: text, mode: units.ModeSymlink}
+	}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+	workingDirectory, isDirectory, err := layout.ResolveDirectory(t.Context(), "assets")
+	require.NoError(t, err)
+	require.True(t, isDirectory)
+	require.Equal(t, "shared/assets", workingDirectory, "a chdir into a link works where it leads")
+	afterChdir, inside := units.TreePath("../config.yaml", workingDirectory)
+	require.True(t, inside)
+	require.NotEqual(t, keyOfTree(t, files("one\n"), links, units.Inputs{Extra: []string{afterChdir}}), keyOfTree(t, files("two\n"), links, units.Inputs{Extra: []string{afterChdir}}),
+		"../config.yaml after chdir(assets) reads shared/config.yaml")
+}
+
+// A directory keyed by its tree id is keyed with what the links inside it resolve to, so a link
+// into a directory whose own links lead elsewhere keeps those targets in the key.
+func TestADirectorysLinksAreResolvedToo(t *testing.T) {
+	t.Parallel()
+	files := func(data string) map[string]string {
+		changed := module()
+		changed["conf/plain.txt"], changed["shared/data.txt"] = "plain\n", data
+		return changed
+	}
+	links := map[string]string{"b/testdata/conf": "../../conf", "conf/shared.txt": "../shared/data.txt"}
+	require.NotEqual(t, keyOfTree(t, files("one\n"), links, units.Inputs{}), keyOfTree(t, files("two\n"), links, units.Inputs{}), "through a closure link to a directory")
+	declared := units.Inputs{Declared: []string{"conf"}}
+	only := map[string]string{"conf/shared.txt": "../shared/data.txt"}
+	require.NotEqual(t, keyOfTree(t, files("one\n"), only, declared), keyOfTree(t, files("two\n"), only, declared), "a declared directory without /...")
+
+	tree := treeOf(files("one\n"))
+	for link, text := range links {
+		tree.files[link] = file{content: text, mode: units.ModeSymlink}
+	}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+	require.False(t, layout.InClosure([]string{"b"}, "b/testdata/conf/shared.txt"), "a read through a link is not the closure's own")
+}
+
+// The resolver keys every link it crosses, keys an absence at the first missing component without
+// overwriting a present entry, and keys the root by the tree's own id.
+func TestTheResolversEdges(t *testing.T) {
+	t.Parallel()
+	files := module()
+	files["shared/d1/f.txt"], files["shared/data.txt"] = "same\n", "data\n"
+	// a crossed link retargeted to the same place (another text) changes the key
+	first := keyOfTree(t, files, map[string]string{"b/link": "../shared/mid/f.txt", "shared/mid": "d1"}, units.Inputs{})
+	require.NotEqual(t, first, keyOfTree(t, files, map[string]string{"b/link": "../shared/mid/f.txt", "shared/mid": "./d1"}, units.Inputs{}), "a crossed link is keyed")
+	// an absence through ".." never overwrites the present entry it climbs back to
+	present := keyOfTree(t, files, map[string]string{"b/link": "../shared/nothere/../data.txt"}, units.Inputs{Extra: []string{"shared/data.txt"}})
+	changed := module()
+	changed["shared/d1/f.txt"], changed["shared/data.txt"] = "same\n", "changed\n"
+	require.NotEqual(t, present, keyOfTree(t, changed, map[string]string{"b/link": "../shared/nothere/../data.txt"}, units.Inputs{Extra: []string{"shared/data.txt"}}))
+	// a link to the root keys the tree's own id, which changes with anything
+	root := map[string]string{"b/up": ".."}
+	rootChanged := module()
+	rootChanged["shared/d1/f.txt"], rootChanged["shared/data.txt"], rootChanged["docs/readme.md"] = "same\n", "data\n", "changed\n"
+	require.NotEqual(t, keyOfTree(t, files, root, units.Inputs{}), keyOfTree(t, rootChanged, root, units.Inputs{}), "a file far from the closure, below the root the link reaches")
 }
 
 // A .go file is read up to the end of its import clauses only: a head cut before a declaration
@@ -391,4 +492,97 @@ func TestTheKeysAreOrderFree(t *testing.T) {
 	require.NotEqual(t, units.FullKey(static.Key(), one, map[string]string{"X": "1"}), units.FullKey(static.Key(), one, map[string]string{"X": "2"}), "an environment value")
 	require.NotEqual(t, units.FullKey("s", []units.KeyEntry{{Path: "a\nb", Mode: units.ModeFile, ID: "1"}}, nil),
 		units.FullKey("s", []units.KeyEntry{{Path: "a", Mode: units.ModeFile, ID: "1"}, {Path: "b", Mode: units.ModeFile, ID: "1"}}, nil), "a newline in a path runs into nothing")
+}
+
+// A head cut inside the keyword of a later import, or behind a complete import with another one
+// beyond the bound, falls back: no import is lost to the cut.
+func TestAHeadCutBeforeAnImportFallsBack(t *testing.T) {
+	t.Parallel()
+	const bound = 64 << 10
+	prefix := "package b\n\nimport \"example.com/m/c\"\n\n"
+	var padding strings.Builder
+	for padding.Len()+len(prefix) < bound-200 {
+		padding.WriteString("// " + strings.Repeat("p", 60) + "\n")
+	}
+	filler := bound - len(prefix) - padding.Len() - len("imp")
+	head := prefix + padding.String() + "//" + strings.Repeat("q", filler-3) + "\n"
+	require.Len(t, head+"imp", bound)
+	cutAtImp := module()
+	cutAtImp["b/cut.go"] = head + "import \"example.com/m/a\"\n"
+	closure, err := read(t, cutAtImp).Closure(t.Context(), "b")
+	require.NoError(t, err)
+	require.Equal(t, "b/cut.go", closure.Fallback, "a head ending in imp proves nothing")
+
+	behind := module()
+	behind["b/behind.go"] = prefix + strings.Repeat("// "+strings.Repeat("r", 60)+"\n", 2000) + "import \"example.com/m/a\"\n"
+	closure, err = read(t, behind).Closure(t.Context(), "b")
+	require.NoError(t, err)
+	require.Equal(t, "b/behind.go", closure.Fallback, "a second import beyond the bound")
+}
+
+// generatedTree lists a deep tree of long names without holding it: chains of directories of
+// 240-byte names, a file at each level.
+type generatedTree struct{ chains, depth int }
+
+func (g generatedTree) Root() string { return idOf("tree", "generated") }
+
+func (g generatedTree) Entries(_ context.Context, visit func(units.Entry) error) error {
+	if err := visit(units.Entry{Path: "go.mod", Mode: units.ModeFile, ID: idOf(units.ModeFile, "module example.com/m\n")}); err != nil {
+		return err
+	}
+	for chain := range g.chains {
+		directory := ""
+		for level := range g.depth {
+			name := fmt.Sprintf("%06d-%02d-%s", chain, level, strings.Repeat("n", 230))
+			directory = strings.TrimPrefix(directory+"/"+name, "/")
+			if err := visit(units.Entry{Path: directory, Mode: units.ModeDirectory, ID: idOf("tree", directory)}); err != nil {
+				return err
+			}
+			if err := visit(units.Entry{Path: directory + "/f.txt", Mode: units.ModeFile, ID: idOf(units.ModeFile, "f")}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (g generatedTree) Blobs(_ context.Context, ids []string, _ int, visit func(string, []byte, bool) error) error {
+	for _, id := range ids {
+		if err := visit(id, []byte("module example.com/m\n"), true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The layout holds names, not paths: a tree whose paths add up to about 60 MB costs a few MB.
+func TestTheLayoutHoldsNamesNotPaths(t *testing.T) {
+	tree := generatedTree{chains: 1100, depth: 15} // 33 000 entries of 15-level paths, about 1800 bytes each
+	runtime.GC()
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	held := int64(after.HeapAlloc) - int64(before.HeapAlloc) //nolint:gosec // G115: heap sizes far below 2^63
+	require.Less(t, held, int64(30<<20), "the layout holds %d bytes for paths of about 60 MB", held)
+	require.Equal(t, "example.com/m", layout.ModulePath())
+	runtime.KeepAlive(layout)
+}
+
+// Past the bound of links one key follows, the unit is not cached (ErrTooManyLinks).
+func TestTooManyLinksLeaveTheUnitUncached(t *testing.T) {
+	t.Parallel()
+	files := module()
+	files["shared/data.txt"] = "data\n"
+	tree := treeOf(files)
+	for index := range 10_001 {
+		tree.files[fmt.Sprintf("b/testdata/link%05d", index)] = file{content: "../../shared/data.txt", mode: units.ModeSymlink}
+	}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+	_, err = layout.TreePart(t.Context(), []string{"b"}, units.Inputs{})
+	require.ErrorIs(t, err, units.ErrTooManyLinks)
 }

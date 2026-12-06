@@ -1,6 +1,7 @@
 package git_test
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/units"
 )
 
@@ -96,4 +98,19 @@ func TestALongListingStreamsWhole(t *testing.T) {
 		return nil
 	}))
 	require.Equal(t, 2, heads, "an 8 MiB blob read past twice in one reader")
+}
+
+// A listing whose last record has no end is an error, never a last entry cut short.
+func TestACutListingIsAnError(t *testing.T) {
+	t.Parallel()
+	id := strings.Repeat("a", 40)
+	whole := "100644 blob " + id + "\tfirst.txt\x00"
+	var entries []units.Entry
+	visit := func(entry units.Entry) error { entries = append(entries, entry); return nil }
+	require.NoError(t, git.ReadListing(bufio.NewReader(strings.NewReader(whole)), visit))
+	require.Len(t, entries, 1)
+	err := git.ReadListing(bufio.NewReader(strings.NewReader(whole+"100644 blob "+id+"\tcut-in-its-na")), visit)
+	require.Error(t, err, "a record without its NUL")
+	err = git.ReadListing(bufio.NewReader(strings.NewReader(whole+"100644 blob "+id[:20])), visit)
+	require.Error(t, err, "a record cut in its header")
 }
