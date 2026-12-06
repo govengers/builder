@@ -1,10 +1,13 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"sort"
 	"time"
 
 	"github.com/google/uuid"
@@ -36,11 +39,18 @@ func NewUnitResultRepository(options *UnitResultRepositoryOptions) (*UnitResultR
 	return &UnitResultRepository{pool: options.Pool}, nil
 }
 
+// maximumTestsBytes bounds a stored result's tests as the store encodes them: B123's 1 MiB of
+// optional detail, summarised past it.
+const maximumTestsBytes = 1 << 20
+
 // Store writes an execution's result together with its input set, in one transaction, and
-// answers whether it stored them: an incomplete execution stores nothing (B122), so a stored set is
-// never replaced by a partial one. The newest write of a project's full key and trust stands. A
-// result that is neither green nor red, or whose set is another project's or another execution's,
-// is model.ErrInvalid.
+// answers whether they are stored: an incomplete execution stores nothing (B122), so a stored set
+// is never replaced by a partial one. The newest write of a project's full key and trust stands;
+// the same execution's write again (a retry after a commit without an answer, B81, or two at once)
+// finds its set stored and leaves the row alone, so it never takes back a newer execution's row.
+// Tests past maximumTestsBytes are summarised (TestsOmitted). A result that is neither green nor
+// red, with a zero key or a trust other than the two, or whose set is not its own execution's, is
+// model.ErrInvalid.
 func (r *UnitResultRepository) Store(ctx context.Context, execution model.UnitExecution) (bool, error) {
 	if !execution.Complete {
 		return false, nil
@@ -49,23 +59,24 @@ func (r *UnitResultRepository) Store(ctx context.Context, execution model.UnitEx
 	if err := checkExecution(result, set); err != nil {
 		return false, fmt.Errorf("store the result of %s: %w", result.Unit, err)
 	}
-	tests, err := json.Marshal(nonNil(result.Tests))
+	tests, omitted, err := summarisedTests(result.Tests)
 	if err != nil {
 		return false, fmt.Errorf("store the result of %s: %w", result.Unit, err)
 	}
 	err = database.InTransaction(ctx, r.pool, func(transaction pgx.Tx) error {
 		queries := sqlc.New(transaction)
-		setID, err := queries.InsertUnitInputSet(ctx, sqlc.InsertUnitInputSetParams{
+		stored, err := queries.InsertUnitInputSet(ctx, sqlc.InsertUnitInputSetParams{
 			ProjectID: set.Project, StaticKey: set.StaticKey[:], Paths: nonNil(set.Paths), Environment: nonNil(set.Environment),
 			RunID: set.Run, Unit: set.Unit, Attempt: int64(set.Attempt),
 		})
-		if err != nil {
-			return err
+		if err != nil || !stored.Inserted {
+			return err // a set stored before: its row was written with it
 		}
+		// the row names its own execution's set, of its project: checkExecution holds it
 		return queries.UpsertUnitResult(ctx, sqlc.UpsertUnitResultParams{
 			ProjectID: result.Project, FullKey: result.FullKey[:], Trust: string(result.Trust), Outcome: string(result.Outcome),
 			RunID: result.Run, Unit: result.Unit, Attempt: int64(result.Attempt), AssignmentID: result.Assignment,
-			DurationMilliseconds: result.Duration.Milliseconds(), Tests: tests, InputSetID: setID,
+			DurationMilliseconds: result.Duration.Milliseconds(), Tests: tests, TestsOmitted: int64(omitted), InputSetID: stored.ID,
 		})
 	})
 	if err != nil {
@@ -83,10 +94,40 @@ func checkExecution(result model.UnitResult, set model.InputSet) error {
 		return fmt.Errorf("the outcome %q: %w", result.Outcome, model.ErrInvalid)
 	case !result.Trust.Valid():
 		return fmt.Errorf("the trust %q: %w", result.Trust, model.ErrInvalid)
+	case result.FullKey.IsZero() || set.StaticKey.IsZero():
+		return fmt.Errorf("a zero key: %w", model.ErrInvalid)
 	case set.Project != result.Project || set.Run != result.Run || set.Unit != result.Unit || set.Attempt != result.Attempt:
 		return fmt.Errorf("an input set of another execution: %w", model.ErrInvalid)
 	}
 	return nil
+}
+
+// summarisedTests encodes tests within maximumTestsBytes, B123's optional detail: the failed ones
+// first, then the others in their order, as many as fit; it answers how many it left out.
+func summarisedTests(tests []model.UnitTest) ([]byte, int, error) {
+	encoded, err := json.Marshal(nonNil(tests))
+	if err != nil || len(encoded) <= maximumTestsBytes {
+		return encoded, 0, err
+	}
+	ordered := slices.Clone(tests)
+	slices.SortStableFunc(ordered, func(a, b model.UnitTest) int {
+		return cmp.Compare(failedFirst(a), failedFirst(b))
+	})
+	// the largest prefix that fits: its encoding grows with every test it holds
+	kept := sort.Search(len(ordered)+1, func(count int) bool {
+		prefix, _ := json.Marshal(ordered[:count])
+		return len(prefix) > maximumTestsBytes
+	}) - 1
+	encoded, err = json.Marshal(ordered[:kept])
+	return encoded, len(ordered) - kept, err
+}
+
+// failedFirst orders a failed test before the others.
+func failedFirst(test model.UnitTest) int {
+	if test.Outcome == "fail" {
+		return 0
+	}
+	return 1
 }
 
 // NewestInputSet answers the newest input set of a project's static key, or model.ErrNotFound:
@@ -112,8 +153,12 @@ func (r *UnitResultRepository) InputSetOf(ctx context.Context, project, run uuid
 // Replay answers the stored result a unit of a run of that trust replays (B122): its project's
 // full key judged within maximumAge by the database's clock, a clean run reading only the clean
 // row and a snapshot run the newer of both; model.ErrNotFound when there is none. Whether the run
-// replays at all (fresh, uncached, retryFailed) is its caller's.
+// replays at all (fresh, uncached, retryFailed) is its caller's. A trust other than the two or a
+// zero key is model.ErrInvalid: neither may read more than a clean run's own rows.
 func (r *UnitResultRepository) Replay(ctx context.Context, project uuid.UUID, fullKey model.UnitKey, trust model.Trust, maximumAge time.Duration) (*model.UnitResult, error) {
+	if !trust.Valid() || fullKey.IsZero() {
+		return nil, fmt.Errorf("find the result of %s for the trust %q: %w", fullKey, trust, model.ErrInvalid)
+	}
 	trusts := make([]string, 0, 2)
 	for _, replayed := range trust.Replays() {
 		trusts = append(trusts, string(replayed))
@@ -150,7 +195,8 @@ func toUnitResult(row sqlc.UnitResult) (*model.UnitResult, error) {
 	return &model.UnitResult{
 		Project: row.ProjectID, FullKey: fullKey, Trust: model.Trust(row.Trust), Outcome: model.Verdict(row.Outcome),
 		Run: row.RunID, Unit: row.Unit, Attempt: int(row.Attempt), Assignment: row.AssignmentID,
-		Duration: time.Duration(row.DurationMilliseconds) * time.Millisecond, Tests: tests, InputSet: row.InputSetID, JudgedAt: row.JudgedAt,
+		Duration: time.Duration(row.DurationMilliseconds) * time.Millisecond, Tests: tests, TestsOmitted: int(row.TestsOmitted),
+		InputSet: row.InputSetID, JudgedAt: row.JudgedAt,
 	}, nil
 }
 

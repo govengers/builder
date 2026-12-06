@@ -171,7 +171,10 @@ difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git
 `BuilderCollectionFailing` over 3 days; the pass's wide event `housekeeping.collections` names the repository).
 
 What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
-cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
+cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`. The result store of units (design B122) grows too
+until its pruning, a follow-up of W17: `unit_results`, one row per full key and trust that was ever stored (rows past
+`ANSWER_MAXIMUM_AGE_HOURS` are never read again), and `unit_input_sets`, one set of up to a megabyte per stored
+execution.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
 meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes

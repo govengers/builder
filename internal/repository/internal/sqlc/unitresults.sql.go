@@ -12,17 +12,10 @@ import (
 )
 
 const insertUnitInputSet = `-- name: InsertUnitInputSet :one
-WITH inserted AS (
-    INSERT INTO unit_input_sets (project_id, static_key, paths, environment, run_id, unit, attempt)
-    VALUES ($1, $2, $3, $4, $5, $6, $7)
-    ON CONFLICT (project_id, run_id, unit, attempt) DO NOTHING
-    RETURNING id
-)
-SELECT id FROM inserted
-UNION ALL
-SELECT id FROM unit_input_sets
-WHERE project_id = $1 AND run_id = $5 AND unit = $6 AND attempt = $7
-LIMIT 1
+INSERT INTO unit_input_sets (project_id, static_key, paths, environment, run_id, unit, attempt)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (project_id, run_id, unit, attempt) DO UPDATE SET run_id = excluded.run_id
+RETURNING id, (xmax = 0)::boolean AS inserted
 `
 
 type InsertUnitInputSetParams struct {
@@ -35,9 +28,15 @@ type InsertUnitInputSetParams struct {
 	Attempt     int64
 }
 
-// The input set of an execution that stored its result (B122); the same execution's set again (a
-// write retried after a commit without an answer, B81) answers the stored one.
-func (q *Queries) InsertUnitInputSet(ctx context.Context, arg InsertUnitInputSetParams) (uuid.UUID, error) {
+type InsertUnitInputSetRow struct {
+	ID       uuid.UUID
+	Inserted bool
+}
+
+// The input set of an execution that stores its result (B122). The same execution's set again (a
+// write retried after a commit without an answer, B81, or two at once) waits for the other
+// writer, answers the stored set and says it inserted nothing: that execution's row is written.
+func (q *Queries) InsertUnitInputSet(ctx context.Context, arg InsertUnitInputSetParams) (InsertUnitInputSetRow, error) {
 	row := q.db.QueryRow(ctx, insertUnitInputSet,
 		arg.ProjectID,
 		arg.StaticKey,
@@ -47,9 +46,9 @@ func (q *Queries) InsertUnitInputSet(ctx context.Context, arg InsertUnitInputSet
 		arg.Unit,
 		arg.Attempt,
 	)
-	var id uuid.UUID
-	err := row.Scan(&id)
-	return id, err
+	var i InsertUnitInputSetRow
+	err := row.Scan(&i.ID, &i.Inserted)
+	return i, err
 }
 
 const newestUnitInputSet = `-- name: NewestUnitInputSet :one
@@ -84,12 +83,12 @@ func (q *Queries) NewestUnitInputSet(ctx context.Context, arg NewestUnitInputSet
 }
 
 const replayUnitResult = `-- name: ReplayUnitResult :one
-SELECT project_id, full_key, trust, outcome, run_id, unit, attempt, assignment_id, duration_milliseconds, tests, input_set_id, judged_at
+SELECT project_id, full_key, trust, outcome, run_id, unit, attempt, assignment_id, duration_milliseconds, tests, tests_omitted, input_set_id, judged_at
 FROM unit_results
 WHERE project_id = $1 AND full_key = $2
   AND trust = ANY ($3::text[])
   AND judged_at >= clock_timestamp() - make_interval(secs => $4::double precision)
-ORDER BY judged_at DESC
+ORDER BY judged_at DESC, outcome DESC, trust
 LIMIT 1
 `
 
@@ -101,7 +100,8 @@ type ReplayUnitResultParams struct {
 }
 
 // The row a unit replays (B122): its project's full key judged at most maximum_age_seconds ago by
-// the database's clock; a clean run reads only the clean row, a snapshot run the newer of both.
+// the database's clock; a clean run reads only the clean row, a snapshot run the newer of both, on
+// a tie the red, then the clean one, so a tie never hides a red.
 func (q *Queries) ReplayUnitResult(ctx context.Context, arg ReplayUnitResultParams) (UnitResult, error) {
 	row := q.db.QueryRow(ctx, replayUnitResult,
 		arg.ProjectID,
@@ -121,6 +121,7 @@ func (q *Queries) ReplayUnitResult(ctx context.Context, arg ReplayUnitResultPara
 		&i.AssignmentID,
 		&i.DurationMilliseconds,
 		&i.Tests,
+		&i.TestsOmitted,
 		&i.InputSetID,
 		&i.JudgedAt,
 	)
@@ -164,12 +165,12 @@ func (q *Queries) UnitInputSetOf(ctx context.Context, arg UnitInputSetOfParams) 
 }
 
 const upsertUnitResult = `-- name: UpsertUnitResult :exec
-INSERT INTO unit_results (project_id, full_key, trust, outcome, run_id, unit, attempt, assignment_id, duration_milliseconds, tests, input_set_id, judged_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp())
+INSERT INTO unit_results (project_id, full_key, trust, outcome, run_id, unit, attempt, assignment_id, duration_milliseconds, tests, tests_omitted, input_set_id, judged_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, clock_timestamp())
 ON CONFLICT (project_id, full_key, trust) DO UPDATE SET
     outcome = excluded.outcome, run_id = excluded.run_id, unit = excluded.unit, attempt = excluded.attempt,
     assignment_id = excluded.assignment_id, duration_milliseconds = excluded.duration_milliseconds,
-    tests = excluded.tests, input_set_id = excluded.input_set_id, judged_at = excluded.judged_at
+    tests = excluded.tests, tests_omitted = excluded.tests_omitted, input_set_id = excluded.input_set_id, judged_at = excluded.judged_at
 `
 
 type UpsertUnitResultParams struct {
@@ -183,6 +184,7 @@ type UpsertUnitResultParams struct {
 	AssignmentID         uuid.UUID
 	DurationMilliseconds int64
 	Tests                []byte
+	TestsOmitted         int64
 	InputSetID           uuid.UUID
 }
 
@@ -200,6 +202,7 @@ func (q *Queries) UpsertUnitResult(ctx context.Context, arg UpsertUnitResultPara
 		arg.AssignmentID,
 		arg.DurationMilliseconds,
 		arg.Tests,
+		arg.TestsOmitted,
 		arg.InputSetID,
 	)
 	return err

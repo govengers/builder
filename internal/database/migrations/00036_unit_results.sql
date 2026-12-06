@@ -7,14 +7,15 @@ SET LOCAL statement_timeout = '60s';
 -- project and static key, one set per execution that stored a result, never one of a partial
 -- execution. The newest set of a project's static key gives its next full key; a result row names
 -- the set its own key was computed from, which an attached unit recomputes its key from (B126).
--- A set never crosses a project. Sets no result names any more go with W17's retention.
+-- A set never crosses a project. Both tables only grow until their pruning (W17's row, a follow-up).
 CREATE TABLE unit_input_sets (
     id          uuid PRIMARY KEY DEFAULT uuidv7(),
     project_id  uuid NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
     static_key  bytea NOT NULL CHECK (octet_length(static_key) = 32),
-    -- relative paths of the tree and variable names, bounded by the input log's 1 MiB (B123)
-    paths       text[] NOT NULL CHECK (cardinality(paths) <= 65536),
-    environment text[] NOT NULL CHECK (cardinality(environment) <= 4096),
+    -- relative paths of the tree and variable names from an input log of at most 1 MiB (B123):
+    -- each takes at least one byte of it, so no log within the bound passes these counts
+    paths       text[] NOT NULL CHECK (cardinality(paths) <= 1048576),
+    environment text[] NOT NULL CHECK (cardinality(environment) <= 1048576),
     -- the execution that read them: its run, unit (the import path) and attempt; no foreign key,
     -- a set outlives its run's record under B75's retention
     run_id      uuid NOT NULL,
@@ -42,9 +43,15 @@ CREATE TABLE unit_results (
     attempt       bigint NOT NULL CHECK (attempt > 0),
     assignment_id uuid NOT NULL,
     duration_milliseconds bigint NOT NULL CHECK (duration_milliseconds >= 0),
-    -- its tests' outcomes and durations (test2json), optional detail summarised within 1 MiB
-    tests         jsonb NOT NULL CHECK (jsonb_typeof(tests) = 'array' AND octet_length(tests::text) <= 1048576),
-    input_set_id  uuid NOT NULL REFERENCES unit_input_sets (id),
+    -- its tests' outcomes and durations (test2json): optional detail the repository summarises to
+    -- 1 MiB of its own encoding (B123), tests_omitted the ones it left out; the CHECK is a backstop
+    -- with headroom for jsonb's longer text form
+    tests         jsonb NOT NULL CHECK (jsonb_typeof(tests) = 'array' AND octet_length(tests::text) <= 2097152),
+    tests_omitted bigint NOT NULL CHECK (tests_omitted >= 0),
+    -- the set of the row's own execution, of the same project (UnitResultRepository.Store checks
+    -- it). NO ACTION: a set a row names is never removed, and a project's delete still removes
+    -- both tables' rows in one statement, which RESTRICT would refuse.
+    input_set_id  uuid NOT NULL REFERENCES unit_input_sets (id) ON DELETE NO ACTION,
     judged_at     timestamptz NOT NULL,
     PRIMARY KEY (project_id, full_key, trust)
 );

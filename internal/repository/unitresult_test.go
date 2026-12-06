@@ -133,13 +133,78 @@ func TestTheNewestWriteOfAKeyStands(t *testing.T) {
 	store := newResultStore(t)
 	project := store.project("shop")
 	store.store(execution(project, key("static"), key("full"), model.TrustSnapshot, model.VerdictGreen))
+	green := store.replay(project, key("full"), model.TrustSnapshot)
 	red := execution(project, key("static"), key("full"), model.TrustSnapshot, model.VerdictRed)
+	red.Result.Tests = []model.UnitTest{{Name: "TestCart", Outcome: "fail", Duration: 2 * time.Second}}
 
 	store.store(red)
 
 	replayed := store.replay(project, key("full"), model.TrustSnapshot)
 	require.Equal(t, model.VerdictRed, replayed.Outcome)
 	require.Equal(t, red.Result.Run, replayed.Run)
+	require.Equal(t, red.Result.Tests, replayed.Tests)
+	require.True(t, replayed.JudgedAt.After(green.JudgedAt), "the age runs from the newest judgement")
+	redSet, err := store.results.InputSetOf(t.Context(), project, red.Set.Run, red.Set.Unit, 1)
+	require.NoError(t, err)
+	require.Equal(t, redSet.ID, replayed.InputSet, "the row names the set its new key came from")
+}
+
+// A write of an older execution again (a retry after a commit without an answer, B81) after a newer
+// execution's write of the same key never takes the row back: the newer red stands (B122).
+func TestARetriedOlderWriteLeavesTheNewerRow(t *testing.T) {
+	t.Parallel()
+	store := newResultStore(t)
+	project := store.project("shop")
+	older := execution(project, key("static"), key("full"), model.TrustClean, model.VerdictGreen)
+	store.store(older)
+	newer := execution(project, key("static"), key("full"), model.TrustClean, model.VerdictRed)
+	store.store(newer)
+
+	store.store(older)
+
+	replayed := store.replay(project, key("full"), model.TrustClean)
+	require.Equal(t, model.VerdictRed, replayed.Outcome)
+	require.Equal(t, newer.Result.Run, replayed.Run)
+}
+
+// The same execution stored twice at once: the second waits for the first, finds its set and
+// answers stored, never a failure for a result that is stored.
+func TestTheSameExecutionStoredTwiceAtOnceIsStored(t *testing.T) {
+	t.Parallel()
+	store := newResultStore(t)
+	project := store.project("shop")
+	executed := execution(project, key("static"), key("full"), model.TrustClean, model.VerdictGreen)
+	first, err := store.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = first.Rollback(context.WithoutCancel(t.Context())) }()
+	var setID uuid.UUID
+	require.NoError(t, first.QueryRow(t.Context(), `
+		INSERT INTO unit_input_sets (project_id, static_key, paths, environment, run_id, unit, attempt)
+		VALUES ($1, $2, '{}', '{}', $3, $4, 1) RETURNING id`, project, executed.Set.StaticKey[:], executed.Set.Run, executed.Set.Unit).Scan(&setID))
+	_, err = first.Exec(t.Context(), `
+		INSERT INTO unit_results (project_id, full_key, trust, outcome, run_id, unit, attempt, assignment_id, duration_milliseconds, tests, tests_omitted, input_set_id, judged_at)
+		VALUES ($1, $2, 'clean', 'green', $3, $4, 1, $5, 1500, '[]', 0, $6, clock_timestamp())`,
+		project, executed.Result.FullKey[:], executed.Result.Run, executed.Result.Unit, executed.Result.Assignment, setID)
+	require.NoError(t, err)
+	second := make(chan error, 1)
+	go func() {
+		stored, err := store.results.Store(t.Context(), executed)
+		if err == nil && !stored {
+			err = fmt.Errorf("not stored")
+		}
+		second <- err
+	}()
+	require.Eventually(t, func() bool { // the second waits on the first's set
+		var waiting int
+		require.NoError(t, store.pool.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'").Scan(&waiting))
+		return waiting > 0
+	}, 10*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, first.Commit(t.Context()))
+
+	require.NoError(t, <-second)
+	replayed := store.replay(project, key("full"), model.TrustClean)
+	require.Equal(t, setID, replayed.InputSet)
 }
 
 // A clean run replays only what clean runs wrote; a snapshot run replays both (B122, B115).
@@ -152,6 +217,9 @@ func TestACleanRunReplaysOnlyCleanResults(t *testing.T) {
 
 	require.Nil(t, store.replay(project, key("full"), model.TrustClean), "a snapshot run's green decides no clean run")
 	require.NotNil(t, store.replay(project, key("full"), model.TrustSnapshot))
+
+	store.store(execution(project, key("static"), key("clean only"), model.TrustClean, model.VerdictGreen))
+	require.NotNil(t, store.replay(project, key("clean only"), model.TrustSnapshot), "a snapshot run replays a clean row too")
 }
 
 // A snapshot run's write after a clean green leaves the clean run's replay as it was: the clean row
@@ -190,6 +258,20 @@ func TestASnapshotRedAfterACleanGreenIsSeenBySnapshotRunsOnly(t *testing.T) {
 	require.Equal(t, model.VerdictRed, snapshot.Outcome, "the newer of both: a red after a green is never hidden")
 	require.Equal(t, red.Result.Run, snapshot.Run)
 	require.Equal(t, model.VerdictGreen, store.replay(project, key("full"), model.TrustClean).Outcome)
+}
+
+// Two rows of one key judged at the same instant: a snapshot run replays the red, never a green a
+// tie would pick.
+func TestATieNeverHidesARed(t *testing.T) {
+	t.Parallel()
+	store := newResultStore(t)
+	project := store.project("shop")
+	store.store(execution(project, key("static"), key("full"), model.TrustClean, model.VerdictGreen))
+	store.store(execution(project, key("static"), key("full"), model.TrustSnapshot, model.VerdictRed))
+	_, err := store.pool.Exec(t.Context(), "UPDATE unit_results SET judged_at = date_trunc('second', clock_timestamp()) WHERE project_id = $1", project)
+	require.NoError(t, err)
+
+	require.Equal(t, model.VerdictRed, store.replay(project, key("full"), model.TrustSnapshot).Outcome)
 }
 
 // Two projects whose units have the same static and full keys share nothing: no set, no result
@@ -246,9 +328,17 @@ func TestAnAttachedUnitFindsItsSourcesSetAndRow(t *testing.T) {
 	source := execution(project, key("static"), key("full"), model.TrustSnapshot, model.VerdictGreen)
 	store.store(source)
 
+	retry := source
+	retry.Result.Attempt, retry.Set.Attempt, retry.Result.FullKey = 2, 2, key("retry")
+	retry.Set.Paths = []string{"testdata/retry.json"}
+	store.store(retry)
+
 	set, err := store.results.InputSetOf(t.Context(), project, source.Result.Run, source.Result.Unit, source.Result.Attempt)
 	require.NoError(t, err)
 	require.Equal(t, source.Set.Paths, set.Paths)
+	retried, err := store.results.InputSetOf(t.Context(), project, source.Result.Run, source.Result.Unit, 2)
+	require.NoError(t, err)
+	require.Equal(t, []string{"testdata/retry.json"}, retried.Paths, "each attempt its own set")
 	replayed := store.replay(project, key("full"), model.TrustSnapshot)
 	require.Equal(t, source.Result.Run, replayed.Run)
 	require.Equal(t, set.ID, replayed.InputSet)
@@ -276,11 +366,16 @@ func TestTheStoreRefusesWhatItNeverHolds(t *testing.T) {
 	t.Parallel()
 	store := newResultStore(t)
 	project := store.project("shop")
+	other := store.project("other")
 	for name, change := range map[string]func(*model.UnitExecution){
 		"errored":         func(execution *model.UnitExecution) { execution.Result.Outcome = model.VerdictErrored },
 		"no trust":        func(execution *model.UnitExecution) { execution.Result.Trust = "" },
 		"another run":     func(execution *model.UnitExecution) { execution.Set.Run = uuid.New() },
-		"another project": func(execution *model.UnitExecution) { execution.Set.Project = uuid.New() },
+		"another project": func(execution *model.UnitExecution) { execution.Set.Project = other },
+		"another unit":    func(execution *model.UnitExecution) { execution.Set.Unit = "example.com/shop/other" },
+		"another attempt": func(execution *model.UnitExecution) { execution.Set.Attempt = 2 },
+		"a zero full key": func(execution *model.UnitExecution) { execution.Result.FullKey = model.UnitKey{} },
+		"a zero static":   func(execution *model.UnitExecution) { execution.Set.StaticKey = model.UnitKey{} },
 	} {
 		refused := execution(project, key("static"), key(name), model.TrustClean, model.VerdictGreen)
 		change(&refused)
@@ -289,12 +384,75 @@ func TestTheStoreRefusesWhatItNeverHolds(t *testing.T) {
 		require.False(t, stored, name)
 	}
 
+	var sets int
+	require.NoError(t, store.pool.QueryRow(t.Context(), "SELECT count(*) FROM unit_input_sets").Scan(&sets))
+	require.Zero(t, sets, "no refused execution left a set")
+	for _, trust := range []model.Trust{"", "Clean", "trusted"} {
+		_, err := store.results.Replay(t.Context(), project, key("full"), trust, replayAge)
+		require.ErrorIs(t, err, model.ErrInvalid, "the trust %q", trust)
+	}
+	_, err := store.results.Replay(t.Context(), project, model.UnitKey{}, model.TrustSnapshot, replayAge)
+	require.ErrorIs(t, err, model.ErrInvalid, "a zero key")
+
 	retried := execution(project, key("static"), key("full"), model.TrustClean, model.VerdictGreen)
 	store.store(retried)
 	store.store(retried)
-	var sets int
 	require.NoError(t, store.pool.QueryRow(t.Context(), "SELECT count(*) FROM unit_input_sets WHERE project_id = $1", project).Scan(&sets))
 	require.Equal(t, 1, sets)
+}
+
+// The set is written in the result's transaction: a result the database refuses leaves no set.
+func TestASetIsStoredOnlyWithItsResult(t *testing.T) {
+	t.Parallel()
+	store := newResultStore(t)
+	project := store.project("shop")
+	refused := execution(project, key("static"), key("full"), model.TrustClean, model.VerdictGreen)
+	refused.Result.Duration = -time.Second // the row's check refuses it, after the set's insert
+
+	_, err := store.results.Store(t.Context(), refused)
+
+	require.ErrorIs(t, err, model.ErrInvalid)
+	_, err = store.results.NewestInputSet(t.Context(), project, key("static"))
+	require.ErrorIs(t, err, model.ErrNotFound)
+}
+
+// Tests past the bound are optional detail (B123): the result is stored with the failed tests
+// first and as many others as fit, and says how many it left out.
+func TestTestsPastTheBoundAreSummarised(t *testing.T) {
+	t.Parallel()
+	store := newResultStore(t)
+	project := store.project("shop")
+	executed := execution(project, key("static"), key("full"), model.TrustClean, model.VerdictRed)
+	executed.Result.Tests = nil
+	for index := range 20000 {
+		executed.Result.Tests = append(executed.Result.Tests, model.UnitTest{Name: fmt.Sprintf("TestTable/case-with-a-long-enough-name-%05d", index), Outcome: "pass", Duration: time.Millisecond})
+	}
+	executed.Result.Tests[19999].Outcome = "fail"
+
+	store.store(executed)
+
+	replayed := store.replay(project, key("full"), model.TrustClean)
+	require.Positive(t, replayed.TestsOmitted)
+	require.Equal(t, 20000, len(replayed.Tests)+replayed.TestsOmitted)
+	require.Equal(t, "fail", replayed.Tests[0].Outcome, "the failed test is kept first")
+}
+
+// An input set as large as B123's 1 MiB input log can name is stored.
+func TestAnInputSetAsLargeAsTheLogAllowsIsStored(t *testing.T) {
+	t.Parallel()
+	store := newResultStore(t)
+	project := store.project("shop")
+	executed := execution(project, key("static"), key("full"), model.TrustClean, model.VerdictGreen)
+	executed.Set.Paths = make([]string, 150000) // "open a\n" is 7 bytes: a megabyte holds about 150 000 of them
+	for index := range executed.Set.Paths {
+		executed.Set.Paths[index] = fmt.Sprint(index)
+	}
+
+	store.store(executed)
+
+	set, err := store.results.NewestInputSet(t.Context(), project, key("static"))
+	require.NoError(t, err)
+	require.Len(t, set.Paths, 150000)
 }
 
 // The store's lookups read their indexes, never a scan, at a size where a scan would be chosen if
@@ -314,9 +472,9 @@ func TestTheResultStoresLookupsAreReadThroughTheirIndexes(t *testing.T) {
 	set, err := store.results.NewestInputSet(t.Context(), project, key("static"))
 	require.NoError(t, err)
 	_, err = store.pool.Exec(t.Context(), `
-		INSERT INTO unit_results (project_id, full_key, trust, outcome, run_id, unit, attempt, assignment_id, duration_milliseconds, tests, input_set_id, judged_at)
+		INSERT INTO unit_results (project_id, full_key, trust, outcome, run_id, unit, attempt, assignment_id, duration_milliseconds, tests, tests_omitted, input_set_id, judged_at)
 		SELECT $1, sha256(convert_to('row' || g, 'UTF8')), CASE WHEN g % 2 = 0 THEN 'clean' ELSE 'snapshot' END, 'green', gen_random_uuid(),
-		       'example.com/u', 1, gen_random_uuid(), 10, '[]', $2, clock_timestamp() - make_interval(secs => g)
+		       'example.com/u', 1, gen_random_uuid(), 10, '[]', 0, $2, clock_timestamp() - make_interval(secs => g)
 		FROM generate_series(1, 30000) AS g`, project, set.ID)
 	require.NoError(t, err)
 	_, err = store.pool.Exec(t.Context(), "ANALYZE unit_input_sets, unit_results")

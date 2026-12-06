@@ -324,6 +324,7 @@ type UnitResult struct {
 	AssignmentID         uuid.UUID
 	DurationMilliseconds int64
 	Tests                []byte
+	TestsOmitted         int64
 	InputSetID           uuid.UUID
 	JudgedAt             time.Time
 }

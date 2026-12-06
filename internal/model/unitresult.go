@@ -14,6 +14,9 @@ type UnitKey [32]byte
 // String is the key in hexadecimal.
 func (k UnitKey) String() string { return hex.EncodeToString(k[:]) }
 
+// IsZero says whether the key is the zero value: a key nobody computed.
+func (k UnitKey) IsZero() bool { return k == UnitKey{} }
+
 // Trust is a run's trust (B114): clean when its tree is on a protected branch's first-parent
 // chain, snapshot otherwise.
 type Trust string
@@ -62,21 +65,23 @@ type UnitTest struct {
 
 // UnitResult is a stored result of a unit (B122), one per project, full key and trust: its
 // outcome (green or red, never errored), the execution that judged it (its run, unit, attempt and
-// assignment, whose directory holds its log), its duration and tests, the input set its full key
-// was computed from and when it was judged, by the database's clock.
+// assignment, whose directory holds its log), its duration and tests (TestsOmitted the ones the
+// store left out of an over-long list, B123's optional detail), the input set its full key was
+// computed from and when it was judged, by the database's clock.
 type UnitResult struct {
-	Project    uuid.UUID
-	FullKey    UnitKey
-	Trust      Trust
-	Outcome    Verdict
-	Run        uuid.UUID
-	Unit       string
-	Attempt    int
-	Assignment uuid.UUID
-	Duration   time.Duration
-	Tests      []UnitTest
-	InputSet   uuid.UUID
-	JudgedAt   time.Time
+	Project      uuid.UUID
+	FullKey      UnitKey
+	Trust        Trust
+	Outcome      Verdict
+	Run          uuid.UUID
+	Unit         string
+	Attempt      int
+	Assignment   uuid.UUID
+	Duration     time.Duration
+	Tests        []UnitTest
+	TestsOmitted int
+	InputSet     uuid.UUID
+	JudgedAt     time.Time
 }
 
 // UnitExecution is what an execution of a unit offers the result store (B122): the result under
