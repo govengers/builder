@@ -308,6 +308,7 @@ func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice
 	require.NoError(t, err)
 	var mutex sync.Mutex
 	armed := false
+	var starting *pgx.Conn // the session that wrote the assignment's move, whose commit is held
 	held := make(chan *withholding, 1)
 	resumes := make(gate)
 	close(resumes)
@@ -316,9 +317,14 @@ func TestAnAssignmentWhoseCommitLandedButWhoseAnswerWasLostIsReadBackNotRunTwice
 		BeforeStatement: func(connection *pgx.Conn, statement string) {
 			mutex.Lock()
 			defer mutex.Unlock()
-			if statement == "commit" && armed {
+			switch {
+			case armed && strings.HasPrefix(statement, "-- name: MoveRun "):
+				// The run's first move after its sandbox's creation is the assignment's; any other
+				// session's commit (a fact's, a figure's) goes through untouched.
+				armed, starting = false, connection
+			case statement == "commit" && connection == starting:
 				// The assignment's commit goes out; its answer is held back from the client.
-				armed = false
+				starting = nil
 				socket := connection.PgConn().Conn().(*withholding) //nolint:forcetypeassert // the test's dialer made every connection
 				socket.hold()
 				held <- socket
