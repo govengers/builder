@@ -112,7 +112,10 @@ func newFetchingOrigins(t *testing.T, host *codeHost, project *model.Project, se
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); _ = origins.Run(ctx) }()
-	t.Cleanup(func() { cancel(); testapplication.Receive(t, done, testapplication.AwaitDeadline, "the origin service's end") })
+	t.Cleanup(func() {
+		cancel()
+		testapplication.Receive(t, done, testapplication.AwaitDeadline, "the origin service's end")
+	})
 	testapplication.Receive(t, leadership.leading, testapplication.AwaitDeadline, "leadership.leading")
 	return &fetchingOrigins{repositories: repositories, origins: origins, ended: ended}
 }
