@@ -214,14 +214,14 @@ func TestAnUpgradeOverAStagedDayAddsTheStageColumnsToItsTable(t *testing.T) {
 		require.Equal(t, 2, rows, moment)
 	}
 	readsTheStages("staged")
-	_, err = pool.Exec(ctx, "SELECT builder_run_facts_drain_day($1::date, 100)", day)
+	_, err = pool.Exec(ctx, "SELECT builder_facts_drain_day('run_facts', $1::date, 100)", day)
 	require.NoError(t, err)
 	var sealed bool
-	require.NoError(t, pool.QueryRow(ctx, "SELECT builder_run_facts_seal_day($1::date, 100)", day).Scan(&sealed))
+	require.NoError(t, pool.QueryRow(ctx, "SELECT builder_facts_seal_day('run_facts', $1::date, 100)", day).Scan(&sealed))
 	require.True(t, sealed)
-	_, err = pool.Exec(ctx, "SELECT builder_run_facts_validate_day($1::date)", day)
+	_, err = pool.Exec(ctx, "SELECT builder_facts_validate_day('run_facts', $1::date)", day)
 	require.NoError(t, err)
-	_, err = pool.Exec(ctx, "SELECT builder_run_facts_attach_day($1::date)", day)
+	_, err = pool.Exec(ctx, "SELECT builder_facts_attach_day('run_facts', $1::date)", day)
 	require.NoError(t, err)
 	readsTheStages("attached")
 }

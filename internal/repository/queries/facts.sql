@@ -37,32 +37,35 @@ WHERE runs.state = 'finished' AND runs.finished_at >= @since::timestamptz
 ORDER BY runs.finished_at, runs.id
 LIMIT @maximum;
 
--- name: RunFactDaysDue :many
-SELECT day::date FROM builder_run_facts_days_due(@days_ahead::integer, @first_day::date) AS day LIMIT 4000;
+-- The day partitions' maintenance (00012, 00038) of one fact table, its parent: run_facts, and
+-- the fact tables of B129 alike.
 
--- name: StageRunFactDay :exec
-SELECT builder_run_facts_stage_day(@day::date);
+-- name: FactDaysDue :many
+SELECT day::date FROM builder_facts_days_due(@parent::text, @days_ahead::integer, @first_day::date) AS day LIMIT 4000;
 
--- name: SealRunFactDay :one
-SELECT builder_run_facts_seal_day(@day::date, @seal_rows::integer)::boolean;
+-- name: StageFactDay :exec
+SELECT builder_facts_stage_day(@parent::text, @day::date);
 
--- name: ValidateRunFactDay :exec
-SELECT builder_run_facts_validate_day(@day::date);
+-- name: SealFactDay :one
+SELECT builder_facts_seal_day(@parent::text, @day::date, @seal_rows::integer)::boolean;
 
--- name: CountDefaultRunFactDay :one
-SELECT count(*)::integer FROM run_facts_default WHERE finished_on = @day::date;
+-- name: ValidateFactDay :exec
+SELECT builder_facts_validate_day(@parent::text, @day::date);
 
--- name: DrainRunFactDay :one
-SELECT builder_run_facts_drain_day(@day::date, @batch_size::integer)::integer;
+-- name: CountDefaultFactDay :one
+SELECT builder_facts_count_default(@parent::text, @day::date)::integer;
 
--- name: AttachRunFactDay :exec
-SELECT builder_run_facts_attach_day(@day::date);
+-- name: DrainFactDay :one
+SELECT builder_facts_drain_day(@parent::text, @day::date, @batch_size::integer)::integer;
 
--- name: ExpiredRunFactPartitions :many
-SELECT name::text FROM builder_run_facts_expired(@first_day::date, @maximum_drops::integer) AS name LIMIT 100;
+-- name: AttachFactDay :exec
+SELECT builder_facts_attach_day(@parent::text, @day::date);
 
--- name: DropRunFactPartition :exec
-SELECT builder_run_facts_drop(@partition::text);
+-- name: ExpiredFactPartitions :many
+SELECT name::text FROM builder_facts_expired(@parent::text, @first_day::date, @maximum_drops::integer) AS name LIMIT 100;
 
--- name: DeleteExpiredDefaultRunFacts :one
-SELECT builder_run_facts_delete_expired(@first_day::date, @batch_size::integer)::integer;
+-- name: DropFactPartition :exec
+SELECT builder_facts_drop(@parent::text, @partition::text);
+
+-- name: DeleteExpiredDefaultFacts :one
+SELECT builder_facts_delete_expired(@parent::text, @first_day::date, @batch_size::integer)::integer;

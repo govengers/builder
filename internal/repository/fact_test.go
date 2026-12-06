@@ -138,7 +138,7 @@ func TestAStalledUnlockOfTheFactMaintenanceEndsWithinItsBound(t *testing.T) { //
 
 	maintained := make(chan error, 1)
 	go func() {
-		_, err := facts.Maintain(t.Context(), repository.MaintenancePolicy{DaysAhead: 1, FirstDay: time.Now().UTC().AddDate(0, 0, -30), MaximumDrops: 1, BatchSize: 100})
+		_, err := facts.Maintain(t.Context(), repository.RunFacts, repository.MaintenancePolicy{DaysAhead: 1, FirstDay: time.Now().UTC().AddDate(0, 0, -30), MaximumDrops: 1, BatchSize: 100})
 		maintained <- err
 	}()
 	select {
