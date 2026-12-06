@@ -141,14 +141,8 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 		Limits:      e.limits, Started: started, PrepareBy: budget,
 	})
 	result.Stages.Fetch = &fetched
-	var stale map[string]string
-	if result.Stale && protocol.IsImageDigest(result.Digest) {
-		// B83: refused, the leader assigns it again with the digest read; an id stale cannot carry
-		// leaves the run errored "the image moved"
-		stale = map[string]string{assign.Image: result.Digest}
-	}
 	return runs.Execution{
-		Stale:   stale,
+		Stale:   staleOf(assign, result),
 		Outcome: protocol.Outcome{Verdict: string(result.Outcome.Verdict), ExitCode: result.Outcome.ExitCode, Summary: result.Outcome.Summary},
 		Digest:  result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(),
 		Release: func(ctx context.Context) (runs.Release, error) {
@@ -159,6 +153,16 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
 	}
+}
+
+// staleOf is the digests an executor's refusal read for the assignment's images (B83), nil when it
+// ran: the leader assigns it again with them. An id stale cannot carry leaves the run errored
+// "the image moved".
+func staleOf(assign protocol.Assign, result execute.Result) map[string]string {
+	if !result.Stale || !protocol.IsImageDigest(result.Digest) {
+		return nil
+	}
+	return map[string]string{assign.Image: result.Digest}
 }
 
 // manifestDigest is the digest the assignment's manifest binds its image to (B83), empty when it

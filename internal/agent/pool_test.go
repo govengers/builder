@@ -13,6 +13,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/model"
@@ -163,4 +164,14 @@ func TestTheManifestBindsTheRunsImage(t *testing.T) {
 	require.Equal(t, digestOf("a"), manifestDigest(protocol.Assign{Image: "example.com/a:1", Manifest: manifest}))
 	require.Empty(t, manifestDigest(protocol.Assign{Image: "example.com/b:1", Manifest: manifest}))
 	require.Empty(t, manifestDigest(protocol.Assign{Image: "example.com/a:1", Manifest: []protocol.ManifestImage{{Reference: "example.com/a:1"}}}))
+}
+
+// An executor's refusal becomes the execution's stale with the digest read, for the run's image;
+// a run that ran, or an id stale cannot carry, has none (B83).
+func TestAnExecutorsRefusalIsTheExecutionsStale(t *testing.T) {
+	t.Parallel()
+	assign := protocol.Assign{Image: "example.com/a:1", Manifest: []protocol.ManifestImage{{Reference: "example.com/a:1", Digest: digestOf("a")}}}
+	require.Equal(t, map[string]string{"example.com/a:1": digestOf("b")}, staleOf(assign, execute.Result{Stale: true, Digest: digestOf("b")}))
+	require.Nil(t, staleOf(assign, execute.Result{Digest: digestOf("a")}), "it ran")
+	require.Nil(t, staleOf(assign, execute.Result{Stale: true, Digest: "sha256:short"}), "an id stale cannot carry: errored")
 }
