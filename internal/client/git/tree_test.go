@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // G505: git names its objects by SHA-1
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/units"
 )
 
 // TestTheDifferenceCountsAsTheWalkDoes is B92's property: for random pairs of trees, the totals of
@@ -623,7 +625,7 @@ func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paral
 		cancel()
 		select {
 		case err := <-ended:
-			require.Error(t, err, name)
+			require.ErrorIs(t, err, context.Canceled, name)
 		case <-time.After(time.Minute):
 			require.FailNow(t, "the count did not end", name)
 		}
@@ -729,4 +731,131 @@ func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(asked), "info "+oversized)
 	require.NotContains(t, string(asked), "contents "+oversized, "git never inflates it")
+}
+
+// A read of the repository's objects whose caller cancels it while git answers ends with
+// context.Canceled beside the read that then fails on the killed git's pipe, wherever the cancel
+// cuts the answer: in an object's header, in a tree's entries, in a blob's content, in the
+// listing of a tree. The readers drop only their own kill of git, never a caller's cancel, and a
+// listing that fails on its own (a malformed record, a visitor's refusal) while its caller waits
+// does not end as a cancel.
+func TestACancelledReadEndsWithTheCancel(t *testing.T) {
+	t.Parallel()
+	scratch := t.TempDir()
+	answered, asked, never := filepath.Join(scratch, "answered"), filepath.Join(scratch, "asked"), filepath.Join(scratch, "never")
+	malformed, program := filepath.Join(scratch, "malformed"), filepath.Join(scratch, "git")
+	require.NoError(t, syscall.Mkfifo(never, 0o600))
+	// a cat-file or ls-tree that passes the first bytes of git's answer as the file answered says,
+	// each at once (head may hold them in its buffer), notes that, and then opens a pipe nobody
+	// writes: only the kill of its group ends it, or the cleanup's open of the pipe's other end;
+	// every other call is git's own; with the file malformed, an ls-tree answers a record over the
+	// bound and waits the same way
+	script := "#!/bin/sh\ncase \" $* \" in\n*\" ls-tree \"*)\n" +
+		"    [ -e " + malformed + " ] && { head -c 9000 /dev/zero | tr '\\0' x; read -r _ < " + never + "; exit; }\n    ;;\nesac\n" +
+		"case \" $* \" in\n*\" cat-file \"*|*\" ls-tree \"*)\n" +
+		"    git \"$@\" | { dd bs=1 count=\"$(cat " + answered + ")\" 2>/dev/null; : > " + asked + "; read -r _ < " + never + "; }\n    exit\n    ;;\nesac\nexec git \"$@\"\n"
+	writeExecutable(t, program, script)
+	t.Cleanup(func() { // a reader the kill missed (a failed check) ends with the test
+		for range 100 {
+			writer, err := os.OpenFile(never, os.O_WRONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // G304: the test's own pipe
+			if err != nil {
+				return // no reader left
+			}
+			_ = writer.Close()
+		}
+	})
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	path := repositories.Path(project)
+	blob, err := caller.runInput(strings.Repeat("x", 10_000), "-C", path, "hash-object", "-w", "--stdin")
+	require.NoError(t, err, blob)
+	blob = strings.TrimSpace(blob)
+	// 1 000 entries of one blob: the blobs' reader is asked one size, the trees' reader streams
+	// some 35 KB of entries
+	wide := rawTree(t, caller, path, func(add func(mode, name, id string)) {
+		for index := range 1_000 {
+			add("100644", fmt.Sprintf("%06d", index), blob)
+		}
+	})
+	other := rawTree(t, caller, path, func(add func(mode, name, id string)) { add("100644", "b", blob) })
+	unbounded := model.TreeBounds{MaximumFiles: 1 << 40, MaximumBytes: 1 << 40}
+
+	for _, read := range []struct {
+		name     string
+		answered int // the bytes of git's answer that come through before it waits
+		read     func(ctx context.Context) error
+	}{
+		{"a walk in a header", 1, func(ctx context.Context) error {
+			_, err := repositories.Walk(ctx, project, wide, unbounded)
+			return err
+		}},
+		{"a walk in a tree's entries", 4_000, func(ctx context.Context) error {
+			_, err := repositories.Walk(ctx, project, wide, unbounded)
+			return err
+		}},
+		{"a difference in a header", 1, func(ctx context.Context) error {
+			_, err := repositories.Difference(ctx, project, other, wide, unbounded)
+			return err
+		}},
+		{"the blobs in a blob's content", 2_000, func(ctx context.Context) error {
+			return repositories.Tree(project, wide).Blobs(ctx, []string{blob}, 100, func(string, []byte, bool) error { return nil })
+		}},
+		{"the listing in a record", 1_000, func(ctx context.Context) error {
+			return repositories.Tree(project, wide).Entries(ctx, func(units.Entry) error { return nil })
+		}},
+	} {
+		require.NoError(t, os.WriteFile(answered, []byte(strconv.Itoa(read.answered)), 0o600), read.name)
+		require.NoError(t, os.RemoveAll(asked), read.name) // the file of the read before
+		ctx, cancel := context.WithCancel(t.Context())
+		ended := make(chan error, 1)
+		go func() { ended <- read.read(ctx) }()
+		require.Eventually(t, func() bool {
+			_, err := os.Stat(asked)
+			return err == nil
+		}, time.Minute, 5*time.Millisecond, "%s waits for git", read.name)
+		cancel()
+
+		select {
+		case err := <-ended:
+			require.ErrorIs(t, err, context.Canceled, read.name)
+			require.ErrorContains(t, err, "EOF", "%s keeps the read's failure", read.name)
+		case <-time.After(time.Minute):
+			require.FailNow(t, "the read did not end", read.name)
+		}
+	}
+
+	// a record over the bound while the caller still waits: the listing's own kill of git after
+	// the failed read is no cancel of the caller's
+	require.NoError(t, os.WriteFile(malformed, nil, 0o600))
+	ended := make(chan error, 1)
+	go func() {
+		ended <- repositories.Tree(project, wide).Entries(t.Context(), func(units.Entry) error { return nil })
+	}()
+	select {
+	case err := <-ended:
+		require.ErrorContains(t, err, "a record over")
+		require.NotErrorIs(t, err, context.Canceled, "the listing's own kill")
+	case <-time.After(time.Minute):
+		require.FailNow(t, "the malformed listing did not end")
+	}
+
+	// a visitor that refuses an entry while the caller still waits: its error comes back, the
+	// listing's own kill of git is no cancel of the caller's
+	require.NoError(t, os.Remove(malformed))
+	require.NoError(t, os.WriteFile(answered, []byte("1000"), 0o600)) // a few records, then git waits
+	refused := errors.New("the visitor refuses the entry")
+	go func() {
+		ended <- repositories.Tree(project, wide).Entries(t.Context(), func(units.Entry) error { return refused })
+	}()
+	select {
+	case err := <-ended:
+		require.ErrorIs(t, err, refused)
+		require.NotErrorIs(t, err, context.Canceled, "the listing's own kill")
+	case <-time.After(time.Minute):
+		require.FailNow(t, "the refused listing did not end")
+	}
 }
