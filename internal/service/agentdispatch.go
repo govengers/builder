@@ -54,9 +54,10 @@ type AgentDispatch struct {
 	drained  chan struct{}
 	// ended are the runs among writing that the record ended meanwhile: their assign is never sent.
 	ended map[uuid.UUID]bool
-	// connecting counts the welcomes being prepared; endedMeanwhile are the runs the record ended
-	// while one was, which no welcome delivers.
-	connecting     int
+	// reading counts the reads of the record the dispatch takes up later (a welcome being prepared,
+	// a resume); endedMeanwhile are the runs and the builds' and units' assignments that ended while
+	// one was, which none of them takes back.
+	reading        int
 	endedMeanwhile map[uuid.UUID]bool
 	// verdicts are the agents' verdicts not written yet, by run and agent (agentverdict.go).
 	verdicts map[verdictKey]*pendingVerdict
@@ -92,6 +93,9 @@ type AgentDispatch struct {
 	decider        AssignmentDecider
 	// recordSandbox writes the sandbox an assignment's released names (RunService.RecordSandbox).
 	recordSandbox func(ctx context.Context, assignment, agent uuid.UUID, fence int64, sandbox string) (bool, error)
+	// releases are the agents' released frames whose sandbox is not written yet, written in order by
+	// one worker per leading period (recordReleases); a released beyond its bound is dropped.
+	releases chan agentReleased
 	// graces are the armed graces by agent, backstops the armed backstops by run (B85,
 	// agentdeadline.go); afterFunc arms them and the settlements' retry.
 	// revoking are the agents whose revocation a check found before Run: their runs end once
@@ -164,11 +168,12 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), verdictBackoff: retryBackoff,
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, units: map[uuid.UUID]model.Assignment{},
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
-		ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, forgetting: map[uuid.UUID]*forgottenHello{},
+		releases: make(chan agentReleased, releasesQueued),
+		ended:    map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]dispatched{}, readRun: options.RunService.ByID,
 		runningOf: options.RunService.RunningOfAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
 		finishUnit: options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
-		heldUnits: options.RunService.HeldAssignments, heldUnitsOf: options.RunService.HeldAssignmentsOfAgent, decider: options.Decider,
+		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, decider: options.Decider,
 		readAssignment: options.RunService.AssignmentByID,
 		endedSince:     options.RunService.EndedOnAgentsSince,
 		reconciled:     options.AgentHub.Reconciled,
@@ -208,9 +213,7 @@ func (d *AgentDispatch) Withdraw(run uuid.UUID, state model.RunState) {
 	if _, written := d.writing[run]; written {
 		d.ended[run] = true
 	}
-	if d.connecting > 0 {
-		d.endedMeanwhile[run] = true
-	}
+	d.markEndedMeanwhile(run)
 	d.dropVerdicts(run)
 	d.disarmBackstop(run)
 	if pending, settling := d.settling[run]; settling && !found(d.running, run) {
@@ -233,15 +236,18 @@ func (d *AgentDispatch) Withdraw(run uuid.UUID, state model.RunState) {
 // Held implements Agents: nothing of an earlier execution holds a run back on the server.
 func (*AgentDispatch) Held(uuid.UUID) bool { return false }
 
-// Executing implements Agents: the runs the agents own.
+// Executing implements Agents: the runs the agents own, a build's or unit's by its run, once.
 func (d *AgentDispatch) Executing() []uuid.UUID {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	runs := make([]uuid.UUID, 0, len(d.running))
-	for run := range d.running {
-		runs = append(runs, run)
+	runs := make(map[uuid.UUID]bool, len(d.running))
+	for id := range d.running {
+		if unit, found := d.units[id]; found {
+			id = unit.Run
+		}
+		runs[id] = true
 	}
-	return runs
+	return slices.Collect(maps.Keys(runs))
 }
 
 // Unreadable implements Agents: the dispatch reads no run to execute it.
@@ -355,6 +361,7 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 // its write is still in flight, which delivers it itself; the verdicts not written yet are tried
 // at once.
 func (d *AgentDispatch) Resumed(ctx context.Context) []error {
+	defer d.beginRead()()
 	running, err := d.runningWithAssignments(ctx)
 	if err != nil {
 		return []error{err}
@@ -363,6 +370,7 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	if err != nil {
 		return []error{err}
 	}
+	units = d.withoutEndedMeanwhile(units)
 	type delivery struct {
 		agent *dispatchedAgent
 		run   model.Run
@@ -478,6 +486,7 @@ func (d *AgentDispatch) Run(ctx context.Context) error {
 	for _, key := range revoked { // revocations a check found before the dispatch served (B82)
 		go d.giveUpAll(ctx, runEnd{agent: key, summary: model.SummaryAgentRevoked})
 	}
+	go d.recordReleases(ctx)
 	d.assign()
 	<-ctx.Done()
 	return nil

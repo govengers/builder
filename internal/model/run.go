@@ -306,6 +306,8 @@ const (
 	SummaryAgentRestarted    = "the agent restarted"
 	SummaryAgentRevoked      = "the agent's key was revoked"
 	SummaryAgentDidNotReport = "the agent did not report"
+	// SummaryRunEnded is a build's or unit's assignment still held when its run had ended (W11).
+	SummaryRunEnded = "its run ended"
 )
 
 // SummaryMaintenance is the summary of a run whose waiting deadline a collection's window moved

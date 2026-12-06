@@ -46,20 +46,39 @@ func (d *AgentDispatch) unitAssignment(id uuid.UUID) (model.Assignment, bool) {
 // its run's bound; running are the record's running runs, which give the bounds. The caller holds
 // the mutex.
 func (d *AgentDispatch) takeUnitAssignments(held []model.Assignment, running []model.Run) {
-	runs := make(map[uuid.UUID]model.Run, len(running))
-	for _, run := range running {
-		runs[run.ID] = run
-	}
+	runs := runsByID(running)
 	for _, assignment := range held {
-		d.units[assignment.ID] = assignment
-		d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence}
-		if run, found := runs[assignment.Run]; found {
-			d.armUnitBackstop(assignment, run)
-		}
+		d.takeUnit(assignment, runs)
 		if _, connected := d.agents[assignment.Agent]; !connected {
 			d.armGrace(assignment.Agent)
 		}
 	}
+}
+
+// takeUnit makes a held build's or unit's assignment the dispatch's: its owner, its track (its
+// delivery so far, and its accepted's sandbox to come, B99) and its backstop, from its run's bound
+// (runs are the running runs by id). One whose run is not running any more is given up at once:
+// nothing else would end it. The caller holds the mutex.
+func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID]model.Run) {
+	d.units[assignment.ID] = assignment
+	d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence}
+	if _, tracked := d.tracks[assignment.ID]; !tracked {
+		d.tracks[assignment.ID] = &runTrack{delivered: assignment.Delivered, sandbox: assignment.SandboxKind}
+	}
+	if run, found := runs[assignment.Run]; found {
+		d.armUnitBackstop(assignment, run)
+	} else {
+		d.armEndIn(assignment.ID, assignment.Agent, assignment.Fence, 0, model.SummaryRunEnded)
+	}
+}
+
+// runsByID indexes runs by their id.
+func runsByID(runs []model.Run) map[uuid.UUID]model.Run {
+	byID := make(map[uuid.UUID]model.Run, len(runs))
+	for _, run := range runs {
+		byID[run.ID] = run
+	}
+	return byID
 }
 
 // armUnitBackstop arms a build's or unit's backstop (B85): its assignment plus 15 minutes, its
@@ -76,6 +95,7 @@ func (d *AgentDispatch) armUnitBackstop(assignment model.Assignment, run model.R
 func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
 	d.mutex.Lock()
 	if held, found := d.running[id]; found && held.agent == key && held.fence == fence {
+		d.markEndedMeanwhile(id) // a welcome or a resume that read it held does not take it back
 		delete(d.units, id)
 		d.dropVerdicts(id)
 		d.disarmBackstop(id)
