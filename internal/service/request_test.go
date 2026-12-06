@@ -43,11 +43,17 @@ type heldCommits struct {
 
 func newHeldCommits(t *testing.T) *heldCommits {
 	t.Helper()
+	return newHeldCommitsWith(t, testapplication.ExecutionOptions{Idle: true})
+}
+
+// newHeldCommitsWith is newHeldCommits with an execution of its own.
+func newHeldCommitsWith(t *testing.T, execution testapplication.ExecutionOptions) *heldCommits {
+	t.Helper()
 	url := postgres.Database(t)
 	held := &heldCommits{observer: connect(t, url), resumes: make(gate), held: make(chan *withholding, 1)}
 	held.application = testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, Wait: held.resumes.wait, WrapDial: withholdingConnections,
-		Execution: testapplication.ExecutionOptions{Idle: true},
+		Execution: execution,
 		BeforeStatement: func(connection *pgx.Conn, statement string) {
 			held.mutex.Lock()
 			defer held.mutex.Unlock()

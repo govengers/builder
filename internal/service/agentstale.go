@@ -65,13 +65,19 @@ func (d *AgentDispatch) imageMoved(ctx context.Context, key uuid.UUID, generatio
 }
 
 // writeImageMoved is the stale's guarded write, tried again with backoff while the agent's
-// connection is current; a stale the record moved past is model.ErrConflict.
+// connection is current; a stale the record moved past is model.ErrConflict. A write whose commit
+// landed but whose answer was lost shows as a conflict on the next try: the record then holds the
+// run at the next fence with the digest the stale read, which is answered as written, so its assign
+// still goes (as assignedBefore does for an assignment).
 func (d *AgentDispatch) writeImageMoved(ctx context.Context, key uuid.UUID, generation int64, stale protocol.Stale) (*model.Run, error) {
 	for attempt := 1; ; attempt++ {
 		if !d.hub.Current(key, generation) {
 			return nil, errAgentGone // the agent sends its stale again once a connection delivers
 		}
 		moved, err := d.writeImageMovedOnce(ctx, key, stale)
+		if errors.Is(err, model.ErrConflict) && attempt > 1 {
+			moved, err = d.movedBefore(ctx, key, stale)
+		}
 		if err == nil || errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrInvalid) {
 			return moved, err
 		}
@@ -83,6 +89,22 @@ func (d *AgentDispatch) writeImageMoved(ctx context.Context, key uuid.UUID, gene
 		case <-timer.C:
 		}
 	}
+}
+
+// movedBefore answers the run if the record holds it on the agent at the fence after the stale's,
+// with the digest the stale read: an earlier attempt's write committed. model.ErrConflict otherwise.
+func (d *AgentDispatch) movedBefore(ctx context.Context, key uuid.UUID, stale protocol.Stale) (*model.Run, error) {
+	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+	defer cancel()
+	run, err := d.runs.ByID(reading, stale.Assignment)
+	switch {
+	case err != nil:
+		return nil, err
+	case run.State == model.RunStateRunning && run.Assignment != nil && run.Assignment.IsOf(key, stale.Fence+1) &&
+		run.ImageDigest != "" && run.ImageDigest == stale.Digests[run.Image]:
+		return run, nil
+	}
+	return nil, model.ErrConflict
 }
 
 // writeImageMovedOnce is one attempt of the stale's write, fenced and bounded.

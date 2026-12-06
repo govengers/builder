@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -246,6 +247,39 @@ func TestAnExecutionPolicyFingerprintChangesWithEveryValue(t *testing.T) {
 		change(&changed)
 		require.NotEqual(t, base.Fingerprint(), changed.Fingerprint(), "change %d", index)
 	}
+}
+
+// A command recipe's policy has no Go environment and keeps its fingerprint byte for byte from
+// before units (its stored greens still answer, B74); a unit run's fingerprint holds the whole Go
+// environment, each of its values (B120, B130).
+func TestAUnitRunsFingerprintHoldsItsGoEnvironment(t *testing.T) {
+	t.Parallel()
+	command := model.ExecutionPolicy{Sandbox: []string{"--memory", "1"}, WorkspaceBytes: 1, WorkspaceFiles: 1, LogHead: 1, LogTail: 1, Caches: model.SandboxCaches}
+	require.Equal(t, "sha256:3b5a108d213543599a9c3c56cbe04eaa47733f589bad46760898d26dfd3e3ca2", command.Fingerprint(), "the fingerprint before units")
+
+	units := command
+	units.Go = &model.GoEnvironment{GoArch: "amd64", GoAMD64: "v1"}
+	require.NotEqual(t, command.Fingerprint(), units.Fingerprint())
+	require.Equal(t, []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off", "GOEXPERIMENT=", "GOARCH=amd64", "GOAMD64=v1"}, units.Go.Variables(),
+		"CGO_ENABLED unset: the toolchain decides per image")
+	encoded, err := json.Marshal(units)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"go":["GOENV=off","GOTOOLCHAIN=local","GOFLAGS=","GOWORK=off","GOEXPERIMENT=","GOARCH=amd64","GOAMD64=v1"]`,
+		"the fingerprint's encoding holds the frozen settings, so changing them changes every unit run's fingerprint")
+	for name, environment := range map[string]model.GoEnvironment{
+		"architecture": {GoArch: "arm64", GoARM64: "v8.0"},
+		"level":        {GoArch: "amd64", GoAMD64: "v3"},
+		"cgo":          {GoArch: "amd64", GoAMD64: "v1", CGOEnabled: "0"},
+	} {
+		changed := command
+		changed.Go = &environment
+		require.NotEqual(t, units.Fingerprint(), changed.Fingerprint(), name)
+	}
+	arm := command
+	arm.Go = &model.GoEnvironment{GoArch: "arm64", GoARM64: "v8.0"}
+	higher := command
+	higher.Go = &model.GoEnvironment{GoArch: "arm64", GoARM64: "v9.0"}
+	require.NotEqual(t, arm.Fingerprint(), higher.Fingerprint(), "the arm64 level alone")
 }
 
 func TestAQueuedRunIsAnsweredByAnExecutedGreenRun(t *testing.T) {
