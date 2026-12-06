@@ -258,7 +258,7 @@ func TestAnAssignmentInFlightAcrossAPauseHasEndedBeforeTheResumedLeaderReconcile
 	// The leader loses its lock session while the assignment's commit is in flight.
 	terminateLockSession(t, observer, application.Leader)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
-	resumes <- struct{}{}
+	testapplication.Send(t, resumes, struct{}{}, time.Minute, "resumes")
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 
 	// Resumed, hence reconciled: the in-flight statement's session is gone, and the record shows
@@ -590,7 +590,7 @@ func TestAWaitingRunWhosePushLandedIsQueuedByTheResume(t *testing.T) {
 
 	terminateLockSession(t, observer, application.Leader)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
-	resumes <- struct{}{}
+	testapplication.Send(t, resumes, struct{}{}, time.Minute, "resumes")
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, requested.ID).Verdict, "the resume queued the run, then it ran")
 	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "leadership.reconcile", "reconcile.first": "false"})
@@ -664,7 +664,7 @@ func TestAClientPushThatMeetsAPauseWaitsForTheResume(t *testing.T) {
 	var state string
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT state FROM runs WHERE id = $1", requested.ID).Scan(&state))
 	require.Equal(t, string(model.RunStateWaiting), state, "a paused server writes nothing (B81)")
-	resumes <- struct{}{}
+	testapplication.Send(t, resumes, struct{}{}, time.Minute, "resumes")
 	require.NoError(t, testapplication.Receive(t, pushed, time.Minute, "the push's answer"), "the push waited for the resume")
 	queued, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
@@ -705,7 +705,7 @@ func TestAQueueWhoseCommitHasNoAnswerPausesTheServer(t *testing.T) {
 	require.Equal(t, leadership.StatePaused, leaderState(application.Leader), "paused before the queue's error returned")
 	application.Events.AwaitFields(t, map[string]string{"name": "leadership.lost", "leadership.cause": "unsettled"})
 
-	resumes <- struct{}{}
+	testapplication.Send(t, resumes, struct{}{}, time.Minute, "resumes")
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 	var state string
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT state FROM runs WHERE id = $1", run.ID).Scan(&state))
@@ -739,7 +739,7 @@ func TestAMutationWhoseCommitRunsIntoItsBoundPausesTheServer(t *testing.T) {
 	require.Equal(t, leadership.StatePaused, leaderState(application.Leader), "paused before the mutation's error returned")
 	application.Events.AwaitFields(t, map[string]string{"name": "leadership.lost", "leadership.cause": "unsettled"})
 
-	resumes <- struct{}{}
+	testapplication.Send(t, resumes, struct{}{}, time.Minute, "resumes")
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 	var projects int
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM projects").Scan(&projects))
@@ -895,7 +895,7 @@ func TestTheEndOfALogWhoseVerdictCommittedBeforeAPauseWaitsForTheResume(t *testi
 		assert.NoError(t, err)
 		ended <- current
 	}()
-	resumes <- struct{}{}
+	testapplication.Send(t, resumes, struct{}{}, time.Minute, "resumes")
 	require.Equal(t, model.VerdictGreen, testapplication.Receive(t, ended, time.Minute, "the reader's end after the resume").Verdict, "and gets the verdict once the server leads again")
 }
 
@@ -1040,7 +1040,7 @@ func TestAPausedLeaderKeepsItsAgentsAndRefusesANewDialWith4503(t *testing.T) {
 		"the leadership is checked first, before the key and the version")
 	require.True(t, application.Agents.Current(keyID, welcome.Generation), "the connection stays through the pause")
 
-	resumes <- struct{}{}
+	testapplication.Send(t, resumes, struct{}{}, time.Minute, "resumes")
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	require.Equal(t, welcome.Generation+1, again.Hello(testapplication.NewHello()).Generation, "admitted again once the server leads")
@@ -1069,7 +1069,7 @@ func TestAnAgentThatLeftDuringAPauseIsMarkedDisconnectedAtTheResume(t *testing.T
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT disconnected_at FROM agents WHERE key_id = $1", keyID).Scan(&disconnected))
 	require.Nil(t, disconnected, "the paused server wrote nothing")
 
-	resumes <- struct{}{}
+	testapplication.Send(t, resumes, struct{}{}, time.Minute, "resumes")
 	awaitLeaderState(t, application.Leader, leadership.StateLeading)
 	application.Events.AwaitFields(t, map[string]string{"name": "agent.reconcile", "outcome": "success", "agents.marked_disconnected": "1"})
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT disconnected_at FROM agents WHERE key_id = $1", keyID).Scan(&disconnected))

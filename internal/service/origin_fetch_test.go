@@ -105,9 +105,9 @@ func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); _ = origins.Run(ctx) }()
 	defer func() { cancel(); <-done }()
-	<-leadership.leading
+	testapplication.Receive(t, leadership.leading, testapplication.AwaitDeadline, "leadership.leading")
 	origins.Request(project.ID)
-	first := <-ended
+	first := testapplication.Receive(t, ended, testapplication.AwaitDeadline, "ended")
 
 	require.True(t, first.Succeeded(), "%+v", first)
 	require.Equal(t, service.OutcomePublished, first.Steps[service.MirrorStepProtected].Outcome)
@@ -119,7 +119,7 @@ func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
 	next := host.commit("README", "second\n")
 	host.git("branch", "-D", "feature")
 	origins.Request(project.ID)
-	second := <-ended
+	second := testapplication.Receive(t, ended, testapplication.AwaitDeadline, "ended")
 
 	require.True(t, second.Succeeded(), "%+v", second)
 	require.Equal(t, []string{"main"}, second.Steps[service.MirrorStepProtected].Published.Moved)
