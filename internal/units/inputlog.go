@@ -24,13 +24,19 @@ var (
 	// ErrInputLogMalformed is an input log the testing framework did not write as a whole: no
 	// header, an unknown operation, an empty line, a line without its name or without its end.
 	ErrInputLogMalformed = errors.New("not cached: its input log is malformed")
+	// ErrInputUnplaced is a read the log cannot place: an absolute path whose ".." climbs over a
+	// directory outside the tree the log did not reach physically (it may be a link of the image),
+	// or a path through /proc's or /dev's links to a process's directories and files, which may
+	// lead into the tree by a way the log never names (B121).
+	ErrInputUnplaced = errors.New("not cached: it read a path its input log cannot place")
 )
 
 // inputLogHeader opens every input log testing.M.Run writes (testing/internal/testdeps).
 const inputLogHeader = "# test log\n"
 
-// fixtureCoordinates are the variables that carry a fixture's coordinates (B93): they differ per
-// sandbox, and the fixture key of the static key covers them, so they are left out by name (B121).
+// fixtureCoordinates are the variables that carry a fixture's coordinates (B93): each holds the
+// fixture key's k and nothing else that varies, so the static key's fixture key covers them and
+// they are left out by name (B121).
 var fixtureCoordinates = []string{
 	"BUILDER_POSTGRES_URL", "BUILDER_POSTGRES_TEMPLATE", "BUILDER_REDIS_URL",
 	"BUILDER_S3_ENDPOINT", "BUILDER_S3_ACCESS_KEY", "BUILDER_S3_SECRET_KEY", "BUILDER_S3_BUCKETS",
@@ -122,10 +128,11 @@ func (r *inputReading) line(ctx context.Context, line string) error {
 		r.environment[name] = true
 		return nil
 	case "open", "stat":
-		if treePath, inside := r.treePath(name); inside {
+		treePath, inside, err := r.treePath(name)
+		if inside {
 			r.read(treePath)
 		}
-		return nil
+		return err
 	case "chdir":
 		if name[0] != '/' { // Go logs the directory a chdir reached, always absolute
 			return fmt.Errorf("%w: %q", ErrInputLogMalformed, line)
@@ -139,35 +146,66 @@ func (r *inputReading) line(ctx context.Context, line string) error {
 // treePath answers a logged path as a tree path; false when it lies outside the tree. A relative
 // path is read behind the working directory; one behind a directory outside the tree, and an
 // absolute one, through outside, so a path that climbs back into /workspace is a tree path again.
-func (r *inputReading) treePath(logged string) (string, bool) {
+func (r *inputReading) treePath(logged string) (string, bool, error) {
+	var absolute string
 	switch {
 	case logged[0] == '/':
-		return TreePath(outside("/", logged), "")
+		absolute = "/"
 	case r.inTree:
-		return TreePath(logged, r.working)
+		treePath, inside := TreePath(logged, r.working)
+		return treePath, inside, nil
 	default:
-		return TreePath(outside(r.working, logged), "")
+		absolute = r.working
 	}
+	placed, err := outside(absolute, logged)
+	if err != nil {
+		return "", false, fmt.Errorf("%w: %q", err, logged)
+	}
+	treePath, inside := TreePath(placed, "")
+	return treePath, inside, nil
 }
 
-// outside answers logged behind the directory base as an absolute path: each ".." outside the tree
-// climbs one directory, as the file system does below a directory Go logs physically, until the
-// path enters /workspace; from there on every component stays as logged, for the resolver.
-func outside(base, logged string) string {
+// outside answers logged behind the directory base, an absolute path the log reached physically,
+// as an absolute path: a ".." climbs one directory of base, which holds no link, until the path
+// enters /workspace, from where every component stays as logged, for the resolver. A ".." over a
+// component of logged itself outside the tree, or a path through a process's directories in /proc
+// or /dev/fd, is ErrInputUnplaced: either may be a link of the image, which the log cannot follow.
+func outside(base, logged string) (string, error) {
 	components := splitPath(base)
+	physical := len(components)
 	for _, component := range splitPath(logged) {
 		switch {
 		case len(components) > 0 && components[0] == strings.TrimPrefix(workspace, "/"):
 			components = append(components, component)
 		case component == "..":
+			if len(components) > physical {
+				return "", ErrInputUnplaced
+			}
 			if len(components) > 0 {
 				components = components[:len(components)-1]
+				physical--
 			}
 		default:
 			components = append(components, component)
 		}
 	}
-	return "/" + strings.Join(components, "/")
+	if throughProcess(components) {
+		return "", ErrInputUnplaced
+	}
+	return "/" + strings.Join(components, "/"), nil
+}
+
+// throughProcess says whether a path goes through a process's links to its directories and files:
+// /proc/<self, thread-self or a pid>/<cwd, root or fd> and /dev/fd.
+func throughProcess(components []string) bool {
+	if len(components) >= 2 && components[0] == "dev" && components[1] == "fd" {
+		return true
+	}
+	if len(components) < 3 || components[0] != "proc" || !slices.Contains([]string{"cwd", "root", "fd"}, components[2]) {
+		return false
+	}
+	process := components[1]
+	return process == "self" || process == "thread-self" || strings.Trim(process, "0123456789") == ""
 }
 
 // read adds a read of the tree to the set unless the closure keys it already.
@@ -184,10 +222,14 @@ func (r *inputReading) read(treePath string) {
 // that leads to the reached directory or to one above it is read too (B121), which keys more
 // than the test may have crossed, never less.
 func (r *inputReading) chdir(ctx context.Context, logged string) error {
-	treePath, inside := r.treePath(logged)
+	treePath, inside, err := r.treePath(logged)
+	if err != nil {
+		return err
+	}
 	if !inside {
-		r.working, r.inTree = outside("/", logged), false
-		return nil
+		r.working, err = outside("/", logged)
+		r.inTree = false
+		return err
 	}
 	r.read(treePath)
 	resolved, found, err := r.layout.ResolveDirectory(ctx, treePath)

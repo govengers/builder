@@ -107,16 +107,41 @@ func TestALinkAChdirCrossedChangesTheKey(t *testing.T) {
 	require.NotEqual(t, key("docs"), key("docs2"))
 }
 
-// A relative read behind a working directory outside the tree, or an absolute path through one,
-// that climbs back into /workspace is a read of the tree.
+// A relative read behind a working directory outside the tree that climbs back into /workspace
+// over the directories Go logged is a read of the tree, and so is one after a chdir back into it.
 func TestAReadClimbsBackIntoTheTree(t *testing.T) {
 	t.Parallel()
 	layout := read(t, module())
 
-	got, err := readLog(t, layout, inputLog("chdir /tmp/scratch", "open ../../workspace/docs/readme.md", "open ../elsewhere", "stat /tmp/../workspace/missing"))
+	got, err := readLog(t, layout, inputLog(
+		"chdir /tmp/scratch", "open ../../workspace/docs/readme.md", "open ../elsewhere", "stat /proc/cpuinfo",
+		"chdir /workspace/b", "open ../missing",
+	))
 
 	require.NoError(t, err)
-	require.Equal(t, []string{"docs/readme.md", "missing"}, got.Paths)
+	require.Equal(t, []string{"b", "b/../missing", "docs/readme.md"}, got.Paths)
+}
+
+// A read the log cannot place leaves its unit uncached: a ".." outside the tree over a directory
+// the log did not reach (it may be a link of the image), or a path through a process's links.
+func TestAReadTheLogCannotPlaceLeavesTheUnitUncached(t *testing.T) {
+	t.Parallel()
+	layout := read(t, module())
+	for _, log := range []string{
+		inputLog("open /tmp/../workspace/docs/readme.md"),
+		inputLog("chdir /tmp/scratch", "open sub/../../../workspace/docs/readme.md"),
+		inputLog("chdir /tmp/../workspace"),
+		inputLog("stat /proc/self/cwd/../docs/readme.md"),
+		inputLog("open /proc/thread-self/root/workspace/docs/readme.md"),
+		inputLog("open /proc/42/fd/3"),
+		inputLog("chdir /tmp", "open ../dev/fd/3"),
+	} {
+		_, err := readLog(t, layout, log)
+		require.ErrorIs(t, err, units.ErrInputUnplaced, log)
+	}
+	got, err := readLog(t, layout, inputLog("open /proc/self/status", "open /proc/42/cmdline", "open /workspace/../workspace/docs"))
+	require.NoError(t, err, "a process's other files, and a climb at the mount point")
+	require.Equal(t, []string{"../workspace/docs"}, got.Paths, "the resolver climbs at the mount point")
 }
 
 // A log the framework did not write as a whole, or one over the bound, leaves its unit uncached
@@ -254,7 +279,8 @@ func FuzzReadInputLog(f *testing.F) {
 	f.Fuzz(func(t *testing.T, log string) {
 		got, err := layout.ReadInputLog(t.Context(), strings.NewReader(log), closure.Directories, "a")
 		if err != nil {
-			require.True(t, errors.Is(err, units.ErrInputLogMalformed) || errors.Is(err, units.ErrInputsOverBound) || errors.Is(err, units.ErrTooManyLinks), "%v", err)
+			require.True(t, errors.Is(err, units.ErrInputLogMalformed) || errors.Is(err, units.ErrInputsOverBound) ||
+				errors.Is(err, units.ErrTooManyLinks) || errors.Is(err, units.ErrInputUnplaced), "%v", err)
 			return
 		}
 		require.True(t, slices.IsSorted(got.Paths) && slices.IsSorted(got.Environment))

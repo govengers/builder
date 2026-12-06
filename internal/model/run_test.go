@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -261,6 +262,10 @@ func TestAUnitRunsFingerprintHoldsItsGoEnvironment(t *testing.T) {
 	require.NotEqual(t, command.Fingerprint(), units.Fingerprint())
 	require.Equal(t, []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off", "GOEXPERIMENT=", "GOARCH=amd64", "GOAMD64=v1"}, units.Go.Variables(),
 		"CGO_ENABLED unset: the toolchain decides per image")
+	encoded, err := json.Marshal(units)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"go":["GOENV=off","GOTOOLCHAIN=local","GOFLAGS=","GOWORK=off","GOEXPERIMENT=","GOARCH=amd64","GOAMD64=v1"]`,
+		"the fingerprint's encoding holds the frozen settings, so changing them changes every unit run's fingerprint")
 	for name, environment := range map[string]model.GoEnvironment{
 		"architecture": {GoArch: "arm64", GoARM64: "v8.0"},
 		"level":        {GoArch: "amd64", GoAMD64: "v3"},
