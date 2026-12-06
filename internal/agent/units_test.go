@@ -66,6 +66,12 @@ type unitAgent struct {
 
 func newUnitAgent(t *testing.T) unitAgent {
 	t.Helper()
+	return newUnitAgentWith(t, 0)
+}
+
+// newUnitAgentWith is newUnitAgent with a build's outputs bound of outputsBytes (the default for 0).
+func newUnitAgentWith(t *testing.T, outputsBytes int64) unitAgent {
+	t.Helper()
 	data := t.TempDir()
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
 	require.NoError(t, err)
@@ -85,6 +91,7 @@ func newUnitAgent(t *testing.T) unitAgent {
 	return unitAgent{
 		executions: agent.ExecutionsOf(agent.ExecutionsOptions{
 			Executor: executor, Runtime: runtimeNever{}, Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
+			BuildOutputsBytes: outputsBytes,
 		}),
 		data: data, build: build, binarySHA: hex.EncodeToString(sum[:]),
 	}
@@ -114,7 +121,9 @@ func TestAUnitsJobIsItsBuildsBinary(t *testing.T) {
 	}, job.Command)
 	require.Equal(t, "internal/x", job.Directory)
 	require.Equal(t, 90*time.Second+30*time.Second, job.Timeout)
-	require.Equal(t, []execute.Input{{Name: "0.test", Path: filepath.Join(unitAgent.data, "agent", "runs", unitAgent.build.String(), "bin", "0.test")}}, job.Inputs)
+	require.Equal(t, []execute.Input{{
+		Name: "0.test", Path: filepath.Join(unitAgent.data, "agent", "runs", unitAgent.build.String(), "bin", "0.test"), SHA256: unitAgent.binarySHA,
+	}}, job.Inputs)
 	require.Equal(t, append([]string{"BUILDER_RUN_ID=" + assign.Run.String(), "BUILDER_ASSIGNMENT_ID=" + assign.Assignment.String()},
 		model.GoEnvironment{GoArch: "amd64", GoAMD64: "v1"}.JobVariables()...), job.Environment)
 
@@ -123,8 +132,9 @@ func TestAUnitsJobIsItsBuildsBinary(t *testing.T) {
 	require.Empty(t, root.Directory, "the root package runs in /workspace")
 }
 
-// A unit or a build that names another GOARCH than the agent's, or a unit whose binary is not the
-// one its build's agent hashed, ends errored before anything runs (B120, B123).
+// A unit or a build that names another GOARCH than the agent's, or a unit whose binary the agent
+// does not keep, ends errored before anything runs; the binary's hash is checked once placed
+// (B120, B123).
 func TestAUnitRunsJobIsRefusedWhenItIsNotWhatWasKeyed(t *testing.T) {
 	t.Parallel()
 	unitAgent := newUnitAgent(t)
@@ -140,8 +150,11 @@ func TestAUnitRunsJobIsRefusedWhenItIsNotWhatWasKeyed(t *testing.T) {
 	_, refused = agent.JobOf(unitAgent.executions, build)
 	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the build names GOARCH arm64, the agent runs amd64"}, refused)
 
-	_, refused = agent.JobOf(unitAgent.executions, unitAgent.unit(func(unit *protocol.UnitAssignment) { unit.Binary.SHA256 = unitAgent.binarySHA[:63] + "0" }))
-	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the unit's test binary is not its build's"}, refused)
+	_, refused = agent.JobOf(unitAgent.executions, unitAgent.unit(func(unit *protocol.UnitAssignment) { unit.Binary.Index = 7 }))
+	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the agent keeps no test binary 7.test of the unit's build"}, refused)
+	unit, refused := agent.JobOf(unitAgent.executions, unitAgent.unit(func(*protocol.UnitAssignment) {}))
+	require.Nil(t, refused)
+	require.Equal(t, unitAgent.binarySHA, unit.Inputs[0].SHA256, "the placed binary is checked by the hash its build's agent took")
 }
 
 // A build's job is the agent's own `units build` with the plan as its input, in the run's Go
@@ -200,4 +213,17 @@ func TestABuildsSettlementRemovesItsBinaries(t *testing.T) {
 	require.DirExists(t, bin, "another pair's settlement keeps them")
 	unitAgent.executions.Settled(runs.Pair{Assignment: unitAgent.build, Fence: 1})
 	require.NoDirExists(t, bin)
+}
+
+// A build whose outputs exceed the agent's bound ends errored naming it (B123).
+func TestABuildPastItsOutputsBoundIsErrored(t *testing.T) {
+	t.Parallel()
+	unitAgent := newUnitAgentWith(t, 64)
+	outputs := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outputs, "0.test"), make([]byte, 65), 0o700)) //nolint:gosec // G306: executable
+	exited := 0
+	results, failed := agent.BuildResultsOf(t.Context(), unitAgent.executions, uuid.New(), execute.Result{Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exited}, Outputs: outputs})
+	require.Nil(t, results)
+	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the build's outputs exceed 64 bytes"}, failed)
+	require.Equal(t, "4 GiB", agent.SizeOf(agent.DefaultBuildOutputsBytes), "a setting in GiB is named so")
 }

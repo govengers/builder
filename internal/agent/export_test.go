@@ -1,7 +1,11 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -42,3 +46,11 @@ func JobOf(e Executions, assign protocol.Assign) (JobView, *protocol.Outcome) {
 
 // UnitResults are a unit's results from its execution's result and its stream.
 var UnitResults = unitResults
+
+// BuildResultsOf are a build's results from its execution's result, as executions take them.
+func BuildResultsOf(ctx context.Context, e Executions, build uuid.UUID, result execute.Result) (json.RawMessage, *protocol.Outcome) {
+	return e.(*executions).buildResults(ctx, build, result)
+}
+
+// SizeOf names a bound of bytes as its setting does.
+var SizeOf = sizeOf

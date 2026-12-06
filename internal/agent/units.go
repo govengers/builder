@@ -106,7 +106,7 @@ func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result e
 	switch {
 	case errors.Is(err, execute.ErrOutputsTooLarge):
 		return nil, &protocol.Outcome{
-			Verdict: string(model.VerdictErrored), Summary: fmt.Sprintf("the build's outputs exceed %d GiB", e.buildOutputsBytes>>30),
+			Verdict: string(model.VerdictErrored), Summary: "the build's outputs exceed " + sizeOf(e.buildOutputsBytes),
 		}
 	case errors.Is(err, execute.ErrOutputsTooMany), errors.Is(err, execute.ErrOutputsTooDeep), errors.Is(err, execute.ErrOutputsPathTooLong),
 		errors.Is(err, execute.ErrOutputsUnreadable):
@@ -129,9 +129,9 @@ func (e *executions) unitJob(assign protocol.Assign) (job, *protocol.Outcome) {
 	if refused := e.architectureOf("unit", unit.Environment); refused != nil {
 		return job{}, refused
 	}
-	binary, err := e.executor.BuildBinary(unit.Build, unit.Binary.Index, unit.Binary.SHA256)
+	binary, err := e.executor.BuildBinary(unit.Build, unit.Binary.Index)
 	if err != nil {
-		return job{}, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's test binary is not its build's"}
+		return job{}, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the agent keeps no test binary " + units.BinaryName(unit.Binary.Index) + " of the unit's build"}
 	}
 	name := units.BinaryName(unit.Binary.Index)
 	command := append([]string{units.InputsDirectory + "/" + name}, unitFlags...)
@@ -153,7 +153,7 @@ func (e *executions) unitJob(assign protocol.Assign) (job, *protocol.Outcome) {
 	}()
 	return job{
 		command: command, environment: model.UnitJobVariables(assign.Run, assign.Assignment, unit.Environment), directory: directory,
-		timeout: time.Duration(unit.TimeoutSeconds)*time.Second + unitTimeoutGrace, inputs: []execute.Input{{Name: name, Path: binary}},
+		timeout: time.Duration(unit.TimeoutSeconds)*time.Second + unitTimeoutGrace, inputs: []execute.Input{{Name: name, Path: binary, SHA256: unit.Binary.SHA256}}, // hashed once placed
 		output: func(data []byte) []byte {
 			_, _ = writing.Write(data)
 			return text.Convert(data) // the log is Go's plain test text, the stream the evidence's
@@ -195,4 +195,12 @@ func unitResults(ctx context.Context, result execute.Result, stream *units.Strea
 		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's results could not be written"}
 	}
 	return encoded, nil
+}
+
+// sizeOf names a bound of bytes as its setting does, in GiB, or in bytes where it is none.
+func sizeOf(bytes int64) string {
+	if bytes%(1<<30) == 0 {
+		return fmt.Sprintf("%d GiB", bytes>>30)
+	}
+	return fmt.Sprintf("%d bytes", bytes)
 }

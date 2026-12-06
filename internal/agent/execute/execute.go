@@ -622,6 +622,9 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 		wideevent.Begin(e.options.Emitter, "execute.inputs").Int64("execute.inputs_copied", int64(copied)).
 			Int64("execute.inputs", int64(len(assignment.Inputs))).Success().Emit()
 	}
+	if errors.Is(err, ErrInputChanged) {
+		return box, &SummaryError{Summary: err.Error(), Err: err} // "the input is not the file its hash names: <name>"
+	}
 	if err != nil {
 		return box, fmt.Errorf("place the job's inputs: %w", err)
 	}

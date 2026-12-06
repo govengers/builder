@@ -2,12 +2,10 @@ package execute
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,8 +34,8 @@ const (
 // InputLogName is a unit's input log in its outputs (`-test.testlogfile`).
 const InputLogName = "testlog"
 
-// ErrBinaryChanged is a build's test binary whose bytes are not the ones its build's agent hashed.
-var ErrBinaryChanged = errors.New("the build's test binary is not the one it built")
+// ErrBinaryMissing is a build's test binary the agent does not keep.
+var ErrBinaryMissing = errors.New("the agent keeps no such test binary of the build")
 
 // WritePlan writes a build's plan into the agent's directory of the build, the file its job's
 // inputs take (B120), readable by everyone, and answers its path.
@@ -162,21 +160,14 @@ func keepOnlyBinaries(directory string) error {
 	return errors.Join(errs...)
 }
 
-// BuildBinary answers the path of a build's test binary after it checked its sha256 (B123): a
-// unit's binary is the one its build's agent hashed, or ErrBinaryChanged.
-func (e *Executor) BuildBinary(build uuid.UUID, index int, sha string) (string, error) {
+// BuildBinary answers the path of a build's kept test binary, ErrBinaryMissing when the agent keeps
+// none of that index; the unit's input names its sha256, which the placed file is checked by
+// (B123: checkPlaced hashes what the sandbox will see, never this path).
+func (e *Executor) BuildBinary(build uuid.UUID, index int) (string, error) {
 	path := filepath.Join(e.binDirectory(build), units.BinaryName(index))
-	file, err := os.Open(path) //nolint:gosec // G304: the agent's own file
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", ErrBinaryChanged, err)
-	}
-	defer func() { _ = file.Close() }() // read only
-	digest := sha256.New()
-	if _, err := io.Copy(digest, file); err != nil {
-		return "", err
-	}
-	if hex.EncodeToString(digest.Sum(nil)) != sha {
-		return "", ErrBinaryChanged
+	information, err := os.Lstat(path)
+	if err != nil || !information.Mode().IsRegular() {
+		return "", fmt.Errorf("%w: %s", ErrBinaryMissing, units.BinaryName(index))
 	}
 	return path, nil
 }

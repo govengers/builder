@@ -3,6 +3,7 @@ package execute
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +28,13 @@ const (
 type Input struct {
 	Name string
 	Path string
+	// SHA256, optional, is the input's hash: checked on the placed file, after its link or copy, so
+	// the job gets exactly those bytes (a unit's binary, B123), else ErrInputChanged.
+	SHA256 string
 }
+
+// ErrInputChanged is a placed input whose bytes are not the ones its SHA256 names.
+var ErrInputChanged = errors.New("the input is not the file its hash names")
 
 // placeInputs puts every input into the inputs directory: a hard link where the file system
 // allows, else a copy with the file's permissions, so a test binary stays executable. It answers
@@ -46,15 +53,38 @@ func placeInputs(directory string, inputs []Input) (int, error) {
 		if !cleanInputName(input.Name) {
 			return copied, fmt.Errorf("the input name %q is not one clean path component", input.Name)
 		}
-		if os.Link(input.Path, filepath.Join(directory, input.Name)) == nil {
-			continue
+		if os.Link(input.Path, filepath.Join(directory, input.Name)) != nil {
+			if err := copyInput(root, input); err != nil { // another file system, or no right to link
+				return copied, fmt.Errorf("the input %q: %w", input.Name, err)
+			}
+			copied++
 		}
-		if err := copyInput(root, input); err != nil { // another file system, or no right to link
-			return copied, fmt.Errorf("the input %q: %w", input.Name, err)
+		if err := checkPlaced(root, input); err != nil {
+			return copied, err
 		}
-		copied++
 	}
 	return copied, nil
+}
+
+// checkPlaced hashes a placed input that names its SHA256, through the inputs directory's root: the
+// file the sandbox will see, whatever happened to its source's path since.
+func checkPlaced(root *os.Root, input Input) error {
+	if input.SHA256 == "" {
+		return nil
+	}
+	placed, err := root.Open(input.Name)
+	if err != nil {
+		return fmt.Errorf("the input %q: %w", input.Name, err)
+	}
+	defer func() { _ = placed.Close() }() // read only
+	digest := sha256.New()
+	if _, err := io.Copy(digest, placed); err != nil {
+		return fmt.Errorf("the input %q: %w", input.Name, err)
+	}
+	if hex.EncodeToString(digest.Sum(nil)) != input.SHA256 {
+		return fmt.Errorf("%w: %s", ErrInputChanged, input.Name)
+	}
+	return nil
 }
 
 // cleanInputName says whether name is one clean path component without control bytes: not empty,

@@ -65,15 +65,13 @@ func TestTheAgentKeepsABuildsBinariesAndAnswersItsResults(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o555), kept.Mode().Perm(), "a unit runs it whatever user the agent runs as")
 
-	path, err := agent.executor.BuildBinary(build, 2, shaOf("binary two"))
+	path, err := agent.executor.BuildBinary(build, 2)
 	require.NoError(t, err)
 	content, err := os.ReadFile(path) //nolint:gosec // G304: the test's own directory
 	require.NoError(t, err)
 	require.Equal(t, "binary two", string(content))
-	_, err = agent.executor.BuildBinary(build, 2, shaOf("another binary"))
-	require.ErrorIs(t, err, execute.ErrBinaryChanged)
-	_, err = agent.executor.BuildBinary(build, 5, shaOf("binary two"))
-	require.ErrorIs(t, err, execute.ErrBinaryChanged, "no such binary")
+	_, err = agent.executor.BuildBinary(build, 5)
+	require.ErrorIs(t, err, execute.ErrBinaryMissing, "no such binary")
 
 	require.NoError(t, agent.executor.RemoveBuild(build))
 	require.NoDirExists(t, filepath.Join(agent.data, "agent", "runs", build.String()))
@@ -153,4 +151,18 @@ func TestTheStartRemovesTheBinariesOfBuildsNoLongerHeld(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, os.FileMode(0o444), plan.Mode().Perm(), "the sandbox's user reads it, whatever user the agent runs as")
 	require.NoDirExists(t, filepath.Join(agent.data, "agent", "runs", gone.String()))
+}
+
+// An input that names its sha256 is checked once placed, by the file the sandbox will see: one whose
+// bytes are not those ends the placement with ErrInputChanged (a unit's binary, B123).
+func TestAPlacedInputIsCheckedByItsHash(t *testing.T) {
+	t.Parallel()
+	source := filepath.Join(t.TempDir(), "0.test")
+	require.NoError(t, os.WriteFile(source, []byte("a test binary"), 0o555)) //nolint:gosec // G306: executable
+	placed := t.TempDir()
+	require.NoError(t, execute.PlaceInputs(placed, []execute.Input{{Name: "0.test", Path: source, SHA256: shaOf("a test binary")}}))
+	other := t.TempDir()
+	err := execute.PlaceInputs(other, []execute.Input{{Name: "0.test", Path: source, SHA256: shaOf("another binary")}})
+	require.ErrorIs(t, err, execute.ErrInputChanged)
+	require.Contains(t, err.Error(), "0.test")
 }
