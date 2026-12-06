@@ -117,7 +117,9 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
   lock                         held by the one server that uses the directory; a second one waits for it, a standby
   runs/<run id>/log            the log, kept for RUN_RETENTION_DAYS after the run ended (design B75)
   runs/<run id>/workspace      the checkout, removed after the run
-  cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
+  cache/<project id>/<name>    the download caches go-mod and bun, at /cache/<name>
+  cache/<project id>/images/<sha256 of the image's digest>/<name>
+                               the caches go-build and golangci-lint of one image, at /cache/<name> (design B70)
   trash/<id>                   what housekeeping removes, moved here first and removed here (design B75)
   ```
 
@@ -140,8 +142,11 @@ file system, so put the data directory on a volume of its own, where a full disk
 
 Housekeeping (design B75) keeps the data directory bounded: a pass daily at `HOUSEKEEPING_AT` and after every
 start removes the files of every run that ended more than `RUN_RETENTION_DAYS` ago (`runs/<run id>/` with its log)
-and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, and the caches of
-projects that no longer exist. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
+and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, the caches of
+projects that no longer exist, and of living projects the caches of images they left: an image's `go-build` and
+`golangci-lint` go 2 days after their last use, never while a run uses them, and never the project's newest (the
+image a run used last); the project-level `go-build` and `golangci-lint` of a server before the split per image
+go at the first pass (design B70). A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
 its commit until its own files go. The run's record stays and says it with `filesPrunedAt`; `builder log` of such a
 run says the log was pruned and exits 4. An admin starts a pass with `builder api run-housekeeping`; a worker takes it
 within a minute. One pass runs at most 30 minutes and marks at most 10 000 runs; the next pass continues. Every push
@@ -170,8 +175,9 @@ difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git
 `builder_git_hold_failures_total` by kind (a push's 503 counts as `push`) and `builder_git_collection_oldest_failing_seconds` (alert
 `BuilderCollectionFailing` over 3 days; the pass's wide event `housekeeping.collections` names the repository).
 
-What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
-cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
+What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of the image a
+living project uses (`cache/<project id>/`), which Go trims on its own (build and test results unused for 5 days)
+but nothing else bounds yet. Watch `builder_data_directory_bytes{kind="cache"}`.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
 meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes
@@ -306,8 +312,10 @@ project's recipe is `["just", "check-sandbox"]`, which runs everything else `che
 stays a CI job. `just lint` fails when the image's `POSTGRESTEST_VERSION` differs from go.mod's postgrestest,
 whose PostgreSQL the image bakes in.
 
-The four caches are directories the server creates per project for uid 1000 (B70): `go-build`, `go-mod`,
-`bun` and `golangci-lint`; the golangci-lint cache keeps the linter from analysing every package anew.
+The four caches are directories the server creates for uid 1000 (B70): `go-mod` and `bun` per project (downloads,
+addressed by content), `go-build` and `golangci-lint` per project and image digest (what the image's tools made: Go
+keys a test's result on its sources, never on the tools it runs, so a new image starts with fresh ones); the
+golangci-lint cache keeps the linter from analysing every package anew.
 
 ### Measured
 

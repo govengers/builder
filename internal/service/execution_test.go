@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -984,4 +985,31 @@ func TestAnImageSwitchGivesTheToolsCachesAFreshStart(t *testing.T) {
 	used, err := os.Stat(namespace)
 	require.NoError(t, err)
 	require.WithinDuration(t, time.Now(), used.ModTime(), time.Hour, "every use marks it, so housekeeping keeps it")
+
+	// The runs ended and their sandboxes are gone: the first image's caches are in use no more,
+	// and go once their time is past.
+	firstImage := filepath.Dir(path(first, "go-build"))
+	require.NoError(t, os.Chtimes(firstImage, old, old))
+	pass(t, application)
+	require.NoDirExists(t, firstImage, "released with its run's sandbox")
+}
+
+// The executor's image step fails the run before any cache is made: a pull that finds no image is
+// errored "the image is missing", its step is stamped, and the run's log says it pulled (B8, B70).
+func TestAnImageThatCannotBePulledErrorsTheRunBeforeItsCaches(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	projectID, commit := project(t, application)
+	application.Execution.Sandboxes.SetDigest("example.com/sandbox:1", "") // the runtime does not hold it
+	application.Execution.Sandboxes.FailImage(fmt.Errorf("pull example.com/sandbox:1: %w: pull access denied", model.ErrImageMissing))
+	run := awaitExecution(t, application, requestRef(t, application, commit))
+	require.Equal(t, model.VerdictErrored, run.Verdict)
+	require.True(t, strings.HasPrefix(run.Summary, "the image is missing"), run.Summary)
+	require.NotNil(t, run.Stages.ImageReady, "the image's step counts, though it failed (B8)")
+	require.Nil(t, run.Stages.NetworkCreated)
+	require.NoDirExists(t, filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "images"), "no cache made")
+	require.Empty(t, application.Execution.Sandboxes.Jobs(), "no sandbox created")
+	log, err := os.ReadFile(application.Execution.Logs.Path(run.ID))
+	require.NoError(t, err)
+	require.Contains(t, string(log), "pulling the image example.com/sandbox:1", "the run's log says it pulled")
 }

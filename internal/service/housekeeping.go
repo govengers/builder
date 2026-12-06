@@ -598,9 +598,9 @@ func (s *HousekeepingService) sweepCaches(ctx context.Context, removing remover,
 }
 
 // imageCacheLife is how long the caches of an image the project left stay after their last use
-// (B70): longer than a run that mounts them lives (a recipe's timeout is at most a day, B61), so
-// no sandbox still writes into one that goes. The image a run used last, the project's newest,
-// always stays.
+// (B70). A cache a run uses is never removed whatever its time (imageCacheUse); the life keeps a
+// cache for a project that switches back. The image a run used last, the project's newest, always
+// stays.
 const imageCacheLife = 2 * 24 * time.Hour
 
 // sweepImageCaches removes the caches of images the project left: each image's caches
@@ -627,9 +627,36 @@ func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing rem
 		return ignoreMissing(err)
 	}
 	defer func() { _ = images.Close() }() // a directory handle
-	names, err := directoryNames(ctx, images, isImageCacheName)
+	inspected, newest, err := imageCachesByUse(ctx, images)
 	if err != nil {
 		return err
+	}
+	expired := s.now().Add(-imageCacheLife)
+	for name, information := range inspected {
+		if name == newest || !information.ModTime().Before(expired) {
+			continue
+		}
+		// Claimed under the lock the executor takes for a run's use, after a second look: a run
+		// that started since the decision, or that uses it still, keeps it.
+		removed, claimed := s.executions.cacheUse.claim(imageCacheKey(project, name), func() bool {
+			return stillUnused(images, name, information, expired)
+		})
+		if !claimed {
+			continue
+		}
+		report.discardCache(ctx, removing, projectCache{
+			project: project, name: imageCachesDirectory + "/" + name, information: information, unused: s.now().Sub(information.ModTime()),
+		})
+		removed()
+	}
+	return nil
+}
+
+// imageCachesByUse answers a project's image caches as inspected, by name, and the newest by use.
+func imageCachesByUse(ctx context.Context, images *os.Root) (map[string]fs.FileInfo, string, error) {
+	names, err := directoryNames(ctx, images, isImageCacheName)
+	if err != nil {
+		return nil, "", err
 	}
 	inspected := make(map[string]fs.FileInfo, len(names))
 	newest := ""
@@ -643,15 +670,14 @@ func (s *HousekeepingService) sweepImageCaches(ctx context.Context, removing rem
 			newest = name
 		}
 	}
-	expired := s.now().Add(-imageCacheLife)
-	for name, information := range inspected {
-		if name != newest && information.ModTime().Before(expired) {
-			report.discardCache(ctx, removing, projectCache{
-				project: project, name: imageCachesDirectory + "/" + name, information: information, unused: s.now().Sub(information.ModTime()),
-			})
-		}
-	}
-	return nil
+	return inspected, newest, nil
+}
+
+// stillUnused says whether the image's caches name of images are still the directory inspected
+// and still unused since before expired.
+func stillUnused(images *os.Root, name string, inspected fs.FileInfo, expired time.Time) bool {
+	again, err := images.Lstat(name)
+	return err == nil && os.SameFile(inspected, again) && again.ModTime().Before(expired)
 }
 
 // projectCache is a cache directory of a project, by its name below cache/<project>/, as

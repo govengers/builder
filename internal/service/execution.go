@@ -104,6 +104,8 @@ type ExecutionService struct {
 	unreadable map[uuid.UUID]error
 	// syncOutcome makes a saved outcome durable (the package's syncOutcome; tests count it).
 	syncOutcome func(directory string) error
+	// cacheUse is which image caches the sandboxes use, which housekeeping leaves alone (B70).
+	cacheUse *imageCacheUse
 }
 
 // ExecutionServiceOptions are the dependencies of an ExecutionService; all are required but
@@ -190,7 +192,7 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
 		caches: filepath.Join(options.DataDirectory, "cache"), policy: options.ExecutionPolicy, leader: options.Leadership, attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), emitter: options.Emitter, metrics: metrics,
 		cancels: map[uuid.UUID]context.CancelCauseFunc{}, pendingStages: map[uuid.UUID]struct{}{}, unreadable: map[uuid.UUID]error{}, syncOutcome: syncOutcome,
-		readEnd: options.RunService.ByID,
+		readEnd: options.RunService.ByID, cacheUse: newImageCacheUse(),
 	}, nil
 }
 
@@ -373,6 +375,7 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	// The sandbox goes before anything is written: a container a failed stop left alive never
 	// waits behind the database (B71).
 	s.removeSandbox(server, run.ID)
+	s.cacheUse.release(run.ID) // the sandbox that mounted its image's caches is gone
 	stages.SandboxRemoved = now()
 	switch {
 	case errors.Is(context.Cause(ctx), errRunCancelled), errors.Is(context.Cause(ctx), errRunEndedElsewhere):
@@ -549,7 +552,7 @@ func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, 
 	if err != nil {
 		return model.Termination{}, false, err
 	}
-	if job.Caches, err = s.ensureCaches(run.ProjectID, job.ImageDigest); err != nil {
+	if job.Caches, err = s.ensureCaches(ctx, run, job.ImageDigest); err != nil {
 		return model.Termination{}, false, err
 	}
 	sandbox, err := s.sandboxes.Create(ctx, job, log)
@@ -663,14 +666,19 @@ func workspaceCommitOf(ctx context.Context, remote Remote, run model.Run) (strin
 	return run.Commit, nil
 }
 
-// ensureCaches creates the project's cache directories, owned by the server's user, which is
-// the sandbox's (B70): a download cache at <cache>/<project>/<name>, a cache of what the image's
-// tools made at <cache>/<project>/images/<sha256 of the digest>/<name>, so another image starts
-// with a fresh one and the same image keeps its own. An image's directory gets its modification
-// time set at every use: housekeeping removes the ones no run used for imageCacheLife.
-func (s *ExecutionService) ensureCaches(project uuid.UUID, digest string) ([]model.Cache, error) {
-	images := filepath.Join(s.caches, project.String(), imageCachesDirectory)
-	namespace := filepath.Join(images, imageCacheName(digest))
+// ensureCaches creates the run's project's cache directories, owned by the server's user, which
+// is the sandbox's (B70): a download cache at <cache>/<project>/<name>, a cache of what the
+// image's tools made at <cache>/<project>/images/<sha256 of the digest>/<name>, so another image
+// starts with a fresh one and the same image keeps its own. The run uses its image's caches from
+// here until its sandbox is removed (imageCacheUse: housekeeping leaves them alone; one it is
+// removing is waited for and made afresh), and their directory gets its modification time set at
+// every use.
+func (s *ExecutionService) ensureCaches(ctx context.Context, run *model.Run, digest string) ([]model.Cache, error) {
+	project, name := run.ProjectID, imageCacheName(digest)
+	if err := s.cacheUse.acquire(ctx, run.ID, imageCacheKey(project, name)); err != nil {
+		return nil, fmt.Errorf("wait for the removal of the image's caches: %w", err)
+	}
+	namespace := filepath.Join(s.caches, project.String(), imageCachesDirectory, name)
 	caches := make([]model.Cache, 0, len(model.SandboxCaches))
 	for _, cache := range model.SandboxCaches {
 		cache.Path = filepath.Join(s.caches, project.String(), cache.Name)
@@ -684,7 +692,8 @@ func (s *ExecutionService) ensureCaches(project uuid.UUID, digest string) ([]mod
 	}
 	used := time.Now()
 	if err := os.Chtimes(namespace, used, used); err != nil {
-		return nil, fmt.Errorf("mark the use of the image's caches: %w", err)
+		return nil, fmt.Errorf("mark the use of the image's caches %s: %w (the server's user must own that directory: "+
+			"give it back to that user, or remove it, which starts the image's caches afresh)", namespace, err)
 	}
 	return caches, nil
 }
