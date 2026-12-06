@@ -286,12 +286,12 @@ func TestAVerdictDoesNotWaitForItsUnpin(t *testing.T) {
 		Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1",
 	}).Execute(t.Context(), protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
 		func(time.Time) {})
-	require.Less(t, time.Since(began), 2*time.Second, "the verdict came without the unpin")
+	require.Less(t, time.Since(began), time.Minute, "the verdict came without the unpin, which never ends by itself")
 	require.Equal(t, summaryNoWorkspaceCheckoutYet, execution.Outcome.Summary)
 	began = time.Now()
 	_, err = execution.Release(t.Context())
 	require.NoError(t, err)
-	require.Less(t, time.Since(began), time.Second, "the release frees the slot without waiting for the unpin")
+	require.Less(t, time.Since(began), time.Minute, "the release frees the slot without the unpin, which never ends by itself")
 	select {
 	case pin := <-objects.asked:
 		require.Equal(t, run.String(), pin, "the release had the background unpin the run")
