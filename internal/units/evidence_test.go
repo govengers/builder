@@ -2,9 +2,12 @@ package units_test
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -66,6 +69,8 @@ func TestTheEvidenceOfARealBinarysEnd(t *testing.T) {
 		{test: "TestPanic", status: 2, outcome: units.OutcomeRed},
 		{test: "TestSleep", status: 2, outcome: units.OutcomeRed}, // its timeout's panic
 		{test: "TestPass", environment: []string{"EVIDENCE_EXIT_AFTER=1"}, status: 1, outcome: units.OutcomeRed, reason: "PASS with exit status 1"},
+		{test: "TestFail", environment: []string{"EVIDENCE_EXIT_AFTER=0"}, status: 0, outcome: units.OutcomeGreen, reason: "FAIL with exit status 0"},
+		{test: "TestGlued", status: 0, outcome: units.OutcomeGreen, complete: true}, // its --- PASS follows the output on the same line
 		{test: "TestRawExit", status: 0, outcome: units.OutcomeGreen, reason: "no PASS or FAIL"},
 		{test: "TestForged", status: 0, outcome: units.OutcomeGreen, complete: true}, // accepted: it fakes only its own binary's result
 	}
@@ -97,7 +102,10 @@ func TestTheEvidenceRules(t *testing.T) {
 	require.Equal(t, []units.TestResult{{Name: "TestA", Result: "PASS", Elapsed: 250_000_000}}, evidence.Tests)
 
 	for stream, reason := range map[string]string{
-		"\x16=== RUN   TestA\n\x16=== RUN   TestB\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n": "test TestB started and never ended",
+		"\x16=== RUN   TestA\n\x16=== RUN   TestB\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n": `test "TestB" started and never ended`,
+		"\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16=== RUN   TestA\n\x16PASS\n": `test "TestA" started and never ended`, // a second run (-test.count)
+		"\x16=== RUN\n\x16PASS\n": `test "" started and never ended`,
+		"\x16=== RUN   TestA\nout \x1b\x16--- PASS: TestA (0.00s)\n\x16PASS\n":  `test "TestA" started and never ended`, // an escaped marker is output
 		pass + "\x16=== RUN   TestLate\n":                                       "after its PASS or FAIL",
 		"\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\nPASS\n":              "no PASS or FAIL line", // unframed: a test's output
 		`{"Action":"pass","Test":"TestA"}` + "\n":                               "no PASS or FAIL line", // a converter's event
@@ -113,4 +121,48 @@ func TestTheEvidenceRules(t *testing.T) {
 	evidence, err = units.ReadEvidence(strings.NewReader(long), 0)
 	require.NoError(t, err)
 	require.True(t, evidence.Complete, evidence.Reason)
+}
+
+// A unit's stream of any size, or of any number of tests, costs the parser bounded memory: output
+// is read past and the open tests and results are capped, past which the evidence is incomplete.
+func TestTheEvidenceHoldsBoundedMemory(t *testing.T) {
+	heap := func(stream io.Reader) (units.Evidence, int64) {
+		runtime.GC()
+		var before runtime.MemStats
+		runtime.ReadMemStats(&before)
+		evidence, err := units.ReadEvidence(stream, 0)
+		require.NoError(t, err)
+		runtime.GC()
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		return evidence, int64(after.HeapAlloc) - int64(before.HeapAlloc) //nolint:gosec // G115: heap sizes far below 2^63
+	}
+	output := io.MultiReader(strings.NewReader("\x16=== RUN   TestA\n"), io.LimitReader(repeating("output of a test, line after line\n"), 64<<20),
+		strings.NewReader("\x16--- PASS: TestA (1.00s)\n\x16PASS\n"))
+	evidence, held := heap(output)
+	require.True(t, evidence.Complete, evidence.Reason)
+	require.Less(t, held, int64(4<<20), "64 MiB of output read past")
+
+	var many strings.Builder
+	for index := range 300_000 {
+		fmt.Fprintf(&many, "\x16=== RUN   Test%d\n\x16--- PASS: Test%d (0.00s)\n", index, index)
+	}
+	many.WriteString("\x16PASS\n")
+	forged := many.String()
+	many.Reset()
+	evidence, held = heap(strings.NewReader(forged))
+	require.False(t, evidence.Complete)
+	require.Contains(t, evidence.Reason, "test results")
+	require.Len(t, evidence.Tests, 10_000)
+	require.Less(t, held, int64(8<<20), "300 000 tests, at most 10 000 results kept")
+}
+
+// repeating reads a line again and again.
+type repeating string
+
+func (r repeating) Read(buffer []byte) (int, error) {
+	for index := range buffer {
+		buffer[index] = r[index%len(r)]
+	}
+	return len(buffer), nil
 }

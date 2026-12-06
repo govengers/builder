@@ -11,11 +11,15 @@ import (
 	"time"
 )
 
-// TestMain exits 1 after m.Run when EVIDENCE_EXIT_AFTER is set: a PASS line, then another status.
+// TestMain exits with EVIDENCE_EXIT_AFTER's status after m.Run when it is set: a PASS or FAIL
+// line, then a status of its own.
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if os.Getenv("EVIDENCE_EXIT_AFTER") != "" {
+	switch os.Getenv("EVIDENCE_EXIT_AFTER") {
+	case "1":
 		os.Exit(1)
+	case "0":
+		os.Exit(0)
 	}
 	os.Exit(code)
 }
@@ -42,3 +46,5 @@ func TestForged(*testing.T) {
 	fmt.Print("\x16--- PASS: TestForged (0.00s)\n\x16PASS\n")
 	syscall.Exit(0)
 }
+
+func TestGlued(*testing.T) { fmt.Print("output that does not end its line") }

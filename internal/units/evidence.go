@@ -5,11 +5,11 @@
 package units
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -25,12 +25,22 @@ const (
 )
 
 // marker is the byte testing writes before each line of its own in test2json mode
-// (`-test.v=test2json`): what tells the framework's lines from a test's output.
-const marker = '\x16'
+// (`-test.v=test2json`): what tells the framework's lines from a test's output. testing escapes
+// the marker in a test's own output with escape before it (escapeWriter), so an unescaped marker
+// starts a framework line wherever it stands, also right after output that did not end its line.
+const (
+	marker = '\x16'
+	escape = '\x1b'
+)
 
-// evidenceLine bounds one line of the stream the parser looks at; a longer line of a test's own
-// output is read past, and a framework line longer than it leaves the evidence incomplete.
-const evidenceLine = 64 << 10
+// The parser's bounds: one framework line, the tests open at once and the test results kept. Past
+// any of them the evidence is incomplete (B123: the unit runs, its result is not stored); a test's
+// own output is read past, never held.
+const (
+	evidenceLine     = 64 << 10
+	maximumOpenTests = 10_000
+	maximumResults   = 10_000
+)
 
 // TestResult is one test's end as the framework printed it: its name (a subtest's with its
 // parent's), PASS, FAIL or SKIP, and its elapsed time.
@@ -57,9 +67,11 @@ type Evidence struct {
 //     framework (testing.M.Run prints it as its end, before its deferred end flushes the input log),
 //     never an event a converter derives from the exit status, which an os.Exit(1) or a log.Fatal
 //     in a test would give with the input log lost;
-//   - the exit status matches it: PASS with 0, FAIL with 1 (a PASS followed by exit 1, a TestMain
-//     that exits after m.Run, is no match);
-//   - every test that started (`=== RUN`) has its end (`--- PASS`, `--- FAIL` or `--- SKIP`).
+//   - the exit status matches it: PASS with 0, FAIL with 1 (a PASS followed by exit 1, or a FAIL
+//     followed by exit 0, a TestMain that exits on its own after m.Run, is no match);
+//   - every run of a test that started (`=== RUN`) has its end (`--- PASS`, `--- FAIL` or
+//     `--- SKIP`), counted per run, so a test run twice (-test.count) needs both ends;
+//   - no bound of the parser was passed.
 //
 // A test can print the marker itself: forged lines and a raw exit fake only its own binary's
 // result, the tree's own code, as in M3 (B122). One window is accepted: M.Run prints FAIL before
@@ -70,52 +82,69 @@ func ReadEvidence(stream io.Reader, exitStatus int) (Evidence, error) {
 	if exitStatus == 0 {
 		evidence.Outcome = OutcomeGreen
 	}
-	reading := frameworkLines{started: map[string]bool{}, ended: map[string]bool{}}
-	if err := reading.read(bufio.NewReaderSize(stream, evidenceLine)); err != nil {
+	reading := frameworkLines{open: map[string]int{}}
+	if err := reading.read(stream); err != nil {
 		return Evidence{}, err
 	}
 	evidence.Tests = reading.tests
+	unended, open := reading.firstOpen()
 	switch {
-	case reading.cut:
-		evidence.Reason = "a line of the framework over the bound"
+	case reading.cut != "":
+		evidence.Reason = reading.cut
 	case reading.bare == "":
 		evidence.Reason = "no PASS or FAIL line of the binary's own"
 	case reading.afterBare:
 		evidence.Reason = "a line of the framework after its PASS or FAIL"
 	case reading.bare == "PASS" && exitStatus != 0, reading.bare == "FAIL" && exitStatus != 1:
 		evidence.Reason = fmt.Sprintf("%s with exit status %d", reading.bare, exitStatus)
-	case reading.unended() != "":
-		evidence.Reason = "test " + reading.unended() + " started and never ended"
+	case open:
+		evidence.Reason = fmt.Sprintf("test %q started and never ended", unended)
 	default:
 		evidence.Complete = true
 	}
 	return evidence, nil
 }
 
-// frameworkLines gathers the framework's lines of a stream.
+// frameworkLines gathers the framework's lines of a stream, holding only the tests open and the
+// results within the bounds.
 type frameworkLines struct {
-	started, ended map[string]bool
-	order          []string // the started tests in order
-	tests          []TestResult
-	bare           string // the last bare PASS or FAIL
-	afterBare      bool   // a framework line after it
-	cut            bool   // a framework line over the bound
+	open      map[string]int // the runs of each test started and not yet ended
+	opened    int            // the runs open in all
+	tests     []TestResult
+	bare      string // the last bare PASS or FAIL
+	afterBare bool   // a framework line after it
+	cut       string // the bound passed, "" when none
+	line      []byte // the framework line being read
 }
 
-func (f *frameworkLines) read(reader *bufio.Reader) error {
+// read scans the stream byte by byte in chunks: an unescaped marker starts a framework line, a
+// newline ends it; everything else is a test's output and is not kept.
+func (f *frameworkLines) read(stream io.Reader) error {
+	chunk := make([]byte, 32<<10)
+	framing, escaped := false, false
 	for {
-		line, err := reader.ReadSlice('\n')
-		framework := len(line) > 0 && line[0] == marker
-		if errors.Is(err, bufio.ErrBufferFull) {
-			f.cut = f.cut || framework
-			for errors.Is(err, bufio.ErrBufferFull) { // read past the rest of the line
-				_, err = reader.ReadSlice('\n')
+		count, err := stream.Read(chunk)
+		for _, value := range chunk[:count] {
+			switch {
+			case framing && value == '\n':
+				f.take(f.line)
+				framing, f.line = false, f.line[:0]
+			case framing:
+				if len(f.line) < evidenceLine {
+					f.line = append(f.line, value)
+				} else if f.cut == "" {
+					f.cut = "a line of the framework over the bound"
+				}
+			case value == marker && !escaped:
+				framing = true
 			}
-		} else if framework {
-			f.line(string(bytes.TrimRight(line[1:], "\r\n")))
+			escaped = !framing && value == escape && !escaped
 		}
 		switch {
 		case errors.Is(err, io.EOF):
+			if framing {
+				f.take(f.line) // the stream's last line, without its newline
+			}
 			return nil
 		case err != nil:
 			return fmt.Errorf("units: read a unit's output: %w", err)
@@ -123,8 +152,9 @@ func (f *frameworkLines) read(reader *bufio.Reader) error {
 	}
 }
 
-// line takes one framework line, the marker stripped.
-func (f *frameworkLines) line(text string) {
+// take takes one framework line, the marker stripped.
+func (f *frameworkLines) take(line []byte) {
+	text := string(bytes.TrimRight(line, "\r"))
 	if f.bare != "" {
 		f.afterBare = true
 	}
@@ -133,29 +163,53 @@ func (f *frameworkLines) line(text string) {
 		f.bare, f.afterBare = text, false
 	case strings.HasPrefix(text, "=== RUN"):
 		name := strings.TrimSpace(strings.TrimPrefix(text, "=== RUN"))
-		if !f.started[name] {
-			f.started[name] = true
-			f.order = append(f.order, name)
+		if f.opened++; f.opened > maximumOpenTests {
+			f.passBound(fmt.Sprintf("over %d tests open at once", maximumOpenTests))
+			return
 		}
+		f.open[name]++
 	default:
 		for _, result := range []string{"PASS", "FAIL", "SKIP"} {
 			if rest, found := strings.CutPrefix(text, "--- "+result+": "); found {
-				name, elapsed := nameAndElapsed(rest)
-				f.ended[name] = true
-				f.tests = append(f.tests, TestResult{Name: name, Result: result, Elapsed: elapsed})
+				f.end(result, rest)
 			}
 		}
 	}
 }
 
-// unended answers the first started test without its end, "" when every one ended.
-func (f *frameworkLines) unended() string {
-	for _, name := range f.order {
-		if !f.ended[name] {
-			return name
+// end takes a test's end, "<name> (<seconds>s)": one run of it closes, its result is kept.
+func (f *frameworkLines) end(result, rest string) {
+	name, elapsed := nameAndElapsed(rest)
+	if f.open[name] > 0 {
+		f.opened--
+		if f.open[name]--; f.open[name] == 0 {
+			delete(f.open, name)
 		}
 	}
-	return ""
+	if len(f.tests) >= maximumResults {
+		f.passBound(fmt.Sprintf("over %d test results", maximumResults))
+		return
+	}
+	f.tests = append(f.tests, TestResult{Name: name, Result: result, Elapsed: elapsed})
+}
+
+func (f *frameworkLines) passBound(reason string) {
+	if f.cut == "" {
+		f.cut = reason
+	}
+}
+
+// firstOpen answers the first test, in order of name, with a run that never ended.
+func (f *frameworkLines) firstOpen() (string, bool) {
+	if len(f.open) == 0 {
+		return "", false
+	}
+	names := make([]string, 0, len(f.open))
+	for name := range f.open {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names[0], true
 }
 
 // nameAndElapsed splits "<name> (<seconds>s)".
