@@ -1095,3 +1095,38 @@ func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 	require.NoFileExists(t, filepath.Join(orphanDirectory, "log"))
 	require.FileExists(t, filepath.Join(orphanDirectory, "released"), "the orphan's release file stays")
 }
+
+// logEvents records the executor's word of each pair's log.
+type logEvents struct {
+	mutex  sync.Mutex
+	events []string
+}
+
+func (l *logEvents) Opened(run uuid.UUID, fence int64) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.events = append(l.events, "opened "+strconv.FormatInt(fence, 10))
+}
+
+func (l *logEvents) Ended(run uuid.UUID, fence int64, size int64) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.events = append(l.events, "ended "+strconv.FormatInt(fence, 10)+" "+strconv.FormatInt(size, 10))
+}
+
+// The executor tells the relay its pair's log: opened fresh, then ended at the length the outcome
+// names (B89).
+func TestTheExecutorTellsThePairsLog(t *testing.T) {
+	t.Parallel()
+	logged := &logEvents{}
+	result, _, _ := executesOn(t, time.Minute, outputScript, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			options.Logged = logged
+			return options
+		}
+	})
+	logged.mutex.Lock()
+	defer logged.mutex.Unlock()
+	require.Equal(t, []string{"opened 1", "ended 1 " + strconv.FormatInt(result.LogBytes, 10)}, logged.events)
+	require.Equal(t, int64(len("some output")), result.LogBytes)
+}
