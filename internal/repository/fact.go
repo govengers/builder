@@ -7,6 +7,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,13 +39,22 @@ func NewFactRepository(options *FactRepositoryOptions) (*FactRepository, error) 
 	return &FactRepository{pool: options.Pool}, nil
 }
 
-// Record writes the facts of the finished runs among runs in one round trip and one transaction (B5, B81); a run that is
-// not finished gets none, a fact that exists stays. It answers how many runs were finished.
-func (r *FactRepository) Record(ctx context.Context, runs []model.Run) (int, error) {
+// Record writes the facts of the finished runs among runs in one transaction (B5, B81): each run's
+// fact, and with it the facts of its decided unit attempts (units, by run; none for a run without)
+// and of their executed tests, so a run fact always comes with its units' facts (B129). A run that
+// is not finished gets none, a fact that exists stays. It answers how many runs were finished.
+func (r *FactRepository) Record(ctx context.Context, runs []model.Run, units map[uuid.UUID][]model.UnitAttemptFact) (int, error) {
 	facts := make([]sqlc.InsertRunFactParams, 0, len(runs))
+	var attempts []sqlc.InsertUnitAttemptFactParams
+	tests := sqlc.InsertTestFactsParams{}
 	for _, run := range runs {
 		if run.State == model.RunStateFinished && run.FinishedAt != nil {
-			facts = append(facts, toFact(run))
+			fact := toFact(run)
+			facts = append(facts, fact)
+			for _, attempt := range units[run.ID] {
+				attempts = append(attempts, toUnitAttemptFact(fact, attempt))
+				addTestFacts(&tests, fact, attempt)
+			}
 		}
 	}
 	if len(facts) == 0 {
@@ -62,6 +72,9 @@ func (r *FactRepository) Record(ctx context.Context, runs []model.Run) (int, err
 			}
 		})
 		if err := errors.Join(append(failures, results.Close())...); err != nil {
+			return err
+		}
+		if err := recordUnits(ctx, sqlc.New(transaction), attempts, tests); err != nil {
 			return err
 		}
 		// the Insights rollups of these days are due again, marked with the facts (B118)
@@ -146,9 +159,18 @@ func (r *FactRepository) Maintain(ctx context.Context, table FactTable, policy M
 	return true, nil
 }
 
+// UnitAttemptFacts and TestFacts are the fact tables of a units run's units and tests (B129).
+const (
+	UnitAttemptFacts FactTable = "unit_attempt_facts"
+	TestFacts        FactTable = "test_facts"
+)
+
+// FactTables are the fact tables Maintain keeps, run_facts first.
+var FactTables = []FactTable{RunFacts, UnitAttemptFacts, TestFacts}
+
 // factTables are the fact tables Maintain keeps; any other FactTable is refused before its name goes
 // into SQL.
-var factTables = map[FactTable]bool{RunFacts: true}
+var factTables = map[FactTable]bool{RunFacts: true, UnitAttemptFacts: true, TestFacts: true}
 
 // maintenanceLock names the session lock of one table's maintenance: builder_run_facts_maintain
 // for run_facts, as before 00040. Lock and unlock write it into their SQL as a literal, as they did

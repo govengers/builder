@@ -58,7 +58,7 @@ func (f *rollupFixture) record(t *testing.T, recipe string, finishedAt time.Time
 	_, err := f.repositories.Facts.Record(t.Context(), []model.Run{{
 		ID: uuid.New(), ProjectID: f.project, Project: "shop", State: model.RunStateFinished, Verdict: verdict,
 		Recipe: model.Recipe{Name: recipe, Kind: model.RecipeKindCheck}, RequestedBy: uuid.New(), CreatedAt: created, FinishedAt: &finishedAt,
-	}})
+	}}, nil)
 	require.NoError(t, err)
 }
 
@@ -163,7 +163,7 @@ func TestABatchPassAtADaysVolumeIsBounded(t *testing.T) {
 			CreatedAt: finished.Add(-time.Minute), FinishedAt: &finished,
 		})
 	}
-	_, err := fixture.repositories.Facts.Record(t.Context(), runs)
+	_, err := fixture.repositories.Facts.Record(t.Context(), runs, nil)
 	require.NoError(t, err)
 	fixture.facts.RollUp(t.Context()) // the backfill of the retention
 	fixture.facts.RollUp(t.Context()) // a batch's pass: today only
