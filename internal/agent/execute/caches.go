@@ -110,7 +110,7 @@ func (e *Executor) sweepProject(ctx context.Context, project uuid.UUID, now time
 		}
 	}
 	failures = append(failures, removeAside(directory))
-	imagesDirectory := filepath.Join(directory, model.ImageCachesDirectory)
+	imagesDirectory := filepath.Join(directory, model.ImageCachesDirName)
 	images, err := os.OpenRoot(imagesDirectory)
 	if errors.Is(err, fs.ErrNotExist) {
 		return removed, errors.Join(failures...)

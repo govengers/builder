@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -37,12 +38,17 @@ func openWindow(t *testing.T, application *testapplication.Application, project 
 			Admit: func(context.Context, int64, int64) (func(), error) { return func() {}, nil },
 		})
 	}()
-	var end time.Time
+	// The window notes its end before it closes the gate: open means a hold is refused, so a push
+	// cannot take its hold between the two (the test's own intake hold keeps the lock, not the gate).
 	require.Eventually(t, func() bool {
-		var running bool
-		end, running = remote.WindowEnd(project)
-		return running
-	}, 10*time.Second, 10*time.Millisecond)
+		_, released, err := remote.TryHold(t.Context(), project, model.HoldIntake)
+		if err == nil {
+			released()
+		}
+		return errors.Is(err, model.ErrObjectsCollected)
+	}, 10*time.Second, 10*time.Millisecond, "the window closes the gate")
+	end, running := remote.WindowEnd(project)
+	require.True(t, running, "the window notes its end before it closes the gate")
 	ended := false
 	finish := func() {
 		if !ended {

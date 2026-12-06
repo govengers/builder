@@ -93,6 +93,7 @@ type Limits struct {
 	CPUs      float64
 	Memory    int64
 	Processes int64
+	Tmpfs     int64 // the tmpfs at /tmp, within Memory; 0 for none (B90)
 }
 
 // Options are an Executor's dependencies; every field but Labels is required. DataDirectory is
@@ -634,7 +635,8 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 	}
 	used, imageCaches := time.Now(), model.ImageCaches(e.cachesDirectory(), assignment.Project, box.image)
 	if err := os.Chtimes(imageCaches, used, used); err != nil { // the use a later sweep reads (B70)
-		return fmt.Errorf("mark the use of the image's caches: %w", err)
+		return fmt.Errorf("mark the use of the image's caches %s: %w (the agent's user must own that directory: "+
+			"give it back to that user, or remove it, which starts the image's caches afresh)", imageCaches, err)
 	}
 	return nil
 }
@@ -700,6 +702,7 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 		Name: sandboxName(assignment.Sandbox), Image: box.image, Labels: labels, User: "1000:1000",
 		Entrypoint: []string{"/opt/builder/builder", "runner"}, Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
+		Tmpfs: assignment.Limits.Tmpfs,
 	}
 }
 
