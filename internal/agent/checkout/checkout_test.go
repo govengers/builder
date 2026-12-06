@@ -28,7 +28,8 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestACheckoutPreparesTheFetchedTreeAndLetsItsPinGo(t *testing.T) {
+// A checkout prepares the fetched tree and leaves the run's pin to the runs path, which took it.
+func TestACheckoutPreparesTheFetchedTreeAndKeepsItsPin(t *testing.T) {
 	t.Parallel()
 	fixture := newFixture(t)
 	commit := fixture.commit(map[string]string{"a.txt": "a\n", "dir/b.txt": "b\n"})
@@ -41,7 +42,7 @@ func TestACheckoutPreparesTheFetchedTreeAndLetsItsPinGo(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "b\n", string(content))
 	require.Equal(t, commit, git(t, filepath.Join(directory, ".git"), "rev-parse", "HEAD"))
-	require.Empty(t, git(t, fixture.store.GitDirectory(fixture.project), "for-each-ref", "refs/pins/"), "the run's pin went")
+	require.NotEmpty(t, git(t, fixture.store.GitDirectory(fixture.project), "for-each-ref", "refs/pins/"+assignment.Run.String()+"/"), "the run's pin stays")
 }
 
 func TestACheckoutNamesB92sSummaries(t *testing.T) {

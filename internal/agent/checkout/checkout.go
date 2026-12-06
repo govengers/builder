@@ -1,7 +1,8 @@
 // Package checkout is the agent's workspace checkout (W9a A3, B92): W8f's execute.Checkout over
 // the agent's object store (hostshare, B80) and the workspace writer (internal/workspace). The
 // cold path: the run's tree prepared into an empty workspace from the store the runs path fetched
-// it into, its pin then let go. The apply onto a ready sandbox's base is W9b's.
+// it into. The pin is the runs path's, which took it: the checkout reads the store and lets
+// nothing go. The apply onto a ready sandbox's base is W9b's.
 package checkout
 
 import (
@@ -11,8 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-
-	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
@@ -64,9 +63,8 @@ func New(options *Options) (execute.Checkout, error) {
 }
 
 // checkout prepares the assignment's tree into the empty workspace from the agent's store (B92's
-// cold fill) and lets the run's pin go, prepared or not: the workspace holds the files, and a
-// failed sandbox goes with its release. A tree no workspace can hold and a workspace that does not
-// match the tree are named by B92's summaries; any other failure is the preparation's.
+// cold fill). A tree no workspace can hold and a workspace that does not match the tree are named
+// by B92's summaries; any other failure is the preparation's.
 func (o Options) checkout(ctx context.Context, assignment execute.Assignment, directory string) error {
 	bounds, known := o.Bounds.Get()
 	if !known {
@@ -76,12 +74,6 @@ func (o Options) checkout(ctx context.Context, assignment execute.Assignment, di
 	if err != nil {
 		return err
 	}
-	pin := assignment.Run.String()
-	defer func() {
-		if err := o.Store.Unpin(context.WithoutCancel(ctx), assignment.Project, pin); err != nil {
-			wideevent.FromContext(ctx).Err("checkout.unpin_error", err) // the pin stays until W9b's prune
-		}
-	}()
 	err = writer.Prepare(ctx, workspace.Preparation{
 		Source: o.Store.GitDirectory(assignment.Project), Directory: directory, Tree: assignment.Tree, Commit: assignment.Commit,
 	})
