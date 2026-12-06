@@ -441,6 +441,16 @@ func TestALeaderOfAnotherVersionIsRefusedWith4409(t *testing.T) {
 	require.Equal(t, int32(1), side.connections.Load(), "said once a minute, not at every dial")
 }
 
+// Only a refusal for another version is said once a minute: every other ended connection, a refused
+// key's among them, is said at each dial (B82, B130).
+func TestARefusedKeyIsSaidAtEveryDial(t *testing.T) {
+	t.Parallel()
+	revoked := newFrameServer(t, closeWith(protocol.CloseUnauthorized))
+	side := run(t, revoked.server.URL, "bld_key", quick)
+	require.Eventually(t, func() bool { return side.connections.Load() >= 3 }, 5*time.Second, 10*time.Millisecond,
+		"each refused dial on its event")
+}
+
 // Two agents on one key replace each other: a connection that ends with 4000 does not reset the
 // backoff, so the conflict settles at the cap instead of a replacement at once (B82).
 func TestAReplacedConnectionKeepsItsBackoff(t *testing.T) {

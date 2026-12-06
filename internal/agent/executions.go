@@ -117,8 +117,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	result := e.executor.Execute(ctx, execute.Assignment{
 		ID: assign.Assignment, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
 		Image: assign.Image, Command: assign.Command, Timeout: time.Duration(assign.Timeout) * time.Second,
-		// BUILDER_RUN_ID is the run's id, which an M3 assignment's id is; W11's units carry their run in the assign (B90, B130).
-		Environment: []string{"BUILDER_RUN_ID=" + assign.Assignment.String(), "BUILDER_ASSIGNMENT_ID=" + assign.Assignment.String()},
+		Environment: jobEnvironment(assign),
 		Limits:      e.limits, Started: started, PrepareBy: budget,
 	})
 	result.Stages.Fetch = &fetched
@@ -133,6 +132,13 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
 	}
+}
+
+// jobEnvironment is what the job's frame adds to the sandbox's environment (B87, B90): the run's id and
+// the assignment's. BUILDER_RUN_ID is the run's, which an M3 assignment's id is; W11's units carry
+// their run in the assign (B130).
+func jobEnvironment(assign protocol.Assign) []string {
+	return []string{"BUILDER_RUN_ID=" + assign.Assignment.String(), "BUILDER_ASSIGNMENT_ID=" + assign.Assignment.String()}
 }
 
 // fetch copies the commit's objects into the store under pin by budget, again with backoff while

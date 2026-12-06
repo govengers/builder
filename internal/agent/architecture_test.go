@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"github.com/google/uuid"
 	"runtime"
 	"testing"
 
@@ -116,4 +117,23 @@ func TestAGOARM64LevelIsWrittenOneWay(t *testing.T) {
 	architecture, err := architectureOf("arm64", "v1", "v8.0,crypto,lse", func(string, string) string { return "" })
 	require.NoError(t, err)
 	require.Equal(t, "v8.0,lse,crypto", architecture.GoARM64, "the hello names the canonical level")
+}
+
+// The features of each GOAMD64 level are Go's start check's, written out here so a list that loses
+// one fails (runtime/asm_amd64.s, B130).
+func TestTheAmd64LevelsNeedGosFeatures(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, map[int][]string{
+		2: {"CX16", "LAHF", "POPCNT", "SSE3", "SSE41", "SSE42", "SSSE3"},
+		3: {"AVX", "AVX2", "BMI1", "BMI2", "F16C", "FMA", "LZCNT", "MOVBE", "OSXSAVE"},
+		4: {"AVX512F", "AVX512BW", "AVX512CD", "AVX512DQ", "AVX512VL"},
+	}, amd64LevelFeatures)
+}
+
+// A job's frame names the run and the assignment, equal in M3 (B90, B130).
+func TestAJobNamesItsRunAndItsAssignment(t *testing.T) {
+	t.Parallel()
+	id := uuid.New()
+	require.Equal(t, []string{"BUILDER_RUN_ID=" + id.String(), "BUILDER_ASSIGNMENT_ID=" + id.String()},
+		jobEnvironment(protocol.Assign{Assignment: id, Fence: 1}))
 }
