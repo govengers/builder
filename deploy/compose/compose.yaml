@@ -170,6 +170,8 @@ services:
       # The unit binaries' level per architecture (B130).
       UNIT_GOAMD64: ${UNIT_GOAMD64:-v1}
       UNIT_GOARM64: ${UNIT_GOARM64:-v8.0}
+      # The most of a unit run's build's outputs (its test binaries) the agent copies (B123).
+      UNIT_OUTPUTS_MAXIMUM_GIBIBYTES: ${UNIT_OUTPUTS_MAXIMUM_GIBIBYTES:-4}
       GOMEMLIMIT: ${GOMEMLIMIT_AGENT:-920MiB}
     volumes:
       # At the host's paths: the agent hands them to the Docker daemon as the sandboxes' mounts (B80). Its own
