@@ -210,3 +210,23 @@ func TestAFailedReleaseOfTheDataLockIsTold(t *testing.T) {
 	require.Contains(t, fmt.Sprint(release["unlock_error"]), "an injected failure")
 	require.Equal(t, "the lock goes with the process's end", release["fallback"])
 }
+
+// With the agents the server reaches no container runtime: it builds no client and asks no engine,
+// so its container needs no socket (B80, W8g). M1's executor still needs one.
+func TestTheServerReachesNoRuntimeWithTheAgents(t *testing.T) {
+	t.Parallel()
+	values := executionConfiguration{
+		executionMode: executionAgent, dataDirectory: t.TempDir(), dockerProgram: "/nowhere/podman", dockerEngineAPI: true,
+		runsAtOnce: 1, sandboxCPUs: 1, sandboxMemoryMebibytes: 64, sandboxProcesses: 1, packMaximumMebibytes: 1,
+	}
+	reached, err := newClients(values, uuid.New(), prometheus.NewRegistry(), wideevent.EmitterFunc(func(*wideevent.Event) {}))
+	require.NoError(t, err, "no engine is asked for")
+	require.Nil(t, reached.sandboxes)
+	require.True(t, reached.serverSandboxes() == nil, "a nil interface, not a nil pointer in one")
+	require.True(t, reached.images() == nil, "a nil interface, not a nil pointer in one")
+	require.Nil(t, reached.sandboxPolicy())
+
+	values.executionMode, values.dataDirectory = executionServer, t.TempDir()
+	_, err = newClients(values, uuid.New(), prometheus.NewRegistry(), wideevent.EmitterFunc(func(*wideevent.Event) {}))
+	require.ErrorIs(t, err, docker.ErrEngineUnreachable, "M1's executor needs its engine")
+}

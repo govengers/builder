@@ -88,17 +88,19 @@ func newClients(values executionConfiguration, installation uuid.UUID, metrics p
 	if err := service.RemoveStaleRefLocks(context.Background(), created.remote, emitter); err != nil {
 		return nil, err
 	}
-	socket, err := engineSocket(values)
-	if err != nil {
-		return nil, err
-	}
-	created.sandboxes, err = docker.New(&docker.Options{
-		Runner: process.Exec{}, Program: values.dockerProgram, Socket: socket, Instance: installation.String(), CPUs: values.sandboxCPUs,
-		MemoryBytes: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
-		TmpfsBytes: int64(values.sandboxTmpfsMebibytes) * mebibyte,
-	})
-	if err != nil {
-		return nil, err
+	if values.executionMode == executionServer { // with the agents the server has no container runtime (B80, W8g)
+		socket, err := engineSocket(values)
+		if err != nil {
+			return nil, err
+		}
+		created.sandboxes, err = docker.New(&docker.Options{
+			Runner: process.Exec{}, Program: values.dockerProgram, Socket: socket, Instance: installation.String(), CPUs: values.sandboxCPUs,
+			MemoryBytes: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
+			TmpfsBytes: int64(values.sandboxTmpfsMebibytes) * mebibyte,
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
 	created.room = service.NewRoomLedger(values.dataDirectory)
 	created.logs, err = runlog.New(&runlog.Options{DataDirectory: values.dataDirectory})
@@ -204,11 +206,11 @@ func lockDataDirectory(ctx context.Context, dataDirectory string, emitter wideev
 	})
 }
 
-// clients are what the execution reaches outside the process: git, the container runtime and
-// the files of the run logs.
+// clients are what the execution reaches outside the process: git, the container runtime (M1's
+// executor only, EXECUTION=server) and the files of the run logs.
 type clients struct {
 	remote    *git.Repositories
-	sandboxes *docker.Sandboxes
+	sandboxes *docker.Sandboxes // nil with the agents
 	logs      *runlog.Logs
 	// mirror is nil when the server's git can mirror an origin, model.ErrMirrorUnavailable with
 	// the reason otherwise (B111).
@@ -216,6 +218,33 @@ type clients struct {
 	// room is the data volume's one ledger: the collection's windows and, from W5b, the origin's
 	// fetches reserve in it (B112, B117).
 	room *service.RoomLedger
+}
+
+// serverSandboxes are M1's executor's sandboxes as the services take them: none (a nil interface,
+// never a nil pointer in one) with the agents.
+func (c *clients) serverSandboxes() service.Sandboxes {
+	if c.sandboxes == nil {
+		return nil
+	}
+	return c.sandboxes
+}
+
+// images reads the image digests of B74's lookup, from the server's runtime: none with the agents,
+// whose answers wait for their pool reports (B91).
+func (c *clients) images() service.Images {
+	if c.sandboxes == nil {
+		return nil
+	}
+	return c.sandboxes
+}
+
+// sandboxPolicy is the sandbox's part of the execution policy (B74): M1's create arguments, none
+// with the agents, whose limits come with their hello (B130).
+func (c *clients) sandboxPolicy() []string {
+	if c.sandboxes == nil {
+		return nil
+	}
+	return c.sandboxes.Policy()
 }
 
 // execution is the git remote, the executor, the log stream and housekeeping, wired.
@@ -261,7 +290,7 @@ func newDispatcher(options *applicationOptions, businessServices *services, with
 	}
 	return service.NewDispatcher(&service.DispatcherOptions{
 		RunService: businessServices.runs, IntakeService: with.intake, ExecutionService: with.executions, AnswerService: with.answers,
-		Sandboxes: with.reached.sandboxes, Logs: with.reached.logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter,
+		Sandboxes: with.reached.serverSandboxes(), Logs: with.reached.logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter,
 		Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace, Agents: onAgents,
 		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
@@ -285,18 +314,18 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	values := options.Execution
 	head, tail := reached.logs.Bounds()
 	policy := model.ExecutionPolicy{
-		Sandbox: reached.sandboxes.Policy(), LogHead: head, LogTail: tail, Caches: model.SandboxCaches,
+		Sandbox: reached.sandboxPolicy(), LogHead: head, LogTail: tail, Caches: model.SandboxCaches,
 		WorkspaceBytes: values.treeBounds().MaximumBytes, WorkspaceFiles: values.treeBounds().MaximumFiles,
 	}.Fingerprint()
 	executions, err := service.NewExecutionService(&service.ExecutionServiceOptions{
-		RunService: businessServices.runs, Remote: reached.remote, Sandboxes: reached.sandboxes, Logs: reached.logs,
+		RunService: businessServices.runs, Remote: reached.remote, Sandboxes: reached.serverSandboxes(), Logs: reached.logs,
 		DataDirectory: values.dataDirectory, ExecutionPolicy: policy, Leadership: options.Leader, Emitter: options.Emitter, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	if err != nil {
 		return nil, nil, err
 	}
 	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
-		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Images: reached.sandboxes,
+		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Images: reached.images(),
 		Logs: reached.logs, ExecutionPolicy: policy, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
 		Disabled: values.executionMode == executionAgent, Registerer: options.Metrics, Namespace: server.Namespace,
 	})
@@ -307,11 +336,13 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 // runs, and their controllers, in this order (LAY-002).
 func newExecution(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error), streams controller.StreamHolder) (*execution, error) {
 	values := options.Execution
-	if err := reportEngine(reached.sandboxes, options.Emitter, options.Metrics); err != nil {
-		return nil, err
+	if reached.sandboxes != nil {
+		if err := reportEngine(reached.sandboxes, options.Emitter, options.Metrics); err != nil {
+			return nil, err
+		}
 	}
 	reached.mirror = reportMirror(reached.remote, options.Emitter)
-	remote, sandboxes, logs := reached.remote, reached.sandboxes, reached.logs
+	remote, sandboxes, logs := reached.remote, reached.serverSandboxes(), reached.logs
 	executions, answers, err := newExecutors(options, businessServices, reached)
 	if err != nil {
 		return nil, err
