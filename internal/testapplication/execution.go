@@ -341,6 +341,8 @@ type ExecutionOptions struct {
 	// HousekeepingNow its clock, nil for the real one.
 	Retention       time.Duration
 	HousekeepingNow func() time.Time
+	// CacheProjectMaximumBytes bounds a project's image caches; zero is the service's default.
+	CacheProjectMaximumBytes int64
 	// GitProgram is the git the repositories run, "git" when empty (a test's wrapper).
 	GitProgram string
 	// AgentExecution makes housekeeping see the server's data directory as agents execute
@@ -514,7 +516,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
-		Room: service.NewRoomLedger(execution.DataDirectory), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, ServerExecutes: !options.AgentExecution,
+		Room: service.NewRoomLedger(execution.DataDirectory), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes, ServerExecutes: !options.AgentExecution,
 	})
 	require.NoError(t, err)
 	execution.HousekeepingRecords = repositories.Housekeeping

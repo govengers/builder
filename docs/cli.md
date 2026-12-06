@@ -208,7 +208,9 @@ waits ends without an error. Its instance id is written once into `<data>/agent/
 session is new at every start (B82). It dials the server's agents' socket at `BUILDER_URL` with
 its key `BUILDER_AGENT_KEY` (an API key of the role `agent`), says hello with its slots
 (`RUNS_AT_ONCE`, default 4) and its sandboxes' limits (`SANDBOX_CPUS` 4, `SANDBOX_MEMORY_MEBIBYTES`
-8192, `SANDBOX_PROCESSES` 4096), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
+8192, `SANDBOX_PROCESSES` 4096, a tmpfs at `/tmp` of `SANDBOX_TMPFS_MEBIBYTES` 4096, at most half of the memory) and its architecture (its own `GOARCH` with `UNIT_GOAMD64`, default
+`v1`, or `UNIT_GOARM64`, default `v8.0`, the level unit runs' binaries are built for; it refuses to
+start on a level its processor lacks, naming both, B130), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
 (default `/var/run/docker.sock`). Before it offers a slot it removes what an earlier process left,
 proves the runtime's cgroups with a probe of its own image (`AGENT_IMAGE`, required) read below
 `CGROUP_ROOT` (default `/sys/fs/cgroup`, the host's, read-only), and refuses to start when they

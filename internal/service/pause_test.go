@@ -1087,7 +1087,7 @@ func TestAPausedLeaderKeepsItsAgentsAndRefusesANewDialWith4503(t *testing.T) {
 	terminateLockSession(t, observer, application.Leader)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
 	require.Equal(t, protocol.CloseNotLeader, application.DialAgent(t, testapplication.AgentDial{Key: key}).AwaitClose())
-	require.Equal(t, protocol.CloseNotLeader, application.DialAgent(t, testapplication.AgentDial{Key: "bld_unknown", Subprotocols: []string{"builder-agent.2"}}).AwaitClose(),
+	require.Equal(t, protocol.CloseNotLeader, application.DialAgent(t, testapplication.AgentDial{Key: "bld_unknown", Subprotocols: []string{"builder-agent.1"}}).AwaitClose(),
 		"the leadership is checked first, before the key and the version")
 	require.True(t, application.Agents.Current(keyID, welcome.Generation), "the connection stays through the pause")
 

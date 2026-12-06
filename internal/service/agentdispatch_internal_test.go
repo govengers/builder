@@ -114,8 +114,8 @@ func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
 	agent.open()
 
 	require.Len(t, connection.frames, 2)
-	require.Equal(t, first, connection.frames[0].(protocol.Settled).Run)
-	require.Equal(t, second, connection.frames[1].(protocol.Settled).Run)
+	require.Equal(t, first, connection.frames[0].(protocol.Settled).Assignment)
+	require.Equal(t, second, connection.frames[1].(protocol.Settled).Assignment)
 }
 
 // A report of an older connection of the agent never touches the pending verdict of its newer
@@ -128,7 +128,7 @@ func TestAnOlderConnectionsReportLeavesThePendingVerdict(t *testing.T) {
 	pending := &pendingVerdict{key: agent.key, generation: 2, wake: make(chan struct{}, 1), stop: make(chan struct{})}
 	dispatch.verdicts[verdictKey{run: run, agent: agent.key}] = pending
 
-	dispatch.report(agent.key, 1, protocol.Finished{Type: protocol.TypeFinished, Run: run, Fence: 1})
+	dispatch.report(agent.key, 1, protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: 1})
 
 	require.Same(t, pending, dispatch.verdicts[verdictKey{run: run, agent: agent.key}])
 	select {
@@ -161,7 +161,7 @@ func TestAnAssignmentWhoseEndCannotBeReadYetIsSettledLater(t *testing.T) {
 
 	require.Empty(t, dispatch.settleEnded(context.Background()))
 	require.Empty(t, dispatch.settling)
-	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: 1, State: "cancelled"}, connection.frames[0])
+	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 1, State: "cancelled"}, connection.frames[0])
 }
 
 // Failed settlements arm one retry, however many resumes failed, and none once the server stops.

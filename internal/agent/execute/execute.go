@@ -62,7 +62,7 @@ const (
 // runner's acknowledgement of exec (`started.at`) when it comes; it runs in the execution's
 // supervision and must return at once.
 type Assignment struct {
-	Run     uuid.UUID
+	ID      uuid.UUID
 	Fence   int64
 	Project uuid.UUID
 	Sandbox uuid.UUID
@@ -92,6 +92,7 @@ type Limits struct {
 	CPUs      float64
 	Memory    int64
 	Processes int64
+	Tmpfs     int64 // the tmpfs at /tmp, within Memory; 0 for none (B90)
 }
 
 // Options are an Executor's dependencies; every field but Labels is required. DataDirectory is
@@ -405,7 +406,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	writer, err := e.freshLog(assignment)
 	if err != nil {
 		if e.options.Logged != nil {
-			e.options.Logged.Ended(assignment.Run, assignment.Fence, 0) // the pair's last word of its log
+			e.options.Logged.Ended(assignment.ID, assignment.Fence, 0) // the pair's last word of its log
 		}
 		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
 	}
@@ -455,27 +456,27 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 // written from before the removal, so no orphan sweep takes the log being opened.
 func (e *Executor) freshLog(assignment Assignment) (logFile, error) {
 	e.mutex.Lock()
-	e.writers[assignment.Run] = nil
+	e.writers[assignment.ID] = nil
 	e.mutex.Unlock()
 	forget := func() {
 		e.mutex.Lock()
-		delete(e.writers, assignment.Run)
+		delete(e.writers, assignment.ID)
 		e.mutex.Unlock()
 	}
-	if err := os.Remove(e.options.Logs.Path(assignment.Run)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := os.Remove(e.options.Logs.Path(assignment.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		forget()
 		return nil, err
 	}
-	writer, err := e.options.openLog(assignment.Run)
+	writer, err := e.options.openLog(assignment.ID)
 	if err != nil {
 		forget()
 		return nil, err
 	}
 	e.mutex.Lock()
-	e.writers[assignment.Run] = writer
+	e.writers[assignment.ID] = writer
 	e.mutex.Unlock()
 	if e.options.Logged != nil {
-		e.options.Logged.Opened(assignment.Run, assignment.Fence)
+		e.options.Logged.Opened(assignment.ID, assignment.Fence)
 	}
 	return writer, nil
 }
@@ -488,17 +489,17 @@ func (e *Executor) freshLog(assignment Assignment) (logFile, error) {
 func (e *Executor) closeLog(assignment Assignment, writer logFile) (int64, error) {
 	closeErr := writer.CloseDurably()
 	if closeErr == nil {
-		closeErr = syncUp(e.options.Logs.Directory(assignment.Run))
+		closeErr = syncUp(e.options.Logs.Directory(assignment.ID))
 	}
 	e.mutex.Lock()
-	delete(e.writers, assignment.Run)
+	delete(e.writers, assignment.ID)
 	e.mutex.Unlock()
 	var size int64
 	if closeErr == nil {
 		size = writer.Size()
 	}
 	if e.options.Logged != nil {
-		e.options.Logged.Ended(assignment.Run, assignment.Fence, size)
+		e.options.Logged.Ended(assignment.ID, assignment.Fence, size)
 	}
 	return size, closeErr
 }
@@ -616,9 +617,14 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 	}
 	box.session = session
 	for _, cache := range model.SandboxCaches { // the sandbox's user writes them, as M1's (B70)
-		if err := os.MkdirAll(e.cacheDirectory(assignment.Project, cache), 0o750); err != nil {
+		if err := os.MkdirAll(e.cacheDirectory(assignment.Project, box.image, cache), 0o750); err != nil {
 			return fmt.Errorf("the cache %s: %w", cache.Name, err)
 		}
+	}
+	used, imageCaches := time.Now(), model.ImageCaches(e.cachesDirectory(), assignment.Project, box.image)
+	if err := os.Chtimes(imageCaches, used, used); err != nil { // the use a later sweep reads (B70)
+		return fmt.Errorf("mark the use of the image's caches %s: %w (the agent's user must own that directory: "+
+			"give it back to that user, or remove it, which starts the image's caches afresh)", imageCaches, err)
 	}
 	return nil
 }
@@ -677,19 +683,25 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 	}
 	environment := []string{"HOME=/home/builder", "TZ=UTC", "CI=true"}
 	for _, cache := range model.SandboxCaches { // M1's directories, as M1 mounts them (B90, B70)
-		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, cache), Target: "/cache/" + cache.Name})
+		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, box.image, cache), Target: "/cache/" + cache.Name})
 		environment = append(environment, cache.Variable+"=/cache/"+cache.Name)
 	}
 	return engine.ContainerSpec{
 		Name: sandboxName(assignment.Sandbox), Image: box.image, Labels: labels, User: "1000:1000",
 		Entrypoint: []string{"/opt/builder/builder", "runner"}, Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
+		Tmpfs: assignment.Limits.Tmpfs,
 	}
 }
 
-// cacheDirectory is a project's directory of one cache below the data directory.
-func (e *Executor) cacheDirectory(project uuid.UUID, cache model.Cache) string {
-	return filepath.Join(e.options.DataDirectory, "cache", project.String(), cache.Name)
+// cachesDirectory holds the projects' caches below the data directory.
+func (e *Executor) cachesDirectory() string { return filepath.Join(e.options.DataDirectory, "cache") }
+
+// cacheDirectory is a project's directory of one cache for a sandbox of the image digest, laid out
+// as the server's executor lays out its own (B70, B90): the caches of what the image's tools made
+// are the image's, the downloads the project's.
+func (e *Executor) cacheDirectory(project uuid.UUID, digest string, cache model.Cache) string {
+	return model.CacheDirectory(e.cachesDirectory(), project, digest, cache)
 }
 
 // release lets the runner go, ends its session and removes the sandbox, retried (Result.Release).

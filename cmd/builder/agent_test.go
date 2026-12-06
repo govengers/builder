@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -56,4 +57,46 @@ func TestTheAgentRunsItsFetchSupervisor(t *testing.T) {
 	output.Reset()
 	require.Equal(t, 2, runAgent([]string{"serve"}, &output))
 	require.NotContains(t, output.String(), "fetch-supervisor", "internal: not in the usage")
+}
+
+// The agent refuses at its start a SANDBOX_TMPFS_MEBIBYTES that does not fit SANDBOX_MEMORY_MEBIBYTES
+// (B90); its default fits the default memory.
+func TestTheAgentRefusesATmpfsThatDoesNotFitTheSandboxsMemory(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("BUILDER_URL", "https://builder.example.com")
+	t.Setenv("BUILDER_AGENT_KEY", "bld_key")
+	t.Setenv("AGENT_IMAGE", "example.com/agent:1")
+	values, err := loadAgentSettings()
+	require.NoError(t, err)
+	require.Equal(t, 4096, values.sandboxTmpfsMebibytes)
+	t.Setenv("SANDBOX_MEMORY_MEBIBYTES", "1024")
+	t.Setenv("SANDBOX_TMPFS_MEBIBYTES", "512")
+	_, err = loadAgentSettings()
+	require.NoError(t, err, "half of the memory, the edge")
+	t.Setenv("SANDBOX_TMPFS_MEBIBYTES", "513")
+	_, err = loadAgentSettings()
+	require.ErrorContains(t, err, "SANDBOX_TMPFS_MEBIBYTES is 513, SANDBOX_MEMORY_MEBIBYTES 1024")
+	t.Setenv("SANDBOX_TMPFS_MEBIBYTES", "0")
+	_, err = loadAgentSettings()
+	require.NoError(t, err, "0 is no tmpfs")
+}
+
+// The agent's settings name its architecture from its own GOARCH and both levels, and refuse a level
+// Go does not read, the other CPU type's too, before the agent takes its directory (B130).
+func TestTheAgentsSettingsNameItsArchitecture(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("BUILDER_URL", "https://builder.example.com")
+	t.Setenv("BUILDER_AGENT_KEY", "bld_key")
+	t.Setenv("AGENT_IMAGE", "example.com/agent:1")
+	values, err := loadAgentSettings()
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		require.Error(t, err, "no architecture a hello can name")
+		return
+	}
+	require.NoError(t, err)
+	require.Equal(t, runtime.GOARCH, values.architecture.GoArch)
+	for _, setting := range []string{"UNIT_GOAMD64", "UNIT_GOARM64"} {
+		t.Setenv(setting, "v99")
+		_, err = loadAgentSettings()
+		require.ErrorContains(t, err, "the agent's settings", setting)
+		t.Setenv(setting, map[string]string{"UNIT_GOAMD64": "v1", "UNIT_GOARM64": "v8.0"}[setting])
+	}
 }
