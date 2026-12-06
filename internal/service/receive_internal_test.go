@@ -56,3 +56,50 @@ func TestAReceiveWhoseReceivePackEndedByItselfEndsItsBodysRead(t *testing.T) {
 		t.Fatal("the body's read was not interrupted")
 	}
 }
+
+// endlessBody is a client that keeps sending.
+type endlessBody struct{}
+
+func (endlessBody) Read(buffer []byte) (int, error) { return len(buffer), nil }
+
+// A receive-pack that is gone while its client still sends ends the copy too: its write into the
+// pipe nobody reads any more fails once the pipe's reader is closed.
+func TestAReceiveWhoseClientStillSendsEndsWithItsReceivePack(t *testing.T) {
+	t.Parallel()
+	intake := &IntakeService{remote: exitingRemote{}}
+	received := make(chan error, 1)
+	go func() {
+		received <- intake.receive(t.Context(), Push{InterruptInput: func() {}}, endlessBody{}, io.Discard)
+	}()
+	select {
+	case err := <-received:
+		require.Error(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the copy stayed blocked on the full pipe")
+	}
+}
+
+// panickingRemote is a remote whose Receive panics.
+type panickingRemote struct{ Remote }
+
+func (panickingRemote) Receive(context.Context, uuid.UUID, uuid.UUID, io.Reader, io.Writer) error {
+	panic("the remote broke")
+}
+
+// A receive whose remote panics still ends its copy: no read of the body outlives the handler,
+// which the server's recovery keeps alive.
+func TestAReceiveThatPanicsEndsItsBodysRead(t *testing.T) {
+	t.Parallel()
+	body := &stalledBody{interrupted: make(chan struct{})}
+	t.Cleanup(body.interrupt)
+	intake := &IntakeService{remote: panickingRemote{}}
+	func() {
+		defer func() { require.NotNil(t, recover()) }()
+		_ = intake.receive(t.Context(), Push{InterruptInput: body.interrupt}, body, io.Discard)
+	}()
+	select {
+	case <-body.interrupted:
+	default:
+		t.Fatal("the body's read outlived the receive")
+	}
+}

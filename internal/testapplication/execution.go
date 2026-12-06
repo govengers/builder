@@ -1,6 +1,7 @@
 package testapplication
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -313,6 +314,8 @@ type ExecutionOptions struct {
 	// HousekeepingNow its clock, nil for the real one.
 	Retention       time.Duration
 	HousekeepingNow func() time.Time
+	// GitProgram is the git the repositories run, "git" when empty (a test's wrapper).
+	GitProgram string
 	// RecoveryTimeout bounds the taking of a push after its client went, 30 s when zero;
 	// KeepReserve is the part of it kept for keeping a push without a free count, the intake
 	// service's default when zero: 6 s, but half of a window below 12 s.
@@ -386,7 +389,7 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	holds, err := git.NewHoldMetrics(execution.registerer(options), server.Namespace)
 	require.NoError(t, err)
 	execution.Remote, err = git.New(&git.Options{
-		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
+		Runner: process.Exec{}, Program: cmp.Or(options.GitProgram, "git"), DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
 		HoldMetrics: holds,
 	})
 	require.NoError(t, err)

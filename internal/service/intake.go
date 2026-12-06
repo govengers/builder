@@ -400,17 +400,22 @@ func (s *IntakeService) receive(ctx context.Context, push Push, input io.Reader,
 		_, _ = io.Copy(writer, input) // its end is receive-pack's: an error ends the copy, the pack's checks say the rest
 		_ = writer.Close()
 	}()
-	stop := context.AfterFunc(ctx, interrupt)
-	defer stop()
-	receiveError := s.remote.Receive(ctx, push.Project, push.Run, reader, output)
-	_ = reader.Close() // a copy still writing gets EPIPE
-	select {
-	case <-copied:
-	default:
-		interrupt() // receive-pack is gone, the client silent: its body's read ends now
-		<-copied
-	}
-	return receiveError
+	// On every way out, a panic too: no copy reads the body after the receive. A context's end
+	// ends receive-pack (git is interrupted), so this covers it as well. A copy still running
+	// when receive-pack is gone is ended: a write by the reader's close (EPIPE), a read of a
+	// silent client by the interrupt. On a good push receive-pack may exit just before the copy
+	// read the body's very end (a chunk's terminator); the interrupt then ends that read too, and
+	// the event says git.input_interrupted for a push that succeeded, which is rare and harmless.
+	defer func() {
+		_ = reader.Close()
+		select {
+		case <-copied:
+		default:
+			interrupt()
+			<-copied
+		}
+	}()
+	return s.remote.Receive(ctx, push.Project, push.Run, reader, output)
 }
 
 // HeaderReader is a push's body with a header of its own, a gzip stream's: Receive reads it once

@@ -113,8 +113,8 @@ func (c *GitController) receive(ginContext *gin.Context) {
 	// A push whose work ends while its client is silent ends the body's read at once: the read
 	// that copies the body into receive-pack would otherwise hold the receive, its hold of the
 	// objects and its refs lock until the client sends more or the budget's deadline.
-	interrupter := newBodyInterrupter(controller, we)
-	defer interrupter.disarm() // no deadline after the handler: the connection may serve another request
+	interrupter, disarm := newBodyInterrupter(controller, we)
+	defer disarm() // no deadline after the handler: the connection may serve another request
 	push.InterruptInput = interrupter.interrupt
 	body := &countingReader{reader: http.MaxBytesReader(ginContext.Writer, ginContext.Request.Body, c.maximumBytes)}
 	input := io.Reader(body)

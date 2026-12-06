@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -67,7 +69,21 @@ func TestAPushWithAStalledBodyEndsWhenTheServerPauses(t *testing.T) {
 	url := postgres.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
-	application := testapplication.NewLeading(t, testapplication.LeadingOptions{URL: url, Events: &testapplication.Events{}, Wait: resumes.wait})
+	// A git that says when receive-pack starts reading a push, so the pause meets it reading.
+	started := filepath.Join(t.TempDir(), "receiving")
+	program := filepath.Join(t.TempDir(), "git")
+	script := `#!/bin/sh
+receiving=""
+for argument in "$@"; do
+	case "$argument" in receive-pack) receiving=1 ;; --advertise-refs) receiving="" ; break ;; esac
+done
+[ -n "$receiving" ] && touch ` + started + `
+exec git "$@"
+`
+	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test's own program, executed
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{GitProgram: program},
+	})
 	project(t, application)
 	requested := requestPushed(t, application)
 	body, client := io.Pipe()
@@ -87,7 +103,10 @@ func TestAPushWithAStalledBodyEndsWhenTheServerPauses(t *testing.T) {
 	}()
 	_, err = io.WriteString(client, "00a4") // a command's length, and then silence
 	require.NoError(t, err)
-	time.Sleep(time.Second) // receive-pack waits for the rest of the command
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(started)
+		return err == nil
+	}, 30*time.Second, 10*time.Millisecond, "receive-pack reads the push") // and waits for the rest of the command
 
 	terminateLockSession(t, observer, application.Leader)
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)

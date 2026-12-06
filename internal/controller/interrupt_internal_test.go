@@ -25,8 +25,8 @@ func TestAnInterrupterEndsASilentBodysRead(t *testing.T) {
 		defer we.Emit()
 		controller := http.NewResponseController(writer)
 		require.NoError(t, controller.EnableFullDuplex())
-		interrupter := newBodyInterrupter(controller, we)
-		defer interrupter.disarm()
+		interrupter, disarm := newBodyInterrupter(controller, we)
+		defer disarm()
 		read := make(chan error, 1)
 		go func() {
 			_, err := io.ReadAll(request.Body)
@@ -62,8 +62,8 @@ func TestAnInterruptAfterTheHandlerTouchesNoLaterRequest(t *testing.T) {
 	t.Parallel()
 	interrupters := make(chan *bodyInterrupter, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		interrupter := newBodyInterrupter(http.NewResponseController(writer), wideevent.Begin(wideevent.EmitterFunc(func(*wideevent.Event) {}), "test.request"))
-		defer interrupter.disarm()
+		interrupter, disarm := newBodyInterrupter(http.NewResponseController(writer), wideevent.Begin(wideevent.EmitterFunc(func(*wideevent.Event) {}), "test.request"))
+		defer disarm()
 		read, err := io.ReadAll(request.Body)
 		if err != nil {
 			http.Error(writer, err.Error(), http.StatusBadRequest)

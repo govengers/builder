@@ -21,8 +21,11 @@ type bodyInterrupter struct {
 	we          *wideevent.Event
 }
 
-func newBodyInterrupter(controller *http.ResponseController, we *wideevent.Event) *bodyInterrupter {
-	return &bodyInterrupter{armed: true, deadline: controller.SetReadDeadline, we: we}
+// newBodyInterrupter answers an armed interrupter and its disarm, which the handler defers: it is
+// answered here so that a handler cannot take the one without the other.
+func newBodyInterrupter(controller *http.ResponseController, we *wideevent.Event) (*bodyInterrupter, func()) {
+	interrupter := &bodyInterrupter{armed: true, deadline: controller.SetReadDeadline, we: we}
+	return interrupter, interrupter.disarm
 }
 
 // interrupt ends the body's read, once, while armed.
