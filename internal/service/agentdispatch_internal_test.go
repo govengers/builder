@@ -352,3 +352,19 @@ func TestPendingResultsAreBoundedPerConnectionAndGoWithIt(t *testing.T) {
 	dispatch.Disconnected(agent.key, 1)
 	require.Len(t, dispatch.pendingResults, 1, "the ended connection's results went, the other's stayed")
 }
+
+// A finished takes its pending results with it: a later finished of the same pair that names none
+// (a resend of a decided pair without units, or the next report) finds nothing left (B123).
+func TestAFinishedTakesItsPendingResults(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	assignment := uuid.New()
+	results, reference, err := protocol.NewUnitResults(assignment, 1, json.RawMessage(`{"units":1}`))
+	require.NoError(t, err)
+	require.NoError(t, dispatch.resultsArrived(agent.key, 1, results))
+	finished := protocol.Finished{Type: protocol.TypeFinished, Assignment: assignment, Fence: 1, UnitResults: &reference}
+	require.NoError(t, dispatch.resultsMatch(agent.key, 1, finished))
+	require.Empty(t, dispatch.pendingResults)
+	finished.UnitResults = nil
+	require.NoError(t, dispatch.resultsMatch(agent.key, 1, finished), "nothing pending is left to break the protocol")
+}

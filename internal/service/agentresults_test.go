@@ -3,6 +3,7 @@ package service_test
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
@@ -15,6 +16,21 @@ import (
 // assignedRun is a run assigned to a fresh agent, with the agent and its assign.
 func assignedRun(t *testing.T) (*testapplication.Application, *testapplication.FakeAgent, protocol.Assign) {
 	t.Helper()
+	run := assignedRunOf(t)
+	return run.application, run.agent, run.assign
+}
+
+// runOnAgent is a run assigned to a fresh agent: the application, the agent, its key and the assign.
+type runOnAgent struct {
+	application *testapplication.Application
+	agent       *testapplication.FakeAgent
+	key         string
+	assign      protocol.Assign
+}
+
+// assignedRunOf is assignedRun with the agent's key.
+func assignedRunOf(t *testing.T) runOnAgent {
+	t.Helper()
 	application := onAgents(t)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
@@ -24,7 +40,7 @@ func assignedRun(t *testing.T) (*testapplication.Application, *testapplication.F
 	requestRef(t, application, commit)
 	var assign protocol.Assign
 	agent.Read(protocol.TypeAssign, &assign)
-	return application, agent, assign
+	return runOnAgent{application: application, agent: agent, key: key, assign: assign}
 }
 
 // A finished that names unit results is taken with the unitResults frame of its assignment that
@@ -82,4 +98,34 @@ func TestUnitResultsThatDoNotMatchTheirFinishedClose(t *testing.T) {
 			require.Equal(t, model.RunStateRunning, run.State, "nothing recorded")
 		})
 	}
+}
+
+// A held outcome that names results is recorded from the finished the agent sends again with them,
+// never from the hello (B123): the controller tells the dispatch that results follow.
+func TestAHeldOutcomeWithResultsIsRecordedFromItsFinished(t *testing.T) {
+	t.Parallel()
+	run := assignedRunOf(t)
+	application, agent, assign, key := run.application, run.agent, run.assign, run.key
+	results, reference, err := protocol.NewUnitResults(assign.Assignment, assign.Fence, json.RawMessage(`{"units":["a"]}`))
+	require.NoError(t, err)
+	exit := 0
+	outcome := protocol.Outcome{Verdict: "green", ExitCode: &exit}
+	held, err := json.Marshal(protocol.Held{
+		Assignment: assign.Assignment, Fence: assign.Fence, Outcome: &outcome, Stages: json.RawMessage(`{}`), UnitResults: &reference,
+	})
+	require.NoError(t, err)
+	require.NoError(t, agent.Connection.Close())
+	hello := testapplication.NewHello()
+	hello.Holding = []json.RawMessage{held}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(hello)
+	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing recorded from the hello is what the test shows
+	recorded, err := application.Runs.ByID(t.Context(), assign.Assignment)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateRunning, recorded.State, "the hello's outcome names results: it waits for its finished")
+
+	again.Send(results)
+	again.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, Outcome: outcome, UnitResults: &reference})
+	finished := awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
 }

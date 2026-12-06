@@ -51,6 +51,7 @@ func (d *AgentDispatch) resultsMatch(key uuid.UUID, generation int64, finished p
 	delete(d.pendingResults, entry)
 	switch {
 	case finished.UnitResults == nil && !arrived:
+		// W11 slice 2: a unit run's finished must name its results; the leader cannot tell one yet (TODO.md)
 		return nil
 	case finished.UnitResults == nil:
 		return fmt.Errorf("%w: unitResults for %s without a finished that names them", protocol.ErrMalformed, finished.Assignment)

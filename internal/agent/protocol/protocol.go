@@ -400,7 +400,7 @@ type UnitResults struct {
 func NewUnitResults(assignment uuid.UUID, fence int64, results json.RawMessage) (UnitResults, ResultsReference, error) {
 	written, err := json.Marshal(results)
 	if err != nil {
-		return UnitResults{}, ResultsReference{}, fmt.Errorf("unitResults: %w", err)
+		return UnitResults{}, ResultsReference{}, fmt.Errorf("%w: %w", ErrResultsNotJSON, err)
 	}
 	frame := UnitResults{Type: TypeUnitResults, Assignment: assignment, Fence: fence, Results: written}
 	if err := frame.validate(); err != nil {
@@ -409,14 +409,25 @@ func NewUnitResults(assignment uuid.UUID, fence int64, results json.RawMessage) 
 	return frame, ReferenceOf(written), nil
 }
 
+// Why results cannot travel in a unitResults frame (B123): not JSON, past MaximumUnitResultsBytes,
+// or not UTF-8.
+var (
+	ErrResultsNotJSON  = errors.New("unitResults: results that are not JSON")
+	ErrResultsTooLarge = fmt.Errorf("unitResults: results past %d bytes", MaximumUnitResultsBytes)
+	ErrResultsNotUTF8  = errors.New("unitResults: results that are not UTF-8")
+)
+
 func (u *UnitResults) validate() error {
-	if u.Type != TypeUnitResults || u.Assignment == uuid.Nil || u.Fence <= 0 || len(u.Results) == 0 || len(u.Results) > MaximumUnitResultsBytes {
-		return fmt.Errorf("unitResults: an assignment, its fence and results of 1 to %d bytes", MaximumUnitResultsBytes)
+	if u.Type != TypeUnitResults || u.Assignment == uuid.Nil || u.Fence <= 0 || len(u.Results) == 0 {
+		return errors.New("unitResults: an assignment, its fence and results")
+	}
+	if len(u.Results) > MaximumUnitResultsBytes {
+		return ErrResultsTooLarge
 	}
 	// encoding/json passes a RawMessage's invalid UTF-8 through, which the leader's Decode refuses
 	// (1007): refused here, the agent ends the assignment errored instead of resending it forever
 	if !utf8.Valid(u.Results) {
-		return errors.New("unitResults: results that are not UTF-8")
+		return ErrResultsNotUTF8
 	}
 	return nil
 }

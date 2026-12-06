@@ -68,7 +68,9 @@ type Execution struct {
 	LogBytes int64
 	Stages   json.RawMessage
 	// UnitResults are a unit run's assignment's results (B123), nil for any other: kept in
-	// units.json and sent just before the finished that names them.
+	// units.json and sent just before the finished that names them. The producer keeps them JSON,
+	// UTF-8 and within protocol.MaximumUnitResultsBytes, cutting optional detail with a notice (W11
+	// slice 2): results the frame cannot carry turn the outcome errored here.
 	UnitResults json.RawMessage
 	Release     func(ctx context.Context) (Release, error)
 }
@@ -715,7 +717,7 @@ func (m *Machine) keepResults(key Pair, held *protocol.Held, raw json.RawMessage
 	results, reference, err := protocol.NewUnitResults(key.Assignment, key.Fence, raw)
 	if err != nil {
 		m.report("runs.unit_results", key, err)
-		held.Outcome = &protocol.Outcome{Verdict: "errored", Summary: summaryResultsUnsent}
+		held.Outcome = &protocol.Outcome{Verdict: "errored", Summary: summaryResultsUnsent(err)}
 		return nil, true
 	}
 	if !m.retry("runs.write_unit_results", key, func() error { return m.options.Store.WriteUnitResults(results) }) {
@@ -725,9 +727,21 @@ func (m *Machine) keepResults(key Pair, held *protocol.Held, raw json.RawMessage
 	return &results, true
 }
 
-// summaryResultsUnsent is the verdict of an assignment whose results the frame cannot carry (B123):
-// past its bound, or not UTF-8.
-const summaryResultsUnsent = "the unit's results could not be reported: the frame cannot carry them"
+// summaryResultsUnsent is the verdict of an assignment whose results the frame cannot carry (B123),
+// by err's cause.
+func summaryResultsUnsent(err error) string {
+	const prefix = "the unit's results could not be reported: "
+	switch {
+	case errors.Is(err, protocol.ErrResultsTooLarge):
+		return prefix + fmt.Sprintf("they exceed the frame's bound of %d bytes", protocol.MaximumUnitResultsBytes)
+	case errors.Is(err, protocol.ErrResultsNotUTF8):
+		return prefix + "they are not UTF-8"
+	case errors.Is(err, protocol.ErrResultsNotJSON):
+		return prefix + "they are not JSON"
+	default:
+		return prefix + "the frame cannot carry them"
+	}
+}
 
 // release removes an execution's sandbox, again with backoff while something is left: the pair's
 // slot stays occupied and the agent counts a leftover meanwhile (B84, B86, B90). It answers false

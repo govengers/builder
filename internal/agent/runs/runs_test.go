@@ -99,7 +99,8 @@ func (e *executions) callsOf() []runs.Pair {
 type store struct {
 	mutex        sync.Mutex
 	outcomes     map[runs.Pair]protocol.Held
-	results      map[runs.Pair]protocol.UnitResults
+	results      map[uuid.UUID]protocol.UnitResults // one per assignment, as units.json is
+	writes       []string                           // the kinds of the durable writes, in order
 	released     map[runs.Pair]protocol.Released
 	failOutcomes atomic.Int32
 	hold         chan struct{}
@@ -107,7 +108,7 @@ type store struct {
 }
 
 func newStore() *store {
-	return &store{outcomes: map[runs.Pair]protocol.Held{}, results: map[runs.Pair]protocol.UnitResults{}, released: map[runs.Pair]protocol.Released{}}
+	return &store{outcomes: map[runs.Pair]protocol.Held{}, results: map[uuid.UUID]protocol.UnitResults{}, released: map[runs.Pair]protocol.Released{}}
 }
 
 func (s *store) WriteOutcome(held protocol.Held) error {
@@ -120,6 +121,7 @@ func (s *store) WriteOutcome(held protocol.Held) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.outcomes[runs.Pair{Assignment: held.Assignment, Fence: held.Fence}] = held
+	s.writes = append(s.writes, "outcome")
 	return nil
 }
 
@@ -130,21 +132,31 @@ func (s *store) RemoveOutcome(key runs.Pair) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.outcomes, key)
-	delete(s.results, key)
+	if results, found := s.results[key.Assignment]; found && results.Fence == key.Fence {
+		delete(s.results, key.Assignment)
+	}
 	return nil
 }
 
 func (s *store) WriteUnitResults(results protocol.UnitResults) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.results[runs.Pair{Assignment: results.Assignment, Fence: results.Fence}] = results
+	s.results[results.Assignment] = results
+	s.writes = append(s.writes, "results")
 	return nil
+}
+
+// writesInOrder answers the kinds of the store's durable writes, in order.
+func (s *store) writesInOrder() []string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return slices.Clone(s.writes)
 }
 
 func (s *store) UnitResults(key runs.Pair) (protocol.UnitResults, error) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	results, found := s.results[key]
+	results, found := s.results[key.Assignment]
 	if !found {
 		return protocol.UnitResults{}, os.ErrNotExist
 	}
@@ -1347,6 +1359,7 @@ func TestUnitResultsGoJustBeforeTheirFinished(t *testing.T) {
 	kept, err := agent.store.UnitResults(runs.Pair{Assignment: run, Fence: 1})
 	require.NoError(t, err)
 	require.Equal(t, results, kept)
+	require.Equal(t, []string{"results", "outcome"}, agent.store.writesInOrder(), "the results are durable before an outcome names them")
 
 	agent.wire.connect(true)
 	agent.welcome(2)
@@ -1365,8 +1378,8 @@ func TestUnitResultsGoJustBeforeTheirFinished(t *testing.T) {
 func TestAKeptOutcomeWithoutItsResultsIsNotRestored(t *testing.T) {
 	t.Parallel()
 	kept := newStore()
-	whole, lost, other := uuid.New(), uuid.New(), uuid.New()
-	for _, run := range []uuid.UUID{whole, lost, other} {
+	whole, lost, other, otherFence := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	for _, run := range []uuid.UUID{whole, lost, other, otherFence} {
 		results, reference, err := protocol.NewUnitResults(run, 1, json.RawMessage(`{"units":1}`))
 		require.NoError(t, err)
 		require.NoError(t, kept.WriteOutcome(protocol.Held{Assignment: run, Fence: 1, Outcome: &protocol.Outcome{Verdict: "green"}, UnitResults: &reference}))
@@ -1376,6 +1389,9 @@ func TestAKeptOutcomeWithoutItsResultsIsNotRestored(t *testing.T) {
 		case other:
 			results.Results = json.RawMessage(`{"units":2}`)
 			require.NoError(t, kept.WriteUnitResults(results))
+		case otherFence: // the same results, written by the assignment's next fence over its one file
+			results.Fence = 2
+			require.NoError(t, kept.WriteUnitResults(results))
 		}
 	}
 	agent := newMachine(t, 1, kept)
@@ -1383,8 +1399,8 @@ func TestAKeptOutcomeWithoutItsResultsIsNotRestored(t *testing.T) {
 	hello := agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1})
 	require.Len(t, hello.HeldAssignments(), 1)
 	require.Equal(t, whole, hello.HeldAssignments()[0].Assignment)
-	require.Eventually(t, func() bool { return !kept.hasOutcome(lost) && !kept.hasOutcome(other) }, 5*time.Second, 5*time.Millisecond,
-		"an outcome whose results are gone or others goes")
+	require.Eventually(t, func() bool { return !kept.hasOutcome(lost) && !kept.hasOutcome(other) && !kept.hasOutcome(otherFence) }, 5*time.Second, 5*time.Millisecond,
+		"an outcome whose results are gone, others or another fence's goes")
 
 	agent.welcome(1)
 	agent.Deliver()
@@ -1397,14 +1413,18 @@ func TestAKeptOutcomeWithoutItsResultsIsNotRestored(t *testing.T) {
 // results: never a frame the leader refuses at every resend (B123).
 func TestResultsTheFrameCannotCarryEndTheAssignmentErrored(t *testing.T) {
 	t.Parallel()
-	for name, results := range map[string]json.RawMessage{
-		"past the bound": json.RawMessage(`"` + strings.Repeat("x", protocol.MaximumUnitResultsBytes) + `"`),
-		"not UTF-8":      json.RawMessage("{\"a\":\"\xff\xfe\"}"),
+	for name, test := range map[string]struct {
+		results json.RawMessage
+		cause   string
+	}{
+		"past the bound": {json.RawMessage(`"` + strings.Repeat("x", protocol.MaximumUnitResultsBytes) + `"`), "they exceed the frame's bound of 3145728 bytes"},
+		"not UTF-8":      {json.RawMessage("{\"a\":\"\xff\xfe\"}"), "they are not UTF-8"},
+		"not JSON":       {json.RawMessage(`{"a":`), "they are not JSON"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			agent := newMachine(t, 1, nil)
-			agent.executions.results = results
+			agent.executions.results = test.results
 			run := uuid.New()
 			agent.welcome(1)
 			agent.Deliver()
@@ -1412,6 +1432,7 @@ func TestResultsTheFrameCannotCarryEndTheAssignmentErrored(t *testing.T) {
 			agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
 			finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
 			require.Equal(t, "errored", finished.Outcome.Verdict)
+			require.Equal(t, "the unit's results could not be reported: "+test.cause, finished.Outcome.Summary)
 			require.Nil(t, finished.UnitResults)
 			require.Zero(t, count(agent.wire.sent(), unitResultsOf(run)))
 		})
