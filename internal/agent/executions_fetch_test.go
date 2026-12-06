@@ -228,23 +228,27 @@ func TestAReleaseDuringASucceedingUnpinUnpinsNothingMore(t *testing.T) {
 	require.Eventually(t, func() bool { return len(objects.unpins()) == 3 }, 5*time.Second, 10*time.Millisecond)
 }
 
-// One run, two pairs: the first checked out and released, the second (a higher fence) released
-// after a failed checkout. The first release dropped its mark, so the second unpins (B92).
-func TestASecondPairOfARunIsUnpinnedAtItsRelease(t *testing.T) {
+// A pin's release after its checkout's unpin drops the checkout's mark: a later release of the same pin
+// unpins again, so no mark outlives its pair (B92).
+func TestAReleaseDropsTheCheckoutsMark(t *testing.T) {
 	t.Parallel()
 	objects := &objectsFailing{}
 	unpins := agent.NewUnpinner(objects, nil)
 	running(t, unpins.Run)
-	run, project := uuid.New(), uuid.New()
+	run, project, marker := uuid.New(), uuid.New(), uuid.New()
+	pin := run.String() + "-1"
 	checkout := agent.UnpinningCheckout(unpins, func(context.Context, execute.Assignment, string) error { return nil })
 	require.NoError(t, checkout(t.Context(), execute.Assignment{ID: run, Fence: 1, Project: project}, t.TempDir()))
-	require.Eventually(t, func() bool { return len(objects.unpins()) == 1 }, 5*time.Second, 10*time.Millisecond)
-	unpins.QueueReleased(project, run.String()+"-1") // the first pair's release
+	require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{pin}) }, 5*time.Second, 10*time.Millisecond)
 
-	unpins.QueueReleased(project, run.String()+"-2") // the second pair's, its checkout failed
+	unpins.QueueReleased(project, pin)             // the pair's release: the checkout unpinned it already
+	unpins.QueueReleased(project, marker.String()) // a marker behind it in the queue
+	require.Eventually(t, func() bool { return slices.Contains(objects.unpins(), marker.String()) }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, []string{pin, marker.String()}, objects.unpins(), "the release queued no second unpin")
 
-	require.Eventually(t, func() bool { return len(objects.unpins()) == 2 }, 5*time.Second, 10*time.Millisecond,
-		"the second pair's pin was removed at its release")
+	unpins.QueueReleased(project, pin) // the mark went with the release: this one unpins
+	require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{pin, marker.String(), pin}) }, 5*time.Second, 10*time.Millisecond,
+		"the mark did not outlive its release")
 }
 
 // A fetch cut by a collection's window names the maintenance and never the host's paths (B117).
