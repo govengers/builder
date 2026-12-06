@@ -450,7 +450,7 @@ func TestASandboxHasItsInputsAndOutputs(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Dir(binary), 0o750))
 	require.NoError(t, os.WriteFile(binary, []byte("a test binary"), 0o700)) //nolint:gosec // G306: an executable, as a test binary is
 	result := executor.Execute(t.Context(), execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"./service.test"},
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"./service.test"},
 		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 		Inputs: []execute.Input{{Name: "service.test", Path: binary}},
 	})
@@ -490,7 +490,7 @@ func TestAnInputMustHaveACleanName(t *testing.T) {
 		})
 		require.NoError(t, err)
 		result := executor.Execute(t.Context(), execute.Assignment{
-			Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+			ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
 			Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 			Inputs: []execute.Input{{Name: name, Path: existing}},
 		})

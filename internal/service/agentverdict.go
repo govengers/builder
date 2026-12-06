@@ -42,10 +42,10 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 	if d.ctx == nil {
 		return // not dispatching yet: the agent reports again after its next reconnect
 	}
-	if pending := d.forgetting[key]; pending != nil && pending.runs[finished.Run] {
+	if pending := d.forgetting[key]; pending != nil && pending.runs[finished.Assignment] {
 		return // a forgotten assignment: given up, its report refused (B85); settled follows the end
 	}
-	registered := verdictKey{run: finished.Run, agent: key}
+	registered := verdictKey{run: finished.Assignment, agent: key}
 	if current := d.verdicts[registered]; current != nil {
 		switch {
 		case generation < current.generation:
@@ -172,10 +172,10 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdic
 	if err != nil { // the verdict is recorded all the same, without the agent's times
 		wideevent.FromContext(ctx).Err("run.agent_stages_error", err).Bool("degraded", true)
 	}
-	written, err := d.runs.FinishOnAgent(attempt, finished.Run, model.AgentVerdict{
+	written, err := d.runs.FinishOnAgent(attempt, finished.Assignment, model.AgentVerdict{
 		Agent: verdict.key, Fence: finished.Fence, Digest: finished.Digest, LogBytes: finished.LogBytes,
 		Outcome: model.Outcome{Verdict: model.Verdict(finished.Outcome.Verdict), ExitCode: finished.Outcome.ExitCode, Summary: finished.Outcome.Summary},
-		Stages:  model.Stages{Delivered: d.delivered(finished.Run), Reported: new(verdict.reported), Agent: agentStages},
+		Stages:  model.Stages{Delivered: d.delivered(finished.Assignment), Reported: new(verdict.reported), Agent: agentStages},
 	})
 	if err == nil {
 		d.stages.ObserveStages(wideevent.FromContext(ctx), written) // B99: with the stages the leader saw
@@ -197,7 +197,7 @@ func (d *AgentDispatch) forget(registered verdictKey, verdict *pendingVerdict) {
 func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, generation int64, finished protocol.Finished) {
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
-	run, err := d.runs.ByID(reading, finished.Run)
+	run, err := d.runs.ByID(reading, finished.Assignment)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("run.settle_error", err)
 		return

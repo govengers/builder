@@ -362,7 +362,7 @@ func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fa
 		image = runtime.image
 	}
 	assignment := execute.Assignment{
-		Run: run, Fence: 1, Project: uuid.New(), Sandbox: sandbox, Commit: "c0ffee", Tree: "7ee", Image: image, Command: []string{"just", "check"},
+		ID: run, Fence: 1, Project: uuid.New(), Sandbox: sandbox, Commit: "c0ffee", Tree: "7ee", Image: image, Command: []string{"just", "check"},
 		Timeout: timeout, Limits: execute.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512, Tmpfs: 256 << 20},
 		Started: func(at time.Time) { runtime.started.Store(&at) },
 	}
@@ -676,7 +676,7 @@ func TestACancelledExecutionEndsAtOnce(t *testing.T) {
 	}()
 	began := time.Now()
 	result := executor.Execute(ctx, execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"sleep", "300"},
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"sleep", "300"},
 		Timeout: time.Hour, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
 	require.Less(t, time.Since(began), 30*time.Second, "at once, not the hour of its timeout (a loaded host takes seconds)")
@@ -961,7 +961,7 @@ func TestAnExecutionsLogStartsEmpty(t *testing.T) {
 	require.NoError(t, os.MkdirAll(logs.Directory(run), 0o750))
 	require.NoError(t, os.WriteFile(logs.Path(run), []byte("an earlier fence's log, left by a crash\n"), 0o600))
 	result := executor.Execute(t.Context(), execute.Assignment{
-		Run: run, Fence: 2, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		ID: run, Fence: 2, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
 		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 	})
 	require.NoError(t, result.Release(t.Context()))
@@ -1063,7 +1063,7 @@ func TestAStoppedExecutionsKillIsRetriedUntilConfirmed(t *testing.T) {
 	done := make(chan execute.Result, 1)
 	go func() {
 		done <- executor.Execute(ctx, execute.Assignment{
-			Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"sleep", "300"},
+			ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"sleep", "300"},
 			Timeout: time.Hour, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 		})
 	}()
@@ -1097,7 +1097,7 @@ func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 		require.NoError(t, os.MkdirAll(directory, 0o750))
 		require.NoError(t, os.WriteFile(filepath.Join(directory, "log"), []byte("output\n"), 0o600))
 	}
-	require.NoError(t, execute.WriteOutcome(execute.RunDirectory(filepath.Join(data, "agent"), kept), agentprotocol.Held{Run: kept, Fence: 1}))
+	require.NoError(t, execute.WriteOutcome(execute.RunDirectory(filepath.Join(data, "agent"), kept), agentprotocol.Held{Assignment: kept, Fence: 1}))
 	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
 	executor, err := execute.New(execute.Options{
 		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder",
@@ -1105,7 +1105,7 @@ func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 	})
 	require.NoError(t, err)
 	orphanDirectory := execute.RunDirectory(filepath.Join(data, "agent"), orphan)
-	require.NoError(t, execute.WriteReleased(orphanDirectory, agentprotocol.Released{Type: agentprotocol.TypeReleased, Run: orphan, Fence: 1}))
+	require.NoError(t, execute.WriteReleased(orphanDirectory, agentprotocol.Released{Type: agentprotocol.TypeReleased, Assignment: orphan, Fence: 1}))
 	require.NoError(t, executor.RemoveOrphanLogs(func(run uuid.UUID) bool { return run == held }))
 	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), kept), "log"))
 	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), held), "log"), "a held run's log stays")
@@ -1127,7 +1127,7 @@ func TestAPreparationPastItsBudgetIsErrored(t *testing.T) {
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
 	result := executor.Execute(t.Context(), execute.Assignment{
-		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
 		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, PrepareBy: time.Now(),
 	})
 	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
@@ -1208,7 +1208,7 @@ func TestTheCachesOfAnImageAreItsOwn(t *testing.T) {
 	project := uuid.New()
 	mounts := func(image string) map[string]string {
 		result := executor.Execute(t.Context(), execute.Assignment{
-			Run: uuid.New(), Fence: 1, Project: project, Sandbox: uuid.New(), Image: image, Command: []string{"true"},
+			ID: uuid.New(), Fence: 1, Project: project, Sandbox: uuid.New(), Image: image, Command: []string{"true"},
 			Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 		})
 		require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)

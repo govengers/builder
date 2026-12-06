@@ -50,7 +50,7 @@ func (e *executions) channels(key runs.Pair) (chan struct{}, chan protocol.Outco
 }
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
-	key := runs.Pair{Run: assign.Run, Fence: assign.Fence}
+	key := runs.Pair{Assignment: assign.Assignment, Fence: assign.Fence}
 	e.mutex.Lock()
 	e.calls = append(e.calls, key)
 	e.mutex.Unlock()
@@ -61,7 +61,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 		if e.failRemovals.Add(-1) >= 0 {
 			return runs.Release{}, errors.New("the network is still in use")
 		}
-		return runs.Release{Sandbox: "sandbox-" + assign.Run.String()}, nil
+		return runs.Release{Sandbox: "sandbox-" + assign.Assignment.String()}, nil
 	}
 	select {
 	case outcome := <-end:
@@ -111,7 +111,7 @@ func (s *store) WriteOutcome(held protocol.Held) error {
 	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.outcomes[runs.Pair{Run: held.Run, Fence: held.Fence}] = held
+	s.outcomes[runs.Pair{Assignment: held.Assignment, Fence: held.Fence}] = held
 	return nil
 }
 
@@ -134,7 +134,7 @@ func (s *store) Outcomes() ([]protocol.Held, error) {
 func (s *store) WriteReleased(released protocol.Released) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.released[runs.Pair{Run: released.Run, Fence: released.Fence}] = released
+	s.released[runs.Pair{Assignment: released.Assignment, Fence: released.Fence}] = released
 	return nil
 }
 
@@ -157,13 +157,13 @@ func (s *store) Releases() ([]protocol.Released, error) {
 func (s *store) hasReleased(run uuid.UUID) bool {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return slices.ContainsFunc(slices.Collect(maps.Keys(s.released)), func(key runs.Pair) bool { return key.Run == run })
+	return slices.ContainsFunc(slices.Collect(maps.Keys(s.released)), func(key runs.Pair) bool { return key.Assignment == run })
 }
 
 func (s *store) hasOutcome(run uuid.UUID) bool {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	return slices.ContainsFunc(slices.Collect(maps.Keys(s.outcomes)), func(key runs.Pair) bool { return key.Run == run })
+	return slices.ContainsFunc(slices.Collect(maps.Keys(s.outcomes)), func(key runs.Pair) bool { return key.Assignment == run })
 }
 
 // wire is the frames the machine sent; connected says whether a connection delivers.
@@ -237,11 +237,11 @@ func (w *wire) await(t *testing.T, match func(frame any) bool) any {
 }
 
 func finishedOf(run uuid.UUID) func(any) bool {
-	return func(frame any) bool { f, ok := frame.(protocol.Finished); return ok && f.Run == run }
+	return func(frame any) bool { f, ok := frame.(protocol.Finished); return ok && f.Assignment == run }
 }
 
 func releasedOf(run uuid.UUID) func(any) bool {
-	return func(frame any) bool { r, ok := frame.(protocol.Released); return ok && r.Run == run }
+	return func(frame any) bool { r, ok := frame.(protocol.Released); return ok && r.Assignment == run }
 }
 
 func count(frames []any, match func(any) bool) int {
@@ -327,14 +327,14 @@ func (m *machine) welcome(generation int64) {
 
 func assignFrame(t *testing.T, run uuid.UUID, fence, seq int64) []byte {
 	t.Helper()
-	data, err := json.Marshal(protocol.Assign{Type: protocol.TypeAssign, Run: run, Fence: fence, Seq: seq, Project: uuid.New(), Command: []string{"true"}})
+	data, err := json.Marshal(protocol.Assign{Type: protocol.TypeAssign, Assignment: run, Fence: fence, Seq: seq, Project: uuid.New(), Command: []string{"true"}})
 	require.NoError(t, err)
 	return data
 }
 
 func settledFrame(t *testing.T, run uuid.UUID, fence int64) []byte {
 	t.Helper()
-	data, err := json.Marshal(protocol.Settled{Type: protocol.TypeSettled, Run: run, Fence: fence, State: "finished"})
+	data, err := json.Marshal(protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: fence, State: "finished"})
 	require.NoError(t, err)
 	return data
 }
@@ -346,13 +346,16 @@ func TestAnAssignmentRunsToItsRelease(t *testing.T) {
 	agent := newMachine(t, 2, nil)
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	agent.wire.await(t, func(frame any) bool { e, ok := frame.(protocol.RunEvent); return ok && e.Type == protocol.TypeStarted })
+	agent.wire.await(t, func(frame any) bool {
+		e, ok := frame.(protocol.AssignmentEvent)
+		return ok && e.Type == protocol.TypeStarted
+	})
 	require.True(t, agent.Holding())
 	// The capacity that acknowledges the assign (its sequence 1) is queued after the start it allows.
 	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).SeenSeq == 1 }, 5*time.Second, 5*time.Millisecond)
 	require.Equal(t, 1, lastCapacity(agent.wire.sent()).Free, "its slot taken")
 
-	agent.executions.end(runs.Pair{Run: run, Fence: 1})
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
 	agent.wire.await(t, releasedOf(run))
 	frames := agent.wire.sent()
 	require.True(t, agent.store.hasOutcome(run), "kept until settled")
@@ -384,15 +387,18 @@ func TestAKnownPairStartsNothing(t *testing.T) {
 	agent := newMachine(t, 2, nil)
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 1)))
-	agent.wire.await(t, func(frame any) bool { e, ok := frame.(protocol.RunEvent); return ok && e.Type == protocol.TypeStarted })
+	agent.wire.await(t, func(frame any) bool {
+		e, ok := frame.(protocol.AssignmentEvent)
+		return ok && e.Type == protocol.TypeStarted
+	})
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 2)))
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 3)))
-	agent.executions.end(runs.Pair{Run: run, Fence: 2})
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 2})
 	agent.wire.await(t, releasedOf(run))
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 4)))
 	require.Eventually(t, func() bool { return count(agent.wire.sent(), finishedOf(run)) == 2 }, 5*time.Second, 5*time.Millisecond,
 		"a reported pair's finished goes again")
-	require.Equal(t, []runs.Pair{{Run: run, Fence: 2}}, agent.executions.callsOf(), "one execution")
+	require.Equal(t, []runs.Pair{{Assignment: run, Fence: 2}}, agent.executions.callsOf(), "one execution")
 }
 
 // A higher fence while the older one executes stops the older and runs the new one (B83).
@@ -401,13 +407,16 @@ func TestAHigherFenceStopsTheOlderPair(t *testing.T) {
 	agent := newMachine(t, 1, nil)
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	agent.wire.await(t, func(frame any) bool { e, ok := frame.(protocol.RunEvent); return ok && e.Type == protocol.TypeStarted })
+	agent.wire.await(t, func(frame any) bool {
+		e, ok := frame.(protocol.AssignmentEvent)
+		return ok && e.Type == protocol.TypeStarted
+	})
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 2)))
 	agent.wire.await(t, func(frame any) bool {
-		e, ok := frame.(protocol.RunEvent)
+		e, ok := frame.(protocol.AssignmentEvent)
 		return ok && e.Type == protocol.TypeStarted && e.Fence == 2
 	})
-	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}, {Run: run, Fence: 2}}, agent.executions.callsOf())
+	require.Equal(t, []runs.Pair{{Assignment: run, Fence: 1}, {Assignment: run, Fence: 2}}, agent.executions.callsOf())
 	require.Zero(t, count(agent.wire.sent(), func(frame any) bool { f, ok := frame.(protocol.Finished); return ok && f.Fence == 1 }),
 		"the stopped pair reports nothing")
 }
@@ -419,7 +428,10 @@ func TestASettledActivePairStops(t *testing.T) {
 	agent := newMachine(t, 1, nil)
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	agent.wire.await(t, func(frame any) bool { e, ok := frame.(protocol.RunEvent); return ok && e.Type == protocol.TypeStarted })
+	agent.wire.await(t, func(frame any) bool {
+		e, ok := frame.(protocol.AssignmentEvent)
+		return ok && e.Type == protocol.TypeStarted
+	})
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 1)))
 	agent.wire.await(t, releasedOf(run))
 	require.Zero(t, count(agent.wire.sent(), finishedOf(run)))
@@ -439,12 +451,12 @@ func TestAnAssignWithoutAFreeSlotWaits(t *testing.T) {
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, second, 1, 2)))
 	// The capacity that acknowledges the second assign goes after the starts it allows: none.
 	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).SeenSeq == 2 }, 5*time.Second, 5*time.Millisecond)
-	require.Equal(t, []runs.Pair{{Run: first, Fence: 1}}, agent.executions.callsOf(), "the second waits")
+	require.Equal(t, []runs.Pair{{Assignment: first, Fence: 1}}, agent.executions.callsOf(), "the second waits")
 	require.Equal(t, 0, lastCapacity(agent.wire.sent()).Free)
-	agent.executions.end(runs.Pair{Run: first, Fence: 1})
+	agent.executions.end(runs.Pair{Assignment: first, Fence: 1})
 	agent.wire.await(t, func(frame any) bool {
-		e, ok := frame.(protocol.RunEvent)
-		return ok && e.Type == protocol.TypeStarted && e.Run == second
+		e, ok := frame.(protocol.AssignmentEvent)
+		return ok && e.Type == protocol.TypeStarted && e.Assignment == second
 	})
 }
 
@@ -455,12 +467,15 @@ func TestTheFenceAbandonsWhatExecutes(t *testing.T) {
 	agent := newMachine(t, 2, nil)
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 3, 1)))
-	agent.wire.await(t, func(frame any) bool { e, ok := frame.(protocol.RunEvent); return ok && e.Type == protocol.TypeStarted })
+	agent.wire.await(t, func(frame any) bool {
+		e, ok := frame.(protocol.AssignmentEvent)
+		return ok && e.Type == protocol.TypeStarted
+	})
 	agent.Fence()
 	agent.wire.await(t, releasedOf(run))
 	require.Zero(t, count(agent.wire.sent(), finishedOf(run)))
 	hello := agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1})
-	require.Equal(t, []protocol.RunFence{{Run: run, Fence: 3}}, hello.Abandoned)
+	require.Equal(t, []protocol.AssignmentFence{{Assignment: run, Fence: 3}}, hello.Abandoned)
 	agent.welcome(2)
 	require.Empty(t, agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1}).Abandoned, "taken by the welcome")
 }
@@ -471,14 +486,14 @@ func TestKeptOutcomesAndReleasesOutlastARestart(t *testing.T) {
 	t.Parallel()
 	kept := newStore()
 	decided, released := uuid.New(), uuid.New()
-	require.NoError(t, kept.WriteOutcome(protocol.Held{Run: decided, Fence: 4, Outcome: &protocol.Outcome{Verdict: "red"}, LogBytes: 7}))
-	require.NoError(t, kept.WriteReleased(protocol.Released{Type: protocol.TypeReleased, Run: released, Fence: 2, Sandbox: "s"}))
+	require.NoError(t, kept.WriteOutcome(protocol.Held{Assignment: decided, Fence: 4, Outcome: &protocol.Outcome{Verdict: "red"}, LogBytes: 7}))
+	require.NoError(t, kept.WriteReleased(protocol.Released{Type: protocol.TypeReleased, Assignment: released, Fence: 2, Sandbox: "s"}))
 	agent := newMachine(t, 2, kept)
 	require.NoError(t, agent.Restore())
 	hello := agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1})
-	require.Len(t, hello.HeldRuns(), 1)
-	require.Equal(t, decided, hello.HeldRuns()[0].Run)
-	require.Equal(t, int64(7), hello.HeldRuns()[0].LogBytes)
+	require.Len(t, hello.HeldAssignments(), 1)
+	require.Equal(t, decided, hello.HeldAssignments()[0].Assignment)
+	require.Equal(t, int64(7), hello.HeldAssignments()[0].LogBytes)
 	require.Equal(t, 0, hello.Capacity.Free)
 
 	agent.welcome(1)
@@ -498,11 +513,14 @@ func TestAnExecutingRunIsHeld(t *testing.T) {
 	agent := newMachine(t, 1, nil)
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 5, 1)))
-	agent.wire.await(t, func(frame any) bool { e, ok := frame.(protocol.RunEvent); return ok && e.Type == protocol.TypeStarted })
+	agent.wire.await(t, func(frame any) bool {
+		e, ok := frame.(protocol.AssignmentEvent)
+		return ok && e.Type == protocol.TypeStarted
+	})
 	hello := agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1})
-	held := hello.HeldRuns()
+	held := hello.HeldAssignments()
 	require.Len(t, held, 1)
-	require.Equal(t, run, held[0].Run)
+	require.Equal(t, run, held[0].Assignment)
 	require.Equal(t, int64(5), held[0].Fence)
 	require.Nil(t, held[0].Outcome, "no outcome yet")
 	require.Equal(t, int64(33), held[0].LogBytes, "the log it has (B86)")
@@ -513,7 +531,7 @@ func TestAnExecutingRunIsHeld(t *testing.T) {
 func TestAMalformedFrameIsAnError(t *testing.T) {
 	t.Parallel()
 	agent := newMachine(t, 1, nil)
-	require.ErrorIs(t, agent.Frame(protocol.TypeAssign, []byte(`{"type":"assign","run":"not a uuid"}`)), protocol.ErrMalformed)
+	require.ErrorIs(t, agent.Frame(protocol.TypeAssign, []byte(`{"type":"assign","assignment":"not a uuid"}`)), protocol.ErrMalformed)
 	require.ErrorIs(t, agent.Frame(protocol.TypeSettled, []byte(`{"type":"settled"}`)), protocol.ErrMalformed)
 	require.NoError(t, agent.Frame("prepare", []byte(`{"type":"prepare"}`)), "an unknown type is ignored")
 }
@@ -527,7 +545,7 @@ func TestALeftoverKeepsItsSlotUntilItIsRemoved(t *testing.T) {
 	agent.executions.failRemovals.Store(3)
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	agent.executions.end(runs.Pair{Run: run, Fence: 1})
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
 	agent.wire.await(t, finishedOf(run))
 	require.Eventually(t, func() bool { return agent.Leftovers() == 1 }, 5*time.Second, 5*time.Millisecond)
 	require.Zero(t, count(agent.wire.sent(), releasedOf(run)), "no release while something is left")
@@ -539,8 +557,8 @@ func TestALeftoverKeepsItsSlotUntilItIsRemoved(t *testing.T) {
 
 func startedOf(run uuid.UUID, fence int64) func(any) bool {
 	return func(frame any) bool {
-		e, ok := frame.(protocol.RunEvent)
-		return ok && e.Type == protocol.TypeStarted && e.Run == run && e.Fence == fence
+		e, ok := frame.(protocol.AssignmentEvent)
+		return ok && e.Type == protocol.TypeStarted && e.Assignment == run && e.Fence == fence
 	}
 }
 
@@ -558,7 +576,7 @@ func TestCapacityReportsGoInOrder(t *testing.T) {
 		require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, seq+1)))
 	}
 	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).SeenSeq == 4 }, 5*time.Second, 5*time.Millisecond)
-	agent.executions.end(runs.Pair{Run: assigned[0], Fence: 1})
+	agent.executions.end(runs.Pair{Assignment: assigned[0], Fence: 1})
 	agent.wire.await(t, startedOf(assigned[2], 1))
 	var seen int64
 	released := 0
@@ -586,7 +604,7 @@ func TestFinishedWaitsForTheKeptOutcome(t *testing.T) {
 	agent := newMachine(t, 1, kept)
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	agent.executions.end(runs.Pair{Run: run, Fence: 1})
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
 	agent.wire.await(t, finishedOf(run))
 	require.True(t, kept.hasOutcome(run))
 	require.LessOrEqual(t, kept.failOutcomes.Load(), int32(-1), "written after three failures")
@@ -601,7 +619,7 @@ func TestASettledDecidingPairReportsNothing(t *testing.T) {
 	agent := newMachine(t, 1, kept)
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	agent.executions.end(runs.Pair{Run: run, Fence: 1})
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
 	require.Eventually(t, func() bool { return !agent.Holding() }, 5*time.Second, 5*time.Millisecond, "deciding")
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 1)))
 	close(kept.hold)
@@ -642,7 +660,7 @@ func TestAHigherFenceWaitsForTheOlderRelease(t *testing.T) {
 	agent.wire.await(t, startedOf(run, 1))
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 2)))
 	require.Eventually(t, func() bool { return agent.Leftovers() == 1 }, 5*time.Second, 5*time.Millisecond)
-	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}}, agent.executions.callsOf(), "the new pair waits for the slot")
+	require.Equal(t, []runs.Pair{{Assignment: run, Fence: 1}}, agent.executions.callsOf(), "the new pair waits for the slot")
 	agent.wire.await(t, startedOf(run, 2))
 	frames := agent.wire.sent()
 	require.Less(t, indexOf(frames, releasedOf(run)), indexOf(frames, startedOf(run, 2)))
@@ -663,7 +681,7 @@ func TestTheFenceHoldsEveryStart(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	require.Len(t, agent.executions.callsOf(), 1, "nothing starts while fenced")
 	hello := agent.Hello(uuid.New(), "test", limits())
-	require.ElementsMatch(t, []protocol.RunFence{{Run: executing, Fence: 1}, {Run: waiting, Fence: 1}}, hello.Abandoned)
+	require.ElementsMatch(t, []protocol.AssignmentFence{{Assignment: executing, Fence: 1}, {Assignment: waiting, Fence: 1}}, hello.Abandoned)
 
 	agent.welcome(2)
 	agent.Deliver()
@@ -681,7 +699,7 @@ func TestAWelcomeTakesOnlyItsHellosAbandonments(t *testing.T) {
 	require.Empty(t, agent.Hello(uuid.New(), "test", limits()).Abandoned)
 	agent.Fence()
 	agent.welcome(2)
-	require.Equal(t, []protocol.RunFence{{Run: run, Fence: 1}}, agent.Hello(uuid.New(), "test", limits()).Abandoned)
+	require.Equal(t, []protocol.AssignmentFence{{Assignment: run, Fence: 1}}, agent.Hello(uuid.New(), "test", limits()).Abandoned)
 }
 
 // After a restart only the highest fence's outcome of a run is held; a lower one goes (B83, B86).
@@ -689,13 +707,13 @@ func TestRestoreKeepsTheHighestFence(t *testing.T) {
 	t.Parallel()
 	kept := newStore()
 	run := uuid.New()
-	require.NoError(t, kept.WriteOutcome(protocol.Held{Run: run, Fence: 1, Outcome: &protocol.Outcome{Verdict: "red"}}))
-	require.NoError(t, kept.WriteOutcome(protocol.Held{Run: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green"}}))
-	require.NoError(t, kept.WriteReleased(protocol.Released{Type: protocol.TypeReleased, Run: run, Fence: 1, Sandbox: "s"}))
+	require.NoError(t, kept.WriteOutcome(protocol.Held{Assignment: run, Fence: 1, Outcome: &protocol.Outcome{Verdict: "red"}}))
+	require.NoError(t, kept.WriteOutcome(protocol.Held{Assignment: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	require.NoError(t, kept.WriteReleased(protocol.Released{Type: protocol.TypeReleased, Assignment: run, Fence: 1, Sandbox: "s"}))
 	agent := newMachine(t, 1, kept)
 	require.NoError(t, agent.Restore())
 	hello := agent.Hello(uuid.New(), "test", limits())
-	held := hello.HeldRuns()
+	held := hello.HeldAssignments()
 	require.Len(t, held, 1)
 	require.Equal(t, int64(2), held[0].Fence)
 	require.Eventually(t, func() bool { outcomes, _ := kept.Outcomes(); return len(outcomes) == 1 }, 5*time.Second, 5*time.Millisecond)
@@ -763,7 +781,7 @@ func TestAStalledRemovalHoldsNotTheFence(t *testing.T) {
 	defer close(kept.holdRemovals)
 	first, second := uuid.New(), uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, first, 1, 1)))
-	agent.executions.end(runs.Pair{Run: first, Fence: 1})
+	agent.executions.end(runs.Pair{Assignment: first, Fence: 1})
 	agent.wire.await(t, releasedOf(first))
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, first, 1)))
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, second, 1, 2)))
@@ -790,7 +808,7 @@ func TestADecidingPairKeepsItsOutcomeThroughTheFence(t *testing.T) {
 	agent := newMachine(t, 1, kept)
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	agent.executions.end(runs.Pair{Run: run, Fence: 1})
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
 	require.Eventually(t, func() bool { return !agent.Holding() }, 5*time.Second, 5*time.Millisecond, "deciding")
 	agent.wire.connect(false) // the fence follows a lost leader
 	agent.Fence()
@@ -800,8 +818,8 @@ func TestADecidingPairKeepsItsOutcomeThroughTheFence(t *testing.T) {
 
 	hello := agent.Hello(uuid.New(), "test", limits())
 	require.Empty(t, hello.Abandoned)
-	require.Len(t, hello.HeldRuns(), 1)
-	require.Equal(t, "green", hello.HeldRuns()[0].Outcome.Verdict)
+	require.Len(t, hello.HeldAssignments(), 1)
+	require.Equal(t, "green", hello.HeldAssignments()[0].Outcome.Verdict)
 	agent.wire.connect(true)
 	agent.welcome(2)
 	agent.Deliver()
@@ -816,7 +834,7 @@ func TestADecidingPairsOutcomeOutlastsTheFenceAndARestart(t *testing.T) {
 	first := newMachine(t, 1, kept)
 	run := uuid.New()
 	require.NoError(t, first.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	first.executions.end(runs.Pair{Run: run, Fence: 1})
+	first.executions.end(runs.Pair{Assignment: run, Fence: 1})
 	require.Eventually(t, func() bool { return !first.Holding() }, 5*time.Second, 5*time.Millisecond, "deciding")
 	first.wire.connect(false)
 	first.Fence()
@@ -830,9 +848,9 @@ func TestADecidingPairsOutcomeOutlastsTheFenceAndARestart(t *testing.T) {
 	require.NoError(t, again.Restore())
 	hello := again.Hello(uuid.New(), "test", limits())
 	require.Empty(t, hello.Abandoned)
-	held := hello.HeldRuns()
+	held := hello.HeldAssignments()
 	require.Len(t, held, 1)
-	require.Equal(t, run, held[0].Run)
+	require.Equal(t, run, held[0].Assignment)
 	require.Equal(t, "green", held[0].Outcome.Verdict)
 	again.welcome(3)
 	again.Deliver()
@@ -849,7 +867,7 @@ func TestNothingStartsWhileTheAgentCleans(t *testing.T) {
 	delivered, assigned := uuid.New(), uuid.New()
 	agent.welcome(1)
 	agent.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{
-		{Type: protocol.TypeAssign, Run: delivered, Fence: 1, Project: uuid.New(), Command: []string{"true"}},
+		{Type: protocol.TypeAssign, Assignment: delivered, Fence: 1, Project: uuid.New(), Command: []string{"true"}},
 	}})
 	agent.Deliver()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, assigned, 1, 1)))
@@ -955,7 +973,7 @@ func TestManyRemovalsLeaveNothingBehind(t *testing.T) {
 		require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, assigned[index], 1, int64(index+1))))
 	}
 	for _, run := range assigned {
-		agent.executions.end(runs.Pair{Run: run, Fence: 1})
+		agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
 	}
 	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).Free == 100 }, 10*time.Second, 5*time.Millisecond)
 }
@@ -972,11 +990,11 @@ func newLateRemovals() *lateRemovals {
 
 func (l *lateRemovals) Execute(ctx context.Context, assign protocol.Assign, started func(time.Time)) runs.Execution {
 	started(time.Now())
-	l.started <- assign.Run
+	l.started <- assign.Assignment
 	<-ctx.Done()
 	return runs.Execution{Outcome: protocol.Outcome{Verdict: "errored"}, Release: func(context.Context) (runs.Release, error) {
 		<-l.letGo
-		return runs.Release{Sandbox: "sandbox-" + assign.Run.String()}, nil
+		return runs.Release{Sandbox: "sandbox-" + assign.Assignment.String()}, nil
 	}}
 }
 
@@ -1014,8 +1032,8 @@ func TestWhatTheStopCouldNotSendTheNextStartSends(t *testing.T) {
 		first.Wait()
 
 		hello, again := restarted(t, kept)
-		require.Len(t, hello.HeldRuns(), 1, "the verdict the stop gave is held")
-		require.Equal(t, runs.SummaryAgentStopped, hello.HeldRuns()[0].Outcome.Summary)
+		require.Len(t, hello.HeldAssignments(), 1, "the verdict the stop gave is held")
+		require.Equal(t, runs.SummaryAgentStopped, hello.HeldAssignments()[0].Outcome.Summary)
 		again.wire.await(t, releasedOf(run))
 		require.Empty(t, capacityAfter(t, again.wire, releasedOf(run)).Occupied, "the leader's view of the slot ends right")
 	})
@@ -1037,7 +1055,7 @@ func TestWhatTheStopCouldNotSendTheNextStartSends(t *testing.T) {
 		first.Wait()
 
 		hello, again := restarted(t, kept)
-		require.Empty(t, hello.HeldRuns(), "an abandoned run has no verdict: the leader errs it as restarted")
+		require.Empty(t, hello.HeldAssignments(), "an abandoned run has no verdict: the leader errs it as restarted")
 		again.wire.await(t, releasedOf(run))
 		require.Empty(t, capacityAfter(t, again.wire, releasedOf(run)).Occupied)
 	})
@@ -1057,7 +1075,7 @@ func TestWhatTheStopCouldNotSendTheNextStartSends(t *testing.T) {
 		require.True(t, kept.hasReleased(run), "the release was kept before the machine ended")
 
 		hello, again := restarted(t, kept)
-		require.Len(t, hello.HeldRuns(), 1)
+		require.Len(t, hello.HeldAssignments(), 1)
 		again.wire.await(t, releasedOf(run))
 		require.Empty(t, capacityAfter(t, again.wire, releasedOf(run)).Occupied)
 	})
@@ -1078,7 +1096,7 @@ func TestWhatTheStopCouldNotSendTheNextStartSends(t *testing.T) {
 		first.Wait()
 
 		hello, again := restarted(t, kept)
-		require.Len(t, hello.HeldRuns(), 1, "the verdict is held")
+		require.Len(t, hello.HeldAssignments(), 1, "the verdict is held")
 		again.wire.await(t, finishedOf(run))
 		require.Empty(t, capacityAfter(t, again.wire, finishedOf(run)).Occupied)
 	})
@@ -1095,7 +1113,7 @@ func TestAHigherFenceWaitsForItsRunsOlderExecution(t *testing.T) {
 	agent.wire.await(t, startedOf(run, 1))
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 2)))
 	require.Eventually(t, func() bool { return agent.Leftovers() == 1 }, 5*time.Second, 5*time.Millisecond)
-	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}}, agent.executions.callsOf(), "a slot is free, but the run's older execution releases")
+	require.Equal(t, []runs.Pair{{Assignment: run, Fence: 1}}, agent.executions.callsOf(), "a slot is free, but the run's older execution releases")
 	agent.wire.await(t, startedOf(run, 2))
 	frames := agent.wire.sent()
 	require.Less(t, indexOf(frames, releasedOf(run)), indexOf(frames, startedOf(run, 2)))
@@ -1148,14 +1166,14 @@ func TestTheRelayFollowsAPairsLogUntilTheLeaderWantsNoMore(t *testing.T) {
 	agent = newMachineWith(t, 2, nil, hooksOf(&agent, calls, 9))
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Run: run, Fence: 1}}, next(t, calls))
+	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Assignment: run, Fence: 1}}, next(t, calls))
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 2)))
-	require.Equal(t, hookCall{hook: "settled", pair: runs.Pair{Run: run, Fence: 1}, why: runs.EndRetired}, next(t, calls))
-	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Run: run, Fence: 2}}, next(t, calls), "after the older pair's release")
-	agent.executions.end(runs.Pair{Run: run, Fence: 2})
+	require.Equal(t, hookCall{hook: "settled", pair: runs.Pair{Assignment: run, Fence: 1}, why: runs.EndRetired}, next(t, calls))
+	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Assignment: run, Fence: 2}}, next(t, calls), "after the older pair's release")
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 2})
 	agent.wire.await(t, finishedOf(run))
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 2)))
-	require.Equal(t, hookCall{hook: "settled", pair: runs.Pair{Run: run, Fence: 2}, why: runs.EndSettled}, next(t, calls))
+	require.Equal(t, hookCall{hook: "settled", pair: runs.Pair{Assignment: run, Fence: 2}, why: runs.EndSettled}, next(t, calls))
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 2)))
 
 	panicking := uuid.New()
@@ -1165,7 +1183,7 @@ func TestTheRelayFollowsAPairsLogUntilTheLeaderWantsNoMore(t *testing.T) {
 	require.Equal(t, runs.EndSettled, next(t, calls).why)
 	after := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, after, 1, 4)))
-	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Run: after, Fence: 1}}, next(t, calls), "a panic of Settled stops nothing after it")
+	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Assignment: after, Fence: 1}}, next(t, calls), "a panic of Settled stops nothing after it")
 	select {
 	case call := <-calls:
 		t.Fatalf("told again: %+v", call)
@@ -1180,11 +1198,11 @@ func TestTheRelayLearnsAbandonmentsAndKeptOutcomes(t *testing.T) {
 	calls := make(chan hookCall, 16)
 	kept := newStore()
 	decided := uuid.New()
-	require.NoError(t, kept.WriteOutcome(protocol.Held{Run: decided, Fence: 3, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	require.NoError(t, kept.WriteOutcome(protocol.Held{Assignment: decided, Fence: 3, Outcome: &protocol.Outcome{Verdict: "green"}}))
 	var agent *machine
 	agent = newMachineWith(t, 1, kept, hooksOf(&agent, calls, -1))
 	require.NoError(t, agent.Restore())
-	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Run: decided, Fence: 3}, restored: true}, next(t, calls), "its log is final on disk")
+	require.Equal(t, hookCall{hook: "follow", pair: runs.Pair{Assignment: decided, Fence: 3}, restored: true}, next(t, calls), "its log is final on disk")
 
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
@@ -1192,7 +1210,7 @@ func TestTheRelayLearnsAbandonmentsAndKeptOutcomes(t *testing.T) {
 	agent.Fence()
 	agent.Hello(uuid.New(), "test", limits())
 	agent.welcome(2)
-	require.Equal(t, hookCall{hook: "settled", pair: runs.Pair{Run: run, Fence: 1}, why: runs.EndAbandoned}, next(t, calls))
+	require.Equal(t, hookCall{hook: "settled", pair: runs.Pair{Assignment: run, Fence: 1}, why: runs.EndAbandoned}, next(t, calls))
 }
 
 // Settled learns once every pair whose log the leader wants no more of: one a welcome took
@@ -1208,15 +1226,15 @@ func TestSettledLearnsAbandonedAndRetiredPairsOnce(t *testing.T) {
 	agent.wire.await(t, startedOf(acknowledged, 1))
 	agent.Fence()
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, abandoned, 1)))
-	require.Equal(t, runs.Pair{Run: abandoned, Fence: 1}, <-learned, "an abandoned pair the leader settles")
+	require.Equal(t, runs.Pair{Assignment: abandoned, Fence: 1}, <-learned, "an abandoned pair the leader settles")
 	agent.Hello(uuid.New(), "test", limits())
 	agent.welcome(2)
-	require.Equal(t, runs.Pair{Run: acknowledged, Fence: 1}, <-learned, "an abandonment a welcome took")
+	require.Equal(t, runs.Pair{Assignment: acknowledged, Fence: 1}, <-learned, "an abandonment a welcome took")
 
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, retired, 1, 1)))
 	agent.wire.await(t, startedOf(retired, 1))
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, retired, 2, 2)))
-	require.Equal(t, runs.Pair{Run: retired, Fence: 1}, <-learned, "a retired pair")
+	require.Equal(t, runs.Pair{Assignment: retired, Fence: 1}, <-learned, "a retired pair")
 	select {
 	case pair := <-learned:
 		t.Fatalf("told again: %v", pair)
@@ -1247,7 +1265,7 @@ func TestABlockedSettledHoldsTheRunsNextPair(t *testing.T) {
 	<-inSettled
 	agent.wire.await(t, releasedOf(run)) // the older pair's execution ended and released
 	time.Sleep(50 * time.Millisecond)    //nolint:forbidigo // nothing happens is what the test shows
-	require.Equal(t, []runs.Pair{{Run: run, Fence: 1}}, agent.executions.callsOf(), "the next pair waits for the Settled's return")
+	require.Equal(t, []runs.Pair{{Assignment: run, Fence: 1}}, agent.executions.callsOf(), "the next pair waits for the Settled's return")
 	release()
 	agent.wire.await(t, startedOf(run, 2))
 }
@@ -1266,15 +1284,15 @@ func TestTheHooksNeverWaitForTheStore(t *testing.T) {
 	first, second := uuid.New(), uuid.New()
 	for seq, run := range []uuid.UUID{first, second} {
 		require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, int64(seq+1))))
-		agent.executions.end(runs.Pair{Run: run, Fence: 1})
+		agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
 		agent.wire.await(t, finishedOf(run))
 	}
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, first, 1))) // its outcome's removal hangs
-	require.Equal(t, runs.Pair{Run: first, Fence: 1}, <-learned)
+	require.Equal(t, runs.Pair{Assignment: first, Fence: 1}, <-learned)
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, second, 1)))
 	select {
 	case pair := <-learned:
-		require.Equal(t, runs.Pair{Run: second, Fence: 1}, pair)
+		require.Equal(t, runs.Pair{Assignment: second, Fence: 1}, pair)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the Settled waited behind a store removal")
 	}

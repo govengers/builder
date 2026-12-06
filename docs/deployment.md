@@ -266,6 +266,22 @@ within the rest of 25 s, closes the WebSockets with 1001 and stops the live engi
 stop: their sandboxes are removed, and the next start finishes a running run `errored`, "the server restarted", and
 executes a queued one again (design B66). Give the container a grace period of at least 30 s.
 
+## Upgrading the server and the agents
+
+The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's
+subprotocol (`builder-agent.2`). A server and an agent of different versions refuse each other with 4409; the agent
+keeps dialing at its backoff's cap (30 s) and says the refusal once a minute, so an upgrade that changes the version
+upgrades both, in either order: an agent connects once both speak one version. Runs in flight end as at
+an agent's restart (B86). An agent of version 2 reads the outcomes and releases a version-1 agent kept in its data
+directory unchanged.
+
+A downgrade to version 1 works while every assignment is a run's (M3): version 2 writes the kept files with the
+run's id in the field version 1 reads. Once an agent ran unit runs (W11), remove its kept files
+(`<data>/agent/runs/*/outcome.json` and `released`) before it starts as version 1, or upgrade again;
+their runs end as at an agent's restart. Version 1 does not read version 2's pins of the runs' objects
+(`<assignment id>-<fence>`, B92): its start's sweep keeps them as none of its own, so their objects stay in the
+agent's store until it runs version 2 again, whose sweep removes them.
+
 ## Running with Docker Compose
 
 `deploy/compose` runs the server and PostgreSQL 18 on one Docker host; its `README.md` has the commands and
