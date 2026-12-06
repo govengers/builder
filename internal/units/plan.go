@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
 )
@@ -34,6 +35,8 @@ type Layout struct {
 	tree       Tree
 	modulePath string
 	dirs       []directory        // dirs[0] is the root
+	names      map[string]string  // the names read so far, so equal names share one string; nil once read
+	mutex      sync.Mutex         // guards imports, unparsed and links: a cached layout serves several plans
 	modules    map[int32]bool     // directories, the root excluded, with a go.mod of their own
 	imports    map[int32][]string // a directory's import paths, once parsed
 	unparsed   map[int32]string   // a directory whose import clauses could not all be read: the file
@@ -43,18 +46,19 @@ type Layout struct {
 // Read lists the tree and its main module's path.
 func Read(ctx context.Context, tree Tree) (*Layout, error) {
 	layout := &Layout{
-		tree: tree, dirs: []directory{{parent: -1, children: map[string]child{}}}, modules: map[int32]bool{},
+		tree: tree, dirs: []directory{{parent: -1, children: map[string]child{}}}, modules: map[int32]bool{}, names: map[string]string{},
 		imports: map[int32][]string{}, unparsed: map[int32]string{}, links: map[string]string{},
 	}
 	if err := tree.Entries(ctx, layout.add); err != nil {
 		return nil, fmt.Errorf("units: list the tree: %w", err)
 	}
+	layout.names = nil // the listing is read: the interner goes
 	module, found := layout.dirs[0].children["go.mod"]
 	if !found || module.dir >= 0 {
 		return nil, fmt.Errorf("%w: the tree has no go.mod at its root", ErrPattern)
 	}
 	var content []byte
-	err := tree.Blobs(ctx, []string{module.id}, goModBytes, func(_ string, head []byte, complete bool) error {
+	err := tree.Blobs(ctx, []string{module.hex()}, goModBytes, func(_ string, head []byte, complete bool) error {
 		if !complete {
 			return fmt.Errorf("units: go.mod is over %d bytes", goModBytes)
 		}
@@ -126,6 +130,8 @@ type Closure struct {
 // or `_` counts only for a package that imports that directory by its path. A file the walk
 // reaches whose import clauses cannot be read makes the closure every directory of the module.
 func (l *Layout) Closure(ctx context.Context, directoryPath string) (Closure, error) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
 	start, holds := l.directoryAt(directoryPath)
 	if !holds {
 		return Closure{}, fmt.Errorf("%w: no directory %s", ErrPattern, directoryPath)
@@ -172,9 +178,9 @@ func (l *Layout) parse(ctx context.Context, index int32) error {
 			l.unparsed[index] = join(directoryPath, name) // a linked .go file: its target is not read here
 			continue
 		}
-		if _, listed := names[file.id]; !listed {
-			ids = append(ids, file.id)
-			names[file.id] = name
+		if _, listed := names[file.hex()]; !listed {
+			ids = append(ids, file.hex())
+			names[file.hex()] = name
 		}
 	}
 	positions := token.NewFileSet()

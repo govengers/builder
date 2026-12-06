@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"path"
 	"runtime"
 	"slices"
@@ -585,4 +586,154 @@ func TestTooManyLinksLeaveTheUnitUncached(t *testing.T) {
 	require.NoError(t, err)
 	_, err = layout.TreePart(t.Context(), []string{"b"}, units.Inputs{})
 	require.ErrorIs(t, err, units.ErrTooManyLinks)
+}
+
+// A directory read is never the closure's own: a root package's test that walks internal/ sees a
+// package's new file, so the walk goes through Extra and keys the directory's tree id (B121).
+func TestADirectoryIsNeverTheClosuresOwn(t *testing.T) {
+	t.Parallel()
+	files := map[string]string{
+		"go.mod": "module example.com/m\n", "root.go": "package m\n", "root_test.go": "package m\n",
+		"internal/foo/foo.go": "package foo\n", "internal/notes.txt": "notes\n",
+	}
+	layout := read(t, files)
+	closure, err := layout.Closure(t.Context(), "")
+	require.NoError(t, err)
+	require.Equal(t, []string{""}, closure.Directories)
+	require.False(t, layout.InClosure(closure.Directories, "internal"), "a directory below the closure")
+	require.False(t, layout.InClosure(closure.Directories, "internal/foo/foo.go"), "a file of a package outside the closure")
+	require.True(t, layout.InClosure(closure.Directories, "root.go"))
+
+	walked := units.Inputs{Extra: []string{"internal"}}
+	keyed := func(files map[string]string) string {
+		layout := read(t, files)
+		part, err := layout.TreePart(t.Context(), []string{""}, walked)
+		require.NoError(t, err)
+		return units.FullKey("static", part, nil)
+	}
+	grown := maps.Clone(files)
+	grown["internal/foo/new.go"] = "package foo\n"
+	require.NotEqual(t, keyed(files), keyed(grown), "WalkDir(internal) sees internal/foo/new.go")
+}
+
+// The bound of links holds for links into directories too, and a path that climbs past the root
+// into workspace/ is the tree again.
+func TestTheLinkBoundAndTheMountPoint(t *testing.T) {
+	t.Parallel()
+	files := module()
+	files["shared/dir/data.txt"] = "data\n"
+	tree := treeOf(files)
+	for index := range 10_001 {
+		tree.files[fmt.Sprintf("b/testdata/link%05d", index)] = file{content: "../../shared/dir", mode: units.ModeSymlink}
+	}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+	part, err := layout.TreePart(t.Context(), []string{"b"}, units.Inputs{})
+	require.ErrorIs(t, err, units.ErrTooManyLinks, "links to a directory count as links to a file do")
+	require.Nil(t, part)
+
+	climbing := units.Inputs{Extra: []string{"../workspace/shared/dir/data.txt"}}
+	changed := module()
+	changed["shared/dir/data.txt"] = "changed\n"
+	files = module()
+	files["shared/dir/data.txt"] = "data\n"
+	require.NotEqual(t, keyOf(t, files, "b", climbing), keyOf(t, changed, "b", climbing), "/ then workspace is the tree's root")
+	upLink := map[string]string{"b/up": "../../workspace/shared/dir/data.txt"}
+	require.NotEqual(t, keyOfTree(t, files, upLink, units.Inputs{}), keyOfTree(t, changed, upLink, units.Inputs{}), "a link that climbs past the root to /workspace")
+}
+
+// An absence is keyed at the first component the tree does not hold.
+func TestAnAbsenceIsKeyedAtItsFirstMissingComponent(t *testing.T) {
+	t.Parallel()
+	layout := read(t, module())
+	part, err := layout.TreePart(t.Context(), []string{"b"}, units.Inputs{Extra: []string{"docs/nothere/deep/x.txt"}})
+	require.NoError(t, err)
+	require.Contains(t, part, units.KeyEntry{Path: "docs/nothere", Mode: units.Absent})
+	for _, entry := range part {
+		require.NotEqual(t, "docs/nothere/deep/x.txt", entry.Path)
+	}
+}
+
+// Equal names share one string, and a cache of layouts reads a tree's listing once, keeping at
+// most its size.
+func TestNamesAreInternedAndLayoutsCached(t *testing.T) {
+	holds := func(tree units.Tree) int64 {
+		runtime.GC()
+		var before runtime.MemStats
+		runtime.ReadMemStats(&before)
+		layout, err := units.Read(t.Context(), tree)
+		require.NoError(t, err)
+		runtime.GC()
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		runtime.KeepAlive(layout)
+		return int64(after.HeapAlloc) - int64(before.HeapAlloc) //nolint:gosec // G115: heap sizes far below 2^63
+	}
+	same, distinct := holds(sameNamesTree{directories: 30_000}), holds(sameNamesTree{directories: 30_000, distinct: true})
+	require.Less(t, same+4<<20, distinct, "30 000 equal 200-byte names are held once (%d bytes against %d for distinct ones)", same, distinct)
+
+	cache := units.NewLayouts(2)
+	counting := &countingTree{fakeTree: treeOf(module())}
+	first, err := cache.Read(t.Context(), counting)
+	require.NoError(t, err)
+	again, err := cache.Read(t.Context(), counting)
+	require.NoError(t, err)
+	require.Same(t, first, again)
+	require.Equal(t, 1, counting.listings, "listed once")
+	for index := range 2 {
+		other := treeOf(map[string]string{"go.mod": "module example.com/m\n", fmt.Sprintf("x%d.go", index): "package m\n"})
+		_, err := cache.Read(t.Context(), other)
+		require.NoError(t, err)
+	}
+	_, err = cache.Read(t.Context(), counting)
+	require.NoError(t, err)
+	require.Equal(t, 2, counting.listings, "evicted past the cache's size, listed again")
+}
+
+// sameNamesTree is many directories that each hold a file of one long name.
+type sameNamesTree struct {
+	directories int
+	distinct    bool // each file's name its own
+}
+
+func (s sameNamesTree) Root() string { return idOf("tree", "same") }
+
+func (s sameNamesTree) Entries(_ context.Context, visit func(units.Entry) error) error {
+	if err := visit(units.Entry{Path: "go.mod", Mode: units.ModeFile, ID: idOf(units.ModeFile, "module example.com/m\n")}); err != nil {
+		return err
+	}
+	for index := range s.directories {
+		name := strings.Repeat("s", 200)
+		if s.distinct {
+			name = fmt.Sprintf("%06d%s", index, strings.Repeat("s", 194))
+		}
+		directory := fmt.Sprintf("d%06d", index)
+		if err := visit(units.Entry{Path: directory, Mode: units.ModeDirectory, ID: idOf("tree", directory)}); err != nil {
+			return err
+		}
+		if err := visit(units.Entry{Path: directory + "/" + name, Mode: units.ModeFile, ID: idOf(units.ModeFile, "f")}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s sameNamesTree) Blobs(_ context.Context, ids []string, _ int, visit func(string, []byte, bool) error) error {
+	for _, id := range ids {
+		if err := visit(id, []byte("module example.com/m\n"), true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// countingTree counts its listings.
+type countingTree struct {
+	*fakeTree
+	listings int
+}
+
+func (c *countingTree) Entries(ctx context.Context, visit func(units.Entry) error) error {
+	c.listings++
+	return c.fakeTree.Entries(ctx, visit)
 }

@@ -122,8 +122,11 @@ func TreePath(logged, workingDirectory string) (string, bool) {
 
 // ResolveDirectory answers where a tree path that names a directory leads, every link on the way
 // followed: the working directory a `chdir` into it leaves; false when it is no directory of the
-// tree.
+// tree. It keys nothing: the caller puts the chdir's path itself into Inputs.Extra, so a link the
+// chdir crosses is keyed by its text.
 func (l *Layout) ResolveDirectory(ctx context.Context, treePath string) (string, bool, error) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
 	followed := 0
 	reached, err := l.resolve(ctx, treePath, map[string]KeyEntry{}, &followed)
 	if err != nil || !reached.found || reached.directory < 0 {
@@ -132,10 +135,11 @@ func (l *Layout) ResolveDirectory(ctx context.Context, treePath string) (string,
 	return reached.entry.Path, true, nil
 }
 
-// InClosure says whether a tree path is one of the closure's own entries as TreePart keys them: in
-// a closure directory, or below one in subdirectories that are no package of their own, reached
-// without a symbolic link or a ".." on the way (a read through a link may leave what the closure
-// keys, so it belongs in the input set).
+// InClosure says whether a tree path is one of the closure's own entries as TreePart keys them: a
+// file or symbolic link in a closure directory, or below one in subdirectories that are no package
+// of their own, reached without a symbolic link or a ".." on the way (a read through a link may
+// leave what the closure keys). A directory is never the closure's own: its listing names
+// packages TreePart does not key, so its read belongs in the input set, keyed by its tree id.
 func (l *Layout) InClosure(closure []string, treePath string) bool {
 	components := splitPath(treePath)
 	current := int32(0)
@@ -144,12 +148,18 @@ func (l *Layout) InClosure(closure []string, treePath string) bool {
 		if name == ".." || !holds || found.mode == ModeSymlink {
 			return false
 		}
+		if found.dir >= 0 && index == len(components)-1 {
+			return false
+		}
 		if index < len(components)-1 {
 			if found.dir < 0 {
 				return false
 			}
 			current = found.dir
 		}
+	}
+	if len(components) == 0 {
+		return false
 	}
 	for directory := current; ; directory = l.dirs[directory].parent {
 		if slices.Contains(closure, l.pathOf(directory)) {
@@ -166,17 +176,16 @@ func (l *Layout) InClosure(closure []string, treePath string) bool {
 type keyer struct {
 	layout   *Layout
 	keyed    map[string]KeyEntry
-	followed int
-	expanded map[int32]bool // directories whose links were resolved
+	followed int            // links crossed by resolve
+	links    int            // links keyed below directories reached
+	expanded map[int32]bool // directories whose links were keyed
 }
 
 func (k *keyer) present(entry Entry) { k.keyed[entry.Path] = KeyEntry(entry) }
 
-func (k *keyer) absent(treePath string) {
-	if _, keyed := k.keyed[treePath]; !keyed {
-		k.keyed[treePath] = KeyEntry{Path: treePath, Mode: Absent}
-	}
-}
+// absent keys a path the tree does not hold: the first missing component of a walk, which no
+// present entry can share.
+func (k *keyer) absent(treePath string) { k.keyed[treePath] = KeyEntry{Path: treePath, Mode: Absent} }
 
 // TreePart answers the tree part of a unit's key, sorted (B121): every file and symbolic link of
 // each closure directory and of its subdirectories that are no package of their own (`testdata`
@@ -188,6 +197,8 @@ func (k *keyer) absent(treePath string) {
 // is keyed as absent at its first missing component. Past maximumLinksFollowed it answers
 // ErrTooManyLinks.
 func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) ([]KeyEntry, error) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
 	gathered := &keyer{layout: l, keyed: map[string]KeyEntry{}, expanded: map[int32]bool{}}
 	for _, directoryPath := range closure {
 		if index, holds := l.directoryAt(directoryPath); holds {
@@ -215,6 +226,9 @@ func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) 
 	if err := gathered.keyLinkTargets(ctx); err != nil {
 		return nil, err
 	}
+	if err := gathered.overLinks(); err != nil {
+		return nil, err
+	}
 	return sortedEntries(slices.Collect(maps.Values(gathered.keyed))), nil
 }
 
@@ -225,8 +239,8 @@ func (l *Layout) addDirectory(index int32, directoryPath string, gathered *keyer
 	if !top && l.modules[index] {
 		return
 	}
-	for name, found := range l.dirs[index].children {
-		entryPath := join(directoryPath, name)
+	for _, name := range sortedNames(l.dirs[index].children) {
+		found, entryPath := l.dirs[index].children[name], join(directoryPath, name)
 		switch {
 		case found.dir >= 0:
 			if l.ownPackage(found.dir) {
@@ -234,7 +248,7 @@ func (l *Layout) addDirectory(index int32, directoryPath string, gathered *keyer
 			}
 			l.addDirectory(found.dir, entryPath, gathered, false)
 		case found.mode != ModeSubmodule:
-			gathered.present(Entry{Path: entryPath, Mode: found.mode, ID: found.id})
+			gathered.present(l.entry(entryPath, found))
 		}
 	}
 }
@@ -257,31 +271,33 @@ func (k *keyer) keyPath(ctx context.Context, treePath string) error {
 		k.absent(reached.path)
 	case reached.directory >= 0:
 		k.present(reached.entry)
-		return k.expandLinks(ctx, reached.directory, reached.entry.Path)
+		if err := k.expandLinks(reached.directory, reached.entry.Path); err != nil {
+			return err
+		}
 	default:
 		k.present(reached.entry)
 	}
 	return k.overLinks()
 }
 
-// expandLinks resolves every symbolic link below a directory keyed by its tree id: the id covers
-// the links' texts, not what they lead to outside it.
-func (k *keyer) expandLinks(ctx context.Context, index int32, directoryPath string) error {
+// expandLinks keys every symbolic link below a directory keyed by its tree id, which covers the
+// links' texts, not what they lead to outside it: keyLinkTargets resolves each, in one place.
+func (k *keyer) expandLinks(index int32, directoryPath string) error {
 	if k.expanded[index] {
 		return nil
 	}
 	k.expanded[index] = true
-	for name, found := range k.layout.dirs[index].children {
-		entryPath := join(directoryPath, name)
+	for _, name := range sortedNames(k.layout.dirs[index].children) {
+		found, entryPath := k.layout.dirs[index].children[name], join(directoryPath, name)
 		switch {
 		case found.dir >= 0:
-			if err := k.expandLinks(ctx, found.dir, entryPath); err != nil {
+			if err := k.expandLinks(found.dir, entryPath); err != nil {
 				return err
 			}
 		case found.mode == ModeSymlink:
-			k.present(Entry{Path: entryPath, Mode: found.mode, ID: found.id})
-			if err := k.keyPath(ctx, entryPath); err != nil {
-				return err
+			k.present(k.layout.entry(entryPath, found))
+			if k.links++; k.links > maximumLinksFollowed {
+				return fmt.Errorf("%w: over %d", ErrTooManyLinks, maximumLinksFollowed)
 			}
 		}
 	}
@@ -289,7 +305,7 @@ func (k *keyer) expandLinks(ctx context.Context, index int32, directoryPath stri
 }
 
 func (k *keyer) overLinks() error {
-	if k.followed > maximumLinksFollowed {
+	if k.followed > maximumLinksFollowed || k.links > maximumLinksFollowed {
 		return fmt.Errorf("%w: over %d", ErrTooManyLinks, maximumLinksFollowed)
 	}
 	return nil
@@ -345,7 +361,7 @@ func (k *keyer) expand(ctx context.Context, prefix string, segments []string) ([
 		return nil, err
 	}
 	var matches []string
-	for name := range k.layout.dirs[reached.directory].children {
+	for _, name := range sortedNames(k.layout.dirs[reached.directory].children) {
 		if matched, err := path.Match(segment, name); err != nil || !matched {
 			continue
 		}
@@ -361,13 +377,13 @@ func (k *keyer) expand(ctx context.Context, prefix string, segments []string) ([
 
 // addSubtree keys every file and symbolic link below a directory, whatever packages it holds.
 func (l *Layout) addSubtree(index int32, directoryPath string, gathered *keyer) {
-	for name, found := range l.dirs[index].children {
-		entryPath := join(directoryPath, name)
+	for _, name := range sortedNames(l.dirs[index].children) {
+		found, entryPath := l.dirs[index].children[name], join(directoryPath, name)
 		switch {
 		case found.dir >= 0:
 			l.addSubtree(found.dir, entryPath, gathered)
 		case found.mode != ModeSubmodule:
-			gathered.present(Entry{Path: entryPath, Mode: found.mode, ID: found.id})
+			gathered.present(l.entry(entryPath, found))
 		}
 	}
 }
@@ -423,10 +439,10 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 		case ".":
 			continue
 		case "..":
-			if current == 0 {
+			var inside bool
+			if current, components, inside = l.climb(current, components); !inside {
 				return reached{outside: true, directory: -1}, nil
 			}
-			current = l.dirs[current].parent
 			continue
 		}
 		found, holds := l.dirs[current].children[component]
@@ -434,7 +450,7 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 		if !holds {
 			return reached{path: entryPath, directory: -1}, nil
 		}
-		entry := Entry{Path: entryPath, Mode: found.mode, ID: found.id}
+		entry := l.entry(entryPath, found)
 		switch {
 		case found.mode == ModeSymlink:
 			keyed[entryPath] = KeyEntry(entry)
@@ -461,6 +477,20 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 		}
 	}
 	return reached{entry: l.entryOf(current), path: l.pathOf(current), found: true, directory: current}, nil
+}
+
+// climb applies a ".." to the directory reached: its parent, or at the root, when "workspace"
+// follows, the mount point and so the root again ("/" then "workspace"); false when it leaves the
+// tree.
+func (l *Layout) climb(current int32, components []string) (int32, []string, bool) {
+	switch {
+	case current != 0:
+		return l.dirs[current].parent, components, true
+	case len(components) > 0 && components[0] == strings.TrimPrefix(workspace, "/"):
+		return 0, components[1:], true
+	default:
+		return 0, components, false
+	}
 }
 
 // linkText reads a symbolic link's text once.
