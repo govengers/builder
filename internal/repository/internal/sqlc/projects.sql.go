@@ -297,7 +297,7 @@ SELECT DISTINCT ON (key_id) key_id::text AS key_id, id, origin_url, webhook::boo
     FROM projects WHERE origin_webhook_secret_former IS NOT NULL AND origin_webhook_secret_former_until > now()
 ) AS sealed
 ORDER BY key_id, id
-LIMIT 1000
+LIMIT $1
 `
 
 type ListSealedOriginSecretsRow struct {
@@ -311,8 +311,8 @@ type ListSealedOriginSecretsRow struct {
 // One sealed origin secret per key ID in use (B116), a former webhook secret only while it is
 // valid: the start opens each, so a SEAL_KEYS that lost a key, or holds another key under its ID,
 // refuses the start.
-func (q *Queries) ListSealedOriginSecrets(ctx context.Context) ([]ListSealedOriginSecretsRow, error) {
-	rows, err := q.db.Query(ctx, listSealedOriginSecrets)
+func (q *Queries) ListSealedOriginSecrets(ctx context.Context, rowLimit int32) ([]ListSealedOriginSecretsRow, error) {
+	rows, err := q.db.Query(ctx, listSealedOriginSecrets, rowLimit)
 	if err != nil {
 		return nil, err
 	}

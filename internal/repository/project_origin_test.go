@@ -161,3 +161,29 @@ func TestTheSealedSecretsAreOnePerKeyIDAndAnExpiredFormerOneIsNone(t *testing.T)
 	require.Equal(t, []string{"a", "b", "d"}, keyIDs, "one per key ID in use; the expired former secret's key c is in use no more")
 	require.True(t, sealed[1].Webhook, "b seals a webhook secret")
 }
+
+func TestMoreKeyIDsThanTheBoundRefuseTheStartCheck(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	projects := repositories.Projects
+	_, err := projects.Create(ctx, model.NewProject{
+		Name: "keyed", Image: "sandbox:1", OriginURL: new("https://example.com/keyed.git"), Recipes: []model.Recipe{checkRecipe()},
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	})
+	require.NoError(t, err)
+	_, err = projects.Update(ctx, "keyed", func(current model.Project) (model.Project, error) {
+		current.Secrets = model.OriginSecrets{Credential: new("v1.a.credential"), WebhookSecret: new("v1.b.webhook")}
+		return current, nil
+	})
+	require.NoError(t, err)
+
+	projects.SetKeyIDBound(2)
+	sealed, err := projects.SealedSecrets(ctx)
+	require.NoError(t, err)
+	require.Len(t, sealed, 2, "at the bound: every key ID read")
+	projects.SetKeyIDBound(1)
+	_, err = projects.SealedSecrets(ctx)
+
+	require.ErrorContains(t, err, "more than 1 key IDs in use", "past the bound the check refuses, never passes on a part")
+}

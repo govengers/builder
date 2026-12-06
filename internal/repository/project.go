@@ -39,6 +39,7 @@ func ProjectFields() query.Fields {
 type ProjectRepository struct {
 	transactions transactions
 	mirroredPage int32 // how many projects one read of the mirrored ones answers
+	keyIDBound   int32 // how many key IDs in use the start check reads at most
 }
 
 // ProjectRepositoryOptions are the dependencies of a ProjectRepository; both are required.
@@ -56,7 +57,7 @@ func NewProjectRepository(options *ProjectRepositoryOptions) (*ProjectRepository
 	if err != nil {
 		return nil, err
 	}
-	return &ProjectRepository{transactions: created, mirroredPage: 1000}, nil
+	return &ProjectRepository{transactions: created, mirroredPage: 1000, keyIDBound: 1000}, nil
 }
 
 // List reads one page of projects under the query's filter, sort and page.
@@ -389,10 +390,14 @@ func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error
 }
 
 // SealedSecrets answers one sealed origin secret per key ID in use (B116), which the start opens.
+// More key IDs than its bound is an error: the start refuses rather than check a part of them.
 func (r *ProjectRepository) SealedSecrets(ctx context.Context) ([]model.SealedSecret, error) {
-	rows, err := sqlc.New(r.transactions.database(ctx)).ListSealedOriginSecrets(ctx)
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListSealedOriginSecrets(ctx, r.keyIDBound+1)
 	if err != nil {
 		return nil, fmt.Errorf("sealed origin secrets: %w", mapError(err))
+	}
+	if len(rows) > int(r.keyIDBound) {
+		return nil, fmt.Errorf("sealed origin secrets: more than %d key IDs in use, more than the start checks", r.keyIDBound)
 	}
 	sealed := make([]model.SealedSecret, 0, len(rows))
 	for _, row := range rows {
