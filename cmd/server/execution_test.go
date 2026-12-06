@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/process"
 )
 
@@ -160,4 +162,30 @@ func TestTheEngineAPIRefusesAnEngineItCannotPin(t *testing.T) { //nolint:paralle
 	socket, err = engineSocket(executionConfiguration{dockerEngineAPI: true, dockerProgram: "/usr/local/bin/docker"})
 	require.NoError(t, err)
 	require.Equal(t, "/run/builder-test.sock", socket)
+}
+
+// A release of the data directory's lock that failed at the server's end is told, degraded, with
+// what comes of the lock instead (LOG-002).
+func TestAFailedReleaseOfTheDataLockIsTold(t *testing.T) {
+	t.Parallel()
+	lock, err := lockDataDirectory(t.Context(), t.TempDir(), wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: io.Discard}))
+	require.NoError(t, err)
+	var told []map[string]any
+	ended := &front{
+		emitter:  wideevent.EmitterFunc(func(event *wideevent.Event) { told = append(told, event.FieldsMap()) }),
+		dataLock: lock,
+		release: func(held *datadir.Held) error {
+			_ = held.Unlock()
+			return errors.New("flock: an injected failure")
+		},
+	}
+
+	ended.close()
+
+	require.Len(t, told, 1)
+	require.Equal(t, "shutdown.data_lock", told[0]["name"])
+	require.Equal(t, true, told[0]["degraded"])
+	release := told[0]["data_lock"].(map[string]any)
+	require.Contains(t, fmt.Sprint(release["unlock_error"]), "an injected failure")
+	require.Equal(t, "the lock goes with the process's end", release["fallback"])
 }
