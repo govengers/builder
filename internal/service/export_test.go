@@ -200,3 +200,8 @@ func (d *Dispatcher) ReadChange(ctx context.Context, id uuid.UUID) (model.Run, e
 func (s *FactService) RollUp(ctx context.Context) {
 	s.rollUp(ctx)
 }
+
+// NewRoomLedgerOf is a ledger of a volume whose free space free answers, with no memory bound.
+func NewRoomLedgerOf(free func() (int64, error)) *RoomLedger {
+	return &RoomLedger{free: free, memory: func() (int64, bool) { return 0, false }}
+}

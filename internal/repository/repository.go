@@ -172,6 +172,7 @@ func newTransactions(pool *pgxpool.Pool, auditor Auditor) (transactions, error) 
 // The SQLSTATEs the repositories map.
 const (
 	uniqueViolation     = "23505"
+	lockNotAvailable    = "55P03" // a lock_timeout passed
 	foreignKeyViolation = "23503"
 	checkViolation      = "23514"
 	// characterNotInRepertoire is text PostgreSQL cannot store: invalid UTF-8 or U+0000.
