@@ -5,7 +5,9 @@ package protocol
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -49,6 +51,8 @@ const (
 	TypeSettled  = "settled"
 	TypeResend   = "resend"
 	TypeLogEnd   = "logEnd"
+	// TypeUnitResults carries a unit run's assignment's results (B123), just before its finished.
+	TypeUnitResults = "unitResults"
 )
 
 // ErrMalformed is a text frame that is not a JSON object with a type, or a known frame whose
@@ -159,12 +163,13 @@ type Hello struct {
 // Held is an entry of a hello's holding list (B86): a run with its fence and, when the agent kept
 // its outcome, the outcome and the digest of the image it ran.
 type Held struct {
-	Assignment uuid.UUID       `json:"assignment"`
-	Fence      int64           `json:"fence"`
-	Outcome    *Outcome        `json:"outcome"`
-	Digest     string          `json:"digest"`
-	LogBytes   int64           `json:"logBytes"`
-	Stages     json.RawMessage `json:"stages"`
+	Assignment  uuid.UUID         `json:"assignment"`
+	Fence       int64             `json:"fence"`
+	Outcome     *Outcome          `json:"outcome"`
+	Digest      string            `json:"digest"`
+	LogBytes    int64             `json:"logBytes"`
+	Stages      json.RawMessage   `json:"stages"`
+	UnitResults *ResultsReference `json:"unitResults,omitempty"`
 }
 
 // HeldAssignments are the entries of the hello's holding list (B86).
@@ -206,6 +211,9 @@ func (h *Hello) validate() error {
 			return errors.New("holding: each entry names a run and its fence")
 		case held.LogBytes < 0 || held.LogBytes > MaximumLogBytes:
 			return fmt.Errorf("holding: run %s's logBytes outside 0 to %d", held.Assignment, MaximumLogBytes)
+		}
+		if err := held.UnitResults.check(); err != nil {
+			return fmt.Errorf("holding: %w", err)
 		}
 	}
 	return nil
@@ -327,18 +335,83 @@ type Outcome struct {
 // Finished is an agent's verdict of its assignment (B86): the outcome, the digest of the image it
 // ran, its log's length and its stage times.
 type Finished struct {
-	Type       string          `json:"type"`
-	Assignment uuid.UUID       `json:"assignment"`
-	Fence      int64           `json:"fence"`
-	Outcome    Outcome         `json:"outcome"`
-	Digest     string          `json:"digest"`
-	LogBytes   int64           `json:"logBytes"`
-	Stages     json.RawMessage `json:"stages"`
+	Type        string            `json:"type"`
+	Assignment  uuid.UUID         `json:"assignment"`
+	Fence       int64             `json:"fence"`
+	Outcome     Outcome           `json:"outcome"`
+	Digest      string            `json:"digest"`
+	LogBytes    int64             `json:"logBytes"`
+	Stages      json.RawMessage   `json:"stages"`
+	UnitResults *ResultsReference `json:"unitResults,omitempty"`
 }
 
 func (f *Finished) validate() error {
 	if f.Type != TypeFinished || f.Assignment == uuid.Nil || f.Fence <= 0 || f.LogBytes < 0 || f.LogBytes > MaximumLogBytes {
 		return fmt.Errorf("finished: a run, its fence and its log's length, 0 to %d", MaximumLogBytes)
+	}
+	return f.UnitResults.check()
+}
+
+// MaximumUnitResultsBytes bounds a unitResults frame's results (B123): a unit's input log is cut
+// at 1 MiB, so its results with its outcome and the optional detail fit, as does a build's index of
+// binaries; the leader's read limit holds the frame.
+const MaximumUnitResultsBytes = 3 << 20
+
+// ResultsReference names a unitResults frame's results by their length and SHA-256 (B123): the
+// finished and the hello's holding entry carry it, so the leader takes the results it got only
+// when they are the ones the agent kept.
+type ResultsReference struct {
+	Length int64  `json:"length"`
+	SHA256 string `json:"sha256"`
+}
+
+// ReferenceOf is the reference of results, the bytes as the frame carries them.
+func ReferenceOf(results []byte) ResultsReference {
+	sum := sha256.Sum256(results)
+	return ResultsReference{Length: int64(len(results)), SHA256: hex.EncodeToString(sum[:])}
+}
+
+// check refuses a reference no results can have; none is no error (an assignment without units).
+func (r *ResultsReference) check() error {
+	if r == nil {
+		return nil
+	}
+	if r.Length <= 0 || r.Length > MaximumUnitResultsBytes || !sha256Hex.MatchString(r.SHA256) {
+		return fmt.Errorf("unitResults: a length of 1 to %d and a SHA-256 in lowercase hex", MaximumUnitResultsBytes)
+	}
+	return nil
+}
+
+// sha256Hex is a SHA-256 as ReferenceOf writes it.
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// UnitResults are an assignment's results (B123), opaque to the protocol: the agent keeps them in
+// its units.json and sends them just before the finished that names them.
+type UnitResults struct {
+	Type       string          `json:"type"`
+	Assignment uuid.UUID       `json:"assignment"`
+	Fence      int64           `json:"fence"`
+	Results    json.RawMessage `json:"results"`
+}
+
+// NewUnitResults is the frame of an assignment's results and its reference. The results are
+// written as encoding/json writes them into a frame (compact, HTML characters escaped), so the
+// reference names exactly the bytes the leader decodes.
+func NewUnitResults(assignment uuid.UUID, fence int64, results json.RawMessage) (UnitResults, ResultsReference, error) {
+	written, err := json.Marshal(results)
+	if err != nil {
+		return UnitResults{}, ResultsReference{}, fmt.Errorf("unitResults: %w", err)
+	}
+	frame := UnitResults{Type: TypeUnitResults, Assignment: assignment, Fence: fence, Results: written}
+	if err := frame.validate(); err != nil {
+		return UnitResults{}, ResultsReference{}, err
+	}
+	return frame, ReferenceOf(written), nil
+}
+
+func (u *UnitResults) validate() error {
+	if u.Type != TypeUnitResults || u.Assignment == uuid.Nil || u.Fence <= 0 || len(u.Results) == 0 || len(u.Results) > MaximumUnitResultsBytes {
+		return fmt.Errorf("unitResults: an assignment, its fence and results of 1 to %d bytes", MaximumUnitResultsBytes)
 	}
 	return nil
 }

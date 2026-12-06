@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -88,4 +89,33 @@ func TestAWelcomesWorkspaceBoundsArePositiveOrMissing(t *testing.T) {
 		require.NoError(t, err)
 		require.ErrorIs(t, protocol.Decode(data, &protocol.Welcome{}), protocol.ErrMalformed, bounds)
 	}
+}
+
+// An assignment's results reach the leader as the bytes their reference names: the frame writes
+// them compact and escaped, and the reference is taken of exactly that (B123).
+func TestUnitResultsArriveAsTheirReferenceNames(t *testing.T) {
+	t.Parallel()
+	frame, reference, err := protocol.NewUnitResults(uuid.New(), 2, json.RawMessage("{ \"units\": [ \"a<b\" ] }"))
+	require.NoError(t, err)
+	data, err := json.Marshal(frame)
+	require.NoError(t, err)
+	var decoded protocol.UnitResults
+	require.NoError(t, protocol.Decode(data, &decoded))
+	require.Equal(t, reference, protocol.ReferenceOf(decoded.Results))
+	require.Equal(t, "{\"units\":[\"a\\u003cb\"]}", string(decoded.Results), "compact, with HTML characters escaped")
+	require.Equal(t, int64(len(decoded.Results)), reference.Length)
+
+	finished := protocol.Finished{Type: protocol.TypeFinished, Assignment: uuid.New(), Fence: 1, UnitResults: &reference}
+	data, err = json.Marshal(finished)
+	require.NoError(t, err)
+	require.NoError(t, protocol.Decode(data, &protocol.Finished{}))
+	finished.UnitResults = &protocol.ResultsReference{Length: 3, SHA256: "ABC"}
+	data, err = json.Marshal(finished)
+	require.NoError(t, err)
+	require.ErrorIs(t, protocol.Decode(data, &protocol.Finished{}), protocol.ErrMalformed, "a reference no results can have")
+
+	_, _, err = protocol.NewUnitResults(uuid.New(), 1, json.RawMessage(`"`+strings.Repeat("x", protocol.MaximumUnitResultsBytes)+`"`))
+	require.Error(t, err, "results past the bound")
+	require.ErrorIs(t, protocol.Decode([]byte(`{"type":"unitResults","assignment":"`+uuid.NewString()+`","fence":1}`), &protocol.UnitResults{}),
+		protocol.ErrMalformed, "no results")
 }

@@ -17,6 +17,7 @@ import (
 // B86, B89, B130).
 const (
 	outcomeFile  = "outcome.json"
+	resultsFile  = "units.json"
 	releasedFile = "released"
 	logName      = "log" // runlog's, rooted at the agent's directory
 )
@@ -37,6 +38,19 @@ func WriteOutcome(directory string, outcome protocol.Held) error {
 func ReadOutcome(directory string) (protocol.Held, error) {
 	var outcome protocol.Held
 	return outcome, readKept(filepath.Join(directory, outcomeFile), &outcome, &outcome.Assignment)
+}
+
+// WriteUnitResults keeps an assignment's results durably before its outcome names them (B123), as
+// WriteOutcome does.
+func WriteUnitResults(directory string, results protocol.UnitResults) error {
+	return writeDurably(directory, resultsFile, results)
+}
+
+// ReadUnitResults reads the assignment's kept results; os.ErrNotExist when there are none.
+func ReadUnitResults(directory string) (protocol.UnitResults, error) {
+	var results protocol.UnitResults
+	_, err := readJSON(filepath.Join(directory, resultsFile), &results)
+	return results, err
 }
 
 // WriteReleased keeps the sandbox's removal durably until the leader acknowledges it (B84), as
@@ -166,8 +180,13 @@ func readJSON(path string, value any) ([]byte, error) {
 	return data, nil
 }
 
-// RemoveOutcome removes the run's kept outcome once the leader settled it (B86); none is no error.
+// RemoveOutcome removes the run's kept outcome once the leader settled it (B86), its results first
+// (B123): an outcome left without them is not restored and removed at the next start, while results
+// left without an outcome would keep the directory; none is no error.
 func RemoveOutcome(directory string) error {
+	if err := removeDurably(directory, resultsFile); err != nil {
+		return err
+	}
 	return removeDurably(directory, outcomeFile)
 }
 

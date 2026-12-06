@@ -23,7 +23,7 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 	key, run := uuid.New(), uuid.New()
 	dispatch := &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{run: key},
-		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{}, endedMeanwhile: map[uuid.UUID]bool{},
+		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]protocol.ResultsReference{}, settling: map[uuid.UUID]assignment{}, endedMeanwhile: map[uuid.UUID]bool{},
 	}
 	agent := &dispatchedAgent{key: key, pending: 1}
 	drained := dispatch.drained
@@ -78,7 +78,7 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 	return &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
-		verdicts: map[verdictKey]*pendingVerdict{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
+		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]protocol.ResultsReference{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
 		tracks:    map[uuid.UUID]*runTrack{},
 		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
@@ -315,4 +315,19 @@ func TestARunFoundEndedKeepsItsBoundFromItsEnd(t *testing.T) {
 	require.Contains(t, dispatch.copies, recent)
 	require.Len(t, delays, 1)
 	require.InDelta(t, (50 * time.Second).Seconds(), delays[0].Seconds(), 1)
+}
+
+// A held outcome that names unit results is not recorded from the hello: its finished comes again
+// with its results (B123); the run is the agent's still, so no welcome delivers it again.
+func TestAHeldOutcomeWithResultsWaitsForItsFinished(t *testing.T) {
+	t.Parallel()
+	session := uuid.New()
+	run := model.Run{ID: uuid.New(), AssignmentFence: 3, AgentSession: &session}
+	verdict := &model.AgentVerdict{Fence: 3, Outcome: model.Outcome{Verdict: model.VerdictGreen}}
+	actions := reconcileHello(model.AgentConnection{
+		Session: uuid.New(), Holding: []model.HeldRun{{Run: run.ID, Fence: 3, Verdict: verdict, ResultsFollow: true}},
+	}, []model.Run{run})
+	require.Empty(t, actions.verdicts)
+	require.Empty(t, actions.giveUps, "held by the agent: no restart's end")
+	require.True(t, actions.excluded[run.ID])
 }

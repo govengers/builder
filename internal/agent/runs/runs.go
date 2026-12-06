@@ -67,7 +67,10 @@ type Execution struct {
 	Digest   string
 	LogBytes int64
 	Stages   json.RawMessage
-	Release  func(ctx context.Context) (Release, error)
+	// UnitResults are a unit run's assignment's results (B123), nil for any other: kept in
+	// units.json and sent just before the finished that names them.
+	UnitResults json.RawMessage
+	Release     func(ctx context.Context) (Release, error)
 }
 
 // Release is a removed sandbox as `released` names it (B84).
@@ -83,6 +86,10 @@ type Store interface {
 	WriteOutcome(held protocol.Held) error
 	RemoveOutcome(pair Pair) error
 	Outcomes() ([]protocol.Held, error)
+	// WriteUnitResults keeps a pair's results before its outcome names them (B123); UnitResults
+	// reads them back; RemoveOutcome removes them with the outcome.
+	WriteUnitResults(results protocol.UnitResults) error
+	UnitResults(pair Pair) (protocol.UnitResults, error)
 	WriteReleased(released protocol.Released) error
 	RemoveReleased(pair Pair) error
 	Releases() ([]protocol.Released, error)
@@ -201,8 +208,9 @@ type pair struct {
 	occupies  bool // from its assignment until its sandbox's release (B84)
 	executing bool // from its start until its sandbox's release
 	held      *protocol.Held
-	told      bool // Settled learned the pair: once, whatever its state then
-	settling  bool // its Settled is queued or running: the run's next pair waits for its return
+	results   *protocol.UnitResults // the results held names, sent just before its finished (B123)
+	told      bool                  // Settled learned the pair: once, whatever its state then
+	settling  bool                  // its Settled is queued or running: the run's next pair waits for its return
 }
 
 // removal is a durable removal of the store, done outside the machine's lock.
@@ -270,10 +278,35 @@ func (m *Machine) Restore() error {
 			m.removeOutcome(key)
 			continue
 		}
-		m.pairs[key] = &pair{assign: protocol.Assign{Assignment: held.Assignment, Fence: held.Fence}, state: Decided, held: &held}
+		results, kept := m.keptResults(held)
+		if !kept { // its results are gone: the leader ends the assignment as at a restart (B86, B123)
+			m.removeOutcome(key)
+			continue
+		}
+		m.pairs[key] = &pair{assign: protocol.Assign{Assignment: held.Assignment, Fence: held.Fence}, state: Decided, held: &held, results: results}
 		m.tellFollow(key, true)
 	}
 	return nil
+}
+
+// keptResults reads the results a kept outcome names (B123): nil for an outcome that names none,
+// and not kept when units.json is gone or holds other results, said on a wide event. The lock is
+// held; the store is read under it only at Restore, before anything runs.
+func (m *Machine) keptResults(held protocol.Held) (*protocol.UnitResults, bool) {
+	if held.UnitResults == nil {
+		return nil, true
+	}
+	key := Pair{Assignment: held.Assignment, Fence: held.Fence}
+	results, err := m.options.Store.UnitResults(key)
+	if err == nil && (results.Assignment != held.Assignment || results.Fence != held.Fence ||
+		protocol.ReferenceOf(results.Results) != *held.UnitResults) {
+		err = errors.New("units.json holds other results than the outcome names")
+	}
+	if err != nil {
+		m.report("runs.unit_results_lost", key, err)
+		return nil, false
+	}
+	return &results, true
 }
 
 // Hello is the agent's hello as its state stands (B82, B86): its slots with none free, the runs
@@ -654,6 +687,10 @@ func (m *Machine) decide(kept *pair, execution Execution) bool {
 		Assignment: assign.Assignment, Fence: assign.Fence, Outcome: &execution.Outcome, Digest: execution.Digest, LogBytes: execution.LogBytes,
 		Stages: execution.Stages,
 	}
+	results, ok := m.keepResults(key, &held, execution.UnitResults)
+	if !ok {
+		return false
+	}
 	if !m.retry("runs.write_outcome", key, func() error { return m.options.Store.WriteOutcome(held) }) {
 		return false
 	}
@@ -663,10 +700,33 @@ func (m *Machine) decide(kept *pair, execution Execution) bool {
 		m.removeOutcome(key) // superseded: never sent again
 		return true
 	}
-	kept.state, kept.held = Decided, &held
+	kept.state, kept.held, kept.results = Decided, &held, results
 	m.enqueueFinished(kept)
 	return true
 }
+
+// keepResults writes an execution's results durably before its outcome names them (B123); none is
+// nil. Results the frame cannot carry make the outcome errored, without results. False when the
+// agent closed first.
+func (m *Machine) keepResults(key Pair, held *protocol.Held, raw json.RawMessage) (*protocol.UnitResults, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	results, reference, err := protocol.NewUnitResults(key.Assignment, key.Fence, raw)
+	if err != nil {
+		m.report("runs.unit_results", key, err)
+		held.Outcome = &protocol.Outcome{Verdict: "errored", Summary: summaryResultsUnsent}
+		return nil, true
+	}
+	if !m.retry("runs.write_unit_results", key, func() error { return m.options.Store.WriteUnitResults(results) }) {
+		return nil, false
+	}
+	held.UnitResults = &reference
+	return &results, true
+}
+
+// summaryResultsUnsent is the verdict of an assignment whose results the frame cannot carry (B123).
+const summaryResultsUnsent = "the unit's results could not be reported: they exceed the frame's bound"
 
 // release removes an execution's sandbox, again with backoff while something is left: the pair's
 // slot stays occupied and the agent counts a leftover meanwhile (B84, B86, B90). It answers false
@@ -862,6 +922,9 @@ func (m *Machine) Wait() { m.wait.Wait() }
 // enqueueFinished queues a decided pair's finished; once written, the pair is reported. The lock
 // is held.
 func (m *Machine) enqueueFinished(kept *pair) {
+	if kept.results != nil {
+		m.enqueue(*kept.results, nil) // just before the finished that names them (B123)
+	}
 	m.enqueue(finished(*kept.held), func() {
 		if kept.state == Decided {
 			kept.state = Reported
@@ -1021,7 +1084,7 @@ func finished(held protocol.Held) protocol.Finished {
 	}
 	return protocol.Finished{
 		Type: protocol.TypeFinished, Assignment: held.Assignment, Fence: held.Fence, Outcome: outcome, Digest: held.Digest, LogBytes: held.LogBytes,
-		Stages: held.Stages,
+		Stages: held.Stages, UnitResults: held.UnitResults,
 	}
 }
 

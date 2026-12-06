@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +35,8 @@ type executions struct {
 	stopped []runs.Pair
 	// failRemovals are the removals that leave something before one succeeds.
 	failRemovals atomic.Int32
+	// results, when set, are every execution's unit results (B123).
+	results json.RawMessage
 }
 
 func newExecutions() *executions {
@@ -65,7 +69,10 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	}
 	select {
 	case outcome := <-end:
-		return runs.Execution{Outcome: outcome, Digest: "sha256:aaa", LogBytes: 12, Stages: json.RawMessage(`{}`), Release: release}
+		e.mutex.Lock()
+		results := e.results
+		e.mutex.Unlock()
+		return runs.Execution{Outcome: outcome, Digest: "sha256:aaa", LogBytes: 12, Stages: json.RawMessage(`{}`), UnitResults: results, Release: release}
 	case <-ctx.Done():
 		e.mutex.Lock()
 		e.stopped = append(e.stopped, key)
@@ -92,6 +99,7 @@ func (e *executions) callsOf() []runs.Pair {
 type store struct {
 	mutex        sync.Mutex
 	outcomes     map[runs.Pair]protocol.Held
+	results      map[runs.Pair]protocol.UnitResults
 	released     map[runs.Pair]protocol.Released
 	failOutcomes atomic.Int32
 	hold         chan struct{}
@@ -99,7 +107,7 @@ type store struct {
 }
 
 func newStore() *store {
-	return &store{outcomes: map[runs.Pair]protocol.Held{}, released: map[runs.Pair]protocol.Released{}}
+	return &store{outcomes: map[runs.Pair]protocol.Held{}, results: map[runs.Pair]protocol.UnitResults{}, released: map[runs.Pair]protocol.Released{}}
 }
 
 func (s *store) WriteOutcome(held protocol.Held) error {
@@ -122,7 +130,25 @@ func (s *store) RemoveOutcome(key runs.Pair) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.outcomes, key)
+	delete(s.results, key)
 	return nil
+}
+
+func (s *store) WriteUnitResults(results protocol.UnitResults) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.results[runs.Pair{Assignment: results.Assignment, Fence: results.Fence}] = results
+	return nil
+}
+
+func (s *store) UnitResults(key runs.Pair) (protocol.UnitResults, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	results, found := s.results[key]
+	if !found {
+		return protocol.UnitResults{}, os.ErrNotExist
+	}
+	return results, nil
 }
 
 func (s *store) Outcomes() ([]protocol.Held, error) {
@@ -1296,4 +1322,89 @@ func TestTheHooksNeverWaitForTheStore(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the Settled waited behind a store removal")
 	}
+}
+
+func unitResultsOf(run uuid.UUID) func(any) bool {
+	return func(frame any) bool { r, ok := frame.(protocol.UnitResults); return ok && r.Assignment == run }
+}
+
+// A unit run's results are kept before the outcome that names them, and go just before the
+// finished that carries their length and SHA-256, again after a reconnect (B123).
+func TestUnitResultsGoJustBeforeTheirFinished(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 1, nil)
+	agent.executions.results = json.RawMessage(`{"units": ["a"]}`)
+	run := uuid.New()
+	agent.welcome(1)
+	agent.Deliver()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
+	finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
+	frames := agent.wire.sent()
+	results := frames[indexOf(frames, finishedOf(run))-1].(protocol.UnitResults)
+	require.Equal(t, `{"units":["a"]}`, string(results.Results))
+	require.Equal(t, protocol.ReferenceOf(results.Results), *finished.UnitResults)
+	kept, err := agent.store.UnitResults(runs.Pair{Assignment: run, Fence: 1})
+	require.NoError(t, err)
+	require.Equal(t, results, kept)
+
+	agent.wire.connect(true)
+	agent.welcome(2)
+	agent.Deliver()
+	require.Eventually(t, func() bool { return count(agent.wire.sent(), finishedOf(run)) == 2 }, 5*time.Second, 5*time.Millisecond)
+	frames = agent.wire.sent()
+	last := len(frames) - 1
+	for !finishedOf(run)(frames[last]) {
+		last--
+	}
+	require.True(t, unitResultsOf(run)(frames[last-1]), "resent with its finished")
+}
+
+// A kept outcome whose results are gone is not restored: the leader ends the assignment as at a
+// restart (B86, B123); one whose results are kept is resent with them.
+func TestAKeptOutcomeWithoutItsResultsIsNotRestored(t *testing.T) {
+	t.Parallel()
+	kept := newStore()
+	whole, lost, other := uuid.New(), uuid.New(), uuid.New()
+	for _, run := range []uuid.UUID{whole, lost, other} {
+		results, reference, err := protocol.NewUnitResults(run, 1, json.RawMessage(`{"units":1}`))
+		require.NoError(t, err)
+		require.NoError(t, kept.WriteOutcome(protocol.Held{Assignment: run, Fence: 1, Outcome: &protocol.Outcome{Verdict: "green"}, UnitResults: &reference}))
+		switch run {
+		case whole:
+			require.NoError(t, kept.WriteUnitResults(results))
+		case other:
+			results.Results = json.RawMessage(`{"units":2}`)
+			require.NoError(t, kept.WriteUnitResults(results))
+		}
+	}
+	agent := newMachine(t, 1, kept)
+	require.NoError(t, agent.Restore())
+	hello := agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1})
+	require.Len(t, hello.HeldAssignments(), 1)
+	require.Equal(t, whole, hello.HeldAssignments()[0].Assignment)
+	require.Eventually(t, func() bool { return !kept.hasOutcome(lost) && !kept.hasOutcome(other) }, 5*time.Second, 5*time.Millisecond,
+		"an outcome whose results are gone or others goes")
+
+	agent.welcome(1)
+	agent.Deliver()
+	agent.wire.await(t, finishedOf(whole))
+	frames := agent.wire.sent()
+	require.True(t, unitResultsOf(whole)(frames[indexOf(frames, finishedOf(whole))-1]))
+}
+
+// Results the frame cannot carry end the assignment errored, without results (B123).
+func TestResultsPastTheFramesBoundEndTheAssignmentErrored(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 1, nil)
+	agent.executions.results = json.RawMessage(`"` + strings.Repeat("x", protocol.MaximumUnitResultsBytes) + `"`)
+	run := uuid.New()
+	agent.welcome(1)
+	agent.Deliver()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
+	finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
+	require.Equal(t, "errored", finished.Outcome.Verdict)
+	require.Nil(t, finished.UnitResults)
+	require.Zero(t, count(agent.wire.sent(), unitResultsOf(run)))
 }

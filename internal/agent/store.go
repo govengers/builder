@@ -66,6 +66,20 @@ func (s *FileStore) Outcomes() ([]protocol.Held, error) {
 	return outcomes, err
 }
 
+// WriteUnitResults implements runs.Store.
+func (s *FileStore) WriteUnitResults(results protocol.UnitResults) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return execute.WriteUnitResults(execute.RunDirectory(s.directory, results.Assignment), results)
+}
+
+// UnitResults implements runs.Store.
+func (s *FileStore) UnitResults(pair runs.Pair) (protocol.UnitResults, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return execute.ReadUnitResults(execute.RunDirectory(s.directory, pair.Assignment))
+}
+
 // WriteReleased implements runs.Store.
 func (s *FileStore) WriteReleased(released protocol.Released) error {
 	s.mutex.Lock()

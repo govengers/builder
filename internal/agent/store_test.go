@@ -45,6 +45,33 @@ func TestTheFileStoreKeepsWhatARestartNeeds(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist, "the run's directory goes with its last file")
 }
 
+// An assignment's results are kept beside its outcome across a restart and go with it, before it
+// (B123).
+func TestTheFileStoreKeepsUnitResultsWithTheirOutcome(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	store := agent.NewFileStore(directory, newEvents().emitter())
+	run := uuid.New()
+	results, reference, err := protocol.NewUnitResults(run, 2, json.RawMessage(`{"units":["a"]}`))
+	require.NoError(t, err)
+	require.NoError(t, store.WriteUnitResults(results))
+	require.NoError(t, store.WriteOutcome(protocol.Held{Assignment: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green"}, UnitResults: &reference}))
+
+	again := agent.NewFileStore(directory, newEvents().emitter())
+	read, err := again.UnitResults(runs.Pair{Assignment: run, Fence: 2})
+	require.NoError(t, err)
+	require.Equal(t, results, read)
+	require.Equal(t, reference, protocol.ReferenceOf(read.Results))
+	require.NoError(t, again.RemoveOutcome(runs.Pair{Assignment: run, Fence: 1}), "another fence's: nothing")
+	_, err = again.UnitResults(runs.Pair{Assignment: run, Fence: 2})
+	require.NoError(t, err, "kept while its outcome is another fence's")
+	require.NoError(t, again.RemoveOutcome(runs.Pair{Assignment: run, Fence: 2}))
+	_, err = again.UnitResults(runs.Pair{Assignment: run, Fence: 2})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = os.Stat(execute.RunDirectory(directory, run))
+	require.ErrorIs(t, err, os.ErrNotExist, "nothing keeps the directory")
+}
+
 // A damaged file is said on a wide event and left out: one run does not keep the agent from
 // starting.
 func TestADamagedOutcomeIsLeftOut(t *testing.T) {
