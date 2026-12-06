@@ -51,6 +51,14 @@ func runtimeWithoutEvents(t *testing.T) string {
 // else refuses them; it counts the streams asked for.
 func runtimeStreaming(t *testing.T, streams bool) (string, func(), *atomic.Int32) {
 	t.Helper()
+	id := &atomic.Pointer[string]{}
+	id.Store(new(runtimeImageID))
+	return runtimeOfImage(t, streams, id)
+}
+
+// runtimeOfImage is runtimeStreaming whose every image is the id id holds when it is asked.
+func runtimeOfImage(t *testing.T, streams bool, id *atomic.Pointer[string]) (string, func(), *atomic.Int32) {
+	t.Helper()
 	var asked atomic.Int32
 	directory, err := os.MkdirTemp("/tmp", "runtime") // a unix socket's path is short
 	require.NoError(t, err)
@@ -75,7 +83,7 @@ func runtimeStreaming(t *testing.T, streams bool) (string, func(), *atomic.Int32
 			<-request.Context().Done()
 		case strings.Contains(request.URL.Path, "/images/") && strings.HasSuffix(request.URL.Path, "/json"):
 			writer.Header().Set("Content-Type", "application/json")
-			_, _ = writer.Write([]byte(`{"Id":"` + runtimeImageID + `"}`)) // every image is the same one
+			_, _ = writer.Write([]byte(`{"Id":"` + *id.Load() + `"}`)) // every image is the same one
 		default:
 			http.NotFound(writer, request)
 		}

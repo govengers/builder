@@ -1,12 +1,13 @@
 // covers: ui/src/pages/Fleet test/fakeagent
 import { expect, test } from '@playwright/test'
-import { api, connectAgent, issueKey, signIn, unique } from './helpers'
+import { api, connectAgent, issueKey, onAgentServer, signIn, unique } from './helpers'
 
-test('a connected agent shows live with its limits and slots; gone, it is forgotten behind a confirmation', async ({ page }) => {
+// On a server of its own that leaves its runs to agents: the journeys' server refuses an agent (4410).
+onAgentServer('a connected agent shows live with its limits and slots; gone, it is forgotten behind a confirmation', async ({ page, agentServer }) => {
   const name = unique('agent')
-  const issued = await (await api()).post('keys', { data: { name, role: 'agent' } })
+  const issued = await (await api(agentServer.adminKey, agentServer.base)).post('keys', { data: { name, role: 'agent' } })
   expect(issued.status()).toBe(201)
-  await signIn(page)
+  await signIn(page, agentServer.adminKey)
   await page.goto('/fleet')
   await expect(page.getByRole('heading', { name: 'Fleet', level: 1 })).toBeVisible()
 
@@ -14,7 +15,7 @@ test('a connected agent shows live with its limits and slots; gone, it is forgot
   // every agent the journey starts stops, also when an expectation fails
   const started: { stop: () => Promise<void> }[] = []
   try {
-    const agent = await connectAgent(key)
+    const agent = await connectAgent(key, agentServer.base)
     started.push(agent)
     const section = page.locator(`[data-agent="${name}"]`)
     await expect(section).toHaveAttribute('data-state', 'connected')
@@ -36,7 +37,7 @@ test('a connected agent shows live with its limits and slots; gone, it is forgot
     await expect(section.getByRole('button', { name: 'Forget' })).toHaveCount(0)
 
     // it comes back: connected again, and once that connection ends gone, forgettable anew (B85)
-    const back = await connectAgent(key)
+    const back = await connectAgent(key, agentServer.base)
     started.push(back)
     await expect(section).toHaveAttribute('data-state', 'connected')
     await expect(section).toContainText('0 of 2 slots running')

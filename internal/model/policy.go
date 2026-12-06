@@ -4,6 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
 )
 
 // ExecutionPolicyVersion is the version of how the server checks out and executes a run beyond
@@ -61,6 +66,68 @@ func (e GoEnvironment) Variables() []string {
 // every unit run's fingerprint.
 func (e GoEnvironment) MarshalJSON() ([]byte, error) {
 	return json.Marshal(e.Variables())
+}
+
+// UnmarshalJSON reads an environment as MarshalJSON writes it and nothing else: the frozen
+// settings in their order, then GOARCH, the level and CGO_ENABLED, each at most once, in that
+// order and with a value, each a value Go means (check): a known GOARCH, a level of its own
+// architecture, CGO_ENABLED 0 or 1. An agent runs a unit run's build and units with
+// exactly what the leader keyed (B120, B130).
+func (e *GoEnvironment) UnmarshalJSON(data []byte) error {
+	var variables []string
+	if err := json.Unmarshal(data, &variables); err != nil {
+		return fmt.Errorf("a Go environment is a list of variables: %w", err)
+	}
+	frozen := FrozenGoSettings()
+	if len(variables) < len(frozen) || !slices.Equal(variables[:len(frozen)], frozen) {
+		return fmt.Errorf("a Go environment starts with the frozen settings %q", frozen)
+	}
+	var read GoEnvironment
+	fields := map[string]*string{"GOARCH": &read.GoArch, "GOAMD64": &read.GoAMD64, "GOARM64": &read.GoARM64, "CGO_ENABLED": &read.CGOEnabled}
+	for _, variable := range variables[len(frozen):] {
+		name, value, _ := strings.Cut(variable, "=")
+		field, known := fields[name]
+		if !known || value == "" || *field != "" {
+			return fmt.Errorf("a Go environment's %q is not GOARCH, GOAMD64, GOARM64 or CGO_ENABLED with a value, once", variable)
+		}
+		*field = value
+	}
+	if err := read.check(); err != nil {
+		return err
+	}
+	if !slices.Equal(read.Variables(), variables) {
+		return fmt.Errorf("a Go environment's variables are in the order %q", read.Variables())
+	}
+	*e = read
+	return nil
+}
+
+// GoArchitectures are the architectures an agent's hello may name (B130, protocol.CheckArchitecture),
+// the values a unit run's GOARCH may take: one run has its build's agent's.
+var GoArchitectures = []string{"amd64", "arm64"}
+
+// The levels Go reads (B130): GOAMD64 v1 to v4; GOARM64 v8.0 to v9.5 with lse and crypto.
+var (
+	GoAMD64Level = regexp.MustCompile(`^v[1-4]$`)
+	GoARM64Level = regexp.MustCompile(`^v(8\.[0-9]|9\.[0-5])(,(lse|crypto))*$`)
+)
+
+// check refuses values no unit run's Go environment means: a GOARCH Go does not know, a level of
+// another architecture's or of none, a CGO_ENABLED other than 0 or 1.
+func (e GoEnvironment) check() error {
+	switch {
+	case e.GoArch == "" && (e.GoAMD64 != "" || e.GoARM64 != ""):
+		return errors.New("a Go environment's level needs its GOARCH")
+	case e.GoArch != "" && !slices.Contains(GoArchitectures, e.GoArch):
+		return fmt.Errorf("a Go environment's GOARCH %q is none an agent names", e.GoArch)
+	case e.GoAMD64 != "" && (e.GoArch != "amd64" || !GoAMD64Level.MatchString(e.GoAMD64)):
+		return fmt.Errorf("a Go environment's GOAMD64 %q is v1 to v4 of amd64", e.GoAMD64)
+	case e.GoARM64 != "" && (e.GoArch != "arm64" || !GoARM64Level.MatchString(e.GoARM64)):
+		return fmt.Errorf("a Go environment's GOARM64 %q is v8.0 to v9.5 of arm64", e.GoARM64)
+	case e.CGOEnabled != "" && e.CGOEnabled != "0" && e.CGOEnabled != "1":
+		return fmt.Errorf("a Go environment's CGO_ENABLED %q is 0 or 1", e.CGOEnabled)
+	}
+	return nil
 }
 
 // Fingerprint is the policy's hash, "sha256:<hex>": equal policies have equal fingerprints, and

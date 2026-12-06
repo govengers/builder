@@ -383,7 +383,7 @@ func (m *machine) welcome(generation int64) {
 
 func assignFrame(t *testing.T, run uuid.UUID, fence, seq int64) []byte {
 	t.Helper()
-	data, err := json.Marshal(protocol.Assign{Type: protocol.TypeAssign, Assignment: run, Fence: fence, Seq: seq, Project: uuid.New(), Command: []string{"true"}})
+	data, err := json.Marshal(protocol.Assign{Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: run, Fence: fence, Seq: seq, Project: uuid.New(), Command: []string{"true"}})
 	require.NoError(t, err)
 	return data
 }
@@ -932,7 +932,7 @@ func TestNothingStartsWhileTheAgentCleans(t *testing.T) {
 	delivered, assigned := uuid.New(), uuid.New()
 	agent.welcome(1)
 	agent.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{
-		{Type: protocol.TypeAssign, Assignment: delivered, Fence: 1, Project: uuid.New(), Command: []string{"true"}},
+		{Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: delivered, Fence: 1, Project: uuid.New(), Command: []string{"true"}},
 	}})
 	agent.Deliver()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, assigned, 1, 1)))

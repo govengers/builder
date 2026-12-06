@@ -47,6 +47,7 @@ func (a *Application) newAgents(t *testing.T, repositories *Repositories, option
 	a.Agents, err = service.NewAgentHub(&service.AgentHubOptions{
 		AgentRecords: repositories.Agents, AgentKeys: repositories.Keys, Leadership: leader, ChangeFeed: a.feed(listener),
 		Emitter: a.Events, Grace: AgentGrace, PoolProjects: repositories.Projects, Registerer: a.AgentMetrics, Namespace: server.Namespace,
+		ExecutionPolicy: service.AgentExecutionPolicy(treeBounds(options)),
 	})
 	require.NoError(t, err)
 	a.AgentSockets, err = controller.NewAgentSocketController(&controller.AgentSocketControllerOptions{
@@ -308,7 +309,7 @@ func (f *FakeAgent) Read(frameType string, frame any) {
 		got, err := protocol.TypeOf(data)
 		require.NoError(f.t, err, string(data))
 		if got == frameType {
-			require.NoError(f.t, json.Unmarshal(data, frame), string(data))
+			require.NoError(f.t, protocol.DecodeFrame(data, frame), string(data)) // the leader's frames held to the protocol
 			return
 		}
 	}

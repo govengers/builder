@@ -562,7 +562,9 @@ func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey
 		return nil, fmt.Errorf("the newest judged run of tree %s is older than %s: %w", key.Tree, maximumAge, model.ErrNotFound)
 	}
 	// the answering run serves its key and verdict only: its requester's name is not read here
-	return toRun(row.Run, row.Project, nil), nil
+	run := toRun(row.Run, row.Project, nil)
+	run.JudgedOrder = row.Run.JudgedOrder
+	return run, nil
 }
 
 // Answer moves a queued run to its answer from the record (B74) in the one guarded statement

@@ -134,8 +134,9 @@ func (e *Engine) CreateContainer(ctx context.Context, spec ContainerSpec) (strin
 			Healthcheck: &container.HealthConfig{Test: []string{"NONE"}},
 		},
 		HostConfig: &container.HostConfig{
-			Mounts: mounts, Tmpfs: tmpfs, NetworkMode: container.NetworkMode(spec.Network), CapDrop: []string{"ALL"},
-			SecurityOpt: []string{"no-new-privileges"},
+			// the agent's runs' execution policy names both (model.AgentSandboxPolicy, B74)
+			Mounts: mounts, Tmpfs: tmpfs, NetworkMode: container.NetworkMode(spec.Network), CapDrop: model.AgentSandboxCapabilitiesDropped(),
+			SecurityOpt: model.AgentSandboxSecurityOptions(),
 			Resources: container.Resources{
 				NanoCPUs: int64(spec.CPUs * 1e9), Memory: spec.Memory, MemorySwap: spec.Memory, PidsLimit: &processes,
 			},

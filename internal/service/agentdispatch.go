@@ -568,7 +568,9 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
-	assigned, err := d.runs.Assign(bounded, waiting.run, AgentTake{Agent: agent.key, Session: agent.session, Taken: taken, Digest: d.reportedDigest(agent.key)})
+	assigned, err := d.runs.Assign(bounded, waiting.run, AgentTake{
+		Agent: agent.key, Session: agent.session, Taken: taken, Digest: d.reportedDigest(agent.key), Policy: d.agentPolicy(agent.key),
+	})
 	if errors.Is(err, model.ErrConflict) {
 		// A commit whose answer was lost (a pause, a cut connection) shows as a conflict on the
 		// next try: the record says whether the run is this agent's.
@@ -695,12 +697,22 @@ func (d *AgentDispatch) reportedDigest(agent uuid.UUID) DigestOf {
 	}
 }
 
+// agentPolicy is the execution policy of the agent's runs (B74), none without a hub (a test's).
+func (d *AgentDispatch) agentPolicy(agent uuid.UUID) string {
+	if d.hub == nil {
+		return ""
+	}
+	return d.hub.AgentPolicy(agent)
+}
+
 // assignFrame is the `assign` of a run (B83), with where the leader's copy of its log ends (B89);
-// seq 0 for welcome's. Its manifest is the record's (the run's image digest, set at its
-// assignment), which binds the execution to it; none: the agent's current digest.
+// seq 0 for welcome's. A run is an M3 command, its assignment's id the run's (B130). Its manifest
+// is the record's (the run's image digest, set at its assignment), which binds the execution to
+// it; none: the agent's current digest.
 func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
 	return protocol.Assign{
-		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.Fence(), Seq: seq, Project: run.ProjectID, Commit: run.Commit,
+		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.Fence(), Seq: seq, Kind: protocol.KindCommand, Run: run.ID,
+		Project: run.ProjectID, Commit: run.Commit,
 		Tree: run.Tree, Image: run.Image, Command: run.Recipe.Command, Timeout: int64(run.Recipe.Timeout / time.Second),
 		Manifest: []protocol.ManifestImage{{Reference: run.Image, Digest: run.ImageDigest}},
 		Fixtures: []json.RawMessage{}, LogBytes: logBytes,
