@@ -204,6 +204,15 @@ export function revokeKey(client: runtime.Client, parameters: RevokeKeyParameter
   return client.call(calls.revokeKey, parameters, undefined, options)
 }
 
+export interface SetKeyCacheWriterParameters {
+  id: string
+}
+
+/** POST /api/v1/keys/{id}/cache-writer, answering 200. */
+export function setKeyCacheWriter(client: runtime.Client, parameters: SetKeyCacheWriterParameters, body: types.SetKeyCacheWriterRequest, options?: runtime.CallOptions): Promise<types.KeyItem> {
+  return client.call(calls.setKeyCacheWriter, parameters, body, options)
+}
+
 /** Every mutation, for LiveConnection.call (the socket, with its optimistic effect, D36) and runtime.batchCall. */
 export const calls = {
   createProject: runtime.mutation<CreateProjectParameters, types.CreateProjectRequest, types.ProjectItem>({ name: 'createProject', method: 'POST', path: '/projects', pathParameters: [], body: true, content: true }),
@@ -216,6 +225,7 @@ export const calls = {
   forgetAgent: runtime.mutation<ForgetAgentParameters, undefined, types.AgentItem>({ name: 'forgetAgent', method: 'POST', path: '/agents/{id}/forget', pathParameters: ['id'], body: false, content: true }),
   createKey: runtime.mutation<CreateKeyParameters, types.CreateKeyRequest, types.IssuedKeyItem>({ name: 'createKey', method: 'POST', path: '/keys', pathParameters: [], body: true, content: true, clientID: 7 }),
   revokeKey: runtime.mutation<RevokeKeyParameters, undefined, types.KeyItem>({ name: 'revokeKey', method: 'DELETE', path: '/keys/{id}', pathParameters: ['id'], body: false, content: true }),
+  setKeyCacheWriter: runtime.mutation<SetKeyCacheWriterParameters, types.SetKeyCacheWriterRequest, types.KeyItem>({ name: 'setKeyCacheWriter', method: 'POST', path: '/keys/{id}/cache-writer', pathParameters: ['id'], body: true, content: true }),
 } as const
 
 /** Every upload (D17), REST only. */

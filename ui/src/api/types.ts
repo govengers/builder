@@ -86,6 +86,7 @@ export interface KeyItem {
   createdBy: string | null
   createdAt: string
   revokedAt: string | null
+  cacheWriter: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.OriginCredential */
@@ -254,6 +255,11 @@ export interface RunStages {
 
 /** github.com/govengers/builder/pkg/api.RunState */
 export type RunState = 'waiting' | 'queued' | 'running' | 'finished' | 'cancelled'
+
+/** github.com/govengers/builder/pkg/api.SetKeyCacheWriterRequest */
+export interface SetKeyCacheWriterRequest {
+  cacheWriter: boolean
+}
 
 /** github.com/govengers/builder/pkg/api.Stage */
 export type Stage = 'request' | 'push' | 'intake' | 'queue' | 'slot' | 'checkout' | 'prepare' | 'image' | 'network' | 'container' | 'events' | 'start' | 'launch' | 'command' | 'remove' | 'assign' | 'deliver' | 'fetch' | 'claim' | 'fixtures' | 'apply' | 'handoff' | 'collect' | 'report' | 'record' | 'verdict'

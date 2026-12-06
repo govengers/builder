@@ -298,6 +298,31 @@ func TestKeys(t *testing.T) {
 	requireRefusal(t, err, http.StatusBadRequest)
 }
 
+// An admin sets a key's cacheWriter (B94); a member is refused, and a revoked key is not found.
+func TestAKeysCacheWriterIsAnAdminsSetting(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	admin := application.Client(t, testapplication.AdminKey)
+	ctx := t.Context()
+	issued, err := admin.CreateKey(ctx, api.CreateKeyRequest{Name: "ci", Role: api.RoleMember}, nil)
+	require.NoError(t, err)
+	member := application.Client(t, issued.Key)
+
+	_, err = member.SetKeyCacheWriter(ctx, apiclient.SetKeyCacheWriterParameters{ID: issued.ID}, api.SetKeyCacheWriterRequest{CacheWriter: true}, nil)
+	requireRefusal(t, err, http.StatusForbidden)
+	set, err := admin.SetKeyCacheWriter(ctx, apiclient.SetKeyCacheWriterParameters{ID: issued.ID}, api.SetKeyCacheWriterRequest{CacheWriter: true}, nil)
+	require.NoError(t, err)
+	require.True(t, set.CacheWriter)
+	keys, err := admin.GetKeys(ctx)
+	require.NoError(t, err)
+	require.True(t, keys.Items[0].CacheWriter, "the list shows it")
+
+	_, err = admin.RevokeKey(ctx, apiclient.RevokeKeyParameters{ID: issued.ID}, nil)
+	require.NoError(t, err)
+	_, err = admin.SetKeyCacheWriter(ctx, apiclient.SetKeyCacheWriterParameters{ID: issued.ID}, api.SetKeyCacheWriterRequest{CacheWriter: false}, nil)
+	requireRefusal(t, err, http.StatusNotFound)
+}
+
 // The API's stages are the model's, in the same order (B8): a stage the model adds and the API
 // misses would reach clients as a value outside the Stage enum they were generated from (the
 // agent's assign, deliver and report did, from W8d until W15a).

@@ -24,9 +24,9 @@ type fakeAgents struct {
 
 func (*fakeAgents) Offer(uuid.UUID, time.Time) {}
 
-func (a *fakeAgents) Withdraw(run uuid.UUID, _ model.RunState) {
+func (a *fakeAgents) Withdraw(run model.Run) {
 	select {
-	case a.withdrawn <- run:
+	case a.withdrawn <- run.ID:
 	default:
 	}
 }

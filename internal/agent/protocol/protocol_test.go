@@ -205,3 +205,18 @@ func TestAHellosTmpfsIsNotNegative(t *testing.T) {
 		}
 	}
 }
+
+// A settled carries promote both ways, false when absent (B94, B95).
+func TestASettledCarriesPromote(t *testing.T) {
+	t.Parallel()
+	for _, promote := range []bool{true, false} {
+		data, err := json.Marshal(protocol.Settled{Type: protocol.TypeSettled, Assignment: uuid.New(), Fence: 1, State: "finished", Promote: promote})
+		require.NoError(t, err)
+		var settled protocol.Settled
+		require.NoError(t, protocol.Decode(data, &settled))
+		require.Equal(t, promote, settled.Promote)
+	}
+	var settled protocol.Settled
+	require.NoError(t, protocol.Decode([]byte(`{"type":"settled","assignment":"`+uuid.NewString()+`","fence":1,"state":"finished"}`), &settled))
+	require.False(t, settled.Promote, "a leader before W9c promotes nothing")
+}

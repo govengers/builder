@@ -57,3 +57,13 @@ SELECT previous.kind::text AS previous, set_config('builder.write_kind', @kind::
 -- name: GetAPIKey :one
 SELECT *
 FROM api_keys WHERE id = @id;
+
+-- name: SetAPIKeyCacheWriter :one
+-- Sets whether the key's green runs write the overlay caches (design B94), on an active key only.
+UPDATE api_keys SET cache_writer = @cache_writer
+WHERE id = @id AND revoked_at IS NULL
+RETURNING *;
+
+-- name: GetAPIKeyCacheWriter :one
+-- Whether the key's green runs write the overlay caches now (design B94); false for a revoked key.
+SELECT coalesce((SELECT cache_writer FROM api_keys WHERE id = @id AND revoked_at IS NULL), false)::boolean;

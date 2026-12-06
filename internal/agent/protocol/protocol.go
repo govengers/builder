@@ -698,6 +698,9 @@ type Settled struct {
 	Assignment uuid.UUID `json:"assignment"`
 	Fence      int64     `json:"fence"`
 	State      string    `json:"state"`
+	// Promote lets the agent build the project's next overlay generation from the pair's upper
+	// layers (B94, B95): the run finished green and its requesting key holds cacheWriter.
+	Promote bool `json:"promote"`
 }
 
 func (s *Settled) validate() error {

@@ -964,7 +964,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 	case model.RunStateFinished, model.RunStateCancelled:
 		d.disarm(run.ID)
 		d.forget(run.ID)
-		d.agents.Withdraw(run.ID, run.State)
+		d.agents.Withdraw(run)
 		d.logs.End(run.ID)
 		// The record took a run's end: stages it refused earlier go now (B8).
 		d.settleStages(ctx)
