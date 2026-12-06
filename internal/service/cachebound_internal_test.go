@@ -169,10 +169,10 @@ func TestAProjectARunUsesIsBoundedAllTheSame(t *testing.T) {
 	report := caches.bound(t)
 
 	require.FileExists(t, looked, "looked up since the eviction chose it: it stays")
-	require.NoFileExists(t, entries[1])
-	require.NoFileExists(t, entries[2])
-	require.FileExists(t, entries[3])
-	require.Equal(t, 2, report.cacheEvictions[0].Files, "under its bound within the one run, beside the executing one")
+	for _, entry := range entries[1:] {
+		require.NoFileExists(t, entry, "the next oldest go in its place")
+	}
+	require.Equal(t, 3, report.cacheEvictions[0].Files, "under its bound within the one run, beside the executing one")
 }
 
 // A run that starts while an entry of its image is evicted waits for that entry's claim.

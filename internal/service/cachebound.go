@@ -58,7 +58,7 @@ func (s *HousekeepingService) boundImageCaches(ctx context.Context, images *os.R
 	defer func() { report.cacheEvictions = append(report.cacheEvictions, eviction) }()
 	began := time.Now()
 	measured, err := measureCacheEntries(ctx, images, untouched)
-	total := measured.total
+	total, candidates := measured.total, measured.candidates
 	eviction.Walked, eviction.WalkMilliseconds, eviction.BytesBefore = measured.walked, time.Since(began).Milliseconds(), total
 	if err != nil {
 		return err
@@ -68,12 +68,6 @@ func (s *HousekeepingService) boundImageCaches(ctx context.Context, images *os.R
 		return nil
 	}
 	excess := total - int64(float64(s.cacheBound)*cacheEvictionFloor)
-	began = time.Now()
-	candidates, walked, err := evictionCandidates(ctx, images, untouched, evictionCutoff(measured.byHour, excess))
-	eviction.Walked, eviction.WalkMilliseconds = eviction.Walked+walked, eviction.WalkMilliseconds+time.Since(began).Milliseconds()
-	if err != nil {
-		return err
-	}
 	slices.SortFunc(candidates, func(left, right cacheEntry) int { return left.modified.Compare(right.modified) })
 	for _, candidate := range candidates {
 		if eviction.Bytes >= excess {
@@ -152,41 +146,28 @@ func (r cacheEvictionReport) fields() map[string]any {
 	}
 }
 
-// measureCacheEntries measures the blocks of every regular file below images, and the blocks of
-// the entries untouched since untouched, by the hour of their modification time.
+// measureCacheEntries measures, in one walk, the blocks of every regular file below images and
+// the entries untouched since untouched, the eviction's candidates (about a hundred bytes of memory
+// each).
 func measureCacheEntries(ctx context.Context, images *os.Root, untouched time.Time) (cacheMeasure, error) {
-	measured := cacheMeasure{byHour: map[int64]int64{}}
+	var measured cacheMeasure
 	err := walkCacheFiles(ctx, images, func(name string, information fs.FileInfo) {
 		measured.walked++
 		measured.total += allocated(information)
 		if depth(name) >= cacheFileDepth && information.ModTime().Before(untouched) {
-			measured.byHour[hourOf(information.ModTime())] += allocated(information)
+			image, _, _ := strings.Cut(name, "/")
+			measured.candidates = append(measured.candidates, cacheEntry{name: name, image: image, modified: information.ModTime(), bytes: allocated(information)})
 		}
 	})
 	return measured, err
 }
 
-// cacheMeasure is a walk's measure of a project's image caches: their blocks, the blocks of the
-// entries untouched for an hour by the hour of their time, and the files walked.
+// cacheMeasure is a walk's measure of a project's image caches: their blocks, the entries
+// untouched for an hour, and the files walked.
 type cacheMeasure struct {
-	total  int64
-	byHour map[int64]int64
-	walked int
-}
-
-// evictionCandidates answers the entries untouched since untouched whose hour is the cutoff or
-// older.
-func evictionCandidates(ctx context.Context, images *os.Root, untouched time.Time, cutoff int64) ([]cacheEntry, int, error) {
-	var candidates []cacheEntry
-	walked := 0
-	err := walkCacheFiles(ctx, images, func(name string, information fs.FileInfo) {
-		walked++
-		if depth(name) >= cacheFileDepth && information.ModTime().Before(untouched) && hourOf(information.ModTime()) <= cutoff {
-			image, _, _ := strings.Cut(name, "/")
-			candidates = append(candidates, cacheEntry{name: name, image: image, modified: information.ModTime(), bytes: allocated(information)})
-		}
-	})
-	return candidates, walked, err
+	total      int64
+	candidates []cacheEntry
+	walked     int
 }
 
 // walkCacheFiles calls visit with every regular file below images, links not followed, checking
@@ -219,29 +200,6 @@ func allocated(information fs.FileInfo) int64 {
 	}
 	return information.Size()
 }
-
-// evictionCutoff is the newest hour whose entries, with every older one's, free excess bytes: the
-// eviction takes the entries of that hour and older.
-func evictionCutoff(byHour map[int64]int64, excess int64) int64 {
-	hours := make([]int64, 0, len(byHour))
-	for hour := range byHour {
-		hours = append(hours, hour)
-	}
-	slices.Sort(hours)
-	var freed int64
-	for _, hour := range hours {
-		if freed += byHour[hour]; freed >= excess {
-			return hour
-		}
-	}
-	if len(hours) == 0 {
-		return -1 << 62
-	}
-	return hours[len(hours)-1]
-}
-
-// hourOf is the hour of a time, the unit the eviction orders by.
-func hourOf(at time.Time) int64 { return at.Unix() / 3600 }
 
 // depth is the number of components of a slash-separated path.
 func depth(name string) int { return strings.Count(path.Clean(name), "/") + 1 }
