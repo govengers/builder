@@ -40,13 +40,18 @@ const InputLogName = "testlog"
 var ErrBinaryChanged = errors.New("the build's test binary is not the one it built")
 
 // WritePlan writes a build's plan into the agent's directory of the build, the file its job's
-// inputs take (B120), and answers its path.
+// inputs take (B120), readable by everyone, and answers its path.
 func (e *Executor) WritePlan(build uuid.UUID, plan units.Plan) (string, error) {
 	directory := RunDirectory(e.agentDirectory(), build)
 	if err := writeDurably(directory, planFile, plan); err != nil {
 		return "", err
 	}
-	return filepath.Join(directory, planFile), nil
+	path := filepath.Join(directory, planFile)
+	// readable by the sandbox's user 1000 whatever user the agent runs as: the job reads it
+	if err := os.Chmod(path, 0o444); err != nil { //nolint:gosec // G302: the job's input, no secret
+		return "", err
+	}
+	return path, nil
 }
 
 // RemovePlan removes a build's plan once its sandbox is gone; none is no error.

@@ -146,6 +146,8 @@ func TestTheStartRemovesTheBinariesOfBuildsNoLongerHeld(t *testing.T) {
 	}
 	require.NoError(t, agent.executor.RemoveOrphanLogs(func(run uuid.UUID) bool { return run == held }))
 	require.DirExists(t, filepath.Join(agent.data, "agent", "runs", held.String(), "bin"))
-	require.FileExists(t, filepath.Join(agent.data, "agent", "runs", held.String(), "plan.json"))
+	plan, err := os.Stat(filepath.Join(agent.data, "agent", "runs", held.String(), "plan.json"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o444), plan.Mode().Perm(), "the sandbox's user reads it, whatever user the agent runs as")
 	require.NoDirExists(t, filepath.Join(agent.data, "agent", "runs", gone.String()))
 }

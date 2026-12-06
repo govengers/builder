@@ -52,7 +52,7 @@ func TestAUnitRunOnTheRuntime(t *testing.T) {
 	}
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{
 		Executor: side.executor, Runtime: side.engine, Objects: objectsAtHand{}, Architecture: architecture,
-		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, TmpfsBytes: 256 << 20, // go's work directories in /tmp (B90)
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
@@ -63,7 +63,8 @@ func TestAUnitRunOnTheRuntime(t *testing.T) {
 		Timeout: 240, Build: &protocol.BuildAssignment{Plan: plan, Environment: environment},
 	}
 	built := executions.Execute(ctx, build, func(time.Time) {})
-	require.Equal(t, "green", built.Outcome.Verdict, built.Outcome.Summary)
+	t.Cleanup(func() { _, _ = built.Release(context.Background()) }) // a failed check's sandbox goes too
+	require.Equal(t, "green", built.Outcome.Verdict, "%s: %s", built.Outcome.Summary, logOf(t, side, build.Assignment))
 	results, err := units.DecodeBuildResults(built.UnitResults)
 	require.NoError(t, err)
 	binaries := map[int]bool{}
@@ -88,7 +89,8 @@ func TestAUnitRunOnTheRuntime(t *testing.T) {
 		},
 	}
 	ran := executions.Execute(ctx, unit, func(time.Time) {})
-	require.Equal(t, "green", ran.Outcome.Verdict, ran.Outcome.Summary)
+	t.Cleanup(func() { _, _ = ran.Release(context.Background()) })
+	require.Equal(t, "green", ran.Outcome.Verdict, "%s: %s", ran.Outcome.Summary, logOf(t, side, unit.Assignment))
 	unitResults, err := units.DecodeUnitRunResults(ran.UnitResults)
 	require.NoError(t, err)
 	require.Equal(t, 0, unitResults.ExitStatus)
@@ -104,4 +106,11 @@ func TestAUnitRunOnTheRuntime(t *testing.T) {
 
 	executions.Settled(runs.Pair{Assignment: build.Assignment, Fence: build.Fence})
 	require.NoFileExists(t, kept, "the build's settlement removes its binaries")
+}
+
+// logOf is an assignment's log as the agent wrote it, for a failed check's message.
+func logOf(t *testing.T, side *agentSide, assignment uuid.UUID) string {
+	t.Helper()
+	log, _ := os.ReadFile(filepath.Join(side.data, "agent", "runs", assignment.String(), "log")) //nolint:gosec // G304: the test's own directory
+	return string(log)
 }
