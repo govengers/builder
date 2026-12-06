@@ -332,7 +332,8 @@ func TestTheStartsRemovalOfStaleRefLocksSkipsABusyRepository(t *testing.T) {
 func TestAPassEvictsTheOldestEntriesOfAProjectOverItsCacheBound(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}
-	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{CacheProjectMaximumBytes: 1000})
+	// Two entries of one 4 KiB block each against a bound of 6000 bytes: one must go.
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{CacheProjectMaximumBytes: 6000})
 	image := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "images", strings.Repeat("a", 64))
 	entry := func(name string, age time.Duration) string {
 		file := filepath.Join(image, "go-build", name[:2], name)
@@ -354,6 +355,37 @@ func TestAPassEvictsTheOldestEntriesOfAProjectOverItsCacheBound(t *testing.T) {
 	require.Len(t, evictions, 1)
 	require.Equal(t, projectID.String(), evictions[0]["project"])
 	require.Equal(t, 1, evictions[0]["files"])
+}
+
+// The cache bound's own job bounds the image caches between the daily passes, and says so on its
+// event and in the housekeeping metrics (B70).
+func TestTheCacheBoundJobEvictsBetweenThePasses(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{CacheProjectMaximumBytes: 6000})
+	image := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "images", strings.Repeat("a", 64))
+	entry := func(name string, age time.Duration) string {
+		file := filepath.Join(image, "go-build", name[:2], name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o750))
+		require.NoError(t, os.WriteFile(file, []byte(strings.Repeat("x", 600)), 0o600))
+		used := clock.now().Add(-age)
+		require.NoError(t, os.Chtimes(file, used, used))
+		return file
+	}
+	oldest, newer := entry("aa-d", 30*time.Hour), entry("bb-d", 2*time.Hour)
+
+	name := "test.cache_bound." + uuid.NewString()
+	we := wideevent.Begin(application.Events, name)
+	require.NoError(t, application.Execution.Housekeeping.BoundCaches(wideevent.NewContext(t.Context(), we)))
+	we.Emit()
+
+	require.NoFileExists(t, oldest)
+	require.FileExists(t, newer)
+	fields := application.Events.Await(t, "name", name)
+	evictions := fields["housekeeping"].(map[string]any)["cache_evictions"].([]map[string]any)
+	require.Len(t, evictions, 1)
+	require.Equal(t, projectID.String(), evictions[0]["project"])
+	require.InDelta(t, 1, removed(t, application, model.RemovedCacheEntry), 0)
 }
 
 // With agents executing (EXECUTION=agent) the living projects' caches are the agents': their
@@ -385,6 +417,8 @@ func TestAPassLeavesTheAgentsCachesAlone(t *testing.T) {
 		require.DirExists(t, directory, "the agents' cache stays")
 	}
 	require.FileExists(t, entry, "no bound applies to the agents' caches")
+	require.NoError(t, application.Execution.Housekeeping.BoundCaches(t.Context()))
+	require.FileExists(t, entry, "nor does the cache bound's job")
 	require.Empty(t, fields["housekeeping"].(map[string]any)["cache_removals"])
 	require.Empty(t, fields["housekeeping"].(map[string]any)["cache_evictions"])
 }

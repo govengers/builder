@@ -63,7 +63,7 @@ func (c imageCaches) sweep(t *testing.T, beforeMove func(path string)) *passRepo
 func TestAnImageCacheInUseIsNeverRemoved(t *testing.T) {
 	t.Parallel()
 	caches := newImageCaches(t)
-	require.NoError(t, caches.executions.cacheUse.acquire(t.Context(), caches.run.ID, caches.run.ProjectID, imageCacheKey(caches.run.ProjectID, filepath.Base(caches.old))))
+	require.NoError(t, caches.executions.cacheUse.acquire(t.Context(), caches.run.ID, imageCacheKey(caches.run.ProjectID, filepath.Base(caches.old))))
 	caches.sweep(t, nil)
 	require.DirExists(t, caches.old, "in use")
 
@@ -161,7 +161,7 @@ func TestARemovalThatPanicsEndsItsClaim(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	require.NoError(t, caches.executions.cacheUse.acquire(ctx, caches.run.ID, caches.run.ProjectID, imageCacheKey(caches.run.ProjectID, filepath.Base(caches.old))),
+	require.NoError(t, caches.executions.cacheUse.acquire(ctx, caches.run.ID, imageCacheKey(caches.run.ProjectID, filepath.Base(caches.old))),
 		"no claim left behind")
 }
 

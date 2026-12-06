@@ -97,8 +97,10 @@ type HousekeepingService struct {
 	reconciled func(ctx context.Context) error
 	data       string
 	retention  time.Duration
-	// cacheBound bounds a project's image caches (boundImageCaches).
-	cacheBound int64
+	// cacheBound bounds a project's image caches (boundImageCaches); beforeEviction is a test's
+	// seam before an entry is looked at again under its claim.
+	cacheBound     int64
+	beforeEviction func(name string)
 	// serverExecutes: the caches of living projects are the server's own executor's (B70).
 	serverExecutes bool
 	now            func() time.Time
@@ -837,7 +839,7 @@ type passReport struct {
 	// cacheRemovals are the project caches the pass removed (B70): project, cache, unused seconds;
 	// cacheEvictions what it evicted from projects over their bound (boundImageCaches).
 	cacheRemovals  []map[string]any
-	cacheEvictions []map[string]any
+	cacheEvictions []cacheEvictionReport
 	// staleLocks are the stale ref locks the pass removed, per repository; refLocksBusy the
 	// repositories whose refs lock a live writer held past the pass's wait (B75).
 	staleLocks   []staleLock
@@ -950,7 +952,7 @@ func (r *passReport) record(we *wideevent.Event, result string, duration time.Du
 	}
 	we.Set("housekeeping.collections", collections).Int("housekeeping.collection_jobs", r.collectionJobs)
 	we.Set("housekeeping.cache_removals", append([]map[string]any{}, r.cacheRemovals...)).
-		Set("housekeeping.cache_evictions", append([]map[string]any{}, r.cacheEvictions...))
+		Set("housekeeping.cache_evictions", cacheEvictionFields(r.cacheEvictions))
 	we.Set("housekeeping.stale_ref_locks", staleLockFields(r.staleLocks)).Set("housekeeping.ref_locks_busy", r.refLocksBusy)
 }
 
@@ -975,7 +977,7 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 	metrics := &housekeepingMetrics{
 		removed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "housekeeping", Name: "removed_total",
-			Help: "What housekeeping removed, by kind: log, workspace, ref, orphan, cache.",
+			Help: "What housekeeping removed, by kind: log, workspace, ref, orphan, cache (a directory), cache_entry (an entry evicted over the bound).",
 		}, []string{"kind"}),
 		removedSize: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "housekeeping", Name: "removed_bytes_total",
@@ -1019,18 +1021,23 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 }
 
 // observe records a pass's result, what it removed and what it measured.
-func (m *housekeepingMetrics) observe(report *passReport, result string, duration time.Duration) {
-	m.duration.WithLabelValues(result).Observe(duration.Seconds())
-	if result == passCompleted || result == passLimited {
-		m.lastSuccess.SetToCurrentTime()
-	}
-	m.quarantined.Set(float64(report.quarantined))
+// observeRemovals counts what the report removed, by kind, in count and bytes.
+func (m *housekeepingMetrics) observeRemovals(report *passReport) {
 	for kind, count := range report.counts {
 		m.removed.WithLabelValues(string(kind)).Add(float64(count))
 	}
 	for kind, removed := range report.bytes {
 		m.removedSize.WithLabelValues(string(kind)).Add(float64(removed))
 	}
+}
+
+func (m *housekeepingMetrics) observe(report *passReport, result string, duration time.Duration) {
+	m.duration.WithLabelValues(result).Observe(duration.Seconds())
+	if result == passCompleted || result == passLimited {
+		m.lastSuccess.SetToCurrentTime()
+	}
+	m.quarantined.Set(float64(report.quarantined))
+	m.observeRemovals(report)
 	for kind, measured := range report.sizes {
 		m.dataSize.WithLabelValues(string(kind)).Set(float64(measured))
 	}

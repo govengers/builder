@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -31,20 +30,12 @@ func imageCacheKey(project uuid.UUID, name string) string {
 	return project.String() + "/" + name
 }
 
-// projectKey names all image caches of a project, for an eviction that claims them together.
-func projectKey(project uuid.UUID) string {
-	return project.String() + "/*"
-}
-
 // acquire notes the run's use of the project's cache, waiting while housekeeping removes it or
 // evicts from the project's caches (or until ctx ends). A run uses one image's caches.
-func (u *imageCacheUse) acquire(ctx context.Context, run, project uuid.UUID, cache string) error {
+func (u *imageCacheUse) acquire(ctx context.Context, run uuid.UUID, cache string) error {
 	for {
 		u.mutex.Lock()
 		removed, removing := u.removing[cache]
-		if !removing {
-			removed, removing = u.removing[projectKey(project)]
-		}
 		if !removing {
 			u.users[cache]++
 			u.runs[run] = cache
@@ -74,29 +65,21 @@ func (u *imageCacheUse) release(run uuid.UUID) {
 	}
 }
 
-// claimProject claims every image cache of the project for an eviction when no run uses any of
-// them and no removal holds one; the answer ends the claim. A run that wants one waits for it.
-func (u *imageCacheUse) claimProject(project uuid.UUID) (func(), bool) {
+// claimEviction claims an image's caches while an entry of them is evicted: a run of that image
+// that starts meanwhile waits for it, a run that executes goes on (Go marks what it looks up,
+// which the eviction leaves). A removal that holds the caches keeps the eviction out.
+func (u *imageCacheUse) claimEviction(cache string) (func(), bool) {
 	u.mutex.Lock()
 	defer u.mutex.Unlock()
-	prefix := project.String() + "/"
-	for cache := range u.users {
-		if strings.HasPrefix(cache, prefix) {
-			return nil, false
-		}
-	}
-	for cache := range u.removing {
-		if strings.HasPrefix(cache, prefix) {
-			return nil, false
-		}
+	if _, removing := u.removing[cache]; removing {
+		return nil, false
 	}
 	removed := make(chan struct{})
-	key := projectKey(project)
-	u.removing[key] = removed
+	u.removing[cache] = removed
 	return func() {
 		u.mutex.Lock()
 		defer u.mutex.Unlock()
-		delete(u.removing, key)
+		delete(u.removing, cache)
 		close(removed)
 	}, true
 }

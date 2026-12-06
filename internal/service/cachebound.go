@@ -3,44 +3,54 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 
 	"github.com/govengers/builder/internal/model"
+	wideevent "github.com/govengers/wide-event-logger"
 )
 
 // The bound of a project's image caches (B70): what the image's tools made, go-build and
-// golangci-lint of every image, together. Go trims its own cache (build and test results unused for
-// 5 days), so the bound caps a busy week; the downloads (go-mod, bun) are not counted.
+// golangci-lint of every image, together, in the disk's blocks (du's count). Go trims its own cache
+// (build and test results unused for 5 days), so the bound caps a busy week; the downloads (go-mod,
+// bun) are not counted.
 const (
 	defaultCacheProjectMaximumBytes = 10 << 30
 	// cacheEvictionFloor is the share of the bound an eviction goes down to.
 	cacheEvictionFloor = 0.9
-	// cacheEvictionAge is how long a file stays untouched before it may be evicted: Go marks an
-	// entry's use by its modification time, at most once an hour, so a younger one may be read.
+	// cacheEvictionAge is how long an entry stays untouched before it may be evicted. Go marks an
+	// entry's use by its modification time when it looks the entry up, if the time is an hour old
+	// or more, so an entry a build looks up is younger than this from then on and is never taken.
 	cacheEvictionAge = time.Hour
-	// cacheEvictionBatch is how many files one claim of the project evicts: a run of the project
-	// that starts meanwhile waits for one batch at most.
-	cacheEvictionBatch = 256
 	// cacheFileDepth is the depth below images/ of an entry of a cache: <image>/<cache>/<xx>/<file>.
 	// The files above it (Go's README, trim.txt, testexpire.txt) are the cache's own and stay.
 	cacheFileDepth = 4
 )
 
+// cacheEntry is an entry of an image's cache the eviction may take: its name below images/, its
+// image's directory, its modification time and its blocks.
+type cacheEntry struct {
+	name     string
+	image    string
+	modified time.Time
+	bytes    int64
+}
+
 // boundImageCaches evicts the oldest entries of the project's image caches (images, under
 // cache/<project>/) while they hold more than the bound, down to 90 % of it, oldest first by
 // modification time across every image (an image the project left goes first), only entries
-// untouched for an hour. It skips a project a run of this server uses, and claims the project
-// (imageCacheUse) for each batch of files, checking each again before it goes: a run of the
-// project waits for one batch at most, and once one holds the caches, the eviction ends for this
-// pass. A go build or vet whose cache entry vanished after it was answered fails, which is why no
-// entry goes while a run may read it. The eviction is on the pass's event.
+// untouched for an hour, and progresses while runs of the project execute: an entry a running
+// build looks up is touched by Go and so is no longer taken. Each entry is looked at again right
+// before it goes, under a claim of its image (imageCacheUse), which a run of that image that
+// starts meanwhile waits for. The eviction is on the pass's event.
 func (s *HousekeepingService) boundImageCaches(ctx context.Context, images *os.Root, project uuid.UUID, report *passReport) error {
 	now := s.now()
 	untouched := now.Add(-cacheEvictionAge)
@@ -49,93 +59,109 @@ func (s *HousekeepingService) boundImageCaches(ctx context.Context, images *os.R
 		return err
 	}
 	excess := total - int64(float64(s.cacheBound)*cacheEvictionFloor)
-	eviction := &cacheEviction{
-		use: s.executions.cacheUse, images: images, project: project, report: report, now: now, untouched: untouched,
-		cutoff: evictionCutoff(byHour, excess), excess: excess,
-		fields: map[string]any{"project": project.String(), "bytes_before": total, "files": 0, "bytes": int64(0), "oldest_seconds": int64(0)},
-	}
-	defer func() { report.cacheEvictions = append(report.cacheEvictions, eviction.fields) }()
-	err = fs.WalkDir(images.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return ignoreMissing(err)
-		}
-		if !entry.Type().IsRegular() || depth(name) < cacheFileDepth {
-			return nil
-		}
-		information, err := entry.Info()
-		if err != nil || !eviction.takes(information) {
-			return ignoreMissing(err)
-		}
-		if eviction.batch = append(eviction.batch, name); len(eviction.batch) < cacheEvictionBatch {
-			return nil
-		}
-		more, err := eviction.evict(ctx)
-		if err == nil && !more {
-			err = fs.SkipAll
-		}
+	candidates, err := evictionCandidates(ctx, images, untouched, evictionCutoff(byHour, excess))
+	if err != nil {
 		return err
-	})
-	if err == nil && len(eviction.batch) > 0 && eviction.freed < excess {
-		_, err = eviction.evict(ctx)
 	}
-	return err
+	slices.SortFunc(candidates, func(left, right cacheEntry) int { return left.modified.Compare(right.modified) })
+	eviction := cacheEvictionReport{Project: project.String(), BytesBefore: total}
+	defer func() { report.cacheEvictions = append(report.cacheEvictions, eviction) }()
+	for _, candidate := range candidates {
+		if eviction.Bytes >= excess {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		removed, err := s.evictEntry(images, project, candidate)
+		if err != nil {
+			return err
+		}
+		if removed {
+			eviction.Files++
+			eviction.Bytes += candidate.bytes
+			eviction.OldestSeconds = max(eviction.OldestSeconds, int64(now.Sub(candidate.modified).Seconds()))
+			report.counts[model.RemovedCacheEntry]++
+			report.bytes[model.RemovedCacheEntry] += candidate.bytes
+		}
+	}
+	return nil
 }
 
-// cacheEviction is one project's eviction in a pass: the entries of the cutoff's hour and older,
-// untouched since untouched, until excess bytes are freed, a batch at a time.
-type cacheEviction struct {
-	use       *imageCacheUse
-	images    *os.Root
-	project   uuid.UUID
-	report    *passReport
-	now       time.Time
-	untouched time.Time
-	cutoff    int64
-	excess    int64
-	freed     int64
-	batch     []string
-	fields    map[string]any
-}
-
-// takes says whether an entry, as inspected, is one the eviction removes.
-func (e *cacheEviction) takes(information fs.FileInfo) bool {
-	return information.Mode().IsRegular() && hourOf(information.ModTime()) <= e.cutoff && information.ModTime().Before(e.untouched)
-}
-
-// evict removes the batch's entries that still are what the eviction takes, while it holds the
-// project's claim, and answers whether more must go. A project a run uses ends the eviction.
-func (e *cacheEviction) evict(ctx context.Context) (bool, error) {
-	release, claimed := e.use.claimProject(e.project)
+// evictEntry removes one entry under its image's claim, when it is still the file it was with the
+// time it had (an entry a build looked up since has a new one); it answers whether it went. A claim another removal holds skips it.
+func (s *HousekeepingService) evictEntry(images *os.Root, project uuid.UUID, candidate cacheEntry) (bool, error) {
+	release, claimed := s.executions.cacheUse.claimEviction(imageCacheKey(project, candidate.image))
 	if !claimed {
-		e.fields["stopped"] = "a run uses the project's caches"
 		return false, nil
 	}
 	defer release()
-	for _, name := range e.batch {
-		information, err := e.images.Lstat(name)
-		if err != nil || !e.takes(information) {
-			continue // gone, replaced or used since
-		}
-		if err := e.images.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return false, err
-		}
-		e.freed += information.Size()
-		e.fields["files"] = e.fields["files"].(int) + 1 //nolint:forcetypeassert // set as an int above
-		e.fields["bytes"] = e.freed
-		e.fields["oldest_seconds"] = max(e.fields["oldest_seconds"].(int64), int64(e.now.Sub(information.ModTime()).Seconds())) //nolint:forcetypeassert // set as an int64 above
-		e.report.counts[model.RemovedCache]++
-		e.report.bytes[model.RemovedCache] += information.Size()
+	if s.beforeEviction != nil {
+		s.beforeEviction(candidate.name)
 	}
-	e.batch = e.batch[:0]
-	return e.freed < e.excess, ctx.Err()
+	information, err := images.Lstat(candidate.name)
+	if err != nil || !information.Mode().IsRegular() || !information.ModTime().Equal(candidate.modified) {
+		return false, nil // gone, replaced or used since (Go marks a use by the time)
+	}
+	if err := images.Remove(candidate.name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	return true, nil
 }
 
-// measureCacheEntries answers the bytes of every regular file below images, and the bytes of the
-// entries untouched since untouched, by the hour of their modification time.
+// cacheEvictionReport is one project's eviction on the pass's event.
+type cacheEvictionReport struct {
+	Project       string
+	BytesBefore   int64
+	Files         int
+	Bytes         int64
+	OldestSeconds int64
+}
+
+// cacheEvictionFields are the evictions as the event's field.
+func cacheEvictionFields(evictions []cacheEvictionReport) []map[string]any {
+	fields := make([]map[string]any, 0, len(evictions))
+	for _, eviction := range evictions {
+		fields = append(fields, eviction.fields())
+	}
+	return fields
+}
+
+func (r cacheEvictionReport) fields() map[string]any {
+	return map[string]any{"project": r.Project, "bytes_before": r.BytesBefore, "files": r.Files, "bytes": r.Bytes, "oldest_seconds": r.OldestSeconds}
+}
+
+// measureCacheEntries answers the blocks of every regular file below images, and the blocks of
+// the entries untouched since untouched, by the hour of their modification time.
 func measureCacheEntries(ctx context.Context, images *os.Root, untouched time.Time) (int64, map[int64]int64, error) {
 	var total int64
 	byHour := map[int64]int64{}
-	err := fs.WalkDir(images.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+	err := walkCacheFiles(ctx, images, func(name string, information fs.FileInfo) {
+		total += allocated(information)
+		if depth(name) >= cacheFileDepth && information.ModTime().Before(untouched) {
+			byHour[hourOf(information.ModTime())] += allocated(information)
+		}
+	})
+	return total, byHour, err
+}
+
+// evictionCandidates answers the entries untouched since untouched whose hour is the cutoff or
+// older.
+func evictionCandidates(ctx context.Context, images *os.Root, untouched time.Time, cutoff int64) ([]cacheEntry, error) {
+	var candidates []cacheEntry
+	err := walkCacheFiles(ctx, images, func(name string, information fs.FileInfo) {
+		if depth(name) >= cacheFileDepth && information.ModTime().Before(untouched) && hourOf(information.ModTime()) <= cutoff {
+			image, _, _ := strings.Cut(name, "/")
+			candidates = append(candidates, cacheEntry{name: name, image: image, modified: information.ModTime(), bytes: allocated(information)})
+		}
+	})
+	return candidates, err
+}
+
+// walkCacheFiles calls visit with every regular file below images, links not followed, checking
+// ctx at every entry.
+func walkCacheFiles(ctx context.Context, images *os.Root, visit func(name string, information fs.FileInfo)) error {
+	return fs.WalkDir(images.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return ignoreMissing(err)
 		}
@@ -149,13 +175,18 @@ func measureCacheEntries(ctx context.Context, images *os.Root, untouched time.Ti
 		if err != nil {
 			return ignoreMissing(err)
 		}
-		total += information.Size()
-		if depth(name) >= cacheFileDepth && information.ModTime().Before(untouched) {
-			byHour[hourOf(information.ModTime())] += information.Size()
-		}
+		visit(name, information)
 		return nil
 	})
-	return total, byHour, err
+}
+
+// allocated is the disk's blocks a file takes, as du counts them; its size where the system
+// does not tell.
+func allocated(information fs.FileInfo) int64 {
+	if status, known := information.Sys().(*syscall.Stat_t); known {
+		return status.Blocks * 512
+	}
+	return information.Size()
 }
 
 // evictionCutoff is the newest hour whose entries, with every older one's, free excess bytes: the
@@ -183,3 +214,64 @@ func hourOf(at time.Time) int64 { return at.Unix() / 3600 }
 
 // depth is the number of components of a slash-separated path.
 func depth(name string) int { return strings.Count(path.Clean(name), "/") + 1 }
+
+// cacheBoundTimeout bounds one run of BoundCaches, so the housekeeping queue, which it shares with
+// the passes, is never held long.
+const cacheBoundTimeout = 10 * time.Minute
+
+// BoundCaches bounds every project's image caches between the daily passes (B70), a unit of work
+// of the cache bound's job, which runs every few minutes: a project in daily use grows by
+// gigabytes a day, more than a daily pass could keep within its bound. It waits for the start's
+// reconciliation like a pass and does nothing while agents execute (their caches are theirs).
+// What it evicted is on its event and in the housekeeping metrics.
+func (s *HousekeepingService) BoundCaches(ctx context.Context) error {
+	we := wideevent.FromContext(ctx)
+	if !s.serverExecutes {
+		we.String("housekeeping.cache_bound", "the agents' caches")
+		return nil
+	}
+	if err := s.reconciled(ctx); err != nil {
+		return fmt.Errorf("housekeeping waited for the reconciliation: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, cacheBoundTimeout)
+	defer cancel()
+	data, err := os.OpenRoot(s.data)
+	if err != nil {
+		return fmt.Errorf("open the data directory: %w", err)
+	}
+	defer func() { _ = data.Close() }() // a directory handle
+	caches, _, err := remover{}.openDirectory(data, cachesDirectory, false)
+	if err != nil {
+		return ignoreMissing(err)
+	}
+	defer func() { _ = caches.Close() }() // a directory handle
+	projects, err := directoryIDs(ctx, caches)
+	if err != nil {
+		return err
+	}
+	report := newPassReport()
+	var failures []error
+	for _, project := range projects {
+		if err := s.boundProject(ctx, caches, project, report); err != nil {
+			failures = append(failures, fmt.Errorf("the image caches of project %s: %w", project, err))
+		}
+	}
+	we.Set("housekeeping.cache_evictions", cacheEvictionFields(report.cacheEvictions))
+	s.metrics.observeRemovals(report)
+	return errors.Join(failures...)
+}
+
+// boundProject bounds one project's image caches, if it has any.
+func (s *HousekeepingService) boundProject(ctx context.Context, caches *os.Root, project uuid.UUID, report *passReport) error {
+	projectCaches, _, err := remover{}.openDirectory(caches, project.String(), false)
+	if err != nil {
+		return ignoreMissing(err)
+	}
+	defer func() { _ = projectCaches.Close() }() // a directory handle
+	images, _, err := remover{}.openDirectory(projectCaches, imageCachesDirectory, false)
+	if err != nil {
+		return ignoreMissing(err)
+	}
+	defer func() { _ = images.Close() }() // a directory handle
+	return s.boundImageCaches(ctx, images, project, report)
+}
