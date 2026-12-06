@@ -1,21 +1,44 @@
 // The journeys' helpers: the admin's API calls (the key in a header of a request context of its
 // own, never the browser's) and a browser session signed in through POST /auth/login.
-import { expect, request as playwrightRequest, type APIRequestContext, type Page, type WebSocketRoute } from '@playwright/test'
+import { expect, request as playwrightRequest, test, type APIRequestContext, type Page, type WebSocketRoute } from '@playwright/test'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { startServer, type Server } from './global-setup'
 
 export const adminKey = (): string => process.env['E2E_ADMIN_KEY']!
 
 /** A name of this journey's own: no other journey sees its project or runs. */
 export const unique = (prefix: string): string => `${prefix}-${randomBytes(4).toString('hex')}`
 
-/** The API as a script with a key calls it. */
-export async function api(key = adminKey()): Promise<APIRequestContext> {
-  return playwrightRequest.newContext({ baseURL: `${process.env['E2E_BASE_URL']}/api/v1/`, extraHTTPHeaders: { Authorization: `Bearer ${key}` } })
+/** The API as a script with a key calls it, on the journeys' server or on base. */
+export async function api(key = adminKey(), base = process.env['E2E_BASE_URL']!): Promise<APIRequestContext> {
+  return playwrightRequest.newContext({ baseURL: `${base}/api/v1/`, extraHTTPHeaders: { Authorization: `Bearer ${key}` } })
 }
+
+/**
+ * A journey on a server that leaves its runs to agents (EXECUTION=agent): the journeys' own server
+ * executes them itself and refuses an agent's hello with 4410 (W8g-1). The worker starts it once
+ * for its journeys and stops it after them; the page's baseURL is that server, and `agentServer`
+ * gives its base and admin key. It goes once every journey runs on a test agent (W8g-2).
+ */
+export const onAgentServer = test.extend<object, { agentServer: Server }>({
+  agentServer: [
+    // Playwright reads a fixture's dependencies from its first parameter: none here
+    async ({}, use) => {
+      const server = await startServer('agent')
+      try {
+        await use(server)
+      } finally {
+        await server.stop()
+      }
+    },
+    { scope: 'worker', timeout: 90_000 },
+  ],
+  baseURL: async ({ agentServer }, use) => use(agentServer.base),
+})
 
 export async function createProject(client: APIRequestContext, name: string, command: string[] = ['just', 'check']): Promise<void> {
   const response = await client.post('projects', { data: { name, image: 'example.com/builder/go:1', recipes: [{ name: 'check', command, timeoutSeconds: 600, kind: 'check' }] } })
@@ -25,7 +48,8 @@ export async function createProject(client: APIRequestContext, name: string, com
 /**
  * Runs `builder run check --no-follow` (the built CLI, E2E_BUILDER) in a fresh git repository
  * against the journeys' server: the CLI snapshots the tree, requests the run and pushes it
- * (B10, B11). Answers the run's id from the CLI's JSON events.
+ * (B10, B11). Answers the run's id from the CLI's JSON events; removes the repository and the CLI's
+ * home afterwards.
  */
 export function builderRun(project: string, key = adminKey()): string {
   const work = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-checkout-'))
@@ -40,15 +64,19 @@ export function builderRun(project: string, key = adminKey()): string {
     expect(result.status, `${command} ${arguments_.join(' ')}: ${result.stdout}${result.stderr}`).toBe(0)
     return result.stdout
   }
-  writeFileSync(join(work, 'README'), 'a checkout of the journeys\n')
-  run('git', 'init', '--quiet')
-  run('git', 'add', 'README')
-  run('git', 'commit', '--quiet', '-m', 'start')
-  const events = run(resolve(import.meta.dirname, '..', process.env['E2E_BUILDER']!), 'run', 'check', '--no-follow', '--json')
-    .split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as { event?: string; run?: string })
-  const requested = events.find((event) => event.event === 'requested')
-  expect(requested?.run, events.map((event) => JSON.stringify(event)).join('\n')).toBeDefined()
-  return requested!.run!
+  try {
+    writeFileSync(join(work, 'README'), 'a checkout of the journeys\n')
+    run('git', 'init', '--quiet')
+    run('git', 'add', 'README')
+    run('git', 'commit', '--quiet', '-m', 'start')
+    const events = run(resolve(import.meta.dirname, '..', process.env['E2E_BUILDER']!), 'run', 'check', '--no-follow', '--json')
+      .split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as { event?: string; run?: string })
+    const requested = events.find((event) => event.event === 'requested')
+    expect(requested?.run, events.map((event) => JSON.stringify(event)).join('\n')).toBeDefined()
+    return requested!.run!
+  } finally {
+    for (const directory of [work, home]) rmSync(directory, { recursive: true, force: true })
+  }
 }
 
 /** Requests a run; with a ref it is queued at once, without one it waits for its push. */
@@ -88,9 +116,9 @@ export async function awaitState(client: APIRequestContext, id: string, state: s
  * Connects an agent with the key (test/fakeagent, E2E_FAKEAGENT): it says hello with two slots and
  * holds the connection until stopped, which ends it, so the server records the agent as gone.
  */
-export async function connectAgent(key: string): Promise<{ stop: () => Promise<void> }> {
+export async function connectAgent(key: string, base = process.env['E2E_BASE_URL']!): Promise<{ stop: () => Promise<void> }> {
   const agent = spawn(resolve(import.meta.dirname, '..', process.env['E2E_FAKEAGENT']!), [], {
-    env: { ...process.env, FAKEAGENT_URL: process.env['E2E_BASE_URL']!, FAKEAGENT_KEY: key }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, FAKEAGENT_URL: base, FAKEAGENT_KEY: key }, stdio: ['ignore', 'pipe', 'pipe'],
   })
   await new Promise<void>((connected, fail) => {
     let output = ''

@@ -309,7 +309,7 @@ func (f *FakeAgent) Read(frameType string, frame any) {
 		got, err := protocol.TypeOf(data)
 		require.NoError(f.t, err, string(data))
 		if got == frameType {
-			require.NoError(f.t, json.Unmarshal(data, frame), string(data))
+			require.NoError(f.t, protocol.DecodeFrame(data, frame), string(data)) // the leader's frames held to the protocol
 			return
 		}
 	}

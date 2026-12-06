@@ -6,7 +6,7 @@
 // cookie on localhost, so the cookie is tested as it ships.
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -58,7 +58,17 @@ async function ready(base: string, timeout = 60_000): Promise<void> {
   throw new Error(`the server was not ready within ${timeout / 1000} s: ${last}`)
 }
 
-export default async function setup(): Promise<() => Promise<void>> {
+/** A server the journeys run against: its base URL, its bootstrap admin key and its stop. */
+export interface Server { base: string; adminKey: string; stop: () => Promise<void> }
+
+/**
+ * Starts the server binary on a scratch database of its own, with a data directory of its own, on
+ * a port the system picks, and waits until it serves. `server` executes the runs itself (M1's
+ * executor over the fake runtime, E2E_FAKEDOCKER); `agent` leaves them to agents (B80), whose
+ * hello a `server` server refuses with 4410, so a journey that connects an agent needs one. Its
+ * stop removes its temporary directories after the server ended.
+ */
+export async function startServer(execution: 'server' | 'agent'): Promise<Server> {
   const binary = process.env['E2E_SERVER']
   const scratch = process.env['E2E_SCRATCHDB']
   const fakeDocker = process.env['E2E_FAKEDOCKER']
@@ -68,31 +78,50 @@ export default async function setup(): Promise<() => Promise<void>> {
   const database = spawnSync(resolve(import.meta.dirname, '..', scratch), [], { encoding: 'utf8' })
   if (database.status !== 0) throw new Error(`no scratch database: ${database.stderr}`)
   const adminKey = `e2e-admin-${randomBytes(24).toString('hex')}`
+  const data = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-data-'))
+  const directories = [data]
+  let runtime = {}
+  if (execution === 'server') {
+    const state = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-docker-'))
+    directories.push(state)
+    runtime = { DOCKER_BINARY: resolve(import.meta.dirname, '..', fakeDocker), FAKEDOCKER_STATE: state }
+  }
   const server = spawn(resolve(import.meta.dirname, '..', binary), [], {
     env: {
       ...process.env,
       DATABASE_URL: database.stdout.trim(), BOOTSTRAP_ADMIN_KEY: adminKey,
       LISTEN_ADDRESS: '127.0.0.1:0', METRICS_ADDRESS: '127.0.0.1:0', READINESS_DELAY_SECONDS: '0',
-      DATA_DIRECTORY: mkdtempSync(join(tmpdir(), 'builder-ui-e2e-data-')), DOCKER_BINARY: resolve(import.meta.dirname, '..', fakeDocker),
-      FAKEDOCKER_STATE: mkdtempSync(join(tmpdir(), 'builder-ui-e2e-docker-')),
-      // M1's executor over the fake runtime, which the server's default no longer is (W8g)
-      EXECUTION: 'server',
+      DATA_DIRECTORY: data,
+      ...runtime,
+      // explicit either way: the server's default is agent (W8g), the journeys' runs need M1's executor
+      EXECUTION: execution,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   })
   const stop = async (): Promise<void> => {
-    if (server.exitCode !== null || server.signalCode !== null) return
-    server.kill('SIGTERM')
-    await new Promise((done) => server.once('exit', done))
+    if (server.exitCode === null && server.signalCode === null) {
+      server.kill('SIGTERM')
+      await new Promise((done) => server.once('exit', done))
+    }
+    for (const directory of directories) rmSync(directory, { recursive: true, force: true })
   }
   try {
-    const port = await started(server)
-    process.env['E2E_BASE_URL'] = `http://localhost:${port}`
-    await ready(process.env['E2E_BASE_URL'])
-    process.env['E2E_ADMIN_KEY'] = adminKey
-    return stop
+    const base = `http://localhost:${await started(server)}`
+    await ready(base)
+    return { base, adminKey, stop }
   } catch (error) {
     await stop()
     throw error
   }
+}
+
+/**
+ * The journeys' server, which executes their runs itself; a journey that connects an agent starts
+ * a server of its own (agentServer in helpers.ts) until every journey runs on a test agent (W8g-2).
+ */
+export default async function setup(): Promise<() => Promise<void>> {
+  const server = await startServer('server')
+  process.env['E2E_BASE_URL'] = server.base
+  process.env['E2E_ADMIN_KEY'] = server.adminKey
+  return server.stop
 }

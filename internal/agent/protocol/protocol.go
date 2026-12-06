@@ -18,6 +18,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/units"
 )
 
 // Subprotocol is the WebSocket subprotocol of version 2 (B130); another version is refused with
@@ -100,6 +103,17 @@ func Decode(data []byte, frame interface{ validate() error }) error {
 	return nil
 }
 
+// DecodeFrame is Decode for a frame the caller holds as any value, such as a test's fake agent
+// that reads the leader's frames: a value that is no frame of the protocol is refused, so whatever
+// it reads is held to the protocol.
+func DecodeFrame(data []byte, frame any) error {
+	checked, ok := frame.(interface{ validate() error })
+	if !ok {
+		return fmt.Errorf("%w: %T is no frame of the protocol", ErrMalformed, frame)
+	}
+	return Decode(data, checked)
+}
+
 // Limits are an agent's sandbox limits.
 type Limits struct {
 	CPUs      float64 `json:"cpus"`
@@ -133,8 +147,8 @@ type Architecture struct {
 
 // The levels Go accepts in GOAMD64 and GOARM64.
 var (
-	goamd64Level = regexp.MustCompile(`^v[1-4]$`)
-	goarm64Level = regexp.MustCompile(`^v(8\.[0-9]|9\.[0-5])(,(lse|crypto))*$`)
+	goamd64Level = model.GoAMD64Level
+	goarm64Level = model.GoARM64Level
 )
 
 // CheckArchitecture refuses an architecture other than amd64 or arm64, or a level Go does not
@@ -369,6 +383,11 @@ func (w *Welcome) validate() error {
 	case w.PoolGeneration < 0:
 		return errors.New("a pool generation below 0")
 	}
+	for index := range w.Assignments { // a redelivery is held to every rule of a live assign
+		if err := w.Assignments[index].validate(); err != nil {
+			return fmt.Errorf("welcome: assignment %d: %w", index, err)
+		}
+	}
 	return checkTargets(w.PoolTargets)
 }
 
@@ -395,27 +414,128 @@ func (c *CapacityReport) validate() error {
 	return nil
 }
 
-// Assign gives an agent a run (B83): its fence, the sequence of the connection's assignments
-// (0 in welcome), what it runs and the bytes of its log the leader has.
+// Assign gives an agent an assignment (B83, B123): its fence, the sequence of the connection's
+// assignments (0 in welcome), its kind and what it runs, and the bytes of its log the leader has.
+// A command is an M3 run's whole recipe, its id the run's (B130); a build is a unit run's build,
+// whose job is `builder units build` with Build's plan (B120); a unit is one package's test binary
+// of a build, with Unit's binary, directory and flags (B123). Kind is required: version 2 has no
+// default, so an assignment is never run as a kind it was not sent as. Run is the assignment's run,
+// the job's BUILDER_RUN_ID: required for a build and a unit, the assignment itself for a command.
 type Assign struct {
 	Type       string            `json:"type"`
 	Assignment uuid.UUID         `json:"assignment"`
 	Fence      int64             `json:"fence"`
 	Seq        int64             `json:"seq"`
+	Kind       string            `json:"kind"`
+	Run        uuid.UUID         `json:"run"`
 	Project    uuid.UUID         `json:"project"`
 	Commit     string            `json:"commit"`
 	Tree       string            `json:"tree"`
 	Image      string            `json:"image"`
 	Command    []string          `json:"command"`
+	Build      *BuildAssignment  `json:"build,omitempty"`
+	Unit       *UnitAssignment   `json:"unit,omitempty"`
 	Timeout    int64             `json:"timeout"` // seconds
 	Manifest   []ManifestImage   `json:"manifest"`
 	Fixtures   []json.RawMessage `json:"fixtures"`
 	LogBytes   int64             `json:"logBytes"`
 }
 
+// The kinds of an assignment (B123, B130).
+const (
+	KindCommand = "command"
+	KindBuild   = "build"
+	KindUnit    = "unit"
+)
+
+// BuildAssignment is a build's payload (B120): the plan its job reads as inputs/plan.json, and the
+// Go environment its job frame carries, the one the run's fingerprint holds (B74, B130), on the
+// wire as its variables (model.GoEnvironment's JSON).
+type BuildAssignment struct {
+	Plan        units.Plan          `json:"plan"`
+	Environment model.GoEnvironment `json:"environment"`
+}
+
+// UnitAssignment is a unit's payload (B123): the build that compiled its binary, the binary's index
+// among the build's outputs and the sha256 the build's agent took of it, the package's directory
+// below /workspace where it runs, the recipe's run flags (-shuffle=on, -short; -race is the
+// build's), its timeout and the frozen Go environment, the build's.
+type UnitAssignment struct {
+	Build          uuid.UUID           `json:"build"`
+	Binary         UnitBinary          `json:"binary"`
+	Directory      string              `json:"directory"`
+	Flags          []string            `json:"flags"`
+	TimeoutSeconds int64               `json:"timeoutSeconds"`
+	Environment    model.GoEnvironment `json:"environment"`
+}
+
+// UnitBinary names a build's test binary: its index in the build's report and its sha256.
+type UnitBinary struct {
+	Index  int    `json:"index"`
+	SHA256 string `json:"sha256"`
+}
+
 func (a *Assign) validate() error {
 	if a.Type != TypeAssign || a.Assignment == uuid.Nil || a.Fence <= 0 {
 		return errors.New("assign: an assignment and its fence")
+	}
+	if a.Kind != KindCommand && a.Run == uuid.Nil {
+		return errors.New("assign: a build or a unit names its run")
+	}
+	switch a.Kind {
+	case KindCommand:
+		if a.Run != uuid.Nil && a.Run != a.Assignment {
+			return errors.New("assign: a command's run is the assignment itself")
+		}
+		if a.Build != nil || a.Unit != nil {
+			return errors.New("assign: a command carries neither a build nor a unit")
+		}
+		return nil
+	case KindBuild:
+		if a.Build == nil || a.Unit != nil || len(a.Command) != 0 {
+			return errors.New("assign: a build carries its build, no unit and no command")
+		}
+		return a.Build.validate()
+	case KindUnit:
+		if a.Unit == nil || a.Build != nil || len(a.Command) != 0 {
+			return errors.New("assign: a unit carries its unit, no build and no command")
+		}
+		return a.Unit.validate()
+	}
+	return fmt.Errorf("assign: kind %q, not %s, %s or %s", a.Kind, KindCommand, KindBuild, KindUnit)
+}
+
+func (b *BuildAssignment) validate() error {
+	if err := b.Plan.Validate(); err != nil {
+		return fmt.Errorf("assign: the build's plan: %w", err)
+	}
+	return architectureNamed(b.Environment)
+}
+
+func (u *UnitAssignment) validate() error {
+	switch {
+	case u.Build == uuid.Nil:
+		return errors.New("assign: a unit names its build")
+	case u.Binary.Index < 0 || !sha256Hex.MatchString(u.Binary.SHA256):
+		return errors.New("assign: a unit's binary is an index of 0 or more and a SHA-256 in lowercase hex")
+	case !units.ValidDirectory(u.Directory):
+		return fmt.Errorf("assign: the unit's directory %q is not a clean path below /workspace", u.Directory)
+	case u.TimeoutSeconds <= 0:
+		return errors.New("assign: a unit's timeoutSeconds is above 0")
+	}
+	for _, flag := range u.Flags {
+		if flag != model.UnitFlagShuffle && flag != model.UnitFlagShort {
+			return fmt.Errorf("assign: the unit's flag %q is not %s or %s", flag, model.UnitFlagShuffle, model.UnitFlagShort)
+		}
+	}
+	return architectureNamed(u.Environment)
+}
+
+// architectureNamed refuses a unit run's Go environment without its GOARCH: one run has one
+// architecture, its build's (B130), which the agent checks against its own.
+func architectureNamed(environment model.GoEnvironment) error {
+	if environment.GoArch == "" {
+		return errors.New("assign: a unit run's Go environment names its GOARCH")
 	}
 	return nil
 }
@@ -474,7 +594,7 @@ func (f *Finished) validate() error {
 // MaximumUnitResultsBytes bounds a unitResults frame's results (B123): a unit's input log is cut
 // at 1 MiB, so its results with its outcome and the optional detail fit, as does a build's index of
 // binaries; the leader's read limit holds the frame.
-const MaximumUnitResultsBytes = 3 << 20
+const MaximumUnitResultsBytes = units.MaximumResultsBytes
 
 // ResultsReference names a unitResults frame's results by their length and SHA-256 (B123): the
 // finished and the hello's holding entry carry it, so the leader takes the results it got only
