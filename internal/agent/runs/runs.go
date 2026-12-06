@@ -720,7 +720,7 @@ func (m *Machine) decide(kept *pair, execution Execution) bool {
 		Assignment: assign.Assignment, Fence: assign.Fence, Outcome: &execution.Outcome, Digest: execution.Digest, LogBytes: execution.LogBytes,
 		Stages: execution.Stages,
 	}
-	results, ok := m.keepResults(key, &held, execution.UnitResults)
+	results, ok := m.keepResults(key, assign.Kind, &held, execution.UnitResults)
 	if !ok {
 		return false
 	}
@@ -741,14 +741,14 @@ func (m *Machine) decide(kept *pair, execution Execution) bool {
 // keepResults writes an execution's results durably before its outcome names them (B123); none is
 // nil. Results the frame cannot carry make the outcome errored, without results. False when the
 // agent closed first.
-func (m *Machine) keepResults(key Pair, held *protocol.Held, raw json.RawMessage) (*protocol.UnitResults, bool) {
+func (m *Machine) keepResults(key Pair, kind string, held *protocol.Held, raw json.RawMessage) (*protocol.UnitResults, bool) {
 	if raw == nil {
 		return nil, true
 	}
 	results, reference, err := protocol.NewUnitResults(key.Assignment, key.Fence, raw)
 	if err != nil {
 		m.report("runs.unit_results", key, err)
-		held.Outcome = &protocol.Outcome{Verdict: "errored", Summary: summaryResultsUnsent(err)}
+		held.Outcome = &protocol.Outcome{Verdict: "errored", Summary: summaryResultsUnsent(kind, err)}
 		return nil, true
 	}
 	if !m.retry("runs.write_unit_results", key, func() error { return m.options.Store.WriteUnitResults(results) }) {
@@ -759,9 +759,16 @@ func (m *Machine) keepResults(key Pair, held *protocol.Held, raw json.RawMessage
 }
 
 // summaryResultsUnsent is the verdict of an assignment whose results the frame cannot carry (B123),
-// by err's cause.
-func summaryResultsUnsent(err error) string {
-	const prefix = "the unit's results could not be reported: "
+// naming its kind (a build's, a unit's) and err's cause.
+func summaryResultsUnsent(kind string, err error) string {
+	whose := "the assignment's"
+	switch kind {
+	case protocol.KindBuild:
+		whose = "the build's"
+	case protocol.KindUnit:
+		whose = "the unit's"
+	}
+	prefix := whose + " results could not be reported: "
 	switch {
 	case errors.Is(err, protocol.ErrResultsTooLarge):
 		return prefix + fmt.Sprintf("they exceed the frame's bound of %d bytes", protocol.MaximumUnitResultsBytes)

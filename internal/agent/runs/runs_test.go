@@ -20,6 +20,8 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/units"
 )
 
 func TestMain(m *testing.M) {
@@ -1436,6 +1438,25 @@ func TestAKeptOutcomeWithoutItsResultsIsNotRestored(t *testing.T) {
 	require.True(t, unitResultsOf(whole)(frames[indexOf(frames, finishedOf(whole))-1]))
 }
 
+// A build's results the frame cannot carry are named the build's, never a unit's (B123).
+func TestResultsTheFrameCannotCarryNameTheirKind(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 1, nil)
+	agent.executions.results = json.RawMessage(`"` + strings.Repeat("x", protocol.MaximumUnitResultsBytes) + `"`)
+	build := uuid.New()
+	agent.welcome(1)
+	agent.Deliver()
+	frame, err := json.Marshal(protocol.Assign{
+		Type: protocol.TypeAssign, Kind: protocol.KindBuild, Assignment: build, Fence: 1, Seq: 1, Run: uuid.New(), Project: uuid.New(),
+		Build: &protocol.BuildAssignment{Plan: units.Plan{Patterns: []string{"./..."}, Candidates: []string{"."}}, Environment: model.GoEnvironment{GoArch: "amd64"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, agent.Frame(protocol.TypeAssign, frame))
+	agent.executions.end(runs.Pair{Assignment: build, Fence: 1})
+	finished := agent.wire.await(t, finishedOf(build)).(protocol.Finished)
+	require.Equal(t, "the build's results could not be reported: they exceed the frame's bound of 3145728 bytes", finished.Outcome.Summary)
+}
+
 // Results the frame cannot carry, past its bound or not UTF-8, end the assignment errored, without
 // results: never a frame the leader refuses at every resend (B123).
 func TestResultsTheFrameCannotCarryEndTheAssignmentErrored(t *testing.T) {
@@ -1459,7 +1480,7 @@ func TestResultsTheFrameCannotCarryEndTheAssignmentErrored(t *testing.T) {
 			agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
 			finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
 			require.Equal(t, "errored", finished.Outcome.Verdict)
-			require.Equal(t, "the unit's results could not be reported: "+test.cause, finished.Outcome.Summary)
+			require.Equal(t, "the assignment's results could not be reported: "+test.cause, finished.Outcome.Summary)
 			require.Nil(t, finished.UnitResults)
 			require.Zero(t, count(agent.wire.sent(), unitResultsOf(run)))
 		})

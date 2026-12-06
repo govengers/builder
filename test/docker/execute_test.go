@@ -5,10 +5,12 @@ package docker
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -34,6 +36,8 @@ type agentSide struct {
 	data     string
 	// afterReads runs after B88's reads of a container's cgroup, before the probe; nil runs nothing
 	afterReads func(containerID string)
+	// tree are files the checkout writes into every workspace beside tree.txt, by their path
+	tree map[string]string
 }
 
 // newAgentSide wires an executor the way the agent does; dropOOM drops the runtime's oom events,
@@ -84,6 +88,17 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 					return err
 				}
 			}
+			if err := writableCaches(filepath.Join(side.data, "cache")); err != nil {
+				return err
+			}
+			for name, content := range side.tree {
+				if err := os.MkdirAll(filepath.Join(workspace, filepath.Dir(name)), 0o777); err != nil { //nolint:gosec // G301: the sandbox's user writes below it
+					return err
+				}
+				if err := os.WriteFile(filepath.Join(workspace, name), []byte(content), 0o644); err != nil { //nolint:gosec // G306: the sandbox's user reads it
+					return err
+				}
+			}
 			return os.WriteFile(filepath.Join(workspace, "tree.txt"), []byte("the run's tree\n"), 0o644) //nolint:gosec // G306: the sandbox's user reads it
 		},
 		Logs: logs,
@@ -108,6 +123,38 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	side.imageID, err = side.engine.Digest(t.Context(), image)
 	require.NoError(t, err)
 	return side
+}
+
+// writableCaches makes the agent's cache directories writable by the sandbox's uid 1000 whatever
+// user runs the suite, as the agent's own uid 1000 does in production.
+// The directories a sandbox made below them are its own already.
+func writableCaches(caches string) error {
+	return filepath.WalkDir(caches, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return err
+		}
+		information, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if owner, ok := information.Sys().(*syscall.Stat_t); ok && int(owner.Uid) != os.Getuid() {
+			return filepath.SkipDir // the sandbox's own
+		}
+		return os.Chmod(path, 0o777) //nolint:gosec // G302: the sandbox's user writes it, whatever user runs the suite
+	})
+}
+
+// removableBySuite gives what the sandbox's user 1000 wrote below directory back to everyone at
+// the test's end, so the suite's own user can remove it whatever user that is.
+func removableBySuite(t *testing.T, directory string) {
+	t.Helper()
+	t.Cleanup(func() {
+		command := exec.CommandContext(context.Background(), "docker", "run", "--rm", "--user", "1000:1000", "--network", "none", //nolint:gosec // G204: the test's own directory
+			"--volume", directory+":/directory", image, "find", "/directory", "-user", "1000", "-exec", "chmod", "a+rwX", "{}", "+")
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Logf("give %s back: %v: %s", directory, err, output)
+		}
+	})
 }
 
 // readsThen is the host's cgroups, with the side's afterReads run after the oom_kill read, the
