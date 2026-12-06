@@ -43,6 +43,12 @@ func declaredSettings(t *testing.T) map[string]setting {
 	t.Helper()
 	files, err := filepath.Glob("*.go")
 	require.NoError(t, err)
+	return declaredIn(t, files)
+}
+
+// declaredIn is declaredSettings of the source files named.
+func declaredIn(t *testing.T, files []string) map[string]setting {
+	t.Helper()
 	declared := map[string]setting{}
 	fileSet := token.NewFileSet()
 	for _, name := range files {
@@ -276,6 +282,29 @@ func TestComposePassesEverySettingWithItsDefault(t *testing.T) {
 	}
 }
 
+// agentSource is the agent's settings' source (cmd/builder, loadAgentSettings).
+const agentSource = "../builder/agent.go"
+
+// The agent's service passes every setting of the agent and nothing else, each ${NAME:-default}
+// with the agent's own default: a value in .env reaches the agent (W8g).
+func TestComposePassesEveryAgentSettingWithItsDefault(t *testing.T) {
+	t.Parallel()
+	declared := declaredIn(t, []string{agentSource})
+	services, _ := readCompose(t)
+	environment := services["agent"].Environment
+	forwarded := slices.DeleteFunc(slices.Sorted(maps.Keys(environment)), func(name string) bool {
+		return slices.Contains(runtimeVariables, name)
+	})
+	require.Equal(t, slices.Sorted(maps.Keys(declared)), forwarded, "the agent's environment in compose.yaml: every setting, nothing else")
+	for name, value := range environment {
+		match := interpolation.FindStringSubmatch(value)
+		if match == nil || match[1] != name || match[2] == "" || match[0]+"}" != value {
+			continue // a value compose fixes or composes
+		}
+		require.Equal(t, declared[name].defaultValue, match[3], "compose.yaml's default of the agent's %s", name)
+	}
+}
+
 func TestTheEnvironmentExampleHoldsWhatComposeReadsWithItsDefaults(t *testing.T) {
 	t.Parallel()
 	variables := composeVariables(t)
@@ -312,6 +341,7 @@ func TestTheDataDirectoryIsMountedAtTheSamePath(t *testing.T) {
 func TestTheServersTmpfsDefaultIsTheAgents(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, strconv.Itoa(model.DefaultSandboxTmpfsMebibytes), declaredSettings(t)["SANDBOX_TMPFS_MEBIBYTES"].defaultValue)
+	require.Equal(t, strconv.Itoa(model.DefaultSandboxTmpfsMebibytes), declaredIn(t, []string{agentSource})["SANDBOX_TMPFS_MEBIBYTES"].defaultValue)
 }
 
 // serverExecutionFile is the override a host that still runs M1's executor adds (W8g-1).

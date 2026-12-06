@@ -13,8 +13,9 @@ name: Sandbox and compose
 #   agent: a project, a run, its snapshot pushed through the real git route, a sandbox on the host's Docker
 #   started by the agent, the verdict green; and the real `builder` CLI judging a working tree green (exit 0)
 #   and red (exit 1) and re-attaching to a log by offset. Then the same tree twice, both executed: with the
-#   agents the record answers no run until the agents' pool reports (B74, B91, "W8e pool digests"), both times
-#   in the job summary.
+#   agents the record answers no run until "W8e agent answers" (B74, B91), both times in the job summary. Then the
+#   path of a host that has not switched: compose.yaml with compose.server-execution.yaml (COMPOSE_FILE), the
+#   server with its socket back, one run through M1's executor; and an .env without EXECUTION is refused.
 # The reusable go-service workflow builds only the server image. Nothing is pushed.
 on:
   # builder runs check-sandbox's recipes in its own sandbox on every change (`builder run check`), so this
@@ -116,19 +117,31 @@ jobs:
             echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)"
             echo "BOOTSTRAP_ADMIN_KEY=$key"
             echo "DOCKER_GID=$(stat -c %g /var/run/docker.sock)"
+            echo EXECUTION=agent
             # A zone other than UTC: the runtime image has no zone files, so the server starts only with the
             # zone database embedded in its binary (time/tzdata).
             echo TIME_ZONE=Europe/Berlin
           } > .env
           docker compose -p builder up -d --wait --wait-timeout 180
           docker compose -p builder ps
+      - name: An .env without EXECUTION is refused (one from before W8g)
+        working-directory: deploy/compose
+        run: |
+          set -euo pipefail
+          grep -v '^EXECUTION=' .env > "$RUNNER_TEMP/before-w8g.env"
+          if refused="$(docker compose -p builder --env-file "$RUNNER_TEMP/before-w8g.env" config 2>&1)"; then
+            echo "compose took an .env without EXECUTION" >&2
+            exit 1
+          fi
+          grep -q 'set EXECUTION in .env' <<< "$refused"
       - name: The merged config of an unswitched host (compose.server-execution.yaml, W8g-1)
         working-directory: deploy/compose
         run: |
           set -euo pipefail
-          # compose's own merge of both files: the server is M1's, with the socket and its group; compose.yaml's
-          # server alone has neither
-          merged="$(docker compose -p builder -f compose.yaml -f compose.server-execution.yaml config --format json)"
+          # compose's own merge of both files, as the .env line COMPOSE_FILE names them: the server is M1's, with
+          # the socket and its group, whatever EXECUTION .env says (agent here); compose.yaml's server alone has
+          # neither
+          merged="$(COMPOSE_FILE=compose.yaml:compose.server-execution.yaml docker compose -p builder config --format json)"
           jq -e '.services.server.environment.EXECUTION == "server"' <<< "$merged" > /dev/null
           jq -e '[.services.server.volumes[] | select(.source == "/var/run/docker.sock")] | length == 1' <<< "$merged" > /dev/null
           jq -e '.services.server.group_add | length == 1' <<< "$merged" > /dev/null
@@ -145,9 +158,10 @@ jobs:
             -d '{"name":"agent-1","role":"agent"}' http://127.0.0.1:8080/api/v1/keys | jq -r .key)"
           echo "::add-mask::$agent"
           test -n "$agent" && test "$agent" != null
-          echo "BUILDER_AGENT_KEY=$agent" >> .env
-          docker compose -p builder --profile agent up -d --wait --wait-timeout 180
-          docker compose -p builder --profile agent ps
+          # the profile in .env, as the docs say: every later plain command takes the agent
+          printf 'BUILDER_AGENT_KEY=%s\nCOMPOSE_PROFILES=agent\n' "$agent" >> .env
+          docker compose -p builder up -d --wait --wait-timeout 180
+          docker compose -p builder ps
       - name: Health, an authenticated call, the bound address, the hardening
         working-directory: deploy/compose
         run: |
@@ -184,35 +198,10 @@ jobs:
         run: |
           set -euo pipefail
           key="$(sed -n 's/^BOOTSTRAP_ADMIN_KEY=//p' .env)"
-          api=http://127.0.0.1:8080/api/v1
-          call() { curl -sf -H "Authorization: Bearer $key" -H 'Content-Type: application/json' "$@"; }
           docker pull --quiet alpine:3.22
-          call -X POST "$api/projects" -d '{"name":"m1","image":"alpine:3.22","recipes":[{"name":"check","command":["sh","-c","test -f go.mod && echo green from $BUILDER_RUN_ID && echo second line"],"timeoutSeconds":120,"kind":"check"},{"name":"fail","command":["sh","-c","echo FAIL: TestSomething; exit 3"],"timeoutSeconds":120,"kind":"check"}]}' > /dev/null
-          requested="$(call -X POST "$api/runs" -d '{"project":"m1","recipe":"check"}')"
-          run="$(jq -r .id <<< "$requested")"
-          token="$(jq -r .pushToken <<< "$requested")"
-          echo "::add-mask::$token"
-          # a snapshot as the CLI pushes it (B67): P(T) of the tree, through the real git route (B64)
-          snapshot="$RUNNER_TEMP/snapshot"
-          git init --quiet "$snapshot"
-          echo 'module example.com/m1' > "$snapshot/go.mod"
-          git -C "$snapshot" add -A
-          tree="$(git -C "$snapshot" write-tree)"
-          commit="$(printf 'tree %s\nauthor builder <snapshot@builder.invalid> 946684800 +0000\ncommitter builder <snapshot@builder.invalid> 946684800 +0000\n\nbuilder snapshot\n' "$tree" | git -C "$snapshot" hash-object -w -t commit --stdin)"
-          git -C "$snapshot" -c "http.extraHeader=Authorization: Basic $(printf '%s:%s' "$run" "$token" | base64 -w0)" \
-            push --quiet "http://127.0.0.1:8080/git/m1.git" "$commit:refs/runs/$run"
-          # a test script may wait on a deadline; the server itself polls nothing (B1)
-          for _ in $(seq 120); do
-            state="$(call "$api/runs/$run" | jq -r .state)"
-            if [ "$state" = finished ] || [ "$state" = cancelled ]; then break; fi
-            sleep 1
-          done
-          call "$api/runs/$run" | jq .
-          test "$(call "$api/runs/$run" | jq -r .verdict)" = green
-          test "$(call "$api/runs/$run" | jq -r .tree)" = "$tree"
-          # nothing of the run's sandbox is left, its log is the leader's copy (B89)
-          test -z "$(docker ps --all --quiet --filter "label=builder.project")"
-          sudo grep -q "green from $run" "/var/lib/builder/runs/$run/log"
+          curl -sf -H "Authorization: Bearer $key" -H 'Content-Type: application/json' -X POST http://127.0.0.1:8080/api/v1/projects \
+            -d '{"name":"m1","image":"alpine:3.22","recipes":[{"name":"check","command":["sh","-c","test -f go.mod && echo green from $BUILDER_RUN_ID && echo second line"],"timeoutSeconds":120,"kind":"check"},{"name":"fail","command":["sh","-c","echo FAIL: TestSomething; exit 3"],"timeoutSeconds":120,"kind":"check"}]}' > /dev/null
+          ../../.github/compose-run.sh
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: go.mod
@@ -317,15 +306,26 @@ jobs:
         working-directory: deploy/compose
         run: |
           set -euo pipefail
-          docker compose -p builder --profile agent stop agent
+          docker compose -p builder stop agent
           test "$(docker inspect -f '{{.State.ExitCode}}' builder-agent-1)" = 0
           docker compose -p builder stop server
           test "$(docker inspect -f '{{.State.ExitCode}}' builder-server-1)" = 0
+      - name: One run through M1's executor on an unswitched host (COMPOSE_FILE with the override, W8g-1)
+        working-directory: deploy/compose
+        run: |
+          set -euo pipefail
+          # the agent stays stopped; the server comes back with the socket and EXECUTION=server
+          export COMPOSE_FILE=compose.yaml:compose.server-execution.yaml
+          docker compose -p builder up -d --wait --wait-timeout 180 server
+          docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' builder-server-1 | grep -q docker.sock
+          test "$(docker inspect -f '{{.State.Running}}' builder-agent-1)" = false
+          docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' builder-server-1 | grep -qx EXECUTION=server
+          ../../.github/compose-run.sh
       - name: Logs
         if: failure()
         working-directory: deploy/compose
         run: |
-          docker compose -p builder --profile agent logs --no-color --tail 200
+          docker compose -p builder logs --no-color --tail 200
           docker logs --tail 200 builder-control 2>&1 || true
       - name: Remove the control container
         if: always()
@@ -333,7 +333,7 @@ jobs:
       - name: Down
         if: always()
         working-directory: deploy/compose
-        run: docker compose -p builder --profile agent down -v
+        run: docker compose -p builder down -v
 
   # A red scheduled run or one dispatched on main opens an issue, every further red run comments, the next green one
   # closes it; a run dispatched on a branch alerts nobody (TST-021)

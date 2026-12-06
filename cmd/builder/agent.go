@@ -104,12 +104,12 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.sandboxProcesses),
-		config.Int("SANDBOX_TMPFS_MEBIBYTES").Default(model.DefaultSandboxTmpfsMebibytes).Into(&values.sandboxTmpfsMebibytes), // B90: /tmp in memory, 0 for none
-		config.Int("CACHE_PROJECT_MAXIMUM_GIBIBYTES").Default(10).Into(&values.cacheProjectMaximumGibibytes),                  // B70's bound, per project
-		config.String("CGROUP_ROOT").Default("/sys/fs/cgroup").Into(&values.cgroupRoot),                                       // the host's, read-only (B88)
-		config.String("AGENT_IMAGE").NotEmpty().Into(&values.agentImage),                                                      // the agent's own image, B88's cgroup probe
-		config.String("UNIT_GOAMD64").Default("v1").Into(&values.unitGoAMD64),                                                 // the unit binaries' level on amd64, B130
-		config.String("UNIT_GOARM64").Default("v8.0").Into(&values.unitGoARM64),                                               // and on arm64
+		config.Int("SANDBOX_TMPFS_MEBIBYTES").Default(4096).Into(&values.sandboxTmpfsMebibytes),              // B90: model.DefaultSandboxTmpfsMebibytes, a literal for the deployment check
+		config.Int("CACHE_PROJECT_MAXIMUM_GIBIBYTES").Default(10).Into(&values.cacheProjectMaximumGibibytes), // B70's bound, per project
+		config.String("CGROUP_ROOT").Default("/sys/fs/cgroup").Into(&values.cgroupRoot),                      // the host's, read-only (B88)
+		config.String("AGENT_IMAGE").NotEmpty().Into(&values.agentImage),                                     // the agent's own image, B88's cgroup probe
+		config.String("UNIT_GOAMD64").Default("v1").Into(&values.unitGoAMD64),                                // the unit binaries' level on amd64, B130
+		config.String("UNIT_GOARM64").Default("v8.0").Into(&values.unitGoARM64),                              // and on arm64
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)

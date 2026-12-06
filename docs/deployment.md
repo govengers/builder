@@ -13,12 +13,18 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 
 ## Changes an upgrade needs
 
-- **W8g: `EXECUTION` defaults to `agent`. An existing deployment upgrades to a version with this change only with
-  `EXECUTION=server` in `.env` and the override file, from `deploy/compose`:
-  `docker compose -p builder -f compose.yaml -f compose.server-execution.yaml up -d`, and switches only as
-  "Switching to agents" says.** A host that leaves `EXECUTION` unset switches to agents with the upgrade; the
-  server's start says which execution it runs and whether the default chose it (the wide event
-  `startup.execution`, `execution.defaulted`).
+- **W8g: `EXECUTION` defaults to `agent`, and `compose.yaml` requires it. An existing compose deployment upgrades,
+  in `deploy/compose`, in this order:**
+  1. **Add two lines to its `.env`: `EXECUTION=server` and
+     `COMPOSE_FILE=compose.yaml:compose.server-execution.yaml`.**
+  2. **Take the new `compose.yaml` and `compose.server-execution.yaml` of the version.**
+  3. **`docker compose -p builder pull && docker compose -p builder up -d`.**
+
+  It switches only as "Switching to agents" says. With the two lines every plain command takes the override, which
+  gives the server its Docker socket back. An `.env` without `EXECUTION` fails every compose command, before any
+  container is recreated; a server with `EXECUTION=server` that cannot reach its container runtime refuses to
+  start and names `compose.server-execution.yaml`. A bare binary without `EXECUTION` runs with the agents; its
+  start says so (the wide event `startup.execution`, `execution.defaulted`, degraded).
 
 ## Configuration
 
@@ -36,7 +42,7 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `DOCKER_BINARY` | `docker` | The container runtime's command line (Docker or a compatible one), found on `PATH`. |
 | `DOCKER_ENGINE_API` | `false` | The image digest of a queued run's answer lookup (design B74) is one request to the runtime's Engine API instead of a process of the command line, about 60 ms less on a run's way to its slot (B99); the compose file sets `true`. The server resolves one engine at its start, `DOCKER_HOST`'s `unix://` socket, else `/var/run/docker.sock`, and runs every command line pinned to it (`DOCKER_HOST` set, `DOCKER_CONTEXT` removed), so no context, now or later, sends a call elsewhere. A host that is no unix socket, a TLS setting, or a `DOCKER_BINARY` other than `docker` refuses the start. |
 | `RUNS_AT_ONCE` | `4` | Runs executing at once (design B71); the rest wait `queued`, oldest first. |
-| `EXECUTION` | `agent` | Who executes the runs (design B80): `agent`, the agents over their socket, each run given to an agent with a free slot (B83, B84), or `server`, M1's executor in the server's process, which needs the Docker socket (`compose.server-execution.yaml`); `DOCKER_*`, `RUNS_AT_ONCE` and `SANDBOX_*` count only for `server`, the agent has its own (docs/cli.md). Read "Changes an upgrade needs" before an upgrade. |
+| `EXECUTION` | `agent` | Who executes the runs (design B80): `agent`, the agents over their socket, each run given to an agent with a free slot (B83, B84), or `server`, M1's executor in the server's process, which needs the Docker socket (`compose.server-execution.yaml`) and refuses to start without a reachable runtime; `compose.yaml` requires the variable; `DOCKER_*`, `RUNS_AT_ONCE` and `SANDBOX_*` count only for `server`, the agent has its own (docs/cli.md). Read "Changes an upgrade needs" before an upgrade. |
 | `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
 | `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |
@@ -94,7 +100,10 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 | `runs_executing`, `runs_waiting_for_slot`, `runs_slots` | | slots in use, queued runs without a slot (the queue depth), and `RUNS_AT_ONCE` |
 | `git_pushes_total` | `outcome` | pushes by outcome: `accepted`, `refused`, `late`, `failed` |
 | `git_push_bytes` | | the bytes of an accepted push |
-| `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out |
+| `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out. With the agents only the intake's refusals count here (TODO.md) |
+| `execution` | `mode` | 1 for the server's `EXECUTION` (`agent` or `server`), 0 for the other: the alerts tell a server with agents from one without |
+| `agents_connected` | | agents with a current connection to the leader (B82) |
+| `runs_lost_total` | `reason` | runs the leader ended for a lost agent or an agent that did not report (B85, B86) |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
 | `origin_fetches_total` | `outcome`, `step` | steps of the origins' fetches (design B116): `published`, `unchanged`, `failed`, `bounded`, `discarded`, `no_room`; a fetch refused its start or failed before its steps counts in both steps |
 | `origin_stale_seconds` | `project`, `step` | since when a project's mirror of a step is stale, computed at each scrape: after the retry ladder ran out (B112); no series while it is not, and none for a project whose origin is no longer mirrored |
@@ -282,11 +291,10 @@ executes a queued one again (design B66). Give the container a grace period of a
 
 ## Switching to agents
 
-**An existing deployment sets `EXECUTION=server` in `.env` and runs compose as
-`docker compose -p builder -f compose.yaml -f compose.server-execution.yaml up -d` before it upgrades to a version
-with W8g; it switches only as below, and not before the version that answers runs
-from the record under agents (the agents' `pool` reports, B74, B91): until then a server with agents answers no
-run from the record and executes every one.**
+**An existing deployment adds `EXECUTION=server` and `COMPOSE_FILE=compose.yaml:compose.server-execution.yaml` to
+its `.env` before it upgrades to a version with W8g ("Changes an upgrade needs"). It switches only as below, and
+not before the version with both "W8e pool digests" and "W8e agent answers" (docs/plan.md): until then a server
+with agents answers no run from the record (B74) and executes every one.**
 
 With `EXECUTION=agent` the server reaches no container runtime: it has no Docker socket, no group of it and no
 sandbox of its own; the host's agent (compose's service `agent`, the server's image as `builder agent`) runs the
@@ -299,14 +307,15 @@ sandboxes. The switch, on one host:
    `<data>/cache` stay and are the agent's from then on; housekeeping bounds them, B70, B90).
 3. Issue the agent's key: an API key of the role `agent` (deploy/compose/README.md, "The agent's key"), into
    `.env` as `BUILDER_AGENT_KEY`.
-4. Set `EXECUTION=agent` (or remove the line), then `docker compose -p builder up -d` without
-   `compose.server-execution.yaml`: the server restarts without the socket.
-5. `docker compose -p builder --profile agent up -d`: the agent starts, proves the host's cgroups (B88) and dials
-   the server; the Fleet page shows it connected, and the next run executes on it.
+4. In `.env`, set `EXECUTION=agent`, remove the `COMPOSE_FILE` line and add `COMPOSE_PROFILES=agent`.
+5. `docker compose -p builder up -d`: the server restarts without the socket, and the agent starts, proves the
+   host's cgroups (B88) and dials the server; the Fleet page shows it connected, and the next run executes on it.
+   From now on every plain command (`pull`, `up -d`, `logs`) takes the agent with the server.
 
-Back to M1's executor: stop the agent (`docker compose -p builder --profile agent stop agent`), set
-`EXECUTION=server` and start with `compose.server-execution.yaml` again; the runs the agent held end as at an
-agent's restart (B86).
+Back to M1's executor: `docker compose -p builder stop agent`; in `.env` set `EXECUTION=server`, put the
+`COMPOSE_FILE` line back and remove `COMPOSE_PROFILES`; then `docker compose -p builder up -d`. The runs the agent
+held end as at an agent's restart (B86). A server with `EXECUTION=server` refuses every agent's hello with 4410, so
+an agent left running says why it gets no run, once a minute.
 
 ## Upgrading the server and the agents
 
@@ -342,7 +351,9 @@ agent's store until it runs version 2 again, whose sweep removes them.
   powerful as root on the host. `compose.server-execution.yaml` gives the server the socket and its group back
   for M1's executor (`EXECUTION=server`).
 - Only the API port is published, in plain HTTP and on loopback unless `BUILDER_BIND` names the interface a
-  TLS proxy reaches; `/metrics` on 9090 stays inside the compose network.
+  TLS proxy reaches; `/metrics` on 9090 (the server) and 9091 (the agent) stays inside the compose network.
+- `.env` says which files and profiles every plain command takes: `COMPOSE_FILE` with the override on a host that
+  still runs M1's executor, `COMPOSE_PROFILES=agent` once the agent's key is set.
 - Both containers are locked down beyond the agent's socket: read-only root file system with a `/tmp` tmpfs, no
   capabilities, `no-new-privileges`. The agent runs under tini, never as PID 1 (B117 (6)).
 - `BOOTSTRAP_ADMIN_KEY` is needed only until another admin key exists, then removed from `.env`.

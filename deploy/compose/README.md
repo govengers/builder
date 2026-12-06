@@ -5,6 +5,16 @@ B80, B90). `docs/deployment.md` describes the configuration, the sandbox image a
 an existing deployment moves from M1's executor (`EXECUTION=server`, `compose.server-execution.yaml`) to the
 agent. Every command below runs in this directory, `deploy/compose`.
 
+`.env` says which files and profiles every plain `docker compose -p builder ...` takes, so the commands below are
+the same on every host:
+
+- A host with its agent: `COMPOSE_PROFILES=agent` (once `BUILDER_AGENT_KEY` is set).
+- A host that still runs M1's executor (`EXECUTION=server`):
+  `COMPOSE_FILE=compose.yaml:compose.server-execution.yaml`, which gives the server the Docker socket back.
+
+`EXECUTION` is required: an `.env` without it (one from before W8g) fails every command until it names `agent`,
+or `server` with the `COMPOSE_FILE` line (docs/deployment.md, "Changes an upgrade needs").
+
 ## What runs
 
 | Service | Image | Published |
@@ -31,9 +41,9 @@ cp .env.example .env && chmod 600 .env
 docker compose -p builder up -d       # postgres and the server
 docker compose -p builder ps          # both healthy
 curl -s localhost:8080/api/v1/version
-# issue the agent's key (below), set BUILDER_AGENT_KEY in .env, then
-docker compose -p builder --profile agent up -d
-docker compose -p builder --profile agent ps   # the agent healthy too
+# issue the agent's key (below), set BUILDER_AGENT_KEY and COMPOSE_PROFILES=agent in .env, then
+docker compose -p builder up -d
+docker compose -p builder ps          # the agent healthy too
 ```
 
 Put TLS in front of the published port (a reverse proxy, an ingress). The port listens on loopback; for a
@@ -71,14 +81,14 @@ curl -s -H "Authorization: Bearer $ADMIN_KEY" -H 'Content-Type: application/json
   -d '{"name":"agent-1","role":"agent"}' https://builder.example.com/api/v1/keys
 ```
 
-Put it into `.env` as `BUILDER_AGENT_KEY` and start the profile `agent`. Revoking the key closes the agent's
+Put it into `.env` as `BUILDER_AGENT_KEY`, add `COMPOSE_PROFILES=agent` and run `docker compose -p builder up -d`. Revoking the key closes the agent's
 connection at once (4401); its runs end without the grace (B82).
 
 ## Update
 
 ```sh
 # a release: set BUILDER_TAG in .env to the new tag and digest, then
-docker compose -p builder pull server && docker compose -p builder up -d
+docker compose -p builder pull && docker compose -p builder up -d   # the server and, with its profile, the agent
 # a local build of the checkout this directory belongs to instead of a release
 version=$(git describe --always)
 (cd ../.. && docker build -f docker/server.Dockerfile --build-arg VERSION="$version" -t builder-server:"$version" .)
@@ -90,9 +100,10 @@ The server migrates the schema at start. Shutdown drains for up to 25 s (`stop_g
 
 ## Health and recovery
 
-Both services have health checks: PostgreSQL with `pg_isready`, the server with `server probe`, which asks
-its own `/api/ready` from inside the container (the image has no shell). The server starts only after
-PostgreSQL is healthy.
+Every service has a health check: PostgreSQL with `pg_isready`, the server with `server probe`, which asks
+its own `/api/ready` from inside the container (the image has no shell), the agent with `builder agent probe`
+(its socket to the server, its runtime, its leftovers). The server starts only after PostgreSQL is healthy, the
+agent only after the server is.
 
 `restart: unless-stopped` covers a process that exits (a crash, an out-of-memory kill) and a reboot of the
 host. It does not act on a failing health check: Docker Compose marks a container that keeps running but
@@ -101,8 +112,8 @@ fails its check `unhealthy` and leaves it running. Watch for that state and reco
 ```sh
 docker compose -p builder ps                                   # STATUS shows (unhealthy)
 docker inspect --format '{{json .State.Health.Log}}' builder-server-1   # the last probe results
-docker compose -p builder logs --tail 100 server postgres      # why: the server's wide events, PostgreSQL's log
-docker compose -p builder restart server                       # after the cause is fixed
+docker compose -p builder logs --tail 100                      # why: the wide events of the server and the agent, PostgreSQL's log
+docker compose -p builder restart server                       # or agent, after the cause is fixed
 ```
 
 The server's readiness fails while its database does not answer, so check `postgres` first.
