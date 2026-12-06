@@ -69,7 +69,7 @@ func TestAnAgentSaysHelloAndIsWelcomedWithItsGeneration(t *testing.T) {
 	require.Equal(t, int64(1), welcome.Generation)
 	require.Equal(t, int(testapplication.AgentGrace/time.Second), welcome.GraceSeconds)
 	require.Empty(t, welcome.Assignments)
-	require.Equal(t, protocol.WorkspaceBounds{MaximumFiles: agentBounds().MaximumFiles, MaximumBytes: agentBounds().MaximumBytes}, welcome.WorkspaceBounds)
+	require.Equal(t, &protocol.WorkspaceBounds{MaximumFiles: agentBounds().MaximumFiles, MaximumBytes: agentBounds().MaximumBytes}, welcome.WorkspaceBounds)
 	listed := agents(t, application)
 	require.Len(t, listed, 1)
 	require.Equal(t, keyID, listed[0].ID)

@@ -195,7 +195,7 @@ func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, a
 	frames := []any{protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
 		Assignments: admitted.Assignments, PoolTargets: []json.RawMessage{},
-		WorkspaceBounds: protocol.WorkspaceBounds{MaximumFiles: c.bounds.MaximumFiles, MaximumBytes: c.bounds.MaximumBytes},
+		WorkspaceBounds: &protocol.WorkspaceBounds{MaximumFiles: c.bounds.MaximumFiles, MaximumBytes: c.bounds.MaximumBytes},
 	}}
 	for _, settled := range admitted.Settled {
 		frames = append(frames, settled)

@@ -8,10 +8,11 @@ package checkout
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
+
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
@@ -19,9 +20,17 @@ import (
 	"github.com/govengers/builder/internal/workspace"
 )
 
-// ErrNoBounds is a checkout before the leader's welcome named the workspace bounds (B82): the
-// agent refuses to write a workspace it cannot bound.
-var ErrNoBounds = errors.New("checkout: the leader has not named the workspace bounds yet")
+// ErrNoBounds is a checkout before a welcome named the workspace bounds (B82): the agent refuses
+// to write a workspace it cannot bound. A leader older than the bounds names none, so its run's
+// summary says to upgrade the server before its agents (docs/deployment.md).
+var ErrNoBounds = errors.New("checkout: no welcome named the workspace bounds")
+
+// The summaries of a checkout's failures that are not the tree's: they name no path of the host,
+// whose cause goes on the wide event.
+const (
+	summaryNoBounds = "the sandbox could not be prepared: the leader named no workspace bounds; upgrade the server before its agents"
+	summaryFailed   = "the sandbox could not be prepared: the workspace could not be checked out"
+)
 
 // Bounds are the workspace bounds the leader's latest welcome named (B82, B71); safe for
 // concurrent use.
@@ -63,25 +72,29 @@ func New(options *Options) (execute.Checkout, error) {
 }
 
 // checkout prepares the assignment's tree into the empty workspace from the agent's store (B92's
-// cold fill). A tree no workspace can hold and a workspace that does not match the tree are named
-// by B92's summaries; any other failure is the preparation's.
+// cold fill) within the bounds the welcome named. A tree no workspace can hold and a workspace
+// that does not match the tree are named by B92's summaries; any other failure by a fixed summary,
+// its cause on the wide event.
 func (o Options) checkout(ctx context.Context, assignment execute.Assignment, directory string) error {
 	bounds, known := o.Bounds.Get()
 	if !known {
-		return ErrNoBounds
+		return &execute.SummaryError{Summary: summaryNoBounds, Err: ErrNoBounds}
 	}
-	writer, err := workspace.New(&workspace.Options{Home: o.Home, MaximumEntries: bounds.MaximumEntries()})
+	writer, err := workspace.New(&workspace.Options{Home: o.Home, Bounds: bounds})
+	if err == nil {
+		err = writer.Prepare(ctx, workspace.Preparation{
+			Source: o.Store.GitDirectory(assignment.Project), Directory: directory, Tree: assignment.Tree, Commit: assignment.Commit,
+		})
+	}
 	if err != nil {
-		return err
+		wideevent.FromContext(ctx).Err("checkout.error", err)
 	}
-	err = writer.Prepare(ctx, workspace.Preparation{
-		Source: o.Store.GitDirectory(assignment.Project), Directory: directory, Tree: assignment.Tree, Commit: assignment.Commit,
-	})
 	return summarized(err)
 }
 
-// summarized names B92's two summaries of a workspace's failure: the tree's fault ("the tree
-// cannot be written: ...") and a workspace that does not match its tree.
+// summarized names B92's two summaries of a workspace's failure, the tree's fault ("the tree
+// cannot be written: ...") and a workspace that does not match its tree, and the fixed one of
+// every other failure.
 func summarized(err error) error {
 	switch {
 	case err == nil:
@@ -95,6 +108,6 @@ func summarized(err error) error {
 	case errors.Is(err, workspace.ErrMismatch):
 		return &execute.SummaryError{Summary: workspace.ErrMismatch.Error(), Err: err}
 	default:
-		return fmt.Errorf("prepare the workspace: %w", err)
+		return &execute.SummaryError{Summary: summaryFailed, Err: err}
 	}
 }

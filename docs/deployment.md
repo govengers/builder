@@ -265,6 +265,9 @@ executes a queued one again (design B66). Give the container a grace period of a
   image's working directory may be unreadable for uid 1000, which fails the start.
 - Behind a reverse proxy the WebSocket and git pushes need no request timeout, no idle timeout on upgraded
   connections and no body limit.
+- Upgrade the server before its agents. An agent newer than its leader refuses every run at its checkout
+  until the leader's welcome names the workspace bounds (design B82); a leader newer than its agents is
+  served by them as before.
 
 ## The sandbox image
 

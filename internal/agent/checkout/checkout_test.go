@@ -18,6 +18,7 @@ import (
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/workspace"
 )
 
 // The test binary is the fetch's supervisor too, as the agent's binary is.
@@ -59,7 +60,7 @@ func TestACheckoutNamesB92sSummaries(t *testing.T) {
 
 	summarized, ok := errors.AsType[*execute.SummaryError](err)
 	require.True(t, ok, "%v", err)
-	require.Equal(t, "the tree cannot be written: more than 4 files and directories", summarized.Summary)
+	require.Equal(t, "the tree cannot be written: more than 2 files", summarized.Summary)
 }
 
 func TestACheckoutBeforeTheLeadersBoundsIsRefused(t *testing.T) {
@@ -71,6 +72,45 @@ func TestACheckoutBeforeTheLeadersBoundsIsRefused(t *testing.T) {
 	err = run(t.Context(), execute.Assignment{Run: uuid.New(), Project: fixture.project}, t.TempDir())
 
 	require.ErrorIs(t, err, checkout.ErrNoBounds)
+	summarized, ok := errors.AsType[*execute.SummaryError](err)
+	require.True(t, ok, "%v", err)
+	require.Equal(t, "the sandbox could not be prepared: the leader named no workspace bounds; upgrade the server before its agents", summarized.Summary)
+}
+
+// A workspace git does not take as the tree's (a name git's index refuses to hold on NTFS, which
+// the writer writes) is B92's mismatch, not the preparation's failure.
+func TestAWorkspaceThatDoesNotMatchItsTreeIsNamedSo(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t)
+	blob := gitInput(fixture.repository, "x\n", "hash-object", "-w", "--stdin")
+	tree := gitInput(fixture.repository, "100644 blob "+blob+"\tgit~1\n", "mktree")
+	commit := gitInput(fixture.repository, "", "commit-tree", tree, "-m", "test")
+	assignment := fixture.fetched(t, commit)
+
+	err := fixture.checkout(t, model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 20})(t.Context(), assignment, filepath.Join(t.TempDir(), "workspace"))
+
+	require.ErrorIs(t, err, workspace.ErrMismatch)
+	summarized, ok := errors.AsType[*execute.SummaryError](err)
+	require.True(t, ok, "%v", err)
+	require.Equal(t, "the workspace does not match the tree", summarized.Summary)
+}
+
+// Any other failure is summarized without a path of the host (the store's directory, the
+// workspace's), its cause kept for the wide event.
+func TestAFailedCheckoutNamesNoPathOfTheHost(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t)
+	commit := fixture.commit(map[string]string{"a.txt": "a\n"})
+	assignment := execute.Assignment{ // a commit no fetch brought into the agent's store
+		Run: uuid.New(), Project: fixture.project, Commit: commit, Tree: gitInput(fixture.repository, "", "rev-parse", commit+"^{tree}"),
+	}
+
+	err := fixture.checkout(t, model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 20})(t.Context(), assignment, filepath.Join(t.TempDir(), "workspace"))
+
+	summarized, ok := errors.AsType[*execute.SummaryError](err)
+	require.True(t, ok, "%v", err)
+	require.Equal(t, "the sandbox could not be prepared: the workspace could not be checked out", summarized.Summary)
+	require.Contains(t, err.Error(), fixture.store.GitDirectory(fixture.project), "the cause names the store")
 }
 
 type fixture struct {

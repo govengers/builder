@@ -321,7 +321,7 @@ func (f *frameServer) largestGap() (time.Duration, int) {
 }
 
 func welcome(conn *websocket.Conn) {
-	_ = conn.WriteJSON(protocol.Welcome{WorkspaceBounds: protocol.WorkspaceBounds{MaximumFiles: 10, MaximumBytes: 1 << 20}, Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
+	_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
 }
 
 func closeWith(code int) func(conn *websocket.Conn) {

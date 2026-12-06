@@ -81,7 +81,7 @@ func TestARunBeforeTheWorkspaceBoundsEndsErroredAtItsCheckout(t *testing.T) {
 		Type: protocol.TypeAssign, Run: uuid.New(), Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Command: []string{"true"}, Timeout: 60,
 	}, func(time.Time) {})
 	require.Equal(t, "errored", execution.Outcome.Verdict)
-	require.Equal(t, "the sandbox could not be prepared: check out the workspace: "+checkout.ErrNoBounds.Error(), execution.Outcome.Summary)
+	require.Equal(t, "the sandbox could not be prepared: the leader named no workspace bounds; upgrade the server before its agents", execution.Outcome.Summary)
 	release, err := execution.Release(t.Context())
 	require.NoError(t, err)
 	require.NotEmpty(t, release.Sandbox)

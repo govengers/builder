@@ -277,7 +277,9 @@ func frameOf(machine *runs.Machine, relay Relay) func(frameType string, data []b
 // come first, so no assignment of the welcome runs a checkout before them.
 func welcomedOf(machine *runs.Machine, relay Relay, bounds *checkout.Bounds) func(welcome protocol.Welcome) {
 	return func(welcome protocol.Welcome) {
-		bounds.Set(model.TreeBounds{MaximumFiles: welcome.WorkspaceBounds.MaximumFiles, MaximumBytes: welcome.WorkspaceBounds.MaximumBytes})
+		if named := welcome.WorkspaceBounds; named != nil { // an older leader names none (B82)
+			bounds.Set(model.TreeBounds{MaximumFiles: named.MaximumFiles, MaximumBytes: named.MaximumBytes})
+		}
 		machine.Welcomed(welcome)
 		if relay != nil {
 			relay.Welcomed(welcome)
