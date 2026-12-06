@@ -385,7 +385,7 @@ func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 		return func() bool { return true }
 	}
 	run := model.Run{ID: uuid.New(), Recipe: model.Recipe{Timeout: time.Hour, Units: &model.Units{Timeout: 10 * time.Minute}}}
-	assigned := time.Now()
+	assigned := time.Now().Add(-10 * time.Minute) // its bound counts from its assignment, not from the take
 	unit := model.Assignment{ID: uuid.New(), Run: run.ID, Kind: model.AssignmentKindUnit, Agent: agent.key, Fence: 1, AssignedAt: assigned}
 	build := model.Assignment{ID: uuid.New(), Run: run.ID, Kind: model.AssignmentKindBuild, Agent: agent.key, Fence: 1, AssignedAt: assigned}
 
@@ -394,8 +394,8 @@ func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 	dispatch.mutex.Unlock()
 
 	require.Len(t, delays, 2)
-	require.InDelta(t, (15*time.Minute + 10*time.Minute + 30*time.Second + 5*time.Minute).Seconds(), delays[0].Seconds(), 2)
-	require.InDelta(t, (15*time.Minute + time.Hour + 5*time.Minute).Seconds(), delays[1].Seconds(), 2)
+	require.InDelta(t, (15*time.Minute + 10*time.Minute + 30*time.Second + 5*time.Minute - 10*time.Minute).Seconds(), delays[0].Seconds(), 2)
+	require.InDelta(t, (15*time.Minute + time.Hour + 5*time.Minute - 10*time.Minute).Seconds(), delays[1].Seconds(), 2)
 	require.Equal(t, dispatched{agent: agent.key, fence: 1}, dispatch.running[unit.ID])
 	require.Equal(t, unit, dispatch.units[unit.ID])
 }

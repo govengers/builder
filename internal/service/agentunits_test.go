@@ -23,14 +23,16 @@ type decisions struct {
 	mutex   sync.Mutex
 	ended   []model.Assignment
 	results []json.RawMessage
-	refuse  error // the decision's answer while set: the end is rolled back
-	calls   int   // every decision asked for, refused or not
+	refuse  error           // the decision's answer while set: the end is rolled back
+	calls   int             // every decision asked for, refused or not
+	asked   json.RawMessage // the results of the last decision asked for
 }
 
 func (d *decisions) Decided(_ context.Context, ended model.Assignment, results json.RawMessage) error {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	d.calls++
+	d.asked = results
 	if d.refuse != nil {
 		return d.refuse
 	}
