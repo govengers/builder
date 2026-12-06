@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -209,10 +210,11 @@ type auditedField struct {
 
 // auditedRecipe is a recipe as the audit row stores it, named as the API names it.
 type auditedRecipe struct {
-	Name           string   `json:"name"`
-	Command        []string `json:"command"`
-	TimeoutSeconds int      `json:"timeoutSeconds"`
-	Kind           string   `json:"kind"`
+	Name           string          `json:"name"`
+	Command        []string        `json:"command"`
+	Units          json.RawMessage `json:"units,omitempty"`
+	TimeoutSeconds int             `json:"timeoutSeconds"`
+	Kind           string          `json:"kind"`
 }
 
 func toAuditedFields(changes []model.FieldChange) []auditedField {
@@ -230,7 +232,9 @@ func auditedValue(value any) any {
 	}
 	audited := make([]auditedRecipe, 0, len(recipes))
 	for _, recipe := range recipes {
-		audited = append(audited, auditedRecipe{Name: recipe.Name, Command: recipe.Command, TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: string(recipe.Kind)})
+		audited = append(audited, auditedRecipe{
+			Name: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe), TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: string(recipe.Kind),
+		})
 	}
 	return audited
 }
@@ -261,8 +265,9 @@ func insertRecipes(ctx context.Context, queries *sqlc.Queries, projectID uuid.UU
 	for position, recipe := range recipes {
 		rows = append(rows, sqlc.InsertRecipesParams{
 			ProjectID: projectID, Name: recipe.Name, Position: int32(position),
-			Command: recipe.Command, TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
-			Kind: string(recipe.Kind),
+			Command: recipe.Command, Units: unitsColumn(recipe),
+			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
+			Kind:           string(recipe.Kind),
 		})
 	}
 	_, err := queries.InsertRecipes(ctx, rows)
@@ -304,7 +309,7 @@ func recipesOf(ctx context.Context, queries *sqlc.Queries, projectIDs []uuid.UUI
 	recipesByProject := make(map[uuid.UUID][]model.Recipe, len(projectIDs))
 	for _, row := range rows {
 		recipesByProject[row.ProjectID] = append(recipesByProject[row.ProjectID], model.Recipe{
-			Name: row.Name, Command: row.Command, Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
+			Name: row.Name, Command: row.Command, Units: unitsOf(row.Units), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		})
 	}
 	return recipesByProject, nil
@@ -380,4 +385,27 @@ func (r *ProjectRepository) OriginGeneration(ctx context.Context, project uuid.U
 		return 0, fmt.Errorf("origin generation of %s: %w", project, mapError(err))
 	}
 	return generation, nil
+}
+
+// unitsColumn is a recipe's units declaration as its column stores it: the canonical JSON
+// (B119, B130), nil for a command recipe.
+func unitsColumn(recipe model.Recipe) []byte {
+	if recipe.Units == nil {
+		return nil
+	}
+	return []byte(recipe.Units.Canonical())
+}
+
+// unitsOf reads a stored units declaration, nil for none. The column only ever holds what
+// unitsColumn wrote; one that does not decode reads as an empty declaration, which every check of
+// a units recipe refuses, rather than as a command recipe.
+func unitsOf(column []byte) *model.Units {
+	if column == nil {
+		return nil
+	}
+	units, err := model.ParseUnits(column)
+	if err != nil {
+		return &model.Units{}
+	}
+	return units
 }

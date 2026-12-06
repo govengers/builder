@@ -38,21 +38,23 @@ func TestMain(m *testing.M) {
 // in that run).
 const liveness = 2 * time.Minute
 
-// events keeps the wide events of an agent by name.
+// events keeps the wide events of an agent by name. An emit never blocks: added is closed and
+// replaced at each one, however many come (a readiness polled for minutes emits one per poll).
 type events struct {
 	mutex  sync.Mutex
 	fields []map[string]any
 	added  chan struct{}
 }
 
-func newEvents() *events { return &events{added: make(chan struct{}, 64)} }
+func newEvents() *events { return &events{added: make(chan struct{})} }
 
 func (e *events) emitter() wideevent.Emitter {
 	return wideevent.EmitterFunc(func(event *wideevent.Event) {
 		e.mutex.Lock()
+		defer e.mutex.Unlock()
 		e.fields = append(e.fields, event.FieldsMap())
-		e.mutex.Unlock()
-		e.added <- struct{}{}
+		close(e.added)
+		e.added = make(chan struct{})
 	})
 }
 
@@ -68,9 +70,10 @@ func (e *events) await(t *testing.T, name string) map[string]any {
 				return fields
 			}
 		}
+		added := e.added
 		e.mutex.Unlock()
 		select {
-		case <-e.added:
+		case <-added:
 		case <-deadline:
 			require.FailNow(t, "no event "+name)
 		}

@@ -31,7 +31,7 @@ func Options(root string) *generate.Options {
 		GoClient:    generate.GoClientOptions{Directory: filepath.Join(root, "pkg", "apiclient"), ImportPath: modulePath + "/pkg/apiclient", Package: "apiclient"},
 		CommandLine: generate.CommandLineOptions{Directory: filepath.Join(root, "pkg", "command"), Package: "command", Name: "builder", EnvironmentPrefix: "BUILDER"},
 		Enums: []generate.Enum{
-			generate.EnumOf(api.Roles()...), generate.EnumOf(api.RecipeKinds()...),
+			generate.EnumOf(api.Roles()...), generate.EnumOf(api.RecipeKinds()...), generate.EnumOf(api.UnitKinds()...), generate.EnumOf(api.UnitFlags()...),
 			generate.EnumOf(api.RunStates()...), generate.EnumOf(api.Verdicts()...), generate.EnumOf(api.Stages()...),
 		},
 	}

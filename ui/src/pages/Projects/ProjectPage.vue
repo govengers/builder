@@ -15,6 +15,7 @@ import PageHeader from '@/ui/PageHeader/PageHeader.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
 import { formatDateTime } from '@/datetime'
 import ProjectForm from './ProjectForm.vue'
+import { unitsSummary } from './draft'
 
 const props = defineProps<{ name: string }>()
 const read = useLive(live['projects.item'], () => ({ name: props.name }))
@@ -59,7 +60,7 @@ const editing = ref(false)
           <thead><tr><th>Name</th><th>Kind</th><th>Command</th><th>Timeout</th></tr></thead>
           <tbody>
             <tr v-for="recipe in project.recipes ?? []" :key="recipe.name">
-              <td>{{ recipe.name }}</td><td>{{ recipe.kind }}</td><td class="mono">{{ (recipe.command ?? []).join(' ') }}</td><td class="num">{{ recipe.timeoutSeconds }} s</td>
+              <td>{{ recipe.name }}</td><td>{{ recipe.kind }}</td><td class="mono">{{ recipe.units ? `units: ${unitsSummary(recipe.units)}` : (recipe.command ?? []).join(' ') }}</td><td class="num">{{ recipe.timeoutSeconds }} s</td>
             </tr>
           </tbody>
         </table>

@@ -190,6 +190,87 @@ func TestAPassPrunesTheFilesAndTheRefOfARunPastTheRetentionOnly(t *testing.T) {
 	require.InDelta(t, 1, removed(t, application, model.RemovedLog), 0)
 }
 
+// A packed-refs.lock a killed git left would fail every deletion of a ref: a pass removes it
+// under the repository's refs lock before it deletes the refs, and says so on its event (B75).
+func TestAPassRemovesAStalePackedRefsLockBeforeItDeletesRefs(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	old, _ := pushedRun(t, application, "package old\n")
+	endedAgo(t, application, old, 31*24*time.Hour)
+	lock := filepath.Join(application.Execution.Remote.Path(projectID), "packed-refs.lock")
+	require.NoError(t, os.WriteFile(lock, nil, 0o600))
+
+	fields := pass(t, application)
+
+	require.NoFileExists(t, lock)
+	require.False(t, refExists(t, application, projectID, "refs/accepted/"+old.String()), "the deletion passed")
+	housekeeping := fields["housekeeping"].(map[string]any)
+	require.Equal(t, "completed", housekeeping["result"])
+	locks := housekeeping["stale_ref_locks"].([]map[string]any)
+	require.Len(t, locks, 1)
+	require.Equal(t, projectID.String(), locks[0]["repository"])
+	require.Equal(t, 1, locks[0]["files"])
+	require.Contains(t, locks[0], "oldest_seconds")
+}
+
+// staleLocks is a StaleLockRemote whose repositories answer as the test says.
+type staleLocks struct {
+	projects []uuid.UUID
+	listing  error
+	answers  map[uuid.UUID]error
+}
+
+func (s staleLocks) Projects() ([]uuid.UUID, error) { return s.projects, s.listing }
+
+func (s staleLocks) RemoveStaleRefLocks(_ context.Context, project uuid.UUID, within time.Duration) (git.StaleRefLocks, error) {
+	if within != 0 {
+		return git.StaleRefLocks{}, errors.New("the start never waits for a refs lock")
+	}
+	if err := s.answers[project]; err != nil {
+		return git.StaleRefLocks{}, err
+	}
+	return git.StaleRefLocks{Files: 2, Oldest: time.Minute}, nil
+}
+
+// The start removes the stale locks it may and goes on past a repository whose refs lock a live
+// git holds (named, degraded) and one whose lock cannot be removed; only a listing that fails
+// fails it (B75).
+func TestTheStartsRemovalOfStaleRefLocksSkipsABusyRepository(t *testing.T) {
+	t.Parallel()
+	removed, busy, broken := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+	var events []map[string]any
+	emitter := wideevent.EmitterFunc(func(event *wideevent.Event) { events = append(events, event.FieldsMap()) })
+	remote := staleLocks{projects: []uuid.UUID{broken, busy, removed}, answers: map[uuid.UUID]error{
+		busy: fmt.Errorf("%w: %s", git.ErrRefsBusy, busy), broken: errors.New("permission denied"),
+	}}
+	require.NoError(t, service.RemoveStaleRefLocks(t.Context(), remote, emitter))
+	require.Len(t, events, 1)
+	fields := events[0]
+	require.Equal(t, true, fields["degraded"])
+	gitFields := fields["git"].(map[string]any)
+	require.Equal(t, []string{busy.String()}, gitFields["ref_locks_busy"])
+	locks := gitFields["stale_ref_locks"].([]map[string]any)
+	require.Len(t, locks, 1)
+	require.Equal(t, removed.String(), locks[0]["repository"])
+	require.Equal(t, 2, locks[0]["files"])
+	require.Contains(t, fmt.Sprint(gitFields["ref_lock_error"]), "permission denied")
+
+	events = nil
+	require.Error(t, service.RemoveStaleRefLocks(t.Context(), staleLocks{listing: errors.New("no data directory")}, emitter), "a listing that fails fails the start")
+	require.Equal(t, "failure", events[0]["outcome"])
+
+	for name, answer := range map[string]error{"busy only": fmt.Errorf("%w: %s", git.ErrRefsBusy, busy), "a failure only": errors.New("permission denied")} {
+		events = nil
+		alone := staleLocks{projects: []uuid.UUID{busy}, answers: map[uuid.UUID]error{busy: answer}}
+		require.NoError(t, service.RemoveStaleRefLocks(t.Context(), alone, emitter))
+		require.Equal(t, true, events[0]["degraded"], name)
+	}
+	events = nil
+	require.NoError(t, service.RemoveStaleRefLocks(t.Context(), staleLocks{projects: []uuid.UUID{removed}}, emitter))
+	require.NotContains(t, events[0], "degraded", "a removal alone is no degradation")
+}
+
 func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}
@@ -629,10 +710,15 @@ func TestAnAcceptThatHealsQueuesTheRunWithinSeconds(t *testing.T) {
 	require.False(t, refExists(t, application, projectID, requested.RefName), "the push left the advertisement")
 }
 
+// The accept is what never heals here, not the count: the tree is counted at once (scriptedTrees),
+// so a loaded host's walk never runs past the second's window and ends the run errored ("the tree
+// could not be counted in time") before the deadline's takeover.
 func TestAnAcceptThatNeverHealsCancelsTheRunAtItsDeadline(t *testing.T) {
 	t.Parallel()
 	timer := newClock(t)
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second})
+	application := testapplication.NewWithExecution(t, postgres, scripted(&scriptedTrees{instant: true}, testapplication.ExecutionOptions{
+		AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second, KeepReserve: 100 * time.Millisecond, // the count keeps its 0.9 s
+	}))
 	projectID, seed := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)

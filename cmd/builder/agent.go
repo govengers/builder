@@ -9,19 +9,24 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/govengers/config/v2"
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/agent/relay"
+	"github.com/govengers/builder/internal/agent/socket"
 	"github.com/govengers/builder/internal/probe"
 	"github.com/govengers/builder/internal/runlog"
 )
@@ -114,16 +119,23 @@ func serveAgent() error {
 	registry := telemetry.NewRegistry()
 	agentDirectory := filepath.Join(values.dataDirectory, "agent")
 	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory}) // <data>/agent/runs/<run>/log (B89)
+	logged := &runLogs{logs: logs}
 	if err != nil {
 		return err
 	}
 	limits := protocol.Limits{
 		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	}
+	objects, err := objectStore(agentDirectory, values.dataDirectory, registry)
+	if err != nil {
+		return err
+	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
-		Executions: executionsOf(values, limits, logs, noWorkspaceCheckoutYet, emitter), Store: agent.NewFileStore(agentDirectory, emitter),
+		Executions: executionsOf(values, limits, logged, noWorkspaceCheckoutYet, observers{emitter: emitter, registerer: registry, objects: objects}),
+		Store:      agent.NewFileStore(agentDirectory, emitter),
+		Relay:      relayOf(logged, registry, emitter),
 	})
 	if err != nil {
 		return err
@@ -145,10 +157,13 @@ func serveAgent() error {
 
 // executionsOf builds the agent's executions once it holds its directory and knows its instance:
 // its runner installed (B87), W8f's executor on the runtime's client with the host's cgroups
-// (B88) and checkout's workspaces, each sandbox under limits.
+// (B88) and checkout's workspaces, each sandbox under limits, each run's objects fetched first,
+// their pins removed in the background (B92).
 func executionsOf(
-	values *agentSettings, limits protocol.Limits, logs *runlog.Logs, checkout execute.Checkout, emitter wideevent.Emitter,
+	values *agentSettings, limits protocol.Limits, logged *runLogs, checkout execute.Checkout, observed observers,
 ) func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
+	unpins := agent.NewUnpinner(observed.objects, observed.emitter)
+	checkout = agent.UnpinningCheckout(unpins, checkout) // the checkout's unpin, in the background (B92)
 	return func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
 		runner, err := agent.InstallRunner(filepath.Join(values.dataDirectory, "agent"), version)
 		if err != nil {
@@ -156,12 +171,69 @@ func executionsOf(
 		}
 		executor, err := execute.New(execute.Options{
 			DataDirectory: values.dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: runtime,
-			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logs, Checkout: checkout, Shutdown: shutdown, Emitter: emitter,
+			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logged.logs, Logged: logged, Checkout: checkout, Shutdown: shutdown, Emitter: observed.emitter,
+			Registerer: observed.registerer, Namespace: "builder",
 		})
 		if err != nil {
 			return nil, err
 		}
-		return agent.ExecutionsOf(executor, runtime, limits, values.agentImage), nil
+		return agent.ExecutionsOf(agent.ExecutionsOptions{
+			Executor: executor, Runtime: runtime, Objects: observed.objects, Unpins: unpins, Limits: limits, ProbeImage: values.agentImage,
+		}), nil
+	}
+}
+
+// objectStore is the agent's store of the runs' objects (B80, B92), its git processes in an empty
+// home of their own below the agent's directory.
+func objectStore(agentDirectory, dataDirectory string, registry prometheus.Registerer) (*hostshare.Store, error) {
+	home := filepath.Join(agentDirectory, "home")
+	if err := os.MkdirAll(home, 0o750); err != nil {
+		return nil, fmt.Errorf("create the git processes' home: %w", err)
+	}
+	return hostshare.New(&hostshare.Options{DataDirectory: dataDirectory, Home: home, Registerer: registry, Namespace: "builder"})
+}
+
+// observers are where the agent's parts say what they do, its wide events and its metrics, and
+// the agent's object store its executions fetch into (B92).
+type observers struct {
+	emitter    wideevent.Emitter
+	registerer prometheus.Registerer
+	objects    hostshare.Objects
+}
+
+// runLogs are the runs' logs the executor writes and the relay copies (B89): one runlog.Logs, since a
+// copy wakes only through the Logs its writer writes through, and the executor's word of each pair's
+// log, handed to the relay once the host built it on its socket, before any execution starts.
+type runLogs struct {
+	logs  *runlog.Logs
+	relay atomic.Pointer[relay.Relay]
+}
+
+func (r *runLogs) Opened(run uuid.UUID, fence int64) {
+	if built := r.relay.Load(); built != nil {
+		built.Opened(run, fence)
+	}
+}
+
+func (r *runLogs) Ended(run uuid.UUID, fence int64, size int64) {
+	if built := r.relay.Load(); built != nil {
+		built.Ended(run, fence, size)
+	}
+}
+
+// relayOf builds the log relay (B89) on the agent's socket, over the executor's logs: a follower
+// wakes only through the Logs its writer writes through. A relay that cannot be built (its metric
+// refused) leaves the agent without one, said on a wide event: the leader then waits out B89's
+// bound for every log.
+func relayOf(logged *runLogs, registerer prometheus.Registerer, emitter wideevent.Emitter) func(sender *socket.Socket) agent.Relay {
+	return func(sender *socket.Socket) agent.Relay {
+		built, err := relay.New(relay.Options{Logs: logged.logs, Sender: sender, Emitter: emitter, Registerer: registerer, Namespace: "builder"})
+		if err != nil {
+			wideevent.Begin(emitter, "agent.relay").Failure(err).Emit()
+			return nil
+		}
+		logged.relay.Store(built)
+		return built
 	}
 }
 
