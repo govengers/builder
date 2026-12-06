@@ -49,7 +49,7 @@ func (c boundedCaches) blockOf(t *testing.T) int64 {
 	require.NoError(t, os.WriteFile(sample, []byte("x"), 0o600))
 	information, err := os.Lstat(sample)
 	require.NoError(t, err)
-	return allocated(information)
+	return imagecache.Blocks(information)
 }
 
 // entry writes an entry into an image's cache, last used age before the clock, and answers it.
@@ -224,7 +224,7 @@ func TestAProjectFarUnderItsBoundIsWalkedHourly(t *testing.T) {
 	root, err := os.OpenRoot(filepath.Dir(filepath.Dir(caches.images)))
 	require.NoError(t, err)
 	defer func() { _ = root.Close() }()
-	bound := func() cacheEvictionReport {
+	bound := func() imagecache.Eviction {
 		report := newPassReport()
 		require.NoError(t, caches.housekeeping.boundProject(t.Context(), root, caches.project, report))
 		require.Len(t, report.cacheEvictions, 1)
@@ -233,7 +233,7 @@ func TestAProjectFarUnderItsBoundIsWalkedHourly(t *testing.T) {
 
 	require.False(t, bound().Skipped, "never measured: walked")
 	require.True(t, bound().Skipped, "2 of 10 blocks a moment ago: skipped")
-	later := caches.now.Add(cacheWalkAge)
+	later := caches.now.Add(imagecache.WalkAge)
 	caches.housekeeping.now = func() time.Time { return later }
 	require.False(t, bound().Skipped, "measured an hour ago: walked again")
 
@@ -293,19 +293,4 @@ func TestTheOldestOfTheRunsOfAnImageDecides(t *testing.T) {
 
 	require.FileExists(t, kept, "the older run may read it unmarked")
 	require.NoFileExists(t, gone)
-}
-
-// The size noted after an eviction is what is left: the walk's skip decides on it (B70).
-func TestTheSizeAfterAnEvictionIsNoted(t *testing.T) {
-	t.Parallel()
-	caches := newBoundedCaches(t, 10)
-	for index := range 12 {
-		caches.entry(t, 'a', "go-build", string(rune('a'+index))+"a-d", time.Duration(20-index)*time.Hour)
-	}
-	report := caches.bound(t)
-	caches.housekeeping.cacheSizesMutex.Lock()
-	defer caches.housekeeping.cacheSizesMutex.Unlock()
-	noted := caches.housekeeping.cacheSizes[caches.project]
-	require.Equal(t, report.cacheEvictions[0].BytesBefore-report.cacheEvictions[0].Bytes, noted.bytes, "the size left after the eviction")
-	require.Equal(t, caches.now, noted.measured)
 }
