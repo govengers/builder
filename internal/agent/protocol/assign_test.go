@@ -55,8 +55,8 @@ func TestAnAssignCarriesItsKindsPayload(t *testing.T) {
 		"unit without its run":    {func(assign *protocol.Assign) { asUnit(assign); assign.Run = uuid.Nil }, false},
 		"build":                   {asBuild, true},
 		"unit":                    {asUnit, true},
-		"no kind":                 {func(assign *protocol.Assign) { assign.Kind = "" }, false},
-		"another kind":            {func(assign *protocol.Assign) { assign.Kind = "fixture" }, false},
+		"no kind":                 {func(assign *protocol.Assign) { assign.Kind, assign.Run = "", uuid.New() }, false}, // a run, so only the kind is missing
+		"another kind":            {func(assign *protocol.Assign) { assign.Kind, assign.Run = "shell", uuid.New() }, false},
 		"command with a build":    {func(assign *protocol.Assign) { assign.Build = buildPayload() }, false},
 		"command with a unit":     {func(assign *protocol.Assign) { assign.Unit = unitPayload() }, false},
 		"build without its build": {func(assign *protocol.Assign) { asBuild(assign); assign.Build = nil }, false},
@@ -123,4 +123,35 @@ func TestAPayloadsEnvironmentIsTheKeyedOne(t *testing.T) {
 	require.Contains(t, string(data), `"environment":["GOENV=off","GOTOOLCHAIN=local","GOFLAGS=","GOWORK=off","GOEXPERIMENT=","GOARCH=amd64","GOAMD64=v1"]`)
 	tampered := strings.Replace(string(data), `"GOARCH=amd64","GOAMD64=v1"`, `"GOAMD64=v1","GOARCH=amd64"`, 1)
 	require.ErrorIs(t, protocol.Decode([]byte(tampered), &protocol.Assign{}), protocol.ErrMalformed)
+}
+
+// A welcome's assignments are held to every rule of a live assign: a redelivery after a reconnect
+// or a leader's restart carries the kind and the payload as an assign does (B83, B130).
+func TestAWelcomesAssignmentsAreHeldToTheAssignsRules(t *testing.T) {
+	t.Parallel()
+	welcome := func(assign protocol.Assign) []byte {
+		data, err := json.Marshal(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{assign}, PoolTargets: []json.RawMessage{}})
+		require.NoError(t, err)
+		return data
+	}
+	require.NoError(t, protocol.Decode(welcome(assignOf(func(*protocol.Assign) {})), &protocol.Welcome{}), "a command")
+	asUnit := func(shape func(*protocol.UnitAssignment)) func(*protocol.Assign) {
+		return func(assign *protocol.Assign) {
+			assign.Kind, assign.Run, assign.Command, assign.Unit = protocol.KindUnit, uuid.New(), nil, unitPayload()
+			shape(assign.Unit)
+		}
+	}
+	require.NoError(t, protocol.Decode(welcome(assignOf(asUnit(func(*protocol.UnitAssignment) {}))), &protocol.Welcome{}), "a unit")
+	for name, shape := range map[string]func(*protocol.Assign){
+		"no kind":            func(assign *protocol.Assign) { assign.Kind, assign.Run = "", uuid.New() },
+		"kind shell":         func(assign *protocol.Assign) { assign.Kind, assign.Run = "shell", uuid.New() },
+		"a unit's ../../etc": asUnit(func(unit *protocol.UnitAssignment) { unit.Directory = "../../etc" }),
+		"a unit's -exec":     asUnit(func(unit *protocol.UnitAssignment) { unit.Flags = []string{"-exec=/bin/sh"} }),
+		"a build without its plan's candidates": func(assign *protocol.Assign) {
+			assign.Kind, assign.Run, assign.Command, assign.Build = protocol.KindBuild, uuid.New(), nil, buildPayload()
+			assign.Build.Plan.Candidates = nil
+		},
+	} {
+		require.ErrorIs(t, protocol.Decode(welcome(assignOf(shape)), &protocol.Welcome{}), protocol.ErrMalformed, name)
+	}
 }

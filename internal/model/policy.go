@@ -102,9 +102,9 @@ func (e *GoEnvironment) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// GoArchitectures are the architectures Go builds for (go tool dist list's), the values a unit
-// run's GOARCH may take.
-var GoArchitectures = []string{"386", "amd64", "arm", "arm64", "loong64", "mips", "mips64", "mips64le", "mipsle", "ppc64", "ppc64le", "riscv64", "s390x", "wasm"}
+// GoArchitectures are the architectures an agent's hello may name (B130, protocol.CheckArchitecture),
+// the values a unit run's GOARCH may take: one run has its build's agent's.
+var GoArchitectures = []string{"amd64", "arm64"}
 
 // The levels Go reads (B130): GOAMD64 v1 to v4; GOARM64 v8.0 to v9.5 with lse and crypto.
 var (
@@ -119,7 +119,7 @@ func (e GoEnvironment) check() error {
 	case e.GoArch == "" && (e.GoAMD64 != "" || e.GoARM64 != ""):
 		return errors.New("a Go environment's level needs its GOARCH")
 	case e.GoArch != "" && !slices.Contains(GoArchitectures, e.GoArch):
-		return fmt.Errorf("a Go environment's GOARCH %q is none Go knows", e.GoArch)
+		return fmt.Errorf("a Go environment's GOARCH %q is none an agent names", e.GoArch)
 	case e.GoAMD64 != "" && (e.GoArch != "amd64" || !GoAMD64Level.MatchString(e.GoAMD64)):
 		return fmt.Errorf("a Go environment's GOAMD64 %q is v1 to v4 of amd64", e.GoAMD64)
 	case e.GoARM64 != "" && (e.GoArch != "arm64" || !GoARM64Level.MatchString(e.GoARM64)):
