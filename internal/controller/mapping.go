@@ -90,7 +90,10 @@ func toAgentItem(agent model.Agent) api.AgentItem {
 }
 
 func toKeyItem(key model.APIKey) api.KeyItem {
-	return api.KeyItem{ID: key.ID, Name: key.Name, Role: api.Role(key.Role), CreatedBy: key.CreatedBy, CreatedAt: key.CreatedAt, RevokedAt: key.RevokedAt}
+	return api.KeyItem{
+		ID: key.ID, Name: key.Name, Role: api.Role(key.Role), CreatedBy: key.CreatedBy, CreatedAt: key.CreatedAt, RevokedAt: key.RevokedAt,
+		CacheWriter: key.CacheWriter,
+	}
 }
 
 func toRunStages(stages model.Stages) api.RunStages {

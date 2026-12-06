@@ -125,6 +125,7 @@ func Command() *cli.Command {
 			callCommand("forget-agent", "POST /api/v1/agents/{id}/forget, answering 200", "POST", "/agents/{id}/forget", false, forgetAgentParameters()),
 			callCommand("create-key", "POST /api/v1/keys, answering 201", "POST", "/keys", true, nil),
 			callCommand("revoke-key", "DELETE /api/v1/keys/{id}, answering 200", "DELETE", "/keys/{id}", false, revokeKeyParameters()),
+			callCommand("set-key-cache-writer", "POST /api/v1/keys/{id}/cache-writer, answering 200", "POST", "/keys/{id}/cache-writer", true, setKeyCacheWriterParameters()),
 			batchCommand(),
 			filtersCommand([]string{"projects", "runs", "agentRuns"}),
 			{Name: "subscribe", Usage: "streams a live read as NDJSON, one push per line, until interrupted", Commands: []*cli.Command{
@@ -735,6 +736,12 @@ func forgetAgentParameters() []parameter {
 }
 
 func revokeKeyParameters() []parameter {
+	return []parameter{
+		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
+	}
+}
+
+func setKeyCacheWriterParameters() []parameter {
 	return []parameter{
 		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
 	}

@@ -206,6 +206,7 @@ func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, gener
 	if !done {
 		return
 	}
+	frame.Promote = d.promotes(ctx, *run, key, finished.Fence)
 	d.mutex.Lock()
 	agent, found := d.agents[key]
 	d.mutex.Unlock()

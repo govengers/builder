@@ -72,7 +72,10 @@ async function revoke(): Promise<void> {
         <tbody>
           <tr v-for="key in keys.items.value" :key="key.id" :data-key="key.name" :data-revoked="key.revokedAt !== null || undefined">
             <td>{{ key.name }} <Badge v-if="own(key)" size="sm">this session</Badge></td>
-            <td><Badge size="sm" :data-role="key.role">{{ key.role }}</Badge></td>
+            <td>
+              <Badge size="sm" :data-role="key.role">{{ key.role }}</Badge>
+              <Badge v-if="key.cacheWriter" size="sm" data-cache-writer title="Its green runs write the overlay caches (B94)">cache writer</Badge>
+            </td>
             <td class="num">{{ formatDateTime(key.createdAt) }}</td>
             <td class="num">{{ key.revokedAt === null ? '-' : formatDateTime(key.revokedAt) }}</td>
             <td class="actions">

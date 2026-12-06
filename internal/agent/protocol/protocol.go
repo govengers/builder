@@ -698,11 +698,17 @@ type Settled struct {
 	Assignment uuid.UUID `json:"assignment"`
 	Fence      int64     `json:"fence"`
 	State      string    `json:"state"`
+	// Promote lets the agent build the project's next overlay generation from the pair's upper
+	// layers (B94, B95): the run finished green and its requesting key holds cacheWriter.
+	Promote bool `json:"promote"`
 }
 
 func (s *Settled) validate() error {
 	if s.Type != TypeSettled || s.Assignment == uuid.Nil {
 		return errors.New("settled: an assignment")
+	}
+	if s.Promote && s.State != "" && s.State != "finished" { // only a run that finished green is promoted (B94)
+		return errors.New("settled: promote with a state other than finished")
 	}
 	return nil
 }
