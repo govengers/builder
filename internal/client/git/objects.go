@@ -61,11 +61,12 @@ func (t *objectTree) Entries(ctx context.Context, visit func(units.Entry) error)
 		done <- errors.Join(err, gitOutput.Close())
 	}()
 	readErr := readListing(bufio.NewReaderSize(answered, listingRecord), visit)
+	cancelled := ctx.Err() != nil // read before the stop, as the object reader's close does
 	if readErr != nil {
 		stop() // git is killed; its end is waited for below
 	}
 	err = <-done
-	if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+	if errors.Is(err, context.Canceled) && !cancelled {
 		err = nil // killed by the stop above after a failed read, the error; a caller's cancel is the caller's
 	}
 	return errors.Join(readErr, err, answered.Close())

@@ -735,18 +735,22 @@ func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
 // A read of the repository's objects whose caller cancels it while git answers ends with
 // context.Canceled beside the read that then fails on the killed git's pipe, wherever the cancel
 // cuts the answer: in an object's header, in a tree's entries, in a blob's content, in the
-// listing of a tree. The readers drop only their own kill of git, never a caller's cancel.
+// listing of a tree. The readers drop only their own kill of git, never a caller's cancel, and a
+// listing that fails on its own while its caller waits does not end as a cancel.
 func TestACancelledReadEndsWithTheCancel(t *testing.T) {
 	t.Parallel()
 	scratch := t.TempDir()
 	answered, asked, never := filepath.Join(scratch, "answered"), filepath.Join(scratch, "asked"), filepath.Join(scratch, "never")
-	program := filepath.Join(scratch, "git")
+	malformed, program := filepath.Join(scratch, "malformed"), filepath.Join(scratch, "git")
 	require.NoError(t, syscall.Mkfifo(never, 0o600))
 	// a cat-file or ls-tree that passes the first bytes of git's answer as the file answered says,
 	// each at once (head may hold them in its buffer), notes that, and then opens a pipe nobody
 	// writes: only the kill of its group ends it, or the cleanup's open of the pipe's other end;
-	// every other call is git's own
-	script := "#!/bin/sh\ncase \" $* \" in\n*\" cat-file \"*|*\" ls-tree \"*)\n" +
+	// every other call is git's own; with the file malformed, an ls-tree answers a record over the
+	// bound and waits the same way
+	script := "#!/bin/sh\ncase \" $* \" in\n*\" ls-tree \"*)\n" +
+		"    [ -e " + malformed + " ] && { head -c 9000 /dev/zero | tr '\\0' x; read -r _ < " + never + "; exit; }\n    ;;\nesac\n" +
+		"case \" $* \" in\n*\" cat-file \"*|*\" ls-tree \"*)\n" +
 		"    git \"$@\" | { dd bs=1 count=\"$(cat " + answered + ")\" 2>/dev/null; : > " + asked + "; read -r _ < " + never + "; }\n    exit\n    ;;\nesac\nexec git \"$@\"\n"
 	writeExecutable(t, program, script)
 	t.Cleanup(func() { // a reader the kill missed (a failed check) ends with the test
@@ -820,5 +824,20 @@ func TestACancelledReadEndsWithTheCancel(t *testing.T) {
 		case <-time.After(time.Minute):
 			require.FailNow(t, "the read did not end", read.name)
 		}
+	}
+
+	// a record over the bound while the caller still waits: the listing's own kill of git after
+	// the failed read is no cancel of the caller's
+	require.NoError(t, os.WriteFile(malformed, nil, 0o600))
+	ended := make(chan error, 1)
+	go func() {
+		ended <- repositories.Tree(project, wide).Entries(t.Context(), func(units.Entry) error { return nil })
+	}()
+	select {
+	case err := <-ended:
+		require.ErrorContains(t, err, "a record over")
+		require.NotErrorIs(t, err, context.Canceled, "the listing's own kill")
+	case <-time.After(time.Minute):
+		require.FailNow(t, "the malformed listing did not end")
 	}
 }

@@ -683,11 +683,13 @@ func (r *Repositories) openObjects(ctx context.Context, project uuid.UUID) (*obj
 // close ends the cat-file: its input closes (it ends by itself once it answered), it is killed
 // if it does not, and the reader's own ends close, so nothing stays blocked on them.
 func (o *objectReader) close() error {
+	// read before the stop: a caller's cancel after it ends nothing the close did not end already
+	cancelled := o.ctx.Err() != nil
 	failures := []error{o.requests.Close()}
 	o.stop()
 	failures = append(failures, o.answered.Close())
 	err := <-o.done
-	if errors.Is(err, context.Canceled) && o.ctx.Err() == nil {
+	if errors.Is(err, context.Canceled) && !cancelled {
 		err = nil // killed by close itself, its work done; a caller's cancel is the caller's error
 	}
 	return errors.Join(append(failures, err)...)
