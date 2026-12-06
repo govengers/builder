@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -126,12 +127,33 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 
 // writableCaches makes the agent's cache directories writable by the sandbox's uid 1000 whatever
 // user runs the suite, as the agent's own uid 1000 does in production.
+// The directories a sandbox made below them are its own already.
 func writableCaches(caches string) error {
 	return filepath.WalkDir(caches, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || !entry.IsDir() {
 			return err
 		}
+		information, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if owner, ok := information.Sys().(*syscall.Stat_t); ok && int(owner.Uid) != os.Getuid() {
+			return filepath.SkipDir // the sandbox's own
+		}
 		return os.Chmod(path, 0o777) //nolint:gosec // G302: the sandbox's user writes it, whatever user runs the suite
+	})
+}
+
+// removableBySuite gives what the sandbox's user 1000 wrote below directory back to everyone at
+// the test's end, so the suite's own user can remove it whatever user that is.
+func removableBySuite(t *testing.T, directory string) {
+	t.Helper()
+	t.Cleanup(func() {
+		command := exec.CommandContext(context.Background(), "docker", "run", "--rm", "--user", "1000:1000", "--network", "none", //nolint:gosec // G204: the test's own directory
+			"--volume", directory+":/directory", image, "chmod", "-R", "a+rwX", "/directory")
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Logf("give %s back: %v: %s", directory, err, output)
+		}
 	})
 }
 

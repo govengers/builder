@@ -42,6 +42,7 @@ func TestAUnitRunOnTheRuntime(t *testing.T) {
 	t.Parallel()
 	side := newAgentSide(t, false)
 	side.tree = unitsModule
+	removableBySuite(t, filepath.Join(side.data, "cache")) // the go caches the sandboxes filled
 	dockerCommand(t, "pull", "--quiet", goImage)
 	architecture := protocol.Architecture{GoArch: runtime.GOARCH}
 	environment := model.GoEnvironment{GoArch: runtime.GOARCH}
