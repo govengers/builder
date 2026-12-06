@@ -59,11 +59,15 @@ type Echo struct {
 	Nonce uint64 `json:"nonce"`
 }
 
-// Job is the only job-specific data a sandbox receives (B87, B90): the command and the variables
-// added to the container's fixed environment for it alone.
+// Job is the only job-specific data a sandbox receives (B87, B90): the command, the variables
+// added to the container's fixed environment for it alone (a unit run's frozen Go environment,
+// B120, comes only here) and, from version 2, the directory it runs in: a clean path relative to
+// /workspace, empty for /workspace itself (B130). The runner checks the directory before execve
+// and answers `failed` for one it refuses.
 type Job struct {
 	Command     []string `json:"command"`
 	Environment []string `json:"environment"`
+	Directory   string   `json:"directory"`
 }
 
 // Stop asks for SIGTERM to the command's process group and SIGKILL after GraceSeconds.
@@ -142,6 +146,9 @@ func (j Job) validate() error {
 		if strings.ContainsRune(argument, 0) {
 			return errors.New("job's command holds a NUL byte")
 		}
+	}
+	if strings.ContainsRune(j.Directory, 0) {
+		return errors.New("job's directory holds a NUL byte")
 	}
 	for _, variable := range j.Environment {
 		name, _, found := strings.Cut(variable, "=")

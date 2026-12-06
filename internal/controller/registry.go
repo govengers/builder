@@ -97,16 +97,7 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 	if err != nil {
 		return nil, err
 	}
-	return registry, registry.Add(
-		declarations.projectResource(),
-		livewire.NewMutation("createProject", http.MethodPost, "/projects", &livewire.MutationOptions[livewire.NoParameters, api.CreateProjectRequest, api.ProjectItem]{
-			Description: "Creates a project with its recipes; the name is a slug that never changes, its name in the git URL /git/<name>.git and in the API. An https origin needs its defaultBranch (design B110).",
-			Check:       isAdmin, Status: http.StatusCreated, Handle: declarations.createProject,
-		}),
-		livewire.NewMutation("updateProject", http.MethodPatch, "/projects/{name}", &livewire.MutationOptions[api.ProjectParameters, api.UpdateProjectRequest, api.ProjectItem]{
-			Description: "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110).",
-			Check:       isAdmin, Handle: declarations.updateProject,
-		}),
+	return registry, registry.Add(append(declarations.projectDeclarations(),
 		declarations.runResource(),
 		declarations.agentRunResource(),
 		livewire.NewMutation("requestRun", http.MethodPost, "/runs", &livewire.MutationOptions[livewire.NoParameters, api.RequestRunRequest, api.RequestedRunItem]{
@@ -149,7 +140,26 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Description: "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
 			Check:       isAdmin, Handle: declarations.revokeKey,
 		}),
-	)
+	)...)
+}
+
+// projectDeclarations are the projects' resource and its mutations.
+func (c *controllers) projectDeclarations() []livewire.Declaration {
+	return []livewire.Declaration{
+		c.projectResource(),
+		livewire.NewMutation("createProject", http.MethodPost, "/projects", &livewire.MutationOptions[livewire.NoParameters, api.CreateProjectRequest, api.ProjectItem]{
+			Description: "Creates a project with its recipes; the name is a slug that never changes, its name in the git URL /git/<name>.git and in the API. An https origin needs its defaultBranch (design B110).",
+			Check:       isAdmin, Status: http.StatusCreated, Handle: c.createProject,
+		}),
+		livewire.NewMutation("updateProject", http.MethodPatch, "/projects/{name}", &livewire.MutationOptions[api.ProjectParameters, api.UpdateProjectRequest, api.ProjectItem]{
+			Description: "Changes the settings of a project that the body carries; recipes, protectedBranches and warmRecipes replace their lists, clearOriginUrl removes the origin with its settings. A change of an https origin needs its defaultBranch (design B110).",
+			Check:       isAdmin, Handle: c.updateProject,
+		}),
+		livewire.NewMutation("fetchOrigin", http.MethodPost, "/projects/{name}/fetch-origin", &livewire.MutationOptions[api.ProjectParameters, livewire.NoBody, api.ProjectItem]{
+			Description: "Asks for a fetch of the project's origin now (design B112): it starts at once, or after the fetch or the interval that runs; a project without an https origin and its default branch is refused (400), as is any project while the server's git cannot mirror (409, design B111).",
+			Check:       isAdmin, Status: http.StatusAccepted, Handle: c.fetchOrigin,
+		}),
+	}
 }
 
 func (c *controllers) projectResource() *livewire.Resource {
@@ -236,6 +246,14 @@ func (c *controllers) createProject(ctx context.Context, _ *livewire.NoParameter
 		Name: body.Name, Image: body.Image, OriginURL: body.OriginURL, Recipes: toRecipes(body.Recipes),
 		OriginSettings: model.OriginSettings{DefaultBranch: body.DefaultBranch, ProtectedBranches: body.ProtectedBranches, WarmRecipes: body.WarmRecipes},
 	})
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return new(toProjectItem(*project)), nil
+}
+
+func (c *controllers) fetchOrigin(ctx context.Context, parameters *api.ProjectParameters, _ *livewire.NoBody) (*api.ProjectItem, error) {
+	project, err := c.projects.FetchOrigin(ctx, parameters.Name)
 	if err != nil {
 		return nil, responseError(err)
 	}

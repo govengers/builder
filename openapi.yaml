@@ -4469,6 +4469,12 @@
           "remove",
           "assign",
           "deliver",
+          "fetch",
+          "claim",
+          "fixtures",
+          "apply",
+          "handoff",
+          "collect",
           "report",
           "record",
           "verdict"
@@ -5574,6 +5580,70 @@
             "call"
           ],
           "target": "updateProject"
+        }
+      }
+    },
+    "/api/v1/projects/{name}/fetch-origin": {
+      "post": {
+        "description": "Asks for a fetch of the project's origin now (design B112): it starts at once, or after the fetch or the interval that runs; a project without an https origin and its default branch is refused (400), as is any project while the server's git cannot mirror (409, design B111).",
+        "operationId": "fetchOrigin",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "fetchOrigin"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "fetchOrigin"
         }
       }
     },

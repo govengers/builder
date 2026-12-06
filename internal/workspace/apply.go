@@ -149,8 +149,8 @@ func (w *Workspaces) checkNewSides(ctx context.Context, application Application)
 		if !listed.writes() {
 			return nil
 		}
-		if written++; written > w.maximumEntries {
-			return fmt.Errorf("%w: more than %d files and directories", ErrTree, w.maximumEntries)
+		if written++; written > w.bounds.MaximumEntries() {
+			return fmt.Errorf("%w: more than %d files and directories", ErrTree, w.bounds.MaximumEntries())
 		}
 		if err := checkEntry(listed.entry()); err != nil {
 			return err

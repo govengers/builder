@@ -246,17 +246,24 @@ const (
 	// the leader's receipt of its verdict
 	StageAssign  Stage = "assign"
 	StageDeliver Stage = "deliver"
-	StageReport  Stage = "report"
-	StageRecord  Stage = "record"
-	StageVerdict Stage = "verdict"
+	// the agent's own stages between deliver and report, as it measured them (B99)
+	StageFetch    Stage = "fetch"
+	StageClaim    Stage = "claim"
+	StageFixtures Stage = "fixtures"
+	StageApply    Stage = "apply"
+	StageHandoff  Stage = "handoff"
+	StageCollect  Stage = "collect"
+	StageReport   Stage = "report"
+	StageRecord   Stage = "record"
+	StageVerdict  Stage = "verdict"
 )
 
 // Stages are every stage, in the order a run passes them.
 func Stages() []Stage {
 	return []Stage{
 		StageRequest, StagePush, StageIntake, StageQueue, StageSlot, StageCheckout, StagePrepare, StageImage, StageNetwork,
-		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageAssign, StageDeliver, StageReport,
-		StageRecord, StageVerdict,
+		StageContainer, StageEvents, StageStart, StageLaunch, StageCommand, StageRemove, StageAssign, StageDeliver, StageFetch,
+		StageClaim, StageFixtures, StageApply, StageHandoff, StageCollect, StageReport, StageRecord, StageVerdict,
 	}
 }
 

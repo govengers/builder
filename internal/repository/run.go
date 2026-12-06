@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -532,7 +533,7 @@ func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
 		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
 		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
 		SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
-		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported,
+		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported, AgentStages: agentStagesOf(stages.Agent),
 		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
 		AgentID: run.AgentID, AgentSession: run.AgentSession, AssignmentFence: run.AssignmentFence, ExpectedFence: current.AssignmentFence,
@@ -547,6 +548,27 @@ func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
 		parameters.ExitCode = new(int32(*run.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
 	}
 	return parameters
+}
+
+// agentStagesOf is the column of an agent's stages (B99), none without them.
+func agentStagesOf(stages model.AgentStages) []byte {
+	if stages == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(stages)
+	if err != nil {
+		panic(fmt.Sprintf("repository: an agent's stages do not encode: %v", err)) // durations by name only
+	}
+	return encoded
+}
+
+// agentStagesFrom reads the column of an agent's stages; what does not parse reads as none.
+func agentStagesFrom(column []byte) model.AgentStages {
+	stages, err := model.ParseAgentStages(column)
+	if err != nil {
+		return nil // written by agentStagesOf only: never
+	}
+	return stages
 }
 
 // hydrateRuns reads a page's runs by id (postgresadapter.Hydrate).
@@ -586,7 +608,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 			ImageReady: row.ImageReadyAt, NetworkCreated: row.NetworkCreatedAt, ContainerCreated: row.ContainerCreatedAt,
 			SandboxCreated: row.SandboxCreatedAt,
 			CommandStarted: row.CommandStartedAt, CommandEnded: row.CommandEndedAt, SandboxRemoved: row.SandboxRemovedAt,
-			LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt,
+			LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt, Agent: agentStagesFrom(row.AgentStages),
 		},
 	}
 	if row.WorkspaceCommit != nil {

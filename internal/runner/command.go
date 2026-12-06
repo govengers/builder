@@ -101,11 +101,18 @@ func findExecutable(name, directory string, environment []string) (string, error
 			entry = "."
 		}
 		candidate := filepath.Join(entry, name)
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(directory, candidate)
+		if filepath.IsAbs(candidate) {
+			if isExecutableFile(candidate) {
+				return candidate, nil
+			}
+			continue
 		}
-		if isExecutableFile(candidate) {
-			return candidate, nil
+		// A relative entry is looked up below the job's directory, but answered relative, as a
+		// shell does: the child's execve resolves it after its chdir. The directory is the
+		// descriptor's path (/proc/self/fd/<n>, B130), which close-on-exec takes away before an
+		// interpreter opens a script found there.
+		if isExecutableFile(filepath.Join(directory, candidate)) {
+			return "./" + candidate, nil
 		}
 	}
 	return "", fmt.Errorf("%s: %w", name, errNotFound)
