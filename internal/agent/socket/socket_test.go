@@ -3,6 +3,7 @@ package socket_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -54,6 +55,22 @@ type agentSide struct {
 	// connectedAtWelcome is whether the socket delivered when it was told a welcome.
 	connectedAtWelcome atomic.Bool
 	stop               func()
+	// events are the fields of every wide event the socket emitted.
+	eventsMutex sync.Mutex
+	events      []map[string]any
+}
+
+// connectionEvents answers the fields of the socket's agent.connection events.
+func (s *agentSide) connectionEvents() []map[string]any {
+	s.eventsMutex.Lock()
+	defer s.eventsMutex.Unlock()
+	var found []map[string]any
+	for _, fields := range s.events {
+		if fields["name"] == "agent.connection" {
+			found = append(found, fields)
+		}
+	}
+	return found
 }
 
 // run runs a socket to serverURL with key and rhythm until the test ends or stop.
@@ -78,7 +95,11 @@ func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm) *agentSide {
 			return protocol.Decode(data, &assign)
 		},
 		Holding: side.holding.Load, Fence: func() { side.fences.Add(1) },
-		Emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}), Registerer: side.registry, Namespace: "builder", Rhythm: rhythm,
+		Emitter: wideevent.EmitterFunc(func(we *wideevent.Event) {
+			side.eventsMutex.Lock()
+			defer side.eventsMutex.Unlock()
+			side.events = append(side.events, we.FieldsMap())
+		}), Registerer: side.registry, Namespace: "builder", Rhythm: rhythm,
 	})
 	require.NoError(t, err)
 	side.socket = created
@@ -87,7 +108,9 @@ func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm) *agentSide {
 	go func() { ended <- created.Run(ctx) }()
 	side.stop = sync.OnceFunc(func() {
 		cancel()
-		require.ErrorIs(t, <-ended, context.Canceled)
+		if err := <-ended; err != nil { // nil: a Stop ended it, and it dialled no more
+			require.ErrorIs(t, err, context.Canceled)
+		}
 	})
 	t.Cleanup(side.stop)
 	return side
@@ -527,5 +550,177 @@ func TestGreetedClosesWithTheFirstHello(t *testing.T) {
 	case <-never.socket.Greeted():
 		require.FailNow(t, "a gate without a hello")
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// A leader that is slow to read when the agent stops: its kernel still holds the run's last log
+// frames. The agent's stop closes with 1001 and then waits for the leader's close before it ends
+// the connection, reading on (a ping the leader sends after the agent's close included): closing at
+// once would reset the connection, and on Linux a reset throws away what the leader has not read
+// (B86, B89). The leader answers once it read every frame, and only then does the agent end.
+func TestTheStopWaitsForTheLeadersCloseBeforeItEndsTheConnection(t *testing.T) {
+	t.Parallel()
+	const frames, frameBytes = 8, 32 << 10
+	reading, closed, answer := make(chan struct{}), make(chan int, 1), make(chan struct{})
+	pingNow, pinged := make(chan struct{}), make(chan struct{})
+	var received atomic.Int64
+	upgrader := websocket.Upgrader{Subprotocols: []string{protocol.Subprotocol}}
+	leader := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := upgrader.Upgrade(writer, request, nil)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		conn.SetPingHandler(func(string) error { return nil })
+		conn.SetCloseHandler(func(code int, _ string) error {
+			closed <- code
+			<-answer
+			_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) // the leader's timer, after the agent's close
+			return conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
+		})
+		if _, _, err := conn.ReadMessage(); err != nil { // the hello
+			return
+		}
+		welcome(conn)
+		go func() { // the leader's ping timer runs whatever its reading does (agentsocket.go)
+			defer close(pinged)
+			<-pingNow
+			for range 3 {
+				_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second))
+				time.Sleep(100 * time.Millisecond) //nolint:forbidigo // the pings' spacing
+			}
+		}()
+		<-reading // slow: nothing is read until the test lets it
+		for {
+			kind, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			if kind == websocket.BinaryMessage {
+				received.Add(int64(len(data)))
+			}
+		}
+	}))
+	t.Cleanup(leader.Close)
+	rhythm := quick
+	rhythm.IdleTimeout, rhythm.CloseTimeout = time.Hour, time.Hour // only the leader's close ends the connection
+	side := &agentSide{registry: prometheus.NewRegistry(), welcomes: make(chan protocol.Welcome, 1)}
+	hello := testapplication.NewHello()
+	agent, err := socket.New(&socket.Options{
+		ServerURL: leader.URL, Key: "bld_key", Hello: func() protocol.Hello { return hello },
+		Welcomed: func(welcome protocol.Welcome) { side.welcomes <- welcome }, Frame: func(string, []byte) error { return nil },
+		Holding: side.holding.Load, Fence: func() {}, Emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}),
+		Registerer: side.registry, Namespace: "builder", Rhythm: rhythm,
+	})
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() { ended <- agent.Run(ctx) }()
+	generation := (<-side.welcomes).Generation
+	require.Eventually(t, agent.Connected, 5*time.Second, time.Millisecond)
+	for range frames {
+		require.NoError(t, agent.SendBinary(generation, make([]byte, frameBytes))) // in the kernel's buffers, not read yet
+	}
+
+	stop()
+	close(pingNow) // the agent's close is on its way; the leader pings before it reads any of it
+	<-pinged
+	close(reading)
+	require.Equal(t, websocket.CloseGoingAway, <-closed, "the stop's 1001, after every frame")
+	select {
+	case err := <-ended:
+		t.Fatalf("the agent ended the connection before the leader answered its close: %v", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(answer)
+	select {
+	case err := <-ended:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the leader's close did not end the connection")
+	}
+	require.Equal(t, int64(frames*frameBytes), received.Load(), "the leader has every frame")
+}
+
+// A leader that never answers the stop's close holds the agent no longer than CloseTimeout: then
+// the agent ends the connection anyway, within the stop's bound (B86).
+func TestALeaderThatNeverAnswersTheCloseIsLeftAfterTheCloseTimeout(t *testing.T) {
+	t.Parallel()
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	fake := newFrameServer(t, func(conn *websocket.Conn) {
+		conn.SetCloseHandler(func(int, string) error { <-hold; return nil }) // no answer, ever
+		welcome(conn)
+	})
+	rhythm := quick
+	rhythm.IdleTimeout, rhythm.CloseTimeout = time.Hour, 300*time.Millisecond
+	side := run(t, fake.server.URL, "bld_key", rhythm)
+	<-side.welcomes
+	stopping := time.Now()
+	side.stop()
+	require.Less(t, time.Since(stopping), 2*time.Second, "ended at the close's bound")
+	require.GreaterOrEqual(t, time.Since(stopping), 300*time.Millisecond, "after waiting for the leader's close")
+}
+
+// The agent's stop closes the connection by its own bound and says how it ended: answered when
+// the leader's close came, then the socket dials no more; timed out when the stop's deadline
+// passed first (B86).
+func TestStopClosesByTheStopsBoundAndSaysHowTheConnectionEnded(t *testing.T) {
+	t.Parallel()
+	for name, testCase := range map[string]struct {
+		answer  bool
+		outcome string
+	}{
+		"the leader answers":       {answer: true, outcome: socket.StopAnswered},
+		"the leader never answers": {answer: false, outcome: socket.StopTimedOut},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hold := make(chan struct{})
+			t.Cleanup(func() { close(hold) })
+			fake := newFrameServer(t, func(conn *websocket.Conn) {
+				conn.SetCloseHandler(func(code int, _ string) error {
+					if !testCase.answer {
+						<-hold
+						return nil
+					}
+					time.Sleep(600 * time.Millisecond) // a slow answer: the agent's pings (every 200 ms) must not end the wait
+					return conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), time.Now().Add(time.Second))
+				})
+				welcome(conn)
+			})
+			rhythm := quick
+			rhythm.IdleTimeout, rhythm.CloseTimeout = time.Hour, time.Hour // only the stop's deadline bounds the close
+			side := run(t, fake.server.URL, "bld_key", rhythm)
+			<-side.welcomes
+			require.Eventually(t, side.socket.Connected, 5*time.Second, time.Millisecond)
+			bound := 300 * time.Millisecond
+			if testCase.answer {
+				bound = 5 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), bound)
+			defer cancel()
+
+			stopping := time.Now()
+			require.Equal(t, testCase.outcome, side.socket.Stop(ctx))
+			require.Less(t, time.Since(stopping), 2*time.Second, "within the stop's bound")
+			require.Eventually(t, func() bool { return len(side.connectionEvents()) == 1 }, 5*time.Second, time.Millisecond)
+			agentFields, _ := side.connectionEvents()[0]["agent"].(map[string]any)
+			if testCase.answer {
+				require.EqualValues(t, websocket.CloseGoingAway, agentFields["close_code"], "the leader's answer, kept on the connection's event: %v", agentFields)
+				require.NotContains(t, agentFields, "close_unanswered")
+			} else {
+				require.Equal(t, true, agentFields["close_unanswered"], "%v", agentFields)
+				require.Equal(t, true, side.connectionEvents()[0]["degraded"])
+				require.Contains(t, fmt.Sprint(agentFields["connection_end"]), "timeout", "the read's own end: the close's bound")
+			}
+			if testCase.answer {
+				time.Sleep(200 * time.Millisecond) // a dial would come within the backoff (50 ms)
+				fake.mutex.Lock()
+				count := len(fake.dials)
+				fake.mutex.Unlock()
+				require.Equal(t, 1, count, "no dial after the stop")
+			}
+		})
 	}
 }
