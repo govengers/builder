@@ -355,10 +355,11 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 }
 
 // housekeepingSettings are the housekeeping options the settings decide: the data directory, the
-// retention, and whether the server's own executor uses the living projects' caches
+// retention, the bound of a project's image caches, and whether the server's own executor uses the living projects' caches
 // (EXECUTION=server); with agents they are the agents' (B70, B90).
 func housekeepingSettings(values executionConfiguration, housekeeping housekeepingConfiguration) service.HousekeepingServiceOptions {
 	return service.HousekeepingServiceOptions{
 		DataDirectory: values.dataDirectory, Retention: housekeeping.retention(), ServerExecutes: values.executionMode == executionServer,
+		CacheProjectMaximumBytes: housekeeping.cacheProjectMaximumBytes(),
 	}
 }
