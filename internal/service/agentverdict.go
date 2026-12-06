@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -20,8 +21,9 @@ type pendingVerdict struct {
 	key        uuid.UUID
 	generation int64
 	finished   protocol.Finished
-	reported   time.Time // the leader's receipt of the first report (B99)
-	reports    int       // raised with every report, so an attempt knows it wrote the newest
+	results    json.RawMessage // its unitResults' payload, nil for none (B123)
+	reported   time.Time       // the leader's receipt of the first report (B99)
+	reports    int             // raised with every report, so an attempt knows it wrote the newest
 	wake       chan struct{}
 	stop       chan struct{}
 }
@@ -36,7 +38,7 @@ type verdictKey struct {
 // the same connection only wakes its attempts, with the newer report; one of a newer connection of
 // the agent supersedes it; one of an older connection is dropped (the newer one reports again).
 // Another agent's report is a registration of its own, which the record refuses (B83).
-func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protocol.Finished) {
+func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protocol.Finished, results json.RawMessage) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if d.ctx == nil {
@@ -51,7 +53,7 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 		case generation < current.generation:
 			return
 		case generation == current.generation:
-			current.finished = finished
+			current.finished, current.results = finished, results
 			current.reports++
 			signal(current.wake)
 			return
@@ -59,7 +61,7 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 		d.dropVerdict(registered)
 	}
 	verdict := &pendingVerdict{
-		key: key, generation: generation, finished: finished, reported: time.Now(), wake: make(chan struct{}, 1), stop: make(chan struct{}),
+		key: key, generation: generation, finished: finished, results: results, reported: time.Now(), wake: make(chan struct{}, 1), stop: make(chan struct{}),
 	}
 	d.verdicts[registered] = verdict
 	go d.finish(d.ctx, registered, verdict)
@@ -114,19 +116,7 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 		if err != nil && d.reportedAgain(verdict, reports) {
 			continue // a newer report came meanwhile: it is written next, at once
 		}
-		switch {
-		case err == nil:
-			d.forget(registered, verdict)
-			we.Success()
-			return
-		case errors.Is(err, model.ErrConflict):
-			d.forget(registered, verdict)
-			d.settleRepeated(ctx, verdict.key, verdict.generation, finished)
-			we.Bool("run.finish_repeated", true).Success()
-			return
-		case finalError(err):
-			d.forget(registered, verdict)
-			we.Failure(err)
+		if d.verdictDone(ctx, registered, verdict, finished, err) {
 			return
 		}
 		we.Err("run.finish_error", err)
@@ -134,6 +124,37 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 			return
 		}
 	}
+}
+
+// verdictDone takes a verdict's attempt that wrote, or that the record refused for good, and says
+// whether the verdict is done: written (a build's or unit's settled at once, an M3 run's by its
+// run's end), refused for an assignment the record moved past (settled), or failed for good.
+func (d *AgentDispatch) verdictDone(ctx context.Context, registered verdictKey, verdict *pendingVerdict, finished protocol.Finished, err error) bool {
+	we := wideevent.FromContext(ctx)
+	run := registered.run
+	_, unit := d.unitAssignment(run)
+	switch {
+	case err == nil:
+		d.forget(registered, verdict)
+		if unit {
+			d.unitEnded(run, verdict.key, finished.Fence)
+		}
+		we.Success()
+	case errors.Is(err, model.ErrConflict):
+		d.forget(registered, verdict)
+		if unit {
+			d.unitEnded(run, verdict.key, finished.Fence) // ended or moved meanwhile: its record stands, settled now
+		} else {
+			d.settleRepeated(ctx, verdict.key, verdict.generation, finished)
+		}
+		we.Bool("run.finish_repeated", true).Success()
+	case finalError(err):
+		d.forget(registered, verdict)
+		we.Failure(err)
+	default:
+		return false
+	}
+	return true
 }
 
 // awaitVerdict waits before a verdict's next attempt: its backoff, or a wake (a resume, a newer
@@ -172,11 +193,17 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdic
 	if err != nil { // the verdict is recorded all the same, without the agent's times
 		wideevent.FromContext(ctx).Err("run.agent_stages_error", err).Bool("degraded", true)
 	}
-	written, err := d.runs.FinishOnAgent(attempt, finished.Assignment, model.AgentVerdict{
+	reported := model.AgentVerdict{
 		Agent: verdict.key, Fence: finished.Fence, Digest: finished.Digest, LogBytes: finished.LogBytes,
-		Outcome: model.Outcome{Verdict: model.Verdict(finished.Outcome.Verdict), ExitCode: finished.Outcome.ExitCode, Summary: finished.Outcome.Summary},
-		Stages:  model.Stages{Delivered: d.delivered(finished.Assignment), Reported: new(verdict.reported), Agent: agentStages},
-	})
+		Outcome:     model.Outcome{Verdict: model.Verdict(finished.Outcome.Verdict), ExitCode: finished.Outcome.ExitCode, Summary: finished.Outcome.Summary},
+		Stages:      model.Stages{Delivered: d.delivered(finished.Assignment), Reported: new(verdict.reported), Agent: agentStages},
+		SandboxKind: d.sandboxKind(finished.Assignment),
+	}
+	if _, unit := d.unitAssignment(finished.Assignment); unit { // a build's or unit's: its run runs on
+		_, err := d.finishUnit(attempt, finished.Assignment, reported, d.decidedOf(verdict.results))
+		return err
+	}
+	written, err := d.runs.FinishOnAgent(attempt, finished.Assignment, reported)
 	if err == nil {
 		d.stages.ObserveStages(wideevent.FromContext(ctx), written) // B99: with the stages the leader saw
 	}

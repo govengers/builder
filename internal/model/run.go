@@ -1,6 +1,7 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
 	"hash/fnv"
 	"regexp"
@@ -228,10 +229,11 @@ func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
 	}
 	moved.ImageDigest = verdict.Digest
 	moved.Stages = moved.Stages.With(verdict.Stages)
-	moved.Stages.LogBytes = new(verdict.LogBytes) // the agent's log's length (B89)
-	ended := *moved.Assignment
-	ended.State, ended.ImageDigest, ended.LogBytes = AssignmentStateFinished, verdict.Digest, moved.Stages.LogBytes
-	ended.Delivered, ended.Reported, ended.AgentStages = moved.Stages.Delivered, moved.Stages.Reported, moved.Stages.Agent
+	moved.Stages.LogBytes = new(verdict.LogBytes)  // the agent's log's length (B89)
+	ended, err := r.Assignment.FinishedOn(verdict) // the run is its one assignment's copy (B123)
+	if err != nil {
+		return Run{}, err
+	}
 	moved.Assignment = &ended
 	return moved, nil
 }
@@ -239,11 +241,21 @@ func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
 // GivenUpOn answers the run of agent's assignment of fence finished errored with summary, as the
 // leader ends it without its agent's verdict (B85, B86): a run that is not running under that agent
 // and fence any more is model.ErrConflict, so the end is never written twice (B83).
-func (r Run) GivenUpOn(agent uuid.UUID, fence int64, summary string) (Run, error) {
-	if !r.heldBy(agent, fence) {
-		return Run{}, fmt.Errorf("give up run %s of fence %d for agent %s: it is %s with fence %d: %w", r.ID, fence, agent, r.State, r.Fence(), ErrConflict)
+func (r Run) GivenUpOn(end GiveUp) (Run, error) {
+	if !r.heldBy(end.Agent, end.Fence) {
+		return Run{}, fmt.Errorf("give up run %s of fence %d for agent %s: it is %s with fence %d: %w", r.ID, end.Fence, end.Agent, r.State, r.Fence(), ErrConflict)
 	}
-	return r.Finished(Outcome{Verdict: VerdictErrored, Summary: summary})
+	moved, err := r.Finished(Outcome{Verdict: VerdictErrored, Summary: end.Summary})
+	if err != nil {
+		return Run{}, err
+	}
+	ended, err := r.Assignment.GivenUpOn(end) // the run is its copy (B123)
+	if err != nil {
+		return Run{}, err
+	}
+	moved.Assignment = &ended
+	moved.Stages.Delivered = cmp.Or(moved.Stages.Delivered, end.Seen.Delivered) // what the leader saw of it (B99)
+	return moved, nil
 }
 
 // AgentVerdict is an agent's report of a run's end: the agent, the fence of its assignment, the
@@ -259,6 +271,9 @@ type AgentVerdict struct {
 	// reports, as it sent them (B99, read with W8e).
 	LogBytes    int64
 	AgentStages []byte
+	// SandboxKind is the sandbox the agent ran it in, `ready` or `cold`, as its accepted said; empty
+	// when the leader did not see it.
+	SandboxKind string
 }
 
 // The summaries of a run the server ended on its own (B66).

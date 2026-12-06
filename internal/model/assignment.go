@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,9 +36,13 @@ const (
 // assignment of the same id raises. Its outcome and the stages the leader saw and the agent
 // reported are its own; the run of an M3 assignment is a copy of it.
 type Assignment struct {
-	ID      uuid.UUID
-	Run     uuid.UUID
-	Kind    AssignmentKind
+	ID   uuid.UUID
+	Run  uuid.UUID
+	Kind AssignmentKind
+	// Unit and Attempt name a unit's assignment: the unit (its package's import path) and which
+	// attempt of it (B125); empty for a command and a build.
+	Unit    string
+	Attempt int
 	Agent   uuid.UUID
 	Session uuid.UUID
 	Fence   int64
@@ -56,6 +61,59 @@ type Assignment struct {
 	Delivered   *time.Time
 	Reported    *time.Time
 	AgentStages AgentStages
+	// SandboxKind is the sandbox the agent ran it in, `ready` or `cold` (its accepted, B91);
+	// SandboxID the sandbox's id (its released, B90). Empty while unknown.
+	SandboxKind string
+	SandboxID   string
+}
+
+// FinishedOn answers the assignment finished as its agent reported it under fence (B83): a report
+// of another agent, of another fence, or of an assignment that holds no slot any more, is
+// ErrConflict. The digest, the log's length and the stages the leader saw come with it.
+func (a Assignment) FinishedOn(verdict AgentVerdict) (Assignment, error) {
+	if !a.IsOf(verdict.Agent, verdict.Fence) {
+		return Assignment{}, fmt.Errorf("finish assignment %s of fence %d for agent %s: it is %s with fence %d: %w",
+			a.ID, verdict.Fence, verdict.Agent, a.State, a.Fence, ErrConflict)
+	}
+	if err := verdict.Outcome.validate(); err != nil {
+		return Assignment{}, err
+	}
+	if verdict.Digest != "" && !imageDigestPattern.MatchString(verdict.Digest) {
+		return Assignment{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
+	}
+	ended := a
+	ended.State, ended.Outcome, ended.ImageDigest = AssignmentStateFinished, verdict.Outcome, verdict.Digest
+	ended.LogBytes = new(verdict.LogBytes)
+	ended.Delivered, ended.Reported = verdict.Stages.Delivered, verdict.Stages.Reported
+	ended.AgentStages, ended.SandboxKind = verdict.Stages.Agent, verdict.SandboxKind
+	return ended, nil
+}
+
+// GiveUp is the leader's end of an agent's assignment without its verdict (B85, B86): the agent and
+// fence that hold it, the summary of why, and the stages the leader saw of it (its delivery).
+type GiveUp struct {
+	Agent   uuid.UUID
+	Fence   int64
+	Summary string
+	Seen    Stages
+}
+
+// GivenUpOn answers the assignment given up errored as the leader ends it without its agent's
+// verdict (B85, B86): one that is not held by the give-up's agent and fence any more is
+// ErrConflict, so the end is never written twice. What the leader saw of it (its delivery) stays.
+func (a Assignment) GivenUpOn(end GiveUp) (Assignment, error) {
+	if !a.IsOf(end.Agent, end.Fence) {
+		return Assignment{}, fmt.Errorf("give up assignment %s of fence %d for agent %s: it is %s with fence %d: %w",
+			a.ID, end.Fence, end.Agent, a.State, a.Fence, ErrConflict)
+	}
+	outcome := Errored(end.Summary)
+	if err := outcome.validate(); err != nil {
+		return Assignment{}, err
+	}
+	ended := a
+	ended.State, ended.Outcome = AssignmentStateGivenUp, outcome
+	ended.Delivered = end.Seen.Delivered
+	return ended, nil
 }
 
 // Held says whether the assignment still holds its agent's slot.
@@ -65,4 +123,18 @@ func (a Assignment) Held() bool { return a.State == AssignmentStateAssigned }
 // agent about it passes (B83).
 func (a Assignment) IsOf(agent uuid.UUID, fence int64) bool {
 	return a.Held() && a.Agent == agent && a.Fence == fence
+}
+
+// UnitSandboxGrace is what a unit's sandbox lives beyond its test binary's timeout: the agent
+// ends the sandbox at timeoutSeconds plus it, so the binary's own timeout reports first (B123).
+const UnitSandboxGrace = 30 * time.Second
+
+// AssignmentBound is how long an assignment of the run may run on its agent (B85's backstop
+// counts it): a command and a build the recipe's timeout, a unit its timeout plus its sandbox's
+// grace.
+func (r Run) AssignmentBound(kind AssignmentKind) time.Duration {
+	if kind == AssignmentKindUnit && r.Recipe.Units != nil {
+		return r.Recipe.Units.WithDefaults(r.Recipe.Timeout).Timeout + UnitSandboxGrace
+	}
+	return r.Recipe.Timeout
 }

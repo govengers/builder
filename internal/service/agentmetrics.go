@@ -113,6 +113,17 @@ func (d *AgentDispatch) event(key uuid.UUID, event protocol.AssignmentEvent) {
 	}
 }
 
+// sandboxKind is the sandbox the agent ran the assignment in, `ready` or `cold`, as its accepted
+// said; empty when the dispatch did not see one of the two.
+func (d *AgentDispatch) sandboxKind(assignment uuid.UUID) string {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if current := d.tracks[assignment]; current != nil && (current.sandbox == "ready" || current.sandbox == "cold") {
+		return current.sandbox
+	}
+	return ""
+}
+
 // delivered is the agent's receipt of the run's assign, if the dispatch saw it.
 func (d *AgentDispatch) delivered(run uuid.UUID) *time.Time {
 	d.mutex.Lock()

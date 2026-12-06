@@ -179,13 +179,13 @@ func (d *AgentDispatch) endLog(key uuid.UUID, end protocol.LogEnd) {
 
 // endCopy starts the completion of an ended run's copy (B89): frames of its last fence are taken
 // until the agent's logEnd, or logCompletion. The caller holds the mutex.
-func (d *AgentDispatch) endCopy(run uuid.UUID, owner assignment) {
+func (d *AgentDispatch) endCopy(run uuid.UUID, owner dispatched) {
 	d.endCopyIn(run, owner, logCompletion)
 }
 
 // endCopyFrom is endCopy for a run that ended at endedAt, which the record says: the bound runs
 // from then, and a copy whose bound passed closes at once. The caller holds the mutex.
-func (d *AgentDispatch) endCopyFrom(run uuid.UUID, owner assignment, endedAt *time.Time) {
+func (d *AgentDispatch) endCopyFrom(run uuid.UUID, owner dispatched, endedAt *time.Time) {
 	if endedAt == nil {
 		d.endCopy(run, owner)
 		return
@@ -198,7 +198,7 @@ func (d *AgentDispatch) endCopyFrom(run uuid.UUID, owner assignment, endedAt *ti
 }
 
 // endCopyIn is endCopy with the completion's bound after delay; the caller holds the mutex.
-func (d *AgentDispatch) endCopyIn(run uuid.UUID, owner assignment, delay time.Duration) {
+func (d *AgentDispatch) endCopyIn(run uuid.UUID, owner dispatched, delay time.Duration) {
 	current := d.copies[run]
 	if current == nil {
 		current = &runCopy{agent: owner.agent, fence: owner.fence, end: -1, asked: -1}

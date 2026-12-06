@@ -5,12 +5,12 @@
 -- now; ended_at is the database's clock when it leaves `assigned`.
 INSERT INTO assignments (
     id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at,
-    verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages
+    verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind
 )
 SELECT @id, @run_id, @kind, sqlc.narg(unit), sqlc.narg(attempt), @agent_id, @agent_session, @fence, @state, clock_timestamp(),
        CASE WHEN @state::text = 'assigned' THEN NULL ELSE clock_timestamp() END,
        sqlc.narg(verdict), sqlc.narg(exit_code), @summary, sqlc.narg(image_digest), sqlc.narg(log_bytes),
-       sqlc.narg(delivered_at), sqlc.narg(reported_at), sqlc.narg(agent_stages)
+       sqlc.narg(delivered_at), sqlc.narg(reported_at), sqlc.narg(agent_stages), sqlc.narg(sandbox_kind)
 -- a row to conflict with: a new one, or one that exists (never a written one made anew)
 WHERE @expected_fence::bigint = 0 OR EXISTS (SELECT 1 FROM assignments WHERE assignments.id = @id)
 ON CONFLICT (id) DO UPDATE SET
@@ -19,7 +19,7 @@ ON CONFLICT (id) DO UPDATE SET
     ended_at = CASE WHEN excluded.state = 'assigned' THEN NULL ELSE coalesce(assignments.ended_at, excluded.ended_at) END,
     verdict = excluded.verdict, exit_code = excluded.exit_code, summary = excluded.summary, image_digest = excluded.image_digest,
     log_bytes = excluded.log_bytes, delivered_at = excluded.delivered_at, reported_at = excluded.reported_at,
-    agent_stages = excluded.agent_stages
+    agent_stages = excluded.agent_stages, sandbox_kind = excluded.sandbox_kind
 WHERE assignments.fence = @expected_fence AND assignments.state = @expected_state;
 
 -- name: ListAssignmentsByIDs :many
@@ -35,3 +35,26 @@ FROM runs
 WHERE state = 'running' AND agent_id IS NOT NULL AND agent_session IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM assignments WHERE assignments.id = runs.id)
 ON CONFLICT (id) DO NOTHING;
+
+-- name: RecordAssignmentSandbox :execrows
+-- The sandbox of an assignment, as its agent's released names it (B90): once, by the agent and
+-- fence that hold or held it; a released of another assignment or a second one changes nothing.
+UPDATE assignments SET sandbox_id = @sandbox_id
+WHERE id = @id AND agent_id = @agent_id AND fence = @fence AND sandbox_id IS NULL;
+
+-- name: GetAssignment :one
+SELECT * FROM assignments WHERE id = @id;
+
+-- name: ListHeldAssignments :many
+-- The builds' and units' assignments agents hold (B83, B85): what a leading period learns from the
+-- record at its start, beside the M3 runs. Through assignments_agent_assigned's predicate; bounded
+-- by the agents' slots.
+SELECT * FROM assignments WHERE state = 'assigned' AND kind <> 'command' ORDER BY assigned_at, id LIMIT 10000;
+
+-- name: ListHeldUnitAssignmentsOfAgent :many
+-- The builds' and units' assignments an agent holds (B83, B86): what its hello is reconciled with
+-- beside its running M3 runs. Through assignments_agent_assigned.
+SELECT * FROM assignments
+WHERE agent_id = @agent_id AND state = 'assigned' AND kind <> 'command'
+ORDER BY assigned_at, id
+LIMIT 1000;

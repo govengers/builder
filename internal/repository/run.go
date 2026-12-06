@@ -906,6 +906,21 @@ func (r *RunRepository) EndedOnAgentsSince(ctx context.Context, since time.Time,
 	}
 }
 
+// RecordSandbox records the sandbox of agent's assignment of fence as its released names it (B90):
+// once; it answers whether it wrote, false for another agent's or fence's, or a second release.
+func (r *RunRepository) RecordSandbox(ctx context.Context, assignment, agent uuid.UUID, fence int64, sandbox string) (bool, error) {
+	if sandbox == "" {
+		return false, nil
+	}
+	written, err := sqlc.New(r.transactions.database(ctx)).RecordAssignmentSandbox(ctx, sqlc.RecordAssignmentSandboxParams{
+		ID: assignment, AgentID: agent, Fence: fence, SandboxID: &sandbox,
+	})
+	if err != nil {
+		return false, fmt.Errorf("record the sandbox of assignment %s: %w", assignment, mapError(err))
+	}
+	return written > 0, nil
+}
+
 // AdoptRunningAssignments gives each running agent run without an assignment its one, from the
 // run's own columns, and answers how many: the runs a server of the release before 00041 took
 // after the migration, which a rollback and its roll forward leave (00042 runs once). Read

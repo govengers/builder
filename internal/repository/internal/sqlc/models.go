@@ -57,6 +57,8 @@ type Assignment struct {
 	DeliveredAt  *time.Time
 	ReportedAt   *time.Time
 	AgentStages  []byte
+	SandboxKind  *string
+	SandboxID    *string
 }
 
 type Leadership struct {

@@ -639,11 +639,49 @@ func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict mo
 	})
 }
 
-// GiveUpOnAgent finishes the run of agent's assignment of fence errored with summary (B85, B86):
-// guarded by state, agent and fence.
-func (s *RunService) GiveUpOnAgent(ctx context.Context, id, agent uuid.UUID, fence int64, summary string) (*model.Run, error) {
+// FinishAssignmentOnAgent writes a build's or unit's end as its agent reported it (B83, B123):
+// guarded by its agent, fence and state; decided, when set, runs in the same transaction. Its run
+// does not move.
+func (s *RunService) FinishAssignmentOnAgent(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error) {
+	return s.runs.MoveAssignment(ctx, id, "finishAssignment", func(current model.Assignment) (model.Assignment, error) {
+		return current.FinishedOn(verdict)
+	}, decided)
+}
+
+// GiveUpAssignmentOnAgent ends a build's or unit's assignment errored as end says (B85, B86),
+// guarded like its verdict; decided runs in the same transaction. Its run does not move.
+func (s *RunService) GiveUpAssignmentOnAgent(ctx context.Context, id uuid.UUID, end model.GiveUp, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error) {
+	return s.runs.MoveAssignment(ctx, id, "giveUpAssignment", func(current model.Assignment) (model.Assignment, error) {
+		return current.GivenUpOn(end)
+	}, decided)
+}
+
+// HeldAssignments answers the builds' and units' assignments agents hold (B83, B85).
+func (s *RunService) HeldAssignments(ctx context.Context) ([]model.Assignment, error) {
+	return s.runs.HeldAssignments(ctx)
+}
+
+// AssignmentByID reads an assignment, or model.ErrNotFound.
+func (s *RunService) AssignmentByID(ctx context.Context, id uuid.UUID) (*model.Assignment, error) {
+	return s.runs.AssignmentByID(ctx, id)
+}
+
+// HeldAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
+func (s *RunService) HeldAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
+	return s.runs.HeldAssignmentsOfAgent(ctx, agent)
+}
+
+// RecordSandbox records the sandbox of agent's assignment of fence as its released names it, once
+// (B90).
+func (s *RunService) RecordSandbox(ctx context.Context, assignment, agent uuid.UUID, fence int64, sandbox string) (bool, error) {
+	return s.runs.RecordSandbox(ctx, assignment, agent, fence, sandbox)
+}
+
+// GiveUpOnAgent finishes the run of an agent's assignment errored as end says (B85, B86): guarded
+// by state, agent and fence.
+func (s *RunService) GiveUpOnAgent(ctx context.Context, id uuid.UUID, end model.GiveUp) (*model.Run, error) {
 	return s.runs.Move(ctx, id, "giveUpRun", func(current model.Run) (model.Run, error) {
-		given, err := current.GivenUpOn(agent, fence, summary)
+		given, err := current.GivenUpOn(end)
 		given.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return given, err
 	})
