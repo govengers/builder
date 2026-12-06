@@ -15,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/model"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -303,4 +305,11 @@ func TestTheDataDirectoryIsMountedAtTheSamePath(t *testing.T) {
 		}
 	}
 	require.Fail(t, "the server does not mount DATA_DIRECTORY", "target %s", dataDirectory)
+}
+
+// SANDBOX_TMPFS_MEBIBYTES' default is the one the agent reads too (B70, B90): the server writes it as
+// a literal for the checks above, and this ties it to model.DefaultSandboxTmpfsMebibytes.
+func TestTheServersTmpfsDefaultIsTheAgents(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, strconv.Itoa(model.DefaultSandboxTmpfsMebibytes), declaredSettings(t)["SANDBOX_TMPFS_MEBIBYTES"].defaultValue)
 }

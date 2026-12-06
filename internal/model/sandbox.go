@@ -125,6 +125,35 @@ func CacheDirectory(caches string, project uuid.UUID, digest string, cache Cache
 	return filepath.Join(caches, project.String(), cache.Name)
 }
 
+// SandboxTmpfsPath is where every sandbox mounts its tmpfs (B70, B90): the temporary files of a
+// job (TMPDIR's default, go build's work directories, t.TempDir) stay in memory, off the host's
+// disk.
+const SandboxTmpfsPath = "/tmp"
+
+// SandboxTmpfsOptions are the mount options of a sandbox's tmpfs of size bytes: writable by the
+// sandbox's user and every other (mode 1777, as /tmp is), executable (go test runs the binaries it
+// builds there), without device files or set-uid.
+func SandboxTmpfsOptions(size int64) string {
+	return fmt.Sprintf("rw,exec,nosuid,nodev,size=%d,mode=1777", size)
+}
+
+// DefaultSandboxTmpfsMebibytes is SANDBOX_TMPFS_MEBIBYTES' default, the server's and the agent's
+// (B70, B90): half of SANDBOX_MEMORY_MEBIBYTES' default.
+const DefaultSandboxTmpfsMebibytes = 4096
+
+// errSandboxTmpfs is a tmpfs that does not leave the sandbox's processes half of its memory.
+var errSandboxTmpfs = errors.New("a sandbox's tmpfs must be 0 or more and at most half of its memory: its pages count against the memory")
+
+// CheckSandboxTmpfs refuses a tmpfs larger than half of the sandbox's memory, in any one unit: its
+// pages count against the container's memory limit, and a job that keeps the tmpfs full has only the
+// rest for its processes (B70, B90). A size of 0 is no tmpfs.
+func CheckSandboxTmpfs(tmpfs, memory int64) error {
+	if tmpfs < 0 || tmpfs > memory/2 {
+		return errSandboxTmpfs
+	}
+	return nil
+}
+
 // Sandbox is a created sandbox of a job, ready to start.
 type Sandbox struct {
 	Job         Job
