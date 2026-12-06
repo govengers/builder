@@ -117,12 +117,12 @@ func TestTheRuntimeReportsHowACommandEnded(t *testing.T) {
 var tmpfsJob = []string{"sh", "-c", `grep ' /tmp ' /proc/mounts; printf '#!/bin/sh\necho ran\n' > /tmp/s && chmod +x /tmp/s && /tmp/s;
 dd if=/dev/zero of=/tmp/fill bs=1048576 count=32 2>/dev/null || { echo full; exit 4; }`}
 
-// requireTmpfs checks tmpfsJob's output: /tmp is a tmpfs of size KiB that runs programs, and a file
-// past its size fails inside the job.
+// requireTmpfs checks tmpfsJob's output: /tmp is a tmpfs of size KiB that the sandbox's user writes
+// to and runs programs from, and a file past its size fails inside the job.
 func requireTmpfs(t *testing.T, output string, sizeKiB int) {
 	t.Helper()
 	require.Contains(t, output, "tmpfs /tmp tmpfs rw,nosuid,nodev")
-	require.Contains(t, output, ",size="+strconv.Itoa(sizeKiB)+"k,mode=1777")
+	require.Contains(t, output, ",size="+strconv.Itoa(sizeKiB)+"k") // mode 1777 is tmpfs' default, which the mount line omits
 	require.NotContains(t, output, "noexec")
 	require.Contains(t, output, "ran\n")
 	require.Contains(t, output, "full\n")
