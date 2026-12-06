@@ -210,14 +210,16 @@ func checkRequest() cli.RunRequest {
 // Answers of requestServer beside a status. neverAnswered never comes: the client's own timeout
 // ends the attempt. notReplayable is livewire's refusal to replay an answer that held a secret,
 // which an attempt meets when Go's transport sent it again by itself under its Idempotency-Key
-// after its answer was lost on a reused connection.
+// after its answer was lost on a reused connection. conflict is any other 409, such as a request
+// id that names another request.
 const (
 	neverAnswered = -1
 	notReplayable = -2
+	conflict      = -3
 )
 
-// requestServer answers a run's request with answers in turn (a status, neverAnswered or
-// notReplayable; the last one repeats) and keeps the request id of every attempt. Each attempt
+// requestServer answers a run's request with answers in turn (a status, neverAnswered,
+// notReplayable or conflict; the last one repeats) and keeps the request id of every attempt. Each attempt
 // waits for an answer 200 ms at most.
 func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []string) {
 	t.Helper()
@@ -231,6 +233,9 @@ func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []strin
 		status := answers[min(len(requestIDs), len(answers))-1]
 		mutex.Unlock()
 		switch status {
+		case conflict:
+			writer.WriteHeader(http.StatusConflict)
+			_, _ = io.WriteString(writer, `{"code":"conflict","message":"conflict"}`)
 		case notReplayable:
 			writer.WriteHeader(http.StatusConflict)
 			_, _ = io.WriteString(writer, `{"code":"conflict","message":"conflict","fields":{"idempotencyKey":"not_replayable"}}`)
@@ -437,6 +442,13 @@ func TestARunsRequestGivesUpAfterItsAttemptsAndOnAFinalRefusal(t *testing.T) {
 	_, err = apiClient.RequestRun(t.Context(), checkRequest())
 	require.Error(t, err)
 	require.Len(t, sent(), 1, "a server error is final")
+
+	apiClient, sent = requestServer(t, conflict, http.StatusCreated)
+	_, err = apiClient.RequestRun(t.Context(), checkRequest())
+	require.ErrorAs(t, err, &refusal)
+	require.Equal(t, http.StatusConflict, refusal.Status)
+	require.False(t, client.IsNotReplayable(err))
+	require.Len(t, sent(), 1, "a conflict other than a refusal to replay is final")
 }
 
 func newAPIClient(t *testing.T, handler http.HandlerFunc) *cli.APIClient {
