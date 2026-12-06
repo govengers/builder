@@ -19,7 +19,9 @@ import (
 
 // CacheSweepInterval is how often the agent sweeps its caches (SweepCachesEvery); the first sweep
 // is one interval after its start, long after the start removed an earlier process's sandboxes,
-// whose uses the record does not hold.
+// whose uses the record does not hold. A leftover container the start could not remove keeps
+// mounting its image's caches unrecorded, which matters only once they are 2 days unused and the
+// project used another image since: the removal retries with backoff long before that.
 const CacheSweepInterval = time.Hour
 
 // removingPrefix names a cache directory moved aside for its removal: no sandbox mounts it, and a
@@ -92,12 +94,27 @@ func (e *Executor) sweepCaches(ctx context.Context, now time.Time) (int, error) 
 	return removed, errors.Join(append(failures, ctx.Err())...)
 }
 
-// sweepProject sweeps one project's caches.
+// sweepProject sweeps one project's caches: what an agent before the split kept per project, then
+// its images' caches.
 func (e *Executor) sweepProject(ctx context.Context, project uuid.UUID, now time.Time) (int, error) {
 	directory := filepath.Join(e.cachesDirectory(), project.String())
+	removed, err := sweepLegacy(ctx, directory)
+	if ctx.Err() != nil {
+		return removed, errors.Join(err, ctx.Err())
+	}
+	images, imagesErr := e.sweepImages(ctx, project, filepath.Join(directory, model.ImageCachesDirName), now)
+	return removed + images, errors.Join(err, imagesErr)
+}
+
+// sweepLegacy removes a project's per-image caches an agent before the split kept per project,
+// which nothing mounts, and what an interrupted sweep moved aside there.
+func sweepLegacy(ctx context.Context, directory string) (int, error) {
 	removed := 0
 	var failures []error
-	for _, cache := range model.SandboxCaches { // what an agent before the split kept per project
+	for _, cache := range model.SandboxCaches {
+		if ctx.Err() != nil {
+			return removed, errors.Join(append(failures, ctx.Err())...) // a stop waits for one removal at most
+		}
 		if !cache.PerImage {
 			continue
 		}
@@ -109,22 +126,29 @@ func (e *Executor) sweepProject(ctx context.Context, project uuid.UUID, now time
 			}
 		}
 	}
-	failures = append(failures, removeAside(directory))
-	imagesDirectory := filepath.Join(directory, model.ImageCachesDirName)
+	return removed, errors.Join(append(failures, removeAside(directory))...)
+}
+
+// sweepImages removes the expired image caches of one project's images directory.
+func (e *Executor) sweepImages(ctx context.Context, project uuid.UUID, imagesDirectory string, now time.Time) (int, error) {
 	images, err := os.OpenRoot(imagesDirectory)
 	if errors.Is(err, fs.ErrNotExist) {
-		return removed, errors.Join(failures...)
+		return 0, nil
 	}
 	if err != nil {
-		return removed, errors.Join(append(failures, err)...)
+		return 0, err
 	}
 	defer func() { _ = images.Close() }() // a directory handle
-	failures = append(failures, removeAside(imagesDirectory))
+	failures := []error{removeAside(imagesDirectory)}
 	expired, err := imagecache.Expired(ctx, images, now)
 	if err != nil {
-		return removed, errors.Join(append(failures, err)...)
+		return 0, errors.Join(append(failures, err)...)
 	}
+	removed := 0
 	for name, information := range expired {
+		if ctx.Err() != nil {
+			return removed, errors.Join(append(failures, ctx.Err())...) // a stop waits for one removal at most
+		}
 		done, claimed := e.cacheUses.Claim(imagecache.Key(project, name), func() bool {
 			return imagecache.StillUnused(images, name, information, now)
 		})

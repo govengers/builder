@@ -1,6 +1,7 @@
 package execute_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -135,4 +136,38 @@ func TestASweptImageGetsFreshCaches(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(agent.imageCaches("golang:old"), "go-build"))
 	require.NoError(t, err)
 	require.Empty(t, entries)
+}
+
+// The sweep ends its claim only once the directory is moved aside: a sandbox the claim's end lets
+// in makes a fresh directory and never mounts the one being removed.
+func TestTheSweepEndsItsClaimOnlyOnceTheCachesAreAside(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(parent, "caches", "go-build"), 0o750))
+	moved := false
+	require.NoError(t, execute.Discard(parent, "caches", func() {
+		moved = true
+		_, err := os.Lstat(filepath.Join(parent, "caches"))
+		require.True(t, os.IsNotExist(err), "the name is free when a waiting sandbox goes on")
+	}))
+	require.True(t, moved)
+	entries, err := os.ReadDir(parent)
+	require.NoError(t, err)
+	require.Empty(t, entries, "and the moved directory is removed")
+}
+
+// A stopped sweep removes nothing more: a stop waits for one removal at most.
+func TestAStoppedSweepRemovesNothingMore(t *testing.T) {
+	t.Parallel()
+	agent := newCachedAgent(t)
+	for _, image := range []string{"golang:old", "golang:new"} {
+		require.NoError(t, agent.execute(t, image).Release(t.Context()))
+	}
+	agent.usedAgo(t, "golang:old", 3*24*time.Hour)
+	stopped, cancel := context.WithCancel(t.Context())
+	cancel()
+	removed, err := agent.executor.SweepCaches(stopped, time.Now())
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, removed)
+	require.DirExists(t, agent.imageCaches("golang:old"))
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"os"
 	"time"
@@ -21,12 +22,12 @@ const Life = 2 * 24 * time.Hour
 func Expired(ctx context.Context, images *os.Root, now time.Time) (map[string]fs.FileInfo, error) {
 	listing, err := images.Open(".")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list %s: %w", images.Name(), err)
 	}
 	names, err := listing.Readdirnames(-1)
 	_ = listing.Close() // a directory handle
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("list %s: %w", images.Name(), err)
 	}
 	inspected := map[string]fs.FileInfo{}
 	newest := ""

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -53,7 +54,7 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 	return &executions{
 		executor: options.Executor, runtime: options.Runtime, objects: options.Objects, unpins: unpins,
 		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
-		probeImage: options.ProbeImage,
+		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
 	}
 }
 
@@ -70,15 +71,18 @@ type ExecutionsOptions struct {
 	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
 	TmpfsBytes int64
 	ProbeImage string
+	// SweepInterval is how often Background sweeps the caches, execute.CacheSweepInterval when 0.
+	SweepInterval time.Duration
 }
 
 type executions struct {
-	executor   *execute.Executor
-	runtime    execute.Runtime
-	objects    hostshare.Objects
-	unpins     *Unpinner
-	limits     execute.Limits
-	probeImage string
+	executor      *execute.Executor
+	runtime       execute.Runtime
+	objects       hostshare.Objects
+	unpins        *Unpinner
+	limits        execute.Limits
+	probeImage    string
+	sweepInterval time.Duration
 }
 
 // Background removes the runs' pins and sweeps the caches of images the sandboxes left (B70, B90)
@@ -86,7 +90,7 @@ type executions struct {
 func (e *executions) Background(ctx context.Context) error {
 	var sweeping sync.WaitGroup
 	var swept error
-	sweeping.Go(func() { swept = e.executor.SweepCachesEvery(ctx, execute.CacheSweepInterval) })
+	sweeping.Go(func() { swept = e.executor.SweepCachesEvery(ctx, e.sweepInterval) })
 	unpinned := e.unpins.Run(ctx)
 	sweeping.Wait()
 	return errors.Join(unpinned, swept)
