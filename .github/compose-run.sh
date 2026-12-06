@@ -32,12 +32,13 @@ done
 call "$api/runs/$run" | jq . >&2
 test "$(call "$api/runs/$run" | jq -r .verdict)" = green
 test "$(call "$api/runs/$run" | jq -r .tree)" = "$tree"
-# nothing of the run's sandbox is left
+# nothing of the run's sandbox is left: an agent's carries builder.project, M1's builder.run
+left() { docker ps --all --quiet --filter "label=builder.project"; docker ps --all --quiet --filter "label=builder.run"; }
 for _ in $(seq 30); do
-  [ -z "$(docker ps --all --quiet --filter "label=builder.project")" ] && break
+  [ -z "$(left)" ] && break
   sleep 1
 done
-test -z "$(docker ps --all --quiet --filter "label=builder.project")"
+test -z "$(left)"
 # its log is the server's (the leader's copy of an agent's, B89)
 sudo grep -q "green from $run" "/var/lib/builder/runs/$run/log"
 echo "$run"

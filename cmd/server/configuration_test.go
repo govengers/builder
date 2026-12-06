@@ -282,6 +282,13 @@ func TestComposePassesEverySettingWithItsDefault(t *testing.T) {
 	}
 }
 
+// compose.yaml chooses no EXECUTION: an .env without it (one from before the agents) fails every
+// command, so an upgrade never switches a host by accident (W8g-1).
+func TestComposeRequiresExecution(t *testing.T) {
+	t.Parallel()
+	require.Regexp(t, `^\$\{EXECUTION:\?set EXECUTION in \.env`, composeEnvironment(t)["EXECUTION"], "required, no default")
+}
+
 // agentSource is the agent's settings' source (cmd/builder, loadAgentSettings).
 const agentSource = "../builder/agent.go"
 

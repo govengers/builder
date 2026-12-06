@@ -3,14 +3,18 @@
 package e2e
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -64,4 +68,29 @@ func TestTheServerWithoutExecutionRunsWithTheAgentsAndNoRuntime(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, api.RunState("queued"), run.State, "no agent: it waits")
 	require.False(t, strings.Contains(server.events.text(), `"startup.runtime"`), "no engine report")
+}
+
+// The suite's server executes the runs itself (EXECUTION=server): an agent's hello is refused
+// with 4410 and no agent is recorded, so an agent started beside it says why it gets no run (W8g).
+func TestAServerThatExecutesItselfRefusesAnAgentsHello(t *testing.T) {
+	t.Parallel()
+	server := start(t)
+	admin := server.client(t, adminKey)
+	issued, err := admin.CreateKey(t.Context(), api.CreateKeyRequest{Name: "agent-1", Role: api.RoleAgent}, nil)
+	require.NoError(t, err)
+	dialer := websocket.Dialer{Subprotocols: []string{protocol.Subprotocol}, HandshakeTimeout: 10 * time.Second}
+	address := "ws" + strings.TrimPrefix(server.serverURL, "http") + protocol.Route
+	connection, response, err := dialer.DialContext(t.Context(), address, http.Header{"Authorization": {"Bearer " + issued.Key}})
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	t.Cleanup(func() { _ = connection.Close() })
+	require.NoError(t, connection.WriteJSON(testapplication.NewHello()))
+	require.NoError(t, connection.SetReadDeadline(time.Now().Add(10*time.Second)))
+	_, _, err = connection.ReadMessage()
+	var closed *websocket.CloseError
+	require.True(t, errors.As(err, &closed), "closed, no welcome: %v", err)
+	require.Equal(t, protocol.CloseServerExecutes, closed.Code)
+	agents, err := admin.GetAgents(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, agents.Items, "no connection was recorded")
 }
