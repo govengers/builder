@@ -11,6 +11,15 @@ services:
       - "${DOCKER_GID:?set DOCKER_GID in .env to the group of /var/run/docker.sock}"
     environment:
       EXECUTION: server
+      # M1's executor's settings, the same as compose.yaml's server passes today, named here so this file alone
+      # says what an unswitched host runs with (W8g-2 removes both with M1)
+      DOCKER_BINARY: docker
+      DOCKER_ENGINE_API: "true"
+      RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-4}
+      SANDBOX_MEMORY_MEBIBYTES: ${SANDBOX_MEMORY_MEBIBYTES:-8192}
+      SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-4096}
+      SANDBOX_TMPFS_MEBIBYTES: ${SANDBOX_TMPFS_MEBIBYTES:-4096}
     volumes:
       - type: bind
         source: /var/run/docker.sock

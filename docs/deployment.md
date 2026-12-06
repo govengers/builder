@@ -13,8 +13,9 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 
 ## Changes an upgrade needs
 
-- **W8g: `EXECUTION` defaults to `agent`. An existing deployment sets `EXECUTION=server` explicitly, and adds
-  `compose.server-execution.yaml`, before it upgrades to a version with this change, and switches only as
+- **W8g: `EXECUTION` defaults to `agent`. An existing deployment upgrades to a version with this change only with
+  `EXECUTION=server` in `.env` and the override file, from `deploy/compose`:
+  `docker compose -p builder -f compose.yaml -f compose.server-execution.yaml up -d`, and switches only as
   "Switching to agents" says.** A host that leaves `EXECUTION` unset switches to agents with the upgrade; the
   server's start says which execution it runs and whether the default chose it (the wide event
   `startup.execution`, `execution.defaulted`).
@@ -281,8 +282,9 @@ executes a queued one again (design B66). Give the container a grace period of a
 
 ## Switching to agents
 
-**An existing deployment sets `EXECUTION=server` in `.env` and runs compose with `compose.server-execution.yaml`
-before it upgrades to a version with W8g; it switches only as below, and not before the version that answers runs
+**An existing deployment sets `EXECUTION=server` in `.env` and runs compose as
+`docker compose -p builder -f compose.yaml -f compose.server-execution.yaml up -d` before it upgrades to a version
+with W8g; it switches only as below, and not before the version that answers runs
 from the record under agents (the agents' `pool` reports, B74, B91): until then a server with agents answers no
 run from the record and executes every one.**
 

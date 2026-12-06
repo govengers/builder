@@ -122,6 +122,20 @@ jobs:
           } > .env
           docker compose -p builder up -d --wait --wait-timeout 180
           docker compose -p builder ps
+      - name: The merged config of an unswitched host (compose.server-execution.yaml, W8g-1)
+        working-directory: deploy/compose
+        run: |
+          set -euo pipefail
+          # compose's own merge of both files: the server is M1's, with the socket and its group; compose.yaml's
+          # server alone has neither
+          merged="$(docker compose -p builder -f compose.yaml -f compose.server-execution.yaml config --format json)"
+          jq -e '.services.server.environment.EXECUTION == "server"' <<< "$merged" > /dev/null
+          jq -e '[.services.server.volumes[] | select(.source == "/var/run/docker.sock")] | length == 1' <<< "$merged" > /dev/null
+          jq -e '.services.server.group_add | length == 1' <<< "$merged" > /dev/null
+          jq -e '.services.agent == null' <<< "$merged" > /dev/null
+          alone="$(docker compose -p builder config --format json)"
+          jq -e '[.services.server.volumes[] | select(.source == "/var/run/docker.sock")] | length == 0' <<< "$alone" > /dev/null
+          jq -e '.services.server.environment.EXECUTION == "agent"' <<< "$alone" > /dev/null
       - name: The agent's key and the profile agent (docs/deployment.md, "Switching to agents")
         working-directory: deploy/compose
         run: |
