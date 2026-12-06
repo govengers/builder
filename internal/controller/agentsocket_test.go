@@ -239,11 +239,14 @@ func TestARevocationThatRacesAReplacementLeavesNoConnection(t *testing.T) {
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	connected := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	connected.Hello(testapplication.NewHello())
-	pending := application.DialAgent(t, testapplication.AgentDial{Key: key}) // authenticated, no hello yet
+	pending := application.DialAgent(t, testapplication.AgentDial{Key: key}) // upgraded, no hello yet
 
 	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
 	require.NoError(t, err)
-	pending.Send(testapplication.NewHello())
+	// The server reads the dial's key after the upgrade: a revocation that committed first refuses
+	// the dial with 4401 before its hello, and the hello then meets a closed connection ("close
+	// sent"). Either way the dial ends 4401 and leaves no connection.
+	_ = pending.Connection.WriteJSON(testapplication.NewHello())
 	require.Equal(t, protocol.CloseUnauthorized, pending.AwaitClose())
 	require.Equal(t, protocol.CloseUnauthorized, connected.AwaitClose())
 	// The server ends a closed connection right after its close frame, not before the agent reads it.
