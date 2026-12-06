@@ -7,6 +7,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -179,7 +180,9 @@ func servesUI(ui http.Handler, request *http.Request) bool {
 // available answers 503 while the server cannot serve, and fences every request but a socket's
 // upgrade, before authentication, which reads the record too; the error is recorded on the
 // request's wide event. A request for the UI's files passes: they are embedded, and a page that
-// loads during a pause shows the 503 of its first API request with a retry.
+// loads during a pause shows the 503 of its first API request with a retry. A fenced request that
+// ran into a pause and failed (a mutation whose commit's outcome is unknown pauses the server, and
+// one the pause cut) answers the same 503 instead of its server error (pauseWriter).
 func available(check func() error, fence func(ctx context.Context) (context.Context, context.CancelFunc), ui http.Handler) gin.HandlerFunc {
 	return func(ginContext *gin.Context) {
 		if servesUI(ui, ginContext.Request) {
@@ -192,6 +195,7 @@ func available(check func() error, fence func(ctx context.Context) (context.Cont
 				fenced, release := fence(ginContext.Request.Context())
 				defer release()
 				ginContext.Request = ginContext.Request.WithContext(fenced)
+				ginContext.Writer = &pauseWriter{ResponseWriter: ginContext.Writer, check: check, request: ginContext.Request}
 			}
 			ginContext.Next()
 			return
@@ -205,6 +209,63 @@ func available(check func() error, fence func(ctx context.Context) (context.Cont
 
 // retryAfterSeconds is what a 503 of a server that does not lead tells a client to wait.
 const retryAfterSeconds = "5"
+
+// pauseWriter answers a server error of a request that ran into a pause with the 503 and
+// Retry-After every request of a paused server gets, never as final (B81): a mutation whose
+// commit's outcome is unknown may have committed, and one the pause cut can be tried again; the
+// client retries and learns the outcome then (B131). Any other answer passes as written.
+type pauseWriter struct {
+	gin.ResponseWriter
+	check   func() error
+	request *http.Request
+	// replaced says the answer is the 503: the handler's own status and body are dropped.
+	replaced bool
+}
+
+func (w *pauseWriter) WriteHeader(status int) {
+	if status < http.StatusInternalServerError || w.replaced {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	err := w.check()
+	if err == nil {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.replaced = true
+	wideevent.FromContext(w.request.Context()).Err("server.unavailable", err).Int("server.replaced_status", status)
+	_, body := livewire.ResponseFor(err)
+	encoded, encodeErr := json.Marshal(body)
+	if encodeErr != nil {
+		encoded = []byte(`{"code":"internal"}`)
+	}
+	header := w.Header()
+	header.Del("Content-Length")
+	header.Set("Content-Type", "application/json; charset=utf-8")
+	header.Set("Retry-After", retryAfterSeconds)
+	w.ResponseWriter.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = w.ResponseWriter.Write(encoded)
+}
+
+func (w *pauseWriter) WriteHeaderNow() {
+	if !w.replaced {
+		w.ResponseWriter.WriteHeaderNow()
+	}
+}
+
+func (w *pauseWriter) Write(data []byte) (int, error) {
+	if w.replaced {
+		return len(data), nil // the handler's body of the error it answered is dropped
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+func (w *pauseWriter) WriteString(data string) (int, error) {
+	if w.replaced {
+		return len(data), nil
+	}
+	return w.ResponseWriter.WriteString(data)
+}
 
 // recovery answers a panic with the one error body and prints nothing, so no header or API key
 // reaches a log (LOG-009); the wide-event middleware inside it recorded the panic.
