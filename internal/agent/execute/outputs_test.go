@@ -126,7 +126,8 @@ func TestManyEntriesStopTheCopyInBoundedMemory(t *testing.T) { //nolint:parallel
 	runtime.ReadMemStats(&after)
 	require.ErrorIs(t, err, execute.ErrOutputsTooMany)
 	require.LessOrEqual(t, len(copied), 1000)
-	require.Less(t, elapsed, 10*time.Second, "stopped at the bound, not after the 20 000 files")
+	// A loaded sandbox copied the 1 000 files in 17 s; all 20 000 would take minutes there.
+	require.Less(t, elapsed, time.Minute, "stopped at the bound, not after the 20 000 files")
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(4<<20), "a batch at a time and one buffer, whatever the directory holds")
 }
 
