@@ -81,7 +81,7 @@ func (c boundedCaches) bound(t *testing.T) *passReport {
 func TestTheOldestEntriesOfAProjectsImageCachesGoDownToTheBound(t *testing.T) {
 	t.Parallel()
 	caches := newBoundedCaches(t, 10)
-	formerImage := caches.entry(t, 'z', "go-build", "zz-d", 30*time.Hour) // the image sorts last, is the oldest
+	formerImage := caches.entry(t, 'f', "go-build", "zz-d", 30*time.Hour) // the image sorts last, is the oldest
 	older := caches.entry(t, 'b', "golangci-lint", "yy-d", 20*time.Hour)
 	// Within the image the names sort opposite to the times: an eviction in name order takes the
 	// youngest of them first.
