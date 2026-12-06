@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/google/uuid"
 
@@ -17,7 +18,9 @@ import (
 type UnitsSource interface {
 	AssignmentDecider
 	// BuildOf answers the payload of the run's build: its plan and the frozen Go environment
-	// (B120). An error is the infrastructure's: the run stays queued and is tried again.
+	// (B120). ErrRunEnded: the source ended the run itself (its plan is no longer the one checked
+	// at the queue), so no build is written and the dispatch takes the next run. Any other error is
+	// the infrastructure's: the run stays queued and is tried again.
 	BuildOf(ctx context.Context, run model.Run) (protocol.BuildAssignment, error)
 	// Next hands out up to free units of the units runs pinned to agent, in B123's order (the
 	// source's), each made by create in the source's transaction, which ctx carries
@@ -38,6 +41,9 @@ type UnitsSource interface {
 	// or a resume arms their grace, so a lost one gets AgentLost although it holds nothing.
 	PinnedAgents(ctx context.Context) ([]uuid.UUID, error)
 }
+
+// ErrRunEnded is BuildOf's answer for a run the source ended itself instead of building it.
+var ErrRunEnded = errors.New("the run ended instead of being built")
 
 // NewAssignment is a unit's assignment the source hands out (B123): its run, the unit (its
 // package's import path) and the attempt, and its payload, whose timeout bounds its backstop.

@@ -25,8 +25,12 @@ import (
 // it has units units ready, handed out to the build's agent as slots come (B120, B123).
 type planOf struct {
 	units int
+	// end, when set, ends the run in BuildOf instead of building it, as the planning does with a
+	// plan that is no longer the one checked at the queue.
+	end func(ctx context.Context, run model.Run) error
 
 	mutex     sync.Mutex
+	builds    int
 	build     uuid.UUID
 	run       uuid.UUID
 	ready     int
@@ -39,7 +43,17 @@ type planOf struct {
 
 func environment() model.GoEnvironment { return model.GoEnvironment{GoArch: "amd64", GoAMD64: "v1"} }
 
-func (p *planOf) BuildOf(context.Context, model.Run) (protocol.BuildAssignment, error) {
+func (p *planOf) BuildOf(ctx context.Context, run model.Run) (protocol.BuildAssignment, error) {
+	p.mutex.Lock()
+	p.builds++
+	end := p.end
+	p.mutex.Unlock()
+	if end != nil {
+		if err := end(ctx, run); err != nil {
+			return protocol.BuildAssignment{}, err
+		}
+		return protocol.BuildAssignment{}, service.ErrRunEnded
+	}
 	return protocol.BuildAssignment{Plan: units.Plan{Patterns: []string{"./..."}, Candidates: []string{"."}}, Environment: environment()}, nil
 }
 
@@ -116,6 +130,7 @@ type unitsRunSetup struct {
 	agent       *testapplication.FakeAgent
 	key         string
 	run         uuid.UUID
+	commit      string
 }
 
 // unitsRunWith is unitsRun with the dispatch's deadlines armed by afterFunc and the agent's hello.
@@ -130,7 +145,7 @@ func unitsRunWith(t *testing.T, plan *planOf, afterFunc func(time.Duration, func
 	run := requestRef(t, application, commit)
 	_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET command = NULL, units = $2 WHERE id = $1", run, unitsDeclaration)
 	require.NoError(t, err)
-	return unitsRunSetup{application: application, agent: agent, key: key, run: run}
+	return unitsRunSetup{application: application, agent: agent, key: key, run: run, commit: commit}
 }
 
 // builtWithAUnit runs the units run's build to its end and takes its first unit's assign.
@@ -270,4 +285,31 @@ func TestACancelledUnitsRunsUnitsAreGivenUp(t *testing.T) {
 	plan.mutex.Lock()
 	require.Equal(t, []uuid.UUID{run}, plan.cancelled)
 	plan.mutex.Unlock()
+}
+
+// A units run the planning ends in BuildOf (its plan no longer the one checked at the queue) gets
+// no build, never waits again, and the agent's slot goes to the next run at once (PR 4).
+func TestARunEndedInsteadOfItsBuildYieldsToTheNextRun(t *testing.T) {
+	t.Parallel()
+	plan := &planOf{units: 1}
+	setup := unitsRunWith(t, plan, nil, testapplication.NewHello())
+	application, agent := setup.application, setup.agent
+	plan.mutex.Lock()
+	plan.end = func(ctx context.Context, run model.Run) error {
+		_, err := application.Pool.Exec(ctx, "UPDATE runs SET state = 'finished', verdict = 'errored', finished_at = now() WHERE id = $1 AND state = 'queued'", run.ID)
+		return err
+	}
+	plan.mutex.Unlock()
+	next := requestRef(t, application, setup.commit)
+
+	agent.Capacity(2, 1, 0)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, next, assign.Run, "the next run takes the slot")
+	require.Equal(t, protocol.KindCommand, assign.Kind)
+	require.Equal(t, model.RunStateFinished, awaitRun(t, application, setup.run, func(model.Run) bool { return true }).State)
+	time.Sleep(2 * time.Second) // twice the dispatch's retry of a failed write
+	plan.mutex.Lock()
+	defer plan.mutex.Unlock()
+	require.Equal(t, 1, plan.builds, "the ended run is never tried again")
 }

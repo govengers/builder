@@ -623,15 +623,19 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 	}
 	outcome, seq := d.afterWrite(agent, waiting, assigned, err)
 	counted := outcome
-	if outcome == assignFailed && (errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound)) {
+	if outcome == assignFailed && movedMeanwhile(err) {
 		counted = assignMoved
 	}
 	d.metrics.assignments.WithLabelValues(counted).Inc()
-	switch outcome {
-	case assignFailed:
+	switch {
+	case outcome == assignFailed && errors.Is(err, ErrRunEnded):
+		we.String("assign.outcome", assignEnded).Success()
+		d.assign() // the source ended the run instead of its build: the next run
+		return
+	case outcome == assignFailed:
 		we.Failure(err)
 		return
-	case assignSent:
+	case outcome == assignSent:
 		we.Int64("run.fence", assigned.Fence()).Int64("assign.seq", seq)
 	}
 	we.String("assign.outcome", outcome).Success()
@@ -654,7 +658,7 @@ func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, a
 	ended := d.written(agent, waiting.run)
 	switch {
 	case err != nil:
-		if !errors.Is(err, model.ErrConflict) && !errors.Is(err, model.ErrNotFound) {
+		if !movedMeanwhile(err) {
 			position, _ := slices.BinarySearchFunc(d.waiting, waiting, compareWaiting)
 			d.waiting = slices.Insert(d.waiting, position, waiting)
 			d.retryLater()
@@ -686,6 +690,12 @@ func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, a
 		return assignWelcome, 0
 	}
 	return assignSent, d.sendAssign(agent, *assigned)
+}
+
+// movedMeanwhile says whether an assignment's write failed because its run is no longer queued:
+// it moved, went, or the units source ended it instead of its build. Such a run never waits again.
+func movedMeanwhile(err error) bool {
+	return errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound) || errors.Is(err, ErrRunEnded)
 }
 
 // assignedBefore answers the run if the record shows it running on the agent's session, as an
