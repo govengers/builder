@@ -321,8 +321,10 @@ func (s *TrustService) walk(ctx context.Context, build trustBuild) {
 	}
 }
 
-// marks walks the branch: its additions from its installed head when that is on the new head's
-// chain within the cap, else the whole chain from the new head.
+// marks walks the branch: its additions from its installed head when they join it (the oldest
+// added commit's first parent is the installed head) within the cap; else the whole chain from the
+// new head. A move that is not forward is withdrawn before the publication (B114); the join is
+// checked all the same, so a move that bypassed it is rebuilt, never added beside the old marks.
 func (s *TrustService) marks(ctx context.Context, build trustBuild, walk walkStart, head string) ([]git.TrustMark, bool, error) {
 	var marks []git.TrustMark
 	collect := func(mark git.TrustMark) error {
@@ -334,15 +336,23 @@ func (s *TrustService) marks(ctx context.Context, build trustBuild, walk walkSta
 		if err != nil {
 			return nil, false, err
 		}
-		if !more {
-			return marks, false, nil
+		if !more && len(marks) > 0 && marks[len(marks)-1].Parent == walk.head {
+			return withoutParents(marks), false, nil
 		}
-		marks = nil // more commits than the branch's cap: a rebuild from the new head (B114)
+		marks = nil // more commits than the branch's cap, or additions that do not join: a rebuild (B114)
 	}
 	if _, err := s.walker.FirstParentMarks(ctx, build.project, git.FirstParentWalk{Head: head, Limit: s.index.perBranch}, collect); err != nil {
 		return nil, false, err
 	}
-	return marks, true, nil
+	return withoutParents(marks), true, nil
+}
+
+// withoutParents drops the first parents the walk read: the index keeps commit, tree and time only.
+func withoutParents(marks []git.TrustMark) []git.TrustMark {
+	for index := range marks {
+		marks[index].Parent = ""
+	}
+	return marks
 }
 
 // retry records a failed walk and queues it again after the ladder's next rung, while leading; the

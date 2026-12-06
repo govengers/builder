@@ -47,8 +47,10 @@ func TestAWalkFollowsTheFirstParentChainNewestFirstToItsLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, more)
 	require.Equal(t, []git.TrustMark{
-		{Commit: merge, Tree: mergeTree, Committed: 1700003000}, {Commit: second, Tree: secondTree, Committed: 1700002000}, {Commit: first, Tree: firstTree, Committed: 1700001000},
-	}, marks, "the merge's side commit is not on the chain")
+		{Commit: merge, Tree: mergeTree, Committed: 1700003000, Parent: second},
+		{Commit: second, Tree: secondTree, Committed: 1700002000, Parent: first},
+		{Commit: first, Tree: firstTree, Committed: 1700001000},
+	}, marks, "the merge's side commit is not on the chain; each mark names its first parent")
 
 	marks = nil
 	more, err = repositories.FirstParentMarks(t.Context(), project, git.FirstParentWalk{Head: merge, Limit: 2}, func(mark git.TrustMark) error {
@@ -67,6 +69,7 @@ func TestAWalkFollowsTheFirstParentChainNewestFirstToItsLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, more)
 	require.Equal(t, []string{merge, second}, []string{marks[0].Commit, marks[1].Commit}, "a fast-forward's additions: head ^stop")
+	require.Equal(t, first, marks[1].Parent, "the oldest addition joins the stop")
 }
 
 func runGitWithEnvironment(t *testing.T, directory string, environment []string, arguments ...string) string {

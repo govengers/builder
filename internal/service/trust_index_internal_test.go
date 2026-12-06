@@ -141,3 +141,20 @@ func TestAForgottenBranchLeavesTheIndexCompleteAndItsTreesSnapshot(t *testing.T)
 	index.clear()
 	require.Equal(t, snapshotAnswer, index.lookup(project, 1, "tmain1"), "a standby answers no lookup")
 }
+
+func TestAWalkOfAFormerOriginIsRefusedAfterADropAndARebuildAtTheSameVersion(t *testing.T) {
+	t.Parallel()
+	index, project := newTrustIndex(100, 1000), uuid.New()
+	index.begin(project, 1, "main", []string{"main"})
+	former, _ := index.start(project, "main") // origin A's first build: version 0
+
+	index.drop(project)                                              // the URL changed
+	index.track(project, 2, "main", map[string]string{"main": "b1"}) // origin B's main, tracked again at version 0
+	current, _ := index.start(project, "main")
+	require.Equal(t, former.version, current.version, "the branch's version alone cannot tell them apart")
+
+	require.False(t, index.install(project, "main", former, "a1", chain("a", 1)), "origin A's walk is refused by the project's epoch")
+	require.True(t, index.install(project, "main", current, "b1", chain("b", 1)))
+	require.Equal(t, snapshotAnswer, index.lookup(project, 2, "ta1"))
+	require.Equal(t, model.TrustClean, index.lookup(project, 2, "tb1").Trust)
+}

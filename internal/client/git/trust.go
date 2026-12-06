@@ -6,16 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 )
 
 // TrustMark is one commit of a protected branch's first-parent chain as the trust index keeps it
-// (B114): the commit, its tree and its committer time, which orders marks across branches.
+// (B114): the commit, its tree and its committer time, which orders marks across branches, and, as
+// the walk read it, its first parent (empty for a root), which tells whether a fast-forward's
+// additions join the head they were walked from.
 type TrustMark struct {
 	Commit    string
 	Tree      string
 	Committed int64 // seconds since the epoch
+	Parent    string
 }
 
 // FirstParentWalk is a walk of a protected branch (B114): from Head, with Stop set only the commits
@@ -39,7 +43,7 @@ func (r *Repositories) FirstParentMarks(ctx context.Context, project uuid.UUID, 
 	if limit < 1 {
 		return false, errors.New("git: a walk needs a positive limit")
 	}
-	arguments := []string{"rev-list", "--first-parent", "--format=%T %ct", "--max-count=" + strconv.Itoa(limit+1), head}
+	arguments := []string{"rev-list", "--first-parent", "--format=%T %ct %P", "--max-count=" + strconv.Itoa(limit+1), head}
 	if stop != "" {
 		arguments = append(arguments, "^"+stop)
 	}
@@ -74,12 +78,19 @@ func (r *Repositories) FirstParentMarks(ctx context.Context, project uuid.UUID, 
 	return false, nil
 }
 
-// parseMark reads one "<tree> <committer time>" line of a commit.
+// parseMark reads one "<tree> <committer time> <parents>" line of a commit.
 func parseMark(commit string, line []byte) (TrustMark, error) {
-	tree, committed, found := bytes.Cut(line, []byte(" "))
-	seconds, err := strconv.ParseInt(string(committed), 10, 64)
-	if !found || commit == "" || err != nil {
+	fields := strings.Fields(string(line))
+	if len(fields) < 2 || commit == "" {
 		return TrustMark{}, fmt.Errorf("git: an unexpected line of rev-list: %q", line)
 	}
-	return TrustMark{Commit: commit, Tree: string(tree), Committed: seconds}, nil
+	seconds, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		return TrustMark{}, fmt.Errorf("git: an unexpected line of rev-list: %q", line)
+	}
+	mark := TrustMark{Commit: commit, Tree: fields[0], Committed: seconds}
+	if len(fields) > 2 {
+		mark.Parent = fields[2]
+	}
+	return mark, nil
 }

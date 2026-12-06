@@ -4,6 +4,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/uuid"
 
@@ -36,7 +37,8 @@ type projectTrust struct {
 	branches map[string]*branchMarks
 	// trees maps a tree to the branches marking it, each with its newest commit of the tree.
 	trees map[string]map[string]*treeMark
-	total int
+	// total is written under the project's lock and read by the metric's scrape without it.
+	total atomic.Int64
 }
 
 // branchMarks are one protected branch's marks, newest first (walk order).
@@ -267,7 +269,7 @@ func (i *trustIndex) commits() int {
 	defer i.mutex.Unlock()
 	total := 0
 	for _, trust := range i.projects {
-		total += trust.total
+		total += int(trust.total.Load())
 	}
 	return total
 }
@@ -286,7 +288,7 @@ func (i *trustIndex) evict(trust *projectTrust, branch string) {
 	if over := len(trust.branches[branch].marks) - i.perBranch; over > 0 {
 		trust.remove(branch, over)
 	}
-	for trust.total > i.perProject {
+	for trust.total.Load() > int64(i.perProject) {
 		oldest := ""
 		var oldestTime int64
 		for other, marks := range trust.branches {
@@ -322,7 +324,7 @@ func (t *projectTrust) prepend(branch string, marks []git.TrustMark) {
 			marking[branch] = &treeMark{commit: mark.Commit, count: 1}
 		}
 	}
-	t.total += len(marks)
+	t.total.Add(int64(len(marks)))
 }
 
 // remove drops a branch's count oldest marks.
@@ -341,5 +343,5 @@ func (t *projectTrust) remove(branch string, count int) {
 		}
 	}
 	branchMarks.marks = branchMarks.marks[:kept:kept]
-	t.total -= count
+	t.total.Add(-int64(count))
 }

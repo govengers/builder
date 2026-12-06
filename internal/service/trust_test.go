@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -87,7 +88,7 @@ func (g *mirrorGraph) FirstParentMarks(ctx context.Context, _ uuid.UUID, walk gi
 		if walked == limit {
 			return true, nil
 		}
-		if err := each(git.TrustMark{Commit: commit, Tree: "t" + commit, Committed: int64(len(g.parents) - walked)}); err != nil {
+		if err := each(git.TrustMark{Commit: commit, Tree: "t" + commit, Committed: int64(len(g.parents) - walked), Parent: g.parents[commit]}); err != nil {
 			return false, err
 		}
 		walked++
@@ -334,4 +335,73 @@ func TestTheTrustIndexWalksTheMirrorOfARealRepository(t *testing.T) {
 		answer, err := trust.Lookup(t.Context(), fixture.project, 1, empty)
 		return err == nil && answer == service.TrustAnswer{Trust: model.TrustClean, Commit: second, Branch: "main"}
 	}, 10*time.Second, 5*time.Millisecond, "the newest commit of the tree on the default branch")
+}
+
+func TestAMoveThatBypassedTheWithdrawalIsRebuiltNotAddedBesideTheOldMarks(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000)
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "p1", "p2", "p3"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "p3", model.TrustClean)
+
+	graph.move("main", graph.commit("p1", "q2", "q3")) // rewritten with no withdrawal: a writer past the publisher
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+
+	fixture.awaitTrust(t, "q3", model.TrustClean)
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "p3"), "the old head's commits are no longer on the chain")
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "p2"))
+	require.Equal(t, model.TrustClean, fixture.lookup(t, "p1"))
+}
+
+func TestAPushPastTheCapLeavesTheNewHeadsNewestCommitsOnly(t *testing.T) {
+	fixture := newTrustFixture(t, 3, 10)
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "s1", "s2"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "s2", model.TrustClean)
+
+	graph.move("main", graph.commit("s2", "s3", "s4", "s5", "s6", "s7"))
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+
+	fixture.awaitTrust(t, "s7", model.TrustClean)
+	for _, commit := range []string{"s7", "s6", "s5"} {
+		require.Equal(t, model.TrustClean, fixture.lookup(t, commit), commit)
+	}
+	for _, commit := range []string{"s4", "s3", "s2", "s1"} {
+		require.Equal(t, model.TrustSnapshot, fixture.lookup(t, commit), "%s: past the cap, nothing of the old head survives", commit)
+	}
+}
+
+func TestTheIndexsGaugeCountsItsMarksWhileWalksInstall(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000)
+	registry := prometheus.NewRegistry()
+	trust, err := service.NewTrustService(&service.TrustServiceOptions{
+		Locks: fixture.locks, Walker: fixture.graph, Projects: fixture.projects, Leadership: &leadingOnce{}, Emitter: &testapplication.Events{},
+		MaximumPerBranch: 100, MaximumPerProject: 1000, Registerer: registry, Namespace: "builder",
+	})
+	require.NoError(t, err)
+	fixture.trust = trust
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "u1", "u2", "u3"))
+	scraping, stop := context.WithCancel(t.Context())
+	scraped := make(chan struct{})
+	go func() { // scrapes while the walks install: the race detector watches the total
+		defer close(scraped)
+		for scraping.Err() == nil {
+			_, _ = registry.Gather()
+		}
+	}()
+	fixture.run(t)
+	fixture.awaitTrust(t, "u3", model.TrustClean)
+	graph.move("main", graph.commit("u3", "u4"))
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+	fixture.awaitTrust(t, "u4", model.TrustClean)
+	stop()
+	testapplication.Receive(t, scraped, testapplication.AwaitDeadline, "the scrapes' end")
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.Equal(t, "builder_trust_index_commits", families[0].GetName())
+	require.InDelta(t, 4, families[0].GetMetric()[0].GetGauge().GetValue(), 0)
 }
