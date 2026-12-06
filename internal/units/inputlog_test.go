@@ -107,8 +107,8 @@ func TestAChdirLoggedThroughALinkWorksWhereItLeads(t *testing.T) {
 func TestTheSkeletonKeysDirectoriesAndLinksNotContents(t *testing.T) {
 	t.Parallel()
 	key := func(change func(files map[string]string, links map[string]string)) string {
-		files, links := module(), map[string]string{"link": "docs"}
-		files["x/keep"] = ""
+		files, links := module(), map[string]string{"link": "docs", "deep/er/link": "../../docs"}
+		files["x/keep"], files["deep/er/est/keep"] = "", ""
 		change(files, links)
 		tree := treeOf(files)
 		for link, text := range links {
@@ -122,10 +122,12 @@ func TestTheSkeletonKeysDirectoriesAndLinksNotContents(t *testing.T) {
 	}
 	base := key(func(map[string]string, map[string]string) {})
 	for name, change := range map[string]func(map[string]string, map[string]string){
-		"a directory made a link": func(files, links map[string]string) { delete(files, "x/keep"); links["x"] = "docs" },
-		"a directory removed":     func(files, _ map[string]string) { delete(files, "x/keep") },
-		"a directory added":       func(files, _ map[string]string) { files["y/keep"] = "" },
-		"a link retargeted":       func(_, links map[string]string) { links["link"] = "b" },
+		"a directory made a link":  func(files, links map[string]string) { delete(files, "x/keep"); links["x"] = "docs" },
+		"a directory removed":      func(files, _ map[string]string) { delete(files, "x/keep") },
+		"a directory added":        func(files, _ map[string]string) { files["y/keep"] = "" },
+		"a link retargeted":        func(_, links map[string]string) { links["link"] = "b" },
+		"a deep directory removed": func(files, _ map[string]string) { delete(files, "deep/er/est/keep") },
+		"a deep link retargeted":   func(_, links map[string]string) { links["deep/er/link"] = "../../b" },
 	} {
 		require.NotEqual(t, base, key(change), name)
 	}
@@ -175,10 +177,50 @@ func TestASkeletonsKeyIsDeterministic(t *testing.T) {
 		rand.New(rand.NewPCG(uint64(round), 1)).Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] }) //nolint:gosec // G404: a fixed seed per round, so a failure repeats
 		part, err := layout.TreePart(t.Context(), []string{"a", "b"}, units.Inputs{Extra: shuffled})
 		require.NoError(t, err)
+		require.Greater(t, len(part), 12, "past the length below which Go's sort keeps the input's order")
 		keys[units.FullKey("static", part, nil)] = true
 	}
 	require.Len(t, keys, 1)
 }
+
+// t.Chdir(t.TempDir()) is logged twice, into the temporary directory and back at the test's
+// cleanup: the set is marked, and its key is the same every time.
+func TestATestThatWorksInATemporaryDirectoryKeysAlike(t *testing.T) {
+	t.Parallel()
+	files := map[string]string{
+		"go.mod": "module example.com/m\n\ngo 1.24\n", "a/a_test.go": temporaryProbe, "docs/readme.md": "readme\n",
+		"deep/x/keep": "", "deep/y/keep": "",
+	}
+	log := runProbe(t, files, map[string]string{"link": "deep/x"})
+	tree := treeOf(files)
+	tree.files["link"] = file{content: "deep/x", mode: units.ModeSymlink}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+	set, err := layout.ReadInputLog(t.Context(), strings.NewReader(log), []string{"a"}, "a")
+	require.NoError(t, err, log)
+	require.Equal(t, []string{units.SkeletonMark, "a"}, set.Paths, log)
+	keys := map[string]bool{}
+	for range 100 {
+		part, err := layout.TreePart(t.Context(), []string{"a"}, units.Inputs{Extra: set.Paths})
+		require.NoError(t, err)
+		keys[units.FullKey("static", part, nil)] = true
+	}
+	require.Len(t, keys, 1)
+}
+
+// temporaryProbe works in a temporary directory, as many tests do.
+const temporaryProbe = `package a
+
+import (
+	"os"
+	"testing"
+)
+
+func TestTemporary(t *testing.T) {
+	t.Chdir(t.TempDir())
+	_ = os.WriteFile("scratch.txt", []byte("x"), 0o600)
+}
+`
 
 // A tree of more links than one key follows leaves a unit that changed directory uncached (B121);
 // one of exactly the bound is keyed.

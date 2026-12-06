@@ -44,7 +44,8 @@ var fixtureCoordinates = []string{
 
 // InputLog is what a unit's test binary was seen to read beyond its closure (B121), sorted and
 // each once: the tree paths outside the closure (as TreePath answers them, a ".." kept for the
-// resolver) and the names of the environment variables, the fixtures' coordinates left out.
+// resolver), and SkeletonMark, an absolute path, when the binary changed directory; and the names
+// of the environment variables, the fixtures' coordinates left out.
 type InputLog struct {
 	Paths       []string
 	Environment []string
@@ -155,7 +156,8 @@ func (r *inputReading) treePath(logged string) (string, bool, error) {
 	if err != nil {
 		return "", false, fmt.Errorf("%w: %q", err, logged)
 	}
-	return TreePath(placed, "") // place refused a process's links already
+	// TreePath's own refusal (a process's links) never answers here: place refused them first
+	return TreePath(placed, "")
 }
 
 // place answers logged behind base, an absolute directory the log reached (Go logs a chdir's

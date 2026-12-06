@@ -81,7 +81,8 @@ func FullKey(static string, tree []KeyEntry, environment map[string]string) stri
 // its package, B119's dialect (a path.Match pattern relative to the root, optionally ending in
 // "/..." for the subtree), and the paths outside the closure its static key's stored input set
 // names. Extra holds tree paths as TreePath answers them: relative to the root, ".." kept for the
-// resolver, which alone knows where it leads; TreePart refuses an absolute one.
+// resolver, which alone knows where it leads; TreePart refuses an absolute one, except
+// SkeletonMark, which asks for the tree's skeleton.
 type Inputs struct {
 	Declared []string
 	Extra    []string
