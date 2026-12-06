@@ -296,8 +296,11 @@ type ExecutionOptions struct {
 	Now              func() time.Time // the clock of the intake and the answers from the record, nil for the real one
 	DispatcherNow    func() time.Time // the dispatcher's clock, nil for the real one
 	AnswerMaximumAge time.Duration    // zero for 7 days
-	LookupDeadline   time.Duration    // zero for the dispatcher's own
-	ExecutionPolicy  string           // a fingerprint other than the test application's own
+	// TimeZone is the day of the fact records, their rollups and the live figures, UTC when nil;
+	// a test that counts a day's runs on the real clock takes NoonZone, far from any midnight.
+	TimeZone         *time.Location
+	LookupDeadline   time.Duration // zero for the dispatcher's own
+	ExecutionPolicy  string        // a fingerprint other than the test application's own
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
