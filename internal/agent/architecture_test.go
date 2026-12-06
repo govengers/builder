@@ -1,10 +1,10 @@
 package agent
 
 import (
-	"github.com/google/uuid"
 	"runtime"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
