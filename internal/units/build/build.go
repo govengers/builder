@@ -41,17 +41,18 @@ type Options struct {
 var frozen = []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off", "GOEXPERIMENT="}
 
 // unset are the settings the build removes from the job's environment, an image's ENV among it, so
-// the toolchain takes its own default (B120): the target system and architecture and its level,
-// which the agent's job frame names from its hello once the run's architecture is the agent's, and
-// cgo, unless the server's UNIT_CGO_ENABLED names it.
+// the toolchain takes its own default (B120): the target system and architecture, which the agent's
+// job frame names from its hello once the run's architecture is the agent's, and the level and cgo,
+// unless an override names them.
 var unset = []string{"GOOS", "GOARCH", "GOAMD64", "GOARM64", "CGO_ENABLED"}
+
+// overrides are the optional settings of the build's job environment that name a toolchain setting
+// the build otherwise leaves to its default (B120, B130): the server's UNIT_CGO_ENABLED and the
+// agent's UNIT_GOAMD64 and UNIT_GOARM64, which its hello reports, in this order.
+var overrides = [][2]string{{"UNIT_CGO_ENABLED", "CGO_ENABLED"}, {"UNIT_GOAMD64", "GOAMD64"}, {"UNIT_GOARM64", "GOARM64"}}
 
 // waitDelay bounds how long a stopped toolchain's output may stay open after its process ended.
 const waitDelay = 5 * time.Second
-
-// cgoSetting is the server's optional override of cgo for every unit build (B120); unset, the
-// toolchain decides per image.
-const cgoSetting = "UNIT_CGO_ENABLED"
 
 // Run builds the plan's candidates and writes their report. An error is the build's own failure
 // (no plan, no toolchain, a full disk): its candidates are then unreported, which the leader reads
@@ -90,24 +91,28 @@ type job struct {
 }
 
 // Environment is the job's environment with B120's frozen settings over it and the unset ones
-// removed: CGO_ENABLED is set only where UNIT_CGO_ENABLED names it, else the toolchain decides
-// whether the image has a C compiler.
+// removed: CGO_ENABLED, GOAMD64 and GOARM64 are set only where UNIT_CGO_ENABLED, UNIT_GOAMD64 or
+// UNIT_GOARM64 names them, else the toolchain decides (whether the image has a C compiler, its
+// default level).
 func Environment(job []string) []string {
-	cgo := ""
-	environment := make([]string, 0, len(job)+len(frozen)+1)
+	named := map[string]string{}
+	environment := make([]string, 0, len(job)+len(frozen)+len(overrides))
 	for _, variable := range job {
 		name, value, _ := strings.Cut(variable, "=")
+		override := slices.IndexFunc(overrides, func(override [2]string) bool { return override[0] == name })
 		switch {
-		case name == cgoSetting:
-			cgo = value
+		case override >= 0:
+			named[name] = value
 		case slices.Contains(unset, name) || slices.ContainsFunc(frozen, func(setting string) bool { return strings.HasPrefix(setting, name+"=") }):
 		default:
 			environment = append(environment, variable)
 		}
 	}
 	environment = append(environment, frozen...)
-	if cgo != "" {
-		environment = append(environment, "CGO_ENABLED="+cgo)
+	for _, override := range overrides {
+		if value := named[override[0]]; value != "" {
+			environment = append(environment, override[1]+"="+value)
+		}
 	}
 	return environment
 }
@@ -128,7 +133,6 @@ func readPlan(path string) (units.Plan, error) {
 
 // listedPackage is what the build takes of `go list -json`.
 type listedPackage struct {
-	Dir          string
 	ImportPath   string
 	TestGoFiles  []string
 	XTestGoFiles []string
@@ -163,6 +167,7 @@ func (j *job) list(ctx context.Context, candidates []string) (map[string]*listed
 	var standardError bytes.Buffer
 	command.Stderr = &standardError
 	output, err := command.Output()
+	err = exited(err)
 	if err != nil && len(output) == 0 {
 		return nil, fmt.Errorf("go list: %w: %s", err, strings.TrimSpace(standardError.String()))
 	}
@@ -183,11 +188,6 @@ func (j *job) list(ctx context.Context, candidates []string) (map[string]*listed
 				listed[candidate] = &listedOne
 			}
 		}
-		if len(listedOne.Match) == 0 && listedOne.Dir != "" {
-			if relative, err := filepath.Rel(j.options.Workspace, listedOne.Dir); err == nil {
-				listed[filepath.ToSlash(relative)] = &listedOne
-			}
-		}
 	}
 	return listed, nil
 }
@@ -201,12 +201,10 @@ func patternOf(candidate string) string {
 	return "./" + candidate
 }
 
-// goCommand is one run of the toolchain in the workspace. PWD names the workspace as given, so the
-// directories `go list` answers are below it even where a link leads to it (exec keeps the last
-// of two values).
+// goCommand is one run of the toolchain in the workspace.
 func (j *job) goCommand(ctx context.Context, arguments []string) *exec.Cmd {
 	command := exec.CommandContext(ctx, j.options.Go, arguments...) //nolint:gosec // G204: the toolchain, with the plan's directories
-	command.Dir, command.Env = j.options.Workspace, append(slices.Clip(j.environment), "PWD="+j.options.Workspace)
+	command.Dir, command.Env = j.options.Workspace, j.environment
 	command.WaitDelay = waitDelay // a stopped toolchain's children never hold its output open
 	return command
 }
@@ -237,7 +235,7 @@ func (j *job) compile(ctx context.Context, index int, candidate string, listed *
 	arguments = append(arguments, patternOf(candidate))
 	output, err := j.goCommand(ctx, arguments).CombinedOutput()
 	_ = os.WriteFile(log, output, 0o644) //nolint:gosec // G306: the agent reads it
-	if err != nil {
+	if exited(err) != nil {
 		return entry
 	}
 	entry.State = units.StateCompiled
@@ -246,6 +244,15 @@ func (j *job) compile(ctx context.Context, index int, candidate string, listed *
 		entry.Binary = &binary
 	}
 	return entry
+}
+
+// exited is a toolchain command's end: a command that exited 0 and only left a child holding its
+// output past the wait's delay (the sandbox's cache program, B96) succeeded.
+func exited(err error) error {
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return nil
+	}
+	return err
 }
 
 // excluded says whether go list found no file of the directory that matches the constraints.

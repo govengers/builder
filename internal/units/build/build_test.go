@@ -223,7 +223,8 @@ func TestAMalformedPlanWritesNoReport(t *testing.T) {
 }
 
 // The frozen environment overrides the job's, the target's settings are the toolchain's defaults,
-// and cgo is the toolchain's unless the server's UNIT_CGO_ENABLED names it (B120).
+// and cgo and the level are the toolchain's unless UNIT_CGO_ENABLED, UNIT_GOAMD64 or UNIT_GOARM64
+// names them (B120, B130).
 func TestTheEnvironmentIsFrozen(t *testing.T) {
 	t.Parallel()
 	frozen := []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off", "GOEXPERIMENT="}
@@ -231,8 +232,9 @@ func TestTheEnvironmentIsFrozen(t *testing.T) {
 		"PATH=/bin", "GOENV=/home/builder/env", "CGO_ENABLED=1", "GOTOOLCHAIN=auto", "GOARCH=amd64", "GOFLAGS=-mod=vendor",
 		"GOWORK=/workspace/go.work", "GOEXPERIMENT=arenas", "GOOS=windows", "GOAMD64=v3", "GOARM64=v9.0",
 	}), "the image's target settings go: the toolchain's defaults")
-	require.Equal(t, append(append([]string{"PATH=/bin"}, frozen...), "CGO_ENABLED=0"),
-		build.Environment([]string{"CGO_ENABLED=1", "UNIT_CGO_ENABLED=0", "PATH=/bin"}))
+	require.Equal(t, append(append([]string{"PATH=/bin"}, frozen...), "CGO_ENABLED=0", "GOAMD64=v3", "GOARM64=v8.2"),
+		build.Environment([]string{"GOARM64=v9.0", "UNIT_GOARM64=v8.2", "CGO_ENABLED=1", "UNIT_CGO_ENABLED=0", "PATH=/bin", "GOAMD64=v1", "UNIT_GOAMD64=v3"}),
+		"the overrides name the settings, never the image's own values")
 }
 
 // writePlan writes a plan into a new inputs directory and answers its path.
@@ -347,4 +349,23 @@ func TestAListingCutShortKeepsItsError(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(log), "go list did not list external")
 	require.Contains(t, string(log), "go list broke here")
+}
+
+// A toolchain whose child (the sandbox's cache program) holds its output past the wait's delay
+// after an exit 0 compiled: the delay ends the wait, not the compile.
+func TestACompileWhoseChildOutlivesItStillCompiled(t *testing.T) {
+	t.Parallel()
+	toolchain, err := exec.LookPath("go")
+	require.NoError(t, err)
+	wrapper := filepath.Join(t.TempDir(), "go")
+	script := "#!/bin/sh\n'" + toolchain + "' \"$@\"\nstatus=$?\nif [ \"$1\" != list ]; then sleep 8 >&2 & fi\nexit $status\n"
+	require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700)) //nolint:gosec // G306: the test's toolchain, executable
+	outputs := t.TempDir()
+	require.NoError(t, build.Run(t.Context(), build.Options{
+		Workspace: writeFixture(t), Plan: writePlan(t, units.Plan{Patterns: []string{"./..."}, Candidates: []string{"tagged"}}),
+		Outputs: outputs, Go: wrapper, Environment: jobEnvironment(t),
+	}))
+	raw, err := os.ReadFile(filepath.Join(outputs, units.ReportName)) //nolint:gosec // G304: below the test's temporary directory
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"state":"compiled"`)
 }
