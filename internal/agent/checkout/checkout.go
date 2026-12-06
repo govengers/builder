@@ -47,7 +47,15 @@ func (b *Bounds) Set(bounds model.TreeBounds) {
 	b.bounds, b.known = bounds, true
 }
 
-// Get answers the bounds, false before any welcome named them.
+// Clear forgets the bounds: a welcome that names none (an older leader, B82) leaves the checkout
+// refusing until a welcome names them again.
+func (b *Bounds) Clear() {
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	b.bounds, b.known = model.TreeBounds{}, false
+}
+
+// Get answers the bounds, false before any welcome named them or after one named none.
 func (b *Bounds) Get() (model.TreeBounds, bool) {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
