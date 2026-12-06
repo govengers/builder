@@ -86,6 +86,46 @@ CREATE TABLE test_facts_staged (
 CREATE TRIGGER test_facts_default_reroute BEFORE INSERT ON test_facts_default
     FOR EACH ROW EXECUTE FUNCTION builder_facts_reroute('test_facts');
 
+-- A staged day's rows are left out of the staged rows while the default partition still holds the
+-- same row, matched on the parent's primary key: 00040 matched on run_id, right for run_facts (one
+-- row per run, its key (finished_on, run_id), so its behaviour is unchanged) but not for these
+-- tables, many rows per run, whose rows a drain moves in batches: a run's moved rows would hide
+-- while some of its rows still wait in the default partition.
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION builder_facts_staged_rows(parent anyelement) RETURNS SETOF anyelement
+    LANGUAGE plpgsql STABLE AS $$
+DECLARE
+    home constant text := current_schema();
+    name text;
+    table_oid oid;
+    same_row text;
+    staged date;
+    partition regclass;
+BEGIN
+    SELECT class.relname, class.oid INTO name, table_oid FROM pg_catalog.pg_type AS type JOIN pg_catalog.pg_class AS class ON class.oid = type.typrelid
+    WHERE type.oid = pg_typeof(parent) AND class.relkind = 'p';
+    IF name IS NULL THEN
+        RAISE EXCEPTION 'not the row of a partitioned table: %', pg_typeof(parent);
+    END IF;
+    SELECT string_agg(format('caught.%1$I = staged.%1$I', attribute.attname), ' AND ' ORDER BY attribute.attnum) INTO same_row
+    FROM pg_catalog.pg_index AS key JOIN pg_catalog.pg_attribute AS attribute
+        ON attribute.attrelid = key.indrelid AND attribute.attnum = ANY (key.indkey)
+    WHERE key.indrelid = table_oid AND key.indisprimary;
+    IF same_row IS NULL THEN
+        RAISE EXCEPTION 'no primary key: %', name;
+    END IF;
+    FOR staged IN EXECUTE format('SELECT day FROM %I.%I ORDER BY day', home, name || '_staged') LOOP
+        partition := to_regclass(format('%I.%I', home, name || '_' || to_char(staged, 'YYYYMMDD')));
+        IF partition IS NOT NULL AND pg_partition_root(partition) IS NULL
+           AND EXISTS (SELECT FROM pg_catalog.pg_class WHERE oid = partition AND relkind = 'r' AND relnamespace = quote_ident(home)::regnamespace) THEN
+            RETURN QUERY EXECUTE format('SELECT * FROM %I.%I AS staged WHERE NOT EXISTS (SELECT FROM %I.%I AS caught WHERE %s)',
+                home, name || '_' || to_char(staged, 'YYYYMMDD'), home, name || '_default', same_row);
+        END IF;
+    END LOOP;
+END;
+$$;
+-- +goose StatementEnd
+
 -- What a reader of the facts reads: each table and its staged days, through a function of its own
 -- that runs as its owner with the schema pinned, as builder_run_facts_staged_rows does (00012,
 -- 00040); a reader role is granted SELECT on the view and EXECUTE on the function, nothing else.

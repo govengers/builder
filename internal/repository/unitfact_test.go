@@ -169,3 +169,44 @@ func TestTheUnitAndTestFactsAreMaintainedLikeTheRunFacts(t *testing.T) {
 		AND inhrelid = to_regclass('test_facts_' || $1)`, finished.Format("20060102")).Scan(&attached))
 	require.Equal(t, 1, attached, "test_facts got the day's partition too")
 }
+
+// A run's facts read whole through unit_attempt_facts_all and test_facts_all while their day is
+// drained in batches: a row already moved is not hidden by the run's rows still waiting in the
+// default partition (the staged rows match on the primary key, B129).
+func TestARunsUnitFactsReadWholeBetweenTwoDrainBatches(t *testing.T) {
+	t.Parallel()
+	facts, pool := factsOn(t)
+	finished := time.Now().UTC().AddDate(0, 0, -3)
+	run := finishedRun(finished)
+	assignment := uuid.New()
+	attempts := make([]model.UnitAttemptFact, 0, 5)
+	for index := range 5 {
+		attempts = append(attempts, model.UnitAttemptFact{
+			Unit: "example.com/m/" + string(rune('a'+index)), Directory: string(rune('a' + index)), Attempt: 1,
+			Source: model.UnitExecuted, Outcome: model.VerdictGreen, Assignment: &assignment,
+			Tests: []model.UnitTest{{Name: "TestOne", Outcome: "pass"}},
+		})
+	}
+	_, err := facts.Record(t.Context(), []model.Run{run}, map[uuid.UUID][]model.UnitAttemptFact{run.ID: attempts})
+	require.NoError(t, err)
+	day := finished.Format(time.DateOnly)
+	for _, table := range []string{"unit_attempt_facts", "test_facts"} {
+		read := func() int {
+			var counted int
+			require.NoError(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM "+table+"_all WHERE run_id = $1", run.ID).Scan(&counted))
+			return counted
+		}
+		require.Equal(t, 5, read(), table)
+		_, err := pool.Exec(t.Context(), "SELECT builder_facts_stage_day($1, $2::date)", table, day)
+		require.NoError(t, err)
+		var moved int
+		require.NoError(t, pool.QueryRow(t.Context(), "SELECT builder_facts_drain_day($1, $2::date, 2)", table, day).Scan(&moved))
+		require.Equal(t, 2, moved, table)
+		require.Equal(t, 5, read(), "%s between two batches: none hidden, none twice", table)
+		for range 3 {
+			_, err = pool.Exec(t.Context(), "SELECT builder_facts_drain_day($1, $2::date, 2)", table, day)
+			require.NoError(t, err)
+		}
+		require.Equal(t, 5, read(), "%s drained", table)
+	}
+}
