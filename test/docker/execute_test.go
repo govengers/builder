@@ -139,16 +139,15 @@ func writableUppers(sandbox string) error {
 	return nil
 }
 
-// giveBackToSuite makes what uid 1000 made below directory removable by whatever user runs the
-// suite, now: a sandbox's overlay uppers (B94) before its release removes them, as the agent's own
-// uid 1000 does in production.
-func giveBackToSuite(t *testing.T, directory string) {
+// emptyUppersAsSandbox removes, as the sandbox's uid 1000, what the sandboxes below directory wrote
+// into their overlay uppers (B94): the suite's own user may be another uid, which can neither chmod
+// nor remove what uid 1000 made, as the agent's own uid 1000 can in production. Run before a release.
+func emptyUppersAsSandbox(t *testing.T, directory string) {
 	t.Helper()
 	command := exec.CommandContext(context.Background(), "docker", "run", "--rm", "--user", "1000:1000", "--network", "none", //nolint:gosec // G204: the test's own directory
-		"--volume", directory+":/directory", image, "find", "/directory", "-user", "1000", "-exec", "chmod", "a+rwX", "{}", "+")
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Logf("give %s back: %v: %s", directory, err, output)
-	}
+		"--volume", directory+":/directory", image, "sh", "-c", "chmod -R u+rwX /directory/*/upper && rm -rf /directory/*/upper/*/* /directory/*/upper/*/.[!.]*")
+	output, err := command.CombinedOutput()
+	require.NoError(t, err, "empty the uppers below %s: %s", directory, output)
 }
 
 // readsThen is the host's cgroups, with the side's afterReads run after the oom_kill read, the
