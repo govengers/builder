@@ -370,7 +370,6 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	if err != nil {
 		return []error{err}
 	}
-	units = d.withoutEndedMeanwhile(units)
 	type delivery struct {
 		agent *dispatchedAgent
 		run   model.Run

@@ -43,11 +43,14 @@ func (d *AgentDispatch) unitAssignment(id uuid.UUID) (model.Assignment, bool) {
 
 // takeUnitAssignments learns, at the start of a leading period, the builds' and units' assignments
 // agents hold by the record (B85): each is the dispatch's to settle, with its backstop armed from
-// its run's bound; running are the record's running runs, which give the bounds. The caller holds
-// the mutex.
+// its run's bound; running are the record's running runs, which give the bounds. One that ended
+// since the read is not taken back. The caller holds the mutex.
 func (d *AgentDispatch) takeUnitAssignments(held []model.Assignment, running []model.Run) {
 	runs := runsByID(running)
 	for _, assignment := range held {
+		if d.endedMeanwhile[assignment.ID] {
+			continue
+		}
 		d.takeUnit(assignment, runs)
 		if _, connected := d.agents[assignment.Agent]; !connected {
 			d.armGrace(assignment.Agent)

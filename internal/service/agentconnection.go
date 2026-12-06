@@ -196,13 +196,6 @@ func (d *AgentDispatch) markEndedMeanwhile(id uuid.UUID) {
 	}
 }
 
-// withoutEndedMeanwhile answers the held assignments read without those that ended since.
-func (d *AgentDispatch) withoutEndedMeanwhile(held []model.Assignment) []model.Assignment {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-	return slices.DeleteFunc(held, func(unit model.Assignment) bool { return d.endedMeanwhile[unit.ID] })
-}
-
 // awaitAssignments waits until no assignment of the agent is being written, at most
 // agentWelcomeWait.
 func (d *AgentDispatch) awaitAssignments(ctx context.Context, key uuid.UUID) error {
