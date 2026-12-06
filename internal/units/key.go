@@ -131,9 +131,8 @@ func belowMount(absolute string) ([]string, bool) {
 
 // ResolveDirectory answers where a tree path that names a directory leads, every link on the way
 // followed: the working directory a `chdir` into it leaves; false when it is no directory of the
-// tree. It keys nothing, and the input log cannot make up for it: Go logs the directory a chdir
-// reached, not the path it was given, so a link a chdir crosses outside the closure is a read the
-// log does not record, which B121 wants declared in `inputs` or its package `uncached`.
+// tree. It keys nothing: Go logs the directory a chdir reached, not the path it was given, so the
+// input log's reader keys the links that lead there instead (ReadInputLog).
 func (l *Layout) ResolveDirectory(ctx context.Context, treePath string) (string, bool, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()

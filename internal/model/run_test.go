@@ -270,6 +270,11 @@ func TestAUnitRunsFingerprintHoldsItsGoEnvironment(t *testing.T) {
 		changed.Go = &environment
 		require.NotEqual(t, units.Fingerprint(), changed.Fingerprint(), name)
 	}
+	arm := command
+	arm.Go = &model.GoEnvironment{GoArch: "arm64", GoARM64: "v8.0"}
+	higher := command
+	higher.Go = &model.GoEnvironment{GoArch: "arm64", GoARM64: "v9.0"}
+	require.NotEqual(t, arm.Fingerprint(), higher.Fingerprint(), "the arm64 level alone")
 }
 
 func TestAQueuedRunIsAnsweredByAnExecutedGreenRun(t *testing.T) {
