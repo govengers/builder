@@ -347,7 +347,7 @@ func reconcileHello(hello model.AgentConnection, running []model.Run) helloActio
 // finishedOf is the `finished` a held outcome stands for.
 func finishedOf(run uuid.UUID, verdict model.AgentVerdict) protocol.Finished {
 	return protocol.Finished{
-		Type: protocol.TypeFinished, Run: run, Fence: verdict.Fence, Digest: verdict.Digest, LogBytes: verdict.LogBytes, Stages: verdict.AgentStages,
+		Type: protocol.TypeFinished, Assignment: run, Fence: verdict.Fence, Digest: verdict.Digest, LogBytes: verdict.LogBytes, Stages: verdict.AgentStages,
 		Outcome: protocol.Outcome{Verdict: string(verdict.Outcome.Verdict), ExitCode: verdict.Outcome.ExitCode, Summary: verdict.Outcome.Summary},
 	}
 }

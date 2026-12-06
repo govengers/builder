@@ -1,8 +1,11 @@
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/google/uuid"
@@ -91,6 +94,64 @@ var SandboxCaches = []Cache{
 	{Name: "go-mod", Variable: "GOMODCACHE"},
 	{Name: "bun", Variable: "BUN_INSTALL_CACHE_DIR"},
 	{Name: "golangci-lint", Variable: "GOLANGCI_LINT_CACHE", PerImage: true},
+}
+
+// ImageCachesDirName is the name of the directory that holds a project's caches per image, below its caches (B70).
+const ImageCachesDirName = "images"
+
+// ImageCacheName is the directory of an image's caches: the sha256 of its digest, a name written
+// for any runtime's form of the digest (B70).
+func ImageCacheName(digest string) string {
+	sum := sha256.Sum256([]byte(digest))
+	return hex.EncodeToString(sum[:])
+}
+
+// ImageCaches is the directory of a project's caches of one image below caches:
+// <caches>/<project>/images/<ImageCacheName(digest)> (B70). Its modification time is the caches'
+// last use.
+func ImageCaches(caches string, project uuid.UUID, digest string) string {
+	return filepath.Join(caches, project.String(), ImageCachesDirName, ImageCacheName(digest))
+}
+
+// CacheDirectory is where one of a project's caches lives below caches, for a sandbox of the image
+// digest (B70): a cache of what the image's tools made in the image's caches, so another image
+// starts with a fresh one and the same image keeps its own; a download cache, content-addressed,
+// at <caches>/<project>/<name> for every image. The server's executor and the agent's lay them out
+// alike.
+func CacheDirectory(caches string, project uuid.UUID, digest string, cache Cache) string {
+	if cache.PerImage {
+		return filepath.Join(ImageCaches(caches, project, digest), cache.Name)
+	}
+	return filepath.Join(caches, project.String(), cache.Name)
+}
+
+// SandboxTmpfsPath is where every sandbox mounts its tmpfs (B70, B90): the temporary files of a
+// job (TMPDIR's default, go build's work directories, t.TempDir) stay in memory, off the host's
+// disk.
+const SandboxTmpfsPath = "/tmp"
+
+// SandboxTmpfsOptions are the mount options of a sandbox's tmpfs of size bytes: writable by the
+// sandbox's user and every other (mode 1777, as /tmp is), executable (go test runs the binaries it
+// builds there), without device files or set-uid.
+func SandboxTmpfsOptions(size int64) string {
+	return fmt.Sprintf("rw,exec,nosuid,nodev,size=%d,mode=1777", size)
+}
+
+// DefaultSandboxTmpfsMebibytes is SANDBOX_TMPFS_MEBIBYTES' default, the server's and the agent's
+// (B70, B90): half of SANDBOX_MEMORY_MEBIBYTES' default.
+const DefaultSandboxTmpfsMebibytes = 4096
+
+// errSandboxTmpfs is a tmpfs that does not leave the sandbox's processes half of its memory.
+var errSandboxTmpfs = errors.New("a sandbox's tmpfs must be 0 or more and at most half of its memory: its pages count against the memory")
+
+// CheckSandboxTmpfs refuses a tmpfs larger than half of the sandbox's memory, in any one unit: its
+// pages count against the container's memory limit, and a job that keeps the tmpfs full has only the
+// rest for its processes (B70, B90). A size of 0 is no tmpfs.
+func CheckSandboxTmpfs(tmpfs, memory int64) error {
+	if tmpfs < 0 || tmpfs > memory/2 {
+		return errSandboxTmpfs
+	}
+	return nil
 }
 
 // Sandbox is a created sandbox of a job, ready to start.

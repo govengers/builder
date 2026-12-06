@@ -13,14 +13,14 @@ import (
 // its header, or without a run or a fence, is malformed.
 func TestALogFrameRoundTripsAndAShortOneIsMalformed(t *testing.T) {
 	t.Parallel()
-	sent := protocol.LogBytes{Run: uuid.New(), Fence: 3, Offset: 1 << 40, Data: []byte("bytes")}
+	sent := protocol.LogBytes{Assignment: uuid.New(), Fence: 3, Offset: 1 << 40, Data: []byte("bytes")}
 	got, err := protocol.DecodeLog(protocol.EncodeLog(sent))
 	require.NoError(t, err)
 	require.Equal(t, sent, got)
 
 	_, err = protocol.DecodeLog(make([]byte, protocol.LogHeader-1))
 	require.ErrorIs(t, err, protocol.ErrMalformed)
-	_, err = protocol.DecodeLog(protocol.EncodeLog(protocol.LogBytes{Run: uuid.New()}))
+	_, err = protocol.DecodeLog(protocol.EncodeLog(protocol.LogBytes{Assignment: uuid.New()}))
 	require.ErrorIs(t, err, protocol.ErrMalformed, "no fence")
 }
 
@@ -28,16 +28,18 @@ func TestALogFrameRoundTripsAndAShortOneIsMalformed(t *testing.T) {
 // log's bound, makes the hello malformed, never an entry quietly left out (B86, B89).
 func TestAHelloWithAnOverflowingHeldLengthIsMalformed(t *testing.T) {
 	t.Parallel()
+	hello := func(logBytes string) []byte {
+		return []byte(`{"type":"hello","session":"` + uuid.NewString() + `","version":"1","goarch":"amd64","goamd64":"v1",` +
+			`"limits":{"cpus":1,"memory":1,"processes":1},"capacity":{"runs":1,"free":0},"occupied":[],"abandoned":[],` +
+			`"holding":[{"assignment":"` + uuid.NewString() + `","fence":1,"logBytes":` + logBytes + `}]}`)
+	}
+	require.NoError(t, protocol.Decode(hello("1"), &protocol.Hello{}), "the same hello with a length in its bound")
 	for name, logBytes := range map[string]string{
 		"above int64": "9223372036854775808", "below int64": "-9223372036854775809", "negative": "-1", "past the bound": "17000000",
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			hello := `{"type":"hello","session":"` + uuid.NewString() + `","version":"1","limits":{"cpus":1,"memory":1,"processes":1},` +
-				`"capacity":{"runs":1,"free":0},"occupied":[],"abandoned":[],` +
-				`"holding":[{"run":"` + uuid.NewString() + `","fence":1,"logBytes":` + logBytes + `}]}`
-			var decoded protocol.Hello
-			require.ErrorIs(t, protocol.Decode([]byte(hello), &decoded), protocol.ErrMalformed)
+			require.ErrorIs(t, protocol.Decode(hello(logBytes), &protocol.Hello{}), protocol.ErrMalformed)
 		})
 	}
 }
