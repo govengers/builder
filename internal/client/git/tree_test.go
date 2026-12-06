@@ -4,10 +4,10 @@ import (
 	"context"
 	"crypto/sha1" //nolint:gosec // G505: git names its objects by SHA-1
 	"encoding/hex"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -559,16 +559,23 @@ func TestRepeatedSubtreesCountEveryName(t *testing.T) {
 func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paralleltest // goleak needs the package's other tests not running
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	scratch := t.TempDir()
-	groups, waiting, program := filepath.Join(scratch, "groups"), filepath.Join(scratch, "waiting"), filepath.Join(scratch, "git")
-	// a git that records each cat-file's process group and answers no more than 100 requests: at
-	// the 101st it waits on a sleep of its group, recorded once the sleep runs, so only a kill of
-	// the whole group ends the count, which never finishes
-	script := "#!/bin/sh\ncase \" $* \" in *\" cat-file \"*) echo $$ >> " + groups + ";; esac\nasked=0\n" +
+	leaders, waiting, never := filepath.Join(scratch, "leaders"), filepath.Join(scratch, "waiting"), filepath.Join(scratch, "never")
+	program := filepath.Join(scratch, "git")
+	require.NoError(t, syscall.Mkfifo(never, 0o600))
+	// a git that records each cat-file's pid and answers no more than 100 requests: at the 101st
+	// its reading subshell says so and then opens a pipe nobody ever writes, without a fork, so
+	// only a kill of the whole group ends the count, which never finishes
+	script := "#!/bin/sh\ncase \" $* \" in *\" cat-file \"*) echo $$ >> " + leaders + ";; esac\nasked=0\n" +
 		"while IFS= read -r request; do\n    asked=$((asked + 1))\n" +
-		"    [ \"$asked\" -le 100 ] || { sleep 1000 & echo $! >> " + waiting + "; wait; }\n" +
+		"    [ \"$asked\" -le 100 ] || { echo waiting >> " + waiting + "; read -r _ < " + never + "; }\n" +
 		"    printf '%s\\n' \"$request\"\ndone | git \"$@\"\n"
 	writeExecutable(t, program, script)
-	t.Cleanup(func() { killGroups(t, groups) }) // a failed check leaves no sleep behind
+	groups := map[int]int{} // each recorded cat-file's pid and its process group
+	t.Cleanup(func() {
+		if t.Failed() { // a failed check leaves nothing of this test's git behind, and nothing else is touched
+			killOwnGroups(t, groups, program)
+		}
+	})
 	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
@@ -612,6 +619,7 @@ func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paral
 		// The context ends once the count waits for git, not after a fixed time: a timer measured a
 		// stalled host, and the whole count took about as long as the timer's bound.
 		require.Eventually(t, func() bool { return linesOf(t, waiting) > 0 }, time.Minute, 5*time.Millisecond, "%s waits for git", name)
+		recordGroups(t, leaders, groups) // every cat-file of the count runs while it waits
 		cancel()
 		select {
 		case err := <-ended:
@@ -620,8 +628,8 @@ func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paral
 			require.FailNow(t, "the count did not end", name)
 		}
 		// os/exec's WaitDelay kills git's leader alone: only the count's kill of the whole group
-		// ends the waiting sleep
-		require.Eventually(t, func() bool { return groupsGone(t, groups) }, 10*time.Second, 10*time.Millisecond, "%s leaves no process of its git", name)
+		// ends the waiting subshell
+		require.Eventually(t, func() bool { return groupsGone(groups) }, 10*time.Second, 10*time.Millisecond, "%s leaves no process of its git", name)
 	}
 
 	// a tree entry that names a blob leaves that blob's answer unread: closing the reader
@@ -639,27 +647,26 @@ func linesOf(t *testing.T, path string) int {
 	return strings.Count(string(written), "\n")
 }
 
-// groupsOf are the process groups the git of the test wrote to path.
-func groupsOf(t *testing.T, path string) []int {
+// recordGroups adds the process group of each pid in path that groups lacks; each of them runs.
+func recordGroups(t *testing.T, path string, groups map[int]int) {
 	t.Helper()
 	written, err := os.ReadFile(path) //nolint:gosec // G304: the test's own temporary file
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
 	require.NoError(t, err)
-	var groups []int
 	for _, field := range strings.Fields(string(written)) {
-		group, err := strconv.Atoi(field)
+		pid, err := strconv.Atoi(field)
 		require.NoError(t, err)
-		groups = append(groups, group)
+		if _, known := groups[pid]; known {
+			continue
+		}
+		group, err := syscall.Getpgid(pid)
+		require.NoError(t, err, "the process group of the cat-file %d", pid)
+		groups[pid] = group
 	}
-	return groups
 }
 
-// groupsGone tells whether every process group the git of the test wrote to path has ended.
-func groupsGone(t *testing.T, path string) bool {
-	t.Helper()
-	for _, group := range groupsOf(t, path) {
+// groupsGone tells whether every recorded process group has ended.
+func groupsGone(groups map[int]int) bool {
+	for _, group := range groups {
 		if syscall.Kill(-group, 0) == nil {
 			return false
 		}
@@ -667,11 +674,23 @@ func groupsGone(t *testing.T, path string) bool {
 	return true
 }
 
-// killGroups kills every process group the git of the test wrote to path (ESRCH: it ended).
-func killGroups(t *testing.T, path string) {
+// killOwnGroups kills each recorded process group that still holds a process of program, the
+// test's own script: a group whose id another process took since is left alone.
+func killOwnGroups(t *testing.T, groups map[int]int, program string) {
 	t.Helper()
-	for _, group := range groupsOf(t, path) {
-		_ = syscall.Kill(-group, syscall.SIGKILL)
+	listing, err := exec.CommandContext(context.WithoutCancel(t.Context()), "ps", "-A", "-o", "pgid=,args=").Output()
+	if err != nil {
+		t.Logf("no process list, nothing killed: %v", err)
+		return
+	}
+	for _, group := range groups {
+		for line := range strings.Lines(string(listing)) {
+			fields := strings.Fields(line)
+			if len(fields) > 1 && fields[0] == strconv.Itoa(group) && strings.Contains(line, program) {
+				_ = syscall.Kill(-group, syscall.SIGKILL)
+				break
+			}
+		}
 	}
 }
 
