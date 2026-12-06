@@ -290,6 +290,27 @@ func TestACommandThatCannotStartIsFailedAndNothingRuns(t *testing.T) {
 	}
 }
 
+// A job runs in its directory below the workspace; a directory the runner refuses is `failed` and
+// nothing runs (B130).
+func TestAJobRunsInItsDirectory(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{})
+	require.NoError(t, os.MkdirAll(filepath.Join(agent.process.Dir, "internal", "service"), 0o750))
+	job := runnertest.Shell(`pwd`)
+	job.Directory = "internal/service"
+	_, output, exited := agent.Run(job)
+	require.Equal(t, 0, exited.Status)
+	require.Equal(t, filepath.Join(agent.process.Dir, "internal", "service")+"\n", output)
+
+	refused := startRunner(t, runnerSettings{})
+	job.Directory = "../outside"
+	refused.Send(job)
+	failed := runnertest.Expect[protocol.Failed](refused.Agent)
+	require.Contains(t, failed.Reason, "the job's directory")
+	refused.Send(protocol.Release{})
+	require.Equal(t, 0, refused.waitForExit())
+}
+
 func TestOrphansAndZombiesAreReapedAndADescendantHoldingThePipeIsKilled(t *testing.T) {
 	t.Parallel()
 	agent := startRunner(t, runnerSettings{})

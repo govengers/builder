@@ -62,18 +62,23 @@ const (
 // runner's acknowledgement of exec (`started.at`) when it comes; it runs in the execution's
 // supervision and must return at once.
 type Assignment struct {
-	Run         uuid.UUID
-	Fence       int64
-	Project     uuid.UUID
-	Sandbox     uuid.UUID
-	Commit      string
-	Tree        string
-	Image       string
-	Command     []string
-	Timeout     time.Duration
+	Run     uuid.UUID
+	Fence   int64
+	Project uuid.UUID
+	Sandbox uuid.UUID
+	Commit  string
+	Tree    string
+	Image   string
+	Command []string
+	Timeout time.Duration
+	// Environment is added to the sandbox's fixed one for the job alone, in its job frame (B87): a
+	// unit run's frozen Go environment (B120) never reaches the container's.
 	Environment []string
-	Limits      Limits
-	Started     func(at time.Time)
+	// Directory is where the job runs, a clean path relative to /workspace, empty for /workspace;
+	// the runner refuses any other (B130).
+	Directory string
+	Limits    Limits
+	Started   func(at time.Time)
 }
 
 // Limits are a sandbox's limits (B90).
@@ -858,7 +863,7 @@ func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assig
 	if _, err := box.session.Accept(ctx, time.Now().Add(connectTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
-	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment}, time.Now().Add(sendTimeout)); err != nil {
+	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment, Directory: assignment.Directory}, time.Now().Add(sendTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
 	follow := &following{executor: e, box: box, assignment: assignment, writer: writer}

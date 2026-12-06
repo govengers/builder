@@ -43,7 +43,7 @@ func (l *eventLoop) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	command, err := start(job, l.runner.options.Directory, l.runner.options.Environment)
+	command, err := l.start(job)
 	if err != nil {
 		if err := l.runner.send(protocol.Failed{Reason: err.Error()}); err != nil {
 			return err
@@ -273,3 +273,13 @@ func exitedOf(status syscall.WaitStatus) protocol.Exited {
 
 // signalStatusBase is the shell's convention for a command a signal ended, which M1's verdicts use.
 const signalStatusBase = 128
+
+// start starts the job's command in its directory, the workspace or a directory of the tree in it
+// (B130), checked first.
+func (l *eventLoop) start(job protocol.Job) (*command, error) {
+	directory, err := jobDirectory(l.runner.options.Directory, job.Directory)
+	if err != nil {
+		return nil, err
+	}
+	return start(job, directory, l.runner.options.Environment)
+}

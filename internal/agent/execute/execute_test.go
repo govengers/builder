@@ -49,6 +49,8 @@ type fakeRuntime struct {
 	state   engine.ContainerState
 
 	image    string                                // the assignment's image reference, reference if empty
+	job      protocol.Job                          // the job frame the runner received
+	shapeJob func(*execute.Assignment)             // shapes the assignment before it executes, if set
 	run      uuid.UUID                             // the assignment's run
 	sync     func(file *os.File) error             // the log's file sync, the file's own when nil
 	head     int                                   // the log's live head (B71), runlog's when 0
@@ -158,6 +160,11 @@ func (r *fakeRuntime) StartContainer(_ context.Context, id string) error {
 		frame, err := protocol.ReadFrame(connection)
 		if err != nil || frame.Type != protocol.TypeJob {
 			return
+		}
+		if job, err := protocol.DecodeFromAgent(frame); err == nil {
+			r.mutex.Lock()
+			r.job = job.(protocol.Job)
+			r.mutex.Unlock()
 		}
 		r.script(r.t, runner)
 	}()
@@ -350,11 +357,15 @@ func unreleased(t *testing.T, timeout time.Duration, play script, shape func(*fa
 	if runtime.image != "" {
 		image = runtime.image
 	}
-	result := executor.Execute(ctx, execute.Assignment{
+	assignment := execute.Assignment{
 		Run: run, Fence: 1, Project: uuid.New(), Sandbox: sandbox, Commit: "c0ffee", Tree: "7ee", Image: image, Command: []string{"just", "check"},
 		Timeout: timeout, Limits: execute.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
 		Started: func(at time.Time) { runtime.started.Store(&at) },
-	})
+	}
+	if runtime.shapeJob != nil {
+		runtime.shapeJob(&assignment)
+	}
+	result := executor.Execute(ctx, assignment)
 	return execution{result: result, runtime: runtime, executor: executor, data: data, run: run, sandbox: sandbox}
 }
 
@@ -1129,4 +1140,23 @@ func TestTheExecutorTellsThePairsLog(t *testing.T) {
 	defer logged.mutex.Unlock()
 	require.Equal(t, []string{"opened 1", "ended 1 " + strconv.FormatInt(result.LogBytes, 10)}, logged.events)
 	require.Equal(t, int64(len("some output")), result.LogBytes)
+}
+
+// The job's directory and its environment travel in the job frame alone: a unit run's frozen Go
+// environment never reaches the container's, which keeps B90's fixed list (B120, B130).
+func TestTheJobsDirectoryAndEnvironmentAreTheJobFramesAlone(t *testing.T) {
+	t.Parallel()
+	frozen := []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off"}
+	_, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
+		runtime.shapeJob = func(assignment *execute.Assignment) {
+			assignment.Environment, assignment.Directory = frozen, "internal/service"
+		}
+	})
+	runtime.mutex.Lock()
+	defer runtime.mutex.Unlock()
+	require.Equal(t, frozen, runtime.job.Environment)
+	require.Equal(t, "internal/service", runtime.job.Directory)
+	for _, variable := range runtime.specs[0].Env {
+		require.NotRegexp(t, `^GO(ENV|TOOLCHAIN|FLAGS|WORK)=`, variable, "the container's environment is B90's fixed one")
+	}
 }

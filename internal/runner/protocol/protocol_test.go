@@ -181,7 +181,7 @@ func TestAJobWithoutVariablesTravelsAsAnEmptyList(t *testing.T) {
 	t.Parallel()
 	frame, err := protocol.Encode(protocol.Job{Command: []string{"true"}})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"command":["true"],"environment":[]}`, string(frame.Payload))
+	require.JSONEq(t, `{"command":["true"],"environment":[],"directory":""}`, string(frame.Payload))
 	_, err = protocol.DecodeFromAgent(frame)
 	require.NoError(t, err)
 }
