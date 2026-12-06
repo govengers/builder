@@ -195,7 +195,10 @@ difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git
 
 What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of the image a
 living project uses (`cache/<project id>/`), which Go trims on its own (build and test results unused for 5 days)
-and `CACHE_PROJECT_MAXIMUM_GIBIBYTES` bounds; the downloads (`go-mod`, `bun`) grow with the modules and packages used. Watch `builder_data_directory_bytes{kind="cache"}`.
+and `CACHE_PROJECT_MAXIMUM_GIBIBYTES` bounds; the downloads (`go-mod`, `bun`) grow with the modules and packages used. Watch `builder_data_directory_bytes{kind="cache"}`. The result store of units (design B122)
+grows too until its pruning, a follow-up of W17: `unit_results`, one row per full key and trust that was ever stored
+(rows past `ANSWER_MAXIMUM_AGE_HOURS` are never read again), and `unit_input_sets`, one set of up to a megabyte per
+stored execution.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
 meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes
