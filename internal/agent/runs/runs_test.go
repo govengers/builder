@@ -255,6 +255,25 @@ func count(frames []any, match func(any) bool) int {
 }
 
 // lastCapacity is the last capacity sent.
+// capacityAfter waits for the first capacity report written after the frame match takes: the
+// machine queues it after that frame, and its writer sends it a moment later.
+func capacityAfter(t *testing.T, sent *wire, match func(frame any) bool) protocol.CapacityReport {
+	t.Helper()
+	var found protocol.CapacityReport
+	require.Eventually(t, func() bool {
+		seen := false
+		for _, frame := range sent.sent() {
+			if capacity, ok := frame.(protocol.CapacityReport); ok && seen {
+				found = capacity
+				return true
+			}
+			seen = seen || match(frame)
+		}
+		return false
+	}, 5*time.Second, 5*time.Millisecond, "a capacity report after the frame")
+	return found
+}
+
 func lastCapacity(frames []any) protocol.CapacityReport {
 	var last protocol.CapacityReport
 	for _, frame := range frames {
@@ -404,7 +423,7 @@ func TestASettledActivePairStops(t *testing.T) {
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 1)))
 	agent.wire.await(t, releasedOf(run))
 	require.Zero(t, count(agent.wire.sent(), finishedOf(run)))
-	require.Equal(t, 1, lastCapacity(agent.wire.sent()).Free)
+	require.Equal(t, 1, capacityAfter(t, agent.wire, releasedOf(run)).Free)
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 2)))
 	time.Sleep(50 * time.Millisecond)
 	require.Len(t, agent.executions.callsOf(), 1, "the tombstone runs it never again")
@@ -467,7 +486,7 @@ func TestKeptOutcomesAndReleasesOutlastARestart(t *testing.T) {
 	agent.Deliver()
 	agent.wire.await(t, finishedOf(decided))
 	agent.wire.await(t, releasedOf(released))
-	require.Equal(t, 2, lastCapacity(agent.wire.sent()).Free)
+	require.Equal(t, 2, capacityAfter(t, agent.wire, releasedOf(released)).Free, "the capacity queued after the release")
 	require.Eventually(t, func() bool { return !kept.hasReleased(released) }, 5*time.Second, 5*time.Millisecond,
 		"a delivered capacity reflects the release")
 	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, decided, 4)))
