@@ -40,6 +40,8 @@ type Evidence struct {
 	Memory     MemoryRead
 	RuntimeOOM bool
 	EventsLost bool
+	// SlowPath says the end was established by B88's slow path: killed, its die awaited, inspected.
+	SlowPath bool
 	// Stopped is an agent that stops while the run executes (B86).
 	Stopped bool
 }

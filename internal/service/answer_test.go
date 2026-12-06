@@ -673,7 +673,8 @@ func readLogFrom(t *testing.T, application *testapplication.Application, run uui
 // (B8, B41, B43, B74).
 func TestAnAnsweredRunsStagesFactAndFigures(t *testing.T) {
 	t.Parallel()
-	application := testapplication.New(t, postgres)
+	// Today's figures, in a day around noon: two runs a few seconds apart never fall on two days.
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{TimeZone: testapplication.NoonZone(time.Now())})
 	project := newAnswerProject(t, application)
 	commit := project.commit("package main\n")
 	source := project.executed("check", commit)

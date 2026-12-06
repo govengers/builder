@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/engine"
 	agentexecute "github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -83,6 +84,17 @@ func newLeaderOfOneRun(t *testing.T, assign protocol.Assign) *leaderOfOneRun {
 	return leader
 }
 
+// objectsAtHand is an object store that has every run's objects already: the checkout writes an
+// empty workspace and reads none.
+type objectsAtHand struct{}
+
+func (objectsAtHand) Fetch(context.Context, uuid.UUID, string, ...string) (string, error) {
+	return "", nil
+}
+func (objectsAtHand) Unpin(context.Context, uuid.UUID, string) error { return nil }
+
+func (objectsAtHand) UnpinAllBut(context.Context, func(string) bool) error { return nil }
+
 // eventsSeen are the Executions the Host builds, with the die and oom events the Host routed to
 // them recorded.
 type eventsSeen struct {
@@ -134,7 +146,8 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 	instance := uuid.New()
 	emitter := wideevent.EmitterFunc(func(*wideevent.Event) {})
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: leader.server.URL, Key: "a key", DockerSocket: dockerSocket, Runs: 1, Limits: limits, Version: "test",
+		WorkspaceBounds: &checkout.Bounds{},
+		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: dockerSocket, Runs: 1, Limits: limits, Version: "test",
 		Emitter: emitter, Registerer: telemetry.NewRegistry(), Namespace: "builder", StopBound: 5 * time.Second,
 		Store: agent.NewFileStore(filepath.Join(data, "agent"), emitter),
 		Executions: func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
@@ -148,7 +161,7 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 			if err != nil {
 				return nil, err
 			}
-			seen.Executions = agent.ExecutionsOf(executor, runtime, limits, image) // the probe of B88 on this daemon
+			seen.Executions = agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtime, Objects: objectsAtHand{}, Limits: limits, ProbeImage: image}) // the probe of B88 on this daemon
 			return seen, nil
 		},
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: 2 * time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},

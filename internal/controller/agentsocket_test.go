@@ -22,10 +22,13 @@ import (
 
 // The agents' socket (design B82) is driven by a fake agent over a real socket.
 
+// agentBounds are the agent application's bounds of a workspace, which each welcome names (B82).
+func agentBounds() model.TreeBounds { return model.TreeBounds{MaximumFiles: 7, MaximumBytes: 1 << 20} }
+
 func agentApplication(t *testing.T) *testapplication.Application {
 	t.Helper()
 	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		Idle: true, AgentRhythm: controller.AgentRhythm{HelloTimeout: 300 * time.Millisecond, IdleTimeout: 2 * time.Second, PingInterval: 500 * time.Millisecond},
+		Idle: true, TreeBounds: agentBounds(), AgentRhythm: controller.AgentRhythm{HelloTimeout: 300 * time.Millisecond, IdleTimeout: 2 * time.Second, PingInterval: 500 * time.Millisecond},
 	})
 }
 
@@ -66,6 +69,7 @@ func TestAnAgentSaysHelloAndIsWelcomedWithItsGeneration(t *testing.T) {
 	require.Equal(t, int64(1), welcome.Generation)
 	require.Equal(t, int(testapplication.AgentGrace/time.Second), welcome.GraceSeconds)
 	require.Empty(t, welcome.Assignments)
+	require.Equal(t, &protocol.WorkspaceBounds{MaximumFiles: agentBounds().MaximumFiles, MaximumBytes: agentBounds().MaximumBytes}, welcome.WorkspaceBounds)
 	listed := agents(t, application)
 	require.Len(t, listed, 1)
 	require.Equal(t, keyID, listed[0].ID)
@@ -203,7 +207,9 @@ func TestAnAgentKeyMayDoNothingButDialTheAgentsSocket(t *testing.T) {
 }
 
 // A key revoked while its agent's dial waits for the hello never gets a connection: the record
-// takes the hello only of an active agent key (B82).
+// takes the hello only of an active agent key (B82). The server reads the dial's key after the
+// upgrade, so the revocation may come before that read (the dial is refused before its hello) or
+// after it (the hello is refused); both end 4401.
 func TestAKeyRevokedBeforeItsHelloGetsNoConnection(t *testing.T) {
 	t.Parallel()
 	application := revocationApplication(t)
@@ -212,7 +218,7 @@ func TestAKeyRevokedBeforeItsHelloGetsNoConnection(t *testing.T) {
 	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
 	require.NoError(t, err)
 
-	agent.Send(testapplication.NewHello())
+	agent.SendUnlessClosed(testapplication.NewHello())
 	require.Equal(t, protocol.CloseUnauthorized, agent.AwaitClose())
 	require.False(t, application.Agents.Current(keyID, 1))
 	require.Empty(t, agents(t, application), "nothing recorded")
@@ -232,21 +238,49 @@ func TestAHelloInSeveralFramesIsOneHello(t *testing.T) {
 }
 
 // A revocation that races a replacement leaves no connection of its key: the old one and the
-// pending one both close with 4401 (B82).
+// pending one both close with 4401 (B82). Here the revocation comes once the server read the
+// pending dial's key and waits for its hello, so the hello meets the hub's Connect, which refuses
+// it.
 func TestARevocationThatRacesAReplacementLeavesNoConnection(t *testing.T) {
 	t.Parallel()
 	application := revocationApplication(t)
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	connected := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	connected.Hello(testapplication.NewHello())
-	pending := application.DialAgent(t, testapplication.AgentDial{Key: key}) // authenticated, no hello yet
+	read := make(chan struct{}, 1)
+	application.AgentSockets.OnKeyRead(func() { read <- struct{}{} })
+	pending := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	testapplication.Receive(t, read, 30*time.Second, "the read of the pending dial's key")
 
 	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
 	require.NoError(t, err)
-	pending.Send(testapplication.NewHello())
+	pending.Send(testapplication.NewHello()) // the server waits for it: the dial is open
 	require.Equal(t, protocol.CloseUnauthorized, pending.AwaitClose())
 	require.Equal(t, protocol.CloseUnauthorized, connected.AwaitClose())
-	// The server ends a closed connection right after its close frame, not before the agent reads it.
+	requireNoConnection(t, application, keyID)
+}
+
+// A revocation that commits before the server read a dial's key refuses the dial before its
+// hello: it closes with 4401, and the key keeps no connection (B82).
+func TestARevocationBeforeTheKeysReadRefusesTheDial(t *testing.T) {
+	t.Parallel()
+	application := revocationApplication(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	connected := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	connected.Hello(testapplication.NewHello())
+	_, err := application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: keyID}, nil)
+	require.NoError(t, err)
+
+	pending := application.DialAgent(t, testapplication.AgentDial{Key: key}) // its key is read after the revocation
+	require.Equal(t, protocol.CloseUnauthorized, pending.AwaitClose(), "refused before any hello")
+	require.Equal(t, protocol.CloseUnauthorized, connected.AwaitClose())
+	requireNoConnection(t, application, keyID)
+}
+
+// requireNoConnection waits until the key has no connection of either generation: the server ends
+// a closed connection right after its close frame, not before the agent reads it.
+func requireNoConnection(t *testing.T, application *testapplication.Application, keyID uuid.UUID) {
+	t.Helper()
 	require.Eventually(t, func() bool {
 		return !application.Agents.Current(keyID, 1) && !application.Agents.Current(keyID, 2)
 	}, 5*time.Second, 10*time.Millisecond)

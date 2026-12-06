@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/workspace"
 )
@@ -34,7 +35,7 @@ func TestAWorkspaceLeftHalfAppliedIsNeverAppliedAgain(t *testing.T) {
 			base := source.commit(map[string]string{"changed.txt": "before\n", "deleted.txt": "deleted\n", "kept.txt": "kept\n"}, "")
 			commit := source.commit(map[string]string{"changed.txt": "after\n", "kept.txt": "kept\n"}, base)
 			directory := prepared(t, source, base)
-			interrupted, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: failing, MaximumEntries: testMaximumEntries})
+			interrupted, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: failing, Bounds: testBounds()})
 			require.NoError(t, err)
 
 			_, err = interrupted.Apply(t.Context(), workspace.Application{Source: source.gitDirectory(), Directory: directory, Base: source.treeOf(base), Tree: source.treeOf(commit), Commit: commit})
@@ -117,13 +118,13 @@ func TestAnApplyPastTheEntriesBoundIsTheTreesFault(t *testing.T) {
 	}
 	commit := source.commit(files, base)
 	directory := prepared(t, source, base)
-	bounded, err := workspace.New(&workspace.Options{Home: t.TempDir(), MaximumEntries: 5})
+	bounded, err := workspace.New(&workspace.Options{Home: t.TempDir(), Bounds: model.TreeBounds{MaximumFiles: 2, MaximumBytes: 1 << 30}})
 	require.NoError(t, err)
 
 	_, err = bounded.Apply(t.Context(), workspace.Application{Source: source.gitDirectory(), Directory: directory, Base: source.treeOf(base), Tree: source.treeOf(commit), Commit: commit})
 
 	require.ErrorIs(t, err, workspace.ErrTree)
-	require.ErrorContains(t, err, "more than 5 files and directories")
+	require.ErrorContains(t, err, "more than 4 files and directories")
 	require.NoFileExists(t, filepath.Join(directory, "added-0.txt"), "nothing was written")
 }
 
@@ -171,7 +172,7 @@ func TestAPanicInAnApplyLeavesNoGitRunning(t *testing.T) {
 			t.Parallel()
 			directory := prepared(t, source, base)
 			counting := &countingRunner{linger: "diff-tree"}
-			workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: counting, MaximumEntries: testMaximumEntries})
+			workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Runner: counting, Bounds: testBounds()})
 			require.NoError(t, err)
 			workspace.PanicBeforeWriting(workspaces, path)
 
