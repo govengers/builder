@@ -130,7 +130,7 @@ func (r *FactRepository) Maintain(ctx context.Context, table FactTable, policy M
 	}
 	defer connection.Release()
 	var locked bool
-	if err := connection.QueryRow(ctx, "SELECT pg_try_advisory_lock(hashtext($1))", table.maintenanceLock()).Scan(&locked); err != nil {
+	if err := connection.QueryRow(ctx, "SELECT pg_try_advisory_lock(hashtext('"+table.maintenanceLock()+"'))").Scan(&locked); err != nil {
 		return false, fmt.Errorf("maintain %s: %w", table, err)
 	}
 	if !locked {
@@ -144,7 +144,10 @@ func (r *FactRepository) Maintain(ctx context.Context, table FactTable, policy M
 }
 
 // maintenanceLock names the session lock of one table's maintenance: builder_run_facts_maintain
-// for run_facts, as before 00040.
+// for run_facts, as before 00040. Lock and unlock write it into their SQL as a literal, as they did
+// before (the table is one of this package's constants): passed as a parameter, a stalled unlock's
+// session was not always closed in time (TestAStalledUnlockOfTheFactMaintenanceEndsWithinItsBound,
+// 2 of 10).
 func (t FactTable) maintenanceLock() string { return "builder_" + string(t) + "_maintain" }
 
 // unlockTimeout bounds the maintenance's unlock and, when that fails, the close of its session:
@@ -159,7 +162,7 @@ var unlockTimeout = 5 * time.Second
 func unlockMaintenance(ctx context.Context, connection *pgxpool.Conn, table FactTable) {
 	unlocking, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
 	defer cancel()
-	if _, err := connection.Exec(unlocking, "SELECT pg_advisory_unlock(hashtext($1))", table.maintenanceLock()); err == nil {
+	if _, err := connection.Exec(unlocking, "SELECT pg_advisory_unlock(hashtext('"+table.maintenanceLock()+"'))"); err == nil {
 		return
 	}
 	closing, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), unlockTimeout)
