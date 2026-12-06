@@ -156,6 +156,23 @@ func TestADialIsRefusedWithItsCloseCode(t *testing.T) {
 	}
 }
 
+// A server that executes the runs itself (EXECUTION=server) refuses an agent's hello with 4410, so an
+// agent started beside it says why it gets no run; it counts the refusal (W8g).
+func TestAServerThatExecutesItselfRefusesAnAgent(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, TreeBounds: agentBounds(), ServerExecutes: true,
+		AgentRhythm: controller.AgentRhythm{HelloTimeout: 2 * time.Second, IdleTimeout: 2 * time.Second, PingInterval: 500 * time.Millisecond},
+	})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Send(testapplication.NewHello())
+	require.Equal(t, protocol.CloseServerExecutes, agent.AwaitClose())
+	listed, err := application.Agents.List(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, listed, "no connection was recorded")
+}
+
 func TestAFrameOfAnUnknownTypeIsIgnoredAndAMalformedOneCloses(t *testing.T) {
 	t.Parallel()
 	application := agentApplication(t)

@@ -171,8 +171,9 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	defer func() { _ = runtime.Close() }()
 	var connection *socket.Socket
 	relay := &relayed{} // its relay is built once the socket exists, before anything calls it
+	pool := newPool(runtime.Digest, h.options.Emitter)
 	machine, err := runs.New(runs.Options{
-		Runs: h.options.Runs, Executor: executions, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
+		Runs: h.options.Runs, Executor: observing{Executor: executions, pool: pool}, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
 		LogBytes: executions.LogBytes, Follow: relay.follow,
 		Settled: func(pair runs.Pair, why runs.Ending) { relay.settled(pair, why); executions.Settled(pair) },
 		Send: func(generation int64, frame any) error {
@@ -199,8 +200,9 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 			hello.Architecture = h.options.Architecture
 			return hello
 		},
-		Welcomed: relay.welcomedOf(machine, h.options.WorkspaceBounds), Frame: relay.frameOf(machine), Delivering: relay.deliveringOf(machine),
-		Holding: machine.Holding, Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter,
+		Welcomed: relay.welcomedOf(machine, pool, h.options.WorkspaceBounds), Frame: relay.frameOf(machine, pool),
+		Delivering: relay.deliveringOf(machine, pool),
+		Holding:    machine.Holding, Fence: func() { h.fence(); machine.Fence() }, Emitter: h.options.Emitter,
 		Registerer: h.options.Registerer, Namespace: h.options.Namespace, Rhythm: h.options.Rhythm,
 	})
 	if err != nil {
@@ -209,6 +211,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	if h.options.Relay != nil {
 		relay.relay = h.options.Relay(connection) // a factory that answers nil leaves the agent without one
 	}
+	pool.send = connection.Send
 	if err := machine.Restore(); err != nil { // the socket starts only below: still before the hello (B86)
 		return err
 	}
@@ -223,6 +226,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		func(running context.Context) error { return h.prepare(running, executions, machine, opened) },
 		executions.Background,
 		runtime.Watch,
+		pool.run,
 	})
 }
 
@@ -313,21 +317,25 @@ func routeEvent(executions Executions, event events.Message) {
 // relayed hands the log relay what is its own, nothing while there is none (W8f-2b).
 type relayed struct{ relay Relay }
 
-// frameOf hands the leader's `resend` to the relay and every other frame to the machine.
-func (r *relayed) frameOf(machine *runs.Machine) func(frameType string, data []byte) error {
+// frameOf hands the leader's `resend` to the relay, its `poolTargets` to the pool and every
+// other frame to the machine.
+func (r *relayed) frameOf(machine *runs.Machine, pool *pool) func(frameType string, data []byte) error {
 	return func(frameType string, data []byte) error {
-		if frameType == protocol.TypeResend && r.relay != nil {
+		switch {
+		case frameType == protocol.TypeResend && r.relay != nil:
 			return r.relay.Resend(data)
+		case frameType == protocol.TypePoolTargets:
+			return pool.retarget(data)
 		}
 		return machine.Frame(frameType, data)
 	}
 }
 
 // welcomedOf keeps a welcome's bounds of a workspace for the checkout, then tells the machine of
-// the welcome and the relay, which only reads it: the connection delivers nothing yet. The bounds
+// the welcome, the pool and the relay, which only read it: the connection delivers nothing yet. The bounds
 // come first, so no assignment of the welcome runs a checkout before them. A welcome that names
 // none (an older leader) clears earlier ones: its runs are refused at their checkout (B82).
-func (r *relayed) welcomedOf(machine *runs.Machine, bounds *checkout.Bounds) func(welcome protocol.Welcome) {
+func (r *relayed) welcomedOf(machine *runs.Machine, pool *pool, bounds *checkout.Bounds) func(welcome protocol.Welcome) {
 	return func(welcome protocol.Welcome) {
 		if named := welcome.WorkspaceBounds; named != nil {
 			bounds.Set(model.TreeBounds{MaximumFiles: named.MaximumFiles, MaximumBytes: named.MaximumBytes})
@@ -335,16 +343,18 @@ func (r *relayed) welcomedOf(machine *runs.Machine, bounds *checkout.Bounds) fun
 			bounds.Clear()
 		}
 		machine.Welcomed(welcome)
+		pool.welcomed(welcome)
 		if r.relay != nil {
 			r.relay.Welcomed(welcome)
 		}
 	}
 }
 
-// deliveringOf tells the machine that a connection delivers, then the relay.
-func (r *relayed) deliveringOf(machine *runs.Machine) func() {
+// deliveringOf tells the machine that a connection delivers, then the pool and the relay.
+func (r *relayed) deliveringOf(machine *runs.Machine, pool *pool) func() {
 	return func() {
 		machine.Deliver()
+		pool.deliver()
 		if r.relay != nil {
 			r.relay.Deliver()
 		}

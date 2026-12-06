@@ -336,3 +336,38 @@ func TestAQueuedRunIsAnsweredByAnExecutedGreenRun(t *testing.T) {
 	require.False(t, full.Answerable())
 	require.True(t, queued.Answerable())
 }
+
+// An agent's assignment records its manifest's digest; a stale of its running assignment assigns it
+// again with the digest read and the fence raised, at most MaximumReassignments times, then ends it
+// errored "the images kept moving"; a stale of another agent or fence is a conflict (B83).
+func TestARunWhoseImageMovedIsAssignedAgainAtMostThreeTimes(t *testing.T) {
+	t.Parallel()
+	agent, session := uuid.New(), uuid.New()
+	queued := model.Run{ID: uuid.New(), State: model.RunStateQueued}
+	_, err := queued.Assigned(agent, session, time.Now(), "latest")
+	require.ErrorIs(t, err, model.ErrInvalid, "a digest that is no image's id")
+	running, err := queued.Assigned(agent, session, time.Now(), imageDigest)
+	require.NoError(t, err)
+	require.Equal(t, imageDigest, running.ImageDigest)
+	require.Equal(t, int64(1), running.Fence())
+
+	_, err = running.ImageMoved(uuid.New(), 1, imageDigest)
+	require.ErrorIs(t, err, model.ErrConflict, "another agent")
+	_, err = running.ImageMoved(agent, 2, imageDigest)
+	require.ErrorIs(t, err, model.ErrConflict, "another fence")
+	_, err = running.ImageMoved(agent, 1, "")
+	require.ErrorIs(t, err, model.ErrInvalid, "a stale without the run's image")
+	moved := strings.Replace(imageDigest, "0", "f", 1)
+	for fence := int64(1); fence <= model.MaximumReassignments; fence++ {
+		running, err = running.ImageMoved(agent, fence, moved)
+		require.NoError(t, err)
+		require.Equal(t, model.RunStateRunning, running.State)
+		require.Equal(t, fence+1, running.Fence())
+		require.Equal(t, moved, running.ImageDigest)
+	}
+	ended, err := running.ImageMoved(agent, model.MaximumReassignments+1, moved)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateFinished, ended.State)
+	require.Equal(t, model.VerdictErrored, ended.Verdict)
+	require.Equal(t, model.SummaryImagesMoved, ended.Summary)
+}

@@ -927,7 +927,7 @@ func TestAFactWriteWhoseConnectionIsLostAfterItsCommitPausesTheServer(t *testing
 	}
 
 	dropper.armed.Store(true)
-	_, err = facts.Record(t.Context(), []model.Run{run})
+	_, err = facts.Record(t.Context(), []model.Run{run}, nil)
 	require.Error(t, err, "the write's outcome is unknown, never a success")
 	require.Equal(t, leadership.StatePaused, state(leader.candidate), "paused before the write's error returned")
 	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")

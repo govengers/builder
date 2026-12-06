@@ -163,8 +163,8 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	sandbox := uuid.New()
 	result := e.executor.Execute(ctx, execute.Assignment{
 		ID: assign.Assignment, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
-		Image: assign.Image, Inputs: job.inputs, Command: job.command, Timeout: job.timeout, Environment: job.environment,
-		Directory: job.directory, Limits: e.limits, Started: started, PrepareBy: budget, Output: job.output,
+		Image: assign.Image, Digest: manifestDigest(assign), Inputs: job.inputs, Command: job.command, Timeout: job.timeout,
+		Environment: job.environment, Directory: job.directory, Limits: e.limits, Started: started, PrepareBy: budget, Output: job.output,
 	})
 	result.Stages.Fetch = &fetched
 	outcome := protocol.Outcome{Verdict: string(result.Outcome.Verdict), ExitCode: result.Outcome.ExitCode, Summary: result.Outcome.Summary}
@@ -173,6 +173,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 		outcome, results = *failed, nil
 	}
 	return runs.Execution{
+		Stale:   staleOf(assign, result),
 		Outcome: outcome, Digest: result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(), UnitResults: results,
 		Release: func(ctx context.Context) (runs.Release, error) {
 			if err := result.Release(ctx); err != nil {
@@ -183,6 +184,27 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
 	}
+}
+
+// staleOf is the digests an executor's refusal read for the assignment's images (B83), nil when it
+// ran: the leader assigns it again with them. An id stale cannot carry leaves the run errored
+// "the image moved".
+func staleOf(assign protocol.Assign, result execute.Result) map[string]string {
+	if !result.Stale || !protocol.IsImageDigest(result.Digest) {
+		return nil
+	}
+	return map[string]string{assign.Image: result.Digest}
+}
+
+// manifestDigest is the digest the assignment's manifest binds its image to (B83), empty when it
+// names none: the runtime's current one then.
+func manifestDigest(assign protocol.Assign) string {
+	for _, image := range assign.Manifest {
+		if image.Reference == assign.Image {
+			return image.Digest
+		}
+	}
+	return ""
 }
 
 // jobEnvironment is what a command's job frame adds to the sandbox's environment (B87, B90): the

@@ -130,7 +130,7 @@ func TestAPayloadsEnvironmentIsTheKeyedOne(t *testing.T) {
 func TestAWelcomesAssignmentsAreHeldToTheAssignsRules(t *testing.T) {
 	t.Parallel()
 	welcome := func(assign protocol.Assign) []byte {
-		data, err := json.Marshal(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{assign}, PoolTargets: []json.RawMessage{}})
+		data, err := json.Marshal(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{assign}, PoolTargets: []protocol.PoolTarget{}})
 		require.NoError(t, err)
 		return data
 	}
