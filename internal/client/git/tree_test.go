@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/units"
 )
 
 // TestTheDifferenceCountsAsTheWalkDoes is B92's property: for random pairs of trees, the totals of
@@ -642,52 +644,93 @@ func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
 	require.NotContains(t, string(asked), "contents "+oversized, "git never inflates it")
 }
 
-// A count whose caller cancels it while git answers ends with context.Canceled beside the read
-// that then fails on the killed cat-file's pipe: the reader's close keeps a caller's cancel and
-// drops only its own kill.
-func TestACancelledCountEndsWithTheCancel(t *testing.T) {
+// A read of the repository's objects whose caller cancels it while git answers ends with
+// context.Canceled beside the read that then fails on the killed git's pipe, wherever the cancel
+// cuts the answer: in an object's header, in a tree's entries, in a blob's content, in the
+// listing of a tree. The readers drop only their own kill of git, never a caller's cancel.
+func TestACancelledReadEndsWithTheCancel(t *testing.T) {
 	t.Parallel()
-	asked := filepath.Join(t.TempDir(), "asked")
-	program := filepath.Join(t.TempDir(), "git")
-	// a cat-file that takes its first request and never answers it, until the kill of its group;
+	scratch := t.TempDir()
+	answered, asked, never := filepath.Join(scratch, "answered"), filepath.Join(scratch, "asked"), filepath.Join(scratch, "never")
+	program := filepath.Join(scratch, "git")
+	require.NoError(t, syscall.Mkfifo(never, 0o600))
+	// a cat-file or ls-tree that passes the first bytes of git's answer as the file answered says,
+	// each at once (head may hold them in its buffer), notes that, and then opens a pipe nobody
+	// writes: only the kill of its group ends it, or the cleanup's open of the pipe's other end;
 	// every other call is git's own
-	script := "#!/bin/sh\ncase \"$*\" in\n*cat-file*)\n    IFS= read -r request\n    : > " + asked + "\n    exec sleep 600\n    ;;\nesac\nexec git \"$@\"\n"
+	script := "#!/bin/sh\ncase \" $* \" in\n*\" cat-file \"*|*\" ls-tree \"*)\n" +
+		"    git \"$@\" | { dd bs=1 count=\"$(cat " + answered + ")\" 2>/dev/null; : > " + asked + "; read -r _ < " + never + "; }\n    exit\n    ;;\nesac\nexec git \"$@\"\n"
 	writeExecutable(t, program, script)
+	t.Cleanup(func() { // a reader the kill missed (a failed check) ends with the test
+		for range 100 {
+			writer, err := os.OpenFile(never, os.O_WRONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // G304: the test's own pipe
+			if err != nil {
+				return // no reader left
+			}
+			_ = writer.Close()
+		}
+	})
 	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	caller := newCheckout(t)
-	blob, err := caller.runInput("x", "-C", repositories.Path(project), "hash-object", "-w", "--stdin")
+	path := repositories.Path(project)
+	blob, err := caller.runInput(strings.Repeat("x", 10_000), "-C", path, "hash-object", "-w", "--stdin")
 	require.NoError(t, err, blob)
-	small := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) { add("100644", "a", strings.TrimSpace(blob)) })
-	other := rawTree(t, caller, repositories.Path(project), func(add func(mode, name, id string)) { add("100644", "b", strings.TrimSpace(blob)) })
+	blob = strings.TrimSpace(blob)
+	// 1 000 entries of one blob: the blobs' reader is asked one size, the trees' reader streams
+	// some 35 KB of entries
+	wide := rawTree(t, caller, path, func(add func(mode, name, id string)) {
+		for index := range 1_000 {
+			add("100644", fmt.Sprintf("%06d", index), blob)
+		}
+	})
+	other := rawTree(t, caller, path, func(add func(mode, name, id string)) { add("100644", "b", blob) })
 	unbounded := model.TreeBounds{MaximumFiles: 1 << 40, MaximumBytes: 1 << 40}
 
-	for name, count := range map[string]func(ctx context.Context) error{
-		"walk": func(ctx context.Context) error {
-			_, err := repositories.Walk(ctx, project, small, unbounded)
+	for _, read := range []struct {
+		name     string
+		answered int // the bytes of git's answer that come through before it waits
+		read     func(ctx context.Context) error
+	}{
+		{"a walk in a header", 1, func(ctx context.Context) error {
+			_, err := repositories.Walk(ctx, project, wide, unbounded)
 			return err
-		},
-		"difference": func(ctx context.Context) error {
-			_, err := repositories.Difference(ctx, project, small, other, unbounded)
+		}},
+		{"a walk in a tree's entries", 4_000, func(ctx context.Context) error {
+			_, err := repositories.Walk(ctx, project, wide, unbounded)
 			return err
-		},
+		}},
+		{"a difference in a header", 1, func(ctx context.Context) error {
+			_, err := repositories.Difference(ctx, project, other, wide, unbounded)
+			return err
+		}},
+		{"the blobs in a blob's content", 2_000, func(ctx context.Context) error {
+			return repositories.Tree(project, wide).Blobs(ctx, []string{blob}, 100, func(string, []byte, bool) error { return nil })
+		}},
+		{"the listing in a record", 1_000, func(ctx context.Context) error {
+			return repositories.Tree(project, wide).Entries(ctx, func(units.Entry) error { return nil })
+		}},
 	} {
-		require.NoError(t, os.RemoveAll(asked), name) // the file of the case before
+		require.NoError(t, os.WriteFile(answered, []byte(strconv.Itoa(read.answered)), 0o600), read.name)
+		require.NoError(t, os.RemoveAll(asked), read.name) // the file of the read before
 		ctx, cancel := context.WithCancel(t.Context())
 		ended := make(chan error, 1)
-		go func() { ended <- count(ctx) }()
+		go func() { ended <- read.read(ctx) }()
 		require.Eventually(t, func() bool {
 			_, err := os.Stat(asked)
 			return err == nil
-		}, 10*time.Second, 5*time.Millisecond, "%s asks cat-file", name)
+		}, time.Minute, 5*time.Millisecond, "%s waits for git", read.name)
 		cancel()
 
-		err := <-ended
-
-		require.ErrorIs(t, err, context.Canceled, name)
-		require.ErrorContains(t, err, "EOF", "%s keeps the read's failure", name)
+		select {
+		case err := <-ended:
+			require.ErrorIs(t, err, context.Canceled, read.name)
+			require.ErrorContains(t, err, "EOF", "%s keeps the read's failure", read.name)
+		case <-time.After(time.Minute):
+			require.FailNow(t, "the read did not end", read.name)
+		}
 	}
 }
