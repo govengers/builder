@@ -356,6 +356,39 @@ func TestAPassEvictsTheOldestEntriesOfAProjectOverItsCacheBound(t *testing.T) {
 	require.Equal(t, 1, evictions[0]["files"])
 }
 
+// With agents executing (EXECUTION=agent) the living projects' caches are the agents': their
+// executor mounts cache/<project>/<name>, and the server sees none of their sandboxes, so the
+// pass touches none of them (B70, B90).
+func TestAPassLeavesTheAgentsCachesAlone(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{AgentExecution: true, CacheProjectMaximumBytes: 1})
+	project := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String())
+	var directories []string
+	for _, name := range []string{"go-build", "golangci-lint", "go-mod", "bun", "images/" + strings.Repeat("a", 64)} {
+		directory := filepath.Join(project, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(directory, 0o750))
+		old := clock.now().Add(-30 * 24 * time.Hour)
+		require.NoError(t, os.Chtimes(directory, old, old))
+		directories = append(directories, directory)
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(project, "images", strings.Repeat("b", 64)), 0o750))
+	entry := filepath.Join(project, "images", strings.Repeat("a", 64), "go-build", "aa", "aa-d")
+	require.NoError(t, os.MkdirAll(filepath.Dir(entry), 0o750))
+	require.NoError(t, os.WriteFile(entry, []byte("an entry over a bound of 1 byte"), 0o600))
+	old := clock.now().Add(-30 * 24 * time.Hour)
+	require.NoError(t, os.Chtimes(entry, old, old))
+
+	fields := pass(t, application)
+
+	for _, directory := range directories {
+		require.DirExists(t, directory, "the agents' cache stays")
+	}
+	require.FileExists(t, entry, "no bound applies to the agents' caches")
+	require.Empty(t, fields["housekeeping"].(map[string]any)["cache_removals"])
+	require.Empty(t, fields["housekeeping"].(map[string]any)["cache_evictions"])
+}
+
 func TestAPassThatStoppedAfterItsMarksIsCompletedByTheNext(t *testing.T) {
 	t.Parallel()
 	clock := &housekeepingClock{}

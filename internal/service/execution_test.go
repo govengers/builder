@@ -1013,3 +1013,23 @@ func TestAnImageThatCannotBePulledErrorsTheRunBeforeItsCaches(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(log), "pulling the image example.com/sandbox:1", "the run's log says it pulled")
 }
+
+// An execution that panics after it took its image's caches releases them all the same: a leaked
+// use would keep them from housekeeping for good (B70).
+func TestAnExecutionThatPanicsReleasesItsImageCaches(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	took := false
+	application.Execution.Sandboxes.OnCreate(func(model.Job) {
+		took = application.Execution.Executions.UsesImageCaches(run)
+		panic("the runtime client broke")
+	})
+	func() {
+		defer func() { require.NotNil(t, recover()) }()
+		application.Execution.Executions.Execute(t.Context(), run)
+	}()
+	require.True(t, took, "the run used its image's caches when its sandbox was created")
+	require.False(t, application.Execution.Executions.UsesImageCaches(run), "released, though the execution panicked")
+}
