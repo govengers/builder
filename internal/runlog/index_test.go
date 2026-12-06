@@ -186,6 +186,7 @@ func TestAnIndexSyncsTheBytesItsStateCounts(t *testing.T) {
 	defer mutex.Unlock()
 	require.Equal(t, []string{
 		"log", "index.json.new", // the build's part, then its state
+		"log", "index.json.new", // entries begin: noted before the first entry's bytes
 		"log.tail", "log", "index.json.new", // the entry, past the head into the window, then its state
 		"log", "index.json.new", // where the window begins
 		"log", "index.json.new", // finalized
@@ -267,6 +268,65 @@ func TestAFinalizedIndexRemovesALeftoverWindow(t *testing.T) {
 	require.NoError(t, err)
 	require.NoFileExists(t, leftover)
 	require.NoError(t, again.Close())
+}
+
+// A crash after the first entry's bytes and before their state counts them as an entry's, not the
+// build's: the mark that entries began is out before them, so a build part sent again is refused
+// rather than skipped into the entry's bytes.
+func TestAnEntryCutOffBeforeItsStateIsNoBuildBytes(t *testing.T) {
+	t.Parallel()
+	logs := newLogs(t, 100, 10)
+	run := uuid.New()
+	index, err := logs.Index(run)
+	require.NoError(t, err)
+	require.NoError(t, index.AppendBuild(0, []byte("build ")))
+	runlog.CrashAt(index, "entry", errors.New("the leader crashed"))
+	require.Error(t, index.AppendEntry([]byte("ok  example.com/m/a\n"), "a/1"))
+	require.NoError(t, index.Close())
+
+	again, err := logs.Index(run)
+	require.NoError(t, err)
+	require.Equal(t, int64(len("build ")), again.BuildBytes(), "the entry's bytes are not the build's")
+	require.ErrorIs(t, again.AppendBuild(6, []byte("late")), runlog.ErrEntriesBegun)
+	require.NoError(t, again.Finalize())
+}
+
+// Nothing is appended once Finalize noted where its window begins: an entry after a crash inside
+// Finalize would land between the log and its window.
+func TestNothingIsAppendedOnceFinalizeBegan(t *testing.T) {
+	t.Parallel()
+	logs := newLogs(t, 4, 3)
+	run := uuid.New()
+	index, err := logs.Index(run)
+	require.NoError(t, err)
+	require.NoError(t, index.AppendEntry([]byte("headtail-bytes"), "a/1"))
+	runlog.CrashAt(index, "written", errors.New("the leader crashed"))
+	require.Error(t, index.Finalize())
+	require.NoError(t, index.Close())
+
+	again, err := logs.Index(run)
+	require.NoError(t, err)
+	require.ErrorIs(t, again.AppendEntry([]byte("[b 1]"), "b/1"), runlog.ErrClosed)
+	require.ErrorIs(t, again.AppendBuild(0, []byte("x")), runlog.ErrClosed)
+	require.NoError(t, again.Finalize())
+	log, err := os.ReadFile(logs.Path(run))
+	require.NoError(t, err)
+	require.Equal(t, "head\n[builder] 7 bytes of the log were cut here; it keeps the first and the last bytes (design B71)\ntes", string(log))
+}
+
+// BenchmarkAnIndexEntry is one unit's entry: its bytes, the log's and the state's syncs (B128).
+func BenchmarkAnIndexEntry(b *testing.B) {
+	logs, err := runlog.New(&runlog.Options{DataDirectory: b.TempDir()})
+	require.NoError(b, err)
+	index, err := logs.Index(uuid.New())
+	require.NoError(b, err)
+	entry := []byte("ok  example.com/m/a 1.234s\n")
+	b.ResetTimer()
+	for iteration := range b.N {
+		require.NoError(b, index.AppendEntry(entry, itoa(iteration)))
+	}
+	b.StopTimer()
+	require.NoError(b, index.Finalize())
 }
 
 func itoa(value int) string {

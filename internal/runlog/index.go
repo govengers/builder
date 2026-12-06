@@ -30,8 +30,15 @@ const (
 // window's, the state itself by a synced file renamed into place: a crash between the two, of the
 // process or of the machine, writes the same part or entry again when the leader goes on, a
 // duplicate, never a loss. Each entry names its unit and attempt, so a reader tells a repeated one
-// (B128's stated limit). Finalize notes where the window begins before it appends it, so one cut off
-// in between completes it, never writes it twice. It is safe for concurrent use.
+// (B128's stated limit). Before the first entry's bytes the index notes, durably, that entries
+// began: bytes it did not count before that mark are the build's, after it an entry's, and a build
+// part after it is refused (ErrEntriesBegun). Finalize notes where the window begins before it
+// appends it, so one cut off in between completes it, never writes it twice; nothing is appended
+// once it began.
+//
+// Every append syncs the log and the state (and log.tail past the head): an fsync takes tens of
+// milliseconds on some disks, under the index's mutex, so a caller appends from a worker of its
+// own, never on a path that plans or dispatches work (B5). It is safe for concurrent use.
 type Index struct {
 	logs    *Logs
 	run     uuid.UUID
@@ -43,7 +50,7 @@ type Index struct {
 	// compactDue says log.tail grew past twice the window: commit compacts it once its state is out.
 	compactDue bool
 	// crash, nil outside tests, is asked at the points a crash matters ("build": a build part
-	// written, its state not; "window": Finalize's beginning noted, nothing appended; "written": the
+	// written, its state not; "entry": an entry written, its state not; "window": Finalize's beginning noted, nothing appended; "written": the
 	// window appended, not noted finalized): an error is a crash there.
 	crash func(point string) error
 }
@@ -61,6 +68,9 @@ type indexState struct {
 	// written and not counted (a crash before the state), and a reopened index counts them.
 	Log  int64 `json:"log"`
 	Tail int64 `json:"tail"`
+	// EntriesBegun is noted, durably, before the first entry's bytes: from then on uncounted bytes
+	// are an entry's, never the build's, and a build part is refused.
+	EntriesBegun bool `json:"entriesBegun"`
 	// WindowAt is the log's length where Finalize began to append the cut line and the window.
 	WindowAt  *int64 `json:"windowAt,omitempty"`
 	Finalized bool   `json:"finalized"` // the cut line and the window are in the log
@@ -113,10 +123,10 @@ func (x *Index) reconcile() error {
 		uncounted += past
 		x.state.Over += past
 	}
-	if x.state.Cursor == "" {
+	if !x.state.EntriesBegun {
 		x.state.Build += uncounted
 	}
-	return x.save()
+	return x.save(false)
 }
 
 // tailLength is log.tail's length, 0 without one.
@@ -153,7 +163,9 @@ func (x *Index) AppendBuild(offset int64, data []byte) error {
 	switch {
 	case x.closed || x.state.Finalized:
 		return ErrClosed
-	case x.state.Cursor != "":
+	case x.state.WindowAt != nil:
+		return ErrClosed
+	case x.state.EntriesBegun:
 		return ErrEntriesBegun
 	case offset > x.state.Build:
 		return ErrGap
@@ -175,10 +187,19 @@ func (x *Index) AppendBuild(offset int64, data []byte) error {
 func (x *Index) AppendEntry(data []byte, cursor string) error {
 	x.mutex.Lock()
 	defer x.mutex.Unlock()
-	if x.closed || x.state.Finalized {
-		return ErrClosed
+	if x.closed || x.state.Finalized || x.state.WindowAt != nil {
+		return ErrClosed // nothing after Finalize began: an entry would land inside its window
+	}
+	if !x.state.EntriesBegun {
+		x.state.EntriesBegun = true
+		if err := x.save(true); err != nil {
+			return err
+		}
 	}
 	if err := x.write(data); err != nil {
+		return err
+	}
+	if err := x.crashAt("entry"); err != nil {
 		return err
 	}
 	x.state.Cursor = cursor
@@ -214,7 +235,7 @@ func (x *Index) writeWindow() error {
 	}
 	if x.state.WindowAt == nil {
 		x.state.WindowAt = new(x.written)
-		if err := x.save(); err != nil {
+		if err := x.save(true); err != nil {
 			return err
 		}
 	}
@@ -230,7 +251,7 @@ func (x *Index) writeWindow() error {
 		return err
 	}
 	x.state.Finalized = true
-	if err := x.save(); err != nil {
+	if err := x.save(true); err != nil {
 		return err
 	}
 	if err := os.Remove(x.path(indexTailName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -284,7 +305,7 @@ func (x *Index) compact() error {
 	if err != nil {
 		return err
 	}
-	if err := x.replace(indexTailName, window); err != nil {
+	if err := x.replace(indexTailName, window, true); err != nil {
 		return x.fail("compact the window of", err)
 	}
 	return nil
@@ -319,7 +340,7 @@ func (x *Index) appendLog(data []byte) error {
 // commit saves the state of what was just written, then compacts log.tail if it grew too long and
 // saves again: a crash between the two finds log.tail shorter than counted, which counts nothing.
 func (x *Index) commit() error {
-	if err := x.save(); err != nil {
+	if err := x.save(false); err != nil {
 		return err
 	}
 	if !x.compactDue {
@@ -329,7 +350,7 @@ func (x *Index) commit() error {
 	if err := x.compact(); err != nil {
 		return err
 	}
-	return x.save()
+	return x.save(false)
 }
 
 // crashAt is a test's crash at Finalize's point, nil outside tests.
@@ -341,7 +362,11 @@ func (x *Index) crashAt(point string) error {
 }
 
 // save writes the state, after the log's bytes it counts are synced, with the lengths it counted.
-func (x *Index) save() error {
+// A durable save also syncs the directory, so its rename survives a machine's crash: the marks
+// (entries begun, the window's beginning, finalized) need it. A routine save does not: lost, it
+// leaves the state before it, which counts fewer bytes, and a reopened index counts the rest
+// (reconcile), so only an entry can repeat.
+func (x *Index) save(durable bool) error {
 	tail, err := x.tailLength()
 	if err != nil {
 		return err
@@ -352,7 +377,7 @@ func (x *Index) save() error {
 		err = x.logs.sync(x.file)
 	}
 	if err == nil {
-		err = x.replace(indexStateName, raw)
+		err = x.replace(indexStateName, raw, durable)
 	}
 	if err != nil {
 		return x.fail("write the state of", err)
@@ -360,9 +385,10 @@ func (x *Index) save() error {
 	return nil
 }
 
-// replace writes data into a synced file beside the log and renames it over name, then syncs the
-// directory: name holds the old or the new data whatever crashes.
-func (x *Index) replace(name string, data []byte) error {
+// replace writes data into a synced file beside the log and renames it over name, and, durable,
+// syncs the directory: name holds the old or the new data whatever crashes, and durable the new one
+// once it returned.
+func (x *Index) replace(name string, data []byte, durable bool) error {
 	aside := x.path(name + ".new")
 	file, err := os.OpenFile(aside, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o640) //nolint:gosec // G304: the path is builder's own
 	if err != nil {
@@ -377,6 +403,9 @@ func (x *Index) replace(name string, data []byte) error {
 	}
 	if err := os.Rename(aside, x.path(name)); err != nil {
 		return err
+	}
+	if !durable {
+		return nil
 	}
 	directory, err := os.Open(x.logs.Directory(x.run))
 	if err != nil {
