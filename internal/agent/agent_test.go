@@ -94,6 +94,12 @@ type started struct {
 // start runs an agent on data whose readiness is ready's answer.
 func start(t *testing.T, data string, ready func() error) *started {
 	t.Helper()
+	return startPrepared(t, data, ready, func(*agent.Agent) {})
+}
+
+// startPrepared is start with prepare applied to the agent before it runs.
+func startPrepared(t *testing.T, data string, ready func() error, prepare func(*agent.Agent)) *started {
+	t.Helper()
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	recorded := newEvents()
@@ -102,6 +108,7 @@ func start(t *testing.T, data string, ready func() error) *started {
 		Checks: map[string]health.Check{"server": func(context.Context) error { return ready() }},
 	})
 	require.NoError(t, err)
+	prepare(running)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	done := make(chan struct{})
 	var ended error
@@ -325,4 +332,37 @@ func TestAStopIsNoFailureAndWorkThatEndsIsOne(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.ErrorContains(t, running.Run(t.Context()), "its work ended before its stop")
+}
+
+// A release of the data directory's lock that failed at the agent's end is told, degraded, with
+// what comes of the lock instead (LOG-002).
+func TestAFailedReleaseOfTheLockIsTold(t *testing.T) {
+	t.Parallel()
+	running := startPrepared(t, t.TempDir(), func() error { return nil }, func(created *agent.Agent) {
+		agent.FailUnlocks(created, errors.New("flock: an injected failure"))
+	})
+	running.events.await(t, "startup.agent")
+	require.NoError(t, running.stop())
+
+	released := running.events.await(t, "agent.unlock")
+	require.Equal(t, true, released["degraded"])
+	require.Contains(t, field(released, "agent", "unlock_error"), "an injected failure")
+	require.Equal(t, "the lock goes with the process's end", field(released, "agent", "unlock_fallback"))
+}
+
+// A start whose instance id cannot be read releases the lock before it fails; a release that
+// failed there is on the start's event beside the failure, not degraded: the event is a failure.
+func TestAFailedReleaseAtAFailedStartIsOnTheStartsEvent(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(data, "agent", "instance-id"), 0o750)) // no file to read the id from
+	running := startPrepared(t, data, func() error { return nil }, func(created *agent.Agent) {
+		agent.FailUnlocks(created, errors.New("flock: an injected failure"))
+	})
+
+	failed := running.events.await(t, "startup.agent")
+	require.Equal(t, "failure", failed["outcome"])
+	require.NotContains(t, failed, "degraded", "a failed start is no degraded one")
+	require.Contains(t, field(failed, "agent", "unlock_error"), "an injected failure")
+	require.Equal(t, "the lock goes with the process's end", field(failed, "agent", "unlock_fallback"))
 }

@@ -78,8 +78,11 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 					return err
 				}
 			}
-			if err := os.Chmod(workspace, 0o777); err != nil { //nolint:gosec // G302: the sandbox's user writes it
-				return err
+			// writable by uid 1000 whatever user runs the suite: only a read-only mount refuses a write
+			for _, writable := range []string{workspace, filepath.Join(filepath.Dir(workspace), "outputs"), filepath.Join(filepath.Dir(workspace), "inputs")} {
+				if err := os.Chmod(writable, 0o777); err != nil { //nolint:gosec // G302: the sandbox's user writes it, whatever user runs the suite
+					return err
+				}
 			}
 			return os.WriteFile(filepath.Join(workspace, "tree.txt"), []byte("the run's tree\n"), 0o644) //nolint:gosec // G306: the sandbox's user reads it
 		},
@@ -277,6 +280,41 @@ func TestARunByReferenceWithALongLog(t *testing.T) {
 	require.Contains(t, output, "cut")
 	require.True(t, strings.HasSuffix(output, "the end\n"), "the last mebibyte kept")
 	require.NotNil(t, result.Stages.Image)
+}
+
+// A job reads its inputs, cannot write them (the mount is read-only: the directory itself is
+// writable by uid 1000 here), and leaves outputs the agent copies after it exited,
+// bounded as it copies (B123).
+func TestAJobsInputsAndOutputsOnTheRuntime(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	input := filepath.Join(sharedDirectory(t), "plan.json")
+	require.NoError(t, os.WriteFile(input, []byte(`{"patterns":["./..."]}`), 0o644)) //nolint:gosec // G306: the sandbox's user reads it
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	result := side.executor.Execute(ctx, agentexecute.Assignment{
+		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: side.imageID, Timeout: time.Minute,
+		Limits: agentexecute.Limits{CPUs: 1, Memory: 256 << 20, Processes: 128},
+		Inputs: []agentexecute.Input{{Name: "plan.json", Path: input}},
+		Command: []string{"sh", "-c", `cat /opt/builder/inputs/plan.json > /opt/builder/outputs/seen &&
+			! touch /opt/builder/inputs/written 2>/dev/null && ! sh -c 'echo x >> /opt/builder/inputs/plan.json' 2>/dev/null &&
+			head -c 2000 /dev/zero > /opt/builder/outputs/large`},
+	})
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	placed, err := os.ReadFile(input) //nolint:gosec // G304: the test's own file
+	require.NoError(t, err)
+	require.JSONEq(t, `{"patterns":["./..."]}`, string(placed), "the agent's file is unchanged: the mount refused the append")
+	copied, err := agentexecute.CopyOutputs(ctx, result.Outputs, filepath.Join(t.TempDir(), "copied"), agentexecute.OutputBounds{Bytes: 1 << 20, Entries: 100})
+	require.NoError(t, err)
+	names := map[string]int64{}
+	for _, output := range copied {
+		names[output.Name()] = output.Size
+	}
+	require.Equal(t, map[string]int64{"seen": int64(len(`{"patterns":["./..."]}`)), "large": 2000}, names)
+	_, err = agentexecute.CopyOutputs(ctx, result.Outputs, filepath.Join(t.TempDir(), "bounded"), agentexecute.OutputBounds{Bytes: 1000, Entries: 100})
+	require.ErrorIs(t, err, agentexecute.ErrOutputsTooLarge)
+	require.NoError(t, result.Release(ctx))
+	require.NoDirExists(t, result.Outputs)
 }
 
 // A job runs in its directory below /workspace, and one the runner refuses is errored before
