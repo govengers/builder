@@ -150,7 +150,7 @@ func removableBySuite(t *testing.T, directory string) {
 	t.Helper()
 	t.Cleanup(func() {
 		command := exec.CommandContext(context.Background(), "docker", "run", "--rm", "--user", "1000:1000", "--network", "none", //nolint:gosec // G204: the test's own directory
-			"--volume", directory+":/directory", image, "chmod", "-R", "a+rwX", "/directory")
+			"--volume", directory+":/directory", image, "find", "/directory", "-user", "1000", "-exec", "chmod", "a+rwX", "{}", "+")
 		if output, err := command.CombinedOutput(); err != nil {
 			t.Logf("give %s back: %v: %s", directory, err, output)
 		}
