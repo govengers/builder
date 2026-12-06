@@ -123,12 +123,36 @@ func (c *checkout) run(arguments ...string) (string, error) {
 }
 
 func (c *checkout) runInput(input string, arguments ...string) (string, error) {
+	if len(arguments) > 0 && arguments[0] == "push" {
+		// A local push's receive-pack runs in the repository under test with its own config: git
+		// passes neither -c nor GIT_CONFIG_* to it. Without receive.autogc=false it detaches a
+		// maintenance there, which holds objects/maintenance.lock past the push; the server's own
+		// receive-pack runs with it too (receiveConfiguration).
+		arguments = append([]string{"push", "--receive-pack=git -c receive.autogc=false receive-pack"}, arguments[1:]...)
+	}
 	command := exec.CommandContext(c.t.Context(), "git", append([]string{"-C", c.directory}, arguments...)...)
 	command.Stdin = strings.NewReader(input)
 	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=builder", "GIT_AUTHOR_EMAIL=builder@example.com", "GIT_COMMITTER_NAME=builder", "GIT_COMMITTER_EMAIL=builder@example.com")
 	output, err := command.CombinedOutput()
 	return string(output), err
+}
+
+// A test's local push into a project's repository starts no git maintenance there: one detached
+// after the push held objects/maintenance.lock while a test listed the repository's locks, and
+// may race a collection. The server's own receive-pack runs with receive.autogc=false.
+func TestAFixturePushStartsNoMaintenance(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	caller := newCheckout(t)
+	for index := range 10 {
+		caller.write("main.go", fmt.Sprintf("package main // %d\n", index))
+		commit := caller.snapshot()
+		caller.git("push", "--quiet", repositories.Path(project), commit+":refs/other/"+strconv.Itoa(index))
+		require.NoFileExists(t, filepath.Join(repositories.Path(project), "objects", "maintenance.lock"), "push %d", index)
+	}
 }
 
 func (c *checkout) write(name, content string) {
