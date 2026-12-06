@@ -132,7 +132,7 @@ func TestPushFailsOnAWrongTokenWithoutShowingIt(t *testing.T) {
 
 	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, target))
 
-	require.Error(t, err)
+	require.ErrorIs(t, err, push.ErrTokenRefused)
 	require.NotContains(t, err.Error(), target.PushToken)
 	require.NotContains(t, err.Error(), "YS13cm9uZy10b2tlbi10aGF0LW11c3Qtbm90LWxlYWs")
 	require.Contains(t, err.Error(), runID)
@@ -164,6 +164,7 @@ func TestPushGivesUpAfterTheMaximumAttempts(t *testing.T) {
 
 	require.ErrorContains(t, err, "503")
 	require.ErrorIs(t, err, push.ErrNotSent, "the pre-flight never got through: git push was not started")
+	require.NotErrorIs(t, err, push.ErrTokenRefused)
 	require.Equal(t, 3, remote.unavailable, "three reads of the references, no push")
 }
 
@@ -331,6 +332,24 @@ func TestPushSaysAPackMayHaveGoneWhenTheUploadFailed(t *testing.T) {
 
 	require.ErrorContains(t, err, "502")
 	require.NotErrorIs(t, err, push.ErrNotSent, "the pack went out: the server may have it")
+	require.NotErrorIs(t, err, push.ErrTokenRefused)
+}
+
+// A repeat of the run's request can replace the token between the pre-flight and the push
+// (B131): the push itself is refused for it, and nothing was taken.
+func TestPushSaysTheServerRefusedItsTokenAtThePack(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.refuseTokenAtPack = true
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
+
+	require.ErrorIs(t, err, push.ErrTokenRefused)
+	require.NotErrorIs(t, err, push.ErrNotSent, "the pre-flight passed: git push was started")
+	require.Empty(t, remote.git("for-each-ref", "refs/runs/"))
 }
 
 // A push the server's object collection refuses, a pack under http.postBuffer or over it (where
@@ -511,8 +530,10 @@ type gitRemote struct {
 	failures     int
 	unavailable  int
 	unauthorized int
-	packBytes    int64
-	bases        int
+	// refuseTokenAtPack refuses the credentials of every pack, as after a token's rotation.
+	refuseTokenAtPack bool
+	packBytes         int64
+	bases             int
 	// packFailures packs are read and answered packStatus instead of being taken.
 	packFailures int
 	// refuseUnread answers every pack 503 before reading a byte, as the server does while its
@@ -590,7 +611,7 @@ func (r *gitRemote) serve(writer http.ResponseWriter, request *http.Request, bac
 		return
 	}
 	user, password, ok := request.BasicAuth()
-	if !ok || user != runID || password != pushToken {
+	if !ok || user != runID || password != pushToken || (r.refuseTokenAtPack && request.Method == http.MethodPost) {
 		r.count(&r.unauthorized)
 		writer.Header().Set("WWW-Authenticate", `Basic realm="builder"`)
 		writer.WriteHeader(http.StatusUnauthorized)

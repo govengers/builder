@@ -2,13 +2,18 @@ package cli
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/client"
 
 	"github.com/govengers/builder/pkg/api"
@@ -18,6 +23,8 @@ import (
 // APIClient is API on the generated client of the server's API (pkg/apiclient).
 type APIClient struct {
 	client *apiclient.Client
+	// retryWait is how long the request of a run waits before its attempt after attempt (1, 2, ...).
+	retryWait func(attempt int) time.Duration
 }
 
 // APIClientOptions configure an APIClient. ServerURL is the server's base URL without the API's
@@ -26,6 +33,11 @@ type APIClientOptions struct {
 	ServerURL      string
 	APIKey         string
 	RequestTimeout time.Duration
+	// RetryWait replaces the waits between the attempts of a run's request (tests); nil waits
+	// requestRetryWait.
+	RetryWait func(attempt int) time.Duration
+	// Transport replaces Go's default transport (tests); nil takes the default.
+	Transport http.RoundTripper
 }
 
 // defaultRequestTimeout bounds a request of the API when the options name none.
@@ -53,30 +65,122 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 		APIKey:  options.APIKey,
 		// The generated client's RequestTimeout bounds its socket only; the REST calls need a
 		// client of their own whose timeout covers the answer's body.
-		HTTP:           &http.Client{Timeout: timeout},
+		HTTP:           &http.Client{Timeout: timeout, Transport: options.Transport},
 		RequestTimeout: timeout,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("api client: %w", err)
 	}
-	return &APIClient{client: generated}, nil
+	retryWait := options.RetryWait
+	if retryWait == nil {
+		retryWait = requestRetryWait
+	}
+	return &APIClient{client: generated, retryWait: retryWait}, nil
 }
 
-// RequestRun requests a run. It is not retried: a repeat of a call that showed its push token
-// answers 409 (the token is shown once).
+// The attempts of a run's request (B131): at most maximumRequestAttempts, the n-th retry after
+// requestRetryWait(n), within the request's own bound (requestTimeout).
+const maximumRequestAttempts = 6
+
+// requestRetryWait is 1, 2, 4 s, then the 5 s a paused server's Retry-After asks.
+func requestRetryWait(attempt int) time.Duration {
+	return min(time.Second<<(attempt-1), 5*time.Second)
+}
+
+// RequestRun requests a run under the request's id, and sends the request again with the same
+// id when the server answers 502, 503 or 504 (a pause after a commit whose outcome is unknown,
+// B81) or the answer never came: the server answers a repeat with the run the first request
+// created, so a retry never makes a second run (B131). Any other refusal is final, and so is a
+// failure no wait can heal (see retryable).
 func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (RequestedRun, error) {
-	body := api.RequestRunRequest{Project: request.Project, Recipe: request.Recipe}
+	if request.RequestID == uuid.Nil {
+		return RequestedRun{}, errors.New("the request of a run needs a request id")
+	}
+	body := api.RequestRunRequest{Project: request.Project, Recipe: request.Recipe, RequestID: &request.RequestID}
 	if request.Ref != "" {
 		body.Ref = &request.Ref
 	}
 	if request.Fresh {
 		body.Fresh = &request.Fresh
 	}
-	requested, err := c.client.RequestRun(ctx, body, nil)
-	if err != nil {
-		return RequestedRun{}, err
+	for attempt := 1; ; attempt++ {
+		requested, err := c.client.RequestRun(ctx, body, nil)
+		if err == nil {
+			return RequestedRun{Run: toRun(requested.Run), RefName: requested.RefName, PushToken: valueOf(requested.PushToken)}, nil
+		}
+		if attempt == maximumRequestAttempts || !retryable(ctx, err) {
+			return RequestedRun{}, err
+		}
+		wait := c.retryWait(attempt)
+		if request.Retrying != nil {
+			request.Retrying(attempt+1, wait, err)
+		}
+		if err := waitFor(ctx, wait); err != nil {
+			return RequestedRun{}, errors.Join(err, fmt.Errorf("the request of a run: %w", ctx.Err()))
+		}
 	}
-	return RequestedRun{Run: toRun(requested.Run), RefName: requested.RefName, PushToken: valueOf(requested.PushToken)}, nil
+}
+
+// retryable says whether a run's request may be sent again: the server answered that it cannot
+// serve now (502, 503, 504), the transport's own resend of an attempt met its Idempotency-Key
+// (not_replayable, in_progress), or
+// no answer came while ctx still lives and the failure may heal within the request's bound: a
+// refused connection or a timeout (a server that restarts), not a host that does not resolve or a
+// TLS handshake that failed (see unhealable).
+func retryable(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var refusal *client.Error
+	if client.IsNotReplayable(err) || (errors.As(err, &refusal) && refusal.Code == livewire.CodeInProgress) {
+		// net/http sent an attempt again by itself, under the attempt's Idempotency-Key, after
+		// its answer was lost on a reused connection: the server ran it and refuses to replay an
+		// answer that held a push token, or still runs it. The next attempt carries a key of its
+		// own and is answered by the request id, once the first committed (B131).
+		return true
+	}
+	if errors.As(err, &refusal) {
+		switch refusal.Status {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	return !unhealable(err) // a transport failure: the request may or may not have reached the server
+}
+
+// unhealable says whether a failure without an answer proves a setting wrong rather than a
+// server away: a name that does not resolve, or a TLS handshake that failed (a certificate the
+// CLI does not trust or that names another host, a server that speaks no TLS, an alert). A retry
+// would only hide a mistyped server URL for the request's whole bound.
+func unhealable(err error) bool {
+	var (
+		dnsError           *net.DNSError
+		certificateError   *tls.CertificateVerificationError
+		unknownAuthority   x509.UnknownAuthorityError
+		hostnameError      x509.HostnameError
+		invalidCertificate x509.CertificateInvalidError
+		recordHeaderError  tls.RecordHeaderError
+		alertError         tls.AlertError
+	)
+	// net/http turns a TLS record that is plain HTTP into an error of its own, by its text only.
+	return (errors.As(err, &dnsError) && dnsError.IsNotFound) ||
+		strings.Contains(err.Error(), "server gave HTTP response to HTTPS client") ||
+		errors.As(err, &certificateError) || errors.As(err, &unknownAuthority) ||
+		errors.As(err, &hostnameError) || errors.As(err, &invalidCertificate) ||
+		errors.As(err, &recordHeaderError) || errors.As(err, &alertError)
+}
+
+// waitFor waits wait, or until ctx ends.
+func waitFor(ctx context.Context, wait time.Duration) error {
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Run reads one run.

@@ -7,6 +7,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"github.com/govengers/builder/internal/authentication"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/leadership"
 )
 
 // SocketPath is the route of the live socket.
@@ -179,7 +181,9 @@ func servesUI(ui http.Handler, request *http.Request) bool {
 // available answers 503 while the server cannot serve, and fences every request but a socket's
 // upgrade, before authentication, which reads the record too; the error is recorded on the
 // request's wide event. A request for the UI's files passes: they are embedded, and a page that
-// loads during a pause shows the 503 of its first API request with a retry.
+// loads during a pause shows the 503 of its first API request with a retry. A fenced request that
+// ran into a pause and failed (a mutation whose commit's outcome is unknown pauses the server, and
+// one the pause cut) answers the same 503 instead of its server error (pauseWriter).
 func available(check func() error, fence func(ctx context.Context) (context.Context, context.CancelFunc), ui http.Handler) gin.HandlerFunc {
 	return func(ginContext *gin.Context) {
 		if servesUI(ui, ginContext.Request) {
@@ -192,6 +196,7 @@ func available(check func() error, fence func(ctx context.Context) (context.Cont
 				fenced, release := fence(ginContext.Request.Context())
 				defer release()
 				ginContext.Request = ginContext.Request.WithContext(fenced)
+				ginContext.Writer = &pauseWriter{ResponseWriter: ginContext.Writer, request: ginContext.Request}
 			}
 			ginContext.Next()
 			return
@@ -205,6 +210,60 @@ func available(check func() error, fence func(ctx context.Context) (context.Cont
 
 // retryAfterSeconds is what a 503 of a server that does not lead tells a client to wait.
 const retryAfterSeconds = "5"
+
+// pauseWriter answers a server error of a request that ran into a pause with the 503 and
+// Retry-After every request of a paused server gets, never as final (B81): a mutation whose
+// commit's outcome is unknown may have committed, and one the pause cut can be tried again; the
+// client retries and learns the outcome then (B131). Whether the request ran into a pause is its
+// own fence's word (the cause leadership.ErrNotLeading on its context), whenever it answers: a
+// handler that outlasts the pause and answers after the resume is still the pause's, and a 5xx of
+// a request the pause never touched stays as written, a panic's too. A 4xx, and an answer whose
+// header already went out (a stream that then fails), pass as written.
+type pauseWriter struct {
+	gin.ResponseWriter
+	request *http.Request
+	// replaced says the answer is the 503: the handler's own status and body are dropped.
+	replaced bool
+}
+
+func (w *pauseWriter) WriteHeader(status int) {
+	err := context.Cause(w.request.Context())
+	if status < http.StatusInternalServerError || w.replaced || w.Written() || !errors.Is(err, leadership.ErrNotLeading) {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.replaced = true
+	wideevent.FromContext(w.request.Context()).Err("server.unavailable", err).Int("server.replaced_status", status)
+	_, body := livewire.ResponseFor(err)
+	encoded, encodeErr := json.Marshal(body)
+	if encodeErr != nil {
+		encoded = []byte(`{"code":"internal"}`)
+	}
+	header := w.Header()
+	header.Del("Content-Length")
+	header.Set("Content-Type", "application/json; charset=utf-8")
+	header.Set("Retry-After", retryAfterSeconds)
+	w.ResponseWriter.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = w.ResponseWriter.Write(encoded)
+}
+
+// Unwrap is the writer it wraps: http.ResponseController reaches the connection through it (a
+// push's read deadlines, B81), as through gin's own.
+func (w *pauseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *pauseWriter) Write(data []byte) (int, error) {
+	if w.replaced {
+		return len(data), nil // the handler's body of the error it answered is dropped
+	}
+	return w.ResponseWriter.Write(data)
+}
+
+func (w *pauseWriter) WriteString(data string) (int, error) {
+	if w.replaced {
+		return len(data), nil
+	}
+	return w.ResponseWriter.WriteString(data)
+}
 
 // recovery answers a panic with the one error body and prints nothing, so no header or API key
 // reaches a log (LOG-009); the wide-event middleware inside it recorded the panic.
