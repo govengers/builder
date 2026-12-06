@@ -37,6 +37,28 @@ type ApiKey struct {
 	RevokedAt *time.Time
 }
 
+type Assignment struct {
+	ID           uuid.UUID
+	RunID        uuid.UUID
+	Kind         string
+	Unit         *string
+	Attempt      *int64
+	AgentID      uuid.UUID
+	AgentSession uuid.UUID
+	Fence        int64
+	State        string
+	AssignedAt   time.Time
+	EndedAt      *time.Time
+	Verdict      *string
+	ExitCode     *int32
+	Summary      string
+	ImageDigest  *string
+	LogBytes     *int64
+	DeliveredAt  *time.Time
+	ReportedAt   *time.Time
+	AgentStages  []byte
+}
+
 type Leadership struct {
 	Singleton      bool
 	InstallationID uuid.UUID

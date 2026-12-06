@@ -314,7 +314,7 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 		if guard != nil {
 			parameters.GuardMaintenance, parameters.ExpectedMaintenanceUntil = true, guard.until
 		}
-		written, err := queries.MoveRun(ctx, parameters)
+		written, err := writeMove(ctx, queries, next, *current, parameters)
 		if err != nil {
 			return err
 		}
@@ -356,13 +356,39 @@ func (r *RunRepository) MoveThrough(ctx context.Context, id uuid.UUID, operation
 	return moved, nil
 }
 
+// writeMove writes a decided move: its assignment first (B83), then the run with one guarded
+// statement (B62). It answers 0 when either guard lost to another move, nothing written.
+func writeMove(ctx context.Context, queries *sqlc.Queries, next, current model.Run, parameters sqlc.MoveRunParams) (int64, error) {
+	if err := oneAgent(next, current); err != nil {
+		return 0, err
+	}
+	kept, err := writeAssignment(ctx, queries, next.Assignment, current.Assignment)
+	if err != nil || !kept {
+		return 0, err
+	}
+	return queries.MoveRun(ctx, parameters)
+}
+
+// oneAgent refuses a move that would give a run's assignment another agent than the run's:
+// every assignment of a run goes to the one agent the run names, the first assignment's (B123).
+func oneAgent(next, current model.Run) error {
+	if next.Assignment == nil {
+		return nil
+	}
+	agent := next.Assignment.Agent
+	if next.AgentID == nil || *next.AgentID != agent || (current.AgentID != nil && *current.AgentID != agent) {
+		return fmt.Errorf("run %s's assignment names agent %s, not the run's: %w", next.ID, agent, model.ErrInvalid)
+	}
+	return nil
+}
+
 // moveWithin is one guarded move inside a transaction; losing its guard is model.ErrConflict.
 func moveWithin(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	current, next, err := decideMove(ctx, queries, id, move)
 	if err != nil {
 		return nil, err
 	}
-	written, err := queries.MoveRun(ctx, toMoveRunParameters(next, *current))
+	written, err := writeMove(ctx, queries, next, *current, toMoveRunParameters(next, *current))
 	if err != nil {
 		return nil, err
 	}
@@ -454,11 +480,16 @@ func (r *RunRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Run, err
 
 // ByIDAt reads one run as ByID does, and the database's clock at the read.
 func (r *RunRepository) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, time.Time, error) {
-	row, err := sqlc.New(r.transactions.database(ctx)).GetRunAt(ctx, id)
+	queries := sqlc.New(r.transactions.database(ctx))
+	row, err := queries.GetRunAt(ctx, id)
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, mapError(err))
 	}
-	return toRun(row.Run, row.Project, row.FilesPrunedAt), row.ReadAt, nil
+	run := toRun(row.Run, row.Project, row.FilesPrunedAt)
+	if err := withAssignments(ctx, queries, []*model.Run{run}); err != nil {
+		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, err)
+	}
+	return run, row.ReadAt, nil
 }
 
 // openRunsPage is how many open runs one query reads.
@@ -486,8 +517,15 @@ func (r *RunRepository) inStates(ctx context.Context, perPage time.Duration, sta
 		if err != nil {
 			return nil, fmt.Errorf("list the runs in %v: %w", states, mapError(err))
 		}
+		page := make([]*model.Run, 0, len(rows))
 		for _, row := range rows {
-			runs = append(runs, *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName))
+			page = append(page, withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName))
+		}
+		if err := withAssignments(ctx, queries, page); err != nil {
+			return nil, fmt.Errorf("list the runs in %v: %w", states, err)
+		}
+		for _, run := range page {
+			runs = append(runs, *run)
 		}
 		if len(rows) < openRunsPage {
 			return runs, nil
@@ -600,7 +638,8 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 	if err != nil {
 		return nil, err
 	}
-	return withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName), nil
+	run := withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName)
+	return run, withAssignments(ctx, queries, []*model.Run{run})
 }
 
 func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
@@ -618,7 +657,7 @@ func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
 		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported, AgentStages: agentStagesOf(stages.Agent),
 		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
-		AgentID: run.AgentID, AgentSession: run.AgentSession, AssignmentFence: run.AssignmentFence, ExpectedFence: current.AssignmentFence,
+		AgentID: run.AgentID,
 	}
 	if run.SavedSeconds != nil {
 		parameters.SavedSeconds = new(int32(*run.SavedSeconds)) //nolint:gosec // G115: a recipe's day fits 32 bits
@@ -714,7 +753,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	if row.ImageDigest != nil {
 		run.ImageDigest = *row.ImageDigest
 	}
-	run.AgentID, run.AgentSession, run.AssignmentFence = row.AgentID, row.AgentSession, row.AssignmentFence
+	run.AgentID = row.AgentID
 	if row.TreeHash != nil {
 		run.Tree = *row.TreeHash
 	}
@@ -841,17 +880,25 @@ func (r *RunRepository) RecordCancelledStages(ctx context.Context, id uuid.UUID,
 func (r *RunRepository) EndedOnAgentsSince(ctx context.Context, since time.Time, perPage int) ([]model.Run, error) {
 	var runs []model.Run
 	after, afterID := since, uuid.Nil
+	queries := sqlc.New(r.transactions.database(ctx))
 	for {
-		rows, err := sqlc.New(r.transactions.database(ctx)).ListAgentRunsEndedSince(ctx, sqlc.ListAgentRunsEndedSinceParams{
+		rows, err := queries.ListAgentRunsEndedSince(ctx, sqlc.ListAgentRunsEndedSinceParams{
 			Since: since, AfterEndedAt: after, AfterID: afterID, Maximum: int32(perPage), //nolint:gosec // G115: a page's size
 		})
 		if err != nil {
 			return nil, fmt.Errorf("list the agents' runs ended since %s: %w", since, mapError(err))
 		}
+		page := make([]*model.Run, 0, len(rows))
 		for _, row := range rows {
 			run := toRun(row.Run, row.Project, row.FilesPrunedAt)
-			runs = append(runs, *run)
+			page = append(page, run)
 			after, afterID = *cmp.Or(run.FinishedAt, run.CancelledAt), run.ID
+		}
+		if err := withAssignments(ctx, queries, page); err != nil {
+			return nil, fmt.Errorf("list the agents' runs ended since %s: %w", since, err)
+		}
+		for _, run := range page {
+			runs = append(runs, *run)
 		}
 		if len(rows) < perPage {
 			return runs, nil
@@ -859,15 +906,35 @@ func (r *RunRepository) EndedOnAgentsSince(ctx context.Context, since time.Time,
 	}
 }
 
+// AdoptRunningAssignments gives each running agent run without an assignment its one, from the
+// run's own columns, and answers how many: the runs a server of the release before 00041 took
+// after the migration, which a rollback and its roll forward leave (00042 runs once). Read
+// through the index of the running agent runs, so a start pays for its running runs only.
+func (r *RunRepository) AdoptRunningAssignments(ctx context.Context) (int64, error) {
+	adopted, err := sqlc.New(r.transactions.database(ctx)).AdoptRunningAssignments(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("adopt the running runs' assignments: %w", mapError(err))
+	}
+	return adopted, nil
+}
+
 // RunningOfAgent answers the running runs of an agent, oldest first, at most 1000 (B83, B86).
 func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
-	rows, err := sqlc.New(r.transactions.database(ctx)).ListRunningOfAgent(ctx, &agent)
+	queries := sqlc.New(r.transactions.database(ctx))
+	rows, err := queries.ListRunningOfAgent(ctx, &agent)
 	if err != nil {
 		return nil, fmt.Errorf("list the running runs of agent %s: %w", agent, mapError(err))
 	}
-	runs := make([]model.Run, 0, len(rows))
+	page := make([]*model.Run, 0, len(rows))
 	for _, row := range rows {
-		runs = append(runs, *toRun(row.Run, row.Project, row.FilesPrunedAt))
+		page = append(page, toRun(row.Run, row.Project, row.FilesPrunedAt))
+	}
+	if err := withAssignments(ctx, queries, page); err != nil {
+		return nil, fmt.Errorf("list the running runs of agent %s: %w", agent, err)
+	}
+	runs := make([]model.Run, 0, len(page))
+	for _, run := range page {
+		runs = append(runs, *run)
 	}
 	return runs, nil
 }
