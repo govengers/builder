@@ -153,6 +153,28 @@ func TestTheTreeTotalsChecksAreValidated(t *testing.T) {
 	}, validated)
 }
 
+func TestTheOriginSettingsChecksAreValidated(t *testing.T) {
+	t.Parallel()
+	pool := testdatabase.Pool(t, postgres)
+	rows, err := pool.Query(t.Context(), `SELECT conname, convalidated FROM pg_constraint
+		WHERE conrelid = 'projects'::regclass AND conname = ANY($1)`, []string{
+		"projects_default_branch_length", "projects_protected_branches_bound", "projects_warm_recipes_bound", "projects_origin_generations_nonnegative",
+	})
+	require.NoError(t, err)
+	validated := map[string]bool{}
+	for rows.Next() {
+		var name string
+		var valid bool
+		require.NoError(t, rows.Scan(&name, &valid))
+		validated[name] = valid
+	}
+	require.NoError(t, rows.Err())
+	require.Equal(t, map[string]bool{
+		"projects_default_branch_length": true, "projects_protected_branches_bound": true,
+		"projects_warm_recipes_bound": true, "projects_origin_generations_nonnegative": true,
+	}, validated, "00030 adds them NOT VALID, 00031 validates them")
+}
+
 // empty is a server whose test databases have no schema: the upgrade tests migrate them.
 var empty = postgres.WithTemplate(&postgrestest.Options{})
 
@@ -347,6 +369,8 @@ func TestAReadLeavesItsConnectionAsItFoundIt(t *testing.T) {
 	}()
 	require.Eventually(t, func() bool {
 		var running int
+		// No bound of its own: a query its context cuts closes the shared connection (pgx), and
+		// every later look would fail; the Eventually's 10 s bounds the wait.
 		err := observer.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE query = 'SELECT pg_sleep(30)' AND state = 'active'").Scan(&running)
 		return err == nil && running == 1
 	}, 10*time.Second, 10*time.Millisecond, "the statement runs")

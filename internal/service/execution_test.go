@@ -515,7 +515,7 @@ func TestAnExecutionEndsItsLogFollowersWithoutTheChangeFeed(t *testing.T) {
 		}
 		offset = size
 	}
-	ended, err := reader.Ended(t.Context())
+	ended, err := reader.Ended(ctx)
 	require.NoError(t, err)
 	require.Equal(t, model.VerdictGreen, ended.Verdict)
 }
