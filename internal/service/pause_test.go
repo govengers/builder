@@ -416,6 +416,10 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 
 	var mutex sync.Mutex
 	created, moves := false, 0
+	// waiters is what pg_locks showed of the held commit at the retry's move, before the lock went:
+	// a session still waiting for lock 4242 is the held commit's, which the drain must have ended.
+	waiters, looked := -1, error(nil)
+	var unlocked error
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, WrapDial: dropCancelRequests,
 		BeforeStatement: func(_ *pgx.Conn, statement string) {
@@ -430,9 +434,11 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 			moves++
 			if moves == 2 {
 				// The retry moves the run again, after the drain: whatever the first attempt's
-				// session would have done is settled, so the lock may go now.
-				_, err := test.Exec(context.WithoutCancel(t.Context()), "SELECT pg_advisory_unlock(4242)")
-				require.NoError(t, err)
+				// session would have done is settled, so the lock may go now. Asserted on the test's
+				// goroutine below, not here, on the server's.
+				ctx := context.WithoutCancel(t.Context())
+				looked = test.QueryRow(ctx, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 4242 AND NOT granted").Scan(&waiters)
+				_, unlocked = test.Exec(ctx, "SELECT pg_advisory_unlock(4242)")
 			}
 		},
 		// The bound ends the held commit's attempt; every other attempt (the retry's move and its
@@ -457,27 +463,14 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 	require.Equal(t, int32(1), command.executed.Load())
 	lost := application.Events.AwaitFields(t, map[string]string{"name": "leadership.lost", "leadership.cause": "unsettled"})
 	require.Contains(t, fmt.Sprint(lost["leadership"]), "deadline exceeded", "a timed-out commit is a loss: the server pauses")
-	// Any resume's drain, not the first: on a loaded host another write may overrun its bound and
-	// pause the server once more, and that resume's drain finds nothing of the held commit's.
-	for bound := time.Now().Add(testapplication.AwaitDeadline); !drainEndedASession(application); {
-		if time.Now().After(bound) {
-			t.Fatalf("no resume's drain ended the unsettled commit's session within %s; the resumes: %v",
-				testapplication.AwaitDeadline, application.Events.Matching("name", "leadership.resume"))
-		}
-		time.Sleep(10 * time.Millisecond) //nolint:forbidigo // a resume has no event the test could wait on for its drain's count
-	}
+	mutex.Lock()
+	defer mutex.Unlock()
+	require.NoError(t, looked)
+	require.NoError(t, unlocked)
+	require.Zero(t, waiters, "the drain ended the unsettled commit's session before the start was read back and made again; the resumes: %v",
+		application.Events.Matching("name", "leadership.resume"))
 	execute := application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String()})
 	require.Equal(t, 2, execute["run"].(map[string]any)["start_attempts"], "the move read back after the drain, then made again")
-}
-
-// drainEndedASession says whether a successful resume's drain ended at least one session.
-func drainEndedASession(application *testapplication.Application) bool {
-	for _, resumed := range application.Events.Matching("name", "leadership.resume") {
-		if ended, _ := resumed["leadership"].(map[string]any)["drain_ended"].(int); resumed["outcome"] == "success" && ended >= 1 {
-			return true
-		}
-	}
-	return false
 }
 
 // dropCancelRequests loses every cancel request on its way to the database.
