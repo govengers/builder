@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -61,6 +62,11 @@ type Push struct {
 	Deadline time.Time
 	// Began is when the push was authenticated; it may take PushDuration from then.
 	Began time.Time
+	// InterruptInput, when set, ends a read of the push's body that waits for a client that went
+	// silent (the HTTP server's read deadline set to now): receive-pack's end does not end it, and
+	// os/exec waits for the read that copies the body into git, so without it the receive would
+	// outlive its context until the client sent more or the connection's own deadline.
+	InterruptInput func()
 	// release ends the push's registration against the run's deadline (Authenticate, Done).
 	release func()
 	// stages are what its receive measured (B8), queued with its run whenever its intake is taken.
@@ -348,7 +354,7 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		}
 	}
 	counted := &packMeter{reader: input}
-	receiveError := s.remote.Receive(held, push.Project, push.Run, counted, output)
+	receiveError := s.receive(held, push, counted, output)
 	release()
 	if receiveError == nil && counted.count <= int64(len(flushPacket)) {
 		// git's probe of a large push: a flush and nothing else, no command to take.
@@ -372,6 +378,44 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	// receive-pack has ended, so the client hears nothing until the request ends, and the whole
 	// silent tail stays within one recovery window (docs/cli.md: the CLI's stall bound is above it).
 	return s.answer(recovering, push, queued, err, receiveError)
+}
+
+// receive runs receive-pack on the push's body through a pipe the intake owns: os/exec then never
+// waits for a read of the body, which a silent client holds. The read that copies the body into
+// the pipe is interrupted (Push.InterruptInput) when the receive's context ends and when
+// receive-pack ended without reading the body to its end (it exited by itself, or was ended);
+// the receive returns once that copy has stopped, so nothing reads the body after it.
+func (s *IntakeService) receive(ctx context.Context, push Push, input io.Reader, output io.Writer) error {
+	interrupt := push.InterruptInput
+	if interrupt == nil {
+		interrupt = func() {}
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("a pipe for receive-pack: %w", err)
+	}
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		_, _ = io.Copy(writer, input) // its end is receive-pack's: an error ends the copy, the pack's checks say the rest
+		_ = writer.Close()
+	}()
+	// On every way out, a panic too: no copy reads the body after the receive. A context's end
+	// ends receive-pack (git is interrupted), so this covers it as well. A copy still running
+	// when receive-pack is gone is ended: a write by the reader's close (EPIPE), a read of a
+	// silent client by the interrupt. On a good push receive-pack may exit just before the copy
+	// read the body's very end (a chunk's terminator); the interrupt then ends that read too, and
+	// the event says git.input_interrupted for a push that succeeded, which is rare and harmless.
+	defer func() {
+		_ = reader.Close()
+		select {
+		case <-copied:
+		default:
+			interrupt()
+			<-copied
+		}
+	}()
+	return s.remote.Receive(ctx, push.Project, push.Run, reader, output)
 }
 
 // HeaderReader is a push's body with a header of its own, a gzip stream's: Receive reads it once
@@ -663,7 +707,7 @@ func (o IntakeOutcome) Decided() bool { return o.Run != nil }
 func (o IntakeOutcome) Queued() bool { return o.Run != nil && o.Run.State == model.RunStateQueued }
 
 // Ended says whether the intake ended the run (B92): nothing is left to try again (B66).
-func (o IntakeOutcome) Ended() bool { return o.Run != nil && o.Run.State != model.RunStateQueued }
+func (o IntakeOutcome) Ended() bool { return o.Run != nil && o.Run.State.Ended() }
 
 // Reconcile takes a waiting run's intake (B66, B92) and answers what it decided: the run queued,
 // or ended (a count that ran out of time, a tree over the bounds, a commit the repository lacks),
@@ -918,7 +962,8 @@ func (s *IntakeService) abandon(ctx context.Context, push Push, commit string, c
 	dropping, cancel := context.WithTimeout(lasting, recordAttemptTimeout)
 	defer cancel()
 	if discardError := s.remote.Discard(dropping, push.Project, push.Run); discardError != nil {
-		we.Err("run.discard_error", discardError).Bool("degraded", true)
+		// The run's id in the error: the start's reconciliation shares one event among its runs.
+		we.Err("run.discard_error", fmt.Errorf("run %s: %w", push.Run, discardError)).Bool("degraded", true)
 	}
 	return refused, err
 }

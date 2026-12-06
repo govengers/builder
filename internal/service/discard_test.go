@@ -137,7 +137,7 @@ func TestAStartsReconciliationCountsAnEndedRunAsEnded(t *testing.T) {
 	reconciled := restarted.Events.AwaitFields(t, map[string]string{"name": "startup.reconcile"})
 	require.Equal(t, "success", reconciled["outcome"], "the start did not fail: %v", reconciled)
 	dropped, _ := reconciled["run"].(map[string]any)
-	require.Contains(t, dropped["discard_error"], "a lasting trouble", "degraded by the drop alone: %v", reconciled)
+	require.Contains(t, dropped["discard_error"], "run "+requested.ID.String()+": git update-ref: a lasting trouble", "degraded by the drop alone, naming its run: %v", reconciled)
 	require.Equal(t, 1, reconciled["reconcile"].(map[string]any)["waiting_ended"])
 	require.Equal(t, 0, reconciled["reconcile"].(map[string]any)["waiting_queued"])
 	ended, err := restarted.Runs.ByID(t.Context(), requested.ID)

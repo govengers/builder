@@ -91,7 +91,7 @@ func (f *factFixture) write(t *testing.T) {
 	go func() { ended <- f.facts.Run(ctx) }()
 	t.Cleanup(func() {
 		cancel()
-		require.NoError(t, <-ended)
+		require.NoError(t, testapplication.Receive(t, ended, testapplication.AwaitDeadline, "ended"))
 	})
 }
 
@@ -240,7 +240,7 @@ func TestAMaintenanceMovesADaysRowsWhileFactsArrive(t *testing.T) {
 	}()
 	fixture.maintain(t)
 	close(stop)
-	total := <-inserted
+	total := testapplication.Receive(t, inserted, testapplication.AwaitDeadline, "inserted")
 	require.Equal(t, total, fixture.factCount(t), "every fact written while the day's partition was attached is kept")
 	var inDefault int
 	require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT count(*) FROM run_facts_default").Scan(&inDefault))
