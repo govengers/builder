@@ -316,6 +316,9 @@ type ProjectChange struct {
 	// Credential sets the origin's credential, which the service seals; ClearCredential removes it.
 	Credential      *OriginCredential
 	ClearCredential bool
+	// ClearWebhookSecret removes the webhook secret and the former one, so an installation can
+	// leave SEAL_KEYS once no project holds a sealed value (B110).
+	ClearWebhookSecret bool
 }
 
 func credentialPart(value string) bool {
@@ -369,6 +372,8 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	}
 	if c.ClearOriginURL {
 		changed.OriginURL, changed.OriginSettings = nil, OriginSettings{}
+	}
+	if c.ClearOriginURL || c.ClearWebhookSecret {
 		changed.Secrets = changed.Secrets.WithoutWebhookSecrets() // a later origin gets a secret of its own
 	}
 	if c.ClearCredential || c.ClearOriginURL {

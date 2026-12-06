@@ -49,4 +49,11 @@ func TestAStartWithoutTheKeysOfTheStoredSecretsIsRefused(t *testing.T) {
 	read, err := restarted.client(t, adminKey).GetProjectsItem(t.Context(), apiclient.ProjectsItemParameters{Name: "private"})
 	require.NoError(t, err)
 	require.True(t, read.OriginCredential.Set, "a ring that keeps the former key starts, and the credential stays set")
+
+	_, err = restarted.client(t, adminKey).UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "private"}, api.UpdateProjectRequest{
+		ClearOriginCredential: true, ClearOriginWebhookSecret: true,
+	}, nil)
+	require.NoError(t, err)
+	restarted.stop(t)
+	startWith(t, launch{database: database, data: data, until: "startup.lead", environment: []string{"SEAL_KEYS="}}) // no project holds a sealed value: the keys may go
 }

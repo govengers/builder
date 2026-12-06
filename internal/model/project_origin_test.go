@@ -181,3 +181,23 @@ func TestAnEmptyDefaultBranchClearsItUnlessTheOriginIsHTTPS(t *testing.T) {
 	require.ErrorAs(t, err, &validation)
 	require.Contains(t, validation.Fields, "defaultBranch")
 }
+
+func TestClearingTheWebhookSecretKeepsTheOriginAndItsCredential(t *testing.T) {
+	rotated, until := time.Now(), time.Now().Add(time.Hour)
+	project := model.Project{
+		Image: "x", OriginURL: new("https://example.com/a.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+		Secrets: model.OriginSecrets{
+			Credential: new("v1.k.credential"), WebhookSecret: new("v1.k.webhook"), WebhookSecretRotatedAt: &rotated,
+			FormerWebhookSecret: new("v1.k.former"), FormerWebhookSecretUntil: &until,
+		},
+	}
+
+	changed, err := model.ProjectChange{ClearWebhookSecret: true}.Apply(project)
+
+	require.NoError(t, err)
+	require.Equal(t, project.OriginURL, changed.OriginURL)
+	require.Equal(t, project.Secrets.Credential, changed.Secrets.Credential)
+	require.Nil(t, changed.Secrets.WebhookSecret)
+	require.Nil(t, changed.Secrets.FormerWebhookSecret)
+	require.Nil(t, changed.Secrets.FormerWebhookSecretUntil)
+}

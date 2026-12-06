@@ -287,6 +287,7 @@ export interface UpdateProjectRequest {
   warmRecipes?: string[] | null
   originCredential?: OriginCredential
   clearOriginCredential?: boolean
+  clearOriginWebhookSecret?: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.Verdict */

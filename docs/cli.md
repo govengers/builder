@@ -280,5 +280,7 @@ command per read and mutation (`builder api runs list --sort -createdAt`, `build
 4 on every failure, so its exit never reads as a verdict; the message on standard error names the
 generated command's own code (1 the server failed or could not be reached, 2 usage, 3 the server
 refused with 4xx).
+A body with a secret, such as `update-project`'s `originCredential`, goes on standard input rather than as
+`--body`, which keeps it out of the process list.
 It reads `BUILDER_BASE_URL` (the base URL with `/api/v1`), which defaults to `BUILDER_URL` plus
 `/api/v1`, and `BUILDER_API_KEY`; the configuration files do not apply to it.

@@ -118,6 +118,13 @@ func TestTheOriginSecretsNeverLeaveTheServer(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.NotContains(t, next, secret.Secret, "a second rotation answers a new secret, never the former one")
 
+	status, unhooked := rawAPI(t, application, http.MethodPatch, "/projects/private", map[string]any{"clearOriginWebhookSecret": true})
+	require.Equal(t, http.StatusOK, status, unhooked)
+	var webhookSecrets int
+	require.NoError(t, application.Pool.QueryRow(t.Context(),
+		"SELECT count(*) FROM projects WHERE origin_webhook_secret IS NOT NULL OR origin_webhook_secret_former IS NOT NULL").Scan(&webhookSecrets))
+	require.Zero(t, webhookSecrets, "clearOriginWebhookSecret removes the secret and the former one")
+
 	status, cleared := rawAPI(t, application, http.MethodPatch, "/projects/private", map[string]any{"clearOriginCredential": true})
 	require.Equal(t, http.StatusOK, status, cleared)
 	state := credentialState(t, cleared)
