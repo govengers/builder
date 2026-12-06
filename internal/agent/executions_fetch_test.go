@@ -25,6 +25,10 @@ type objectsFailing struct {
 	failures []error
 	fetches  []string
 	unpinned []string
+	// unpinFailures fail the first unpins, each after its gate (nil: at once) opens; attempts
+	// counts every unpin begun
+	unpinFailures []chan struct{}
+	attempts      int
 }
 
 func (o *objectsFailing) Fetch(_ context.Context, _ uuid.UUID, pin string, commits ...string) (string, error) {
@@ -43,9 +47,26 @@ func (*objectsFailing) UnpinAllBut(context.Context, func(string) bool) error { r
 
 func (o *objectsFailing) Unpin(_ context.Context, _ uuid.UUID, pin string) error {
 	o.mutex.Lock()
+	o.attempts++
+	if len(o.unpinFailures) > 0 {
+		gate := o.unpinFailures[0]
+		o.unpinFailures = o.unpinFailures[1:]
+		o.mutex.Unlock()
+		if gate != nil {
+			<-gate
+		}
+		return errors.New("the unpin's bound ended behind a fetch")
+	}
 	defer o.mutex.Unlock()
 	o.unpinned = append(o.unpinned, pin)
 	return nil
+}
+
+// begun answers how many unpins began.
+func (o *objectsFailing) begun() int {
+	o.mutex.Lock()
+	defer o.mutex.Unlock()
+	return o.attempts
 }
 
 // unpins answers the pins removed so far.
@@ -138,6 +159,58 @@ func TestARunsPinIsUnpinnedOnce(t *testing.T) {
 
 	require.Eventually(t, func() bool { return slices.Contains(objects.unpins(), failed.String()) }, 5*time.Second, 10*time.Millisecond)
 	require.Equal(t, []string{checkedOut.String(), failed.String()}, objects.unpins(), "the checked-out run's release queued nothing")
+}
+
+// A checkout's unpin that failed leaves the pin to the run's release, which removes it: whether the
+// release comes after the failure or while that unpin still runs (B92).
+func TestAFailedCheckoutUnpinIsRemovedAtTheRelease(t *testing.T) {
+	t.Parallel()
+	for name, gated := range map[string]bool{"released after the failure": false, "released while it runs": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var gate chan struct{}
+			if gated {
+				gate = make(chan struct{})
+			}
+			objects := &objectsFailing{unpinFailures: []chan struct{}{gate}}
+			unpins := agent.NewUnpinner(objects, nil)
+			running(t, unpins.Run)
+			run, project := uuid.New(), uuid.New()
+			checkout := agent.UnpinningCheckout(unpins, func(context.Context, execute.Assignment, string) error { return nil })
+			require.NoError(t, checkout(t.Context(), execute.Assignment{Run: run, Project: project}, t.TempDir()))
+			require.Eventually(t, func() bool { return objects.begun() == 1 }, 5*time.Second, 10*time.Millisecond)
+			if !gated {
+				time.Sleep(50 * time.Millisecond) //nolint:forbidigo // the failure is recorded before the release
+			}
+
+			unpins.QueueReleased(project, run.String())
+			if gated {
+				close(gate)
+			}
+
+			require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{run.String()}) }, 5*time.Second, 10*time.Millisecond,
+				"the release removed what the checkout's unpin could not")
+		})
+	}
+}
+
+// One run, two pairs: the first checked out and released, the second (a higher fence) released
+// after a failed checkout. The first release dropped its mark, so the second unpins (B92).
+func TestASecondPairOfARunIsUnpinnedAtItsRelease(t *testing.T) {
+	t.Parallel()
+	objects := &objectsFailing{}
+	unpins := agent.NewUnpinner(objects, nil)
+	running(t, unpins.Run)
+	run, project := uuid.New(), uuid.New()
+	checkout := agent.UnpinningCheckout(unpins, func(context.Context, execute.Assignment, string) error { return nil })
+	require.NoError(t, checkout(t.Context(), execute.Assignment{Run: run, Project: project}, t.TempDir()))
+	require.Eventually(t, func() bool { return len(objects.unpins()) == 1 }, 5*time.Second, 10*time.Millisecond)
+	unpins.QueueReleased(project, run.String()) // the first pair's release
+
+	unpins.QueueReleased(project, run.String()) // the second pair's, its checkout failed
+
+	require.Eventually(t, func() bool { return len(objects.unpins()) == 2 }, 5*time.Second, 10*time.Millisecond,
+		"the second pair's pin was removed at its release")
 }
 
 // A fetch cut by a collection's window names the maintenance and never the host's paths (B117).
