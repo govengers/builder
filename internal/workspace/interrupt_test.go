@@ -176,11 +176,12 @@ func TestAPanicInAnApplyLeavesNoGitRunning(t *testing.T) {
 			require.NoError(t, err)
 			workspace.PanicBeforeWriting(workspaces, path)
 
+			var applied error
 			panicked := recovered(func() {
-				_, _ = workspaces.Apply(t.Context(), workspace.Application{Source: source.gitDirectory(), Directory: directory, Base: source.treeOf(base), Tree: source.treeOf(commit), Commit: commit})
+				_, applied = workspaces.Apply(t.Context(), workspace.Application{Source: source.gitDirectory(), Directory: directory, Base: source.treeOf(base), Tree: source.treeOf(commit), Commit: commit})
 			})
 
-			require.NotNil(t, panicked, "the panic goes on to the caller")
+			require.NotNil(t, panicked, "the panic goes on to the caller; the apply returned instead: %v", applied)
 			require.Zero(t, counting.running.Load(), "no git process is running when the caller recovers")
 			require.Zero(t, counting.openPipes(), "no pipe of a git process is left open")
 		})

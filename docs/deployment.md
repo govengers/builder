@@ -30,6 +30,7 @@ health check of the compose deployment.
 | `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
 | `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |
+| `SANDBOX_TMPFS_MEBIBYTES` | `4096` | A tmpfs at `/tmp` in every sandbox (design B70, B90), so a job's temporary files (`go test`'s binaries, `t.TempDir`) stay off the host's disk; 0 for none, at most half of `SANDBOX_MEMORY_MEBIBYTES`, else the start fails. Its pages are charged to the sandbox's memory: what a job keeps in `/tmp` its processes no longer have, and a job over `SANDBOX_MEMORY_MEBIBYTES` in all is killed for memory and errored, so a job green before can end errored; raise the memory with the tmpfs. A job that fills the tmpfs fails on its own (no space left on device), red. |
 | `PACK_MAXIMUM_MEBIBYTES` | `500` | Largest pack one push may send (`receive.maxInputSize`, design B65). |
 | `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is counted once at intake and `errored` before it is offered or becomes a base (B92): a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
@@ -305,7 +306,16 @@ builds it on any other host too, under emulation.
 It holds user `builder` (uid 1000, home `/home/builder`), git 2.50 or later with SHA1_DC (from trixie-backports,
 as the origin mirror's tests need; the build fails on an older one or one without SHA1_DC), Go (the toolchain of
 `go.mod`, with gcc for `-race`, `GOTOOLCHAIN=local`), just, Bun, golangci-lint, and PostgreSQL 18 for govengers/postgrestest,
-unpacked in `~/.embedded-postgres-go`, so a test run neither downloads nor unpacks it. Everything a recipe
+unpacked in `~/.embedded-postgres-go`, so a test run neither downloads nor unpacks it. The launcher's server
+directory for `/workspace` is a link to `/tmp/postgrestest-run`, so the test database lives on the sandbox's
+tmpfs (`SANDBOX_TMPFS_MEBIBYTES`, B70, B90), never on the host's disk. Without that tmpfs (0) the link only moves
+the database to the container's own `/tmp`, on disk again: the link does nothing alone. The recipes' launcher
+(`hack/postgrestest.sh`) creates the target and says when the database goes to disk after all; the image's build
+fails when a postgrestest version no longer follows the link. The tmpfs is charged to the sandbox's memory cgroup,
+beside the processes `-race` and PostgreSQL run: during this repository's `just test -count=1` /tmp peaked at
+1.3 GiB together (the database 734 MiB, Go's build and test directories 881 MiB, not at the same moment), about a
+third of the default 4 GiB tmpfs, which is half of the default 8 GiB `SANDBOX_MEMORY_MEBIBYTES`.
+Everything a recipe
 fetches at run time (Go modules, the `go tool` programs of `go.mod`, `bunx` packages, the vulnerability
 database) goes into the caches the server mounts (B70), or over the network.
 

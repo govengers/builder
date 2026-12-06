@@ -72,6 +72,13 @@ ENV HOME=/home/builder \
 
 # PostgreSQL 18 for govengers/postgrestest, baked into the home directory where the launcher looks
 # (~/.embedded-postgres-go): a run neither downloads nor unpacks it. The Go caches of this step are dropped.
+# The launcher's server directory is a link into /tmp, the sandbox's tmpfs (B70, B90): the test database's
+# writes stay off the host's disk, while the binaries stay baked. It couples to two internals of postgrestest
+# at POSTGRESTEST_VERSION: a launcher's server directory is run-<the first 16 hex digits of the sha256 of its
+# working directory>, and claimStable follows a link to an existing directory. The recipes' launcher,
+# hack/postgrestest.sh, creates the target, since /tmp is empty at every start, and says so when the database
+# goes to disk instead (another working directory, a target it cannot make). The build below runs the launcher from /workspace and fails when its data directory is not below the
+# link. A postgrestest that takes its state directory from the environment would replace the link.
 ARG POSTGRESTEST_VERSION=v0.1.0
 # The archive comes verified against hack/postgres.lock; the launcher then only unpacks it, and the check
 # fails the build when the launcher wanted another version than the lock pins.
@@ -81,6 +88,14 @@ RUN --mount=type=bind,from=postgres-cache,target=/tmp/postgres-cache \
     && /tmp/bake/fetch-postgres.sh \
     && go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" true \
     && /tmp/bake/fetch-postgres.sh check \
-    && rm -rf /tmp/bake "${HOME}"/.embedded-postgres-go/postgrestest/run-*
+    && rm -rf "${HOME}"/.embedded-postgres-go/postgrestest/run-* \
+    && run="${HOME}/.embedded-postgres-go/postgrestest/run-$(printf %s /workspace | sha256sum | cut -c1-16)" \
+    && ln -s /tmp/postgrestest-run "$run" \
+    && mkdir /tmp/postgrestest-run \
+    && (cd /workspace && go run "github.com/govengers/postgrestest/cmd/postgrestest@${POSTGRESTEST_VERSION}" \
+        sh -c 'test -d /tmp/postgrestest-run/data || { echo "postgrestest ${0}: its server is not below the link $1: update the link for this version" >&2; exit 3; }' \
+        "${POSTGRESTEST_VERSION}" "$run" \
+        || { echo "the postgrestest ${POSTGRESTEST_VERSION} launcher failed from /workspace (its output above)" >&2; exit 1; }) \
+    && rm -rf /tmp/bake /tmp/postgrestest-run
 
 WORKDIR /workspace

@@ -164,6 +164,27 @@ func TestTheEngineAPIRefusesAnEngineItCannotPin(t *testing.T) { //nolint:paralle
 	require.Equal(t, "/run/builder-test.sock", socket)
 }
 
+// SANDBOX_TMPFS_MEBIBYTES is refused at the start when the tmpfs is more than half of the sandbox's
+// memory, whose limit its pages count against (B70): the default 4096 of 8192 is the edge; 0 is no
+// tmpfs.
+func TestASandboxTmpfsMustFitTheSandboxsMemory(t *testing.T) {
+	t.Parallel()
+	valid := executionConfiguration{
+		executionMode: executionServer, dataDirectory: "/data", dockerProgram: "docker", runsAtOnce: 1, sandboxCPUs: 1,
+		sandboxMemoryMebibytes: 8192, sandboxProcesses: 1, sandboxTmpfsMebibytes: 4096, packMaximumMebibytes: 1,
+		workspaceMaximumMebibytes: 1, workspaceMaximumFiles: 1, waitingDeadlineSeconds: 1, answerMaximumAgeHours: 1,
+	}
+	require.NoError(t, valid.validate())
+	none := valid
+	none.sandboxTmpfsMebibytes = 0
+	require.NoError(t, none.validate(), "0 is no tmpfs")
+	for _, size := range []int{4097, 8192, -1} {
+		broken := valid
+		broken.sandboxTmpfsMebibytes = size
+		require.ErrorContains(t, broken.validate(), fmt.Sprintf("SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES 8192", size), "in the operator's MiB")
+	}
+}
+
 // A release of the data directory's lock that failed at the server's end is told, degraded, with
 // what comes of the lock instead (LOG-002).
 func TestAFailedReleaseOfTheDataLockIsTold(t *testing.T) {

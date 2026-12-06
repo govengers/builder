@@ -28,6 +28,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/relay"
 	"github.com/govengers/builder/internal/agent/socket"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/probe"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/workspace"
@@ -71,6 +72,7 @@ type agentSettings struct {
 	sandboxCPUs            int
 	sandboxMemoryMebibytes int
 	sandboxProcesses       int
+	sandboxTmpfsMebibytes  int
 	agentImage             string
 	cgroupRoot             string
 }
@@ -93,14 +95,19 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.sandboxProcesses),
-		config.String("CGROUP_ROOT").Default("/sys/fs/cgroup").Into(&values.cgroupRoot), // the host's, read-only (B88)
-		config.String("AGENT_IMAGE").NotEmpty().Into(&values.agentImage),                // the agent's own image, B88's cgroup probe
+		config.Int("SANDBOX_TMPFS_MEBIBYTES").Default(model.DefaultSandboxTmpfsMebibytes).Into(&values.sandboxTmpfsMebibytes), // B90: /tmp in memory, 0 for none
+		config.String("CGROUP_ROOT").Default("/sys/fs/cgroup").Into(&values.cgroupRoot),                                       // the host's, read-only (B88)
+		config.String("AGENT_IMAGE").NotEmpty().Into(&values.agentImage),                                                      // the agent's own image, B88's cgroup probe
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
 	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 {
 		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES and SANDBOX_PROCESSES must be at least 1")
+	}
+	if err := model.CheckSandboxTmpfs(int64(values.sandboxTmpfsMebibytes)*mebibyte, int64(values.sandboxMemoryMebibytes)*mebibyte); err != nil {
+		return nil, fmt.Errorf("the agent's settings: SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w",
+			values.sandboxTmpfsMebibytes, values.sandboxMemoryMebibytes, err)
 	}
 	return &values, nil
 }
@@ -191,7 +198,8 @@ func executionsOf(
 			return nil, err
 		}
 		return agent.ExecutionsOf(agent.ExecutionsOptions{
-			Executor: executor, Runtime: runtime, Objects: observed.objects, Unpins: unpins, Limits: limits, ProbeImage: values.agentImage,
+			Executor: executor, Runtime: runtime, Objects: observed.objects, Unpins: unpins, Limits: limits,
+			TmpfsBytes: int64(values.sandboxTmpfsMebibytes) * mebibyte, ProbeImage: values.agentImage,
 		}), nil
 	}
 }
