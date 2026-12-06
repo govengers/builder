@@ -1,10 +1,13 @@
 package repository_test
 
 import (
+	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/livewire"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -86,4 +89,41 @@ func TestTheOriginSettingsAndGenerationsAreStored(t *testing.T) {
 	require.NoError(t, pool.QueryRow(t.Context(),
 		"SELECT parameters->'changes' FROM livewire_audit WHERE mutation = 'projectChanged' ORDER BY id LIMIT 1").Scan(&changes))
 	require.JSONEq(t, `[{"field": "protectedBranches", "before": ["release/*"], "after": ["main", "release/*"]}]`, changes)
+}
+
+func TestALaterStatementOfTheBatchDoesNotWaitUnderTheRowsBound(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	for _, name := range []string{"mirrored", "other"} {
+		_, err := repositories.Projects.Create(ctx, model.NewProject{Name: name, Image: "sandbox:1", Recipes: []model.Recipe{checkRecipe()}})
+		require.NoError(t, err)
+	}
+	batch, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = batch.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = batch.Exec(t.Context(), "SET LOCAL lock_timeout = '2500ms'") // the batch's own setting
+	require.NoError(t, err)
+
+	_, err = repositories.Projects.UpdateWaitingAtMost(livewire.WithTransaction(ctx, batch), "mirrored", 100*time.Millisecond,
+		func(current model.Project) (model.Project, error) {
+			current.Image = "sandbox:2"
+			return current, nil
+		})
+	require.NoError(t, err)
+
+	var setting string
+	require.NoError(t, batch.QueryRow(t.Context(), "SELECT current_setting('lock_timeout')").Scan(&setting))
+	require.Equal(t, "2500ms", setting, "the row's bound ended with the row's statement")
+	holder, err := pool.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = holder.Exec(t.Context(), "SELECT 1 FROM projects WHERE name = 'other' FOR UPDATE")
+	require.NoError(t, err)
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		_ = holder.Rollback(context.WithoutCancel(t.Context()))
+	}()
+	_, err = batch.Exec(t.Context(), "SELECT 1 FROM projects WHERE name = 'other' FOR UPDATE")
+	require.NoError(t, err, "a later statement of the batch waits past the row's 100 ms")
+	require.NoError(t, batch.Commit(t.Context()))
 }
