@@ -288,7 +288,7 @@ func (s *FactService) Housekeep(ctx context.Context) error {
 // Maintain creates the fact partitions of the next days and drops those past the retention, a
 // few days a run at most; false when another maintenance was running and this one did nothing.
 func (s *FactService) Maintain(ctx context.Context) (bool, error) {
-	return s.facts.Maintain(ctx, repository.MaintenancePolicy{
+	return s.facts.Maintain(ctx, repository.RunFacts, repository.MaintenancePolicy{
 		DaysAhead: factDaysAhead, FirstDay: s.retained(s.now()).FirstPartition, MaximumDrops: factMaximumDrops, BatchSize: s.maintenanceBatch,
 	})
 }

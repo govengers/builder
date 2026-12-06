@@ -233,7 +233,7 @@ func TestAStagedDaysAttachComputesItAgain(t *testing.T) {
 	utcDay := time.Now().UTC().AddDate(0, 0, -2).Truncate(24 * time.Hour)
 	fixture.record(t, "check", utcDay.Add(12*time.Hour), model.VerdictGreen) // its partition is not there yet: the default one holds it
 	// the maintenance has staged the day and drained its rows out of the default partition, not attached it yet
-	_, err := fixture.pool.Exec(t.Context(), "SELECT builder_run_facts_stage_day($1::date), builder_run_facts_drain_day($1::date, 100)", utcDay)
+	_, err := fixture.pool.Exec(t.Context(), "SELECT builder_facts_stage_day('run_facts', $1::date), builder_facts_drain_day('run_facts', $1::date, 100)", utcDay)
 	require.NoError(t, err)
 	fixture.facts.RollUp(t.Context())
 	day := time.Date(utcDay.Year(), utcDay.Month(), utcDay.Day(), 0, 0, 0, 0, berlin)
