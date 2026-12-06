@@ -305,7 +305,11 @@ builds it on any other host too, under emulation.
 It holds user `builder` (uid 1000, home `/home/builder`), git 2.50 or later with SHA1_DC (from trixie-backports,
 as the origin mirror's tests need; the build fails on an older one or one without SHA1_DC), Go (the toolchain of
 `go.mod`, with gcc for `-race`, `GOTOOLCHAIN=local`), just, Bun, golangci-lint, and PostgreSQL 18 for govengers/postgrestest,
-unpacked in `~/.embedded-postgres-go`, so a test run neither downloads nor unpacks it. Everything a recipe
+unpacked in `~/.embedded-postgres-go`, so a test run neither downloads nor unpacks it. The launcher's server
+directory for `/workspace` is a link to `/tmp/postgrestest-run`, so the test database lives on the sandbox's
+tmpfs (B70, B90; about 700 MiB at its peak during this repository's `just test`), never on the host's disk; the
+recipes create the target, and the image's build fails when a postgrestest version no longer follows the link.
+Everything a recipe
 fetches at run time (Go modules, the `go tool` programs of `go.mod`, `bunx` packages, the vulnerability
 database) goes into the caches the server mounts (B70), or over the network.
 

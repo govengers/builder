@@ -78,10 +78,16 @@ db-lint:
     go tool sqlc generate
     go build ./...
 
+# The directory the sandbox image links the launcher's server directory to, on the sandbox's tmpfs (B70, B90;
+# docker/sandbox.Dockerfile): /tmp is empty at every start, and without it the launcher falls back to a server
+# directory on disk. Elsewhere it is an empty directory nobody reads.
+_postgrestest-run:
+    mkdir -p /tmp/postgrestest-run
+
 # Migrations, then sqlc vet against the migrated schema (DAT-016). The launcher starts a throwaway PostgreSQL for
 # this recipe alone (unset POSTGRESTEST_URL: a long-lived test server must not get the schema), so the migrations
 # go into its maintenance database
-db-check: db-lint
+db-check: db-lint _postgrestest-run
     env -u POSTGRESTEST_URL {{postgrestest}} bash -c 'DATABASE_URL="$POSTGRESTEST_URL" go run ./cmd/migrate && SQLC_DATABASE_URL="$POSTGRESTEST_URL" go tool sqlc vet'
 
 # Fail on a breaking change of the OpenAPI document since the branch left base, a git ref (default: the pull
@@ -107,7 +113,7 @@ openapi-check base="":
 
 # Unit tests of changed and affected packages on one PostgreSQL; the Go test cache replays the rest (TST-014, TST-016).
 # Fails below the coverage threshold (TST-010); reports the slowest tests and those over the budget (TST-017)
-test *flags:
+test *flags: _postgrestest-run
     mkdir -p sandbox
     {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/unit.json -- -race -coverprofile=sandbox/unit.raw.cover {{flags}} ./...
     grep -v -E '{{coverage_excluded}}' sandbox/unit.raw.cover > sandbox/unit.cover
@@ -164,7 +170,7 @@ e2e-build:
 test-e2e-all *flags: e2e-build (_e2e-suite flags)
 
 # The end-to-end suite against the server e2e-build built: test-e2e-all and test-e2e build once, then run it
-_e2e-suite flags="":
+_e2e-suite flags="": _postgrestest-run
     rm -rf sandbox/coverage && mkdir -p sandbox/coverage
     E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker E2E_CLI={{justfile_directory()}}/sandbox/e2e-build/builder GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/e2e.json -- -tags e2e -trimpath -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
     go tool covdata percent -i=sandbox/coverage
