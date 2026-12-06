@@ -244,6 +244,8 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("ORIGIN_PACK_MAXIMUM_MEBIBYTES").Default(1024).Into(&values.origin.packMaximumMebibytes),
 		config.Int("ORIGIN_MAXIMUM_BRANCHES").Default(10000).Into(&values.origin.maximumBranches),
 		config.Int("ORIGIN_FETCHES_AT_ONCE").Default(2).Into(&values.origin.fetchesAtOnce),
+		config.Int("TRUST_MAXIMUM_COMMITS_PER_BRANCH").Default(50000).Into(&values.origin.trustPerBranch),
+		config.Int("TRUST_MAXIMUM_COMMITS").Default(200000).Into(&values.origin.trustPerProject),
 		config.Int("ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES").Default(8192).Into(&values.origin.repositoryMaximumMebibytes),
 	}, options)
 	if err != nil {
@@ -387,6 +389,7 @@ type application struct {
 	figures      *service.FiguresService
 	facts        *service.FactService
 	origins      *service.OriginService
+	trust        *service.TrustService
 	agents       *service.AgentHub
 	agentSockets *controller.AgentSocketController
 }
@@ -424,6 +427,7 @@ type services struct {
 	publisher *service.MirrorPublisher
 	origins   *originRequests
 	secrets   *service.OriginSecrets
+	trust     *service.TrustService
 }
 
 // dispatcherSlots answers the dispatcher's slots to the figures: the figures are an observer of
@@ -505,7 +509,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: options.Health,
 		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs, dispatcher: executing.dispatcher, logStreams: executing.logs,
 		figures: businessServices.figures, facts: businessServices.facts,
-		housekeeping: executing.housekeeping, origins: origins, agents: businessServices.agents, agentSockets: agents.sockets,
+		housekeeping: executing.housekeeping, origins: origins, trust: businessServices.trust, agents: businessServices.agents, agentSockets: agents.sockets,
 	}, nil
 }
 
@@ -560,10 +564,19 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 		keyRecords: keyRepository, slots: &dispatcherSlots{}, origins: &originRequests{},
 	}
 	// The projects' admission boundaries (B114), one set for the publisher, the change of an origin
-	// and, from W5b2, the trust index.
+	// and the trust index.
 	locks := service.NewProjectLocks()
 	var err error
-	if created.fetcher, created.publisher, err = newMirror(&options.Origin, remote, projectRepository, housekeepingRepository, locks); err != nil {
+	if created.trust, err = service.NewTrustService(&service.TrustServiceOptions{
+		Locks: locks, Walker: remote, Projects: projectRepository, Leadership: options.Leader, Emitter: options.Emitter,
+		MaximumPerBranch: options.Origin.trustPerBranch, MaximumPerProject: options.Origin.trustPerProject,
+		Registerer: options.Metrics, Namespace: server.Namespace,
+	}); err != nil {
+		return nil, err
+	}
+	if created.fetcher, created.publisher, err = newMirror(&options.Origin, mirrorParts{
+		remote: remote, projects: projectRepository, consolidations: housekeepingRepository, locks: locks, trust: created.trust,
+	}); err != nil {
 		return nil, err
 	}
 	if created.secrets, err = newOriginSecrets(&options.Origin); err != nil {
@@ -576,7 +589,7 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
 	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{
 		ProjectRepository: projectRepository, Mirror: created.publisher, Locks: locks, Leadership: options.Leader, Fetches: created.origins,
-		Secrets: created.secrets,
+		Secrets: created.secrets, Trust: created.trust,
 	})
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
 		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version,
@@ -726,6 +739,8 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 		// The origins' fetches run while the server leads; each leading period fetches every
 		// mirrored project again (B112 (5)).
 		group.Go(recovering(func() error { return application.origins.Run(groupContext) }))
+		// The trust index is built at each leading period's start and kept by the fetches (B114).
+		group.Go(recovering(func() error { return application.trust.Run(groupContext) }))
 		group.Go(recovering(func() error {
 			// The startup's writes come first, so the worker's first poll finds the pass they
 			// requested (B75), instead of the next one a minute later.

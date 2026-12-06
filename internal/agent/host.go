@@ -176,7 +176,8 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	pool := newPool(runtime.Digest, h.options.Emitter, cmp.Or(h.options.PoolRhythm, PoolRhythm))
 	machine, err := runs.New(runs.Options{
 		Runs: h.options.Runs, Executor: observing{Executor: executions, pool: pool}, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
-		LogBytes: executions.LogBytes, Follow: relay.follow, Settled: relay.settled,
+		LogBytes: executions.LogBytes, Follow: relay.follow,
+		Settled: func(pair runs.Pair, why runs.Ending) { relay.settled(pair, why); executions.Settled(pair) },
 		Send: func(generation int64, frame any) error {
 			if h.sending != nil {
 				h.sending()

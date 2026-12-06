@@ -29,10 +29,12 @@ type publishingRepositories interface {
 }
 
 // TrustWithdrawal is told which protected branches lose their trust before the refs move, the
-// order B114 demands (removals before the change that causes them). W5b2's trust index is one;
-// until then nothing needs telling. It is called under the project's lock: map operations only.
+// order B114 demands (removals before the change that causes them), each with the head it is moved
+// from: the branch is not built again while the mirror still holds that head (a publication that
+// failed after its removals keeps them, B114). W5b2's trust index is one. The publisher calls it
+// under the project's lock: map operations only.
 type TrustWithdrawal interface {
-	Withdraw(project uuid.UUID, branches []string)
+	Withdraw(project uuid.UUID, heads map[string]string)
 }
 
 // generationFence answers a project's origin generation now (B110), which a fetch must still have
@@ -410,12 +412,12 @@ func (p *publicationPlan) publishedSecond(published *MirrorPublished) {
 }
 
 // withdrawn are the protected branches the first transaction deletes or rewrites.
-func (p *publicationPlan) withdrawn(selection MirrorSelection) []string {
-	var branches []string
+func (p *publicationPlan) withdrawn(selection MirrorSelection) map[string]string {
+	heads := map[string]string{}
 	for _, update := range p.first {
 		if selection.Protects(update.Branch) {
-			branches = append(branches, update.Branch)
+			heads[update.Branch] = update.Old
 		}
 	}
-	return branches
+	return heads
 }

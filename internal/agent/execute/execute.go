@@ -89,6 +89,11 @@ type Assignment struct {
 	// PrepareBy, if set, bounds the sandbox's preparation (B85: the agent's budget before the
 	// command, which its fetch shares, B92); a preparation past it is errored.
 	PrepareBy time.Time
+	// Output, optional, is told every piece of the command's output in order, as the runner's pipe
+	// gave it, before the log's bound cuts anything (a unit's test2json stream, B123), and answers
+	// what the log takes of it (a unit's plain test text); it runs in the execution's supervision and
+	// must not hold it up.
+	Output func(data []byte) []byte
 }
 
 // Limits are a sandbox's limits (B90).
@@ -329,7 +334,8 @@ func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 // held does not keep (the runs the agent's state machine holds a pair of): an agent that ended
 // between a pair's end and its relay's removal left it, and no hook names it again. The agent
 // calls it at its start with the leftovers, before it offers a slot (B86, B89). A run's release
-// file stays (B84).
+// file stays (B84). A build's binaries and plan go with any assignment the agent no longer holds,
+// kept outcome or not (B120).
 func (e *Executor) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
 	root := filepath.Join(e.options.DataDirectory, "agent", "runs")
 	entries, err := os.ReadDir(root)
@@ -349,6 +355,9 @@ func (e *Executor) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
 		_, writing := e.writers[run]
 		e.mutex.Unlock()
 		directory := filepath.Join(root, entry.Name())
+		if !writing && !held(run) {
+			errs = append(errs, e.RemoveBuild(run), e.RemovePlan(run))
+		}
 		if _, err := os.Stat(filepath.Join(directory, outcomeFile)); writing || held(run) || !errors.Is(err, os.ErrNotExist) {
 			continue // executing, held by the state machine, or its outcome names it (or cannot be read: kept)
 		}
@@ -625,6 +634,9 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 	if copied > 0 && e.options.Emitter != nil { // a host that cannot link copies every input again
 		wideevent.Begin(e.options.Emitter, "execute.inputs").Int64("execute.inputs_copied", int64(copied)).
 			Int64("execute.inputs", int64(len(assignment.Inputs))).Success().Emit()
+	}
+	if errors.Is(err, ErrInputChanged) {
+		return box, &SummaryError{Summary: err.Error(), Err: err} // "the input is not the file its hash names: <name>"
 	}
 	if err != nil {
 		return box, fmt.Errorf("place the job's inputs: %w", err)
@@ -981,8 +993,12 @@ func (f *following) started(acknowledged time.Time) {
 	}
 }
 
-// output writes the command's output into the run's log (B89).
+// output hands the command's output to the assignment's Output, if any, and writes what it answers
+// into the run's log (B89).
 func (f *following) output(data protocol.Output) {
+	if f.assignment.Output != nil {
+		data = f.assignment.Output(data)
+	}
 	if f.logErr != nil {
 		return
 	}

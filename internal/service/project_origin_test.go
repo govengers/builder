@@ -611,3 +611,45 @@ func TestAWaitForTheProjectsLockEndsWithTheRequest(t *testing.T) {
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
+
+// trustDrops records the trust index's drops, and whether each came under the project's lock.
+type trustDrops struct {
+	locks    *service.ProjectLocks
+	mutex    sync.Mutex
+	dropped  []bool // whether the lock was held at the drop
+	rebuilds int
+}
+
+func (d *trustDrops) Drop(project uuid.UUID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	unlock, err := d.locks.Lock(ctx, project)
+	if err == nil {
+		unlock()
+	}
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.dropped = append(d.dropped, err != nil)
+}
+
+func (d *trustDrops) Rebuild(uuid.UUID) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.rebuilds++
+}
+
+func TestAChangeOfTheOriginGenerationDropsTheTrustIndexInItsLockedStep(t *testing.T) {
+	t.Parallel()
+	drops := &trustDrops{}
+	fixture := newOriginFixture(t, &mirrorResets{}, func(options *service.ProjectServiceOptions) { options.Trust = drops })
+	drops.locks = fixture.locks
+
+	_, err := fixture.projects.Update(fixture.ctx, "mirrored", model.ProjectChange{Image: new("sandbox:2")})
+	require.NoError(t, err)
+	require.Empty(t, drops.dropped, "a change that leaves the origin generation keeps the index")
+
+	_, err = fixture.projects.Update(fixture.ctx, "mirrored", model.ProjectChange{ProtectedBranches: []string{"main", "release/*"}})
+	require.NoError(t, err)
+	require.Equal(t, []bool{true}, drops.dropped, "dropped once, under the project's lock")
+	require.Equal(t, 1, drops.rebuilds, "and built again after the change")
+}
