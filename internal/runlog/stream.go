@@ -185,18 +185,35 @@ func (f *Follower) Pruned() bool {
 
 // ReadAt reads the log's bytes at offset (io.ReaderAt).
 func (f *Follower) ReadAt(data []byte, offset int64) (int, error) {
-	if f.file == nil {
-		file, err := os.Open(f.logs.Path(f.run))
-		if err != nil {
-			return 0, fmt.Errorf("runlog: open the log of run %s: %w", f.run, err)
-		}
-		f.file = file
+	if err := f.open(); err != nil {
+		return 0, err
 	}
 	read, err := f.file.ReadAt(data, offset)
 	if errors.Is(err, io.EOF) && read > 0 {
 		return read, nil
 	}
 	return read, err
+}
+
+// Stat describes the file the follower reads, opened at its first read: the one whose bytes it
+// answers, even if another file took the log's path since.
+func (f *Follower) Stat() (os.FileInfo, error) {
+	if err := f.open(); err != nil {
+		return nil, err
+	}
+	return f.file.Stat()
+}
+
+func (f *Follower) open() error {
+	if f.file != nil {
+		return nil
+	}
+	file, err := os.Open(f.logs.Path(f.run))
+	if err != nil {
+		return fmt.Errorf("runlog: open the log of run %s: %w", f.run, err)
+	}
+	f.file = file
+	return nil
 }
 
 // Close stops following; closing twice is harmless.

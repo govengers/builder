@@ -46,6 +46,11 @@ type originRepositories interface {
 	CleanStaging() error
 }
 
+// roomReserver reserves room on the data volume (RoomLedger, B112, B117).
+type roomReserver interface {
+	Reserve(size int64) (func(), error)
+}
+
 // leading runs work while the server leads (leadership.Leader.WhileLeading).
 type leading interface {
 	WhileLeading(ctx context.Context, work func(ctx context.Context) error) error
@@ -64,7 +69,7 @@ type OriginService struct {
 	limits       model.FetchLimits
 	interval     time.Duration
 	atOnce       int
-	freeBytes    func() (int64, error)
+	room         roomReserver
 	unavailable  error
 	metrics      *OriginMetrics
 	emitter      wideevent.Emitter
@@ -105,8 +110,9 @@ type OriginServiceOptions struct {
 	// Interval is ORIGIN_FETCH_INTERVAL_SECONDS (10 s); AtOnce ORIGIN_FETCHES_AT_ONCE (2).
 	Interval time.Duration
 	AtOnce   int
-	// FreeBytes answers the data volume's free space (statfs).
-	FreeBytes func() (int64, error) // required
+	// Room is the data volume's ledger, shared with B117's collection: a fetch holds its scratch
+	// quota in it from its start to its end.
+	Room roomReserver // required
 	// RetryLadder overrides when a failed fetch is tried again: tests shorten it.
 	RetryLadder []time.Duration
 	// Unavailable is the start check's verdict (B111): non-nil, the server mirrors nothing.
@@ -125,14 +131,14 @@ type OriginServiceOptions struct {
 // NewOriginService checks its options.
 func NewOriginService(options *OriginServiceOptions) (*OriginService, error) {
 	if options == nil || options.Projects == nil || options.Relay == nil || options.Repositories == nil || options.Fetcher == nil ||
-		options.Publisher == nil || options.Leadership == nil || options.FreeBytes == nil || options.Emitter == nil ||
+		options.Publisher == nil || options.Leadership == nil || options.Room == nil || options.Emitter == nil ||
 		options.Interval <= 0 || options.AtOnce < 1 || options.Limits.Budget <= 0 {
-		return nil, errors.New("origin service: Projects, Relay, Repositories, Fetcher, Publisher, Leadership, FreeBytes, Emitter, a positive Interval, AtOnce and Limits are required")
+		return nil, errors.New("origin service: Projects, Relay, Repositories, Fetcher, Publisher, Leadership, Room, Emitter, a positive Interval, AtOnce and Limits are required")
 	}
 	return &OriginService{
 		projects: options.Projects, relay: options.Relay, repositories: options.Repositories, fetcher: options.Fetcher,
 		publisher: options.Publisher, leadership: options.Leadership, limits: options.Limits, interval: options.Interval,
-		atOnce: options.AtOnce, freeBytes: options.FreeBytes, unavailable: options.Unavailable, metrics: options.Metrics,
+		atOnce: options.AtOnce, room: options.Room, unavailable: options.Unavailable, metrics: options.Metrics,
 		emitter: options.Emitter, ended: options.Ended, states: map[uuid.UUID]*originState{},
 		ladder: orLadder(options.RetryLadder), feed: options.ChangeFeed, secrets: orSecrets(options.Secrets),
 	}, nil
@@ -169,16 +175,17 @@ func (s *OriginService) Run(ctx context.Context) error {
 			s.follow(leadingContext) // its first resync fetches every mirrored project
 			return nil
 		}
-		ids, err := s.projects.MirroredIDs(leadingContext)
-		if err != nil {
-			s.record(leadingContext, "origin.start", uuid.Nil, err)
-		}
-		for _, id := range ids {
+		for _, id := range s.mirroredIDs(leadingContext, "origin.start") {
 			s.Request(id)
 		}
 		<-leadingContext.Done()
 		return nil
 	})
+}
+
+// Mirrors is nil when the server's git can mirror, the start check's reason otherwise (B111).
+func (s *OriginService) Mirrors() error {
+	return s.unavailable
 }
 
 // mirrors says whether the server's git can mirror (B111's start check).
@@ -193,13 +200,17 @@ func (s *OriginService) begin(ctx context.Context) {
 	s.run, s.states, s.running = ctx, map[uuid.UUID]*originState{}, 0
 }
 
-// end stops every timer of the period; its fetches end with its context.
+// end stops every timer of the period and drops its stale series, which the next period's
+// fetches decide again; its fetches end with its context.
 func (s *OriginService) end() {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	for _, state := range s.states {
+	for project, state := range s.states {
 		if state.timer != nil {
 			state.timer.Stop()
+		}
+		if s.metrics != nil {
+			s.metrics.forget(project)
 		}
 	}
 	s.run = nil
@@ -247,17 +258,18 @@ func (s *OriginService) schedule() {
 		if s.running >= s.atOnce {
 			return // a fetch's end schedules again
 		}
-		if room := s.room(); room != nil {
-			if s.running > 0 {
-				return // only the running fetches' reservations are short: their end schedules again
+		release, err := s.room.Reserve(s.limits.ScratchBytes)
+		if err != nil {
+			if s.running > 0 && errors.Is(err, model.ErrNoRoom) {
+				return // the running fetches' reservations may be what is short: their end schedules again
 			}
 			state.pending = false
-			s.failed(project, state, room)
+			s.refused(project, state, fmt.Errorf("the data volume lacks room for a fetch: %w", err))
 			continue
 		}
 		state.pending, state.running, state.lastStart = false, true, now
 		s.running++
-		go s.fetch(s.run, project)
+		go s.fetch(s.run, project, release)
 	}
 }
 
@@ -289,30 +301,57 @@ func (s *OriginService) arm(project uuid.UUID, state *originState, wait time.Dur
 	})
 }
 
-// room: the data volume's free space holds the scratch quota of this fetch and of each running
-// one (B112).
-func (s *OriginService) room() error {
-	free, err := s.freeBytes()
-	if err != nil {
-		return fmt.Errorf("the data volume's free space: %w", err)
+// refused counts a fetch the data volume had no room for as begun and failed then, in both steps
+// (B112).
+func (s *OriginService) refused(project uuid.UUID, state *originState, err error) {
+	if s.metrics != nil {
+		for _, step := range mirrorSteps {
+			s.metrics.fetched(OutcomeNoRoom, step, 0, 0)
+		}
 	}
-	if need := int64(s.running+1) * s.limits.ScratchBytes; free < need {
-		return &model.FetchBoundedError{Limit: model.LimitQuota, Detail: fmt.Sprintf(
-			"the data volume lacks room for a fetch: %d bytes free, %d needed", free, need)}
-	}
-	return nil
+	we := wideevent.Begin(s.emitter, "origin.fetch")
+	we.String("project.id", project.String()).String("fetch.outcome", string(OutcomeNoRoom)).Err("fetch.error", err)
+	we.Emit()
+	s.decided(project, state, bothFailed())
 }
 
-// failed counts a fetch that failed or could not start: the next rung of the retry ladder, after
-// which the project's mirror is stale until a later request succeeds (B112).
-func (s *OriginService) failed(project uuid.UUID, state *originState, err error) {
-	if err != nil {
-		if s.metrics != nil {
-			s.metrics.fetched(OutcomeNoRoom, MirrorStepProtected, 0, 0)
-			s.metrics.fetched(OutcomeNoRoom, MirrorStepOther, 0, 0)
+// decided takes a fetch's outcome per step (true: failed) into the project's admission: a failed
+// step's mirror is stale once the retry ladder is used up, a step that succeeded is not; a failed
+// step puts the project on the ladder's next rung, both steps succeeding take it off (B112).
+func (s *OriginService) decided(project uuid.UUID, state *originState, failedSteps map[MirrorStep]bool) {
+	now, failed := time.Now(), false
+	for step, stepFailed := range failedSteps {
+		if !stepFailed {
+			delete(state.staleSince, step)
+			continue
 		}
-		s.recordLocked(project, err)
+		failed = true
+		if _, stale := state.staleSince[step]; !stale && state.failures >= len(s.ladder) {
+			state.staleSince[step] = now
+		}
 	}
+	switch {
+	case failed:
+		s.retry(project, state)
+	case len(failedSteps) == len(mirrorSteps):
+		state.failures = 0
+	}
+	if s.metrics != nil {
+		s.metrics.stale(project, state.staleSince)
+	}
+}
+
+// forget drops a project's retries and stale status: it has no mirrored origin (anymore).
+func (s *OriginService) forget(project uuid.UUID, state *originState) {
+	state.failures, state.staleSince = 0, map[MirrorStep]time.Time{}
+	if s.metrics != nil {
+		s.metrics.forget(project)
+	}
+}
+
+// retry puts the project on the retry ladder's next rung; after the last one it waits for a
+// later request.
+func (s *OriginService) retry(project uuid.UUID, state *originState) {
 	state.failures++
 	if state.failures > len(s.ladder) {
 		return
@@ -331,13 +370,6 @@ func (s *OriginService) failed(project uuid.UUID, state *originState, err error)
 	})
 }
 
-// recordLocked emits a wide event for a failure outside a fetch.
-func (s *OriginService) recordLocked(project uuid.UUID, err error) {
-	we := wideevent.Begin(s.emitter, "origin.fetch")
-	we.String("project.id", project.String()).String("fetch.outcome", string(OutcomeNoRoom)).Err("fetch.error", err)
-	we.Emit()
-}
-
 // record emits a wide event of a failure of the service's own work.
 func (s *OriginService) record(_ context.Context, name string, project uuid.UUID, err error) {
 	we := wideevent.Begin(s.emitter, name)
@@ -348,34 +380,21 @@ func (s *OriginService) record(_ context.Context, name string, project uuid.UUID
 	we.Emit()
 }
 
-// finished ends a fetch's admission and schedules again.
-func (s *OriginService) finished(project uuid.UUID, fetch OriginFetch) {
+// finished ends a fetch's admission and schedules again; a fetch of a former leading period
+// changes nothing of the current one.
+func (s *OriginService) finished(run context.Context, project uuid.UUID, fetch OriginFetch) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	state, found := s.states[project]
-	if !found || s.run == nil {
-		return // a fetch of a former leading period
+	if !found || s.run == nil || s.run != run {
+		return
 	}
 	state.running = false
 	s.running--
-	now := time.Now()
-	for _, step := range []MirrorStep{MirrorStepProtected, MirrorStepOther} {
-		if result, ran := fetch.Steps[step]; ran && result.Failed() {
-			if _, stale := state.staleSince[step]; !stale && state.failures >= len(s.ladder) {
-				state.staleSince[step] = now
-			}
-		} else if ran {
-			delete(state.staleSince, step)
-		}
-	}
-	switch {
-	case fetch.Failed() && !fetch.Discarded():
-		s.failed(project, state, nil)
-	case !fetch.Failed():
-		state.failures = 0
-	}
-	if s.metrics != nil {
-		s.metrics.stale(project, state.staleSince, now)
+	if fetch.NotMirrored {
+		s.forget(project, state)
+	} else {
+		s.decided(project, state, fetch.failedSteps())
 	}
 	s.schedule()
 }
@@ -391,7 +410,7 @@ func (s *OriginService) StaleSince(project uuid.UUID, step MirrorStep) time.Time
 }
 
 // fetch runs one fetch of a project within its budget and reports its end.
-func (s *OriginService) fetch(run context.Context, project uuid.UUID) {
+func (s *OriginService) fetch(run context.Context, project uuid.UUID, release func()) {
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(run, s.limits.Budget)
 	defer cancel()
@@ -401,7 +420,8 @@ func (s *OriginService) fetch(run context.Context, project uuid.UUID) {
 	if s.ended != nil {
 		s.ended(project, fetch)
 	}
-	s.finished(project, fetch)
+	release() // before the admission schedules again
+	s.finished(run, project, fetch)
 }
 
 // fetchSteps marks the mirror, opens the relay session and runs both steps.
@@ -435,7 +455,7 @@ func (s *OriginService) fetchSteps(ctx context.Context, id uuid.UUID) OriginFetc
 		project: project, fetchID: fetch.ID, session: session,
 		selection: MirrorSelection{DefaultBranch: *project.DefaultBranch, Patterns: project.Protected()},
 	}
-	for _, step := range []MirrorStep{MirrorStepProtected, MirrorStepOther} {
+	for _, step := range mirrorSteps {
 		fetch.Steps[step] = s.runStep(ctx, run, step)
 	}
 	return fetch
@@ -488,6 +508,11 @@ func (s *OriginService) report(project uuid.UUID, fetch OriginFetch) {
 	we.String("project.id", project.String()).String("fetch.id", fetch.ID.String()).Float64("fetch.duration_seconds", fetch.Duration.Seconds())
 	if fetch.Before != nil {
 		we.Err("fetch.error", fetch.Before)
+		if s.metrics != nil { // a failure before the steps is one of both (B112)
+			for _, step := range mirrorSteps {
+				s.metrics.fetched(outcomeOf(fetch.Before), step, 0, 0)
+			}
+		}
 	}
 	for step, outcome := range fetch.Steps {
 		prefix := "fetch." + string(step) + "."

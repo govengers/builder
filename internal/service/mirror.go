@@ -26,6 +26,9 @@ const (
 	MirrorStepOther     MirrorStep = "other"
 )
 
+// mirrorSteps are the steps in the order a fetch runs them.
+var mirrorSteps = []MirrorStep{MirrorStepProtected, MirrorStepOther}
+
 // MirrorSelection is what a project's settings protect (B110): the default branch and the
 // branches its patterns match.
 type MirrorSelection struct {

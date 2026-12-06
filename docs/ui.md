@@ -44,7 +44,7 @@ that changes state live on the Live page) run on every change.
 
 Dates and times go through `ui/src/datetime.ts` only: `dd.MM.yyyy HH:mm:ss`, a date alone
 `dd.MM.yyyy`, a clock time `HH:mm`, in the browser's time zone (the copy of govengers/ui's
-`format.ts` keeps its number and size helpers only); durations through `formatClock` (`ui/src/runs/time.ts`).
+`format.ts` keeps its number and size helpers only); durations through `formatClock` (`ui/src/runs/time.ts`), except a chart's scale ticks, which take their precision from the scale's step (`durationTick` in `ui/src/charts/chart.ts`: "25 ms", "0.25 s", "10 min", "2 h").
 No page formats a date with `toLocaleString` or `Intl` defaults.
 
 Surfaces, ink and lines are the library's tokens in both themes; the data palette (status tones,
@@ -95,7 +95,7 @@ change ends the live pair before the request that changes the cookie and builds 
 | `/login` | sign in with a key | `POST /auth/login` |
 | `/` | Live: the figures, every open run, the runs that ended today | the live object `runFigures` (every number), two live lists of runs (open; ended since midnight; the sparklines are drawn from the newest page of the second) |
 | `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times (an agent's run also when its agent received it and when its verdict reached the leader), the agent (its name for an admin, its id otherwise), the stages the server measured and their sizes, the live log, cancel | the live run, the log stream (B72); for an admin the live list of agents |
-| `/projects`, `/projects/:name` | the projects, create and edit for an admin | the live list and object of projects |
+| `/projects`, `/projects/:name` | the projects, create and edit for an admin; a recipe with units (B119) is shown read-only, its declaration kept as stored by an edit (editing units comes with W11's second slice) | the live list and object of projects |
 | `/keys` | API keys (an admin's, in the navigation for admins only): create with a role, the secret shown once, revoke behind a confirmation | the live list of keys, `createKey`, `revokeKey` |
 | `/fleet` | Fleet (an admin's, in the navigation for admins only): every agent with its state, version, limits, slots and connection, its running runs under it, forget a gone agent behind a confirmation | the live list of agents, the live list `agentRuns` (the running runs agents hold), `forgetAgent`, `runHousekeeping` |
 | `/insights` | Insights: the period's runs, green share, fix loops and time saved; where the time goes by group of stages per week; the verdicts per week; the time to verdict per day; the fix loops per week; the time saved by replay per week; every project or one (searched), 4 to 26 weeks | the live object `insights` (B118) and the live list of projects |
@@ -204,7 +204,8 @@ runs; weeks carry no percentile. Every chart has a legend and a table view (the 
 below 3:1 against the light surface, validated with the dataviz validator, so the numbers never rest
 on colour alone); a chart without data says so instead of drawing an empty scale. A line marks every
 isolated day between gaps, which has no segment, and a duration scale takes its ticks' precision from
-its step (milliseconds under a second's step), so a fine scale never reads "0.0 s" throughout. The
+its step (milliseconds under a second's step, whole minutes or hours from a minute's step, never
+"3 min 20 s"), so a fine scale never reads "0.0 s" throughout. The
 scope is a search field over the projects (the first 20 whose name starts with what it holds): taking
 a name narrows the page to the project of exactly that name (typed in any case; names are lower
 case), an unknown name is said so in a live region that is always there and changes nothing. The

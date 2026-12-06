@@ -20,9 +20,23 @@ FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb472
 
 # The Go toolchain of go.mod: the Debian image of the same Go minor version as docker/server.Dockerfile's Alpine
 # build stage (`just sandbox-versions` checks the minor versions of both against go.mod; Dependabot moves the
-# patch versions). It brings git, gcc for -race, and GOTOOLCHAIN=local: a project that needs a newer Go fails
-# instead of downloading one per run.
+# patch versions). It brings gcc for -race and GOTOOLCHAIN=local: a project that needs a newer Go fails instead of
+# downloading one per run. Its git is replaced by the one from backports below.
 FROM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62
+
+# git from trixie-backports: trixie's own git is 2.47, and the origin mirror's prerequisite (B111) is 2.50 or later
+# built with SHA1_DC, so its tests would skip in this image. Not pinned: backports keeps only the newest release,
+# so a pinned minor would stop building at git's next upstream minor. The two checks are the guard instead: a new
+# minor builds, an older git or one without SHA1_DC fails the build.
+RUN set -eux; \
+    printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie-backports\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' \
+        > /etc/apt/sources.list.d/trixie-backports.sources; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends -t trixie-backports git; \
+    rm -rf /var/lib/apt/lists/*; \
+    version="$(git --version | cut -d' ' -f3)"; \
+    dpkg --compare-versions "${version}" ge 2.50 || { echo "git ${version} is older than 2.50" >&2; exit 1; }; \
+    git version --build-options | grep -qx 'SHA-1: SHA1_DC' || { echo "git ${version} is not built with SHA1_DC" >&2; exit 1; }
 
 ARG TARGETARCH
 ARG JUST_VERSION=1.59.0

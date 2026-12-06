@@ -64,12 +64,52 @@ const (
 // Verdicts are every verdict, in the order the generated clients list them.
 func Verdicts() []Verdict { return []Verdict{VerdictGreen, VerdictRed, VerdictErrored} }
 
-// Recipe is a command the server runs to judge a tree: an argument list, never a shell line.
+// Recipe is what the server runs to judge a tree: a command, an argument list, never a shell
+// line, or units the run is cut into (design B119), exactly one of the two. A recipe with units
+// has command null; timeoutSeconds bounds the run, units.timeoutSeconds one unit.
 type Recipe struct {
-	Name           string     `json:"name" validate:"required"`
-	Command        []string   `json:"command" validate:"required,min=1"`
-	TimeoutSeconds int        `json:"timeoutSeconds" validate:"required,min=1,max=86400"`
-	Kind           RecipeKind `json:"kind" validate:"required,oneof=check full"`
+	Name           string       `json:"name" validate:"required"`
+	Command        []string     `json:"command"`
+	Units          *RecipeUnits `json:"units,omitempty"`
+	TimeoutSeconds int          `json:"timeoutSeconds" validate:"required,min=1,max=86400"`
+	Kind           RecipeKind   `json:"kind" validate:"required,oneof=check full"`
+}
+
+// UnitKind is how a recipe's run is cut into units (design B119): Go's test binaries.
+type UnitKind string
+
+// The kinds of units.
+const UnitKindGo UnitKind = "go"
+
+// UnitKinds are every kind of units, in the order the generated clients list them.
+func UnitKinds() []UnitKind { return []UnitKind{UnitKindGo} }
+
+// UnitFlag is a flag a recipe's units may carry (design B119): -race for the build, -shuffle=on
+// and -short for the run.
+type UnitFlag string
+
+// The flags of a recipe's units.
+const (
+	UnitFlagRace    UnitFlag = "-race"
+	UnitFlagShuffle UnitFlag = "-shuffle=on"
+	UnitFlagShort   UnitFlag = "-short"
+)
+
+// UnitFlags are every flag of a recipe's units, in the order the generated clients list them.
+func UnitFlags() []UnitFlag { return []UnitFlag{UnitFlagRace, UnitFlagShuffle, UnitFlagShort} }
+
+// RecipeUnits is a recipe's units declaration (design B119): the package patterns to test
+// ("./..." or "./dir", "./dir/..."), the build tags, flags of -race, -shuffle=on and -short, one
+// unit's timeout (0: 600 s, or the recipe's when shorter), per package pattern more paths of the
+// tree its tests read (B121), and the package patterns whose units never replay.
+type RecipeUnits struct {
+	Kind           UnitKind            `json:"kind" validate:"required,oneof=go"`
+	Packages       []string            `json:"packages" validate:"required,min=1"`
+	Tags           []string            `json:"tags,omitempty"`
+	Flags          []UnitFlag          `json:"flags,omitempty"`
+	TimeoutSeconds int                 `json:"timeoutSeconds,omitempty"`
+	Inputs         map[string][]string `json:"inputs,omitempty"`
+	Uncached       []string            `json:"uncached,omitempty"`
 }
 
 // ProjectItem is a project as every read answers it; Name is a slug that never changes, the
@@ -159,21 +199,22 @@ type ProjectParameters struct {
 // Verdict and the times of the states it has not reached are null; exitCode is null until the
 // recipe exited; createdAt is the request's time.
 type RunItem struct {
-	ID             uuid.UUID  `json:"id"`
-	Project        string     `json:"project"`
-	Recipe         string     `json:"recipe"`
-	Command        []string   `json:"command"`
-	TimeoutSeconds int        `json:"timeoutSeconds"`
-	Kind           RecipeKind `json:"kind"`
-	Image          string     `json:"image"`
-	ImageDigest    *string    `json:"imageDigest"`
-	State          RunState   `json:"state"`
-	Verdict        *Verdict   `json:"verdict"`
-	Commit         *string    `json:"commit"`
-	Tree           *string    `json:"tree"`
-	ExitCode       *int       `json:"exitCode"`
-	Summary        string     `json:"summary"`
-	RequestedBy    uuid.UUID  `json:"requestedBy"`
+	ID             uuid.UUID    `json:"id"`
+	Project        string       `json:"project"`
+	Recipe         string       `json:"recipe"`
+	Command        []string     `json:"command"`
+	Units          *RecipeUnits `json:"units,omitempty"`
+	TimeoutSeconds int          `json:"timeoutSeconds"`
+	Kind           RecipeKind   `json:"kind"`
+	Image          string       `json:"image"`
+	ImageDigest    *string      `json:"imageDigest"`
+	State          RunState     `json:"state"`
+	Verdict        *Verdict     `json:"verdict"`
+	Commit         *string      `json:"commit"`
+	Tree           *string      `json:"tree"`
+	ExitCode       *int         `json:"exitCode"`
+	Summary        string       `json:"summary"`
+	RequestedBy    uuid.UUID    `json:"requestedBy"`
 	// RequestedByName is the name of the key that requested the run.
 	RequestedByName string     `json:"requestedByName"`
 	CancelledBy     *uuid.UUID `json:"cancelledBy"`

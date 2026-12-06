@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/hostshare"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/workspace"
 )
 
@@ -143,7 +144,7 @@ func TestAFetchWaitsForACollectionAndHoldsNothingAfterwards(t *testing.T) {
 	_, err = store.Fetch(ctx, server.project, "run", commit)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.ErrorContains(t, err, "the lock was held")
+	require.ErrorIs(t, err, hostshare.ErrHeld, "the wait ended while the collection held the lock")
 	require.NoError(t, collection.Close())
 	_, err = store.Fetch(t.Context(), server.project, "run", commit)
 	require.NoError(t, err)
@@ -681,7 +682,7 @@ func (s *server) requireLockFree(t *testing.T) {
 
 func requirePrepares(t *testing.T, server *server, gitDirectory, commit string) {
 	t.Helper()
-	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), MaximumEntries: 1000})
+	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Bounds: model.TreeBounds{MaximumFiles: 500, MaximumBytes: 1 << 30}})
 	require.NoError(t, err)
 	tree := gitIn(t, server.repository, "rev-parse", commit+"^{tree}")
 	require.NoError(t, workspaces.Prepare(t.Context(), workspace.Preparation{
@@ -740,4 +741,19 @@ func commitInto(repository string, files map[string]string, parent string) strin
 		panic(commit)
 	}
 	return strings.TrimSpace(commit)
+}
+
+// UnpinAllBut deletes every pin keep does not keep, in every store, and keeps the rest (B92).
+func TestUnpinAllButKeepsOnlyTheKeptPins(t *testing.T) {
+	t.Parallel()
+	server := newServer(t, "sha1")
+	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	store := server.store(t)
+	for _, pin := range []string{"held", "left"} {
+		_, err := store.Fetch(t.Context(), server.project, pin, commit)
+		require.NoError(t, err)
+	}
+	require.NoError(t, store.UnpinAllBut(t.Context(), func(pin string) bool { return pin == "held" }))
+	pins := gitIn(t, store.GitDirectory(server.project), "for-each-ref", "--format=%(refname)", "refs/pins/")
+	require.Equal(t, "refs/pins/held/"+commit, pins)
 }

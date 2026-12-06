@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -83,6 +85,28 @@ func (f OriginFetch) failedBefore(err error) OriginFetch {
 	return f
 }
 
+// failedSteps answers, per step the fetch decided, whether it failed: a failure before the steps
+// fails both; a discarded step, and a fetch discarded before its steps, decide nothing.
+func (f OriginFetch) failedSteps() map[MirrorStep]bool {
+	if f.Before != nil {
+		if outcomeOf(f.Before) == OutcomeDiscarded {
+			return nil
+		}
+		return bothFailed()
+	}
+	decided := map[MirrorStep]bool{}
+	for step, outcome := range f.Steps {
+		if outcome.Outcome != OutcomeDiscarded {
+			decided[step] = outcome.Failed()
+		}
+	}
+	return decided
+}
+
+func bothFailed() map[MirrorStep]bool {
+	return map[MirrorStep]bool{MirrorStepProtected: true, MirrorStepOther: true}
+}
+
 // Failed says whether a step failed or the fetch failed before its steps.
 func (f OriginFetch) Failed() bool {
 	if f.Before != nil {
@@ -121,7 +145,7 @@ type OriginMetrics struct {
 	fetches   *prometheus.CounterVec
 	duration  prometheus.Histogram
 	bytes     prometheus.Histogram
-	staleness *prometheus.GaugeVec
+	staleness *staleness
 }
 
 // NewOriginMetrics registers the metrics of the origin's fetches.
@@ -141,13 +165,14 @@ func NewOriginMetrics(registerer prometheus.Registerer, namespace string) (*Orig
 			Help:    "The size of a step's pack.",
 			Buckets: prometheus.ExponentialBuckets(1024, 8, 9),
 		}),
-		staleness: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Namespace: namespace, Subsystem: "origin", Name: "stale_seconds",
-			Help: "Seconds since a project's mirror is stale, by step; absent when it is not.",
-		}, []string{"project", "step"}),
+		staleness: &staleness{
+			description: prometheus.NewDesc(prometheus.BuildFQName(namespace, "origin", "stale_seconds"),
+				"Seconds since a project's mirror is stale, by step; absent when it is not.", []string{"project", "step"}, nil),
+			since: map[uuid.UUID]map[MirrorStep]time.Time{}, now: time.Now,
+		},
 	}
 	for _, outcome := range fetchOutcomes {
-		for _, step := range []MirrorStep{MirrorStepProtected, MirrorStepOther} {
+		for _, step := range mirrorSteps {
 			created.fetches.WithLabelValues(string(outcome), string(step))
 		}
 	}
@@ -169,12 +194,42 @@ func (m *OriginMetrics) fetched(outcome FetchOutcome, step MirrorStep, duration 
 	}
 }
 
-func (m *OriginMetrics) stale(project uuid.UUID, staleSince map[MirrorStep]time.Time, now time.Time) {
-	for _, step := range []MirrorStep{MirrorStepProtected, MirrorStepOther} {
-		if since, stale := staleSince[step]; stale {
-			m.staleness.WithLabelValues(project.String(), string(step)).Set(now.Sub(since).Seconds())
-		} else {
-			m.staleness.DeleteLabelValues(project.String(), string(step))
+// stale records since when the project's steps are stale; a step that is not has no series.
+func (m *OriginMetrics) stale(project uuid.UUID, staleSince map[MirrorStep]time.Time) {
+	m.staleness.mutex.Lock()
+	defer m.staleness.mutex.Unlock()
+	if len(staleSince) == 0 {
+		delete(m.staleness.since, project)
+		return
+	}
+	m.staleness.since[project] = maps.Clone(staleSince)
+}
+
+// forget deletes the project's series: it has no mirrored origin (anymore).
+func (m *OriginMetrics) forget(project uuid.UUID) {
+	m.stale(project, nil)
+}
+
+// staleness is builder_origin_stale_seconds{project,step}, computed at each scrape, so it grows
+// while the step stays stale and no fetch ends.
+type staleness struct {
+	description *prometheus.Desc
+	now         func() time.Time
+	mutex       sync.Mutex
+	since       map[uuid.UUID]map[MirrorStep]time.Time
+}
+
+func (s *staleness) Describe(descriptions chan<- *prometheus.Desc) {
+	descriptions <- s.description
+}
+
+func (s *staleness) Collect(metrics chan<- prometheus.Metric) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	now := s.now()
+	for project, steps := range s.since {
+		for step, since := range steps {
+			metrics <- prometheus.MustNewConstMetric(s.description, prometheus.GaugeValue, now.Sub(since).Seconds(), project.String(), string(step))
 		}
 	}
 }

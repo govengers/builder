@@ -2636,6 +2636,9 @@
           "timeoutSeconds": {
             "format": "int64",
             "type": "integer"
+          },
+          "units": {
+            "$ref": "#/components/schemas/RecipeUnits"
           }
         },
         "required": [
@@ -2652,6 +2655,57 @@
           "full"
         ],
         "type": "string"
+      },
+      "RecipeUnits": {
+        "properties": {
+          "flags": {
+            "items": {
+              "$ref": "#/components/schemas/UnitFlag"
+            },
+            "type": "array"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "nullable": true,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/UnitKind"
+          },
+          "packages": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeoutSeconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "uncached": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "packages"
+        ],
+        "type": "object"
       },
       "RelativeTime": {
         "additionalProperties": false,
@@ -2942,6 +2996,9 @@
           "tree": {
             "nullable": true,
             "type": "string"
+          },
+          "units": {
+            "$ref": "#/components/schemas/RecipeUnits"
           },
           "verdict": {
             "allOf": [
@@ -4525,6 +4582,20 @@
         ],
         "type": "object"
       },
+      "UnitFlag": {
+        "enum": [
+          "-race",
+          "-shuffle=on",
+          "-short"
+        ],
+        "type": "string"
+      },
+      "UnitKind": {
+        "enum": [
+          "go"
+        ],
+        "type": "string"
+      },
       "UpdateProjectRequest": {
         "properties": {
           "clearOriginCredential": {
@@ -5584,7 +5655,7 @@
     },
     "/api/v1/projects/{name}/fetch-origin": {
       "post": {
-        "description": "Asks for a fetch of the project's origin now (design B112): it starts at once, or after the fetch or the interval that runs; a project without an https origin and its default branch is refused.",
+        "description": "Asks for a fetch of the project's origin now (design B112): it starts at once, or after the fetch or the interval that runs; a project without an https origin and its default branch is refused (400), as is any project while the server's git cannot mirror (409, design B111).",
         "operationId": "fetchOrigin",
         "parameters": [
           {

@@ -296,8 +296,11 @@ type ExecutionOptions struct {
 	Now              func() time.Time // the clock of the intake and the answers from the record, nil for the real one
 	DispatcherNow    func() time.Time // the dispatcher's clock, nil for the real one
 	AnswerMaximumAge time.Duration    // zero for 7 days
-	LookupDeadline   time.Duration    // zero for the dispatcher's own
-	ExecutionPolicy  string           // a fingerprint other than the test application's own
+	// TimeZone is the day of the fact records, their rollups and the live figures, UTC when nil;
+	// a test that counts a day's runs on the real clock takes NoonZone, far from any midnight.
+	TimeZone         *time.Location
+	LookupDeadline   time.Duration // zero for the dispatcher's own
+	ExecutionPolicy  string        // a fingerprint other than the test application's own
 	LogWriteTimeout  time.Duration
 	LogHead, LogTail int
 	Slots            int
@@ -311,7 +314,8 @@ type ExecutionOptions struct {
 	Retention       time.Duration
 	HousekeepingNow func() time.Time
 	// RecoveryTimeout bounds the taking of a push after its client went, 30 s when zero;
-	// KeepReserve is the part of it kept for keeping a push without a free count, a tenth when zero.
+	// KeepReserve is the part of it kept for keeping a push without a free count, the intake
+	// service's default when zero: 6 s, but half of a window below 12 s.
 	RecoveryTimeout time.Duration
 	KeepReserve     time.Duration
 	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).

@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/origin"
@@ -48,6 +49,10 @@ type heldProjects struct {
 	mutex    sync.Mutex
 	releases map[uuid.UUID]chan struct{}
 	mirrored []uuid.UUID
+	// failing fails every fetch at once, before its steps, while set; mirroredFailures fails as
+	// many reads of the mirrored projects.
+	failing          atomic.Bool
+	mirroredFailures atomic.Int32
 }
 
 func newHeldProjects() *heldProjects {
@@ -66,6 +71,9 @@ func (p *heldProjects) release(id uuid.UUID) chan struct{} {
 }
 
 func (p *heldProjects) ByID(ctx context.Context, id uuid.UUID) (*model.Project, error) {
+	if p.failing.Load() {
+		return nil, errors.New("the record is down")
+	}
 	p.started <- id
 	select {
 	case <-p.release(id):
@@ -75,7 +83,12 @@ func (p *heldProjects) ByID(ctx context.Context, id uuid.UUID) (*model.Project, 
 	return &model.Project{ID: id}, nil
 }
 
-func (p *heldProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) { return p.mirrored, nil }
+func (p *heldProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) {
+	if p.mirroredFailures.Add(-1) >= 0 {
+		return nil, errors.New("the record is down")
+	}
+	return p.mirrored, nil
+}
 
 type cleaningRepositories struct{ cleaned atomic.Int64 }
 
@@ -92,34 +105,51 @@ type originHarness struct {
 	repositories *cleaningRepositories
 	events       *testapplication.Events
 	free         atomic.Int64
+	room         *service.RoomLedger
+	registry     *prometheus.Registry
 	done         chan struct{}
 }
 
+// originHarnessOptions change the origin service's options before it is built.
+type originHarnessOptions func(options *service.OriginServiceOptions)
+
 func newOriginHarness(t *testing.T, interval time.Duration, atOnce int, mirrored ...uuid.UUID) *originHarness {
+	t.Helper()
+	return newOriginHarnessWith(t, interval, atOnce, nil, mirrored...)
+}
+
+func newOriginHarnessWith(t *testing.T, interval time.Duration, atOnce int, configure originHarnessOptions, mirrored ...uuid.UUID) *originHarness {
 	t.Helper()
 	harness := &originHarness{
 		projects: newHeldProjects(), leadership: &leadingOnce{}, repositories: &cleaningRepositories{},
-		events: &testapplication.Events{}, done: make(chan struct{}),
+		events: &testapplication.Events{}, registry: prometheus.NewRegistry(), done: make(chan struct{}),
 	}
+	metrics, err := service.NewOriginMetrics(harness.registry, "builder")
+	require.NoError(t, err)
 	harness.projects.mirrored = mirrored
 	limits := model.NewFetchLimits(1)
 	harness.free.Store(1 << 40)
+	harness.room = service.NewRoomLedgerOf(func() (int64, error) { return harness.free.Load(), nil })
 	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: &fetches{}})
 	require.NoError(t, err)
 	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
 		Repositories: &mirrorStore{heads: map[string]string{}}, Fence: fence{}, Locks: service.NewProjectLocks(), Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
 	})
 	require.NoError(t, err)
-	harness.service, err = service.NewOriginService(&service.OriginServiceOptions{
+	options := &service.OriginServiceOptions{
 		Projects: harness.projects, Repositories: harness.repositories, Fetcher: fetcher, Publisher: publisher,
 		Relay: func(context.Context, origin.Target) (service.RelaySession, error) {
 			t.Error("a project that is not mirrored opens no relay")
 			return nil, context.Canceled
 		},
 		Leadership: harness.leadership, Limits: limits, Interval: interval, AtOnce: atOnce,
-		FreeBytes: func() (int64, error) { return harness.free.Load(), nil }, Emitter: harness.events,
-		RetryLadder: []time.Duration{50 * time.Millisecond},
-	})
+		Room: harness.room, Emitter: harness.events,
+		RetryLadder: []time.Duration{50 * time.Millisecond}, Metrics: metrics,
+	}
+	if configure != nil {
+		configure(options)
+	}
+	harness.service, err = service.NewOriginService(options)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	go func() {
@@ -238,6 +268,7 @@ func TestAFetchShortOfRoomWithNoneRunningFailsAndIsRetried(t *testing.T) {
 
 	harness.events.Await(t, "fetch.outcome", "no_room")
 	harness.free.Store(1 << 40)
+	harness.room = service.NewRoomLedgerOf(func() (int64, error) { return harness.free.Load(), nil })
 	require.Equal(t, project, harness.awaitStart(t), "the retry ladder asks again")
 	harness.projects.release(project) <- struct{}{}
 }
@@ -333,7 +364,7 @@ func TestTheChangeFeedRequestsANewOrChangedOriginAfterItsCommit(t *testing.T) {
 			return nil, errors.New("no origin in this test")
 		},
 		Leadership: &leadingOnce{}, Limits: model.NewFetchLimits(1), Interval: time.Millisecond, AtOnce: 4,
-		FreeBytes: func() (int64, error) { return 1 << 40, nil }, Emitter: &testapplication.Events{}, ChangeFeed: feed,
+		Room: service.NewRoomLedgerOf(func() (int64, error) { return 1 << 40, nil }), Emitter: &testapplication.Events{}, ChangeFeed: feed,
 		RetryLadder: []time.Duration{time.Hour},
 		Ended:       func(project uuid.UUID, _ service.OriginFetch) { requested <- project },
 	})
