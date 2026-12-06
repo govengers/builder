@@ -413,7 +413,7 @@ func (c *copier) state() state {
 // goes on a wide event.
 func (c *copier) run() {
 	we := wideevent.Begin(c.relay.options.Emitter, "relay.copy")
-	we.String("run.id", c.pair.Assignment.String())
+	we.String("assignment.id", c.pair.Assignment.String())
 	ending := "closed"
 	defer c.relay.wait.Done()
 	defer func() {

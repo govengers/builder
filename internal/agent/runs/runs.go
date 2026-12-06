@@ -1028,6 +1028,6 @@ func finished(held protocol.Held) protocol.Finished {
 // report says on a wide event that a durable write or a removal of the agent failed.
 func (m *Machine) report(name string, key Pair, err error) {
 	we := wideevent.Begin(m.options.Emitter, name)
-	we.UUID("run.id", key.Assignment).Int64("run.fence", key.Fence).Bool("degraded", true).Failure(err)
+	we.UUID("assignment.id", key.Assignment).Int64("assignment.fence", key.Fence).Bool("degraded", true).Failure(err)
 	we.Emit()
 }

@@ -30,7 +30,10 @@ func RunDirectory(agentDirectory string, assignment uuid.UUID) string {
 // it after a restart: written to a temporary file, synced, renamed over outcome.json and the path
 // synced, so a crash leaves either none or the whole of it.
 func WriteOutcome(directory string, outcome protocol.Held) error {
-	return writeDurably(directory, outcomeFile, outcome)
+	return writeDurably(directory, outcomeFile, struct {
+		protocol.Held
+		Run uuid.UUID `json:"run"`
+	}{outcome, outcome.Assignment})
 }
 
 // ReadOutcome reads the run's kept outcome; os.ErrNotExist when there is none.
@@ -42,7 +45,10 @@ func ReadOutcome(directory string) (protocol.Held, error) {
 // WriteReleased keeps the sandbox's removal durably until the leader acknowledges it (B84), as
 // WriteOutcome does.
 func WriteReleased(directory string, released protocol.Released) error {
-	return writeDurably(directory, releasedFile, released)
+	return writeDurably(directory, releasedFile, struct {
+		protocol.Released
+		Run uuid.UUID `json:"run"`
+	}{released, released.Assignment})
 }
 
 // ReadReleased reads the run's kept release; os.ErrNotExist when there is none.
@@ -137,6 +143,10 @@ func syncDirectoryEntries(directory string) error {
 	}
 	return errors.Join(handle.Sync(), handle.Close())
 }
+
+// WriteOutcome and WriteReleased also write the assignment's id as "run", the field a version-1
+// agent reads: while an assignment's id is its run's (M3, B130) a downgrade finds its kept files.
+// W11's assignments of units have ids of their own; their files drop the field.
 
 // readKept reads a kept file into value, whose assignment id is at assignment. A file a version-1
 // agent wrote names it "run" (B130): an M3 assignment's id is its run's, so it reads unchanged.

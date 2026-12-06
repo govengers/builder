@@ -13,7 +13,7 @@ import (
 
 // An accepted or started frame without its time is malformed (1007): it would record its
 // delivery at the zero time and a launch of 0 s.
-func TestARunEventWithoutItsTimeIsMalformed(t *testing.T) {
+func TestAnAssignmentEventWithoutItsTimeIsMalformed(t *testing.T) {
 	t.Parallel()
 	for _, frameType := range []string{protocol.TypeAccepted, protocol.TypeStarted} {
 		event := protocol.AssignmentEvent{Type: frameType, Assignment: uuid.New(), Fence: 1, At: time.Now()}

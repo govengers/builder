@@ -156,6 +156,7 @@ func TestUnpinStaleKeepsHeldPairs(t *testing.T) {
 	malformed := []string{left.String() + "-x", left.String() + "-0", left.String() + "-01", left.String() + "-", left.String() + "-1-2"}
 	objects := &pinsKept{kept: map[string]bool{
 		heldPin: false, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": false, strings.ToUpper(heldPin): false,
+		strings.ToUpper(leftPin): false, strings.ToUpper(left.String()): false, // no canonical id: none of the runs path's
 	}}
 	for _, pin := range malformed {
 		objects.kept[pin] = false
@@ -163,7 +164,10 @@ func TestUnpinStaleKeepsHeldPairs(t *testing.T) {
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: nil, Runtime: nil, Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
 	answered, err := executions.UnpinStale(t.Context(), func(pair runs.Pair) bool { return pair == runs.Pair{Assignment: held, Fence: 2} })
 	require.NoError(t, err)
-	want := map[string]bool{heldPin: true, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": true, strings.ToUpper(heldPin): true}
+	want := map[string]bool{
+		heldPin: true, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": true, strings.ToUpper(heldPin): true,
+		strings.ToUpper(leftPin): true, strings.ToUpper(left.String()): true,
+	}
 	for _, pin := range malformed {
 		want[pin] = true
 	}

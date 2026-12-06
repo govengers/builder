@@ -55,6 +55,8 @@ type agentSide struct {
 	// connectedAtWelcome is whether the socket delivered when it was told a welcome.
 	connectedAtWelcome atomic.Bool
 	stop               func()
+	// connections are the agent.connection events said.
+	connections atomic.Int32
 }
 
 // run runs a socket to serverURL with key and rhythm until the test ends or stop.
@@ -79,7 +81,11 @@ func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm) *agentSide {
 			return protocol.Decode(data, &assign)
 		},
 		Holding: side.holding.Load, Fence: func() { side.fences.Add(1) },
-		Emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}), Registerer: side.registry, Namespace: "builder", Rhythm: rhythm,
+		Emitter: wideevent.EmitterFunc(func(event *wideevent.Event) {
+			if event.FieldsMap()["name"] == "agent.connection" {
+				side.connections.Add(1)
+			}
+		}), Registerer: side.registry, Namespace: "builder", Rhythm: rhythm,
 	})
 	require.NoError(t, err)
 	side.socket = created
@@ -407,7 +413,8 @@ func TestRefusalsAfterTheUpgradeBackOffAsTheirCodeSays(t *testing.T) {
 	require.LessOrEqual(t, gap, rhythm.BackoffCap+150*time.Millisecond, "never past the cap, jitter included")
 }
 
-// A leader of another protocol version is refused with 4409 before the hello, both ways (B130).
+// A leader of another protocol version is refused with 4409 before the hello, both ways, and dialled
+// again at the backoff; the refusal is said once a minute (B130).
 func TestALeaderOfAnotherVersionIsRefusedWith4409(t *testing.T) {
 	t.Parallel()
 	frames := make(chan string, 8)
@@ -429,7 +436,9 @@ func TestALeaderOfAnotherVersionIsRefusedWith4409(t *testing.T) {
 	t.Cleanup(server.Close)
 	side := run(t, server.URL, "bld_key", quick)
 	require.Equal(t, strconv.Itoa(protocol.CloseVersion), <-frames, "closed with 4409, no hello")
+	require.Equal(t, strconv.Itoa(protocol.CloseVersion), <-frames, "and dials again: a server's upgrade heals it")
 	require.False(t, side.socket.Connected())
+	require.Equal(t, int32(1), side.connections.Load(), "said once a minute, not at every dial")
 }
 
 // Two agents on one key replace each other: a connection that ends with 4000 does not reset the
