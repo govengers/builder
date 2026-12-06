@@ -166,11 +166,13 @@ func TestARevocationMarkRetiresAtItsDeadline(t *testing.T) {
 	browser.auth.KeyRevoked(marked.ID)
 	require.Equal(t, http.StatusUnauthorized, browser.login(t, marked.Secret).StatusCode, "a session is never issued for a marked key")
 
-	browser.auth.SetMarkLifetime(20 * time.Millisecond)
+	// 250 ms: no read right after the mark can race it, and nothing slow runs in between
+	browser.auth.SetMarkLifetime(250 * time.Millisecond)
 	short, err := browser.keys.Create(t.Context(), model.NewAPIKey{Name: "short", Role: model.RoleMember})
 	require.NoError(t, err)
 	browser.auth.KeyRevoked(short.ID)
-	require.Eventually(t, func() bool { return browser.auth.Marks() == 1 }, time.Second, 5*time.Millisecond, "the short mark retires, the long one stays")
+	require.Equal(t, 2, browser.auth.Marks(), "a second key is marked beside the first")
+	require.Eventually(t, func() bool { return browser.auth.Marks() == 1 }, 5*time.Second, 5*time.Millisecond, "the short mark retires, the long one stays")
 }
 
 func TestASignInThatRacedTheRevocationEndsTheSessionItIssued(t *testing.T) {
@@ -198,14 +200,27 @@ func TestASignInThatRacedTheRevocationEndsTheSessionItIssued(t *testing.T) {
 func TestARepeatedRevocationKeepsOneMark(t *testing.T) {
 	t.Parallel()
 	browser := newBrowser(t, 0)
-	browser.auth.SetMarkLifetime(30 * time.Millisecond)
+	// 250 ms: the first mark outlives the two calls that follow (30 ms did not under a 40 ms gap);
+	// a second timer of an hour would keep the mark past the Eventually
+	browser.auth.SetMarkLifetime(250 * time.Millisecond)
 	issued, err := browser.keys.Create(t.Context(), model.NewAPIKey{Name: "twice", Role: model.RoleMember})
 	require.NoError(t, err)
 	browser.auth.KeyRevoked(issued.ID)
 	browser.auth.SetMarkLifetime(time.Hour) // a second timer would hold the mark for an hour
 	browser.auth.KeyRevoked(issued.ID)
 	require.Equal(t, 1, browser.auth.Marks())
-	require.Eventually(t, func() bool { return browser.auth.Marks() == 0 }, time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return browser.auth.Marks() == 0 }, 5*time.Second, 5*time.Millisecond, "the first timer retires the mark")
+
+	// The other order: a second timer of 50 ms would retire a mark of an hour, which the first
+	// order cannot show (the first timer drops the mark either way).
+	held, err := browser.keys.Create(t.Context(), model.NewAPIKey{Name: "held", Role: model.RoleMember})
+	require.NoError(t, err)
+	browser.auth.SetMarkLifetime(time.Hour)
+	browser.auth.KeyRevoked(held.ID)
+	browser.auth.SetMarkLifetime(50 * time.Millisecond)
+	browser.auth.KeyRevoked(held.ID)
+	time.Sleep(300 * time.Millisecond) // a wait for what must not happen: the second's lifetime and more
+	require.Equal(t, 1, browser.auth.Marks(), "the second revocation set no timer of its own")
 }
 
 // heldRequest is a log stream's upgrade request as the API's middleware passes it on: the
