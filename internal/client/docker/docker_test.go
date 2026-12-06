@@ -195,6 +195,28 @@ func TestCreateAppliesTheSandboxRules(t *testing.T) {
 	require.Len(t, runtime.commandsStartingWith("network", "create"), 1)
 }
 
+// Image answers the image's id, pulling it when missing; a job that names the id runs that image
+// and Create asks the runtime nothing more about it, so the image a job's caches were chosen for
+// is the image that runs (B70).
+func TestAJobWithItsImagesIDRunsThatImage(t *testing.T) {
+	t.Parallel()
+	runtime := newFakeRuntime()
+	sandboxes := newSandboxes(t, runtime, nil)
+	digest, err := sandboxes.Image(t.Context(), "example.com/sandbox:1", io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, "sha256:feed", digest)
+
+	runtime.set("image inspect", answer{stdout: `[{"Id":"sha256:moved"}]`}) // the tag moved since
+	job := newJob()
+	job.ImageDigest = digest
+	sandbox, err := sandboxes.Create(t.Context(), job, io.Discard)
+	require.NoError(t, err)
+	require.Equal(t, "sha256:feed", sandbox.ImageDigest)
+	created := runtime.commandsStartingWith("create")
+	require.Len(t, created, 1)
+	require.Contains(t, strings.Join(created[0], " "), "--entrypoint just sha256:feed check")
+}
+
 func TestCreatePullsAMissingImageAndFailsWhenThereIsNone(t *testing.T) {
 	t.Parallel()
 	runtime := newFakeRuntime()
