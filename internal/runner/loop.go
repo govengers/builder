@@ -277,9 +277,10 @@ const signalStatusBase = 128
 // start starts the job's command in its directory, the workspace or a directory of the tree in it
 // (B130), checked first.
 func (l *eventLoop) start(job protocol.Job) (*command, error) {
-	directory, err := jobDirectory(l.runner.options.Directory, job.Directory)
+	directory, err := openJobDirectory(l.runner.options.Directory, job.Directory)
 	if err != nil {
 		return nil, err
 	}
-	return start(job, directory, l.runner.options.Environment)
+	defer func() { _ = directory.Close() }() // the command's chdir is done once start returns
+	return start(job, dirPath(directory), l.runner.options.Environment)
 }

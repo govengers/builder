@@ -105,6 +105,8 @@ func TestMalformedPayloadsBreakTheProtocol(t *testing.T) {
 		{"variable without a name", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":["=x"]}`)}},
 		{"variable without a value sign", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":["PATH"]}`)}},
 		{"NUL in an argument", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["a\u0000b"],"environment":[]}`)}},
+		{"NUL in the directory", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":[],"directory":"a\u0000b"}`)}},
+		{"missing directory", protocol.Frame{Type: protocol.TypeJob, Payload: []byte(`{"command":["true"],"environment":[]}`)}},
 		{"negative grace", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":-1}`)}},
 		{"grace over the bound", protocol.Frame{Type: protocol.TypeStop, Payload: []byte(`{"graceSeconds":3601}`)}},
 		{"release with a payload", protocol.Frame{Type: protocol.TypeRelease, Payload: []byte(`{}`)}},
