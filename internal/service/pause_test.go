@@ -457,10 +457,27 @@ func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testi
 	require.Equal(t, int32(1), command.executed.Load())
 	lost := application.Events.AwaitFields(t, map[string]string{"name": "leadership.lost", "leadership.cause": "unsettled"})
 	require.Contains(t, fmt.Sprint(lost["leadership"]), "deadline exceeded", "a timed-out commit is a loss: the server pauses")
-	resumed := application.Events.AwaitFields(t, map[string]string{"name": "leadership.resume", "outcome": "success"})
-	require.GreaterOrEqual(t, resumed["leadership"].(map[string]any)["drain_ended"], 1, "the drain ended the unsettled commit's session")
+	// Any resume's drain, not the first: on a loaded host another write may overrun its bound and
+	// pause the server once more, and that resume's drain finds nothing of the held commit's.
+	for bound := time.Now().Add(testapplication.AwaitDeadline); !drainEndedASession(application); {
+		if time.Now().After(bound) {
+			t.Fatalf("no resume's drain ended the unsettled commit's session within %s; the resumes: %v",
+				testapplication.AwaitDeadline, application.Events.Matching("name", "leadership.resume"))
+		}
+		time.Sleep(10 * time.Millisecond) //nolint:forbidigo // a resume has no event the test could wait on for its drain's count
+	}
 	execute := application.Events.AwaitFields(t, map[string]string{"name": "run.execute", "run.id": run.String()})
 	require.Equal(t, 2, execute["run"].(map[string]any)["start_attempts"], "the move read back after the drain, then made again")
+}
+
+// drainEndedASession says whether a successful resume's drain ended at least one session.
+func drainEndedASession(application *testapplication.Application) bool {
+	for _, resumed := range application.Events.Matching("name", "leadership.resume") {
+		if ended, _ := resumed["leadership"].(map[string]any)["drain_ended"].(int); resumed["outcome"] == "success" && ended >= 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // dropCancelRequests loses every cancel request on its way to the database.
