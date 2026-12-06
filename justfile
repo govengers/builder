@@ -24,7 +24,7 @@ browser_workers := "2"
 browser_budget_ms := "180000"
 # Paths whose change needs no journey beyond @smoke. Only Go code and embedded files, which the binaries fingerprint,
 # and files no journey process reads: the record's key leaves them out, except a path a spec claims (TST-020)
-browser_unaffected := "cmd internal pkg test docs docker .github go.mod go.sum sqlc.yaml openapi.yaml README.md"
+browser_unaffected := "cmd internal pkg test docs docker .github sqlc.yaml openapi.yaml README.md"
 # Generated files, committed; generate-check fails when they differ from what generate writes (TCH-003)
 generated := "internal/repository/internal/sqlc pkg/apiclient pkg/command openapi.yaml ui/src/api"
 
@@ -240,9 +240,11 @@ test-typescript: ui-check _ui-bundle
 
 # Changed paths: the arguments, one each, or else git's: with BASE_SHA (CI) its diff against the checkout, without it
 # the merge base with origin/${BASE_REF:-main} against the working tree plus untracked files. A spec selects itself and
-# is selected by a path at or below one it claims (a `// covers: <path> ...` line, the path must exist); a path below
-# browser_unaffected adds nothing; FULL=true, CI without BASE_SHA, a base that is not a commit of a full clone, or any
-# other path: all.
+# is selected by a path at or below one it claims (a `// covers: <path> ...` line, the path must exist); a path the
+# journeys run through, which is at or below a package the binaries of browser_binaries compile (go list -deps, not a
+# _test.go file or testdata), or go.mod and go.sum, selects all: a server change reaches the journeys; any other path
+# below browser_unaffected adds nothing; FULL=true, CI without BASE_SHA, a base that is not a commit of a full clone,
+# or any other path: all.
 # The browser journeys a change needs (TST-020): prints `all` or the --grep pattern `@smoke|<spec>\.spec\.ts|...`
 [positional-arguments]
 browser-select *paths:
@@ -286,6 +288,21 @@ browser-select *paths:
             changed+=$'\n'"$untracked"
         fi
     fi
+    # the directories of this module's packages the journeys' binaries compile, read once a path needs them
+    journey_packages=""
+    journey_packages_read=false
+    runs_through() {
+        case "$1" in go.mod | go.sum) return 0 ;; *_test.go | testdata/* | */testdata/*) return 1 ;; esac
+        if [ "$journey_packages_read" = false ]; then
+            module=$(go list -m)
+            journey_packages=$(go list -deps -f '{{{{if .Module}}{{{{if eq .Module.Path "'"$module"'"}}{{{{.Dir}}{{{{end}}{{{{end}}' {{browser_binaries}} | sed -e "s#^$PWD/##" -e '/^$/d')
+            journey_packages_read=true
+        fi
+        while IFS= read -r directory; do
+            case "$1" in "$directory"/*) return 0 ;; esac
+        done <<< "$journey_packages"
+        return 1
+    }
     selected=""
     while IFS= read -r path; do
         path="${path#./}"
@@ -301,6 +318,7 @@ browser-select *paths:
             selected+="$found"
             continue
         fi
+        if runs_through "$path"; then every "$path goes into the journeys' binaries"; fi
         for unaffected in {{browser_unaffected}}; do
             case "$path" in "$unaffected" | "$unaffected"/*) continue 2 ;; esac
         done
@@ -368,6 +386,7 @@ ci-checks: generate-check db-check openapi-check script-test
 script-test:
     hack/fetch-postgres_test.sh
     hack/postgrestest_test.sh
+    hack/browser-select_test.sh
 
 # Everything CI runs on a change, in one go
 check: lint generate-check db-check openapi-check script-test test test-e2e test-typescript ui-e2e vulncheck
