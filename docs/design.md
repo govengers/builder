@@ -228,6 +228,7 @@ Each line: the default these contracts take, then the alternative MaPa may choos
 18. B127: supersede only after both builds reported, keeping the units another run waits on. Alternative: cancel the older run whole when the newer one is queued.
 19. B129: flaky notices live on the unit-attempt facts until W14. Alternative: a table of flakes now.
 20. B130: one architecture per run, the lookup's agent's, with the build and its units bound to it. Alternative: each unit routed to any agent of a matching architecture.
+21. B130: a run whose architecture no connected agent has waits at most `AGENT_GRACE_SECONDS` (75 s), then ends `errored` "no agent of architecture <arch>", never looked up again under another. Alternative: a longer bound such as B66's ten minutes, or waiting `queued` without a bound as any run without an agent does.
 
 ## What M4 simplifies
 
