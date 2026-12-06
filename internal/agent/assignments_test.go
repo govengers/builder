@@ -252,6 +252,7 @@ type hosting struct {
 	store           runs.Store
 	removeLeftovers func(context.Context) error
 	bounds          *checkout.Bounds
+	executor        runs.Executor // greenRuns when nil
 }
 
 // hostedAs runs a Host as hosts says until the test ends, with greenRuns.
@@ -275,12 +276,16 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 	if bounds == nil {
 		bounds = &checkout.Bounds{}
 	}
+	var executor runs.Executor = greenRuns{}
+	if hosts.executor != nil {
+		executor = hosts.executor
+	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: bounds,
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, hosts.removeLeftovers), Store: hosts.store,
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, hosts.removeLeftovers), Store: hosts.store,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -1164,4 +1169,48 @@ func TestTheStopsCloseWaitsOnlyWhatIsLeftOfItsBound(t *testing.T) {
 	cancel()
 	require.NoError(t, <-ended)
 	require.Less(t, time.Since(stopping), bound+time.Second, "the stop's bound held, the close's wait within it")
+}
+
+// runtimeImageID is the id runtimeAnswering answers for every image.
+const runtimeImageID = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+// movingRuns is an Executor that refuses an assignment of fence 1 for its image moved to moved, and
+// ends every other one green on the digest its manifest names.
+type movingRuns struct{ moved string }
+
+func (m movingRuns) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
+	release := func(context.Context) (runs.Release, error) {
+		return runs.Release{Sandbox: "sandbox-" + assign.Assignment.String()}, nil
+	}
+	if assign.Fence == 1 {
+		return runs.Execution{Outcome: protocol.Outcome{Verdict: "errored", Summary: "the image moved"}, Stale: map[string]string{assign.Image: m.moved}, Release: release}
+	}
+	execution := greenRuns{}.Execute(ctx, assign, started)
+	execution.Digest = assign.Manifest[0].Digest
+	return execution
+}
+
+// The agent reports the digest its runtime reads for each target's image, the leader binds the
+// run's manifest to it; an image that moved by the agent's execution is refused with stale, the
+// run assigned again with the digest read, and it runs on that one (B83, B91).
+func TestTheAgentsPoolBindsTheRunAndAStaleAssignsItAgain(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	commit := project(t, application)
+	created, err := application.Projects.ByName(t.Context(), "builder")
+	require.NoError(t, err)
+	projectID := created.ID
+	moved := "sha256:" + string(make64('d'))
+	hostedAs(t, application, key, hosting{session: uuid.New(), store: newMemoryStore(), executor: movingRuns{moved: moved}})
+	require.Eventually(t, func() bool {
+		return application.Agents.PoolDigest(keyID, projectID, "example.com/sandbox:1") == runtimeImageID
+	},
+		liveness, 10*time.Millisecond, "the agent's pool report")
+
+	run := requestRef(t, application, commit)
+	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictGreen, finished.Verdict)
+	require.Equal(t, int64(2), finished.AssignmentFence, "assigned again once")
+	require.Equal(t, moved, finished.ImageDigest, "it ran on the digest it read")
 }
