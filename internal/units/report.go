@@ -1,7 +1,8 @@
-// Package units holds what the leader and a run's build exchange about Go units (design B120): the
-// plan the leader hands the build, the report the build writes, and the leader's check of that
-// report, which is the job's own word and never trusted beyond its own run.
 package units
+
+// What the leader and a run's build exchange about Go units (design B120): the plan the leader
+// hands the build, the report the build writes, and the leader's check of that report, which is the
+// job's own word and never trusted beyond its own run.
 
 import (
 	"bytes"
@@ -29,10 +30,10 @@ const (
 	StateExcluded = "excluded" // no file of the directory matches the build constraints
 )
 
-// Entry is one candidate in the build's `outputs/report.json`: its directory, its import path,
+// ReportEntry is one candidate in the build's `outputs/report.json`: its directory, its import path,
 // its state, whether it has tests under the build's constraints, and the index of its test binary
 // (`<index>.test` in the outputs) or nil.
-type Entry struct {
+type ReportEntry struct {
 	Directory  string `json:"directory"`
 	ImportPath string `json:"importPath"`
 	State      string `json:"state"`
@@ -47,7 +48,7 @@ const NoReport = "the build did not report"
 // Checked is one candidate after the leader's check: its valid entry, or Notice NoReport.
 type Checked struct {
 	Candidate string
-	Entry     *Entry
+	Entry     *ReportEntry
 	Notice    string
 }
 
@@ -70,7 +71,7 @@ func Check(plan Plan, modulePath string, report []byte, binaries map[int]bool) [
 		return checked
 	}
 	seen := make(map[string]int, len(entries))
-	valid := make(map[string]*Entry, len(entries))
+	valid := make(map[string]*ReportEntry, len(entries))
 	for _, raw := range entries {
 		var named struct{ Directory string }
 		if json.Unmarshal(raw, &named) == nil {
@@ -94,7 +95,7 @@ func Check(plan Plan, modulePath string, report []byte, binaries map[int]bool) [
 }
 
 // decodeEntry decodes one entry strictly: every field, no other, and only binary may be null.
-func decodeEntry(raw json.RawMessage) (*Entry, bool) {
+func decodeEntry(raw json.RawMessage) (*ReportEntry, bool) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	var fields map[string]json.RawMessage
@@ -107,14 +108,14 @@ func decodeEntry(raw json.RawMessage) (*Entry, bool) {
 			return nil, false
 		}
 	}
-	var entry Entry
+	var entry ReportEntry
 	if decoder.Decode(&entry) != nil {
 		return nil, false
 	}
 	return &entry, true
 }
 
-func validEntry(entry *Entry, position int, modulePath string, binaries map[int]bool) bool {
+func validEntry(entry *ReportEntry, position int, modulePath string, binaries map[int]bool) bool {
 	if entry.ImportPath != importPathOf(modulePath, entry.Directory) {
 		return false // outside the main module, or not its directory's package
 	}

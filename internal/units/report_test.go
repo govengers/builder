@@ -8,19 +8,19 @@ import (
 	"github.com/govengers/builder/internal/units"
 )
 
-const module = "example.com/m"
+const reportModule = "example.com/m"
 
-var plan = units.Plan{Patterns: []string{"./..."}, Candidates: []string{".", "a", "b"}}
+var reportPlan = units.Plan{Patterns: []string{"./..."}, Candidates: []string{".", "a", "b"}}
 
-// valid is a report the check takes whole: the root with its test binary, a without tests, b
+// validReport is a report the check takes whole: the root with its test binary, a without tests, b
 // failed.
-const valid = `[
+const validReport = `[
  {"directory":".","importPath":"example.com/m","state":"compiled","tests":true,"binary":0},
  {"directory":"a","importPath":"example.com/m/a","state":"compiled","tests":false,"binary":null},
  {"directory":"b","importPath":"example.com/m/b","state":"failed","tests":false,"binary":null}
 ]`
 
-func notices(checked []units.Checked) []string {
+func reportNotices(checked []units.Checked) []string {
 	answer := make([]string, len(checked))
 	for position, one := range checked {
 		answer[position] = one.Notice
@@ -31,7 +31,7 @@ func notices(checked []units.Checked) []string {
 	return answer
 }
 
-// A report is the job's own word: every candidate needs exactly one valid entry, else it is
+// A report is the job's own word: every candidate needs exactly one validReport entry, else it is
 // "the build did not report", never compiled (B120).
 func TestACandidateWithoutOneValidEntryDidNotReport(t *testing.T) {
 	t.Parallel()
@@ -46,21 +46,21 @@ func TestACandidateWithoutOneValidEntryDidNotReport(t *testing.T) {
 		binaries map[int]bool
 		want     []string
 	}{
-		"valid":                       {valid, binaries, []string{"compiled", "compiled", "failed"}},
+		"validReport":                 {validReport, binaries, []string{"compiled", "compiled", "failed"}},
 		"missing report":              {"", binaries, []string{units.NoReport, units.NoReport, units.NoReport}},
 		"malformed report":            {"{", binaries, []string{units.NoReport, units.NoReport, units.NoReport}},
 		"an object":                   {`{"directory":"."}`, binaries, []string{units.NoReport, units.NoReport, units.NoReport}},
-		"trailing bytes":              {valid + "x", binaries, []string{units.NoReport, units.NoReport, units.NoReport}},
+		"trailing bytes":              {validReport + "x", binaries, []string{units.NoReport, units.NoReport, units.NoReport}},
 		"missing entry":               {`[{"directory":"a","importPath":"example.com/m/a","state":"compiled","tests":false,"binary":null}]`, binaries, []string{units.NoReport, "compiled", units.NoReport}},
-		"repeated entry":              {valid[:len(valid)-1] + `,{"directory":"a","importPath":"example.com/m/a","state":"compiled","tests":false,"binary":null}]`, binaries, []string{"compiled", units.NoReport, "failed"}},
-		"repeated, one malformed":     {valid[:len(valid)-1] + `,{"directory":"a","importPath":"example.com/m/a","state":"compiled","tests":false}]`, binaries, []string{"compiled", units.NoReport, "failed"}},
+		"repeated entry":              {validReport[:len(validReport)-1] + `,{"directory":"a","importPath":"example.com/m/a","state":"compiled","tests":false,"binary":null}]`, binaries, []string{"compiled", units.NoReport, "failed"}},
+		"repeated, one malformed":     {validReport[:len(validReport)-1] + `,{"directory":"a","importPath":"example.com/m/a","state":"compiled","tests":false}]`, binaries, []string{"compiled", units.NoReport, "failed"}},
 		"field missing":               {root(`{"directory":".","importPath":"example.com/m","state":"compiled","tests":true}`), binaries, []string{units.NoReport, "compiled", "failed"}},
 		"unknown field":               {root(`{"directory":".","importPath":"example.com/m","state":"compiled","tests":true,"binary":0,"x":1}`), binaries, []string{units.NoReport, "compiled", "failed"}},
 		"null tests":                  {root(`{"directory":".","importPath":"example.com/m","state":"compiled","tests":null,"binary":null}`), binaries, []string{units.NoReport, "compiled", "failed"}},
 		"wrong type":                  {root(`{"directory":".","importPath":"example.com/m","state":"compiled","tests":"yes","binary":0}`), binaries, []string{units.NoReport, "compiled", "failed"}},
 		"unknown state":               {root(`{"directory":".","importPath":"example.com/m","state":"passed","tests":true,"binary":0}`), binaries, []string{units.NoReport, "compiled", "failed"}},
 		"compiled with tests, no bin": {root(`{"directory":".","importPath":"example.com/m","state":"compiled","tests":true,"binary":null}`), binaries, []string{units.NoReport, "compiled", "failed"}},
-		"binary not a file":           {valid, map[int]bool{}, []string{units.NoReport, "compiled", "failed"}},
+		"binary not a file":           {validReport, map[int]bool{}, []string{units.NoReport, "compiled", "failed"}},
 		"another candidate's binary":  {root(`{"directory":".","importPath":"example.com/m","state":"compiled","tests":true,"binary":1}`), map[int]bool{0: true, 1: true}, []string{units.NoReport, "compiled", "failed"}},
 		"binary without tests":        {root(`{"directory":".","importPath":"example.com/m","state":"compiled","tests":false,"binary":0}`), binaries, []string{units.NoReport, "compiled", "failed"}},
 		"failed with a binary":        {root(`{"directory":".","importPath":"example.com/m","state":"failed","tests":true,"binary":0}`), binaries, []string{units.NoReport, "compiled", "failed"}},
@@ -72,7 +72,7 @@ func TestACandidateWithoutOneValidEntryDidNotReport(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, test.want, notices(units.Check(plan, module, []byte(test.report), test.binaries)))
+			require.Equal(t, test.want, reportNotices(units.Check(reportPlan, reportModule, []byte(test.report), test.binaries)))
 		})
 	}
 }
@@ -80,9 +80,9 @@ func TestACandidateWithoutOneValidEntryDidNotReport(t *testing.T) {
 // The check answers in the plan's order with each candidate's entry.
 func TestTheCheckAnswersInThePlansOrder(t *testing.T) {
 	t.Parallel()
-	checked := units.Check(plan, module, []byte(valid), map[int]bool{0: true})
+	checked := units.Check(reportPlan, reportModule, []byte(validReport), map[int]bool{0: true})
 	require.Len(t, checked, 3)
-	for position, candidate := range plan.Candidates {
+	for position, candidate := range reportPlan.Candidates {
 		require.Equal(t, candidate, checked[position].Candidate)
 		require.Equal(t, candidate, checked[position].Entry.Directory)
 	}

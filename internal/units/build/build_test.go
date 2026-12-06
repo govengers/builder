@@ -56,7 +56,7 @@ func jobEnvironment(t *testing.T) []string {
 
 type built struct {
 	workspace, outputs string
-	report             []units.Entry
+	report             []units.ReportEntry
 	raw                []byte
 }
 
@@ -78,7 +78,7 @@ func runBuild(t *testing.T, plan units.Plan) built {
 	require.Equal(t, before, treeState(t, workspace), "nothing written into the checkout")
 	raw, err := os.ReadFile(filepath.Join(outputs, units.ReportName)) //nolint:gosec // G304: below the test's temporary directory
 	require.NoError(t, err)
-	var report []units.Entry
+	var report []units.ReportEntry
 	require.NoError(t, json.Unmarshal(raw, &report))
 	return built{workspace: workspace, outputs: outputs, report: report, raw: raw}
 }
@@ -113,7 +113,7 @@ func TestTheBuildReportsEveryCandidateOnce(t *testing.T) {
 	plan := units.Plan{Patterns: []string{"./..."}, Candidates: []string{".", "broken", "tagged", "excluded", "external"}}
 	result := runBuild(t, plan)
 
-	require.Equal(t, []units.Entry{
+	require.Equal(t, []units.ReportEntry{
 		{Directory: ".", ImportPath: fixtureModule, State: units.StateCompiled, Tests: true, Binary: binary(0)},
 		{Directory: "broken", ImportPath: fixtureModule + "/broken", State: units.StateFailed},
 		{Directory: "tagged", ImportPath: fixtureModule + "/tagged", State: units.StateCompiled},
@@ -146,7 +146,7 @@ func TestTheBuildReportsEveryCandidateOnce(t *testing.T) {
 func TestTheRecipesTagsSelectFiles(t *testing.T) {
 	t.Parallel()
 	result := runBuild(t, units.Plan{Patterns: []string{"./tagged"}, Tags: []string{"integration"}, Candidates: []string{"tagged"}})
-	require.Equal(t, []units.Entry{
+	require.Equal(t, []units.ReportEntry{
 		{Directory: "tagged", ImportPath: fixtureModule + "/tagged", State: units.StateCompiled, Tests: true, Binary: binary(0)},
 	}, result.report)
 	require.FileExists(t, filepath.Join(result.outputs, units.BinaryName(0)))
@@ -162,7 +162,7 @@ func TestATestTaggedNotRaceIsNoUnitUnderRace(t *testing.T) {
 		t.Skip("-race needs cgo, which this toolchain has off")
 	}
 	result := runBuild(t, units.Plan{Patterns: []string{"./racefree"}, Race: true, Candidates: []string{"racefree"}})
-	require.Equal(t, []units.Entry{
+	require.Equal(t, []units.ReportEntry{
 		{Directory: "racefree", ImportPath: fixtureModule + "/racefree", State: units.StateCompiled},
 	}, result.report)
 	require.NoFileExists(t, filepath.Join(result.outputs, units.BinaryName(0)))

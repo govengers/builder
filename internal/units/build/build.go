@@ -56,7 +56,7 @@ func Run(ctx context.Context, options Options) error {
 	if err != nil {
 		return err
 	}
-	report := make([]units.Entry, len(plan.Candidates))
+	report := make([]units.ReportEntry, len(plan.Candidates))
 	for index, candidate := range plan.Candidates {
 		report[index] = build.compile(ctx, index, candidate, listed[candidate])
 	}
@@ -172,8 +172,8 @@ func (j *job) goCommand(ctx context.Context, arguments []string) *exec.Cmd {
 }
 
 // compile compiles one candidate and answers its entry, writing its compiler output to its log.
-func (j *job) compile(ctx context.Context, index int, candidate string, listed *listedPackage) units.Entry {
-	entry := units.Entry{Directory: candidate, State: units.StateFailed}
+func (j *job) compile(ctx context.Context, index int, candidate string, listed *listedPackage) units.ReportEntry {
+	entry := units.ReportEntry{Directory: candidate, State: units.StateFailed}
 	log := filepath.Join(j.options.Outputs, units.LogName(index))
 	if listed == nil {
 		_ = os.WriteFile(log, []byte("go list did not list "+candidate+"\n"), 0o644) //nolint:gosec // G306: the agent reads it
