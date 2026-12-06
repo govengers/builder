@@ -662,11 +662,13 @@ func (d *AgentDispatch) reportedDigest(agent uuid.UUID) DigestOf {
 }
 
 // assignFrame is the `assign` of a run (B83), with where the leader's copy of its log ends (B89);
-// seq 0 for welcome's. Its manifest is the record's (the run's image digest, set at its
-// assignment), which binds the execution to it; none: the agent's current digest.
+// seq 0 for welcome's. A run is an M3 command, its assignment's id the run's (B130). Its manifest
+// is the record's (the run's image digest, set at its assignment), which binds the execution to
+// it; none: the agent's current digest.
 func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
 	return protocol.Assign{
-		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.Fence(), Seq: seq, Project: run.ProjectID, Commit: run.Commit,
+		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.Fence(), Seq: seq, Kind: protocol.KindCommand, Run: run.ID,
+		Project: run.ProjectID, Commit: run.Commit,
 		Tree: run.Tree, Image: run.Image, Command: run.Recipe.Command, Timeout: int64(run.Recipe.Timeout / time.Second),
 		Manifest: []protocol.ManifestImage{{Reference: run.Image, Digest: run.ImageDigest}},
 		Fixtures: []json.RawMessage{}, LogBytes: logBytes,

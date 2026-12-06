@@ -107,7 +107,7 @@ func newFixture(t *testing.T, settled time.Duration) *fixture {
 func (f *fixture) connect(generation int64, offsets map[uuid.UUID]int64) {
 	welcome := protocol.Welcome{Type: protocol.TypeWelcome, Generation: generation}
 	for run, offset := range offsets {
-		welcome.Assignments = append(welcome.Assignments, protocol.Assign{Type: protocol.TypeAssign, Assignment: run, Fence: 1, LogBytes: offset})
+		welcome.Assignments = append(welcome.Assignments, protocol.Assign{Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: run, Fence: 1, LogBytes: offset})
 	}
 	f.relay.Welcomed(welcome)
 	f.sender.deliver(generation)
