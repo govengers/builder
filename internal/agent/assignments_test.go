@@ -490,6 +490,8 @@ type leaderFake struct {
 	mutex  sync.Mutex
 	frames []json.RawMessage
 	closed chan struct{}
+	// silentClose makes the leader never answer the agent's close; set before the agent dials.
+	silentClose atomic.Bool
 }
 
 func newLeaderFake(t *testing.T, run uuid.UUID, settles bool, after ...any) *leaderFake {
@@ -509,6 +511,11 @@ func newLeaderFake(t *testing.T, run uuid.UUID, settles bool, after ...any) *lea
 			return // one connection: a redial after the stop finds none
 		}
 		defer close(fake.closed)
+		if fake.silentClose.Load() {
+			hold := make(chan struct{})
+			t.Cleanup(func() { close(hold) })
+			conn.SetCloseHandler(func(int, string) error { <-hold; return nil })
+		}
 		if _, _, err := conn.ReadMessage(); err != nil { // the hello
 			return
 		}
@@ -609,6 +616,35 @@ func stopsLastFramesReachTheLeader(t *testing.T, settles bool) {
 	require.True(t, ok, "the last frame is a capacity")
 	require.Empty(t, last.Occupied, "the last capacity has no slot occupied")
 	require.Zero(t, last.Free, "a stopped agent offers no slot")
+}
+
+// A welcome that names no workspace bounds (an older leader) clears the bounds an earlier welcome
+// named: the agent's checkouts are refused until a welcome names them again (B82).
+func TestAWelcomeWithoutBoundsClearsTheEarlierOnes(t *testing.T) {
+	t.Parallel()
+	run := uuid.New()
+	leader := newLeaderFake(t, run, true) // its welcome names no bounds
+	runtimeSocket, _ := runtimeAnswering(t)
+	executor := blockingRuns{started: make(chan uuid.UUID, 1)}
+	bounds := &checkout.Bounds{}
+	bounds.Set(model.TreeBounds{MaximumFiles: 10, MaximumBytes: 100}) // a newer leader's, before
+	host, err := agent.NewHost(&agent.HostOptions{
+		WorkspaceBounds: bounds,
+		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: 2 * time.Second,
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+	})
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
+
+	require.Equal(t, run, <-executor.started, "the welcome came before the assignment")
+	_, known := bounds.Get()
+	require.False(t, known, "the welcome without bounds cleared them")
+	cancel()
+	require.NoError(t, <-ended)
 }
 
 // A sandbox's removal that waits for its context does not hold the agent's stop past its bound:
@@ -1055,4 +1091,23 @@ func TestAFailedPinSweepStopsNothing(t *testing.T) {
 	require.Equal(t, true, events.await(t, "agent.unpin_stale")["degraded"])
 	cancel()
 	require.NoError(t, <-ended)
+}
+
+// A stop whose flush used most of its bound closes the connection within what is left of it: a
+// leader that never answers the close holds the agent to the stop's 25 s (here 2 s), never 10 s
+// beyond it, which a container's stop grace would cut with a kill mid-handshake (B86).
+func TestTheStopsCloseWaitsOnlyWhatIsLeftOfItsBound(t *testing.T) {
+	t.Parallel()
+	leader := newLeaderFake(t, uuid.New(), true)
+	leader.silentClose.Store(true)
+	relay := &relayFake{atFlush: func() { time.Sleep(1700 * time.Millisecond) }} //nolint:forbidigo // a flush that takes most of the bound
+	const bound = 2 * time.Second
+	cancel, ended := relayHostBuilt(t, relayHosting{
+		leader: leader, factory: func(*socket.Socket) agent.Relay { return relay }, kept: newMemoryStore(), executor: greenRuns{}, stopBound: bound,
+	})
+	require.Eventually(t, func() bool { return len(leader.received(t)) > 0 }, liveness, 10*time.Millisecond, "connected")
+	stopping := time.Now()
+	cancel()
+	require.NoError(t, <-ended)
+	require.Less(t, time.Since(stopping), bound+time.Second, "the stop's bound held, the close's wait within it")
 }

@@ -83,7 +83,7 @@ func sandboxEngine(t *testing.T) (*Engine, *sandboxRuntime) {
 }
 
 // A sandbox's container is created from the image's id with B90's bounds: no capability, no new
-// privileges, no health check, bind mounts, memory and swap the same bound.
+// privileges, no health check, bind mounts, memory and swap the same bound, a tmpfs at /tmp.
 func TestASandboxIsCreatedAsB90Says(t *testing.T) {
 	t.Parallel()
 	engine, runtime := sandboxEngine(t)
@@ -91,7 +91,7 @@ func TestASandboxIsCreatedAsB90Says(t *testing.T) {
 		Name: "builder-sandbox-1", Image: image, Labels: map[string]string{AgentLabel: "instance-1"}, User: "1000:1000",
 		Entrypoint: []string{"/opt/builder/builder", "runner"}, Env: []string{"HOME=/workspace"},
 		Mounts:  []Mount{{Source: "/data/agent/bin/builder-1", Target: "/opt/builder/builder", ReadOnly: true}},
-		Network: "builder-sandbox-1", CPUs: 1.5, Memory: 1 << 30, Processes: 512,
+		Network: "builder-sandbox-1", CPUs: 1.5, Memory: 1 << 30, Processes: 512, Tmpfs: 256 << 20,
 	})
 	require.NoError(t, err)
 	require.Equal(t, "c0ffee", id)
@@ -116,6 +116,7 @@ func TestASandboxIsCreatedAsB90Says(t *testing.T) {
 	require.Equal(t, int64(1<<30), host.MemorySwap)
 	require.Equal(t, int64(512), *host.PidsLimit)
 	require.Equal(t, "builder-sandbox-1", string(host.NetworkMode))
+	require.Equal(t, map[string]string{"/tmp": "rw,exec,nosuid,nodev,size=268435456,mode=1777"}, host.Tmpfs, "/tmp in memory, within it")
 	require.Len(t, host.Mounts, 1)
 	require.True(t, host.Mounts[0].ReadOnly)
 	require.InDelta(t, 1, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerCreate, outcomeOK)), 0)

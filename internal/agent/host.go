@@ -266,9 +266,22 @@ func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) 
 		// the next start's hello, with its capacity counted anew (B86).
 		bounded, cancel := context.WithTimeout(context.Background(), cmp.Or(h.options.StopBound, stopBound))
 		defer cancel()
+		we := wideevent.Begin(h.options.Emitter, "agent.stop")
+		defer we.Emit()
 		machine.Stop(bounded)
 		machine.Flush(bounded)
 		relay.flush(bounded) // the runs' last output and logEnd, after their final frames
+		// The close handshake, within the same bound: the leader answers only once it read every
+		// frame before the close, the relay's last log bytes among them (B86, B89).
+		closed := socket.StopNoConnection
+		if connection := h.socket.Load(); connection != nil {
+			closed = connection.Stop(bounded)
+		}
+		we.String("agent.close", closed)
+		if closed == socket.StopTimedOut {
+			we.Bool("degraded", true) // the leader may lack what it had not read: the next start sends a kept outcome's log again
+		}
+		we.Success()
 		return errStopDone
 	}
 }
@@ -301,11 +314,14 @@ func (r *relayed) frameOf(machine *runs.Machine) func(frameType string, data []b
 
 // welcomedOf keeps a welcome's bounds of a workspace for the checkout, then tells the machine of
 // the welcome and the relay, which only reads it: the connection delivers nothing yet. The bounds
-// come first, so no assignment of the welcome runs a checkout before them.
+// come first, so no assignment of the welcome runs a checkout before them. A welcome that names
+// none (an older leader) clears earlier ones: its runs are refused at their checkout (B82).
 func (r *relayed) welcomedOf(machine *runs.Machine, bounds *checkout.Bounds) func(welcome protocol.Welcome) {
 	return func(welcome protocol.Welcome) {
-		if named := welcome.WorkspaceBounds; named != nil { // an older leader names none (B82)
+		if named := welcome.WorkspaceBounds; named != nil {
 			bounds.Set(model.TreeBounds{MaximumFiles: named.MaximumFiles, MaximumBytes: named.MaximumBytes})
+		} else {
+			bounds.Clear()
 		}
 		machine.Welcomed(welcome)
 		if r.relay != nil {
