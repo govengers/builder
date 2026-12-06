@@ -1393,18 +1393,27 @@ func TestAKeptOutcomeWithoutItsResultsIsNotRestored(t *testing.T) {
 	require.True(t, unitResultsOf(whole)(frames[indexOf(frames, finishedOf(whole))-1]))
 }
 
-// Results the frame cannot carry end the assignment errored, without results (B123).
-func TestResultsPastTheFramesBoundEndTheAssignmentErrored(t *testing.T) {
+// Results the frame cannot carry, past its bound or not UTF-8, end the assignment errored, without
+// results: never a frame the leader refuses at every resend (B123).
+func TestResultsTheFrameCannotCarryEndTheAssignmentErrored(t *testing.T) {
 	t.Parallel()
-	agent := newMachine(t, 1, nil)
-	agent.executions.results = json.RawMessage(`"` + strings.Repeat("x", protocol.MaximumUnitResultsBytes) + `"`)
-	run := uuid.New()
-	agent.welcome(1)
-	agent.Deliver()
-	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
-	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
-	finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
-	require.Equal(t, "errored", finished.Outcome.Verdict)
-	require.Nil(t, finished.UnitResults)
-	require.Zero(t, count(agent.wire.sent(), unitResultsOf(run)))
+	for name, results := range map[string]json.RawMessage{
+		"past the bound": json.RawMessage(`"` + strings.Repeat("x", protocol.MaximumUnitResultsBytes) + `"`),
+		"not UTF-8":      json.RawMessage("{\"a\":\"\xff\xfe\"}"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			agent := newMachine(t, 1, nil)
+			agent.executions.results = results
+			run := uuid.New()
+			agent.welcome(1)
+			agent.Deliver()
+			require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+			agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
+			finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
+			require.Equal(t, "errored", finished.Outcome.Verdict)
+			require.Nil(t, finished.UnitResults)
+			require.Zero(t, count(agent.wire.sent(), unitResultsOf(run)))
+		})
+	}
 }

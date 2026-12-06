@@ -46,6 +46,18 @@ func (s *FileStore) RemoveOutcome(pair runs.Pair) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	directory := execute.RunDirectory(s.directory, pair.Assignment)
+	// The results first, each file by its own fence: a late removal of an older fence never takes
+	// the next fence's (B123).
+	results, err := execute.ReadUnitResults(directory)
+	removable, guarded := guard(err, results.Fence, pair)
+	if guarded != nil {
+		return guarded
+	}
+	if removable {
+		if err := execute.RemoveUnitResults(directory); err != nil {
+			return err
+		}
+	}
 	held, err := execute.ReadOutcome(directory)
 	if removable, guarded := guard(err, held.Fence, pair); !removable {
 		return guarded

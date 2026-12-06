@@ -193,14 +193,17 @@ func readJSON(path string, value any) ([]byte, error) {
 	return data, nil
 }
 
-// RemoveOutcome removes the run's kept outcome once the leader settled it (B86), its results first
-// (B123): an outcome left without them is not restored and removed at the next start, while results
-// left without an outcome would keep the directory; none is no error.
+// RemoveOutcome removes the run's kept outcome once the leader settled it (B86); none is no error.
 func RemoveOutcome(directory string) error {
-	if err := removeDurably(directory, resultsFile); err != nil {
-		return err
-	}
 	return removeDurably(directory, outcomeFile)
+}
+
+// RemoveUnitResults removes the assignment's kept results with its outcome (B123); none is no
+// error. Either order recovers from an end between the two: an outcome without its results is not
+// restored and is removed at the next start, results without an outcome go with the start's sweep
+// (Executor.RemoveOrphanLogs).
+func RemoveUnitResults(directory string) error {
+	return removeDurably(directory, resultsFile)
 }
 
 // RemoveReleased removes the run's kept release once a delivered capacity reflected it (B84); none

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -330,4 +331,24 @@ func TestAHeldOutcomeWithResultsWaitsForItsFinished(t *testing.T) {
 	require.Empty(t, actions.verdicts)
 	require.Empty(t, actions.giveUps, "held by the agent: no restart's end")
 	require.True(t, actions.excluded[run.ID])
+}
+
+// A connection holds at most maximumPendingResults unitResults without their finished, then breaks
+// the protocol (1007); its end drops what it held, another connection's stays (B123).
+func TestPendingResultsAreBoundedPerConnectionAndGoWithIt(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	results := func(generation int64) error {
+		frame, _, err := protocol.NewUnitResults(uuid.New(), 1, json.RawMessage(`{}`))
+		require.NoError(t, err)
+		return dispatch.resultsArrived(agent.key, generation, frame)
+	}
+	for range maximumPendingResults {
+		require.NoError(t, results(1))
+	}
+	require.ErrorIs(t, results(1), protocol.ErrMalformed, "one past the bound")
+	require.NoError(t, results(2), "another connection's own bound")
+
+	dispatch.Disconnected(agent.key, 1)
+	require.Len(t, dispatch.pendingResults, 1, "the ended connection's results went, the other's stayed")
 }

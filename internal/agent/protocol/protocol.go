@@ -413,6 +413,11 @@ func (u *UnitResults) validate() error {
 	if u.Type != TypeUnitResults || u.Assignment == uuid.Nil || u.Fence <= 0 || len(u.Results) == 0 || len(u.Results) > MaximumUnitResultsBytes {
 		return fmt.Errorf("unitResults: an assignment, its fence and results of 1 to %d bytes", MaximumUnitResultsBytes)
 	}
+	// encoding/json passes a RawMessage's invalid UTF-8 through, which the leader's Decode refuses
+	// (1007): refused here, the agent ends the assignment errored instead of resending it forever
+	if !utf8.Valid(u.Results) {
+		return errors.New("unitResults: results that are not UTF-8")
+	}
 	return nil
 }
 

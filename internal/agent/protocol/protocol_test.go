@@ -117,6 +117,8 @@ func TestUnitResultsArriveAsTheirReferenceNames(t *testing.T) {
 
 	_, _, err = protocol.NewUnitResults(uuid.New(), 1, json.RawMessage(`"`+strings.Repeat("x", protocol.MaximumUnitResultsBytes)+`"`))
 	require.Error(t, err, "results past the bound")
+	_, _, err = protocol.NewUnitResults(uuid.New(), 1, json.RawMessage("{\"a\":\"\xff\xfe\"}"))
+	require.ErrorContains(t, err, "not UTF-8", "the leader's Decode would refuse them at every resend")
 	require.ErrorIs(t, protocol.Decode([]byte(`{"type":"unitResults","assignment":"`+uuid.NewString()+`","fence":1}`), &protocol.UnitResults{}),
 		protocol.ErrMalformed, "no results")
 }

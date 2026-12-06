@@ -725,8 +725,9 @@ func (m *Machine) keepResults(key Pair, held *protocol.Held, raw json.RawMessage
 	return &results, true
 }
 
-// summaryResultsUnsent is the verdict of an assignment whose results the frame cannot carry (B123).
-const summaryResultsUnsent = "the unit's results could not be reported: they exceed the frame's bound"
+// summaryResultsUnsent is the verdict of an assignment whose results the frame cannot carry (B123):
+// past its bound, or not UTF-8.
+const summaryResultsUnsent = "the unit's results could not be reported: the frame cannot carry them"
 
 // release removes an execution's sandbox, again with backoff while something is left: the pair's
 // slot stays occupied and the agent counts a leftover meanwhile (B84, B86, B90). It answers false
