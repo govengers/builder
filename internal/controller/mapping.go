@@ -9,16 +9,43 @@ import (
 
 func toRecipes(recipes []api.Recipe) []model.Recipe {
 	return mapItems(recipes, func(recipe api.Recipe) model.Recipe {
-		return model.Recipe{Name: recipe.Name, Command: recipe.Command, Timeout: time.Duration(recipe.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(recipe.Kind)}
+		timeout := time.Duration(recipe.TimeoutSeconds) * time.Second
+		return model.Recipe{Name: recipe.Name, Command: recipe.Command, Units: toUnits(recipe.Units, timeout), Timeout: timeout, Kind: model.RecipeKind(recipe.Kind)}
 	})
+}
+
+func toUnits(units *api.RecipeUnits, recipeTimeout time.Duration) *model.Units {
+	if units == nil {
+		return nil
+	}
+	declared := model.Units{
+		Kind: model.UnitKind(units.Kind), Packages: units.Packages, Tags: units.Tags, Flags: units.Flags,
+		Timeout: time.Duration(units.TimeoutSeconds) * time.Second, Inputs: units.Inputs, Uncached: units.Uncached,
+	}.WithDefaults(recipeTimeout)
+	return &declared
+}
+
+func toAPIRecipe(recipe model.Recipe) api.Recipe {
+	return api.Recipe{
+		Name: recipe.Name, Command: recipe.Command, Units: toAPIUnits(recipe.Units), TimeoutSeconds: int(recipe.Timeout / time.Second),
+		Kind: api.RecipeKind(recipe.Kind),
+	}
+}
+
+func toAPIUnits(units *model.Units) *api.RecipeUnits {
+	if units == nil {
+		return nil
+	}
+	return &api.RecipeUnits{
+		Kind: api.UnitKind(units.Kind), Packages: units.Packages, Tags: units.Tags, Flags: units.Flags,
+		TimeoutSeconds: int(units.Timeout / time.Second), Inputs: units.Inputs, Uncached: units.Uncached,
+	}
 }
 
 func toProjectItem(project model.Project) api.ProjectItem {
 	return api.ProjectItem{
 		ID: project.ID, Name: project.Name, Image: project.Image, OriginURL: project.OriginURL,
-		Recipes: mapItems(project.Recipes, func(recipe model.Recipe) api.Recipe {
-			return api.Recipe{Name: recipe.Name, Command: recipe.Command, TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: api.RecipeKind(recipe.Kind)}
-		}),
+		Recipes:       mapItems(project.Recipes, toAPIRecipe),
 		DefaultBranch: project.DefaultBranch, ProtectedBranches: project.ProtectedBranches, WarmRecipes: project.WarmRecipes,
 		CreatedBy: project.CreatedBy, UpdatedBy: project.UpdatedBy, CreatedAt: project.CreatedAt, UpdatedAt: project.UpdatedAt,
 	}
@@ -26,7 +53,7 @@ func toProjectItem(project model.Project) api.ProjectItem {
 
 func toRunItem(run model.Run) api.RunItem {
 	item := api.RunItem{
-		ID: run.ID, Project: run.Project, Recipe: run.Recipe.Name, Command: run.Recipe.Command,
+		ID: run.ID, Project: run.Project, Recipe: run.Recipe.Name, Command: run.Recipe.Command, Units: toAPIUnits(run.Recipe.Units),
 		TimeoutSeconds: int(run.Recipe.Timeout / time.Second), Kind: api.RecipeKind(run.Recipe.Kind), Image: run.Image,
 		State: api.RunState(run.State), ExitCode: run.ExitCode, ServerVersion: optionalText(run.ServerVersion),
 		Stages: toRunStages(run.Stages), StageDurations: toStageDurations(run.StageDurations()),

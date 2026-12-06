@@ -441,6 +441,10 @@ func TestTheNewestJudgedRunIsReadForTheWholeKey(t *testing.T) {
 		"tree":    func(key *model.AnswerKey) { key.Tree = strings.Repeat("e", 40) },
 		"digest":  func(key *model.AnswerKey) { key.ImageDigest = "sha256:" + strings.Repeat("f", 64) },
 		"command": func(key *model.AnswerKey) { key.Command = []string{"just", "check", "-v"} },
+		// a units declaration beside the same command is another key (B130)
+		"units": func(key *model.AnswerKey) {
+			key.Units = (model.Units{Kind: model.UnitKindGo, Packages: []string{"./..."}}).Canonical()
+		},
 		"kind":    func(key *model.AnswerKey) { key.Kind = model.RecipeKindFull },
 		"timeout": func(key *model.AnswerKey) { key.Timeout = 2 * time.Minute },
 		"commit":  func(key *model.AnswerKey) { key.WorkspaceCommit = strings.Repeat("d", 40) },

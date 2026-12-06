@@ -2562,6 +2562,9 @@
           "timeoutSeconds": {
             "format": "int64",
             "type": "integer"
+          },
+          "units": {
+            "$ref": "#/components/schemas/RecipeUnits"
           }
         },
         "required": [
@@ -2578,6 +2581,57 @@
           "full"
         ],
         "type": "string"
+      },
+      "RecipeUnits": {
+        "properties": {
+          "flags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "inputs": {
+            "additionalProperties": {
+              "items": {
+                "type": "string"
+              },
+              "nullable": true,
+              "type": "array"
+            },
+            "type": "object"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/UnitKind"
+          },
+          "packages": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeoutSeconds": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "uncached": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "packages"
+        ],
+        "type": "object"
       },
       "RelativeTime": {
         "additionalProperties": false,
@@ -2868,6 +2922,9 @@
           "tree": {
             "nullable": true,
             "type": "string"
+          },
+          "units": {
+            "$ref": "#/components/schemas/RecipeUnits"
           },
           "verdict": {
             "allOf": [
@@ -4450,6 +4507,12 @@
           "runs"
         ],
         "type": "object"
+      },
+      "UnitKind": {
+        "enum": [
+          "go"
+        ],
+        "type": "string"
       },
       "UpdateProjectRequest": {
         "properties": {

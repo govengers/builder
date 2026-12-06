@@ -19,7 +19,7 @@ import Icon from '@/ui/Icon/Icon.vue'
 import Input from '@/ui/Input/Input.vue'
 import Select from '@/ui/Select/Select.vue'
 import Textarea from '@/ui/Textarea/Textarea.vue'
-import { createRequest, draftOf, lineOfEntry, type ProjectDraft, updateRequest } from './draft'
+import { createRequest, draftOf, lineOfEntry, type ProjectDraft, unitsSummary, updateRequest } from './draft'
 
 const props = defineProps<{ project?: ProjectItem | undefined }>()
 const open = defineModel<boolean>({ default: false })
@@ -109,7 +109,10 @@ async function save(): Promise<void> {
           <Field label="Kind"><Select v-model="recipe.kind" :options="kinds" :name="`recipes.${index}.kind`" /></Field>
           <Field label="Timeout (s)" :error="fieldError(`recipes[${index}].timeoutSeconds`)"><Input v-model="recipe.timeoutSeconds" type="number" min="1" :name="`recipes.${index}.timeoutSeconds`" /></Field>
           <Button variant="ghost" size="sm" :label="`Remove recipe ${recipe.name}`" @click="draft.recipes.splice(index, 1)"><template #icon><Icon name="trash" /></template></Button>
-          <fieldset class="recipe__command">
+          <p v-if="recipe.units" class="recipe__units" :data-units="recipe.name">
+            Units: <span class="mono">{{ unitsSummary(recipe.units) }}</span>. Declared through the API; this form keeps them as they are.
+          </p>
+          <fieldset v-else class="recipe__command">
             <legend>Command: one argument per field, exactly as passed</legend>
             <div v-for="(_, position) in recipe.arguments" :key="position" class="argument">
               <Field :label="`Argument ${position + 1}`" hide-label>
@@ -137,6 +140,7 @@ async function save(): Promise<void> {
 .recipes { display: grid; gap: var(--ui-space-3); margin: 0; padding: 0; border: 0; }
 .recipes legend { margin-bottom: var(--ui-space-2); font-weight: var(--ui-weight-semibold); }
 .recipe { display: grid; grid-template-columns: minmax(0, 1fr) 7rem 7rem auto; gap: var(--ui-space-3); align-items: end; padding: var(--ui-space-3); border: var(--ui-border-width) solid var(--ui-border); border-radius: var(--ui-radius-control); }
+.recipe__units { grid-column: 1 / -1; color: var(--ui-muted); font-size: var(--ui-text-sm); }
 .recipe__command { display: grid; gap: var(--ui-space-2); grid-column: 1 / -1; margin: 0; padding: 0; border: 0; }
 .recipe__command legend { margin-bottom: var(--ui-space-1); color: var(--ui-muted); font-size: var(--ui-text-sm); }
 .argument { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--ui-space-2); align-items: start; }

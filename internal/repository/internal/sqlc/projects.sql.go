@@ -117,6 +117,7 @@ type InsertRecipesParams struct {
 	Name           string
 	Position       int32
 	Command        []string
+	Units          []byte
 	TimeoutSeconds int32
 	Kind           string
 }
@@ -160,7 +161,7 @@ func (q *Queries) ListProjectsByIDs(ctx context.Context, ids []uuid.UUID) ([]Pro
 }
 
 const listRecipesByProjectIDs = `-- name: ListRecipesByProjectIDs :many
-SELECT project_id, name, position, command, timeout_seconds, kind FROM recipes WHERE project_id = ANY($1::uuid[]) ORDER BY project_id, position
+SELECT project_id, name, position, command, timeout_seconds, kind, units FROM recipes WHERE project_id = ANY($1::uuid[]) ORDER BY project_id, position
 `
 
 func (q *Queries) ListRecipesByProjectIDs(ctx context.Context, projectIds []uuid.UUID) ([]Recipe, error) {
@@ -179,6 +180,7 @@ func (q *Queries) ListRecipesByProjectIDs(ctx context.Context, projectIds []uuid
 			&i.Command,
 			&i.TimeoutSeconds,
 			&i.Kind,
+			&i.Units,
 		); err != nil {
 			return nil, err
 		}
