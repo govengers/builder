@@ -450,6 +450,13 @@ type KeyItem struct {
 	CreatedBy *uuid.UUID `json:"createdBy"`
 	CreatedAt time.Time  `json:"createdAt"`
 	RevokedAt *time.Time `json:"revokedAt"`
+	// CacheWriter says the key's green runs write the overlay caches' next generation (design B94).
+	CacheWriter bool `json:"cacheWriter"`
+}
+
+// SetKeyCacheWriterRequest sets whether a key's green runs write the overlay caches (design B94).
+type SetKeyCacheWriterRequest struct {
+	CacheWriter bool `json:"cacheWriter"`
 }
 
 // AgentItem is an agent as the record knows it (design B82): its key, the session and version

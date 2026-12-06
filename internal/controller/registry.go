@@ -140,6 +140,10 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Description: "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
 			Check:       isAdmin, Handle: declarations.revokeKey,
 		}),
+		livewire.NewMutation("setKeyCacheWriter", http.MethodPost, "/keys/{id}/cache-writer", &livewire.MutationOptions[api.KeyParameters, api.SetKeyCacheWriterRequest, api.KeyItem]{
+			Description: "Sets whether an active key's green runs write the overlay caches' next generation (design B94): the agents promote such a run's cache writes for every later run of its project. Until W5b's clean writer replaces it, set it only on a key that runs trusted trees, the default branch's checks.",
+			Check:       isAdmin, Handle: declarations.setKeyCacheWriter,
+		}),
 	)...)
 }
 
@@ -387,6 +391,14 @@ func (c *controllers) forgetAgent(ctx context.Context, parameters *api.AgentPara
 
 func (c *controllers) revokeKey(ctx context.Context, parameters *api.KeyParameters, _ *livewire.NoBody) (*api.KeyItem, error) {
 	key, err := c.keys.Revoke(ctx, parameters.ID)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return new(toKeyItem(*key)), nil
+}
+
+func (c *controllers) setKeyCacheWriter(ctx context.Context, parameters *api.KeyParameters, body *api.SetKeyCacheWriterRequest) (*api.KeyItem, error) {
+	key, err := c.keys.SetCacheWriter(ctx, parameters.ID, body.CacheWriter)
 	if err != nil {
 		return nil, responseError(err)
 	}

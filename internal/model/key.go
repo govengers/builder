@@ -49,6 +49,9 @@ type APIKey struct {
 	CreatedBy *uuid.UUID // nil for the bootstrap key
 	CreatedAt time.Time
 	RevokedAt *time.Time
+	// CacheWriter says the key's green runs write the overlay caches' next generation (B94), an
+	// admin's setting until W5b's clean writer replaces it.
+	CacheWriter bool
 }
 
 // Active says whether the key still authenticates.

@@ -655,3 +655,39 @@ func TestAnAnswerRechecksItsSourceWithinTheSameUnitsDeclaration(t *testing.T) {
 	require.NoError(t, err, "the other declaration's red is not this key's newest judged run")
 	require.Equal(t, &green.ID, answered.AnsweredFrom)
 }
+
+// An admin makes a key a cache writer and back, each change audited (INT-001); a revoked or unknown
+// key is not found and reads as no writer (B94).
+func TestAKeysCacheWriterIsSetAndRead(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	keys := repositories.Keys
+	ctx := asAdmin(t, keys)
+	member, err := keys.Create(ctx, model.NewAPIKey{Name: "ci", Role: model.RoleMember}, secret.Hash(uuid.NewString()))
+	require.NoError(t, err)
+	require.False(t, member.CacheWriter, "false by default")
+	writer, err := keys.CacheWriter(ctx, member.ID)
+	require.NoError(t, err)
+	require.False(t, writer)
+
+	set, err := keys.SetCacheWriter(ctx, member.ID, true)
+	require.NoError(t, err)
+	require.True(t, set.CacheWriter)
+	writer, err = keys.CacheWriter(ctx, member.ID)
+	require.NoError(t, err)
+	require.True(t, writer)
+	require.Equal(t, 1, auditRows(t, pool, "setKeyCacheWriter"))
+
+	_, err = keys.Revoke(ctx, member.ID, model.CheckRevocation)
+	require.NoError(t, err)
+	writer, err = keys.CacheWriter(ctx, member.ID)
+	require.NoError(t, err)
+	require.False(t, writer, "a revoked key writes no cache")
+	_, err = keys.SetCacheWriter(ctx, member.ID, false)
+	require.ErrorIs(t, err, model.ErrNotFound, "a revoked key")
+	_, err = keys.SetCacheWriter(ctx, uuid.New(), true)
+	require.ErrorIs(t, err, model.ErrNotFound)
+	writer, err = keys.CacheWriter(ctx, uuid.New())
+	require.NoError(t, err)
+	require.False(t, writer, "an unknown key")
+}

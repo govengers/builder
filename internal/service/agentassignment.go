@@ -109,7 +109,7 @@ func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
 	agent := d.agents[key]
 	d.mutex.Unlock()
 	if agent != nil {
-		agent.settle(id, fence, model.RunStateFinished)
+		agent.settle(id, fence, model.RunStateFinished, false) // a build's or unit's promotes no cache of its run
 	}
 }
 

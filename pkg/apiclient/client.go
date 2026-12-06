@@ -724,3 +724,45 @@ func BatchRevokeKey(parameters RevokeKeyParameters) (livewire.BatchCall, error) 
 	call.Parameters = wire
 	return call, nil
 }
+
+// SetKeyCacheWriterParameters are the parameters of SetKeyCacheWriter.
+type SetKeyCacheWriterParameters struct {
+	// ID: path parameter; required.
+	ID uuid.UUID
+}
+
+func (parameters SetKeyCacheWriterParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.SetPath("id", parameters.ID)
+	return wire, nil
+}
+
+// SetKeyCacheWriter calls POST /api/v1/keys/{id}/cache-writer, answering 200, under the Idempotency-Key of
+// options (D16; a fresh one for nil).
+func (c *Client) SetKeyCacheWriter(ctx context.Context, parameters SetKeyCacheWriterParameters, body api.SetKeyCacheWriterRequest, options *client.CallOptions) (*api.KeyItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.KeyItem
+	if err := c.runtime.Call(ctx, &client.Call{Method: "POST", Path: "/keys/{id}/cache-writer", Parameters: wire, Body: body, IdempotencyKey: idempotencyKey(options)}, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// BatchSetKeyCacheWriter is a SetKeyCacheWriter call as one call of a batch (D47, Client.Batch).
+func BatchSetKeyCacheWriter(parameters SetKeyCacheWriterParameters, body api.SetKeyCacheWriterRequest) (livewire.BatchCall, error) {
+	call := livewire.BatchCall{Target: "setKeyCacheWriter"}
+	wire, err := parameters.wire()
+	if err != nil {
+		return call, err
+	}
+	call.Parameters = wire
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return call, err
+	}
+	call.Body = encoded
+	return call, nil
+}

@@ -195,3 +195,19 @@ test('a create without an answer, closed, names the key that may exist', async (
   await expect(page.getByText(`The member key ${name} may have been created without its answer: if the list shows it (id ${id}), revoke it.`)).toBeVisible()
   await expect(page.locator(`[data-key="${name}"]`)).toBeVisible() // it was made
 })
+
+test('a key an admin made a cache writer shows it, live (B94)', async ({ page }) => {
+  const name = unique('writer')
+  const client = await api()
+  const issued = await client.post('keys', { data: { name, role: 'member' } })
+  expect(issued.status()).toBe(201)
+  const { id } = (await issued.json()) as { id: string }
+  await signIn(page)
+  await page.goto('/keys')
+  const row = page.locator(`[data-key="${name}"]`)
+  await expect(row).toBeVisible()
+  await expect(row.locator('[data-cache-writer]')).toHaveCount(0)
+  const set = await client.post(`keys/${id}/cache-writer`, { data: { cacheWriter: true } })
+  expect(set.status()).toBe(200)
+  await expect(row.locator('[data-cache-writer]')).toHaveText('cache writer')
+})
