@@ -36,6 +36,7 @@ func newBoundedCaches(t *testing.T, blocks int64) boundedCaches {
 	}
 	caches.block = caches.blockOf(t)
 	caches.housekeeping = &HousekeepingService{executions: executions, now: func() time.Time { return now }, cacheBound: blocks * caches.block}
+	executions.cacheUse.now = func() time.Time { return now } // a run noted now began at the housekeeping clock
 	return caches
 }
 
@@ -78,13 +79,15 @@ func (c boundedCaches) bound(t *testing.T) *passReport {
 func TestTheOldestEntriesOfAProjectsImageCachesGoDownToTheBound(t *testing.T) {
 	t.Parallel()
 	caches := newBoundedCaches(t, 10)
-	formerImage := caches.entry(t, 'a', "go-build", "zz-d", 30*time.Hour) // sorts last, is the oldest
-	older := caches.entry(t, 'b', "golangci-lint", "bb-d", 20*time.Hour)
+	formerImage := caches.entry(t, 'z', "go-build", "zz-d", 30*time.Hour) // the image sorts last, is the oldest
+	older := caches.entry(t, 'b', "golangci-lint", "yy-d", 20*time.Hour)
+	// Within the image the names sort opposite to the times: an eviction in name order takes the
+	// youngest of them first.
 	var kept []string
 	for index, age := range []time.Duration{10, 9, 8, 7, 6, 5, 4, 3} {
-		kept = append(kept, caches.entry(t, 'b', "go-build", string(rune('c'+index))+"c-d", age*time.Hour))
+		kept = append(kept, caches.entry(t, 'b', "go-build", string(rune('x'-index))+"c-d", age*time.Hour))
 	}
-	recent := caches.entry(t, 'b', "go-build", "yy-d", time.Minute)
+	recent := caches.entry(t, 'b', "go-build", "aa-d", time.Minute)
 	readme := filepath.Join(caches.images, strings.Repeat("b", 64), "go-build", "README")
 	require.NoError(t, os.WriteFile(readme, []byte("r"), 0o600))
 	old := caches.now.Add(-100 * time.Hour)
@@ -108,6 +111,7 @@ func TestTheOldestEntriesOfAProjectsImageCachesGoDownToTheBound(t *testing.T) {
 	require.Equal(t, int64(30*3600), eviction.OldestSeconds)
 	require.Equal(t, 3, report.counts["cache_entry"], "a kind of its own, not a cache directory")
 	require.Zero(t, report.counts["cache"])
+	require.Positive(t, eviction.Walked, "the walks are on the event")
 }
 
 // An entry used within the hour stays, though its hour is old enough to be taken: the rule holds
@@ -130,7 +134,9 @@ func TestAProjectWithinItsBoundLosesNothing(t *testing.T) {
 	t.Parallel()
 	caches := newBoundedCaches(t, 10)
 	entry := caches.entry(t, 'a', "go-build", "aa-d", 30*time.Hour)
-	require.Empty(t, caches.bound(t).cacheEvictions)
+	report := caches.bound(t)
+	require.Len(t, report.cacheEvictions, 1, "measured, on the event")
+	require.Zero(t, report.cacheEvictions[0].Files)
 	require.FileExists(t, entry)
 }
 
@@ -185,4 +191,82 @@ func TestARunWaitsForTheEvictionOfAnEntry(t *testing.T) {
 	}
 	release()
 	require.NoError(t, <-acquired)
+}
+
+// A run that began before an entry was an hour old may have looked it up without Go marking it,
+// and may read it still: the entry stays while that run uses the image; one an hour old before the
+// run began goes (B70).
+func TestAnEntryARunMayReadUnmarkedStays(t *testing.T) {
+	t.Parallel()
+	caches := newBoundedCaches(t, 1)
+	run := uuid.Must(uuid.NewV7())
+	caches.executions.cacheUse.now = func() time.Time { return caches.now.Add(-2 * time.Hour) } // the run began two hours ago
+	require.NoError(t, caches.executions.cacheUse.acquire(t.Context(), run, imageCacheKey(caches.project, strings.Repeat("a", 64))))
+	t.Cleanup(func() { caches.executions.cacheUse.release(run) })
+	unmarked := caches.entry(t, 'a', "go-build", "aa-d", 150*time.Minute) // an hour old 30 min after the run began
+	marked := caches.entry(t, 'a', "go-build", "bb-d", 4*time.Hour)       // an hour old an hour before it began
+	other := caches.entry(t, 'b', "go-build", "cc-d", 150*time.Minute)    // another image: no run uses it
+
+	caches.bound(t)
+
+	require.FileExists(t, unmarked, "the run may have read it without marking it")
+	require.NoFileExists(t, marked, "a lookup by the run would have marked it")
+	require.NoFileExists(t, other)
+}
+
+// Between the passes a project measured far under its bound is not walked again for an hour; one
+// near it, or measured longer ago, is (B70).
+func TestAProjectFarUnderItsBoundIsWalkedHourly(t *testing.T) {
+	t.Parallel()
+	caches := newBoundedCaches(t, 10)
+	for _, name := range []string{"aa-d", "bb-d"} {
+		caches.entry(t, 'a', "go-build", name, 3*time.Hour)
+	}
+	root, err := os.OpenRoot(filepath.Dir(filepath.Dir(caches.images)))
+	require.NoError(t, err)
+	defer func() { _ = root.Close() }()
+	bound := func() cacheEvictionReport {
+		report := newPassReport()
+		require.NoError(t, caches.housekeeping.boundProject(t.Context(), root, caches.project, report))
+		require.Len(t, report.cacheEvictions, 1)
+		return report.cacheEvictions[0]
+	}
+
+	require.False(t, bound().Skipped, "never measured: walked")
+	require.True(t, bound().Skipped, "2 of 10 blocks a moment ago: skipped")
+	later := caches.now.Add(cacheWalkAge)
+	caches.housekeeping.now = func() time.Time { return later }
+	require.False(t, bound().Skipped, "measured an hour ago: walked again")
+
+	near := newBoundedCaches(t, 2)
+	for _, name := range []string{"aa-d", "bb-d"} {
+		near.entry(t, 'a', "go-build", name, time.Minute)
+	}
+	nearRoot, err := os.OpenRoot(filepath.Dir(filepath.Dir(near.images)))
+	require.NoError(t, err)
+	defer func() { _ = nearRoot.Close() }()
+	for range 2 {
+		report := newPassReport()
+		require.NoError(t, near.housekeeping.boundProject(t.Context(), nearRoot, near.project, report))
+		require.False(t, report.cacheEvictions[0].Skipped, "at its bound: walked every time")
+	}
+}
+
+// Within the hour the eviction stops in, the oldest go first, whatever their names (B70).
+func TestWithinAnHourTheOldestEntriesGoFirst(t *testing.T) {
+	t.Parallel()
+	caches := newBoundedCaches(t, 5)
+	// Six blocks against a bound of 5: down to 4.5, so two go, two of the three of one hour.
+	oldest := caches.entry(t, 'a', "go-build", "zz-d", 10*time.Hour+25*time.Minute)
+	middle := caches.entry(t, 'a', "go-build", "yy-d", 10*time.Hour+15*time.Minute)
+	youngest := caches.entry(t, 'a', "go-build", "xx-d", 10*time.Hour+5*time.Minute)
+	caches.entry(t, 'a', "go-build", "aa-d", 2*time.Hour)
+	caches.entry(t, 'a', "go-build", "bb-d", time.Hour+10*time.Minute)
+	caches.entry(t, 'a', "go-build", "cc-d", time.Minute)
+
+	caches.bound(t)
+
+	require.NoFileExists(t, oldest)
+	require.NoFileExists(t, middle)
+	require.FileExists(t, youngest, "the youngest of its hour stays, though its name sorts first")
 }

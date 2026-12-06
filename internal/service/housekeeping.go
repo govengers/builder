@@ -101,6 +101,9 @@ type HousekeepingService struct {
 	// seam before an entry is looked at again under its claim.
 	cacheBound     int64
 	beforeEviction func(name string)
+	// cacheSizes are the projects' image caches as measured last (farUnderBound).
+	cacheSizesMutex sync.Mutex
+	cacheSizes      map[uuid.UUID]cacheSize
 	// serverExecutes: the caches of living projects are the server's own executor's (B70).
 	serverExecutes bool
 	now            func() time.Time

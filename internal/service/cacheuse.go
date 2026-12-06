@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -16,13 +17,33 @@ import (
 // the clock takes a cache from under a sandbox.
 type imageCacheUse struct {
 	mutex    sync.Mutex
-	runs     map[uuid.UUID]string // the cache a run uses
-	users    map[string]int       // the runs per cache
+	runs     map[uuid.UUID]imageUse // the cache a run uses, since when
+	users    map[string]int         // the runs per cache
 	removing map[string]chan struct{}
+	now      func() time.Time
+}
+
+// imageUse is a run's use of an image's caches and when it began.
+type imageUse struct {
+	cache   string
+	started time.Time
 }
 
 func newImageCacheUse() *imageCacheUse {
-	return &imageCacheUse{runs: map[uuid.UUID]string{}, users: map[string]int{}, removing: map[string]chan struct{}{}}
+	return &imageCacheUse{runs: map[uuid.UUID]imageUse{}, users: map[string]int{}, removing: map[string]chan struct{}{}, now: time.Now}
+}
+
+// oldestUse answers when the oldest of the runs that use the cache now began, false for none.
+func (u *imageCacheUse) oldestUse(cache string) (time.Time, bool) {
+	u.mutex.Lock()
+	defer u.mutex.Unlock()
+	var oldest time.Time
+	for _, use := range u.runs {
+		if use.cache == cache && (oldest.IsZero() || use.started.Before(oldest)) {
+			oldest = use.started
+		}
+	}
+	return oldest, !oldest.IsZero()
 }
 
 // imageCacheKey names an image's caches of a project: the project and the directory's name.
@@ -38,7 +59,7 @@ func (u *imageCacheUse) acquire(ctx context.Context, run uuid.UUID, cache string
 		removed, removing := u.removing[cache]
 		if !removing {
 			u.users[cache]++
-			u.runs[run] = cache
+			u.runs[run] = imageUse{cache: cache, started: u.now()}
 			u.mutex.Unlock()
 			return nil
 		}
@@ -55,13 +76,13 @@ func (u *imageCacheUse) acquire(ctx context.Context, run uuid.UUID, cache string
 func (u *imageCacheUse) release(run uuid.UUID) {
 	u.mutex.Lock()
 	defer u.mutex.Unlock()
-	cache, used := u.runs[run]
+	use, used := u.runs[run]
 	if !used {
 		return
 	}
 	delete(u.runs, run)
-	if u.users[cache]--; u.users[cache] <= 0 {
-		delete(u.users, cache)
+	if u.users[use.cache]--; u.users[use.cache] <= 0 {
+		delete(u.users, use.cache)
 	}
 }
 

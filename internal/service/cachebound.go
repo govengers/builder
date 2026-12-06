@@ -54,18 +54,27 @@ type cacheEntry struct {
 func (s *HousekeepingService) boundImageCaches(ctx context.Context, images *os.Root, project uuid.UUID, report *passReport) error {
 	now := s.now()
 	untouched := now.Add(-cacheEvictionAge)
-	total, byHour, err := measureCacheEntries(ctx, images, untouched)
-	if err != nil || total <= s.cacheBound {
+	eviction := cacheEvictionReport{Project: project.String()}
+	defer func() { report.cacheEvictions = append(report.cacheEvictions, eviction) }()
+	began := time.Now()
+	measured, err := measureCacheEntries(ctx, images, untouched)
+	total := measured.total
+	eviction.Walked, eviction.WalkMilliseconds, eviction.BytesBefore = measured.walked, time.Since(began).Milliseconds(), total
+	if err != nil {
 		return err
 	}
+	s.noteCacheSize(project, total, now)
+	if total <= s.cacheBound {
+		return nil
+	}
 	excess := total - int64(float64(s.cacheBound)*cacheEvictionFloor)
-	candidates, err := evictionCandidates(ctx, images, untouched, evictionCutoff(byHour, excess))
+	began = time.Now()
+	candidates, walked, err := evictionCandidates(ctx, images, untouched, evictionCutoff(measured.byHour, excess))
+	eviction.Walked, eviction.WalkMilliseconds = eviction.Walked+walked, eviction.WalkMilliseconds+time.Since(began).Milliseconds()
 	if err != nil {
 		return err
 	}
 	slices.SortFunc(candidates, func(left, right cacheEntry) int { return left.modified.Compare(right.modified) })
-	eviction := cacheEvictionReport{Project: project.String(), BytesBefore: total}
-	defer func() { report.cacheEvictions = append(report.cacheEvictions, eviction) }()
 	for _, candidate := range candidates {
 		if eviction.Bytes >= excess {
 			break
@@ -85,6 +94,7 @@ func (s *HousekeepingService) boundImageCaches(ctx context.Context, images *os.R
 			report.bytes[model.RemovedCacheEntry] += candidate.bytes
 		}
 	}
+	s.noteCacheSize(project, total-eviction.Bytes, now)
 	return nil
 }
 
@@ -103,6 +113,11 @@ func (s *HousekeepingService) evictEntry(images *os.Root, project uuid.UUID, can
 	if err != nil || !information.Mode().IsRegular() || !information.ModTime().Equal(candidate.modified) {
 		return false, nil // gone, replaced or used since (Go marks a use by the time)
 	}
+	// Go marks an entry it looks up only when its time is an hour old: a run that began before the
+	// entry was an hour old may have looked it up without marking it, and reads it still.
+	if started, used := s.executions.cacheUse.oldestUse(imageCacheKey(project, candidate.image)); used && !candidate.modified.Add(cacheEvictionAge).Before(started) {
+		return false, nil
+	}
 	if err := images.Remove(candidate.name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
@@ -111,11 +126,14 @@ func (s *HousekeepingService) evictEntry(images *os.Root, project uuid.UUID, can
 
 // cacheEvictionReport is one project's eviction on the pass's event.
 type cacheEvictionReport struct {
-	Project       string
-	BytesBefore   int64
-	Files         int
-	Bytes         int64
-	OldestSeconds int64
+	Project          string
+	BytesBefore      int64
+	Files            int
+	Bytes            int64
+	OldestSeconds    int64
+	Walked           int   // the files the walks looked at
+	WalkMilliseconds int64 // how long they took
+	Skipped          bool  // far under the bound when measured last (BoundCaches)
 }
 
 // cacheEvictionFields are the evictions as the event's field.
@@ -128,34 +146,47 @@ func cacheEvictionFields(evictions []cacheEvictionReport) []map[string]any {
 }
 
 func (r cacheEvictionReport) fields() map[string]any {
-	return map[string]any{"project": r.Project, "bytes_before": r.BytesBefore, "files": r.Files, "bytes": r.Bytes, "oldest_seconds": r.OldestSeconds}
+	return map[string]any{
+		"project": r.Project, "bytes_before": r.BytesBefore, "files": r.Files, "bytes": r.Bytes, "oldest_seconds": r.OldestSeconds,
+		"walked": r.Walked, "walk_ms": r.WalkMilliseconds, "skipped": r.Skipped,
+	}
 }
 
-// measureCacheEntries answers the blocks of every regular file below images, and the blocks of
+// measureCacheEntries measures the blocks of every regular file below images, and the blocks of
 // the entries untouched since untouched, by the hour of their modification time.
-func measureCacheEntries(ctx context.Context, images *os.Root, untouched time.Time) (int64, map[int64]int64, error) {
-	var total int64
-	byHour := map[int64]int64{}
+func measureCacheEntries(ctx context.Context, images *os.Root, untouched time.Time) (cacheMeasure, error) {
+	measured := cacheMeasure{byHour: map[int64]int64{}}
 	err := walkCacheFiles(ctx, images, func(name string, information fs.FileInfo) {
-		total += allocated(information)
+		measured.walked++
+		measured.total += allocated(information)
 		if depth(name) >= cacheFileDepth && information.ModTime().Before(untouched) {
-			byHour[hourOf(information.ModTime())] += allocated(information)
+			measured.byHour[hourOf(information.ModTime())] += allocated(information)
 		}
 	})
-	return total, byHour, err
+	return measured, err
+}
+
+// cacheMeasure is a walk's measure of a project's image caches: their blocks, the blocks of the
+// entries untouched for an hour by the hour of their time, and the files walked.
+type cacheMeasure struct {
+	total  int64
+	byHour map[int64]int64
+	walked int
 }
 
 // evictionCandidates answers the entries untouched since untouched whose hour is the cutoff or
 // older.
-func evictionCandidates(ctx context.Context, images *os.Root, untouched time.Time, cutoff int64) ([]cacheEntry, error) {
+func evictionCandidates(ctx context.Context, images *os.Root, untouched time.Time, cutoff int64) ([]cacheEntry, int, error) {
 	var candidates []cacheEntry
+	walked := 0
 	err := walkCacheFiles(ctx, images, func(name string, information fs.FileInfo) {
+		walked++
 		if depth(name) >= cacheFileDepth && information.ModTime().Before(untouched) && hourOf(information.ModTime()) <= cutoff {
 			image, _, _ := strings.Cut(name, "/")
 			candidates = append(candidates, cacheEntry{name: name, image: image, modified: information.ModTime(), bytes: allocated(information)})
 		}
 	})
-	return candidates, err
+	return candidates, walked, err
 }
 
 // walkCacheFiles calls visit with every regular file below images, links not followed, checking
@@ -261,8 +292,45 @@ func (s *HousekeepingService) BoundCaches(ctx context.Context) error {
 	return errors.Join(failures...)
 }
 
-// boundProject bounds one project's image caches, if it has any.
+// Between the passes the walk of a project far under its bound is skipped for a while: walking a
+// large cache every few minutes is random metadata I/O on a busy disk. A project measured under
+// cacheWalkFloor of its bound is walked again after cacheWalkAge at the latest, and at every pass.
+const (
+	cacheWalkFloor = 0.8
+	cacheWalkAge   = time.Hour
+)
+
+// cacheSize is a project's image caches as measured last.
+type cacheSize struct {
+	bytes    int64
+	measured time.Time
+}
+
+// noteCacheSize notes a project's measured size.
+func (s *HousekeepingService) noteCacheSize(project uuid.UUID, bytes int64, measured time.Time) {
+	s.cacheSizesMutex.Lock()
+	defer s.cacheSizesMutex.Unlock()
+	if s.cacheSizes == nil {
+		s.cacheSizes = map[uuid.UUID]cacheSize{}
+	}
+	s.cacheSizes[project] = cacheSize{bytes: bytes, measured: measured}
+}
+
+// farUnderBound says whether the project was measured far under its bound a short while ago.
+func (s *HousekeepingService) farUnderBound(project uuid.UUID) bool {
+	s.cacheSizesMutex.Lock()
+	defer s.cacheSizesMutex.Unlock()
+	size, known := s.cacheSizes[project]
+	return known && float64(size.bytes) < float64(s.cacheBound)*cacheWalkFloor && s.now().Sub(size.measured) < cacheWalkAge
+}
+
+// boundProject bounds one project's image caches between the passes, if it has any and was not
+// measured far under its bound a short while ago.
 func (s *HousekeepingService) boundProject(ctx context.Context, caches *os.Root, project uuid.UUID, report *passReport) error {
+	if s.farUnderBound(project) {
+		report.cacheEvictions = append(report.cacheEvictions, cacheEvictionReport{Project: project.String(), Skipped: true})
+		return nil
+	}
 	projectCaches, _, err := remover{}.openDirectory(caches, project.String(), false)
 	if err != nil {
 		return ignoreMissing(err)
