@@ -1,7 +1,3 @@
-// Package units holds what the leader computes about a run's units from the run's tree alone
-// (design B120, B121): the candidate package directories, each package's closure from its import
-// clauses, and the tree part of a unit's content key. Nothing of the tree runs: it reads git
-// objects and parses Go's import clauses, and no job's report narrows what it computes.
 package units
 
 import (
