@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/google/uuid"
@@ -62,7 +63,7 @@ func TestASecondProcessWaitsForTheLock(t *testing.T) {
 	require.NoError(t, err)
 	waiting := make(chan string, 1)
 	second := make(chan error, 1)
-	var secondLock *os.File
+	var secondLock *datadir.Held
 	go func() {
 		var err error
 		secondLock, err = datadir.Lock(t.Context(), directory, "lock", func(path string) { waiting <- path })
@@ -74,9 +75,9 @@ func TestASecondProcessWaitsForTheLock(t *testing.T) {
 		t.Fatalf("the second process took the lock while the first held it: %v", err)
 	default:
 	}
-	require.NoError(t, first.Close())
+	require.NoError(t, first.Unlock())
 	require.NoError(t, <-second, "the lock goes to the one that waited")
-	require.NoError(t, secondLock.Close())
+	require.NoError(t, secondLock.Unlock())
 
 	held, err := datadir.Lock(t.Context(), directory, "lock", never)
 	require.NoError(t, err)
@@ -84,5 +85,34 @@ func TestASecondProcessWaitsForTheLock(t *testing.T) {
 	stop()
 	_, err = datadir.Lock(stopping, directory, "lock", func(string) {})
 	require.ErrorIs(t, err, context.Canceled, "a wait stopped by its context ends the call")
-	require.NoError(t, held.Close()) // the stopped wait's flock gets the lock and ends with the process
+	require.NoError(t, held.Unlock()) // the stopped wait's flock gets the lock and ends with the process
+}
+
+// Unlock releases the lock at once though another descriptor of the file is still open, as a
+// child forked before its exec holds one: a standby then takes the lock.
+func TestUnlockReleasesTheLockThoughACopyOfItsDescriptorIsOpen(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	lock, err := datadir.Lock(t.Context(), directory, "lock", func(string) {})
+	require.NoError(t, err)
+	copied, err := syscall.Dup(int(datadir.FileOf(lock).Fd())) // a forked child's copy, before its exec closes it
+	require.NoError(t, err)
+	defer func() { require.NoError(t, syscall.Close(copied)) }()
+
+	require.NoError(t, lock.Unlock())
+	require.ErrorIs(t, datadir.FileOf(lock).Close(), os.ErrClosed, "Unlock closes the file too")
+
+	standby, err := os.OpenFile(filepath.Join(directory, "lock"), os.O_RDWR, 0) //nolint:gosec // G304: the test's own directory
+	require.NoError(t, err)
+	defer func() { require.NoError(t, standby.Close()) }()
+	require.NoError(t, syscall.Flock(int(standby.Fd()), syscall.LOCK_EX|syscall.LOCK_NB), "the lock is free for a standby")
+}
+
+// A second Unlock fails: its caller records the failed release, degraded, on its event.
+func TestASecondUnlockFails(t *testing.T) {
+	t.Parallel()
+	lock, err := datadir.Lock(t.Context(), t.TempDir(), "lock", func(string) {})
+	require.NoError(t, err)
+	require.NoError(t, lock.Unlock())
+	require.Error(t, lock.Unlock(), "the file is closed: nothing to release")
 }

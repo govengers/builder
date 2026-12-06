@@ -30,6 +30,7 @@ health check of the compose deployment.
 | `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
 | `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |
+| `SANDBOX_TMPFS_MEBIBYTES` | `4096` | A tmpfs at `/tmp` in every sandbox (design B70, B90), so a job's temporary files (`go test`'s binaries, `t.TempDir`) stay off the host's disk; 0 for none, at most half of `SANDBOX_MEMORY_MEBIBYTES`, else the start fails. Its pages are charged to the sandbox's memory: what a job keeps in `/tmp` its processes no longer have, and a job over `SANDBOX_MEMORY_MEBIBYTES` in all is killed for memory and errored, so a job green before can end errored; raise the memory with the tmpfs. A job that fills the tmpfs fails on its own (no space left on device), red. |
 | `PACK_MAXIMUM_MEBIBYTES` | `500` | Largest pack one push may send (`receive.maxInputSize`, design B65). |
 | `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is counted once at intake and `errored` before it is offered or becomes a base (B92): a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
@@ -38,6 +39,7 @@ health check of the compose deployment.
 | `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43) and the Insights page's rollups count by (B118), e.g. `Europe/Berlin`. The image carries the zone database. A change computes the rollups of the whole retention again after the next start. |
 | `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that end before the oldest retained day of `TIME_ZONE` begins, and the Insights rollups of the days before it (B118). |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
+| `CACHE_PROJECT_MAXIMUM_GIBIBYTES` | `10` | Bound of a project's image caches, `go-build` and `golangci-lint` of every image together, in the disk's blocks (design B70), 1 to 10240. With `EXECUTION=server`, every 15 minutes (and at each housekeeping pass) the oldest entries of a project over it, untouched for an hour, are evicted down to 90 %, also while runs of the project execute; with agents the caches are theirs and no bound applies. Go trims its own cache (results unused for 5 days), so without the bound a busy project holds a week of builds: this repository's own project peaked at about 23 to 37 GiB. A project then holds at most its bound plus what it builds in 1 hour 15 minutes (a project measured under 80 % of its bound is walked again only after an hour, then every 15 minutes). A run that lasts long (a recipe's timeout may be up to 24 hours) holds back the eviction of the entries of its image that turned an hour old after it began, so for as long as it runs the project can grow past the bound plus 1 hour 15 minutes of builds. Plan the disk for: projects × (bound + one day's growth, for a stopped server) + the downloads (`go-mod`, `bun`) + repositories and logs; for example, a 256 GB disk with 5 busy projects at the default plans about 5 × 24 GB = 120 GB for image caches alone. Raise the bound for a busy project with a large build (many packages, many test variants), or it rebuilds what the eviction took. |
 | `RUN_RETENTION_DAYS` | `30` | Days after its end a run keeps its files (`runs/<run id>/`, the log) and its ref `refs/accepted/<run id>` (design B75), 1 to 3650. The run's record stays. |
 | `HOUSEKEEPING_AT` | `03:30` | Time of day, `HH:MM` in UTC, of the daily housekeeping pass (B75) and of the fact records' maintenance (B41), two jobs of their own. A pass also runs after every start, once the reconciliation is done. |
 | `ORIGIN_ALLOWED_NETWORKS` | empty | Comma-separated networks (CIDR) the origin relay may reach (design B110): empty, every public address and no private one; set, only these, private ones among them. An installation with an internal origin and a public one lists both, each network as an entry of its own: an entry that holds private and public addresses at once (`0.0.0.0/0`, `::/0`, `10.0.0.0/7`) is refused at start, the entry named, so no public entry opens a private network. Private here: RFC 1918, unique local (`fc00::/7`), shared address space (`100.64.0.0/10`) and benchmarking (`198.18.0.0/15`); an entry wholly inside them and the reserved ranges is a private one. Loopback, link-local and the metadata addresses stay refused. Every public address plus one internal network: see the example below the table. |
@@ -133,7 +135,9 @@ on with the others, fails, and runs again after a backoff of ten seconds up to t
   lock                         held by the one server that uses the directory; a second one waits for it, a standby
   runs/<run id>/log            the log, kept for RUN_RETENTION_DAYS after the run ended (design B75)
   runs/<run id>/workspace      the checkout, removed after the run
-  cache/<project id>/<name>    the caches go-build, go-mod, bun and golangci-lint, at /cache/<name>
+  cache/<project id>/<name>    the download caches go-mod and bun, at /cache/<name>
+  cache/<project id>/images/<sha256 of the image's digest>/<name>
+                               the caches go-build and golangci-lint of one image, at /cache/<name> (design B70)
   trash/<id>                   what housekeeping removes, moved here first and removed here (design B75)
   ```
 
@@ -156,8 +160,11 @@ file system, so put the data directory on a volume of its own, where a full disk
 
 Housekeeping (design B75) keeps the data directory bounded: a pass daily at `HOUSEKEEPING_AT` and after every
 start removes the files of every run that ended more than `RUN_RETENTION_DAYS` ago (`runs/<run id>/` with its log)
-and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, and the caches of
-projects that no longer exist. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
+and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, the caches of
+projects that no longer exist, and of living projects the caches of images they left: an image's `go-build` and
+`golangci-lint` go 2 days after their last use, never while a run uses them, and never the project's newest (the
+image a run used last); the project-level `go-build` and `golangci-lint` of a server before the split per image
+go at the first pass (design B70). With `EXECUTION=agent`, a living project's caches are the agents' (each agent lays them out below its own data directory as above: the downloads per project, `go-build` and `golangci-lint` per image, design B90) and the server's housekeeping leaves them alone; an agent removes no old image's caches yet, so every image switch adds a set to an agent's `cache/<project id>/images/`: a cold `go-build` of this repository takes about 700 MB, with `-race` and the linter's cache about 1 to 2 GB per image, per project, per agent. Until the agent sweeps them, remove by hand the image caches not used for 2 days, keeping each project's newest: list them with `find <data>/cache/*/images -mindepth 1 -maxdepth 1 -type d -mtime +2`, leave out per project the newest by modification time (`ls -t <data>/cache/<project id>/images | head -1`) and any image a running sandbox uses, and remove the rest. The rule holds only while every sandbox mounts its caches at its start, which sets that time: once agents pool ready sandboxes (W9b), a pooled sandbox can mount an image's caches long before its run, and the command no longer tells which are unused. The per-project `go-build` and `golangci-lint` an agent kept before this layout are no longer mounted and can go. After a switch from `EXECUTION=server` to `EXECUTION=agent`, the server's own `cache/<project id>/images/` stays until an operator removes it by hand. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
 its commit until its own files go. The run's record stays and says it with `filesPrunedAt`; `builder log` of such a
 run says the log was pruned and exits 4. An admin starts a pass with `builder api run-housekeeping`; a worker takes it
 within a minute. One pass runs at most 30 minutes and marks at most 10 000 runs; the next pass continues. Every push
@@ -186,8 +193,9 @@ difference to it; watch `builder_data_directory_bytes{kind="git"}`, `builder_git
 `builder_git_hold_failures_total` by kind (a push's 503 counts as `push`) and `builder_git_collection_oldest_failing_seconds` (alert
 `BuilderCollectionFailing` over 3 days; the pass's wide event `housekeeping.collections` names the repository).
 
-What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of living projects (`cache/<project id>/`), which nothing evicts until the
-cache work of M3 (W9, W10). Watch `builder_data_directory_bytes{kind="cache"}`.
+What still grows: the runs' records in PostgreSQL (housekeeping never deletes a row) and the caches of the image a
+living project uses (`cache/<project id>/`), which Go trims on its own (build and test results unused for 5 days)
+and `CACHE_PROJECT_MAXIMUM_GIBIBYTES` bounds; the downloads (`go-mod`, `bun`) grow with the modules and packages used. Watch `builder_data_directory_bytes{kind="cache"}`.
 
 A sandbox whose removal fails is removed again, with backoff, while the server runs; its run keeps its slot
 meanwhile, so a runtime that cannot remove containers at all ends with every slot taken. A restart removes
@@ -261,11 +269,18 @@ executes a queued one again (design B66). Give the container a grace period of a
 ## Upgrading the server and the agents
 
 The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's
-subprotocol (`builder-agent.2`). A server and an agent of different versions refuse each other with 4409 and the
-agent does not dial again on its own, so an upgrade that changes the version restarts the server and every agent
-together: stop the agents, then the server, deploy both, start the server, then the agents. Runs in flight end as
-at an agent's restart (B86). An agent of version 2 reads the outcomes and releases a version-1 agent kept in its
-data directory unchanged.
+subprotocol (`builder-agent.2`). A server and an agent of different versions refuse each other with 4409; the agent
+keeps dialing at its backoff's cap (30 s) and says the refusal once a minute, so an upgrade that changes the version
+upgrades both, in either order: an agent connects once both speak one version. Runs in flight end as at
+an agent's restart (B86). An agent of version 2 reads the outcomes and releases a version-1 agent kept in its data
+directory unchanged.
+
+A downgrade to version 1 works while every assignment is a run's (M3): version 2 writes the kept files with the
+run's id in the field version 1 reads. Once an agent ran unit runs (W11), remove its kept files
+(`<data>/agent/runs/*/outcome.json`, `released` and `units.json`) before it starts as version 1, or upgrade again;
+their runs end as at an agent's restart. Version 1 does not read version 2's pins of the runs' objects
+(`<assignment id>-<fence>`, B92): its start's sweep keeps them as none of its own, so their objects stay in the
+agent's store until it runs version 2 again, whose sweep removes them.
 
 ## Running with Docker Compose
 
@@ -308,7 +323,16 @@ builds it on any other host too, under emulation.
 It holds user `builder` (uid 1000, home `/home/builder`), git 2.50 or later with SHA1_DC (from trixie-backports,
 as the origin mirror's tests need; the build fails on an older one or one without SHA1_DC), Go (the toolchain of
 `go.mod`, with gcc for `-race`, `GOTOOLCHAIN=local`), just, Bun, golangci-lint, and PostgreSQL 18 for govengers/postgrestest,
-unpacked in `~/.embedded-postgres-go`, so a test run neither downloads nor unpacks it. Everything a recipe
+unpacked in `~/.embedded-postgres-go`, so a test run neither downloads nor unpacks it. The launcher's server
+directory for `/workspace` is a link to `/tmp/postgrestest-run`, so the test database lives on the sandbox's
+tmpfs (`SANDBOX_TMPFS_MEBIBYTES`, B70, B90), never on the host's disk. Without that tmpfs (0) the link only moves
+the database to the container's own `/tmp`, on disk again: the link does nothing alone. The recipes' launcher
+(`hack/postgrestest.sh`) creates the target and says when the database goes to disk after all; the image's build
+fails when a postgrestest version no longer follows the link. The tmpfs is charged to the sandbox's memory cgroup,
+beside the processes `-race` and PostgreSQL run: during this repository's `just test -count=1` /tmp peaked at
+1.3 GiB together (the database 734 MiB, Go's build and test directories 881 MiB, not at the same moment), about a
+third of the default 4 GiB tmpfs, which is half of the default 8 GiB `SANDBOX_MEMORY_MEBIBYTES`.
+Everything a recipe
 fetches at run time (Go modules, the `go tool` programs of `go.mod`, `bunx` packages, the vulnerability
 database) goes into the caches the server mounts (B70), or over the network.
 
@@ -334,8 +358,10 @@ project's recipe is `["just", "check-sandbox"]`, which runs everything else `che
 stays a CI job. `just lint` fails when the image's `POSTGRESTEST_VERSION` differs from go.mod's postgrestest,
 whose PostgreSQL the image bakes in.
 
-The four caches are directories the server creates per project for uid 1000 (B70): `go-build`, `go-mod`,
-`bun` and `golangci-lint`; the golangci-lint cache keeps the linter from analysing every package anew.
+The four caches are directories the server creates for uid 1000 (B70): `go-mod` and `bun` per project (downloads,
+addressed by content), `go-build` and `golangci-lint` per project and image digest (what the image's tools made: Go
+keys a test's result on its sources, never on the tools it runs, so a new image starts with fresh ones); the
+golangci-lint cache keeps the linter from analysing every package anew.
 
 ### Measured
 

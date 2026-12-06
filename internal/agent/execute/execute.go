@@ -69,6 +69,9 @@ type Assignment struct {
 	Commit  string
 	Tree    string
 	Image   string
+	// Inputs are files the agent places into the sandbox's /opt/builder/inputs before the job, read
+	// only there (B123): a unit's test binary, the build's plan.
+	Inputs  []Input
 	Command []string
 	Timeout time.Duration
 	// Environment is added to the sandbox's fixed one for the job alone, in its job frame (B87): a
@@ -89,6 +92,7 @@ type Limits struct {
 	CPUs      float64
 	Memory    int64
 	Processes int64
+	Tmpfs     int64 // the tmpfs at /tmp, within Memory; 0 for none (B90)
 }
 
 // Options are an Executor's dependencies; every field but Labels is required. DataDirectory is
@@ -363,6 +367,10 @@ func (e *Executor) removeLeftover(ctx context.Context, left *leftover) error {
 // Result is an execution's end: its outcome by B88 and its stages (B99).
 type Result struct {
 	Outcome model.Outcome
+	// Outputs is the sandbox's outputs directory, what the job wrote to /opt/builder/outputs: the
+	// caller copies from it with CopyOutputs between Execute and Release, which removes it (B123).
+	// Empty when the sandbox's directories were never made (its image missing, for example).
+	Outputs string
 	// Digest is the id of the image the sandbox ran, looked up from the assignment's reference
 	// (B74, B91), empty when the lookup failed; LogBytes the length of the run's log file, closed
 	// with B71's bound applied and synced: `finished`'s logBytes (B89), 0 when the durable close
@@ -411,6 +419,9 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	endPreparation()
 	if box != nil {
 		result.Digest = box.image
+		if box.laidOut {
+			result.Outputs = filepath.Join(box.directory, outputsDirectory)
+		}
 		result.release = func(ctx context.Context) error { return e.release(ctx, box) }
 	}
 	var logErr error
@@ -514,6 +525,7 @@ type sandbox struct {
 	containerName string
 	container     string
 	image         string // the image's id the container was created from
+	laidOut       bool   // its directories exist: Result.Outputs names one
 	session       *Session
 	claimed       time.Time
 
@@ -560,6 +572,7 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 	if err := e.layOut(box, assignment); err != nil {
 		return box, err
 	}
+	box.laidOut = true
 	labels := e.labels(assignment)
 	box.network = sandboxName(assignment.Sandbox)
 	stage := time.Now()
@@ -575,6 +588,14 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 		return box, fmt.Errorf("check out the workspace: %w", err)
 	}
 	stages.Checkout = timed(stage)
+	copied, err := placeInputs(filepath.Join(box.directory, inputsDirectory), assignment.Inputs)
+	if copied > 0 && e.options.Emitter != nil { // a host that cannot link copies every input again
+		wideevent.Begin(e.options.Emitter, "execute.inputs").Int64("execute.inputs_copied", int64(copied)).
+			Int64("execute.inputs", int64(len(assignment.Inputs))).Success().Emit()
+	}
+	if err != nil {
+		return box, fmt.Errorf("place the job's inputs: %w", err)
+	}
 	if err := e.startContainer(ctx, box, e.spec(assignment, box, labels), stages); err != nil {
 		return box, err
 	}
@@ -585,7 +606,7 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 
 // layOut makes the sandbox's directories and M1's cache directories and listens for its runner.
 func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
-	for _, directory := range []string{"socket", "workspace"} {
+	for _, directory := range []string{"socket", "workspace", inputsDirectory, outputsDirectory} {
 		if err := os.MkdirAll(filepath.Join(box.directory, directory), 0o755); err != nil { //nolint:gosec // G301: the sandbox's user reads them
 			return err
 		}
@@ -596,9 +617,14 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 	}
 	box.session = session
 	for _, cache := range model.SandboxCaches { // the sandbox's user writes them, as M1's (B70)
-		if err := os.MkdirAll(e.cacheDirectory(assignment.Project, cache), 0o750); err != nil {
+		if err := os.MkdirAll(e.cacheDirectory(assignment.Project, box.image, cache), 0o750); err != nil {
 			return fmt.Errorf("the cache %s: %w", cache.Name, err)
 		}
+	}
+	used, imageCaches := time.Now(), model.ImageCaches(e.cachesDirectory(), assignment.Project, box.image)
+	if err := os.Chtimes(imageCaches, used, used); err != nil { // the use a later sweep reads (B70)
+		return fmt.Errorf("mark the use of the image's caches %s: %w (the agent's user must own that directory: "+
+			"give it back to that user, or remove it, which starts the image's caches afresh)", imageCaches, err)
 	}
 	return nil
 }
@@ -652,22 +678,30 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 		{Source: filepath.Join(box.directory, "workspace"), Target: "/workspace"},
 		{Source: filepath.Join(box.directory, "socket"), Target: "/run/builder", ReadOnly: true},
 		{Source: e.options.RunnerBinary, Target: "/opt/builder/builder", ReadOnly: true},
+		{Source: filepath.Join(box.directory, inputsDirectory), Target: "/opt/builder/inputs", ReadOnly: true}, // B123, every sandbox
+		{Source: filepath.Join(box.directory, outputsDirectory), Target: "/opt/builder/outputs"},
 	}
 	environment := []string{"HOME=/home/builder", "TZ=UTC", "CI=true"}
 	for _, cache := range model.SandboxCaches { // M1's directories, as M1 mounts them (B90, B70)
-		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, cache), Target: "/cache/" + cache.Name})
+		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, box.image, cache), Target: "/cache/" + cache.Name})
 		environment = append(environment, cache.Variable+"=/cache/"+cache.Name)
 	}
 	return engine.ContainerSpec{
 		Name: sandboxName(assignment.Sandbox), Image: box.image, Labels: labels, User: "1000:1000",
 		Entrypoint: []string{"/opt/builder/builder", "runner"}, Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
+		Tmpfs: assignment.Limits.Tmpfs,
 	}
 }
 
-// cacheDirectory is a project's directory of one cache below the data directory.
-func (e *Executor) cacheDirectory(project uuid.UUID, cache model.Cache) string {
-	return filepath.Join(e.options.DataDirectory, "cache", project.String(), cache.Name)
+// cachesDirectory holds the projects' caches below the data directory.
+func (e *Executor) cachesDirectory() string { return filepath.Join(e.options.DataDirectory, "cache") }
+
+// cacheDirectory is a project's directory of one cache for a sandbox of the image digest, laid out
+// as the server's executor lays out its own (B70, B90): the caches of what the image's tools made
+// are the image's, the downloads the project's.
+func (e *Executor) cacheDirectory(project uuid.UUID, digest string, cache model.Cache) string {
+	return model.CacheDirectory(e.cachesDirectory(), project, digest, cache)
 }
 
 // release lets the runner go, ends its session and removes the sandbox, retried (Result.Release).

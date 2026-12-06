@@ -182,5 +182,21 @@ func TestAHostRefusesAServerURLWithoutAHost(t *testing.T) {
 	require.Equal(t, "wss://builder.example.com/team%2Fbuild/api/v1/agents/socket", url, "an escaped base keeps its encoding")
 }
 
+// A host refuses an architecture its hello could not name, before the agent takes its directory
+// (B130).
+func TestAHostRefusesAnArchitectureItsHelloCannotName(t *testing.T) {
+	t.Parallel()
+	for _, refused := range []protocol.Architecture{{GoArch: "riscv64"}, {GoArch: "amd64"}, {}} {
+		_, err := agent.NewHost(&agent.HostOptions{
+			Architecture:    refused,
+			WorkspaceBounds: &checkout.Bounds{},
+			ServerURL:       "https://builder.example.com", Key: "bld_key", DockerSocket: "/var/run/docker.sock", Runs: 1,
+			Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, Version: "test", Emitter: newEvents().emitter(),
+			Registerer: telemetry.NewRegistry(), Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
+		})
+		require.ErrorContains(t, err, "the Architecture", "%+v", refused)
+	}
+}
+
 // architecture is what the test agents' hellos name (B130).
 var architecture = protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"}

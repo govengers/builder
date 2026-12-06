@@ -22,6 +22,7 @@ type eventLoop struct {
 	frames      <-chan received
 	children    <-chan os.Signal
 	pumpedEarly *pumpResult // the pump's result when it ended before the command
+	opened      func()      // a test's hook between the directory's open and the start; nil otherwise
 }
 
 // errReleased ends the loop early because the agent released the runner: not a failure.
@@ -281,6 +282,15 @@ func (l *eventLoop) start(job protocol.Job) (*command, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = directory.Close() }() // the command's chdir is done once start returns
+	defer func() { _ = directory.Close() }() // the command's chdir is done once startIn returns
+	if l.opened != nil {
+		l.opened()
+	}
+	return l.startIn(directory, job)
+}
+
+// startIn starts the job's command in the opened directory, through its descriptor: never by the
+// job's path, which a component swapped since the open would move (B130).
+func (l *eventLoop) startIn(directory *os.File, job protocol.Job) (*command, error) {
 	return start(job, dirPath(directory), l.runner.options.Environment)
 }

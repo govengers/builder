@@ -69,6 +69,9 @@ type Agent struct {
 	version   string
 	health    *health.Health
 	start     func(ctx context.Context, identity Identity) error
+	// release releases the data directory's lock: Held.Unlock, but a failing one in the tests of
+	// a release that failed.
+	release func(*datadir.Held) error
 }
 
 // New checks the options.
@@ -89,7 +92,7 @@ func New(options *Options) (*Agent, error) {
 	}
 	return &Agent{
 		directory: filepath.Join(options.DataDirectory, directoryName), listener: options.MetricsListener, registry: options.Registry,
-		emitter: options.Emitter, version: options.Version, health: probes, start: options.Start,
+		emitter: options.Emitter, version: options.Version, health: probes, start: options.Start, release: (*datadir.Held).Unlock,
 	}, nil
 }
 
@@ -260,11 +263,28 @@ func (a *Agent) establish(ctx context.Context) establishment {
 		we.String("agent.instance_file", path).Bool("degraded", true).Err("agent.instance_error", errors.New("the instance id file holds no id; a new one replaces it"))
 	})
 	if err != nil {
-		_ = lock.Close() // the id is the error to report
+		if unlockError := a.release(lock); unlockError != nil { // the id is the error to report
+			// The event ends in the id's failure, not degraded; it says what comes of the lock.
+			we.Err("agent.unlock_error", unlockError).String("agent.unlock_fallback", unlockFallback)
+		}
 		we.Failure(err)
 		return establishment{err: err}
 	}
 	identity := Identity{Instance: instance, Session: uuid.New()}
 	we.UUID("agent.instance", identity.Instance).UUID("agent.session", identity.Session).Success()
-	return establishment{identity: identity, unlock: func() { _ = lock.Close() }}
+	return establishment{identity: identity, unlock: func() { a.unlock(lock) }}
 }
+
+// unlock releases the data directory's lock; a release that failed is told on an event of its
+// own, degraded: the establishment's event went out long before.
+func (a *Agent) unlock(lock *datadir.Held) {
+	if err := a.release(lock); err != nil {
+		we := wideevent.Begin(a.emitter, "agent.unlock")
+		we.Err("agent.unlock_error", err).Bool("degraded", true).String("agent.unlock_fallback", unlockFallback).Success()
+		we.Emit()
+	}
+}
+
+// unlockFallback is what comes of a lock whose release failed (LOG-002): the kernel releases it
+// with the process's last descriptor of the file.
+const unlockFallback = "the lock goes with the process's end"

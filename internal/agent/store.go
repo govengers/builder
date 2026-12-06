@@ -143,13 +143,13 @@ func (s *FileStore) each(name string, read func(directory string) error) error {
 		return fmt.Errorf("list the runs' directories: %w", err)
 	}
 	for _, entry := range entries {
-		run, parseErr := uuid.Parse(entry.Name())
+		assignment, parseErr := uuid.Parse(entry.Name())
 		if !entry.IsDir() || parseErr != nil {
 			continue
 		}
 		if err := read(filepath.Join(root, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 			we := wideevent.Begin(s.emitter, name)
-			we.UUID("run.id", run).Bool("degraded", true).Failure(err)
+			we.UUID("assignment.id", assignment).Bool("degraded", true).Failure(err)
 			we.Emit()
 		}
 	}

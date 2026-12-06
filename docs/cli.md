@@ -190,6 +190,15 @@ Prints the CLI's version.
 Not for people: the entry point of every sandbox, PID 1 under the agent (design B87). It refuses
 to start as any other pid and on any system but Linux.
 
+### `builder units build`
+
+Not for people: the one job of a run's build (design B120), started by the runner in a sandbox. It
+reads `/opt/builder/inputs/plan.json`, lists its candidates in `/workspace` with the image's `go`
+under the frozen Go environment, compiles each listed package once and writes each test binary,
+each package's compiler output and `report.json` into `/opt/builder/outputs`. It needs no agent and
+runs only the toolchain, never code of the tree. A failure of its own (no plan, no toolchain) writes
+no report, which the leader reads as "the build did not report".
+
 ### `builder agent`
 
 Not for people: the agent of a host (design B80), a service of its own beside the server. It keeps
@@ -199,7 +208,7 @@ waits ends without an error. Its instance id is written once into `<data>/agent/
 session is new at every start (B82). It dials the server's agents' socket at `BUILDER_URL` with
 its key `BUILDER_AGENT_KEY` (an API key of the role `agent`), says hello with its slots
 (`RUNS_AT_ONCE`, default 4) and its sandboxes' limits (`SANDBOX_CPUS` 4, `SANDBOX_MEMORY_MEBIBYTES`
-8192, `SANDBOX_PROCESSES` 4096) and its architecture (its own `GOARCH` with `UNIT_GOAMD64`, default
+8192, `SANDBOX_PROCESSES` 4096, a tmpfs at `/tmp` of `SANDBOX_TMPFS_MEBIBYTES` 4096, at most half of the memory) and its architecture (its own `GOARCH` with `UNIT_GOAMD64`, default
 `v1`, or `UNIT_GOARM64`, default `v8.0`, the level unit runs' binaries are built for; it refuses to
 start on a level its processor lacks, naming both, B130), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
 (default `/var/run/docker.sock`). Before it offers a slot it removes what an earlier process left,

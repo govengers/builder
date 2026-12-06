@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/govengers/builder/internal/runner/protocol"
 )
@@ -79,12 +80,12 @@ func TestTheCommandStartsThroughTheDescriptor(t *testing.T) {
 	}
 	workspace, outside := t.TempDir(), t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(workspace, "d"), 0o750))
-	directory, err := openJobDirectory(workspace, "d")
-	require.NoError(t, err)
-	defer func() { _ = directory.Close() }()
-	require.NoError(t, os.Rename(filepath.Join(workspace, "d"), filepath.Join(workspace, "d.aside")))
-	require.NoError(t, os.Symlink(outside, filepath.Join(workspace, "d")))
-	command, err := start(protocol.Job{Command: []string{"pwd", "-P"}}, dirPath(directory), []string{"PATH=/usr/bin:/bin"})
+	loop := &eventLoop{runner: &Runner{options: Options{Directory: workspace, Environment: []string{"PATH=/usr/bin:/bin"}}}}
+	loop.opened = func() { // the swap lands between the loop's open and its start
+		require.NoError(t, os.Rename(filepath.Join(workspace, "d"), filepath.Join(workspace, "d.aside")))
+		require.NoError(t, os.Symlink(outside, filepath.Join(workspace, "d")))
+	}
+	command, err := loop.start(protocol.Job{Command: []string{"pwd", "-P"}, Directory: "d"})
 	require.NoError(t, err)
 	output, err := io.ReadAll(command.output)
 	require.NoError(t, err)
@@ -110,4 +111,24 @@ func TestADirectoryThatCannotBeEnteredIsNamed(t *testing.T) {
 	_, err := openJobDirectory(workspace, "closed")
 	require.ErrorIs(t, err, errDirectory)
 	require.Contains(t, err.Error(), `"closed" cannot be entered`)
+}
+
+// A failed openat2 is split by its cause: a component swapped since the check refuses the job's
+// directory, a kernel or a profile without openat2 is the runner's own failure (B130).
+func TestAFailedOpenIsSplitByItsCause(t *testing.T) {
+	t.Parallel()
+	for _, swapped := range []error{unix.ELOOP, unix.ENOENT, unix.ENOTDIR, unix.EXDEV} {
+		err := openError("d", swapped)
+		require.ErrorIs(t, err, errDirectory, swapped.Error())
+		require.Contains(t, err.Error(), `"d" changed since its check`)
+	}
+	err := openError("d", unix.EACCES)
+	require.ErrorIs(t, err, errDirectory, "a mode changed since the check")
+	require.Contains(t, err.Error(), `"d" cannot be read`)
+	err = openError("d", unix.ENOSYS)
+	require.NotErrorIs(t, err, errDirectory)
+	require.Contains(t, err.Error(), "the kernel has no openat2")
+	err = openError("d", unix.EPERM)
+	require.NotErrorIs(t, err, errDirectory)
+	require.ErrorIs(t, err, unix.EPERM, "a seccomp profile's refusal, named")
 }

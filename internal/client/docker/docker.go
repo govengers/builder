@@ -60,10 +60,13 @@ type Options struct {
 	CPUs        int
 	MemoryBytes int64
 	Processes   int
-	Instance    string
-	Labels      map[string]string
-	AfterFunc   func(delay time.Duration, work func()) (stop func() bool)
-	ExitBound   time.Duration
+	// TmpfsBytes is the size of the tmpfs every sandbox mounts at /tmp, 0 for none (B70); it must fit
+	// half of MemoryBytes (model.CheckSandboxTmpfs).
+	TmpfsBytes int64
+	Instance   string
+	Labels     map[string]string
+	AfterFunc  func(delay time.Duration, work func()) (stop func() bool)
+	ExitBound  time.Duration
 	// Socket is the runtime's Engine API (a unix socket's path, EngineSocket): the image's digest
 	// of an answer (B74) is asked there in one round trip, and every command line runs pinned to
 	// it; empty asks the command line, as its environment and configuration say.
@@ -83,6 +86,9 @@ type Sandboxes struct {
 func New(options *Options) (*Sandboxes, error) {
 	if options == nil || options.Runner == nil || options.Program == "" || options.Instance == "" || options.CPUs < 1 || options.MemoryBytes < 1 || options.Processes < 1 {
 		return nil, errors.New("docker: Options needs the Runner, the Program, the Instance and positive CPUs, MemoryBytes and Processes")
+	}
+	if err := model.CheckSandboxTmpfs(options.TmpfsBytes, options.MemoryBytes); err != nil { // bytes as the caller set them
+		return nil, fmt.Errorf("docker: TmpfsBytes %d of MemoryBytes %d: %w", options.TmpfsBytes, options.MemoryBytes, err)
 	}
 	resolved := *options
 	if resolved.AfterFunc == nil {
@@ -106,7 +112,10 @@ func New(options *Options) (*Sandboxes, error) {
 // creation carries the steps it attempted.
 func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (model.Sandbox, error) {
 	measured := model.Sandbox{Job: job}
-	digest, err := s.image(ctx, job.Image, log)
+	digest, err := job.ImageDigest, error(nil)
+	if digest == "" {
+		digest, err = s.image(ctx, job.Image, log)
+	}
 	measured.ImageDigest, measured.ImageReady = digest, time.Now()
 	if err != nil {
 		return measured, err
@@ -146,6 +155,13 @@ func (s *Sandboxes) Create(ctx context.Context, job model.Job, log io.Writer) (m
 	}
 	measured.Container = strings.TrimSpace(string(output))
 	return measured, nil
+}
+
+// Image answers the id of an image, the digest of what runs, pulling it when the runtime lacks it:
+// Create's first step, for a caller that needs the digest before the job (B70: a sandbox's
+// tool-dependent caches are the image's), which then names it in model.Job.ImageDigest.
+func (s *Sandboxes) Image(ctx context.Context, image string, log io.Writer) (string, error) {
+	return s.image(ctx, image, log)
 }
 
 // image answers the id of the job's image, the digest of what runs, pulling it when the runtime
@@ -235,6 +251,9 @@ func (s *Sandboxes) Policy() []string {
 		// command did not start or was killed for memory, never the sandbox's output.
 		"--user", user, "--workdir", workspace,
 		"--env", "HOME=" + home, "--env", "CI=true",
+	}
+	if s.options.TmpfsBytes > 0 {
+		arguments = append(arguments, "--tmpfs", model.SandboxTmpfsPath+":"+model.SandboxTmpfsOptions(s.options.TmpfsBytes))
 	}
 	for _, cache := range model.SandboxCaches {
 		arguments = append(arguments, "--env", cache.Variable+"=/cache/"+cache.Name)

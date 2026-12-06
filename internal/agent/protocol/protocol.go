@@ -208,9 +208,9 @@ func (h *Hello) validate() error {
 		case err != nil:
 			return fmt.Errorf("holding: %w", err)
 		case held.Assignment == uuid.Nil || held.Fence <= 0:
-			return errors.New("holding: each entry names a run and its fence")
+			return errors.New("holding: each entry names an assignment and its fence")
 		case held.LogBytes < 0 || held.LogBytes > MaximumLogBytes:
-			return fmt.Errorf("holding: run %s's logBytes outside 0 to %d", held.Assignment, MaximumLogBytes)
+			return fmt.Errorf("holding: assignment %s's logBytes outside 0 to %d", held.Assignment, MaximumLogBytes)
 		}
 		if err := held.UnitResults.check(); err != nil {
 			return fmt.Errorf("holding: %w", err)
@@ -296,7 +296,7 @@ type Assign struct {
 
 func (a *Assign) validate() error {
 	if a.Type != TypeAssign || a.Assignment == uuid.Nil || a.Fence <= 0 {
-		return errors.New("assign: a run and its fence")
+		return errors.New("assign: an assignment and its fence")
 	}
 	return nil
 }
@@ -320,7 +320,7 @@ type AssignmentEvent struct {
 func (e *AssignmentEvent) validate() error {
 	// a zero at would record delivered_at 0001-01-01 and observe a launch of 0 s
 	if (e.Type != TypeAccepted && e.Type != TypeStarted) || e.Assignment == uuid.Nil || e.Fence <= 0 || e.At.IsZero() {
-		return errors.New("an accepted or started frame names a run, its fence and when it happened")
+		return errors.New("an accepted or started frame names an assignment, its fence and when it happened")
 	}
 	return nil
 }
@@ -347,7 +347,7 @@ type Finished struct {
 
 func (f *Finished) validate() error {
 	if f.Type != TypeFinished || f.Assignment == uuid.Nil || f.Fence <= 0 || f.LogBytes < 0 || f.LogBytes > MaximumLogBytes {
-		return fmt.Errorf("finished: a run, its fence and its log's length, 0 to %d", MaximumLogBytes)
+		return fmt.Errorf("finished: an assignment, its fence and its log's length, 0 to %d", MaximumLogBytes)
 	}
 	return f.UnitResults.check()
 }
@@ -431,7 +431,7 @@ type Released struct {
 
 func (r *Released) validate() error {
 	if r.Type != TypeReleased || r.Assignment == uuid.Nil || r.Fence <= 0 {
-		return errors.New("released: a run and its fence")
+		return errors.New("released: an assignment and its fence")
 	}
 	return nil
 }
@@ -447,7 +447,7 @@ type Settled struct {
 
 func (s *Settled) validate() error {
 	if s.Type != TypeSettled || s.Assignment == uuid.Nil {
-		return errors.New("settled: a run")
+		return errors.New("settled: an assignment")
 	}
 	return nil
 }
@@ -461,7 +461,7 @@ type Resend struct {
 
 func (r *Resend) validate() error {
 	if r.Type != TypeResend || r.Assignment == uuid.Nil || r.Offset < 0 {
-		return errors.New("resend: a run and an offset")
+		return errors.New("resend: an assignment and an offset")
 	}
 	return nil
 }
@@ -477,7 +477,7 @@ type LogEnd struct {
 
 func (l *LogEnd) validate() error {
 	if l.Type != TypeLogEnd || l.Assignment == uuid.Nil || l.Fence <= 0 || l.Bytes < 0 || l.Bytes > MaximumLogBytes {
-		return errors.New("logEnd: a run, its fence and the log's length")
+		return errors.New("logEnd: an assignment, its fence and the log's length")
 	}
 	return nil
 }
@@ -506,7 +506,7 @@ func DecodeLog(frame []byte) (LogBytes, error) {
 	}
 	copy(decoded.Assignment[:], frame[:16])
 	if decoded.Assignment == uuid.Nil || decoded.Fence <= 0 || decoded.Offset < 0 {
-		return LogBytes{}, fmt.Errorf("%w: a log frame needs a run, a fence and an offset", ErrMalformed)
+		return LogBytes{}, fmt.Errorf("%w: a log frame needs an assignment, a fence and an offset", ErrMalformed)
 	}
 	return decoded, nil
 }

@@ -27,6 +27,12 @@ type objectsFailing struct {
 	failures []error
 	fetches  []string
 	unpinned []string
+	// unpinFailures fail the first unpins, each after its gate (nil: at once) opens; attempts
+	// counts every unpin begun
+	unpinFailures []chan struct{}
+	attempts      int
+	// unpinGate, when set, holds the first unpin that succeeds until it opens
+	unpinGate chan struct{}
 }
 
 func (o *objectsFailing) Fetch(_ context.Context, _ uuid.UUID, pin string, commits ...string) (string, error) {
@@ -45,9 +51,32 @@ func (*objectsFailing) UnpinAllBut(context.Context, func(string) bool) error { r
 
 func (o *objectsFailing) Unpin(_ context.Context, _ uuid.UUID, pin string) error {
 	o.mutex.Lock()
+	o.attempts++
+	if len(o.unpinFailures) > 0 {
+		gate := o.unpinFailures[0]
+		o.unpinFailures = o.unpinFailures[1:]
+		o.mutex.Unlock()
+		if gate != nil {
+			<-gate
+		}
+		return errors.New("the unpin's bound ended behind a fetch")
+	}
+	if gate := o.unpinGate; gate != nil {
+		o.unpinGate = nil
+		o.mutex.Unlock()
+		<-gate
+		o.mutex.Lock()
+	}
 	defer o.mutex.Unlock()
 	o.unpinned = append(o.unpinned, pin)
 	return nil
+}
+
+// begun answers how many unpins began.
+func (o *objectsFailing) begun() int {
+	o.mutex.Lock()
+	defer o.mutex.Unlock()
+	return o.attempts
 }
 
 // unpins answers the pins removed so far.
@@ -123,6 +152,105 @@ func TestTheCheckoutUnpinsOnceItSucceeded(t *testing.T) {
 	}
 }
 
+// A run's pin is unpinned once: after a successful checkout, its release queues no second unpin;
+// a run released without a successful checkout is unpinned at its release (B92).
+func TestARunsPinIsUnpinnedOnce(t *testing.T) {
+	t.Parallel()
+	objects := &objectsFailing{}
+	unpins := agent.NewUnpinner(objects, nil)
+	running(t, unpins.Run)
+	checkedOut, failed, project := uuid.New(), uuid.New(), uuid.New()
+	checkout := agent.UnpinningCheckout(unpins, func(context.Context, execute.Assignment, string) error { return nil })
+	require.NoError(t, checkout(t.Context(), execute.Assignment{ID: checkedOut, Fence: 1, Project: project}, t.TempDir()))
+	require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{checkedOut.String() + "-1"}) }, 5*time.Second, 10*time.Millisecond)
+
+	unpins.QueueReleased(project, checkedOut.String()+"-1") // its release, once the first unpin is done
+	unpins.QueueReleased(project, failed.String())
+
+	require.Eventually(t, func() bool { return slices.Contains(objects.unpins(), failed.String()) }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, []string{checkedOut.String() + "-1", failed.String()}, objects.unpins(), "the checked-out run's release queued nothing")
+}
+
+// A checkout's unpin that failed leaves the pin to the run's release, which removes it: whether the
+// release comes after the failure or while that unpin still runs (B92).
+func TestAFailedCheckoutUnpinIsRemovedAtTheRelease(t *testing.T) {
+	t.Parallel()
+	for name, gated := range map[string]bool{"released after the failure": false, "released while it runs": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var gate chan struct{}
+			if gated {
+				gate = make(chan struct{})
+			}
+			objects := &objectsFailing{unpinFailures: []chan struct{}{gate}}
+			unpins := agent.NewUnpinner(objects, nil)
+			running(t, unpins.Run)
+			run, project := uuid.New(), uuid.New()
+			checkout := agent.UnpinningCheckout(unpins, func(context.Context, execute.Assignment, string) error { return nil })
+			require.NoError(t, checkout(t.Context(), execute.Assignment{ID: run, Fence: 1, Project: project}, t.TempDir()))
+			require.Eventually(t, func() bool { return objects.begun() == 1 }, 5*time.Second, 10*time.Millisecond)
+			if !gated {
+				time.Sleep(50 * time.Millisecond) //nolint:forbidigo // the failure is recorded before the release
+			}
+
+			unpins.QueueReleased(project, run.String()+"-1")
+			if gated {
+				close(gate)
+			}
+
+			require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{run.String() + "-1"}) }, 5*time.Second, 10*time.Millisecond,
+				"the release removed what the checkout's unpin could not")
+		})
+	}
+}
+
+// A release that comes while the checkout's unpin still runs, which then succeeds, unpins nothing
+// more: the pin is removed once (B92).
+func TestAReleaseDuringASucceedingUnpinUnpinsNothingMore(t *testing.T) {
+	t.Parallel()
+	gate := make(chan struct{})
+	objects := &objectsFailing{unpinGate: gate}
+	unpins := agent.NewUnpinner(objects, nil)
+	running(t, unpins.Run)
+	run, project, other := uuid.New(), uuid.New(), uuid.New()
+	checkout := agent.UnpinningCheckout(unpins, func(context.Context, execute.Assignment, string) error { return nil })
+	require.NoError(t, checkout(t.Context(), execute.Assignment{ID: run, Fence: 1, Project: project}, t.TempDir()))
+	require.Eventually(t, func() bool { return objects.begun() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	unpins.QueueReleased(project, run.String()+"-1") // while the checkout's unpin runs
+	close(gate)
+	unpins.QueueReleased(project, other.String()) // a marker behind it in the queue
+
+	require.Eventually(t, func() bool { return slices.Contains(objects.unpins(), other.String()) }, 5*time.Second, 10*time.Millisecond)
+	time.Sleep(100 * time.Millisecond) //nolint:forbidigo // no second unpin of the run follows
+	require.Equal(t, []string{run.String() + "-1", other.String()}, objects.unpins(), "the run's pin was removed once")
+	unpins.QueueReleased(project, run.String()+"-1") // nothing is left marked: a later pair's release unpins again
+	require.Eventually(t, func() bool { return len(objects.unpins()) == 3 }, 5*time.Second, 10*time.Millisecond)
+}
+
+// A pin's release after its checkout's unpin drops the checkout's mark: a later release of the same pin
+// unpins again, so no mark outlives its pair (B92).
+func TestAReleaseDropsTheCheckoutsMark(t *testing.T) {
+	t.Parallel()
+	objects := &objectsFailing{}
+	unpins := agent.NewUnpinner(objects, nil)
+	running(t, unpins.Run)
+	run, project, marker := uuid.New(), uuid.New(), uuid.New()
+	pin := run.String() + "-1"
+	checkout := agent.UnpinningCheckout(unpins, func(context.Context, execute.Assignment, string) error { return nil })
+	require.NoError(t, checkout(t.Context(), execute.Assignment{ID: run, Fence: 1, Project: project}, t.TempDir()))
+	require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{pin}) }, 5*time.Second, 10*time.Millisecond)
+
+	unpins.QueueReleased(project, pin)             // the pair's release: the checkout unpinned it already
+	unpins.QueueReleased(project, marker.String()) // a marker behind it in the queue
+	require.Eventually(t, func() bool { return slices.Contains(objects.unpins(), marker.String()) }, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, []string{pin, marker.String()}, objects.unpins(), "the release queued no second unpin")
+
+	unpins.QueueReleased(project, pin) // the mark went with the release: this one unpins
+	require.Eventually(t, func() bool { return slices.Equal(objects.unpins(), []string{pin, marker.String(), pin}) }, 5*time.Second, 10*time.Millisecond,
+		"the mark did not outlive its release")
+}
+
 // A fetch cut by a collection's window names the maintenance and never the host's paths (B117).
 func TestAFetchsSummaryNamesNoPath(t *testing.T) {
 	t.Parallel()
@@ -156,6 +284,7 @@ func TestUnpinStaleKeepsHeldPairs(t *testing.T) {
 	malformed := []string{left.String() + "-x", left.String() + "-0", left.String() + "-01", left.String() + "-", left.String() + "-1-2"}
 	objects := &pinsKept{kept: map[string]bool{
 		heldPin: false, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": false, strings.ToUpper(heldPin): false,
+		strings.ToUpper(leftPin): false, strings.ToUpper(left.String()): false, // no canonical id: none of the runs path's
 	}}
 	for _, pin := range malformed {
 		objects.kept[pin] = false
@@ -163,7 +292,10 @@ func TestUnpinStaleKeepsHeldPairs(t *testing.T) {
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: nil, Runtime: nil, Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
 	answered, err := executions.UnpinStale(t.Context(), func(pair runs.Pair) bool { return pair == runs.Pair{Assignment: held, Fence: 2} })
 	require.NoError(t, err)
-	want := map[string]bool{heldPin: true, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": true, strings.ToUpper(heldPin): true}
+	want := map[string]bool{
+		heldPin: true, otherFence: false, leftPin: false, held.String(): false, "pool-sandbox": true, strings.ToUpper(heldPin): true,
+		strings.ToUpper(leftPin): true, strings.ToUpper(left.String()): true,
+	}
 	for _, pin := range malformed {
 		want[pin] = true
 	}

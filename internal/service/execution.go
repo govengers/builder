@@ -26,6 +26,8 @@ import (
 // Sandboxes run jobs: the boundary an agent takes over in version 2 (design "Parts", B50);
 // internal/client/docker is the one of M1.
 type Sandboxes interface {
+	// Image answers the image's id, pulling it when the runtime lacks it (Create's first step).
+	Image(ctx context.Context, image string, log io.Writer) (string, error)
 	Create(ctx context.Context, job model.Job, log io.Writer) (model.Sandbox, error)
 	Run(ctx context.Context, sandbox model.Sandbox, log io.Writer) (model.Termination, error)
 	Remove(ctx context.Context, run uuid.UUID) error
@@ -100,6 +102,8 @@ type ExecutionService struct {
 	unreadable map[uuid.UUID]error
 	// syncOutcome makes a saved outcome durable (the package's syncOutcome; tests count it).
 	syncOutcome func(directory string) error
+	// cacheUse is which image caches the sandboxes use, which housekeeping leaves alone (B70).
+	cacheUse *imageCacheUse
 }
 
 // ExecutionServiceOptions are the dependencies of an ExecutionService; all are required but
@@ -186,7 +190,7 @@ func NewExecutionService(options *ExecutionServiceOptions) (*ExecutionService, e
 		runs: options.RunService, remote: options.Remote, sandboxes: options.Sandboxes, logs: options.Logs,
 		caches: filepath.Join(options.DataDirectory, "cache"), policy: options.ExecutionPolicy, leader: options.Leadership, attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), emitter: options.Emitter, metrics: metrics,
 		cancels: map[uuid.UUID]context.CancelCauseFunc{}, pendingStages: map[uuid.UUID]struct{}{}, unreadable: map[uuid.UUID]error{}, syncOutcome: syncOutcome,
-		readEnd: options.RunService.ByID,
+		readEnd: options.RunService.ByID, cacheUse: newImageCacheUse(),
 	}, nil
 }
 
@@ -365,10 +369,14 @@ func (s *ExecutionService) execute(ctx, server context.Context, run *model.Run, 
 	defer func() { _ = log.Close() }()
 	workspace := filepath.Join(s.logs.Directory(run.ID), "workspace")
 	defer s.removeWorkspace(ctx, workspace)
+	// The run uses its image's caches until its sandbox is removed below, where it releases them;
+	// released again on every way out, a panic too (release is idempotent), so no use leaks.
+	defer s.cacheUse.release(run.ID)
 	termination, started, err := s.sandbox(ctx, server, run, sandboxOutputs{workspace: workspace, log: log, stages: stages})
 	// The sandbox goes before anything is written: a container a failed stop left alive never
 	// waits behind the database (B71).
 	s.removeSandbox(server, run.ID)
+	s.cacheUse.release(run.ID) // the sandbox that mounted its image's caches is gone
 	stages.SandboxRemoved = now()
 	switch {
 	case errors.Is(context.Cause(ctx), errRunCancelled), errors.Is(context.Cause(ctx), errRunEndedElsewhere):
@@ -535,18 +543,22 @@ func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, 
 		return model.Termination{}, false, err
 	}
 	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
-	caches, err := s.ensureCaches(run.ProjectID)
-	if err != nil {
-		return model.Termination{}, false, err
-	}
-	job.Caches = caches
 	if err := s.sandboxes.Remove(ctx, run.ID); err != nil {
 		return model.Termination{}, false, err
 	}
 	stages.SandboxPrepared = now()
+	// The image first: the caches of what its tools made are its own (B70).
+	job.ImageDigest, err = s.sandboxes.Image(ctx, run.Image, log)
+	stages.ImageReady = now()
+	if err != nil {
+		return model.Termination{}, false, err
+	}
+	if job.Caches, err = s.ensureCaches(ctx, run, job.ImageDigest); err != nil {
+		return model.Termination{}, false, err
+	}
 	sandbox, err := s.sandboxes.Create(ctx, job, log)
 	// A failed creation still answers the steps it measured.
-	stages.ImageReady, stages.NetworkCreated, stages.ContainerCreated = reported(sandbox.ImageReady), reported(sandbox.NetworkCreated), reported(sandbox.ContainerCreated)
+	stages.NetworkCreated, stages.ContainerCreated = reported(sandbox.NetworkCreated), reported(sandbox.ContainerCreated)
 	if err != nil {
 		return model.Termination{}, false, err
 	}
@@ -655,16 +667,31 @@ func workspaceCommitOf(ctx context.Context, remote Remote, run model.Run) (strin
 	return run.Commit, nil
 }
 
-// ensureCaches creates the project's cache directories, owned by the server's user, which is
-// the sandbox's (B70).
-func (s *ExecutionService) ensureCaches(project uuid.UUID) ([]model.Cache, error) {
+// ensureCaches creates the run's project's cache directories, owned by the server's user, which
+// is the sandbox's (B70): a download cache at <cache>/<project>/<name>, a cache of what the
+// image's tools made at <cache>/<project>/images/<sha256 of the digest>/<name>, so another image
+// starts with a fresh one and the same image keeps its own. The run uses its image's caches from
+// here until its sandbox is removed (imageCacheUse: housekeeping leaves them alone; one it is
+// removing is waited for and made afresh), and their directory gets its modification time set at
+// every use.
+func (s *ExecutionService) ensureCaches(ctx context.Context, run *model.Run, digest string) ([]model.Cache, error) {
+	project := run.ProjectID
+	if err := s.cacheUse.acquire(ctx, run.ID, imageCacheKey(project, model.ImageCacheName(digest))); err != nil {
+		return nil, fmt.Errorf("wait for the removal of the image's caches: %w", err)
+	}
+	namespace := model.ImageCaches(s.caches, project, digest)
 	caches := make([]model.Cache, 0, len(model.SandboxCaches))
 	for _, cache := range model.SandboxCaches {
-		cache.Path = filepath.Join(s.caches, project.String(), cache.Name)
+		cache.Path = model.CacheDirectory(s.caches, project, digest, cache)
 		if err := os.MkdirAll(cache.Path, 0o750); err != nil {
 			return nil, fmt.Errorf("create the cache %s: %w", cache.Name, err)
 		}
 		caches = append(caches, cache)
+	}
+	used := time.Now()
+	if err := os.Chtimes(namespace, used, used); err != nil {
+		return nil, fmt.Errorf("mark the use of the image's caches %s: %w (the server's user must own that directory: "+
+			"give it back to that user, or remove it, which starts the image's caches afresh)", namespace, err)
 	}
 	return caches, nil
 }

@@ -1,6 +1,7 @@
 package testapplication
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -47,6 +48,7 @@ type Sandboxes struct {
 	live        map[uuid.UUID]bool // created and not removed since
 	removeError map[uuid.UUID]error
 	digests     map[string]string // an image's digest other than DigestOf, "" for an image not held
+	imageError  error             // what an Image that pulls answers (FailImage)
 	onDigest    func(ctx context.Context, image string)
 }
 
@@ -123,6 +125,29 @@ func (s *Sandboxes) Removed() []uuid.UUID {
 	return append([]uuid.UUID(nil), s.removed...)
 }
 
+// FailImage makes every Image that has to pull fail with err after it said so in the log, as a
+// pull that finds no image does.
+func (s *Sandboxes) FailImage(err error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.imageError = err
+}
+
+// Image implements service.Sandboxes: the image's digest; an image the runtime does not hold
+// (SetDigest with "") is pulled, which the log says, and answers DigestOf or FailImage's error.
+func (s *Sandboxes) Image(_ context.Context, image string, log io.Writer) (string, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if digest := s.digestOf(image); digest != "" {
+		return digest, nil
+	}
+	_, _ = io.WriteString(log, "[builder] pulling the image "+image+"\n") // the runlog writer fails only when closed
+	if s.imageError != nil {
+		return "", s.imageError
+	}
+	return DigestOf(image), nil
+}
+
 // Create implements service.Sandboxes.
 func (s *Sandboxes) Create(_ context.Context, job model.Job, _ io.Writer) (model.Sandbox, error) {
 	s.mutex.Lock()
@@ -141,7 +166,10 @@ func (s *Sandboxes) Create(_ context.Context, job model.Job, _ io.Writer) (model
 		s.live = map[uuid.UUID]bool{}
 	}
 	s.live[job.Run] = true
-	digest := s.digestOf(job.Image)
+	digest := job.ImageDigest // the image the caller resolved, as the real runtime runs it
+	if digest == "" {
+		digest = s.digestOf(job.Image)
+	}
 	if digest == "" {
 		digest = DigestOf(job.Image) // pulled for the run
 	}
@@ -313,6 +341,13 @@ type ExecutionOptions struct {
 	// HousekeepingNow its clock, nil for the real one.
 	Retention       time.Duration
 	HousekeepingNow func() time.Time
+	// CacheProjectMaximumBytes bounds a project's image caches; zero is the service's default.
+	CacheProjectMaximumBytes int64
+	// GitProgram is the git the repositories run, "git" when empty (a test's wrapper).
+	GitProgram string
+	// AgentExecution makes housekeeping see the server's data directory as agents execute
+	// (EXECUTION=agent): the living projects' caches are the agents'.
+	AgentExecution bool
 	// RecoveryTimeout bounds the taking of a push after its client went, 30 s when zero;
 	// KeepReserve is the part of it kept for keeping a push without a free count, the intake
 	// service's default when zero: 6 s, but half of a window below 12 s.
@@ -386,7 +421,7 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	holds, err := git.NewHoldMetrics(execution.registerer(options), server.Namespace)
 	require.NoError(t, err)
 	execution.Remote, err = git.New(&git.Options{
-		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
+		Runner: process.Exec{}, Program: cmp.Or(options.GitProgram, "git"), DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
 		HoldMetrics: holds,
 	})
 	require.NoError(t, err)
@@ -481,7 +516,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.Sandboxes, ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
-		Room: service.NewRoomLedger(execution.DataDirectory), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen,
+		Room: service.NewRoomLedger(execution.DataDirectory), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes, ServerExecutes: !options.AgentExecution,
 	})
 	require.NoError(t, err)
 	execution.HousekeepingRecords = repositories.Housekeeping

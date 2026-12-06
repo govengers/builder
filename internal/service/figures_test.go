@@ -115,12 +115,12 @@ func TestFiguresAnnounceEveryChangeOnTheEnginesFeed(t *testing.T) {
 	go func() {
 		ran <- figures.Feed(inner).Run(ctx, func(change livewire.Change) { changes <- change }, func() {})
 	}()
-	<-inner.started
+	testapplication.Receive(t, inner.started, testapplication.AwaitDeadline, "inner.started")
 	figures.Observe(t.Context(), []model.Run{figureRun("builder", model.RunStateWaiting, 1), figureRun("builder", model.RunStateQueued, 1)})
-	require.Equal(t, livewire.Change{Table: service.FiguresTable, Operation: livewire.ChangeUpdate}, <-changes, "one change per batch")
+	require.Equal(t, livewire.Change{Table: service.FiguresTable, Operation: livewire.ChangeUpdate}, testapplication.Receive(t, changes, testapplication.AwaitDeadline, "changes"), "one change per batch")
 	require.Empty(t, changes)
 	cancel()
-	require.ErrorIs(t, <-ran, context.Canceled)
+	require.ErrorIs(t, testapplication.Receive(t, ran, testapplication.AwaitDeadline, "ran"), context.Canceled)
 }
 
 func TestFiguresMoveWhenAQueueWaitLeavesTheHour(t *testing.T) {
@@ -134,7 +134,7 @@ func TestFiguresMoveWhenAQueueWaitLeavesTheHour(t *testing.T) {
 	go func() {
 		_ = figures.Feed(inner).Run(ctx, func(change livewire.Change) { changes <- change }, func() {})
 	}()
-	<-inner.started
+	testapplication.Receive(t, inner.started, testapplication.AwaitDeadline, "inner.started")
 	ran := make(chan error, 1)
 	go func() { ran <- figures.Run(ctx) }() // waiting for midnight: the observed wait must move its deadline
 	now := clock()
@@ -142,12 +142,12 @@ func TestFiguresMoveWhenAQueueWaitLeavesTheHour(t *testing.T) {
 	waited.QueuedAt = new(now.Add(-time.Hour))
 	waited.Stages.SlotGranted = new(now.Add(-time.Hour + time.Second)) // leaves the hour in a second
 	figures.Observe(t.Context(), []model.Run{waited})
-	<-changes // the observation's own
+	testapplication.Receive(t, changes, testapplication.AwaitDeadline, "changes") // the observation's own
 	require.Equal(t, time.Second, *figures.Snapshot("").QueueWaitMedian)
-	require.Equal(t, service.FiguresTable, (<-changes).Table, "the deadline of the wait's leaving announces the figures, no change of the record needed")
+	require.Equal(t, service.FiguresTable, testapplication.Receive(t, changes, testapplication.AwaitDeadline, "changes").Table, "the deadline of the wait's leaving announces the figures, no change of the record needed")
 	require.Nil(t, figures.Snapshot("").QueueWaitMedian, "the wait left the last hour")
 	cancel()
-	require.NoError(t, <-ran)
+	require.NoError(t, testapplication.Receive(t, ran, testapplication.AwaitDeadline, "ran"))
 }
 
 func TestFiguresAreRebuiltFromTheRecord(t *testing.T) {
@@ -190,7 +190,7 @@ func TestFiguresAreRebuiltFromTheRecord(t *testing.T) {
 	require.Equal(t, 1, rebuilt.Queued, "the open run")
 	require.Zero(t, rebuilt.Waiting, "the cancelled one is no longer open")
 	cancel()
-	require.NoError(t, <-ran)
+	require.NoError(t, testapplication.Receive(t, ran, testapplication.AwaitDeadline, "ran"))
 }
 
 func TestFiguresSayTheyRebuildUntilTheyDid(t *testing.T) {
@@ -210,9 +210,9 @@ func TestASlotChangeIsAnnounced(t *testing.T) {
 	go func() {
 		_ = figures.Feed(inner).Run(ctx, func(change livewire.Change) { changes <- change }, func() {})
 	}()
-	<-inner.started
+	testapplication.Receive(t, inner.started, testapplication.AwaitDeadline, "inner.started")
 	figures.SlotsChanged()
-	require.Equal(t, service.FiguresTable, (<-changes).Table, "the slots in use are part of the figures")
+	require.Equal(t, service.FiguresTable, testapplication.Receive(t, changes, testapplication.AwaitDeadline, "changes").Table, "the slots in use are part of the figures")
 }
 
 // blockingFeed is an inner change feed that delivers nothing until its context ends.
@@ -239,20 +239,20 @@ func TestAResyncDuringARebuildWaitsForItsEnd(t *testing.T) {
 	ran := make(chan error, 1)
 	figures.Resync(ctx)
 	go func() { ran <- figures.Run(ctx) }()
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	// Run arms twice before it waits, each before or after the rebuild's read began: as it starts
 	// the rebuild, and once more for the wake the Resync before Run left. Then it waits.
-	<-arms
-	<-arms
+	testapplication.Receive(t, arms, testapplication.AwaitDeadline, "arms")
+	testapplication.Receive(t, arms, testapplication.AwaitDeadline, "arms")
 
 	figures.Resync(ctx) // while the first rebuild reads
-	require.Greater(t, <-arms, time.Minute, "no rebuild deadline while a rebuild is active: Run waits for its end (B1)")
+	require.Greater(t, testapplication.Receive(t, arms, testapplication.AwaitDeadline, "arms"), time.Minute, "no rebuild deadline while a rebuild is active: Run waits for its end (B1)")
 	require.Empty(t, arms, "one wait armed, no loop")
 	release <- struct{}{}
-	<-started // the due rebuild starts once the active one returned
-	<-arms    // and Run arms its wait as it starts it
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started") // the due rebuild starts once the active one returned
+	testapplication.Receive(t, arms, testapplication.AwaitDeadline, "arms")       // and Run arms its wait as it starts it
 	release <- struct{}{}
-	<-arms // Run armed its wait after the second rebuild
+	testapplication.Receive(t, arms, testapplication.AwaitDeadline, "arms") // Run armed its wait after the second rebuild
 	require.False(t, figures.Snapshot("").Rebuilding)
 	select {
 	case <-started:
@@ -260,5 +260,5 @@ func TestAResyncDuringARebuildWaitsForItsEnd(t *testing.T) {
 	default:
 	}
 	cancel()
-	require.NoError(t, <-ran)
+	require.NoError(t, testapplication.Receive(t, ran, testapplication.AwaitDeadline, "ran"))
 }

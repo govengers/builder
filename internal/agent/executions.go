@@ -51,7 +51,7 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 	limits := options.Limits
 	return &executions{
 		executor: options.Executor, runtime: options.Runtime, objects: options.Objects, unpins: unpins,
-		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes)},
+		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
 		probeImage: options.ProbeImage,
 	}
 }
@@ -61,11 +61,13 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 // when nil; the checkout's UnpinningCheckout queues on the same one), the sandboxes' limits and
 // the agent's own image for B88's probe.
 type ExecutionsOptions struct {
-	Executor   *execute.Executor
-	Runtime    execute.Runtime
-	Objects    hostshare.Objects
-	Unpins     *Unpinner
-	Limits     protocol.Limits
+	Executor *execute.Executor
+	Runtime  execute.Runtime
+	Objects  hostshare.Objects
+	Unpins   *Unpinner
+	Limits   protocol.Limits
+	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
+	TmpfsBytes int64
 	ProbeImage string
 }
 
@@ -101,7 +103,7 @@ const (
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
 	pin := pairPin(runs.Pair{Assignment: assign.Assignment, Fence: assign.Fence})
-	unpin := func() { e.unpins.Queue(assign.Project, pin) } // in the background: no run waits for it
+	unpin := func() { e.unpins.QueueReleased(assign.Project, pin) } // in the background: no run waits for it
 	began := time.Now()
 	budget := began.Add(preparationBudget)
 	err := e.fetch(ctx, budget, assign.Project, pin, assign.Commit)
@@ -117,7 +119,8 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	result := e.executor.Execute(ctx, execute.Assignment{
 		ID: assign.Assignment, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
 		Image: assign.Image, Command: assign.Command, Timeout: time.Duration(assign.Timeout) * time.Second,
-		Environment: []string{"BUILDER_RUN_ID=" + assign.Assignment.String()}, Limits: e.limits, Started: started, PrepareBy: budget,
+		Environment: jobEnvironment(assign),
+		Limits:      e.limits, Started: started, PrepareBy: budget,
 	})
 	result.Stages.Fetch = &fetched
 	return runs.Execution{
@@ -127,10 +130,17 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			if err := result.Release(ctx); err != nil {
 				return runs.Release{}, err
 			}
-			unpin() // what the checkout left pinned, once the sandbox is gone; the slot does not wait for it
+			unpin() // unless the checkout's success queued it: a failed checkout's pin, once the sandbox is gone; the slot does not wait for it
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
 	}
+}
+
+// jobEnvironment is what the job's frame adds to the sandbox's environment (B87, B90): the run's id and
+// the assignment's. BUILDER_RUN_ID is the run's, which an M3 assignment's id is; W11's units carry
+// their run in the assign (B130).
+func jobEnvironment(assign protocol.Assign) []string {
+	return []string{"BUILDER_RUN_ID=" + assign.Assignment.String(), "BUILDER_ASSIGNMENT_ID=" + assign.Assignment.String()}
 }
 
 // fetch copies the commit's objects into the store under pin by budget, again with backoff while
@@ -181,7 +191,7 @@ func UnpinningCheckout(unpins *Unpinner, checkout execute.Checkout) execute.Chec
 		if err := checkout(ctx, assignment, workspace); err != nil {
 			return err
 		}
-		unpins.Queue(assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}))
+		unpins.QueueCheckedOut(assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}))
 		return nil
 	}
 }

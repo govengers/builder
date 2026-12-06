@@ -65,6 +65,44 @@ func TestAVersion1AgentsKeptFilesReadUnchanged(t *testing.T) {
 	require.Equal(t, "s", released.Sandbox)
 }
 
+// A kept file that names no assignment is an error, never the nil id a hello would be refused for
+// (B86, B130).
+func TestAKeptFileWithoutAnIDIsAnError(t *testing.T) {
+	t.Parallel()
+	directory := execute.RunDirectory(t.TempDir(), uuid.New())
+	require.NoError(t, os.MkdirAll(directory, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "outcome.json"), []byte(`{"fence":2}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "released"), []byte(`{"type":"released","fence":2}`), 0o600))
+	_, err := execute.ReadOutcome(directory)
+	require.ErrorContains(t, err, "names no assignment")
+	_, err = execute.ReadReleased(directory)
+	require.ErrorContains(t, err, "names no assignment")
+}
+
+// A version-2 agent's kept files of an M3 assignment name it "run" as well, so a version-1 agent
+// reads them after a downgrade (B130).
+func TestAVersion2AgentsKeptFilesReadAsVersion1(t *testing.T) {
+	t.Parallel()
+	run := uuid.New()
+	directory := execute.RunDirectory(t.TempDir(), run)
+	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Assignment: run, Fence: 3, Outcome: &protocol.Outcome{Verdict: "green"}}))
+	require.NoError(t, execute.WriteReleased(directory, protocol.Released{Type: protocol.TypeReleased, Assignment: run, Fence: 3, Sandbox: "s"}))
+	for _, name := range []string{"outcome.json", "released"} {
+		data, err := os.ReadFile(filepath.Join(directory, name)) //nolint:gosec // G304: the test's own directory
+		require.NoError(t, err)
+		var version1 struct { // the fields version 1 reads and checks
+			Run   uuid.UUID `json:"run"`
+			Fence int64     `json:"fence"`
+		}
+		require.NoError(t, json.Unmarshal(data, &version1), name)
+		require.Equal(t, run, version1.Run, name)
+		require.Equal(t, int64(3), version1.Fence, name)
+	}
+	outcome, err := execute.ReadOutcome(directory)
+	require.NoError(t, err)
+	require.Equal(t, run, outcome.Assignment, "and version 2 reads them as before")
+}
+
 // A run's file syncs its directory, then every ancestor up to the data directory, at every write;
 // a failed sync is the write's error, and the next write syncs the whole path again, also where
 // the directories existed already (B86). Not parallel: it replaces the package's sync.
