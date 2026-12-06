@@ -2,12 +2,14 @@ package service_test
 
 import (
 	"context"
+	"net/http"
 	"net/http/cgi" //nolint:gosec // G504 is about Go before 1.6.3; the tests serve git's http-backend with it
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,13 +33,19 @@ type codeHost struct {
 
 func newCodeHost(t *testing.T) *codeHost {
 	t.Helper()
+	return newCodeHostBehind(t, func(backend http.Handler) http.Handler { return backend })
+}
+
+// newCodeHostBehind serves the working tree through gate, which may refuse a request.
+func newCodeHostBehind(t *testing.T, gate func(backend http.Handler) http.Handler) *codeHost {
+	t.Helper()
 	host := &codeHost{t: t, directory: t.TempDir()}
 	host.git("init", "--quiet", "--initial-branch=main", ".")
 	program, err := exec.LookPath("git")
 	require.NoError(t, err)
-	host.server = httptest.NewTLSServer(&cgi.Handler{Path: program, Args: []string{"http-backend"}, Env: []string{
+	host.server = httptest.NewTLSServer(gate(&cgi.Handler{Path: program, Args: []string{"http-backend"}, Env: []string{
 		"GIT_PROJECT_ROOT=" + host.directory, "GIT_HTTP_EXPORT_ALL=1", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + os.DevNull, "HOME=" + t.TempDir(),
-	}})
+	}}))
 	t.Cleanup(host.server.Close)
 	return host
 }
@@ -68,18 +76,19 @@ func (p fixedProjects) ByID(context.Context, uuid.UUID) (*model.Project, error) 
 }
 func (p fixedProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) { return nil, nil }
 
-func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
-	host := newCodeHost(t)
-	main := host.commit("README", "first\n")
-	host.git("checkout", "--quiet", "-b", "feature")
-	feature := host.commit("FEATURE", "feature\n")
-	host.git("checkout", "--quiet", "main")
+// fetchingOrigins is an origin service that fetches one project from a code host into real
+// repositories; fetch requests a fetch and answers its end.
+type fetchingOrigins struct {
+	repositories *git.Repositories
+	origins      *service.OriginService
+	ended        chan service.OriginFetch
+}
+
+func newFetchingOrigins(t *testing.T, host *codeHost, project *model.Project, secrets *service.OriginSecrets) *fetchingOrigins {
+	t.Helper()
 	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
-	project := &model.Project{
-		ID: uuid.New(), OriginURL: new(host.server.URL + "/.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
-	}
 	relay, err := origin.NewRelay(&origin.Options{Upstream: host.server.Client()})
 	require.NoError(t, err)
 	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: repositories})
@@ -88,7 +97,6 @@ func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
 		Repositories: repositories, Fence: fence{}, Locks: service.NewProjectLocks(), Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
 	})
 	require.NoError(t, err)
-	events := &testapplication.Events{}
 	ended := make(chan service.OriginFetch, 4)
 	leadership := &leadingOnce{leading: make(chan struct{})}
 	origins, err := service.NewOriginService(&service.OriginServiceOptions{
@@ -97,17 +105,35 @@ func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
 			return relay.Open(ctx, target)
 		},
 		Leadership: leadership, Limits: model.NewFetchLimits(64), Interval: time.Millisecond, AtOnce: 2,
-		Room: service.NewRoomLedgerOf(func() (int64, error) { return 1 << 40, nil }), Emitter: events,
-		Ended: func(_ uuid.UUID, fetch service.OriginFetch) { ended <- fetch },
+		Room: service.NewRoomLedgerOf(func() (int64, error) { return 1 << 40, nil }), Emitter: &testapplication.Events{},
+		Ended: func(_ uuid.UUID, fetch service.OriginFetch) { ended <- fetch }, Secrets: secrets,
 	})
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { defer close(done); _ = origins.Run(ctx) }()
-	defer func() { cancel(); <-done }()
+	t.Cleanup(func() { cancel(); <-done })
 	<-leadership.leading
-	origins.Request(project.ID)
-	first := <-ended
+	return &fetchingOrigins{repositories: repositories, origins: origins, ended: ended}
+}
+
+func (f *fetchingOrigins) fetch(project uuid.UUID) service.OriginFetch {
+	f.origins.Request(project)
+	return <-f.ended
+}
+
+func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
+	host := newCodeHost(t)
+	main := host.commit("README", "first\n")
+	host.git("checkout", "--quiet", "-b", "feature")
+	feature := host.commit("FEATURE", "feature\n")
+	host.git("checkout", "--quiet", "main")
+	project := &model.Project{
+		ID: uuid.New(), OriginURL: new(host.server.URL + "/.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	}
+	fetching := newFetchingOrigins(t, host, project, nil)
+	repositories := fetching.repositories
+	first := fetching.fetch(project.ID)
 
 	require.True(t, first.Succeeded(), "%+v", first)
 	require.Equal(t, service.OutcomePublished, first.Steps[service.MirrorStepProtected].Outcome)
@@ -118,12 +144,52 @@ func TestAFetchMirrorsTheOriginsBranchesStepByStep(t *testing.T) {
 
 	next := host.commit("README", "second\n")
 	host.git("branch", "-D", "feature")
-	origins.Request(project.ID)
-	second := <-ended
+	second := fetching.fetch(project.ID)
 
 	require.True(t, second.Succeeded(), "%+v", second)
 	require.Equal(t, []string{"main"}, second.Steps[service.MirrorStepProtected].Published.Moved)
 	heads, err = repositories.MirrorHeads(t.Context(), project.ID)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"main": next}, heads, "the deleted branch left the mirror")
+}
+
+func TestAPrivateOriginIsFetchedWithItsCredential(t *testing.T) {
+	var mutex sync.Mutex
+	var seen []string
+	host := newCodeHostBehind(t, func(backend http.Handler) http.Handler {
+		return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			user, token, _ := request.BasicAuth()
+			mutex.Lock()
+			seen = append(seen, user+":"+token)
+			mutex.Unlock()
+			if user != "builder" || token != "t0ken" {
+				writer.Header().Set("WWW-Authenticate", `Basic realm="origin"`)
+				http.Error(writer, "the origin is private", http.StatusUnauthorized)
+				return
+			}
+			backend.ServeHTTP(writer, request)
+		})
+	})
+	main := host.commit("README", "private\n")
+	secrets := newSecrets(t)
+	project := &model.Project{
+		ID: uuid.New(), OriginURL: new(host.server.URL + "/.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	}
+	sealed, err := secrets.SealCredential(*project, model.OriginCredential{User: "builder", Token: "t0ken"})
+	require.NoError(t, err)
+	project.Secrets.Credential = &sealed
+	fetching := newFetchingOrigins(t, host, project, secrets)
+
+	fetched := fetching.fetch(project.ID)
+
+	require.True(t, fetched.Succeeded(), "%+v", fetched)
+	heads, err := fetching.repositories.MirrorHeads(t.Context(), project.ID)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"main": main}, heads)
+	mutex.Lock()
+	defer mutex.Unlock()
+	require.NotEmpty(t, seen)
+	for _, credential := range seen {
+		require.Equal(t, "builder:t0ken", credential, "every request of the relay carries the opened credential")
+	}
 }
