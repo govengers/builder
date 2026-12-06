@@ -86,8 +86,12 @@ func (g *mirrorGraph) FirstParentMarks(ctx context.Context, _ uuid.UUID, walk gi
 	}
 	g.mutex.Lock()
 	defer g.mutex.Unlock()
+	reached := map[string]bool{} // what the stop reaches is left out, as `head ^stop` does
+	for commit := stop; commit != ""; commit = g.parents[commit] {
+		reached[commit] = true
+	}
 	walked := 0
-	for commit := head; commit != "" && commit != stop; commit = g.parents[commit] {
+	for commit := head; commit != "" && !reached[commit]; commit = g.parents[commit] {
 		if walked == limit {
 			return true, nil
 		}
@@ -483,17 +487,18 @@ func TestAWalkDiscardedByAWithdrawalIsNotRedoneFromTheHeadItWasWithdrawnFrom(t *
 	graph.move("main", graph.commit("y2", "y3")) // a fast-forward whose walk is in flight
 	fixture.trust.Ended(fixture.project, service.OriginFetch{})
 	testapplication.Receive(t, graph.started, testapplication.AwaitDeadline, "the fast-forward's walk")
-	graph.move("main", "y2") // a rewrite back: the publication withdraws main from y3, then fails
+	// The next publication withdraws main from y3, the mirror's head, while the index still holds y2,
+	// and fails: the mirror stays at y3.
 	unlock, err := fixture.locks.Lock(t.Context(), fixture.project)
 	require.NoError(t, err)
-	fixture.trust.Withdraw(fixture.project, map[string]string{"main": "y2"})
+	fixture.trust.Withdraw(fixture.project, map[string]string{"main": "y3"})
 	unlock()
 	close(graph.gate) // the walk ends, is discarded by the withdrawal and queued again
 
 	fixture.trust.Ended(fixture.project, service.OriginFetch{}) // the failed fetch's end
 	fixture.awaitTrust(t, "z1", model.TrustClean)
-	require.Never(t, func() bool { return fixture.trustOf("y2") == model.TrustClean }, 200*time.Millisecond, 10*time.Millisecond,
-		"neither the requeued walk nor the fetch's end builds main from the head it was withdrawn from")
+	fixture.never(t, "y3", "neither the requeued walk nor the fetch's end builds main from the head the publisher named")
+	fixture.never(t, "y2", "though the index held another")
 }
 
 func TestASecondLeadingPeriodBuildsAfreshAndAnswersNothingMeanwhile(t *testing.T) {
@@ -609,4 +614,127 @@ func (g *mirrorGraph) drainStarts() {
 			return
 		}
 	}
+}
+
+// withdrawFrom is a publication's withdrawal of one branch from the head it names.
+func (f *trustFixture) withdrawFrom(t *testing.T, branch, head string) {
+	t.Helper()
+	unlock, err := f.locks.Lock(t.Context(), f.project)
+	require.NoError(t, err)
+	f.trust.Withdraw(f.project, map[string]string{branch: head})
+	unlock()
+}
+
+// never requires the commit's tree never to read clean for a moment.
+func (f *trustFixture) never(t *testing.T, commit, why string) {
+	t.Helper()
+	require.Never(t, func() bool { return f.trustOf(commit) == model.TrustClean }, 200*time.Millisecond, 10*time.Millisecond, "%s: %s", commit, why)
+}
+
+func TestASecondWithdrawalFromAnotherHeadReplacesTheFirst(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000, "main", "release")
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "a1", "a2", "a3"))
+	graph.move("release", graph.commit("", "r1"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "a3", model.TrustClean)
+	fixture.withdrawFrom(t, "main", "a3") // a force push's publication fails: the mirror stays at a3
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+	fixture.awaitTrust(t, "r1", model.TrustClean)
+
+	graph.mutex.Lock()
+	graph.gate = make(chan struct{})
+	graph.mutex.Unlock()
+	graph.drainStarts()
+	graph.move("main", graph.commit("a1", "b2")) // published at b2, its build held
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+	testapplication.Receive(t, graph.started, testapplication.AwaitDeadline, "b2's build")
+	fixture.withdrawFrom(t, "main", "b2") // the next force push's publication fails too: the mirror stays at b2
+	close(graph.gate)
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+
+	fixture.awaitTrust(t, "r1", model.TrustClean)
+	fixture.never(t, "b2", "never built from the newer head it was withdrawn from")
+}
+
+func TestABranchBuiltAtAnotherHeadIsWithdrawnNoMore(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000)
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "a1", "a2", "a3"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "a3", model.TrustClean)
+
+	fixture.withdrawFrom(t, "main", "a3") // reset back to a1, published
+	graph.move("main", "a1")
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+	fixture.awaitTrust(t, "a1", model.TrustClean)
+	graph.move("main", "a3") // the same commits pushed forward again
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+
+	fixture.awaitTrust(t, "a3", model.TrustClean)
+}
+
+func TestAWithdrawalWithoutAnIndexOfTheProjectStillHolds(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000, "main", "release")
+	fixture.projects.failures = 1 // the period's first reconcile fails and waits on the ladder
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "a1", "a2", "a3"))
+	graph.move("release", graph.commit("", "r1"))
+	fixture.withdrawFrom(t, "main", "a3") // before the run: no index of the project yet
+	fixture.run(t)
+
+	fixture.awaitTrust(t, "r1", model.TrustClean)
+	fixture.never(t, "a3", "withdrawn while the index did not hold the project")
+}
+
+func TestAWithdrawalOutlivesTheLeadingPeriod(t *testing.T) {
+	periods := &leadingPeriods{}
+	fixture := newTrustFixtureLeading(t, periods, 100, 1000, "main", "release")
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "a1", "a2", "a3"))
+	graph.move("release", graph.commit("", "r1"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "a3", model.TrustClean)
+	fixture.withdrawFrom(t, "main", "a3") // the publication fails: the mirror stays at a3
+
+	periods.pauseOnce()
+
+	fixture.awaitTrust(t, "r1", model.TrustClean) // the next period built afresh
+	fixture.never(t, "a3", "the next period keeps the withdrawal")
+	fixture.never(t, "a1", "the next period keeps the withdrawal")
+}
+
+func TestASuccessfulProtectedStepLiftsAWithdrawalWhoseHeadTheOriginShowsAgain(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000)
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "a1", "a2", "a3"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "a3", model.TrustClean)
+	fixture.withdrawFrom(t, "main", "a3") // a force push's publication fails
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Steps: map[service.MirrorStep]service.StepOutcome{
+		service.MirrorStepProtected: {Outcome: service.OutcomeFailed},
+	}})
+	fixture.never(t, "a3", "a failed step lifts nothing")
+
+	// The force push is undone on the origin: the next fetch finds main at a3, unchanged.
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Steps: map[service.MirrorStep]service.StepOutcome{
+		service.MirrorStepProtected: {Outcome: service.OutcomeUnchanged},
+	}})
+
+	fixture.awaitTrust(t, "a3", model.TrustClean)
+}
+
+func TestAMoveBackThatBypassedTheWithdrawalIsRebuilt(t *testing.T) {
+	fixture := newTrustFixture(t, 100, 1000)
+	graph := fixture.graph
+	graph.move("main", graph.commit("", "m1", "m2", "m3"))
+	fixture.run(t)
+	fixture.awaitTrust(t, "m3", model.TrustClean)
+
+	graph.move("main", "m1") // moved back to an ancestor with no withdrawal: `m1 ^m3` walks nothing
+	fixture.trust.Ended(fixture.project, service.OriginFetch{})
+
+	fixture.awaitTrust(t, "m3", model.TrustSnapshot)
+	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "m2"))
+	require.Equal(t, model.TrustClean, fixture.lookup(t, "m1"))
 }

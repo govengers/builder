@@ -42,6 +42,8 @@ type TrustService struct {
 	queued  []trustBuild
 	signal  chan struct{}
 	leading context.Context //nolint:containedctx // the current leading period's, which every walk derives from
+	// retrying are the projects whose failed reconcile waits on the ladder: one retry each.
+	retrying map[uuid.UUID]bool
 }
 
 // trustBuild is one branch's walk, a build or a fast-forward's additions.
@@ -149,6 +151,14 @@ func (s *TrustService) Ended(project uuid.UUID, fetch OriginFetch) {
 		s.forgetProject(leadingPeriod, project)
 		return
 	}
+	if protected, ran := fetch.Steps[MirrorStepProtected]; ran && !protected.Failed() {
+		// A successful protected step shows the origin's heads: a withdrawn head the mirror
+		// still shows is the origin's again (a force push undone), and is built (B114).
+		if unlock, err := s.locks.Lock(leadingPeriod, project); err == nil {
+			s.index.lift(project)
+			unlock()
+		}
+	}
 	s.reconcile(leadingPeriod, project)
 }
 
@@ -157,7 +167,7 @@ func (s *TrustService) Ended(project uuid.UUID, fetch OriginFetch) {
 func (s *TrustService) Run(ctx context.Context) error {
 	return s.leadership.WhileLeading(ctx, func(leadingPeriod context.Context) error {
 		s.mutex.Lock()
-		s.leading, s.queued = leadingPeriod, nil
+		s.leading, s.queued, s.retrying = leadingPeriod, nil, nil
 		s.mutex.Unlock()
 		defer func() {
 			s.mutex.Lock()
@@ -182,9 +192,11 @@ func (s *TrustService) beginPeriod(ctx context.Context) {
 			return
 		}
 		s.record("trust.start", uuid.Nil, err)
+		wait := time.NewTimer(s.ladder[min(attempt, len(s.ladder)-1)])
 		select {
 		case <-ctx.Done():
-		case <-time.After(s.ladder[min(attempt, len(s.ladder)-1)]):
+			wait.Stop()
+		case <-wait.C:
 		}
 	}
 }
@@ -193,9 +205,32 @@ func (s *TrustService) beginPeriod(ctx context.Context) {
 // origin generation, a protected head not yet tracked added, one no longer there forgotten, and a
 // walk queued for every branch whose installed head is not the mirror's.
 func (s *TrustService) reconcile(ctx context.Context, id uuid.UUID) {
-	if err := s.reconciled(ctx, id); err != nil {
-		s.later(ctx, trustRetry{event: "trust.reconcile", project: id}, err, func() error { return s.reconciled(ctx, id) })
+	err := s.reconciled(ctx, id)
+	if err == nil {
+		return
 	}
+	s.mutex.Lock()
+	pending := s.retrying[id]
+	if !pending {
+		if s.retrying == nil {
+			s.retrying = map[uuid.UUID]bool{}
+		}
+		s.retrying[id] = true
+	}
+	s.mutex.Unlock()
+	if pending {
+		s.record("trust.reconcile", id, err) // its retry already waits on the ladder
+		return
+	}
+	s.later(ctx, trustRetry{event: "trust.reconcile", project: id}, err, func() error {
+		err := s.reconciled(ctx, id)
+		if err == nil {
+			s.mutex.Lock()
+			delete(s.retrying, id)
+			s.mutex.Unlock()
+		}
+		return err
+	})
 }
 
 // reconciled is one reconcile; its error is a failed read of the project or of the mirror's heads.
@@ -242,7 +277,7 @@ func (s *TrustService) forgetProject(ctx context.Context, project uuid.UUID) {
 		return
 	}
 	defer unlock()
-	s.index.drop(project)
+	s.index.forgetProject(project)
 }
 
 // enqueue queues a walk, the default branches' before the others' (B114).
@@ -349,13 +384,13 @@ func (s *TrustService) marks(ctx context.Context, build trustBuild, walk walkSta
 		return nil
 	}
 	if walk.head != "" {
-		if _, err := s.walker.FirstParentMarks(ctx, build.project, git.FirstParentWalk{Head: head, Stop: walk.head, Limit: s.index.perBranch}, collect); err != nil {
-			return nil, false, err
-		}
-		if len(marks) > 0 && marks[len(marks)-1].Parent == walk.head {
+		_, err := s.walker.FirstParentMarks(ctx, build.project, git.FirstParentWalk{Head: head, Stop: walk.head, Limit: s.index.perBranch}, collect)
+		if err == nil && len(marks) > 0 && marks[len(marks)-1].Parent == walk.head {
 			return withoutParents(marks), false, nil
 		}
-		marks = nil // additions that do not join, more of them than the branch's cap among them: a rebuild (B114)
+		// Additions that do not join (more of them than the branch's cap among them), or a stop the
+		// mirror no longer holds: a rebuild from the new head (B114).
+		marks = nil
 	}
 	if _, err := s.walker.FirstParentMarks(ctx, build.project, git.FirstParentWalk{Head: head, Limit: s.index.perBranch}, collect); err != nil {
 		return nil, false, err

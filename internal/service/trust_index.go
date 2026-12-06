@@ -23,6 +23,11 @@ type trustIndex struct {
 
 	mutex    sync.Mutex
 	projects map[uuid.UUID]*projectTrust
+	// withdrawals are the heads protected branches were withdrawn from, per project and branch: a
+	// branch is not built while the mirror still shows that head (B114), whatever the index holds
+	// of the project, through a drop and a period's end; a successful protected step or the
+	// branch's install at another head lifts it, the project's forgetting drops it.
+	withdrawals map[uuid.UUID]map[string]string
 }
 
 // projectTrust is one project's marks.
@@ -47,9 +52,6 @@ type branchMarks struct {
 	head    string
 	marks   []git.TrustMark
 	version uint64 // raised by every move of the branch and every removal of its marks
-	// withdrawnFrom is the head a withdrawal took the branch from: the branch is not built while
-	// the mirror still holds it (the publication failed after its removals, B114).
-	withdrawnFrom string
 }
 
 // treeMark is a branch's newest commit of a tree and how many of its marks have the tree.
@@ -60,7 +62,7 @@ type treeMark struct {
 
 // newTrustIndex makes an empty index with B114's caps.
 func newTrustIndex(perBranch, perProject int) *trustIndex {
-	return &trustIndex{perBranch: perBranch, perProject: perProject, projects: map[uuid.UUID]*projectTrust{}}
+	return &trustIndex{perBranch: perBranch, perProject: perProject, projects: map[uuid.UUID]*projectTrust{}, withdrawals: map[uuid.UUID]map[string]string{}}
 }
 
 // TrustAnswer is a lookup's answer (B114): clean with the commit and branch that justify it
@@ -122,7 +124,7 @@ func (i *trustIndex) track(project uuid.UUID, generation int64, defaultBranch st
 	trust := i.project(project)
 	if trust == nil || trust.generation != generation || trust.defaultBranch != defaultBranch {
 		i.begin(project, generation, defaultBranch, slices.Collect(maps.Keys(heads)))
-		return slices.Sorted(maps.Keys(heads))
+		trust = i.project(project)
 	}
 	for branch := range trust.branches {
 		if _, protected := heads[branch]; !protected {
@@ -137,8 +139,8 @@ func (i *trustIndex) track(project uuid.UUID, generation int64, defaultBranch st
 			trust.branches[branch] = marks
 			trust.pending[branch] = true
 		}
-		if marks.withdrawnFrom != "" && head == marks.withdrawnFrom {
-			delete(trust.pending, branch) // its publication failed: the index answers without it
+		if head == i.withdrawnFrom(project, branch) {
+			delete(trust.pending, branch) // still the head it was withdrawn from: the index answers without it
 			continue
 		}
 		if marks.head != head {
@@ -147,6 +149,27 @@ func (i *trustIndex) track(project uuid.UUID, generation int64, defaultBranch st
 	}
 	slices.Sort(stale)
 	return stale
+}
+
+// withdrawnFrom answers the head the branch was withdrawn from, empty when it is not withdrawn.
+func (i *trustIndex) withdrawnFrom(project uuid.UUID, branch string) string {
+	i.mutex.Lock()
+	defer i.mutex.Unlock()
+	return i.withdrawals[project][branch]
+}
+
+// lift ends the project's withdrawals: a successful protected step (published or unchanged, B112,
+// B114) shows the origin's heads, which may be the withdrawn ones again (a force push undone).
+func (i *trustIndex) lift(project uuid.UUID) {
+	i.mutex.Lock()
+	defer i.mutex.Unlock()
+	delete(i.withdrawals, project)
+}
+
+// forgetProject drops a project that is gone or no longer mirrored, its withdrawals with it.
+func (i *trustIndex) forgetProject(project uuid.UUID) {
+	i.drop(project)
+	i.lift(project)
 }
 
 // drop forgets the project's index (B114: a change of the origin generation drops it in the
@@ -179,28 +202,40 @@ func (i *trustIndex) start(project uuid.UUID, branch string) (walkStart, bool) {
 	if !found {
 		return walkStart{}, false
 	}
-	return walkStart{epoch: trust.epoch, version: marks.version, head: marks.head, withdrawnFrom: marks.withdrawnFrom}, true
+	return walkStart{epoch: trust.epoch, version: marks.version, head: marks.head, withdrawnFrom: i.withdrawnFrom(project, branch)}, true
 }
 
 // withdraw drops the branches' marks before the change that causes it (B114: a move that is not
 // forward, a deletion, a forced delivery) and raises their versions. Each is built again from its
-// new head, never from the head it is moved from (heads; the installed one when not given): while
-// the mirror holds that head, the branch stays without marks. The caller holds the project's lock.
+// new head, never from the head it is moved from (heads; the installed one when not given, the
+// newest withdrawal standing): while the mirror holds that head, the branch stays without marks,
+// whatever the index holds of the project. The caller holds the project's lock.
 func (i *trustIndex) withdraw(project uuid.UUID, heads map[string]string) {
 	trust := i.project(project)
-	if trust == nil {
-		return
-	}
 	for branch, from := range heads {
-		marks, found := trust.branches[branch]
-		if !found {
-			continue
+		var marks *branchMarks
+		if trust != nil {
+			marks = trust.branches[branch]
 		}
-		trust.remove(branch, len(marks.marks))
-		marks.withdrawnFrom = cmp.Or(from, marks.head, marks.withdrawnFrom)
-		marks.head, marks.version = "", marks.version+1
-		trust.pending[branch] = true
+		if marks != nil {
+			from = cmp.Or(from, marks.head)
+			trust.remove(branch, len(marks.marks))
+			marks.head, marks.version = "", marks.version+1
+			trust.pending[branch] = true
+		}
+		if from != "" {
+			i.recordWithdrawal(project, branch, from)
+		}
 	}
+}
+
+func (i *trustIndex) recordWithdrawal(project uuid.UUID, branch, head string) {
+	i.mutex.Lock()
+	defer i.mutex.Unlock()
+	if i.withdrawals[project] == nil {
+		i.withdrawals[project] = map[string]string{}
+	}
+	i.withdrawals[project][branch] = head
 }
 
 // install takes a branch's build, walked from head outside the lock (B114): only when the project's
@@ -212,7 +247,10 @@ func (i *trustIndex) install(project uuid.UUID, branch string, walk walkStart, h
 		return false
 	}
 	trust.remove(branch, len(branchMarks.marks))
-	branchMarks.head, branchMarks.withdrawnFrom = head, ""
+	branchMarks.head = head
+	i.mutex.Lock()
+	delete(i.withdrawals[project], branch) // built at another head: the withdrawal is through
+	i.mutex.Unlock()
 	trust.prepend(branch, marks)
 	i.evict(trust, branch)
 	delete(trust.pending, branch)
