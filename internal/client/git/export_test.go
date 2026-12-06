@@ -82,14 +82,14 @@ func RemoveLeftoversOpening(ctx context.Context, path string, open func(path str
 // none), with limits when Limited, on Stdin.
 type TestCall struct {
 	Directory, Refs            string
-	Limited                    bool
+	Limited, OwnGroup          bool
 	Stdin                      io.Reader
 	Configuration, Environment []string
 }
 
 // GitCall runs git with arguments as call says.
 func (r *Repositories) GitCall(ctx context.Context, call TestCall, arguments ...string) ([]byte, error) {
-	run := gitCall{arguments: arguments, refs: call.Refs, stdin: call.Stdin, configuration: call.Configuration, environment: call.Environment}
+	run := gitCall{arguments: arguments, refs: call.Refs, stdin: call.Stdin, configuration: call.Configuration, environment: call.Environment, ownGroup: call.OwnGroup}
 	if call.Limited {
 		run.limits = &model.FetchLimits{}
 	}
@@ -114,3 +114,6 @@ const MirrorStderrBytes = mirrorStderrBytes
 func RecoverRefLocks(ctx context.Context, repository string) error {
 	return recoverRefLocks(ctx, repository)
 }
+
+// ReadListing parses an `ls-tree -z` listing as Tree's Entries does.
+var ReadListing = readListing

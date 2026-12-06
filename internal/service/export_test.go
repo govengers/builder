@@ -208,3 +208,8 @@ func (s *ExecutionService) UsesImageCaches(run uuid.UUID) bool {
 	_, used := s.cacheUse.runs[run]
 	return used
 }
+
+// NewRoomLedgerOf is a ledger of a volume whose free space free answers, with no memory bound.
+func NewRoomLedgerOf(free func() (int64, error)) *RoomLedger {
+	return &RoomLedger{free: free, memory: func() (int64, bool) { return 0, false }}
+}

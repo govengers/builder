@@ -15,6 +15,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/workspace"
 )
 
@@ -123,7 +124,7 @@ func TestTheWriterRefusesMoreEntriesThanItsBound(t *testing.T) {
 		tree = source.gitInput("040000 tree "+tree+"\ta\n040000 tree "+tree+"\tb\n", "mktree")
 	}
 	commit := source.git("commit-tree", tree, "-m", "2 046 directories in 11 tree objects")
-	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), MaximumEntries: 200})
+	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Bounds: model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 30}})
 	require.NoError(t, err)
 	directory := filepath.Join(t.TempDir(), "workspace")
 
@@ -140,4 +141,67 @@ func TestTheWriterRefusesMoreEntriesThanItsBound(t *testing.T) {
 		return err
 	}))
 	require.LessOrEqual(t, written, 201, "the workspace and at most 200 entries")
+}
+
+// A preparation holds the bounds exactly: as many files and bytes as they allow are written, one
+// file or one byte more is the tree's fault, named by the bound it passed (B71, B92).
+func TestAPreparationHoldsTheFilesAndBytesBoundsExactly(t *testing.T) {
+	t.Parallel()
+	bounds := model.TreeBounds{MaximumFiles: 10, MaximumBytes: 100}
+	files := func(count, size int) map[string]string {
+		listed := map[string]string{}
+		for index := range count {
+			listed[fmt.Sprintf("dir/f%d.txt", index)] = strings.Repeat("x", size)
+		}
+		return listed
+	}
+	for name, test := range map[string]struct {
+		files   map[string]string
+		refusal string
+	}{
+		"at the bounds":   {files: files(10, 10)},
+		"one file more":   {files: files(11, 1), refusal: "more than 10 files"},
+		"one byte more":   {files: map[string]string{"a.txt": strings.Repeat("x", 101)}, refusal: "more than 100 bytes"},
+		"bytes in a link": {files: map[string]string{"a.txt": strings.Repeat("x", 99), "link": "->" + strings.Repeat("l", 2)}, refusal: "more than 100 bytes"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			source := newSource(t, "sha1")
+			commit := source.commit(test.files, "")
+			workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Bounds: bounds})
+			require.NoError(t, err)
+
+			err = workspaces.Prepare(t.Context(), workspace.Preparation{
+				Source: source.gitDirectory(), Directory: filepath.Join(t.TempDir(), "workspace"), Tree: source.treeOf(commit), Commit: commit,
+			})
+
+			if test.refusal == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, workspace.ErrTree)
+			require.ErrorContains(t, err, test.refusal)
+		})
+	}
+}
+
+// A tree whose objects carry the legacy mode 100664 (fsck only warns about it) is written as git
+// reads it, 100644, and proven equal: git reads both trees' modes the same way.
+func TestATreeWithTheLegacyFileModeIsPreparedAndProvenEqual(t *testing.T) {
+	t.Parallel()
+	source := newSource(t, "sha1")
+	blob := source.gitInput("hello\n", "hash-object", "-w", "--stdin")
+	raw, err := hex.DecodeString(blob)
+	require.NoError(t, err)
+	tree := source.gitInput("100664 a.txt\x00"+string(raw), "hash-object", "-t", "tree", "--literally", "-w", "--stdin")
+	require.Contains(t, source.git("cat-file", "tree", tree), "100664 a.txt", "the object holds the legacy mode")
+	commit := source.git("commit-tree", tree, "-m", "legacy mode")
+	directory := filepath.Join(t.TempDir(), "workspace")
+
+	require.NoError(t, newWorkspaces(t).Prepare(t.Context(), workspace.Preparation{Source: source.gitDirectory(), Directory: directory, Tree: tree, Commit: commit}))
+
+	content, err := os.ReadFile(filepath.Join(directory, "a.txt")) //nolint:gosec // G304: the test's own workspace
+	require.NoError(t, err)
+	require.Equal(t, "hello\n", string(content))
+	require.Equal(t, commit, gitIn(t, directory, "rev-parse", "HEAD"))
 }

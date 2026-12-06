@@ -89,6 +89,7 @@ type configuration struct {
 	execution         executionConfiguration
 	figures           figuresConfiguration
 	housekeeping      housekeepingConfiguration
+	origin            originConfiguration
 }
 
 // figuresConfiguration is what the live figures and the fact records read (docs/deployment.md).
@@ -229,6 +230,12 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("RUN_RETENTION_DAYS").Default(30).Into(&values.housekeeping.retentionDays),
 		config.String("HOUSEKEEPING_AT").Default("03:30").Into(&values.housekeeping.at),
 		config.Int("CACHE_PROJECT_MAXIMUM_GIBIBYTES").Default(10).Into(&values.housekeeping.cacheProjectMaximumGibibytes),
+		config.StringArray("ORIGIN_ALLOWED_NETWORKS").Default(nil).Into(&values.origin.allowedNetworks), // empty: every public address, no private one (B110)
+		config.Int("ORIGIN_FETCH_INTERVAL_SECONDS").Default(10).Into(&values.origin.fetchIntervalSeconds),
+		config.Int("ORIGIN_PACK_MAXIMUM_MEBIBYTES").Default(1024).Into(&values.origin.packMaximumMebibytes),
+		config.Int("ORIGIN_MAXIMUM_BRANCHES").Default(10000).Into(&values.origin.maximumBranches),
+		config.Int("ORIGIN_FETCHES_AT_ONCE").Default(2).Into(&values.origin.fetchesAtOnce),
+		config.Int("ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES").Default(8192).Into(&values.origin.repositoryMaximumMebibytes),
 	}, options)
 	if err != nil {
 		return nil, err
@@ -250,6 +257,9 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		return nil, fmt.Errorf("TIME_ZONE %q: %w", values.figures.timeZoneName, err)
 	}
 	if err := values.housekeeping.validate(); err != nil {
+		return nil, err
+	}
+	if err := values.origin.validate(); err != nil {
 		return nil, err
 	}
 	return values, values.execution.validate()
@@ -344,6 +354,7 @@ type applicationOptions struct {
 	Housekeeping          housekeepingConfiguration
 	// AgentGrace is B85's grace, which welcome tells the agents.
 	AgentGrace time.Duration
+	Origin     originConfiguration
 }
 
 // application is the wired service: what serve runs and the tests drive.
@@ -364,6 +375,7 @@ type application struct {
 	housekeeping *service.HousekeepingService
 	figures      *service.FiguresService
 	facts        *service.FactService
+	origins      *service.OriginService
 	agents       *service.AgentHub
 	agentSockets *controller.AgentSocketController
 }
@@ -395,6 +407,11 @@ type services struct {
 	keyRecords          *repository.KeyRepository
 	// slots is the dispatcher's, which the figures read; newExecution sets it (dispatcherSlots).
 	slots *dispatcherSlots
+	// The origin mirror's: the project service resets the mirror and requests fetches through
+	// them; origins is set once the origin service exists (originRequests).
+	fetcher   *service.MirrorFetcher
+	publisher *service.MirrorPublisher
+	origins   *originRequests
 }
 
 // dispatcherSlots answers the dispatcher's slots to the figures: the figures are an observer of
@@ -429,11 +446,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 	}
 	// The clients before the services that use them (LAY-002): the run service pins commits and
 	// counts trees in the git repositories (B75, B92).
-	reached, err := newClients(options.Execution, options.Installation, options.Metrics, options.Emitter)
-	if err != nil {
-		return nil, err
-	}
-	businessServices, err := newServices(options, livewireStores.audit, jobStore, reached.remote)
+	reached, businessServices, err := newClientsAndServices(options, livewireStores, jobStore)
 	if err != nil {
 		return nil, err
 	}
@@ -449,6 +462,10 @@ func newApplication(options *applicationOptions) (*application, error) {
 		return nil, err
 	}
 	executing, err := newExecution(options, businessServices, reached, feedErrors, identities) // a revoked key or a signed-out session ends its log streams
+	if err != nil {
+		return nil, err
+	}
+	origins, err := newOrigins(options, businessServices, reached, feedErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -478,7 +495,7 @@ func newApplication(options *applicationOptions) (*application, error) {
 		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: options.Health,
 		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs, dispatcher: executing.dispatcher, logStreams: executing.logs,
 		figures: businessServices.figures, facts: businessServices.facts,
-		housekeeping: executing.housekeeping, agents: businessServices.agents, agentSockets: agents.sockets,
+		housekeeping: executing.housekeeping, origins: origins, agents: businessServices.agents, agentSockets: agents.sockets,
 	}, nil
 }
 
@@ -502,6 +519,18 @@ func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(er
 	return &created, errors.Join(failures[:]...)
 }
 
+// newClientsAndServices builds the clients before the services that use them (LAY-002): the run
+// service pins commits and counts trees in the git repositories (B75, B92), the mirror publishes
+// into them (B111).
+func newClientsAndServices(options *applicationOptions, livewireStores *stores, jobStore *jobspostgres.Store) (*clients, *services, error) {
+	reached, err := newClients(options.Execution, options.Installation, options.Metrics, options.Emitter)
+	if err != nil {
+		return nil, nil, err
+	}
+	businessServices, err := newServices(options, livewireStores.audit, jobStore, reached.remote)
+	return reached, businessServices, err
+}
+
 // newServices builds the business services; the run service pins commits and counts trees in
 // remote (B75, B92).
 func newServices(options *applicationOptions, auditor repository.Auditor, jobStore *jobspostgres.Store, remote *git.Repositories) (*services, error) {
@@ -518,11 +547,20 @@ func newServices(options *applicationOptions, auditor repository.Auditor, jobSto
 	}
 	created := services{
 		runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository, agentRecords: agentRepository,
-		keyRecords: keyRepository, slots: &dispatcherSlots{},
+		keyRecords: keyRepository, slots: &dispatcherSlots{}, origins: &originRequests{},
+	}
+	// The projects' admission boundaries (B114), one set for the publisher, the change of an origin
+	// and, from W5b2, the trust index.
+	locks := service.NewProjectLocks()
+	var err error
+	if created.fetcher, created.publisher, err = newMirror(&options.Origin, remote, projectRepository, housekeepingRepository, locks); err != nil {
+		return nil, err
 	}
 	var failures [6]error
 	created.keys, failures[0] = service.NewKeyService(&service.KeyServiceOptions{KeyRepository: keyRepository})
-	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: projectRepository})
+	created.projects, failures[1] = service.NewProjectService(&service.ProjectServiceOptions{
+		ProjectRepository: projectRepository, Mirror: created.publisher, Locks: locks, Leadership: options.Leader, Fetches: created.origins,
+	})
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
 		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version,
 	})
@@ -668,6 +706,9 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 		// them again, and the feed's resynchronisation brings them up to date.
 		group.Go(recovering(func() error { return application.leader.WhileLeading(groupContext, application.figures.Run) }))
 		group.Go(recovering(func() error { return application.leader.WhileLeading(groupContext, application.facts.Run) }))
+		// The origins' fetches run while the server leads; each leading period fetches every
+		// mirrored project again (B112 (5)).
+		group.Go(recovering(func() error { return application.origins.Run(groupContext) }))
 		group.Go(recovering(func() error {
 			// The startup's writes come first, so the worker's first poll finds the pass they
 			// requested (B75), instead of the next one a minute later.

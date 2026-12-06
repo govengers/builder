@@ -27,8 +27,9 @@ import (
 // AgentGrace is the grace of a test application's hub (B85's lower bound).
 const AgentGrace = 75 * time.Second
 
-// newAgents wires the hub on a change feed of its own and the agents' socket, as the server does.
-func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm controller.AgentRhythm) {
+// newAgents wires the hub on a change feed of its own and the agents' socket, as the server does;
+// the socket's welcome names the application's bounds of a workspace.
+func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm controller.AgentRhythm, bounds model.TreeBounds) {
 	t.Helper()
 	pool := a.Pool
 	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
@@ -48,7 +49,7 @@ func (a *Application) newAgents(t *testing.T, repositories *Repositories, rhythm
 	})
 	require.NoError(t, err)
 	a.AgentSockets, err = controller.NewAgentSocketController(&controller.AgentSocketControllerOptions{
-		AgentHub: a.Agents, KeyService: a.Keys, Rhythm: rhythm,
+		AgentHub: a.Agents, KeyService: a.Keys, Rhythm: rhythm, WorkspaceBounds: bounds,
 	})
 	require.NoError(t, err)
 }
@@ -216,6 +217,17 @@ func (f *FakeAgent) Send(frame any) {
 func (f *FakeAgent) SendLog(log protocol.LogBytes) {
 	f.t.Helper()
 	require.NoError(f.t, f.Connection.WriteMessage(websocket.BinaryMessage, protocol.EncodeLog(log)))
+}
+
+// SendUnlessClosed writes frame as a text frame, unless the connection already answered the
+// server's close: a dial the server may refuse before its frame (a revoked key, read after the
+// upgrade) then ends with that close, which AwaitClose reads. Any other failure of the write fails
+// the test.
+func (f *FakeAgent) SendUnlessClosed(frame any) {
+	f.t.Helper()
+	if err := f.Connection.WriteJSON(frame); err != nil && !errors.Is(err, websocket.ErrCloseSent) {
+		require.NoError(f.t, err)
+	}
 }
 
 // SendRaw writes data as a text frame as it is.
