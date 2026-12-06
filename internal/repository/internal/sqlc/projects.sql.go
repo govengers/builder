@@ -297,6 +297,7 @@ SELECT DISTINCT ON (key_id) key_id::text AS key_id, id, origin_url, webhook::boo
     FROM projects WHERE origin_webhook_secret_former IS NOT NULL AND origin_webhook_secret_former_until > now()
 ) AS sealed
 ORDER BY key_id, id
+LIMIT 1000
 `
 
 type ListSealedOriginSecretsRow struct {

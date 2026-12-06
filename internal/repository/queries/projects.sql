@@ -71,4 +71,5 @@ SELECT DISTINCT ON (key_id) key_id::text AS key_id, id, origin_url, webhook::boo
     SELECT split_part(origin_webhook_secret_former, '.', 2), id, origin_url, true, origin_webhook_secret_former
     FROM projects WHERE origin_webhook_secret_former IS NOT NULL AND origin_webhook_secret_former_until > now()
 ) AS sealed
-ORDER BY key_id, id;
+ORDER BY key_id, id
+LIMIT 1000; -- one row per key ID: a ring holds a handful of keys
