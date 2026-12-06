@@ -159,13 +159,18 @@ func mustURL(t *testing.T, raw string) *url.URL {
 func TestARevocationMarkRetiresAtItsDeadline(t *testing.T) {
 	t.Parallel()
 	browser := newBrowser(t, 0)
-	browser.auth.SetMarkLifetime(20 * time.Millisecond)
-	issued, err := browser.keys.Create(t.Context(), model.NewAPIKey{Name: "short", Role: model.RoleMember})
+	// The refusal is checked under a mark that outlives the login: a mark of 20 ms retired before
+	// a slow login was checked, and the key, still active in the record, signed in.
+	marked, err := browser.keys.Create(t.Context(), model.NewAPIKey{Name: "marked", Role: model.RoleMember})
 	require.NoError(t, err)
-	browser.auth.KeyRevoked(issued.ID)
-	require.Equal(t, 1, browser.auth.Marks())
-	require.Equal(t, http.StatusUnauthorized, browser.login(t, issued.Secret).StatusCode, "a session is never issued for a marked key")
-	require.Eventually(t, func() bool { return browser.auth.Marks() == 0 }, time.Second, 5*time.Millisecond)
+	browser.auth.KeyRevoked(marked.ID)
+	require.Equal(t, http.StatusUnauthorized, browser.login(t, marked.Secret).StatusCode, "a session is never issued for a marked key")
+
+	browser.auth.SetMarkLifetime(20 * time.Millisecond)
+	short, err := browser.keys.Create(t.Context(), model.NewAPIKey{Name: "short", Role: model.RoleMember})
+	require.NoError(t, err)
+	browser.auth.KeyRevoked(short.ID)
+	require.Eventually(t, func() bool { return browser.auth.Marks() == 1 }, time.Second, 5*time.Millisecond, "the short mark retires, the long one stays")
 }
 
 func TestASignInThatRacedTheRevocationEndsTheSessionItIssued(t *testing.T) {
