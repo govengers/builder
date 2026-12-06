@@ -138,7 +138,10 @@ func (c *clock) fire() {
 
 func newSandboxes(t *testing.T, runtime *fakeRuntime, timer *clock) *docker.Sandboxes {
 	t.Helper()
-	options := &docker.Options{Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512, Labels: map[string]string{"builder.test": "1"}}
+	options := &docker.Options{
+		Runner: runtime, Program: "docker", Instance: "test", CPUs: 2, MemoryBytes: 1 << 30, Processes: 512, TmpfsBytes: 256 << 20,
+		Labels: map[string]string{"builder.test": "1"},
+	}
 	if timer != nil {
 		options.AfterFunc = timer.AfterFunc
 	}
@@ -185,6 +188,7 @@ func TestCreateAppliesTheSandboxRules(t *testing.T) {
 		"--env BUN_INSTALL_CACHE_DIR=/cache/bun", "--env GOLANGCI_LINT_CACHE=/cache/golangci-lint", "--env CI=true",
 		"--mount type=bind,source=/var/lib/builder/cache/p/golangci-lint,target=/cache/golangci-lint", "--env BUILDER_RUN_ID=" + job.Run.String(),
 		"--label builder.run=" + job.Run.String(), "--label builder.instance=test", "--label builder.test=1",
+		"--tmpfs /tmp:rw,exec,nosuid,nodev,size=268435456,mode=1777",
 	} {
 		require.Contains(t, arguments, flag)
 	}
@@ -421,6 +425,8 @@ func TestNewNeedsItsOptions(t *testing.T) {
 	t.Parallel()
 	_, err := docker.New(&docker.Options{Runner: newFakeRuntime(), Program: "docker"})
 	require.Error(t, err)
+	_, err = docker.New(&docker.Options{Runner: newFakeRuntime(), Program: "docker", Instance: "test", CPUs: 1, MemoryBytes: 1 << 30, Processes: 1, TmpfsBytes: 1 << 30})
+	require.ErrorContains(t, err, "tmpfs", "a tmpfs of the sandbox's whole memory leaves its processes nothing (B70)")
 }
 
 func TestLeftoversAreTheIDsOfThisInstancesRunsAndOnlyTheyAreRemoved(t *testing.T) {

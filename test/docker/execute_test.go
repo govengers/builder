@@ -145,7 +145,7 @@ func (s *agentSide) executeJob(t *testing.T, job agentexecute.Assignment) (agent
 	defer cancel()
 	assignment := agentexecute.Assignment{
 		Run: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: job.Image, Command: job.Command, Timeout: job.Timeout,
-		Limits: agentexecute.Limits{CPUs: 1, Memory: job.Limits.Memory, Processes: 128}, Directory: job.Directory,
+		Limits: agentexecute.Limits{CPUs: 1, Memory: job.Limits.Memory, Processes: 128, Tmpfs: job.Limits.Tmpfs}, Directory: job.Directory,
 	}
 	result := s.executor.Execute(ctx, assignment)
 	require.NoError(t, result.Release(ctx))
@@ -202,6 +202,19 @@ func TestARunEndsByItsStatus(t *testing.T) {
 	missing, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "just", "check")
 	require.Equal(t, model.VerdictErrored, missing.Outcome.Verdict)
 	require.Contains(t, missing.Outcome.Summary, "the command did not start")
+}
+
+// An agent's sandbox mounts /tmp as a tmpfs of the configured size (B90): a program built there runs,
+// and a job that fills it is red, not errored.
+func TestAnAgentsSandboxTmpIsATmpfsOfItsSize(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	result, output := side.executeJob(t, agentexecute.Assignment{
+		Image: side.imageID, Command: tmpfsJob, Timeout: time.Minute, Limits: agentexecute.Limits{Memory: 256 << 20, Tmpfs: 16 << 20},
+	})
+	require.Equal(t, model.VerdictRed, result.Outcome.Verdict, result.Outcome.Summary)
+	require.Equal(t, 4, *result.Outcome.ExitCode)
+	requireTmpfs(t, output, 16<<10)
 }
 
 // A command past its timeout is stopped and red (B88).

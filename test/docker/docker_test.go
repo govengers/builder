@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,8 +45,15 @@ const image = "alpine:3.22"
 
 func newSandboxes(t *testing.T, memoryBytes int64) *docker.Sandboxes {
 	t.Helper()
+	return newSandboxesWithTmpfs(t, memoryBytes, 0)
+}
+
+// newSandboxesWithTmpfs is newSandboxes whose sandboxes mount a tmpfs of tmpfsBytes at /tmp.
+func newSandboxesWithTmpfs(t *testing.T, memoryBytes, tmpfsBytes int64) *docker.Sandboxes {
+	t.Helper()
 	sandboxes, err := docker.New(&docker.Options{
-		Runner: process.Exec{}, Program: "docker", Instance: "docker-suite-" + uuid.NewString(), CPUs: 1, MemoryBytes: memoryBytes, Processes: 128, Labels: map[string]string{"builder.test": "1"},
+		Runner: process.Exec{}, Program: "docker", Instance: "docker-suite-" + uuid.NewString(), CPUs: 1, MemoryBytes: memoryBytes, Processes: 128,
+		TmpfsBytes: tmpfsBytes, Labels: map[string]string{"builder.test": "1"},
 	})
 	require.NoError(t, err)
 	return sandboxes
@@ -102,6 +110,34 @@ func TestTheRuntimeReportsHowACommandEnded(t *testing.T) {
 			require.Contains(t, output, testCase.output)
 		})
 	}
+}
+
+// tmpfsJob is the command that shows a sandbox's /tmp: its mount, a program run from it, and a
+// file past its size, whose ENOSPC is the command's own failure.
+var tmpfsJob = []string{"sh", "-c", `grep ' /tmp ' /proc/mounts; printf '#!/bin/sh\necho ran\n' > /tmp/s && chmod +x /tmp/s && /tmp/s;
+dd if=/dev/zero of=/tmp/fill bs=1048576 count=32 2>/dev/null || { echo full; exit 4; }`}
+
+// requireTmpfs checks tmpfsJob's output: /tmp is a tmpfs of size KiB that runs programs, and a file
+// past its size fails inside the job.
+func requireTmpfs(t *testing.T, output string, sizeKiB int) {
+	t.Helper()
+	require.Contains(t, output, "tmpfs /tmp tmpfs rw,nosuid,nodev")
+	require.Contains(t, output, ",size="+strconv.Itoa(sizeKiB)+"k,mode=1777")
+	require.NotContains(t, output, "noexec")
+	require.Contains(t, output, "ran\n")
+	require.Contains(t, output, "full\n")
+}
+
+// A server-executed sandbox mounts /tmp as a tmpfs of the configured size (B70): a program built
+// there runs, and a job that fills it fails with its own exit status, red, not errored.
+func TestASandboxsTmpIsATmpfsOfItsSize(t *testing.T) {
+	t.Parallel()
+	sandboxes := newSandboxesWithTmpfs(t, 256<<20, 16<<20)
+	termination, output, err := execute(t.Context(), t, sandboxes, job(t, time.Minute, tmpfsJob...))
+	require.NoError(t, err)
+	require.Equal(t, model.TerminationExited, termination.Kind, termination.Detail)
+	require.Equal(t, 4, termination.ExitCode, "the full tmpfs is the job's own failure")
+	requireTmpfs(t, output, 16<<10)
 }
 
 // A kill for memory is out_of_memory (B63), whether the victim is PID 1 or a child, at once or

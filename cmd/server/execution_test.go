@@ -161,3 +161,23 @@ func TestTheEngineAPIRefusesAnEngineItCannotPin(t *testing.T) { //nolint:paralle
 	require.NoError(t, err)
 	require.Equal(t, "/run/builder-test.sock", socket)
 }
+
+// SANDBOX_TMPFS_MEBIBYTES is refused at the start when the tmpfs does not fit the sandbox's
+// memory, whose limit its pages count against (B70); 0 is no tmpfs.
+func TestASandboxTmpfsMustFitTheSandboxsMemory(t *testing.T) {
+	t.Parallel()
+	valid := executionConfiguration{
+		executionMode: executionServer, dataDirectory: "/data", dockerProgram: "docker", runsAtOnce: 1, sandboxCPUs: 1,
+		sandboxMemoryMebibytes: 8192, sandboxProcesses: 1, sandboxTmpfsMebibytes: 4096, packMaximumMebibytes: 1,
+		workspaceMaximumMebibytes: 1, workspaceMaximumFiles: 1, waitingDeadlineSeconds: 1, answerMaximumAgeHours: 1,
+	}
+	require.NoError(t, valid.validate())
+	none := valid
+	none.sandboxTmpfsMebibytes = 0
+	require.NoError(t, none.validate(), "0 is no tmpfs")
+	for _, size := range []int{8192, 9000, -1} {
+		broken := valid
+		broken.sandboxTmpfsMebibytes = size
+		require.ErrorContains(t, broken.validate(), "SANDBOX_TMPFS_MEBIBYTES", "%d MiB", size)
+	}
+}

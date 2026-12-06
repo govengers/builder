@@ -93,6 +93,28 @@ var SandboxCaches = []Cache{
 	{Name: "golangci-lint", Variable: "GOLANGCI_LINT_CACHE", PerImage: true},
 }
 
+// SandboxTmpfsPath is where every sandbox mounts its tmpfs (B70, B90): the temporary files of a
+// job (TMPDIR's default, go build's work directories, t.TempDir) stay in memory, off the host's
+// disk.
+const SandboxTmpfsPath = "/tmp"
+
+// SandboxTmpfsOptions are the mount options of a sandbox's tmpfs of size bytes: writable by the
+// sandbox's user and every other (mode 1777, as /tmp is), executable (go test runs the binaries it
+// builds there), without device files or set-uid.
+func SandboxTmpfsOptions(size int64) string {
+	return fmt.Sprintf("rw,exec,nosuid,nodev,size=%d,mode=1777", size)
+}
+
+// CheckSandboxTmpfs refuses a tmpfs that does not fit the sandbox's memory: its pages count
+// against the container's memory limit, so one of memory or more leaves its processes nothing.
+// A size of 0 is no tmpfs.
+func CheckSandboxTmpfs(tmpfs, memory int64) error {
+	if tmpfs < 0 || tmpfs >= memory {
+		return fmt.Errorf("the sandbox's tmpfs of %d bytes must be at least 0 and below its memory of %d bytes: its pages count against it", tmpfs, memory)
+	}
+	return nil
+}
+
 // Sandbox is a created sandbox of a job, ready to start.
 type Sandbox struct {
 	Job         Job

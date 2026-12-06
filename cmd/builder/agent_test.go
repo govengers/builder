@@ -57,3 +57,21 @@ func TestTheAgentRunsItsFetchSupervisor(t *testing.T) {
 	require.Equal(t, 2, runAgent([]string{"serve"}, &output))
 	require.NotContains(t, output.String(), "fetch-supervisor", "internal: not in the usage")
 }
+
+// The agent refuses at its start a SANDBOX_TMPFS_MEBIBYTES that does not fit SANDBOX_MEMORY_MEBIBYTES
+// (B90); its default fits the default memory.
+func TestTheAgentRefusesATmpfsThatDoesNotFitTheSandboxsMemory(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("BUILDER_URL", "https://builder.example.com")
+	t.Setenv("BUILDER_AGENT_KEY", "bld_key")
+	t.Setenv("AGENT_IMAGE", "example.com/agent:1")
+	values, err := loadAgentSettings()
+	require.NoError(t, err)
+	require.Equal(t, 4096, values.sandboxTmpfsMebibytes)
+	t.Setenv("SANDBOX_MEMORY_MEBIBYTES", "1024")
+	t.Setenv("SANDBOX_TMPFS_MEBIBYTES", "1024")
+	_, err = loadAgentSettings()
+	require.ErrorContains(t, err, "SANDBOX_TMPFS_MEBIBYTES")
+	t.Setenv("SANDBOX_TMPFS_MEBIBYTES", "0")
+	_, err = loadAgentSettings()
+	require.NoError(t, err, "0 is no tmpfs")
+}

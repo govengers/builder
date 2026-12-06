@@ -89,6 +89,7 @@ type Limits struct {
 	CPUs      float64
 	Memory    int64
 	Processes int64
+	Tmpfs     int64 // the tmpfs at /tmp, within Memory; 0 for none (B90)
 }
 
 // Options are an Executor's dependencies; every field but Labels is required. DataDirectory is
@@ -662,6 +663,7 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 		Name: sandboxName(assignment.Sandbox), Image: box.image, Labels: labels, User: "1000:1000",
 		Entrypoint: []string{"/opt/builder/builder", "runner"}, Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
+		Tmpfs: assignment.Limits.Tmpfs,
 	}
 }
 

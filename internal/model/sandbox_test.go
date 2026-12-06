@@ -34,3 +34,13 @@ func TestTheTerminationDecidesTheVerdict(t *testing.T) {
 		}
 	}
 }
+
+// A sandbox's tmpfs fits its memory, whose limit its pages count against; 0 is none (B70, B90).
+func TestASandboxsTmpfsFitsItsMemory(t *testing.T) {
+	t.Parallel()
+	require.NoError(t, model.CheckSandboxTmpfs(0, 1<<30))
+	require.NoError(t, model.CheckSandboxTmpfs(1<<30-1, 1<<30))
+	require.Error(t, model.CheckSandboxTmpfs(1<<30, 1<<30))
+	require.Error(t, model.CheckSandboxTmpfs(-1, 1<<30))
+	require.Equal(t, "rw,exec,nosuid,nodev,size=1024,mode=1777", model.SandboxTmpfsOptions(1024))
+}
