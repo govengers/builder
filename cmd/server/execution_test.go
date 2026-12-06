@@ -20,7 +20,9 @@ import (
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/datadir"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/service"
 )
 
 // The installation's id and the data directory's lock are internal/datadir's (tested there); the
@@ -276,3 +278,17 @@ func TestTheExecutionDefaultsToTheAgentsAndSaysSo(t *testing.T) { //nolint:paral
 	require.Equal(t, "builder_execution", families[0].GetName())
 	require.Equal(t, map[string]float64{"agent": 0, "server": 1}, modes)
 }
+
+// The record's answers ask the agents with EXECUTION=agent and M1's runtime with EXECUTION=server
+// (B74, B83).
+func TestTheAnswersAskWhoExecutes(t *testing.T) {
+	t.Parallel()
+	agents, server := namedExecutors("agents"), namedExecutors("server")
+	require.Equal(t, agents, answerExecutors(executionAgent, agents, server))
+	require.Equal(t, server, answerExecutors(executionServer, agents, server))
+}
+
+// namedExecutors are Executors told apart by their name.
+type namedExecutors string
+
+func (namedExecutors) ExecutorKeys(context.Context, model.Run) ([]service.ExecutorKey, error) { return nil, nil }

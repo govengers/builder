@@ -451,3 +451,18 @@ func (noProjects) Images(context.Context) ([]model.ProjectImage, error) { return
 
 // anyPolicy is a hub's policy of a test that answers nothing from the record.
 func anyPolicy(model.AgentConnection) string { return "sha256:test" }
+
+// A hub without the policy of its agents' runs is refused: no agent run would record one, and the
+// record would answer none under the agents, silently (B74, B83).
+func TestAHubNeedsItsAgentsPolicy(t *testing.T) {
+	t.Parallel()
+	options := service.AgentHubOptions{
+		PoolProjects: noProjects{}, AgentRecords: &scriptedRecords{}, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	}
+	_, err := service.NewAgentHub(&options)
+	require.ErrorContains(t, err, "ExecutionPolicy")
+	options.ExecutionPolicy = anyPolicy
+	_, err = service.NewAgentHub(&options)
+	require.NoError(t, err)
+}

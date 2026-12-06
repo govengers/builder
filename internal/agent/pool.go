@@ -122,8 +122,13 @@ func (p *pool) run(ctx context.Context) error {
 // image at most this long after the move.
 const PoolRhythm = 10 * time.Second
 
-// poolLookupBound bounds one lookup of a target's digest.
-const poolLookupBound = 10 * time.Second
+// poolLookupBound bounds one lookup of a target's digest, and poolLookups how many of a pass run at
+// once: a runtime that hangs on one image delays a report by at most the bound per round of
+// lookups, and the image is reported without a digest (no answer, B83).
+const (
+	poolLookupBound = 2 * time.Second
+	poolLookups     = 8
+)
 
 // report reads the digest of every target's image and sends the report, if a connection
 // delivers, always or only when a digest differs from the last report's: an image the runtime
@@ -161,29 +166,50 @@ func (p *pool) report(ctx context.Context, always bool) {
 	we.Success()
 }
 
-// read reads the digest of every target's image, one bounded lookup each: the report's frame,
-// the digests by project and the lookups that failed.
+// read reads the digest of every target's image, poolLookups bounded lookups at once: the
+// report's frame, the digests by project and the lookups that failed.
 func (p *pool) read(ctx context.Context, generation int64, targets []protocol.PoolTarget) (protocol.Pool, map[uuid.UUID]map[string]string, []error) {
+	digests := make([]map[string]string, len(targets))
+	errs := make([]error, len(targets))
+	slots := make(chan struct{}, poolLookups)
+	var lookups sync.WaitGroup
+	for index, target := range targets {
+		slots <- struct{}{}
+		lookups.Go(func() {
+			defer func() { <-slots }()
+			digests[index], errs[index] = p.lookup(ctx, target.Image)
+		})
+	}
+	lookups.Wait()
 	frame := protocol.Pool{Type: protocol.TypePool, Generation: generation, Projects: make([]protocol.PoolProject, 0, len(targets))}
 	read := make(map[uuid.UUID]map[string]string, len(targets))
 	var failed []error
-	for _, target := range targets {
-		digests := map[string]string{}
-		looking, cancel := context.WithTimeout(ctx, poolLookupBound)
-		digest, err := p.digest(looking, target.Image)
-		cancel()
-		switch {
-		case err == nil && protocol.IsImageDigest(digest):
-			digests[target.Image] = digest
-		case err == nil:
-			failed = append(failed, errors.New(target.Image+" has an id that is no sha256 digest"))
-		case !errors.Is(err, model.ErrImageMissing):
-			failed = append(failed, err)
+	for index, target := range targets {
+		if errs[index] != nil {
+			failed = append(failed, errs[index])
 		}
-		read[target.Project] = digests
-		frame.Projects = append(frame.Projects, protocol.PoolProject{Project: target.Project, Digests: digests})
+		read[target.Project] = digests[index]
+		frame.Projects = append(frame.Projects, protocol.PoolProject{Project: target.Project, Digests: digests[index]})
 	}
 	return frame, read, failed
+}
+
+// lookup reads one image's digest within poolLookupBound: none for an image the runtime lacks, and
+// none with the failure for one it could not read.
+func (p *pool) lookup(ctx context.Context, image string) (map[string]string, error) {
+	looking, cancel := context.WithTimeout(ctx, poolLookupBound)
+	defer cancel()
+	digest, err := p.digest(looking, image)
+	switch {
+	case err == nil && protocol.IsImageDigest(digest):
+		return map[string]string{image: digest}, nil
+	case err == nil:
+		return map[string]string{}, errors.New(image + " has an id that is no sha256 digest")
+	case errors.Is(err, model.ErrImageMissing):
+		return map[string]string{}, nil
+	default:
+		return map[string]string{}, err
+	}
 }
 
 // observing is an Executor whose executions tell the pool the digest they read (B91).

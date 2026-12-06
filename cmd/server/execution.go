@@ -347,16 +347,22 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	}
 	// what a run would execute under now: M1's executor, or the connected agents that reported its
 	// image (B74, B83)
-	var executors service.Executors = businessServices.agents
-	if values.executionMode == executionServer {
-		executors = service.ServerExecutors{Images: reached.images(), Policy: policy}
-	}
+	executors := answerExecutors(values.executionMode, businessServices.agents, service.ServerExecutors{Images: reached.images(), Policy: policy})
 	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Executors: executors,
 		Logs: reached.logs, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	})
 	return executions, answers, err
+}
+
+// answerExecutors are what a queued run would execute under now (B74): M1's executor with
+// EXECUTION=server, else the connected agents that reported its image (B83).
+func answerExecutors(mode string, agents, server service.Executors) service.Executors {
+	if mode == executionServer {
+		return server
+	}
+	return agents
 }
 
 // newExecution wires, on the clients, the services that take a push, execute a run and dispatch
