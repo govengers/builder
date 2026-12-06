@@ -216,3 +216,14 @@ func NewRoomLedgerOf(free func() (int64, error)) *RoomLedger {
 func (s *WebhookService) StandInKey() []byte {
 	return s.standIn
 }
+
+// HoldsUnit says whether the agents' dispatch holds a build's or unit's assignment.
+func (d *Dispatcher) HoldsUnit(id uuid.UUID) bool {
+	_, held := d.agents.(*AgentDispatch).unitAssignment(id)
+	return held
+}
+
+// DeliveredOf is the agent's receipt of an assignment as the agents' dispatch saw it.
+func (d *Dispatcher) DeliveredOf(id uuid.UUID) *time.Time {
+	return d.agents.(*AgentDispatch).delivered(id)
+}

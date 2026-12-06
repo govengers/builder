@@ -23,8 +23,8 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 	t.Parallel()
 	key, run := uuid.New(), uuid.New()
 	dispatch := &AgentDispatch{
-		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{run: key},
-		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]protocol.ResultsReference{}, settling: map[uuid.UUID]assignment{}, endedMeanwhile: map[uuid.UUID]bool{},
+		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]uuid.UUID{run: key},
+		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, endedMeanwhile: map[uuid.UUID]bool{},
 	}
 	agent := &dispatchedAgent{key: key, pending: 1}
 	drained := dispatch.drained
@@ -77,10 +77,11 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 	t.Helper()
 	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
 	return &AgentDispatch{
-		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
+		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
-		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]protocol.ResultsReference{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
-		tracks:    map[uuid.UUID]*runTrack{},
+		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
+		tracks: map[uuid.UUID]*runTrack{}, units: map[uuid.UUID]model.Assignment{}, backstops: map[uuid.UUID]*deadline{},
+		graces:    map[uuid.UUID]*deadline{},
 		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
 }
@@ -93,7 +94,7 @@ func TestAnAssignmentAResumeFoundInFlightIsStillSentByItsWrite(t *testing.T) {
 	dispatch, agent := newDispatchOf(t, connection)
 	run := model.Run{ID: uuid.New(), Assignment: &model.Assignment{Fence: 1}}
 	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = agent.key, 1, 1
-	dispatch.running[run.ID] = assignment{agent: agent.key, fence: 1} // the resume's read of the record
+	dispatch.running[run.ID] = dispatched{agent: agent.key, fence: 1} // the resume's read of the record
 
 	outcome, seq := dispatch.afterWrite(agent, waitingRun{run: run.ID}, &run, nil)
 
@@ -129,7 +130,7 @@ func TestAnOlderConnectionsReportLeavesThePendingVerdict(t *testing.T) {
 	pending := &pendingVerdict{key: agent.key, generation: 2, wake: make(chan struct{}, 1), stop: make(chan struct{})}
 	dispatch.verdicts[verdictKey{run: run, agent: agent.key}] = pending
 
-	dispatch.report(agent.key, 1, protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: 1})
+	dispatch.report(agent.key, 1, protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: 1}, nil)
 
 	require.Same(t, pending, dispatch.verdicts[verdictKey{run: run, agent: agent.key}])
 	select {
@@ -147,7 +148,7 @@ func TestAnAssignmentWhoseEndCannotBeReadYetIsSettledLater(t *testing.T) {
 	dispatch, agent := newDispatchOf(t, connection)
 	dispatch.attemptTimeout = time.Second
 	run := uuid.New()
-	dispatch.settling[run] = assignment{agent: agent.key, fence: 1}
+	dispatch.settling[run] = dispatched{agent: agent.key, fence: 1}
 	reads := 0
 	dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) {
 		if reads++; reads == 1 {
@@ -170,7 +171,7 @@ func TestTheSettlementRetryIsOneAndEndsWithTheStop(t *testing.T) {
 	t.Parallel()
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
 	dispatch.attemptTimeout = time.Second
-	dispatch.settling[uuid.New()] = assignment{agent: agent.key, fence: 1}
+	dispatch.settling[uuid.New()] = dispatched{agent: agent.key, fence: 1}
 	dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { return nil, errors.New("the database is away") }
 	var armed []func()
 	dispatch.afterFunc = func(_ time.Duration, work func()) func() bool {
@@ -217,9 +218,9 @@ func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T)
 		require.Equal(t, agent.key, key)
 		return []model.Run{run}, nil
 	}
-	dispatch.giveUpOn = func(_ context.Context, id, key uuid.UUID, fence int64, summary string) (*model.Run, error) {
-		require.Equal(t, []any{run.ID, agent.key, run.Fence()}, []any{id, key, fence})
-		ended <- summary
+	dispatch.giveUpOn = func(_ context.Context, id uuid.UUID, end model.GiveUp) (*model.Run, error) {
+		require.Equal(t, []any{run.ID, agent.key, run.Fence()}, []any{id, end.Agent, end.Fence})
+		ended <- end.Summary
 		return &run, nil
 	}
 
@@ -301,8 +302,8 @@ func TestARunFoundEndedKeepsItsBoundFromItsEnd(t *testing.T) {
 	}
 	old, recent := uuid.New(), uuid.New()
 	longAgo, lately := time.Now().Add(-2*time.Minute), time.Now().Add(-10*time.Second)
-	dispatch.settling[old] = assignment{agent: agent.key, fence: 1}
-	dispatch.settling[recent] = assignment{agent: agent.key, fence: 1}
+	dispatch.settling[old] = dispatched{agent: agent.key, fence: 1}
+	dispatch.settling[recent] = dispatched{agent: agent.key, fence: 1}
 	dispatch.readRun = func(_ context.Context, id uuid.UUID) (*model.Run, error) {
 		if id == old {
 			return &model.Run{ID: id, State: model.RunStateCancelled, CancelledAt: &longAgo}, nil
@@ -323,11 +324,12 @@ func TestARunFoundEndedKeepsItsBoundFromItsEnd(t *testing.T) {
 func TestAHeldOutcomeWithResultsWaitsForItsFinished(t *testing.T) {
 	t.Parallel()
 	session := uuid.New()
-	run := model.Run{ID: uuid.New(), Assignment: &model.Assignment{Fence: 3, Session: session}}
+	id := uuid.New()
+	run := model.Run{ID: id, Assignment: &model.Assignment{ID: id, Fence: 3, Session: session}}
 	verdict := &model.AgentVerdict{Fence: 3, Outcome: model.Outcome{Verdict: model.VerdictGreen}}
 	actions := reconcileHello(model.AgentConnection{
 		Session: uuid.New(), Holding: []model.HeldRun{{Run: run.ID, Fence: 3, Verdict: verdict, ResultsFollow: true}},
-	}, []model.Run{run})
+	}, []model.Assignment{*run.Assignment})
 	require.Empty(t, actions.verdicts)
 	require.Empty(t, actions.giveUps, "held by the agent: no restart's end")
 	require.True(t, actions.excluded[run.ID])
@@ -363,8 +365,37 @@ func TestAFinishedTakesItsPendingResults(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, dispatch.resultsArrived(agent.key, 1, results))
 	finished := protocol.Finished{Type: protocol.TypeFinished, Assignment: assignment, Fence: 1, UnitResults: &reference}
-	require.NoError(t, dispatch.resultsMatch(agent.key, 1, finished))
+	payload, err := dispatch.resultsMatch(agent.key, 1, finished)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"units":1}`, string(payload), "the payload for the assignment's decision")
 	require.Empty(t, dispatch.pendingResults)
 	finished.UnitResults = nil
-	require.NoError(t, dispatch.resultsMatch(agent.key, 1, finished), "nothing pending is left to break the protocol")
+	_, err = dispatch.resultsMatch(agent.key, 1, finished)
+	require.NoError(t, err, "nothing pending is left to break the protocol")
+}
+
+// A unit's backstop counts its timeout and its sandbox's grace (timeoutSeconds plus 30 s, B123),
+// a build's its recipe's timeout, each from its own assignment, beside B85's margins.
+func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	var delays []time.Duration
+	dispatch.afterFunc = func(delay time.Duration, _ func()) func() bool {
+		delays = append(delays, delay)
+		return func() bool { return true }
+	}
+	run := model.Run{ID: uuid.New(), Recipe: model.Recipe{Timeout: time.Hour, Units: &model.Units{Timeout: 10 * time.Minute}}}
+	assigned := time.Now().Add(-10 * time.Minute) // its bound counts from its assignment, not from the take
+	unit := model.Assignment{ID: uuid.New(), Run: run.ID, Kind: model.AssignmentKindUnit, Agent: agent.key, Fence: 1, AssignedAt: assigned}
+	build := model.Assignment{ID: uuid.New(), Run: run.ID, Kind: model.AssignmentKindBuild, Agent: agent.key, Fence: 1, AssignedAt: assigned}
+
+	dispatch.mutex.Lock()
+	dispatch.takeUnitAssignments([]model.Assignment{unit, build}, []model.Run{run})
+	dispatch.mutex.Unlock()
+
+	require.Len(t, delays, 2)
+	require.InDelta(t, (15*time.Minute + 10*time.Minute + 30*time.Second + 5*time.Minute - 10*time.Minute).Seconds(), delays[0].Seconds(), 2)
+	require.InDelta(t, (15*time.Minute + time.Hour + 5*time.Minute - 10*time.Minute).Seconds(), delays[1].Seconds(), 2)
+	require.Equal(t, dispatched{agent: agent.key, fence: 1}, dispatch.running[unit.ID])
+	require.Equal(t, unit, dispatch.units[unit.ID])
 }

@@ -29,6 +29,7 @@ const assignMoved = "moved"
 var lostReasons = map[string]string{
 	model.SummaryLostAgent: "lost_agent", model.SummaryAgentRestarted: "agent_restarted",
 	model.SummaryAgentRevoked: "agent_revoked", model.SummaryAgentDidNotReport: "did_not_report",
+	model.SummaryRunEnded: "run_ended",
 }
 
 // The sandboxes of a launch, the label set of builder_runs_launch_seconds.
@@ -111,6 +112,17 @@ func (d *AgentDispatch) event(key uuid.UUID, event protocol.AssignmentEvent) {
 			d.metrics.launch.WithLabelValues(current.sandbox).Observe(max(event.At.Sub(*current.launchFrom), 0).Seconds())
 		}
 	}
+}
+
+// sandboxKind is the sandbox the agent ran the assignment in, `ready` or `cold`, as its accepted
+// said; empty when the dispatch did not see one of the two.
+func (d *AgentDispatch) sandboxKind(assignment uuid.UUID) string {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if current := d.tracks[assignment]; current != nil && (current.sandbox == "ready" || current.sandbox == "cold") {
+		return current.sandbox
+	}
+	return ""
 }
 
 // delivered is the agent's receipt of the run's assign, if the dispatch saw it.

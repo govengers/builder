@@ -31,8 +31,41 @@ func (q *Queries) AdoptRunningAssignments(ctx context.Context) (int64, error) {
 	return result.RowsAffected(), nil
 }
 
+const getAssignment = `-- name: GetAssignment :one
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments WHERE id = $1
+`
+
+func (q *Queries) GetAssignment(ctx context.Context, id uuid.UUID) (Assignment, error) {
+	row := q.db.QueryRow(ctx, getAssignment, id)
+	var i Assignment
+	err := row.Scan(
+		&i.ID,
+		&i.RunID,
+		&i.Kind,
+		&i.Unit,
+		&i.Attempt,
+		&i.AgentID,
+		&i.AgentSession,
+		&i.Fence,
+		&i.State,
+		&i.AssignedAt,
+		&i.EndedAt,
+		&i.Verdict,
+		&i.ExitCode,
+		&i.Summary,
+		&i.ImageDigest,
+		&i.LogBytes,
+		&i.DeliveredAt,
+		&i.ReportedAt,
+		&i.AgentStages,
+		&i.SandboxKind,
+		&i.SandboxID,
+	)
+	return i, err
+}
+
 const listAssignmentsByIDs = `-- name: ListAssignmentsByIDs :many
-SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages FROM assignments WHERE id = ANY($1::uuid[])
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments WHERE id = ANY($1::uuid[])
 `
 
 // The assignments of these ids: the M3 runs' ones, whose ids are their runs' (B130).
@@ -65,6 +98,8 @@ func (q *Queries) ListAssignmentsByIDs(ctx context.Context, ids []uuid.UUID) ([]
 			&i.DeliveredAt,
 			&i.ReportedAt,
 			&i.AgentStages,
+			&i.SandboxKind,
+			&i.SandboxID,
 		); err != nil {
 			return nil, err
 		}
@@ -76,24 +111,153 @@ func (q *Queries) ListAssignmentsByIDs(ctx context.Context, ids []uuid.UUID) ([]
 	return items, nil
 }
 
+const listHeldUnitAssignments = `-- name: ListHeldUnitAssignments :many
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments WHERE state = 'assigned' AND kind <> 'command' ORDER BY assigned_at, id LIMIT 10001
+`
+
+// The builds' and units' assignments agents hold (B83, B85): what a leading period learns from the
+// record at its start, beside the M3 runs. Through assignments_agent_assigned's predicate; bounded
+// by the agents' slots, one row beyond the bound so that a full page shows.
+func (q *Queries) ListHeldUnitAssignments(ctx context.Context) ([]Assignment, error) {
+	rows, err := q.db.Query(ctx, listHeldUnitAssignments)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Assignment{}
+	for rows.Next() {
+		var i Assignment
+		if err := rows.Scan(
+			&i.ID,
+			&i.RunID,
+			&i.Kind,
+			&i.Unit,
+			&i.Attempt,
+			&i.AgentID,
+			&i.AgentSession,
+			&i.Fence,
+			&i.State,
+			&i.AssignedAt,
+			&i.EndedAt,
+			&i.Verdict,
+			&i.ExitCode,
+			&i.Summary,
+			&i.ImageDigest,
+			&i.LogBytes,
+			&i.DeliveredAt,
+			&i.ReportedAt,
+			&i.AgentStages,
+			&i.SandboxKind,
+			&i.SandboxID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHeldUnitAssignmentsOfAgent = `-- name: ListHeldUnitAssignmentsOfAgent :many
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments
+WHERE agent_id = $1 AND state = 'assigned' AND kind <> 'command'
+ORDER BY assigned_at, id
+LIMIT 1001
+`
+
+// The builds' and units' assignments an agent holds (B83, B86): what its hello is reconciled with
+// beside its running M3 runs. Through assignments_agent_assigned.
+func (q *Queries) ListHeldUnitAssignmentsOfAgent(ctx context.Context, agentID uuid.UUID) ([]Assignment, error) {
+	rows, err := q.db.Query(ctx, listHeldUnitAssignmentsOfAgent, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Assignment{}
+	for rows.Next() {
+		var i Assignment
+		if err := rows.Scan(
+			&i.ID,
+			&i.RunID,
+			&i.Kind,
+			&i.Unit,
+			&i.Attempt,
+			&i.AgentID,
+			&i.AgentSession,
+			&i.Fence,
+			&i.State,
+			&i.AssignedAt,
+			&i.EndedAt,
+			&i.Verdict,
+			&i.ExitCode,
+			&i.Summary,
+			&i.ImageDigest,
+			&i.LogBytes,
+			&i.DeliveredAt,
+			&i.ReportedAt,
+			&i.AgentStages,
+			&i.SandboxKind,
+			&i.SandboxID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const recordAssignmentSandbox = `-- name: RecordAssignmentSandbox :execrows
+UPDATE assignments SET sandbox_id = $1
+WHERE id = $2 AND agent_id = $3 AND fence = $4 AND sandbox_id IS NULL
+`
+
+type RecordAssignmentSandboxParams struct {
+	SandboxID *string
+	ID        uuid.UUID
+	AgentID   uuid.UUID
+	Fence     int64
+}
+
+// The sandbox of an assignment, as its agent's released names it (B90): once, by the agent and
+// fence that hold or held it; a released of another assignment or a second one changes nothing.
+func (q *Queries) RecordAssignmentSandbox(ctx context.Context, arg RecordAssignmentSandboxParams) (int64, error) {
+	result, err := q.db.Exec(ctx, recordAssignmentSandbox,
+		arg.SandboxID,
+		arg.ID,
+		arg.AgentID,
+		arg.Fence,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const writeAssignment = `-- name: WriteAssignment :execrows
 INSERT INTO assignments (
     id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at,
-    verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages
+    verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind
 )
 SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, clock_timestamp(),
        CASE WHEN $9::text = 'assigned' THEN NULL ELSE clock_timestamp() END,
        $10, $11, $12, $13, $14,
-       $15, $16, $17
-WHERE $18::bigint = 0 OR EXISTS (SELECT 1 FROM assignments WHERE assignments.id = $1)
+       $15, $16, $17, $18
+WHERE $19::bigint = 0 OR EXISTS (SELECT 1 FROM assignments WHERE assignments.id = $1)
 ON CONFLICT (id) DO UPDATE SET
     agent_id = excluded.agent_id, agent_session = excluded.agent_session, fence = excluded.fence, state = excluded.state,
     assigned_at = CASE WHEN excluded.fence <> assignments.fence THEN excluded.assigned_at ELSE assignments.assigned_at END,
     ended_at = CASE WHEN excluded.state = 'assigned' THEN NULL ELSE coalesce(assignments.ended_at, excluded.ended_at) END,
     verdict = excluded.verdict, exit_code = excluded.exit_code, summary = excluded.summary, image_digest = excluded.image_digest,
     log_bytes = excluded.log_bytes, delivered_at = excluded.delivered_at, reported_at = excluded.reported_at,
-    agent_stages = excluded.agent_stages
-WHERE assignments.fence = $18 AND assignments.state = $19
+    agent_stages = excluded.agent_stages, sandbox_kind = excluded.sandbox_kind,
+    -- a new fence's sandbox is its own released's
+    sandbox_id = CASE WHEN excluded.fence <> assignments.fence THEN NULL ELSE assignments.sandbox_id END
+WHERE assignments.fence = $19 AND assignments.state = $20
 `
 
 type WriteAssignmentParams struct {
@@ -114,6 +278,7 @@ type WriteAssignmentParams struct {
 	DeliveredAt   *time.Time
 	ReportedAt    *time.Time
 	AgentStages   []byte
+	SandboxKind   *string
 	ExpectedFence int64
 	ExpectedState string
 }
@@ -142,6 +307,7 @@ func (q *Queries) WriteAssignment(ctx context.Context, arg WriteAssignmentParams
 		arg.DeliveredAt,
 		arg.ReportedAt,
 		arg.AgentStages,
+		arg.SandboxKind,
 		arg.ExpectedFence,
 		arg.ExpectedState,
 	)

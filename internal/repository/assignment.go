@@ -24,10 +24,14 @@ func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *
 		expectedFence, expectedState = current.Fence, string(current.State)
 	}
 	parameters := sqlc.WriteAssignmentParams{
-		ID: next.ID, RunID: next.Run, Kind: string(next.Kind), AgentID: next.Agent, AgentSession: next.Session, Fence: next.Fence,
+		ID: next.ID, RunID: next.Run, Kind: string(next.Kind), Unit: optionalText(next.Unit), AgentID: next.Agent, AgentSession: next.Session, Fence: next.Fence,
 		State: string(next.State), Verdict: optionalText(string(next.Outcome.Verdict)), Summary: next.Outcome.Summary,
 		ImageDigest: optionalText(next.ImageDigest), LogBytes: next.LogBytes, DeliveredAt: next.Delivered, ReportedAt: next.Reported,
-		AgentStages: agentStagesOf(next.AgentStages), ExpectedFence: expectedFence, ExpectedState: expectedState,
+		AgentStages: agentStagesOf(next.AgentStages), SandboxKind: optionalText(next.SandboxKind),
+		ExpectedFence: expectedFence, ExpectedState: expectedState,
+	}
+	if next.Attempt > 0 {
+		parameters.Attempt = new(int64(next.Attempt))
 	}
 	if next.Outcome.ExitCode != nil {
 		parameters.ExitCode = new(int32(*next.Outcome.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
@@ -83,5 +87,110 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 	if row.ImageDigest != nil {
 		assignment.ImageDigest = *row.ImageDigest
 	}
+	if row.Unit != nil && row.Attempt != nil {
+		assignment.Unit, assignment.Attempt = *row.Unit, int(*row.Attempt)
+	}
+	if row.SandboxKind != nil {
+		assignment.SandboxKind = *row.SandboxKind
+	}
+	if row.SandboxID != nil {
+		assignment.SandboxID = *row.SandboxID
+	}
 	return assignment
+}
+
+// MoveAssignment reads an assignment, asks move for its next state and writes it guarded by the
+// fence and state move saw (B83), in a transaction of its own unless ctx carries the engine's; then
+// decided, when set, runs in the same transaction with the written assignment, and its error rolls
+// the move back as a *model.DecisionError, which matches no condition of the model whatever its
+// cause. A move that lost its guard is model.ErrConflict and writes nothing. The run of a
+// build or unit assignment does not move: its verdict is its planning's (W11).
+func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operation string, move func(current model.Assignment) (model.Assignment, error),
+	decided func(ctx context.Context, ended model.Assignment) error,
+) (*model.Assignment, error) {
+	var moved *model.Assignment
+	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		row, err := queries.GetAssignment(ctx, id)
+		if err != nil {
+			return err
+		}
+		current := toAssignment(row)
+		next, err := move(*current)
+		if err != nil {
+			return err
+		}
+		kept, err := writeAssignment(ctx, queries, &next, current)
+		if err != nil {
+			return err
+		}
+		if !kept {
+			return fmt.Errorf("assignment %s moved meanwhile: %w", id, model.ErrConflict)
+		}
+		row, err = queries.GetAssignment(ctx, id)
+		if err != nil {
+			return err
+		}
+		moved = toAssignment(row)
+		if decided == nil {
+			return nil
+		}
+		if err := decided(ctx, *moved); err != nil {
+			return &model.DecisionError{Cause: err}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("move assignment %s: %w", id, mapError(err))
+	}
+	return moved, nil
+}
+
+// AssignmentByID reads an assignment, or model.ErrNotFound.
+func (r *RunRepository) AssignmentByID(ctx context.Context, id uuid.UUID) (*model.Assignment, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetAssignment(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("assignment %s: %w", id, mapError(err))
+	}
+	return toAssignment(row), nil
+}
+
+// The bounds of the held builds' and units' assignments read at once: all agents' and one agent's,
+// far beyond their slots. A read beyond one fails rather than leave an assignment unknown.
+const (
+	heldUnitAssignmentsBound        = 10000
+	heldUnitAssignmentsOfAgentBound = 1000
+)
+
+// HeldUnitAssignments answers the builds' and units' assignments agents hold, oldest first (B83,
+// B85); an M3 run's one is its run's (Run.Assignment).
+func (r *RunRepository) HeldUnitAssignments(ctx context.Context) ([]model.Assignment, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldUnitAssignments(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list the held unit assignments: %w", mapError(err))
+	}
+	if len(rows) > heldUnitAssignmentsBound {
+		return nil, fmt.Errorf("list the held unit assignments: more than %d", heldUnitAssignmentsBound)
+	}
+	return toAssignments(rows), nil
+}
+
+// HeldUnitAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
+func (r *RunRepository) HeldUnitAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldUnitAssignmentsOfAgent(ctx, agent)
+	if err != nil {
+		return nil, fmt.Errorf("list the held unit assignments of agent %s: %w", agent, mapError(err))
+	}
+	if len(rows) > heldUnitAssignmentsOfAgentBound {
+		return nil, fmt.Errorf("list the held unit assignments of agent %s: more than %d", agent, heldUnitAssignmentsOfAgentBound)
+	}
+	return toAssignments(rows), nil
+}
+
+func toAssignments(rows []sqlc.Assignment) []model.Assignment {
+	held := make([]model.Assignment, 0, len(rows))
+	for _, row := range rows {
+		held = append(held, *toAssignment(row))
+	}
+	return held
 }

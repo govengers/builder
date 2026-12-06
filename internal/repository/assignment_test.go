@@ -2,6 +2,7 @@ package repository_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -160,8 +161,9 @@ func TestARunEndedByTheLeaderGivesItsAssignmentUp(t *testing.T) {
 	lost := assigned(t, repositories, agent, uuid.New())
 	cancelled := assigned(t, repositories, agent, uuid.New())
 
+	seen := time.Now().UTC().Truncate(time.Microsecond)
 	givenUp, err := repositories.Runs.Move(t.Context(), lost.ID, "giveUp", func(current model.Run) (model.Run, error) {
-		return current.GivenUpOn(agent, 1, model.SummaryLostAgent)
+		return current.GivenUpOn(model.GiveUp{Agent: agent, Fence: 1, Summary: model.SummaryLostAgent, Seen: model.Stages{Delivered: &seen}})
 	})
 	require.NoError(t, err)
 	admin := asAdmin(t, repositories.Keys)
@@ -175,6 +177,8 @@ func TestARunEndedByTheLeaderGivesItsAssignmentUp(t *testing.T) {
 	require.Equal(t, model.AssignmentStateGivenUp, givenUp.Assignment.State)
 	require.Equal(t, model.Outcome{Verdict: model.VerdictErrored, Summary: model.SummaryLostAgent}, givenUp.Assignment.Outcome)
 	require.NotNil(t, givenUp.Assignment.EndedAt)
+	require.Equal(t, seen, givenUp.Assignment.Delivered.UTC(), "what the leader saw of it stays")
+	require.Equal(t, seen, givenUp.Stages.Delivered.UTC(), "the run is its copy")
 	require.Equal(t, model.RunStateCancelled, stopped.State)
 	require.Equal(t, model.AssignmentStateGivenUp, stopped.Assignment.State)
 	require.NotNil(t, stopped.Assignment.EndedAt)
@@ -263,9 +267,9 @@ func TestTheRunsAssignmentsAreReadThroughTheirKey(t *testing.T) {
 	agent := agentKey(t, repositories)
 	run := assigned(t, repositories, agent, uuid.New())
 	_, err := pool.Exec(t.Context(), `
-		INSERT INTO assignments (id, run_id, kind, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict)
-		SELECT gen_random_uuid(), $1, 'command', $2, gen_random_uuid(), 1, 'finished', now(), now(), 'green'
-		FROM generate_series(1, 30000)`, run.ID, agent)
+		INSERT INTO assignments (id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict)
+		SELECT gen_random_uuid(), $1, 'unit', 'example.com/unit/' || g, 1, $2, gen_random_uuid(), 1, 'finished', now(), now(), 'green'
+		FROM generate_series(1, 30000) AS g`, run.ID, agent)
 	require.NoError(t, err)
 	_, err = pool.Exec(t.Context(), "ANALYZE assignments")
 	require.NoError(t, err)
@@ -451,4 +455,97 @@ func TestAFenceRaiseThatLostToAnotherIsAConflict(t *testing.T) {
 	latest, err := repositories.Runs.ByID(t.Context(), run.ID)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), latest.Fence(), "the other raise, once")
+}
+
+// A run has one build, and each attempt of a unit one assignment (B123): a second row of either
+// is refused.
+func TestARunHasOneBuildAndOneAssignmentPerUnitAttempt(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	agent := agentKey(t, repositories)
+	run := queuedOf(t, repositories)
+	insert := func(kind string, unit any, attempt any) error {
+		_, err := pool.Exec(t.Context(), `INSERT INTO assignments (id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at)
+			VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, gen_random_uuid(), 1, 'assigned', now())`, run.ID, kind, unit, attempt, agent)
+		return err
+	}
+	require.NoError(t, insert("build", nil, nil))
+	require.NoError(t, insert("unit", "example.com/shop/cart", 1))
+	require.NoError(t, insert("unit", "example.com/shop/cart", 2), "the unit's next attempt")
+	require.NoError(t, insert("unit", "example.com/shop/pay", 1), "another unit")
+
+	require.ErrorContains(t, insert("build", nil, nil), "assignments_one_per_attempt", "a second build")
+	require.ErrorContains(t, insert("unit", "example.com/shop/cart", 1), "assignments_one_per_attempt", "an attempt again")
+}
+
+// unitAssigned is a run running on agent with one unit's assignment held at fence 1, as a units
+// run's dispatch writes it (B123).
+func unitAssigned(t *testing.T, repositories *testapplication.Repositories, pool interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}, agent uuid.UUID,
+) (run *model.Run, unit uuid.UUID) {
+	t.Helper()
+	run = queuedOf(t, repositories)
+	unit = uuid.New()
+	_, err := pool.Exec(t.Context(), `
+		WITH running AS (UPDATE runs SET state = 'running', started_at = now(), agent_id = $2 WHERE id = $1 RETURNING id)
+		INSERT INTO assignments (id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at)
+		SELECT $3, id, 'unit', 'example.com/shop/cart', 1, $2, gen_random_uuid(), 1, 'assigned', now() FROM running`, run.ID, agent, unit)
+	require.NoError(t, err)
+	return run, unit
+}
+
+// A unit's verdict ends its assignment alone: the run runs on, its verdict its planning's (B123);
+// decided sees the ended assignment in the same transaction.
+func TestAUnitsVerdictEndsItsAssignmentAlone(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	agent := agentKey(t, repositories)
+	run, unit := unitAssigned(t, repositories, pool, agent)
+	var seen model.Assignment
+	exit := 1
+
+	ended, err := repositories.Runs.MoveAssignment(t.Context(), unit, "finishAssignment", func(current model.Assignment) (model.Assignment, error) {
+		return current.FinishedOn(model.AgentVerdict{Agent: agent, Fence: 1, Outcome: model.Outcome{Verdict: model.VerdictRed, ExitCode: &exit}, LogBytes: 3})
+	}, func(_ context.Context, ended model.Assignment) error {
+		seen = ended
+		return nil
+	})
+
+	require.NoError(t, err)
+	require.Equal(t, model.AssignmentStateFinished, ended.State)
+	require.Equal(t, "example.com/shop/cart", ended.Unit)
+	require.Equal(t, 1, ended.Attempt)
+	require.Equal(t, *ended, seen, "decided sees what was written")
+	read, err := repositories.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateRunning, read.State, "the run runs on")
+}
+
+// What decided refuses rolls the assignment's end back; a verdict of another fence is refused.
+func TestAnAssignmentsEndThatDecidedRefusesIsNotWritten(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	agent := agentKey(t, repositories)
+	_, unit := unitAssigned(t, repositories, pool, agent)
+	finish := func(fence int64) func(model.Assignment) (model.Assignment, error) {
+		return func(current model.Assignment) (model.Assignment, error) {
+			return current.FinishedOn(model.AgentVerdict{Agent: agent, Fence: fence, Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)}})
+		}
+	}
+
+	_, err := repositories.Runs.MoveAssignment(t.Context(), unit, "finishAssignment", finish(1), func(context.Context, model.Assignment) error {
+		return errors.New("planning failed")
+	})
+	require.ErrorContains(t, err, "planning failed")
+	_, err = repositories.Runs.MoveAssignment(t.Context(), unit, "finishAssignment", finish(2), nil)
+	require.ErrorIs(t, err, model.ErrConflict)
+
+	read, err := repositories.Runs.AssignmentByID(t.Context(), unit)
+	require.NoError(t, err)
+	require.Equal(t, model.AssignmentStateAssigned, read.State, "nothing written")
+	held, err := repositories.Runs.HeldUnitAssignments(t.Context())
+	require.NoError(t, err)
+	require.Len(t, held, 1)
+	require.Equal(t, unit, held[0].ID)
 }

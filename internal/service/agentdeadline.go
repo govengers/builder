@@ -101,6 +101,12 @@ func (d *AgentDispatch) armBackstop(run model.Run) {
 // armBackstopIn arms the backstop of the run's assignment of fence after delay; the caller holds
 // the mutex.
 func (d *AgentDispatch) armBackstopIn(id, key uuid.UUID, fence int64, delay time.Duration) {
+	d.armEndIn(id, key, fence, delay, model.SummaryAgentDidNotReport)
+}
+
+// armEndIn arms the give-up of an assignment of fence with summary after delay, in its backstop's
+// place; the caller holds the mutex.
+func (d *AgentDispatch) armEndIn(id, key uuid.UUID, fence int64, delay time.Duration, summary string) {
 	d.disarmBackstop(id)
 	if d.stopped {
 		return
@@ -114,13 +120,13 @@ func (d *AgentDispatch) armBackstopIn(id, key uuid.UUID, fence int64, delay time
 		}
 		ctx, paused, stopped := d.ctx, d.paused, d.stopped
 		if ctx == nil && !paused && !stopped {
-			d.armBackstopIn(id, key, fence, assignRetry) // Run has not begun yet
+			d.armEndIn(id, key, fence, assignRetry, summary) // Run has not begun yet
 			d.mutex.Unlock()
 			return
 		}
 		d.mutex.Unlock()
 		if ctx != nil && ctx.Err() == nil && !paused && !stopped {
-			d.giveUp(ctx, runEnd{run: id, agent: key, fence: fence, summary: model.SummaryAgentDidNotReport, valid: func() bool {
+			d.giveUp(ctx, runEnd{run: id, agent: key, fence: fence, summary: summary, valid: func() bool {
 				return d.backstops[id] == armed && !d.paused
 			}})
 		}
@@ -201,6 +207,7 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 	key, summary, valid := end.agent, end.summary, end.valid
 	errStopped := errors.New("stopped")
 	var running []model.Run
+	var units []model.Assignment
 	_, err := retry(ctx, func() error {
 		if !d.stillValid(valid) {
 			return errStopped
@@ -208,7 +215,13 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 		defer cancel()
 		var err error
-		running, err = d.runningOf(reading, key)
+		if running, err = d.runningOf(reading, key); err != nil {
+			return err
+		}
+		if d.heldUnitsOf == nil {
+			return nil // a dispatch without units (a test's)
+		}
+		units, err = d.heldUnitsOf(reading, key)
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	if err != nil {
@@ -221,6 +234,10 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 	}
 	for _, run := range running {
 		end.run, end.fence = run.ID, run.Fence()
+		d.giveUp(ctx, end)
+	}
+	for _, unit := range units {
+		end.run, end.fence, end.unit = unit.ID, unit.Fence, true
 		d.giveUp(ctx, end)
 	}
 }
@@ -244,6 +261,8 @@ type runEnd struct {
 	fence      int64
 	summary    string
 	valid      func() bool
+	// unit is a build's or unit's assignment the record holds, whether the dispatch has it or not.
+	unit bool
 	// absent is an end decided by the agent's absence (the grace): each attempt holds the agent's
 	// lock, which a hello holds through its registration and welcome, so no hello completes
 	// between the attempt's check and its write.
@@ -275,10 +294,18 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) bool {
 		defer release()
 		attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 		defer cancel()
-		_, err := d.giveUpOn(attempt, run, key, fence, summary)
+		given := model.GiveUp{Agent: key, Fence: fence, Summary: summary, Seen: model.Stages{Delivered: d.delivered(run)}}
+		if _, unit := d.unitAssignment(run); unit || end.unit { // a build's or unit's: its run runs on
+			_, err := d.giveUpUnit(attempt, run, given, d.decidedOf(nil))
+			return err
+		}
+		_, err := d.giveUpOn(attempt, run, given)
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	we.Int("run.give_up_attempts", attempts)
+	if _, unit := d.unitAssignment(run); unit && (err == nil || errors.Is(err, model.ErrConflict)) {
+		d.unitEnded(run, key, fence) // ended now, or before: settled on its agent
+	}
 	switch {
 	case err == nil:
 		d.metrics.lost.WithLabelValues(lostReasons[summary]).Inc()
@@ -308,42 +335,52 @@ type helloActions struct {
 	session   uuid.UUID
 }
 
-// reconcileHello decides about the agent's running runs at its hello (B86): a held outcome of a
-// running assignment of the agent is recorded, whatever its session; an `abandoned` run is
-// `errored` "lost the agent" (B85); a running run of another session that the agent neither holds
-// with an outcome nor abandoned is `errored` "the agent restarted". The hello of a session an
-// admin forgot records nothing: every running run of the agent is `errored` "lost the agent", and
-// each run it holds is told to stop (B85).
-func reconcileHello(hello model.AgentConnection, running []model.Run) helloActions {
+// reconcileHello decides about the agent's held assignments at its hello (B86), an M3 run's and a
+// build's or unit's alike: a held outcome of one is recorded, whatever its session; an `abandoned`
+// one is `errored` "lost the agent" (B85); one of another session that the agent neither holds with
+// an outcome nor abandoned is `errored` "the agent restarted". The hello of a session an admin
+// forgot records nothing: every assignment of the agent is `errored` "lost the agent", and each it
+// holds is told to stop (B85).
+func reconcileHello(hello model.AgentConnection, held []model.Assignment) helloActions {
 	actions := helloActions{excluded: map[uuid.UUID]bool{}, forgotten: hello.Forgotten, session: hello.Session}
 	if hello.Forgotten != nil {
-		for _, run := range running {
-			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.Fence(), summary: model.SummaryLostAgent})
-			actions.excluded[run.ID] = true
+		for _, assignment := range held {
+			actions.giveUps = append(actions.giveUps, runEnd{run: assignment.ID, fence: assignment.Fence, summary: model.SummaryLostAgent})
+			actions.excluded[assignment.ID] = true
 		}
 		return actions
 	}
-	for _, run := range running {
-		held := slices.IndexFunc(hello.Holding, func(held model.HeldRun) bool { return held.Run == run.ID && held.Fence == run.Fence() })
-		abandoned := slices.ContainsFunc(hello.Abandoned, func(stopped model.HeldRun) bool {
-			return stopped.Run == run.ID && stopped.Fence == run.Fence()
-		})
-		sameSession := run.TakenBy(hello.Session)
+	for _, assignment := range held {
+		id, fence := assignment.ID, assignment.Fence
+		holding := slices.IndexFunc(hello.Holding, func(held model.HeldRun) bool { return held.Run == id && held.Fence == fence })
+		abandoned := slices.ContainsFunc(hello.Abandoned, func(stopped model.HeldRun) bool { return stopped.Run == id && stopped.Fence == fence })
 		switch {
-		case held >= 0 && hello.Holding[held].Verdict != nil && hello.Holding[held].ResultsFollow:
-			actions.excluded[run.ID] = true // its finished comes again with its results (B123)
-		case held >= 0 && hello.Holding[held].Verdict != nil:
-			actions.verdicts = append(actions.verdicts, finishedOf(run.ID, *hello.Holding[held].Verdict))
-			actions.excluded[run.ID] = true
+		case holding >= 0 && hello.Holding[holding].Verdict != nil && hello.Holding[holding].ResultsFollow:
+			actions.excluded[id] = true // its finished comes again with its results (B123)
+		case holding >= 0 && hello.Holding[holding].Verdict != nil:
+			actions.verdicts = append(actions.verdicts, finishedOf(id, *hello.Holding[holding].Verdict))
+			actions.excluded[id] = true
 		case abandoned:
-			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.Fence(), summary: model.SummaryLostAgent})
-			actions.excluded[run.ID] = true
-		case !sameSession:
-			actions.giveUps = append(actions.giveUps, runEnd{run: run.ID, fence: run.Fence(), summary: model.SummaryAgentRestarted})
-			actions.excluded[run.ID] = true
+			actions.giveUps = append(actions.giveUps, runEnd{run: id, fence: fence, summary: model.SummaryLostAgent})
+			actions.excluded[id] = true
+		case assignment.Session != hello.Session:
+			actions.giveUps = append(actions.giveUps, runEnd{run: id, fence: fence, summary: model.SummaryAgentRestarted})
+			actions.excluded[id] = true
 		}
 	}
 	return actions
+}
+
+// heldBy is every assignment the agent holds by the record: its running M3 runs' and its builds'
+// and units'.
+func heldBy(running []model.Run, units []model.Assignment) []model.Assignment {
+	held := make([]model.Assignment, 0, len(running)+len(units))
+	for _, run := range running {
+		if run.Assignment != nil {
+			held = append(held, *run.Assignment)
+		}
+	}
+	return append(held, units...)
 }
 
 // finishedOf is the `finished` a held outcome stands for.
@@ -366,7 +403,7 @@ func (d *AgentDispatch) act(key uuid.UUID, generation int64, actions helloAction
 	ctx := d.ctx
 	d.mutex.Unlock()
 	for _, finished := range actions.verdicts {
-		d.report(key, generation, finished)
+		d.report(key, generation, finished, nil) // a held outcome with results waits for its finished
 	}
 	if ctx == nil {
 		return
