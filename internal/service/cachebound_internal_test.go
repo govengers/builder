@@ -270,3 +270,43 @@ func TestWithinAnHourTheOldestEntriesGoFirst(t *testing.T) {
 	require.NoFileExists(t, middle)
 	require.FileExists(t, youngest, "the youngest of its hour stays, though its name sorts first")
 }
+
+// With two runs of an image, the older one's start decides: an entry the older run may read
+// unmarked stays, though the younger began after it was an hour old (B70).
+func TestTheOldestOfTheRunsOfAnImageDecides(t *testing.T) {
+	t.Parallel()
+	caches := newBoundedCaches(t, 1)
+	key := imageCacheKey(caches.project, strings.Repeat("a", 64))
+	for index, began := range []time.Duration{3 * time.Hour, 10 * time.Minute} {
+		run := uuid.Must(uuid.NewV7())
+		started := caches.now.Add(-began)
+		caches.executions.cacheUse.now = func() time.Time { return started }
+		require.NoError(t, caches.executions.cacheUse.acquire(t.Context(), run, key), index)
+		t.Cleanup(func() { caches.executions.cacheUse.release(run) })
+	}
+	oldest, used := caches.executions.cacheUse.oldestUse(key)
+	require.True(t, used)
+	require.Equal(t, caches.now.Add(-3*time.Hour), oldest, "the older run's start")
+	kept := caches.entry(t, 'a', "go-build", "aa-d", 150*time.Minute) // an hour old after the older run began
+	gone := caches.entry(t, 'a', "go-build", "bb-d", 5*time.Hour)
+
+	caches.bound(t)
+
+	require.FileExists(t, kept, "the older run may read it unmarked")
+	require.NoFileExists(t, gone)
+}
+
+// The size noted after an eviction is what is left: the walk's skip decides on it (B70).
+func TestTheSizeAfterAnEvictionIsNoted(t *testing.T) {
+	t.Parallel()
+	caches := newBoundedCaches(t, 10)
+	for index := range 12 {
+		caches.entry(t, 'a', "go-build", string(rune('a'+index))+"a-d", time.Duration(20-index)*time.Hour)
+	}
+	report := caches.bound(t)
+	caches.housekeeping.cacheSizesMutex.Lock()
+	defer caches.housekeeping.cacheSizesMutex.Unlock()
+	noted := caches.housekeeping.cacheSizes[caches.project]
+	require.Equal(t, report.cacheEvictions[0].BytesBefore-report.cacheEvictions[0].Bytes, noted.bytes, "the size left after the eviction")
+	require.Equal(t, caches.now, noted.measured)
+}
