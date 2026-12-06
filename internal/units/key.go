@@ -473,18 +473,9 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 			if hops++; hops > maximumLinkHops {
 				return reached{outside: true, directory: -1}, nil
 			}
-			text, err := l.linkText(ctx, entry)
-			if err != nil {
-				return reached{}, err
-			}
-			if strings.HasPrefix(text, "/") {
-				inTree, inside := belowMount(text)
-				if !inside {
-					return reached{outside: true, directory: -1}, nil
-				}
-				current, components = 0, append(inTree, components...)
-			} else {
-				components = append(splitPath(text), components...)
+			var err error
+			if current, components, err = l.followLink(ctx, entry, current, components); err != nil || current < 0 {
+				return reached{outside: true, directory: -1}, err
 			}
 		case found.dir >= 0:
 			current = found.dir
@@ -493,6 +484,24 @@ func (l *Layout) resolve(ctx context.Context, treePath string, keyed map[string]
 		}
 	}
 	return reached{entry: l.entryOf(current), path: l.pathOf(current), found: true, directory: current}, nil
+}
+
+// followLink replaces a link by its text: a relative text goes on from the link's directory
+// (current), an absolute one below the mount point from the root; the directory -1 when the text
+// leaves the tree.
+func (l *Layout) followLink(ctx context.Context, link Entry, current int32, components []string) (int32, []string, error) {
+	text, err := l.linkText(ctx, link)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !strings.HasPrefix(text, "/") {
+		return current, append(splitPath(text), components...), nil
+	}
+	inTree, inside := belowMount(text)
+	if !inside {
+		return -1, nil, nil
+	}
+	return 0, append(inTree, components...), nil
 }
 
 // climb applies a ".." to the directory reached: its parent, or at the root "/", where further
