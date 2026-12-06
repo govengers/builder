@@ -195,8 +195,11 @@ func measure(ctx context.Context, images *os.Root, untouched time.Time) (measure
 	return walk, err
 }
 
-// walkFiles calls visit with every regular file below images, links not followed, checking ctx at
-// every entry; what goes while it walks is passed over.
+// walkFiles calls visit with every regular file of an image's caches below images (a directory
+// named as IsName says), links not followed, checking ctx at every entry; what goes while it walks
+// is passed over. Nothing else below images is the bound's: an agent's sweep moves an image's caches
+// aside there (.removing-...) before it removes them, and counting those would evict live entries
+// in their place.
 func walkFiles(ctx context.Context, images *os.Root, visit func(name string, information fs.FileInfo)) error {
 	return fs.WalkDir(images.FS(), ".", func(name string, directoryEntry fs.DirEntry, err error) error {
 		if err != nil {
@@ -204,6 +207,12 @@ func walkFiles(ctx context.Context, images *os.Root, visit func(name string, inf
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if name != "." && !strings.Contains(name, "/") && (!directoryEntry.IsDir() || !IsName(name)) {
+			if directoryEntry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if !directoryEntry.Type().IsRegular() {
 			return nil
