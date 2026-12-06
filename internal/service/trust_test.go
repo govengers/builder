@@ -184,9 +184,24 @@ func (f *trustFixture) lookup(t *testing.T, commit string) model.Trust {
 	return answer.Trust
 }
 
+// trustOf is a lookup for a condition that Eventually or Never polls on a goroutine of its own,
+// which may outlive the test: it fails nothing and answers snapshot for a lookup that failed.
+func (f *trustFixture) trustOf(commit string) model.Trust {
+	f.projects.mutex.Lock()
+	generation := f.projects.project.OriginGeneration
+	f.projects.mutex.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	answer, err := f.trust.Lookup(ctx, f.project, generation, "t"+commit)
+	if err != nil {
+		return model.TrustSnapshot
+	}
+	return answer.Trust
+}
+
 func (f *trustFixture) awaitTrust(t *testing.T, commit string, want model.Trust) {
 	t.Helper()
-	require.Eventually(t, func() bool { return f.lookup(t, commit) == want }, 10*time.Second, 2*time.Millisecond, "%s %s", commit, want)
+	require.Eventually(t, func() bool { return f.trustOf(commit) == want }, 10*time.Second, 2*time.Millisecond, "%s %s", commit, want)
 }
 
 // withdraw is what the publication does under the project's lock before a move that is not forward.
@@ -477,7 +492,7 @@ func TestAWalkDiscardedByAWithdrawalIsNotRedoneFromTheHeadItWasWithdrawnFrom(t *
 
 	fixture.trust.Ended(fixture.project, service.OriginFetch{}) // the failed fetch's end
 	fixture.awaitTrust(t, "z1", model.TrustClean)
-	require.Never(t, func() bool { return fixture.lookup(t, "y2") == model.TrustClean }, 200*time.Millisecond, 10*time.Millisecond,
+	require.Never(t, func() bool { return fixture.trustOf("y2") == model.TrustClean }, 200*time.Millisecond, 10*time.Millisecond,
 		"neither the requeued walk nor the fetch's end builds main from the head it was withdrawn from")
 }
 
