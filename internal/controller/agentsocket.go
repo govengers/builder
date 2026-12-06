@@ -46,6 +46,7 @@ type AgentSocketController struct {
 	hub      *service.AgentHub
 	keys     *service.KeyService
 	rhythm   AgentRhythm
+	bounds   model.TreeBounds
 	upgrader websocket.Upgrader
 	mutex    sync.Mutex
 	closed   bool
@@ -61,6 +62,8 @@ type AgentSocketControllerOptions struct {
 	AgentHub   *service.AgentHub
 	KeyService *service.KeyService
 	Rhythm     AgentRhythm
+	// WorkspaceBounds are the configured bounds of a workspace, named in every welcome (B82).
+	WorkspaceBounds model.TreeBounds
 }
 
 // AgentRhythm is an agent socket's timing (B82, RT-005): a ping every PingInterval (5 s), the end
@@ -71,10 +74,10 @@ type AgentRhythm struct {
 
 // NewAgentSocketController checks the options.
 func NewAgentSocketController(options *AgentSocketControllerOptions) (*AgentSocketController, error) {
-	if options == nil || options.AgentHub == nil || options.KeyService == nil {
-		return nil, errors.New("controller: AgentSocketControllerOptions needs the AgentHub and the KeyService")
+	if options == nil || options.AgentHub == nil || options.KeyService == nil || options.WorkspaceBounds.MaximumFiles <= 0 || options.WorkspaceBounds.MaximumBytes <= 0 {
+		return nil, errors.New("controller: AgentSocketControllerOptions needs the AgentHub, the KeyService and the WorkspaceBounds")
 	}
-	controller := &AgentSocketController{hub: options.AgentHub, keys: options.KeyService, rhythm: AgentRhythm{
+	controller := &AgentSocketController{hub: options.AgentHub, keys: options.KeyService, bounds: options.WorkspaceBounds, rhythm: AgentRhythm{
 		PingInterval: cmp.Or(options.Rhythm.PingInterval, agentPingInterval),
 		IdleTimeout:  cmp.Or(options.Rhythm.IdleTimeout, agentIdleTimeout),
 		HelloTimeout: cmp.Or(options.Rhythm.HelloTimeout, agentHelloTimeout),
@@ -199,6 +202,7 @@ func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, a
 	frames := []any{protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
 		Assignments: admitted.Assignments, PoolTargets: []json.RawMessage{},
+		WorkspaceBounds: &protocol.WorkspaceBounds{MaximumFiles: c.bounds.MaximumFiles, MaximumBytes: c.bounds.MaximumBytes},
 	}}
 	for _, settled := range admitted.Settled {
 		frames = append(frames, settled)

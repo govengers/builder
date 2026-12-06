@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/socket"
 	"github.com/govengers/builder/internal/controller"
@@ -94,7 +95,8 @@ func TestTheAgentConnectsAndIsReadyWithItsRuntime(t *testing.T) {
 	recorded := newEvents()
 	registry := telemetry.NewRegistry()
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
+		WorkspaceBounds: &checkout.Bounds{},
+		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: recorded.emitter(),
 		Registerer: registry, Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -142,7 +144,8 @@ func TestTheEventStreamWaitsForTheFirstHello(t *testing.T) {
 	t.Cleanup(refusing.Close)
 	runtimeSocket, _, streams := runtimeCounting(t)
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: refusing.URL, Key: "bld_key", DockerSocket: runtimeSocket, Runs: 1, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+		WorkspaceBounds: &checkout.Bounds{},
+		ServerURL:       refusing.URL, Key: "bld_key", DockerSocket: runtimeSocket, Runs: 1, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 		Version: "test", Emitter: newEvents().emitter(), Registerer: telemetry.NewRegistry(), Namespace: "builder",
 		Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{BackoffFirst: 50 * time.Millisecond, BackoffCap: 100 * time.Millisecond},
@@ -161,7 +164,8 @@ func TestAHostRefusesAServerURLWithoutAHost(t *testing.T) {
 	t.Parallel()
 	for _, serverURL := range []string{"http://", "builder.example.com", "ftp://builder.example.com", "https://user:secret@builder.example.com", "/relative"} {
 		_, err := agent.NewHost(&agent.HostOptions{
-			ServerURL: serverURL, Key: "bld_key", DockerSocket: "/var/run/docker.sock", Runs: 1,
+			WorkspaceBounds: &checkout.Bounds{},
+			ServerURL:       serverURL, Key: "bld_key", DockerSocket: "/var/run/docker.sock", Runs: 1,
 			Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, Version: "test", Emitter: newEvents().emitter(),
 			Registerer: telemetry.NewRegistry(), Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		})

@@ -51,3 +51,19 @@ groups:
           severity: warning
         annotations:
           summary: "the Insights rollups have been stuck for {{ $value | humanizeDuration }}"
+      - alert: BuilderOriginStale
+        # A project's protected branches have not been fetched since the retry ladder (1, 5, 15 and
+        # 60 minutes) ran out; only the protected step's staleness bears on trust (design B112, B114).
+        expr: max by (project) (builder_origin_stale_seconds{step="protected"}) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "project {{ $labels.project }}'s mirror of its protected branches has been stale for {{ $value | humanizeDuration }}"
+      - alert: BuilderOriginFetchesFailing
+        # Fetches of the origins fail: the origin, the relay, a limit or the data volume's room
+        # (design B112, B116); the origin.fetch wide events name the project and the cause.
+        expr: sum(increase(builder_origin_fetches_total{step="protected",outcome=~"failed|bounded|no_room"}[1h])) > 5
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} fetches of the origins' protected branches failed in an hour"

@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/hostshare"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/workspace"
 )
 
@@ -681,7 +682,7 @@ func (s *server) requireLockFree(t *testing.T) {
 
 func requirePrepares(t *testing.T, server *server, gitDirectory, commit string) {
 	t.Helper()
-	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), MaximumEntries: 1000})
+	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Bounds: model.TreeBounds{MaximumFiles: 500, MaximumBytes: 1 << 30}})
 	require.NoError(t, err)
 	tree := gitIn(t, server.repository, "rev-parse", commit+"^{tree}")
 	require.NoError(t, workspaces.Prepare(t.Context(), workspace.Preparation{

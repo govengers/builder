@@ -689,25 +689,43 @@ func (s *IntakeService) admit(ctx context.Context, run uuid.UUID, wait bool) (fu
 	}, nil
 }
 
-// Reconcile takes a waiting run's intake (B66, B92) and says whether it decided the run: a run
-// with ref is counted and queued or errored; a run whose push arrived before the server could
-// queue it is taken; a pushed run without its push is left waiting (false). It never waits for
+// IntakeOutcome is what a run's intake decided: the run as the record holds it after the intake,
+// queued or ended, or none when it decided nothing.
+type IntakeOutcome struct {
+	Run *model.Run
+}
+
+// Decided says whether the intake decided the run.
+func (o IntakeOutcome) Decided() bool { return o.Run != nil }
+
+// Queued says whether the intake queued the run.
+func (o IntakeOutcome) Queued() bool { return o.Run != nil && o.Run.State == model.RunStateQueued }
+
+// Ended says whether the intake ended the run (B92): nothing is left to try again (B66).
+func (o IntakeOutcome) Ended() bool { return o.Run != nil && o.Run.State != model.RunStateQueued }
+
+// Reconcile takes a waiting run's intake (B66, B92) and answers what it decided: the run queued,
+// or ended (a count that ran out of time, a tree over the bounds, a commit the repository lacks),
+// or nothing (a pushed run without its push stays waiting). It never waits for
 // another intake of the run: then it answers ErrPushInFlight and that intake decides. It never
 // waits for the leader either: its callers (the establishment's reconciliation, a deadline, the
 // dispatcher's intake of a run) run on a context the leadership admitted and fenced, and the
 // establishment runs before the server leads (B81); a pause ends it.
-func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, error) {
+func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (IntakeOutcome, error) {
 	unlock, err := s.admit(ctx, run.ID, false)
 	if err != nil {
-		return false, err
+		return IntakeOutcome{}, err
 	}
 	defer unlock()
 	if !run.Pushed {
-		_, err = s.takeRef(ctx, run)
-		return err == nil, err
+		decided, err := s.takeRef(ctx, run)
+		if err != nil {
+			return IntakeOutcome{}, err
+		}
+		return IntakeOutcome{Run: decided}, nil
 	}
 	push := s.waitingCount(run)
-	_, err = s.take(ctx, push, 0, false) // it never keeps: its caller's whole window counts
+	decided, err := s.take(ctx, push, 0, false) // it never keeps: its caller's whole window counts
 	if err == nil {
 		// A push that waited for a count is decided now: its size is recorded once, here; a run
 		// whose push a stopped server left has none.
@@ -719,9 +737,12 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (bool, err
 		s.LeftWaiting(run.ID)
 	}
 	if errors.Is(err, model.ErrNotFound) {
-		return false, nil
+		return IntakeOutcome{}, nil
 	}
-	return err == nil, err
+	if err != nil {
+		return IntakeOutcome{}, err
+	}
+	return IntakeOutcome{Run: decided}, nil
 }
 
 // take reads the run's snapshot from the repository, never from the caller (B12), counts its
@@ -906,7 +927,9 @@ func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot mode
 // record holds the end, or its caller is cancelled (a pause of the establishment, a push's
 // client that went), the server stops (Stop) or pauses (B81). Then the run is still waiting,
 // and its deadline or the next reconciliation takes it again; a retry beyond those would hold up
-// the establishment and the server's stop.
+// the establishment and the server's stop. Once the record holds the end the run is decided: a
+// drop of its refs that fails is logged, degraded, never an error of the intake (its callers
+// would take the run for undecided and try it again); the retention removes them (B75).
 func (s *IntakeService) abandon(ctx context.Context, push Push, commit string, cause error) (*model.Run, error) {
 	stoppable, stop := s.abandoning(ctx)
 	defer stop()
@@ -933,7 +956,10 @@ func (s *IntakeService) abandon(ctx context.Context, push Push, commit string, c
 	}
 	dropping, cancel := context.WithTimeout(lasting, recordAttemptTimeout)
 	defer cancel()
-	return refused, errors.Join(err, s.remote.Discard(dropping, push.Project, push.Run))
+	if discardError := s.remote.Discard(dropping, push.Project, push.Run); discardError != nil {
+		we.Err("run.discard_error", discardError).Bool("degraded", true)
+	}
+	return refused, err
 }
 
 // abandonBudget bounds the tries of one abandon (three attempts and their backoff).
