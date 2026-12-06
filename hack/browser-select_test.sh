@@ -44,10 +44,17 @@ expect_failing() {
 }
 # go list -m fails: a vendor mode without a vendor directory
 expect_failing vendor GOFLAGS=-mod=vendor
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
 # go list -deps fails: offline with an empty module cache
-empty_cache="$(mktemp -d)"
-trap 'rm -rf "$empty_cache"' EXIT
-expect_failing offline GOPROXY=off GOFLAGS=-mod=mod GOMODCACHE="$empty_cache"
+mkdir "$scratch/cache"
+expect_failing offline GOPROXY=off GOFLAGS=-mod=mod GOMODCACHE="$scratch/cache"
+# go list -deps succeeds and names no package: a go whose list -m is the real one and that lists nothing else
+mkdir "$scratch/bin"
+# shellcheck disable=SC2016 # $2 and $@ belong to the written script
+printf '#!/bin/sh\nif [ "$2" = -m ]; then exec %q "$@"; fi\n' "$(command -v go)" > "$scratch/bin/go"
+chmod +x "$scratch/bin/go"
+expect_failing empty PATH="$scratch/bin:$PATH"
 
 if [ "$failures" -gt 0 ]; then
     exit 1

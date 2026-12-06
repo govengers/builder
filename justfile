@@ -296,9 +296,11 @@ browser-select *paths:
         case "$1" in go.mod | go.sum) return 0 ;; *_test.go | testdata/* | */testdata/*) return 1 ;; esac
         if [ "$journey_packages_read" = false ]; then
             # a go list that fails selects every journey: no answer is no proof that the journeys are unaffected
+            # defence in depth: whenever this fails, go list -deps fails too
             module=$(go list -m) || every "go list -m failed"
             listed=$(go list -deps -f '{{{{if .Module}}{{{{if eq .Module.Path "'"$module"'"}}{{{{.Dir}}{{{{end}}{{{{end}}' {{browser_binaries}}) || every "go list -deps of the journeys' binaries failed"
             journey_packages=$(sed -e "s#^$PWD/##" -e '/^$/d' <<< "$listed")
+            [ -n "$journey_packages" ] || every "go list -deps named no package of the journeys' binaries"
             journey_packages_read=true
         fi
         while IFS= read -r directory; do
