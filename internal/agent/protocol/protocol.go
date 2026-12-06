@@ -95,6 +95,17 @@ func Decode(data []byte, frame interface{ validate() error }) error {
 	return nil
 }
 
+// DecodeFrame is Decode for a frame the caller holds as any value, such as a test's fake agent
+// that reads the leader's frames: a value that is no frame of the protocol is refused, so whatever
+// it reads is held to the protocol.
+func DecodeFrame(data []byte, frame any) error {
+	checked, ok := frame.(interface{ validate() error })
+	if !ok {
+		return fmt.Errorf("%w: %T is no frame of the protocol", ErrMalformed, frame)
+	}
+	return Decode(data, checked)
+}
+
 // Limits are an agent's sandbox limits.
 type Limits struct {
 	CPUs      float64 `json:"cpus"`
@@ -252,6 +263,11 @@ func (w *Welcome) validate() error {
 		return errors.New("generation 0")
 	case w.WorkspaceBounds != nil && (w.WorkspaceBounds.MaximumFiles <= 0 || w.WorkspaceBounds.MaximumBytes <= 0):
 		return errors.New("workspace bounds that are not positive")
+	}
+	for index := range w.Assignments { // a redelivery is held to every rule of a live assign
+		if err := w.Assignments[index].validate(); err != nil {
+			return fmt.Errorf("welcome: assignment %d: %w", index, err)
+		}
 	}
 	return nil
 }
