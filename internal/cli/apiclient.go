@@ -2,10 +2,14 @@ package cli
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -80,16 +84,16 @@ func requestRetryWait(attempt int) time.Duration {
 	return min(time.Second<<(attempt-1), 5*time.Second)
 }
 
-// RequestRun requests a run under one request id it makes for this call, and sends the request
-// again with the same id when the server answers 502, 503 or 504 (a pause after a commit whose
-// outcome is unknown, B81) or the answer never came: the server answers a repeat with the run the
-// first request created, so a retry never makes a second run (B131). Any other refusal is final.
+// RequestRun requests a run under the request's id, and sends the request again with the same
+// id when the server answers 502, 503 or 504 (a pause after a commit whose outcome is unknown,
+// B81) or the answer never came: the server answers a repeat with the run the first request
+// created, so a retry never makes a second run (B131). Any other refusal is final, and so is a
+// failure no wait can heal (see retryable).
 func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (RequestedRun, error) {
-	requestID, err := uuid.NewV7()
-	if err != nil {
-		return RequestedRun{}, fmt.Errorf("make a request id: %w", err)
+	if request.RequestID == uuid.Nil {
+		return RequestedRun{}, errors.New("the request of a run needs a request id")
 	}
-	body := api.RequestRunRequest{Project: request.Project, Recipe: request.Recipe, RequestID: &requestID}
+	body := api.RequestRunRequest{Project: request.Project, Recipe: request.Recipe, RequestID: &request.RequestID}
 	if request.Ref != "" {
 		body.Ref = &request.Ref
 	}
@@ -104,14 +108,20 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 		if attempt == maximumRequestAttempts || !retryable(ctx, err) {
 			return RequestedRun{}, err
 		}
-		if err := waitFor(ctx, c.retryWait(attempt)); err != nil {
+		wait := c.retryWait(attempt)
+		if request.Retrying != nil {
+			request.Retrying(attempt+1, wait, err)
+		}
+		if err := waitFor(ctx, wait); err != nil {
 			return RequestedRun{}, errors.Join(err, fmt.Errorf("the request of a run: %w", ctx.Err()))
 		}
 	}
 }
 
 // retryable says whether a run's request may be sent again: the server answered that it cannot
-// serve now (502, 503, 504), or no answer came while ctx still lives.
+// serve now (502, 503, 504), or no answer came while ctx still lives and the failure may heal
+// within the request's bound: a refused connection or a timeout (a server that restarts), not a
+// host that does not resolve or a TLS handshake that failed (see unhealable).
 func retryable(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -124,7 +134,29 @@ func retryable(ctx context.Context, err error) bool {
 		}
 		return false
 	}
-	return true // a transport failure: the request may or may not have reached the server
+	return !unhealable(err) // a transport failure: the request may or may not have reached the server
+}
+
+// unhealable says whether a failure without an answer proves a setting wrong rather than a
+// server away: a name that does not resolve, or a TLS handshake that failed (a certificate the
+// CLI does not trust or that names another host, a server that speaks no TLS, an alert). A retry
+// would only hide a mistyped server URL for the request's whole bound.
+func unhealable(err error) bool {
+	var (
+		dnsError           *net.DNSError
+		certificateError   *tls.CertificateVerificationError
+		unknownAuthority   x509.UnknownAuthorityError
+		hostnameError      x509.HostnameError
+		invalidCertificate x509.CertificateInvalidError
+		recordHeaderError  tls.RecordHeaderError
+		alertError         tls.AlertError
+	)
+	// net/http turns a TLS record that is plain HTTP into an error of its own, by its text only.
+	return (errors.As(err, &dnsError) && dnsError.IsNotFound) ||
+		strings.Contains(err.Error(), "server gave HTTP response to HTTPS client") ||
+		errors.As(err, &certificateError) || errors.As(err, &unknownAuthority) ||
+		errors.As(err, &hostnameError) || errors.As(err, &invalidCertificate) ||
+		errors.As(err, &recordHeaderError) || errors.As(err, &alertError)
 }
 
 // waitFor waits wait, or until ctx ends.

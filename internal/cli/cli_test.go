@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/govengers/livewire/client"
 	"github.com/stretchr/testify/require"
 
@@ -42,6 +43,8 @@ func TestRunSnapshotsPushesAndFollowsToGreen(t *testing.T) {
 
 	require.Equal(t, cli.ExitGreen, exit)
 	require.Equal(t, []cli.RunRequest{{Project: "project", Recipe: "check"}}, harness.api.requests)
+	require.NotEqual(t, uuid.Nil, harness.api.requestIDs[0], "a run's request carries its id (B131)")
+	require.Equal(t, []bool{true}, harness.api.retrying, "a retry of the request is reported")
 	require.Equal(t, []push.Target{{ServerURL: "https://builder.example.com", Project: "project", RunID: runID, PushToken: pushToken}}, harness.pushes)
 	require.Equal(t, commit, harness.pushedCommit)
 	require.Equal(t, "compiling\nok\n", harness.stdout.String(), "standard output is the log alone")
@@ -275,6 +278,72 @@ func TestRunTakesAnOldWindowForNoRefusal(t *testing.T) {
 	require.Equal(t, cli.ExitFailure, harness.run("run", "check"))
 	require.Len(t, harness.pushes, 1)
 	require.Contains(t, harness.stderr.String(), "follow it with builder log "+runID)
+}
+
+// A push refused for its token met a token a later attempt of the run's request replaced: the
+// CLI asks for the run once more under the same request id and pushes with the token that
+// answer carries (B131).
+func TestRunAsksAgainWhenItsPushTokenWasReplaced(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.tokens = []string{pushToken, "replaced-token"}
+	harness.pushErrors = []error{fmt.Errorf("%w: git push: exit status 128", push.ErrTokenRefused)}
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitGreen, exit)
+	require.Len(t, harness.api.requests, 2, "asked once more")
+	require.Equal(t, harness.api.requestIDs[0], harness.api.requestIDs[1], "under the same request id")
+	require.Equal(t, harness.api.requests[0], harness.api.requests[1], "for the same run")
+	require.Equal(t, []string{pushToken, "replaced-token"}, pushTokens(harness.pushes), "then pushed with the new token")
+	require.Empty(t, harness.api.cancels)
+}
+
+// The CLI asks again only once, and not when the repeat no longer answers a token: a push
+// refused twice, or a run no longer waiting, goes the way of every failed push.
+func TestRunAsksAgainForItsPushTokenOnlyOnce(t *testing.T) {
+	refused := fmt.Errorf("%w: %w", push.ErrNotSent, push.ErrTokenRefused)
+	testCases := []struct {
+		name       string
+		tokens     []string
+		pushErrors []error
+		wantTokens []string
+	}{
+		{name: "refused again", tokens: []string{pushToken, "replaced-token", "third-token"}, pushErrors: []error{refused, refused}, wantTokens: []string{pushToken, "replaced-token"}},
+		{name: "no longer waiting", tokens: []string{pushToken, ""}, pushErrors: []error{refused}, wantTokens: []string{pushToken}},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			harness := newHarness(t)
+			harness.api.tokens = testCase.tokens
+			harness.pushErrors = testCase.pushErrors
+
+			require.Equal(t, cli.ExitFailure, harness.run("run", "check"))
+			require.Len(t, harness.api.requests, 2)
+			require.Equal(t, testCase.wantTokens, pushTokens(harness.pushes))
+			require.Equal(t, []string{runID}, harness.api.cancels, "no pack was sent: the run is cancelled")
+		})
+	}
+}
+
+func pushTokens(targets []push.Target) []string {
+	tokens := make([]string, 0, len(targets))
+	for _, target := range targets {
+		tokens = append(tokens, target.PushToken)
+	}
+	return tokens
+}
+
+// Each retry of the run's request is said on standard error, also with --json, so a server
+// that is away is no silence.
+func TestRunSaysEachRetryOfItsRequest(t *testing.T) {
+	for _, arguments := range [][]string{{"run", "check"}, {"run", "check", "--json"}} {
+		harness := newHarness(t)
+		harness.api.retryFailure = errors.New("connection refused")
+
+		require.Equal(t, cli.ExitGreen, harness.run(arguments...))
+		require.Contains(t, harness.stderr.String(), "the request of the run failed: connection refused; sending it again in 1s (attempt 2 of 6)")
+		require.NotContains(t, harness.stdout.String(), "sending it again")
+	}
 }
 
 func TestRunWithoutFollowStopsAfterThePush(t *testing.T) {
@@ -724,21 +793,40 @@ type fakeAPI struct {
 	reads            int
 	mutex            sync.Mutex
 	run              cli.Run
-	requests         []cli.RunRequest
-	cancels          []string
-	filters          []cli.RunFilter
-	cancelError      error
+	// requests are the run's requests without their id and hook, which requestIDs and retrying
+	// keep.
+	requests   []cli.RunRequest
+	requestIDs []uuid.UUID
+	retrying   []bool
+	// tokens, when set, are the push tokens of the requests in turn; "" answers a run that no
+	// longer waits for its push.
+	tokens []string
+	// retryFailure, when set, is a failed first attempt the fake reports as retried.
+	retryFailure error
+	cancels      []string
+	filters      []cli.RunFilter
+	cancelError  error
 }
 
 func (f *fakeAPI) RequestRun(ctx context.Context, request cli.RunRequest) (cli.RequestedRun, error) {
 	if f.onRequest != nil {
 		f.onRequest(ctx)
 	}
+	if f.retryFailure != nil {
+		request.Retrying(2, time.Second, f.retryFailure)
+	}
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
+	f.requestIDs = append(f.requestIDs, request.RequestID)
+	f.retrying = append(f.retrying, request.Retrying != nil)
+	request.RequestID, request.Retrying = uuid.Nil, nil
 	f.requests = append(f.requests, request)
+	token := pushToken
+	if len(f.tokens) > 0 {
+		token = f.tokens[min(len(f.requests), len(f.tokens))-1]
+	}
 	requested := cli.Run{ID: runID, Project: request.Project, Recipe: request.Recipe, State: cli.RunStateWaiting}
-	return cli.RequestedRun{Run: requested, RefName: "refs/runs/" + runID, PushToken: pushToken}, nil
+	return cli.RequestedRun{Run: requested, RefName: "refs/runs/" + runID, PushToken: token}, nil
 }
 
 func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {

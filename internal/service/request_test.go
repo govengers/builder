@@ -234,7 +234,7 @@ func TestTheCLIGetsTheRunItsUnknownCommitCreated(t *testing.T) {
 	answered := make(chan cli.RequestedRun, 1)
 	failed := make(chan error, 1)
 	go func() {
-		requested, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "builder", Recipe: "check"})
+		requested, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "builder", Recipe: "check", RequestID: uuid.New()})
 		if err != nil {
 			failed <- err
 			return

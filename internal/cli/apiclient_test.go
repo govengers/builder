@@ -1,12 +1,16 @@
 package cli_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -35,13 +39,11 @@ func TestAPIClientRequestsARun(t *testing.T) {
 		_, _ = io.WriteString(writer, `{"id":"`+runID+`","run":{"id":"`+runID+`","project":"project","recipe":"check","state":"waiting","verdict":null,"commit":null,"tree":null,"exitCode":null,"summary":"","createdAt":"2026-12-01T10:00:00Z"},"refName":"refs/runs/`+runID+`","pushToken":"secret"}`)
 	})
 
-	requested, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check"})
+	request := checkRequest()
+	requested, err := apiClient.RequestRun(t.Context(), request)
 
 	require.NoError(t, err)
-	requestID, ok := received["requestId"].(string)
-	require.True(t, ok, "%v", received)
-	_, err = uuid.Parse(requestID)
-	require.NoError(t, err, "a request id per request (B131)")
+	require.Equal(t, request.RequestID.String(), received["requestId"], "the request's id (B131)")
 	delete(received, "requestId")
 	require.Equal(t, map[string]any{"project": "project", "recipe": "check"}, received, "no ref without --ref")
 	require.Equal(t, "secret", requested.PushToken)
@@ -58,7 +60,7 @@ func TestAPIClientSendsTheRef(t *testing.T) {
 		_, _ = io.WriteString(writer, `{"id":"`+runID+`","run":`+runJSON+`,"refName":"refs/runs/`+runID+`","pushToken":null}`)
 	})
 
-	requested, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check", Ref: commit})
+	requested, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check", Ref: commit, RequestID: uuid.New()})
 
 	require.NoError(t, err)
 	require.Equal(t, commit, received["ref"])
@@ -105,7 +107,7 @@ func TestAPIClientReadsAnAnsweredRunAndAsksForAFreshOne(t *testing.T) {
 	require.Equal(t, sourceRunID, run.SourceRun)
 	require.Equal(t, new(83), run.SavedSeconds)
 
-	_, err = apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check", Ref: commit, Fresh: true})
+	_, err = apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check", Ref: commit, Fresh: true, RequestID: uuid.New()})
 	require.NoError(t, err)
 	require.Equal(t, true, received["fresh"])
 }
@@ -200,8 +202,19 @@ func TestNewAPIClientRefusesBadOptions(t *testing.T) {
 // requestedRunJSON is the answer of a run's request: a run that waits for its push.
 const requestedRunJSON = `{"id":"` + runID + `","run":{"id":"` + runID + `","project":"project","recipe":"check","state":"waiting","verdict":null,"commit":null,"tree":null,"exitCode":null,"summary":"","createdAt":"2026-12-01T10:00:00Z"},"refName":"refs/runs/` + runID + `","pushToken":"secret"}`
 
-// requestServer answers a run's request with answers in turn (a status, or 0 for a connection
-// closed without an answer; the last one repeats) and keeps the request id of every attempt.
+// checkRequest is a run's request of the recipe check under a request id of its own.
+func checkRequest() cli.RunRequest {
+	return cli.RunRequest{Project: "project", Recipe: "check", RequestID: uuid.New()}
+}
+
+// neverAnswered is an answer of requestServer that never comes: the client's own timeout ends
+// the attempt. (A connection closed without an answer is no stable case: Go's transport may send
+// a request with an Idempotency-Key again by itself.)
+const neverAnswered = -1
+
+// requestServer answers a run's request with answers in turn (a status or neverAnswered; the
+// last one repeats) and keeps the request id of every attempt. Each attempt
+// waits for an answer 200 ms at most.
 func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []string) {
 	t.Helper()
 	var mutex sync.Mutex
@@ -214,10 +227,9 @@ func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []strin
 		status := answers[min(len(requestIDs), len(answers))-1]
 		mutex.Unlock()
 		switch status {
-		case 0:
-			connection, _, err := writer.(http.Hijacker).Hijack()
-			require.NoError(t, err)
-			_ = connection.Close() // the request went out; no answer comes
+		case neverAnswered:
+			_, _ = io.Copy(io.Discard, request.Body) // the server sees the client go only after the body
+			<-request.Context().Done()
 		case http.StatusCreated:
 			writer.WriteHeader(status)
 			_, _ = io.WriteString(writer, requestedRunJSON)
@@ -229,7 +241,8 @@ func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []strin
 	}))
 	t.Cleanup(testServer.Close)
 	apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{
-		ServerURL: testServer.URL, APIKey: "key", RetryWait: func(int) time.Duration { return time.Millisecond },
+		ServerURL: testServer.URL, APIKey: "key", RequestTimeout: 200 * time.Millisecond,
+		RetryWait: func(int) time.Duration { return time.Millisecond },
 	})
 	require.NoError(t, err)
 	return apiClient, func() []string {
@@ -244,16 +257,147 @@ func requestServer(t *testing.T, answers ...int) (*cli.APIClient, func() []strin
 // created already (B131).
 func TestARunsRequestIsRetriedWithTheSameRequestID(t *testing.T) {
 	t.Parallel()
-	apiClient, sent := requestServer(t, http.StatusServiceUnavailable, 0, http.StatusBadGateway, http.StatusGatewayTimeout, http.StatusCreated)
+	apiClient, sent := requestServer(t, http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout, neverAnswered, http.StatusCreated)
+	request := checkRequest()
+	var retries []int
+	request.Retrying = func(attempt int, _ time.Duration, failure error) {
+		require.Error(t, failure)
+		retries = append(retries, attempt)
+	}
 
-	requested, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check"})
+	requested, err := apiClient.RequestRun(t.Context(), request)
 
 	require.NoError(t, err)
 	require.Equal(t, runID, requested.Run.ID)
 	require.Len(t, sent(), 5)
 	for _, requestID := range sent() {
-		require.Equal(t, sent()[0], requestID, "one request id for every attempt")
+		require.Equal(t, request.RequestID.String(), requestID, "one request id for every attempt")
 	}
+	require.Equal(t, []int{2, 3, 4, 5}, retries, "each retry is told")
+}
+
+// An attempt the server never answers is sent again once the client gave up on it: the request
+// may have reached the server, and its repeat answers the run it made (B131).
+func TestARunsRequestIsRetriedWhenNoAnswerCame(t *testing.T) {
+	t.Parallel()
+	apiClient, sent := requestServer(t, neverAnswered, http.StatusCreated)
+
+	requested, err := apiClient.RequestRun(t.Context(), checkRequest())
+
+	require.NoError(t, err)
+	require.Equal(t, runID, requested.Run.ID)
+	require.Len(t, sent(), 2)
+}
+
+// A request whose context ends is not sent again: not when it ends during an attempt, and not
+// when it ends during the wait before the next one.
+func TestARunsRequestStopsWhenItsContextEnds(t *testing.T) {
+	t.Parallel()
+	t.Run("during an attempt", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithCancel(t.Context())
+		testServer := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+			_, _ = io.Copy(io.Discard, request.Body) // the server sees the client go only after the body
+			cancel()
+			<-request.Context().Done()
+		}))
+		t.Cleanup(testServer.Close)
+		apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{ServerURL: testServer.URL, APIKey: "key"})
+		require.NoError(t, err)
+		request := checkRequest()
+		request.Retrying = func(int, time.Duration, error) { t.Error("no retry after the context ended") }
+
+		_, err = apiClient.RequestRun(ctx, request)
+
+		require.ErrorIs(t, err, context.Canceled)
+	})
+	t.Run("between attempts", func(t *testing.T) {
+		t.Parallel()
+		apiClient, sent := requestServer(t, http.StatusServiceUnavailable, http.StatusCreated)
+		ctx, cancel := context.WithCancel(t.Context())
+		request := checkRequest()
+		request.Retrying = func(int, time.Duration, error) { cancel() }
+
+		_, err := apiClient.RequestRun(ctx, request)
+
+		require.ErrorIs(t, err, context.Canceled)
+		require.Len(t, sent(), 1, "the wait ended with the context; nothing more was sent")
+	})
+}
+
+// What no wait can heal fails at once: a host that does not resolve, a certificate the CLI does
+// not trust, a server that speaks no TLS. A refused connection may be a server that restarts and
+// is tried again.
+func TestARunsRequestFailsAtOnceOnWhatCannotHeal(t *testing.T) {
+	t.Parallel()
+	tlsServer := httptest.NewTLSServer(http.NotFoundHandler())
+	t.Cleanup(tlsServer.Close)
+	plainServer := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(plainServer.Close)
+	closed := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closed.URL
+	closed.Close()
+	testCases := []struct {
+		name        string
+		serverURL   string
+		wantRetries int
+	}{
+		{name: "a host that does not resolve", serverURL: unresolvable, wantRetries: 0},
+		{name: "a certificate nobody vouches for", serverURL: tlsServer.URL, wantRetries: 0},
+		{name: "a server without TLS", serverURL: strings.Replace(plainServer.URL, "http://", "https://", 1), wantRetries: 0},
+		{name: "a refused connection", serverURL: closedURL, wantRetries: 2},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			if testCase.serverURL == unresolvable {
+				requireANameThatDoesNotResolve(t)
+			}
+			apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{
+				ServerURL: testCase.serverURL, APIKey: "key", RetryWait: func(int) time.Duration { return time.Millisecond },
+			})
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			request := checkRequest()
+			retries := 0
+			request.Retrying = func(int, time.Duration, error) {
+				retries++
+				if retries == testCase.wantRetries {
+					cancel() // enough to know it is retried
+				}
+			}
+
+			_, err = apiClient.RequestRun(ctx, request)
+
+			require.Error(t, err)
+			require.Equal(t, testCase.wantRetries, retries)
+		})
+	}
+}
+
+// unresolvable names a host under the reserved top-level domain invalid (RFC 6761).
+const unresolvable = "http://builder.invalid"
+
+// requireANameThatDoesNotResolve skips where the resolver cannot say "no such host", as in a
+// sandbox without a resolver: there the failure proves nothing about the name.
+func requireANameThatDoesNotResolve(t *testing.T) {
+	t.Helper()
+	_, err := net.DefaultResolver.LookupHost(t.Context(), "builder.invalid")
+	var dnsError *net.DNSError
+	if !errors.As(err, &dnsError) || !dnsError.IsNotFound {
+		t.Skipf("the resolver does not answer \"no such host\" here: %v", err)
+	}
+}
+
+func TestARunsRequestNeedsARequestID(t *testing.T) {
+	t.Parallel()
+	apiClient, sent := requestServer(t, http.StatusCreated)
+
+	_, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check"})
+
+	require.ErrorContains(t, err, "request id")
+	require.Empty(t, sent())
 }
 
 // The retries are bounded, and any other refusal is final: a request the server refused for what
@@ -261,14 +405,14 @@ func TestARunsRequestIsRetriedWithTheSameRequestID(t *testing.T) {
 func TestARunsRequestGivesUpAfterItsAttemptsAndOnAFinalRefusal(t *testing.T) {
 	t.Parallel()
 	apiClient, sent := requestServer(t, http.StatusServiceUnavailable)
-	_, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check"})
+	_, err := apiClient.RequestRun(t.Context(), checkRequest())
 	var refusal *client.Error
 	require.ErrorAs(t, err, &refusal)
 	require.Equal(t, http.StatusServiceUnavailable, refusal.Status)
 	require.Len(t, sent(), 6, "six attempts, then the 503 stands")
 
 	apiClient, sent = requestServer(t, http.StatusInternalServerError)
-	_, err = apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check"})
+	_, err = apiClient.RequestRun(t.Context(), checkRequest())
 	require.Error(t, err)
 	require.Len(t, sent(), 1, "a server error is final")
 }
