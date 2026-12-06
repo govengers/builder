@@ -639,6 +639,33 @@ func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict mo
 	})
 }
 
+// FinishAssignmentOnAgent writes a build's or unit's end as its agent reported it (B83, B123):
+// guarded by its agent, fence and state; decided, when set, runs in the same transaction. Its run
+// does not move.
+func (s *RunService) FinishAssignmentOnAgent(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error) {
+	return s.runs.MoveAssignment(ctx, id, "finishAssignment", func(current model.Assignment) (model.Assignment, error) {
+		return current.FinishedOn(verdict)
+	}, decided)
+}
+
+// GiveUpAssignmentOnAgent ends a build's or unit's assignment errored as end says (B85, B86),
+// guarded like its verdict; decided runs in the same transaction. Its run does not move.
+func (s *RunService) GiveUpAssignmentOnAgent(ctx context.Context, id uuid.UUID, end model.GiveUp, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error) {
+	return s.runs.MoveAssignment(ctx, id, "giveUpAssignment", func(current model.Assignment) (model.Assignment, error) {
+		return current.GivenUpOn(end)
+	}, decided)
+}
+
+// HeldAssignments answers the builds' and units' assignments agents hold (B83, B85).
+func (s *RunService) HeldAssignments(ctx context.Context) ([]model.Assignment, error) {
+	return s.runs.HeldAssignments(ctx)
+}
+
+// HeldAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
+func (s *RunService) HeldAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
+	return s.runs.HeldAssignmentsOfAgent(ctx, agent)
+}
+
 // RecordSandbox records the sandbox of agent's assignment of fence as its released names it, once
 // (B90).
 func (s *RunService) RecordSandbox(ctx context.Context, assignment, agent uuid.UUID, fence int64, sandbox string) (bool, error) {

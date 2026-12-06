@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 
@@ -20,8 +21,9 @@ type pendingVerdict struct {
 	key        uuid.UUID
 	generation int64
 	finished   protocol.Finished
-	reported   time.Time // the leader's receipt of the first report (B99)
-	reports    int       // raised with every report, so an attempt knows it wrote the newest
+	results    json.RawMessage // its unitResults' payload, nil for none (B123)
+	reported   time.Time       // the leader's receipt of the first report (B99)
+	reports    int             // raised with every report, so an attempt knows it wrote the newest
 	wake       chan struct{}
 	stop       chan struct{}
 }
@@ -36,7 +38,7 @@ type verdictKey struct {
 // the same connection only wakes its attempts, with the newer report; one of a newer connection of
 // the agent supersedes it; one of an older connection is dropped (the newer one reports again).
 // Another agent's report is a registration of its own, which the record refuses (B83).
-func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protocol.Finished) {
+func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protocol.Finished, results json.RawMessage) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if d.ctx == nil {
@@ -51,7 +53,7 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 		case generation < current.generation:
 			return
 		case generation == current.generation:
-			current.finished = finished
+			current.finished, current.results = finished, results
 			current.reports++
 			signal(current.wake)
 			return
@@ -59,7 +61,7 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 		d.dropVerdict(registered)
 	}
 	verdict := &pendingVerdict{
-		key: key, generation: generation, finished: finished, reported: time.Now(), wake: make(chan struct{}, 1), stop: make(chan struct{}),
+		key: key, generation: generation, finished: finished, results: results, reported: time.Now(), wake: make(chan struct{}, 1), stop: make(chan struct{}),
 	}
 	d.verdicts[registered] = verdict
 	go d.finish(d.ctx, registered, verdict)

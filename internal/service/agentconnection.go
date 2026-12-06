@@ -277,10 +277,11 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 		if err := protocol.Decode(frame, &finished); err != nil {
 			return err
 		}
-		if err := d.resultsMatch(key, generation, finished); err != nil {
+		results, err := d.resultsMatch(key, generation, finished)
+		if err != nil {
 			return err
 		}
-		d.report(key, generation, finished)
+		d.report(key, generation, finished, results)
 	case protocol.TypeReleased:
 		var released protocol.Released
 		if err := protocol.Decode(frame, &released); err != nil {

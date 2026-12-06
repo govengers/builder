@@ -151,15 +151,29 @@ func (r *RunRepository) AssignmentByID(ctx context.Context, id uuid.UUID) (*mode
 	return toAssignment(row), nil
 }
 
-// HeldAssignments answers the assignments agents hold, of every kind, oldest first (B83, B85).
+// HeldAssignments answers the builds' and units' assignments agents hold, oldest first (B83, B85);
+// an M3 run's one is its run's (Run.Assignment).
 func (r *RunRepository) HeldAssignments(ctx context.Context) ([]model.Assignment, error) {
 	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldAssignments(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list the held assignments: %w", mapError(err))
 	}
+	return toAssignments(rows), nil
+}
+
+// HeldAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
+func (r *RunRepository) HeldAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldUnitAssignmentsOfAgent(ctx, agent)
+	if err != nil {
+		return nil, fmt.Errorf("list the held assignments of agent %s: %w", agent, mapError(err))
+	}
+	return toAssignments(rows), nil
+}
+
+func toAssignments(rows []sqlc.Assignment) []model.Assignment {
 	held := make([]model.Assignment, 0, len(rows))
 	for _, row := range rows {
 		held = append(held, *toAssignment(row))
 	}
-	return held, nil
+	return held
 }

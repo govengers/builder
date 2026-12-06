@@ -46,7 +46,15 @@ WHERE id = @id AND agent_id = @agent_id AND fence = @fence AND sandbox_id IS NUL
 SELECT * FROM assignments WHERE id = @id;
 
 -- name: ListHeldAssignments :many
--- The assignments agents hold, of every kind (B83, B85): what a leading period learns from the
+-- The builds' and units' assignments agents hold (B83, B85): what a leading period learns from the
 -- record at its start, beside the M3 runs. Through assignments_agent_assigned's predicate; bounded
 -- by the agents' slots.
-SELECT * FROM assignments WHERE state = 'assigned' ORDER BY assigned_at, id LIMIT 10000;
+SELECT * FROM assignments WHERE state = 'assigned' AND kind <> 'command' ORDER BY assigned_at, id LIMIT 10000;
+
+-- name: ListHeldUnitAssignmentsOfAgent :many
+-- The builds' and units' assignments an agent holds (B83, B86): what its hello is reconciled with
+-- beside its running M3 runs. Through assignments_agent_assigned.
+SELECT * FROM assignments
+WHERE agent_id = @agent_id AND state = 'assigned' AND kind <> 'command'
+ORDER BY assigned_at, id
+LIMIT 1000;

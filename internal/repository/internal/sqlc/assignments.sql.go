@@ -112,14 +112,65 @@ func (q *Queries) ListAssignmentsByIDs(ctx context.Context, ids []uuid.UUID) ([]
 }
 
 const listHeldAssignments = `-- name: ListHeldAssignments :many
-SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments WHERE state = 'assigned' ORDER BY assigned_at, id LIMIT 10000
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments WHERE state = 'assigned' AND kind <> 'command' ORDER BY assigned_at, id LIMIT 10000
 `
 
-// The assignments agents hold, of every kind (B83, B85): what a leading period learns from the
+// The builds' and units' assignments agents hold (B83, B85): what a leading period learns from the
 // record at its start, beside the M3 runs. Through assignments_agent_assigned's predicate; bounded
 // by the agents' slots.
 func (q *Queries) ListHeldAssignments(ctx context.Context) ([]Assignment, error) {
 	rows, err := q.db.Query(ctx, listHeldAssignments)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Assignment{}
+	for rows.Next() {
+		var i Assignment
+		if err := rows.Scan(
+			&i.ID,
+			&i.RunID,
+			&i.Kind,
+			&i.Unit,
+			&i.Attempt,
+			&i.AgentID,
+			&i.AgentSession,
+			&i.Fence,
+			&i.State,
+			&i.AssignedAt,
+			&i.EndedAt,
+			&i.Verdict,
+			&i.ExitCode,
+			&i.Summary,
+			&i.ImageDigest,
+			&i.LogBytes,
+			&i.DeliveredAt,
+			&i.ReportedAt,
+			&i.AgentStages,
+			&i.SandboxKind,
+			&i.SandboxID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHeldUnitAssignmentsOfAgent = `-- name: ListHeldUnitAssignmentsOfAgent :many
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments
+WHERE agent_id = $1 AND state = 'assigned' AND kind <> 'command'
+ORDER BY assigned_at, id
+LIMIT 1000
+`
+
+// The builds' and units' assignments an agent holds (B83, B86): what its hello is reconciled with
+// beside its running M3 runs. Through assignments_agent_assigned.
+func (q *Queries) ListHeldUnitAssignmentsOfAgent(ctx context.Context, agentID uuid.UUID) ([]Assignment, error) {
+	rows, err := q.db.Query(ctx, listHeldUnitAssignmentsOfAgent, agentID)
 	if err != nil {
 		return nil, err
 	}

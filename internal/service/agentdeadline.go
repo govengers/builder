@@ -366,7 +366,7 @@ func (d *AgentDispatch) act(key uuid.UUID, generation int64, actions helloAction
 	ctx := d.ctx
 	d.mutex.Unlock()
 	for _, finished := range actions.verdicts {
-		d.report(key, generation, finished)
+		d.report(key, generation, finished, nil) // a held outcome with results waits for its finished
 	}
 	if ctx == nil {
 		return

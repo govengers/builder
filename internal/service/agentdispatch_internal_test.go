@@ -24,7 +24,7 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 	key, run := uuid.New(), uuid.New()
 	dispatch := &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{run: key},
-		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]protocol.ResultsReference{}, settling: map[uuid.UUID]assignment{}, endedMeanwhile: map[uuid.UUID]bool{},
+		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]assignment{}, endedMeanwhile: map[uuid.UUID]bool{},
 	}
 	agent := &dispatchedAgent{key: key, pending: 1}
 	drained := dispatch.drained
@@ -79,7 +79,7 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 	return &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]assignment{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
-		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]protocol.ResultsReference{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
+		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]assignment{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
 		tracks:    map[uuid.UUID]*runTrack{},
 		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
@@ -129,7 +129,7 @@ func TestAnOlderConnectionsReportLeavesThePendingVerdict(t *testing.T) {
 	pending := &pendingVerdict{key: agent.key, generation: 2, wake: make(chan struct{}, 1), stop: make(chan struct{})}
 	dispatch.verdicts[verdictKey{run: run, agent: agent.key}] = pending
 
-	dispatch.report(agent.key, 1, protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: 1})
+	dispatch.report(agent.key, 1, protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: 1}, nil)
 
 	require.Same(t, pending, dispatch.verdicts[verdictKey{run: run, agent: agent.key}])
 	select {
@@ -363,8 +363,11 @@ func TestAFinishedTakesItsPendingResults(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, dispatch.resultsArrived(agent.key, 1, results))
 	finished := protocol.Finished{Type: protocol.TypeFinished, Assignment: assignment, Fence: 1, UnitResults: &reference}
-	require.NoError(t, dispatch.resultsMatch(agent.key, 1, finished))
+	payload, err := dispatch.resultsMatch(agent.key, 1, finished)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"units":1}`, string(payload), "the payload for the assignment's decision")
 	require.Empty(t, dispatch.pendingResults)
 	finished.UnitResults = nil
-	require.NoError(t, dispatch.resultsMatch(agent.key, 1, finished), "nothing pending is left to break the protocol")
+	_, err = dispatch.resultsMatch(agent.key, 1, finished)
+	require.NoError(t, err, "nothing pending is left to break the protocol")
 }
