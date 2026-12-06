@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -45,10 +46,14 @@ type AgentSocketController struct {
 	hub      *service.AgentHub
 	keys     *service.KeyService
 	rhythm   AgentRhythm
+	bounds   model.TreeBounds
 	upgrader websocket.Upgrader
 	mutex    sync.Mutex
 	closed   bool
 	sockets  sync.WaitGroup
+	// keyRead, when a test set it, hears that a dial's key was read and found active, before its
+	// hello is read: the moment a revocation races the hub's Connect (B82).
+	keyRead atomic.Pointer[func()]
 }
 
 // AgentSocketControllerOptions configures the controller; AgentHub and KeyService are required,
@@ -57,6 +62,8 @@ type AgentSocketControllerOptions struct {
 	AgentHub   *service.AgentHub
 	KeyService *service.KeyService
 	Rhythm     AgentRhythm
+	// WorkspaceBounds are the configured bounds of a workspace, named in every welcome (B82).
+	WorkspaceBounds model.TreeBounds
 }
 
 // AgentRhythm is an agent socket's timing (B82, RT-005): a ping every PingInterval (5 s), the end
@@ -67,10 +74,10 @@ type AgentRhythm struct {
 
 // NewAgentSocketController checks the options.
 func NewAgentSocketController(options *AgentSocketControllerOptions) (*AgentSocketController, error) {
-	if options == nil || options.AgentHub == nil || options.KeyService == nil {
-		return nil, errors.New("controller: AgentSocketControllerOptions needs the AgentHub and the KeyService")
+	if options == nil || options.AgentHub == nil || options.KeyService == nil || options.WorkspaceBounds.MaximumFiles <= 0 || options.WorkspaceBounds.MaximumBytes <= 0 {
+		return nil, errors.New("controller: AgentSocketControllerOptions needs the AgentHub, the KeyService and the WorkspaceBounds")
 	}
-	controller := &AgentSocketController{hub: options.AgentHub, keys: options.KeyService, rhythm: AgentRhythm{
+	controller := &AgentSocketController{hub: options.AgentHub, keys: options.KeyService, bounds: options.WorkspaceBounds, rhythm: AgentRhythm{
 		PingInterval: cmp.Or(options.Rhythm.PingInterval, agentPingInterval),
 		IdleTimeout:  cmp.Or(options.Rhythm.IdleTimeout, agentIdleTimeout),
 		HelloTimeout: cmp.Or(options.Rhythm.HelloTimeout, agentHelloTimeout),
@@ -155,6 +162,9 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		socket.Close(websocket.CloseTryAgainLater, "the key could not be read")
 		return uuid.Nil, 0, service.ConnectionFailed
 	}
+	if heard := c.keyRead.Load(); heard != nil {
+		(*heard)()
+	}
 	if socket.connection.Subprotocol() != protocol.Subprotocol {
 		socket.Close(protocol.CloseVersion, "the server speaks "+protocol.Subprotocol)
 		return uuid.Nil, 0, service.ConnectionVersion
@@ -192,6 +202,7 @@ func (c *AgentSocketController) welcome(socket *agentSocket, generation int64, a
 	frames := []any{protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
 		Assignments: admitted.Assignments, PoolTargets: []json.RawMessage{},
+		WorkspaceBounds: &protocol.WorkspaceBounds{MaximumFiles: c.bounds.MaximumFiles, MaximumBytes: c.bounds.MaximumBytes},
 	}}
 	for _, settled := range admitted.Settled {
 		frames = append(frames, settled)

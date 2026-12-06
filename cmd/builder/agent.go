@@ -9,21 +9,28 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/govengers/config/v2"
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/agent/relay"
+	"github.com/govengers/builder/internal/agent/socket"
 	"github.com/govengers/builder/internal/probe"
 	"github.com/govengers/builder/internal/runlog"
+	"github.com/govengers/builder/internal/workspace"
 )
 
 // agentUsage is the agent's command line: no argument runs the agent, `probe` checks a running one.
@@ -114,16 +121,29 @@ func serveAgent() error {
 	registry := telemetry.NewRegistry()
 	agentDirectory := filepath.Join(values.dataDirectory, "agent")
 	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory}) // <data>/agent/runs/<run>/log (B89)
+	logged := &runLogs{logs: logs}
 	if err != nil {
 		return err
 	}
 	limits := protocol.Limits{
 		CPUs: float64(values.sandboxCPUs), Memory: int64(values.sandboxMemoryMebibytes) * mebibyte, Processes: values.sandboxProcesses,
 	}
+	home := filepath.Join(agentDirectory, "home") // every git process's, empty (B111)
+	objects, err := objectStore(home, values.dataDirectory, registry)
+	if err != nil {
+		return err
+	}
+	bounds := &checkout.Bounds{} // each welcome's (B82), read by every checkout
+	workspaces, err := checkout.New(&checkout.Options{Store: objects, Home: home, Bounds: bounds})
+	if err != nil {
+		return err
+	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
-		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder",
-		Executions: executionsOf(values, limits, logs, noWorkspaceCheckoutYet, emitter), Store: agent.NewFileStore(agentDirectory, emitter),
+		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
+		Executions: executionsOf(values, limits, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
+		Store:      agent.NewFileStore(agentDirectory, emitter),
+		Relay:      relayOf(logged, registry, emitter),
 	})
 	if err != nil {
 		return err
@@ -144,39 +164,89 @@ func serveAgent() error {
 }
 
 // executionsOf builds the agent's executions once it holds its directory and knows its instance:
-// its runner installed (B87), W8f's executor on the runtime's client with the host's cgroups
-// (B88) and checkout's workspaces, each sandbox under limits.
+// its file system refused when it takes two names for one (the workspace writer's package
+// comment), its runner installed (B87), W8f's executor on the runtime's client with the host's
+// cgroups (B88) and W9a's workspaces, each sandbox under limits, each run's objects fetched first,
+// their pins removed in the background (B92).
 func executionsOf(
-	values *agentSettings, limits protocol.Limits, logs *runlog.Logs, checkout execute.Checkout, emitter wideevent.Emitter,
+	values *agentSettings, limits protocol.Limits, logged *runLogs, workspaces execute.Checkout, observed observers,
 ) func(context.Context, agent.Identity, *engine.Engine) (agent.Executions, error) {
+	unpins := agent.NewUnpinner(observed.objects, observed.emitter)
+	checkout := agent.UnpinningCheckout(unpins, workspaces) // the checkout's unpin, in the background (B92)
 	return func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
-		runner, err := agent.InstallRunner(filepath.Join(values.dataDirectory, "agent"), version)
+		agentDirectory := filepath.Join(values.dataDirectory, "agent")
+		if err := workspace.RequireExactNames(agentDirectory); err != nil {
+			return nil, err
+		}
+		runner, err := agent.InstallRunner(agentDirectory, version)
 		if err != nil {
 			return nil, err
 		}
 		executor, err := execute.New(execute.Options{
 			DataDirectory: values.dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: runtime,
-			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logs, Checkout: checkout, Shutdown: shutdown, Emitter: emitter,
+			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logged.logs, Logged: logged, Checkout: checkout, Shutdown: shutdown, Emitter: observed.emitter,
+			Registerer: observed.registerer, Namespace: "builder",
 		})
 		if err != nil {
 			return nil, err
 		}
-		return agent.ExecutionsOf(executor, runtime, limits, values.agentImage), nil
+		return agent.ExecutionsOf(agent.ExecutionsOptions{
+			Executor: executor, Runtime: runtime, Objects: observed.objects, Unpins: unpins, Limits: limits, ProbeImage: values.agentImage,
+		}), nil
 	}
 }
 
-// summaryNoWorkspaceCheckoutYet is the verdict of every run on an agent until W9a's workspace
-// checkout (A3) replaces noWorkspaceCheckoutYet.
-const summaryNoWorkspaceCheckoutYet = "the sandbox could not be prepared: no workspace checkout yet (W9a A3)"
+// objectStore is the agent's store of the runs' objects (B80, B92), its git processes in home, an
+// empty home of their own below the agent's directory.
+func objectStore(home, dataDirectory string, registry prometheus.Registerer) (*hostshare.Store, error) {
+	if err := os.MkdirAll(home, 0o750); err != nil {
+		return nil, fmt.Errorf("create the git processes' home: %w", err)
+	}
+	return hostshare.New(&hostshare.Options{DataDirectory: dataDirectory, Home: home, Registerer: registry, Namespace: "builder"})
+}
 
-// errNoWorkspaceCheckoutYet is noWorkspaceCheckoutYet's cause.
-var errNoWorkspaceCheckoutYet = errors.New("the agent has no workspace checkout before W9a A3")
+// observers are where the agent's parts say what they do, its wide events and its metrics, and
+// the agent's object store its executions fetch into (B92).
+type observers struct {
+	emitter    wideevent.Emitter
+	registerer prometheus.Registerer
+	objects    hostshare.Objects
+}
 
-// noWorkspaceCheckoutYet is the agent's checkout until W9a A3 brings the workspace writer: it
-// writes nothing and refuses, so every run on an agent ends errored with
-// summaryNoWorkspaceCheckoutYet. A3 removes it.
-func noWorkspaceCheckoutYet(context.Context, execute.Assignment, string) error {
-	return &execute.SummaryError{Summary: summaryNoWorkspaceCheckoutYet, Err: errNoWorkspaceCheckoutYet}
+// runLogs are the runs' logs the executor writes and the relay copies (B89): one runlog.Logs, since a
+// copy wakes only through the Logs its writer writes through, and the executor's word of each pair's
+// log, handed to the relay once the host built it on its socket, before any execution starts.
+type runLogs struct {
+	logs  *runlog.Logs
+	relay atomic.Pointer[relay.Relay]
+}
+
+func (r *runLogs) Opened(run uuid.UUID, fence int64) {
+	if built := r.relay.Load(); built != nil {
+		built.Opened(run, fence)
+	}
+}
+
+func (r *runLogs) Ended(run uuid.UUID, fence int64, size int64) {
+	if built := r.relay.Load(); built != nil {
+		built.Ended(run, fence, size)
+	}
+}
+
+// relayOf builds the log relay (B89) on the agent's socket, over the executor's logs: a follower
+// wakes only through the Logs its writer writes through. A relay that cannot be built (its metric
+// refused) leaves the agent without one, said on a wide event: the leader then waits out B89's
+// bound for every log.
+func relayOf(logged *runLogs, registerer prometheus.Registerer, emitter wideevent.Emitter) func(sender *socket.Socket) agent.Relay {
+	return func(sender *socket.Socket) agent.Relay {
+		built, err := relay.New(relay.Options{Logs: logged.logs, Sender: sender, Emitter: emitter, Registerer: registerer, Namespace: "builder"})
+		if err != nil {
+			wideevent.Begin(emitter, "agent.relay").Failure(err).Emit()
+			return nil
+		}
+		logged.relay.Store(built)
+		return built
+	}
 }
 
 // probeAgent asks the agent in the same container for /api/ready and answers the exit code: 0 when it

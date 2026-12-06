@@ -27,3 +27,8 @@ func FactMilliseconds(run model.Run) (map[string]*int64, int64) {
 		"assign": fact.AssignMilliseconds, "deliver": fact.DeliverMilliseconds, "report": fact.ReportMilliseconds,
 	}, fact.VerdictMilliseconds
 }
+
+// SetMirroredPage sets how many projects one read of the mirrored ones answers.
+func (r *ProjectRepository) SetMirroredPage(size int32) {
+	r.mirroredPage = size
+}

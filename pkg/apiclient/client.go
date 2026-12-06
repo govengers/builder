@@ -461,6 +461,43 @@ func BatchUpdateProject(parameters UpdateProjectParameters, body api.UpdateProje
 	return call, nil
 }
 
+// FetchOriginParameters are the parameters of FetchOrigin.
+type FetchOriginParameters struct {
+	// Name: path parameter; required.
+	Name string
+}
+
+func (parameters FetchOriginParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.SetPath("name", parameters.Name)
+	return wire, nil
+}
+
+// FetchOrigin calls POST /api/v1/projects/{name}/fetch-origin, answering 202, under the Idempotency-Key of
+// options (D16; a fresh one for nil).
+func (c *Client) FetchOrigin(ctx context.Context, parameters FetchOriginParameters, options *client.CallOptions) (*api.ProjectItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.ProjectItem
+	if err := c.runtime.Call(ctx, &client.Call{Method: "POST", Path: "/projects/{name}/fetch-origin", Parameters: wire, IdempotencyKey: idempotencyKey(options)}, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// BatchFetchOrigin is a FetchOrigin call as one call of a batch (D47, Client.Batch).
+func BatchFetchOrigin(parameters FetchOriginParameters) (livewire.BatchCall, error) {
+	call := livewire.BatchCall{Target: "fetchOrigin"}
+	wire, err := parameters.wire()
+	if err != nil {
+		return call, err
+	}
+	call.Parameters = wire
+	return call, nil
+}
+
 // RequestRun calls POST /api/v1/runs, answering 201, under the Idempotency-Key of
 // options (D16; a fresh one for nil).
 func (c *Client) RequestRun(ctx context.Context, body api.RequestRunRequest, options *client.CallOptions) (*api.RequestedRunItem, error) {

@@ -16,6 +16,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/workspace"
 )
 
@@ -204,12 +205,14 @@ func TestAWorkspaceThatDiffersFromItsIndexIsAMismatch(t *testing.T) {
 	require.ErrorIs(t, err, workspace.ErrMismatch)
 }
 
-// testMaximumEntries is the tests' bound of a workspace's entries: twice B71's default files.
-const testMaximumEntries = 400_000
+// testBounds are the tests' bounds of a workspace: B71's default files, bytes no test reaches.
+func testBounds() model.TreeBounds {
+	return model.TreeBounds{MaximumFiles: 200_000, MaximumBytes: 1 << 40}
+}
 
 func newWorkspaces(t *testing.T) *workspace.Workspaces {
 	t.Helper()
-	created, err := workspace.New(&workspace.Options{Home: t.TempDir(), MaximumEntries: testMaximumEntries})
+	created, err := workspace.New(&workspace.Options{Home: t.TempDir(), Bounds: testBounds()})
 	require.NoError(t, err)
 	return created
 }

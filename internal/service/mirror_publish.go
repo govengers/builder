@@ -25,6 +25,7 @@ type publishingRepositories interface {
 	PackCount(project uuid.UUID) (int, error)
 	FirstParentForward(ctx context.Context, directory, old, new string, limits model.FetchLimits) (bool, error)
 	ResetMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) error
+	MarkMirror(ctx context.Context, project uuid.UUID, urlGeneration int64) (bool, error)
 }
 
 // TrustWithdrawal is told which protected branches lose their trust before the refs move, the
@@ -115,6 +116,18 @@ func (p *MirrorPublisher) ResetMirror(ctx context.Context, project uuid.UUID, ur
 	return p.repositories.ResetMirror(ctx, project, urlGeneration)
 }
 
+// Mark makes sure the mirror is marked with the project's URL generation before a fetch (B111),
+// under the project's lock: a mark that empties the mirror is a transaction of its refs, which
+// runs under the lock as every one does (git.Repositories.MarkMirror).
+func (p *MirrorPublisher) Mark(ctx context.Context, project uuid.UUID, urlGeneration int64) (bool, error) {
+	unlock, err := p.locks.Lock(ctx, project)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	return p.repositories.MarkMirror(ctx, project, urlGeneration)
+}
+
 // PublishDeletions publishes, before the step's fetch, the deletion of every mirror branch of the
 // step that its listing lacks (B111): a protected branch gone from the origin leaves the mirror
 // whatever the rest of the step does. It takes the checks of every publication.
@@ -151,7 +164,18 @@ func (p *MirrorPublisher) Publish(ctx context.Context, publication MirrorPublica
 	}
 	published := &MirrorPublished{}
 	if plan.empty() && (publication.Fetched == nil || publication.Fetched.Pack == "") {
-		return published, nil // unchanged: no hold, no lock, no wait for a window
+		// Unchanged: no hold and no wait for a window. Its locking read still settles an unknown
+		// note, under the lock for a moment, so a quiet origin's polls do not each read with a lock.
+		if fence.Settled {
+			unlock, err := p.locks.Lock(ctx, publication.Project)
+			if err != nil {
+				return published, err
+			}
+			err = p.locks.CheckGeneration(publication.Project, fence, publication.OriginGeneration)
+			unlock()
+			return published, err
+		}
+		return published, nil
 	}
 	if err := p.publish(ctx, publication, plan, fence, published); err != nil {
 		return published, err
@@ -176,7 +200,10 @@ func (p *MirrorPublisher) publish(ctx context.Context, publication MirrorPublica
 			return err
 		}
 	}
-	unlock := p.locks.Lock(publication.Project)
+	unlock, err := p.locks.Lock(ctx, publication.Project)
+	if err != nil {
+		return fmt.Errorf("mirror: publish: %w", err)
+	}
 	defer unlock()
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("mirror: publish: %w", err)

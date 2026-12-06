@@ -196,6 +196,23 @@ func (s *Socket) Send(generation int64, frame any) error {
 	return current.write(frame)
 }
 
+// SendBinary writes data as a binary frame, a run's log bytes (B89), on the connection that
+// delivers, only if its welcome named generation, as Send does and under the same write lock. Its
+// order against the text frames Send writes is not kept: the leader's log gate waits for the
+// length `finished` names, not for the order (B89).
+func (s *Socket) SendBinary(generation int64, data []byte) error {
+	s.mutex.Lock()
+	current := s.current
+	s.mutex.Unlock()
+	if current == nil {
+		return ErrNotConnected
+	}
+	if current.generation != generation {
+		return ErrOtherGeneration
+	}
+	return current.writeBinary(data, time.Now().Add(writeTimeout))
+}
+
 // Run dials and serves connections until ctx ends; the self-fence's clock runs from the start,
 // so an agent that never reaches a leader fences too.
 func (s *Socket) Run(ctx context.Context) error {
@@ -508,6 +525,16 @@ func (c *connection) writeBy(frame any, deadline time.Time) error {
 		return err
 	}
 	return c.conn.WriteJSON(frame)
+}
+
+// writeBinary sends data as a binary frame by deadline.
+func (c *connection) writeBinary(data []byte, deadline time.Time) error {
+	c.writing.Lock()
+	defer c.writing.Unlock()
+	if err := c.conn.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	return c.conn.WriteMessage(websocket.BinaryMessage, data)
 }
 
 // closeMalformed closes the connection with 1007 for a malformed frame (B82) and answers err; the

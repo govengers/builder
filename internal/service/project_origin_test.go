@@ -30,7 +30,7 @@ type mirrorResets struct {
 
 func (m *mirrorResets) ResetMirror(_ context.Context, project uuid.UUID, urlGeneration int64) error {
 	free := make(chan struct{})
-	go func() { m.locks.Lock(project)(); close(free) }()
+	go func() { mustLock(m.locks, project)(); close(free) }()
 	select {
 	case <-free:
 		return errors.New("reset outside the project's lock")
@@ -50,7 +50,7 @@ func TestAChangeOfTheOriginResetsTheMirrorBeforeItCommits(t *testing.T) {
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	mirror := &mirrorResets{locks: service.NewProjectLocks()}
-	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: mirror.locks, Shutdown: t.Context()})
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: mirror.locks, Leadership: alwaysLeading{}})
 	require.NoError(t, err)
 	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
@@ -82,7 +82,7 @@ func TestAChangeThatKeepsTheGenerationsTakesNoLock(t *testing.T) {
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	mirror := &mirrorResets{locks: service.NewProjectLocks()}
-	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: mirror.locks, Shutdown: t.Context()})
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: mirror.locks, Leadership: alwaysLeading{}})
 	require.NoError(t, err)
 	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
@@ -92,7 +92,7 @@ func TestAChangeThatKeepsTheGenerationsTakesNoLock(t *testing.T) {
 		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
 	})
 	require.NoError(t, err)
-	unlock := mirror.locks.Lock(created.ID) // a publication's transactions, say
+	unlock := mustLock(mirror.locks, created.ID) // a publication's transactions, say
 
 	_, err = projects.Update(ctx, "mirrored", model.ProjectChange{Image: new("sandbox:2")})
 
@@ -106,7 +106,7 @@ func TestAPublicationWaitingWhileTheDefaultBranchChangesPublishesNothing(t *test
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	locks := service.NewProjectLocks()
-	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: &mirrorResets{locks: locks}, Locks: locks, Shutdown: t.Context()})
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: &mirrorResets{locks: locks}, Locks: locks, Leadership: alwaysLeading{}})
 	require.NoError(t, err)
 	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
 	require.NoError(t, err)
@@ -159,7 +159,7 @@ func newOriginFixture(t *testing.T, mirror interface {
 	if resets, isFake := mirror.(*mirrorResets); isFake {
 		resets.locks = fixture.locks
 	}
-	options := &service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: fixture.locks, Shutdown: t.Context()}
+	options := &service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Mirror: mirror, Locks: fixture.locks, Leadership: alwaysLeading{}}
 	if configure != nil {
 		configure(options)
 	}
@@ -192,56 +192,6 @@ func (f originFixture) lockRow(t *testing.T) pgx.Tx {
 	return holder
 }
 
-func TestTheBoundCutsAWaitingCommitAndFreesTheLock(t *testing.T) {
-	t.Parallel()
-	mirror := &mirrorResets{}
-	fixture := newOriginFixture(t, mirror, func(options *service.ProjectServiceOptions) { options.OriginChangeBound = 200 * time.Millisecond })
-	var holder pgx.Tx
-	mirror.during = func() { holder = fixture.lockRow(t) } // after the reset, the commit waits for this row lock
-
-	began := time.Now()
-	_, err := fixture.projects.Update(fixture.ctx, "mirrored", moveOrigin)
-
-	require.Error(t, err)
-	require.Less(t, time.Since(began), 2*time.Second, "B110: the commit within its bound, the settling read too")
-	fixture.locks.Lock(fixture.created.ID)() // free again
-	generation := fixture.created.OriginGeneration
-	require.ErrorIs(t, fixture.locks.CheckGeneration(fixture.created.ID, observed(fixture.locks, fixture.created.ID, generation, false), generation),
-		model.ErrMirrorGenerationMoved, "the row stayed locked past the settling read: unknown, and a plain read settles nothing")
-	require.NoError(t, holder.Rollback(t.Context()))
-	require.NoError(t, fixture.locks.CheckGeneration(fixture.created.ID, observed(fixture.locks, fixture.created.ID, generation, true), generation),
-		"a locking read after the holder ended settles it")
-}
-
-func TestACommitThatLandsAfterTheBoundIsSettledByTheLockingRead(t *testing.T) {
-	t.Parallel()
-	mirror := &mirrorResets{}
-	fixture := newOriginFixture(t, mirror, func(options *service.ProjectServiceOptions) { options.OriginChangeBound = time.Second })
-	landed := make(chan error, 1)
-	mirror.during = func() {
-		holder := fixture.lockRow(t)
-		go func() { // a commit that lands after the change's bound, within its settling read's
-			time.Sleep(1500 * time.Millisecond)
-			_, err := holder.Exec(context.WithoutCancel(t.Context()), "UPDATE projects SET origin_generation = origin_generation + 1 WHERE id = $1", fixture.created.ID)
-			if err == nil {
-				err = holder.Commit(context.WithoutCancel(t.Context()))
-			}
-			landed <- err
-		}()
-	}
-
-	_, err := fixture.projects.Update(fixture.ctx, "mirrored", moveOrigin)
-
-	require.Error(t, err)
-	require.NoError(t, <-landed)
-	generation := fixture.created.OriginGeneration
-	require.ErrorIs(t, fixture.locks.CheckGeneration(fixture.created.ID, observed(fixture.locks, fixture.created.ID, generation, false), generation),
-		model.ErrMirrorGenerationMoved, "the settling read waited for the late commit and noted its generation")
-	landedGeneration := generation + 1
-	require.NoError(t, fixture.locks.CheckGeneration(fixture.created.ID, observed(fixture.locks, fixture.created.ID, landedGeneration, false), landedGeneration),
-		"exactly the generation the late commit left")
-}
-
 // delayedReset is a mirror's reset that takes its time first, and says whether its context ended.
 type delayedReset struct {
 	delay  time.Duration
@@ -271,13 +221,13 @@ func (d *delayedReset) cutBy() error {
 	return d.cut
 }
 
-func TestAResetOutlastingTheBoundCompletesAndTheChangeCommits(t *testing.T) {
+func TestAChangeOfTheURLResetsTheRealMirrorAndCommits(t *testing.T) {
 	t.Parallel()
 	remote, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
 	require.NoError(t, err)
 	require.NoError(t, remote.Prepare())
-	reset := &delayedReset{delay: 1500 * time.Millisecond, remote: remote}
-	fixture := newOriginFixture(t, reset, func(options *service.ProjectServiceOptions) { options.OriginChangeBound = time.Second })
+	reset := &delayedReset{delay: 100 * time.Millisecond, remote: remote}
+	fixture := newOriginFixture(t, reset, nil)
 	project := fixture.created
 	_, err = remote.MarkMirror(t.Context(), project.ID, project.OriginURLGeneration)
 	require.NoError(t, err)
@@ -286,7 +236,7 @@ func TestAResetOutlastingTheBoundCompletesAndTheChangeCommits(t *testing.T) {
 
 	moved, err := fixture.projects.Update(fixture.ctx, "mirrored", moveOrigin)
 
-	require.NoError(t, err, "B110 bounds the commit, not the reset")
+	require.NoError(t, err)
 	require.NoError(t, reset.cutBy())
 	require.Equal(t, "https://example.com/b.git", *moved.OriginURL)
 	heads, err := remote.MirrorHeads(t.Context(), project.ID)
@@ -307,12 +257,28 @@ func TestARequestThatEndsDuringTheResetDoesNotCutIt(t *testing.T) {
 	require.NoError(t, reset.cutBy(), "the reset ran to its end: a ref transaction is never cut by a request")
 }
 
-func TestTheServersShutdownAndTheResetsBoundEndAReset(t *testing.T) {
+// alwaysLeading is a leadership that never ends.
+type alwaysLeading struct{}
+
+func (alwaysLeading) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return ctx, func() {}
+}
+
+// leadingUntil is a leadership that ends when its context does.
+type leadingUntil struct{ leading context.Context } //nolint:containedctx // the leading period
+
+func (l leadingUntil) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	fenced, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(l.leading, cancel)
+	return fenced, func() { stop(); cancel() }
+}
+
+func TestTheEndOfLeadingAndTheResetsBoundEndAReset(t *testing.T) {
 	t.Parallel()
-	shutdown, stop := context.WithCancel(t.Context())
+	leading, stop := context.WithCancel(t.Context())
 	shut := &delayedReset{delay: time.Minute}
-	fixture := newOriginFixture(t, shut, func(options *service.ProjectServiceOptions) { options.Shutdown = shutdown })
-	time.AfterFunc(100*time.Millisecond, stop)
+	fixture := newOriginFixture(t, shut, func(options *service.ProjectServiceOptions) { options.Leadership = leadingUntil{leading: leading} })
+	time.AfterFunc(100*time.Millisecond, stop) // the server stops leading
 
 	_, err := fixture.projects.Update(fixture.ctx, "mirrored", moveOrigin)
 
@@ -419,13 +385,13 @@ func TestAPublicationReadsTheRowWithALockWhileAnOutcomeIsUnknown(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrMirrorGenerationMoved, "the fence waited for the change's commit: a plain read would have answered the row before it")
 }
 
-func TestAMirrorWithoutTheServersShutdownIsRefused(t *testing.T) {
+func TestAMirrorWithoutTheLeadershipIsRefused(t *testing.T) {
 	t.Parallel()
 	repositories, _ := testapplication.NewRepositories(t, postgres)
 	_, err := service.NewProjectService(&service.ProjectServiceOptions{
 		ProjectRepository: repositories.Projects, Mirror: &mirrorResets{}, Locks: service.NewProjectLocks(),
 	})
-	require.Error(t, err, "a reset needs the server's shutdown to end at")
+	require.Error(t, err, "a reset needs the leadership to end with")
 }
 
 func TestAPublicationsLockingReadSettlesAnUnknownOutcomeAndPublishes(t *testing.T) {
@@ -460,23 +426,188 @@ func TestARowWhoseGenerationsMovedMeanwhileIsNotSaved(t *testing.T) {
 	require.Equal(t, "https://example.com/a.git", *read.OriginURL)
 }
 
-func TestTheSettleRunsOnItsOwnBoundNotTheRequests(t *testing.T) {
+// fetchRecorder records the projects a fetch was asked for.
+type fetchRecorder struct {
+	mutex       sync.Mutex
+	requested   []uuid.UUID
+	unavailable error
+}
+
+func (r *fetchRecorder) Mirrors() error { return r.unavailable }
+
+func (r *fetchRecorder) Request(project uuid.UUID) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.requested = append(r.requested, project)
+}
+
+func TestFetchOriginAsksForAFetchOfAMirroredProject(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	fetches := &fetchRecorder{}
+	projects, err := service.NewProjectService(&service.ProjectServiceOptions{ProjectRepository: repositories.Projects, Fetches: fetches})
+	require.NoError(t, err)
+	keys, err := service.NewKeyService(&service.KeyServiceOptions{KeyRepository: repositories.Keys})
+	require.NoError(t, err)
+	ctx := (&services{keys: keys}).acting(t, model.RoleAdmin)
+	created, err := projects.Create(ctx, model.NewProject{
+		Name: "mirrored", Image: "sandbox:1", OriginURL: new("https://example.com/a.git"),
+		OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	})
+	require.NoError(t, err)
+	_, err = projects.Create(ctx, model.NewProject{Name: "pushed", Image: "sandbox:1"})
+	require.NoError(t, err)
+	require.Empty(t, fetches.requested, "a creation reaches the origins through the change feed, after its commit")
+
+	_, err = projects.FetchOrigin(ctx, "mirrored")
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{created.ID}, fetches.requested)
+	_, err = projects.FetchOrigin(ctx, "pushed")
+	require.ErrorIs(t, err, model.ErrInvalid)
+	_, err = projects.FetchOrigin(ctx, "missing")
+	require.ErrorIs(t, err, model.ErrNotFound)
+	fetches.unavailable = model.ErrMirrorUnavailable
+	_, err = projects.FetchOrigin(ctx, "mirrored")
+	require.ErrorIs(t, err, model.ErrConflict, "a server that cannot mirror accepts no fetch")
+	require.Len(t, fetches.requested, 1)
+}
+
+func TestTheRowIsNotLockedAcrossTheReset(t *testing.T) {
 	t.Parallel()
 	mirror := &mirrorResets{}
-	fixture := newOriginFixture(t, mirror, func(options *service.ProjectServiceOptions) { options.OriginChangeBound = 2 * time.Second })
-	request, cancel := context.WithCancel(fixture.ctx)
-	released := make(chan error, 1)
-	mirror.during = func() {
-		holder := fixture.lockRow(t)
-		time.AfterFunc(100*time.Millisecond, cancel) // the request ends while the commit waits
-		time.AfterFunc(400*time.Millisecond, func() { released <- holder.Rollback(context.WithoutCancel(t.Context())) })
+	fixture := newOriginFixture(t, mirror, nil)
+	engine, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = engine.Rollback(context.WithoutCancel(t.Context())) }()
+	var duringReset error
+	mirror.during = func() { // a run request of the project reads its row with a share lock
+		_, duringReset = fixture.pool.Exec(t.Context(), "SELECT 1 FROM projects WHERE id = $1 FOR SHARE NOWAIT", fixture.created.ID)
 	}
 
-	_, err := fixture.projects.Update(request, "mirrored", moveOrigin)
+	_, err = fixture.projects.Update(livewire.WithTransaction(fixture.ctx, engine), "mirrored", moveOrigin)
+
+	require.NoError(t, err)
+	require.NoError(t, duringReset, "the change locks its row only after the reset")
+}
+
+func TestAPublicationThatReadBeforeAnEngineCommittedChangeIsRefused(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, nil)
+	store := &mirrorStore{heads: map[string]string{}, holdUntil: make(chan struct{})}
+	published := make(chan error, 1)
+	go func() { // it reads the row before the change, then waits for its hold
+		_, err := newFencedPublisher(t, fixture, store).Publish(t.Context(), fixture.publication(fixture.created.OriginGeneration))
+		published <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	engine, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+
+	_, err = fixture.projects.Update(livewire.WithTransaction(fixture.ctx, engine), "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
+	require.NoError(t, err)
+	require.NoError(t, engine.Commit(t.Context()))
+	close(store.holdUntil)
+
+	require.ErrorIs(t, <-published, model.ErrMirrorGenerationMoved, "its read came before the change: the note of unknown refuses it")
+	require.Empty(t, store.transactions)
+}
+
+func TestAnUnchangedStepSettlesAnUnknownOutcome(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, nil)
+	fixture.locks.Unknown(fixture.created.ID)
+	generation := fixture.created.OriginGeneration
+	publication := fixture.publication(generation)
+	publication.Fetched.Pack, publication.Listed, publication.Fetched.Heads = "", map[string]string{"main": "a"}, map[string]string{"main": "a"}
+	store := &mirrorStore{heads: map[string]string{"main": "a"}}
+
+	published, err := newFencedPublisher(t, fixture, store).Publish(t.Context(), publication)
+
+	require.NoError(t, err)
+	require.Empty(t, store.transactions, "nothing to publish")
+	require.False(t, published.Imported)
+	_, unknown := fixture.locks.Observe(fixture.created.ID)
+	require.False(t, unknown, "its locking read settled the note: the next poll reads plainly")
+}
+
+func TestAChangeOfTheURLRequestsAFetchWhateverItsCommit(t *testing.T) {
+	t.Parallel()
+	fetches := &fetchRecorder{}
+	fixture := newOriginFixture(t, &mirrorResets{}, func(options *service.ProjectServiceOptions) { options.Fetches = fetches })
+	engine, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+
+	_, err = fixture.projects.Update(livewire.WithTransaction(fixture.ctx, engine), "mirrored", moveOrigin)
+	require.NoError(t, err)
+	require.NoError(t, engine.Rollback(t.Context()), "a batch's later call failed, say")
+
+	require.Equal(t, []uuid.UUID{fixture.created.ID}, fetches.requested, "the reset emptied the mirror: B110's fetch request")
+	_, err = fixture.projects.Update(fixture.ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
+	require.NoError(t, err)
+	require.Len(t, fetches.requested, 1, "a change without a reset reaches the origins through the change feed")
+}
+
+func TestAChangeOfTheURLWhoseResetFailedRequestsAFetchToo(t *testing.T) {
+	t.Parallel()
+	fetches := &fetchRecorder{}
+	fixture := newOriginFixture(t, &mirrorResets{fail: errors.New("update-ref: interrupted")}, func(options *service.ProjectServiceOptions) { options.Fetches = fetches })
+
+	_, err := fixture.projects.Update(fixture.ctx, "mirrored", moveOrigin)
 
 	require.Error(t, err)
-	require.NoError(t, <-released)
-	generation := fixture.created.OriginGeneration
-	require.NoError(t, fixture.locks.CheckGeneration(fixture.created.ID, observed(fixture.locks, fixture.created.ID, generation, false), generation),
-		"the settle outlived the request, waited for the row and noted what it holds")
+	require.Equal(t, []uuid.UUID{fixture.created.ID}, fetches.requested, "a failed reset may have emptied part of the mirror")
+}
+
+func TestAPublicationsLockingReadEndsWithTheFetchsContext(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, nil)
+	fixture.locks.Unknown(fixture.created.ID)
+	fixture.lockRow(t) // a transaction that holds the row past the fetch's budget
+	fetching, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+
+	began := time.Now()
+	_, err := newFencedPublisher(t, fixture, &mirrorStore{heads: map[string]string{}}).Publish(fetching, fixture.publication(fixture.created.OriginGeneration))
+
+	require.Error(t, err)
+	require.Less(t, time.Since(began), 5*time.Second, "the read ends with the fetch's bound (the origin service's budget), not the row's holder")
+}
+
+func TestABatchHoldingTheRowAndAChangeHoldingTheLockEndWithinTheBound(t *testing.T) {
+	t.Parallel()
+	fixture := newOriginFixture(t, &mirrorResets{}, func(options *service.ProjectServiceOptions) { options.RowLockTimeout = 300 * time.Millisecond })
+	batch, err := fixture.pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = batch.Rollback(context.WithoutCancel(t.Context())) }()
+	inBatch := livewire.WithTransaction(fixture.ctx, batch)
+	_, err = fixture.projects.Update(inBatch, "mirrored", model.ProjectChange{Image: new("sandbox:2")}) // its first call holds the row
+	require.NoError(t, err)
+	other := make(chan error, 1)
+	began := time.Now()
+	go func() { // another change of the origin takes the project's lock and waits for the row
+		_, err := fixture.projects.Update(fixture.ctx, "mirrored", model.ProjectChange{DefaultBranch: new("trunk")})
+		other <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	_, err = fixture.projects.Update(inBatch, "mirrored", model.ProjectChange{ProtectedBranches: []string{"main", "release/*"}}) // its second call asks for the lock
+
+	require.NoError(t, err, "the other change gave the lock back at its bound")
+	require.ErrorIs(t, <-other, model.ErrConflict, "the project is busy, try again (409)")
+	require.Less(t, time.Since(began), 3*time.Second, "nothing waits past the bound")
+	require.NoError(t, batch.Commit(t.Context()))
+}
+
+func TestAWaitForTheProjectsLockEndsWithTheRequest(t *testing.T) {
+	t.Parallel()
+	locks := service.NewProjectLocks()
+	project := uuid.New()
+	unlock := mustLock(locks, project)
+	defer unlock()
+	request, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err := locks.Lock(request, project)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

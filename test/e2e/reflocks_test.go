@@ -34,6 +34,12 @@ func TestTheStartRemovesAStalePackedRefsLockBeforeTheFirstAccept(t *testing.T) {
 	require.NoError(t, os.WriteFile(lock, nil, 0o600))
 
 	second := startWith(t, launch{database: database, data: data, until: "startup.lead"})
+	// The pass the start requests may collect the repository's objects in a window, which refuses a
+	// push meanwhile (503, B117) and which this test's plain push does not wait out as the CLI does.
+	second.events.await(t, 2*time.Minute, func(event map[string]any) bool {
+		housekeeping, found := event["housekeeping"].(map[string]any)
+		return found && housekeeping["result"] != nil
+	})
 	requested := second.submit(t, second.client(t, adminKey), "check")
 	_, frame = second.follow(t, requested.ID.String())
 	require.NotNil(t, frame.Verdict, "the run was taken: its accept deleted refs/runs/<run id>")
