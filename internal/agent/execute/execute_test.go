@@ -16,6 +16,8 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/engine"
@@ -872,6 +874,85 @@ func TestALogWhosePathCannotBeSyncedErrorsTheRun(t *testing.T) { //nolint:parall
 	require.Zero(t, result.LogBytes, "a log whose entry is not durable is no durable prefix")
 }
 
+// The executor counts the evidence of every run's end by kind, every kind at 0 from the start,
+// and the runs it executes (B88).
+func TestTheEvidenceIsCountedByKind(t *testing.T) {
+	t.Parallel()
+	registry := prometheus.NewRegistry()
+	registered := func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			options.Registerer, options.Namespace = registry, "builder"
+			return options
+		}
+	}
+	executesOn(t, time.Minute, greenScript, registered)
+	value := func(kind string) float64 {
+		families, err := registry.Gather()
+		require.NoError(t, err)
+		for _, family := range families {
+			if family.GetName() != "builder_agent_evidence_total" {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				if metric.GetLabel()[0].GetValue() == kind {
+					return metric.GetCounter().GetValue()
+				}
+			}
+		}
+		return -1
+	}
+	require.InDelta(t, 1, value("fast"), 0)
+	for _, kind := range []string{"slow", "events_lost", "memory_gone", "memory_missing", "no_report", "no_start", "stopped"} {
+		require.InDelta(t, 0, value(kind), 0, "%s registered at 0", kind)
+	}
+	problems, err := testutil.GatherAndLint(registry)
+	require.NoError(t, err)
+	require.Empty(t, problems)
+	require.InDelta(t, 0, testutil.ToFloat64(gaugeOf(t, registry, "builder_agent_runs_executing")), 0, "none executes after the run")
+}
+
+// gaugeOf is the registry's one gauge of that name.
+func gaugeOf(t *testing.T, registry *prometheus.Registry, name string) prometheus.Gauge {
+	t.Helper()
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() == name {
+			gauge := prometheus.NewGauge(prometheus.GaugeOpts{Name: "copy"})
+			gauge.Set(family.GetMetric()[0].GetGauge().GetValue())
+			return gauge
+		}
+	}
+	t.Fatalf("no gauge %s", name)
+	return nil
+}
+
+// An execution's log starts empty: an earlier fence's log of the run that a crash left is not
+// appended to, and LogBytes is the new log's alone (B89).
+func TestAnExecutionsLogStartsEmpty(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: outputScript}
+	logs := logsOf(t, data)
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime, Cgroups: runtime.cgroups,
+		Logs: logs, Checkout: runtime.checkout, Shutdown: context.Background(),
+	})
+	require.NoError(t, err)
+	runtime.executor = func() *execute.Executor { return executor }
+	run := uuid.New()
+	require.NoError(t, os.MkdirAll(logs.Directory(run), 0o750))
+	require.NoError(t, os.WriteFile(logs.Path(run), []byte("an earlier fence's log, left by a crash\n"), 0o600))
+	result := executor.Execute(t.Context(), execute.Assignment{
+		Run: run, Fence: 2, Project: uuid.New(), Sandbox: uuid.New(), Image: reference, Command: []string{"true"},
+		Timeout: time.Minute, Limits: execute.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+	})
+	require.NoError(t, result.Release(t.Context()))
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	require.Equal(t, "some output", string(readLog(data, run)))
+	require.Equal(t, int64(len("some output")), result.LogBytes)
+}
+
 // The agent's shutdown ends a release's removals within its bound and leaves what is left recorded
 // as a leftover, which the next start's RemoveLeftovers removes (B86, B91).
 func TestAShutdownEndsARemovalAndTheNextStartTakesTheLeftover(t *testing.T) {
@@ -1013,4 +1094,39 @@ func TestTheStartRemovesLogsNoOutcomeNames(t *testing.T) {
 	require.FileExists(t, filepath.Join(execute.RunDirectory(filepath.Join(data, "agent"), held), "log"), "a held run's log stays")
 	require.NoFileExists(t, filepath.Join(orphanDirectory, "log"))
 	require.FileExists(t, filepath.Join(orphanDirectory, "released"), "the orphan's release file stays")
+}
+
+// logEvents records the executor's word of each pair's log.
+type logEvents struct {
+	mutex  sync.Mutex
+	events []string
+}
+
+func (l *logEvents) Opened(run uuid.UUID, fence int64) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.events = append(l.events, "opened "+strconv.FormatInt(fence, 10))
+}
+
+func (l *logEvents) Ended(run uuid.UUID, fence int64, size int64) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.events = append(l.events, "ended "+strconv.FormatInt(fence, 10)+" "+strconv.FormatInt(size, 10))
+}
+
+// The executor tells the relay its pair's log: opened fresh, then ended at the length the outcome
+// names (B89).
+func TestTheExecutorTellsThePairsLog(t *testing.T) {
+	t.Parallel()
+	logged := &logEvents{}
+	result, _, _ := executesOn(t, time.Minute, outputScript, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			options.Logged = logged
+			return options
+		}
+	})
+	logged.mutex.Lock()
+	defer logged.mutex.Unlock()
+	require.Equal(t, []string{"opened 1", "ended 1 " + strconv.FormatInt(result.LogBytes, 10)}, logged.events)
+	require.Equal(t, int64(len("some output")), result.LogBytes)
 }
