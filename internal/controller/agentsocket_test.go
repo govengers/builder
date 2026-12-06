@@ -356,3 +356,41 @@ func TestAnAgentWhoseDisconnectWasLostIsForgotten(t *testing.T) {
 	require.NotNil(t, forgotten.DisconnectedAt)
 	require.NotNil(t, forgotten.ForgottenAt)
 }
+
+// An agent that never answers the server's close is left after CloseTimeout, said unanswered and
+// degraded; the stop does not wait longer (B89).
+func TestAnAgentThatNeverAnswersTheStopsCloseIsLeftAfterTheCloseTimeout(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, TreeBounds: agentBounds(),
+		AgentRhythm: controller.AgentRhythm{HelloTimeout: 2 * time.Second, IdleTimeout: 5 * time.Second, PingInterval: time.Second, CloseTimeout: 300 * time.Millisecond},
+	})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key, WithholdClose: true})
+	agent.Hello(testapplication.NewHello())
+
+	began := time.Now()
+	require.NoError(t, application.AgentSockets.Close(t.Context()))
+	agent.CloseHeard()
+	require.Less(t, time.Since(began), 5*time.Second, "the close's bound, not the idle bound")
+	application.Events.AwaitFields(t, map[string]string{"agent.close_answered": "false", "agent.disconnect": "shutdown"})
+}
+
+// A stop whose own bound ends first ends the connections still waiting for their agents' answers
+// then, and says so (LAY-003, B89).
+func TestTheStopsBoundEndsTheConnectionsStillWaitingForAnAnswer(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t) // the default CloseTimeout, 10 s
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key, WithholdClose: true})
+	agent.Hello(testapplication.NewHello())
+
+	bounded, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	began := time.Now()
+	require.ErrorIs(t, application.AgentSockets.Close(bounded), context.DeadlineExceeded)
+	require.Less(t, time.Since(began), 5*time.Second)
+	agent.CloseHeard()
+	require.Eventually(t, func() bool { return len(application.Events.Matching("agent.close_answered", false)) == 1 }, 3*time.Second, 10*time.Millisecond,
+		"the connection ended with the stop's bound, not its own 10 s")
+}
