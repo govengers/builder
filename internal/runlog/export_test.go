@@ -1,5 +1,13 @@
 package runlog
 
-// CrashAfterWindow makes the index's Finalize fail once it appended the window, before it notes the
-// index finalized: a crash at that point.
-func CrashAfterWindow(x *Index, err error) { x.windowWritten = func() error { return err } }
+// CrashAt makes the index fail with err at point ("build": a build part written, its state not;
+// "window": Finalize's beginning noted, nothing appended; "written": the window appended, not noted
+// finalized): a crash there.
+func CrashAt(x *Index, point string, err error) {
+	x.crash = func(at string) error {
+		if at == point {
+			return err
+		}
+		return nil
+	}
+}

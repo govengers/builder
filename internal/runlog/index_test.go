@@ -152,7 +152,7 @@ func TestAFinalizeCutOffAfterItsWindowWritesItOnce(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, index.AppendEntry([]byte("headtail-bytes"), "a/1"))
 	crash := errors.New("the leader crashed")
-	runlog.CrashAfterWindow(index, crash)
+	runlog.CrashAt(index, "written", crash)
 	require.ErrorIs(t, index.Finalize(), crash)
 	require.NoError(t, index.Close()) // the process ends
 
@@ -190,6 +190,83 @@ func TestAnIndexSyncsTheBytesItsStateCounts(t *testing.T) {
 		"log", "index.json.new", // where the window begins
 		"log", "index.json.new", // finalized
 	}, synced)
+}
+
+// A build part whose bytes went in and whose state did not (a crash) is not repeated when it is sent
+// again: the reopened index counts the bytes past its state as the build's while no entry was
+// written, in the log and in its window alike (B128).
+func TestABuildPartCutOffBeforeItsStateIsNotRepeated(t *testing.T) {
+	t.Parallel()
+	logs := newLogs(t, 8, 100)
+	run := uuid.New()
+	index, err := logs.Index(run)
+	require.NoError(t, err)
+	require.NoError(t, index.AppendBuild(0, []byte("first ")))
+	crash := errors.New("the leader crashed")
+	runlog.CrashAt(index, "build", crash)
+	require.ErrorIs(t, index.AppendBuild(6, []byte("second ")), crash) // "se" into the log, "cond " past the head
+	require.NoError(t, index.Close())
+
+	again, err := logs.Index(run)
+	require.NoError(t, err)
+	require.Equal(t, int64(len("first second ")), again.BuildBytes())
+	require.NoError(t, again.AppendBuild(6, []byte("second third")))
+	require.NoError(t, again.Finalize())
+	log, err := os.ReadFile(logs.Path(run))
+	require.NoError(t, err)
+	require.Equal(t, "first second third", string(log))
+}
+
+// The build's log comes before every entry: a part of it after the first entry is refused.
+func TestABuildPartAfterAnEntryIsRefused(t *testing.T) {
+	t.Parallel()
+	logs := newLogs(t, 100, 10)
+	index, err := logs.Index(uuid.New())
+	require.NoError(t, err)
+	require.NoError(t, index.AppendBuild(0, []byte("build ")))
+	require.NoError(t, index.AppendEntry([]byte("ok  example.com/m/a\n"), "a/1"))
+	require.ErrorIs(t, index.AppendBuild(6, []byte("late")), runlog.ErrEntriesBegun)
+	require.NoError(t, index.Finalize())
+}
+
+// A Finalize cut off after it noted where its window begins and before it appended anything writes
+// the window on the next Finalize: the window is never lost, so the index is noted finalized only
+// once the window is in.
+func TestAFinalizeCutOffBeforeItsWindowStillWritesIt(t *testing.T) {
+	t.Parallel()
+	logs := newLogs(t, 4, 3)
+	run := uuid.New()
+	index, err := logs.Index(run)
+	require.NoError(t, err)
+	require.NoError(t, index.AppendEntry([]byte("headtail-bytes"), "a/1"))
+	crash := errors.New("the leader crashed")
+	runlog.CrashAt(index, "window", crash)
+	require.ErrorIs(t, index.Finalize(), crash)
+	require.NoError(t, index.Close())
+
+	again, err := logs.Index(run)
+	require.NoError(t, err)
+	require.NoError(t, again.Finalize())
+	log, err := os.ReadFile(logs.Path(run))
+	require.NoError(t, err)
+	require.Equal(t, "head\n[builder] 7 bytes of the log were cut here; it keeps the first and the last bytes (design B71)\ntes", string(log))
+}
+
+// A finalized index opened again removes a log.tail left behind (a crash after the finalized mark,
+// before the removal).
+func TestAFinalizedIndexRemovesALeftoverWindow(t *testing.T) {
+	t.Parallel()
+	logs := newLogs(t, 100, 10)
+	run := uuid.New()
+	index, err := logs.Index(run)
+	require.NoError(t, err)
+	require.NoError(t, index.Finalize())
+	leftover := filepath.Join(logs.Directory(run), "log.tail")
+	require.NoError(t, os.WriteFile(leftover, []byte("old"), 0o600))
+	again, err := logs.Index(run)
+	require.NoError(t, err)
+	require.NoFileExists(t, leftover)
+	require.NoError(t, again.Close())
 }
 
 func itoa(value int) string {

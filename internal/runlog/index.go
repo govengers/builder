@@ -40,16 +40,27 @@ type Index struct {
 	written int64
 	state   indexState
 	closed  bool
-	// windowWritten, nil outside tests, is called once Finalize appended the window, before it
-	// notes the index finalized: an error there is a crash at that point.
-	windowWritten func() error
+	// compactDue says log.tail grew past twice the window: commit compacts it once its state is out.
+	compactDue bool
+	// crash, nil outside tests, is asked at the points a crash matters ("build": a build part
+	// written, its state not; "window": Finalize's beginning noted, nothing appended; "written": the
+	// window appended, not noted finalized): an error is a crash there.
+	crash func(point string) error
 }
+
+// ErrEntriesBegun is a part of the build's log after the first unit's entry: the build's log comes
+// before every entry (B128).
+var ErrEntriesBegun = errors.New("runlog: the index's entries began; the build's log comes before them")
 
 // indexState is what index.json holds.
 type indexState struct {
 	Build  int64  `json:"build"`  // the bytes of the build's log the index holds
 	Cursor string `json:"cursor"` // the caller's cursor of the last entry written
 	Over   int64  `json:"over"`   // the bytes that went past the head, into log.tail
+	// Log and Tail are the log's and log.tail's lengths the state counted: bytes past them were
+	// written and not counted (a crash before the state), and a reopened index counts them.
+	Log  int64 `json:"log"`
+	Tail int64 `json:"tail"`
 	// WindowAt is the log's length where Finalize began to append the cut line and the window.
 	WindowAt  *int64 `json:"windowAt,omitempty"`
 	Finalized bool   `json:"finalized"` // the cut line and the window are in the log
@@ -73,7 +84,51 @@ func (l *Logs) Index(run uuid.UUID) (*Index, error) {
 			return nil, errors.Join(index.fail("read the state of", err), index.release())
 		}
 	}
+	if err := index.reconcile(); err != nil {
+		return nil, errors.Join(err, index.release())
+	}
 	return index, nil
+}
+
+// reconcile counts what was written after the last state (a crash between bytes and their state):
+// before the first entry those bytes are the build's, so a part sent again skips them rather than
+// repeating them; after it, an entry repeats (the stated limit). The window and a finalized index's
+// leftover log.tail need no count: Finalize knows where its window began.
+func (x *Index) reconcile() error {
+	if x.state.Finalized {
+		if err := os.Remove(x.path(indexTailName)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return x.fail("remove the window of", err)
+		}
+		return nil
+	}
+	tail, err := x.tailLength()
+	if err != nil {
+		return err
+	}
+	if x.state.WindowAt != nil || (x.written == x.state.Log && tail == x.state.Tail) {
+		return nil
+	}
+	uncounted := max(x.written-x.state.Log, 0)
+	if past := tail - x.state.Tail; past > 0 { // a compaction only ever shortens log.tail, counted already
+		uncounted += past
+		x.state.Over += past
+	}
+	if x.state.Cursor == "" {
+		x.state.Build += uncounted
+	}
+	return x.save()
+}
+
+// tailLength is log.tail's length, 0 without one.
+func (x *Index) tailLength() (int64, error) {
+	information, err := os.Stat(x.path(indexTailName))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, x.fail("read the window of", err)
+	}
+	return information.Size(), nil
 }
 
 // BuildBytes is how much of the build's log the index holds.
@@ -98,6 +153,8 @@ func (x *Index) AppendBuild(offset int64, data []byte) error {
 	switch {
 	case x.closed || x.state.Finalized:
 		return ErrClosed
+	case x.state.Cursor != "":
+		return ErrEntriesBegun
 	case offset > x.state.Build:
 		return ErrGap
 	case offset+int64(len(data)) <= x.state.Build:
@@ -107,8 +164,11 @@ func (x *Index) AppendBuild(offset int64, data []byte) error {
 	if err := x.write(data); err != nil {
 		return err
 	}
+	if err := x.crashAt("build"); err != nil {
+		return err
+	}
 	x.state.Build += int64(len(data))
-	return x.save()
+	return x.commit()
 }
 
 // AppendEntry appends one unit's entry, then notes cursor as the last entry written.
@@ -122,7 +182,7 @@ func (x *Index) AppendEntry(data []byte, cursor string) error {
 		return err
 	}
 	x.state.Cursor = cursor
-	return x.save()
+	return x.commit()
 }
 
 // Finalize writes, at the run's end, the line that says how much was cut and the window of the last
@@ -158,15 +218,16 @@ func (x *Index) writeWindow() error {
 			return err
 		}
 	}
+	if err := x.crashAt("window"); err != nil {
+		return err
+	}
 	if written := x.written - *x.state.WindowAt; written < int64(len(window)) {
 		if err := x.appendLog(window[written:]); err != nil {
 			return err
 		}
 	}
-	if x.windowWritten != nil {
-		if err := x.windowWritten(); err != nil {
-			return err
-		}
+	if err := x.crashAt("written"); err != nil {
+		return err
 	}
 	x.state.Finalized = true
 	if err := x.save(); err != nil {
@@ -213,9 +274,7 @@ func (x *Index) write(data []byte) error {
 		return x.fail("write the window of", err)
 	}
 	x.state.Over += int64(len(data))
-	if information.Size() > 2*int64(x.logs.tail) {
-		return x.compact()
-	}
+	x.compactDue = information.Size() > 2*int64(x.logs.tail)
 	return nil
 }
 
@@ -257,8 +316,37 @@ func (x *Index) appendLog(data []byte) error {
 	return nil
 }
 
-// save writes the state, after the log's bytes it counts are synced.
+// commit saves the state of what was just written, then compacts log.tail if it grew too long and
+// saves again: a crash between the two finds log.tail shorter than counted, which counts nothing.
+func (x *Index) commit() error {
+	if err := x.save(); err != nil {
+		return err
+	}
+	if !x.compactDue {
+		return nil
+	}
+	x.compactDue = false
+	if err := x.compact(); err != nil {
+		return err
+	}
+	return x.save()
+}
+
+// crashAt is a test's crash at Finalize's point, nil outside tests.
+func (x *Index) crashAt(point string) error {
+	if x.crash == nil {
+		return nil
+	}
+	return x.crash(point)
+}
+
+// save writes the state, after the log's bytes it counts are synced, with the lengths it counted.
 func (x *Index) save() error {
+	tail, err := x.tailLength()
+	if err != nil {
+		return err
+	}
+	x.state.Log, x.state.Tail = x.written, tail
 	raw, err := json.Marshal(x.state)
 	if err == nil {
 		err = x.logs.sync(x.file)
