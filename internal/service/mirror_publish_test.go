@@ -140,11 +140,18 @@ func (f fence) SettledOriginGeneration(context.Context, uuid.UUID) (int64, error
 type withdrawals struct {
 	store    *mirrorStore
 	branches []string
+	from     map[string]string // the head each branch was withdrawn from
 }
 
-func (w *withdrawals) Withdraw(_ uuid.UUID, branches []string) {
+func (w *withdrawals) Withdraw(_ uuid.UUID, heads map[string]string) {
 	w.store.record("withdraw")
-	w.branches = append(w.branches, branches...)
+	if w.from == nil {
+		w.from = map[string]string{}
+	}
+	for branch, head := range heads {
+		w.branches = append(w.branches, branch)
+		w.from[branch] = head
+	}
 }
 
 type consolidationRequests struct {
@@ -229,6 +236,7 @@ func TestAStepPublishesRemovalsAndRewritesFirstAndCreationsAndForwardMovesSecond
 	require.Equal(t, []string{"hold", "import", "withdraw", "transaction", "transaction", "release"}, store.events,
 		"the hold covers the import and both transactions; trust goes before the refs move")
 	require.ElementsMatch(t, []string{"release/2", "release/1"}, trust.branches)
+	require.Equal(t, map[string]string{"release/2": "c", "release/1": "b"}, trust.from, "each with the head it is moved from")
 	require.Equal(t, []string{"release/2"}, published.Deleted)
 	require.Equal(t, []string{"release/1"}, published.Rewritten)
 	require.Equal(t, []string{"release/3"}, published.Created)
@@ -497,7 +505,7 @@ type windowDuringWithdrawal struct {
 	collection   model.Collection
 }
 
-func (w *windowDuringWithdrawal) Withdraw(project uuid.UUID, _ []string) {
+func (w *windowDuringWithdrawal) Withdraw(project uuid.UUID, _ map[string]string) {
 	w.collection = w.repositories.Collect(context.Background(), project, model.CollectOptions{
 		Drain: 300 * time.Millisecond, Bound: func(int64) time.Duration { return time.Minute },
 		Admit: func(context.Context, int64, int64) (func(), error) { return func() {}, nil },
