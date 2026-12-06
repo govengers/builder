@@ -74,6 +74,9 @@ type Assignment struct {
 	Environment []string
 	Limits      Limits
 	Started     func(at time.Time)
+	// PrepareBy, if set, bounds the sandbox's preparation (B85: the agent's budget before the
+	// command, which its fetch shares, B92); a preparation past it is errored.
+	PrepareBy time.Time
 }
 
 // Limits are a sandbox's limits (B90).
@@ -391,7 +394,12 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
 	}
 	result := Result{}
-	box, err := e.prepare(ctx, assignment, &result.Stages)
+	preparing, endPreparation := ctx, context.CancelFunc(func() {})
+	if !assignment.PrepareBy.IsZero() {
+		preparing, endPreparation = context.WithDeadline(ctx, assignment.PrepareBy)
+	}
+	box, err := e.prepare(preparing, assignment, &result.Stages)
+	endPreparation()
 	if box != nil {
 		result.Digest = box.image
 		result.release = func(ctx context.Context) error { return e.release(ctx, box) }

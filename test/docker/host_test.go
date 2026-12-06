@@ -83,6 +83,17 @@ func newLeaderOfOneRun(t *testing.T, assign protocol.Assign) *leaderOfOneRun {
 	return leader
 }
 
+// objectsAtHand is an object store that has every run's objects already: the checkout writes an
+// empty workspace and reads none.
+type objectsAtHand struct{}
+
+func (objectsAtHand) Fetch(context.Context, uuid.UUID, string, ...string) (string, error) {
+	return "", nil
+}
+func (objectsAtHand) Unpin(context.Context, uuid.UUID, string) error { return nil }
+
+func (objectsAtHand) UnpinAllBut(context.Context, func(string) bool) error { return nil }
+
 // eventsSeen are the Executions the Host builds, with the die and oom events the Host routed to
 // them recorded.
 type eventsSeen struct {
@@ -148,7 +159,7 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 			if err != nil {
 				return nil, err
 			}
-			seen.Executions = agent.ExecutionsOf(executor, runtime, limits, image) // the probe of B88 on this daemon
+			seen.Executions = agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtime, Objects: objectsAtHand{}, Limits: limits, ProbeImage: image}) // the probe of B88 on this daemon
 			return seen, nil
 		},
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: 2 * time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
