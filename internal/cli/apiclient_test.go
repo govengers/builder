@@ -25,7 +25,7 @@ import (
 const runJSON = `{"id":"` + runID + `","project":"project","recipe":"check","state":"finished","verdict":"red",
 "commit":"` + commit + `","tree":"` + tree + `","exitCode":1,"summary":"exit status 1","requestedBy":"0195f2a4-0000-7000-8000-000000000001",
 "cancelledBy":null,"createdAt":"2026-12-01T10:00:00Z","queuedAt":"2026-12-01T10:00:01Z","startedAt":"2026-12-01T10:00:02Z",
-"finishedAt":"2026-12-01T10:01:00Z","cancelledAt":null}`
+"finishedAt":"2026-12-01T10:01:00Z","cancelledAt":null,"trust":"clean","trustCommit":"` + commit + `","trustBranch":"main"}`
 
 func TestAPIClientRequestsARun(t *testing.T) {
 	var received map[string]any
@@ -84,6 +84,9 @@ func TestAPIClientReadsARun(t *testing.T) {
 	require.Nil(t, run.CancelledAt)
 	require.False(t, run.Replayed)
 	require.Empty(t, run.SourceRun)
+	require.Equal(t, cli.TrustClean, run.Trust)
+	require.Equal(t, commit, run.TrustCommit)
+	require.Equal(t, "main", run.TrustBranch)
 }
 
 func TestAPIClientReadsAnAnsweredRunAndAsksForAFreshOne(t *testing.T) {

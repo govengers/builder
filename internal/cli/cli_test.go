@@ -56,6 +56,42 @@ func TestRunSnapshotsPushesAndFollowsToGreen(t *testing.T) {
 	require.Equal(t, []string{"Bearer"}, harness.connections, "the API and the follower get the same connection")
 }
 
+func TestRunSaysTheRunsTrustBesideItsVerdict(t *testing.T) {
+	testCases := []struct {
+		name                   string
+		trust                  cli.Trust
+		commit, branch         string
+		summary                string
+		wantTrust              any
+		wantCommit, wantBranch any
+	}{
+		{name: "clean", trust: cli.TrustClean, commit: commit, branch: "main", summary: "green  clean (main at " + commit[:12] + ")  exit 0  run " + runID, wantTrust: "clean", wantCommit: commit, wantBranch: "main"},
+		{name: "snapshot", trust: cli.TrustSnapshot, summary: "green  snapshot  exit 0  run " + runID, wantTrust: "snapshot"},
+		{name: "a server that records none", summary: "green  exit 0  run " + runID},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			human := newHarness(t)
+			human.api.run.Trust, human.api.run.TrustCommit, human.api.run.TrustBranch = testCase.trust, testCase.commit, testCase.branch
+
+			require.Equal(t, cli.ExitGreen, human.run("run", "check"))
+			require.Contains(t, lastLine(human.stderr.String()), testCase.summary)
+
+			machine := newHarness(t)
+			machine.api.run.Trust, machine.api.run.TrustCommit, machine.api.run.TrustBranch = testCase.trust, testCase.commit, testCase.branch
+
+			require.Equal(t, cli.ExitGreen, machine.run("run", "check", "--json"))
+			events := decodeEvents(t, machine.stdout.String())
+			end := events[len(events)-1]
+			require.Equal(t, "end", end["event"])
+			require.Contains(t, end, "trust", "the end event always carries the trust, null when the server records none")
+			require.Equal(t, testCase.wantTrust, end["trust"])
+			require.Equal(t, testCase.wantCommit, end["trustCommit"])
+			require.Equal(t, testCase.wantBranch, end["trustBranch"])
+		})
+	}
+}
+
 func TestRunExitsWithTheVerdict(t *testing.T) {
 	testCases := []struct {
 		name string

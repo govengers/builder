@@ -136,6 +136,9 @@ func humanSummary(outcome runOutcome) string {
 	if run.Verdict != "" {
 		parts[0] = string(run.Verdict)
 	}
+	if trust := trustText(run); trust != "" {
+		parts = append(parts, trust)
+	}
 	if run.ExitCode != nil {
 		parts = append(parts, fmt.Sprintf("exit %d", *run.ExitCode))
 	}
@@ -187,6 +190,15 @@ func roundDuration(duration time.Duration) time.Duration {
 		return duration.Round(time.Millisecond)
 	}
 	return duration.Round(10 * time.Millisecond)
+}
+
+// trustText is the run's trust as the summary line says it (design B114): "clean (<branch> at
+// <commit>)" or "snapshot"; nothing from a server that records no trust.
+func trustText(run Run) string {
+	if run.Trust == TrustClean {
+		return fmt.Sprintf("clean (%s at %s)", run.TrustBranch, short(run.TrustCommit))
+	}
+	return string(run.Trust)
 }
 
 func short(objectID string) string {
@@ -255,6 +267,7 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 		"durationsMs": durationsInMilliseconds(outcome.Durations),
 		"stages":      stagesOrEmpty(run.StageDurations),
 		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
+		"trust": nullable(string(run.Trust)), "trustCommit": nullable(run.TrustCommit), "trustBranch": nullable(run.TrustBranch),
 	}
 	j.emit(event)
 	if outcome.Exit == ExitFailure {

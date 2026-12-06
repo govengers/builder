@@ -37,6 +37,15 @@ const (
 	VerdictErrored Verdict = "errored"
 )
 
+// Trust is what a run's tree was when the run was queued (B114).
+type Trust string
+
+// The trusts of a run.
+const (
+	TrustClean    Trust = "clean"
+	TrustSnapshot Trust = "snapshot"
+)
+
 // Run is a run as the API answers it; the JSON names are the API's, so `--json` prints a run as
 // the server describes it.
 type Run struct {
@@ -64,6 +73,11 @@ type Run struct {
 	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
 	// a push of the run while it waited (design B117).
 	MaintenanceUntil *time.Time `json:"maintenanceUntil,omitempty"`
+	// Trust is the run's trust (design B114): clean with the protected branch and its commit whose
+	// tree the run judged, or snapshot; empty from a server that records none.
+	Trust       Trust  `json:"trust,omitempty"`
+	TrustCommit string `json:"trustCommit,omitempty"`
+	TrustBranch string `json:"trustBranch,omitempty"`
 }
 
 // StageDuration is how long a run spent in one stage on the server (design B8).

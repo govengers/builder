@@ -257,6 +257,7 @@ func toRun(item api.RunItem) Run {
 		StartedAt: item.StartedAt, FinishedAt: item.FinishedAt, CancelledAt: item.CancelledAt,
 		StageDurations: toStageDurations(item.StageDurations),
 		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds, MaintenanceUntil: item.MaintenanceUntil,
+		Trust: Trust(item.Trust), TrustCommit: valueOf(item.TrustCommit), TrustBranch: valueOf(item.TrustBranch),
 	}
 	if item.SourceRun != nil {
 		run.SourceRun = item.SourceRun.String()

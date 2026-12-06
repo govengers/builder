@@ -37,7 +37,7 @@ func TestRunAgainstAServerThatSpeaksTheWireFormat(t *testing.T) {
 	require.Equal(t, "the recipe ran\nand failed\n", stdout)
 	pushed := server.git("rev-parse", "refs/runs/"+runID)
 	require.Equal(t, "in the snapshot\n", server.git("show", pushed+":uncommitted.txt")+"\n")
-	require.Contains(t, stderr, "red  exit 1  run "+runID)
+	require.Contains(t, stderr, "red  clean (main at "+commit[:12]+")  exit 1  run "+runID)
 }
 
 // TestRunFollowsAPushWhoseAnswerTheServerDropped is B66's retried push: the server takes the
