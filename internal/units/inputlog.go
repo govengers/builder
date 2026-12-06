@@ -142,21 +142,18 @@ func (r *inputReading) line(ctx context.Context, line string) error {
 	}
 }
 
-// treePath answers a logged path as a tree path; false when it lies outside the tree. A relative
-// path is read behind the working directory; one behind a directory outside the tree, and an
-// absolute one, through outside, so a path that climbs back into /workspace is a tree path again.
+// treePath answers a logged path as a tree path; false when it lies outside the tree. Every path
+// is placed (place) behind the directory it starts at: the root for an absolute one, else the
+// working directory, so a path that climbs out of /workspace and back is placed where it lands.
 func (r *inputReading) treePath(logged string) (string, bool, error) {
-	var absolute string
+	base := r.working
 	switch {
 	case logged[0] == '/':
-		absolute = "/"
+		base = "/"
 	case r.inTree:
-		treePath, inside := TreePath(logged, r.working)
-		return treePath, inside, nil
-	default:
-		absolute = r.working
+		base = workspace + "/" + r.working
 	}
-	placed, err := outside(absolute, logged)
+	placed, err := place(base, logged)
 	if err != nil {
 		return "", false, fmt.Errorf("%w: %q", err, logged)
 	}
@@ -164,51 +161,97 @@ func (r *inputReading) treePath(logged string) (string, bool, error) {
 	return treePath, inside, nil
 }
 
-// outside answers logged behind the directory base, an absolute path the log reached physically,
-// as an absolute path: a ".." climbs one directory of base, which holds no link, until the path
-// enters /workspace, from where every component stays as logged, for the resolver. A ".." over a
-// component of logged itself outside the tree, or a path through a process's directories in /proc
-// or /dev/fd, is ErrInputUnplaced: either may be a link of the image, which the log cannot follow.
-func outside(base, logged string) (string, error) {
-	components := splitPath(base)
-	physical := len(components)
-	for _, component := range splitPath(logged) {
-		switch {
-		case len(components) > 0 && components[0] == strings.TrimPrefix(workspace, "/"):
-			components = append(components, component)
-		case component == "..":
-			if len(components) > physical {
-				return "", ErrInputUnplaced
-			}
-			if len(components) > 0 {
-				components = components[:len(components)-1]
-				physical--
-			}
-		default:
-			components = append(components, component)
+// place answers logged behind base, an absolute directory the log reached physically (Go logs a
+// chdir's directory, which holds no link), as an absolute path. A ".." climbs one directory where
+// that is certain: over a component of base, over /workspace itself (the mount point, never a
+// link) to the root, at the root it stays. A ".." inside the tree over a component of logged stays
+// as logged, for the resolver, which knows the tree's links; one that would climb out of the tree
+// that way, or one outside the tree over a component of logged (either may be a link of the tree
+// or the image), is ErrInputUnplaced, as is a path through a process's links (throughProcess).
+func place(base, logged string) (string, error) {
+	placing := placing{depth: -1}
+	for _, component := range splitPath(base) {
+		if err := placing.add(component, true); err != nil {
+			return "", err
 		}
 	}
-	if throughProcess(components) {
+	for _, component := range splitPath(logged) {
+		if err := placing.add(component, false); err != nil {
+			return "", err
+		}
+	}
+	if throughProcess(placing.components) {
 		return "", ErrInputUnplaced
 	}
-	return "/" + strings.Join(components, "/"), nil
+	return "/" + strings.Join(placing.components, "/"), nil
+}
+
+// placing is a path being placed: its components, whether each is certain (physical), and inside
+// the tree its depth below /workspace and whether a component of the logged name was added there.
+type placing struct {
+	components []string
+	physical   []bool
+	depth      int // -1 outside the tree
+	guessed    bool
+}
+
+// add places one component of the path.
+func (p *placing) add(component string, physical bool) error {
+	last := len(p.components) - 1
+	switch {
+	case component != "..":
+		switch {
+		case last < 0 && component == strings.TrimPrefix(workspace, "/"):
+			p.depth, physical = 0, true // the mount point
+		case p.depth >= 0:
+			p.depth++
+			p.guessed = p.guessed || !physical
+		}
+		p.components, p.physical = append(p.components, component), append(p.physical, physical)
+	case last < 0: // "/.." is "/"
+	case p.depth >= 0 && p.guessed:
+		if p.depth == 0 {
+			return ErrInputUnplaced
+		}
+		p.depth--
+		p.components, p.physical = append(p.components, component), append(p.physical, false)
+	case p.physical[last]:
+		p.components, p.physical = p.components[:last], p.physical[:last]
+		if p.depth >= 0 {
+			p.depth--
+		}
+	default:
+		return ErrInputUnplaced
+	}
+	return nil
 }
 
 // throughProcess says whether a path goes through a process's links to its directories and files:
-// /proc/<self, thread-self or a pid>/cwd or /root, or past its fd directory (a descriptor), and
-// past /dev/fd. The fd directories' own listings lead nowhere and stay readable.
+// /proc/<self, thread-self or a pid>, or one of its tasks /task/<tid>, then cwd or root, or past
+// its fd directory (a descriptor); and past /dev/fd. The fd directories' own listings lead
+// nowhere and stay readable.
 func throughProcess(components []string) bool {
 	if len(components) > 2 && components[0] == "dev" && components[1] == "fd" {
 		return true
 	}
-	if len(components) < 3 || components[0] != "proc" {
+	if len(components) < 3 || components[0] != "proc" || !processID(components[1]) {
 		return false
 	}
-	process := components[1]
-	if process != "self" && process != "thread-self" && strings.Trim(process, "0123456789") != "" {
-		return false
+	below := components[2:]
+	if below[0] == "task" && len(below) > 2 && numeric(below[1]) {
+		below = below[2:]
 	}
-	return components[2] == "cwd" || components[2] == "root" || components[2] == "fd" && len(components) > 3
+	return below[0] == "cwd" || below[0] == "root" || below[0] == "fd" && len(below) > 1
+}
+
+// processID says whether a component of /proc names a process: self, thread-self or a pid.
+func processID(component string) bool {
+	return component == "self" || component == "thread-self" || numeric(component)
+}
+
+// numeric says whether a component is a number.
+func numeric(component string) bool {
+	return component != "" && strings.Trim(component, "0123456789") == ""
 }
 
 // read adds a read of the tree to the set unless the closure keys it already.
@@ -240,7 +283,7 @@ func (r *inputReading) chdir(ctx context.Context, logged string) error {
 		return err
 	}
 	if !inside {
-		r.working, err = outside("/", logged)
+		r.working, err = place("/", logged)
 		r.inTree = false
 		return err
 	}
@@ -256,8 +299,10 @@ func (r *inputReading) chdir(ctx context.Context, logged string) error {
 	return nil
 }
 
-// symbolicLinks answers every symbolic link of the tree by its path; ErrTooManyLinks when the
-// tree holds more than maximumLinksFollowed, so the unit is not cached.
+// symbolicLinks answers every symbolic link of the tree by its path, under the layout's lock, once
+// per log at its first chdir; it resolves none: TreePart resolves each link it keys, reading a
+// link's text once per layout. ErrTooManyLinks when the tree holds more than
+// maximumLinksFollowed, so the unit is not cached.
 func (l *Layout) symbolicLinks() ([]string, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()

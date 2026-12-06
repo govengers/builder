@@ -3,6 +3,7 @@ package units_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -48,7 +49,8 @@ func TestTheInputLogNamesTheReadsOutsideTheClosure(t *testing.T) {
 		"open /etc/hosts",          // outside the tree: the image digest's
 		"chdir /workspace/docs",
 		"open readme.md",
-		"open ../a/a.go", // a ".." stays for the resolver, so not the closure's own
+		"open ../a/a.go",                 // climbs over the working directory Go logged: the closure's own
+		"open /workspace/link/../go.mod", // a ".." over a logged component stays for the resolver
 		"chdir /tmp",
 		"open somewhere", // relative outside the tree
 		"stat /workspace/nested/go.mod",
@@ -56,7 +58,7 @@ func TestTheInputLogNamesTheReadsOutsideTheClosure(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, units.InputLog{
-		Paths:       []string{"a/../docs/readme.md", "docs", "docs/../a/a.go", "docs/readme.md", "missing", "nested/go.mod"},
+		Paths:       []string{"docs", "docs/readme.md", "link/../go.mod", "missing", "nested/go.mod"},
 		Environment: []string{"HOME"},
 	}, got)
 }
@@ -112,6 +114,21 @@ func TestALinkAChdirCrossedChangesTheKey(t *testing.T) {
 	require.NotEqual(t, key("deep/x", "/workspace/deep/docs"), key("other/x", "/workspace/deep/docs"), "chdir link/../docs")
 }
 
+// A tree of more links than one key follows leaves a unit that changes directory uncached (B121).
+func TestAChdirInATreeOfTooManyLinksLeavesTheUnitUncached(t *testing.T) {
+	t.Parallel()
+	tree := treeOf(module())
+	for index := range 10_001 {
+		tree.files[fmt.Sprintf("docs/link%05d", index)] = file{content: "readme.md", mode: units.ModeSymlink}
+	}
+	layout, err := units.Read(t.Context(), tree)
+	require.NoError(t, err)
+
+	_, err = readLog(t, layout, inputLog("chdir /tmp"))
+
+	require.ErrorIs(t, err, units.ErrTooManyLinks)
+}
+
 // A relative read behind a working directory outside the tree that climbs back into /workspace
 // over the directories Go logged is a read of the tree, and so is one after a chdir back into it.
 func TestAReadClimbsBackIntoTheTree(t *testing.T) {
@@ -124,7 +141,7 @@ func TestAReadClimbsBackIntoTheTree(t *testing.T) {
 	))
 
 	require.NoError(t, err)
-	require.Equal(t, []string{"b", "b/../missing", "docs/readme.md"}, got.Paths)
+	require.Equal(t, []string{"b", "docs/readme.md", "missing"}, got.Paths)
 }
 
 // A read the log cannot place leaves its unit uncached: a ".." outside the tree over a directory
@@ -140,16 +157,23 @@ func TestAReadTheLogCannotPlaceLeavesTheUnitUncached(t *testing.T) {
 		inputLog("open /proc/thread-self/root/workspace/docs/readme.md"),
 		inputLog("open /proc/42/fd/3"),
 		inputLog("open /proc/self/root"),
+		inputLog("open /workspace/../tmp/../workspace/docs/readme.md"),
+		inputLog("open ../../tmp/../workspace/docs/readme.md"),
+		inputLog("open /workspace/link/../../tmp"),
+		inputLog("stat /proc/self/task/77/cwd/docs/readme.md"),
+		inputLog("open /proc/42/task/77/root/workspace/docs/readme.md"),
+		inputLog("open /proc/thread-self/task/77/fd/3"),
 		inputLog("chdir /tmp", "open ../dev/fd/3"),
 	} {
 		_, err := readLog(t, layout, log)
 		require.ErrorIs(t, err, units.ErrInputUnplaced, log)
 	}
 	got, err := readLog(t, layout, inputLog(
-		"open /proc/self/status", "open /proc/42/cmdline", "open /proc/self/fd", "open /proc/42/fd", "open /dev/fd", "open /workspace/../workspace/docs",
+		"open /proc/self/status", "open /proc/42/cmdline", "open /proc/self/fd", "open /proc/42/fd", "open /dev/fd",
+		"open /proc/self/task/77/fd", "open /proc/self/task/77/status", "open /workspace/../workspace/docs",
 	))
 	require.NoError(t, err, "a process's other files, the fd directories' listings, and a climb at the mount point")
-	require.Equal(t, []string{"../workspace/docs"}, got.Paths, "the resolver climbs at the mount point")
+	require.Equal(t, []string{"docs"}, got.Paths, "a climb over the mount point and back")
 }
 
 // A log the framework did not write as a whole, or one over the bound, leaves its unit uncached
@@ -188,15 +212,18 @@ func TestABrokenOrOverlongInputLogIsRefused(t *testing.T) {
 }
 
 // realInputLog runs a real test binary with -test.testlogfile and answers its log with the
-// scratch directory standing for /workspace, so the format is Go's own, not this test's idea of it.
-func realInputLog(tb testing.TB) string {
+// scratch directory standing for /workspace, so the format is Go's own, not this test's idea of it,
+// and the directory outside the tree its link out leads to.
+func realInputLog(tb testing.TB) (string, string) {
 	tb.Helper()
-	workspace := tb.TempDir()
+	workspace, away := tb.TempDir(), tb.TempDir()
+	require.NoError(tb, os.WriteFile(filepath.Join(away, "data.txt"), []byte("data\n"), 0o600))
 	for name, content := range probeTree() {
 		require.NoError(tb, os.MkdirAll(filepath.Dir(filepath.Join(workspace, name)), 0o700))
 		require.NoError(tb, os.WriteFile(filepath.Join(workspace, name), []byte(content), 0o600))
 	}
 	require.NoError(tb, os.Symlink("deep/x", filepath.Join(workspace, "link")))
+	require.NoError(tb, os.Symlink(away, filepath.Join(workspace, "out")))
 	binary := filepath.Join(tb.TempDir(), "a.test")
 	build := exec.CommandContext(tb.Context(), "go", "test", "-c", "-o", binary, "./a")
 	build.Dir = workspace
@@ -213,7 +240,7 @@ func realInputLog(tb testing.TB) string {
 	// the scratch directory as the kernel names it (macOS's /var is /private/var)
 	real, err := filepath.EvalSymlinks(workspace)
 	require.NoError(tb, err)
-	return strings.ReplaceAll(strings.ReplaceAll(string(log), real, "/workspace"), workspace, "/workspace")
+	return strings.ReplaceAll(strings.ReplaceAll(string(log), real, "/workspace"), workspace, "/workspace"), away
 }
 
 // probeTree is the probe's module: its test, files outside its package, a golden file and the
@@ -226,8 +253,8 @@ func probeTree() map[string]string {
 }
 
 // probeTest reads as tests do: a variable, a golden file, a file outside its package by a
-// relative and an absolute path, a stat of something absent, and a chdir through a link and back
-// out of where it led.
+// relative and an absolute path, a stat of something absent, a chdir through a link and back out
+// of where it led, and one through a link out of the tree.
 const probeTest = `package a
 
 import (
@@ -247,23 +274,40 @@ func TestProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = os.ReadFile("readme.md")
+	if err := os.Chdir("../../out"); err != nil { // a link of the tree out of it: Go logs where it led
+		t.Fatal(err)
+	}
+	_, _ = os.ReadFile("data.txt")
 }
 `
 
 // A real binary's log is read as the format Go writes it.
 func TestARealTestBinarysInputLogIsRead(t *testing.T) {
 	t.Parallel()
-	log := realInputLog(t)
-	tree := treeOf(probeTree())
-	tree.files["link"] = file{content: "deep/x", mode: units.ModeSymlink}
-	layout, err := units.Read(t.Context(), tree)
-	require.NoError(t, err)
+	log, away := realInputLog(t)
+	layout := func(out string) *units.Layout {
+		tree := treeOf(probeTree())
+		tree.files["link"] = file{content: "deep/x", mode: units.ModeSymlink}
+		tree.files["out"] = file{content: out, mode: units.ModeSymlink}
+		layout, err := units.Read(t.Context(), tree)
+		require.NoError(t, err)
+		return layout
+	}
+	probe := layout(away)
 
-	got, err := layout.ReadInputLog(t.Context(), strings.NewReader(log), []string{"a"}, "a")
+	got, err := probe.ReadInputLog(t.Context(), strings.NewReader(log), []string{"a"}, "a")
 	require.NoError(t, err, log)
 	require.NotContains(t, log, "link", "Go logs where the chdir led, not the link")
-	require.Equal(t, []string{"a/../docs/readme.md", "a/absent", "deep/docs", "deep/docs/readme.md", "go.mod", "link"}, got.Paths, log)
+	require.Equal(t, []string{"a/absent", "deep/docs", "deep/docs/readme.md", "docs/readme.md", "go.mod", "link", "out"}, got.Paths, log)
 	require.Contains(t, got.Environment, "PROBE_SETTING", log)
+
+	// the link out retargeted: the stored set keys it, so the unit is looked up under another key
+	key := func(layout *units.Layout) string {
+		part, err := layout.TreePart(t.Context(), []string{"a"}, units.Inputs{Extra: got.Paths})
+		require.NoError(t, err)
+		return units.FullKey("static", part, nil)
+	}
+	require.NotEqual(t, key(probe), key(layout("/elsewhere")))
 }
 
 // The reader never panics on any log, and what it answers keeps its promises: sorted, each once,
@@ -277,7 +321,8 @@ func FuzzReadInputLog(f *testing.F) {
 	} {
 		f.Add(seed)
 	}
-	f.Add(realInputLog(f))
+	real, _ := realInputLog(f)
+	f.Add(real)
 	tree := treeOf(module())
 	tree.files["link"] = file{content: "docs", mode: units.ModeSymlink}
 	tree.files["loop"] = file{content: "loop", mode: units.ModeSymlink}
