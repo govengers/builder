@@ -355,3 +355,74 @@ func TestAMoveOnAnAssignmentThatIsGoneWritesNoneAnew(t *testing.T) {
 	require.NoError(t, pool.QueryRow(t.Context(), "SELECT count(*) FROM assignments WHERE id = $1", run.ID).Scan(&rows))
 	require.Zero(t, rows, "no assignment written anew")
 }
+
+// A move decided on an assignment that another writer ended before its write is decided again:
+// the guard holds the state the move saw, not the fence alone (B83).
+func TestAMoveOnAnAssignmentEndedMeanwhileIsDecidedAgain(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	run := assigned(t, repositories, agentKey(t, repositories), uuid.New())
+	ended := false
+
+	_, err := repositories.Runs.Move(t.Context(), run.ID, "finish", func(current model.Run) (model.Run, error) {
+		if !ended { // another writer gives the assignment up, same fence, after this move read it
+			ended = true
+			_, err := pool.Exec(t.Context(), `UPDATE assignments SET state = 'given_up', ended_at = now(), verdict = 'errored',
+				summary = 'lost the agent' WHERE id = $1`, run.ID)
+			require.NoError(t, err)
+		}
+		exit := 0
+		return current.FinishedOn(model.AgentVerdict{Agent: *run.AgentID, Fence: 1, Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exit}})
+	})
+
+	require.ErrorIs(t, err, model.ErrConflict)
+	read, err := repositories.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.AssignmentStateGivenUp, read.Assignment.State, "the other writer's end stands")
+	require.Equal(t, model.RunStateRunning, read.State, "the verdict wrote nothing")
+}
+
+// An assign of a run whose id already has an assignment writes none over it: a new assignment is
+// written only while none of its id exists (B83).
+func TestAnAssignOverAnExistingAssignmentWritesNothing(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	agent := agentKey(t, repositories)
+	run := queuedOf(t, repositories)
+	other := uuid.New()
+	_, err := pool.Exec(t.Context(), `INSERT INTO assignments (id, run_id, kind, agent_id, agent_session, fence, state, assigned_at, ended_at)
+		VALUES ($1, $1, 'command', $2, $3, 1, 'given_up', now(), now())`, run.ID, agent, other)
+	require.NoError(t, err)
+
+	_, err = repositories.Runs.Move(t.Context(), run.ID, "assign", func(current model.Run) (model.Run, error) {
+		return current.Assigned(agent, uuid.New(), time.Now())
+	})
+
+	require.ErrorIs(t, err, model.ErrConflict)
+	var session uuid.UUID
+	var state string
+	require.NoError(t, pool.QueryRow(t.Context(), "SELECT agent_session, state FROM assignments WHERE id = $1", run.ID).Scan(&session, &state))
+	require.Equal(t, other, session, "the row as it was")
+	require.Equal(t, "given_up", state)
+	read, err := repositories.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.RunStateQueued, read.State)
+}
+
+// The agents' runs that ended carry their assignments, whose fence the copy of a log recovered
+// at a start ends under (B89).
+func TestTheEndedAgentRunsCarryTheirAssignments(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	session := uuid.New()
+	run := assigned(t, repositories, agentKey(t, repositories), session)
+	_, err := finished(t, repositories, run, 1)
+	require.NoError(t, err)
+
+	ended, err := repositories.Runs.EndedOnAgentsSince(t.Context(), time.Now().Add(-time.Minute), 10)
+
+	require.NoError(t, err)
+	require.Len(t, ended, 1)
+	require.Equal(t, int64(1), ended[0].Fence())
+	require.True(t, ended[0].TakenBy(session))
+}
