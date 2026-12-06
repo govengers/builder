@@ -543,3 +543,27 @@ func TestACopyThatNeverOpenedItsLogRemovesNothing(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "of the newer pair", string(kept))
 }
+
+// An older pair's copy that first steps after a newer pair replaced the run's path neither sends
+// the newer file nor removes it: its identity is the file the executor opened for it (B89).
+func TestAnOlderCopyNeverAdoptsTheNewerFile(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t, 50*time.Millisecond)
+	older := runs.Pair{Run: uuid.New(), Fence: 1}
+	fixture.relay.Follow(older, false)
+	fixture.write(t, older, []byte("of the older pair")) // opened and ended, never sent: no connection yet
+	require.NoError(t, os.Remove(fixture.logs.Path(older.Run)))
+	writer, err := fixture.logs.Create(older.Run) // the newer pair's log takes the path, its writer open
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("of the newer pair"))
+	require.NoError(t, err)
+	fixture.connect(1, nil) // the older copy steps now
+	fixture.relay.Settled(older, runs.EndSettled)
+	time.Sleep(200 * time.Millisecond) // past the older copy's bound
+	held, _ := fixture.sender.copied(0)
+	require.Empty(t, held, "the newer pair's bytes never go as the older pair's")
+	require.NoError(t, writer.Close())
+	kept, err := os.ReadFile(fixture.logs.Path(older.Run))
+	require.NoError(t, err)
+	require.Equal(t, "of the newer pair", string(kept))
+}

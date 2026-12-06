@@ -463,7 +463,6 @@ func (e *Executor) closeLog(assignment Assignment, writer logFile) (int64, error
 	if closeErr == nil {
 		closeErr = syncUp(e.options.Logs.Directory(assignment.Run))
 	}
-	e.options.Logs.End(assignment.Run)
 	e.mutex.Lock()
 	delete(e.writers, assignment.Run)
 	e.mutex.Unlock()
