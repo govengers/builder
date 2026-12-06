@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/govengers/builder/internal/units"
 )
@@ -36,8 +37,17 @@ type Options struct {
 
 // frozen is B120's frozen environment, set over the job's for the listing and every compile:
 // no user go env file, no other toolchain, no flags, no workspace file, the toolchain's own
-// experiments. GOARCH and GOAMD64 or GOARM64 come with the job frame, the agent's.
+// experiments.
 var frozen = []string{"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off", "GOEXPERIMENT="}
+
+// unset are the settings the build removes from the job's environment, an image's ENV among it, so
+// the toolchain takes its own default (B120): the target system and architecture and its level,
+// which the agent's job frame names from its hello once the run's architecture is the agent's, and
+// cgo, unless the server's UNIT_CGO_ENABLED names it.
+var unset = []string{"GOOS", "GOARCH", "GOAMD64", "GOARM64", "CGO_ENABLED"}
+
+// waitDelay bounds how long a stopped toolchain's output may stay open after its process ended.
+const waitDelay = 5 * time.Second
 
 // cgoSetting is the server's optional override of cgo for every unit build (B120); unset, the
 // toolchain decides per image.
@@ -60,6 +70,9 @@ func Run(ctx context.Context, options Options) error {
 	for index, candidate := range plan.Candidates {
 		report[index] = build.compile(ctx, index, candidate, listed[candidate])
 	}
+	if err := ctx.Err(); err != nil {
+		return err // stopped: the compiles it cut are no failures of the tree, so no report
+	}
 	encoded, err := json.Marshal(report)
 	if err != nil {
 		return err
@@ -67,15 +80,18 @@ func Run(ctx context.Context, options Options) error {
 	return os.WriteFile(filepath.Join(options.Outputs, units.ReportName), encoded, 0o644) //nolint:gosec // G306: the agent reads it
 }
 
-// job is one build: its options, its frozen environment and its flags.
+// job is one build: its options, its frozen environment and its flags, and go list's failure
+// where it listed only some candidates.
 type job struct {
 	options     Options
 	environment []string
 	flags       []string
+	listFailure string
 }
 
-// Environment is the job's environment with B120's frozen settings over it: CGO_ENABLED removed
-// unless UNIT_CGO_ENABLED names it, so the toolchain decides whether the image has a C compiler.
+// Environment is the job's environment with B120's frozen settings over it and the unset ones
+// removed: CGO_ENABLED is set only where UNIT_CGO_ENABLED names it, else the toolchain decides
+// whether the image has a C compiler.
 func Environment(job []string) []string {
 	cgo := ""
 	environment := make([]string, 0, len(job)+len(frozen)+1)
@@ -84,7 +100,7 @@ func Environment(job []string) []string {
 		switch {
 		case name == cgoSetting:
 			cgo = value
-		case name == "CGO_ENABLED" || slices.ContainsFunc(frozen, func(setting string) bool { return strings.HasPrefix(setting, name+"=") }):
+		case slices.Contains(unset, name) || slices.ContainsFunc(frozen, func(setting string) bool { return strings.HasPrefix(setting, name+"=") }):
 		default:
 			environment = append(environment, variable)
 		}
@@ -116,6 +132,7 @@ type listedPackage struct {
 	ImportPath   string
 	TestGoFiles  []string
 	XTestGoFiles []string
+	Match        []string // the command line's patterns that selected it (patternOf)
 	Error        *struct{ Err string }
 }
 
@@ -131,11 +148,16 @@ func flags(plan units.Plan) []string {
 	return arguments
 }
 
-// list lists every candidate once with `go list -e -json` and answers its package by directory.
+// list lists every candidate once with `go list -e -json` and answers its package by candidate,
+// by the pattern that selected it: a package go list cannot load (a directory name that is no
+// valid import path) has no Dir, only its error. Where go list fails after some output, its
+// standard error is kept for the candidates it did not list.
 func (j *job) list(ctx context.Context, candidates []string) (map[string]*listedPackage, error) {
-	arguments := append([]string{"list", "-e", "-json"}, j.flags...)
+	arguments := append([]string{"list", "-e", "-json", "-buildvcs=false"}, j.flags...) // a command's listing runs git without it
+	byPattern := make(map[string]string, len(candidates))
 	for _, candidate := range candidates {
-		arguments = append(arguments, "./"+candidate)
+		arguments = append(arguments, patternOf(candidate))
+		byPattern[patternOf(candidate)] = candidate
 	}
 	command := j.goCommand(ctx, arguments)
 	var standardError bytes.Buffer
@@ -143,6 +165,9 @@ func (j *job) list(ctx context.Context, candidates []string) (map[string]*listed
 	output, err := command.Output()
 	if err != nil && len(output) == 0 {
 		return nil, fmt.Errorf("go list: %w: %s", err, strings.TrimSpace(standardError.String()))
+	}
+	if err != nil {
+		j.listFailure = fmt.Sprintf("go list: %v: %s", err, strings.TrimSpace(standardError.String()))
 	}
 	listed := map[string]*listedPackage{}
 	decoder := json.NewDecoder(bytes.NewReader(output))
@@ -153,13 +178,27 @@ func (j *job) list(ctx context.Context, candidates []string) (map[string]*listed
 		} else if err != nil {
 			return nil, fmt.Errorf("go list's output: %w", err)
 		}
-		relative, err := filepath.Rel(j.options.Workspace, listedOne.Dir)
-		if err != nil {
-			continue
+		for _, pattern := range listedOne.Match {
+			if candidate, ok := byPattern[pattern]; ok {
+				listed[candidate] = &listedOne
+			}
 		}
-		listed[filepath.ToSlash(relative)] = &listedOne
+		if len(listedOne.Match) == 0 && listedOne.Dir != "" {
+			if relative, err := filepath.Rel(j.options.Workspace, listedOne.Dir); err == nil {
+				listed[filepath.ToSlash(relative)] = &listedOne
+			}
+		}
 	}
 	return listed, nil
+}
+
+// patternOf is a candidate's pattern on go's command line: its directory relative to the
+// workspace, "." for the root.
+func patternOf(candidate string) string {
+	if candidate == "." {
+		return "."
+	}
+	return "./" + candidate
 }
 
 // goCommand is one run of the toolchain in the workspace. PWD names the workspace as given, so the
@@ -168,6 +207,7 @@ func (j *job) list(ctx context.Context, candidates []string) (map[string]*listed
 func (j *job) goCommand(ctx context.Context, arguments []string) *exec.Cmd {
 	command := exec.CommandContext(ctx, j.options.Go, arguments...) //nolint:gosec // G204: the toolchain, with the plan's directories
 	command.Dir, command.Env = j.options.Workspace, append(slices.Clip(j.environment), "PWD="+j.options.Workspace)
+	command.WaitDelay = waitDelay // a stopped toolchain's children never hold its output open
 	return command
 }
 
@@ -176,7 +216,7 @@ func (j *job) compile(ctx context.Context, index int, candidate string, listed *
 	entry := units.ReportEntry{Directory: candidate, State: units.StateFailed}
 	log := filepath.Join(j.options.Outputs, units.LogName(index))
 	if listed == nil {
-		_ = os.WriteFile(log, []byte("go list did not list "+candidate+"\n"), 0o644) //nolint:gosec // G306: the agent reads it
+		_ = os.WriteFile(log, []byte(strings.TrimSpace("go list did not list "+candidate+"\n"+j.listFailure)+"\n"), 0o644) //nolint:gosec // G306: the agent reads it
 		return entry
 	}
 	entry.ImportPath = listed.ImportPath
@@ -194,7 +234,7 @@ func (j *job) compile(ctx context.Context, index int, candidate string, listed *
 	} else { // nothing written: none of the checkout's files overwritten
 		arguments = append([]string{"build", "-buildvcs=false", "-o", os.DevNull}, j.flags...)
 	}
-	arguments = append(arguments, "./"+candidate)
+	arguments = append(arguments, patternOf(candidate))
 	output, err := j.goCommand(ctx, arguments).CombinedOutput()
 	_ = os.WriteFile(log, output, 0o644) //nolint:gosec // G306: the agent reads it
 	if err != nil {
