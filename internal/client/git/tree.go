@@ -640,8 +640,8 @@ func (e treeEntry) after(position int) byte {
 // no goroutine copies them: when ctx ends or the reader closes, git is killed, its ends of the
 // pipes close with it, and a read or write blocked on the other ends returns.
 type objectReader struct {
-	// ctx is the caller's: its end is why a read fails once git is killed (failed).
-	ctx      context.Context //nolint:containedctx // the caller's, read by failed after git's kill
+	// ctx is the caller's: close tells its own kill from the caller's cancel by it.
+	ctx      context.Context //nolint:containedctx // the caller's, read by close
 	requests *os.File
 	answers  *bufio.Reader
 	answered *os.File
@@ -687,20 +687,10 @@ func (o *objectReader) close() error {
 	o.stop()
 	failures = append(failures, o.answered.Close())
 	err := <-o.done
-	if errors.Is(err, context.Canceled) {
-		err = nil // killed by close itself, its work done
+	if errors.Is(err, context.Canceled) && o.ctx.Err() == nil {
+		err = nil // killed by close itself, its work done; a caller's cancel is the caller's error
 	}
 	return errors.Join(append(failures, err)...)
-}
-
-// failed answers a read or write of the reader that failed: once the caller's context ended, its
-// end killed git and is the error, so a caller sees context.Canceled or DeadlineExceeded, with
-// the read's own failure (an EOF of the killed git's pipe) as its detail.
-func (o *objectReader) failed(err error) error {
-	if ended := o.ctx.Err(); ended != nil {
-		return fmt.Errorf("%w (%v)", ended, err) //nolint:errorlint // the read's failure is a detail, not a cause
-	}
-	return err
 }
 
 // header asks for one object and reads its answer's header: type and size.
@@ -712,12 +702,12 @@ func (o *objectReader) header(command string, id objectID) (string, int64, error
 	o.request = append(o.request, '\n')
 	if _, err := o.requests.Write(o.request); err != nil {
 		o.broken = true
-		return "", 0, o.failed(fmt.Errorf("ask for %s: %w", id, err))
+		return "", 0, fmt.Errorf("ask for %s: %w", id, err)
 	}
 	line, err := o.answers.ReadSlice('\n')
 	if err != nil {
 		o.broken = true
-		return "", 0, o.failed(fmt.Errorf("read %s: %w", id, err))
+		return "", 0, fmt.Errorf("read %s: %w", id, err)
 	}
 	fields := bytes.Fields(line)
 	if len(fields) != 3 {
@@ -779,7 +769,7 @@ func (s *treeStream) next() (treeEntry, bool, error) {
 	answers := s.reader.answers
 	if s.remaining == 0 {
 		if _, err := answers.Discard(1); err != nil { // the answer's closing newline
-			return treeEntry{}, false, s.reader.failed(fmt.Errorf("read the end of a tree: %w", err))
+			return treeEntry{}, false, fmt.Errorf("read the end of a tree: %w", err)
 		}
 		s.reader.broken = false
 		return treeEntry{}, false, nil
@@ -790,7 +780,7 @@ func (s *treeStream) next() (treeEntry, bool, error) {
 	}
 	mode, err := answers.ReadSlice(' ')
 	if err != nil {
-		return treeEntry{}, false, s.reader.failed(fmt.Errorf("a tree entry's mode: %w", err))
+		return treeEntry{}, false, fmt.Errorf("a tree entry's mode: %w", err)
 	}
 	parsed, err := strconv.ParseUint(string(mode[:len(mode)-1]), 8, 32)
 	if err != nil {
@@ -802,12 +792,12 @@ func (s *treeStream) next() (treeEntry, bool, error) {
 		return treeEntry{}, false, s.counter.structural(model.CutName(), s.isNew)
 	}
 	if err != nil {
-		return treeEntry{}, false, s.reader.failed(fmt.Errorf("a tree entry's name: %w", err))
+		return treeEntry{}, false, fmt.Errorf("a tree entry's name: %w", err)
 	}
 	s.entry.name = append(s.entry.name[:0], name[:len(name)-1]...)
 	s.entry.id = objectID{length: uint8(s.idLength)} //nolint:gosec // G115: 20 or 32
 	if _, err := io.ReadFull(answers, s.entry.id.bytes[:s.idLength]); err != nil {
-		return treeEntry{}, false, s.reader.failed(fmt.Errorf("a tree entry's id: %w", err))
+		return treeEntry{}, false, fmt.Errorf("a tree entry's id: %w", err)
 	}
 	s.remaining -= int64(len(mode) + len(name) + s.idLength)
 	if s.remaining < 0 {

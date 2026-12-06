@@ -642,9 +642,9 @@ func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
 	require.NotContains(t, string(asked), "contents "+oversized, "git never inflates it")
 }
 
-// A count whose caller cancels it while git answers ends with context.Canceled: the cancel kills
-// cat-file, and the read that then fails on its closed pipe is the cancel's detail, not the error
-// (a caller tells a stop from a failure by it).
+// A count whose caller cancels it while git answers ends with context.Canceled beside the read
+// that then fails on the killed cat-file's pipe: the reader's close keeps a caller's cancel and
+// drops only its own kill.
 func TestACancelledCountEndsWithTheCancel(t *testing.T) {
 	t.Parallel()
 	asked := filepath.Join(t.TempDir(), "asked")
@@ -688,6 +688,6 @@ func TestACancelledCountEndsWithTheCancel(t *testing.T) {
 		err := <-ended
 
 		require.ErrorIs(t, err, context.Canceled, name)
-		require.ErrorContains(t, err, "EOF", "%s keeps the read's failure as a detail", name)
+		require.ErrorContains(t, err, "EOF", "%s keeps the read's failure", name)
 	}
 }
