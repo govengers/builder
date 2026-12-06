@@ -53,8 +53,9 @@ func run() error {
 	}
 	defer func() { _ = connection.Close() }()
 	hello := protocol.Hello{
-		Type: protocol.TypeHello, Session: uuid.New(), Version: "fakeagent", Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
-		Capacity: protocol.Capacity{Runs: 2}, Occupied: []uuid.UUID{}, Holding: []json.RawMessage{}, Abandoned: []protocol.RunFence{},
+		Type: protocol.TypeHello, Session: uuid.New(), Version: "fakeagent", Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
+		Limits:   protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
+		Capacity: protocol.Capacity{Runs: 2}, Occupied: []uuid.UUID{}, Holding: []json.RawMessage{}, Abandoned: []protocol.AssignmentFence{},
 	}
 	if err := connection.WriteJSON(hello); err != nil {
 		return fmt.Errorf("hello: %w", err)

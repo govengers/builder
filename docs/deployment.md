@@ -164,7 +164,7 @@ and its refs, the directories under `runs/` that no run owns, the workspaces end
 projects that no longer exist, and of living projects the caches of images they left: an image's `go-build` and
 `golangci-lint` go 2 days after their last use, never while a run uses them, and never the project's newest (the
 image a run used last); the project-level `go-build` and `golangci-lint` of a server before the split per image
-go at the first pass (design B70). With `EXECUTION=agent`, a living project's caches are the agents' (they mount `cache/<project id>/<name>` for every cache, design B90) and housekeeping leaves them alone. After a switch from `EXECUTION=server` to `EXECUTION=agent`, the server's own `cache/<project id>/images/` stays until an operator removes it by hand. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
+go at the first pass (design B70). With `EXECUTION=agent`, a living project's caches are the agents' (each agent lays them out below its own data directory as above: the downloads per project, `go-build` and `golangci-lint` per image, design B90) and the server's housekeeping leaves them alone; an agent removes no old image's caches yet, so every image switch adds a set to an agent's `cache/<project id>/images/`: a cold `go-build` of this repository takes about 700 MB, with `-race` and the linter's cache about 1 to 2 GB per image, per project, per agent. Until the agent sweeps them, remove by hand the image caches not used for 2 days, keeping each project's newest: list them with `find <data>/cache/*/images -mindepth 1 -maxdepth 1 -type d -mtime +2`, leave out per project the newest by modification time (`ls -t <data>/cache/<project id>/images | head -1`) and any image a running sandbox uses, and remove the rest. The rule holds only while every sandbox mounts its caches at its start, which sets that time: once agents pool ready sandboxes (W9b), a pooled sandbox can mount an image's caches long before its run, and the command no longer tells which are unused. The per-project `go-build` and `golangci-lint` an agent kept before this layout are no longer mounted and can go. After a switch from `EXECUTION=server` to `EXECUTION=agent`, the server's own `cache/<project id>/images/` stays until an operator removes it by hand. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
 its commit until its own files go. The run's record stays and says it with `filesPrunedAt`; `builder log` of such a
 run says the log was pruned and exits 4. An admin starts a pass with `builder api run-housekeeping`; a worker takes it
 within a minute. One pass runs at most 30 minutes and marks at most 10 000 runs; the next pass continues. Every push
@@ -265,6 +265,22 @@ On SIGTERM the server answers readiness with 503, waits `READINESS_DELAY_SECONDS
 within the rest of 25 s, closes the WebSockets with 1001 and stops the live engine and the job worker. Runs executing
 stop: their sandboxes are removed, and the next start finishes a running run `errored`, "the server restarted", and
 executes a queued one again (design B66). Give the container a grace period of at least 30 s.
+
+## Upgrading the server and the agents
+
+The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's
+subprotocol (`builder-agent.2`). A server and an agent of different versions refuse each other with 4409; the agent
+keeps dialing at its backoff's cap (30 s) and says the refusal once a minute, so an upgrade that changes the version
+upgrades both, in either order: an agent connects once both speak one version. Runs in flight end as at
+an agent's restart (B86). An agent of version 2 reads the outcomes and releases a version-1 agent kept in its data
+directory unchanged.
+
+A downgrade to version 1 works while every assignment is a run's (M3): version 2 writes the kept files with the
+run's id in the field version 1 reads. Once an agent ran unit runs (W11), remove its kept files
+(`<data>/agent/runs/*/outcome.json` and `released`) before it starts as version 1, or upgrade again;
+their runs end as at an agent's restart. Version 1 does not read version 2's pins of the runs' objects
+(`<assignment id>-<fence>`, B92): its start's sweep keeps them as none of its own, so their objects stay in the
+agent's store until it runs version 2 again, whose sweep removes them.
 
 ## Running with Docker Compose
 
