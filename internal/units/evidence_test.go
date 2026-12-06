@@ -8,9 +8,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -114,10 +116,12 @@ func TestTheEvidenceRules(t *testing.T) {
 		`{"Action":"pass","Test":"TestA"}` + "\n":                               "no PASS or FAIL line", // a converter's event
 		"\x16--- PASS: " + strings.Repeat("x", 70<<10) + " (0.00s)\n\x16PASS\n": "over the bound",
 	} {
-		evidence, err := units.ReadEvidence(strings.NewReader(stream), 0)
-		require.NoError(t, err)
-		require.False(t, evidence.Complete, stream[:min(len(stream), 60)])
-		require.Contains(t, evidence.Reason, reason)
+		for _, reader := range readersOf(stream) {
+			evidence, err := units.ReadEvidence(reader, 0)
+			require.NoError(t, err)
+			require.False(t, evidence.Complete, stream[:min(len(stream), 60)])
+			require.Contains(t, evidence.Reason, reason)
+		}
 	}
 	// a test's own output line far over the bound is read past
 	long := "\x16=== RUN   TestA\n" + strings.Repeat("o", 200<<10) + "\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n"
@@ -131,23 +135,27 @@ func TestTheEvidenceRules(t *testing.T) {
 // both.
 func peak(t *testing.T, read func() (units.Evidence, error)) (units.Evidence, uint64, uint64) {
 	t.Helper()
+	// runtime/metrics, unlike ReadMemStats, never stops the world: sampling slows nothing down.
+	samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}, {Name: "/gc/heap/allocs:bytes"}}
 	runtime.GC()
-	var before runtime.MemStats
-	runtime.ReadMemStats(&before)
+	metrics.Read(samples)
+	heap, allocated := samples[0].Value.Uint64(), samples[1].Value.Uint64()
 	var highest atomic.Uint64
 	stop := make(chan struct{})
 	sampled := make(chan struct{})
 	go func() {
 		defer close(sampled)
-		var stats runtime.MemStats
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		sample := []metrics.Sample{{Name: samples[0].Name}}
 		for {
 			select {
 			case <-stop:
 				return
-			case <-time.After(2 * time.Millisecond):
-				runtime.ReadMemStats(&stats)
-				if stats.HeapAlloc > before.HeapAlloc && stats.HeapAlloc-before.HeapAlloc > highest.Load() {
-					highest.Store(stats.HeapAlloc - before.HeapAlloc)
+			case <-ticker.C:
+				metrics.Read(sample)
+				if now := sample[0].Value.Uint64(); now > heap && now-heap > highest.Load() {
+					highest.Store(now - heap)
 				}
 			}
 		}
@@ -156,9 +164,8 @@ func peak(t *testing.T, read func() (units.Evidence, error)) (units.Evidence, ui
 	close(stop)
 	<-sampled
 	require.NoError(t, err)
-	var after runtime.MemStats
-	runtime.ReadMemStats(&after)
-	return evidence, highest.Load(), after.TotalAlloc - before.TotalAlloc
+	metrics.Read(samples)
+	return evidence, highest.Load(), samples[1].Value.Uint64() - allocated
 }
 
 // A unit's stream of any size, of any number of tests or of any length of names costs the parser
@@ -223,10 +230,18 @@ func TestTheEvidencesDefensiveRules(t *testing.T) {
 		"\x16=== RUN   TestA\nout \x1b\x1b\x16--- PASS: TestA (0.00s)\n\x16PASS\n":                                       "an escaped escape, then a marker",
 		"\x16=== RUN   TestA\n\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n": "two runs open at once, both ended",
 	} {
-		evidence, err := units.ReadEvidence(strings.NewReader(stream), 0)
-		require.NoError(t, err)
-		require.True(t, evidence.Complete, "%s: %s", name, evidence.Reason)
+		for _, reader := range readersOf(stream) {
+			evidence, err := units.ReadEvidence(reader, 0)
+			require.NoError(t, err)
+			require.True(t, evidence.Complete, "%s: %s", name, evidence.Reason)
+		}
 	}
+}
+
+// readersOf reads a stream whole and a byte at a time, so that each of its bytes is once a read's
+// last and the next one's first: an escape and its marker, a line and its newline in two reads.
+func readersOf(stream string) []io.Reader {
+	return []io.Reader{strings.NewReader(stream), iotest.OneByteReader(strings.NewReader(stream))}
 }
 
 // repeating reads a line again and again.

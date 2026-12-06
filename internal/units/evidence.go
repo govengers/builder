@@ -146,28 +146,32 @@ type frameworkLines struct {
 	line        []byte // the framework line being read
 }
 
-// read scans the stream byte by byte in chunks: an unescaped marker starts a framework line, a
-// newline ends it; everything else is a test's output and is not kept.
+// read scans the stream in chunks: an unescaped marker starts a framework line, a newline ends it;
+// everything else is a test's output and is not kept. It jumps to the next marker or newline rather
+// than looking at each byte, and tells an escaped marker by the escapes right before it.
 func (f *frameworkLines) read(stream io.Reader) error {
 	chunk := make([]byte, 32<<10)
-	framing, escaped := false, false
+	framing, escaped := false, false // escaped: the output so far ends in an odd run of escapes
 	for {
 		count, err := stream.Read(chunk)
-		for _, value := range chunk[:count] {
-			switch {
-			case framing && value == '\n':
-				f.take(f.line)
-				framing, f.line = false, f.line[:0]
-			case framing:
-				if len(f.line) < evidenceLine {
-					f.line = append(f.line, value)
-				} else if f.cut == "" {
-					f.cut = "a line of the framework over the bound"
+		for rest := chunk[:count]; len(rest) > 0; {
+			if framing {
+				end := bytes.IndexByte(rest, '\n')
+				if end < 0 {
+					f.extend(rest)
+					break
 				}
-			case value == marker && !escaped:
-				framing = true
+				f.extend(rest[:end])
+				f.take(f.line)
+				framing, f.line, rest = false, f.line[:0], rest[end+1:]
+				continue
 			}
-			escaped = !framing && value == escape && !escaped
+			next := bytes.IndexByte(rest, marker)
+			if next < 0 {
+				escaped = escapedAfter(escaped, rest)
+				break
+			}
+			framing, escaped, rest = !escapedAfter(escaped, rest[:next]), false, rest[next+1:]
 		}
 		switch {
 		case errors.Is(err, io.EOF):
@@ -179,6 +183,26 @@ func (f *frameworkLines) read(stream io.Reader) error {
 			return fmt.Errorf("units: read a unit's output: %w", err)
 		}
 	}
+}
+
+// escapedAfter says whether output ends in an odd run of escapes, given whether the output before
+// it did: testing escapes a marker in a test's output with one escape, and an escape with another.
+func escapedAfter(before bool, output []byte) bool {
+	run := len(output) - len(bytes.TrimRight(output, string(escape)))
+	if run == len(output) {
+		return before != (run%2 == 1)
+	}
+	return run%2 == 1
+}
+
+// extend adds a part of a framework line within its bound.
+func (f *frameworkLines) extend(part []byte) {
+	if room := evidenceLine - len(f.line); len(part) > room {
+		f.line = append(f.line, part[:max(room, 0)]...)
+		f.passBound("a line of the framework over the bound")
+		return
+	}
+	f.line = append(f.line, part...)
 }
 
 // take takes one framework line, the marker stripped. It works on the line's bytes: only a kept
