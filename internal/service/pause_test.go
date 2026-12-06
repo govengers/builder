@@ -704,7 +704,10 @@ func TestAMutationWhoseCommitRunsIntoItsBoundPausesTheServer(t *testing.T) {
 	holdCommits(t, observer, "AFTER INSERT ON projects", "true")
 	// The mutation's bound starts at its commit: a second from whenever the commit asks, so a loaded
 	// host's slow insert never ends the mutation before the commit it must run into (B81).
-	ctx := boundAtCommit{Context: adminContext(t, application), bound: time.Second}
+	// Under a real bound of 30 s: a hang before the commit fails the call, not go test's alarm.
+	parent, cancel := context.WithTimeout(adminContext(t, application), 30*time.Second)
+	defer cancel()
+	ctx := boundAtCommit{Context: parent, bound: time.Second}
 
 	_, _, err := application.Engine.Call(ctx, createProject())
 	require.Error(t, err)
@@ -718,15 +721,22 @@ func TestAMutationWhoseCommitRunsIntoItsBoundPausesTheServer(t *testing.T) {
 	require.Zero(t, projects, "the drain ended the held commit before the server led again")
 }
 
-// boundAtCommit is a context whose deadline lies bound after whenever it is asked: the commit's
-// bound (database.CommitContext reads the deadline at the commit) starts with the commit, and no
-// step before it is cut. It is never done before its parent.
+// boundAtCommit is a context whose deadline lies bound after whenever it is asked, never past its
+// parent's: the commit's bound (database.CommitContext reads the deadline at the commit) starts
+// with the commit, and the steps before it run under the parent's real bound only. A context
+// derived from it asks the deadline too, so a later bound it asks for is cut to the parent's.
 type boundAtCommit struct {
 	context.Context //nolint:containedctx // a context that answers its own deadline
 	bound           time.Duration
 }
 
-func (b boundAtCommit) Deadline() (time.Time, bool) { return time.Now().Add(b.bound), true }
+func (b boundAtCommit) Deadline() (time.Time, bool) {
+	deadline := time.Now().Add(b.bound)
+	if parent, bounded := b.Context.Deadline(); bounded && parent.Before(deadline) {
+		deadline = parent
+	}
+	return deadline, true
+}
 
 // A socket's unit runs on the socket's context, which its close ends; a mutation whose socket
 // closes during its commit still commits (database.CommitContext), and the server keeps leading.
