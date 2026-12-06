@@ -47,6 +47,7 @@ func (a *Application) newAgents(t *testing.T, repositories *Repositories, option
 	a.Agents, err = service.NewAgentHub(&service.AgentHubOptions{
 		AgentRecords: repositories.Agents, AgentKeys: repositories.Keys, Leadership: leader, ChangeFeed: a.feed(listener),
 		Emitter: a.Events, Grace: AgentGrace, PoolProjects: repositories.Projects, Registerer: a.AgentMetrics, Namespace: server.Namespace,
+		ExecutionPolicy: service.AgentExecutionPolicy(treeBounds(options)),
 	})
 	require.NoError(t, err)
 	a.AgentSockets, err = controller.NewAgentSocketController(&controller.AgentSocketControllerOptions{

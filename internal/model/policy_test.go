@@ -46,3 +46,13 @@ func TestAGoEnvironmentReadsBackOnlyAsWritten(t *testing.T) {
 		require.Error(t, json.Unmarshal([]byte(encoded), &read), name)
 	}
 }
+
+// A job frame names every target setting, the unset ones empty, so an image's own never reaches a
+// unit run (B87, B130).
+func TestAJobFrameNamesEveryTargetSetting(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, []string{
+		"GOENV=off", "GOTOOLCHAIN=local", "GOFLAGS=", "GOWORK=off", "GOEXPERIMENT=", "GOARCH=amd64", "GOAMD64=v1",
+		"GOOS=", "GOARM64=", "CGO_ENABLED=",
+	}, model.GoEnvironment{GoArch: "amd64", GoAMD64: "v1"}.JobVariables())
+}

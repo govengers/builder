@@ -19,7 +19,9 @@ ON CONFLICT (id) DO UPDATE SET
     ended_at = CASE WHEN excluded.state = 'assigned' THEN NULL ELSE coalesce(assignments.ended_at, excluded.ended_at) END,
     verdict = excluded.verdict, exit_code = excluded.exit_code, summary = excluded.summary, image_digest = excluded.image_digest,
     log_bytes = excluded.log_bytes, delivered_at = excluded.delivered_at, reported_at = excluded.reported_at,
-    agent_stages = excluded.agent_stages, sandbox_kind = excluded.sandbox_kind, payload = excluded.payload
+    agent_stages = excluded.agent_stages, sandbox_kind = excluded.sandbox_kind, payload = excluded.payload,
+    -- a new fence's sandbox is its own released's
+    sandbox_id = CASE WHEN excluded.fence <> assignments.fence THEN NULL ELSE assignments.sandbox_id END
 WHERE assignments.fence = @expected_fence AND assignments.state = @expected_state;
 
 -- name: ListHeadAssignmentsOfRuns :many
@@ -46,11 +48,11 @@ WHERE id = @id AND agent_id = @agent_id AND fence = @fence AND sandbox_id IS NUL
 -- name: GetAssignment :one
 SELECT * FROM assignments WHERE id = @id;
 
--- name: ListHeldAssignments :many
+-- name: ListHeldUnitAssignments :many
 -- The builds' and units' assignments agents hold (B83, B85): what a leading period learns from the
 -- record at its start, beside the M3 runs. Through assignments_agent_assigned's predicate; bounded
--- by the agents' slots.
-SELECT * FROM assignments WHERE state = 'assigned' AND kind <> 'command' ORDER BY assigned_at, id LIMIT 10000;
+-- by the agents' slots, one row beyond the bound so that a full page shows.
+SELECT * FROM assignments WHERE state = 'assigned' AND kind <> 'command' ORDER BY assigned_at, id LIMIT 10001;
 
 -- name: ListHeldUnitAssignmentsOfAgent :many
 -- The builds' and units' assignments an agent holds (B83, B86): what its hello is reconciled with
@@ -58,4 +60,4 @@ SELECT * FROM assignments WHERE state = 'assigned' AND kind <> 'command' ORDER B
 SELECT * FROM assignments
 WHERE agent_id = @agent_id AND state = 'assigned' AND kind <> 'command'
 ORDER BY assigned_at, id
-LIMIT 1000;
+LIMIT 1001;

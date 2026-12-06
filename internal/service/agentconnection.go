@@ -106,15 +106,8 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	d.mutex.Lock()
 	delete(d.agents, key) // the replaced connection takes no assignment while this one waits
 	d.disarmGrace(key)
-	d.connecting++
 	d.mutex.Unlock()
-	defer func() {
-		d.mutex.Lock()
-		if d.connecting--; d.connecting == 0 {
-			clear(d.endedMeanwhile)
-		}
-		d.mutex.Unlock()
-	}()
+	defer d.beginRead()()
 	if err := d.awaitAssignments(ctx, key); err != nil {
 		return AgentWelcome{}, err
 	}
@@ -172,6 +165,29 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 		}
 	}
 	return assignments
+}
+
+// beginRead counts a read of the record the dispatch takes up later, until the returned end:
+// meanwhile every end is marked in endedMeanwhile, so the read's result never takes it back.
+func (d *AgentDispatch) beginRead() (end func()) {
+	d.mutex.Lock()
+	d.reading++
+	d.mutex.Unlock()
+	return func() {
+		d.mutex.Lock()
+		if d.reading--; d.reading == 0 {
+			clear(d.endedMeanwhile)
+		}
+		d.mutex.Unlock()
+	}
+}
+
+// markEndedMeanwhile marks an end while a read of the record is taken up; the caller holds the
+// mutex.
+func (d *AgentDispatch) markEndedMeanwhile(id uuid.UUID) {
+	if d.reading > 0 {
+		d.endedMeanwhile[id] = true
+	}
 }
 
 // awaitAssignments waits until no assignment of the agent is being written, at most
@@ -325,25 +341,63 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 	return nil
 }
 
-// released records the sandbox an agent's released names for its assignment (B90), once, guarded
-// by agent and fence, off the socket's reader: a fact of the assignment, best effort, so a write
-// that fails is said on a wide event and not tried again.
+// releasesQueued bounds the released frames waiting for their write: one per slot of many agents.
+const releasesQueued = 1024
+
+// agentReleased is an agent's released frame, by the agent's key.
+type agentReleased struct {
+	key      uuid.UUID
+	released protocol.Released
+}
+
+// released queues the sandbox an agent's released names for its assignment (B90) for its write,
+// off the socket's reader: a fact of the assignment, best effort, so one beyond the queue's bound
+// is dropped and said on a wide event.
 func (d *AgentDispatch) released(key uuid.UUID, released protocol.Released) {
-	d.mutex.Lock()
-	ctx := d.ctx
-	d.mutex.Unlock()
-	if ctx == nil || released.Sandbox == "" {
+	if released.Sandbox == "" {
 		return
 	}
-	go func() {
-		attempt, cancel := context.WithTimeout(ctx, d.attemptTimeout)
-		defer cancel()
-		if _, err := d.recordSandbox(attempt, released.Assignment, key, released.Fence, released.Sandbox); err != nil {
-			we := wideevent.Begin(d.emitter, "agent.released")
-			we.UUID("assignment.id", released.Assignment).Int64("assignment.fence", released.Fence).Bool("degraded", true).Failure(err)
-			we.Emit()
+	select {
+	case d.releases <- agentReleased{key: key, released: released}:
+	default:
+		d.releasedFailed(released, errReleasesFull)
+	}
+}
+
+// errReleasesFull is a released dropped because the queue of their writes is full.
+var errReleasesFull = errors.New("the queue of released frames is full")
+
+// recordReleases writes the queued released frames one at a time until ctx ends: each once,
+// guarded by agent and fence, under the leadership's fence (B81) and bounded; a write that fails is
+// said on a wide event and not tried again.
+func (d *AgentDispatch) recordReleases(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case next := <-d.releases:
+			if err := d.recordRelease(ctx, next); err != nil {
+				d.releasedFailed(next.released, err)
+			}
 		}
-	}()
+	}
+}
+
+// recordRelease is the write of one released.
+func (d *AgentDispatch) recordRelease(ctx context.Context, next agentReleased) error {
+	writing, release := d.hub.fence(ctx)
+	defer release()
+	attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
+	defer cancel()
+	_, err := d.recordSandbox(attempt, next.released.Assignment, next.key, next.released.Fence, next.released.Sandbox)
+	return err
+}
+
+// releasedFailed says on a wide event that a released's sandbox was not written.
+func (d *AgentDispatch) releasedFailed(released protocol.Released, err error) {
+	we := wideevent.Begin(d.emitter, "agent.released")
+	we.UUID("assignment.id", released.Assignment).Int64("assignment.fence", released.Fence).Bool("degraded", true).Failure(err)
+	we.Emit()
 }
 
 // counted takes an agent's count of its slots (B84) and assigns what it frees.

@@ -81,7 +81,7 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
 		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
 		tracks: map[uuid.UUID]*runTrack{}, units: map[uuid.UUID]model.Assignment{}, backstops: map[uuid.UUID]*deadline{},
-		graces:    map[uuid.UUID]*deadline{},
+		graces: map[uuid.UUID]*deadline{}, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]bool{}, withheld: map[uuid.UUID]withheldBuild{},
 		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
 }
@@ -385,7 +385,7 @@ func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 		return func() bool { return true }
 	}
 	run := model.Run{ID: uuid.New(), Recipe: model.Recipe{Timeout: time.Hour, Units: &model.Units{Timeout: 10 * time.Minute}}}
-	assigned := time.Now()
+	assigned := time.Now().Add(-10 * time.Minute) // its bound counts from its assignment, not from the take
 	unit := model.Assignment{ID: uuid.New(), Run: run.ID, Kind: model.AssignmentKindUnit, Agent: agent.key, Fence: 1, AssignedAt: assigned}
 	build := model.Assignment{ID: uuid.New(), Run: run.ID, Kind: model.AssignmentKindBuild, Agent: agent.key, Fence: 1, AssignedAt: assigned}
 
@@ -394,8 +394,8 @@ func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 	dispatch.mutex.Unlock()
 
 	require.Len(t, delays, 2)
-	require.InDelta(t, (15*time.Minute + 10*time.Minute + 30*time.Second + 5*time.Minute).Seconds(), delays[0].Seconds(), 2)
-	require.InDelta(t, (15*time.Minute + time.Hour + 5*time.Minute).Seconds(), delays[1].Seconds(), 2)
+	require.InDelta(t, (15*time.Minute + 10*time.Minute + 30*time.Second + 5*time.Minute - 10*time.Minute).Seconds(), delays[0].Seconds(), 2)
+	require.InDelta(t, (15*time.Minute + time.Hour + 5*time.Minute - 10*time.Minute).Seconds(), delays[1].Seconds(), 2)
 	require.Equal(t, dispatched{agent: agent.key, fence: 1}, dispatch.running[unit.ID])
 	require.Equal(t, unit, dispatch.units[unit.ID])
 }

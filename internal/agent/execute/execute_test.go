@@ -1,6 +1,7 @@
 package execute_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -403,7 +404,12 @@ func TestAnExecutionThatExitsZeroIsGreen(t *testing.T) {
 	require.Equal(t, "1000:1000", spec.User)
 	require.Equal(t, []string{"/opt/builder/builder", "runner"}, spec.Entrypoint)
 	require.Equal(t, "instance-1", spec.Labels["builder.agent"])
-	require.Contains(t, spec.Env, "GOCACHE=/cache/go-build")
+	require.Equal(t, []string{
+		"HOME=/home/builder", "TZ=UTC", "CI=true", "GOCACHE=/cache/go-build", "GOMODCACHE=/cache/go-mod",
+		"BUN_INSTALL_CACHE_DIR=/cache/bun", "GOLANGCI_LINT_CACHE=/cache/golangci-lint",
+	}, spec.Env, "B90's environment, which the agent's runs' policy names (B74)")
+	require.Equal(t, model.AgentSandboxUser, spec.User)
+	require.Equal(t, model.AgentSandboxEntrypoint(), spec.Entrypoint)
 	require.Equal(t, int64(256<<20), spec.Tmpfs, "the limits' tmpfs at /tmp (B90)")
 	require.Len(t, runtime.removed, 1)
 	require.False(t, runtime.killed, "the fast path kills nothing")
@@ -1281,4 +1287,40 @@ func TestTheCachesOfAnImageAreItsOwn(t *testing.T) {
 			require.Equal(t, old[target], switched[target], "%s stays the project's", cache.Name)
 		}
 	}
+}
+
+// An assignment's Output is told every byte of the command's output in order, also what the log's
+// bound cuts (a unit's test2json stream, B123), and the log takes what it answers (its text).
+func TestTheOutputIsToldPastTheLogsBound(t *testing.T) {
+	t.Parallel()
+	var told bytes.Buffer
+	var mutex sync.Mutex
+	run := unreleased(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		for index := range 50 {
+			runner.send(protocol.Output(strings.Repeat(string(rune('a'+index%26)), 100)))
+		}
+		runner.exited(0)
+		runner.echo()
+	}, func(runtime *fakeRuntime) {
+		runtime.head, runtime.tail = 1000, 500
+		runtime.shapeJob = func(assignment *execute.Assignment) {
+			assignment.Output = func(data []byte) []byte {
+				mutex.Lock()
+				defer mutex.Unlock()
+				told.Write(data)
+				return bytes.ToUpper(data)
+			}
+		}
+	})
+	require.NoError(t, run.result.Release(t.Context()))
+	var expected strings.Builder
+	for index := range 50 {
+		expected.WriteString(strings.Repeat(string(rune('a'+index%26)), 100))
+	}
+	mutex.Lock()
+	defer mutex.Unlock()
+	require.Equal(t, expected.String(), told.String(), "all of it, in order")
+	require.Less(t, len(run.output()), told.Len(), "while the log is cut")
+	require.True(t, strings.HasSuffix(string(run.output()), strings.ToUpper(expected.String()[expected.Len()-100:])), "the log takes what Output answers")
 }

@@ -40,20 +40,8 @@ func (d *AgentDispatch) buildFor(ctx context.Context) func(run model.Run) (json.
 // takeBuild makes a units run's build, just written, the agent's: the dispatch knows the run and
 // the build and arms the build's backstop; the caller holds the mutex.
 func (d *AgentDispatch) takeBuild(run model.Run) {
-	build := *run.Assignment
 	d.unitRuns[run.ID] = run
-	d.units[build.ID] = build
-	d.running[build.ID] = dispatched{agent: build.Agent, fence: build.Fence}
-	d.trackAssignment(build, run)
-	d.armUnitBackstop(build, run)
-}
-
-// trackAssignment keeps what a build's or unit's launch says, as track does a run's; the caller
-// holds the mutex.
-func (d *AgentDispatch) trackAssignment(assignment model.Assignment, run model.Run) {
-	if _, tracked := d.tracks[assignment.ID]; !tracked {
-		d.tracks[assignment.ID] = &runTrack{launchFrom: run.QueuedAt, delivered: assignment.Delivered}
-	}
+	d.takeUnit(*run.Assignment, map[uuid.UUID]model.Run{run.ID: run})
 }
 
 // unitFrame is the `assign` of a build or a unit (B123, B130): its run's tree, image and manifest,
@@ -179,14 +167,11 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, f
 	}
 	we.Int("units.assigned", len(created)).Success()
 	for _, assignment := range created {
+		d.takeUnit(assignment, d.unitRuns) // a run that ended meanwhile gives its unit up
 		run, known := d.unitRuns[assignment.Run]
-		d.units[assignment.ID] = assignment
-		d.running[assignment.ID] = dispatched{agent: agent.key, fence: assignment.Fence}
 		if !known {
 			continue
 		}
-		d.trackAssignment(assignment, run)
-		d.unitBackstop(assignment, run)
 		if d.agents[agent.key] != agent || agent.delivered[assignment.ID] {
 			continue
 		}
@@ -341,8 +326,7 @@ func (d *AgentDispatch) redeliverUnits(agent *dispatchedAgent, hello model.Agent
 		if d.endedMeanwhile[unit.ID] || d.endedMeanwhile[unit.Run] {
 			continue
 		}
-		d.units[unit.ID] = unit
-		d.running[unit.ID] = dispatched{agent: agent.key, fence: unit.Fence}
+		d.takeUnit(unit, runs)
 		if actions.excluded[unit.ID] {
 			agent.delivered[unit.ID] = true
 		}

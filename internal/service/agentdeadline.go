@@ -101,6 +101,12 @@ func (d *AgentDispatch) armBackstop(run model.Run) {
 // armBackstopIn arms the backstop of the run's assignment of fence after delay; the caller holds
 // the mutex.
 func (d *AgentDispatch) armBackstopIn(id, key uuid.UUID, fence int64, delay time.Duration) {
+	d.armEndIn(id, key, fence, delay, model.SummaryAgentDidNotReport)
+}
+
+// armEndIn arms the give-up of an assignment of fence with summary after delay, in its backstop's
+// place; the caller holds the mutex.
+func (d *AgentDispatch) armEndIn(id, key uuid.UUID, fence int64, delay time.Duration, summary string) {
 	d.disarmBackstop(id)
 	if d.stopped {
 		return
@@ -114,13 +120,13 @@ func (d *AgentDispatch) armBackstopIn(id, key uuid.UUID, fence int64, delay time
 		}
 		ctx, paused, stopped := d.ctx, d.paused, d.stopped
 		if ctx == nil && !paused && !stopped {
-			d.armBackstopIn(id, key, fence, assignRetry) // Run has not begun yet
+			d.armEndIn(id, key, fence, assignRetry, summary) // Run has not begun yet
 			d.mutex.Unlock()
 			return
 		}
 		d.mutex.Unlock()
 		if ctx != nil && ctx.Err() == nil && !paused && !stopped {
-			d.giveUp(ctx, runEnd{run: id, agent: key, fence: fence, summary: model.SummaryAgentDidNotReport, valid: func() bool {
+			d.giveUp(ctx, runEnd{run: id, agent: key, fence: fence, summary: summary, valid: func() bool {
 				return d.backstops[id] == armed && !d.paused
 			}})
 		}
@@ -201,6 +207,7 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 	key, summary, valid := end.agent, end.summary, end.valid
 	errStopped := errors.New("stopped")
 	var running []model.Run
+	var units []model.Assignment
 	_, err := retry(ctx, func() error {
 		if !d.stillValid(valid) {
 			return errStopped
@@ -208,7 +215,13 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 		defer cancel()
 		var err error
-		running, err = d.runningOf(reading, key)
+		if running, err = d.runningOf(reading, key); err != nil {
+			return err
+		}
+		if d.heldUnitsOf == nil {
+			return nil // a dispatch without units (a test's)
+		}
+		units, err = d.heldUnitsOf(reading, key)
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	if err != nil {
@@ -226,26 +239,13 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 		end.run, end.fence = run.ID, run.Fence()
 		d.giveUp(ctx, end)
 	}
-	for _, unit := range d.unitsOf(key) {
-		end.run, end.fence = unit.ID, unit.Fence
+	for _, unit := range units {
+		end.run, end.fence, end.unit = unit.ID, unit.Fence, true
 		d.giveUp(ctx, end)
 	}
 	if d.stillValid(valid) {
 		d.agentLost(ctx, key) // the agent's units runs that still wait end (B85, PR 4)
 	}
-}
-
-// unitsOf answers the builds' and units' assignments the dispatch knows the agent to hold.
-func (d *AgentDispatch) unitsOf(key uuid.UUID) []model.Assignment {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-	var held []model.Assignment
-	for _, unit := range d.units {
-		if unit.Agent == key {
-			held = append(held, unit)
-		}
-	}
-	return held
 }
 
 // stillValid says whether an end may still be written: valid, if set, under the mutex.
@@ -267,6 +267,8 @@ type runEnd struct {
 	fence      int64
 	summary    string
 	valid      func() bool
+	// unit is a build's or unit's assignment the record holds, whether the dispatch has it or not.
+	unit bool
 	// absent is an end decided by the agent's absence (the grace): each attempt holds the agent's
 	// lock, which a hello holds through its registration and welcome, so no hello completes
 	// between the attempt's check and its write.
@@ -299,7 +301,7 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) bool {
 		attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 		defer cancel()
 		given := model.GiveUp{Agent: key, Fence: fence, Summary: summary, Seen: model.Stages{Delivered: d.delivered(run)}}
-		if _, unit := d.unitAssignment(run); unit { // a build's or unit's: its run runs on
+		if _, unit := d.unitAssignment(run); unit || end.unit { // a build's or unit's: its run runs on
 			_, err := d.giveUpUnit(attempt, run, given, d.decidedOf(nil))
 			return err
 		}

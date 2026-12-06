@@ -140,6 +140,24 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return revParse(repository, "refs/origin/heads/main") == third
 	}, time.Minute, 100*time.Millisecond, "the delivery's fetch publishes the third commit")
+	require.Eventually(t, func() bool { // every fetch's end reaches the trust index (B114)
+		return strings.Contains(server.metrics(t), "builder_trust_index_commits 3")
+	}, time.Minute, 100*time.Millisecond, "the index covers main's three commits")
+
+	// A force push removes the second and third commits: the publication withdraws main's marks
+	// before its refs move, and the fetch's end builds main again from the new head.
+	runCommand(t, work, "git", "reset", "--quiet", "--hard", head)
+	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--allow-empty", "-m", "rewritten")
+	rewritten := runCommand(t, work, "git", "rev-parse", "HEAD")
+	_, err = admin.FetchOrigin(t.Context(), apiclient.FetchOriginParameters{Name: "mirrored"}, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return revParse(repository, "refs/origin/heads/main") == rewritten
+	}, time.Minute, 100*time.Millisecond)
+	require.Eventually(t, func() bool {
+		metrics := server.metrics(t)
+		return strings.Contains(metrics, "builder_trust_withdrawals_total 1") && strings.Contains(metrics, "builder_trust_index_commits 2")
+	}, time.Minute, 100*time.Millisecond, "main withdrawn by the publication and built from the new head: the first and the rewritten commit")
 }
 
 // deliver posts a push delivery signed as GitHub signs it and answers the status.

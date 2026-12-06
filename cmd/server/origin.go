@@ -39,12 +39,18 @@ type originConfiguration struct {
 	maximumBranches            int
 	fetchesAtOnce              int
 	repositoryMaximumMebibytes int
+	// trustPerBranch and trustPerProject are B114's caps of the trust index.
+	trustPerBranch  int
+	trustPerProject int
 }
 
 // validate checks the bounds and parses ORIGIN_ALLOWED_NETWORKS.
 func (c *originConfiguration) validate() error {
 	if c.fetchIntervalSeconds < 1 || c.packMaximumMebibytes < 1 || c.maximumBranches < 1 || c.fetchesAtOnce < 1 || c.repositoryMaximumMebibytes < 1 {
 		return errors.New("ORIGIN_FETCH_INTERVAL_SECONDS, ORIGIN_PACK_MAXIMUM_MEBIBYTES, ORIGIN_MAXIMUM_BRANCHES, ORIGIN_FETCHES_AT_ONCE and ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES must be at least 1")
+	}
+	if c.trustPerBranch < 1 || c.trustPerProject < c.trustPerBranch {
+		return errors.New("TRUST_MAXIMUM_COMMITS_PER_BRANCH must be at least 1 and TRUST_MAXIMUM_COMMITS at least as large")
 	}
 	if c.repositoryMaximumMebibytes <= c.packMaximumMebibytes {
 		return errors.New("ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES must be more than ORIGIN_PACK_MAXIMUM_MEBIBYTES: the protected step's reserve is one pack")
@@ -199,18 +205,26 @@ func (r *originRequests) Mirrors() error {
 	return errors.New("the origin service has not started")
 }
 
+// mirrorParts are what the publisher publishes with: the repositories, the projects' rows as its
+// fence, the housekeeping queue for a consolidation after an import (B75), the projects' locks and
+// the trust index it tells of withdrawals (B114).
+type mirrorParts struct {
+	remote         *git.Repositories
+	projects       *repository.ProjectRepository
+	consolidations service.Consolidations
+	locks          *service.ProjectLocks
+	trust          service.TrustWithdrawal
+}
+
 // newMirror builds the step fetcher and the publisher, which the project service takes for a
-// change of the origin (B110): its fence is the projects' rows, an import asks the housekeeping
-// queue for a consolidation as an accept does (B75), and its lock is the projects' one.
-func newMirror(
-	values *originConfiguration, remote *git.Repositories, projects *repository.ProjectRepository, consolidations service.Consolidations, locks *service.ProjectLocks,
-) (*service.MirrorFetcher, *service.MirrorPublisher, error) {
-	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: remote, MaximumBranches: values.maximumBranches})
+// change of the origin (B110).
+func newMirror(values *originConfiguration, parts mirrorParts) (*service.MirrorFetcher, *service.MirrorPublisher, error) {
+	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: parts.remote, MaximumBranches: values.maximumBranches})
 	if err != nil {
 		return nil, nil, err
 	}
 	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
-		Repositories: remote, Fence: projects, Locks: locks, Consolidations: consolidations,
+		Repositories: parts.remote, Fence: parts.projects, Locks: parts.locks, Consolidations: parts.consolidations, Trust: parts.trust,
 		RepositoryMaximumBytes: int64(values.repositoryMaximumMebibytes) * mebibyte,
 	})
 	return fetcher, publisher, err
@@ -246,6 +260,7 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 		Interval: time.Duration(options.Origin.fetchIntervalSeconds) * time.Second, AtOnce: options.Origin.fetchesAtOnce,
 		Room: reached.room, Unavailable: reached.mirror,
 		Metrics: originMetrics, Emitter: options.Emitter, ChangeFeed: options.Leader.Feed(feed), Secrets: businessServices.secrets,
+		Ended: businessServices.trust.Ended, // the trust index follows every fetch's publication (B114)
 	})
 	if err != nil {
 		return nil, nil, err

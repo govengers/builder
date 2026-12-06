@@ -15,7 +15,8 @@ import (
 // the transaction that writes the assignment's end, after its guarded write, with the ended
 // assignment and the payload of the unitResults its finished named (nil for a give-up, and for a
 // build or unit that never exited). ctx carries that transaction, so the decider's writes join it;
-// an error rolls the end back, and the verdict is tried again with the dispatch's backoff. An M3
+// an error, of whatever class, rolls the end back (model.DecisionError): nothing is settled, the
+// assignment stays held with its backstop, and the end is tried again with the dispatch's backoff. An M3
 // command's end is its run's move and decides nothing here.
 type AssignmentDecider interface {
 	Decided(ctx context.Context, ended model.Assignment, results json.RawMessage) error
@@ -42,23 +43,46 @@ func (d *AgentDispatch) unitAssignment(id uuid.UUID) (model.Assignment, bool) {
 
 // takeUnitAssignments learns, at the start of a leading period, the builds' and units' assignments
 // agents hold by the record (B85): each is the dispatch's to settle, with its backstop armed from
-// its run's bound; running are the record's running runs, which give the bounds. The caller holds
-// the mutex.
+// its run's bound; running are the record's running runs, which give the bounds. One that ended
+// since the read is not taken back. The caller holds the mutex.
 func (d *AgentDispatch) takeUnitAssignments(held []model.Assignment, running []model.Run) {
-	runs := make(map[uuid.UUID]model.Run, len(running))
-	for _, run := range running {
-		runs[run.ID] = run
-	}
+	runs := runsByID(running)
 	for _, assignment := range held {
-		d.units[assignment.ID] = assignment
-		d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence}
-		if run, found := runs[assignment.Run]; found {
-			d.armUnitBackstop(assignment, run)
+		if d.endedMeanwhile[assignment.ID] {
+			continue
 		}
+		d.takeUnit(assignment, runs)
 		if _, connected := d.agents[assignment.Agent]; !connected {
 			d.armGrace(assignment.Agent)
 		}
 	}
+}
+
+// takeUnit makes a held build's or unit's assignment the dispatch's: its owner, its track (its
+// delivery so far, and its accepted's sandbox to come, B99) and its backstop, from its run's bound
+// (runs are the running runs by id). One whose run is not running any more is given up at once:
+// nothing else would end it. The caller holds the mutex.
+func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID]model.Run) {
+	d.units[assignment.ID] = assignment
+	d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence}
+	run, found := runs[assignment.Run]
+	if _, tracked := d.tracks[assignment.ID]; !tracked {
+		d.tracks[assignment.ID] = &runTrack{launchFrom: run.QueuedAt, delivered: assignment.Delivered, sandbox: assignment.SandboxKind}
+	}
+	if found {
+		d.unitBackstop(assignment, run)
+	} else {
+		d.armEndIn(assignment.ID, assignment.Agent, assignment.Fence, 0, model.SummaryRunEnded)
+	}
+}
+
+// runsByID indexes runs by their id.
+func runsByID(runs []model.Run) map[uuid.UUID]model.Run {
+	byID := make(map[uuid.UUID]model.Run, len(runs))
+	for _, run := range runs {
+		byID[run.ID] = run
+	}
+	return byID
 }
 
 // armUnitBackstop arms a build's or unit's backstop (B85): its assignment plus 15 minutes, its
@@ -76,6 +100,7 @@ func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
 	d.mutex.Lock()
 	unit := d.units[id]
 	if held, found := d.running[id]; found && held.agent == key && held.fence == fence {
+		d.markEndedMeanwhile(id) // a welcome or a resume that read it held does not take it back
 		delete(d.units, id)
 		d.dropVerdicts(id)
 		d.disarmBackstop(id)

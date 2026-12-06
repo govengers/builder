@@ -137,20 +137,23 @@ type Run struct {
 	// its own (B120); nil for a run no agent took, and in the API's reads, which do not need it.
 	AgentID    *uuid.UUID
 	Assignment *Assignment
+	// JudgedOrder is the run's place in the order of its key's judged runs (B74), read with the
+	// newest judged run of a key only: the newest of several keys' is the one that stands.
+	JudgedOrder *int64
 }
 
 // IsUnits says whether the run is cut into units (B119): its assignments are its build and its
 // units, never a command of its own.
 func (r Run) IsUnits() bool { return r.Recipe.Units != nil }
 
-// BuildAssigned answers the queued units run running on the agent of key and session with its
+// BuildAssigned answers the queued units run running on the agent take names with its
 // build's assignment (B120, B123): one guarded move, the build a fresh assignment of the run with
 // its payload. The run's agent is the one every unit of it runs on.
-func (r Run) BuildAssigned(agent, session uuid.UUID, taken time.Time, digest string, payload json.RawMessage) (Run, error) {
+func (r Run) BuildAssigned(take Take, payload json.RawMessage) (Run, error) {
 	if !r.IsUnits() {
 		return Run{}, fmt.Errorf("run %s has no units to build: %w", r.ID, ErrInvalid)
 	}
-	moved, err := r.Assigned(agent, session, taken, digest)
+	moved, err := r.Assigned(take)
 	if err != nil {
 		return Run{}, err
 	}
@@ -159,7 +162,7 @@ func (r Run) BuildAssigned(agent, session uuid.UUID, taken time.Time, digest str
 		return Run{}, fmt.Errorf("an id for the build of run %s: %w", r.ID, err)
 	}
 	moved.Assignment = &Assignment{
-		ID: build, Run: r.ID, Kind: AssignmentKindBuild, Agent: agent, Session: session, Fence: 1, State: AssignmentStateAssigned, Payload: payload,
+		ID: build, Run: r.ID, Kind: AssignmentKindBuild, Agent: take.Agent, Session: take.Session, Fence: 1, State: AssignmentStateAssigned, Payload: payload,
 	}
 	return moved, nil
 }
@@ -182,10 +185,23 @@ func (r Run) heldBy(agent uuid.UUID, fence int64) bool {
 	return r.State == RunStateRunning && r.Assignment != nil && r.Assignment.IsOf(agent, fence)
 }
 
-// Assigned answers the queued run running on the agent of key and session (B83): one guarded move
-// with the fence raised. Digest is its manifest's digest of the image, the one the agent last
-// reported for it (B91), recorded as the run's: empty for none, the agent's current digest then.
-func (r Run) Assigned(agent, session uuid.UUID, taken time.Time, digest string) (Run, error) {
+// Take is a queued run's assignment to an agent (B83): the agent's key and the session of its
+// process, when its slot was taken, and what the run executes under there: its manifest's digest
+// of the image, the one the agent last reported for it (B91; empty for none, the agent's current
+// digest then), the commit its workspace sits at and the agent's execution policy (B74).
+type Take struct {
+	Agent, Session  uuid.UUID
+	Taken           time.Time
+	ImageDigest     string
+	WorkspaceCommit string
+	ExecutionPolicy string
+}
+
+// Assigned answers the queued run running on the agent take names (B83): one guarded move with
+// the fence raised, recording its manifest's digest, workspace commit and execution policy, which
+// its key reads once it is judged (B74).
+func (r Run) Assigned(take Take) (Run, error) {
+	agent, session, digest := take.Agent, take.Session, take.ImageDigest
 	if agent == uuid.Nil || session == uuid.Nil {
 		return Run{}, fmt.Errorf("assign run %s without an agent: %w", r.ID, ErrInvalid)
 	}
@@ -203,8 +219,8 @@ func (r Run) Assigned(agent, session uuid.UUID, taken time.Time, digest string) 
 	moved.Assignment = &Assignment{
 		ID: r.ID, Run: r.ID, Kind: AssignmentKindCommand, Agent: agent, Session: session, Fence: r.Fence() + 1, State: AssignmentStateAssigned,
 	}
-	moved.ImageDigest = digest
-	moved.Stages.SlotGranted = &taken // B99: the queue ends when the run's agent is taken
+	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, take.ExecutionPolicy
+	moved.Stages.SlotGranted = &take.Taken // B99: the queue ends when the run's agent is taken
 	return moved, nil
 }
 
@@ -316,6 +332,8 @@ const (
 	SummaryAgentRestarted    = "the agent restarted"
 	SummaryAgentRevoked      = "the agent's key was revoked"
 	SummaryAgentDidNotReport = "the agent did not report"
+	// SummaryRunEnded is a build's or unit's assignment still held when its run had ended (W11).
+	SummaryRunEnded = "its run ended"
 )
 
 // SummaryMaintenance is the summary of a run whose waiting deadline a collection's window moved

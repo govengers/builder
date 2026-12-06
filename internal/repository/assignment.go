@@ -103,7 +103,8 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 // MoveAssignment reads an assignment, asks move for its next state and writes it guarded by the
 // fence and state move saw (B83), in a transaction of its own unless ctx carries the engine's; then
 // decided, when set, runs in the same transaction with the written assignment, and its error rolls
-// the move back. A move that lost its guard is model.ErrConflict and writes nothing. The run of a
+// the move back as a *model.DecisionError, which matches no condition of the model whatever its
+// cause. A move that lost its guard is model.ErrConflict and writes nothing. The run of a
 // build or unit assignment does not move: its verdict is its planning's (W11).
 func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operation string, move func(current model.Assignment) (model.Assignment, error),
 	decided func(ctx context.Context, ended model.Assignment) error,
@@ -132,8 +133,11 @@ func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operat
 			return err
 		}
 		moved = toAssignment(row)
-		if decided != nil {
-			return decided(ctx, *moved)
+		if decided == nil {
+			return nil
+		}
+		if err := decided(ctx, *moved); err != nil {
+			return &model.DecisionError{Cause: err}
 		}
 		return nil
 	})
@@ -152,21 +156,34 @@ func (r *RunRepository) AssignmentByID(ctx context.Context, id uuid.UUID) (*mode
 	return toAssignment(row), nil
 }
 
-// HeldAssignments answers the builds' and units' assignments agents hold, oldest first (B83, B85);
-// an M3 run's one is its run's (Run.Assignment).
-func (r *RunRepository) HeldAssignments(ctx context.Context) ([]model.Assignment, error) {
-	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldAssignments(ctx)
+// The bounds of the held builds' and units' assignments read at once: all agents' and one agent's,
+// far beyond their slots. A read beyond one fails rather than leave an assignment unknown.
+const (
+	heldUnitAssignmentsBound        = 10000
+	heldUnitAssignmentsOfAgentBound = 1000
+)
+
+// HeldUnitAssignments answers the builds' and units' assignments agents hold, oldest first (B83,
+// B85); an M3 run's one is its run's (Run.Assignment).
+func (r *RunRepository) HeldUnitAssignments(ctx context.Context) ([]model.Assignment, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldUnitAssignments(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list the held assignments: %w", mapError(err))
+		return nil, fmt.Errorf("list the held unit assignments: %w", mapError(err))
+	}
+	if len(rows) > heldUnitAssignmentsBound {
+		return nil, fmt.Errorf("list the held unit assignments: more than %d", heldUnitAssignmentsBound)
 	}
 	return toAssignments(rows), nil
 }
 
-// HeldAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
-func (r *RunRepository) HeldAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
+// HeldUnitAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
+func (r *RunRepository) HeldUnitAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
 	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldUnitAssignmentsOfAgent(ctx, agent)
 	if err != nil {
-		return nil, fmt.Errorf("list the held assignments of agent %s: %w", agent, mapError(err))
+		return nil, fmt.Errorf("list the held unit assignments of agent %s: %w", agent, mapError(err))
+	}
+	if len(rows) > heldUnitAssignmentsOfAgentBound {
+		return nil, fmt.Errorf("list the held unit assignments of agent %s: more than %d", agent, heldUnitAssignmentsOfAgentBound)
 	}
 	return toAssignments(rows), nil
 }

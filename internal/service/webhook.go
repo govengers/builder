@@ -163,7 +163,7 @@ func (s *WebhookService) receive(header http.Header, name string, format Webhook
 		return WebhookIgnored, nil // a body that is no push asks for nothing
 	}
 	if branch, isBranch := strings.CutPrefix(push.Ref, headRefPrefix); isBranch && push.Forced && format == WebhookGitHub && s.withdrawals != nil && target.Selection.Protects(branch) {
-		s.withdrawals.Withdraw(target.Project, []string{branch})
+		s.withdrawals.Withdraw(target.Project, map[string]string{branch: push.Before})
 	}
 	s.fetches.Request(target.Project)
 	return WebhookAccepted, nil

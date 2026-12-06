@@ -16,6 +16,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/actor"
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/secret"
@@ -639,33 +640,51 @@ var errUnbuilt = errors.New("the run's build is not answered yet")
 // run kept in unbuilt and errUnbuilt.
 func (s *RunService) assignMove(take AgentTake, payload json.RawMessage, unbuilt **model.Run) func(current model.Run) (model.Run, error) {
 	return func(current model.Run) (model.Run, error) {
-		digest := take.Digest(current.ProjectID, current.Image)
+		commit, err := workspaceCommit(current)
+		if err != nil {
+			return model.Run{}, err
+		}
+		taken := model.Take{
+			Agent: take.Agent, Session: take.Session, Taken: take.Taken, ImageDigest: take.Digest(current.ProjectID, current.Image),
+			WorkspaceCommit: commit, ExecutionPolicy: take.Policy,
+		}
 		if current.IsUnits() { // its first assignment is its build (B120)
 			if payload == nil {
 				if current.State != model.RunStateQueued {
-					return current.Assigned(take.Agent, take.Session, take.Taken, digest) // the guard's own answer
+					return current.Assigned(taken) // the guard's own answer
 				}
 				*unbuilt = &current
 				return model.Run{}, errUnbuilt
 			}
-			assigned, err := current.BuildAssigned(take.Agent, take.Session, take.Taken, digest, payload)
+			assigned, err := current.BuildAssigned(taken, payload)
 			assigned.ServerVersion = s.version
 			return assigned, err
 		}
-		assigned, err := current.Assigned(take.Agent, take.Session, take.Taken, digest)
+		assigned, err := current.Assigned(taken)
 		assigned.ServerVersion = s.version
 		return assigned, err
 	}
 }
 
 // AgentTake is a queued run's assignment to an agent (B83): the agent's key and the session of its
-// current connection, when its slot was taken, and the digest the run's manifest binds its image to.
+// current connection, when its slot was taken, the digest the run's manifest binds its image to,
+// and the agent's execution policy (B74).
 type AgentTake struct {
 	Agent, Session uuid.UUID
 	Taken          time.Time
 	Digest         DigestOf
+	Policy         string
 	// Build answers the payload of a units run's build (B120), nil where no units run is built.
 	Build func(run model.Run) (json.RawMessage, error)
+}
+
+// workspaceCommit is the commit a run's workspace sits at (B67, B74): P(T) of a pushed snapshot's
+// tree, computed without git, else the ref's commit.
+func workspaceCommit(run model.Run) (string, error) {
+	if !run.Pushed {
+		return run.Commit, nil
+	}
+	return git.BaseCommitID(run.Tree)
 }
 
 // DigestOf answers the digest a run's manifest binds a project's image reference to (B83, B91),
@@ -710,9 +729,9 @@ func (s *RunService) GiveUpAssignmentOnAgent(ctx context.Context, id uuid.UUID, 
 	}, decided)
 }
 
-// HeldAssignments answers the builds' and units' assignments agents hold (B83, B85).
-func (s *RunService) HeldAssignments(ctx context.Context) ([]model.Assignment, error) {
-	return s.runs.HeldAssignments(ctx)
+// HeldUnitAssignments answers the builds' and units' assignments agents hold (B83, B85).
+func (s *RunService) HeldUnitAssignments(ctx context.Context) ([]model.Assignment, error) {
+	return s.runs.HeldUnitAssignments(ctx)
 }
 
 // CreateAssignment writes a unit's new assignment in the transaction ctx carries (B123).
@@ -725,9 +744,9 @@ func (s *RunService) AssignmentByID(ctx context.Context, id uuid.UUID) (*model.A
 	return s.runs.AssignmentByID(ctx, id)
 }
 
-// HeldAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
-func (s *RunService) HeldAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
-	return s.runs.HeldAssignmentsOfAgent(ctx, agent)
+// HeldUnitAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
+func (s *RunService) HeldUnitAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
+	return s.runs.HeldUnitAssignmentsOfAgent(ctx, agent)
 }
 
 // RecordSandbox records the sandbox of agent's assignment of fence as its released names it, once

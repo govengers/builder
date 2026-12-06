@@ -48,10 +48,12 @@ type withdrawn struct {
 	branches []string
 }
 
-func (w *withdrawn) Withdraw(_ uuid.UUID, branches []string) {
+func (w *withdrawn) Withdraw(_ uuid.UUID, heads map[string]string) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
-	w.branches = append(w.branches, branches...)
+	for branch := range heads {
+		w.branches = append(w.branches, branch)
+	}
 }
 
 type webhookHarness struct {

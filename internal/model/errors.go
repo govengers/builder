@@ -29,6 +29,16 @@ var (
 	ErrFilesPruning = errors.New("the run's files are being pruned")
 )
 
+// DecisionError is the error of a decision taken in a write's own transaction (an assignment's
+// end and its run's planning, W11), for which the write rolled back. Whatever its cause, it
+// matches none of the conditions above: the cause is kept, never unwrapped, so a caller never reads
+// the decision's conflict or absence as its own write's (a guard that lost, a row that went).
+type DecisionError struct {
+	Cause error
+}
+
+func (e *DecisionError) Error() string { return "the decision failed: " + e.Cause.Error() }
+
 // ValidationError names every field of an input that breaks a rule, with what the rule asks;
 // it matches ErrInvalid.
 type ValidationError struct {

@@ -140,12 +140,17 @@ func (d *AgentDispatch) verdictDone(ctx context.Context, registered verdictKey, 
 			d.unitEnded(run, verdict.key, finished.Fence)
 		}
 		we.Success()
-	case errors.Is(err, model.ErrConflict):
+	case unit && errors.Is(err, model.ErrConflict):
 		d.forget(registered, verdict)
-		if unit {
-			d.unitEnded(run, verdict.key, finished.Fence) // ended or moved meanwhile: its record stands, settled now
-		} else {
-			d.settleRepeated(ctx, verdict.key, verdict.generation, finished)
+		d.unitEnded(run, verdict.key, finished.Fence) // ended or moved meanwhile: its record stands, settled now
+		we.Bool("run.finish_repeated", true).Success()
+	case errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound):
+		// A run the record moved past, or an assignment the dispatch no longer has (a build's or
+		// unit's that ended): the record says which, and an ended one is settled.
+		d.forget(registered, verdict)
+		if !d.settleRepeated(ctx, verdict.key, verdict.generation, finished) && errors.Is(err, model.ErrNotFound) {
+			we.Failure(err)
+			break
 		}
 		we.Bool("run.finish_repeated", true).Success()
 	case finalError(err):
@@ -220,18 +225,19 @@ func (d *AgentDispatch) forget(registered verdictKey, verdict *pendingVerdict) {
 }
 
 // settleRepeated answers a `finished` the record refused with `settled`, if the record has moved
-// past its assignment (B86); a report of another agent's run is answered nothing.
-func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, generation int64, finished protocol.Finished) {
+// past its assignment (B86), an M3 run's or a build's or unit's alike (readEnd); a report of
+// another agent's run is answered nothing. It says whether the record knows the assignment.
+func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, generation int64, finished protocol.Finished) bool {
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
-	run, err := d.runs.ByID(reading, finished.Assignment)
+	run, err := d.readEnd(reading, finished.Assignment)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("run.settle_error", err)
-		return
+		return false
 	}
 	frame, done := settledOf(*run, key, finished.Fence) // another agent's running run: nothing to settle
 	if !done {
-		return
+		return true
 	}
 	d.mutex.Lock()
 	agent, found := d.agents[key]
@@ -239,6 +245,7 @@ func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, gener
 	if found && agent.generation == generation {
 		agent.send(frame)
 	}
+	return true
 }
 
 // errAgentGone is a write for a connection that is no agent's current one any more.

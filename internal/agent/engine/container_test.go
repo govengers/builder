@@ -13,6 +13,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // sandboxRuntime answers the sandbox calls as a daemon does, and keeps what it was asked.
@@ -111,6 +113,8 @@ func TestASandboxIsCreatedAsB90Says(t *testing.T) {
 	host := created.HostConfig
 	require.Equal(t, []string{"ALL"}, host.CapDrop)
 	require.Equal(t, []string{"no-new-privileges"}, host.SecurityOpt)
+	require.Equal(t, model.AgentSandboxCapabilitiesDropped(), host.CapDrop, "what the agent's runs' policy names (B74)")
+	require.Equal(t, model.AgentSandboxSecurityOptions(), host.SecurityOpt)
 	require.Equal(t, int64(1_500_000_000), host.NanoCPUs)
 	require.Equal(t, int64(1<<30), host.Memory)
 	require.Equal(t, int64(1<<30), host.MemorySwap)
