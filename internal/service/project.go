@@ -88,6 +88,7 @@ func (s *ProjectService) ByName(ctx context.Context, name string) (*model.Projec
 // Create creates a project; a taken name is model.ErrConflict.
 func (s *ProjectService) Create(ctx context.Context, project model.NewProject) (*model.Project, error) {
 	wideevent.FromContext(ctx).String("project.name", project.Name)
+	project = project.WithDefaults()
 	if err := project.Validate(); err != nil {
 		return nil, err
 	}
