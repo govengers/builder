@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -110,11 +111,12 @@ func make64(char byte) []byte {
 type memoryStore struct {
 	mutex    sync.Mutex
 	outcomes map[runs.Pair]protocol.Held
+	results  map[runs.Pair]protocol.UnitResults
 	released map[runs.Pair]protocol.Released
 }
 
 func newMemoryStore() *memoryStore {
-	return &memoryStore{outcomes: map[runs.Pair]protocol.Held{}, released: map[runs.Pair]protocol.Released{}}
+	return &memoryStore{outcomes: map[runs.Pair]protocol.Held{}, results: map[runs.Pair]protocol.UnitResults{}, released: map[runs.Pair]protocol.Released{}}
 }
 
 func (s *memoryStore) WriteOutcome(held protocol.Held) error {
@@ -128,7 +130,25 @@ func (s *memoryStore) RemoveOutcome(key runs.Pair) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.outcomes, key)
+	delete(s.results, key)
 	return nil
+}
+
+func (s *memoryStore) WriteUnitResults(results protocol.UnitResults) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.results[runs.Pair{Assignment: results.Assignment, Fence: results.Fence}] = results
+	return nil
+}
+
+func (s *memoryStore) UnitResults(key runs.Pair) (protocol.UnitResults, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	results, found := s.results[key]
+	if !found {
+		return protocol.UnitResults{}, os.ErrNotExist
+	}
+	return results, nil
 }
 
 func (s *memoryStore) Outcomes() ([]protocol.Held, error) {

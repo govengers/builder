@@ -39,6 +39,7 @@ func ProjectFields() query.Fields {
 type ProjectRepository struct {
 	transactions transactions
 	mirroredPage int32 // how many projects one read of the mirrored ones answers
+	keyIDBound   int32 // how many key IDs in use the start check reads at most
 }
 
 // ProjectRepositoryOptions are the dependencies of a ProjectRepository; both are required.
@@ -56,7 +57,7 @@ func NewProjectRepository(options *ProjectRepositoryOptions) (*ProjectRepository
 	if err != nil {
 		return nil, err
 	}
-	return &ProjectRepository{transactions: created, mirroredPage: 1000}, nil
+	return &ProjectRepository{transactions: created, mirroredPage: 1000, keyIDBound: 1000}, nil
 }
 
 // List reads one page of projects under the query's filter, sort and page.
@@ -243,7 +244,12 @@ func saveProject(ctx context.Context, queries *sqlc.Queries, project model.Proje
 	row, err := queries.UpdateProject(ctx, sqlc.UpdateProjectParams{
 		ID: project.ID, Image: project.Image, OriginUrl: project.OriginURL, DefaultBranch: project.DefaultBranch,
 		ProtectedBranches: orEmpty(project.ProtectedBranches), WarmRecipes: orEmpty(project.WarmRecipes),
-		OriginGeneration: project.OriginGeneration, OriginUrlGeneration: project.OriginURLGeneration, Actor: actor.KeyID(ctx),
+		OriginGeneration: project.OriginGeneration, OriginUrlGeneration: project.OriginURLGeneration,
+		OriginCredential: project.Secrets.Credential, OriginCredentialSetAt: project.Secrets.CredentialSetAt,
+		OriginCredentialClearedAt: project.Secrets.CredentialClearedAt, OriginCredentialClearedReason: project.Secrets.CredentialClearedReason,
+		OriginWebhookSecret: project.Secrets.WebhookSecret, OriginWebhookSecretRotatedAt: project.Secrets.WebhookSecretRotatedAt,
+		OriginWebhookSecretFormer: project.Secrets.FormerWebhookSecret, OriginWebhookSecretFormerUntil: project.Secrets.FormerWebhookSecretUntil,
+		Actor: actor.KeyID(ctx),
 	})
 	if err != nil {
 		return nil, err
@@ -325,6 +331,12 @@ func toProject(row sqlc.Project, recipes []model.Recipe) *model.Project {
 			DefaultBranch: row.DefaultBranch, ProtectedBranches: orEmpty(row.ProtectedBranches), WarmRecipes: orEmpty(row.WarmRecipes),
 		},
 		OriginGeneration: row.OriginGeneration, OriginURLGeneration: row.OriginUrlGeneration,
+		Secrets: model.OriginSecrets{
+			Credential: row.OriginCredential, CredentialSetAt: row.OriginCredentialSetAt,
+			CredentialClearedAt: row.OriginCredentialClearedAt, CredentialClearedReason: row.OriginCredentialClearedReason,
+			WebhookSecret: row.OriginWebhookSecret, WebhookSecretRotatedAt: row.OriginWebhookSecretRotatedAt,
+			FormerWebhookSecret: row.OriginWebhookSecretFormer, FormerWebhookSecretUntil: row.OriginWebhookSecretFormerUntil,
+		},
 		CreatedBy: row.CreatedBy, UpdatedBy: row.UpdatedBy, CreatedAt: row.CreatedAt, UpdatedAt: row.UpdatedAt,
 	}
 }
@@ -375,6 +387,23 @@ func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error
 		}
 		after = page[len(page)-1]
 	}
+}
+
+// SealedSecrets answers one sealed origin secret per key ID in use (B116), which the start opens.
+// More key IDs than its bound is an error: the start refuses rather than check a part of them.
+func (r *ProjectRepository) SealedSecrets(ctx context.Context) ([]model.SealedSecret, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListSealedOriginSecrets(ctx, r.keyIDBound+1)
+	if err != nil {
+		return nil, fmt.Errorf("sealed origin secrets: %w", mapError(err))
+	}
+	if len(rows) > int(r.keyIDBound) {
+		return nil, fmt.Errorf("sealed origin secrets: more than %d key IDs in use, more than the start checks", r.keyIDBound)
+	}
+	sealed := make([]model.SealedSecret, 0, len(rows))
+	for _, row := range rows {
+		sealed = append(sealed, model.SealedSecret{KeyID: row.KeyID, Project: row.ID, OriginURL: row.OriginUrl, Webhook: row.Webhook, Former: row.Former, Value: row.Value})
+	}
+	return sealed, nil
 }
 
 // OriginGeneration answers a project's origin generation now (B110), the fence of a fetch's

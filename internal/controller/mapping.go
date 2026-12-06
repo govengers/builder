@@ -46,7 +46,12 @@ func toProjectItem(project model.Project) api.ProjectItem {
 		ID: project.ID, Name: project.Name, Image: project.Image, OriginURL: project.OriginURL,
 		Recipes:       mapItems(project.Recipes, toAPIRecipe),
 		DefaultBranch: project.DefaultBranch, ProtectedBranches: project.ProtectedBranches, WarmRecipes: project.WarmRecipes,
-		CreatedBy: project.CreatedBy, UpdatedBy: project.UpdatedBy, CreatedAt: project.CreatedAt, UpdatedAt: project.UpdatedAt,
+		OriginCredential: api.OriginCredentialState{
+			Set: project.Secrets.Credential != nil, SetAt: project.Secrets.CredentialSetAt,
+			ClearedAt: project.Secrets.CredentialClearedAt, Reason: project.Secrets.CredentialClearedReason,
+		},
+		OriginWebhookSecretRotatedAt: project.Secrets.WebhookSecretRotatedAt,
+		CreatedBy:                    project.CreatedBy, UpdatedBy: project.UpdatedBy, CreatedAt: project.CreatedAt, UpdatedAt: project.UpdatedAt,
 	}
 }
 

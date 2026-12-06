@@ -15,6 +15,7 @@ import (
 	"testing/iotest"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 
@@ -197,6 +198,8 @@ func TestTheEvidenceHoldsBoundedMemory(t *testing.T) {
 	require.Equal(t, 9_999, evidence.Passed)
 	require.True(t, evidence.Tests[0].Truncated)
 	require.LessOrEqual(t, len(evidence.Tests[0].Name), 256)
+	// each kept result counts with its name as cut, not as printed
+	require.Len(t, evidence.Tests, (1<<20)/(int(unsafe.Sizeof(units.TestResult{}))+256))
 	require.Less(t, highest, uint64(16<<20), "9 999 tests of 60 KiB names: the peak")
 	require.Less(t, allocated, uint64(16<<20), "9 999 tests of 60 KiB names: no line copied whole")
 
@@ -214,12 +217,38 @@ func TestTheEvidenceHoldsBoundedMemory(t *testing.T) {
 // io.ErrNoProgress: it never spins. A few such answers between bytes are no error.
 func TestAStuckReaderEndsTheRead(t *testing.T) {
 	t.Parallel()
-	_, err := units.ReadEvidence(stuck{}, 0)
+	pass := "\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n"
+	_, err := readWithin(t, stuck{})
 	require.ErrorIs(t, err, io.ErrNoProgress)
 
-	evidence, err := units.ReadEvidence(&stalling{stream: strings.NewReader("\x16=== RUN   TestA\n\x16--- PASS: TestA (0.00s)\n\x16PASS\n")}, 0)
+	_, err = readWithin(t, &stalling{stream: strings.NewReader(pass), empties: 100})
+	require.ErrorIs(t, err, io.ErrNoProgress, "the 100th empty read in a row ends it")
+
+	evidence, err := readWithin(t, &stalling{stream: strings.NewReader(pass), empties: 99})
 	require.NoError(t, err)
 	require.True(t, evidence.Complete, evidence.Reason)
+}
+
+// readWithin reads stream's evidence and fails the test, naming the reason, if the read has not
+// returned within 5 s: a parser that spins on a stuck reader fails here, not at go test's timeout.
+func readWithin(t *testing.T, stream io.Reader) (units.Evidence, error) {
+	t.Helper()
+	type read struct {
+		evidence units.Evidence
+		err      error
+	}
+	done := make(chan read, 1)
+	go func() {
+		evidence, err := units.ReadEvidence(stream, 0)
+		done <- read{evidence, err}
+	}()
+	select {
+	case result := <-done:
+		return result.evidence, result.err
+	case <-time.After(5 * time.Second): //nolint:forbidigo // the bound on a read that may never return
+		t.Fatal("the read did not return within 5 s: it spins on a reader that gives (0, nil)")
+		return units.Evidence{}, nil
+	}
 }
 
 // stuck reads nothing, and no error, for good.
@@ -227,18 +256,31 @@ type stuck struct{}
 
 func (stuck) Read([]byte) (int, error) { return 0, nil }
 
-// stalling answers (0, nil) 99 times before each byte of its stream.
+// stalling answers (0, nil) empties times before each byte of its stream.
 type stalling struct {
-	stream io.Reader
-	empty  int
+	stream  io.Reader
+	empties int
+	empty   int
 }
 
 func (s *stalling) Read(buffer []byte) (int, error) {
-	if s.empty++; s.empty < 100 {
+	if s.empty < s.empties {
+		s.empty++
 		return 0, nil
 	}
 	s.empty = 0
 	return s.stream.Read(buffer[:1])
+}
+
+// A name of the bound's length is kept whole and not marked truncated.
+func TestANameOfTheBoundsLengthIsKeptWhole(t *testing.T) {
+	t.Parallel()
+	name := strings.Repeat("n", 256)
+	evidence, err := units.ReadEvidence(strings.NewReader("\x16=== RUN   "+name+"\n\x16--- PASS: "+name+" (0.00s)\n\x16PASS\n"), 0)
+	require.NoError(t, err)
+	require.True(t, evidence.Complete, evidence.Reason)
+	require.False(t, evidence.Tests[0].Truncated)
+	require.Equal(t, name, evidence.Tests[0].Name)
 }
 
 // A name cut at its bound stays valid UTF-8: a character the cut splits is dropped whole.

@@ -138,6 +138,15 @@ export function updateProject(client: runtime.Client, parameters: UpdateProjectP
   return client.call(calls.updateProject, parameters, body, options)
 }
 
+export interface RotateOriginWebhookSecretParameters {
+  name: string
+}
+
+/** POST /api/v1/projects/{name}/origin-webhook-secret, answering 200. */
+export function rotateOriginWebhookSecret(client: runtime.Client, parameters: RotateOriginWebhookSecretParameters, options?: runtime.CallOptions): Promise<types.OriginWebhookSecretItem> {
+  return client.call(calls.rotateOriginWebhookSecret, parameters, undefined, options)
+}
+
 export interface FetchOriginParameters {
   name: string
 }
@@ -199,6 +208,7 @@ export function revokeKey(client: runtime.Client, parameters: RevokeKeyParameter
 export const calls = {
   createProject: runtime.mutation<CreateProjectParameters, types.CreateProjectRequest, types.ProjectItem>({ name: 'createProject', method: 'POST', path: '/projects', pathParameters: [], body: true, content: true }),
   updateProject: runtime.mutation<UpdateProjectParameters, types.UpdateProjectRequest, types.ProjectItem>({ name: 'updateProject', method: 'PATCH', path: '/projects/{name}', pathParameters: ['name'], body: true, content: true }),
+  rotateOriginWebhookSecret: runtime.mutation<RotateOriginWebhookSecretParameters, undefined, types.OriginWebhookSecretItem>({ name: 'rotateOriginWebhookSecret', method: 'POST', path: '/projects/{name}/origin-webhook-secret', pathParameters: ['name'], body: false, content: true }),
   fetchOrigin: runtime.mutation<FetchOriginParameters, undefined, types.ProjectItem>({ name: 'fetchOrigin', method: 'POST', path: '/projects/{name}/fetch-origin', pathParameters: ['name'], body: false, content: true }),
   requestRun: runtime.mutation<RequestRunParameters, types.RequestRunRequest, types.RequestedRunItem>({ name: 'requestRun', method: 'POST', path: '/runs', pathParameters: [], body: true, content: true }),
   cancelRun: runtime.mutation<CancelRunParameters, undefined, types.RunItem>({ name: 'cancelRun', method: 'POST', path: '/runs/{id}/cancel', pathParameters: ['id'], body: false, content: true }),

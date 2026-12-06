@@ -330,6 +330,8 @@ func reconcileHello(hello model.AgentConnection, running []model.Run) helloActio
 		})
 		sameSession := run.TakenBy(hello.Session)
 		switch {
+		case held >= 0 && hello.Holding[held].Verdict != nil && hello.Holding[held].ResultsFollow:
+			actions.excluded[run.ID] = true // its finished comes again with its results (B123)
 		case held >= 0 && hello.Holding[held].Verdict != nil:
 			actions.verdicts = append(actions.verdicts, finishedOf(run.ID, *hello.Holding[held].Verdict))
 			actions.excluded[run.ID] = true

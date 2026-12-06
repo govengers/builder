@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"os"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +35,8 @@ type executions struct {
 	stopped []runs.Pair
 	// failRemovals are the removals that leave something before one succeeds.
 	failRemovals atomic.Int32
+	// results, when set, are every execution's unit results (B123).
+	results json.RawMessage
 }
 
 func newExecutions() *executions {
@@ -65,7 +69,10 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	}
 	select {
 	case outcome := <-end:
-		return runs.Execution{Outcome: outcome, Digest: "sha256:aaa", LogBytes: 12, Stages: json.RawMessage(`{}`), Release: release}
+		e.mutex.Lock()
+		results := e.results
+		e.mutex.Unlock()
+		return runs.Execution{Outcome: outcome, Digest: "sha256:aaa", LogBytes: 12, Stages: json.RawMessage(`{}`), UnitResults: results, Release: release}
 	case <-ctx.Done():
 		e.mutex.Lock()
 		e.stopped = append(e.stopped, key)
@@ -92,6 +99,8 @@ func (e *executions) callsOf() []runs.Pair {
 type store struct {
 	mutex        sync.Mutex
 	outcomes     map[runs.Pair]protocol.Held
+	results      map[uuid.UUID]protocol.UnitResults // one per assignment, as units.json is
+	writes       []string                           // the kinds of the durable writes, in order
 	released     map[runs.Pair]protocol.Released
 	failOutcomes atomic.Int32
 	hold         chan struct{}
@@ -99,7 +108,7 @@ type store struct {
 }
 
 func newStore() *store {
-	return &store{outcomes: map[runs.Pair]protocol.Held{}, released: map[runs.Pair]protocol.Released{}}
+	return &store{outcomes: map[runs.Pair]protocol.Held{}, results: map[uuid.UUID]protocol.UnitResults{}, released: map[runs.Pair]protocol.Released{}}
 }
 
 func (s *store) WriteOutcome(held protocol.Held) error {
@@ -112,6 +121,7 @@ func (s *store) WriteOutcome(held protocol.Held) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.outcomes[runs.Pair{Assignment: held.Assignment, Fence: held.Fence}] = held
+	s.writes = append(s.writes, "outcome")
 	return nil
 }
 
@@ -122,7 +132,35 @@ func (s *store) RemoveOutcome(key runs.Pair) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.outcomes, key)
+	if results, found := s.results[key.Assignment]; found && results.Fence == key.Fence {
+		delete(s.results, key.Assignment)
+	}
 	return nil
+}
+
+func (s *store) WriteUnitResults(results protocol.UnitResults) error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.results[results.Assignment] = results
+	s.writes = append(s.writes, "results")
+	return nil
+}
+
+// writesInOrder answers the kinds of the store's durable writes, in order.
+func (s *store) writesInOrder() []string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return slices.Clone(s.writes)
+}
+
+func (s *store) UnitResults(key runs.Pair) (protocol.UnitResults, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	results, found := s.results[key.Assignment]
+	if !found {
+		return protocol.UnitResults{}, os.ErrNotExist
+	}
+	return results, nil
 }
 
 func (s *store) Outcomes() ([]protocol.Held, error) {
@@ -1311,5 +1349,108 @@ func TestTheHooksNeverWaitForTheStore(t *testing.T) {
 		require.Equal(t, runs.Pair{Assignment: second, Fence: 1}, pair)
 	case <-time.After(5 * time.Second):
 		t.Fatal("the Settled waited behind a store removal")
+	}
+}
+
+func unitResultsOf(run uuid.UUID) func(any) bool {
+	return func(frame any) bool { r, ok := frame.(protocol.UnitResults); return ok && r.Assignment == run }
+}
+
+// A unit run's results are kept before the outcome that names them, and go just before the
+// finished that carries their length and SHA-256, again after a reconnect (B123).
+func TestUnitResultsGoJustBeforeTheirFinished(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 1, nil)
+	agent.executions.results = json.RawMessage(`{"units": ["a"]}`)
+	run := uuid.New()
+	agent.welcome(1)
+	agent.Deliver()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
+	finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
+	frames := agent.wire.sent()
+	results := frames[indexOf(frames, finishedOf(run))-1].(protocol.UnitResults)
+	require.Equal(t, `{"units":["a"]}`, string(results.Results))
+	require.Equal(t, protocol.ReferenceOf(results.Results), *finished.UnitResults)
+	kept, err := agent.store.UnitResults(runs.Pair{Assignment: run, Fence: 1})
+	require.NoError(t, err)
+	require.Equal(t, results, kept)
+	require.Equal(t, []string{"results", "outcome"}, agent.store.writesInOrder(), "the results are durable before an outcome names them")
+
+	agent.wire.connect(true)
+	agent.welcome(2)
+	agent.Deliver()
+	require.Eventually(t, func() bool { return count(agent.wire.sent(), finishedOf(run)) == 2 }, 5*time.Second, 5*time.Millisecond)
+	frames = agent.wire.sent()
+	last := len(frames) - 1
+	for !finishedOf(run)(frames[last]) {
+		last--
+	}
+	require.True(t, unitResultsOf(run)(frames[last-1]), "resent with its finished")
+}
+
+// A kept outcome whose results are gone is not restored: the leader ends the assignment as at a
+// restart (B86, B123); one whose results are kept is resent with them.
+func TestAKeptOutcomeWithoutItsResultsIsNotRestored(t *testing.T) {
+	t.Parallel()
+	kept := newStore()
+	whole, lost, other, otherFence := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	for _, run := range []uuid.UUID{whole, lost, other, otherFence} {
+		results, reference, err := protocol.NewUnitResults(run, 1, json.RawMessage(`{"units":1}`))
+		require.NoError(t, err)
+		require.NoError(t, kept.WriteOutcome(protocol.Held{Assignment: run, Fence: 1, Outcome: &protocol.Outcome{Verdict: "green"}, UnitResults: &reference}))
+		switch run {
+		case whole:
+			require.NoError(t, kept.WriteUnitResults(results))
+		case other:
+			results.Results = json.RawMessage(`{"units":2}`)
+			require.NoError(t, kept.WriteUnitResults(results))
+		case otherFence: // the same results, written by the assignment's next fence over its one file
+			results.Fence = 2
+			require.NoError(t, kept.WriteUnitResults(results))
+		}
+	}
+	agent := newMachine(t, 1, kept)
+	require.NoError(t, agent.Restore())
+	hello := agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1})
+	require.Len(t, hello.HeldAssignments(), 1)
+	require.Equal(t, whole, hello.HeldAssignments()[0].Assignment)
+	require.Eventually(t, func() bool { return !kept.hasOutcome(lost) && !kept.hasOutcome(other) && !kept.hasOutcome(otherFence) }, 5*time.Second, 5*time.Millisecond,
+		"an outcome whose results are gone, others or another fence's goes")
+
+	agent.welcome(1)
+	agent.Deliver()
+	agent.wire.await(t, finishedOf(whole))
+	frames := agent.wire.sent()
+	require.True(t, unitResultsOf(whole)(frames[indexOf(frames, finishedOf(whole))-1]))
+}
+
+// Results the frame cannot carry, past its bound or not UTF-8, end the assignment errored, without
+// results: never a frame the leader refuses at every resend (B123).
+func TestResultsTheFrameCannotCarryEndTheAssignmentErrored(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		results json.RawMessage
+		cause   string
+	}{
+		"past the bound": {json.RawMessage(`"` + strings.Repeat("x", protocol.MaximumUnitResultsBytes) + `"`), "they exceed the frame's bound of 3145728 bytes"},
+		"not UTF-8":      {json.RawMessage("{\"a\":\"\xff\xfe\"}"), "they are not UTF-8"},
+		"not JSON":       {json.RawMessage(`{"a":`), "they are not JSON"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			agent := newMachine(t, 1, nil)
+			agent.executions.results = test.results
+			run := uuid.New()
+			agent.welcome(1)
+			agent.Deliver()
+			require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+			agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
+			finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
+			require.Equal(t, "errored", finished.Outcome.Verdict)
+			require.Equal(t, "the unit's results could not be reported: "+test.cause, finished.Outcome.Summary)
+			require.Nil(t, finished.UnitResults)
+			require.Zero(t, count(agent.wire.sent(), unitResultsOf(run)))
+		})
 	}
 }

@@ -27,6 +27,7 @@ type ProjectService struct {
 	mirrorResetBound time.Duration
 	rowLockTimeout   time.Duration
 	fetches          fetchRequests
+	secrets          *OriginSecrets
 }
 
 // resetFence ends a mirror's reset when the server stops leading (leadership.Leader): a reset under
@@ -68,6 +69,8 @@ type ProjectServiceOptions struct {
 	// a change of its origin generation reach the origin service through the change feed, after
 	// their commits (B112 (4)).
 	Fetches fetchRequests
+	// Secrets seal the origin's credential and webhook secret; without SEAL_KEYS they refuse both.
+	Secrets *OriginSecrets
 }
 
 // NewProjectService fails without the ProjectRepository, and with a Mirror but no Locks.
@@ -79,7 +82,7 @@ func NewProjectService(options *ProjectServiceOptions) (*ProjectService, error) 
 		projects: options.ProjectRepository, mirror: options.Mirror, locks: options.Locks, leadership: options.Leadership,
 		mirrorResetBound: cmp.Or(options.MirrorResetBound, defaultMirrorResetBound),
 		rowLockTimeout:   cmp.Or(options.RowLockTimeout, defaultRowLockTimeout),
-		fetches:          options.Fetches,
+		fetches:          options.Fetches, secrets: cmp.Or(options.Secrets, NewOriginSecrets(nil)),
 	}, nil
 }
 
@@ -169,18 +172,19 @@ var errOriginChangedMeanwhile = errors.New("the project's origin changed meanwhi
 // conflict (409) that the admin repeats.
 func (s *ProjectService) Update(ctx context.Context, name string, change model.ProjectChange) (*model.Project, error) {
 	wideevent.FromContext(ctx).String("project.name", name)
+	apply := func(base model.Project) (model.Project, error) { return s.applied(change, base) }
 	if s.mirror == nil {
-		return s.projects.Update(ctx, name, change.Apply)
+		return s.projects.Update(ctx, name, apply)
 	}
 	current, err := s.projects.ByName(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	if changed, err := change.Apply(*current); err == nil && generationsMove(changed, *current) {
+	if changed, err := apply(*current); err == nil && generationsMove(changed, *current) {
 		return s.updateOrigin(ctx, name, change)
 	}
 	updated, err := s.projects.Update(ctx, name, func(locked model.Project) (model.Project, error) {
-		changed, err := change.Apply(locked)
+		changed, err := apply(locked)
 		if err == nil && generationsMove(changed, locked) {
 			return changed, errGenerationsMoved
 		}
@@ -211,7 +215,7 @@ func (s *ProjectService) updateOrigin(ctx context.Context, name string, change m
 	if current, err = s.projects.ByName(ctx, name); err != nil { // as it is under the lock
 		return nil, err
 	}
-	changed, err := change.Apply(*current)
+	changed, err := s.applied(change, *current)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +233,7 @@ func (s *ProjectService) updateOrigin(ctx context.Context, name string, change m
 	}
 	defer s.locks.Unknown(current.ID)
 	return s.projects.UpdateWaitingAtMost(ctx, name, s.rowLockTimeout, func(locked model.Project) (model.Project, error) {
-		changed, err := change.Apply(locked)
+		changed, err := s.applied(change, locked)
 		if err != nil {
 			return changed, err
 		}
@@ -256,4 +260,84 @@ func (s *ProjectService) resetMirror(ctx context.Context, project uuid.UUID, url
 func generationsMove(changed, current model.Project) bool {
 	raised := changed.WithGenerations(current)
 	return raised.OriginGeneration != current.OriginGeneration || raised.OriginURLGeneration != current.OriginURLGeneration
+}
+
+// applied is the change applied to base with its credential: sealed for the origin, or cleared
+// with a change of the origin's scheme, host or port (B110). A credential's change raises the
+// origin generation, so it goes the locked way (WithGenerations).
+func (s *ProjectService) applied(change model.ProjectChange, base model.Project) (model.Project, error) {
+	changed, err := change.Apply(base)
+	if err != nil {
+		return changed, err
+	}
+	return s.applyCredential(changed, base, change.Credential)
+}
+
+// applyCredential clears the credential of an origin whose scheme, host or port changed, so that it
+// is only ever sent to the origin it was given for, and the webhook secrets with every change of the
+// origin's URL, since they belong to the former repository's hook; it seals a new credential for
+// the changed origin (B110).
+func (s *ProjectService) applyCredential(changed, before model.Project, credential *model.OriginCredential) (model.Project, error) {
+	now := time.Now()
+	if model.CredentialOrigin(changed.OriginURL) != model.CredentialOrigin(before.OriginURL) {
+		changed.Secrets = changed.Secrets.WithoutCredential(model.CredentialClearedOriginChange, now)
+	}
+	if !equalURL(changed.OriginURL, before.OriginURL) {
+		changed.Secrets = changed.Secrets.WithoutWebhookSecrets()
+	}
+	if credential == nil {
+		return changed, nil
+	}
+	if err := credential.Validate(); err != nil {
+		return changed, err
+	}
+	if !changed.Mirrored() {
+		return changed, &model.ValidationError{Fields: map[string]string{"originCredential": "only with an https origin"}} //nolint:gosec // G101: a rule, no credential
+	}
+	sealed, err := s.secrets.SealCredential(changed, *credential)
+	if errors.Is(err, ErrSealingUnavailable) {
+		return changed, &model.ValidationError{Fields: map[string]string{"originCredential": err.Error()}}
+	}
+	if err != nil {
+		return changed, err
+	}
+	changed.Secrets.Credential, changed.Secrets.CredentialSetAt = &sealed, &now
+	changed.Secrets.CredentialClearedAt, changed.Secrets.CredentialClearedReason = nil, nil
+	return changed, nil
+}
+
+// WebhookSecret is a new webhook secret, shown once (B110).
+type WebhookSecret struct {
+	Project     *model.Project
+	Secret      string
+	FormerUntil *time.Time
+}
+
+// RotateWebhookSecret makes a new webhook secret for a mirrored project; the former one stays
+// valid for 24 hours more (B110).
+func (s *ProjectService) RotateWebhookSecret(ctx context.Context, name string) (*WebhookSecret, error) {
+	wideevent.FromContext(ctx).String("project.name", name)
+	var rotated *RotatedWebhookSecret
+	updated, err := s.projects.Update(ctx, name, func(locked model.Project) (model.Project, error) {
+		if !locked.Mirrored() {
+			return locked, &model.ValidationError{Fields: map[string]string{"name": "a project with an https origin"}}
+		}
+		var err error
+		if rotated, err = s.secrets.RotateWebhookSecret(locked, time.Now()); errors.Is(err, ErrSealingUnavailable) {
+			return locked, &model.ValidationError{Fields: map[string]string{"name": err.Error()}}
+		} else if err != nil {
+			return locked, err
+		}
+		locked.Secrets = rotated.Secrets
+		return locked, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &WebhookSecret{Project: updated, Secret: rotated.Secret, FormerUntil: rotated.FormerUntil}, nil
+}
+
+// equalURL says whether two origin URLs are the same, both absent included.
+func equalURL(left, right *string) bool {
+	return (left == nil) == (right == nil) && (left == nil || *left == *right)
 }

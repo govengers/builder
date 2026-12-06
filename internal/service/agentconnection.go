@@ -253,6 +253,7 @@ func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
 			d.dropVerdict(registered)
 		}
 	}
+	d.dropResults(key, generation)
 }
 
 // Received implements AgentObserver: the frames of a current connection. A capacity or finished
@@ -265,9 +266,18 @@ func (d *AgentDispatch) Received(key uuid.UUID, generation int64, frameType stri
 			return err
 		}
 		d.counted(key, generation, capacity)
+	case protocol.TypeUnitResults:
+		var results protocol.UnitResults
+		if err := protocol.Decode(frame, &results); err != nil {
+			return err
+		}
+		return d.resultsArrived(key, generation, results)
 	case protocol.TypeFinished:
 		var finished protocol.Finished
 		if err := protocol.Decode(frame, &finished); err != nil {
+			return err
+		}
+		if err := d.resultsMatch(key, generation, finished); err != nil {
 			return err
 		}
 		d.report(key, generation, finished)
