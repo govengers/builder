@@ -498,7 +498,7 @@ func TestAPushToARunCancelledMeanwhileIsDroppedWithoutABase(t *testing.T) {
 
 	taken, err := application.Execution.Intake.Reconcile(t.Context(), *cancelled)
 	require.ErrorIs(t, err, model.ErrConflict)
-	require.False(t, taken)
+	require.False(t, taken.Decided())
 	_, err = application.Execution.Remote.Snapshot(t.Context(), projectID, requested.ID)
 	require.ErrorIs(t, err, model.ErrNotFound, "the ref was dropped")
 	var advertised strings.Builder
@@ -594,7 +594,7 @@ func TestAPushInFlightIsNotWaitedFor(t *testing.T) {
 	release()
 	taken, err := intake.Reconcile(t.Context(), *run)
 	require.NoError(t, err)
-	require.False(t, taken, "no push landed")
+	require.False(t, taken.Decided(), "no push landed")
 }
 
 // A queued run whose earlier attempt decided a verdict the record never got finishes with that
@@ -733,7 +733,7 @@ func TestAPushIsRegisteredAgainstTheDeadlineFromItsAuthentication(t *testing.T) 
 	require.Error(t, err)
 	taken, err := intake.Reconcile(t.Context(), *run)
 	require.NoError(t, err, "a refused authentication leaves no registration behind")
-	require.False(t, taken)
+	require.False(t, taken.Decided())
 }
 
 // A queued run turned away while its leftover was held is not stranded when the leftover's

@@ -175,3 +175,18 @@ func TestACloseDuringAcceptClosesTheConnection(t *testing.T) {
 	require.Error(t, err, "the runner sees its connection end")
 	require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the runner sees its connection end")
 }
+
+// A runner of another protocol version is refused at its hello: version 2 carries the job's
+// directory (B130), and agent and runner are one binary.
+func TestASessionRefusesAnotherProtocolVersion(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, 2, protocol.Version)
+	path := filepath.Join(shortDirectory(t), "agent.sock")
+	session, err := execute.Listen(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = session.Close() })
+	connection := runner(t, path)
+	send(t, connection, protocol.Hello{Version: 1, PID: 1})
+	_, err = session.Accept(t.Context(), time.Now().Add(5*time.Second))
+	require.ErrorIs(t, err, protocol.ErrBroken)
+}
