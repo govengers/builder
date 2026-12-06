@@ -98,7 +98,7 @@ func (r *expiryRig) restart(t *testing.T, now func() time.Time, afterFunc func(t
 	stop := func() {
 		once.Do(func() {
 			cancel()
-			require.NoError(t, <-stopped)
+			require.NoError(t, testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "the dispatcher's end"))
 		})
 	}
 	t.Cleanup(stop)

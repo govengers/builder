@@ -1,6 +1,7 @@
 package testapplication
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -342,6 +343,8 @@ type ExecutionOptions struct {
 	HousekeepingNow func() time.Time
 	// CacheProjectMaximumBytes bounds a project's image caches; zero is the service's default.
 	CacheProjectMaximumBytes int64
+	// GitProgram is the git the repositories run, "git" when empty (a test's wrapper).
+	GitProgram string
 	// AgentExecution makes housekeeping see the server's data directory as agents execute
 	// (EXECUTION=agent): the living projects' caches are the agents'.
 	AgentExecution bool
@@ -418,7 +421,7 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	holds, err := git.NewHoldMetrics(execution.registerer(options), server.Namespace)
 	require.NoError(t, err)
 	execution.Remote, err = git.New(&git.Options{
-		Runner: process.Exec{}, Program: "git", DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
+		Runner: process.Exec{}, Program: cmp.Or(options.GitProgram, "git"), DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
 		HoldMetrics: holds,
 	})
 	require.NoError(t, err)

@@ -455,7 +455,7 @@ func TestOpenRunsAndTheCommitsTheyUseAreKept(t *testing.T) {
 	started := make(chan uuid.UUID, 1)
 	application.Execution.Sandboxes.SetScript(testapplication.Blocks("busy\n", started))
 	running := requestRef(t, application, oldCommit)
-	<-started
+	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	queued := requestRef(t, application, oldCommit)
 	runs := filepath.Join(application.Execution.DataDirectory, "runs")
 	require.DirExists(t, filepath.Join(runs, running.String(), "workspace"))
@@ -597,7 +597,7 @@ func TestPushesAndRunsDuringAConsolidationLoseNothing(t *testing.T) {
 			}
 		}
 	})
-	<-first
+	testapplication.Receive(t, first, testapplication.AwaitDeadline, "first")
 	var commit string
 	for range 6 {
 		_, commit = pushedRun(t, application, "package during\n// "+uuid.NewString()+"\n")
@@ -869,12 +869,12 @@ func TestAnAcceptThatNeverHealsCancelsTheRunAtItsDeadline(t *testing.T) {
 	t.Parallel()
 	timer := newClock(t)
 	application := testapplication.NewWithExecution(t, postgres, scripted(&scriptedTrees{instant: true}, testapplication.ExecutionOptions{
-		AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second, KeepReserve: 100 * time.Millisecond, // the count keeps its 0.9 s
+		AfterFunc: timer.AfterFunc, RecoveryTimeout: time.Second, KeepReserve: 100 * time.Millisecond, // the accept's retries keep the window's 0.9 s
 	}))
 	projectID, seed := project(t, application)
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
 	require.NoError(t, err)
-	<-timer.armed
+	testapplication.Receive(t, timer.armed, testapplication.AwaitDeadline, "timer.armed")
 	blockAccept(t, application, projectID, requested.ID, seed)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
@@ -1199,7 +1199,7 @@ func TestAMarkWhoseCommitIsStillInFlightIsSettledOnlyOnceItLanded(t *testing.T) 
 	commit := sync.OnceFunc(func() { close(record.commit) })
 	t.Cleanup(func() {
 		commit() // a failed assertion must not leave the transaction open under the database's teardown
-		<-record.committed
+		testapplication.Receive(t, record.committed, testapplication.AwaitDeadline, "record.committed")
 	})
 
 	// The client failed while the mark's transaction still holds its update: a plain read would
@@ -1211,7 +1211,7 @@ func TestAMarkWhoseCommitIsStillInFlightIsSettledOnlyOnceItLanded(t *testing.T) 
 	require.ErrorIs(t, err, model.ErrFilesPruning, "neither a verdict nor a final refusal while the commit is in flight")
 
 	commit()
-	<-record.committed
+	testapplication.Receive(t, record.committed, testapplication.AwaitDeadline, "record.committed")
 	settling := hookedHousekeeping(t, application, application.Execution.HousekeepingRecords)
 	require.NoError(t, settling.Pass(t.Context()), "the next pass settles it")
 	require.Empty(t, application.Execution.Logs.Pending())
