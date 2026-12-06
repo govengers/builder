@@ -155,7 +155,8 @@ func New(options Options) (*Executor, error) {
 
 // LogEvents are a pair's log as the executor writes it, for the log relay (B89): Opened once its
 // fresh log is open at the run's path, Ended once it is closed with the length the outcome names
-// (only a durable prefix, 0 when the durable close failed). Both must return at once.
+// (only a durable prefix, 0 when the durable close failed). Every execution ends with Ended, also
+// one whose log could not be opened (then without Opened, at 0). Both must return at once.
 type LogEvents interface {
 	Opened(run uuid.UUID, fence int64)
 	Ended(run uuid.UUID, fence int64, size int64)
@@ -391,6 +392,9 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	defer e.metrics.executing.Dec()
 	writer, err := e.freshLog(assignment)
 	if err != nil {
+		if e.options.Logged != nil {
+			e.options.Logged.Ended(assignment.Run, assignment.Fence, 0) // the pair's last word of its log
+		}
 		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
 	}
 	result := Result{}
@@ -471,7 +475,6 @@ func (e *Executor) closeLog(assignment Assignment, writer logFile) (int64, error
 	if closeErr == nil {
 		closeErr = syncUp(e.options.Logs.Directory(assignment.Run))
 	}
-	e.options.Logs.End(assignment.Run)
 	e.mutex.Lock()
 	delete(e.writers, assignment.Run)
 	e.mutex.Unlock()
