@@ -342,6 +342,10 @@ func (s *Stale) validate() error {
 // imageDigest is an image's id as the runtime reads it.
 var imageDigest = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
+// IsImageDigest says whether digest is an image's id as pool and stale carry it (B83, B91): a
+// frame with another is malformed.
+func IsImageDigest(digest string) bool { return imageDigest.MatchString(digest) }
+
 // WorkspaceBounds are B71's bounds of a workspace: its files and its bytes.
 type WorkspaceBounds struct {
 	MaximumFiles int64 `json:"maximumFiles"`

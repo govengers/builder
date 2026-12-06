@@ -37,6 +37,8 @@ type executions struct {
 	failRemovals atomic.Int32
 	// results, when set, are every execution's unit results (B123).
 	results json.RawMessage
+	// moved are the pairs whose image moved (B83): their executions end at once with these digests.
+	moved map[runs.Pair]map[string]string
 }
 
 func newExecutions() *executions {
@@ -59,6 +61,15 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	e.calls = append(e.calls, key)
 	e.mutex.Unlock()
 	begun, end := e.channels(key)
+	if digests := e.moved[key]; digests != nil {
+		close(begun)
+		return runs.Execution{
+			Outcome: protocol.Outcome{Verdict: "errored", Summary: "the image moved"}, Stale: digests,
+			Release: func(context.Context) (runs.Release, error) {
+				return runs.Release{Sandbox: "sandbox-" + assign.Assignment.String()}, nil
+			},
+		}
+	}
 	started(time.Now())
 	close(begun)
 	release := func(context.Context) (runs.Release, error) {
@@ -1453,4 +1464,53 @@ func TestResultsTheFrameCannotCarryEndTheAssignmentErrored(t *testing.T) {
 			require.Zero(t, count(agent.wire.sent(), unitResultsOf(run)))
 		})
 	}
+}
+
+func staleOf(run uuid.UUID, fence int64) func(any) bool {
+	return func(frame any) bool {
+		s, ok := frame.(protocol.Stale)
+		return ok && s.Assignment == run && s.Fence == fence
+	}
+}
+
+// A pair whose image moved runs nothing and keeps no outcome: its stale names the digests read,
+// goes again at a repeated assign and at the next connection's delivery, and its hello holds it
+// without an outcome; its sandbox's release frees the slot, and the run's next fence executes (B83).
+func TestAPairWhoseImageMovedIsRejectedUntilTheNextFence(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 1, nil)
+	run := uuid.New()
+	moved := map[string]string{"example.com/sandbox:1": "sha256:bbb"}
+	agent.executions.moved = map[runs.Pair]map[string]string{{Assignment: run, Fence: 1}: moved}
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	stale := agent.wire.await(t, staleOf(run, 1)).(protocol.Stale)
+	require.Equal(t, protocol.TypeStale, stale.Type)
+	require.Equal(t, moved, stale.Digests)
+	agent.wire.await(t, releasedOf(run))
+	require.Equal(t, 1, capacityAfter(t, agent.wire, releasedOf(run)).Free, "the release frees the slot")
+	require.False(t, agent.store.hasOutcome(run), "a rejected pair keeps no outcome")
+	require.Zero(t, count(agent.wire.sent(), finishedOf(run)), "and reports no finished")
+
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 2)))
+	require.Eventually(t, func() bool { return count(agent.wire.sent(), staleOf(run, 1)) == 2 }, 5*time.Second, 5*time.Millisecond,
+		"a repeated assign gets the stale again")
+	hello := agent.Hello(uuid.New(), "1", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1})
+	require.Len(t, hello.Holding, 1)
+	var held protocol.Held
+	require.NoError(t, json.Unmarshal(hello.Holding[0], &held))
+	require.Equal(t, run, held.Assignment)
+	require.Equal(t, int64(1), held.Fence)
+	require.Nil(t, held.Outcome, "held without an outcome")
+	agent.welcome(2)
+	agent.Deliver()
+	require.Eventually(t, func() bool { return count(agent.wire.sent(), staleOf(run, 1)) == 3 }, 5*time.Second, 5*time.Millisecond,
+		"the next connection gets it again")
+
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 1)))
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 2})
+	finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
+	require.Equal(t, int64(2), finished.Fence)
+	agent.Deliver()
+	require.Never(t, func() bool { return count(agent.wire.sent(), staleOf(run, 1)) > 3 }, 100*time.Millisecond, 10*time.Millisecond,
+		"the next fence retired the rejected pair")
 }

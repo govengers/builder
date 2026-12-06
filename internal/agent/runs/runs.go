@@ -1,7 +1,7 @@
 // Package runs is the agent's state machine of its assignments (design B83, B84, B85, B86): one
 // pair per {run, fence}, from `received` through `preparing`, `running`, `decided` and `reported`
-// to `settled`, or `stopping` for a pair settled before its end, kept as a tombstone once settled
-// or decided; the agent's slots and the capacity it reports; the outcomes and releases it keeps
+// to `settled`, or `stopping` for a pair settled before its end, or `rejected` for one whose image
+// moved (B83), kept as a tombstone once settled or decided; the agent's slots and the capacity it reports; the outcomes and releases it keeps
 // until the leader took them; and the runs it stopped for a lost leader (`abandoned`, B85).
 // Executions go through Executor, which W8f's sandboxes implement. Every frame goes out through
 // one ordered queue, filled with the transitions it reports.
@@ -46,6 +46,9 @@ const (
 	Stopping State = "stopping"
 	// Abandoned is a pair the self-fence stopped (B85), listed until a leader took the list.
 	Abandoned State = "abandoned"
+	// Rejected is a pair whose image moved (B83): it ran nothing, and its `stale` goes out until
+	// the leader's next fence or settled takes it.
+	Rejected State = "rejected"
 )
 
 // executes says whether a pair's execution runs or is about to.
@@ -72,7 +75,10 @@ type Execution struct {
 	// UTF-8 and within protocol.MaximumUnitResultsBytes, cutting optional detail with a notice (W11
 	// slice 2): results the frame cannot carry turn the outcome errored here.
 	UnitResults json.RawMessage
-	Release     func(ctx context.Context) (Release, error)
+	// Stale, set when the runtime read another digest than the manifest's for one of its images
+	// (B83), are the digests read by reference: nothing ran, the pair is rejected, not decided.
+	Stale   map[string]string
+	Release func(ctx context.Context) (Release, error)
 }
 
 // Release is a removed sandbox as `released` names it (B84).
@@ -211,6 +217,7 @@ type pair struct {
 	executing bool // from its start until its sandbox's release
 	held      *protocol.Held
 	results   *protocol.UnitResults // the results held names, sent just before its finished (B123)
+	stale     *protocol.Stale       // a rejected pair's refusal (B83)
 	told      bool                  // Settled learned the pair: once, whatever its state then
 	settling  bool                  // its Settled is queued or running: the run's next pair waits for its return
 }
@@ -326,6 +333,8 @@ func (m *Machine) Hello(session uuid.UUID, version string, limits protocol.Limit
 		switch {
 		case kept.held != nil && (kept.state == Decided || kept.state == Reported):
 			hello.Holding = append(hello.Holding, encode(*kept.held))
+		case kept.state == Rejected: // held without an outcome: its stale goes again at Deliver
+			hello.Holding = append(hello.Holding, encode(protocol.Held{Assignment: key.Assignment, Fence: key.Fence}))
 		case kept.state.executes():
 			held := protocol.Held{Assignment: key.Assignment, Fence: key.Fence}
 			if m.options.LogBytes != nil {
@@ -374,14 +383,18 @@ func (m *Machine) Welcomed(welcome protocol.Welcome) {
 }
 
 // Deliver queues, on a connection that just began to deliver, what the leader must hear again
-// (B84, B86): every finished not settled, every kept release, then the starts and the capacity.
+// (B83, B84, B86): every finished not settled and every stale, every kept release, then the starts
+// and the capacity.
 func (m *Machine) Deliver() {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	for _, key := range m.sortedPairs() {
 		kept := m.pairs[key]
-		if kept.held != nil && (kept.state == Decided || kept.state == Reported) {
+		switch {
+		case kept.held != nil && (kept.state == Decided || kept.state == Reported):
 			m.enqueueFinished(kept)
+		case kept.state == Rejected:
+			m.enqueue(*kept.stale, nil)
 		}
 	}
 	m.enqueueReleases()
@@ -410,7 +423,8 @@ func (m *Machine) Frame(frameType string, data []byte) error {
 }
 
 // assign takes an assign (B83, B84): a lower fence than the run's newest is dropped; the newest
-// fence's pair starts nothing again (decided or reported: finished goes again); a higher fence
+// fence's pair starts nothing again (decided or reported: finished goes again; rejected: stale
+// goes again); a higher fence
 // stops the run's older pairs, which keep their slots until their releases, and is received: it
 // occupies its slot from now on and starts when no more than Runs execute. The capacity that
 // acknowledges its sequence goes after the starts it allows.
@@ -424,8 +438,13 @@ func (m *Machine) assign(assign protocol.Assign, report bool) {
 	case known && assign.Fence < newest:
 		// an older assignment of the run: dropped
 	case known && assign.Fence == newest:
-		if kept, found := m.pairs[key]; found && kept.held != nil && (kept.state == Decided || kept.state == Reported) {
+		kept, found := m.pairs[key]
+		switch {
+		case !found:
+		case kept.held != nil && (kept.state == Decided || kept.state == Reported):
 			m.enqueueFinished(kept)
+		case kept.state == Rejected:
+			m.enqueue(*kept.stale, nil)
 		}
 	default:
 		for older, kept := range m.pairs {
@@ -458,6 +477,8 @@ func (m *Machine) retire(key Pair, kept *pair) {
 	case Decided, Reported:
 		kept.state = Settled
 		m.removeOutcome(key)
+	case Rejected:
+		kept.state = Settled // nothing kept: its slot goes with its release
 	case Settled, Stopping, Abandoned:
 		// already ended: its slot goes with its release
 	}
@@ -486,6 +507,8 @@ func (m *Machine) settle(settled protocol.Settled) {
 		case Decided, Reported:
 			kept.state = Settled
 			m.removeOutcome(key)
+		case Rejected:
+			kept.state = Settled
 		case Settled, Stopping, Abandoned:
 			// already ended: Settled learned it above, if it had not yet
 		}
@@ -641,17 +664,25 @@ func (m *Machine) start(kept *pair) {
 }
 
 // ended takes an execution's end (B86): a pair still executing is decided, its outcome kept durably
-// before finished is queued; a stopped or abandoned one reports nothing. Then the sandbox goes,
+// before finished is queued, or rejected with its stale when its image moved (B83); a stopped or
+// abandoned one reports nothing. Then the sandbox goes,
 // its release is kept and sent, and its slot frees (B84).
 func (m *Machine) ended(kept *pair, execution Execution) {
 	m.mutex.Lock()
 	decide := kept.state.executes()
-	if decide {
+	switch {
+	case decide && m.stopped:
+		// the agent's stop ended it: its verdict says so, whatever the executor saw (B86)
 		kept.state = Deciding
-		if m.stopped {
-			// the agent's stop ended it: its verdict says so, whatever the executor saw (B86)
-			execution.Outcome = protocol.Outcome{Verdict: "errored", Summary: SummaryAgentStopped}
-		}
+		execution.Outcome = protocol.Outcome{Verdict: "errored", Summary: SummaryAgentStopped}
+	case decide && execution.Stale != nil:
+		// B83: it ran nothing; the leader assigns it again with the digests read, or ends it
+		decide = false
+		kept.state = Rejected
+		kept.stale = &protocol.Stale{Type: protocol.TypeStale, Assignment: kept.assign.Assignment, Fence: kept.assign.Fence, Digests: execution.Stale}
+		m.enqueue(*kept.stale, nil)
+	case decide:
+		kept.state = Deciding
 	}
 	m.mutex.Unlock()
 	if decide && !m.decide(kept, execution) {
