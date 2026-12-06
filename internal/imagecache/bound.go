@@ -29,9 +29,12 @@ const (
 	maximumProjectGibibytes = 10240
 	// evictionFloor is the share of the bound an eviction goes down to.
 	evictionFloor = 0.9
-	// evictionAge is how long an entry stays untouched before it may be evicted. Go marks an entry's
-	// use by its modification time when it looks the entry up, if the time is an hour old or more,
-	// so an entry a build looks up is younger than this from then on and is never taken.
+	// evictionAge is how long an entry stays untouched before it may be a candidate. Go refreshes an
+	// entry's modification time on a lookup only when that time is at least an hour old, so a time
+	// within the hour says nothing about whether a build still reads the entry, and a time older
+	// than this can belong to an entry a build that began before the time turned an hour old has
+	// looked up without marking it: the hold-back by the oldest use of its image (evict) is what
+	// keeps such an entry.
 	evictionAge = time.Hour
 	// fileDepth is the depth below images/ of an entry of a cache: <image>/<cache>/<xx>/<file>. The
 	// files above it (Go's README, trim.txt, testexpire.txt) are the cache's own and stay.
