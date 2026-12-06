@@ -1,6 +1,7 @@
 package units
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -80,11 +81,24 @@ func FullKey(static string, tree []KeyEntry, environment map[string]string) stri
 // its package, B119's dialect (a path.Match pattern relative to the root, optionally ending in
 // "/..." for the subtree), and the paths outside the closure its static key's stored input set
 // names. Extra holds tree paths as TreePath answers them: relative to the root, ".." kept for the
-// resolver, which alone knows where it leads; TreePart refuses an absolute one.
+// resolver, which alone knows where it leads; TreePart refuses an absolute one, except
+// SkeletonMark, which asks for the tree's skeleton.
 type Inputs struct {
 	Declared []string
 	Extra    []string
 }
+
+// SkeletonMark is the path an input set holds when its binary changed directory (B121): Go logs
+// the directory a chdir reached, not the way there, and that way depends on which names of the
+// tree are directories and which are links, so TreePart keys the tree's skeleton for it. It is
+// absolute, so no tree path is ever the mark.
+const SkeletonMark = "/skeleton"
+
+// The modes of a skeleton's entries: a directory by its path alone, a link by its path and text.
+const (
+	skeletonDirectory = "skeleton-directory"
+	skeletonLink      = "skeleton-link"
+)
 
 // The errors of TreePart.
 var (
@@ -144,9 +158,8 @@ func belowMount(absolute string) ([]string, bool) {
 
 // ResolveDirectory answers where a tree path that names a directory leads, every link on the way
 // followed: the working directory a `chdir` into it leaves; false when it is no directory of the
-// tree. It keys nothing, and the input log cannot make up for it: Go logs the directory a chdir
-// reached, not the path it was given, so a link a chdir crosses outside the closure is a read the
-// log does not record, which B121 wants declared in `inputs` or its package `uncached`.
+// tree. It keys nothing: Go logs the directory a chdir reached, not the path it was given, so the
+// input log's reader keys the links that lead there instead (ReadInputLog).
 func (l *Layout) ResolveDirectory(ctx context.Context, treePath string) (string, bool, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
@@ -222,8 +235,8 @@ func (k *keyer) absent(treePath string) {
 // component as the file system would (resolve): a link at any component is followed and keyed by
 // its own entry, its text; a directory is keyed by its own entry, whose tree id changes with
 // anything below it, and by what every link below it resolves to; a path the tree does not hold
-// is keyed as absent at its first missing component. Past maximumLinksFollowed it answers
-// ErrTooManyLinks.
+// is keyed as absent at its first missing component; with the SkeletonMark among the extra paths,
+// the tree's skeleton too. Past maximumLinksFollowed it answers ErrTooManyLinks.
 func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) ([]KeyEntry, error) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
@@ -243,13 +256,9 @@ func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) 
 			return nil, err
 		}
 	}
-	for _, extra := range inputs.Extra {
-		if strings.HasPrefix(extra, "/") || extra != strings.Join(splitPath(extra), "/") {
-			return nil, fmt.Errorf("%w: %q", errExtraPath, extra)
-		}
-		if err := gathered.keyPath(ctx, extra); err != nil {
-			return nil, err
-		}
+	skeleton, err := gathered.keyExtra(ctx, inputs.Extra)
+	if err != nil {
+		return nil, err
 	}
 	if err := gathered.keyLinkTargets(ctx); err != nil {
 		return nil, err
@@ -257,7 +266,58 @@ func (l *Layout) TreePart(ctx context.Context, closure []string, inputs Inputs) 
 	if err := gathered.overLinks(); err != nil {
 		return nil, err
 	}
-	return sortedEntries(slices.Collect(maps.Values(gathered.keyed))), nil
+	entries := slices.Collect(maps.Values(gathered.keyed))
+	if skeleton {
+		bones, err := l.skeleton()
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, bones...)
+	}
+	return sortedEntries(entries), nil
+}
+
+// keyExtra keys the extra paths of an input set and says whether it holds the SkeletonMark.
+func (k *keyer) keyExtra(ctx context.Context, extra []string) (bool, error) {
+	skeleton := false
+	for _, treePath := range extra {
+		if treePath == SkeletonMark {
+			skeleton = true
+			continue
+		}
+		if strings.HasPrefix(treePath, "/") || treePath != strings.Join(splitPath(treePath), "/") {
+			return false, fmt.Errorf("%w: %q", errExtraPath, treePath)
+		}
+		if err := k.keyPath(ctx, treePath); err != nil {
+			return false, err
+		}
+	}
+	return skeleton, nil
+}
+
+// skeleton answers the tree's skeleton: every directory by its path, every symbolic link by its
+// path and text, no file. Whether a name is a directory, a link or absent decides where a chdir
+// through it and back with ".." lands; the files' contents do not, so a unit keyed by it still
+// replays across ordinary changes of content. ErrTooManyLinks past maximumLinksFollowed links.
+func (l *Layout) skeleton() ([]KeyEntry, error) {
+	var bones []KeyEntry
+	links := 0
+	for index := range l.dirs {
+		directoryPath := l.pathOf(int32(index))
+		if index > 0 {
+			bones = append(bones, KeyEntry{Path: directoryPath, Mode: skeletonDirectory})
+		}
+		for name, found := range l.dirs[index].children {
+			if found.mode != ModeSymlink {
+				continue
+			}
+			if links++; links > maximumLinksFollowed {
+				return nil, ErrTooManyLinks
+			}
+			bones = append(bones, KeyEntry{Path: join(directoryPath, name), Mode: skeletonLink, ID: found.hex()})
+		}
+	}
+	return bones, nil
 }
 
 // addDirectory keys every file and symbolic link of a directory, and recursively of its
@@ -603,10 +663,16 @@ func splitPath(treePath string) []string {
 	return components
 }
 
+// sortedEntries answers the entries in a total order, path then mode then id, each once: the key
+// hashes them in this order (B24), whatever order the maps they were gathered in gave. One path may
+// stay twice with different modes, a directory keyed by its tree id beside its skeleton entry:
+// they say different things, and keeping both keeps the order total without choosing between them.
 func sortedEntries(entries []KeyEntry) []KeyEntry {
 	sorted := slices.Clone(entries)
-	slices.SortFunc(sorted, func(a, b KeyEntry) int { return strings.Compare(a.Path, b.Path) })
-	return slices.CompactFunc(sorted, func(a, b KeyEntry) bool { return a == b })
+	slices.SortFunc(sorted, func(a, b KeyEntry) int {
+		return cmp.Or(strings.Compare(a.Path, b.Path), strings.Compare(a.Mode, b.Mode), strings.Compare(a.ID, b.ID))
+	})
+	return slices.Compact(sorted)
 }
 
 // digest hashes lines, each prefixed by its length, so no path (git allows any byte but NUL in
