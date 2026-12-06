@@ -36,9 +36,13 @@ const (
 // assignment of the same id raises. Its outcome and the stages the leader saw and the agent
 // reported are its own; the run of an M3 assignment is a copy of it.
 type Assignment struct {
-	ID      uuid.UUID
-	Run     uuid.UUID
-	Kind    AssignmentKind
+	ID   uuid.UUID
+	Run  uuid.UUID
+	Kind AssignmentKind
+	// Unit and Attempt name a unit's assignment: the unit (its package's import path) and which
+	// attempt of it (B125); empty for a command and a build.
+	Unit    string
+	Attempt int
 	Agent   uuid.UUID
 	Session uuid.UUID
 	Fence   int64

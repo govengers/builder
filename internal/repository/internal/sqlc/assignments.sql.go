@@ -31,6 +31,39 @@ func (q *Queries) AdoptRunningAssignments(ctx context.Context) (int64, error) {
 	return result.RowsAffected(), nil
 }
 
+const getAssignment = `-- name: GetAssignment :one
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments WHERE id = $1
+`
+
+func (q *Queries) GetAssignment(ctx context.Context, id uuid.UUID) (Assignment, error) {
+	row := q.db.QueryRow(ctx, getAssignment, id)
+	var i Assignment
+	err := row.Scan(
+		&i.ID,
+		&i.RunID,
+		&i.Kind,
+		&i.Unit,
+		&i.Attempt,
+		&i.AgentID,
+		&i.AgentSession,
+		&i.Fence,
+		&i.State,
+		&i.AssignedAt,
+		&i.EndedAt,
+		&i.Verdict,
+		&i.ExitCode,
+		&i.Summary,
+		&i.ImageDigest,
+		&i.LogBytes,
+		&i.DeliveredAt,
+		&i.ReportedAt,
+		&i.AgentStages,
+		&i.SandboxKind,
+		&i.SandboxID,
+	)
+	return i, err
+}
+
 const listAssignmentsByIDs = `-- name: ListAssignmentsByIDs :many
 SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments WHERE id = ANY($1::uuid[])
 `
@@ -38,6 +71,55 @@ SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, a
 // The assignments of these ids: the M3 runs' ones, whose ids are their runs' (B130).
 func (q *Queries) ListAssignmentsByIDs(ctx context.Context, ids []uuid.UUID) ([]Assignment, error) {
 	rows, err := q.db.Query(ctx, listAssignmentsByIDs, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Assignment{}
+	for rows.Next() {
+		var i Assignment
+		if err := rows.Scan(
+			&i.ID,
+			&i.RunID,
+			&i.Kind,
+			&i.Unit,
+			&i.Attempt,
+			&i.AgentID,
+			&i.AgentSession,
+			&i.Fence,
+			&i.State,
+			&i.AssignedAt,
+			&i.EndedAt,
+			&i.Verdict,
+			&i.ExitCode,
+			&i.Summary,
+			&i.ImageDigest,
+			&i.LogBytes,
+			&i.DeliveredAt,
+			&i.ReportedAt,
+			&i.AgentStages,
+			&i.SandboxKind,
+			&i.SandboxID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHeldAssignments = `-- name: ListHeldAssignments :many
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id FROM assignments WHERE state = 'assigned' ORDER BY assigned_at, id LIMIT 10000
+`
+
+// The assignments agents hold, of every kind (B83, B85): what a leading period learns from the
+// record at its start, beside the M3 runs. Through assignments_agent_assigned's predicate; bounded
+// by the agents' slots.
+func (q *Queries) ListHeldAssignments(ctx context.Context) ([]Assignment, error) {
+	rows, err := q.db.Query(ctx, listHeldAssignments)
 	if err != nil {
 		return nil, err
 	}

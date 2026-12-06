@@ -41,3 +41,12 @@ ON CONFLICT (id) DO NOTHING;
 -- fence that hold or held it; a released of another assignment or a second one changes nothing.
 UPDATE assignments SET sandbox_id = @sandbox_id
 WHERE id = @id AND agent_id = @agent_id AND fence = @fence AND sandbox_id IS NULL;
+
+-- name: GetAssignment :one
+SELECT * FROM assignments WHERE id = @id;
+
+-- name: ListHeldAssignments :many
+-- The assignments agents hold, of every kind (B83, B85): what a leading period learns from the
+-- record at its start, beside the M3 runs. Through assignments_agent_assigned's predicate; bounded
+-- by the agents' slots.
+SELECT * FROM assignments WHERE state = 'assigned' ORDER BY assigned_at, id LIMIT 10000;

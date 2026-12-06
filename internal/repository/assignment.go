@@ -24,11 +24,14 @@ func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *
 		expectedFence, expectedState = current.Fence, string(current.State)
 	}
 	parameters := sqlc.WriteAssignmentParams{
-		ID: next.ID, RunID: next.Run, Kind: string(next.Kind), AgentID: next.Agent, AgentSession: next.Session, Fence: next.Fence,
+		ID: next.ID, RunID: next.Run, Kind: string(next.Kind), Unit: optionalText(next.Unit), AgentID: next.Agent, AgentSession: next.Session, Fence: next.Fence,
 		State: string(next.State), Verdict: optionalText(string(next.Outcome.Verdict)), Summary: next.Outcome.Summary,
 		ImageDigest: optionalText(next.ImageDigest), LogBytes: next.LogBytes, DeliveredAt: next.Delivered, ReportedAt: next.Reported,
 		AgentStages: agentStagesOf(next.AgentStages), SandboxKind: optionalText(next.SandboxKind),
 		ExpectedFence: expectedFence, ExpectedState: expectedState,
+	}
+	if next.Attempt > 0 {
+		parameters.Attempt = new(int64(next.Attempt))
 	}
 	if next.Outcome.ExitCode != nil {
 		parameters.ExitCode = new(int32(*next.Outcome.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
@@ -84,6 +87,9 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 	if row.ImageDigest != nil {
 		assignment.ImageDigest = *row.ImageDigest
 	}
+	if row.Unit != nil && row.Attempt != nil {
+		assignment.Unit, assignment.Attempt = *row.Unit, int(*row.Attempt)
+	}
 	if row.SandboxKind != nil {
 		assignment.SandboxKind = *row.SandboxKind
 	}
@@ -91,4 +97,69 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 		assignment.SandboxID = *row.SandboxID
 	}
 	return assignment
+}
+
+// MoveAssignment reads an assignment, asks move for its next state and writes it guarded by the
+// fence and state move saw (B83), in a transaction of its own unless ctx carries the engine's; then
+// decided, when set, runs in the same transaction with the written assignment, and its error rolls
+// the move back. A move that lost its guard is model.ErrConflict and writes nothing. The run of a
+// build or unit assignment does not move: its verdict is its planning's (W11).
+func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operation string, move func(current model.Assignment) (model.Assignment, error),
+	decided func(ctx context.Context, ended model.Assignment) error,
+) (*model.Assignment, error) {
+	var moved *model.Assignment
+	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		row, err := queries.GetAssignment(ctx, id)
+		if err != nil {
+			return err
+		}
+		current := toAssignment(row)
+		next, err := move(*current)
+		if err != nil {
+			return err
+		}
+		kept, err := writeAssignment(ctx, queries, &next, current)
+		if err != nil {
+			return err
+		}
+		if !kept {
+			return fmt.Errorf("assignment %s moved meanwhile: %w", id, model.ErrConflict)
+		}
+		row, err = queries.GetAssignment(ctx, id)
+		if err != nil {
+			return err
+		}
+		moved = toAssignment(row)
+		if decided != nil {
+			return decided(ctx, *moved)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("move assignment %s: %w", id, mapError(err))
+	}
+	return moved, nil
+}
+
+// AssignmentByID reads an assignment, or model.ErrNotFound.
+func (r *RunRepository) AssignmentByID(ctx context.Context, id uuid.UUID) (*model.Assignment, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetAssignment(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("assignment %s: %w", id, mapError(err))
+	}
+	return toAssignment(row), nil
+}
+
+// HeldAssignments answers the assignments agents hold, of every kind, oldest first (B83, B85).
+func (r *RunRepository) HeldAssignments(ctx context.Context) ([]model.Assignment, error) {
+	rows, err := sqlc.New(r.transactions.database(ctx)).ListHeldAssignments(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list the held assignments: %w", mapError(err))
+	}
+	held := make([]model.Assignment, 0, len(rows))
+	for _, row := range rows {
+		held = append(held, *toAssignment(row))
+	}
+	return held, nil
 }
