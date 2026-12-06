@@ -351,7 +351,7 @@ func newLosingProxy(t *testing.T, target string) *losingProxy {
 	proxy.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		body, err := io.ReadAll(request.Body)
 		require.NoError(t, err)
-		outgoing, err := http.NewRequestWithContext(request.Context(), request.Method, target+request.URL.RequestURI(), bytes.NewReader(body))
+		outgoing, err := http.NewRequestWithContext(request.Context(), request.Method, target+request.URL.RequestURI(), bytes.NewReader(body)) //nolint:gosec // G704: the test's own server, the only target
 		require.NoError(t, err)
 		outgoing.Header = request.Header.Clone()
 		response, err := http.DefaultTransport.RoundTrip(outgoing)
