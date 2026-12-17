@@ -22,7 +22,7 @@ FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb472
 # build stage (`just sandbox-versions` checks the minor versions of both against go.mod; Dependabot moves the
 # patch versions). It brings gcc for -race and GOTOOLCHAIN=local: a project that needs a newer Go fails instead of
 # downloading one per run. Its git is replaced by the one from backports below.
-FROM golang:1.26@sha256:dd1390438221f8eeb6ac8d2c298a22a55a7212a09d2e66bee100f6103e036d62
+FROM golang:1.27@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
 
 # git from trixie-backports: trixie's own git is 2.47, and the origin mirror's prerequisite (B111) is 2.50 or later
 # built with SHA1_DC, so its tests would skip in this image. Not pinned: backports keeps only the newest release,
