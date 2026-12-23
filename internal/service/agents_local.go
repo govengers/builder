@@ -23,7 +23,7 @@ import (
 type Agents interface {
 	// Offer takes a queued run: it starts when a slot is free, else it waits, oldest first.
 	// An earlier failed read of the run to execute it is forgotten: it is read anew.
-	Offer(run uuid.UUID, queuedAt time.Time)
+	Offer(run model.Run, queuedAt time.Time)
 	// Withdraw drops a run that ended in the record from the slots and stops it.
 	Withdraw(run model.Run)
 	// Held says whether something of an earlier execution of the run still holds it back.
@@ -107,9 +107,9 @@ func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 }
 
 // Offer implements Agents.
-func (a *localAgents) Offer(run uuid.UUID, queuedAt time.Time) {
-	a.executions.forgetUnreadable(run) // offered again: an execution reads it anew
-	a.scheduler.Offer(run, queuedAt)
+func (a *localAgents) Offer(run model.Run, queuedAt time.Time) {
+	a.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
+	a.scheduler.Offer(run.ID, queuedAt)
 }
 
 // Withdraw implements Agents: the run leaves the Scheduler and its execution stops.

@@ -1,0 +1,296 @@
+package service
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
+)
+
+const routedImage = "example.com/sandbox:1"
+
+// routing is a dispatch with a hub that holds the pool alone, and its connected agents.
+type routing struct {
+	*AgentDispatch
+	project uuid.UUID
+}
+
+// pick routes the run by the pool as it is now.
+func (routes routing) pick(run waitingRun) (*dispatchedAgent, time.Time) {
+	return routes.route(&run, routes.imageRoutes())
+}
+
+func newRouting(wait time.Duration) routing {
+	return routing{
+		AgentDispatch: &AgentDispatch{
+			hub: &AgentHub{pool: newAgentPool(nil, wait)}, imageWait: wait,
+			agents: map[uuid.UUID]*dispatchedAgent{}, forgetting: map[uuid.UUID]*forgottenHello{},
+		},
+		project: uuid.New(),
+	}
+}
+
+// connect adds an agent of the key that starts with first and has free slots.
+func (routes routing) connect(first byte, free int) *dispatchedAgent {
+	agent := &dispatchedAgent{key: uuid.UUID{first}, runs: free, free: free}
+	routes.agents[agent.key] = agent
+	return agent
+}
+
+func (routes routing) reports(agent *dispatchedAgent, digests map[string]string) {
+	routes.hub.pool.report(agent.key, protocol.Pool{Projects: []protocol.PoolProject{{Project: routes.project, Digests: digests}}})
+}
+
+func (routes routing) run() waitingRun {
+	return waitingRun{run: uuid.New(), project: routes.project, image: routedImage, offered: time.Now()}
+}
+
+// The run goes to the free agent with the most slots among those that report its image, equal
+// ones by key; an agent without the image never takes it while one reports it, busy or not.
+func TestTheRouteGoesByImageThenFreeSlotsThenKey(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Hour)
+	held := map[string]string{routedImage: "sha256:a"}
+	without := routes.connect(1, 9)
+	second := routes.connect(3, 2)
+	first := routes.connect(2, 2)
+	routes.reports(without, map[string]string{})
+	routes.reports(second, held)
+	routes.reports(first, held)
+
+	for range 20 { // the agents' map has no order of its own
+		agent, _ := routes.pick(routes.run())
+		require.Same(t, first, agent, "equal slots: the lower key")
+	}
+	second.free = 3
+	agent, _ := routes.pick(routes.run())
+	require.Same(t, second, agent, "more slots")
+
+	first.free, second.free = 0, 0
+	run := routes.run()
+	run.offered = time.Now().Add(-2 * time.Hour)
+	agent, until := routes.pick(run)
+	require.Nil(t, agent, "its agents are busy, however long it waited")
+	require.True(t, until.IsZero())
+
+	second.free = 1
+	routes.forgetting[second.key] = &forgottenHello{}
+	agent, until = routes.pick(run)
+	require.Nil(t, agent, "a forgotten session takes nothing, and still has the image")
+	require.True(t, until.IsZero())
+}
+
+// While no connected agent reports the image, the run waits for one from the later of its offer
+// and the last agent's leave; then any free agent takes it.
+func TestARunWithoutAReportingAgentWaitsBounded(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Hour)
+	free := routes.connect(1, 1)
+	run := routes.run()
+
+	agent, until := routes.pick(run)
+	require.Nil(t, agent)
+	require.Equal(t, run.offered.Add(time.Hour), until)
+
+	run.offered = time.Now().Add(-2 * time.Hour)
+	agent, _ = routes.pick(run)
+	require.Same(t, free, agent, "the wait is over")
+}
+
+// A connection's end prolongs the wait only of runs whose image it had reported, from the moment
+// its report goes: an agent that comes and goes postpones no other run.
+func TestOnlyTheImagesOfADepartedAgentAreWaitedForAnew(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Hour)
+	free := routes.connect(1, 1)
+	holder, other := routes.connect(2, 0), routes.connect(3, 0)
+	routes.reports(holder, map[string]string{routedImage: "sha256:a"})
+	routes.reports(other, map[string]string{"example.com/other:1": "sha256:b"})
+	run := routes.run()
+	run.offered = time.Now().Add(-2 * time.Hour)
+
+	routes.hub.pool.forget(other.key)
+	delete(routes.agents, other.key)
+	routes.hub.pool.forget(holder.key) // the report went, the dispatch has not heard of it yet
+	before := time.Now()
+	agent, until := routes.pick(run)
+	require.Nil(t, agent, "it had the image a moment ago")
+	require.False(t, until.After(before.Add(time.Hour)))
+
+	unrelated := routes.run()
+	unrelated.image, unrelated.offered = "example.com/third:1", run.offered
+	agent, _ = routes.pick(unrelated)
+	require.Same(t, free, agent, "no departed agent had reported its image")
+}
+
+// A run queued long behind its holder waits anew when the holder goes, however old it is; a holder
+// that comes and goes starts that wait imageWaitLimit times and no more.
+func TestTheLossOfAHolderStartsAWaitOnlySoOften(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Hour)
+	routes.connect(1, 1)
+	run := routes.run()
+	run.offered = time.Now().Add(-100 * time.Hour)
+	image := projectImage{project: run.project, reference: run.image}
+	first := time.Now()
+	for loss := range imageWaitLimit + 1 {
+		snapshot := routes.imageRoutes()
+		departed := first.Add(time.Duration(loss) * time.Second)
+		snapshot.departed = map[projectImage]time.Time{image: departed}
+		agent, until := routes.route(&run, snapshot)
+		require.Nil(t, agent, "loss %d", loss)
+		counted := min(loss, imageWaitLimit-1)
+		require.Equal(t, first.Add(time.Duration(counted)*time.Second+time.Hour), until, "loss %d", loss)
+	}
+}
+
+// The runs of one walk are routed by one snapshot: a report that comes between two of them gives
+// the younger one nothing the older one was not offered.
+func TestAWalkReadsOneStateOfTheReports(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Hour)
+	holder := routes.connect(1, 1)
+	snapshot := routes.imageRoutes()
+	older, younger := routes.run(), routes.run()
+	agent, _ := routes.route(&older, snapshot)
+	require.Nil(t, agent)
+	routes.reports(holder, map[string]string{routedImage: "sha256:a"})
+	agent, _ = routes.route(&younger, snapshot)
+	require.Nil(t, agent, "the next walk takes the older one first")
+}
+
+// A pool frame is published only while its connection is the current one.
+func TestAPoolFrameOfAReplacedConnectionPublishesNothing(t *testing.T) {
+	t.Parallel()
+	key, project := uuid.New(), uuid.New()
+	hub := &AgentHub{pool: newAgentPool(nil, time.Minute), current: map[uuid.UUID]*agentLink{key: {generation: 2}}}
+	frame := []byte(`{"type":"pool","generation":1,"projects":[{"project":"` + project.String() + `","digests":{"` + routedImage + `":"sha256:` + strings.Repeat("a", 64) + `"}}]}`)
+
+	require.NoError(t, hub.receivePool(key, 1, frame))
+	require.Empty(t, hub.pool.Digest(key, project, routedImage))
+	require.Empty(t, hub.pool.routes().holds[key])
+
+	require.NoError(t, hub.receivePool(key, 2, frame))
+	require.Equal(t, "sha256:"+strings.Repeat("a", 64), hub.pool.Digest(key, project, routedImage))
+}
+
+// A former target's image stays held for the routing while the connection lasts, and in no other
+// reading: the newest report alone names digests, for manifests and answers. A target's image a
+// newer report does not name is held no longer, and everything goes with the connection.
+func TestThePoolHoldsFormerTargetsForTheRoutingAlone(t *testing.T) {
+	t.Parallel()
+	pool := newAgentPool(nil, time.Minute)
+	agent, project := uuid.New(), uuid.New()
+	report := func(digests map[string]string) {
+		pool.report(agent, protocol.Pool{Projects: []protocol.PoolProject{{Project: project, Digests: digests}}})
+	}
+	holds := func(reference string) bool {
+		return pool.routes().holds[agent][projectImage{project: project, reference: reference}]
+	}
+	pool.targets = []protocol.PoolTarget{{Project: project, Image: "old"}}
+	report(map[string]string{"old": "sha256:a"})
+	pool.targets = []protocol.PoolTarget{{Project: project, Image: "new"}}
+	report(map[string]string{"new": "sha256:b"})
+	require.True(t, holds("old"))
+	require.True(t, holds("new"))
+	require.Empty(t, pool.Digest(agent, project, "old"), "the newest report does not name it")
+
+	report(map[string]string{})
+	require.False(t, holds("new"), "the target's image went")
+	require.True(t, holds("old"))
+
+	pool.forget(agent)
+	require.False(t, holds("old"))
+}
+
+// poolImages are the projects' images a refresh of the pool's targets reads.
+type poolImages []model.ProjectImage
+
+func (images *poolImages) Images(context.Context) ([]model.ProjectImage, error) { return *images, nil }
+
+// A hold of an earlier report is dropped when its reference is the target again, so an agent that
+// lost the image meanwhile takes no run for it before it reported it anew.
+func TestAHoldIsDroppedWhenItsReferenceIsATargetAgain(t *testing.T) {
+	t.Parallel()
+	agent, project := uuid.New(), uuid.New()
+	images := &poolImages{}
+	pool := newAgentPool(images, time.Minute)
+	target := func(reference string) {
+		*images = poolImages{{Project: project, Image: reference}}
+		_, err := pool.refresh(t.Context())
+		require.NoError(t, err)
+	}
+	report := func(reference string) {
+		pool.report(agent, protocol.Pool{Projects: []protocol.PoolProject{{Project: project, Digests: map[string]string{reference: "sha256:a"}}}})
+	}
+	former := projectImage{project: project, reference: "a"}
+	target("a")
+	report("a")
+	target("b")
+	report("b")
+	require.True(t, pool.routes().holds[agent][former])
+
+	target("a")
+	routes := pool.routes()
+	require.False(t, routes.holds[agent][former])
+	require.True(t, routes.holds[agent][projectImage{project: project, reference: "b"}], "no target any more")
+	require.NotZero(t, routes.departed[former], "a run of it waits for a report anew")
+}
+
+// Two runs of one walk are measured against one moment, so the younger never passes the older at
+// the end of their wait.
+func TestAWalkMeasuresItsWaitsAgainstOneMoment(t *testing.T) {
+	t.Parallel()
+	const wait = 50 * time.Millisecond
+	routes := newRouting(wait)
+	routes.connect(1, 1)
+	run := routes.run()
+	snapshot := routes.imageRoutes()
+	time.Sleep(2 * wait) //nolint:forbidigo // the walk crosses the run's deadline
+	agent, _ := routes.route(&run, snapshot)
+	require.Nil(t, agent)
+}
+
+// A departure is forgotten once no routing waits after it, and an empty queue takes no snapshot of
+// the pool.
+func TestDeparturesExpireAndAnEmptyQueueReadsNoPool(t *testing.T) {
+	t.Parallel()
+	const kept = 50 * time.Millisecond
+	routes := newRouting(kept)
+	leave := func(first byte, reference string) {
+		agent := routes.connect(first, 1)
+		routes.reports(agent, map[string]string{reference: "sha256:a"})
+		routes.hub.pool.forget(agent.key)
+	}
+	leave(1, "a")
+	time.Sleep(2 * kept) //nolint:forbidigo // the first departure ages
+	leave(2, "b")
+	require.Len(t, routes.hub.pool.departed, 1)
+
+	routes.ctx, routes.hub = t.Context(), &AgentHub{} // a snapshot of this one would panic
+	require.NotPanics(t, routes.assign)
+}
+
+// A target a newer report of its holder does not name (the image went, or its lookup failed) is
+// waited for anew, as after a departure.
+func TestATargetAReportNoLongerNamesIsWaitedForAnew(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Hour)
+	routes.connect(1, 1)
+	holder := routes.connect(2, 0)
+	routes.hub.pool.targets = []protocol.PoolTarget{{Project: routes.project, Image: routedImage}}
+	routes.reports(holder, map[string]string{routedImage: "sha256:a"})
+	run := routes.run()
+	run.offered = time.Now().Add(-2 * time.Hour)
+
+	routes.reports(holder, map[string]string{})
+	agent, until := routes.pick(run)
+	require.Nil(t, agent)
+	require.False(t, until.IsZero())
+}
