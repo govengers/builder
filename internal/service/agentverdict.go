@@ -113,11 +113,11 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 			}
 			continue
 		}
-		err := d.writeVerdict(ctx, verdict, finished)
+		written, err := d.writeVerdict(ctx, verdict, finished)
 		if err != nil && d.reportedAgain(verdict, reports) {
 			continue // a newer report came meanwhile: it is written next, at once
 		}
-		if d.verdictDone(ctx, registered, verdict, finished, err) {
+		if d.verdictDone(ctx, registered, verdict, finished, writtenVerdict{end: written, err: err}) {
 			return
 		}
 		we.Err("run.finish_error", err)
@@ -130,20 +130,26 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 // verdictDone takes a verdict's attempt that wrote, or that the record refused for good, and says
 // whether the verdict is done: written (a build's or unit's settled at once, an M3 run's by its
 // run's end), refused for an assignment the record moved past (settled), or failed for good.
-func (d *AgentDispatch) verdictDone(ctx context.Context, registered verdictKey, verdict *pendingVerdict, finished protocol.Finished, err error) bool {
+func (d *AgentDispatch) verdictDone(
+	ctx context.Context, registered verdictKey, verdict *pendingVerdict, finished protocol.Finished, written writtenVerdict,
+) bool {
 	we := wideevent.FromContext(ctx)
-	run := registered.run
+	run, err := registered.run, written.err
 	_, unit := d.unitAssignment(run)
 	switch {
 	case err == nil:
 		d.forget(registered, verdict)
-		if unit {
-			d.unitEnded(run, verdict.key, finished.Fence)
+		switch {
+		case written.end.assignment != nil:
+			d.unitEnded(*written.end.assignment, verdict.key, finished.Fence)
+		case written.end.run != nil:
+			d.learntEnd(run, endOfRun(*written.end.run))
 		}
 		we.Success()
 	case unit && errors.Is(err, model.ErrConflict):
 		return d.unitRefused(ctx, registered, verdict, finished)
 	case errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound):
+		d.markAsRecorded(ctx, run)
 		// A run the record moved past, or an assignment the dispatch no longer has (a build's or
 		// unit's that ended): the record says which, and an ended one is settled.
 		d.forget(registered, verdict)
@@ -178,7 +184,7 @@ func (d *AgentDispatch) unitRefused(ctx context.Context, registered verdictKey, 
 		we.Bool("run.finish_refused", true).Success()
 		return true
 	}
-	d.unitEnded(registered.run, verdict.key, finished.Fence)
+	d.unitEnded(*assignment, verdict.key, finished.Fence)
 	we.Bool("run.finish_repeated", true).Success()
 	return true
 }
@@ -209,6 +215,18 @@ func (d *AgentDispatch) reportedAgain(verdict *pendingVerdict, reports int) bool
 	return verdict.reports != reports
 }
 
+// writtenVerdict is what a verdict's write answered.
+type writtenVerdict struct {
+	end writtenEnd
+	err error
+}
+
+// writtenEnd is the row a verdict's write left: a build's or unit's assignment, or an M3 run.
+type writtenEnd struct {
+	assignment *model.Assignment
+	run        *model.Run
+}
+
 // withPullFailure names, for a run that ended without its image, why the agent's pull of it failed,
 // as its newest report says it (B145).
 func (d *AgentDispatch) withPullFailure(agent uuid.UUID, outcome model.Outcome) model.Outcome {
@@ -221,7 +239,7 @@ func (d *AgentDispatch) withPullFailure(agent uuid.UUID, outcome model.Outcome) 
 }
 
 // writeVerdict is one attempt of a verdict's write, fenced and bounded.
-func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdict, finished protocol.Finished) error {
+func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdict, finished protocol.Finished) (writtenEnd, error) {
 	writing, release := d.hub.fence(ctx)
 	defer release()
 	attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
@@ -241,14 +259,14 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdic
 		SandboxKind: d.sandboxKind(finished.Assignment), Load: load,
 	}
 	if _, unit := d.unitAssignment(finished.Assignment); unit { // a build's or unit's: its run runs on
-		_, err := d.finishUnit(attempt, finished.Assignment, reported, d.decidedOf(verdict.results))
-		return err
+		ended, err := d.finishUnit(attempt, finished.Assignment, reported, d.decidedOf(verdict.results))
+		return writtenEnd{assignment: ended}, err
 	}
 	written, err := d.runs.FinishOnAgent(attempt, finished.Assignment, reported)
 	if err == nil {
 		d.stages.ObserveStages(wideevent.FromContext(ctx), written) // B99: with the stages the leader saw
 	}
-	return err
+	return writtenEnd{run: written}, err
 }
 
 // forget removes the verdict from the register if it is still the one there.
@@ -278,9 +296,8 @@ func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, gener
 	frame.Promote = d.promotes(ctx, *run, key, finished.Fence)
 	d.mutex.Lock()
 	agent, found := d.agents[key]
-	withheld := d.withholds(frame.Assignment, frame.Fence)
 	d.mutex.Unlock()
-	if found && agent.generation == generation && !withheld {
+	if found && agent.generation == generation {
 		agent.send(frame)
 	}
 	return true

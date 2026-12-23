@@ -112,7 +112,7 @@ func (d *AgentDispatch) answerDrain(ctx context.Context, agent *dispatchedAgent,
 		d.mutex.Unlock()
 		return false, nil
 	}
-	if sent, err := d.deliverLacking(agent, running); sent {
+	if sent, err := d.deliverOneLacking(agent, running); sent {
 		return false, err
 	}
 	if full {
@@ -137,27 +137,21 @@ func (d *AgentDispatch) answerDrain(ctx context.Context, agent *dispatchedAgent,
 	return leading, nil
 }
 
-// deliverLacking sends one assignment of the agent's session its connection lacks, a command's run
+// deliverOneLacking sends one assignment of the agent's session its connection lacks, a command's run
 // of the read or a build's or unit's the dispatch holds, and says whether it did. The caller holds
 // the mutex, which is released if, and only if, one was sent.
-func (d *AgentDispatch) deliverLacking(agent *dispatchedAgent, running []model.Run) (bool, error) {
+func (d *AgentDispatch) deliverOneLacking(agent *dispatchedAgent, running []model.Run) (bool, error) {
 	for _, run := range running {
-		if run.IsUnits() || !run.TakenBy(agent.session) || agent.delivered.has(run.ID, run.Fence()) || d.endedMeanwhile[run.ID] {
+		if run.IsUnits() || !run.TakenBy(agent.session) || agent.delivered.has(run.ID, run.Fence()) || !d.registerRun(run, agent.key) {
 			continue
 		}
-		d.adopt(run.ID, agent.key, run.Fence(), run.ProjectID)
-		d.track(run)
-		d.armBackstop(run)
 		d.queue.remove(run.ID)
-		d.sendAssign(agent, run)
-		return true, nil
-	}
-	for _, unit := range d.units {
-		run, known := d.unitRuns[unit.Run]
-		if !known || unit.Agent != agent.key || !agent.lacks(unit) {
-			continue
+		if _, sent, err := d.sendHeld(agent, run.ID); sent {
+			return true, err
 		}
-		if _, sent, err := d.deliverUnit(agent, run, unit); sent {
+	}
+	for id := range d.units {
+		if _, sent, err := d.sendHeld(agent, id); sent {
 			return true, err
 		}
 	}

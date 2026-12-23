@@ -21,12 +21,9 @@ type waitingRun struct {
 	last           uuid.UUID // who last executed affinity, when the run was given away
 	offered        time.Time
 	waitedForImage bool
-	// notBefore is when a run whose planning failed is tried again; meanwhile younger runs pass it.
-	notBefore time.Time
-	// departure is the last end of a holder of its image the run waited anew for, departures how
-	// many it did (imageWaitLimit).
-	departure  time.Time
-	departures int
+	// The run's failed plannings; younger runs pass it until it may be tried again.
+	planningTries
+	departureCount
 }
 
 func compareWaiting(left, right waitingRun) int {

@@ -182,67 +182,31 @@ func TestAPoolFrameOfAReplacedConnectionPublishesNothing(t *testing.T) {
 	require.Equal(t, "sha256:"+strings.Repeat("a", 64), hub.pool.Digest(key, project, routedImage))
 }
 
-// A former target's image stays held for the routing while the connection lasts, and in no other
-// reading: the newest report alone names digests, for manifests and answers. A target's image a
-// newer report does not name is held no longer, and everything goes with the connection.
-func TestThePoolHoldsFormerTargetsForTheRoutingAlone(t *testing.T) {
+// An agent holds what the newest report of its connection names a digest of, targets or not; an
+// image a report or the connection's end takes away is noted as departed.
+func TestThePoolHoldsWhatTheNewestReportNames(t *testing.T) {
 	t.Parallel()
 	pool := newAgentPool(nil, time.Minute)
 	agent, project := uuid.New(), uuid.New()
 	report := func(digests map[string]string) {
 		pool.report(agent, protocol.Pool{Projects: []protocol.PoolProject{{Project: project, Digests: digests}}})
 	}
-	holds := func(reference string) bool {
-		return pool.routes().holds[agent][projectImage{project: project, reference: reference}]
-	}
-	pool.targets = []protocol.PoolTarget{{Project: project, Image: "old"}}
-	report(map[string]string{"old": "sha256:a"})
-	pool.targets = []protocol.PoolTarget{{Project: project, Image: "new"}}
-	report(map[string]string{"new": "sha256:b"})
-	require.True(t, holds("old"))
-	require.True(t, holds("new"))
-	require.Empty(t, pool.Digest(agent, project, "old"), "the newest report does not name it")
+	image := func(reference string) projectImage { return projectImage{project: project, reference: reference} }
 
-	report(map[string]string{})
-	require.False(t, holds("new"), "the target's image went")
-	require.True(t, holds("old"))
+	report(map[string]string{"old": "sha256:a", "new": "sha256:b", "unread": ""})
+	require.Equal(t, map[projectImage]bool{image("old"): true, image("new"): true}, pool.routes().holds[agent])
+	require.Empty(t, pool.routes().departed)
+
+	report(map[string]string{"new": "sha256:c"})
+	routes := pool.routes()
+	require.Equal(t, map[projectImage]bool{image("new"): true}, routes.holds[agent])
+	require.Contains(t, routes.departed, image("old"))
+	require.NotContains(t, routes.departed, image("new"), "another digest of it is still held")
 
 	pool.forget(agent)
-	require.False(t, holds("old"))
-}
-
-// poolImages are the projects' images a refresh of the pool's targets reads.
-type poolImages []model.ProjectImage
-
-func (images *poolImages) Images(context.Context) ([]model.ProjectImage, error) { return *images, nil }
-
-// A hold of an earlier report is dropped when its reference is the target again, so an agent that
-// lost the image meanwhile takes no run for it before it reported it anew.
-func TestAHoldIsDroppedWhenItsReferenceIsATargetAgain(t *testing.T) {
-	t.Parallel()
-	agent, project := uuid.New(), uuid.New()
-	images := &poolImages{}
-	pool := newAgentPool(images, time.Minute)
-	target := func(reference string) {
-		*images = poolImages{{Project: project, Image: reference}}
-		_, err := pool.refresh(t.Context())
-		require.NoError(t, err)
-	}
-	report := func(reference string) {
-		pool.report(agent, protocol.Pool{Projects: []protocol.PoolProject{{Project: project, Digests: map[string]string{reference: "sha256:a"}}}})
-	}
-	former := projectImage{project: project, reference: "a"}
-	target("a")
-	report("a")
-	target("b")
-	report("b")
-	require.True(t, pool.routes().holds[agent][former])
-
-	target("a")
-	routes := pool.routes()
-	require.False(t, routes.holds[agent][former])
-	require.True(t, routes.holds[agent][projectImage{project: project, reference: "b"}], "no target any more")
-	require.NotZero(t, routes.departed[former], "a run of it waits for a report anew")
+	routes = pool.routes()
+	require.Empty(t, routes.holds[agent])
+	require.Contains(t, routes.departed, image("new"))
 }
 
 // Two runs of one walk are measured against one moment, so the younger never passes the older at
@@ -279,14 +243,13 @@ func TestDeparturesExpireAndAnEmptyQueueReadsNoPool(t *testing.T) {
 	require.NotPanics(t, routes.assign)
 }
 
-// A target a newer report of its holder does not name (the image went, or its lookup failed) is
+// An image a newer report of its holder does not name (the image went, or its lookup failed) is
 // waited for anew, as after a departure.
 func TestATargetAReportNoLongerNamesIsWaitedForAnew(t *testing.T) {
 	t.Parallel()
 	routes := newRouting(time.Hour)
 	routes.connect(1, 1)
 	holder := routes.connect(2, 0)
-	routes.hub.pool.targets = []protocol.PoolTarget{{Project: routes.project, Image: routedImage}}
 	routes.reports(holder, map[string]string{routedImage: "sha256:a"})
 	run := routes.run()
 	run.offered = time.Now().Add(-2 * time.Hour)

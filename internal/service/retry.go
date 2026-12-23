@@ -22,19 +22,27 @@ func retry(ctx context.Context, attempt func() error, done func(err error) bool)
 		if err == nil || done(err) {
 			return attempts, err
 		}
-		timer := time.NewTimer(retryBackoff(attempts))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if sleep(ctx, retryBackoff(attempts)) != nil {
 			return attempts, err
-		case <-timer.C:
 		}
 	}
 }
 
+// sleep waits for wait, or answers ctx's error once it ends first.
+func sleep(ctx context.Context, wait time.Duration) error {
+	timer := time.NewTimer(wait)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // retryBackoff is the wait after the failed attempt (1, 2, ...): exponential from retryFirst to
-// retryCap, with jitter.
+// retryCap, with jitter, never more than retryCap.
 func retryBackoff(attempt int) time.Duration {
 	backoff := min(retryFirst<<min(attempt-1, 5), retryCap)
-	return backoff + rand.N(backoff/5+1) //nolint:gosec // G404: jitter needs no cryptographic randomness
+	return min(backoff+rand.N(backoff/5+1), retryCap) //nolint:gosec // G404: jitter needs no cryptographic randomness
 }

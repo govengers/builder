@@ -122,6 +122,12 @@ var ErrNoFrame = errors.New("no frame from the server within the bound")
 // DialAgent dials the agents' socket of the application as dial says.
 func (a *Application) DialAgent(t *testing.T, dial AgentDial) *FakeAgent {
 	t.Helper()
+	return DialAgentAt(t, a.Server.URL, dial)
+}
+
+// DialAgentAt is DialAgent for the server at serverURL, such as a built one.
+func DialAgentAt(t *testing.T, serverURL string, dial AgentDial) *FakeAgent {
+	t.Helper()
 	subprotocols := dial.Subprotocols
 	if subprotocols == nil {
 		subprotocols = []string{protocol.Subprotocol}
@@ -131,7 +137,7 @@ func (a *Application) DialAgent(t *testing.T, dial AgentDial) *FakeAgent {
 	if dial.Key != "" {
 		header.Set("Authorization", "Bearer "+dial.Key)
 	}
-	url := "ws" + strings.TrimPrefix(a.Server.URL, "http") + controller.AgentSocketRoute
+	url := "ws" + strings.TrimPrefix(serverURL, "http") + controller.AgentSocketRoute
 	connection, response, err := dialer.DialContext(t.Context(), url, header)
 	require.NoError(t, err)
 	_ = response.Body.Close()
