@@ -13,7 +13,9 @@ import { useNow } from '@/clock'
 import StatusBadge from '@/charts/StatusBadge.vue'
 import StageBar from '@/charts/StageBar.vue'
 import LogView from '@/log/LogView.vue'
+import PartsCard from '@/pages/Run/PartsCard.vue'
 import { agentLabel } from '@/runs/agent'
+import { partLabel } from '@/runs/parts'
 import { measuredSizes, measuredStages } from '@/runs/stages'
 import { isOpen, shortID, statusOf, verdictWord } from '@/runs/status'
 import { elapsed, formatClock, timeline } from '@/runs/time'
@@ -116,8 +118,13 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
           was green for this tree<template v-if="run.savedSeconds !== null">, saving {{ formatClock(run.savedSeconds * 1000) }}</template>.
         </p>
         <p v-else-if="run.summary" class="summary__text">{{ run.summary }}</p>
+        <p v-if="run.parentRun" class="summary__text" data-part-of>
+          Part {{ partLabel(run) }} of the split run
+          <RouterLink :to="{ name: 'run', params: { id: run.parentRun } }">{{ shortID(run.parentRun) }}</RouterLink>
+        </p>
       </section>
       <StageBar :run="run" :now="now" />
+      <PartsCard v-if="run.parts" :key="run.id" :id="run.id" :now="now" :agent-name="agentName" />
 
       <div class="grid">
         <section class="card" aria-labelledby="facts">
