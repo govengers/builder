@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,13 +129,13 @@ func TestAFetchFromTheServerNamesWhatFailed(t *testing.T) {
 	cases := []struct {
 		name   string
 		answer func(http.ResponseWriter)
-		is     error // nil: a final failure none of the named
+		is     []error // none: a final failure
 	}{
-		{"under maintenance", status(http.StatusServiceUnavailable), hostshare.ErrHeld},
-		{"a server error", status(http.StatusInternalServerError), hostshare.ErrUnavailable},
-		{"a gateway error", status(http.StatusBadGateway), hostshare.ErrUnavailable},
-		{"no such project", status(http.StatusNotFound), hostshare.ErrNoRepository},
-		{"a cut connection", cut, hostshare.ErrUnavailable},
+		{"under maintenance", status(http.StatusServiceUnavailable), []error{hostshare.ErrHeld, hostshare.ErrUnavailable}},
+		{"a server error", status(http.StatusInternalServerError), []error{hostshare.ErrUnavailable}},
+		{"a gateway error", status(http.StatusBadGateway), []error{hostshare.ErrUnavailable}},
+		{"no such project", status(http.StatusNotFound), []error{hostshare.ErrNoRepository}},
+		{"a cut connection", cut, []error{hostshare.ErrUnavailable}},
 		{"a refused key", status(http.StatusUnauthorized), nil},
 		{"a refused request", status(http.StatusRequestEntityTooLarge), nil},
 	}
@@ -151,7 +152,7 @@ func TestAFetchFromTheServerNamesWhatFailed(t *testing.T) {
 			require.Error(t, err)
 			named := []error{hostshare.ErrHeld, hostshare.ErrUnavailable, hostshare.ErrNoRepository, hostshare.ErrCommitMissing}
 			for _, sentinel := range named {
-				require.Equal(t, sentinel == tried.is, errors.Is(err, sentinel), "%v: %v", sentinel, err) //nolint:errorlint // the table names the sentinel itself
+				require.Equal(t, slices.Contains(tried.is, sentinel), errors.Is(err, sentinel), "%v: %v", sentinel, err)
 			}
 			require.NotContains(t, err.Error(), objectsKey)
 

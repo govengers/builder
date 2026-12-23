@@ -132,8 +132,8 @@ func (e *executions) ProveCgroups(ctx context.Context) error {
 // The budget before a run's command (B85, B92, B117 (6)): its fetch and its sandbox's preparation
 // share preparationBudget, the 15 minutes of preparation B85's backstop allows before the
 // command; the fetch waits for the server's hold within it, again with backoff while the server's
-// repository lacks the commit, is under maintenance or cannot be reached (B134), and the
-// preparation gets what the fetch left.
+// repository lacks the commit or the server cannot serve it (B134), and the preparation gets what
+// the fetch left.
 const (
 	fetchBackoffFirst = 500 * time.Millisecond
 	fetchBackoffCap   = 10 * time.Second
@@ -237,10 +237,11 @@ func (e *executions) fetch(ctx context.Context, budget time.Time, project uuid.U
 	}
 }
 
-// retriedFetch says whether a later try may succeed: the commit not there yet (B117), a collection
-// holding the repository, or the server not reached (B134).
+// retriedFetch says whether a later try may succeed: the commit not there yet (B117), or a server
+// that could not serve the fetch now (B134). A hold of the server's repositories by path that ran
+// out (ErrHeld alone) has used the budget up.
 func retriedFetch(err error) bool {
-	return errors.Is(err, hostshare.ErrCommitMissing) || errors.Is(err, hostshare.ErrHeld) || errors.Is(err, hostshare.ErrUnavailable)
+	return errors.Is(err, hostshare.ErrCommitMissing) || errors.Is(err, hostshare.ErrUnavailable)
 }
 
 // fetchSummary is the verdict of a run whose objects could not be fetched: its cause named, never a

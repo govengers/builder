@@ -129,7 +129,8 @@ func TestTheRunsObjectsAreFetchedFirst(t *testing.T) {
 // when the time runs out first, the summary says which.
 func TestAFetchFromAServerOutOfReachIsTriedAgain(t *testing.T) {
 	t.Parallel()
-	objects := &objectsFailing{failures: []error{hostshare.ErrUnavailable, hostshare.ErrHeld, hostshare.ErrNoRepository}}
+	underMaintenance := fmt.Errorf("%w: %w", hostshare.ErrHeld, hostshare.ErrUnavailable) // the server's 503
+	objects := &objectsFailing{failures: []error{hostshare.ErrUnavailable, underMaintenance, hostshare.ErrNoRepository}}
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
 	running(t, executions.Background)
 	assign := protocol.Assign{Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}

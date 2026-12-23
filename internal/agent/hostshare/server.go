@@ -16,8 +16,9 @@ import (
 	"github.com/govengers/builder/internal/client/origin"
 )
 
-// ErrUnavailable is a fetch over the network that did not get through: the server or the way to it
-// failed, or an answer stalled. Its caller tries it again (B134).
+// ErrUnavailable is a fetch over the network that did not get through for now: the server or the
+// way to it failed, an answer stalled, or (with ErrHeld) its repository is under maintenance. Its
+// caller tries it again (B134).
 var ErrUnavailable = errors.New("hostshare: the server could not be reached")
 
 // objectsPath is the server's route of a project's objects below BUILDER_URL.
@@ -112,7 +113,7 @@ func serverFailure(err error) error {
 	named := error(nil)
 	switch {
 	case errors.As(err, &status) && status.Status == http.StatusServiceUnavailable:
-		named = ErrHeld
+		named = fmt.Errorf("%w: %w", ErrHeld, ErrUnavailable)
 	case errors.As(err, &status) && status.Status == http.StatusNotFound:
 		named = ErrNoRepository
 	case errors.As(err, &status) && status.Status >= http.StatusInternalServerError,
