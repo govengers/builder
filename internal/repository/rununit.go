@@ -1,0 +1,268 @@
+package repository
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository/internal/sqlc"
+	"github.com/govengers/builder/internal/units"
+)
+
+// RunUnitRepository stores the unit attempts of units runs: their place in their run's queue and
+// their decisions. Builder writes them on its own, so its writes are not audited.
+type RunUnitRepository struct {
+	pool *pgxpool.Pool
+}
+
+// RunUnitRepositoryOptions are the dependencies of a RunUnitRepository.
+type RunUnitRepositoryOptions struct {
+	Pool *pgxpool.Pool // required
+}
+
+// NewRunUnitRepository fails without the pool.
+func NewRunUnitRepository(options *RunUnitRepositoryOptions) (*RunUnitRepository, error) {
+	if options == nil || options.Pool == nil {
+		return nil, errors.New("run unit repository: Pool is required")
+	}
+	return &RunUnitRepository{pool: options.Pool}, nil
+}
+
+// Insert writes unit attempts, each queued or decided at once, all or none. One that exists is
+// model.ErrConflict, one of a state or content the table refuses model.ErrInvalid.
+func (r *RunUnitRepository) Insert(ctx context.Context, attempts []model.RunUnit) error {
+	err := database.InTransaction(ctx, r.pool, func(transaction pgx.Tx) error {
+		return insertRunUnits(ctx, sqlc.New(transaction), attempts)
+	})
+	if err != nil {
+		return fmt.Errorf("insert %d unit attempts: %w", len(attempts), mapError(err))
+	}
+	return nil
+}
+
+func insertRunUnits(ctx context.Context, queries *sqlc.Queries, attempts []model.RunUnit) error {
+	rows := make([]sqlc.InsertRunUnitParams, 0, len(attempts))
+	for _, attempt := range attempts {
+		columns, err := columnsOf(attempt)
+		if err != nil {
+			return err
+		}
+		row := sqlc.InsertRunUnitParams{
+			RunID: attempt.Run, Unit: attempt.Unit, Attempt: int64(attempt.Attempt), Directory: attempt.Directory,
+			ProjectID: attempt.Project, Recipe: attempt.Recipe, Rank: int64(attempt.Rank), State: string(attempt.State),
+			Outcome: columns.Outcome, Source: columns.Source, Notice: columns.Notice,
+			ReplayedRun: columns.ReplayedRun, ReplayedUnit: columns.ReplayedUnit, ReplayedAttempt: columns.ReplayedAttempt,
+			FullKey: columns.FullKey, DurationMs: columns.DurationMs, Tests: columns.Tests, Log: columns.Log, Summary: columns.Summary,
+		}
+		if binary := attempt.Binary; binary != nil {
+			row.BinaryIndex, row.BinarySha256 = new(int64(binary.Index)), binary.SHA256[:]
+		}
+		rows = append(rows, row)
+	}
+	var failed error
+	queries.InsertRunUnit(ctx, rows).Exec(func(index int, err error) {
+		if err != nil && failed == nil {
+			failed = fmt.Errorf("unit %s, attempt %d: %w", rows[index].Unit, rows[index].Attempt, err)
+		}
+	})
+	return failed
+}
+
+// Move writes what move decides of a unit attempt, only while the attempt is as move saw it: a
+// move that lost a race is decided again on what stands now, so move refuses what it no longer
+// applies to. It answers the attempt as written.
+func (r *RunUnitRepository) Move(
+	ctx context.Context, run uuid.UUID, unit string, attempt int, move func(model.RunUnit) (model.RunUnit, error),
+) (*model.RunUnit, error) {
+	var moved *model.RunUnit
+	err := database.InTransaction(ctx, r.pool, func(transaction pgx.Tx) error {
+		var err error
+		moved, err = moveRunUnit(ctx, sqlc.New(transaction), sqlc.GetRunUnitParams{RunID: run, Unit: unit, Attempt: int64(attempt)}, move)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("move unit %s of run %s, attempt %d: %w", unit, run, attempt, mapError(err))
+	}
+	return moved, nil
+}
+
+// moveRunUnit is Move inside the caller's transaction. It ends: a lost race means the attempt
+// went on, and it cannot go on for ever (at most model.MaximumUnitRequeues times back).
+func moveRunUnit(
+	ctx context.Context, queries *sqlc.Queries, key sqlc.GetRunUnitParams, move func(model.RunUnit) (model.RunUnit, error),
+) (*model.RunUnit, error) {
+	for {
+		row, err := queries.GetRunUnit(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		current, err := toRunUnit(row)
+		if err != nil {
+			return nil, err
+		}
+		next, err := move(current)
+		if err != nil {
+			return nil, err
+		}
+		columns, err := columnsOf(next)
+		if err != nil {
+			return nil, err
+		}
+		columns.RunID, columns.Unit, columns.Attempt = key.RunID, key.Unit, key.Attempt
+		columns.ExpectedState, columns.ExpectedRequeues = row.State, row.Requeues
+		written, err := queries.MoveRunUnit(ctx, columns)
+		if err != nil {
+			return nil, err
+		}
+		if written == 0 {
+			continue
+		}
+		// read back for the database's clock
+		row, err = queries.GetRunUnit(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		stored, err := toRunUnit(row)
+		return &stored, err
+	}
+}
+
+// ByAssignment is the unit attempt assignment holds or held, model.ErrNotFound without one.
+func (r *RunUnitRepository) ByAssignment(ctx context.Context, assignment uuid.UUID) (*model.RunUnit, error) {
+	row, err := sqlc.New(r.pool).GetRunUnitByAssignment(ctx, &assignment)
+	if err != nil {
+		return nil, fmt.Errorf("get the unit of assignment %s: %w", assignment, mapError(err))
+	}
+	unit, err := toRunUnit(row)
+	if err != nil {
+		return nil, fmt.Errorf("get the unit of assignment %s: %w", assignment, err)
+	}
+	return &unit, nil
+}
+
+// OfRun are a run's unit attempts, ordered by unit and attempt.
+func (r *RunUnitRepository) OfRun(ctx context.Context, run uuid.UUID) ([]model.RunUnit, error) {
+	rows, err := sqlc.New(r.pool).ListRunUnits(ctx, run)
+	if err != nil {
+		return nil, fmt.Errorf("list the units of run %s: %w", run, mapError(err))
+	}
+	return toRunUnits(rows)
+}
+
+// Queued is a page of at most maximum waiting units of all runs, ordered by run and rank, after
+// the last unit of the page before (nil for the first): what the queue is built from again at a
+// start or resume.
+func (r *RunUnitRepository) Queued(ctx context.Context, after *model.RunUnit, maximum int) ([]model.RunUnit, error) {
+	page := sqlc.ListQueuedRunUnitsParams{AfterRank: -1, Maximum: int32(maximum)} //nolint:gosec // a page's size
+	if after != nil {
+		page.AfterRun, page.AfterRank, page.AfterUnit, page.AfterAttempt = after.Run, int64(after.Rank), after.Unit, int64(after.Attempt)
+	}
+	rows, err := sqlc.New(r.pool).ListQueuedRunUnits(ctx, page)
+	if err != nil {
+		return nil, fmt.Errorf("list the queued units: %w", mapError(err))
+	}
+	return toRunUnits(rows)
+}
+
+// CancelQueued cancels a run's waiting units and answers how many there were.
+func (r *RunUnitRepository) CancelQueued(ctx context.Context, run uuid.UUID) (int, error) {
+	cancelled, err := sqlc.New(r.pool).CancelQueuedRunUnits(ctx, run)
+	if err != nil {
+		return 0, fmt.Errorf("cancel the queued units of run %s: %w", run, mapError(err))
+	}
+	return int(cancelled), nil
+}
+
+// columnsOf are the columns a move writes, as attempt has them; the caller adds its key and what
+// it expects to find.
+func columnsOf(attempt model.RunUnit) (sqlc.MoveRunUnitParams, error) {
+	columns := sqlc.MoveRunUnitParams{State: string(attempt.State), Requeues: int64(attempt.Requeues), AssignmentID: attempt.Assignment}
+	decision := attempt.Decision
+	if decision == nil {
+		return columns, nil
+	}
+	columns.Outcome, columns.Source = new(string(decision.Outcome)), new(string(decision.Source))
+	columns.Summary = decision.Summary
+	if decision.Notice != "" {
+		columns.Notice = new(string(decision.Notice))
+	}
+	if replayed := decision.Replayed; replayed != nil {
+		columns.ReplayedRun, columns.ReplayedUnit, columns.ReplayedAttempt = &replayed.Run, &replayed.Unit, new(int64(replayed.Attempt))
+	}
+	if !decision.FullKey.IsZero() {
+		columns.FullKey = decision.FullKey[:]
+	}
+	if decision.Duration != nil {
+		columns.DurationMs = new(decision.Duration.Milliseconds())
+	}
+	if decision.Log != "" {
+		columns.Log = &decision.Log
+	}
+	if decision.Tests != nil {
+		tests := *decision.Tests
+		tests.Tests = nonNil(tests.Tests)
+		encoded, err := json.Marshal(tests)
+		if err != nil {
+			return columns, fmt.Errorf("encode the tests: %w", err)
+		}
+		columns.Tests = encoded
+	}
+	return columns, nil
+}
+
+func toRunUnits(rows []sqlc.RunUnit) ([]model.RunUnit, error) {
+	attempts := make([]model.RunUnit, 0, len(rows))
+	for _, row := range rows {
+		attempt, err := toRunUnit(row)
+		if err != nil {
+			return nil, err
+		}
+		attempts = append(attempts, attempt)
+	}
+	return attempts, nil
+}
+
+func toRunUnit(row sqlc.RunUnit) (model.RunUnit, error) {
+	attempt := model.RunUnit{
+		Run: row.RunID, Unit: row.Unit, Attempt: int(row.Attempt), Directory: row.Directory, Project: row.ProjectID,
+		Recipe: row.Recipe, Rank: int(row.Rank), State: model.RunUnitState(row.State), Requeues: int(row.Requeues),
+		QueuedAt: row.QueuedAt, Assignment: row.AssignmentID, DecidedAt: row.DecidedAt,
+	}
+	if row.BinaryIndex != nil {
+		attempt.Binary = &model.UnitBinary{Index: int(*row.BinaryIndex)}
+		copy(attempt.Binary.SHA256[:], row.BinarySha256)
+	}
+	if row.Outcome == nil || row.Source == nil {
+		return attempt, nil
+	}
+	decision := &model.UnitDecision{Outcome: model.Verdict(*row.Outcome), Source: model.UnitSource(*row.Source), Summary: row.Summary}
+	if row.Notice != nil {
+		decision.Notice = model.UnitNotice(*row.Notice)
+	}
+	if row.ReplayedRun != nil && row.ReplayedUnit != nil && row.ReplayedAttempt != nil {
+		decision.Replayed = &model.ReplayedUnit{Run: *row.ReplayedRun, Unit: *row.ReplayedUnit, Attempt: int(*row.ReplayedAttempt)}
+	}
+	copy(decision.FullKey[:], row.FullKey)
+	if row.DurationMs != nil {
+		decision.Duration = new(time.Duration(*row.DurationMs) * time.Millisecond)
+	}
+	if row.Log != nil {
+		decision.Log = *row.Log
+	}
+	if row.Tests != nil {
+		decision.Tests = &model.RunUnitTests{Tests: []units.TestResult{}}
+		if err := json.Unmarshal(row.Tests, decision.Tests); err != nil {
+			return attempt, fmt.Errorf("decode the tests of unit %s of run %s: %w", row.Unit, row.RunID, err)
+		}
+	}
+	attempt.Decision = decision
+	return attempt, nil
+}

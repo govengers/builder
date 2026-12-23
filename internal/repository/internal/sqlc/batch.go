@@ -298,6 +298,106 @@ func (b *InsertRunFactBatchResults) Close() error {
 	return b.br.Close()
 }
 
+const insertRunUnit = `-- name: InsertRunUnit :batchexec
+INSERT INTO run_units (
+    run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, queued_at,
+    outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary
+)
+VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+    CASE WHEN $10::text = 'queued' THEN clock_timestamp() END,
+    $11, $12, $13, $14, $15,
+    $16, $17, $18,
+    CASE WHEN $10::text = 'decided' THEN clock_timestamp() END,
+    $19, $20, $21
+)
+`
+
+type InsertRunUnitBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type InsertRunUnitParams struct {
+	RunID           uuid.UUID
+	Unit            string
+	Attempt         int64
+	Directory       string
+	ProjectID       uuid.UUID
+	Recipe          string
+	BinaryIndex     *int64
+	BinarySha256    []byte
+	Rank            int64
+	State           string
+	Outcome         *string
+	Source          *string
+	Notice          *string
+	ReplayedRun     *uuid.UUID
+	ReplayedUnit    *string
+	ReplayedAttempt *int64
+	FullKey         []byte
+	DurationMs      *int64
+	Tests           []byte
+	Log             *string
+	Summary         string
+}
+
+// A unit attempt as the planner writes it, queued or decided at once; the database's clock says
+// when.
+func (q *Queries) InsertRunUnit(ctx context.Context, arg []InsertRunUnitParams) *InsertRunUnitBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.RunID,
+			a.Unit,
+			a.Attempt,
+			a.Directory,
+			a.ProjectID,
+			a.Recipe,
+			a.BinaryIndex,
+			a.BinarySha256,
+			a.Rank,
+			a.State,
+			a.Outcome,
+			a.Source,
+			a.Notice,
+			a.ReplayedRun,
+			a.ReplayedUnit,
+			a.ReplayedAttempt,
+			a.FullKey,
+			a.DurationMs,
+			a.Tests,
+			a.Log,
+			a.Summary,
+		}
+		batch.Queue(insertRunUnit, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &InsertRunUnitBatchResults{br, len(arg), false}
+}
+
+func (b *InsertRunUnitBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *InsertRunUnitBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
 const insertUnitAttemptFact = `-- name: InsertUnitAttemptFact :batchexec
 INSERT INTO unit_attempt_facts (
     run_id, finished_on, finished_at, project_id, project, recipe, unit, directory, attempt, source, outcome,
