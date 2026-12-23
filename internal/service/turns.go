@@ -21,10 +21,8 @@ type waitingRun struct {
 	queuedAt    time.Time
 	// splitQueuedAt is when a part's split run was queued, zero for a run that is no part.
 	splitQueuedAt time.Time
-	// split is a part's split run; redAt, when set, says one of its parts ended red then, by this
-	// server's clock.
+	// split is a part's split run.
 	split uuid.UUID
-	redAt time.Time
 	// The agents' dispatch routes by the run's image (agentroute.go): when it took the run, and
 	// whether a free slot was passed over for the image. The Scheduler leaves them zero.
 	image          string
@@ -61,13 +59,20 @@ type turns struct {
 	waiting []waitingRun // oldest first
 	// red says when the first part of a split run ended red, by split run, until the split run ends.
 	red map[uuid.UUID]time.Time
+	// reported are the red parts an agent reported whose record says nothing yet, by part.
+	reported map[uuid.UUID]redReport
 	// limits are the projects' most runs executing at once; a project without an entry has none.
 	limits map[uuid.UUID]int
 }
 
+// redReport is a red report of a part of split, taken at at.
+type redReport struct {
+	split uuid.UUID
+	at    time.Time
+}
+
 // add puts a run among the waiting ones; the caller has seen it is not among them.
 func (t *turns) add(run waitingRun) {
-	t.noteRed(run)
 	position, _ := slices.BinarySearchFunc(t.waiting, run, compareWaiting)
 	t.waiting = slices.Insert(t.waiting, position, run)
 }
@@ -93,17 +98,32 @@ func (t *turns) reddened(split uuid.UUID, redAt time.Time) {
 	t.red[split] = redAt
 }
 
-// noteRed takes what a run offered says of its split run.
-func (t *turns) noteRed(offered waitingRun) {
-	if !offered.redAt.IsZero() {
-		t.reddened(offered.split, offered.redAt)
+// reportRed takes an agent's report that the part of split ended red: it counts like a recorded
+// end until retract, as the agent's slot is free before the verdict is written.
+func (t *turns) reportRed(part, split uuid.UUID, reportedAt time.Time) {
+	if _, noted := t.reported[part]; noted {
+		return
 	}
+	if t.reported == nil {
+		t.reported = map[uuid.UUID]redReport{}
+	}
+	t.reported[part] = redReport{split: split, at: reportedAt}
 }
+
+// retract forgets the part's report: the record says how it ended, or refused it.
+func (t *turns) retract(part uuid.UUID) { delete(t.reported, part) }
 
 // held says whether the run is a part that still goes behind the others.
 func (t *turns) held(waiting *waitingRun, now time.Time) bool {
-	redAt, red := t.red[waiting.split]
-	return red && now.Before(redAt.Add(redPartHold))
+	if redAt, red := t.red[waiting.split]; red && now.Before(redAt.Add(redPartHold)) {
+		return true
+	}
+	for _, report := range t.reported {
+		if report.split == waiting.split && now.Before(report.at.Add(redPartHold)) {
+			return true
+		}
+	}
+	return false
 }
 
 // next takes the run whose turn it is among those eligible accepts, and counts it in running, the
@@ -163,7 +183,7 @@ func (t *turns) atLimit(project uuid.UUID, count int) bool {
 func (t *turns) share(
 	free int, executing map[uuid.UUID]int, units []model.WaitingUnits, eligible func(*waitingRun) bool,
 ) (shares map[uuid.UUID]int, granted int) {
-	runs := turns{waiting: slices.Clone(t.waiting), red: t.red, limits: t.limits}
+	runs := turns{waiting: slices.Clone(t.waiting), red: t.red, reported: t.reported, limits: t.limits}
 	running, left := maps.Clone(executing), slices.Clone(units)
 	if running == nil {
 		running = map[uuid.UUID]int{}

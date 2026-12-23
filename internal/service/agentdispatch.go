@@ -281,22 +281,20 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 	d.mutex.Lock()
 	_, held := d.running[run]
 	_, written := d.writing[run]
-	waiting := waitingRun{run: run, split: splitOf(offered), redAt: redAtOf(offered)}
-	d.queue.noteRed(waiting) // also of a run that waits already: the record may know more
 	if held || written || d.queue.has(run) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: waiting.split, redAt: waiting.redAt, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
 }
 
 // Reddened implements Agents.
-func (d *AgentDispatch) Reddened(split uuid.UUID) {
+func (d *AgentDispatch) Reddened(split uuid.UUID, redAt time.Time) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	d.queue.reddened(split, time.Now())
+	d.queue.reddened(split, redAt)
 }
 
 // Withdraw implements Agents: a run that ended in the record leaves the queue, and its agent gets
@@ -306,6 +304,7 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	run := ended.ID
 	d.mutex.Lock()
 	d.queue.remove(run)
+	d.queue.retract(run) // a red end is told as one (Reddened), any other takes its report back
 	if _, written := d.writing[run]; written {
 		d.ended[run] = true
 	}

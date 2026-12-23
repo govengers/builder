@@ -77,12 +77,20 @@ func (d *AgentDispatch) reportedRed(key uuid.UUID, finished protocol.Finished) {
 		return
 	}
 	owner, found := d.running[finished.Assignment]
+	current := found && owner.fence == finished.Fence
 	if !found {
-		owner = d.writing[finished.Assignment] // reported before its write was answered
+		owner, current = d.writing[finished.Assignment] // reported before its write was answered
 	}
-	if owner.agent == key && owner.split != uuid.Nil {
-		d.queue.reddened(owner.split, time.Now())
+	if current && owner.agent == key && owner.split != uuid.Nil {
+		d.queue.reportRed(finished.Assignment, owner.split, time.Now())
 	}
+}
+
+// retractRed takes back a red report the record refused.
+func (d *AgentDispatch) retractRed(part uuid.UUID) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.queue.retract(part)
 }
 
 // dropVerdict ends a pending verdict; the caller holds the mutex.
@@ -171,6 +179,7 @@ func (d *AgentDispatch) verdictDone(
 		return d.unitRefused(ctx, registered, verdict, finished)
 	case errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound):
 		d.markAsRecorded(ctx, run)
+		d.retractRed(run)
 		// A run the record moved past, or an assignment the dispatch no longer has (a build's or
 		// unit's that ended): the record says which, and an ended one is settled.
 		d.forget(registered, verdict)
@@ -180,6 +189,7 @@ func (d *AgentDispatch) verdictDone(
 		}
 		we.Bool("run.finish_repeated", true).Success()
 	case finalError(err):
+		d.retractRed(run)
 		d.forget(registered, verdict)
 		we.Failure(err)
 	default:

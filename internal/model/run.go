@@ -106,9 +106,10 @@ type Run struct {
 	// SplitQueuedAt is when a part's split run was queued, zero for a run that is no part. Only
 	// the reads that queue a run fill it (ByID, ByIDAt, InStates).
 	SplitQueuedAt time.Time
-	// SplitRedAge is how long before this read the first part of a part's split run ended red,
-	// both by the database's clock (B99), nil while none did; the same reads fill it.
-	SplitRedAge *time.Duration
+	// SplitRedAt is when the first part of a part's split run ended red, zero while none did; the
+	// same reads fill it. It is on this process's monotonic clock: the age the database's clock
+	// gives (B99), counted back from before the read.
+	SplitRedAt  time.Time
 	StartedAt   *time.Time
 	FinishedAt  *time.Time
 	CancelledAt *time.Time

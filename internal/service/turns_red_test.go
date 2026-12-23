@@ -83,3 +83,52 @@ func TestOnlyARedPartPutsItsSplitRunBehindTheOthers(t *testing.T) {
 		})
 	}
 }
+
+// The report of a red part counts only while the record agrees: cancelled while its verdict waits
+// for its log, or reported for another assignment and then errored, the part's sibling keeps its
+// turn (B139).
+func TestAReportTheRecordDoesNotKeepAsRedChangesNoTurn(t *testing.T) {
+	t.Parallel()
+	for name, end := range map[string]func(t *testing.T, application *testapplication.Application, agent *slotAgent, assign protocol.Assign){
+		"cancelled while the verdict waits for its log": func(t *testing.T, application *testapplication.Application, agent *slotAgent, assign protocol.Assign) {
+			agent.Send(protocol.Finished{
+				Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, Digest: digestOfTests, LogBytes: 10,
+				Outcome: protocol.Outcome{Verdict: "red", ExitCode: new(1)},
+			})
+			var resend protocol.Resend
+			agent.Read(protocol.TypeResend, &resend) // the report is taken
+			_, err := application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: assign.Assignment}, nil)
+			require.NoError(t, err)
+			var settled protocol.Settled
+			agent.Read(protocol.TypeSettled, &settled)
+			agent.free(1)
+		},
+		"reported with another fence, then errored": func(t *testing.T, _ *testapplication.Application, agent *slotAgent, assign protocol.Assign) {
+			other := assign
+			other.Fence++
+			agent.endAs(other, "red", 1)
+			agent.endAs(assign, "errored", 1)
+			agent.free(1)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			application := onAgents(t)
+			_, key := application.IssueAgentKey(t, "agent-1")
+			agent := connectSlotAgent(t, application, key, 1)
+			commit := closingProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "unit"})
+			first := requestRef(t, application, commit)
+			awaitWaiting(t, application, 2)
+			requestFresh(t, application, commit)
+			awaitWaiting(t, application, 4)
+			agent.free(1)
+			assign, split, _ := agent.take(t)
+			require.Equal(t, first, split)
+
+			end(t, application, agent, assign)
+			_, split, _ = agent.take(t)
+
+			require.Equal(t, first, split)
+		})
+	}
+}

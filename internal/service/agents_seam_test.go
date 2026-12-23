@@ -23,10 +23,17 @@ type fakeAgents struct {
 	withdrawn chan uuid.UUID
 	failure   error
 	unread    error
+	red       chan uuid.UUID
 }
 
 func (*fakeAgents) Offer(model.Run, time.Time) {}
-func (*fakeAgents) Reddened(uuid.UUID)         {}
+
+func (a *fakeAgents) Reddened(split uuid.UUID, _ time.Time) {
+	select {
+	case a.red <- split:
+	default:
+	}
+}
 
 func (a *fakeAgents) Withdraw(run model.Run) {
 	select {

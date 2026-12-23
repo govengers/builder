@@ -28,9 +28,10 @@ type Agents interface {
 	// Offer takes a queued run: it starts when a slot is free, else it waits for its turn (B139).
 	// An earlier failed read of the run to execute it is forgotten: it is read anew.
 	Offer(run model.Run, queuedAt time.Time)
-	// Reddened says a part of the split run just ended red: its waiting parts go behind all other
-	// waiting work (B139). It is called before anything frees the part's slot.
-	Reddened(split uuid.UUID)
+	// Reddened says a part of the split run ended red at redAt: its parts, waiting now or offered
+	// later, go behind all other waiting work (B139). It is called for each part the server ends
+	// red before anything frees its slot, and with every read of a run whose split run has one.
+	Reddened(split uuid.UUID, redAt time.Time)
 	// Withdraw drops a run that ended in the record from the slots and stops it.
 	Withdraw(run model.Run)
 	// OwesLog says whether an agent may still send bytes of the ended run's log for which no
@@ -126,12 +127,12 @@ func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 func (a *localAgents) Offer(run model.Run, queuedAt time.Time) {
 	a.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
 	a.scheduler.offer(waitingRun{
-		run: run.ID, project: run.ProjectID, queuedAt: run.TurnAt(queuedAt), split: splitOf(run), redAt: redAtOf(run),
+		run: run.ID, project: run.ProjectID, queuedAt: run.TurnAt(queuedAt), split: splitOf(run),
 	})
 }
 
 // Reddened implements Agents.
-func (a *localAgents) Reddened(split uuid.UUID) { a.scheduler.reddened(split, time.Now()) }
+func (a *localAgents) Reddened(split uuid.UUID, redAt time.Time) { a.scheduler.reddened(split, redAt) }
 
 // splitOf is a part's split run, uuid.Nil for a run that is no part.
 func splitOf(run model.Run) uuid.UUID {
@@ -139,15 +140,6 @@ func splitOf(run model.Run) uuid.UUID {
 		return uuid.Nil
 	}
 	return *run.ParentRun
-}
-
-// redAtOf is when, by this server's clock, the first part of a part's split run ended red, zero
-// while none did.
-func redAtOf(run model.Run) time.Time {
-	if run.SplitRedAge == nil {
-		return time.Time{}
-	}
-	return time.Now().Add(-*run.SplitRedAge)
 }
 
 // Withdraw implements Agents: the run leaves the Scheduler and its execution stops.
