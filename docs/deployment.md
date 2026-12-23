@@ -314,7 +314,7 @@ reconciliation completed do readiness and the API serve; a database lost during 
 loss (below) instead of ending the process.
 
 A lost database pauses the leader instead of stopping it: no run is dispatched, nothing is written, the API
-answers 503 with `Retry-After: 5`, readiness fails (check `leadership`) and liveness stays 200, so an
+answers 503 with `Retry-After: 1`, readiness fails (check `leadership`) and liveness stays 200, so an
 orchestrator does not restart it. Running sandboxes, open WebSockets and log streams go on; a verdict waits for
 the database. When the database answers again the leader takes its lock on a fresh connection (waiting up to
 about 10 s for the database to end the lost lock session), goes on only if the row still holds its epoch, ends

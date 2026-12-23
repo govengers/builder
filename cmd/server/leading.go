@@ -136,7 +136,7 @@ func standbyHandler(probes *health.Health) http.Handler {
 	mux.HandleFunc("GET "+controller.AgentSocketRoute, controller.RefuseAgent) // a standby is not the leader: 4503 (B82)
 	_, body := livewire.ResponseFor(errStandby)
 	mux.HandleFunc("/", func(writer http.ResponseWriter, _ *http.Request) {
-		writer.Header().Set("Retry-After", "5")
+		writer.Header().Set("Retry-After", "1")
 		writeJSON(writer, http.StatusServiceUnavailable, body)
 	})
 	return mux

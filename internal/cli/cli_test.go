@@ -53,7 +53,7 @@ func TestRunSnapshotsPushesAndFollowsToGreen(t *testing.T) {
 	require.Equal(t, cli.ExitGreen, exit)
 	require.Equal(t, []cli.RunRequest{{Project: "project", Recipe: "check"}}, harness.api.requests)
 	require.NotEqual(t, uuid.Nil, harness.api.requestIDs[0], "a run's request carries its id (B131)")
-	require.Equal(t, []bool{true}, harness.api.retrying, "a retry of the request is reported")
+	require.Equal(t, []bool{true}, harness.api.awaited, "the request is told of a server away and finishes its attempts")
 	require.Equal(t, []push.Target{{ServerURL: "https://builder.example.com", Project: "project", RunID: runID, PushToken: pushToken}}, harness.pushes)
 	require.Equal(t, commit, harness.pushedCommit)
 	require.Equal(t, "compiling\nok\n", harness.stdout.String(), "standard output is the log alone")
@@ -346,17 +346,32 @@ func pushTokens(targets []push.Target) []string {
 	return tokens
 }
 
-// Each retry of the run's request is said on standard error, also with --json, so a server
-// that is away is no silence.
-func TestRunSaysEachRetryOfItsRequest(t *testing.T) {
+// A run's request that failed is said once on standard error, also with --json, so a server
+// that is away is no silence, and so is the answer that follows.
+func TestRunSaysThatItsRequestFailedAndGotThrough(t *testing.T) {
 	for _, arguments := range [][]string{{"run", "check"}, {"run", "check", "--json"}} {
 		harness := newHarness(t)
-		harness.api.retryFailure = errors.New("connection refused")
+		harness.api.requestFailure = errors.New("connection refused")
 
 		require.Equal(t, cli.ExitGreen, harness.run(arguments...))
-		require.Contains(t, harness.stderr.String(), "the request of the run failed: connection refused; sending it again in 1s (attempt 2 of 6)")
-		require.NotContains(t, harness.stdout.String(), "sending it again")
+		require.Contains(t, harness.stderr.String(), "the request of the run failed, trying again for up to 2m0s: connection refused")
+		require.Contains(t, harness.stderr.String(), "the server is back")
+		require.NotContains(t, harness.stdout.String(), "trying again")
 	}
+}
+
+// A snapshot that fails ends the request's wait for a server that is away, and is the error.
+func TestRunStopsWaitingForTheServerOnceItsSnapshotFailed(t *testing.T) {
+	harness := newHarness(t)
+	harness.options.TakeSnapshot = func(context.Context, string) (snapshot.Snapshot, error) {
+		return snapshot.Snapshot{}, errors.New("no working tree")
+	}
+	harness.api.onRequest = func(ctx context.Context) { <-ctx.Done() }
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitFailure, exit)
+	require.Contains(t, harness.stderr.String(), "no working tree")
 }
 
 func TestRunWithoutFollowStopsAfterThePush(t *testing.T) {
@@ -379,6 +394,40 @@ func TestRunDetachesOnInterrupt(t *testing.T) {
 	require.Equal(t, cli.ExitFailure, exit)
 	require.Empty(t, harness.api.cancels, "the run goes on")
 	require.Contains(t, harness.stderr.String(), "Follow it again with: builder log "+runID)
+}
+
+// An interrupt that is not to cancel ends a run with --ref and without the follow as it ends every
+// other: the run is named and goes on, and the exit code is not that of success (B63).
+func TestRunDetachesWithoutSuccessWhenInterruptedDuringTheRequestOfARef(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.onRequest = func(context.Context) { harness.interrupt() }
+
+	exit := harness.run("run", "check", "--ref", refCommit, "--no-follow")
+
+	require.Equal(t, cli.ExitFailure, exit, harness.stderr.String())
+	require.Empty(t, harness.api.cancels)
+	require.Contains(t, harness.stderr.String(), "builder log "+runID)
+}
+
+// The snapshot failed and the search for the run the request may have made came to nothing: both
+// are said.
+func TestRunSaysThatARunMayBeLeftAlsoWhenItsSnapshotFailed(t *testing.T) {
+	harness := newHarness(t)
+	harness.snapshotError = errors.New("no working tree")
+	testServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(testServer.Close)
+	harness.options.NewAPI = func(connection cli.Connection) (cli.API, error) {
+		harness.connection = connection
+		return cli.NewAPIClient(&cli.APIClientOptions{ServerURL: testServer.URL, APIKey: "key", Recovery: 200 * time.Millisecond})
+	}
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitFailure, exit)
+	require.Contains(t, harness.stderr.String(), "no working tree")
+	require.Contains(t, harness.stderr.String(), "a run may have been made")
 }
 
 func TestRunCancelsOnInterruptWhenAsked(t *testing.T) {
@@ -453,6 +502,25 @@ func TestSettingsComeFromFlagsEnvironmentAndFiles(t *testing.T) {
 	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--project", "flag-project", "--url", "https://flag.example.com"))
 	require.Equal(t, "flag-project", harness.api.requests[2].Project, "a flag beats everything")
 	require.Equal(t, "https://flag.example.com", harness.connection.ServerURL)
+}
+
+// A password in the server's URL is of no use beside the API key and is dropped before anything
+// takes the URL; a query or a fragment no path can follow. No message says either.
+func TestTheServerURLCarriesNoSecretFurther(t *testing.T) {
+	harness := newHarness(t)
+	harness.options.Environment["BUILDER_URL"] = "https://user:secret@builder.example.com/base"
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check"))
+	require.Equal(t, "https://builder.example.com/base", harness.connection.ServerURL)
+	require.Equal(t, "https://builder.example.com/base", harness.pushes[0].ServerURL)
+
+	for _, unusable := range []string{"https://builder.example.com/?token=secret", "https://builder.example.com/#secret"} {
+		harness.options.Environment["BUILDER_URL"] = unusable
+
+		require.Equal(t, cli.ExitFailure, harness.run("run", "check"), unusable)
+		require.Contains(t, harness.stderr.String(), "no query and no fragment")
+		require.NotContains(t, harness.stderr.String(), "secret")
+	}
 }
 
 func TestSettingsRefuseAKeyInTheRepositoryFile(t *testing.T) {
@@ -943,21 +1011,21 @@ type fakeAPI struct {
 	firstReads []cli.Run
 	mutex      sync.Mutex
 	run        cli.Run
-	// requests are the run's requests without their id and hook, which requestIDs and retrying
+	// requests are the run's requests without their id and hooks, which requestIDs and awaited
 	// keep.
 	requests   []cli.RunRequest
 	requestIDs []uuid.UUID
-	retrying   []bool
+	awaited    []bool
 	// tokens, when set, are the push tokens of the requests in turn; "" answers a run that no
 	// longer waits for its push.
 	tokens []string
 	// repeatedRunID, when set, is the run every request after the first answers.
 	repeatedRunID string
-	// retryFailure, when set, is a failed first attempt the fake reports as retried.
-	retryFailure error
-	cancels      []string
-	filters      []cli.RunFilter
-	cancelError  error
+	// requestFailure, when set, is a failed first attempt of a request the fake reports.
+	requestFailure error
+	cancels        []string
+	filters        []cli.RunFilter
+	cancelError    error
 }
 
 func (f *fakeAPI) WatchRun(ctx context.Context, _ string) (<-chan cli.Run, error) {
@@ -971,14 +1039,15 @@ func (f *fakeAPI) RequestRun(ctx context.Context, request cli.RunRequest) (cli.R
 	if f.onRequest != nil {
 		f.onRequest(ctx)
 	}
-	if f.retryFailure != nil {
-		request.Retrying(2, time.Second, f.retryFailure)
+	if f.requestFailure != nil {
+		request.Lost(f.requestFailure, 2*time.Minute)
+		request.Back()
 	}
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	f.requestIDs = append(f.requestIDs, request.RequestID)
-	f.retrying = append(f.retrying, request.Retrying != nil)
-	request.RequestID, request.Retrying = uuid.Nil, nil
+	f.awaited = append(f.awaited, request.Lost != nil && request.Back != nil && request.FinishAttempts)
+	request.RequestID, request.Lost, request.Back, request.Searching, request.FinishAttempts = uuid.Nil, nil, nil, nil, false
 	f.requests = append(f.requests, request)
 	token := pushToken
 	if len(f.tokens) > 0 {

@@ -306,3 +306,15 @@ func TestTheWatchEndsWithTheWait(t *testing.T) {
 
 	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--ref", refCommit), harness.stderr.String())
 }
+
+// An interrupt while the request of a run of a ref is on its way is kept also without a follow:
+// with --cancel-on-interrupt the run is cancelled, not left and reported as done.
+func TestAnInterruptedRefRunWithoutAFollowIsCancelled(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.onRequest = func(context.Context) { harness.interrupt() }
+
+	exit := harness.run("run", "check", "--ref", refCommit, "--no-follow", "--cancel-on-interrupt")
+
+	require.Equal(t, cli.ExitCancelled, exit, harness.stderr.String())
+	require.Equal(t, []string{runID}, harness.api.cancels)
+}

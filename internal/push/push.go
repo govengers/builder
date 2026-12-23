@@ -280,10 +280,11 @@ func transient(err error) bool {
 func remoteURL(target Target) (string, error) {
 	server, err := url.Parse(target.ServerURL)
 	if err != nil {
-		return "", fmt.Errorf("push: server URL %q: %w", target.ServerURL, err)
+		// neither the URL nor the parser's error, which repeats it: it may carry a secret
+		return "", errors.New("push: the server URL does not parse")
 	}
 	if server.Scheme != "http" && server.Scheme != "https" {
-		return "", fmt.Errorf("push: server URL %q is not http or https", target.ServerURL)
+		return "", errors.New("push: the server URL is not http or https")
 	}
 	if target.Project == "" || target.RunID == "" || target.PushToken == "" {
 		return "", errors.New("push: project, run id and push token are required")

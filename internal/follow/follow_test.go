@@ -481,6 +481,11 @@ func TestNewRefusesAnInvalidServer(t *testing.T) {
 	t.Parallel()
 	_, err := follow.New(&follow.Options{ServerURL: "ftp://example.com", APIKey: apiKey})
 	require.ErrorContains(t, err, "not http or https")
+	for _, unusable := range []string{"ftp://user:secret@example.com", "http://user:secret@example.com:abc"} {
+		_, err = follow.New(&follow.Options{ServerURL: unusable, APIKey: apiKey})
+		require.Error(t, err, unusable)
+		require.NotContains(t, err.Error(), "secret", unusable)
+	}
 	_, err = follow.New(&follow.Options{ServerURL: "https://example.com"})
 	require.ErrorContains(t, err, "APIKey is required")
 }

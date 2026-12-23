@@ -2,6 +2,7 @@ package patience_test
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -41,8 +42,13 @@ func TestBudgetWaitsAsAskedWithinWhatIsLeft(t *testing.T) {
 	capped, err := budget.Next(patience.Failure{Since: time.Now(), RetryAfter: time.Hour})
 	require.NoError(t, err)
 
-	require.Equal(t, 5*time.Second, asked)
+	require.GreaterOrEqual(t, asked, 5*time.Second)
+	require.LessOrEqual(t, asked, 6*time.Second, "jitter above what was asked")
 	require.LessOrEqual(t, capped, time.Minute)
+	endless, err := budget.Next(patience.Failure{Since: time.Now(), RetryAfter: math.MaxInt64})
+	require.NoError(t, err)
+	require.Greater(t, endless, 50*time.Second, "capped, not wrapped around")
+	require.LessOrEqual(t, endless, time.Minute)
 }
 
 func TestBudgetNamesTheCauseOfTheLastAttemptItDidNotCut(t *testing.T) {

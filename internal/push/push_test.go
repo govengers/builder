@@ -507,6 +507,8 @@ func TestPushRefusesAnIncompleteTarget(t *testing.T) {
 		want   string
 	}{
 		{name: "no scheme", target: push.Target{ServerURL: "example.com", Project: "p", RunID: "r", PushToken: "t"}, want: "not http or https"},
+		{name: "another scheme with a password", target: push.Target{ServerURL: "ftp://user:secret@example.com", Project: "p", RunID: "r", PushToken: "t"}, want: "not http or https"},
+		{name: "no port with a password", target: push.Target{ServerURL: "http://user:secret@example.com:abc", Project: "p", RunID: "r", PushToken: "t"}, want: "server URL"},
 		{name: "no token", target: push.Target{ServerURL: "https://example.com", Project: "p", RunID: "r"}, want: "are required"},
 	}
 	for _, testCase := range testCases {
@@ -514,6 +516,7 @@ func TestPushRefusesAnIncompleteTarget(t *testing.T) {
 			err := pushOf(newPusher(t).Push(t.Context(), t.TempDir(), snapshot.Snapshot{}, testCase.target))
 
 			require.ErrorContains(t, err, testCase.want)
+			require.NotContains(t, err.Error(), "secret")
 		})
 	}
 }
