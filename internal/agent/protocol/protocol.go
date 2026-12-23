@@ -195,6 +195,7 @@ type Held struct {
 	Digest      string            `json:"digest"`
 	LogBytes    int64             `json:"logBytes"`
 	Stages      json.RawMessage   `json:"stages"`
+	Load        json.RawMessage   `json:"load,omitempty"`
 	UnitResults *ResultsReference `json:"unitResults,omitempty"`
 }
 
@@ -607,6 +608,7 @@ type Finished struct {
 	Digest      string            `json:"digest"`
 	LogBytes    int64             `json:"logBytes"`
 	Stages      json.RawMessage   `json:"stages"`
+	Load        json.RawMessage   `json:"load,omitempty"`
 	UnitResults *ResultsReference `json:"unitResults,omitempty"`
 }
 

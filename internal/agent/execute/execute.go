@@ -154,6 +154,8 @@ type Executor struct {
 	boxes   map[string]*sandbox   // by container id: where the agent's one event stream routes
 	held    map[string]bool       // by sandbox id, from the start of prepare to a complete release
 
+	neighbours neighbourhood
+
 	cacheUses *imagecache.Uses // the image caches the sandboxes mount, which SweepCaches leaves alone
 	// cacheBound is each project's bound of its image caches, cacheSizes what BoundCaches measured
 	// last.
@@ -407,6 +409,9 @@ type Result struct {
 	Digest   string
 	LogBytes int64
 	Stages   Stages
+	// Load is the load on the command (B133), nil when its end was not measured: it did not start,
+	// or the runner ended without `exited`.
+	Load *model.Load
 	// Stale is set when the image's id the runtime read is not the one Assignment.Digest names
 	// (B83): the sandbox ran nothing, Digest is the id read, and Outcome says so.
 	Stale   bool
@@ -435,6 +440,7 @@ func (r Result) Release(ctx context.Context) error {
 func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	e.metrics.executing.Inc()
 	defer e.metrics.executing.Dec()
+	defer e.neighbours.enter()()
 	writer, err := e.freshLog(assignment)
 	if err != nil {
 		if e.options.Logged != nil {
@@ -473,6 +479,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 			result.Stages.Command = between(follow.startedAt, follow.exitedAt)
 			result.Stages.Collect = between(follow.exitedSeen, collected)
 			logErr = follow.logErr
+			result.Load = follow.load
 		}
 	}
 	var closeErr error
@@ -953,10 +960,14 @@ func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assig
 	if _, err := box.session.Accept(ctx, time.Now().Add(connectTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
+	follow := &following{executor: e, box: box, assignment: assignment, writer: writer}
+	// the handoff: what the cgroup counted and who was there before the job (B133)
+	follow.baseline = e.options.Cgroups.Load(box.container)
+	follow.neighbours = e.neighbours.watch()
+	defer follow.neighbours() // a command without `exited` ends its watch here
 	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment, Directory: assignment.Directory}, time.Now().Add(sendTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
-	follow := &following{executor: e, box: box, assignment: assignment, writer: writer}
 	return follow.run(ctx), follow
 }
 
@@ -983,6 +994,23 @@ type following struct {
 	exitedSeen time.Time // when `exited` reached the agent
 	timedOut   bool
 	logErr     error // the first failed write of the log; nothing more is written then
+	baseline   model.Load
+	neighbours func() (most int) // ends the watch and answers it
+	load       *model.Load       // measured at `exited`
+}
+
+// exited takes the runner's `exited`: the load is read first, while the cgroup is there, then
+// the evidence of the command's end (B88, B133).
+func (f *following) exited(ctx context.Context, exited protocol.Exited) Evidence {
+	f.exitedAt, f.exitedSeen = exited.At, time.Now()
+	neighbours := int64(f.neighbours()) // the command ended: who comes during the reads is no neighbour of it
+	load := loadSince(f.baseline, f.executor.options.Cgroups.Load(f.box.container))
+	limits := f.assignment.Limits
+	load.CPULimit, load.MemoryLimitBytes, load.Neighbours = &limits.CPUs, &limits.Memory, &neighbours
+	f.load = &load
+	evidence := f.executor.collect(ctx, f.box, exited)
+	evidence.TimedOut, evidence.Timeout = f.timedOut, f.assignment.Timeout
+	return evidence
 }
 
 // started records the runner's acknowledgement of exec and tells the assignment's caller.
@@ -1031,10 +1059,7 @@ func (f *following) run(ctx context.Context) Evidence {
 			case protocol.Output:
 				f.output(typed)
 			case protocol.Exited:
-				f.exitedAt, f.exitedSeen = typed.At, time.Now()
-				evidence := f.executor.collect(ctx, f.box, typed)
-				evidence.TimedOut, evidence.Timeout = f.timedOut, f.assignment.Timeout
-				return evidence
+				return f.exited(ctx, typed)
 			}
 		case <-timeout:
 			timeout, f.timedOut = nil, true
@@ -1089,10 +1114,7 @@ func (e *Executor) untilEnded(ctx context.Context, follow *following) Evidence {
 func (e *Executor) take(ctx context.Context, follow *following, message protocol.Message) (Evidence, bool) {
 	switch typed := message.(type) {
 	case protocol.Exited:
-		follow.exitedAt, follow.exitedSeen = typed.At, time.Now()
-		evidence := e.collect(ctx, follow.box, typed)
-		evidence.TimedOut, evidence.Timeout = follow.timedOut, follow.assignment.Timeout
-		return evidence, true
+		return follow.exited(ctx, typed), true
 	case protocol.Started:
 		follow.started(typed.At)
 	case protocol.Failed:

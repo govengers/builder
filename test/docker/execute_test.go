@@ -279,6 +279,25 @@ func TestARunPastItsTimeoutIsRed(t *testing.T) {
 	require.True(t, result.Outcome.TimedOut)
 }
 
+// A command that wants twice its CPU limit reports that it was throttled, and one that ran alone
+// no neighbours (B133): the figures of this host's real cgroup.
+func TestTheLoadOfARunIsMeasuredOnTheRuntime(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	result, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", "timeout 5 yes >/dev/null & timeout 5 yes >/dev/null; wait")
+	load := result.Load
+	require.NotNil(t, load, result.Outcome.Summary)
+	require.NotNil(t, load.Periods)
+	require.NotNil(t, load.ThrottledPeriods)
+	require.Positive(t, *load.Periods)
+	require.Greater(t, float64(*load.ThrottledPeriods)/float64(*load.Periods), 0.4, "two busy processes on one CPU")
+	require.NotNil(t, load.UsageMicros)
+	require.Positive(t, *load.UsageMicros)
+	require.NotNil(t, load.CPUSomeMicros, "cpu.pressure")
+	require.NotNil(t, load.MemoryPeakBytes, "memory.peak")
+	require.Zero(t, *load.Neighbours)
+}
+
 // A job killed for memory is errored "killed for memory", with the runtime's oom event and without
 // it: the cgroup's counter, or the runtime's OOMKilled when the kernel took the runner too (B88).
 func TestARunKilledForMemoryIsErrored(t *testing.T) {

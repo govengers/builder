@@ -198,11 +198,15 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdic
 	if err != nil { // the verdict is recorded all the same, without the agent's times
 		wideevent.FromContext(ctx).Err("run.agent_stages_error", err).Bool("degraded", true)
 	}
+	load, err := model.ParseLoad(finished.Load)
+	if err != nil { // as the stages: the verdict counts without it
+		wideevent.FromContext(ctx).Err("run.load_error", err).Bool("degraded", true)
+	}
 	reported := model.AgentVerdict{
 		Agent: verdict.key, Fence: finished.Fence, Digest: finished.Digest, LogBytes: finished.LogBytes,
 		Outcome:     finished.Outcome.Model(),
 		Stages:      model.Stages{Delivered: d.delivered(finished.Assignment), Reported: new(verdict.reported), Agent: agentStages},
-		SandboxKind: d.sandboxKind(finished.Assignment),
+		SandboxKind: d.sandboxKind(finished.Assignment), Load: load,
 	}
 	if _, unit := d.unitAssignment(finished.Assignment); unit { // a build's or unit's: its run runs on
 		_, err := d.finishUnit(attempt, finished.Assignment, reported, d.decidedOf(verdict.results))
