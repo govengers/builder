@@ -58,7 +58,8 @@ func CanonicalParts(parts []Part) string {
 }
 
 // ParseParts reads a declaration from its canonical JSON (a stored copy). A field this server
-// does not know is refused: a declaration it would execute only half of is none.
+// does not know is refused, and so is every part that breaks a rule of B135, a missing number of
+// shards or timeout among them: a declaration it would execute only half of is none.
 func ParseParts(encoded []byte) ([]Part, error) {
 	decoder := json.NewDecoder(bytes.NewReader(encoded))
 	decoder.DisallowUnknownFields()
@@ -69,6 +70,11 @@ func ParseParts(encoded []byte) ([]Part, error) {
 	parts := make([]Part, 0, len(stored))
 	for _, part := range stored {
 		parts = append(parts, Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second, Image: part.Image})
+	}
+	broken := violations{}
+	validateParts(broken, "parts", parts)
+	if err := broken.err(); err != nil {
+		return nil, fmt.Errorf("parse a parts declaration: %w", err)
 	}
 	return parts, nil
 }
@@ -193,10 +199,14 @@ func (r Run) Begun() (Run, error) {
 // PartRuns are the runs of the queued split run's parts, in declared order, without ids (B136):
 // each copies the parent's project, kind, freshness, requester and tree, its image where the part
 // names none, and names commit, the one its workspace sits at, as a run with that ref would (B69), so it is executed, keyed and
-// answered as such a run.
+// answered as such a run. A declaration with a part that would make no run makes none at all, so
+// the runs are never fewer than the declaration's shards together.
 func (r Run) PartRuns(commit string) []Run {
 	runs := make([]Run, 0, len(r.Recipe.Parts))
 	for _, part := range r.Recipe.Parts {
+		if part.Shards < 1 {
+			return nil
+		}
 		image := cmp.Or(part.Image, r.Image)
 		for index := 1; index <= part.Shards; index++ {
 			child := Run{
@@ -215,12 +225,13 @@ func (r Run) PartRuns(commit string) []Run {
 }
 
 // Holds says whether parts, in id order, are the ones the split run's declaration makes: one run
-// for every declared part and shard, and at least one (B136). A declaration this server cannot
+// for every declared part and shard, with its command and timeout, and at least one (B136). A declaration this server cannot
 // read makes none.
 func (r Run) Holds(parts []Run) bool {
 	declared := r.PartRuns("")
 	return len(declared) > 0 && slices.EqualFunc(declared, parts, func(want, got Run) bool {
-		return want.Part == got.Part && want.Shard == got.Shard
+		return want.Part == got.Part && want.Shard == got.Shard && want.Image == got.Image &&
+			slices.Equal(want.Recipe.Command, got.Recipe.Command) && want.Recipe.Timeout == got.Recipe.Timeout
 	})
 }
 

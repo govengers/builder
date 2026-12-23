@@ -57,6 +57,9 @@
             "format": "int64",
             "type": "integer"
           },
+          "runtime": {
+            "type": "string"
+          },
           "session": {
             "format": "uuid",
             "type": "string"
@@ -70,6 +73,7 @@
           "name",
           "session",
           "version",
+          "runtime",
           "cpus",
           "memoryBytes",
           "processes",

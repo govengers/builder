@@ -23,7 +23,9 @@ import (
 // than the last report named, and when its read every PoolRhythm finds another. The agent keeps no digest to answer from (B91): every report
 // reads them again. Ready sandboxes are W9b's: every target asks for none, so a report names none.
 type pool struct {
-	digest  func(ctx context.Context, reference string) (string, error)
+	digest func(ctx context.Context, reference string) (string, error)
+	// looked, when set, is told each read of the targets' images (B145).
+	looked  func([]targetImage)
 	emitter wideevent.Emitter
 	rhythm  time.Duration
 
@@ -199,16 +201,22 @@ func (p *pool) read(ctx context.Context, generation int64, targets []protocol.Po
 	frame := protocol.Pool{Type: protocol.TypePool, Generation: generation, Projects: make([]protocol.PoolProject, 0, len(targets))}
 	read := make(map[uuid.UUID]map[string]string, len(targets))
 	var failed []error
+	looked := make([]targetImage, 0, len(targets))
 	for index, target := range targets {
 		if errs[index] != nil {
 			failed = append(failed, errs[index])
 		}
+		present := digests[index][target.Image] != ""
+		looked = append(looked, targetImage{reference: target.Image, present: present, lacking: errs[index] == nil && !present})
 		if known, seen := read[target.Project]; seen {
 			maps.Copy(known, digests[index]) // the map the project's entry of the frame holds
 			continue
 		}
 		read[target.Project] = digests[index]
 		frame.Projects = append(frame.Projects, protocol.PoolProject{Project: target.Project, Digests: digests[index]})
+	}
+	if p.looked != nil {
+		p.looked(looked)
 	}
 	return frame, read, failed
 }

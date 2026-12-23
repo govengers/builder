@@ -160,6 +160,8 @@ services:
       BUILDER_URL: http://server:8080
       BUILDER_AGENT_KEY: ${BUILDER_AGENT_KEY:-}
       DOCKER_SOCKET: /var/run/docker.sock
+      # This host's agent reads the server's repositories by path (B134); compose.agent.yaml is another host's.
+      OBJECTS_FROM: directory
       AGENT_IMAGE: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
       CGROUP_ROOT: /sys/fs/cgroup
       RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
@@ -174,6 +176,12 @@ services:
       UNIT_GOARM64: ${UNIT_GOARM64:-v8.0}
       # The most of a unit run's build's outputs (its test binaries) the agent copies (B123).
       UNIT_OUTPUTS_MAXIMUM_GIBIBYTES: ${UNIT_OUTPUTS_MAXIMUM_GIBIBYTES:-4}
+      # The one registry the agent logs in to when it pulls a project's image (B145): all three or none.
+      REGISTRY: ${REGISTRY:-}
+      REGISTRY_USER: ${REGISTRY_USER:-}
+      REGISTRY_PASSWORD: ${REGISTRY_PASSWORD:-}
+      # An empty volume of Docker's, so the pulls see the free space of Docker's own disk (B145).
+      DOCKER_VOLUME_DIRECTORY: /docker-volume
       GOMEMLIMIT: ${GOMEMLIMIT_AGENT:-920MiB}
     volumes:
       # At the host's paths: the agent hands them to the Docker daemon as the sandboxes' mounts (B80). Its own
@@ -196,6 +204,10 @@ services:
       - type: bind
         source: /var/run/docker.sock
         target: /var/run/docker.sock
+      - type: volume
+        source: docker-volume
+        target: /docker-volume
+        read_only: true
     mem_limit: ${BUILDER_AGENT_MEMORY:-1g}
     healthcheck:
       test: ["CMD", "/builder", "agent", "probe"]
@@ -208,4 +220,5 @@ services:
     logging: *logging
 
 volumes:
+  docker-volume:
   postgres:

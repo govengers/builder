@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
@@ -30,12 +31,36 @@ type agentPool struct {
 	mutex      sync.Mutex
 	generation int64
 	targets    []protocol.PoolTarget
-	// reports are the newest report of each agent: per project, the digest it read per reference.
+	// reports are the newest report of each agent's current connection: per project, the digest it
+	// read per reference. Manifests and the record's answers (B74) read nothing else.
 	reports map[uuid.UUID]map[uuid.UUID]map[string]string
+	// holds are, for the routing alone, the images each current connection reported: those of its
+	// newest report, and former targets' of earlier ones. departed is when a connection that had
+	// reported an image last went, or a hold of it was dropped; it is kept for departuresKept, the
+	// longest a routing waits after it.
+	holds          map[uuid.UUID]map[projectImage]bool
+	departed       map[projectImage]time.Time
+	departuresKept time.Duration
 }
 
-func newAgentPool(projects PoolProjects) *agentPool {
-	return &agentPool{projects: projects, targets: []protocol.PoolTarget{}, reports: map[uuid.UUID]map[uuid.UUID]map[string]string{}}
+// projectImage is a project's image as a pool report names it.
+type projectImage struct {
+	project   uuid.UUID
+	reference string
+}
+
+// imageRoutes is what the routing reads of the pool at one moment, now.
+type imageRoutes struct {
+	now      time.Time
+	holds    map[uuid.UUID]map[projectImage]bool
+	departed map[projectImage]time.Time
+}
+
+func newAgentPool(projects PoolProjects, departuresKept time.Duration) *agentPool {
+	return &agentPool{
+		projects: projects, departuresKept: departuresKept, targets: []protocol.PoolTarget{}, reports: map[uuid.UUID]map[uuid.UUID]map[string]string{},
+		holds: map[uuid.UUID]map[projectImage]bool{}, departed: map[projectImage]time.Time{},
+	}
 }
 
 // Targets answers the current targets and their generation, a welcome's (B91).
@@ -63,7 +88,31 @@ func (p *agentPool) refresh(ctx context.Context) (*protocol.PoolTargets, error) 
 	}
 	p.generation++
 	p.targets = targets
+	for agent := range p.holds {
+		p.dropUnnamedTargets(agent)
+	}
 	return &protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: p.generation, Targets: slices.Clone(targets)}, nil
+}
+
+// dropUnnamedTargets drops the agent's holds of targets its newest report does not name: the hold
+// is from before the reference was a target again, or the agent lost the image, or its lookup
+// failed this time. A run of the image waits for a report anew, as after a departure. The caller
+// holds the mutex.
+func (p *agentPool) dropUnnamedTargets(agent uuid.UUID) {
+	now := time.Now()
+	p.expireDepartures(now)
+	for image := range p.holds[agent] {
+		if p.targeted(image) && p.reports[agent][image.project][image.reference] == "" {
+			delete(p.holds[agent], image)
+			p.departed[image] = now
+		}
+	}
+}
+
+// expireDepartures forgets the departures no routing waits after any more; the caller holds the
+// mutex.
+func (p *agentPool) expireDepartures(now time.Time) {
+	maps.DeleteFunc(p.departed, func(_ projectImage, departed time.Time) bool { return now.Sub(departed) >= p.departuresKept })
 }
 
 // sameTarget says whether two targets ask the same of an agent.
@@ -71,7 +120,9 @@ func sameTarget(left, right protocol.PoolTarget) bool {
 	return left.Project == right.Project && left.Image == right.Image && left.ReadySandboxes == right.ReadySandboxes && left.Base == nil && right.Base == nil
 }
 
-// report keeps an agent's newest report, replacing the one before.
+// report keeps an agent's newest report, replacing the one before. For the routing, an image that
+// is no target any more stays held while the connection lasts: a run queued before its project
+// changed its image still finds its agent.
 func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
 	projects := make(map[uuid.UUID]map[string]string, len(pool.Projects))
 	// An agent that sends a project once per image is read as one that sends it once: a digest lost
@@ -86,13 +137,54 @@ func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	p.reports[agent] = projects
+	held := p.holds[agent]
+	if held == nil {
+		held = map[projectImage]bool{}
+		p.holds[agent] = held
+	}
+	for project, digests := range projects {
+		for reference, digest := range digests {
+			if digest != "" {
+				held[projectImage{project: project, reference: reference}] = true
+			}
+		}
+	}
+	p.dropUnnamedTargets(agent)
 }
 
-// forget drops an agent's report: its connection ended, its runtime may change meanwhile.
+// targeted says whether image is its project's target; the caller holds the mutex.
+func (p *agentPool) targeted(image projectImage) bool {
+	return slices.ContainsFunc(p.targets, func(target protocol.PoolTarget) bool {
+		return target.Project == image.project && target.Image == image.reference
+	})
+}
+
+// forget drops an agent's report: its connection ended, its runtime may change meanwhile. In the
+// same step its images are noted as departed, so no reader of routes sees them neither held nor
+// gone a moment ago.
 func (p *agentPool) forget(agent uuid.UUID) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	now := time.Now()
+	p.expireDepartures(now)
+	for image := range p.holds[agent] {
+		p.departed[image] = now
+	}
+	delete(p.holds, agent)
 	delete(p.reports, agent)
+}
+
+// routes is one consistent copy of what the routing reads.
+func (p *agentPool) routes() imageRoutes {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	now := time.Now()
+	p.expireDepartures(now)
+	holds := make(map[uuid.UUID]map[projectImage]bool, len(p.holds))
+	for agent, held := range p.holds {
+		holds[agent] = maps.Clone(held)
+	}
+	return imageRoutes{now: now, holds: holds, departed: maps.Clone(p.departed)}
 }
 
 // Digest answers the digest of reference in the agent's newest report of project (B83), empty when
@@ -126,6 +218,9 @@ func (h *AgentHub) refreshPool(ctx context.Context) {
 	h.mutex.Unlock()
 	for _, link := range links {
 		_ = link.connection.Send(*frame) // a failed send ends the connection; the next welcome names the targets
+	}
+	if h.observer != nil {
+		h.observer.PoolChanged() // a hold may have been dropped: the runs' waits are armed anew
 	}
 }
 
@@ -172,12 +267,22 @@ func (h *AgentHub) PoolDigest(agent, project uuid.UUID, reference string) string
 	return h.pool.Digest(agent, project, reference)
 }
 
-// receivePool takes a pool report of an agent's current connection (B91).
-func (h *AgentHub) receivePool(key uuid.UUID, frame []byte) error {
+// receivePool takes a pool report of an agent's current connection (B91). It is published under
+// the hub's mutex, so none of a connection that was replaced or ended comes back.
+func (h *AgentHub) receivePool(key uuid.UUID, generation int64, frame []byte) error {
 	var pool protocol.Pool
 	if err := protocol.Decode(frame, &pool); err != nil {
 		return err
 	}
-	h.pool.report(key, pool)
+	h.mutex.Lock()
+	link, found := h.current[key]
+	current := found && link.generation == generation
+	if current {
+		h.pool.report(key, pool)
+	}
+	h.mutex.Unlock()
+	if current && h.observer != nil {
+		h.observer.PoolChanged()
+	}
 	return nil
 }

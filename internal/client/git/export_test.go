@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"path/filepath"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -117,3 +118,6 @@ func RecoverRefLocks(ctx context.Context, repository string) error {
 
 // ReadListing parses an `ls-tree -z` listing as Tree's Entries does.
 var ReadListing = readListing
+
+// ShortenUploadWait bounds UploadPack's wait for its hold by within.
+func (r *Repositories) ShortenUploadWait(within time.Duration) { r.uploadWait = within }

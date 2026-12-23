@@ -252,3 +252,25 @@ func TestHangingLookupsDelayAReportByTheirBoundOnly(t *testing.T) {
 		{Project: third, Digests: map[string]string{}},
 	}, wire.sent()[0].Projects, "a hanging image without a digest: no answer from it")
 }
+
+// What the runtime lacks is told for pulling; an image whose lookup failed is not.
+func TestThePoolTellsWhatTheRuntimeLacks(t *testing.T) {
+	t.Parallel()
+	runtime := &poolRuntime{digests: map[string]string{"example.com/there:1": digestOf("a"), "example.com/failing:1": "unreachable"}}
+	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}), time.Hour)
+	var looked []targetImage
+	pool.looked = func(read []targetImage) { looked = read }
+	images := []string{"example.com/there:1", "example.com/absent:1", "example.com/failing:1"}
+	targets := make([]protocol.PoolTarget, 0, len(images))
+	for _, image := range images {
+		targets = append(targets, protocol.PoolTarget{Project: uuid.New(), Image: image})
+	}
+
+	pool.read(t.Context(), 1, targets)
+
+	require.Equal(t, []targetImage{
+		{reference: "example.com/there:1", present: true},
+		{reference: "example.com/absent:1", lacking: true},
+		{reference: "example.com/failing:1"},
+	}, looked)
+}

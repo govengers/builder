@@ -30,6 +30,18 @@ type Scheduler struct {
 type waitingRun struct {
 	run      uuid.UUID
 	queuedAt time.Time
+	// The agents' dispatch routes by the run's project and image (agentroute.go): when it took the
+	// run, and whether a free slot was passed over for the image. The Scheduler leaves them zero.
+	project        uuid.UUID
+	image          string
+	offered        time.Time
+	waitedForImage bool
+	// notBefore is when a run whose planning failed is tried again; meanwhile younger runs pass it.
+	notBefore time.Time
+	// departure is the last end of a holder of its image the run waited anew for, departures how
+	// many it did (imageWaitLimit).
+	departure  time.Time
+	departures int
 }
 
 // SchedulerOptions configures a Scheduler: Slots is the number of runs executing at once, Start

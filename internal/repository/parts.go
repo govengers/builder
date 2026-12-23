@@ -122,6 +122,33 @@ func (r *RunRepository) Parts(ctx context.Context, parent uuid.UUID) ([]model.Ru
 	return parts, nil
 }
 
+// SplitRunsBatch is the most split runs one call of WithParts reads.
+const SplitRunsBatch = 100
+
+// WithParts reads the runs of at most SplitRunsBatch ids and the parts of each, in declared
+// order, in two reads whatever their number.
+func (r *RunRepository) WithParts(ctx context.Context, ids []uuid.UUID) ([]model.Run, map[uuid.UUID][]model.Run, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	rows, err := queries.ListRunsByID(ctx, ids)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list %d runs: %w", len(ids), mapError(err))
+	}
+	partRows, err := queries.ListPartRunsOf(ctx, ids)
+	if err != nil {
+		return nil, nil, fmt.Errorf("list the parts of %d runs: %w", len(ids), mapError(err))
+	}
+	runs := make([]model.Run, 0, len(rows))
+	for _, row := range rows {
+		runs = append(runs, *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName))
+	}
+	parts := make(map[uuid.UUID][]model.Run, len(runs))
+	for _, row := range partRows {
+		part := *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName)
+		parts[*part.ParentRun] = append(parts[*part.ParentRun], part)
+	}
+	return runs, parts, nil
+}
+
 // MarkPartMerged records that an ended part is in its split run's log (design B138); a part
 // marked already is left as it is.
 func (r *RunRepository) MarkPartMerged(ctx context.Context, part uuid.UUID) error {

@@ -371,6 +371,9 @@ func toFact(run model.Run) sqlc.InsertRunFactParams {
 			fact.VerdictMilliseconds = stage.Duration.Milliseconds()
 			continue
 		}
+		if run.Split() {
+			continue // its parts' stages count; its own are not a run's (B118, B138)
+		}
 		if into, kept := measures[stage.Stage]; kept {
 			*into = new(stage.Duration.Milliseconds())
 		} else {

@@ -17,8 +17,11 @@ func (s *IntakeService) Admit(ctx context.Context, run uuid.UUID) (func(), error
 // Offer hands a run to the dispatcher's scheduler as a queued run's change does, for tests
 // outside the package.
 func (d *Dispatcher) Offer(run uuid.UUID) {
-	d.agents.Offer(run, time.Now())
+	d.agents.Offer(model.Run{ID: run}, time.Now())
 }
+
+// ResumeSplits recovers the split runs as a resynchronisation does.
+func (d *Dispatcher) ResumeSplits(ctx context.Context) error { return d.resumeSplits(ctx) }
 
 // TakeSlot takes the run's slot as a start does, before the loop that takes starts looked at it.
 func (d *Dispatcher) TakeSlot(run uuid.UUID) {

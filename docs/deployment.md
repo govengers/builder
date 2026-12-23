@@ -86,6 +86,7 @@ ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.
 | `/api/v1/runs/{id}/log?offset=N` (WebSocket, design B72) | `LISTEN_ADDRESS` | `Authorization: Bearer <API key>` |
 | `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
 | `POST /api/v1/hooks/projects/{project}/origin` (design B112) | `LISTEN_ADDRESS` | the delivery's signature under the project's webhook secret: GitHub's `X-Hub-Signature-256` or Standard Webhooks; 401 for every failure, 503 from a standby |
+| `GET /api/v1/agents/objects/<project id>.git/info/refs?service=git-upload-pack`, `POST /api/v1/agents/objects/<project id>.git/git-upload-pack` (design B134) | `LISTEN_ADDRESS` | HTTP basic: the user `agent` and an agent key that holds a running assignment of the project; git protocol version 2 |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
 
@@ -323,6 +324,59 @@ Back to M1's executor: `docker compose -p builder stop agent`; in `.env` set `EX
 `COMPOSE_FILE` line back and remove `COMPOSE_PROFILES`; then `docker compose -p builder up -d`. The runs the agent
 held end as at an agent's restart (B86). A server with `EXECUTION=server` refuses every agent's hello with 4410, so
 an agent left running says why it gets no run, once a minute.
+
+## Images the agents pull
+
+An agent pulls a project's sandbox image once the project names one its host lacks (design B145), so a new image
+reaches every host without anybody touching them: push it to a registry, then set it on the project. The reference
+names its registry (`registry.example.com/team/sandbox@sha256:...`); one that does not is never pulled and has to be
+built or loaded on each host. Prefer a reference by digest: a tag that moved in the registry is not pulled again.
+
+For a registry that wants a login, set all three on each agent, for an account that may only pull:
+
+- `REGISTRY`: the registry's host, with its port if any, exactly as the references name it. The login is sent to no
+  other.
+- `REGISTRY_USER`: the account.
+- `REGISTRY_PASSWORD`: its password or token.
+
+The agent's `DOCKER_CONFIG` plays no part: it speaks the Engine API. A registry that hands the login to a token
+service of its own is that registry's business, as with every Docker client.
+
+To switch a project to a new image, push it, set it on the project, and request runs only once every agent holds it,
+which each says by a successful `agent.image_pull`: the project's setting is what tells the agents to pull. A run waits
+only its grace (75 s, design B83) for an agent that reports the image, and a large image takes longer to pull, so a run
+requested right after the change ends `errored` "the image is missing".
+
+Nothing is pulled while the volume of the agent's data directory, or that of Docker's images, has less than 20 GiB
+free. `DOCKER_VOLUME_DIRECTORY` names a directory in the agent's container that lies on Docker's volume; the compose
+files mount an empty Docker volume there, read-only, and only its free space is read. With the containerd image
+store, images lie below containerd's directory: where that is another disk than Docker's volumes, mount a directory
+of that disk there instead. Without the setting only the data directory's volume is watched, and the agent says so
+once at its start (`agent.images`) when Docker's root directory is not below the data directory.
+
+A pull that fails, or that leaves no image behind, is tried again after 1, 5 and then every 15 minutes, and said on the
+wide event `agent.image_pull`.
+
+The agents remove no image yet. Remove the ones no project names any more by hand on each host, with
+`docker image ls` and `docker image rm <reference>`; Docker refuses one a container uses. An image a project still names
+is pulled again. `docker image prune --all` also removes the sandbox images built or loaded by hand, which no agent
+brings back.
+
+## An agent on another host
+
+The server's host has one agent; every further host runs `deploy/compose/compose.agent.yaml` (copy
+`.env.agent.example` to `.env` beside it). Such an agent dials the server at `BUILDER_URL`, the server never dials
+it, and it fetches a run's objects over the server's two upload-pack routes ("Endpoints", `OBJECTS_FROM=server`,
+design B134). It needs:
+
+- A Docker host with cgroup v2 and the systemd driver (B88), `<data>/agent` and `<data>/cache` owned by 1000:1000.
+- A key of its own: an API key of the role `agent` per agent, never shared. Two agents with one key replace each
+  other's connection for ever.
+- The same `BUILDER_TAG` as the server, and the same `SANDBOX_*` as the other agents: a run's result must not depend
+  on the host that ran it. `RUNS_AT_ONCE` is per host.
+- The images of the runs it shall take: a run goes to an agent that has its image.
+- A synchronised clock, and a network where the server is near: the bounds of a lost connection (B85) allow the way
+  1 s. A proxy in between must pass a connection's reset on, not limit request bodies and not buffer answers.
 
 ## Upgrading the server and the agents
 

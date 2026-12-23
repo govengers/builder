@@ -23,6 +23,7 @@ import (
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/containers"
+	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -84,8 +85,14 @@ type agentSettings struct {
 	unitGoARM64                  string
 	// unitOutputsGibibytes bounds a build's outputs the agent copies (B123).
 	unitOutputsGibibytes int
+	// objectsFrom is where the store's fetches read: objectsDirectory or objectsServer (B134).
+	objectsFrom string
 	// architecture is what the hello names, from the two levels and this host (B130).
 	architecture protocol.Architecture
+	// login is the account of the one registry the agent pulls from with it (B145), or empty.
+	login engine.Login
+	// dockerVolumeDirectory is a directory on the volume of Docker's images (B145), or empty.
+	dockerVolumeDirectory string
 }
 
 // metricsAddressSetting is the agent's internal listener (MET-001), which the probe reads alone.
@@ -95,12 +102,16 @@ func metricsAddressSetting(into *string) config.Value {
 
 // loadAgentSettings reads the agent's settings from the environment (CFG-006).
 func loadAgentSettings() (*agentSettings, error) {
-	var values agentSettings
+	var (
+		values   agentSettings
+		password string // held as a Secret from here on
+	)
 	err := config.LoadConfigWithOptions([]config.Value{
 		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.dataDirectory), // the shared root of B80
 		metricsAddressSetting(&values.metricsAddress),
 		config.String("BUILDER_URL").NotEmpty().Into(&values.serverURL),
 		config.String("BUILDER_AGENT_KEY").NotEmpty().Sensitive().Into(&values.key),
+		config.String("OBJECTS_FROM").Default("directory").Into(&values.objectsFrom), // B134: server for an agent on another host
 		config.String("DOCKER_SOCKET").Default("/var/run/docker.sock").Into(&values.dockerSocket),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.runsAtOnce),
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
@@ -113,13 +124,21 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.String("UNIT_GOAMD64").Default("v1").Into(&values.unitGoAMD64),                                // the unit binaries' level on amd64, B130
 		config.String("UNIT_GOARM64").Default("v8.0").Into(&values.unitGoARM64),                              // and on arm64
 		config.Int("UNIT_OUTPUTS_MAXIMUM_GIBIBYTES").Default(4).Into(&values.unitOutputsGibibytes),           // a build's outputs, B123
+		config.String("REGISTRY").Default("").Into(&values.login.Registry),                                   // the registry the login is for, B145
+		config.String("REGISTRY_USER").Default("").Into(&values.login.User),
+		config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&password),
+		config.String("DOCKER_VOLUME_DIRECTORY").Default("").Into(&values.dockerVolumeDirectory), // on the volume of Docker's images, B145
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
+	values.login.Password = engine.NewSecret(password)
 	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 || values.unitOutputsGibibytes < 1 {
 		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES and " +
 			"UNIT_OUTPUTS_MAXIMUM_GIBIBYTES must be at least 1")
+	}
+	if values.objectsFrom != objectsDirectory && values.objectsFrom != objectsServer {
+		return nil, fmt.Errorf("the agent's settings: OBJECTS_FROM is %q, not %s or %s", values.objectsFrom, objectsDirectory, objectsServer)
 	}
 	if err := model.CheckSandboxTmpfs(int64(values.sandboxTmpfsMebibytes)*mebibyte, int64(values.sandboxMemoryMebibytes)*mebibyte); err != nil {
 		return nil, fmt.Errorf("the agent's settings: SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w",
@@ -128,11 +147,32 @@ func loadAgentSettings() (*agentSettings, error) {
 	if values.cacheProjectMaximumBytes, err = imagecache.ProjectMaximumBytes(values.cacheProjectMaximumGibibytes); err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
+	if err := checkLogin(values.login); err != nil {
+		return nil, fmt.Errorf("the agent's settings: %w", err)
+	}
+	if values.dockerVolumeDirectory != "" && !filepath.IsAbs(values.dockerVolumeDirectory) {
+		return nil, fmt.Errorf("the agent's settings: DOCKER_VOLUME_DIRECTORY is %q, no absolute path", values.dockerVolumeDirectory)
+	}
 	// before the lock: a level the host cannot run, or Go does not read, takes no directory
 	if values.architecture, err = agent.HostArchitecture(values.unitGoAMD64, values.unitGoARM64); err != nil {
 		return nil, err
 	}
 	return &values, nil
+}
+
+// checkLogin refuses half a registry login, and a REGISTRY that is no bare host as image
+// references name it: such a login would never be sent.
+func checkLogin(login engine.Login) error {
+	if login.Empty() {
+		return nil
+	}
+	if login.Registry == "" || login.User == "" || login.Password.Value() == "" {
+		return errors.New("REGISTRY, REGISTRY_USER and REGISTRY_PASSWORD are set together or not at all")
+	}
+	if host, named := engine.RegistryOf(login.Registry + "/image"); !named || host != login.Registry {
+		return errors.New("REGISTRY is a host, with its port if any, as image references name it: registry.example.com")
+	}
+	return nil
 }
 
 // limits are the sandboxes' limits as the hello names them, the tmpfs among them (B83, B90): the
@@ -143,6 +183,12 @@ func (s *agentSettings) limits() protocol.Limits {
 		Tmpfs: int64(s.sandboxTmpfsMebibytes) * mebibyte,
 	}
 }
+
+// The values of OBJECTS_FROM.
+const (
+	objectsDirectory = "directory"
+	objectsServer    = "server"
+)
 
 // mebibyte is the bytes of a MiB.
 const mebibyte = 1 << 20
@@ -166,7 +212,7 @@ func serveAgent() error {
 	}
 	limits := values.limits()
 	home := filepath.Join(agentDirectory, "home") // every git process's, empty (B111)
-	objects, err := objectStore(home, values.dataDirectory, registry)
+	objects, err := objectStore(home, values, registry)
 	if err != nil {
 		return err
 	}
@@ -177,8 +223,9 @@ func serveAgent() error {
 	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
-		Architecture: values.architecture,
-		Version:      version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
+		Architecture:   values.architecture,
+		AgentDirectory: agentDirectory, Login: values.login, DockerVolumeDirectory: values.dockerVolumeDirectory,
+		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
 		Executions: executionsOf(values, limits, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),
 		Relay:      relayOf(logged, registry, emitter),
@@ -237,12 +284,19 @@ func executionsOf(
 }
 
 // objectStore is the agent's store of the runs' objects (B80, B92), its git processes in home, an
-// empty home of their own below the agent's directory.
-func objectStore(home, dataDirectory string, registry prometheus.Registerer) (*hostshare.Store, error) {
+// empty home of their own below the agent's directory, fed from OBJECTS_FROM (B134).
+func objectStore(home string, values *agentSettings, registry prometheus.Registerer) (*hostshare.Store, error) {
 	if err := os.MkdirAll(home, 0o750); err != nil {
 		return nil, fmt.Errorf("create the git processes' home: %w", err)
 	}
-	return hostshare.New(&hostshare.Options{DataDirectory: dataDirectory, Home: home, Registerer: registry, Namespace: "builder"})
+	var source hostshare.Source // nil: the server's repositories below the data directory
+	if values.objectsFrom == objectsServer {
+		var err error
+		if source, err = hostshare.NewServerSource(&hostshare.ServerSourceOptions{ServerURL: values.serverURL, Key: values.key}); err != nil {
+			return nil, err
+		}
+	}
+	return hostshare.New(&hostshare.Options{DataDirectory: values.dataDirectory, Home: home, Registerer: registry, Namespace: "builder", Source: source})
 }
 
 // observers are where the agent's parts say what they do, its wide events and its metrics, and
