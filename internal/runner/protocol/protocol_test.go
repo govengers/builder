@@ -156,9 +156,14 @@ func TestAnIncompleteEvidenceBreaksTheProtocol(t *testing.T) {
 	exited := func(rest string) protocol.Frame {
 		return protocol.Frame{Type: protocol.TypeExited, Payload: []byte(`{"status":0,"signal":0,"at":"2026-12-03T12:00:00Z","cut":false` + rest + `}`)}
 	}
-	_, err := protocol.DecodeFromRunner(exited(`,"evidence":{"processes":1,"oomKills":0}`))
+	const load = `{"usageMicros":1,"throttledMicros":-1,"periods":0,"throttledPeriods":0,"cpuSomeMicros":0,"cpuFullMicros":0,` +
+		`"memorySomeMicros":0,"memoryFullMicros":0,"ioSomeMicros":0,"ioFullMicros":0,"memoryPeakBytes":-1}`
+	_, err := protocol.DecodeFromRunner(exited(`,"evidence":{"processes":1,"oomKills":0,"load":` + load + `}`))
 	require.NoError(t, err)
 	for name, rest := range map[string]string{
+		"no load, as version 3 sends":     `,"evidence":{"processes":1,"oomKills":0}`,
+		"a counter left out":              `,"evidence":{"processes":1,"oomKills":0,"load":` + strings.Replace(load, `"periods":0,`, ``, 1) + `}`,
+		"a counter below unknown":         `,"evidence":{"processes":1,"oomKills":0,"load":` + strings.Replace(load, `"periods":0`, `"periods":-2`, 1) + `}`,
 		"no evidence, as version 2 sends": ``,
 		"no oomKills":                     `,"evidence":{"processes":1}`,
 		"no processes":                    `,"evidence":{"oomKills":0}`,

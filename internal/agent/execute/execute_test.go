@@ -1352,4 +1352,4 @@ func TestTheOutputIsToldPastTheLogsBound(t *testing.T) {
 }
 
 // unread is the runner's word of a runner that could not read its cgroup.
-var unread = protocol.Evidence{Processes: protocol.Unknown, OOMKills: protocol.Unknown}
+var unread = protocol.UnreadEvidence()

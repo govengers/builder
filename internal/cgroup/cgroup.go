@@ -1,6 +1,6 @@
-// Package cgroup parses what a cgroup v2 directory says about the end of a sandbox: who is left
-// in it and whether memory ran out (design B88). The agent asks it of a sandbox's directory on
-// its host, a runner of its own (B148).
+// Package cgroup parses what a cgroup v2 directory says of a sandbox: who is left in it and
+// whether memory ran out (design B88), and what it counted (B133). The agent asks it of a
+// sandbox's directory on its host, a runner of its own (B148).
 package cgroup
 
 import (

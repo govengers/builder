@@ -780,4 +780,4 @@ func TestAStalledAgentAfterExitedEndsTheRunnersWork(t *testing.T) {
 }
 
 // unread is the evidence of a runner that was told of no cgroup.
-var unread = protocol.Evidence{Processes: protocol.Unknown, OOMKills: protocol.Unknown}
+var unread = protocol.UnreadEvidence()

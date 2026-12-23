@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -55,8 +56,15 @@ func TestTheRunnerAsPIDOneOfASandbox(t *testing.T) {
 		_, output, exited := agent.Run(runnertest.Shell(`for i in 1 2 3; do (sh -c 'exit 0' &); done; (sleep 300 &); echo done`))
 		require.Less(t, time.Since(begun), 5*time.Second)
 		require.Equal(t, "done\n", output)
-		require.Equal(t, protocol.Exited{At: exited.At, Evidence: protocol.Evidence{Processes: 1}}, exited,
-			"the drain reached the pipe's end: nothing was cut; the runner read itself alone in its cgroup, and no kill (B148)")
+		require.Zero(t, exited.Status)
+		require.Zero(t, exited.Signal)
+		require.False(t, exited.Cut, "the drain reached the pipe's end: nothing was cut")
+		require.Equal(t, 1, exited.Evidence.Processes, "the runner read itself alone in its cgroup")
+		require.Zero(t, exited.Evidence.OOMKills, "no kill (B148)")
+		// What the host's cgroup tells differs: each counter is measured or unknown.
+		for _, counter := range reflect.ValueOf(exited.Evidence.Load).Fields() {
+			require.GreaterOrEqual(t, counter.Int(), int64(protocol.Unknown))
+		}
 		require.Equal(t, 1, sandbox.processes(t), "only the runner is left, which B88's read relies on")
 		agent.Probe(2)
 		agent.Send(protocol.Release{})
