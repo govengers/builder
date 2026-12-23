@@ -1,12 +1,15 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/prometheus/client_golang/prometheus"
@@ -27,6 +30,7 @@ type sandboxRuntime struct {
 	inspect  map[string]any
 	listed   []map[string]any
 	networks []map[string]any
+	hangs    string // the path that is answered only once its caller gave up
 	info     map[string]any
 	// engine holds the images and the volumes they declare.
 	engine *fakeEngine
@@ -36,6 +40,11 @@ func (s *sandboxRuntime) serve(writer http.ResponseWriter, request *http.Request
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.requests = append(s.requests, request.Method+" "+path)
+	if path == s.hangs {
+		s.mutex.Unlock()
+		<-request.Context().Done()
+		s.mutex.Lock()
+	}
 	s.queries[path] = request.URL.RawQuery
 	writer.Header().Set("Content-Type", "application/json")
 	if status, failing := s.status[path]; failing {
@@ -186,6 +195,65 @@ func TestACreationUsesTheLookupAndAVanishedImageIsNoFailure(t *testing.T) {
 	for _, call := range []string{callContainerCreate, callImageInspect} {
 		require.InDelta(t, 0, testutil.ToFloat64(engine.metrics.Calls.WithLabelValues(call, containers.OutcomeError)), 0, call)
 	}
+}
+
+// A start the daemon did not answer within its bound is judged by the container's state, and never
+// asked for twice (B90).
+func TestAStartWithoutAnAnswerIsJudgedByTheContainer(t *testing.T) {
+	t.Parallel()
+	const start, inspect = "POST /containers/x/start", "GET /containers/x/json"
+	late := func(t *testing.T, bound time.Duration, state map[string]any) (*Engine, *sandboxRuntime) {
+		t.Helper()
+		engine, runtime := sandboxEngine(t)
+		require.Equal(t, time.Minute, engine.startTimeout)
+		require.NoError(t, engine.Ping(t.Context())) // the API's version is settled before the bound runs
+		engine.startTimeout = bound
+		runtime.hangs, runtime.inspect = "/containers/x/start", map[string]any{"Id": "x", "State": state}
+		return engine, runtime
+	}
+	asked := func(runtime *sandboxRuntime, request string) int {
+		runtime.mutex.Lock()
+		defer runtime.mutex.Unlock()
+		return len(slices.DeleteFunc(slices.Clone(runtime.requests), func(made string) bool { return made != request }))
+	}
+	// a loaded host may use the bound up before the request is out, so none is no fault
+	askedOnce := func(t *testing.T, runtime *sandboxRuntime) {
+		t.Helper()
+		require.Equal(t, 1, asked(runtime, inspect), "one look at the container")
+		require.LessOrEqual(t, asked(runtime, start), 1, "no second start")
+	}
+
+	t.Run("it runs", func(t *testing.T) {
+		t.Parallel()
+		engine, runtime := late(t, 50*time.Millisecond, map[string]any{"Running": true})
+		require.NoError(t, engine.StartContainer(t.Context(), "x"))
+		askedOnce(t, runtime)
+	})
+	t.Run("it does not run", func(t *testing.T) {
+		t.Parallel()
+		engine, runtime := late(t, 50*time.Millisecond, map[string]any{"Running": false})
+		err := engine.StartContainer(t.Context(), "x")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "container start")
+		askedOnce(t, runtime)
+	})
+	t.Run("its state is not known", func(t *testing.T) {
+		t.Parallel()
+		engine, runtime := late(t, 50*time.Millisecond, nil)
+		runtime.status["/containers/x/json"] = http.StatusInternalServerError
+		err := engine.StartContainer(t.Context(), "x")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "container inspect")
+		askedOnce(t, runtime)
+	})
+	t.Run("its caller gave up first", func(t *testing.T) {
+		t.Parallel()
+		engine, runtime := late(t, startTimeout, map[string]any{"Running": true})
+		ending, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+		require.ErrorIs(t, engine.StartContainer(ending, "x"), context.DeadlineExceeded)
+		require.Zero(t, asked(runtime, inspect), "the run's own end is no question")
+	})
 }
 
 // Killing or removing a container that is gone, or a network that is gone, is done: the agent's

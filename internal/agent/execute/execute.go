@@ -42,6 +42,8 @@ const (
 	sendTimeout = 5 * time.Second
 	// startTimeout bounds the wait between the job and the runner's `started` or `failed`.
 	startTimeout = 30 * time.Second
+	// slowStart is the container start that is said on an event of its own.
+	slowStart = 10 * time.Second
 	// releaseAttempts and releaseBackoff bound a release's removals, each bounded by the engine;
 	// a release still failing then is the caller's to retry, its slot occupied (B86, B90).
 	releaseAttempts = 3
@@ -149,7 +151,8 @@ type Options struct {
 	// caller's cancel (B86). Required, so production cannot forget the bound; a test that wants no
 	// bound passes context.Background() explicitly.
 	Shutdown context.Context //nolint:containedctx // the host's lifetime, the one bound of every removal
-	// Emitter, optional, says each failed kill of a stopped execution on a wide event.
+	// Emitter, optional, says each failed kill of a stopped execution and each container start
+	// longer than slowStart on a wide event.
 	Emitter wideevent.Emitter
 	// CacheProjectMaximumBytes bounds each project's image caches (BoundCaches, B70);
 	// imagecache.DefaultProjectMaximumBytes when 0.
@@ -158,10 +161,11 @@ type Options struct {
 	// with the length its outcome names; the log relay copies a pair's log by it (B89).
 	Logged LogEvents
 
-	// startTimeout and releaseBackoff are startTimeout's and releaseBackoff's values; the tests
-	// shorten them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
+	// startTimeout, releaseBackoff and slowStart are the constants' values; the tests shorten
+	// them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
 	startTimeout   time.Duration
 	releaseBackoff time.Duration
+	slowStart      time.Duration
 	openLog        func(run uuid.UUID) (logFile, error)
 	diedTaken      func() // told when the supervision takes a die event before `exited`; a test's handshake
 }
@@ -200,6 +204,7 @@ func New(options Options) (*Executor, error) {
 	}
 	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
 	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)
+	options.slowStart = cmp.Or(options.slowStart, slowStart)
 	metrics, err := newMetrics(options.Registerer, options.Namespace)
 	if err != nil {
 		return nil, err
@@ -746,7 +751,7 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 	if err != nil {
 		return box, fmt.Errorf("place the job's inputs: %w", err)
 	}
-	if err := e.startContainer(ctx, box, e.spec(assignment, box, labels), stages); err != nil {
+	if err := e.startContainer(ctx, box, assignment.ID, e.spec(assignment, box, labels), stages); err != nil {
 		return box, err
 	}
 	box.claimed = time.Now()
@@ -791,7 +796,7 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 // startContainer creates the sandbox's container under its name, registers it for its events
 // before the start (a die right after it must find its sandbox) and starts it; the registration
 // is the stage `events`, the rest `container`.
-func (e *Executor) startContainer(ctx context.Context, box *sandbox, spec containers.ContainerSpec, stages *Stages) error {
+func (e *Executor) startContainer(ctx context.Context, box *sandbox, assignment uuid.UUID, spec containers.ContainerSpec, stages *Stages) error {
 	box.containerName = spec.Name
 	stage := time.Now()
 	id, err := e.options.Runtime.CreateContainer(ctx, spec)
@@ -804,12 +809,29 @@ func (e *Executor) startContainer(ctx context.Context, box *sandbox, spec contai
 	e.track(box)
 	stages.Events = timed(stage)
 	stage = time.Now()
-	if err := e.options.Runtime.StartContainer(ctx, id); err != nil {
+	err = e.options.Runtime.StartContainer(ctx, id)
+	started := time.Since(stage)
+	e.saySlowStart(box, assignment, started, err)
+	if err = cmp.Or(err, ctx.Err()); err != nil { // a start that came too late is a failed preparation too
 		return err
 	}
-	container := created + time.Since(stage)
-	stages.Container = &container
+	stages.Container = new(created + started)
 	return nil
+}
+
+// saySlowStart says a container start that took longer than slowStart, however it ended.
+func (e *Executor) saySlowStart(box *sandbox, assignment uuid.UUID, took time.Duration, err error) {
+	if e.options.Emitter == nil || took <= e.options.slowStart {
+		return
+	}
+	we := wideevent.Begin(e.options.Emitter, "execute.slow_start")
+	defer we.Emit()
+	we.UUID("assignment.id", assignment).String("sandbox.id", box.id).Float64("container.start_seconds", took.Seconds())
+	if err != nil {
+		we.Failure(err)
+		return
+	}
+	we.Success()
 }
 
 // track routes the container's die and oom events to its sandbox.
