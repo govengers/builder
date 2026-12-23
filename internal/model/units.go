@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"slices"
 	"strconv"
@@ -191,8 +192,8 @@ func validateUnits(broken violations, field string, units Units, recipeTimeout t
 	}
 	for pattern, globs := range units.Inputs {
 		if !validUnitPattern(pattern) || len(globs) == 0 || len(globs) > maximumUnitInputs || !validInputGlobs(globs) {
-			broken.add(field+".inputs["+strconv.Quote(pattern)+"]",
-				"a package pattern with 1 to 50 unique paths of the tree, each a path.Match pattern relative to /workspace, without '..' or a leading '/', optionally ending in \"/...\" for the subtree")
+			broken.add(field+".inputs["+strconv.Quote(pattern)+"]", inputsRule(globs,
+				"a package pattern with 1 to 50 unique paths of the tree, each a path.Match pattern relative to /workspace, without '..' or a leading '/', optionally ending in \"/...\" for the subtree"))
 		}
 	}
 	if len(units.Uncached) > maximumUnitPatterns || !validPatterns(units.Uncached) {
@@ -212,6 +213,21 @@ func validInputGlobs(globs []string) bool {
 	return !hasDuplicates(globs) && !slices.ContainsFunc(globs, func(pattern string) bool {
 		return len(pattern) > maximumUnitPathBytes || !glob.Valid(pattern)
 	})
+}
+
+// inputsRule is what a refused list of inputs is told: the segment that is no pattern by itself,
+// when one is not (the match is segment by segment, so a class or an escape cannot reach over a
+// "/"), else rule.
+func inputsRule(patterns []string, rule string) string {
+	for _, pattern := range patterns {
+		segments, _ := glob.Split(pattern)
+		for _, segment := range segments {
+			if segment != "" && segment != "." && segment != ".." && !glob.Valid(segment) {
+				return fmt.Sprintf("the segment %q of %q is no path.Match pattern on its own: a class or an escape cannot reach over a '/'", segment, pattern)
+			}
+		}
+	}
+	return rule
 }
 
 func hasDuplicates(values []string) bool {

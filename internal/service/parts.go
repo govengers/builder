@@ -374,7 +374,13 @@ func (s *PartsService) merge(ctx context.Context, parent model.Run, parts []mode
 func (s *PartsService) finish(ctx context.Context, parent model.Run, declared int, parts []model.Run) error {
 	closing, unrun := pendingClosing(parent, parts)
 	if unrun && !slices.ContainsFunc(parts, func(part model.Run) bool { return part.Verdict != model.VerdictGreen }) {
-		err := s.runs.InsertClosing(ctx, closing) // its end brings the split run here again
+		// on the whole tree: a part with inputs sits at the commit of its own cut tree (B141)
+		commit, err := workspaceCommit(parent)
+		if err != nil {
+			return err
+		}
+		closing.Commit = commit
+		err = s.runs.InsertClosing(ctx, closing) // its end brings the split run here again
 		refused, over := errors.AsType[model.ClosingInputsError](err)
 		if !over {
 			return err
@@ -419,7 +425,6 @@ func pendingClosing(parent model.Run, parts []model.Run) (model.Run, bool) {
 	if !declared || slices.ContainsFunc(parts, func(part model.Run) bool { return part.Part == closing.Part }) {
 		return model.Run{}, false
 	}
-	closing.Commit = parts[0].Commit // the commit every part's workspace sits at
 	return closing, true
 }
 

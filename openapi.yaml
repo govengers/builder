@@ -2734,6 +2734,12 @@
           "image": {
             "type": "string"
           },
+          "inputs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "name": {
             "type": "string"
           },

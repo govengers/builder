@@ -618,7 +618,31 @@ func (s *RunService) unitsCancelled(ctx context.Context, run model.Run) error {
 // commit's tree, with the totals of its tree (B92) and the stages of its push (B8). A split run
 // begins at once and its parts are queued with it (B136).
 func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals, stages model.Stages) (*model.Run, error) {
-	return s.runs.Queue(ctx, id, queuedWith(snapshot, &totals, stages), workspaceCommit, func(current model.Run) (model.Run, error) {
+	return s.QueueArrived(ctx, id, snapshot, Arrival{Totals: totals, Stages: stages})
+}
+
+// Arrival is what the intake learned about a run it queues.
+type Arrival struct {
+	Totals model.TreeTotals
+	Stages model.Stages
+	// Parts are the split run's part runs when the intake cut their trees (B141), nil for the
+	// ones the declaration makes of the run's own tree.
+	Parts []model.Run
+}
+
+// QueueArrived is Queue with everything the intake learned.
+func (s *RunService) QueueArrived(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, arrived Arrival) (*model.Run, error) {
+	partsOfRun := func(run model.Run) ([]model.Run, error) {
+		if arrived.Parts != nil {
+			return arrived.Parts, nil
+		}
+		commit, err := workspaceCommit(run)
+		if err != nil {
+			return nil, err
+		}
+		return run.PartRuns(commit), nil
+	}
+	return s.runs.Queue(ctx, id, queuedWith(snapshot, &arrived.Totals, arrived.Stages), partsOfRun, func(current model.Run) (model.Run, error) {
 		return s.finishedBy(current, model.Errored(model.SummaryUnreadableParts))
 	})
 }

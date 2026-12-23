@@ -37,6 +37,8 @@ type Part struct {
 	// Closing is the part that runs after every other one ended green and reads their outputs
 	// (B140): declared last.
 	Closing bool
+	// Inputs, when set, are all of the tree the part's run holds (B141).
+	Inputs []string
 }
 
 // canonicalPart is a part's one encoding. Further fields go at the end, omitted when unset, so a
@@ -49,6 +51,7 @@ type canonicalPart struct {
 	Image          string   `json:"image,omitempty"`
 	Outputs        []string `json:"outputs,omitempty"`
 	Closing        bool     `json:"closing,omitempty"`
+	Inputs         []string `json:"inputs,omitempty"`
 }
 
 // CanonicalParts is the declaration's canonical JSON, in the declared order: it is the order the
@@ -56,7 +59,7 @@ type canonicalPart struct {
 func CanonicalParts(parts []Part) string {
 	stored := make([]canonicalPart, 0, len(parts))
 	for _, part := range parts {
-		stored = append(stored, canonicalPart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int64(part.Timeout / time.Second), Image: part.Image, Outputs: part.Outputs, Closing: part.Closing})
+		stored = append(stored, canonicalPart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int64(part.Timeout / time.Second), Image: part.Image, Outputs: part.Outputs, Closing: part.Closing, Inputs: part.Inputs})
 	}
 	encoded, err := json.Marshal(stored)
 	if err != nil {
@@ -77,7 +80,7 @@ func ParseParts(encoded []byte) ([]Part, error) {
 	}
 	parts := make([]Part, 0, len(stored))
 	for _, part := range stored {
-		parts = append(parts, Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second, Image: part.Image, Outputs: part.Outputs, Closing: part.Closing})
+		parts = append(parts, Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second, Image: part.Image, Outputs: part.Outputs, Closing: part.Closing, Inputs: part.Inputs})
 	}
 	broken := violations{}
 	validateParts(broken, "parts", parts)
@@ -132,6 +135,7 @@ func validateParts(broken violations, field string, parts []Part) {
 		}
 		validateOutputs(broken, entry, parts, index)
 		runs += max(part.Shards, 1)
+		validatePartInputs(broken, entry, part.Inputs)
 		if part.Timeout < time.Second || part.Timeout > maximumRecipeTimeout || part.Timeout%time.Second != 0 {
 			broken.add(entry+".timeoutSeconds", "1 to 86400")
 		}
@@ -141,6 +145,14 @@ func validateParts(broken violations, field string, parts []Part) {
 	}
 	if len(CanonicalParts(parts)) > maximumPartsBytes {
 		broken.add(field, "at most 64 KiB")
+	}
+}
+
+// validatePartInputs names the broken rule of a part's inputs, unset ones keeping every rule (B141).
+func validatePartInputs(broken violations, entry string, inputs []string) {
+	if inputs != nil && (len(inputs) == 0 || len(inputs) > maximumUnitInputs || !validInputGlobs(inputs)) {
+		broken.add(entry+".inputs", inputsRule(inputs,
+			"1 to 50 unique paths of the tree, each a path.Match pattern relative to /workspace, without '..' or a leading '/', optionally ending in \"/...\" for the subtree"))
 	}
 }
 
@@ -273,8 +285,8 @@ func SummaryParentEnded(parent Run) string {
 // MergeParts is the outcome of a split run of declared parts whose every part ended (B138):
 // errored unless parts are exactly that many, above none, and all ended; else red if any part is red,
 // else errored if any is errored or was cancelled, else green. parts are in the order they were
-// merged: the exit code is that of the first red one whose command failed. A split run timed out
-// (B132) only when every red part did: a command that failed by itself outweighs a timeout.
+// merged: the exit code is that of the first red one whose command has one, a command that failed
+// by itself before one that timed out. A split run timed out (B132) only when every red part did.
 func MergeParts(declared int, parts []Run) Outcome {
 	ended := 0
 	for _, part := range parts {
@@ -299,9 +311,8 @@ func MergeParts(declared int, parts []Run) Outcome {
 	}
 	switch {
 	case len(red) > 0:
-		failed := slices.IndexFunc(red, func(part Run) bool { return !part.TimedOut })
 		return Outcome{
-			Verdict: VerdictRed, TimedOut: failed < 0, ExitCode: red[max(failed, 0)].ExitCode,
+			Verdict: VerdictRed, TimedOut: !slices.ContainsFunc(red, func(part Run) bool { return !part.TimedOut }), ExitCode: partsExitCode(red),
 			Summary: partsSummary("red", red, len(parts)),
 		}
 	case len(errored) > 0:
@@ -312,6 +323,20 @@ func MergeParts(declared int, parts []Run) Outcome {
 		summary += fmt.Sprintf(", %d from the record", recorded)
 	}
 	return Outcome{Verdict: VerdictGreen, ExitCode: new(0), Summary: summary}
+}
+
+// partsExitCode is the exit code of the first of the red parts whose command has one, one that
+// did not time out before one that did; nil when none has: a part may end without its command.
+func partsExitCode(red []Run) *int {
+	ran := func(part Run) bool { return part.ExitCode != nil }
+	first := slices.IndexFunc(red, func(part Run) bool { return ran(part) && !part.TimedOut })
+	if first < 0 {
+		first = slices.IndexFunc(red, ran)
+	}
+	if first < 0 {
+		return nil
+	}
+	return red[first].ExitCode
 }
 
 // partsSummary names the parts that failed, in the order of their declaration (their ids').

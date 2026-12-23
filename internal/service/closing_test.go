@@ -30,13 +30,19 @@ import (
 // closingProject is splitProject with a closing part after the parts, running "just cover".
 func closingProject(t *testing.T, application *testapplication.Application, parts ...api.RecipePart) string {
 	t.Helper()
+	_, commit := seededClosingProject(t, application, parts...)
+	return commit
+}
+
+// seededClosingProject is closingProject that answers the project's id too.
+func seededClosingProject(t *testing.T, application *testapplication.Application, parts ...api.RecipePart) (uuid.UUID, string) {
+	t.Helper()
 	for index := range parts {
 		parts[index].Command = []string{"just", parts[index].Name}
 	}
-	_, commit := seededProject(t, application, api.Recipe{
+	return seededProject(t, application, api.Recipe{
 		Name: "check", Parts: parts, Closing: &api.RecipeClosing{Command: []string{"just", "cover"}}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck,
 	})
-	return commit
 }
 
 // keepFile records a file of a part's run as its agent's upload would, its bytes stored for the
