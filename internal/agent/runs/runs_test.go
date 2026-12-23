@@ -544,7 +544,187 @@ func TestTheFenceAbandonsWhatExecutes(t *testing.T) {
 	hello := agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1})
 	require.Equal(t, []protocol.AssignmentFence{{Assignment: run, Fence: 3}}, hello.Abandoned)
 	agent.welcome(2)
-	require.Empty(t, agent.Hello(uuid.New(), "test", protocol.Limits{CPUs: 1, Memory: 1, Processes: 1}).Abandoned, "taken by the welcome")
+	require.Equal(t, hello.Abandoned, agent.Hello(uuid.New(), "test", limits()).Abandoned, "a welcome alone does not say the end is written")
+}
+
+// The welcome alone proves nothing was written: the pair is listed until a settled names it (B85).
+func TestAnAbandonmentIsListedUntilItIsSettled(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 1, nil)
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 3, 1)))
+	agent.wire.await(t, startedOf(run, 3))
+	agent.Fence()
+	listed := []protocol.AssignmentFence{{Assignment: run, Fence: 3}}
+	for generation := range int64(3) {
+		require.Equal(t, listed, agent.Hello(uuid.New(), "test", limits()).Abandoned, "welcome %d", generation)
+		agent.welcome(generation + 2)
+	}
+}
+
+// A settled of the pair's fence, or of every fence, takes it off the list; one of another does not.
+func TestASettledTakesAnAbandonmentOffTheList(t *testing.T) {
+	t.Parallel()
+	for _, testCase := range []struct {
+		fence  int64
+		listed int
+	}{{fence: 3}, {fence: 0}, {fence: 2, listed: 1}} {
+		agent := newMachine(t, 1, nil)
+		run := uuid.New()
+		require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 3, 1)))
+		agent.wire.await(t, startedOf(run, 3))
+		agent.Fence()
+		agent.Hello(uuid.New(), "test", limits())
+		agent.welcome(2)
+
+		require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, testCase.fence)))
+
+		require.Len(t, agent.Hello(uuid.New(), "test", limits()).Abandoned, testCase.listed, "settled fence %d", testCase.fence)
+	}
+}
+
+// The leader gives a higher fence only after it ended the older one.
+func TestAHigherFenceTakesAnAbandonmentOffTheList(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 2, nil)
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.wire.await(t, startedOf(run, 1))
+	agent.Fence()
+	agent.welcome(2)
+
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 2, 1)))
+
+	agent.wire.await(t, startedOf(run, 2))
+	require.Empty(t, agent.Hello(uuid.New(), "test", limits()).Abandoned)
+}
+
+// The relay learns once that the leader wants no more of an abandoned pair's log, however often
+// the pair is listed; one abandoned after a hello keeps its log until the next welcome.
+func TestAnAbandonedPairsLogEndsOnce(t *testing.T) {
+	t.Parallel()
+	learned := make(chan runs.Pair, 8)
+	agent := newMachineWith(t, 1, nil, func(options *runs.Options) { options.Settled = func(pair runs.Pair, _ runs.Ending) { learned <- pair } })
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.wire.await(t, startedOf(run, 1))
+	agent.Hello(uuid.New(), "test", limits())
+	agent.Fence()
+	agent.welcome(2) // of a hello that did not list the pair
+	select {
+	case pair := <-learned:
+		t.Fatalf("the log of %v went before a welcome of a hello that listed it", pair)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	for generation := range int64(3) {
+		require.Len(t, agent.Hello(uuid.New(), "test", limits()).Abandoned, 1)
+		agent.welcome(generation + 3)
+	}
+	require.Equal(t, runs.Pair{Assignment: run, Fence: 1}, <-learned)
+	require.NoError(t, agent.Frame(protocol.TypeSettled, settledFrame(t, run, 1)))
+	select {
+	case pair := <-learned:
+		t.Fatalf("told again: %v", pair)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// A restarted agent has a new session, by which the leader ends what the former one held: the list
+// is not kept.
+func TestARestartedAgentListsNoAbandonment(t *testing.T) {
+	t.Parallel()
+	kept := newStore()
+	former := newMachine(t, 1, kept)
+	run := uuid.New()
+	require.NoError(t, former.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	former.wire.await(t, startedOf(run, 1))
+	former.Fence()
+	former.wire.await(t, releasedOf(run))
+
+	hello, _ := restarted(t, kept)
+
+	require.Empty(t, hello.Abandoned)
+}
+
+// The list is bounded among the pairs a welcome has taken: the oldest go, said on an event.
+func TestTheAbandonedListIsBounded(t *testing.T) {
+	t.Parallel()
+	agent := newAbandoning(t)
+	agent.abandon(6)
+	agent.Hello(uuid.New(), "test", limits())
+	agent.welcome(2)
+	newest := agent.abandon(64)
+	agent.Hello(uuid.New(), "test", limits())
+	agent.welcome(3)
+
+	require.ElementsMatch(t, newest, agent.Hello(uuid.New(), "test", limits()).Abandoned)
+	require.Equal(t, int64(6), agent.dropped.Load())
+}
+
+// What one welcome takes together is still dropped in the order it was given up, not in the order a
+// map is walked: the welcome says who may go, the fence says who is older.
+func TestTheAbandonedListDropsTheOldestOfOneWelcome(t *testing.T) {
+	t.Parallel()
+	agent := newAbandoning(t)
+	agent.Hello(uuid.New(), "test", limits())
+	agent.abandon(6) // after the hello: the welcome that follows does not take them
+	agent.welcome(2)
+	newest := agent.abandon(64)
+	agent.Hello(uuid.New(), "test", limits())
+	agent.welcome(3)
+
+	require.ElementsMatch(t, newest, agent.Hello(uuid.New(), "test", limits()).Abandoned)
+	require.Equal(t, int64(6), agent.dropped.Load())
+}
+
+// A pair no welcome has seen is never dropped, whatever the bound: nobody would end its run.
+func TestAnUnseenAbandonmentIsNeverDropped(t *testing.T) {
+	t.Parallel()
+	agent := newAbandoning(t)
+	oldest := agent.abandon(6)
+	agent.welcome(2) // of no hello: it restores the leader's authority alone
+	newest := agent.abandon(64)
+
+	require.ElementsMatch(t, append(oldest, newest...), agent.Hello(uuid.New(), "test", limits()).Abandoned)
+	require.Zero(t, agent.dropped.Load())
+}
+
+// abandoning is a machine of 70 slots that counts the abandonments it dropped.
+type abandoning struct {
+	*machine
+	t       *testing.T
+	seq     int64
+	dropped atomic.Int64
+}
+
+func newAbandoning(t *testing.T) *abandoning {
+	t.Helper()
+	built := &abandoning{t: t}
+	built.machine = newMachineWith(t, 70, nil, func(options *runs.Options) {
+		options.Emitter = wideevent.EmitterFunc(func(event *wideevent.Event) {
+			for _, field := range event.Fields() {
+				if count, is := field.Value.(int); is && field.Key == "runs.dropped" {
+					built.dropped.Add(int64(count))
+				}
+			}
+		})
+	})
+	return built
+}
+
+// abandon assigns count runs, fences and answers their pairs.
+func (a *abandoning) abandon(count int) []protocol.AssignmentFence {
+	a.t.Helper()
+	var pairs []protocol.AssignmentFence
+	for range count {
+		run := uuid.New()
+		a.seq++
+		require.NoError(a.t, a.Frame(protocol.TypeAssign, assignFrame(a.t, run, 1, a.seq)))
+		pairs = append(pairs, protocol.AssignmentFence{Assignment: run, Fence: 1})
+	}
+	a.Fence()
+	return pairs
 }
 
 // After a restart the kept outcomes are held in the hello and reported again, the kept releases
