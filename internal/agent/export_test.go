@@ -54,7 +54,7 @@ func JobOf(e Executions, assign protocol.Assign) (JobView, *protocol.Outcome) {
 var UnitResults = unitResults
 
 // BuildResultsOf are a build's results from its execution's result, as executions take them.
-func BuildResultsOf(ctx context.Context, e Executions, build uuid.UUID, result execute.Result) (json.RawMessage, *protocol.Outcome) {
+func BuildResultsOf(ctx context.Context, e Executions, build uuid.UUID, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
 	return e.(*executions).buildResults(ctx, build, result)
 }
 
@@ -80,6 +80,6 @@ func PartFiles(ctx context.Context, e Executions, assign protocol.Assign, result
 		}
 		view.Command = append(view.Command, input.Name+"="+string(content))
 	}
-	_, outcome := made.results(ctx, result)
+	_, outcome := made.results(ctx, &result)
 	return view, outcome
 }

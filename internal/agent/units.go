@@ -47,7 +47,7 @@ type job struct {
 	output   func(data []byte) []byte
 	// results takes the job's results after its execution, an outcome that replaces the execution's
 	// when the agent could not take them; done ends what the job needs on the host.
-	results func(ctx context.Context, result execute.Result) (json.RawMessage, *protocol.Outcome)
+	results func(ctx context.Context, result *execute.Result) (json.RawMessage, *protocol.Outcome)
 	done    func()
 }
 
@@ -102,7 +102,7 @@ func (e *executions) jobOf(ctx context.Context, assign protocol.Assign) (job, *p
 	}
 	return e.withPartFiles(ctx, assign, job{
 		command: assign.Command, environment: jobEnvironment(assign), timeout: time.Duration(assign.Timeout) * time.Second,
-		results: func(context.Context, execute.Result) (json.RawMessage, *protocol.Outcome) { return nil, nil }, done: func() {},
+		results: func(context.Context, *execute.Result) (json.RawMessage, *protocol.Outcome) { return nil, nil }, done: func() {},
 	})
 }
 
@@ -133,7 +133,7 @@ func (e *executions) buildJob(assign protocol.Assign) (job, *protocol.Outcome) {
 	return job{
 		command: []string{"/opt/builder/builder", "units", "build"}, environment: model.UnitJobVariables(assign.Run, assign.Assignment, build.Environment),
 		timeout: time.Duration(assign.Timeout) * time.Second, inputs: []execute.Input{{Name: units.PlanName, Path: plan}},
-		results: func(ctx context.Context, result execute.Result) (json.RawMessage, *protocol.Outcome) {
+		results: func(ctx context.Context, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
 			return e.buildResults(ctx, assign.Assignment, result)
 		},
 		done: func() { _ = e.executor.RemovePlan(assign.Assignment) }, // what is left is the next start's (RemoveOrphanLogs)
@@ -145,11 +145,18 @@ func (e *executions) buildJob(assign protocol.Assign) (job, *protocol.Outcome) {
 // bytes are the build's errored "the build's outputs exceed <n> GiB"; others the job made unreadable
 // or past their bounds leave it without a report, so its candidates did not report; the agent's own
 // faults are errored.
-func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result execute.Result) (json.RawMessage, *protocol.Outcome) {
+func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
+	if result.Outputs != "" { // also a build that did not run to its end: then its times matter most
+		steps := execute.ReadBuildSteps(result.Outputs)
+		result.Stages.List, result.Stages.Compile = steps.List, steps.Compile
+	}
 	if result.Outcome.ExitCode == nil || result.Outputs == "" {
 		return nil, nil // it never ran to its end: no results, the outcome says why
 	}
+	began := time.Now()
 	kept, err := e.executor.KeepBuild(ctx, build, result.Outputs, e.buildOutputsBytes)
+	took := time.Since(began)
+	result.Stages.Keep = &took
 	switch {
 	case errors.Is(err, execute.ErrOutputsTooLarge):
 		return nil, &protocol.Outcome{
@@ -161,7 +168,11 @@ func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result e
 	case err != nil:
 		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's outputs could not be kept"}
 	}
-	if fault, err := e.giveBinaries(ctx, build, kept.Binaries); err != nil {
+	began = time.Now()
+	fault, err := e.giveBinaries(ctx, build, kept.Binaries)
+	uploaded := time.Since(began)
+	result.Stages.Upload = &uploaded
+	if err != nil {
 		wideevent.FromContext(ctx).Err("binaries.give_error", err)
 		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's test binaries could not be stored: " + fault}
 	}
@@ -257,9 +268,9 @@ func (e *executions) unitJob(ctx context.Context, assign protocol.Assign) (job, 
 			panicked.read(log)
 			return log
 		},
-		results: func(ctx context.Context, result execute.Result) (json.RawMessage, *protocol.Outcome) {
+		results: func(ctx context.Context, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
 			_ = writing.Close()
-			return unitResults(ctx, result, <-streamed)
+			return unitResults(ctx, *result, <-streamed)
 		},
 		done: func() {
 			_ = writing.Close()

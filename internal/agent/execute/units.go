@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -82,7 +85,7 @@ func (e *Executor) KeepBuild(ctx context.Context, build uuid.UUID, outputs strin
 	if err := os.RemoveAll(into); err != nil { // an earlier attempt's, whatever is left of it
 		return units.BuildResults{}, err
 	}
-	copied, err := CopyOutputs(ctx, outputs, into, OutputBounds{Bytes: bytes, Entries: buildOutputEntries})
+	copied, err := CopyOutputs(ctx, outputs, into, OutputBounds{Bytes: bytes, Entries: buildOutputEntries, Aside: units.StepsName})
 	if err != nil {
 		return units.BuildResults{}, err
 	}
@@ -91,8 +94,7 @@ func (e *Executor) KeepBuild(ctx context.Context, build uuid.UUID, outputs strin
 	for _, output := range copied {
 		name := output.Name()
 		path := filepath.Join(into, filepath.FromSlash(name))
-		switch index, kind := outputIndex(name); {
-		case kind == ".test":
+		if index, kind := outputIndex(name); kind == ".test" {
 			// executable by the sandbox's user 1000 whatever user the agent runs as: a unit's job runs
 			// it from the read-only inputs, and it holds no secret
 			if err := os.Chmod(path, 0o555); err != nil { //nolint:gosec // G302: see above
@@ -100,25 +102,71 @@ func (e *Executor) KeepBuild(ctx context.Context, build uuid.UUID, outputs strin
 			}
 			results.Binaries = append(results.Binaries, units.BuiltBinary{Index: index, SHA256: hex.EncodeToString(output.SHA256[:]), Bytes: output.Size})
 			continue
-		case name == units.ReportName:
-			report, err := os.ReadFile(path) //nolint:gosec // G304: the agent's own copy
-			if err != nil {
-				return units.BuildResults{}, err
-			}
-			if json.Valid(report) {
-				results.Report = report
-			}
-		case kind == ".log" && output.Size > 0:
-			log, err := os.ReadFile(path) //nolint:gosec // G304: the agent's own copy
-			if err != nil {
-				return units.BuildResults{}, err
-			}
-			logs[index] = log
+		}
+		if err := readBuildOutput(path, output, &results, logs); err != nil {
+			return units.BuildResults{}, err
 		}
 	}
 	results.Logs = compileLogs(logs)
 	slices.SortFunc(results.Binaries, func(a, b units.BuiltBinary) int { return a.Index - b.Index })
 	return results, keepOnlyBinaries(into)
+}
+
+// A build's step times are bounded by these: their file's bytes, and each time by the longest a
+// run can take.
+const (
+	maximumStepsBytes = 4 << 10
+	maximumStepTime   = 24 * time.Hour
+)
+
+// ReadBuildSteps reads the step times a build left in its outputs, none where there is no such
+// regular file within its bound or any of it is not a time: a figure that cannot be read is absent.
+func ReadBuildSteps(outputs string) units.BuildSteps {
+	var steps units.BuildSteps
+	root, err := os.OpenRoot(outputs)
+	if err != nil {
+		return steps
+	}
+	defer func() { _ = root.Close() }()
+	// the job's own directory: a link or a pipe under the name is never opened
+	if listed, err := root.Lstat(units.StepsName); err != nil || !listed.Mode().IsRegular() || listed.Size() > maximumStepsBytes {
+		return steps
+	}
+	file, err := root.OpenFile(units.StepsName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return steps
+	}
+	defer func() { _ = file.Close() }()
+	content, err := io.ReadAll(io.LimitReader(file, maximumStepsBytes))
+	if err != nil || json.Unmarshal(content, &steps) != nil {
+		return units.BuildSteps{}
+	}
+	for _, took := range []*time.Duration{steps.List, steps.Compile} {
+		if took != nil && (*took < 0 || *took > maximumStepTime) {
+			return units.BuildSteps{}
+		}
+	}
+	return steps
+}
+
+// readBuildOutput takes what a build's output at path, no test binary, says into results and logs:
+// its report or a candidate's compile log. Any other file says nothing.
+func readBuildOutput(path string, output Output, results *units.BuildResults, logs map[int][]byte) error {
+	index, kind := outputIndex(output.Name())
+	report := output.Name() == units.ReportName
+	if !report && (kind != ".log" || output.Size == 0) {
+		return nil
+	}
+	content, err := os.ReadFile(path) //nolint:gosec // G304: the agent's own copy
+	switch {
+	case err != nil:
+		return err
+	case !report:
+		logs[index] = content
+	case json.Valid(content):
+		results.Report = content
+	}
+	return nil
 }
 
 // outputIndex answers a build output's index and kind (".test", ".log") for a top-level file named
