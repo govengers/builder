@@ -83,3 +83,57 @@ func TestARefusedLookupIsNoMissingImage(t *testing.T) {
 	require.ErrorContains(t, err, "no way to log in")
 	require.NotContains(t, err.Error(), "example\"")
 }
+
+// A lookup pinned to one digest takes no other; a reference to docker.io names its registry.
+func TestAPinnedDigestAndDockerHubsName(t *testing.T) {
+	t.Parallel()
+	server, host := registry(t, "")
+	runtime := lookup(t, server, map[string]Login{host: {Username: "puller", Password: "example"}})
+	_, err := runtime.Digest(t.Context(), host+"/team/sandbox:1@sha256:"+strings.Repeat("9", 64))
+	require.Error(t, err, "the registry has no such manifest")
+
+	named, err := registryReference("docker.io/alpine:3.22")
+	require.NoError(t, err)
+	require.Equal(t, "docker.io/library/alpine", named.Name())
+	for _, short := range []string{"alpine:3.22", "library/alpine"} {
+		_, err := registryReference(short)
+		require.Error(t, err, short)
+	}
+
+	other := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Docker-Content-Digest", digestOf("other"))
+	}))
+	t.Cleanup(other.Close)
+	_, err = lookup(t, other, nil).Digest(t.Context(), strings.TrimPrefix(other.URL, "https://")+"/team/sandbox@"+digestOf("wanted"))
+	require.ErrorContains(t, err, "answers the digest "+digestOf("other"))
+}
+
+// A redirect to plain HTTP is not followed, and another host gets no login.
+func TestALoginNeverLeavesItsHost(t *testing.T) {
+	t.Parallel()
+	got := make(chan string, 4)
+	elsewhere := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		got <- request.Header.Get("Authorization")
+		writer.Header().Set("Docker-Content-Digest", digest)
+	}))
+	t.Cleanup(elsewhere.Close)
+	target := elsewhere.URL
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") == "" {
+			writer.Header().Set("Www-Authenticate", `Basic realm="registry"`)
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		http.Redirect(writer, request, target, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(server.Close)
+	host := strings.TrimPrefix(server.URL, "https://")
+	runtime := lookup(t, server, map[string]Login{host: {Username: "puller", Password: "example"}})
+	_, err := runtime.Digest(t.Context(), host+"/team/sandbox:1")
+	require.NoError(t, err)
+	require.Empty(t, <-got, "the other host got no login")
+
+	target = "http://" + host + "/plain"
+	_, err = runtime.Digest(t.Context(), host+"/team/sandbox:1")
+	require.ErrorContains(t, err, "plain HTTP")
+}

@@ -155,8 +155,9 @@ test-outage *flags:
 test-docker *flags:
     {{postgrestest}} go test -tags docker -race -count=1 {{flags}} ./test/docker/...
 
-# The pod runtime on a real kubelet (build tag kubernetes, design B151): needs the cluster of hack/kind-cluster.yaml as
-# the current context and /tmp/builder-kind, which it mounts; CI's Kubernetes workflow runs it
+# The pod runtime on a real kubelet (build tag kubernetes, design B151): needs the cluster of hack/kind-cluster.yaml,
+# its kubeconfig named by BUILDER_KIND_KUBECONFIG (skipped without) and /tmp/builder-kind, which the node mounts; CI's
+# Kubernetes workflow runs it
 test-kubernetes *flags:
     go test -tags kubernetes -count=1 -timeout 20m {{flags}} ./test/kubernetes/...
 

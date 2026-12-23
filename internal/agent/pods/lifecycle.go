@@ -1,9 +1,11 @@
 package pods
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +34,9 @@ func (p *Pods) CreateContainer(ctx context.Context, spec containers.ContainerSpe
 		return "", fmt.Errorf("container create: %w", err)
 	}
 	err = p.call(ctx, callCreate, callTimeout, func(calling context.Context) error {
+		if err := p.checkImageVolumes(calling, spec); err != nil {
+			return err
+		}
 		_, err := p.pods.Create(calling, pod, metav1.CreateOptions{})
 		return err
 	})
@@ -54,7 +59,7 @@ func (p *Pods) StartContainer(ctx context.Context, id string) error {
 			if pod == nil {
 				return false, containers.ErrNotFound
 			}
-			if err := notExecuted(pod); err != nil {
+			if err := neverRan(pod); err != nil {
 				return false, err
 			}
 			if state := stateOf(pod); state.Running || !state.FinishedAt.IsZero() {
@@ -71,8 +76,8 @@ func (p *Pods) StartContainer(ctx context.Context, id string) error {
 }
 
 // KillContainer uses the deadline rather than a deletion, because B88 reads the pod's status
-// after the kill. A pod without a start time is not on any kubelet, which alone enforces
-// deadlines; nothing ran in it, so it is deleted.
+// after the kill. A pod bound to no node is the exception: nothing of it ran and no kubelet would
+// ever act on a deadline, so it is deleted, and the kill returns once it is gone.
 func (p *Pods) KillContainer(ctx context.Context, id string) error {
 	return p.call(ctx, callKill, killBound, func(killing context.Context) error {
 		pod, err := p.get(killing, id)
@@ -82,11 +87,14 @@ func (p *Pods) KillContainer(ctx context.Context, id string) error {
 		switch {
 		case !stateOf(pod).FinishedAt.IsZero():
 			return nil
-		case pod.Status.StartTime == nil: // no kubelet has it: no deadline would ever pass
-			return p.delete(killing, id)
-		}
-		if err := p.patch(killing, id, endDeadline); err != nil {
-			return ignoreNotFound(err)
+		case pod.Spec.NodeName == "":
+			if err := p.delete(killing, id); err != nil {
+				return err
+			}
+		default:
+			if err := p.patch(killing, id, endDeadline); err != nil {
+				return ignoreNotFound(err)
+			}
 		}
 		return p.await(killing, id, func(pod *corev1.Pod) (bool, error) {
 			return pod == nil || !stateOf(pod).FinishedAt.IsZero(), nil
@@ -154,38 +162,55 @@ func ignoreNotFound(err error) error {
 const rewatch = 200 * time.Millisecond
 
 // await calls done with each new state of the pod, nil for no pod, until done returns true or an
-// error. The watch starts at the version the list returned, which closes the gap between both.
+// error. A list or watch that fails is tried again until ctx ends, since the API server restarts
+// and throttles; only a refusal of the agent's rights ends the wait at once.
 func (p *Pods) await(ctx context.Context, name string, done func(pod *corev1.Pod) (bool, error)) error {
 	byName := fields.OneTermEqualSelector("metadata.name", name).String()
+	var failed error // the latest failed list or watch, told when ctx ends
 	for {
-		listed, err := p.pods.List(ctx, metav1.ListOptions{FieldSelector: byName})
-		if err != nil {
+		finished, err, transient := p.awaitOnce(ctx, name, byName, done)
+		switch {
+		case transient == nil && (finished || err != nil):
 			return err
-		}
-		var pod *corev1.Pod
-		for index := range listed.Items {
-			if listed.Items[index].Name == name {
-				pod = &listed.Items[index]
-			}
-		}
-		if finished, err := done(pod); finished || err != nil {
-			return err
-		}
-		watching, err := p.pods.Watch(ctx, metav1.ListOptions{FieldSelector: byName, ResourceVersion: listed.ResourceVersion})
-		if err != nil {
-			return err
-		}
-		finished, err := follow(ctx, watching, name, done)
-		watching.Stop()
-		if finished || err != nil {
-			return err
+		case apierrors.IsForbidden(transient) || apierrors.IsUnauthorized(transient):
+			return transient
+		case transient != nil:
+			failed = transient
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return errors.Join(ctx.Err(), failed)
 		case <-time.After(rewatch):
 		}
 	}
+}
+
+// awaitOnce lists the pod and watches from the list's version, which closes the gap between both,
+// until done is finished or the watch ends. transient is the API server's failure, err done's.
+func (p *Pods) awaitOnce(ctx context.Context, name, byName string, done func(pod *corev1.Pod) (bool, error)) (finished bool, err, transient error) {
+	listed, err := p.pods.List(ctx, metav1.ListOptions{FieldSelector: byName})
+	if err != nil {
+		return false, nil, err
+	}
+	var pod *corev1.Pod
+	for index := range listed.Items {
+		if listed.Items[index].Name == name {
+			pod = &listed.Items[index]
+		}
+	}
+	if finished, err := done(pod); finished || err != nil {
+		return finished, err, nil
+	}
+	watching, err := p.pods.Watch(ctx, metav1.ListOptions{FieldSelector: byName, ResourceVersion: listed.ResourceVersion})
+	if err != nil {
+		return false, nil, err
+	}
+	defer watching.Stop()
+	finished, err = follow(ctx, watching, name, done)
+	if ctx.Err() != nil {
+		return false, nil, nil
+	}
+	return finished, err, nil
 }
 
 // follow drains one watch into done.
@@ -256,16 +281,30 @@ func heldBy(pod *corev1.Pod) string {
 	return "phase " + string(pod.Status.Phase)
 }
 
-// errNotExecuted is a first process the node could not execute.
+// errNotExecuted is a start after which no process of the sandbox is known to have run.
 var errNotExecuted = errors.New("the container's first process could not be executed")
 
-// notExecuted recognizes such a pod. The kubelet counts it as a container that ended, with a
-// status of its own making; Docker refuses the start, and so does this runtime.
-func notExecuted(pod *corev1.Pod) error {
+// unstartedReasons are how a container's end reads when its process never ran, or nobody can say
+// that it did; the exit code beside them is the kubelet's own.
+var unstartedReasons = []string{"StartError", "ContainerCannotRun", "ContainerStatusUnknown"}
+
+// neverRan recognizes a pod that is over without its process having run: the node could not
+// execute it, or turned the pod away, evicted it or let its deadline pass before the container
+// had any state. Docker refuses such a start, and so does this runtime, in the cluster's words.
+func neverRan(pod *corev1.Pod) error {
 	for _, status := range pod.Status.ContainerStatuses {
-		if ended := status.State.Terminated; ended != nil && ended.Reason == "StartError" {
-			return fmt.Errorf("%s: %w", ended.Message, errNotExecuted)
+		if status.State.Running != nil {
+			return nil
 		}
+		if ended := status.State.Terminated; ended != nil {
+			if !slices.Contains(unstartedReasons, ended.Reason) {
+				return nil
+			}
+			return fmt.Errorf("%s: %s: %w", ended.Reason, ended.Message, errNotExecuted)
+		}
+	}
+	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+		return fmt.Errorf("%s: %s: %w", cmp.Or(pod.Status.Reason, string(pod.Status.Phase)), pod.Status.Message, errNotExecuted)
 	}
 	return nil
 }

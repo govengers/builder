@@ -47,7 +47,8 @@ jobs:
       - name: Cluster
         run: |
           mkdir -p /tmp/builder-kind
-          kind create cluster --config hack/kind-cluster.yaml --wait 3m
+          kind create cluster --config hack/kind-cluster.yaml --wait 3m --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
+          echo "BUILDER_KIND_KUBECONFIG=$RUNNER_TEMP/kind.kubeconfig" >> "$GITHUB_ENV"
           # A pod in a user namespace of its own mounts its /sys and /proc only if the node holds a mount of each
           # that nothing covers; a kind node, itself a container, holds none until they are made.
           docker exec kind-control-plane sh -ec 'mkdir -p /mnt/sys /mnt/proc && mount -t sysfs sysfs /mnt/sys && mount -t proc proc /mnt/proc'
@@ -56,6 +57,7 @@ jobs:
       - name: What the cluster saw
         if: failure()
         run: |
+          export KUBECONFIG="$BUILDER_KIND_KUBECONFIG"
           kubectl --namespace builder-suite get pods -o yaml
           kubectl --namespace builder-suite get events
 

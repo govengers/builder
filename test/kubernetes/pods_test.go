@@ -1,13 +1,21 @@
 //go:build kubernetes
 
 // Package kubernetes_test runs the pod runtime (design B151) against a real API server and kubelet,
-// those of the kind cluster hack/kind-cluster.yaml describes, on the current kubeconfig context.
+// those of the kind cluster hack/kind-cluster.yaml describes. It writes to the cluster, so it takes
+// none by default: BUILDER_KIND_KUBECONFIG names the kubeconfig of a kind cluster on this machine.
 package kubernetes_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
 
 	"github.com/govengers/builder/internal/agent/containers"
@@ -80,11 +89,31 @@ func prepare(t *testing.T, client *kubernetes.Clientset) {
 	exists(err)
 }
 
-func newSuite(t *testing.T) *suite {
+// kindCluster reads the configuration of the cluster the suite may write to, and of no other: the
+// file BUILDER_KIND_KUBECONFIG names, its current context one of kind's, its server on the
+// loopback. Nothing of the machine's own kubeconfig is read. Without the variable the test is
+// skipped.
+func kindCluster(t *testing.T) *rest.Config {
 	t.Helper()
-	config, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
-		clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{}).ClientConfig()
+	file := os.Getenv("BUILDER_KIND_KUBECONFIG")
+	if file == "" {
+		t.Skip("BUILDER_KIND_KUBECONFIG names no kind cluster's kubeconfig")
+	}
+	loaded, err := clientcmd.LoadFromFile(file)
 	require.NoError(t, err)
+	require.Truef(t, strings.HasPrefix(loaded.CurrentContext, "kind-"), "the context %q is not kind's", loaded.CurrentContext)
+	config, err := clientcmd.NewDefaultClientConfig(*loaded, &clientcmd.ConfigOverrides{}).ClientConfig()
+	require.NoError(t, err)
+	server, err := url.Parse(config.Host)
+	require.NoError(t, err)
+	address := net.ParseIP(server.Hostname())
+	require.Truef(t, address != nil && address.IsLoopback(), "the API server %s is not on the loopback", config.Host)
+	return config
+}
+
+func newSuite(t *testing.T, shape ...func(*pods.Options)) *suite {
+	t.Helper()
+	config := kindCluster(t)
 	config.QPS, config.Burst = 50, 100
 	client, err := kubernetes.NewForConfig(config)
 	require.NoError(t, err)
@@ -102,10 +131,14 @@ func newSuite(t *testing.T) *suite {
 	require.NoError(t, os.MkdirAll(filepath.Join(created.directory, "input"), 0o755))  //nolint:gosec // G301: the sandbox's user reads it
 	t.Cleanup(func() { _ = os.RemoveAll(created.directory) })
 
-	created.runtime, err = pods.New(&pods.Options{
+	options := &pods.Options{
 		Client: client, Namespace: namespace, Node: nodes.Items[0].Name, Instance: created.instance,
 		Volumes: []pods.AgentVolume{{MountedAt: shared, Claim: claim}}, Registerer: prometheus.NewRegistry(), MetricsNamespace: "builder",
-	})
+	}
+	for _, change := range shape {
+		change(options)
+	}
+	created.runtime, err = pods.New(options)
 	require.NoError(t, err)
 	require.NoError(t, created.runtime.Ping(t.Context()))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -211,12 +244,36 @@ func TestAKillForMemoryIsTold(t *testing.T) {
 	require.True(t, state.OOMKilled)
 }
 
-// An image the registry does not have ends a start at once, in the kubelet's own words, and a
-// removal of its pod, which never ran, succeeds.
+// imagined answers the lookups of one digest that no registry has, and passes on all others: the
+// runtime takes the image for real, so it is the node that does not find it.
+type imagined struct{ manifest, configuration string }
+
+func (i imagined) RoundTrip(request *http.Request) (*http.Response, error) {
+	content := ""
+	switch path.Base(request.URL.Path) {
+	case digestOf(i.manifest):
+		content = i.manifest
+	case digestOf(i.configuration):
+		content = i.configuration
+	default:
+		return http.DefaultTransport.RoundTrip(request)
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(content)), Request: request}, nil
+}
+
+func digestOf(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+// An image the node cannot find ends a start at once, in the kubelet's own words, and a removal of
+// its pod, which never ran, succeeds.
 func TestAnImageTheNodeCannotFindEndsTheStart(t *testing.T) {
-	fixture := newSuite(t)
+	configuration := `{"config":{}}`
+	images := imagined{manifest: `{"config":{"digest":"` + digestOf(configuration) + `"}}`, configuration: configuration}
+	fixture := newSuite(t, func(options *pods.Options) { options.HTTP = &http.Client{Transport: images} })
 	spec := fixture.sandbox("true")
-	spec.Image = "sha256:" + strings.Repeat("0", 64)
+	spec.Image = digestOf(images.manifest)
 	began := time.Now()
 	_, err := fixture.start(t, spec)
 	require.Truef(t, errors.Is(err, model.ErrImageMissing), "the start answered %v after %s", err, time.Since(began))

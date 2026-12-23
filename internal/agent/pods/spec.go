@@ -1,6 +1,7 @@
 package pods
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/model"
@@ -22,6 +24,8 @@ const (
 	sandboxContainer = "sandbox"
 	// networkLabel names the sandbox's network, "none" for none: what a NetworkPolicy selects by.
 	networkLabel = "builder.network"
+	// labelsAnnotation holds the sandbox's labels as JSON.
+	labelsAnnotation = "builder.govengers.github.io/labels"
 	// startGate holds a created pod back until its start.
 	startGate = "builder.govengers.github.io/start"
 )
@@ -53,12 +57,12 @@ func (p *Pods) pod(spec containers.ContainerSpec) (*corev1.Pod, error) {
 	if err != nil {
 		return nil, err
 	}
-	labels := map[string]string{networkLabel: spec.Network}
-	for name, value := range spec.Labels {
-		labels[name] = value
+	metadata, err := metadataOf(spec)
+	if err != nil {
+		return nil, err
 	}
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: spec.Name, Labels: labels},
+		ObjectMeta: metadata,
 		Spec:       p.podSpec(user, group),
 	}
 	pod.Spec.Volumes = volumes
@@ -67,6 +71,39 @@ func (p *Pods) pod(spec containers.ContainerSpec) (*corev1.Pod, error) {
 		pod.OwnerReferences = []metav1.OwnerReference{*p.options.Owner}
 	}
 	return pod, nil
+}
+
+// metadataOf carries the sandbox's labels whole in an annotation, which takes any text, and those
+// Kubernetes admits as labels too: what the cluster's selectors can see.
+func metadataOf(spec containers.ContainerSpec) (metav1.ObjectMeta, error) {
+	whole, err := json.Marshal(spec.Labels)
+	if err != nil {
+		return metav1.ObjectMeta{}, fmt.Errorf("write the sandbox's labels: %w", err)
+	}
+	selectable := map[string]string{}
+	for name, value := range spec.Labels {
+		if admitted(name, value) {
+			selectable[name] = value
+		}
+	}
+	if admitted(networkLabel, spec.Network) {
+		selectable[networkLabel] = spec.Network
+	}
+	return metav1.ObjectMeta{Name: spec.Name, Labels: selectable, Annotations: map[string]string{labelsAnnotation: string(whole)}}, nil
+}
+
+// admitted says whether Kubernetes takes name and value as a label.
+func admitted(name, value string) bool {
+	return len(validation.IsQualifiedName(name)) == 0 && len(validation.IsValidLabelValue(value)) == 0
+}
+
+// labelsOf are the labels the sandbox was created with.
+func labelsOf(pod *corev1.Pod) map[string]string {
+	whole := map[string]string{}
+	if err := json.Unmarshal([]byte(pod.Annotations[labelsAnnotation]), &whole); err != nil || len(whole) == 0 {
+		return pod.Labels // a pod somebody changed: what it still says
+	}
+	return whole
 }
 
 // podSpec holds the settings all sandboxes share. The scheduling gate keeps the pod from running
@@ -157,11 +194,16 @@ func userOf(value string) (user, group int64, err error) {
 }
 
 // registryReference insists on the registry's name in the reference: completing a short name with
-// the public default registry could fetch a stranger's image of that name.
+// the public default registry could fetch a stranger's image of that name. A reference that names
+// that registry, docker.io, is completed as everywhere (library/ for a single name).
 func registryReference(value string) (reference.Named, error) {
-	named, err := reference.ParseNamed(value)
+	domain, _, found := strings.Cut(value, "/")
+	if !found || (!strings.ContainsAny(domain, ".:") && domain != "localhost") {
+		return nil, fmt.Errorf("the image %q does not name its registry (as registry.example.com/name:tag)", value)
+	}
+	named, err := reference.ParseNormalizedNamed(value)
 	if err != nil {
-		return nil, fmt.Errorf("the image %q does not name its registry (as registry.example.com/name:tag): %w", value, err)
+		return nil, fmt.Errorf("the image %q is no reference: %w", value, err)
 	}
 	return named, nil
 }
@@ -197,13 +239,18 @@ func (p *Pods) mounts(spec containers.ContainerSpec) ([]corev1.Volume, []corev1.
 // errNotOnAVolume rejects a mount no other pod could see.
 var errNotOnAVolume = errors.New("is on none of the agent's volumes")
 
-// onVolume finds the claim behind source and source's path below the volume's root.
+// onVolume finds the claim behind source and source's path below the volume's root; of volumes
+// mounted inside one another the innermost holds the file.
 func (p *Pods) onVolume(source string) (claim, path string, err error) {
+	longest := -1
 	for _, held := range p.options.Volumes {
 		relative, relErr := filepath.Rel(held.MountedAt, source)
-		if relErr == nil && relative != "." && filepath.IsLocal(relative) {
-			return held.Claim, filepath.ToSlash(relative), nil
+		if relErr == nil && relative != "." && filepath.IsLocal(relative) && len(filepath.Clean(held.MountedAt)) > longest {
+			longest, claim, path = len(filepath.Clean(held.MountedAt)), held.Claim, filepath.ToSlash(relative)
 		}
 	}
-	return "", "", fmt.Errorf("the mount's source %s %w", source, errNotOnAVolume)
+	if longest < 0 {
+		return "", "", fmt.Errorf("the mount's source %s %w", source, errNotOnAVolume)
+	}
+	return claim, path, nil
 }

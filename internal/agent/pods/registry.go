@@ -31,7 +31,7 @@ const (
 )
 
 // bodyLimit bounds what is read of a registry's answer (RES-005).
-const bodyLimit = 1 << 20
+const bodyLimit = 4 << 20
 
 // Digest asks the registry, not the node, for the manifest's digest, anew at every call (B91); the
 // pod is created from that digest. A reference without a registry counts as a missing image.
@@ -56,54 +56,68 @@ func (p *Pods) digest(ctx context.Context, value string) (string, error) {
 	if err != nil {
 		return "", errors.Join(err, model.ErrImageMissing)
 	}
-	wanted := "latest"
+	wanted, pin := "latest", ""
 	if pinned, ok := named.(reference.Digested); ok {
-		wanted = pinned.Digest().String()
+		wanted, pin = pinned.Digest().String(), pinned.Digest().String()
 	} else if tagged, ok := named.(reference.Tagged); ok {
 		wanted = tagged.Tag()
 	}
+	response, err := p.ask(ctx, http.MethodHead, named, "manifests/"+wanted)
+	if err != nil {
+		return "", err
+	}
+	digest := response.header.Get("Docker-Content-Digest")
+	switch {
+	case !imageID.MatchString(digest):
+		return "", fmt.Errorf("the registry %s names no sha256 digest", reference.Domain(named))
+	case pin != "" && digest != pin:
+		return "", fmt.Errorf("the registry %s answers the digest %s for %s", reference.Domain(named), digest, pin)
+	}
+	return digest, nil
+}
+
+// answer is what a registry answers.
+type answer struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+// ask sends one request about named's repository, logging in when the registry asks for it, and
+// answers a 200; model.ErrImageMissing for a 404.
+func (p *Pods) ask(ctx context.Context, method string, named reference.Named, what string) (answer, error) {
 	domain := reference.Domain(named)
 	host := domain
 	if domain == defaultDomain {
 		host = defaultHost
 	}
-	manifest := "https://" + host + "/v2/" + reference.Path(named) + "/manifests/" + wanted
-	response, err := p.head(ctx, manifest, "")
+	address := "https://" + host + "/v2/" + reference.Path(named) + "/" + what
+	response, err := p.send(ctx, method, address, "")
 	if err != nil {
-		return "", err
+		return answer{}, err
 	}
 	if response.status == http.StatusUnauthorized {
 		authorization, err := p.authorize(ctx, domain, response.header.Get("Www-Authenticate"))
 		if err != nil {
-			return "", err
+			return answer{}, err
 		}
-		if response, err = p.head(ctx, manifest, authorization); err != nil {
-			return "", err
+		if response, err = p.send(ctx, method, address, authorization); err != nil {
+			return answer{}, err
 		}
 	}
 	switch response.status {
 	case http.StatusOK:
+		return response, nil
 	case http.StatusNotFound:
-		return "", model.ErrImageMissing
+		return answer{}, model.ErrImageMissing
 	default:
-		return "", fmt.Errorf("the registry %s answers %d", domain, response.status)
+		return answer{}, fmt.Errorf("the registry %s answers %d", domain, response.status)
 	}
-	digest := response.header.Get("Docker-Content-Digest")
-	if !imageID.MatchString(digest) {
-		return "", fmt.Errorf("the registry %s names no sha256 digest", domain)
-	}
-	return digest, nil
 }
 
-// answer is what a registry answers a manifest's HEAD.
-type answer struct {
-	status int
-	header http.Header
-}
-
-// head asks a manifest's headers.
-func (p *Pods) head(ctx context.Context, address, authorization string) (answer, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodHead, address, http.NoBody)
+// send sends one request and reads its answer's body, within bodyLimit.
+func (p *Pods) send(ctx context.Context, method, address, authorization string) (answer, error) {
+	request, err := http.NewRequestWithContext(ctx, method, address, http.NoBody)
 	if err != nil {
 		return answer{}, err
 	}
@@ -115,7 +129,36 @@ func (p *Pods) head(ctx context.Context, address, authorization string) (answer,
 	if err != nil {
 		return answer{}, err
 	}
-	return answer{status: response.StatusCode, header: response.Header}, response.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(response.Body, bodyLimit))
+	if err := errors.Join(err, response.Body.Close()); err != nil {
+		return answer{}, err
+	}
+	return answer{status: response.StatusCode, header: response.Header, body: body}, nil
+}
+
+// maximumRedirects is how many redirects a lookup follows, as Go's own client does.
+const maximumRedirects = 10
+
+// keptSafe is client, nil for one bounded like every other call, that follows no redirect to
+// plain HTTP and takes no login to another host than the one asked: registries redirect their
+// blobs to stores of others, which get the request without it.
+func keptSafe(client *http.Client) *http.Client {
+	safe := http.Client{Timeout: callTimeout}
+	if client != nil {
+		safe = *client
+	}
+	safe.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		switch {
+		case len(via) >= maximumRedirects:
+			return errors.New("too many redirects")
+		case next.URL.Scheme != "https":
+			return errors.New("a redirect to plain HTTP is not followed")
+		case next.URL.Host != via[0].URL.Host:
+			next.Header.Del("Authorization")
+		}
+		return nil
+	}
+	return &safe
 }
 
 // challengeValue is one name="value" of a Www-Authenticate header.

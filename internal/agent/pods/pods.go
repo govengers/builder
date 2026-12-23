@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -99,9 +100,12 @@ type Options struct {
 
 // Pods is the agent's runtime on Kubernetes.
 type Pods struct {
-	options    Options
-	pods       typedcorev1.PodInterface
-	metrics    *containers.Metrics
+	options Options
+	pods    typedcorev1.PodInterface
+	metrics *containers.Metrics
+	// volumes are the paths each image declares volumes at, by its digest: content, which never
+	// changes.
+	volumes    sync.Map
 	startBound time.Duration
 }
 
@@ -113,12 +117,13 @@ func New(options *Options) (*Pods, error) {
 		len(options.Volumes) == 0 || options.Registerer == nil {
 		return nil, errors.New("pods: the Client, the Namespace, the Node, the Instance, the Volumes and the Registerer are required")
 	}
+	if !admitted(containers.AgentLabel, options.Instance) { // the one label every selection goes by
+		return nil, fmt.Errorf("pods: the Instance %q is no label value of Kubernetes", options.Instance)
+	}
 	own := *options
 	own.Volumes = append([]AgentVolume(nil), options.Volumes...)
 	own.CPURequest = cmp.Or(own.CPURequest, defaultCPURequest)
-	if own.HTTP == nil {
-		own.HTTP = &http.Client{Timeout: callTimeout}
-	}
+	own.HTTP = keptSafe(own.HTTP)
 	metrics, err := containers.NewMetrics(own.Registerer, own.MetricsNamespace, calls)
 	if err != nil {
 		return nil, fmt.Errorf("pods: %w", err)
@@ -163,7 +168,7 @@ func (p *Pods) ListOwnContainers(ctx context.Context) ([]containers.ContainerSum
 	}
 	summaries := make([]containers.ContainerSummary, 0, len(listed.Items))
 	for _, pod := range listed.Items {
-		summaries = append(summaries, containers.ContainerSummary{ID: pod.Name, Name: pod.Name, Labels: pod.Labels})
+		summaries = append(summaries, containers.ContainerSummary{ID: pod.Name, Name: pod.Name, Labels: labelsOf(&pod)})
 	}
 	return summaries, nil
 }

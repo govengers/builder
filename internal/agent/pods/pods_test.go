@@ -2,13 +2,24 @@ package pods
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"net/http"
+	"path"
+	goruntime "runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	kubetesting "k8s.io/client-go/testing"
@@ -17,22 +28,59 @@ import (
 	"github.com/govengers/builder/internal/model"
 )
 
-const (
-	namespace = "agents"
-	digest    = "sha256:0000000000000000000000000000000000000000000000000000000000000001"
-)
+const namespace = "agents"
+
+// digest is the image every test's sandbox is made of: one that declares no volume.
+var digest = digestOf(manifestOf(digestOf(`{"config":{}}`)))
+
+func digestOf(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func manifestOf(config string) string { return `{"config":{"digest":"` + config + `"}}` }
+
+// shelf is a registry without a network: documents by their digest, under any repository.
+type shelf struct {
+	mutex     sync.Mutex
+	documents map[string]string
+}
+
+func (s *shelf) RoundTrip(request *http.Request) (*http.Response, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	content, found := s.documents[path.Base(request.URL.Path)]
+	status := http.StatusOK
+	if !found {
+		status = http.StatusNotFound
+	}
+	return &http.Response{StatusCode: status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(content)), Request: request}, nil
+}
+
+// put keeps a document and answers its digest.
+func (s *shelf) put(content string) string {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.documents[digestOf(content)] = content
+	return digestOf(content)
+}
+
+// image puts an image of the configuration and answers its manifest's digest.
+func (s *shelf) image(configuration string) string { return s.put(manifestOf(s.put(configuration))) }
 
 // cluster is a fake API server and what the runtime on it needs; watching gets one value per
 // watch opened, so a test changes a pod only once it is followed.
 type cluster struct {
 	client   *fake.Clientset
 	pods     *Pods
+	images   *shelf
 	watching chan struct{}
 }
 
 func newCluster(t *testing.T) *cluster {
 	t.Helper()
-	created := &cluster{client: fake.NewClientset(), watching: make(chan struct{}, 64)}
+	created := &cluster{client: fake.NewClientset(), watching: make(chan struct{}, 64), images: &shelf{documents: map[string]string{}}}
+	created.images.image(`{"config":{}}`)
 	created.client.PrependWatchReactor("pods", func(action kubetesting.Action) (bool, watch.Interface, error) {
 		watcher, err := created.client.Tracker().Watch(action.GetResource(), action.GetNamespace())
 		created.watching <- struct{}{}
@@ -41,7 +89,7 @@ func newCluster(t *testing.T) *cluster {
 	runtime, err := New(&Options{
 		Client: created.client, Namespace: namespace, Node: "node-1", Instance: "instance-1",
 		Volumes: []AgentVolume{{MountedAt: "/data", Claim: "agent-data"}}, Registerer: prometheus.NewRegistry(), MetricsNamespace: "builder",
-		PullSecret: "pull", PriorityClass: "sandboxes",
+		HTTP: &http.Client{Transport: created.images}, PullSecret: "pull", PriorityClass: "sandboxes",
 		Owner: &metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: "agent-0", UID: "1"},
 	})
 	require.NoError(t, err)
@@ -78,9 +126,31 @@ func (c *cluster) pod(t *testing.T, name string) *corev1.Pod {
 	return pod
 }
 
-// report sets the pod's status as its kubelet would.
+// watched blocks until a list is followed by a watch, so what the test reports next is an event.
+func (c *cluster) watched(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.watching:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no watch within 10 s")
+	}
+}
+
+// bind puts the pod on a node, as the scheduler would.
+func (c *cluster) bind(t *testing.T, name string) {
+	t.Helper()
+	pod := c.pod(t, name)
+	pod.Spec.NodeName = "node-1"
+	_, err := c.client.CoreV1().Pods(namespace).Update(t.Context(), pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
+}
+
+// report sets the pod's status as its kubelet would. Only a pod on a node has container states.
 func (c *cluster) report(t *testing.T, name string, status corev1.PodStatus) {
 	t.Helper()
+	if len(status.ContainerStatuses) > 0 && c.pod(t, name).Spec.NodeName == "" {
+		c.bind(t, name)
+	}
 	pod := c.pod(t, name)
 	pod.Status = status
 	_, err := c.client.CoreV1().Pods(namespace).UpdateStatus(t.Context(), pod, metav1.UpdateOptions{})
@@ -200,7 +270,7 @@ func TestAStartReturnsOnceTheProcessRuns(t *testing.T) {
 	fakes := newCluster(t)
 	id := fakes.create(t)
 	started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
-	<-fakes.watching
+	fakes.watched(t)
 	require.Empty(t, fakes.pod(t, id).Spec.SchedulingGates)
 	fakes.report(t, id, waiting("ContainerCreating", ""))
 	fakes.report(t, id, running())
@@ -221,7 +291,7 @@ func TestAStartThatCannotSucceedSaysWhy(t *testing.T) {
 		fakes := newCluster(t)
 		id := fakes.create(t)
 		started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
-		<-fakes.watching
+		fakes.watched(t)
 		fakes.report(t, id, waiting("ErrImagePull", test.message))
 		require.ErrorIs(t, answered(t, started), test.is)
 	}
@@ -230,7 +300,7 @@ func TestAStartThatCannotSucceedSaysWhy(t *testing.T) {
 	fakes.pods.startBound = 500 * time.Millisecond
 	id := fakes.create(t)
 	started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
-	<-fakes.watching
+	fakes.watched(t)
 	fakes.report(t, id, corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{
 		Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", Message: "0/3 nodes have room",
 	}}})
@@ -247,7 +317,7 @@ func TestAKillEndsThePodAndKeepsItsStatus(t *testing.T) {
 	id := fakes.create(t)
 	fakes.report(t, id, running())
 	killed := later(func() error { return fakes.pods.KillContainer(t.Context(), id) })
-	<-fakes.watching
+	fakes.watched(t)
 	require.Equal(t, int64(1), *fakes.pod(t, id).Spec.ActiveDeadlineSeconds)
 	state, err := fakes.pods.InspectContainer(t.Context(), id)
 	require.NoError(t, err)
@@ -326,7 +396,7 @@ func TestAStartWhoseProcessCannotBeExecutedIsRefused(t *testing.T) {
 	fakes := newCluster(t)
 	id := fakes.create(t)
 	started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
-	<-fakes.watching
+	fakes.watched(t)
 	fakes.report(t, id, ended("StartError"))
 	require.ErrorIs(t, answered(t, started), errNotExecuted)
 }
@@ -339,10 +409,150 @@ func TestAPodThatEndedWithoutAContainerStateHasEnded(t *testing.T) {
 		fakes := newCluster(t)
 		id := fakes.create(t)
 		fakes.report(t, id, corev1.PodStatus{Phase: corev1.PodFailed, Reason: reason})
+		require.ErrorContains(t, fakes.pods.StartContainer(t.Context(), id), reason+": ", "a start of it is refused")
 		state, err := fakes.pods.InspectContainer(t.Context(), id)
 		require.NoError(t, err, reason)
 		require.False(t, state.Running, reason)
 		require.False(t, state.FinishedAt.IsZero(), reason)
 		require.False(t, state.OOMKilled, reason)
 	}
+}
+
+// A pod the kubelet turned away, or whose end nobody saw, never counts as started, and the error
+// quotes the cluster.
+func TestAPodThatRanNothingRefusesItsStart(t *testing.T) {
+	t.Parallel()
+	for reason, status := range map[string]corev1.PodStatus{
+		"OutOfcpu: no processors left": {Phase: corev1.PodFailed, Reason: "OutOfcpu", Message: "no processors left"},
+		"ContainerStatusUnknown":       ended("ContainerStatusUnknown"),
+		"ContainerCannotRun":           ended("ContainerCannotRun"),
+	} {
+		fakes := newCluster(t)
+		id := fakes.create(t)
+		started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
+		fakes.watched(t)
+		fakes.report(t, id, status)
+		err := answered(t, started)
+		require.ErrorIs(t, err, errNotExecuted)
+		require.ErrorContains(t, err, reason)
+	}
+}
+
+// A removal asks for a grace of 1 s, never 0, and does not answer while the object is there: the
+// processes may still be.
+func TestARemovalWaitsUntilThePodIsGone(t *testing.T) {
+	t.Parallel()
+	fakes := newCluster(t)
+	id := fakes.create(t)
+	grace := make(chan int64, 1)
+	fakes.client.PrependReactor("delete", "pods", func(action kubetesting.Action) (bool, runtime.Object, error) {
+		options := action.(kubetesting.DeleteActionImpl).DeleteOptions //nolint:forcetypeassert // a delete
+		grace <- *options.GracePeriodSeconds
+		return true, nil, nil // accepted, the object stays
+	})
+	removed := later(func() error { return fakes.pods.RemoveContainer(t.Context(), id) })
+	fakes.watched(t)
+	require.Equal(t, int64(1), <-grace)
+	select {
+	case err := <-removed:
+		t.Fatalf("the removal answered while the pod was there: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.NoError(t, fakes.client.Tracker().Delete(corev1.SchemeGroupVersion.WithResource("pods"), namespace, id))
+	require.NoError(t, answered(t, removed))
+}
+
+// A pod a node has but has not yet reported on gets the deadline, not a deletion.
+func TestAKillOfABoundPodWithoutAStartTimeKeepsThePod(t *testing.T) {
+	t.Parallel()
+	fakes := newCluster(t)
+	id := fakes.create(t)
+	fakes.bind(t, id)
+	killed := later(func() error { return fakes.pods.KillContainer(t.Context(), id) })
+	fakes.watched(t)
+	require.Equal(t, int64(1), *fakes.pod(t, id).Spec.ActiveDeadlineSeconds)
+	fakes.report(t, id, ended("Error"))
+	require.NoError(t, answered(t, killed))
+}
+
+// A list or a watch the API server fails is tried again while a start waits.
+func TestAFailedListOrWatchDoesNotEndAStart(t *testing.T) {
+	t.Parallel()
+	fakes := newCluster(t)
+	id := fakes.create(t)
+	var failures atomic.Int32
+	fakes.client.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
+		if failures.Add(1) <= 2 {
+			return true, nil, apierrors.NewTooManyRequests("later", 1)
+		}
+		return false, nil, nil
+	})
+	started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
+	fakes.watched(t)
+	fakes.report(t, id, running())
+	require.NoError(t, answered(t, started))
+}
+
+// Of volumes mounted inside one another the innermost holds a path.
+func TestTheInnermostVolumeHoldsAPath(t *testing.T) {
+	t.Parallel()
+	fakes := newCluster(t)
+	fakes.pods.options.Volumes = []AgentVolume{{MountedAt: "/data", Claim: "data"}, {MountedAt: "/data/cache", Claim: "cache"}}
+	claim, inside, err := fakes.pods.onVolume("/data/cache/p/go-mod")
+	require.NoError(t, err)
+	require.Equal(t, "cache", claim)
+	require.Equal(t, "p/go-mod", inside)
+}
+
+// A label Kubernetes does not take stays off the pod's labels and comes back whole all the same;
+// an instance that is no label value is refused, since every selection goes by it.
+func TestLabelsComeBackWordForWord(t *testing.T) {
+	t.Parallel()
+	fakes := newCluster(t)
+	wanted := spec()
+	wanted.Labels["builder.note"] = strings.Repeat("x", 64)
+	id, err := fakes.pods.CreateContainer(t.Context(), wanted)
+	require.NoError(t, err)
+	require.NotContains(t, fakes.pod(t, id).Labels, "builder.note")
+	listed, err := fakes.pods.ListOwnContainers(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, wanted.Labels, listed[0].Labels)
+
+	options := fakes.pods.options
+	options.Instance, options.Registerer = "no label value", prometheus.NewRegistry()
+	_, err = New(&options)
+	require.ErrorContains(t, err, "no label value")
+}
+
+// An image must not lay a volume over the kernel's file systems or over what the sandbox mounts;
+// an index is read for the node's platform.
+func TestAnImagesVolumeCoversNothingTheSandboxNeeds(t *testing.T) {
+	t.Parallel()
+	for volume, refused := range map[string]bool{
+		"/sys/fs/cgroup": true, "/sys": true, "/proc/x": true, "/dev/shm": true, "/": true,
+		"/workspace": true, "/workspace/sub": true, "/opt": true, "/input/x": false, "/tmp": true,
+		"/var/lib/data": false, "/workspaces": false, "/system": false,
+	} {
+		fakes := newCluster(t)
+		wanted := spec()
+		of := fakes.images.image(`{"config":{"Volumes":{"` + volume + `":{}}}}`)
+		wanted.Image = fakes.images.put(`{"manifests":[{"digest":"` + of + `","platform":{"os":"linux","architecture":"` + goruntime.GOARCH + `"}}]}`)
+		_, err := fakes.pods.CreateContainer(t.Context(), wanted)
+		if refused {
+			require.ErrorIs(t, err, errVolumeInTheWay, volume)
+			require.ErrorContains(t, err, volume)
+			require.Empty(t, fakes.client.Actions(), volume)
+			continue
+		}
+		require.NoError(t, err, volume)
+	}
+}
+
+// A document that is not the digest asked for is refused: nobody else's word on the volumes.
+func TestADocumentOfAnotherDigestIsRefused(t *testing.T) {
+	t.Parallel()
+	fakes := newCluster(t)
+	fakes.images.documents[digest] = manifestOf(digestOf("another"))
+	_, err := fakes.pods.CreateContainer(t.Context(), spec())
+	require.ErrorContains(t, err, "is not "+digest)
 }

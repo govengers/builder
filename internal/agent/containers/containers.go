@@ -55,7 +55,8 @@ type Sandboxes interface {
 	StartContainer(ctx context.Context, id string) error
 	// KillContainer stops every process of the sandbox without a grace for the job; one that no
 	// longer runs counts as killed. InspectContainer still answers for it afterwards: B88 reads
-	// there whether memory ran out.
+	// there whether memory ran out. Only a sandbox that no machine ever took, in which nothing
+	// ran, may be gone instead.
 	KillContainer(ctx context.Context, id string) error
 	// RemoveContainer deletes the sandbox, running or not, by the id or the name it was created
 	// under; an absent one counts as deleted. The agent deletes the sandbox's directories as soon
