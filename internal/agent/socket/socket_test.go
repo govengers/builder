@@ -77,6 +77,14 @@ func (s *agentSide) connectionEvents() []map[string]any {
 // run runs a socket to serverURL with key and rhythm until the test ends or stop.
 func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm, adjust ...func(options *socket.Options)) *agentSide {
 	t.Helper()
+	return runWithin(t, t.Context(), serverURL, key, rhythm, adjust...)
+}
+
+// runWithin is run with the socket's context made from parent, for its values.
+//
+//nolint:revive // run's arguments and the context
+func runWithin(t *testing.T, parent context.Context, serverURL, key string, rhythm socket.Rhythm, adjust ...func(options *socket.Options)) *agentSide {
+	t.Helper()
 	side := &agentSide{registry: prometheus.NewRegistry(), welcomes: make(chan protocol.Welcome, 32)}
 	hello := testapplication.NewHello()
 	var created *socket.Socket
@@ -108,7 +116,7 @@ func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm, adjust ...fu
 	created, err := socket.New(options)
 	require.NoError(t, err)
 	side.socket = created
-	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	ended := make(chan error, 1)
 	go func() { ended <- created.Run(ctx) }()
 	side.stop = sync.OnceFunc(func() {

@@ -102,6 +102,7 @@ func apiCommands(ctx context.Context, arguments []string) int {
 			return int(cli.ExitFailure)
 		}
 	}
+	cli.ProbeDefaultRequests()
 	return command.Run(ctx, arguments, os.Stdin, os.Stdout, os.Stderr)
 }
 

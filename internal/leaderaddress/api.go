@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/govengers/builder/internal/retryafter"
+	"github.com/govengers/builder/internal/serverconn"
 )
 
 // The package asks the cluster's API five questions on two kinds of object, so it speaks them
@@ -86,15 +87,9 @@ const (
 // errNotFound is an object the API has none of.
 var errNotFound = errors.New("leaderaddress: not found")
 
-// The pings of a silent connection: a node that died says nothing on its connections, and a
-// takeover lives in seconds.
-const (
-	pingAfter  = 5 * time.Second
-	pingAnswer = 5 * time.Second
-	// idleLimit closes a connection nothing uses: one whose requests timed out stays open while
-	// the API answers its pings.
-	idleLimit = 30 * time.Second
-)
+// idleLimit closes a connection nothing uses: one whose requests timed out stays open while the
+// API answers its pings.
+const idleLimit = 30 * time.Second
 
 // statusError is an answer of the API that is no success.
 type statusError struct {
@@ -174,10 +169,9 @@ func (a *API) trusting() (*http.Client, error) {
 	}
 	a.authority = authority
 	a.client = &http.Client{
-		Transport: &http.Transport{
+		Transport: serverconn.Transport(&http.Transport{
 			TLSClientConfig: &tls.Config{RootCAs: trusted, MinVersion: tls.VersionTLS12}, ForceAttemptHTTP2: true, IdleConnTimeout: idleLimit,
-			HTTP2: &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingAnswer},
-		},
+		}, serverconn.Dialer(0)),
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return a.client, nil
