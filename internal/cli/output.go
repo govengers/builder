@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/govengers/builder/internal/snapshot"
@@ -133,9 +135,18 @@ func (h *humanReporter) listed(run Run) {
 	}
 	agent := ""
 	if run.Agent != "" {
-		agent = "  " + run.Agent
+		agent = "  " + oneLine(run.Agent)
 	}
 	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-9s  %s  %s  %s%s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339), agent) // a failed write is recorded by CLI.Run, which then exits 4
+}
+
+// oneLine is text as it prints on one line without steering the terminal: a name that holds a
+// control or another character that does not print is quoted with its escapes.
+func oneLine(text string) string {
+	if strings.IndexFunc(text, func(r rune) bool { return !unicode.IsGraphic(r) }) < 0 {
+		return text
+	}
+	return strconv.QuoteToGraphic(text)
 }
 
 func (h *humanReporter) version(version string) {

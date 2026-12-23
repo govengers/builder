@@ -27,7 +27,7 @@ type AgentRecords interface {
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
 	Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
-	Known(ctx context.Context) ([]uuid.UUID, error)
+	Absent(ctx context.Context, connected []uuid.UUID) ([]uuid.UUID, error)
 }
 
 // AgentKeys reads the agents' keys (repository.KeyRepository).
@@ -128,7 +128,6 @@ type AgentHub struct {
 	emitter    wideevent.Emitter
 	grace      time.Duration
 	connected  prometheus.GaugeFunc
-	absent     *absentAgents
 	dials      *prometheus.CounterVec
 	disconnect *prometheus.CounterVec
 
@@ -141,7 +140,9 @@ type AgentHub struct {
 
 	mutex   sync.Mutex
 	current map[uuid.UUID]*agentLink
-	closed  bool
+	// absentSince is since when each expected agent without a connection has been without one.
+	absentSince map[uuid.UUID]time.Time
+	closed      bool
 	// seen is the highest generation the hub admitted per agent, kept across disconnects: a
 	// connect of a lower one, delayed past a newer one's whole connection, is not admitted.
 	seen map[uuid.UUID]int64
@@ -193,6 +194,9 @@ type AgentHubOptions struct {
 	ExecutionPolicy func(agent model.AgentConnection) string
 	Registerer      prometheus.Registerer
 	Namespace       string
+	// Absence are the absent agents' series registered before the hub exists, a standby's (B152);
+	// nil: the hub registers its own.
+	Absence *AgentAbsence
 }
 
 // NewAgentHub checks the options and registers the hub's metrics.
@@ -203,7 +207,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	}
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
-		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
+		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, absentSince: map[uuid.UUID]time.Time{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
 		runtimes: map[uuid.UUID]map[uuid.UUID]string{}, held: map[uuid.UUID]uuid.UUID{},
 		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
 		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
@@ -215,9 +219,6 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 		defer hub.mutex.Unlock()
 		return float64(len(hub.current))
 	})
-	hub.absent = &absentAgents{hub: hub, description: prometheus.NewDesc(
-		prometheus.BuildFQName(options.Namespace, "", "agents_absent"),
-		"Agents that are known, their key not revoked and they not forgotten, but have no current connection to the leader.", nil, nil)}
 	hub.dials = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: options.Namespace, Name: "agent_connections_total", Help: "Agent dials by outcome.",
 	}, []string{"outcome"})
@@ -230,47 +231,20 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	for _, reason := range disconnectReasons {
 		hub.disconnect.WithLabelValues(reason)
 	}
-	for _, collector := range []prometheus.Collector{hub.connected, hub.absent, hub.dials, hub.disconnect} {
+	for _, collector := range []prometheus.Collector{hub.connected, hub.dials, hub.disconnect} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("agent hub: register metrics: %w", err)
 		}
 	}
-	return hub, nil
-}
-
-// absentReadTimeout bounds the read of the known agents at a scrape.
-const absentReadTimeout = 5 * time.Second
-
-// absentAgents is builder_agents_absent, read at each scrape: an agent is absent by the record's
-// knowledge of it, which outlives the hub. A server that does not lead has no connections and
-// counts none; a read that fails gives no sample, never a false 0.
-type absentAgents struct {
-	hub         *AgentHub
-	description *prometheus.Desc
-}
-
-// Describe implements prometheus.Collector.
-func (a *absentAgents) Describe(descriptions chan<- *prometheus.Desc) { descriptions <- a.description }
-
-// Collect implements prometheus.Collector.
-func (a *absentAgents) Collect(metrics chan<- prometheus.Metric) {
-	absent := 0
-	if a.hub.Admit() == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), absentReadTimeout)
-		defer cancel()
-		known, err := a.hub.records.Known(ctx)
-		if err != nil {
-			return
+	absence := options.Absence
+	if absence == nil {
+		var err error
+		if absence, err = NewAgentAbsence(options.Registerer, options.Namespace); err != nil {
+			return nil, fmt.Errorf("agent hub: %w", err)
 		}
-		a.hub.mutex.Lock()
-		for _, key := range known {
-			if _, connected := a.hub.current[key]; !connected {
-				absent++
-			}
-		}
-		a.hub.mutex.Unlock()
 	}
-	metrics <- prometheus.MustNewConstMetric(a.description, prometheus.GaugeValue, float64(absent))
+	absence.hub.Store(hub)
+	return hub, nil
 }
 
 // Dials are the dials by outcome (builder_agent_connections_total), for the tests.
@@ -373,9 +347,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		connection.Close(protocol.CloseReplaced, "replaced")
 		return generation, AgentWelcome{}, nil
 	}
-	h.seen[key] = generation
-	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello)}
-	h.pool.forget(key) // a report is its connection's: the new one sends its own
+	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello)})
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
@@ -392,6 +364,14 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return 0, AgentWelcome{}, err
 	}
 	return generation, welcome, nil
+}
+
+// admitLocked makes link the agent's current connection; the caller holds the hub's mutex.
+func (h *AgentHub) admitLocked(key uuid.UUID, link *agentLink) {
+	h.seen[key] = link.generation
+	h.current[key] = link
+	delete(h.absentSince, key)
+	h.pool.forget(key) // a report is its connection's: the new one sends its own
 }
 
 // noteRuntime keeps the runtime a hello names (B150) under its session, so it is read only
@@ -534,6 +514,7 @@ func (h *AgentHub) Disconnect(ctx context.Context, key uuid.UUID, generation int
 	current := found && link.generation == generation
 	if current {
 		delete(h.current, key)
+		h.absentSince[key] = time.Now()
 		h.pool.forget(key) // its runtime may change before it says hello again
 	}
 	h.mutex.Unlock()

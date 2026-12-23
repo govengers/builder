@@ -65,6 +65,12 @@ sandbox-versions:
         echo "docker/sandbox.Dockerfile bakes postgrestest $image, go.mod requires $module: set POSTGRESTEST_VERSION=$module" >&2
         exit 1
     fi
+    promtool="$(sed -n 's/^version=//p' hack/promtool.sh)"
+    baked="$(sed -n 's#^FROM prom/prometheus:v\([0-9.]*\).*#\1#p' docker/sandbox.Dockerfile)"
+    if [ "$promtool" != "$baked" ]; then
+        echo "docker/sandbox.Dockerfile bakes promtool ${baked:-none}, hack/promtool.sh pins $promtool: set its version and hack/promtool.sha256" >&2
+        exit 1
+    fi
     go_minor="$(awk '/^go / { split($2, parts, "."); print parts[1] "." parts[2] }' go.mod)"
     for dockerfile in docker/sandbox.Dockerfile docker/server.Dockerfile; do
         base="$(sed -n 's#^FROM .*golang:\([0-9]*\.[0-9]*\).*#\1#p' "$dockerfile")"

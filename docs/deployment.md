@@ -95,8 +95,9 @@ ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.
 `/metrics` serves Prometheus' text format; `deploy/prometheus/` holds a scrape configuration and alert rules to
 start from (MET-008); `just alerts-test` tests rules with promtool. With several hosts the scrape configuration lists
 every host's agent; an agent of another host publishes `/metrics` on loopback unless `AGENT_METRICS_BIND` names a
-private address Prometheus reaches. `/metrics` has no authentication, and a sandbox's egress is open: put a firewall
-before that address. The series that say how builder is doing, all prefixed `builder_`:
+private address Prometheus reaches. `/metrics` has no authentication, and a sandbox's egress is open: bind a
+private address only, never a public one. A port Docker publishes passes by the host's `INPUT` rules, ufw's
+included; restrict it in the `DOCKER-USER` chain or in a firewall outside the host. The series that say how builder is doing, all prefixed `builder_`:
 
 | Metric | Labels | Meaning |
 |--------|--------|---------|
@@ -110,7 +111,8 @@ before that address. The series that say how builder is doing, all prefixed `bui
 | `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out. With the agents only the intake's refusals count here (TODO.md) |
 | `execution` | `mode` | 1 for the server's `EXECUTION` (`agent` or `server`), 0 for the other: the alerts tell a server with agents from one without |
 | `agents_connected` | | agents with a current connection to the leader (B82) |
-| `agents_absent` | | agents with a key that is not revoked, not forgotten since their last connection, and no current connection to the leader (B152); the alert `BuilderAgentGone` fires when this is above 0 for 10 minutes. An agent that is gone for good is forgotten (Fleet page) or its key revoked |
+| `agents_absent` | | agents with a key that is not revoked, not forgotten since their last connection, and no current connection to the leader (B152). An agent that is gone for good is forgotten (Fleet page) or its key revoked |
+| `agents_absent_seconds` | | for how long the one of them that is absent the longest has been so without a break, as this leader saw it (a new leader counts anew); the alert `BuilderAgentGone` fires above 600 |
 | `runs_lost_total` | `reason` | runs the leader ended for a lost agent or an agent that did not report (B85, B86) |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
 | `origin_fetches_total` | `outcome`, `step` | steps of the origins' fetches (design B116): `published`, `unchanged`, `failed`, `bounded`, `discarded`, `no_room`; a fetch refused its start or failed before its steps counts in both steps |
@@ -374,12 +376,14 @@ upgraded, unless the host is back within that time.
 
 1. The server's host, the server only. Set the new `BUILDER_TAG` in `.env`, then `docker compose -p builder pull`
    (the old containers keep running) and `docker compose -p builder up -d --wait server`. Keep the gap short: an
-   agent that has heard nothing from a leader for 45 s stops its sandboxes (B85). A restart of the server within
-   that leaves running runs running.
+   agent that has heard nothing from a leader for 45 s stops its sandboxes (B85). Running runs are sure to survive
+   a restart after which the server is ready again at most 35 s after it ended; a longer one can end them
+   `errored` "lost the agent".
 2. Then that host's agent, and each further host in turn:
    - stop: `docker compose -p builder stop agent` (another host: `docker compose -f compose.agent.yaml stop`);
    - new tag: `BUILDER_TAG` in that host's `.env`, and `pull` with the same files;
-   - start: `docker compose -p builder up -d --wait agent` (another host: `up -d --wait`).
+   - start: `docker compose -p builder up -d --wait agent` (another host:
+     `docker compose -f compose.agent.yaml up -d --wait`).
 
    Wait until the Fleet page shows the agent connected before the next host.
 

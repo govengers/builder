@@ -15,7 +15,12 @@ import (
 // AgentRepository stores the agents that connected (design B82), each write with its audit row.
 type AgentRepository struct {
 	transactions transactions
+	// absentPage is how many absent agents Absent reads at once.
+	absentPage int32
 }
+
+// absentPage is AgentRepository's page of absent agents.
+const absentPage = 1000
 
 // AgentRepositoryOptions are the dependencies of an AgentRepository; both are required.
 type AgentRepositoryOptions struct {
@@ -32,7 +37,7 @@ func NewAgentRepository(options *AgentRepositoryOptions) (*AgentRepository, erro
 	if err != nil {
 		return nil, err
 	}
-	return &AgentRepository{transactions: created}, nil
+	return &AgentRepository{transactions: created, absentPage: absentPage}, nil
 }
 
 // Connect records an agent's hello and raises its generation, which it answers: the connection
@@ -134,14 +139,24 @@ func (r *AgentRepository) List(ctx context.Context) ([]model.Agent, error) {
 	return agents, nil
 }
 
-// Known answers the keys of the agents that should be connected: not revoked, and not forgotten
-// since their last connection, at most 1000.
-func (r *AgentRepository) Known(ctx context.Context) ([]uuid.UUID, error) {
-	keys, err := sqlc.New(r.transactions.database(ctx)).ListKnownAgents(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list the known agents: %w", mapError(err))
+// Absent answers the keys of the agents that should be connected and are not among connected:
+// not revoked, and not forgotten since their last connection. It reads them page by page, all.
+func (r *AgentRepository) Absent(ctx context.Context, connected []uuid.UUID) ([]uuid.UUID, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	// a NULL array would leave out every agent
+	asked := sqlc.ListAbsentAgentsParams{Connected: append([]uuid.UUID{}, connected...), PageSize: r.absentPage}
+	absent := []uuid.UUID{}
+	for {
+		page, err := queries.ListAbsentAgents(ctx, asked)
+		if err != nil {
+			return nil, fmt.Errorf("list the absent agents: %w", mapError(err))
+		}
+		absent = append(absent, page...)
+		if len(page) < int(r.absentPage) {
+			return absent, nil
+		}
+		asked.After = page[len(page)-1]
 	}
-	return keys, nil
 }
 
 // Reconciled ends the forgotten treatment of the agent's session (B85) for the forget of

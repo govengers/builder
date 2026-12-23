@@ -160,6 +160,42 @@ func (q *Queries) GetAgent(ctx context.Context, keyID uuid.UUID) (GetAgentRow, e
 	return i, err
 }
 
+const listAbsentAgents = `-- name: ListAbsentAgents :many
+SELECT a.key_id FROM agents a JOIN api_keys k ON k.id = a.key_id
+WHERE k.revoked_at IS NULL AND (a.forgotten_at IS NULL OR a.connected_at > a.forgotten_at)
+    AND NOT (a.key_id = ANY($1::uuid[])) AND a.key_id > $2::uuid
+ORDER BY a.key_id LIMIT $3
+`
+
+type ListAbsentAgentsParams struct {
+	Connected []uuid.UUID
+	After     uuid.UUID
+	PageSize  int32
+}
+
+// The agents the fleet expects and does not hold a connection of: those with a key that is not
+// revoked, not forgotten since their last connection and not among connected (builder_agents_absent).
+// One page by key after the key after: the caller reads every page, a cut list would hide an absence.
+func (q *Queries) ListAbsentAgents(ctx context.Context, arg ListAbsentAgentsParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listAbsentAgents, arg.Connected, arg.After, arg.PageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var key_id uuid.UUID
+		if err := rows.Scan(&key_id); err != nil {
+			return nil, err
+		}
+		items = append(items, key_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listAgents = `-- name: ListAgents :many
 SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
     a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at
@@ -210,34 +246,6 @@ func (q *Queries) ListAgents(ctx context.Context) ([]ListAgentsRow, error) {
 			return nil, err
 		}
 		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const listKnownAgents = `-- name: ListKnownAgents :many
-SELECT a.key_id FROM agents a JOIN api_keys k ON k.id = a.key_id
-WHERE k.revoked_at IS NULL AND (a.forgotten_at IS NULL OR a.connected_at > a.forgotten_at)
-ORDER BY a.key_id LIMIT 1000
-`
-
-// The agents the fleet expects to be connected: those with a key that is not revoked and not
-// forgotten since their last connection (builder_agents_absent).
-func (q *Queries) ListKnownAgents(ctx context.Context) ([]uuid.UUID, error) {
-	rows, err := q.db.Query(ctx, listKnownAgents)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []uuid.UUID{}
-	for rows.Next() {
-		var key_id uuid.UUID
-		if err := rows.Scan(&key_id); err != nil {
-			return nil, err
-		}
-		items = append(items, key_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

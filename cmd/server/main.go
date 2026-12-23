@@ -367,7 +367,9 @@ type applicationOptions struct {
 	Housekeeping          housekeepingConfiguration
 	// AgentGrace is B85's grace, which welcome tells the agents.
 	AgentGrace time.Duration
-	Origin     originConfiguration
+	// AgentAbsence are the absent agents' series the standby registered; nil: the hub's own.
+	AgentAbsence *service.AgentAbsence
+	Origin       originConfiguration
 }
 
 // application is the wired service: what serve runs and the tests drive.

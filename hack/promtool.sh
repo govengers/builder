@@ -20,10 +20,16 @@ tools="$here/../sandbox/tools"
 tool="$tools/$name/promtool"
 
 if [ ! -x "$tool" ]; then
-    mkdir -p "$tools"
-    curl -fsSL --retry 5 --retry-all-errors --max-time 300 -o "$tools/$name.tar.gz" \
+    mkdir -p "$tools/$name"
+    # in a directory of its own, moved into place only when complete: a run cut short or one beside it leaves no
+    # half a binary
+    work="$(mktemp -d "$tools/fetch.XXXXXX")"
+    trap 'rm -rf "$work"' EXIT
+    curl -fsSL --retry 5 --retry-all-errors --max-time 300 -o "$work/$name.tar.gz" \
         "https://github.com/prometheus/prometheus/releases/download/v$version/$name.tar.gz"
-    (cd "$tools" && grep " $name.tar.gz\$" "$here/promtool.sha256" | sha256sum -c --quiet -)
-    tar -xzf "$tools/$name.tar.gz" -C "$tools" "$name/promtool"
+    (cd "$work" && grep " $name.tar.gz\$" "$here/promtool.sha256" | sha256sum -c --quiet -)
+    tar -xzf "$work/$name.tar.gz" -C "$work" "$name/promtool"
+    mv "$work/$name/promtool" "$tool"
+    rm -rf "$work"
 fi
 exec "$tool" "$@"
