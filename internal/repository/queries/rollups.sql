@@ -6,7 +6,7 @@ SELECT run_id, finished_at, project_id, project, recipe, verdict, replayed, save
     request_milliseconds, push_milliseconds, intake_milliseconds, queue_milliseconds, slot_milliseconds,
     checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds, container_milliseconds,
     events_milliseconds, start_milliseconds, launch_milliseconds, command_milliseconds, remove_milliseconds,
-    assign_milliseconds, deliver_milliseconds, report_milliseconds, record_milliseconds
+    assign_milliseconds, deliver_milliseconds, report_milliseconds, record_milliseconds, parent_run
 FROM run_facts
 WHERE finished_on BETWEEN @first_utc_day::date AND @last_utc_day::date
   AND finished_at >= @day_starts::timestamptz AND finished_at < @day_ends::timestamptz

@@ -51,6 +51,7 @@ type Recipe struct {
 	Name    string
 	Command []string // nil for a recipe with units
 	Units   *Units   // nil for a recipe with a command
+	Parts   []Part   // nil for a recipe that is not split (B135)
 	Timeout time.Duration
 	Kind    RecipeKind
 }
@@ -269,6 +270,7 @@ func sameOrigin(left, right *string) bool {
 
 func sameRecipe(left, right Recipe) bool {
 	return left.Name == right.Name && slices.Equal(left.Command, right.Command) && sameUnits(left.Units, right.Units) &&
+		(left.Parts == nil) == (right.Parts == nil) && CanonicalParts(left.Parts) == CanonicalParts(right.Parts) &&
 		left.Timeout == right.Timeout && left.Kind == right.Kind
 }
 
@@ -288,7 +290,7 @@ type NewProject struct {
 // WithDefaults answers the project with its recipes' defaults filled in: a units declaration's
 // unset timeout (B119).
 func (p NewProject) WithDefaults() NewProject {
-	p.Recipes = withUnitDefaults(p.Recipes)
+	p.Recipes = withRecipeDefaults(p.Recipes)
 	return p
 }
 
@@ -357,7 +359,7 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 		changed.OriginURL = c.OriginURL
 	}
 	if c.Recipes != nil {
-		changed.Recipes = withUnitDefaults(c.Recipes)
+		changed.Recipes = withRecipeDefaults(c.Recipes)
 	}
 	switch {
 	case c.DefaultBranch != nil && *c.DefaultBranch == "":
@@ -486,14 +488,16 @@ func validateRecipes(broken violations, recipes []Recipe) {
 		}
 		seen[recipe.Name] = true
 		switch {
-		case recipe.Units != nil && recipe.Command != nil:
-			broken.add(field, "exactly one of command and units")
+		case recipe.Parts != nil && (recipe.Command != nil || recipe.Units != nil), recipe.Units != nil && recipe.Command != nil:
+			broken.add(field, "exactly one of command, units and parts")
+		case recipe.Parts != nil:
+			validateParts(broken, field+".parts", recipe.Parts)
 		case recipe.Units != nil && recipe.Kind == RecipeKindFull:
 			broken.add(field+".units", "only for a recipe of kind check: a full recipe's verdict may read the world")
 		case recipe.Units != nil:
 			validateUnits(broken, field+".units", *recipe.Units, recipe.Timeout)
 		case !validCommand(recipe.Command):
-			broken.add(field+".command", "1 to 100 arguments of valid UTF-8 without NUL, the first not empty, each at most 4096 bytes; or units instead")
+			broken.add(field+".command", "1 to 100 arguments of valid UTF-8 without NUL, the first not empty, each at most 4096 bytes; or units or parts instead")
 		}
 		if recipe.Timeout < time.Second || recipe.Timeout > maximumRecipeTimeout || recipe.Timeout%time.Second != 0 {
 			broken.add(field+".timeoutSeconds", "1 to 86400")

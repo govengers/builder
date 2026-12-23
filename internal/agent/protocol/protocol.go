@@ -24,9 +24,10 @@ import (
 	"github.com/govengers/builder/internal/units"
 )
 
-// Subprotocol is the WebSocket subprotocol of version 2 (B130); another version is refused with
-// CloseVersion.
-const Subprotocol = "builder-agent.2"
+// Subprotocol is the WebSocket subprotocol of version 3 (B130, B136): version 3 is version 2 with
+// `shard` in `assign`, which an agent of version 2 would drop and run a shard without knowing it.
+// Another version is refused with CloseVersion; nothing is negotiated.
+const Subprotocol = "builder-agent.3"
 
 // Route is the path of the agents' socket on the server (B82), which the agent dials.
 const Route = "/api/v1/agents/socket"
@@ -458,6 +459,7 @@ type Assign struct {
 	Tree       string            `json:"tree"`
 	Image      string            `json:"image"`
 	Command    []string          `json:"command"`
+	Shard      *model.Shard      `json:"shard,omitempty"` // a shard of a split run's part (B135)
 	Build      *BuildAssignment  `json:"build,omitempty"`
 	Unit       *UnitAssignment   `json:"unit,omitempty"`
 	Timeout    int64             `json:"timeout"` // seconds

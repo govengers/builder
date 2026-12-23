@@ -204,7 +204,7 @@ func insertRun(ctx context.Context, queries *sqlc.Queries, projectID uuid.UUID, 
 		parameters.ID = id
 	}
 	stored, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
-		ID: parameters.ID, ProjectID: projectID, Recipe: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe),
+		ID: parameters.ID, ProjectID: projectID, Recipe: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe), Parts: partsColumn(recipe),
 		TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 		Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 		CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
@@ -276,7 +276,16 @@ func auditRequest(audited map[string]string, created CreatedRun) {
 // run entered the state. A move to the state the run is in writes nothing and answers the run.
 // operation names the move in the audit row of a move outside the engine.
 func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
-	return r.move(ctx, id, operation, nil, move)
+	return r.move(ctx, id, operation, move, moveOptions{})
+}
+
+// MoveEndingUnits is Move of a run whose build and units end with it: after runs in the move's
+// transaction once it wrote, with the run as it is then; its error rolls the move back, and a move
+// that wrote nothing runs no after. Their assignments are locked before the run is read, the order
+// of their own ends (MoveAssignment, then its decision): the two cannot deadlock, and the move is
+// decided on an end that committed meanwhile rather than lose to it.
+func (r *RunRepository) MoveEndingUnits(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error), after func(ctx context.Context, moved model.Run) error) (*model.Run, error) {
+	return r.move(ctx, id, operation, move, moveOptions{lockUnits: true, after: after})
 }
 
 // MoveAtDeadline is Move of a waiting run whose deadline passed, guarded besides on the end of the
@@ -284,17 +293,30 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 // was armed for: a window that moved it meanwhile wins, and the move is decided again on the run
 // as it is then (B66, B117).
 func (r *RunRepository) MoveAtDeadline(ctx context.Context, id uuid.UUID, operation string, maintenanceUntil *time.Time, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
-	return r.move(ctx, id, operation, &maintenanceGuard{until: maintenanceUntil}, move)
+	return r.move(ctx, id, operation, move, moveOptions{guard: &maintenanceGuard{until: maintenanceUntil}})
 }
 
 // maintenanceGuard is the end of a collection's window a move expects the run to hold.
 type maintenanceGuard struct{ until *time.Time }
 
-// move is Move, guarded besides on the run's maintenance end when guard is set.
-func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string, guard *maintenanceGuard, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+// moveOptions are a move's additions: guard, the run's maintenance end it expects (nil: none),
+// lockUnits, its held build and unit assignments locked first, and after, run in its transaction once it wrote (nil: none).
+type moveOptions struct {
+	guard     *maintenanceGuard
+	lockUnits bool
+	after     func(ctx context.Context, moved model.Run) error
+}
+
+// move is Move with options.
+func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error), options moveOptions) (*model.Run, error) {
 	var moved *model.Run
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		if options.lockUnits {
+			if _, err := queries.LockHeldAssignmentsOfRun(ctx, id); err != nil {
+				return err
+			}
+		}
 		current, next, err := decideMove(ctx, queries, id, move)
 		if err != nil {
 			return err
@@ -311,21 +333,10 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 		}
 		parameters := toMoveRunParameters(next, *current)
 		parameters.Judged = judgesItsKey(*current, next)
-		if guard != nil {
-			parameters.GuardMaintenance, parameters.ExpectedMaintenanceUntil = true, guard.until
+		if options.guard != nil {
+			parameters.GuardMaintenance, parameters.ExpectedMaintenanceUntil = true, options.guard.until
 		}
-		written, err := writeMove(ctx, queries, next, *current, parameters)
-		if err != nil {
-			return err
-		}
-		if written == 0 {
-			moved, err = retryLostMove(ctx, queries, id, move)
-			if err != nil {
-				return err
-			}
-			return errNoChange
-		}
-		moved, err = getRun(ctx, queries, id)
+		moved, err = writeDecidedMove(ctx, queries, decidedMove{id: id, next: next, current: *current, parameters: parameters, move: move, after: options.after})
 		return err
 	})
 	if err != nil {
@@ -354,6 +365,36 @@ func (r *RunRepository) MoveThrough(ctx context.Context, id uuid.UUID, operation
 		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// decidedMove is a move decided on the run as it was read: what writeDecidedMove writes.
+type decidedMove struct {
+	id            uuid.UUID
+	next, current model.Run
+	parameters    sqlc.MoveRunParams
+	move          func(current model.Run) (model.Run, error)
+	after         func(ctx context.Context, moved model.Run) error
+}
+
+// writeDecidedMove writes a decided move and runs its after with the run as written; a move that
+// lost its guard is decided again (retryLostMove) and writes nothing (errNoChange).
+func writeDecidedMove(ctx context.Context, queries *sqlc.Queries, decided decidedMove) (*model.Run, error) {
+	written, err := writeMove(ctx, queries, decided.next, decided.current, decided.parameters)
+	if err != nil {
+		return nil, err
+	}
+	if written == 0 {
+		moved, err := retryLostMove(ctx, queries, decided.id, decided.move)
+		if err != nil {
+			return nil, err
+		}
+		return moved, errNoChange
+	}
+	moved, err := getRun(ctx, queries, decided.id)
+	if err != nil || decided.after == nil {
+		return moved, err
+	}
+	return moved, decided.after(ctx, *moved)
 }
 
 // writeMove writes a decided move: its assignment first (B83), then the run with one guarded
@@ -431,7 +472,8 @@ func (r *RunRepository) TreeTotals(ctx context.Context, project uuid.UUID, tree 
 // judgesItsKey says whether the move finishes an executed run with a verdict of the recipe, the
 // verdict an answer from the record of its key reads (B74).
 func judgesItsKey(current, next model.Run) bool {
-	return current.State == model.RunStateRunning && next.State == model.RunStateFinished &&
+	// a split run's verdict is its parts' (B137): it is never looked up
+	return current.State == model.RunStateRunning && !current.Split() && next.State == model.RunStateFinished &&
 		(next.Verdict == model.VerdictGreen || next.Verdict == model.VerdictRed)
 }
 
@@ -549,7 +591,9 @@ func (r *RunRepository) listPage(ctx context.Context, queries *sqlc.Queries, per
 // newest by its judged order (B74), or model.ErrNotFound when there is none or it finished more
 // than maximumAge ago by the database's clock: one indexed read.
 func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey, maximumAge time.Duration) (*model.Run, error) {
+	shardIndex, shardTotal := shardColumns(key.Shard)
 	row, err := sqlc.New(r.transactions.database(ctx)).NewestJudgedRun(ctx, sqlc.NewestJudgedRunParams{
+		ShardIndex: shardIndex, ShardTotal: shardTotal,
 		ProjectID: key.Project, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest,
 		WorkspaceCommit: &key.WorkspaceCommit, ExecutionPolicy: &key.ExecutionPolicy, Command: key.Command, Units: keyUnits(key), Kind: string(key.Kind),
 		TimeoutSeconds:    int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
@@ -596,7 +640,9 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 		if err := keepSourceFiles(ctx, queries, *next.AnsweredFrom); err != nil {
 			return err
 		}
+		shardIndex, shardTotal := shardColumns(key.Shard)
 		written, err := queries.AnswerRun(ctx, sqlc.AnswerRunParams{
+			ShardIndex: shardIndex, ShardTotal: shardTotal,
 			ID: id, Summary: next.Summary, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest, WorkspaceCommit: &key.WorkspaceCommit,
 			ExecutionPolicy: &key.ExecutionPolicy, AnsweredFrom: next.AnsweredFrom, ServerVersion: optionalText(next.ServerVersion),
 			SavedSeconds: new(int32(*next.SavedSeconds)), //nolint:gosec // G115: model.Run.Answered bounds it to a day
@@ -739,7 +785,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	run := &model.Run{
 		ID: row.ID, ProjectID: row.ProjectID, Project: project, State: model.RunState(row.State), Image: row.Image,
 		Recipe: model.Recipe{
-			Name: row.Recipe, Command: row.Command, Units: unitsOf(row.Units), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
+			Name: row.Recipe, Command: row.Command, Units: unitsOf(row.Units), Parts: partsOf(row.Parts), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		},
 		TimedOut: row.TimedOut, Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
@@ -778,6 +824,13 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 		run.ImageDigest = *row.ImageDigest
 	}
 	run.AgentID = row.AgentID
+	run.ParentRun, run.PartMergedAt = row.ParentRun, row.PartMergedAt
+	if row.Part != nil {
+		run.Part = *row.Part
+	}
+	if row.ShardIndex != nil && row.ShardTotal != nil {
+		run.Shard = model.Shard{Index: int(*row.ShardIndex), Total: int(*row.ShardTotal)}
+	}
 	if row.TreeHash != nil {
 		run.Tree = *row.TreeHash
 	}

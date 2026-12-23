@@ -241,6 +241,18 @@ func (d *AgentDispatch) endCopyIn(run uuid.UUID, owner dispatched, delay time.Du
 	}
 }
 
+// OwesLog implements Agents: from the assignment until the run is withdrawn or settled, the
+// copy of its log may not have opened yet; afterwards the copy's writer says it.
+func (d *AgentDispatch) OwesLog(run uuid.UUID) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	_, running := d.running[run]
+	_, settling := d.settling[run]
+	_, writing := d.writing[run]
+	current := d.copies[run]
+	return running || settling || writing || current != nil && current.copier == nil
+}
+
 // closeCopy closes the run's copy, so B72's end frame follows its last byte; the caller holds the
 // mutex.
 func (d *AgentDispatch) closeCopy(run uuid.UUID) {

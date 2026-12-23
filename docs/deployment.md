@@ -381,11 +381,12 @@ design B134). It needs:
 ## Upgrading the server and the agents
 
 The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's
-subprotocol (`builder-agent.2`). A server and an agent of different versions refuse each other with 4409; the agent
+subprotocol (`builder-agent.3`). A server and an agent of different versions refuse each other with 4409; the agent
 keeps dialing at its backoff's cap (30 s) and says the refusal once a minute, so an upgrade that changes the version
 upgrades both, in either order: an agent connects once both speak one version. Runs in flight end as at
 an agent's restart (B86). An agent of version 2 reads the outcomes and releases a version-1 agent kept in its data
-directory unchanged.
+directory unchanged. Version 3 (design B136) is version 2 with `shard` in `assign`: its kept files are version 2's, so
+what follows about version 2 holds for version 3 too.
 
 A downgrade to version 1 works while every assignment is a run's (M3): version 2 writes the kept files with the
 run's id in the field version 1 reads. Once an agent ran unit runs (W11), remove its kept files

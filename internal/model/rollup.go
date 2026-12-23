@@ -29,6 +29,9 @@ type RollupFact struct {
 	VerdictMilliseconds int64
 	// Stages are the milliseconds of each stage the run ended (B8), the time to verdict apart.
 	Stages map[Stage]int64
+	// Part is a part of a split run (B138): its stages count, the run and its verdict are the
+	// split run's.
+	Part bool
 }
 
 // LoopKey names the runs a fix loop follows: one recipe of one project.
@@ -107,7 +110,8 @@ func RollUpDay(starts, ends, now time.Time, facts []RollupFact, before []LoopSta
 			own = newScope(state.Project)
 			scopes[key.ProjectID] = own
 		}
-		open, loops, abandoned := followLoop(state.OpenSince, runs, starts, ends)
+		whole := slices.DeleteFunc(slices.Clone(runs), func(run RollupFact) bool { return run.Part })
+		open, loops, abandoned := followLoop(state.OpenSince, whole, starts, ends)
 		for _, counted := range []*scope{scopes[EveryProject], own} {
 			counted.count(runs, loops, abandoned)
 		}
@@ -208,6 +212,11 @@ type scope struct {
 func newScope(project string) *scope { return &scope{project: project, stages: map[Stage]StageTotal{}} }
 
 func (s *scope) add(run RollupFact) {
+	if run.Part {
+		s.addAnswer(run) // its verdict is in its split run's; what it saved is its own
+		s.addStages(run)
+		return
+	}
 	s.runs++
 	switch run.Verdict {
 	case VerdictGreen:
@@ -218,9 +227,21 @@ func (s *scope) add(run RollupFact) {
 		s.errored++
 	}
 	s.toVerdict = append(s.toVerdict, time.Duration(run.VerdictMilliseconds)*time.Millisecond)
+	s.addAnswer(run)
+	s.addStages(run)
+}
+
+// addAnswer counts a run answered from the record and the time that saved (B74).
+func (s *scope) addAnswer(run RollupFact) {
 	if run.Replayed {
 		s.replayed++
 		s.saved += run.SavedSeconds
+	}
+}
+
+// addStages adds what an executed run spent in its stages; a replayed one executed nothing.
+func (s *scope) addStages(run RollupFact) {
+	if run.Replayed {
 		return
 	}
 	for stage, milliseconds := range run.Stages {
