@@ -118,8 +118,12 @@ button.pill { cursor: pointer; }
 .pill[data-status="open"] .pill__dot { background: var(--chart-good); }
 .pill[data-status="reconnecting"] .pill__dot, .pill[data-status="connecting"] .pill__dot { background: var(--chart-warning); }
 .pill[data-status="ended"] .pill__dot { background: var(--chart-critical); }
+/* on a phone the tabs take a row of their own, under the brand and the controls */
 @media (max-width: 48rem) {
-  .app-header { gap: var(--ui-space-3); padding: 0 var(--ui-space-3); }
+  .app-header { flex-wrap: wrap; align-content: center; height: auto; gap: 0 var(--ui-space-3); padding: 0 var(--ui-space-3); }
+  .app-header__brand, .app-header__right { min-height: var(--ui-topbar-h); }
+  .app-header__right { flex-wrap: wrap; justify-content: flex-end; }
+  .app-header__nav { order: 1; flex-basis: 100%; height: 2.5rem; overflow-x: auto; }
   .app-header__who { display: none; }
 }
 </style>
