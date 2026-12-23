@@ -540,10 +540,7 @@ func (d *AgentDispatch) assign() {
 		return
 	}
 	var earliest time.Time
-	var routes imageRoutes // one for the walk: a report that comes during it assigns anew
-	if len(d.waiting) > 0 {
-		routes = d.imageRoutes()
-	}
+	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
 	for position := 0; position < len(d.waiting) && d.anyTakes(); {
 		next := d.waiting[position]
 		agent, until := d.route(next, routes)

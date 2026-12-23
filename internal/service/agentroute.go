@@ -7,12 +7,17 @@ import (
 	"github.com/google/uuid"
 )
 
+// imageWaitLimit bounds, in waits from a run's offer (an hour at the default grace), how long ends
+// of connections that had reported its image prolong its wait for one.
+const imageWaitLimit = 48
+
 // route answers the agent an assignment of run goes to now (design B83): of the agents with a
 // free slot, those that hold the run's image by routes, the one with the most free slots, equal
 // ones by key. It answers none while the agents that hold the image are busy. While no connected
 // agent holds it, the run waits imageWait for one, counted from the later of its offer and the
-// last end of a connection that had reported the image, and until is when that wait ends; after it
-// any free agent takes the run and ends it errored "the image is missing". The caller holds the
+// last end of a connection that had reported the image, but never past imageWaitLimit waits from
+// its offer, so an agent that holds the image and comes and goes cannot keep it for ever. until is
+// when that wait ends; after it any free agent takes the run and ends it errored "the image is missing". The caller holds the
 // mutex.
 func (d *AgentDispatch) route(run waitingRun, routes imageRoutes) (agent *dispatchedAgent, until time.Time) {
 	image := projectImage{project: run.project, reference: run.image}
@@ -36,18 +41,18 @@ func (d *AgentDispatch) route(run waitingRun, routes imageRoutes) (agent *dispat
 	if departed := routes.departed[image]; departed.After(since) {
 		since = departed
 	}
-	if end := since.Add(d.imageWait); time.Now().Before(end) {
+	end := since.Add(d.imageWait)
+	if limit := run.offered.Add(imageWaitLimit * d.imageWait); end.After(limit) {
+		end = limit
+	}
+	if time.Now().Before(end) {
 		return nil, end
 	}
 	return other, time.Time{}
 }
 
-// imageRoutes is the walk's snapshot of the pool, empty without a hub (a test's). The pool's
-// mutex is a leaf under the dispatch's.
+// imageRoutes is the walk's snapshot of the pool, whose mutex is a leaf under the dispatch's.
 func (d *AgentDispatch) imageRoutes() imageRoutes {
-	if d.hub == nil {
-		return imageRoutes{}
-	}
 	return d.hub.pool.routes()
 }
 

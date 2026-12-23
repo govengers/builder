@@ -225,3 +225,38 @@ func TestAFormerImagesDigestAnswersNoRun(t *testing.T) {
 	again := requestRef(t, application, commit)
 	require.Contains(t, answerOf(t, application, again)["reason"], "no executor holds the image")
 }
+
+// A run that waited longer than the wait behind its busy holder waits anew once the holder's
+// connection ends, by a reconnect or without one, and then goes to another agent.
+func TestTheEndOfTheHoldersConnectionStartsTheWaitAnew(t *testing.T) {
+	t.Parallel()
+	for name, reconnects := range map[string]bool{"reconnect": true, "disconnect": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const wait = 3 * time.Second
+			application := routed(t, wait)
+			projectID, commit := project(t, application)
+			holder := connectAnswerAgent(t, application, "agent-1")
+			holder.holds(t, application, projectID, firstImage)
+			holder.Capacity(1, 0, 0)
+			other := connectAnswerAgent(t, application, "agent-2")
+			other.holds(t, application, projectID)
+			other.Capacity(1, 0, 0)
+			run := requestRef(t, application, commit)
+			time.Sleep(wait + 500*time.Millisecond) //nolint:forbidigo // the run ages past the wait
+
+			left := time.Now()
+			if reconnects {
+				back := application.DialAgent(t, testapplication.AgentDial{Key: holder.keyOf})
+				back.Hello(holder.hello)
+			} else {
+				require.NoError(t, holder.Connection.Close())
+			}
+			require.Eventually(t, func() bool { return application.Agents.PoolDigest(holder.key, projectID, firstImage) == "" },
+				5*time.Second, 10*time.Millisecond)
+			other.Capacity(1, 1, 0)
+			other.assigned(t, run)
+			require.GreaterOrEqual(t, time.Since(left), wait)
+		})
+	}
+}

@@ -127,6 +127,28 @@ func TestOnlyTheImagesOfADepartedAgentAreWaitedForAnew(t *testing.T) {
 	require.Same(t, free, agent, "no departed agent had reported its image")
 }
 
+// An agent that holds the image and comes and goes cannot keep a run for ever: from its offer the
+// run waits imageWaitLimit waits for one and no longer.
+func TestTheEndsOfAHoldersConnectionProlongAWaitOnlySoFar(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Minute)
+	free := routes.connect(1, 1)
+	holder := routes.connect(2, 0)
+	routes.reports(holder, map[string]string{routedImage: "sha256:a"})
+	routes.hub.pool.forget(holder.key)
+	delete(routes.agents, holder.key)
+	run := routes.run()
+
+	run.offered = time.Now().Add(-imageWaitLimit*time.Minute + 30*time.Second)
+	agent, until := routes.pick(run)
+	require.Nil(t, agent)
+	require.Equal(t, run.offered.Add(imageWaitLimit*time.Minute), until, "the limit, before the leave's wait ends")
+
+	run.offered = time.Now().Add(-imageWaitLimit * time.Minute)
+	agent, _ = routes.pick(run)
+	require.Same(t, free, agent)
+}
+
 // The runs of one walk are routed by one snapshot: a report that comes between two of them gives
 // the younger one nothing the older one was not offered.
 func TestAWalkReadsOneStateOfTheReports(t *testing.T) {
