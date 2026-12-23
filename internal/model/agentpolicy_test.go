@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -51,4 +52,30 @@ func TestAnAgentsSandboxPolicyChangesWithEveryValue(t *testing.T) {
 	}
 	require.NotContains(t, strings.Join(model.AgentSandboxPolicy(agentOf(model.AgentLimits{CPUs: 2, MemoryBytes: 1 << 30, Processes: 512})), ","), "tmpfs=")
 	require.Equal(t, policy, model.AgentSandboxPolicy(base), "a function of the hello alone")
+}
+
+// An agent that names no runtime runs Docker (B150): its runs' fingerprint is the one from before
+// runtimes were named, so the greens recorded then still answer.
+func TestADockerAgentsFingerprintIsTheOneFromBeforeRuntimes(t *testing.T) {
+	t.Parallel()
+	agent := agentOf(model.AgentLimits{CPUs: 8, MemoryBytes: 8 << 30, Processes: 4096, TmpfsBytes: 4 << 30})
+	fingerprint := func(agent model.AgentConnection) string {
+		return model.ExecutionPolicy{Sandbox: model.AgentSandboxPolicy(agent), WorkspaceBytes: 1 << 31, WorkspaceFiles: 200000}.Fingerprint()
+	}
+
+	require.Equal(t, "sha256:e10e681b6581943c49f1b68cb6fd4c43acb586671d0e92cf8cbc0f4b40a311c9", fingerprint(agent))
+}
+
+// Another runtime than Docker is named in the policy, so it never answers Docker's runs or they
+// its (B150).
+func TestAnAgentsSandboxPolicyNamesAnotherRuntimeThanDocker(t *testing.T) {
+	t.Parallel()
+	agent := agentOf(model.AgentLimits{CPUs: 2, MemoryBytes: 1 << 30, Processes: 512})
+	docker := model.AgentSandboxPolicy(agent)
+
+	agent.Runtime = model.RuntimeDocker
+	require.Equal(t, docker, model.AgentSandboxPolicy(agent), "named or not, Docker is Docker")
+
+	agent.Runtime = model.RuntimeKubernetes
+	require.Equal(t, append(slices.Clone(docker), "runtime=kubernetes"), model.AgentSandboxPolicy(agent))
 }

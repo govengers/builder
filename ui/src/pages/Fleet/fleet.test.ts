@@ -5,7 +5,7 @@ import { pausedSentence } from '@/errors'
 import { agentState, forgetFailure, forgettable, runsByAgent, slotsLine } from './fleet'
 
 const agent = (change: Partial<AgentItem>): AgentItem => ({
-  id: 'a', name: 'agent-1', session: 's', version: '1', cpus: 4, memoryBytes: 8 << 30, processes: 4096, capacity: 2, generation: 1,
+  id: 'a', name: 'agent-1', session: 's', version: '1', runtime: 'docker', cpus: 4, memoryBytes: 8 << 30, processes: 4096, capacity: 2, generation: 1,
   connectedAt: '2026-12-05T10:00:00Z', disconnectedAt: null, forgottenAt: null, ...change,
 })
 
