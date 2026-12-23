@@ -1183,7 +1183,7 @@ func (d *Dispatcher) drainOffers() {
 		next := d.toOffer[0]
 		d.toOffer = d.toOffer[1:]
 		d.mutex.Unlock()
-		d.agents.Offer(next.ID, queuedAt(next))
+		d.agents.Offer(next, queuedAt(next))
 	}
 }
 
@@ -1574,4 +1574,11 @@ func (d *Dispatcher) redispatch(ctx context.Context, id uuid.UUID) {
 		return
 	}
 	d.dispatch(ctx, *current)
+}
+
+// Holds implements AgentHoldings by the agents' dispatch; with M1's executor no agent holds
+// anything.
+func (d *Dispatcher) Holds(agent, project uuid.UUID) bool {
+	holdings, onAgents := d.agents.(AgentHoldings)
+	return onAgents && holdings.Holds(agent, project)
 }

@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"github.com/google/uuid"
 	"github.com/govengers/auth/seal"
 	"github.com/govengers/jobs"
@@ -199,7 +201,10 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	require.NoError(t, err)
 	routerOptions := &server.Options{
 		Engine: application.Engine, Authentication: identities, Emitter: application.Events, Metrics: telemetry.NewRegistry(), Health: probes, Version: "test",
-		Public: application.Execution.Git.Register, Agents: application.AgentSockets.Register, Authenticated: application.Execution.LogStream.Register,
+		Public: func(router gin.IRouter) {
+			application.Execution.Git.Register(router)
+			application.Execution.AgentObjects.Register(router)
+		}, Agents: application.AgentSockets.Register, Authenticated: application.Execution.LogStream.Register,
 	}
 	if leader != nil {
 		routerOptions.Available, routerOptions.Fence = leader.Available, leader.FenceContext

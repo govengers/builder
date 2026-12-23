@@ -1,0 +1,82 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/govengers/auth"
+	wideevent "github.com/govengers/wide-event-logger"
+
+	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/model"
+)
+
+// AgentHoldings says which projects an agent holds a running assignment of.
+type AgentHoldings interface {
+	Holds(agent, project uuid.UUID) bool
+}
+
+// AgentObjects serves a project's objects to an agent on another host (design B134): upload-pack,
+// for an agent key that holds a running assignment of the project.
+type AgentObjects struct {
+	keys         *KeyService
+	holdings     AgentHoldings
+	repositories *git.Repositories
+}
+
+// AgentObjectsOptions are NewAgentObjects' dependencies, all required.
+type AgentObjectsOptions struct {
+	KeyService   *KeyService
+	Holdings     AgentHoldings
+	Repositories *git.Repositories
+}
+
+// NewAgentObjects checks the options.
+func NewAgentObjects(options *AgentObjectsOptions) (*AgentObjects, error) {
+	if options == nil || options.KeyService == nil || options.Holdings == nil || options.Repositories == nil {
+		return nil, errors.New("agent objects: KeyService, Holdings and Repositories are required")
+	}
+	return &AgentObjects{keys: options.KeyService, holdings: options.Holdings, repositories: options.Repositories}, nil
+}
+
+// Authorize answers the agent key that secret is: auth.ErrUnauthenticated for anything but an
+// active key of the role agent, model.ErrNotFound for a project the agent holds no running
+// assignment of, an unknown one alike, so a caller learns nothing of the projects.
+func (a *AgentObjects) Authorize(ctx context.Context, secret string, project uuid.UUID) (uuid.UUID, error) {
+	key, err := a.keys.Authenticate(ctx, secret)
+	switch {
+	case errors.Is(err, model.ErrNotFound):
+		return uuid.Nil, auth.ErrUnauthenticated
+	case err != nil:
+		return uuid.Nil, fmt.Errorf("agent objects: read the key: %w", err)
+	case key.Role != model.RoleAgent:
+		return uuid.Nil, auth.ErrUnauthenticated
+	}
+	wideevent.FromContext(ctx).UUID("agent.key", key.ID).UUID("project.id", project)
+	if !a.holdings.Holds(key.ID, project) {
+		return uuid.Nil, fmt.Errorf("agent objects: no running assignment of the project %s: %w", project, model.ErrNotFound)
+	}
+	return key.ID, nil
+}
+
+// Advertise writes upload-pack's advertisement of an authorized project.
+func (a *AgentObjects) Advertise(ctx context.Context, project uuid.UUID, output io.Writer) error {
+	return a.repositories.AdvertiseUpload(ctx, project, output)
+}
+
+// Upload answers one upload-pack request of an authorized project; model.ErrObjectsCollected,
+// with nothing written, while a collection holds the repository.
+func (a *AgentObjects) Upload(ctx context.Context, project uuid.UUID, input io.Reader, output io.Writer) error {
+	began := time.Now()
+	held, release, err := a.repositories.HoldUpload(ctx, project)
+	wideevent.FromContext(ctx).Int64("objects.hold_wait_ms", time.Since(began).Milliseconds())
+	if err != nil {
+		return err
+	}
+	defer release()
+	return a.repositories.UploadPack(held, project, input, output)
+}

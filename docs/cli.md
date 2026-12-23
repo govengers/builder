@@ -241,7 +241,9 @@ Not for people: the agent of a host (design B80), a service of its own beside th
 directory: a second one waits as a standby until the first ends, and a standby stopped while it
 waits ends without an error. Its instance id is written once into `<data>/agent/instance-id`, its
 session is new at every start (B82). It dials the server's agents' socket at `BUILDER_URL` with
-its key `BUILDER_AGENT_KEY` (an API key of the role `agent`), says hello with its slots
+its key `BUILDER_AGENT_KEY` (an API key of the role `agent`), takes a run's objects from the server's
+repositories below its data directory (`OBJECTS_FROM=directory`, the default, on the server's host) or from the
+server's upload-pack routes (`OBJECTS_FROM=server`, an agent on another host, design B134), says hello with its slots
 (`RUNS_AT_ONCE`, default 4) and its sandboxes' limits (`SANDBOX_CPUS` 4, `SANDBOX_MEMORY_MEBIBYTES`
 8192, `SANDBOX_PROCESSES` 4096, a tmpfs at `/tmp` of `SANDBOX_TMPFS_MEBIBYTES` 4096, at most half of the memory) and its architecture (its own `GOARCH` with `UNIT_GOAMD64`, default
 `v1`, or `UNIT_GOARM64`, default `v8.0`, the level unit runs' binaries are built for; it refuses to
