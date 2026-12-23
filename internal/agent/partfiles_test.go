@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -179,10 +180,11 @@ func TestAProgramTwoFollowersAreGivenIsFetchedOnce(t *testing.T) {
 	program := "a test binary"
 	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(program)))
 	files := &fakeFiles{held: map[string]string{hash: program}}
-	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(t.TempDir(), "binaries"), Files: files})
+	stored := filepath.Join(t.TempDir(), "binaries")
+	store, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: stored, Files: files})
 	require.NoError(t, err)
-	require.NoError(t, binaries.Load())
-	executions := executionsWithStore(t, files, binaries)
+	require.NoError(t, store.Load())
+	executions := executionsWithStore(t, files, store)
 	follower := func() protocol.Assign {
 		return command(func(assign *protocol.Assign) {
 			assign.Inputs = []model.PartInput{{Name: "build/test", SHA256: hash, Executable: true}}
@@ -192,6 +194,7 @@ func TestAProgramTwoFollowersAreGivenIsFetchedOnce(t *testing.T) {
 		job, outcome := agent.PartFiles(t.Context(), executions, follower(), execute.Result{})
 		require.Nil(t, outcome)
 		require.Equal(t, []string{"build/test=" + program}, job.Command)
+		require.NotContains(t, job.Inputs[0].Path, stored, "the store holds it only until it is placed")
 		clear(files.held)
 	}
 }
@@ -231,4 +234,56 @@ func TestAPanicInAFetchEndsTheAssignmentOnly(t *testing.T) {
 
 	require.NotNil(t, refused)
 	require.Equal(t, "the input build/test could not be fetched", refused.Summary)
+}
+// runtimePrepares is a runtime that gets a sandbox as far as its inputs.
+type runtimePrepares struct{ runtimeNever }
+
+func (runtimePrepares) Digest(context.Context, string) (string, error) {
+	return "sha256:" + strings.Repeat("a", 64), nil
+}
+
+func (runtimePrepares) CreateNetwork(context.Context, string, map[string]string) error { return nil }
+
+func (runtimePrepares) RemoveNetwork(context.Context, string) error { return nil }
+
+// objectsAtHand have every commit.
+type objectsAtHand struct{ objectsFailing }
+
+func (*objectsAtHand) Fetch(context.Context, uuid.UUID, string, ...string) (string, error) {
+	return "", nil
+}
+
+// A program the server answers with other bytes than its hash names ends the assignment errored
+// before anything of it runs, though it is placed from the host's store (B123, B168).
+func TestAProgramWithOtherBytesNeverRuns(t *testing.T) {
+	t.Parallel()
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte("a test binary")))
+	files := &fakeFiles{held: map[string]string{hash: "another program"}}
+	data, err := os.MkdirTemp("/tmp", "parts") // a unix socket's path is short
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(data) })
+	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(data, "agent", "binaries"), Files: files})
+	require.NoError(t, err)
+	require.NoError(t, binaries.Load())
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
+	require.NoError(t, err)
+	runner := filepath.Join(data, "builder")
+	require.NoError(t, os.WriteFile(runner, []byte("the runner"), 0o700)) //nolint:gosec // G306: executable
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: runner,
+		Runtime: runtimePrepares{}, Cgroups: execute.Cgroups{Root: t.TempDir()}, Logs: logs,
+		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimePrepares{}, Files: files, Binaries: binaries, Objects: &objectsAtHand{}})
+	follower := command(func(assign *protocol.Assign) {
+		assign.Project, assign.Image, assign.Timeout, assign.Command = uuid.New(), "golang:1", 60, []string{"true"}
+		assign.Inputs = []model.PartInput{{Name: "build/test", SHA256: hash, Executable: true}}
+	})
+
+	execution := executions.Execute(t.Context(), follower, func(time.Time) { t.Error("the command was started") })
+
+	require.Equal(t, protocol.Outcome{Verdict: "errored", Summary: "the input is not the file its hash names: build/test"}, execution.Outcome)
+	_, err = execution.Release(t.Context())
+	require.NoError(t, err)
 }

@@ -140,11 +140,31 @@ func (r Run) GivenWhole(needs []string, parts []Run, files map[uuid.UUID][]RunBl
 	if err != nil {
 		return err
 	}
-	byName := func(left, right PartInput) int { return strings.Compare(left.Name, right.Name) }
-	if len(needed) != len(needs) || !slices.Equal(slices.SortedFunc(slices.Values(inputs), byName), slices.SortedFunc(slices.Values(r.Files.Inputs), byName)) {
+	if len(needed) != len(needs) || !sameInputs(inputs, r.Files.Inputs) {
 		return PartInputsError(SummaryLine(r.Part + " not run: it was not given all the files of " + strings.Join(needs, " and ")))
 	}
 	return nil
+}
+
+// ClosingGivenWhole says why the closing part's run was not given what its split run's parts
+// ended with (ClosingInputs), nil when it was. parts are the split run's, the closing one among
+// them or not, files those of the giving ones.
+func (r Run) ClosingGivenWhole(parts []Run, files map[uuid.UUID][]RunBlob) error {
+	giving := slices.DeleteFunc(slices.Clone(parts), func(part Run) bool { return part.Part == r.Part })
+	inputs, _, err := ClosingInputs(giving, files)
+	if err != nil {
+		return err
+	}
+	if !sameInputs(inputs, r.Files.Inputs) {
+		return PartInputsError("closing not run: it was not given all the files of the parts")
+	}
+	return nil
+}
+
+// sameInputs says whether both name the same files, each by name, hash and executable flag.
+func sameInputs(want, got []PartInput) bool {
+	byName := func(left, right PartInput) int { return strings.Compare(left.Name, right.Name) }
+	return slices.Equal(slices.SortedFunc(slices.Values(want), byName), slices.SortedFunc(slices.Values(got), byName))
 }
 
 // preparedFor says whether got is the green and merged run of want: of the same split run, with its command,

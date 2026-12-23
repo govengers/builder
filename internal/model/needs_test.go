@@ -171,6 +171,9 @@ func TestASplitRunHoldsFollowersOnlyBehindTheirGreenPart(t *testing.T) {
 	whole := append(append([]model.Run{}, green...), followers...)
 	require.True(t, split.Holds(green))
 	require.True(t, split.Holds(whole))
+	behind := slices.Clone(whole)
+	slices.Reverse(behind) // followers a later leader inserted, its clock behind, come first
+	require.True(t, split.Holds(behind))
 	done := []model.Run{ended(whole[0], model.VerdictGreen), ended(whole[1], model.VerdictGreen), ended(whole[2], model.VerdictGreen), ended(whole[3], model.VerdictGreen)}
 	require.True(t, split.Holds(append(done, closing)))
 	for index := range done {
@@ -359,7 +362,7 @@ func TestARedSplitRunAlsoNamesTheErroredPartThatKeptAFollower(t *testing.T) {
 	parts[0], parts[1] = ended(parts[0], model.VerdictErrored), ended(parts[1], model.VerdictRed)
 	outcome := model.MergeParts(split, len(parts), parts)
 	require.Equal(t, model.VerdictRed, outcome.Verdict)
-	require.Equal(t, "1 of 2 parts red: lint; errored: build", outcome.Summary)
+	require.Equal(t, "service not run: build is errored; closing not run: build is errored; 1 of 2 parts red: lint", outcome.Summary)
 }
 
 // declaredRuns are the runs a split run of parts has once every part has run.
@@ -475,6 +478,6 @@ func TestALongRedSummaryStillNamesWhatKeptAFollower(t *testing.T) {
 		runs[index] = ended(runs[index], model.VerdictRed)
 	}
 	summary := model.MergeParts(split, len(runs), runs).Summary
-	require.True(t, strings.HasSuffix(summary, "; errored: build"), summary)
+	require.True(t, strings.HasPrefix(summary, "service not run: build is errored; 16 of 17 parts red: "), summary)
 	require.LessOrEqual(t, len(summary), 500)
 }

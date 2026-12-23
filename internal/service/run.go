@@ -156,7 +156,7 @@ func (s *RunService) InsertClosing(ctx context.Context, closing model.Run) error
 	return s.runs.InsertClosing(ctx, closing)
 }
 
-// GivenWhole says why a follower's run of the split run lacks files of the parts it needs
+// GivenWhole says why a follower's or the closing part's run of the split run lacks files
 // (repository.RunRepository.GivenWhole).
 func (s *RunService) GivenWhole(ctx context.Context, parent model.Run) error {
 	return s.runs.GivenWhole(ctx, parent)

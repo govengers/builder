@@ -143,7 +143,8 @@ func TestNoMergeIsGreenWithoutEveryDeclaredPart(t *testing.T) {
 	parts := two.PartRuns("")
 	require.True(t, two.Holds(parts))
 	require.False(t, two.Holds(parts[:2]))
-	require.False(t, two.Holds([]model.Run{parts[1], parts[0], parts[2]}))
+	require.True(t, two.Holds([]model.Run{parts[2], parts[1], parts[0]}), "membership is by part and shard, never by the order of ids")
+	require.False(t, two.Holds([]model.Run{parts[0], parts[1], parts[1]}), "a shard twice")
 }
 
 // A shard is recorded and answered under a policy of its own, so a server that knows no shards

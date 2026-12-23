@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -423,56 +422,100 @@ func queueFollower(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID,
 }
 
 // recordedFiles are parts with what each of the giving ones that was answered from the record
-// must hold: its source's files (B140, B168). A source that is gone records none.
+// must hold: its source's files (B140, B168). A source that is gone records none. The sources are
+// read at once.
 func recordedFiles(ctx context.Context, queries *sqlc.Queries, parts []model.Run, giving []string) ([]model.Run, error) {
 	recorded := slices.Clone(parts)
-	for index, part := range recorded {
-		if part.AnsweredFrom == nil || !slices.Contains(giving, part.Part) {
-			continue
+	answered := func(part model.Run) bool { return part.AnsweredFrom != nil && slices.Contains(giving, part.Part) }
+	var sources []uuid.UUID
+	for _, part := range recorded {
+		if answered(part) {
+			sources = append(sources, *part.AnsweredFrom)
 		}
-		source, err := getRun(ctx, queries, *part.AnsweredFrom)
-		switch {
-		case errors.Is(mapError(err), model.ErrNotFound):
-			recorded[index].FilesManifest = ""
-		case err != nil:
-			return nil, err
-		default:
-			recorded[index].FilesManifest = source.FilesManifest
+	}
+	if len(sources) == 0 {
+		return recorded, nil
+	}
+	rows, err := queries.ListRunsByID(ctx, sources) // at most model.MaximumPartRuns
+	if err != nil {
+		return nil, err
+	}
+	manifests := make(map[uuid.UUID]string, len(rows))
+	for _, row := range rows {
+		manifests[row.Run.ID] = toRun(row.Run, row.Project, nil).FilesManifest
+	}
+	for index, part := range recorded {
+		if answered(part) {
+			recorded[index].FilesManifest = manifests[*part.AnsweredFrom]
 		}
 	}
 	return recorded, nil
 }
 
-// GivenWhole says, as a model.PartInputsError, why a follower's run of the split run was not
-// given all the files of the parts it needs (B168), nil when every one was.
+// GivenWhole says, as a model.PartInputsError, why a follower's or the closing part's run of the
+// split run was not given all the files it is owed (B140, B168), nil when every one was. Each
+// source and file is read once, whatever the number of followers.
 func (r *RunRepository) GivenWhole(ctx context.Context, parent model.Run) error {
 	queries := sqlc.New(r.transactions.database(ctx))
 	parts, err := splitParts(ctx, queries, parent.ID)
 	if err != nil {
 		return fmt.Errorf("list the parts of run %s: %w", parent.ID, mapError(err))
 	}
+	followers, closing, giving := givenRuns(parent, parts)
+	if len(giving) == 0 {
+		return nil
+	}
+	recorded, err := recordedFiles(ctx, queries, parts, giving)
+	if err != nil {
+		return fmt.Errorf("read the sources of run %s: %w", parent.ID, mapError(err))
+	}
+	files, err := partBlobs(ctx, queries, parent.ID, giving)
+	if err != nil {
+		return fmt.Errorf("list the files of run %s: %w", parent.ID, mapError(err))
+	}
+	for _, follower := range followers {
+		if err := follower.run.GivenWhole(follower.needs, recorded, files); err != nil {
+			return err
+		}
+	}
+	if closing == nil {
+		return nil
+	}
+	return closing.ClosingGivenWhole(recorded, files)
+}
+
+// givenRun is a follower's run and the parts it needs.
+type givenRun struct {
+	run   model.Run
+	needs []string
+}
+
+// givenRuns are the runs of a split run's parts that are given files, the closing part's apart,
+// and the names of the parts whose files that takes.
+func givenRuns(parent model.Run, parts []model.Run) (followers []givenRun, closing *model.Run, giving []string) {
+	needs := map[string][]string{}
 	for _, part := range parent.Recipe.Parts {
-		if len(part.Needs) == 0 || !slices.ContainsFunc(parts, func(run model.Run) bool { return run.Part == part.Name }) {
-			continue
+		needs[part.Name] = part.Needs
+	}
+	declared, closes := parent.ClosingPart()
+	for _, run := range parts {
+		switch {
+		case closes && run.Part == declared.Name:
+			closing = &run
+		case len(needs[run.Part]) > 0:
+			followers = append(followers, givenRun{run: run, needs: needs[run.Part]})
+			giving = append(giving, needs[run.Part]...)
 		}
-		recorded, err := recordedFiles(ctx, queries, parts, part.Needs)
-		if err != nil {
-			return fmt.Errorf("read the sources of run %s: %w", parent.ID, mapError(err))
-		}
-		files, err := partBlobs(ctx, queries, parent.ID, part.Needs)
-		if err != nil {
-			return fmt.Errorf("list the files of run %s: %w", parent.ID, mapError(err))
-		}
+	}
+	if closing != nil {
 		for _, run := range parts {
-			if run.Part != part.Name {
-				continue
-			}
-			if err := run.GivenWhole(part.Needs, recorded, files); err != nil {
-				return err
+			if !run.Files.Prepares && run.Part != closing.Part {
+				giving = append(giving, run.Part)
 			}
 		}
 	}
-	return nil
+	slices.Sort(giving)
+	return followers, closing, slices.Compact(giving)
 }
 
 // splitParts are the runs of a split run's parts, in id order, as a transaction reads them.
@@ -538,8 +581,8 @@ func putPartInputs(ctx context.Context, queries *sqlc.Queries, run uuid.UUID, he
 // partBlobs are the files of the named parts of a split run, by part run; what only a build needed
 // is not one of them.
 func partBlobs(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID, parts []string) (map[uuid.UUID][]model.RunBlob, error) {
-	// one past the bound says that the files are over it
-	rows, err := queries.ListPartBlobs(ctx, sqlc.ListPartBlobsParams{Parent: parent, Parts: parts, Maximum: model.MaximumClosingInputs + 1})
+	// one past the bound of each part says that its files, or a taker's together, are over it
+	rows, err := queries.ListPartBlobs(ctx, sqlc.ListPartBlobsParams{Parent: parent, Parts: parts, Maximum: int32(max(len(parts), 1) * (model.MaximumClosingInputs + 1))}) //nolint:gosec // G115: model bounds the parts to 32
 	if err != nil {
 		return nil, err
 	}

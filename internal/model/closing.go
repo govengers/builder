@@ -59,22 +59,21 @@ func ValidOutputPattern(pattern string) bool {
 	return len(pattern) <= maximumOutputPatternBytes && glob.Valid(pattern)
 }
 
-// ClosingNotRun says on the outcome of the other parts that the closing part never started
-// (B140): the first part in declared order that is not green is named, before the rest of the
-// summary, so the 500-byte bound never takes it. It answers the outcome and the split run's log
-// line.
-func ClosingNotRun(outcome Outcome, parts []Run) (Outcome, string) {
+// ClosingNotRun says why the closing part of a split run with these parts never starts (B140):
+// the first part in declared order that is not green, "" when every one is.
+func ClosingNotRun(parts []Run) string {
 	for _, part := range sortedByID(parts) {
-		if part.Verdict == VerdictGreen {
-			continue
+		if part.Verdict != VerdictGreen {
+			return "closing not run: " + part.PartLabel() + " is " + part.ended()
 		}
-		verdict := string(part.Verdict)
-		if part.State == RunStateCancelled {
-			verdict = string(RunStateCancelled)
-		}
-		reason := "closing not run: " + part.PartLabel() + " is " + verdict
-		outcome.Summary = SummaryLine(reason + "; " + outcome.Summary)
-		return outcome, "[builder] " + reason + "\n"
 	}
-	return outcome, ""
+	return ""
+}
+
+// ended says how a part that is not green ended.
+func (r Run) ended() string {
+	if r.State == RunStateCancelled {
+		return string(RunStateCancelled)
+	}
+	return string(r.Verdict)
 }

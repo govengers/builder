@@ -47,9 +47,8 @@ func (e *executions) withPartFiles(ctx context.Context, assign protocol.Assign, 
 	if err != nil {
 		return refuse("the part's files could not be placed")
 	}
-	inputs, release, missing := e.fetchInputs(ctx, assign, directory)
+	inputs, missing := e.fetchInputs(ctx, assign, directory)
 	if missing != "" {
-		release()
 		return refuse("the input " + missing + " could not be fetched")
 	}
 	command.inputs = append(command.inputs, inputs...)
@@ -58,20 +57,17 @@ func (e *executions) withPartFiles(ctx context.Context, assign protocol.Assign, 
 			return nil, e.putOutputs(ctx, assign, *result, filepath.Join(directory, "outputs"))
 		}
 	}
-	command.done = func() {
-		release()
-		_ = e.executor.RemoveFiles(assign.Assignment)
-	}
+	command.done = func() { _ = e.executor.RemoveFiles(assign.Assignment) }
 	return command, nil
 }
 
 // fetchInputs fetches the assignment's inputs, inputsAtOnce side by side, each placed with its
 // hash to be checked. They come through the host's store (B143), so followers on one host bring
-// each once (B168); release lets the store have them again. missing
-// names the first input, in the assignment's order, that could not be fetched.
-func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, directory string) (inputs []execute.Input, release func(), missing string) {
+// each once (B168). missing names the first input, in the assignment's order, that could not be
+// fetched.
+func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, directory string) (inputs []execute.Input, missing string) {
 	inputs = make([]execute.Input, len(assign.Inputs))
-	releases, failed := make([]func(), len(assign.Inputs)), make([]error, len(assign.Inputs))
+	failed := make([]error, len(assign.Inputs))
 	turns := make(chan struct{}, inputsAtOnce)
 	var fetches sync.WaitGroup
 	for index, input := range assign.Inputs {
@@ -83,39 +79,35 @@ func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, di
 					failed[index] = fmt.Errorf("the fetch of an input panicked: %v", recovered)
 				}
 			}()
-			var path string
-			path, releases[index], failed[index] = e.fetchInput(ctx, assign.Assignment, input, filepath.Join(directory, strconv.Itoa(index)))
+			path := filepath.Join(directory, strconv.Itoa(index))
+			failed[index] = e.fetchInput(ctx, assign.Assignment, input, path)
 			inputs[index] = execute.Input{Name: input.Name, Path: path, SHA256: input.SHA256}
 		})
 	}
 	fetches.Wait()
-	release = func() {
-		for _, let := range releases {
-			if let != nil {
-				let()
-			}
-		}
-	}
 	if index := slices.IndexFunc(failed, func(err error) bool { return err != nil }); index >= 0 {
 		wideevent.FromContext(ctx).Err("files.input_error", failed[index])
-		return nil, release, assign.Inputs[index].Name
+		return nil, assign.Inputs[index].Name
 	}
-	return inputs, release, ""
+	return inputs, ""
 }
 
-// fetchInput brings one input and answers the file to place: a program is the host store's own,
-// any other a copy of it at path, as the store's file is executable. Without a store it is fetched
-// to path.
-func (e *executions) fetchInput(ctx context.Context, assignment uuid.UUID, input model.PartInput, path string) (string, func(), error) {
+// fetchInput brings one input to path, a file of the assignment's own, so the store holds it no
+// longer than that takes: a program is a link to the host store's file, any other a copy, as that
+// file is executable. Without a store it is fetched to path.
+func (e *executions) fetchInput(ctx context.Context, assignment uuid.UUID, input model.PartInput, path string) error {
 	if e.binaries == nil {
-		return path, nil, e.files.Get(ctx, assignment, input.SHA256, path, input.Executable)
+		return e.files.Get(ctx, assignment, input.SHA256, path, input.Executable)
 	}
 	kept, release, err := e.binaries.Take(ctx, assignment, input.SHA256)
-	if err != nil || input.Executable {
-		return kept, release, err
+	if err != nil {
+		return err
 	}
 	defer release()
-	return path, nil, copyFile(kept, path)
+	if input.Executable {
+		return os.Link(kept, path) // one filesystem, as the store's Give needs too
+	}
+	return copyFile(kept, path)
 }
 
 // copyFile writes the bytes of source to destination, which is not there yet, readable and not

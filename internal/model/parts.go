@@ -299,62 +299,64 @@ func (r Run) WithShards(counts map[string]int) Run {
 	return r
 }
 
-// Holds says whether parts, in id order, are ones the split run's declaration makes: first one
-// run for every part that follows none and each of its shards, with its command and timeout, and
-// at least one (B136); then those of followers, a follower's shards together, only behind the
+// Holds says whether parts are ones the split run's declaration makes, by name and shard and
+// never by the order of their ids, which a follower inserted by a later leader, its clock behind,
+// does not keep: one run for every part that follows none and each of its shards, with its command
+// and timeout, and at least one (B136); of a follower none or all of its shards, only with the
 // green and merged runs of the parts it needs and each given files of every one of them (B168);
-// and, once every follower is there and every run is green and merged, at most one of the closing
-// part (B140). A part with a target has as many shards as its runs say, at most the
+// and, once every follower is there and every other run is green and merged, at most one of the
+// closing part (B140). A part with a target has as many shards as its runs say, at most the
 // declared ones. A declaration this server cannot read makes none.
 func (r Run) Holds(parts []Run) bool {
+	runs := map[string][]Run{}
+	for _, run := range parts {
+		runs[run.Part] = append(runs[run.Part], run)
+	}
 	chosen := map[string]int{}
+	for name, got := range runs {
+		chosen[name] = max(got[0].Shard.Total, 1)
+	}
 	for _, part := range r.Recipe.Parts {
 		if part.Target == 0 {
-			continue
-		}
-		if index := slices.IndexFunc(parts, ofPart(part.Name)); index >= 0 {
-			chosen[part.Name] = max(parts[index].Shard.Total, 1)
-		} else if len(part.Needs) == 0 {
-			return false
+			delete(chosen, part.Name)
 		}
 	}
 	split := r.WithShards(chosen)
-	first := split.PartRuns("")
-	if len(first) == 0 || len(parts) < len(first) || !declaredAs(first, parts[:len(first)]) {
-		return false
-	}
-	return split.holdsLater(parts, parts[len(first):])
-}
-
-// holdsLater says whether rest, the runs of parts behind those the split run began with, are
-// followers' and then the closing part's.
-func (r Run) holdsLater(parts, rest []Run) bool {
-	waiting := map[string]Part{}
-	for _, part := range r.Recipe.Parts {
-		if len(part.Needs) > 0 {
-			waiting[part.Name] = part
-		}
-	}
-	for len(rest) > 0 {
-		part, follows := waiting[rest[0].Part]
-		if !follows {
-			break
-		}
-		runs := r.shardRuns(part, "")
-		if len(rest) < len(runs) || !declaredAs(runs, rest[:len(runs)]) || !allGreen(part.Needs, parts) ||
-			slices.ContainsFunc(rest[:len(runs)], func(run Run) bool { _, missing := unfed(part.Needs, run.Files.Inputs); return missing }) {
+	began, unfollowed, closing := 0, false, []Run(nil)
+	for _, part := range split.Recipe.Parts {
+		got, there := runs[part.Name]
+		delete(runs, part.Name)
+		switch {
+		case part.Closing:
+			closing = got
+		case len(part.Needs) == 0:
+			if !split.madeOf(part, got) {
+				return false
+			}
+			began++
+		case !there:
+			unfollowed = true
+		case !split.madeOf(part, got) || !allGreen(part.Needs, parts) ||
+			slices.ContainsFunc(got, func(run Run) bool { _, missing := unfed(part.Needs, run.Files.Inputs); return missing }):
 			return false
 		}
-		delete(waiting, part.Name)
-		rest = rest[len(runs):]
 	}
-	if len(rest) == 0 {
+	if began == 0 || len(runs) > 0 {
+		return false
+	}
+	if closing == nil {
 		return true
 	}
-	closing, found := r.ClosingPart()
-	before := parts[:len(parts)-len(rest)]
-	return found && len(waiting) == 0 && declaredAs([]Run{r.partRun(closing, "")}, rest) &&
-		!slices.ContainsFunc(before, func(run Run) bool { return !mergedGreen(run) })
+	declared, _ := r.ClosingPart()
+	return !unfollowed && declaredAs([]Run{r.partRun(declared, "")}, closing) &&
+		!slices.ContainsFunc(parts, func(run Run) bool { return run.Part != declared.Name && !mergedGreen(run) })
+}
+
+// madeOf says whether got are the runs of the part, one for each of its shards, in any order.
+func (r Run) madeOf(part Part, got []Run) bool {
+	ordered := slices.Clone(got)
+	slices.SortFunc(ordered, func(left, right Run) int { return cmp.Compare(left.Shard.Index, right.Shard.Index) })
+	return len(got) > 0 && declaredAs(r.shardRuns(part, ""), ordered)
 }
 
 // declaredAs says whether the runs are the declared ones, one for one.
@@ -451,10 +453,10 @@ func MergeParts(parent Run, declared int, parts []Run) Outcome {
 	case len(red) > 0:
 		return Outcome{
 			Verdict: VerdictRed, TimedOut: !slices.ContainsFunc(red, func(part Run) bool { return !part.TimedOut }), ExitCode: partsExitCode(red),
-			Summary: withSuffix(partsSummary("red", red, len(parts)), blocking(parent.Followers(parts).Never, errored)),
+			Summary: parent.failedSummary("red", red, parts),
 		}
 	case len(errored) > 0:
-		return Outcome{Verdict: VerdictErrored, Summary: partsSummary("errored", errored, len(parts))}
+		return Outcome{Verdict: VerdictErrored, Summary: parent.failedSummary("errored", errored, parts)}
 	case lacking > 0:
 		return Errored(fmt.Sprintf("%d declared parts did not run", lacking))
 	}
@@ -479,27 +481,24 @@ func partsExitCode(red []Run) *int {
 	return red[first].ExitCode
 }
 
-// withSuffix is the summary ended by suffix, cut before it where both do not fit.
-func withSuffix(summary, suffix string) string {
-	if room := maximumSummaryLength - len(suffix); len(summary) > room {
-		summary = strings.ToValidUTF8(summary[:max(room, 0)], "")
-	}
-	return SummaryLine(summary + suffix)
-}
-
-// blocking names, for a red summary, the errored parts that kept a follower from running: they
-// would else go unnamed behind the red ones (B168).
-func blocking(never []NotRun, errored []Run) string {
-	var labels []string
-	for _, part := range sortedByID(errored) {
-		if slices.ContainsFunc(never, func(not NotRun) bool { return slices.Contains(not.Part.Needs, part.Part) }) {
-			labels = append(labels, part.PartLabel())
+// failedSummary is the summary of a split run that is not green: what kept the rest from running
+// first, each needed part that did once (B168) and then the closing part (B140), and the failed
+// parts behind it, which the bound cuts.
+func (r Run) failedSummary(verb string, failed, parts []Run) string {
+	var reasons []string
+	named := map[string]bool{}
+	for _, never := range r.Followers(parts).Never {
+		if !named[never.Blocker.Part] {
+			named[never.Blocker.Part] = true
+			reasons = append(reasons, never.reason())
 		}
 	}
-	if len(labels) == 0 {
-		return ""
+	if closing, declared := r.ClosingPart(); declared && !slices.ContainsFunc(parts, ofPart(closing.Name)) {
+		if reason := ClosingNotRun(parts); reason != "" {
+			reasons = append(reasons, reason)
+		}
 	}
-	return "; errored: " + strings.Join(labels, ", ")
+	return SummaryLine(strings.Join(append(reasons, partsSummary(verb, failed, len(parts))), "; "))
 }
 
 // partsSummary names the parts that failed, in the order of their declaration (their ids').

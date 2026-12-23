@@ -156,6 +156,9 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	if need, unfed := run.Files.Unfed(); unfed {
 		return nil, fmt.Errorf("%w: the run is not given the files of %s", errNoAnswer, need)
 	}
+	if err := s.closingWhole(ctx, run); err != nil {
+		return nil, err
+	}
 	// Every step's time is recorded before its result is judged: a lookup that ends at a step
 	// still says what it spent there.
 	timed := stepTimer(ctx)
@@ -191,6 +194,23 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	}
 	defer timed("finish")
 	return s.finish(ctx, run, *source, key, now)
+}
+
+// closingWhole answers errNoAnswer for a closing part's run that was not given what the other
+// parts ended with (B140): its record says nothing about the run its command describes.
+func (s *AnswerService) closingWhole(ctx context.Context, run model.Run) error {
+	if run.ParentRun == nil || run.Part != model.ClosingPartName {
+		return nil
+	}
+	parent, err := s.runs.ByID(ctx, *run.ParentRun)
+	if err != nil {
+		return err
+	}
+	err = s.runs.GivenWhole(ctx, *parent)
+	if broken, lacks := errors.AsType[model.PartInputsError](err); lacks {
+		return fmt.Errorf("%w: %w", errNoAnswer, broken)
+	}
+	return err
 }
 
 // sourceOf answers the newest judged run over all the keys (B74), by judged order, and its key, if

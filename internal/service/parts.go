@@ -268,7 +268,7 @@ func (s *PartsService) forget(part uuid.UUID) {
 
 // unfit is why the record's runs cannot be judged as the split run's parts, "" when they can: a
 // split run is never judged by other parts than the ones it declares (B136), nor by a follower
-// that was not given all of what it needs (B168).
+// or a closing part that was not given all it is owed (B140, B168).
 func (s *PartsService) unfit(ctx context.Context, parent model.Run, parts []model.Run) (string, error) {
 	if !parent.Holds(parts) {
 		return model.SummaryUnreadableParts, nil
@@ -369,8 +369,8 @@ func (s *PartsService) finish(ctx context.Context, parent model.Run, declared in
 	}
 	slices.SortStableFunc(parts, func(left, right model.Run) int { return left.PartMergedAt.Compare(*right.PartMergedAt) })
 	outcome, line := model.MergeParts(parent, declared, parts), ""
-	if unrun {
-		outcome, line = model.ClosingNotRun(outcome, parts)
+	if reason := model.ClosingNotRun(parts); unrun && reason != "" {
+		line = "[builder] " + reason + "\n"
 	}
 	return s.conclude(ctx, parent.ID, outcome, followers.Lines()+line)
 }

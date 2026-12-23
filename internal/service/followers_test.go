@@ -86,7 +86,7 @@ func TestARedPreparingPartQueuesNoFollower(t *testing.T) {
 	run := awaitEnd(t, application, id)
 
 	require.Equal(t, model.VerdictRed, run.Verdict)
-	require.Equal(t, "1 of 2 parts red: build", run.Summary)
+	require.Equal(t, "service not run: build is red; 1 of 2 parts red: build", run.Summary)
 	require.Len(t, partsOfRun(t, application, id), 2)
 	require.Contains(t, logOf(t, application, id), "[builder] service not run: build is red\n")
 }
@@ -334,4 +334,59 @@ func TestAnAnsweredFollowersOutputNamedAsItsInputReachesTheClosingPart(t *testin
 	require.NotNil(t, parts["service"].AnsweredFrom)
 	require.Equal(t, partsOfRun(t, application, id)["closing"].Files.Inputs, parts["closing"].Files.Inputs)
 	require.Len(t, parts["closing"].Files.Inputs, 1)
+}
+
+// A closing part that was not given all the parts ended with ends its split run errored also
+// after it was queued, at every later settlement and recovery (B140).
+func TestAClosingPartThatWasNotGivenAllItsFilesEndsTheSplitRun(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]string{
+		"all inputs lost": "NULL",
+		"other bytes":     "jsonb_set(part_files, '{inputs,0,sha256}', '\"00\"')",
+	} {
+		application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+		commit := closingProject(t, application, api.RecipePart{Name: "lint", Outputs: []string{"lint.txt"}}, api.RecipePart{Name: "unit"})
+		id, parts := queuedSplit(t, application, commit)
+		keepFile(t, application, parts[0].ID, "lint.txt")
+		for _, part := range parts {
+			finishPart(t, application, part, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+		}
+		require.NoError(t, newMerger(t, application).Settle(t.Context(), id))
+		require.Len(t, partsOfRun(t, application, id), 3, name)
+		_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET part_files = "+change+" WHERE parent_run = $1 AND part = 'closing'", id)
+		require.NoError(t, err, name)
+
+		_, err = newMerger(t, application).Recover(t.Context())
+		require.NoError(t, err, name)
+
+		run, err := application.Runs.ByID(t.Context(), id)
+		require.NoError(t, err)
+		require.Equal(t, "closing not run: it was not given all the files of the parts", run.Summary, name)
+		require.True(t, partsOfRun(t, application, id)["closing"].State.Ended(), name)
+	}
+}
+
+// A closing part that was not given its files is not answered from the record: not even by an
+// earlier run of its own that had none.
+func TestAClosingPartWithoutItsFilesIsNotAnsweredFromTheRecord(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	started, release := make(chan uuid.UUID, 1), make(chan struct{})
+	application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{"lint": held(started, release)}))
+	commit := closingProject(t, application, api.RecipePart{Name: "lint", Outputs: []string{"lint.txt"}})
+	// what a database that lost the closing part's files does to every closing run queued from now
+	_, err := application.Pool.Exec(t.Context(), `CREATE FUNCTION lose_inputs() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.part_files := NULL; RETURN NEW; END $$;
+CREATE TRIGGER lose_inputs BEFORE INSERT ON runs FOR EACH ROW WHEN (NEW.part = 'closing') EXECUTE FUNCTION lose_inputs()`)
+	require.NoError(t, err)
+	first := requestRef(t, application, commit)
+	keepFile(t, application, <-started, "lint.txt")
+	close(release)
+	require.Equal(t, model.VerdictErrored, awaitEnd(t, application, first).Verdict)
+	require.Equal(t, model.VerdictGreen, awaitEnd(t, application, partsOfRun(t, application, first)["closing"].ID).Verdict)
+	application.Execution.Sandboxes.SetScript(byPart(nil))
+
+	second := awaitEnd(t, application, requestRef(t, application, commit))
+
+	require.Equal(t, "closing not run: it was not given all the files of the parts", second.Summary)
+	require.Nil(t, partsOfRun(t, application, second.ID)["closing"].AnsweredFrom)
 }

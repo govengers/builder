@@ -49,16 +49,21 @@ func (f Followers) Coming() int {
 func (f Followers) Lines() string {
 	var lines strings.Builder
 	for _, never := range f.Never {
-		verdict := string(never.Blocker.Verdict)
-		if never.Blocker.State == RunStateCancelled {
-			verdict = string(RunStateCancelled)
-		}
-		if never.Blocker.TimedOut {
-			verdict += " (timed out)"
-		}
-		lines.WriteString("[builder] " + never.Part.Name + " not run: " + never.Blocker.Part + " is " + verdict + "\n")
+		lines.WriteString("[builder] " + never.reason() + "\n")
 	}
 	return lines.String()
+}
+
+// reason names the follower that never runs and what kept it from it.
+func (n NotRun) reason() string { return n.Part.Name + " not run: " + n.kept() }
+
+// kept says which needed part ended how.
+func (n NotRun) kept() string {
+	kept := n.Blocker.Part + " is " + n.Blocker.ended()
+	if n.Blocker.TimedOut {
+		kept += " (timed out)"
+	}
+	return kept
 }
 
 // Followers says what the record, parts being the split run's runs, leaves to do for the
