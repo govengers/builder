@@ -42,9 +42,10 @@ const (
 	callList       = "container_list"
 	callAccess     = "access_review"
 	callSayDrained = "drain_mark"
+	callDrainRead  = "drain_read"
 )
 
-var calls = []string{callPing, callImage, callEvents, callCreate, callStart, callKill, callRemove, callInspect, callList, callAccess, callSayDrained}
+var calls = []string{callPing, callImage, callEvents, callCreate, callStart, callKill, callRemove, callInspect, callList, callAccess, callSayDrained, callDrainRead}
 
 // The bounds of the runtime's calls (RES-001).
 const (
