@@ -193,13 +193,14 @@ test-kubernetes *flags:
     @test -n "${BUILDER_KIND_KUBECONFIG:-}" || { echo "BUILDER_KIND_KUBECONFIG names no kind cluster's kubeconfig: no test would run" >&2; exit 1; }
     go test -tags kubernetes -count=1 -timeout 30m {{flags}} ./test/kubernetes/...
 
-# Reproducible, coverage-instrumented server and compiled suite: their hash says whether the suite has anything new to test (TST-015)
+# Coverage-instrumented server and compiled suite, equal bytes for equal code in the same directory: their hash says whether
+# the suite has anything new to test (TST-015). Without -trimpath, so they share the build cache with vet, lint and the tests
 e2e-build:
     mkdir -p sandbox/e2e-build
-    go build -cover -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/e2e-build/server ./cmd/server
-    go test -c -tags e2e -trimpath -buildvcs=false -o sandbox/e2e-build/ ./test/e2e/...
-    go build -trimpath -buildvcs=false -o sandbox/e2e-build/fakedocker ./test/fakedocker
-    go build -trimpath -buildvcs=false -o sandbox/e2e-build/builder ./cmd/builder
+    go build -cover -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/e2e-build/server ./cmd/server
+    go test -c -tags e2e -buildvcs=false -o sandbox/e2e-build/ ./test/e2e/...
+    go build -buildvcs=false -o sandbox/e2e-build/fakedocker ./test/fakedocker
+    go build -buildvcs=false -o sandbox/e2e-build/builder ./cmd/builder
 
 # The end-to-end suite against the built server, always and shuffled (TST-011, TST-005); the nightly run calls it
 test-e2e-all *flags: e2e-build (_e2e-suite flags)
@@ -207,7 +208,7 @@ test-e2e-all *flags: e2e-build (_e2e-suite flags)
 # The end-to-end suite against the server e2e-build built: test-e2e-all and test-e2e build once, then run it
 _e2e-suite flags="":
     rm -rf sandbox/coverage && mkdir -p sandbox/coverage
-    E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker E2E_CLI={{justfile_directory()}}/sandbox/e2e-build/builder GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/e2e.json -- -tags e2e -trimpath -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
+    E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker E2E_CLI={{justfile_directory()}}/sandbox/e2e-build/builder GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/e2e.json -- -tags e2e -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
     go tool covdata percent -i=sandbox/coverage
     "{{just_executable()}}" test-budget sandbox/e2e.json
 
@@ -270,7 +271,7 @@ _ui-e2e-bundle:
     cd ui && bunx vite build
 
 _ui-e2e-programs:
-    go build -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ {{browser_programs}}
+    go build -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ {{browser_programs}}
 
 # The production build on installed dependencies
 _ui-bundle:
@@ -390,11 +391,11 @@ browser-select *paths:
 ui-e2e *flags: ui-install
     #!/usr/bin/env bash
     set -euo pipefail
-    # reproducibly: equal code gives equal bytes (TST-015). The frontend and the other programs side by side, then
-    # the server, which embeds the frontend
+    # equal code in the same directory gives equal bytes (TST-015); without -trimpath, to share the build cache. The
+    # frontend and the other programs side by side, then the server, which embeds the frontend
     rm -rf sandbox/ui-e2e && mkdir -p sandbox/ui-e2e
     JUST="{{just_executable()}}" hack/side-by-side.sh _ui-e2e-bundle _ui-e2e-programs
-    go build -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ ./cmd/server
+    go build -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ ./cmd/server
     selection=$("{{just_executable()}}" browser-select)
     # the inputs: every path git tracks or does not ignore, outside browser_unaffected, and every path a spec claims even
     # below it (its change selects the spec; claims read as browser-select reads them, one trailing slash dropped)
