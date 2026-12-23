@@ -60,7 +60,7 @@ func Read(ctx context.Context, tree Tree) (*Layout, error) {
 	var content []byte
 	err := tree.Blobs(ctx, []string{module.hex()}, goModBytes, func(_ string, head []byte, complete bool) error {
 		if !complete {
-			return fmt.Errorf("units: go.mod is over %d bytes", goModBytes)
+			return fmt.Errorf("%w: go.mod is over %d bytes", ErrPlanTooLarge, goModBytes)
 		}
 		content = head
 		return nil

@@ -893,3 +893,10 @@ func TestALayoutServesPlansAtOnce(t *testing.T) {
 	}
 	group.Wait()
 }
+
+// A go.mod past its bound is a bound of the plan, so the run ends at once with it named (B120).
+func TestAGoModPastItsBoundIsAPlanTooLarge(t *testing.T) {
+	t.Parallel()
+	_, err := units.Read(t.Context(), treeOf(map[string]string{"go.mod": "module example.com/shop\n" + strings.Repeat("// line\n", 1<<17+1)}))
+	require.ErrorIs(t, err, units.ErrPlanTooLarge)
+}
