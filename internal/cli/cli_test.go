@@ -724,6 +724,9 @@ type harness struct {
 	connections    []string
 	snapshots      int
 	snapshotError  error
+	snapshotted    []string // the commits SnapshotCommit was asked for
+	commitError    error
+	commitTakes    time.Duration
 	pushes         []push.Target
 	pushedCommit   string
 	pushError      error
@@ -770,6 +773,11 @@ func newHarness(t *testing.T) *harness {
 			built.snapshots++
 			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.snapshotError
 		},
+		SnapshotCommit: func(_ context.Context, _ string, of string) (snapshot.Snapshot, error) {
+			built.snapshotted = append(built.snapshotted, of)
+			time.Sleep(built.commitTakes)
+			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.commitError
+		},
 		PushSnapshot: func(ctx context.Context, _ string, taken snapshot.Snapshot, target push.Target) (string, error) {
 			require.NotNil(t, target.Refused, "a refusal of the server's object collection is not retried blindly")
 			target.Refused = nil
@@ -815,8 +823,10 @@ type fakeAPI struct {
 	// maintenanceUntil is the window's end a waiting read names (design B117).
 	maintenanceUntil *time.Time
 	reads            int
-	mutex            sync.Mutex
-	run              cli.Run
+	// firstReads are the answers of the first reads of a run, one each, before run.
+	firstReads []cli.Run
+	mutex      sync.Mutex
+	run        cli.Run
 	// requests are the run's requests without their id and hook, which requestIDs and retrying
 	// keep.
 	requests   []cli.RunRequest
@@ -867,6 +877,11 @@ func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
 		f.runErrors--
 		return cli.Run{}, errors.New("the server could not be reached")
 	}
+	if len(f.firstReads) > 0 {
+		first := f.firstReads[0]
+		f.firstReads = f.firstReads[1:]
+		return first, nil
+	}
 	if f.waitingReads > 0 {
 		f.waitingReads--
 		return cli.Run{ID: f.run.ID, State: cli.RunStateWaiting, MaintenanceUntil: f.maintenanceUntil}, nil
@@ -890,6 +905,8 @@ func (f *fakeAPI) Runs(_ context.Context, filter cli.RunFilter) ([]cli.Run, erro
 }
 
 type fakeFollower struct {
+	// firstEnds are the end frames of the first follows, one each, before end.
+	firstEnds     []follow.End
 	log           string
 	end           follow.End
 	err           error
@@ -919,6 +936,11 @@ func (f *fakeFollower) Follow(ctx context.Context, id string, offset int64, outp
 		f.interruptWith() // Ctrl-C while the log streams
 		<-ctx.Done()
 		return follow.End{}, ctx.Err()
+	}
+	if len(f.firstEnds) > 0 {
+		first := f.firstEnds[0]
+		f.firstEnds = f.firstEnds[1:]
+		return first, f.err
 	}
 	return f.end, f.err
 }
