@@ -4,6 +4,8 @@ package docker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -26,6 +28,7 @@ import (
 	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/containers"
 	agentexecute "github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/socket"
 	"github.com/govengers/builder/internal/client/docker"
@@ -82,6 +85,27 @@ func newLeaderOfOneRun(t *testing.T, assign protocol.Assign) *leaderOfOneRun {
 	}))
 	t.Cleanup(leader.server.Close)
 	return leader
+}
+
+// filesAtHand is the server's files on this host: a put file is copied aside by its hash.
+type filesAtHand struct{ directory string }
+
+func (f filesAtHand) Put(_ context.Context, _ uuid.UUID, _, path string, _ bool) (string, error) {
+	content, err := os.ReadFile(path) //nolint:gosec // G304: the test's own build
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(content)
+	hash := hex.EncodeToString(sum[:])
+	return hash, os.WriteFile(filepath.Join(f.directory, hash), content, 0o600) //nolint:gosec // G703: the test's directory and a hex hash
+}
+
+func (f filesAtHand) Get(_ context.Context, _ uuid.UUID, hash, destination string, _ bool) error {
+	content, err := os.ReadFile(filepath.Join(f.directory, hash)) //nolint:gosec // G304: the test's own files
+	if err != nil {
+		return hostshare.ErrNoFile
+	}
+	return os.WriteFile(destination, content, 0o700) //nolint:gosec // G306: executable
 }
 
 // objectsAtHand is an object store that has every run's objects already: the checkout writes an

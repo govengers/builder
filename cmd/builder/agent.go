@@ -268,6 +268,10 @@ func executionsOf(
 		if err := observed.objects.Load(); err != nil {
 			return nil, err
 		}
+		binaries, err := unitBinaries(values, agentDirectory)
+		if err != nil {
+			return nil, err
+		}
 		runner, err := agent.InstallRunner(agentDirectory, version)
 		if err != nil {
 			return nil, err
@@ -281,11 +285,25 @@ func executionsOf(
 			return nil, err
 		}
 		return agent.ExecutionsOf(agent.ExecutionsOptions{
-			Executor: executor, Runtime: sandboxes, Objects: observed.objects, Unpins: unpins, Limits: limits,
+			Executor: executor, Runtime: sandboxes, Objects: observed.objects, Unpins: unpins, Binaries: binaries, Limits: limits,
 			TmpfsBytes: limits.Tmpfs, ProbeImage: values.agentImage,
 			Architecture: values.architecture, BuildOutputsBytes: int64(values.unitOutputsGibibytes) << 30,
 		}), nil
 	}
+}
+
+// unitBinaries are the units' test binaries on the agent's host (B143), moved through the server's
+// files; read while the agent holds its directory.
+func unitBinaries(values *agentSettings, agentDirectory string) (*hostshare.Binaries, error) {
+	files, err := hostshare.NewServerFiles(&hostshare.ServerFilesOptions{ServerURL: values.serverURL, Key: values.key})
+	if err != nil {
+		return nil, err
+	}
+	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(agentDirectory, "binaries"), Files: files})
+	if err != nil {
+		return nil, err
+	}
+	return binaries, binaries.Load()
 }
 
 // objectStore is the agent's store of the runs' objects (B80, B92), its git processes in home, an

@@ -61,6 +61,7 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
 		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
 		boundInterval: cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
+		binaries:      options.Binaries,
 		architecture:  options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
 	}
 }
@@ -74,6 +75,8 @@ type ExecutionsOptions struct {
 	Runtime  execute.Runtime
 	Objects  hostshare.Objects
 	Unpins   *Unpinner
+	// Binaries are the units' test binaries, which a unit run's build and units need (B143).
+	Binaries *hostshare.Binaries
 	Limits   protocol.Limits
 	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
 	TmpfsBytes int64
@@ -103,6 +106,7 @@ type executions struct {
 	sweepInterval time.Duration
 	boundInterval time.Duration
 	architecture  protocol.Architecture
+	binaries      *hostshare.Binaries
 	// buildOutputsBytes bounds a build's outputs (B123).
 	buildOutputsBytes int64
 }
@@ -148,15 +152,18 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	began := time.Now()
 	budget := began.Add(preparationBudget)
 	err := e.fetch(ctx, budget, assign.Project, pin, assign.Commit)
-	fetched := time.Since(began)
 	if err != nil {
+		fetched := time.Since(began)
 		return runs.Execution{
 			Outcome: protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: fetchSummary(err)},
 			Stages:  execute.Stages{Fetch: &fetched}.JSON(),
 			Release: func(context.Context) (runs.Release, error) { unpin(); return runs.Release{}, nil }, // a partial fetch's pin
 		}
 	}
-	job, refused := e.jobOf(assign)
+	bounded, cancel := context.WithDeadline(ctx, budget) // a unit's binary comes within it too
+	job, refused := e.jobOf(bounded, assign)
+	cancel()
+	fetched := time.Since(began)
 	if refused != nil {
 		return runs.Execution{
 			Outcome: *refused, Stages: execute.Stages{Fetch: &fetched}.JSON(),
