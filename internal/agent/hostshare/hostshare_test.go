@@ -21,6 +21,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testprocess"
 	"github.com/govengers/builder/internal/workspace"
 )
 
@@ -318,8 +319,8 @@ func TestAnUnpinOfADeadAgentEndsBeforeANewFetch(t *testing.T) {
 	slow := filepath.Join(directory, "git")
 	done := filepath.Join(directory, "done")
 	script := "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*) echo started > '" + started + "'; sleep 1; git \"$@\"; status=$?; echo done > '" + done + "'; exit $status;; esac\nexec git \"$@\"\n"
-	require.NoError(t, os.WriteFile(slow, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
-	agent := exec.CommandContext(t.Context(), os.Args[0])         //nolint:gosec // G204: this test binary, playing an agent
+	testprocess.WriteExecutable(t, slow, script)
+	agent := exec.CommandContext(t.Context(), os.Args[0]) //nolint:gosec // G204: this test binary, playing an agent
 	agent.Env = append(os.Environ(), variableAgent+"="+server.data, variableProject+"="+server.project.String(), variableGit+"="+slow, variableUnpin+"=victim")
 	require.NoError(t, agent.Start())
 	require.Eventually(t, func() bool { _, err := os.Stat(started); return err == nil }, 30*time.Second, 10*time.Millisecond, "the deletion runs")
@@ -347,7 +348,7 @@ func TestACanceledUnpinLeavesNoProcess(t *testing.T) {
 	started := filepath.Join(directory, "started")
 	stuck := filepath.Join(directory, "git")
 	script := "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*) (trap '' TERM; exec sleep 60) & echo started > '" + started + "'; wait; exit 0;; esac\nexec git \"$@\"\n"
-	require.NoError(t, os.WriteFile(stuck, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
+	testprocess.WriteExecutable(t, stuck, script)
 	store := server.storeWith(t, func(options *hostshare.Options) { options.Git = stuck })
 	ctx, cancel := context.WithCancel(t.Context())
 	go func() {
@@ -542,7 +543,7 @@ func TestAKillBeforeTheTimeoutIsNoTimeout(t *testing.T) {
 	t.Parallel()
 	killed := filepath.Join(t.TempDir(), "git")
 	script := "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) kill -KILL $$;; esac\nexec git \"$@\"\n"
-	require.NoError(t, os.WriteFile(killed, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
+	testprocess.WriteExecutable(t, killed, script)
 	server := newServer(t, "sha1")
 	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
 	store := server.storeWith(t, func(options *hostshare.Options) { options.Git = killed })
@@ -570,7 +571,7 @@ func hangingGit(t *testing.T) *hanging {
 	descendant := "(trap '' TERM; exec sleep 60) & "
 	announce := "echo $$ > '" + created.started + ".writing' && mv '" + created.started + ".writing' '" + created.started + "'; "
 	script := "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) " + descendant + descendant + announce + "wait; exit 0;; esac\nexec git \"$@\"\n"
-	require.NoError(t, os.WriteFile(created.path, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
+	testprocess.WriteExecutable(t, created.path, script)
 	return created
 }
 
