@@ -447,7 +447,7 @@ func TestAWatchedRunWhoseReadFailedForGoodInAResyncIsReported(t *testing.T) {
 	refusing := application.NewRefusingRuns(t)
 	dispatcher, registry := newDispatcher(t, application, dispatching{
 		runs: refusing.Service, feed: scriptedFeed{listening: func() {
-			refusing.Pass.Store(1) // the read of the open runs; the watched run's read fails
+			refusing.Pass.Store(2) // the limits and the open runs; the watched run's read fails
 			refusing.Break.Store(true)
 		}},
 	})

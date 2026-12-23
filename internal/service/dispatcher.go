@@ -813,7 +813,10 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
-	d.readLimits(ctx) // before any run is offered (B139)
+	// No run is offered without the limits (B139): a failed read ends here and is tried again.
+	if !d.readLimits(ctx) {
+		return
+	}
 	// A failed read is tried again with the next retry round (readFailed), never in place: change
 	// handling goes on meanwhile. Each page is bounded, not the whole list: a long backlog on a
 	// slow database still completes.
