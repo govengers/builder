@@ -32,6 +32,13 @@ export function createFailure(error: unknown): CreateFailure {
   return { kind: 'refused', message: 'The key was not created.', fields: {} }
 }
 
+/** What the confirmation of a revocation says it does. */
+export function revokeDescription(person: boolean, own: boolean): string {
+  if (person) return `${own ? 'This is you: this session ends too. ' : ''}This person can no longer sign in, and this cannot be undone.`
+  if (own) return 'This browser is signed in with it: this session ends too, with every socket and log stream of the key.'
+  return 'Its sessions, sockets and log streams end at once; it never works again.'
+}
+
 export function revokeFailure(error: unknown): string {
   if (error instanceof ApiError && error.code === 'conflict') return 'The last active admin key cannot be revoked: create another admin key first.'
   if (error instanceof ApiError && error.code === 'not_found') return 'That key no longer exists.'

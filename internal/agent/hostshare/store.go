@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"github.com/google/uuid"
 )
@@ -30,20 +29,10 @@ const storeConfiguration = `[core]
 	unpackLimit = 1
 %s`
 
-// ensureStore creates the project's store unless it exists, in the server repository's object
-// format, which commit is one of: made in a directory of its own and renamed into place, so a store is whole or absent,
-// once per project at a time.
-func (s *Store) ensureStore(ctx context.Context, project uuid.UUID, commit string) error {
-	lock, _ := s.creating.LoadOrStore(project, &sync.Mutex{})
-	creating := lock.(*sync.Mutex) //nolint:forcetypeassert // the map holds only mutexes
-	creating.Lock()
-	defer creating.Unlock()
-	directory := s.GitDirectory(project)
-	if _, err := os.Stat(filepath.Join(directory, "config")); err == nil {
-		return nil
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("hostshare: read the store of %s: %w", project, err)
-	}
+// makeStore makes the store at directory, which is none yet, in the server repository's object
+// format, which commit is one of: made in a directory of its own and renamed into place, so a store
+// is whole or absent. The caller holds the project's turn.
+func (s *Store) makeStore(ctx context.Context, project uuid.UUID, directory, commit string) error {
 	format, err := s.source.Format(ctx, project, commit)
 	if err != nil {
 		return err
@@ -73,12 +62,12 @@ func (s *Store) ensureStore(ctx context.Context, project uuid.UUID, commit strin
 }
 
 // ownStore takes the store's ownership (takeStore) and clears what a killed process left.
-func (s *Store) ownStore(ctx context.Context, project uuid.UUID) (*os.File, error) {
-	owned, err := takeStore(ctx, s.GitDirectory(project))
+func (s *Store) ownStore(ctx context.Context, directory string) (*os.File, error) {
+	owned, err := takeStore(ctx, directory)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.removeStaleLocks(project); err != nil {
+	if err := removeStaleLocks(directory); err != nil {
 		_ = owned.Close()
 		return nil, err
 	}
@@ -116,26 +105,22 @@ func (s *Store) environment() []string {
 	}
 }
 
-// account answers the project's store's size after a fetch: read whole at Load or at the store's
-// first fetch, then by its packs directory's new files alone (each fetch writes one
-// pack, B92), stat'ing only those. The caller holds the store's turn. The stores' totals are the
-// gauges.
-func (s *Store) account(project uuid.UUID) (account, error) {
+// account answers a store's size after a fetch: read whole at Load or at the store's first fetch,
+// then by its packs directory's new files alone (each fetch writes one pack, B92), stat'ing only
+// those. The caller holds the project's turn. The stores' totals are the gauges.
+func (s *Store) account(directory string) (account, error) {
 	s.accountsMutex.Lock()
 	defer s.accountsMutex.Unlock()
-	current, found := s.accounts[project]
+	current, found := s.accounts[directory]
 	if !found {
-		read, err := s.readWhole(project)
+		read, err := readWhole(directory)
 		if err != nil {
 			return account{}, err
 		}
-		s.accounts[project] = read
-		s.bytes.Add(float64(read.bytes))
-		s.packs.Add(float64(read.packs))
+		s.keep(directory, read)
 		return *read, nil
 	}
-	directory := filepath.Join(s.GitDirectory(project), "objects", "pack")
-	entries, err := os.ReadDir(directory)
+	entries, err := os.ReadDir(filepath.Join(directory, "objects", "pack"))
 	if err != nil {
 		return account{}, err
 	}
@@ -158,36 +143,45 @@ func (s *Store) account(project uuid.UUID) (account, error) {
 	return *current, nil
 }
 
-// readAll reads every store of the data directory once, at Load: the gauges are every store's
-// totals from the agent's start, not only those fetched since.
+// keep takes a store read whole into the accounts and the totals. The caller holds the mutex.
+func (s *Store) keep(directory string, read *account) {
+	s.accounts[directory] = read
+	s.bytes.Add(float64(read.bytes))
+	s.packs.Add(float64(read.packs))
+}
+
+// readAll reads every generation of every store once, at Load: the gauges are their totals from the
+// agent's start, not only those fetched since. A generation that cannot be read is left out: it
+// fails no start.
 func (s *Store) readAll() error {
-	stores, err := entriesNamed(filepath.Join(s.options.DataDirectory, "agent", "git"), "", ".git")
+	found, err := s.generations()
 	if err != nil {
 		return err
 	}
+	directories, err := entriesNamed(s.stores(), replacedPrefix, "") // those still to be removed count too
+	if err != nil {
+		return err
+	}
+	for project, numbers := range found {
+		for _, n := range numbers {
+			directories = append(directories, s.generation(project, n))
+		}
+	}
 	s.accountsMutex.Lock()
 	defer s.accountsMutex.Unlock()
-	for _, store := range stores {
-		project, err := uuid.Parse(strings.TrimSuffix(filepath.Base(store), ".git"))
-		if err != nil {
-			continue // not a project's store
+	for _, directory := range directories {
+		if read, err := readWhole(directory); err == nil { // else the start's sweep or its next fetch leaves it
+			s.keep(directory, read)
 		}
-		read, err := s.readWhole(project)
-		if err != nil {
-			return fmt.Errorf("hostshare: read the store of %s: %w", project, err)
-		}
-		s.accounts[project] = read
-		s.bytes.Add(float64(read.bytes))
-		s.packs.Add(float64(read.packs))
 	}
 	return nil
 }
 
 // readWhole reads the size of every file of the store's objects once.
-func (s *Store) readWhole(project uuid.UUID) (*account, error) {
+func readWhole(directory string) (*account, error) {
 	read := &account{known: map[string]bool{}}
-	packs := filepath.Join(s.GitDirectory(project), "objects", "pack")
-	err := filepath.WalkDir(filepath.Join(s.GitDirectory(project), "objects"), func(path string, entry fs.DirEntry, err error) error {
+	packs := filepath.Join(directory, "objects", "pack")
+	err := filepath.WalkDir(filepath.Join(directory, "objects"), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || !entry.Type().IsRegular() || strings.HasPrefix(entry.Name(), "tmp_") {
 			return err
 		}
@@ -220,19 +214,18 @@ var staleLocks = []string{
 // removeStaleLocks removes what a fetch killed mid-way left: the lock files of staleLocks, every
 // *.lock below refs/, and the temporary packs objects/pack/tmp_* (up to a pack's size each). The
 // caller owns the store (takeStore), so no git process of an earlier fetch still runs in it.
-func (s *Store) removeStaleLocks(project uuid.UUID) error {
-	store := s.GitDirectory(project)
+func removeStaleLocks(store string) error {
 	stale := make([]string, 0, len(staleLocks))
 	for _, name := range staleLocks {
 		stale = append(stale, filepath.Join(store, name))
 	}
 	temporaries, err := entriesNamed(filepath.Join(store, "objects", "pack"), "tmp_", "")
 	if err != nil {
-		return fmt.Errorf("hostshare: list the temporary packs of %s: %w", project, err)
+		return fmt.Errorf("hostshare: list the temporary packs of %s: %w", store, err)
 	}
 	failures := []error{removeEach(append(stale, temporaries...)), removeRefLocks(store)}
 	if err := errors.Join(failures...); err != nil {
-		return fmt.Errorf("hostshare: remove the stale locks of %s: %w", project, err)
+		return fmt.Errorf("hostshare: remove the stale locks of %s: %w", store, err)
 	}
 	return nil
 }

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,10 +37,12 @@ import (
 // socket. PID 1's own semantics (signals the kernel drops for a namespace's init, kill(-1)) are
 // proved by the container tests (test/docker, runner_test.go).
 const (
-	variableSocket = "BUILDER_RUNNER_TEST_SOCKET"
-	variableDrain  = "BUILDER_RUNNER_TEST_DRAIN"
-	variableSpare  = "BUILDER_RUNNER_TEST_SPARE"
-	variableWrite  = "BUILDER_RUNNER_TEST_WRITE"
+	variableBrokenScore = "RUNNER_TEST_BROKEN_SCORE"
+	variableInherit     = "RUNNER_TEST_INHERITS_IGNORED"
+	variableSocket      = "BUILDER_RUNNER_TEST_SOCKET"
+	variableDrain       = "BUILDER_RUNNER_TEST_DRAIN"
+	variableSpare       = "BUILDER_RUNNER_TEST_SPARE"
+	variableWrite       = "BUILDER_RUNNER_TEST_WRITE"
 	// variableJob makes this test binary one of the jobs below instead of a runner or the tests.
 	variableJob = "BUILDER_RUNNER_TEST_JOB"
 )
@@ -63,6 +66,11 @@ func TestMain(m *testing.M) {
 		os.Exit(runnertest.Sleep())
 	case "write":
 		os.Exit(runnertest.WriteForever())
+	case "starts":
+		os.Exit(startsAsTheRunnerDoes())
+	}
+	if os.Getenv(variableInherit) != "" {
+		os.Exit(execAsAStarterThatIgnores())
 	}
 	if socket := os.Getenv(variableSocket); socket != "" {
 		os.Exit(runAsRunner(socket))
@@ -77,9 +85,16 @@ func runAsRunner(socket string) int {
 		_, _ = fmt.Fprintln(os.Stderr, "subreaper:", errno)
 		return 2
 	}
-	if err := runner.Harden(); err != nil {
+	score, err := runner.Harden()
+	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "harden:", err)
 		return 2
+	}
+	if os.Getenv(variableBrokenScore) != "" {
+		if err := score.Break(); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, "break:", err)
+			return 2
+		}
 	}
 	connection, err := (&net.Dialer{}).DialContext(context.Background(), "unix", socket)
 	if err != nil {
@@ -94,6 +109,7 @@ func runAsRunner(socket string) int {
 		Directory:   workspace,
 		Environment: append(os.Environ(), "CONTAINER=fixed", "SHARED=container"),
 		Others:      descendantKiller{root: os.Getpid(), spared: os.Getenv(variableSpare)},
+		OOMScore:    score,
 		DrainBound:  time.Duration(drain) * time.Millisecond,
 		WriteBound:  time.Duration(write) * time.Millisecond,
 	})
@@ -195,10 +211,12 @@ func (b *lockedBuffer) String() string {
 }
 
 type runnerSettings struct {
-	drain     time.Duration
-	write     time.Duration
-	spared    string
-	inherited *os.File // a descriptor the runner's starter leaves open to it, without close-on-exec
+	inheritsIgnored bool // its starter ignores and blocks every signal it can
+	brokenScore     bool // no write of the runner's oom_score_adj takes
+	drain           time.Duration
+	write           time.Duration
+	spared          string
+	inherited       *os.File // a descriptor the runner's starter leaves open to it, without close-on-exec
 }
 
 func startRunner(t *testing.T, settings runnerSettings) *testAgent {
@@ -212,6 +230,12 @@ func startRunner(t *testing.T, settings runnerSettings) *testAgent {
 	process.Dir = directory
 	// GORACE: a binary built with -race sleeps 1 s before it exits unless told otherwise
 	process.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", variableSocket+"="+socket, variableDrain+"="+strconv.Itoa(int(settings.drain/time.Millisecond)), variableSpare+"="+settings.spared, variableWrite+"="+strconv.Itoa(int(settings.write/time.Millisecond)))
+	if settings.inheritsIgnored {
+		process.Env = append(process.Env, variableInherit+"=1")
+	}
+	if settings.brokenScore {
+		process.Env = append(process.Env, variableBrokenScore+"=1")
+	}
 	stderr := &lockedBuffer{}
 	process.Stderr = io.MultiWriter(os.Stderr, stderr) // the parallel tests' runners share os.Stderr: each keeps its own too
 	if settings.inherited != nil {
@@ -273,6 +297,85 @@ func TestACommandEndedByASignalReportsIt(t *testing.T) {
 	_, _, exited := agent.Run(runnertest.Shell(`kill -9 $$`))
 	require.Equal(t, 137, exited.Status)
 	require.Equal(t, 9, exited.Signal)
+}
+
+// startsAsTheRunnerDoes hardens this process as a runner and starts, 500 times over, a shell that
+// forks first thing: the shell and its child are at 1000, this process is back at its own value.
+func startsAsTheRunnerDoes() int {
+	const path, starts = "/proc/self/oom_score_adj", 500
+	own, err := os.ReadFile(path)
+	if err != nil {
+		_, _ = fmt.Println(err)
+		return 2
+	}
+	score, err := runner.Harden()
+	if err != nil {
+		_, _ = fmt.Println("harden:", err)
+		return 2
+	}
+	for number := range starts {
+		output, err := runner.StartAndRead(score, "sh", "-c", "cat "+path+" & wait; cat /proc/$$/oom_score_adj")
+		after, readErr := os.ReadFile(path)
+		if err != nil || readErr != nil || output != "1000\n1000\n" || string(after) != string(own) {
+			_, _ = fmt.Printf("start %d: output %q, error %v; the starter %q (was %q), error %v\n", number, output, err, after, own, readErr)
+			return 1
+		}
+	}
+	return 0
+}
+
+// The kernel takes the job before the runner when the sandbox is out of memory (B87), from the
+// command's first instruction.
+func TestEveryProcessOfTheJobIsKilledForMemoryBeforeTheRunner(t *testing.T) {
+	t.Parallel()
+	process := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^$") //nolint:gosec // G702: this test binary, started again as a starter
+	process.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", variableJob+"=starts")
+	output, err := process.CombinedOutput()
+	require.NoError(t, err, string(output))
+}
+
+// A score the runner cannot write is told in the run's log and fails nothing.
+func TestAJobRunsWhenTheRunnersScoreCannotBeWritten(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{brokenScore: true})
+	_, output, exited := agent.Run(runnertest.Shell(`echo ran`))
+	require.Equal(t, 0, exited.Status)
+	require.Contains(t, output, "builder runner: the job is not killed before the runner: ")
+	require.Contains(t, output, "ran\n")
+}
+
+// execAsAStarterThatIgnores executes this binary again as the runner, with every signal ignored
+// and blocked that can be: what a container runtime may hand a sandbox's first process.
+func execAsAStarterThatIgnores() int {
+	runtime.LockOSThread() // execve keeps the calling thread's mask
+	for number := 1; number <= 64; number++ {
+		signal := syscall.Signal(number)
+		if signal == syscall.SIGKILL || signal == syscall.SIGSTOP {
+			continue
+		}
+		if err := runner.IgnoreInKernel(signal); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, "ignore:", signal, err)
+			return 2
+		}
+	}
+	all := ^uint64(0)
+	if _, _, errno := syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, 0 /* SIG_BLOCK */, uintptr(unsafe.Pointer(&all)), 0, 8, 0, 0); errno != 0 { //nolint:gosec // G103: the kernel's sigset_t
+		_, _ = fmt.Fprintln(os.Stderr, "block:", errno)
+		return 2
+	}
+	environment := slices.DeleteFunc(os.Environ(), func(variable string) bool { return strings.HasPrefix(variable, variableInherit+"=") })
+	err := syscall.Exec("/proc/self/exe", os.Args, environment) //nolint:gosec // G204: this test binary
+	_, _ = fmt.Fprintln(os.Stderr, "exec:", err)
+	return 2
+}
+
+// The job starts with no signal ignored or blocked, whatever the runner inherited (B87).
+func TestTheJobInheritsNoIgnoredOrBlockedSignal(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{inheritsIgnored: true})
+	_, output, exited := agent.Run(protocol.Job{Command: []string{"grep", "-E", "^Sig(Blk|Ign):", "/proc/self/status"}, Environment: []string{}})
+	require.Equal(t, 0, exited.Status, output)
+	require.Equal(t, "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n", output)
 }
 
 func TestTheJobsEnvironmentIsAddedForTheCommandAlone(t *testing.T) {

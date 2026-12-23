@@ -41,6 +41,41 @@ const frame = (...values: number[]): ArrayBuffer => new Uint8Array(values).buffe
 const end = JSON.stringify({ type: 'end', state: 'finished', verdict: 'green', exitCode: 0, offset: 3 })
 
 describe('log stream', () => {
+  test('a unit\'s log is asked for by its name and attempt', () => {
+    const urls: string[] = []
+    new LogStream({
+      runID: 'run-1', unit: { name: 'example.com/m/a', attempt: 2 }, origin: { protocol: 'http:', host: 'builder.example.com' },
+      onBytes: () => undefined, onEnd: () => undefined,
+      connect: (url) => { urls.push(url); return new FakeSocket(url) },
+    })
+    expect(urls).toEqual(['ws://builder.example.com/api/v1/runs/run-1/unit-log?offset=0&unit=example.com%2Fm%2Fa&attempt=2'])
+  })
+
+  test('a reconnect names the generation it read, and a log that began anew starts at 0 again', () => {
+    const sockets: FakeSocket[] = []
+    const timers: (() => void)[] = []
+    let restarts = 0
+    const stream = new LogStream({
+      runID: 'run-1', unit: { name: 'a', attempt: 2 }, origin: { protocol: 'http:', host: 'builder.example.com' },
+      onBytes: () => undefined, onEnd: () => undefined, onRestart: () => restarts++,
+      connect: (url) => { const socket = new FakeSocket(url); sockets.push(socket); return socket },
+      delay: (_, run) => { timers.push(run); return () => undefined },
+    })
+    sockets[0]!.open()
+    sockets[0]!.send(JSON.stringify({ type: 'opened', attempt: 2, generation: 0 }))
+    sockets[0]!.send(frame(1, 2, 3))
+    sockets[0]!.drop()
+    timers.shift()!()
+    expect(sockets[1]!.url).toEndWith('unit-log?offset=3&unit=a&attempt=2&generation=0')
+
+    sockets[1]!.open()
+    sockets[1]!.send(JSON.stringify({ type: 'opened', attempt: 2, generation: 1, restarted: true }))
+    sockets[1]!.send(frame(4))
+
+    expect(restarts).toBe(1)
+    expect(stream.received).toBe(1)
+  })
+
   test('bytes, then the end frame; the verdict comes from the frame', () => {
     const { sockets, bytes, ends, statuses, last } = harness()
     expect(last().url).toBe('wss://builder.example.com/api/v1/runs/run-1/log?offset=0')

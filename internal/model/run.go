@@ -93,17 +93,22 @@ type Run struct {
 	Tree        string
 	ExitCode    *int
 	// TimedOut is a red run its recipe's timeout ended (B132).
-	TimedOut    bool
-	Summary     string
-	RequestedBy uuid.UUID
+	TimedOut bool
+	Summary  string
+	// FirstFailure is a units run's first red unit (B124), nil while it has none.
+	FirstFailure *FirstFailure
+	RequestedBy  uuid.UUID
 	// RequestedByName is the name of the key that requested the run; a key's name never changes.
 	RequestedByName string
 	CancelledBy     *uuid.UUID
 	CreatedAt       time.Time
 	QueuedAt        *time.Time
-	StartedAt       *time.Time
-	FinishedAt      *time.Time
-	CancelledAt     *time.Time
+	// SplitQueuedAt is when a part's split run was queued, zero for a run that is no part. Only
+	// the reads that queue a run fill it (ByID, ByIDAt, InStates).
+	SplitQueuedAt time.Time
+	StartedAt     *time.Time
+	FinishedAt    *time.Time
+	CancelledAt   *time.Time
 	// Stages are the boundaries the run passed between its states (B8); ServerVersion is the
 	// version of the server that executed it or recorded its end.
 	Stages Stages
@@ -116,6 +121,8 @@ type Run struct {
 	TreeTotals *TreeTotals
 	// Fresh is a run its requester asked to execute whatever the record holds (B74).
 	Fresh bool
+	// Line is where its requester works (B127), empty for none.
+	Line string
 	// AnsweredFrom is the executed run whose verdict answered this one, SavedSeconds that run's
 	// execution time (B74); both nil for a run that executed.
 	AnsweredFrom *uuid.UUID
@@ -146,10 +153,14 @@ type Run struct {
 	// ParentRun is the split run a part belongs to (B136), nil for any other run; Part is the
 	// part's name and Shard which of its shards the run is. PartMergedAt is when the parent took
 	// the part's end into its log and verdict (B138).
-	ParentRun    *uuid.UUID
-	Part         string
-	Shard        Shard
-	PartMergedAt *time.Time
+	ParentRun *uuid.UUID
+	Part      string
+	Shard     Shard
+	// Files are a part's outputs or the closing part's inputs (B140), none for any other run.
+	Files PartFiles
+	// FilesManifest is what a run with files held when it was judged (FilesManifest).
+	FilesManifest string
+	PartMergedAt  *time.Time
 	// JudgedOrder is the run's place in the order of its key's judged runs (B74), read with the
 	// newest judged run of a key only: the newest of several keys' is the one that stands.
 	JudgedOrder *int64
@@ -232,7 +243,7 @@ func (r Run) Assigned(take Take) (Run, error) {
 	moved.Assignment = &Assignment{
 		ID: r.ID, Run: r.ID, Kind: AssignmentKindCommand, Agent: agent, Session: session, Fence: r.Fence() + 1, State: AssignmentStateAssigned,
 	}
-	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, r.Shard.Policy(take.ExecutionPolicy)
+	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, r.Policy(take.ExecutionPolicy)
 	moved.Stages.SlotGranted = &take.Taken // B99: the queue ends when the run's agent is taken
 	return moved, nil
 }
@@ -241,8 +252,34 @@ func (r Run) Assigned(take Take) (Run, error) {
 // counts its assignments, and a run leaves queued once.
 const MaximumReassignments = 3
 
+// SummaryImageMissing begins the summary of a run whose image its executor does not hold, and
+// SummaryImageNotPulled that of one whose pull failed.
+const (
+	SummaryImageMissing   = "the image is missing: "
+	SummaryImageNotPulled = "the image cannot be pulled: "
+)
+
 // SummaryImagesMoved ends a run whose image moved at every assignment (B83).
 const SummaryImagesMoved = "the images kept moving"
+
+// SummaryPlanningFailed ends a units run whose build could not be planned for minutes (B143).
+const SummaryPlanningFailed = "the planning kept failing"
+
+// The summaries of a units run its planning ends (B143).
+const (
+	SummaryPlanChanged = "the run's plan changed between its queue and its build"
+	SummaryNoAgent     = "no connected agent has the run's image under its execution policy"
+)
+
+// SummaryAgentsDraining ends a units run whose project only draining agents take (B143, B147).
+func SummaryAgentsDraining(project string) string {
+	return SummaryLine("every connected agent for project " + project + " is draining")
+}
+
+// SummaryNoAgentTakes ends a units run whose project no connected agent takes (B143, B158).
+func SummaryNoAgentTakes(project string) string {
+	return SummaryLine("no connected agent takes project " + project)
+}
 
 // ImageMoved answers the run of agent's assignment of fence, whose image the agent read as digest,
 // not the manifest's (B83): assigned again to the same agent with that digest and its fence raised,
@@ -271,7 +308,9 @@ func (r Run) ImageMoved(agent uuid.UUID, fence int64, digest string) (Run, error
 // outcome under that fence (B86). The digest is the image the agent ran (B91): an empty one
 // leaves the run's digest unknown, so the record answers nothing from it (B74).
 func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
-	if !r.heldBy(verdict.Agent, verdict.Fence) {
+	// A run is finished by its command's verdict only: a build or a unit is its assignment's, which
+	// its planning decides (B123).
+	if !r.heldBy(verdict.Agent, verdict.Fence) || r.Assignment.Kind != AssignmentKindCommand || r.Assignment.ID != r.ID {
 		return Run{}, fmt.Errorf("finish run %s of fence %d for agent %s: it is %s with fence %d: %w",
 			r.ID, verdict.Fence, verdict.Agent, r.State, r.Fence(), ErrConflict)
 	}
@@ -435,7 +474,7 @@ func (r Run) Started(start Start) (Run, error) {
 		return Run{}, err
 	}
 	moved.ImageDigest, moved.Tree = start.ImageDigest, start.Tree
-	moved.WorkspaceCommit, moved.ExecutionPolicy = start.WorkspaceCommit, r.Shard.Policy(start.ExecutionPolicy)
+	moved.WorkspaceCommit, moved.ExecutionPolicy = start.WorkspaceCommit, r.Policy(start.ExecutionPolicy)
 	return moved, nil
 }
 
@@ -449,7 +488,10 @@ func (r Run) Finished(outcome Outcome) (Run, error) {
 	if err := outcome.validate(); err != nil {
 		return Run{}, err
 	}
-	if (r.State == RunStateWaiting || r.State == RunStateQueued) && outcome.Verdict != VerdictErrored {
+	// A units run's planning judges it while it is queued: a pattern that selects nothing, or a
+	// package no plan can name, is red (B120).
+	planned := r.IsUnits() && r.State == RunStateQueued && outcome.Verdict == VerdictRed
+	if (r.State == RunStateWaiting || r.State == RunStateQueued) && outcome.Verdict != VerdictErrored && !planned {
 		return Run{}, fmt.Errorf("run %s never ran, it can only be errored: %w", r.ID, ErrConflict)
 	}
 	moved, err := r.moved(RunStateFinished)
@@ -568,7 +610,16 @@ type NewRun struct {
 	// RequestID is the client's id of this request, nil without one: a request repeated with the
 	// same key, project and request id answers the run the first one created (B131).
 	RequestID *uuid.UUID
+	// Line names where the caller works, empty for none: queued, the run replaces the older runs
+	// of its line that have not started (B127, B142).
+	Line string
 }
+
+// linePattern is a line: the hex of a SHA-256.
+var linePattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// SummarySuperseded is the summary of a run that run replaced before it started (B142).
+func SummarySuperseded(run uuid.UUID) string { return "superseded by run " + run.String() }
 
 // Validate names the fields of the run that break a rule.
 func (r NewRun) Validate() error {
@@ -584,6 +635,9 @@ func (r NewRun) Validate() error {
 	}
 	if r.RequestID != nil && *r.RequestID == uuid.Nil {
 		broken.add("requestId", "a UUID other than the nil UUID")
+	}
+	if r.Line != "" && !linePattern.MatchString(r.Line) {
+		broken.add("line", "64 lower-case hex digits")
 	}
 	return broken.err()
 }
@@ -694,4 +748,30 @@ func roughAge(age time.Duration) string {
 	default:
 		return fmt.Sprintf("%d d", int(age/(24*time.Hour)))
 	}
+}
+
+// TurnAt is the time a run that is queued since queued takes its turn at a free slot by (B139):
+// a part's split run's, so what the split run still has to run goes before every run queued after
+// it, its closing part too.
+func (r Run) TurnAt(queued time.Time) time.Time { return cmp.Or(r.SplitQueuedAt, queued) }
+
+// WaitingFor is what a waiting run waits for (B113).
+type WaitingFor string
+
+// The things a run waits for: the push of its snapshot, or the commit of its ref, which a fetch
+// of the origin brings.
+const (
+	WaitingForPush   WaitingFor = "push"
+	WaitingForCommit WaitingFor = "commit"
+)
+
+// WaitingFor answers what a waiting run waits for, "" for a run that does not wait.
+func (r Run) WaitingFor() WaitingFor {
+	switch {
+	case r.State != RunStateWaiting:
+		return ""
+	case r.Pushed:
+		return WaitingForPush
+	}
+	return WaitingForCommit
 }

@@ -114,7 +114,7 @@ func TestTheVerdictComesFromHowTheSandboxEnded(t *testing.T) {
 		{name: "exit 0", script: testapplication.Exits("ok\n", 0), verdict: model.VerdictGreen, code: new(0)},
 		{name: "exit 2", script: testapplication.Exits("FAIL\n", 2), verdict: model.VerdictRed, summary: "exit status 2", code: new(2)},
 		{name: "timeout", script: testapplication.Ends(model.Termination{Kind: model.TerminationTimedOut, ExitCode: 137}), verdict: model.VerdictRed, summary: "timed out after 600 s"},
-		{name: "memory", script: testapplication.Ends(model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137}), verdict: model.VerdictErrored, summary: "the sandbox was killed for memory"},
+		{name: "memory", script: testapplication.Ends(model.Termination{Kind: model.TerminationOutOfMemory, ExitCode: 137}), verdict: model.VerdictErrored, summary: model.SummaryKilledForMemory},
 		{name: "not started", script: testapplication.Ends(model.Termination{Kind: model.TerminationNotStarted, Detail: "exec: just: not found"}), verdict: model.VerdictErrored, summary: "the sandbox did not start: exec: just: not found"},
 		{name: "lost", script: testapplication.Ends(model.Termination{Kind: model.TerminationLost, Detail: "the container was removed"}), verdict: model.VerdictErrored, summary: "the sandbox was lost: the container was removed"},
 		{name: "missing image", failure: model.ErrImageMissing, verdict: model.VerdictErrored, summary: "the image is missing"},
@@ -486,6 +486,30 @@ func TestADeadlineTakesAPushThatLandedButWasNotTaken(t *testing.T) {
 	run := awaitExecution(t, application, requested.ID)
 	require.Equal(t, model.VerdictGreen, run.Verdict, "the lost push was taken, not cancelled")
 	require.Equal(t, commit, run.Commit)
+}
+
+// A reconciliation may hold a record read while the run still waited: once the run is past that,
+// taking it again keeps the refs of the run and decides nothing anew.
+func TestAReconciliationOfAStaleRecordKeepsAnEndedRunsRefs(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	pushDirectly(t, application, projectID, requested.RefName)
+	_, err = application.Execution.Intake.Reconcile(t.Context(), *waiting)
+	require.NoError(t, err)
+	ended := awaitExecution(t, application, requested.ID)
+
+	taken, err := application.Execution.Intake.Reconcile(t.Context(), *waiting)
+
+	require.NoError(t, err)
+	require.True(t, taken.Ended())
+	require.Equal(t, ended.Tree, taken.Run.Tree)
+	_, err = application.Execution.Remote.Snapshot(t.Context(), projectID, requested.ID)
+	require.NoError(t, err, "the run's refs are kept")
 }
 
 func TestAPushToARunCancelledMeanwhileIsDroppedWithoutABase(t *testing.T) {

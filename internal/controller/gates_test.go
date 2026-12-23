@@ -15,6 +15,7 @@ import (
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/generated"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
@@ -56,6 +57,8 @@ func gateReads(run *api.RequestedRunItem) []livewiretest.Read {
 		{Target: "projects.item", Parameters: map[string]string{"name": "builder"}},
 		{Target: "runs.item", Parameters: map[string]string{"id": run.ID.String()}},
 		{Target: "runParts", Parameters: map[string]string{"id": run.ID.String()}},
+		{Target: "runUnits", Parameters: map[string]string{"id": run.ID.String()}},
+		{Target: "runUnitCounts", Parameters: map[string]string{"id": run.ID.String()}},
 	}
 }
 
@@ -85,6 +88,10 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 				_, err := admin.UpdateProject(ctx, apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Recipes: []api.Recipe{full}}, nil)
 				return err
 			}},
+			// A unit's change reaches the reads of its run, which the trigger's partition names.
+			{Table: "run_units", Commit: func(ctx context.Context) error {
+				return insertUnit(ctx, application, run.ID)
+			}},
 			{Table: "runs", Commit: func(ctx context.Context) error {
 				_, err := admin.CancelRun(ctx, apiclient.CancelRunParameters{ID: run.ID}, nil)
 				return err
@@ -96,7 +103,9 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 			// An agent's hello writes its row (B82).
 			{Table: "agents", Commit: func(context.Context) error {
 				_, key := application.IssueAgentKey(t, "agent-"+uuid.NewString())
-				application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(testapplication.NewHello())
+				hello := testapplication.NewHello()
+				hello.Projects = model.AgentProjects{"later"} // no project's name until the last write (B158)
+				application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(hello)
 				return nil
 			}},
 			// The rollups change after the facts' batch of a run that ended (B118): a run with a
@@ -122,8 +131,30 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 				_, err := admin.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "full"}, nil)
 				return err
 			}},
+			// The agents list says which of an agent's projects no project is (B158).
+			{Table: "projects", Commit: func(ctx context.Context) error {
+				_, err := admin.CreateProject(ctx, projectRequest("later"), nil)
+				return err
+			}},
 		},
 	})
+}
+
+// insertUnit writes one waiting unit of the run, as the planner does.
+func insertUnit(ctx context.Context, application *testapplication.Application, id uuid.UUID) error {
+	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: application.Pool, Auditor: application.Audit})
+	if err != nil {
+		return err
+	}
+	units, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: application.Pool})
+	if err != nil {
+		return err
+	}
+	run, err := runs.ByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	return units.Insert(ctx, []model.RunUnit{model.NewRunUnit(*run, "example.com/a", "a")})
 }
 
 // todaysRuns is how many runs the rollup of every project holds today.

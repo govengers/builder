@@ -172,6 +172,19 @@ func (s *Store) Open(project uuid.UUID, hash string) (*os.File, error) {
 	return file, nil
 }
 
+// Size is the size of the project's blob of hash as its file has it, false when it has none. Its
+// bytes are not read.
+func (s *Store) Size(project uuid.UUID, hash string) (int64, bool, error) {
+	information, err := os.Stat(s.path(project, hash))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("blobs: size %s: %w", hash, err)
+	}
+	return information.Size(), true, nil
+}
+
 // Removing runs remove with no blob being kept or published meanwhile: a removal looks at a blob
 // last and takes it inside one call.
 func (s *Store) Removing(remove func()) {

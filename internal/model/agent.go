@@ -17,15 +17,21 @@ type Agent struct {
 	Version string
 	// Runtime is what the agent's sandboxes are made with (B150), of the newest hello this
 	// server took; empty for an agent that has not said hello to it. The record does not hold it.
-	Runtime        string
-	Limits         AgentLimits
-	Capacity       int
-	Generation     int64
-	ConnectedAt    time.Time
-	DisconnectedAt *time.Time
+	Runtime string
+	// Projects are the only projects that agent takes (B158), none for every project; of the same
+	// hello, and UnknownProjects those among them the server has no project of.
+	Projects        AgentProjects
+	UnknownProjects []string
+	Limits          AgentLimits
+	Capacity        int
+	Generation      int64
+	ConnectedAt     time.Time
+	DisconnectedAt  *time.Time
 	// ForgottenAt is when an admin declared the agent gone (B85), ForgottenSession its session then.
 	ForgottenSession *uuid.UUID
 	ForgottenAt      *time.Time
+	// Pulling are the images the agent's newest pool report says it pulls or is to pull (B145).
+	Pulling []string
 }
 
 // Connected says whether the agent's current connection has not ended.
@@ -50,8 +56,11 @@ type AgentConnection struct {
 	GoLevel string
 	// Runtime is the runtime the hello names, empty for Docker (B150, AgentRuntime).
 	Runtime  string
+	Projects AgentProjects // the hello's (B158)
 	Limits   AgentLimits
 	Capacity int
+	// Draining says that the agent drains (B153).
+	Draining bool
 	// Holding are the runs the agent holds an outcome or a running sandbox of (B86): welcome does
 	// not deliver them again. Abandoned are the runs it stopped for a lost leader (B85).
 	Holding   []HeldRun
@@ -77,3 +86,7 @@ type HeldRun struct {
 	// the agent sends again with them, never from the hello.
 	ResultsFollow bool
 }
+
+// RunningOfAgentMaximum is how many of an agent's running runs one read of the record answers: a
+// read that comes back with that many may not be all of them.
+const RunningOfAgentMaximum = 1000

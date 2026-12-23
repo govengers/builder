@@ -31,6 +31,22 @@ Every verb exits with one of these (design B63, B132):
 
 The verdict is read only from the server's end frame, never guessed from a closed connection.
 
+**A server that goes away while a run is followed** (`run` once the run exists, `log`, also of a
+part, and the reads `log --part` and `log --source` need first), as while it is replaced, is not the
+run's end: the CLI tries again after growing waits of at most about 5 seconds, longer if the server
+asks for it (`Retry-After` on the log stream), and resumes the log where it stopped. It says one
+line on standard error when the server gives no answer (no connection, a proxy's 502, 503 or 504,
+or an answer that stopped on its way) and one when it is back, also with `--json`. Ctrl-C works
+during a wait and a handshake. A refusal (401, 403, 404) ends at once, and so does a name that does
+not resolve or a certificate the CLI does not trust before the stream ever opened. The follow ends
+after 2 minutes without progress, whatever the server answered in them, and after 6 answered
+attempts without progress (the attempts without an answer are not counted). After a failure, a
+stream on which the server gives no sign of life is given up with those 2 minutes too. Progress is
+a byte of the log, its end, or a stream that stayed open for 5 seconds; one given up as silent
+counts only if the server was heard on it for longer than the 2 minutes. The CLI then exits 4 and
+prints the run's id with the command that follows it again; the run itself is not touched. Before
+the run exists, the request of a run is tried at most 6 times, as before.
+
 ## Configuration
 
 Each setting comes from the first of these that has it:
@@ -96,6 +112,21 @@ the process list, the configuration files and every output.
 | `--no-follow` | stop after the push (exit 0) and print how to follow the run |
 | `--cancel-on-interrupt` | on Ctrl-C, cancel the run (exit 3) instead of leaving it running |
 | `--fresh` | execute the recipe even when the record could answer the run |
+| `--no-supersede` | keep the runs of this worktree and branch that have not started |
+
+A run without `--ref` names where you work: a hash over an id that `builder` writes once into the
+worktree's git directory (`builder-line`) and the current branch. Once such a run is queued, the
+earlier runs of the same API key, project, recipe and line that have not started are cancelled,
+their summary naming the run that replaced them, and a command still following or pushing one of
+them exits 3. A run that is executing is never touched. With `--no-follow` the run is read once
+after its push: when that read fails, the command says that the run's state is unknown and exits 4. A server of an earlier release does not
+know the line: the run is requested without it and replaces nothing.
+
+A recipe split into parts may give a part `inputs`, for example `["go.mod", "go.sum", "internal/..."]`.
+That part then sees only the files they name, so a change elsewhere answers it from the record. A
+file the list forgets is missing in its sandbox: a command that names it fails, but one that finds
+its files itself (`go test ./...`, `vitest`) does not see it and can be green without it. Give
+`inputs` only to a part whose whole input the patterns cover.
 
 A run whose tree, recipe and image were green in an earlier run of the project, at most seven
 days ago by default and with no red run of them since, is answered from the record (design B74): it finishes green at once, without a
@@ -103,9 +134,14 @@ sandbox, and the summary names the run that answered it and the time it saved. A
 `full` and a run with `--fresh` always execute; a recipe whose result depends on anything but the
 tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
 
-**A commit the server does not have.** A run with `--ref` of a commit the server does not have
-(not pushed to the origin yet, or a project without an origin) ends `errored`, "the commit is not
-in the project's repository". When the repository in the working directory holds that commit, the
+**A commit the server does not have.** For a run with `--ref` of a commit the server does not
+have, in a project with an origin, the server first fetches the origin and the run waits for it
+(design B113). The CLI follows the run
+on its live connection: a run that still waits after 5 seconds is said once, with the time since it waits,
+and once why the fetch failed, should it fail. A commit that is on no branch of the origin, or a
+project without an origin, ends the run `errored`, "the commit is not in the project's
+repository"; a run whose origin could not be fetched within the waiting deadline (10 minutes)
+ends with that and the reason behind a colon. When the repository in the working directory holds that commit, the
 CLI says so and requests another run, pushes the commit's tree to it as a snapshot and follows
 that: its verdict and exit code are the CLI's. The working tree plays no part. The checkout in the
 sandbox is then the snapshot's commit, not `<commit>`, so a recipe that reads the history
@@ -145,7 +181,8 @@ already taken the push, that cancels a run that is queued or running.
 Text output: progress lines and the summary go to standard error, the log to standard output, so
 `builder run check > log.txt` keeps the log alone. Among the progress lines, `following run <id>`
 says the log stream connected, and `following run <id> again from byte N (attempt K)` each resume
-after a dropped or silent connection.
+after a dropped or silent connection. After a server that was away, the two lines of "Exit codes"
+say it instead.
 
 A run an agent executed as one command also has its load (design B133), one line under the
 summary line: the CPU used, the share of the scheduler's periods in which the CPU limit throttled
@@ -220,12 +257,31 @@ A name the run does not have exits 4 and lists the names it has. The parts exist
 run is queued, not while it waits for its push. With `--source` it follows the run that answered
 that part. Following a split run that has ended prints the table of its parts too.
 
+`--unit <import path or directory>` (a directory as `b`, `./b` or `b/`) follows the log of one unit
+of a units run (design B128), the newest attempt or the one `--attempt` names, and exits with that
+attempt's verdict. A unit that waits for an agent has no log yet; a compile red answers its
+compiler output. `--build` follows the whole log of the run's build, which the run's own log holds
+the first mebibyte and the last 256 KiB of; it ends with the build's verdict. Both exit 4 against a
+server that has no such log. Both end as timed out, exit 6, for an execution its timeout ended.
+Without `--attempt` the newest attempt is resolved once: a reconnect asks for the same one. When
+that attempt was taken again by another agent meanwhile, its log began anew: one line says so and
+it follows from its beginning.
+
+The log of a units run itself, what `builder log <run id>` and `builder check` follow, is the
+server's own (B128): the build's log, then one line per unit in the order they end, and after
+a red or flaky unit's line its log, so the first failure shows as soon as it is decided. It holds
+fifteen mebibytes: a log that does not fit is cut to its end or left out, the line saying so, and
+`--unit` has it whole. While `builder log <run id>` or
+`builder check` follows, the first red unit and its failed tests are also said once, on standard error,
+as soon as the run names them (B124).
+
 ### `builder runs`
 
 Lists the newest runs (at most 50), of `--project` when given or configured. `--state <state>`
 keeps one state: `waiting`, `queued`, `running`, `finished`, `cancelled`. One line per run:
 id, state, verdict (`-` while there is none), project, recipe, request time and, for a run an agent took, the
-agent's name (the name of its key).
+agent's name (the name of its key). A waiting run's line ends with what it waits for: "for its
+push", or "for commit <id>".
 
 ### `builder cancel <run id>`
 
@@ -266,7 +322,7 @@ server's upload-pack routes (`OBJECTS_FROM=server`, an agent on another host, de
 start on a level its processor lacks, naming both, B130), copies at most `UNIT_OUTPUTS_MAXIMUM_GIBIBYTES` (default 4) of a unit run's build's outputs (B123; past it the build ends errored), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
 (default `/var/run/docker.sock`). It pulls the projects' images its host lacks, from the registries their references
 name, with the login `REGISTRY`, `REGISTRY_USER` and `REGISTRY_PASSWORD` for that one registry (B145,
-docs/deployment.md, "Images the agents pull"), and `DOCKER_VOLUME_DIRECTORY`, optional, a directory on the volume of Docker's images whose free space bounds the pulls too. Before it offers a slot it removes what an earlier process left,
+docs/deployment.md, "Images the agents pull"), and `DOCKER_VOLUME_DIRECTORY`, optional, a directory on the volume of Docker's images whose free space bounds the pulls too. `PROJECTS`, optional, names the only projects it takes work of, separated by commas (B158). Before it offers a slot it removes what an earlier process left,
 bounds each project's image caches to `CACHE_PROJECT_MAXIMUM_GIBIBYTES` (default 10, B70) every 15 minutes, proves the runtime's cgroups with a probe of its own image (`AGENT_IMAGE`, required) read below
 `CGROUP_ROOT` (default `/sys/fs/cgroup`, the host's, read-only), and refuses to start when they
 are not the systemd driver on cgroup v2 (B88). `METRICS_ADDRESS` (default `:9091`) serves
@@ -276,6 +332,13 @@ it holds no leftover (B101); an unready agent says why on the wide event `health
 container's healthcheck. It executes each assignment in a cold sandbox (B86 to B90). A server that
 executes the runs itself (`EXECUTION=server`) refuses its hello with 4410; the agent dials again at its
 backoff and says so once a minute.
+
+`RUNTIME` (default `docker`) says what runs the sandboxes. `kubernetes` is for an agent that is itself a
+pod (design B156, `docs/deployment.md`, "An agent in a cluster"): it reads `AGENT_NODE`, `AGENT_CLAIM`,
+`AGENT_POD_NAME` and `AGENT_POD_UID` (all required), `SANDBOX_PULL_SECRET` and `SANDBOX_PRIORITY_CLASS`
+(empty for none) and the registry's login `REGISTRY`, `REGISTRY_USER` and `REGISTRY_PASSWORD` (all three
+or none), and refuses to start with `DOCKER_SOCKET` or `CGROUP_ROOT` set. Its start check asks for the
+rights on pods and runs one command in a sandbox instead of the probe of the cgroups.
 
 ## JSON events
 
@@ -294,13 +357,17 @@ an `event` or a field it does not know.
 | `pushed` | `run`, `ref`, `commit` (the commit pushed: the snapshot itself, or its tree on a base), `durationMs` | the snapshot reached the server |
 | `pushingRef` | `run`, `commit`, `summary` | the server does not have the commit of `--ref`; its tree is pushed to another run now |
 | `maintenance` | `until` (RFC 3339, UTC) | the server's object collection refused the push (design B117); the CLI pushes again at `until` |
-| `following` | `run`, `offset` (the log byte the stream reads from; a line begun before it may still come as a `log` event after it), `attempt` (the connection's number in this follow, from 1; a failed connection or a retried unavailable answer counts too, while a refused one ends the follow) | the log stream connected: once at the start, then at each resume after a dropped or silent connection |
+| `following` | `run`, `offset` (the log byte the stream reads from; a line begun before it may still come as a `log` event after it), `attempt` (the connection's number in this follow, from 1; a failed connection or a retried unavailable answer counts too, while a refused one ends the follow) | the log stream connected: once at the start, then at each resume after a dropped or silent connection, or once the server is back |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
-| `part` | `run` (the part's own run, which `builder log <run id>` follows), `parentRun`, `part`, `shardIndex` and `shardTotal` (null for a part of one shard), `state`, `verdict` (as in `end`), `exitCode`, `timedOut`, `summary`, `commandMs` and `queueMs` (the command's time and the wait for a slot; null when the part did not get there), `agent` (the agent that ran it, or null), `replayed`, `sourceRun`, `stages` (as in `end`) | a split run ended: one per part, in declared order, before its `end` |
+| `unitEnd` | `run`, `unit`, `state` (as in `end`), `verdict` (null for an attempt without one), `timedOut`, `exit`, `attempt`, `generation` (which log was read: the attempt, and how often its log had begun anew) | the last event of `builder log --unit` |
+| `buildEnd` | `run`, `state`, `verdict`, `timedOut`, `exit`, `generation` | the last event of `builder log --build` |
+| `firstFailure` | `run`, `firstFailure` (`unit`, `attempt`, `tests`) | once, while the log of a units run is followed and it names its first red unit |
+| `part` | `run` (the part's own run, which `builder log <run id>` follows), `parentRun`, `part`, `shardIndex` and `shardTotal` (null for a part of one shard without `targetSeconds`), `state`, `verdict` (as in `end`), `exitCode`, `timedOut`, `summary`, `commandMs` and `queueMs` (the command's time and the wait for a slot; null when the part did not get there), `agent` (the agent that ran it, or null), `replayed`, `sourceRun`, `stages` (as in `end`) | a split run ended: one per part, in declared order, before its `end` |
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `timedOut` (a `red` by the recipe's timeout, design B132), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none), `load` (the load on the command, design B133: {`cpuSeconds`, `cpuLimit`, `throttledPercent`, `cpuWaitSeconds`, `memoryWaitSeconds`, `ioWaitSeconds`, `memoryPeakBytes`, `memoryLimitBytes`, `neighbours`}, each null when unknown; `load` itself null when unknown) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
-| `cancelled` | `run`, `state` | the CLI cancelled the run |
-| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `agent` (the name of the agent that took the run; absent when none did), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown) | one per run of `runs` |
+| `cancelled` | `run`, `state`, `summary` | the run was cancelled: by the CLI, or under it, as when a newer run of its line replaced it |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `agent` (the name of the agent that took the run; absent when none did), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown), `waitingFor` (`push` or `commit`; absent unless the run waits) | one per run of `runs` |
+| `waiting` | `run`, `waitingFor`, `commit`, `since`, `failure` (null when no fetch failed) | a followed run with `--ref` waits for its commit; a second one says a failure that came later |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4, or 5 for a push refused past its budget) | the CLI could not do its work |
 
@@ -354,6 +421,24 @@ take the two as they are and need no script, only a shell that puts them in:
 ["sh", "-c", "bunx playwright test --shard=$BUILDER_SHARD_INDEX/$BUILDER_SHARD_TOTAL"]
 ```
 
+With `"targetSeconds"` on such a part, `shards` is the most it may have, and the server chooses
+the count when the run is queued, from how long the longest shard of the part's green runs of
+the last 30 days took with the same command: the fewest shards that meet the target. The same
+tree keeps the count it had, so it is still answered from the record, unless a shard of that run
+timed out or was killed for memory. It is at least half of the count of the last green run, and
+above the highest count of which a shard of this command ever timed out or was killed for
+memory: a hang in one branch keeps the count higher for all of them, at most at `shards`, until
+the server drops that run. That count stays remembered after the machines got more memory or the
+part more time, and a changed `shards` or `timeoutSeconds` leaves it too: only another command,
+or another name of the recipe or the part, begins anew. A part never run green yet gets
+`shards`, and the project's limit of runs at once bounds the count too. Such a part has both
+variables also where the server chooses one shard (1 of 1), so its command needs no special
+case.
+
+```json
+{"name": "cli", "command": ["hack/shard-tests.sh", "./internal/cli"], "shards": 8, "targetSeconds": 45}
+```
+
 For the tests of one Go package, `hack/shard-tests.sh` of this repository is a script to copy into
 yours:
 
@@ -398,7 +483,7 @@ uploaded.
 - Log: a WebSocket at `/api/v1/runs/{id}/log?offset=N` with the bearer key; binary frames are log
   bytes, a text frame `{"type":"end",...}` ends it. A close with code 1008 (an offset beyond the log, or a log housekeeping pruned, B75) is
   final: the CLI reports its reason and exits 4. A connection silent for 75 s (no data, no
-  ping) or dropped is resumed at the offset reached, up to six attempts in a row without progress.
+  ping) or dropped is resumed at the offset reached, within the bounds of "Exit codes".
 
 ## `builder api`: every route of the API
 

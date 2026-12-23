@@ -37,6 +37,10 @@ type Remote interface {
 	Discard(ctx context.Context, project, run uuid.UUID) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
+	// Cut writes, for each of keeps, the tree of what it accepts of tree, and its commit P (B141).
+	Cut(ctx context.Context, project uuid.UUID, tree string, keeps []func(name string) bool) ([]model.CutTree, error)
+	// Pin holds a commit under a run's id until the run's files go (B75).
+	Pin(ctx context.Context, project, run uuid.UUID, commit string) error
 	SnapshotCommit(ctx context.Context, project uuid.UUID, tree string) (string, error)
 	// SnapshotCommitID is the id SnapshotCommit answers, computed without writing anything.
 	SnapshotCommitID(tree string) (string, error)
@@ -97,6 +101,7 @@ type IntakeService struct {
 	pushes          *prometheus.CounterVec
 	packs           prometheus.Histogram
 	failures        FailureCounter
+	origins         CommitOrigins // nil: no run waits for a commit
 	// admissions serialises the pushes of one run, receive through take, so of two concurrent
 	// pushes only the first can create the run's ref and be taken (B10, B65); one server holds
 	// every push in M1 (B50). An entry lives while someone holds or waits for it.
@@ -108,11 +113,14 @@ type IntakeService struct {
 	stopping chan struct{}
 	stopOnce sync.Once
 	leader   Leadership
-	// countLater takes the intake of a landed push whose count found no free count (B92): the
-	// dispatcher's, nil while none runs. waitingCounts are those pushes, by run, so the later
-	// intake holds them to the same push duration (B66).
+	// countLater takes the intake of a landed push whose count found no free count (B92), or whose
+	// planning failed (B143): the dispatcher's, nil while none runs. waitingCounts are those pushes,
+	// by run, so the later intake holds them to the same push duration (B66).
 	countLater    func(run uuid.UUID)
 	waitingCounts map[uuid.UUID]Push
+	// planning are the waiting runs whose planning at their queue failed in this leading period
+	// (B143).
+	planning map[uuid.UUID]planningTries
 }
 
 // OnCountWaiting names who takes the intake of a landed push whose count found no free count
@@ -123,12 +131,43 @@ func (s *IntakeService) OnCountWaiting(then func(run uuid.UUID)) {
 	s.countLater = then
 }
 
+// planningWait is how long the run's next planning at its queue is still to wait (B143).
+func (s *IntakeService) planningWait(run uuid.UUID) time.Duration {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return max(0, s.planning[run].notBefore.Sub(s.clock()))
+}
+
+// NewPeriod starts another leading period: what failed to plan before it counts anew (B143).
+func (s *IntakeService) NewPeriod() {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	clear(s.planning)
+}
+
 // admission is the lock of one run's pushes, a channel so a wait can end with its context, and
 // how many hold or wait for it.
 type admission struct {
 	held  chan struct{}
 	users int
 	after []func() // called once nobody holds or waits for the admission any more
+}
+
+// ErrAwaitsOrigin answers the intake of a run with ref whose commit a fetch of the origin may
+// still bring (B113): the fetch's end takes the intake again, the run's deadline ends the wait.
+var ErrAwaitsOrigin = errors.New("the run waits for a fetch of its project's origin")
+
+// CommitOrigins are the fetches of the projects' origins as the intake of a run with ref waits for
+// them (OriginService, B113).
+type CommitOrigins interface {
+	Mirrors() error
+	Register(project, run uuid.UUID) OriginTicket
+	Await(run uuid.UUID, generation int64, ticket OriginTicket) OriginAnswer
+	News(run uuid.UUID) (failure string, news bool)
+	Told(run uuid.UUID, failure string)
+	Waiting() []uuid.UUID
+	Waits(run uuid.UUID) (model.CommitWait, bool)
+	Forget(run uuid.UUID)
 }
 
 // ErrPushInFlight answers Reconcile while a push of the run is being taken: that push decides.
@@ -163,6 +202,9 @@ type IntakeServiceOptions struct {
 	// Leadership, when set, fences the taking's writes and makes a client's push wait for the
 	// leader before it writes (B81).
 	Leadership Leadership
+	// Origins, when set, brings commits a run with ref names before its project's mirror has them
+	// (B113); without it such a run is errored at once.
+	Origins CommitOrigins
 }
 
 // NewIntakeService fails without a dependency or when its metric is registered already.
@@ -190,9 +232,9 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 		return nil, fmt.Errorf("intake service: KeepReserve %s must lie within RecoveryTimeout %s", options.KeepReserve, recoveryTimeout)
 	}
 	return &IntakeService{
-		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
+		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, planning: map[uuid.UUID]planningTries{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
 		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, defaultKeepReserve(recoveryTimeout)), pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
-		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership,
+		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership, origins: options.Origins,
 	}, nil
 }
 
@@ -470,10 +512,16 @@ func (s *IntakeService) answer(ctx context.Context, push Push, queued *model.Run
 		s.pushes.WithLabelValues("late").Inc()
 		we.String("git.push", "late")
 		return nil
-	case errors.Is(err, ErrNoCount):
-		// The push landed, but no count was free within its taking: the snapshot is kept, and the
-		// run's intake is taken again later, as a run with ref's is (B92). The keep's duration
-		// against its reserve shows whether the reserve holds on the host (B92).
+	case errors.Is(err, ErrNoCount) || planningFailed(err):
+		// The push landed, but no count was free within its taking, or the planning of its queue
+		// failed: the snapshot is kept, and the run's intake is taken again later, as a run with
+		// ref's is (B92, B143). The keep's duration against its reserve shows whether the reserve
+		// holds on the host (B92).
+		outcome := "waiting for a count"
+		if planningFailed(err) {
+			outcome = "waiting for its planning"
+			we.Err("run.planning_error", err)
+		}
 		keeping := time.Now()
 		err := s.keepForCount(ctx, push)
 		we.Duration("git.keep_duration", time.Since(keeping)).Duration("git.keep_reserve", s.keepReserve())
@@ -487,7 +535,7 @@ func (s *IntakeService) answer(ctx context.Context, push Push, queued *model.Run
 			return err
 		}
 		s.pushes.WithLabelValues("waiting").Inc()
-		we.String("git.push", "waiting for a count")
+		we.String("git.push", outcome)
 		return nil
 	case err != nil:
 		s.pushes.WithLabelValues("failed").Inc()
@@ -543,12 +591,25 @@ func (s *IntakeService) keepForCount(keeping context.Context, push Push) error {
 	return nil
 }
 
-// LeftWaiting forgets the landed push of a run that waited for a free count: the run left
+// AwaitingCommit are the runs that wait for a fetch of their origin.
+func (s *IntakeService) AwaitingCommit() []uuid.UUID {
+	if s.origins == nil {
+		return nil
+	}
+	return s.origins.Waiting()
+}
+
+// LeftWaiting forgets what a waiting run waited for, a commit or the landed push for a free count:
+// the run left
 // `waiting`, whichever way (queued by its intake or a retried push, finished, cancelled).
 func (s *IntakeService) LeftWaiting(run uuid.UUID) {
+	if s.origins != nil {
+		s.origins.Forget(run)
+	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.waitingCounts, run)
+	delete(s.planning, run)
 }
 
 // waitingCount is the push a run's intake takes: the landed push that waits for a free count, with
@@ -731,6 +792,17 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (IntakeOut
 		}
 		return IntakeOutcome{Run: decided}, nil
 	}
+	// run was read before the admission, so a push may have been taken since: a run that was queued
+	// is not taken again. The queue would refuse one that runs or ended as a conflict, which drops
+	// its refs. A cancelled run is taken: that drops what its push left.
+	current, err := s.runs.ByID(ctx, run.ID)
+	if err != nil {
+		return IntakeOutcome{}, err
+	}
+	if current.State != model.RunStateWaiting && current.State != model.RunStateCancelled {
+		s.LeftWaiting(run.ID)
+		return IntakeOutcome{Run: current}, nil
+	}
 	push := s.waitingCount(run)
 	decided, err := s.take(ctx, push, 0, false) // it never keeps: its caller's whole window counts
 	if err == nil {
@@ -820,17 +892,33 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 	if s.overdue(push) {
 		return nil, s.refuse(ctx, push)
 	}
-	writes, release := fence(ctx, s.leader) // a pause ends the write; the queue is idempotent (B66)
-	defer release()
-	decided, err := s.decide(writes, push.Run, snapshot, counted, push.stages)
-	if errors.Is(err, model.ErrConflict) {
-		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
-	}
+	decided, err := s.queuePushed(ctx, push, snapshot, counted)
 	if err != nil {
 		return nil, err
 	}
 	s.consolidateIfNeeded(ctx, push.Project)
 	return decided, nil
+}
+
+// queuePushed cuts the inputs of the parts of the counted push's run and queues it, or refuses it
+// when the cut ran past the push's duration. A run that no longer waits drops its ref.
+func (s *IntakeService) queuePushed(ctx context.Context, push Push, snapshot model.Snapshot, counted TreeCount) (*model.Run, error) {
+	writes, release := fence(ctx, s.leader) // a pause ends the write; the queue is idempotent (B66)
+	defer release()
+	parts, err := s.cutParts(writes, push.Run, snapshot, counted)
+	if err != nil {
+		return nil, err // the run waits on: its next try takes the pushed ref (B141)
+	}
+	// The cuts take from the push's duration too (B141): its budget is checked once more directly
+	// before the run is queued.
+	if s.overdue(push) {
+		return nil, s.refuse(ctx, push)
+	}
+	decided, err := s.decide(writes, push.Run, snapshot, counted, Arrival{Stages: push.stages, Parts: parts})
+	if errors.Is(err, model.ErrConflict) {
+		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
+	}
+	return decided, err
 }
 
 // takeRef is the intake of a run with ref (B69, B92), the same step a push takes, started by the
@@ -839,15 +927,12 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 // within the bounds of counts, and queues the run with its tree and totals, or finishes it
 // errored: a commit the repository lacks or an object that is no commit, a tree over the bounds or
 // with a submodule, a count that ran into its timeout. A run that no longer waits is
-// model.ErrConflict.
+// model.ErrConflict. A commit a fetch of the origin may still bring is waited for, ErrAwaitsOrigin
+// (B113).
 func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run, error) {
-	current, err := s.runs.ByID(ctx, run.ID)
+	current, err := s.stillWaiting(ctx, run.ID)
 	if err != nil {
 		return nil, err
-	}
-	if current.State != model.RunStateWaiting {
-		return nil, errors.Join(fmt.Errorf("the intake of run %s, which is %s: %w", run.ID, current.State, model.ErrConflict),
-			s.unpinCancelled(ctx, *current))
 	}
 	// A window that runs moves the run's deadline past its end first, so the intake's holds may
 	// wait it out (B117): its caller takes the intake again with the deadline moved.
@@ -856,11 +941,142 @@ func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run,
 	} else if moved {
 		return nil, &model.MaintenanceError{Until: *current.MaintenanceUntil}
 	}
-	// The pin first (B75, B117): a commit gone since the request is not in the repository.
-	if err := s.runs.Pin(ctx, run.ProjectID, run.ID, run.Commit); err != nil && !errors.Is(err, model.ErrCommitNotFound) {
+	for changed := false; ; {
+		decided, again, err := s.lookForCommit(ctx, run)
+		if errors.Is(err, errMirrorChanged) && !changed {
+			changed = true // looked for again at once; another change waits for the caller's backoff
+			continue
+		}
+		if !again {
+			return decided, err
+		}
+	}
+}
+
+// errMirrorChanged answers a look during which the project gained or lost its mirror (B113).
+var errMirrorChanged = errors.New("the project's origin changed while the commit was looked for")
+
+// lookForCommit is one look for the commit of a run with ref. In a project whose origin may still
+// bring it, the run's wait is registered before the look, and a miss is put to Await, after the
+// run is read again: nothing is requested for a run that waits no more (B113). again asks for
+// another look.
+func (s *IntakeService) lookForCommit(ctx context.Context, run model.Run) (decided *model.Run, again bool, err error) {
+	_, fetchable, err := s.fetchable(ctx, run.ProjectID)
+	if err != nil {
+		return nil, false, err
+	}
+	var ticket OriginTicket
+	if fetchable {
+		ticket = s.origins.Register(run.ProjectID, run.ID)
+	}
+	decided, err = s.takeCommit(ctx, run)
+	if !errors.Is(err, model.ErrCommitNotFound) {
+		// decided, or left waiting by another's doing: the run has no wait anymore
+		if (err == nil || errors.Is(err, model.ErrConflict)) && s.origins != nil {
+			if err == nil && ticket.Waited() {
+				s.recordOriginWait(ctx, run)
+			}
+			s.origins.Forget(run.ID)
+		}
+		return decided, false, err
+	}
+	if _, left := s.stillWaiting(ctx, run.ID); left != nil {
+		return nil, false, left
+	}
+	// whether the origin may bring it, and its generation, as they are after the look: a project
+	// that gained or lost a mirror meanwhile is looked into again (a last publication may have
+	// brought the commit), and a fetch of a former origin answers nothing
+	generation, mirrored, readError := s.fetchable(ctx, run.ProjectID)
+	if readError != nil {
+		return nil, false, readError
+	}
+	if mirrored != fetchable {
+		return nil, false, errMirrorChanged
+	}
+	if !mirrored {
+		decided, err = s.refuseRef(ctx, run, err)
+		return decided, false, err
+	}
+	switch s.origins.Await(run.ID, generation, ticket) {
+	case OriginAbsent:
+		s.recordOriginWait(ctx, run)
+		decided, err = s.refuseRef(ctx, run, err)
+		return decided, false, err
+	case OriginWaits:
+		s.announceWait(ctx, run.ID)
+		return nil, false, ErrAwaitsOrigin
+	case OriginLookAgain:
+	}
+	return nil, true, nil
+}
+
+// stillWaiting reads the run of an intake of a run with ref: one that waits no more keeps no wait
+// and no pin it never used, and is model.ErrConflict.
+func (s *IntakeService) stillWaiting(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+	current, err := s.runs.ByID(ctx, id)
+	if err != nil {
 		return nil, err
-	} else if err != nil {
-		return s.refuseRef(ctx, run, err)
+	}
+	if current.State != model.RunStateWaiting {
+		if s.origins != nil {
+			s.origins.Forget(id)
+		}
+		return nil, errors.Join(fmt.Errorf("the intake of run %s, which is %s: %w", id, current.State, model.ErrConflict),
+			s.unpinCancelled(ctx, *current))
+	}
+	return current, nil
+}
+
+// announceWait tells the followers of a waiting run that why its commit is not there changed: the
+// reason is the server's memory, so the run's row is written for its live reads to be taken again
+// (B113). A failed write is made again by the next intake of the run.
+func (s *IntakeService) announceWait(ctx context.Context, run uuid.UUID) {
+	failure, news := s.origins.News(run)
+	if !news {
+		return
+	}
+	if err := s.runs.Announce(ctx, run); err != nil {
+		wideevent.FromContext(ctx).Err("run.announce_error", err).Bool("degraded", true)
+		return // told at the next intake that finds the run waiting
+	}
+	s.origins.Told(run, failure)
+}
+
+// recordOriginWait puts on the intake's event how long a run that waited for its commit took to
+// be decided (B116).
+func (s *IntakeService) recordOriginWait(ctx context.Context, run model.Run) {
+	wideevent.FromContext(ctx).Float64("run.origin_wait_seconds", s.clock().Sub(run.CreatedAt).Seconds())
+}
+
+// fetchable says whether a fetch may bring a commit the project's repository lacks: the server
+// mirrors, and the project has an origin with a default branch. generation is that origin's.
+func (s *IntakeService) fetchable(ctx context.Context, id uuid.UUID) (generation int64, fetchable bool, err error) {
+	mirrors := s.origins != nil && s.origins.Mirrors() == nil
+	if !mirrors {
+		return 0, false, nil
+	}
+	project, err := s.projects.ByID(ctx, id)
+	if err != nil {
+		return 0, false, err
+	}
+	return project.OriginGeneration, project.Mirrored() && project.DefaultBranch != nil, nil
+}
+
+// awaited is why the commit a run waits for is not there, as its wait has it.
+func (s *IntakeService) awaited(run uuid.UUID) *model.CommitAwaitedError {
+	cause := &model.CommitAwaitedError{}
+	if s.origins != nil {
+		cause.Wait, _ = s.origins.Waits(run)
+	}
+	return cause
+}
+
+// takeCommit is one look for the commit of a run with ref: pinned, its tree taken and the run
+// decided, or model.ErrCommitNotFound and the run as it was.
+func (s *IntakeService) takeCommit(ctx context.Context, run model.Run) (*model.Run, error) {
+	// The pin first (B75, B117): a commit gone since the request is not in the repository.
+	if err := s.runs.Pin(ctx, run.ProjectID, run.ID, run.Commit); err != nil {
+		return nil, err
 	}
 	decided, err := s.takePinned(ctx, run)
 	if err == nil {
@@ -877,9 +1093,6 @@ func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run,
 // takePinned is the intake of a run with ref after its pin: its tree, its count, its queue.
 func (s *IntakeService) takePinned(ctx context.Context, run model.Run) (*model.Run, error) {
 	tree, err := s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
-	if errors.Is(err, model.ErrCommitNotFound) {
-		return s.refuseRef(ctx, run, err)
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -890,7 +1103,12 @@ func (s *IntakeService) takePinned(ctx context.Context, run model.Run) (*model.R
 	if err != nil {
 		return nil, err
 	}
-	return s.decide(ctx, run.ID, model.Snapshot{Commit: run.Commit, Tree: tree}, counted, model.Stages{})
+	snapshot := model.Snapshot{Commit: run.Commit, Tree: tree}
+	parts, err := s.cutParts(ctx, run.ID, snapshot, counted)
+	if err != nil {
+		return nil, err
+	}
+	return s.decide(ctx, run.ID, snapshot, counted, Arrival{Parts: parts})
 }
 
 // refuseRef ends a run with ref whose commit the repository lacks errored (B69).
@@ -913,18 +1131,45 @@ func (s *IntakeService) unpinCancelled(ctx context.Context, run model.Run) error
 	return s.remote.Unpin(ctx, run.ProjectID, run.ID)
 }
 
-// decide queues a run with its snapshot, its tree's totals and the stages of its push (B8), or,
-// for a refused tree, queues and finishes it errored in one transaction.
-func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot model.Snapshot, counted TreeCount, stages model.Stages) (*model.Run, error) {
+// decide queues a run with its snapshot, its tree's totals, and the parts cut for it and the stages
+// of its push (B8) that arrival brings, or, for a refused tree, queues and finishes it errored in
+// one transaction.
+func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot model.Snapshot, counted TreeCount, arrival Arrival) (*model.Run, error) {
 	if counted.Refusal == nil {
-		return s.runs.Queue(ctx, run, snapshot, *counted.Totals, stages)
+		arrival.Totals = *counted.Totals
+		queued, err := s.runs.QueueArrived(ctx, run, snapshot, arrival)
+		if err == nil && queued.State == model.RunStateCancelled {
+			// a newer run of its line was queued first (B142): the push is late
+			return nil, fmt.Errorf("run %s is %s: %w", run, queued.Summary, model.ErrConflict)
+		}
+		if !planningFailed(err) || !s.planningOverdue(run) {
+			return queued, err
+		}
+		wideevent.FromContext(ctx).Err("run.planning_error", err)
+		ended, endError := s.runs.QueueUnplanned(ctx, run, snapshot, arrival.Totals, arrival.Stages)
+		if endError != nil {
+			return nil, fmt.Errorf("%w; its end: %w", err, endError)
+		}
+		return ended, nil
 	}
 	wideevent.FromContext(ctx).String("tree.refused", counted.Refusal.Error())
-	refused, err := s.runs.QueueRefused(ctx, run, snapshot, counted, stages)
+	refused, err := s.runs.QueueRefused(ctx, run, snapshot, counted, arrival.Stages)
 	if err == nil {
 		s.failures.CountFailure(counted.Refusal)
 	}
 	return refused, err
+}
+
+// planningOverdue notes a failed planning of the run's queue and says whether it has failed for
+// planningPatience (B143): the run then ends errored instead of being tried again.
+func (s *IntakeService) planningOverdue(run uuid.UUID) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	now := s.clock()
+	tries := s.planning[run]
+	tries.planningFailedAt(now)
+	s.planning[run] = tries
+	return tries.overdue(now)
 }
 
 // abandon ends the run of push (a run with ref's own: no stages) whose count ran into its timeout

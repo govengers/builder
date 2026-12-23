@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/authentication"
 	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
@@ -298,6 +299,7 @@ type Execution struct {
 	Sandboxes     *Sandboxes
 	Logs          *runlog.Logs
 	Intake        *service.IntakeService
+	Origins       *service.OriginService // nil without ExecutionOptions.Origin
 	Executions    *service.ExecutionService
 	Answers       *service.AnswerService
 	Policy        string // the execution policy's fingerprint
@@ -323,8 +325,11 @@ type ExecutionOptions struct {
 	BlobBounds model.BlobBounds
 	// SessionRefresh is how often a browser session re-checks its key and a held log stream its
 	// identity, a minute when zero; SessionAge a session's lifetime, 12 hours when zero.
-	SessionRefresh   time.Duration
-	SessionAge       time.Duration
+	SessionRefresh time.Duration
+	SessionAge     time.Duration
+	// SingleSignOn lets the application sign people in at a provider; its ExternalURL is the
+	// test server's own.
+	SingleSignOn     *authentication.SingleSignOnOptions
 	Idle             bool
 	WaitingDeadline  time.Duration
 	AfterFunc        func(delay time.Duration, work func()) func() bool
@@ -362,9 +367,14 @@ type ExecutionOptions struct {
 	KeepReserve     time.Duration
 	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).
 	MaximumBaseRefs int
+	// UploadHoldWait bounds an upload-pack's wait for the repository, 20 s when zero.
+	UploadHoldWait time.Duration
 	// IntakeRemote replaces the git remote the intake works with, for a test that watches or
 	// steers it; nil for the real one.
 	IntakeRemote func(remote *git.Repositories) service.Remote
+	// Origin, when set, makes the server mirror its projects' origins, as cmd/server does (B112),
+	// and its intake wait for a commit a fetch may bring (B113).
+	Origin *OriginOptions
 	// BeforeOpen is housekeeping's seam between the inspection and the opening of a directory.
 	BeforeOpen func(name string)
 	// RecordAttemptTimeout bounds the executor's writes of a start or a verdict; zero is its default.
@@ -380,12 +390,17 @@ type ExecutionOptions struct {
 	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor;
 	// AgentUnits is the planning of units runs on the agents (W11), nil for none.
 	AgentUnits service.UnitsSource
+	// UnitLogsLeft keeps the dispatcher from writing any units run's log: a test settles them
+	// itself, as a server whose recovery has not come to them yet.
+	UnitLogsLeft bool
 	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
 	OnAgents       bool
 	AgentAfterFunc func(delay time.Duration, work func()) func() bool
 	// AgentImageWait bounds a run's wait for an agent that reported its image; zero is no wait,
 	// since most fake agents report no pool.
 	AgentImageWait time.Duration
+	// AgentPullWait bounds a run's wait while an agent pulls its image; zero is no wait of its own.
+	AgentPullWait time.Duration
 	// ServerExecutes refuses every agent's hello with 4410, as a server with EXECUTION=server does.
 	ServerExecutes bool
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
@@ -394,6 +409,8 @@ type ExecutionOptions struct {
 	// slows a count; nil for the real one. CountTimeout bounds one count, 20 s when zero (B92).
 	Trees        func(remote *git.Repositories) service.Trees
 	CountTimeout time.Duration
+	// RefuseFiles is a RunService of EXECUTION=server, which moves no files between parts (B140).
+	RefuseFiles bool
 	// PushHoldTimeout bounds a push's wait for its hold of the repository's objects, 20 s when
 	// zero (B117).
 	PushHoldTimeout time.Duration
@@ -436,7 +453,7 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	require.NoError(t, err)
 	execution.Remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: cmp.Or(options.GitProgram, "git"), DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
-		HoldMetrics: holds,
+		HoldMetrics: holds, UploadHoldWait: options.UploadHoldWait,
 	})
 	require.NoError(t, err)
 	require.NoError(t, execution.Remote.Prepare())
@@ -487,9 +504,15 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	}
 	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Executors: executors, Logs: e.Logs,
+		Blobs:   e.blobStore(t),
 		Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
+}
+
+// owesLog asks the dispatcher, made after the log service, which logs are still owed.
+func (e *Execution) owesLog(run uuid.UUID) bool {
+	return e.Dispatcher != nil && e.Dispatcher.OwesLog(run)
 }
 
 // newExecution wires the execution on its data directory and git remote, which execution holds
@@ -505,11 +528,11 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
 		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, Leadership: application.leadership(),
-		PushHoldTimeout: options.PushHoldTimeout,
+		PushHoldTimeout: options.PushHoldTimeout, Origins: execution.newOrigins(t, application, repositories, options),
 	})
 	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{
-		RunService: application.Runs, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace,
+		RunService: application.Runs, Units: application.UnitViews, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace, LogOwed: execution.owesLog,
 	})
 	require.NoError(t, err)
 	pool := application.Pool
@@ -519,14 +542,9 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		},
 	})
 	require.NoError(t, err)
-	deadline, slots := options.WaitingDeadline, options.Slots
-	if deadline == 0 {
-		deadline = 10 * time.Minute
-	}
-	if slots == 0 {
-		slots = 4
-	}
+	deadline, slots := cmp.Or(options.WaitingDeadline, 10*time.Minute), cmp.Or(options.Slots, 4)
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
+		UnitLogs:   execution.newUnitLogs(t, application, repositories, options),
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.serverSandboxes(options),
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, Now: options.DispatcherNow, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options, execution, metrics),
@@ -539,6 +557,9 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		LookupDeadline: options.LookupDeadline, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
+	if execution.Origins != nil {
+		execution.runOrigins(t, application)
+	}
 	room := service.NewRoomLedger(execution.DataDirectory)
 	execution.BlobSweeper = execution.newRemoteControllers(t, application.Keys, repositories.RunBlobs, room, options.BlobBounds)
 	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout, Holder: application.Identities})
@@ -559,7 +580,8 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 
 // AwaitIntake answers a run with ref once its intake decided it (B92): queued, or finished
 // errored. It takes the intake itself when the dispatcher is idle or has not begun it, else
-// awaits the dispatcher's.
+// awaits the dispatcher's in the record: an intake's event may be one that only found another
+// under way.
 func (a *Application) AwaitIntake(t *testing.T, run uuid.UUID) *model.Run {
 	t.Helper()
 	current, err := a.Runs.ByID(t.Context(), run)
@@ -568,17 +590,15 @@ func (a *Application) AwaitIntake(t *testing.T, run uuid.UUID) *model.Run {
 		return current
 	}
 	_, err = a.Execution.Intake.Reconcile(t.Context(), *current)
-	switch {
-	case errors.Is(err, service.ErrPushInFlight):
-		a.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": run.String()})
-	case errors.Is(err, model.ErrConflict): // the dispatcher's intake decided it first
-	default:
+	// another intake of the run is under way, or decided it first
+	if !errors.Is(err, service.ErrPushInFlight) && !errors.Is(err, model.ErrConflict) {
 		require.NoError(t, err)
 	}
-	decided, err := a.Runs.ByID(t.Context(), run)
-	require.NoError(t, err)
-	require.NotEqual(t, model.RunStateWaiting, decided.State, "its intake decided it")
-	return decided
+	require.Eventually(t, func() bool {
+		current, err = a.Runs.ByID(t.Context(), run)
+		return err == nil && current.State != model.RunStateWaiting
+	}, AwaitDeadline, 10*time.Millisecond, "its intake decides it")
+	return current
 }
 
 // newRemoteControllers wires the routes of git's protocol, the push of a run and what an agent
@@ -606,4 +626,27 @@ func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService,
 	e.AgentBlobs, err = controller.NewAgentBlobsController(agentBlobs)
 	require.NoError(t, err)
 	return agentBlobs
+}
+
+// blobStore is the files between agents of the application's data directory.
+func (e *Execution) blobStore(t *testing.T) *blobs.Store {
+	t.Helper()
+	store, err := blobs.NewStore(filepath.Join(e.DataDirectory, blobs.DirectoryName))
+	require.NoError(t, err)
+	return store
+}
+
+// newUnitLogs writes the logs of units runs (B128), whatever executes, as cmd/server wires it.
+func (e *Execution) newUnitLogs(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) *service.UnitLogService {
+	t.Helper()
+	if options.UnitLogsLeft {
+		return nil
+	}
+	units, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: application.Pool})
+	require.NoError(t, err)
+	written, err := service.NewUnitLogService(&service.UnitLogServiceOptions{
+		RunRepository: repositories.Runs, RunUnitRepository: units, Logs: e.Logs, Emitter: application.Events, Leadership: application.leadership(),
+	})
+	require.NoError(t, err)
+	return written
 }

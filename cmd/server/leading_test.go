@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"net/http/httptest"
 	"strings"
@@ -8,10 +10,12 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/govengers/telemetry/health"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/server"
 )
 
 // A standby is not the leader: it closes an agent's dial with 4503 (B81, B82), so the agent
@@ -31,4 +35,17 @@ func TestAStandbyClosesAnAgentsDialWith4503(t *testing.T) {
 	var closed *websocket.CloseError
 	require.True(t, errors.As(err, &closed), "%v", err)
 	require.Equal(t, protocol.CloseNotLeader, closed.Code)
+}
+
+// A standby's failing readiness is normal and no error line; a server's real one is.
+func TestAStandbysUnreadinessIsNoError(t *testing.T) {
+	t.Parallel()
+	for level, cause := range map[string]error{"warn": errStandby, "error": errors.New("the database is gone")} {
+		var written bytes.Buffer
+		recordUnready(wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: server.NewRefusalLevels(&written)}))("database", cause)
+		var event struct{ Level, Error string }
+		require.NoError(t, json.Unmarshal(written.Bytes(), &event))
+		require.Equal(t, level, event.Level, cause)
+		require.Equal(t, cause.Error(), event.Error)
+	}
 }

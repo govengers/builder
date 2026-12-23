@@ -22,15 +22,31 @@ const (
 	maximumPartsBytes = 64 << 10
 )
 
+// SummaryKilledForMemory is the summary of a run whose sandbox the kernel killed for memory (B88),
+// whoever executed it. The index runs_part_failed and its query write it out.
+const SummaryKilledForMemory = "killed for memory"
+
 // Part is one named part of a recipe (B135): an ordinary run of its own with this command and
 // timeout, or Shards runs of it that learn which one they are from their environment. Image is the
-// sandbox image of its runs, empty for the project's.
+// sandbox image of its runs, empty for the project's. With a Target the server chooses how many
+// shards a split run makes, at most Shards, from the part's recorded times.
 type Part struct {
 	Name    string
 	Command []string
 	Shards  int
 	Timeout time.Duration
 	Image   string
+	// Outputs are the files the part's command leaves for the closing part (B140): path.Match
+	// patterns relative to its workspace.
+	Outputs []string
+	// Closing is the part that runs after every other one ended green and reads their outputs
+	// (B140): declared last.
+	Closing bool
+	// Inputs, when set, are all of the tree the part's run holds (B141).
+	Inputs []string
+	// Target, when set, is how long the longest shard should take: the server then chooses the
+	// count of shards, at most Shards, from the part's recorded times (B135).
+	Target time.Duration
 }
 
 // canonicalPart is a part's one encoding. Further fields go at the end, omitted when unset, so a
@@ -41,6 +57,10 @@ type canonicalPart struct {
 	Shards         int      `json:"shards"`
 	TimeoutSeconds int64    `json:"timeoutSeconds"`
 	Image          string   `json:"image,omitempty"`
+	Outputs        []string `json:"outputs,omitempty"`
+	Closing        bool     `json:"closing,omitempty"`
+	Inputs         []string `json:"inputs,omitempty"`
+	TargetSeconds  int64    `json:"targetSeconds,omitempty"`
 }
 
 // CanonicalParts is the declaration's canonical JSON, in the declared order: it is the order the
@@ -48,7 +68,7 @@ type canonicalPart struct {
 func CanonicalParts(parts []Part) string {
 	stored := make([]canonicalPart, 0, len(parts))
 	for _, part := range parts {
-		stored = append(stored, canonicalPart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int64(part.Timeout / time.Second), Image: part.Image})
+		stored = append(stored, canonicalPart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int64(part.Timeout / time.Second), Image: part.Image, Outputs: part.Outputs, Closing: part.Closing, Inputs: part.Inputs, TargetSeconds: int64(part.Target / time.Second)})
 	}
 	encoded, err := json.Marshal(stored)
 	if err != nil {
@@ -69,7 +89,7 @@ func ParseParts(encoded []byte) ([]Part, error) {
 	}
 	parts := make([]Part, 0, len(stored))
 	for _, part := range stored {
-		parts = append(parts, Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second, Image: part.Image})
+		parts = append(parts, Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second, Image: part.Image, Outputs: part.Outputs, Closing: part.Closing, Inputs: part.Inputs, Target: time.Duration(part.TargetSeconds) * time.Second})
 	}
 	broken := violations{}
 	validateParts(broken, "parts", parts)
@@ -113,19 +133,10 @@ func validateParts(broken violations, field string, parts []Part) {
 			broken.add(entry+".name", "unique, lower-case letters, digits and '-', at most 63")
 		}
 		seen[part.Name] = true
-		if !validCommand(part.Command) {
-			broken.add(entry+".command", "1 to 100 arguments of valid UTF-8 without NUL, the first not empty, each at most 4096 bytes")
-		}
-		if part.Shards < 1 || part.Shards > maximumShards {
-			broken.add(entry+".shards", "1 to 32")
-		}
-		if part.Image != "" && !validImage(part.Image) {
-			broken.add(entry+".image", imageRule)
-		}
+		validatePart(broken, entry, part)
+		validateOutputs(broken, entry, parts, index)
+		validatePartInputs(broken, entry, part.Inputs)
 		runs += max(part.Shards, 1)
-		if part.Timeout < time.Second || part.Timeout > maximumRecipeTimeout || part.Timeout%time.Second != 0 {
-			broken.add(entry+".timeoutSeconds", "1 to 86400")
-		}
 	}
 	if runs > MaximumPartRuns {
 		broken.add(field, "at most 64 runs, every shard counted")
@@ -133,6 +144,39 @@ func validateParts(broken violations, field string, parts []Part) {
 	if len(CanonicalParts(parts)) > maximumPartsBytes {
 		broken.add(field, "at most 64 KiB")
 	}
+}
+
+// validatePartInputs names the broken rule of a part's inputs, unset ones keeping every rule (B141).
+func validatePartInputs(broken violations, entry string, inputs []string) {
+	if inputs != nil && (len(inputs) == 0 || len(inputs) > maximumUnitInputs || !validInputGlobs(inputs)) {
+		broken.add(entry+".inputs", inputsRule(inputs,
+			"1 to 50 unique paths of the tree, each a path.Match pattern relative to /workspace, without '..' or a leading '/', optionally ending in \"/...\" for the subtree"))
+	}
+}
+
+// validatePart names the broken rules of one part under entry, its name's aside.
+func validatePart(broken violations, entry string, part Part) {
+	if !validCommand(part.Command) {
+		broken.add(entry+".command", "1 to 100 arguments of valid UTF-8 without NUL, the first not empty, each at most 4096 bytes")
+	}
+	if part.Shards < 1 || part.Shards > maximumShards {
+		broken.add(entry+".shards", "1 to 32")
+	}
+	if part.Image != "" && !validImage(part.Image) {
+		broken.add(entry+".image", imageRule)
+	}
+	if part.Timeout < time.Second || part.Timeout > maximumRecipeTimeout || part.Timeout%time.Second != 0 {
+		broken.add(entry+".timeoutSeconds", "1 to 86400")
+	}
+	if part.Target != 0 && !validTarget(part) {
+		broken.add(entry+".targetSeconds", "1 to 86400, for a part with 2 shards or more")
+	}
+}
+
+// validTarget says whether the part may have its target: whole seconds up to a recipe's longest
+// timeout, on a part whose shards leave a choice.
+func validTarget(part Part) bool {
+	return part.Shards >= 2 && part.Target >= time.Second && part.Target <= maximumRecipeTimeout && part.Target%time.Second == 0
 }
 
 // Shard says which of a part's shards a run is (B135), from 1. The zero value is a run that is no
@@ -169,7 +213,7 @@ func (s Shard) Variables() []string {
 
 // PartLabel names a part run for a person: "lint", or "unit 2/4" for a shard.
 func (r Run) PartLabel() string {
-	if r.Shard.Total == 0 {
+	if r.Shard.Total <= 1 {
 		return r.Part
 	}
 	return fmt.Sprintf("%s %d/%d", r.Part, r.Shard.Index, r.Shard.Total)
@@ -204,18 +248,15 @@ func (r Run) Begun() (Run, error) {
 func (r Run) PartRuns(commit string) []Run {
 	runs := make([]Run, 0, len(r.Recipe.Parts))
 	for _, part := range r.Recipe.Parts {
+		if part.Closing {
+			continue
+		}
 		if part.Shards < 1 {
 			return nil
 		}
-		image := cmp.Or(part.Image, r.Image)
 		for index := 1; index <= part.Shards; index++ {
-			child := Run{
-				ProjectID: r.ProjectID, Project: r.Project,
-				Recipe: Recipe{Name: r.Recipe.Name, Command: part.Command, Timeout: part.Timeout, Kind: r.Recipe.Kind},
-				Image:  image, State: RunStateQueued, Commit: commit, Tree: r.Tree, TreeTotals: r.TreeTotals,
-				RequestedBy: r.RequestedBy, Fresh: r.Fresh, ParentRun: &r.ID, Part: part.Name,
-			}
-			if part.Shards > 1 {
+			child := r.partRun(part, commit)
+			if part.Shards > 1 || part.Target != 0 { // with a target also 1 of 1 (B135)
 				child.Shard = Shard{Index: index, Total: part.Shards}
 			}
 			runs = append(runs, child)
@@ -224,11 +265,46 @@ func (r Run) PartRuns(commit string) []Run {
 	return runs
 }
 
+func (r Run) partRun(part Part, commit string) Run {
+	return Run{
+		ProjectID: r.ProjectID, Project: r.Project,
+		Recipe: Recipe{Name: r.Recipe.Name, Command: part.Command, Timeout: part.Timeout, Kind: r.Recipe.Kind},
+		Image:  cmp.Or(part.Image, r.Image), Files: PartFiles{Outputs: part.Outputs}, State: RunStateQueued, Commit: commit, Tree: r.Tree, TreeTotals: r.TreeTotals,
+		RequestedBy: r.RequestedBy, Fresh: r.Fresh, ParentRun: &r.ID, Part: part.Name,
+	}
+}
+
+// WithShards answers the split run with counts as the shard counts of the parts of those names,
+// each between 1 and the declared one; any other count leaves the declared one.
+func (r Run) WithShards(counts map[string]int) Run {
+	r.Recipe.Parts = slices.Clone(r.Recipe.Parts)
+	for index, part := range r.Recipe.Parts {
+		if count := counts[part.Name]; count >= 1 && count <= part.Shards {
+			r.Recipe.Parts[index].Shards = count
+		}
+	}
+	return r
+}
+
 // Holds says whether parts, in id order, are the ones the split run's declaration makes: one run
-// for every declared part and shard, with its command and timeout, and at least one (B136). A declaration this server cannot
-// read makes none.
+// for every declared part and shard, with its command and timeout, and at least one (B136), and,
+// once it was inserted, one of the closing part (B140). A part with a target has as many shards
+// as its runs say, at most the declared ones. A declaration this server cannot read makes none.
 func (r Run) Holds(parts []Run) bool {
-	declared := r.PartRuns("")
+	chosen := map[string]int{}
+	for _, part := range r.Recipe.Parts {
+		if part.Target != 0 {
+			index := slices.IndexFunc(parts, func(run Run) bool { return run.Part == part.Name })
+			if index < 0 {
+				return false
+			}
+			chosen[part.Name] = max(parts[index].Shard.Total, 1)
+		}
+	}
+	declared := r.WithShards(chosen).PartRuns("")
+	if closing, found := r.ClosingPart(); found && len(parts) == len(declared)+1 {
+		declared = append(declared, r.partRun(closing, ""))
+	}
 	return len(declared) > 0 && slices.EqualFunc(declared, parts, func(want, got Run) bool {
 		return want.Part == got.Part && want.Shard == got.Shard && want.Image == got.Image &&
 			slices.Equal(want.Recipe.Command, got.Recipe.Command) && want.Recipe.Timeout == got.Recipe.Timeout
@@ -238,6 +314,10 @@ func (r Run) Holds(parts []Run) bool {
 // SummaryUnreadableParts ends a split run whose declaration makes no runs, or others than it has:
 // a later server's, with a field this one does not know (B135).
 const SummaryUnreadableParts = "the recipe's parts cannot be read by this server"
+
+// SummaryMovesFiles ends a split run that moves files between its parts on a server that
+// executes the runs itself (B140).
+const SummaryMovesFiles = "the run moves files between parts, which needs EXECUTION=agent"
 
 // SummaryParentEnded is the summary of a part whose split run ended without it (B138).
 func SummaryParentEnded(parent Run) string {
@@ -250,8 +330,8 @@ func SummaryParentEnded(parent Run) string {
 // MergeParts is the outcome of a split run of declared parts whose every part ended (B138):
 // errored unless parts are exactly that many, above none, and all ended; else red if any part is red,
 // else errored if any is errored or was cancelled, else green. parts are in the order they were
-// merged: the exit code is that of the first red one whose command failed. A split run timed out
-// (B132) only when every red part did: a command that failed by itself outweighs a timeout.
+// merged: the exit code is that of the first red one whose command has one, a command that failed
+// by itself before one that timed out. A split run timed out (B132) only when every red part did.
 func MergeParts(declared int, parts []Run) Outcome {
 	ended := 0
 	for _, part := range parts {
@@ -276,9 +356,8 @@ func MergeParts(declared int, parts []Run) Outcome {
 	}
 	switch {
 	case len(red) > 0:
-		failed := slices.IndexFunc(red, func(part Run) bool { return !part.TimedOut })
 		return Outcome{
-			Verdict: VerdictRed, TimedOut: failed < 0, ExitCode: red[max(failed, 0)].ExitCode,
+			Verdict: VerdictRed, TimedOut: !slices.ContainsFunc(red, func(part Run) bool { return !part.TimedOut }), ExitCode: partsExitCode(red),
 			Summary: partsSummary("red", red, len(parts)),
 		}
 	case len(errored) > 0:
@@ -289,6 +368,20 @@ func MergeParts(declared int, parts []Run) Outcome {
 		summary += fmt.Sprintf(", %d from the record", recorded)
 	}
 	return Outcome{Verdict: VerdictGreen, ExitCode: new(0), Summary: summary}
+}
+
+// partsExitCode is the exit code of the first of the red parts whose command has one, one that
+// did not time out before one that did; nil when none has: a part may end without its command.
+func partsExitCode(red []Run) *int {
+	ran := func(part Run) bool { return part.ExitCode != nil }
+	first := slices.IndexFunc(red, func(part Run) bool { return ran(part) && !part.TimedOut })
+	if first < 0 {
+		first = slices.IndexFunc(red, ran)
+	}
+	if first < 0 {
+		return nil
+	}
+	return red[first].ExitCode
 }
 
 // partsSummary names the parts that failed, in the order of their declaration (their ids').

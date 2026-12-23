@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -33,6 +34,9 @@ type scriptedRecords struct {
 	// known are the agents the record expects; unknowable fails their read.
 	known      []uuid.UUID
 	unknowable error
+	// drains are the generations Drain was asked to write; drainFails fails the next one.
+	drains     []int64
+	drainFails bool
 }
 
 // errRecordAway is the write of a generation scripted as 0.
@@ -58,6 +62,24 @@ func (*scriptedRecords) Forget(context.Context, uuid.UUID) (*model.Agent, error)
 }
 
 func (*scriptedRecords) Disconnect(context.Context, uuid.UUID, int64) error { return nil }
+
+func (r *scriptedRecords) Drain(_ context.Context, _ uuid.UUID, generation int64) error {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.drains = append(r.drains, generation)
+	if r.drainFails {
+		r.drainFails = false
+		return errRecordAway
+	}
+	return nil
+}
+
+// drained are the generations Drain was asked to write so far.
+func (r *scriptedRecords) drained() []int64 {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return slices.Clone(r.drains)
+}
 
 func (*scriptedRecords) Stale(context.Context, map[uuid.UUID]int64) ([]model.AgentGeneration, bool, error) {
 	return nil, false, nil
@@ -247,6 +269,8 @@ func TestARevocationAfterTheConnectsWriteLeavesNoConnection(t *testing.T) {
 	require.Equal(t, protocol.CloseUnauthorized, connection.closed())
 	require.False(t, hub.Current(key, 1))
 }
+
+func (r *scriptedRecords) SetPulling(context.Context, uuid.UUID, int64, []string) error { return nil }
 
 // blockedRecords hold the reconciliation's read until released and answer every connect.
 type blockedRecords struct {
@@ -515,6 +539,7 @@ func (*revocations) Received(uuid.UUID, int64, string, []byte) error { return ni
 func (*revocations) ReceivedLog(uuid.UUID, int64, []byte) error      { return nil }
 func (*revocations) Disconnected(uuid.UUID, int64)                   {}
 func (*revocations) PoolChanged()                                    {}
+func (*revocations) Leading()                                        {}
 func (r *revocations) Revoked(key uuid.UUID)                         { r.revoked <- key }
 func (r *revocations) Owners() []uuid.UUID                           { return []uuid.UUID{r.owner} }
 
@@ -627,5 +652,44 @@ func TestTheAbsentAgentsAreTheKnownOnesWithoutAConnection(t *testing.T) {
 
 		records.unknowable = errors.New("the database is away")
 		require.Empty(t, gauges())
+	})
+}
+
+// A draining connection's capacity is written off the socket's reader, once; a write that failed is
+// tried again.
+func TestADrainingAgentsCapacityIsRecordedOnce(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		records := &scriptedRecords{generations: []int64{3}, drainFails: true}
+		hub, err := service.NewAgentHub(&service.AgentHubOptions{
+			PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
+			AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
+			Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+		})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		ran := make(chan error, 1)
+		go func() { ran <- hub.Run(ctx) }()
+		key := uuid.New()
+		generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New(), Capacity: 2}, &recordedConnection{})
+		require.NoError(t, err)
+		report := func(generation int64, draining bool) {
+			data, err := json.Marshal(protocol.CapacityReport{Type: protocol.TypeCapacity, Occupied: []uuid.UUID{}, Draining: draining})
+			require.NoError(t, err)
+			require.NoError(t, hub.Receive(key, generation, protocol.TypeCapacity, data))
+		}
+		report(generation, false)
+		report(generation-1, true) // a replaced connection's
+		synctest.Wait()
+		require.Empty(t, records.drained())
+		report(generation, true)
+		report(generation, true)
+		synctest.Wait()
+		require.Equal(t, []int64{3}, records.drained(), "the write that fails")
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		require.Equal(t, []int64{3, 3}, records.drained(), "and the one that holds")
+		cancel()
+		require.NoError(t, <-ran)
 	})
 }

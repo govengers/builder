@@ -1,6 +1,7 @@
 // Package authentication wires govengers/auth for builder: an API key on every API route
 // (`Authorization: Bearer <key>` or `X-API-Key`), resolved from the keys builder issued, or the
-// session cookie a browser got by signing in with a key (design B43, docs/ui.md), and the
+// session cookie a browser got by signing in with a key (design B43, docs/ui.md) or at the
+// identity provider (B159, singlesignon.go), and the
 // IdentitySource the engine re-validates every socket with. A revoked key is refused from the
 // commit of its revocation on, with every session it signed in, and its open sockets close at
 // once (revocation.go); a sign-out closes its session's sockets at once too.
@@ -12,6 +13,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,8 +39,10 @@ const (
 )
 
 // The session's cookie and lifetimes. The cookie is HttpOnly (session.Store always sets it) and
-// SameSite=Strict: no other site's page sends it, which is the API's defence against cross-site
-// requests; builder has no redirect login that Strict would break.
+// SameSite=Strict, or Lax with single sign-on, whose callback is a navigation from the provider's
+// site that must carry it (B159). The server refuses every cross-origin write and socket upgrade
+// whatever the cookie's attribute (internal/server/origin.go), and no GET changes state besides
+// the two routes of single sign-on.
 const (
 	cookieName = "builder_session"
 	// refreshInterval is how often a session re-checks that its key is still active.
@@ -65,6 +69,8 @@ type Authentication struct {
 	revalidateInterval time.Duration
 	// beforeHold runs inside Hold before the stream registers; tests put a sign-out there.
 	beforeHold func()
+	// singleSignOn is nil without an identity provider.
+	singleSignOn *singleSignOn
 }
 
 // Options configures Authentication. KeyService is required; Observer receives every
@@ -80,6 +86,8 @@ type Options struct {
 	RefreshInterval time.Duration
 	// MaximumSessionAge is a session's absolute lifetime; 12 hours when zero (tests shorten it).
 	MaximumSessionAge time.Duration
+	// SingleSignOn, when set, lets people sign in at an identity provider (B159).
+	SingleSignOn *SingleSignOnOptions
 }
 
 // New wires the API key authenticator and the session store; it fails without the KeyService.
@@ -95,7 +103,11 @@ func New(options *Options) (*Authentication, error) {
 		return nil, err
 	}
 	authentication.resolver = resolver
-	authentication.sessions, err = newStore(options.InsecureCookie, cmp.Or(options.MaximumSessionAge, maximumSessionAge))
+	sameSite := http.SameSiteStrictMode
+	if options.SingleSignOn != nil {
+		sameSite = http.SameSiteLaxMode
+	}
+	authentication.sessions, err = newStore(options.InsecureCookie, cmp.Or(options.MaximumSessionAge, maximumSessionAge), sameSite)
 	if err != nil {
 		return nil, err
 	}
@@ -111,10 +123,16 @@ func New(options *Options) (*Authentication, error) {
 	if err != nil {
 		return nil, err
 	}
+	if options.SingleSignOn != nil {
+		authentication.singleSignOn, err = newSingleSignOn(*options.SingleSignOn, authentication)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return authentication, nil
 }
 
-func newStore(insecureCookie bool, maximumAge time.Duration) (*session.Store, error) {
+func newStore(insecureCookie bool, maximumAge time.Duration, sameSite http.SameSite) (*session.Store, error) {
 	backend, err := session.NewMemoryBackend(nil)
 	if err != nil {
 		return nil, err
@@ -122,7 +140,7 @@ func newStore(insecureCookie bool, maximumAge time.Duration) (*session.Store, er
 	encryptionKey := make([]byte, 32)
 	_, _ = rand.Read(encryptionKey) // crypto/rand.Read never fails (Go 1.24)
 	return session.NewStore(&session.StoreOptions{
-		Backend: backend, EncryptionKey: encryptionKey, CookieName: cookieName, SameSite: http.SameSiteStrictMode,
+		Backend: backend, EncryptionKey: encryptionKey, CookieName: cookieName, SameSite: sameSite,
 		InsecureCookie: insecureCookie, MaximumAge: maximumAge,
 	})
 }
@@ -133,11 +151,11 @@ func (a *Authentication) Middleware(next http.Handler) http.Handler {
 	return a.resolver.Middleware()(a.guard.RequireAPI()(a.refuseRevoked(next)))
 }
 
-// refuseRevoked refuses a session whose key was revoked in this process: its session stays in
-// the store until it expires (docs/dependencies.md), never usable again.
+// refuseRevoked refuses a session whose key was revoked in this process, and a person's session
+// of a former role (refuses): it stays in the store until it expires (docs/dependencies.md).
 func (a *Authentication) refuseRevoked(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if a.isRevoked(auth.IdentityFrom(request.Context())) {
+		if a.refuses(auth.IdentityFrom(request.Context())) {
 			auth.WriteError(writer, auth.ErrUnauthenticated)
 			return
 		}
@@ -156,20 +174,26 @@ func (a *Authentication) Identify(ctx context.Context, request *http.Request) (*
 	if err != nil {
 		return nil, err
 	}
-	if a.isRevoked(identity) {
+	if a.refuses(identity) {
 		return nil, auth.ErrUnauthenticated
 	}
 	return identity, nil
 }
 
-// Routes are the routes of a browser's session: sign in with a key, sign out, and who the
-// session is. Register them outside the API's authentication.
+// Routes are the routes of a browser's session: how it may sign in, sign in with a key or, when
+// configured, at the identity provider, sign out, and who the session is. Register them outside
+// the API's authentication.
 func (a *Authentication) Routes() []auth.Route {
-	return []auth.Route{
+	routes := []auth.Route{
+		{Method: http.MethodGet, Path: MethodsPath, Handler: http.HandlerFunc(a.signInMethods)},
 		{Method: http.MethodPost, Path: LoginPath, Handler: http.HandlerFunc(a.login)},
 		{Method: http.MethodPost, Path: LogoutPath, Handler: http.HandlerFunc(a.logout)},
 		{Method: http.MethodGet, Path: IdentityPath, Handler: a.Middleware(auth.IdentityHandler())},
 	}
+	if a.singleSignOn != nil {
+		routes = append(routes, a.singleSignOnRoutes()...)
+	}
+	return routes
 }
 
 // loginRequest is the body of a sign-in.
@@ -205,18 +229,44 @@ func (a *Authentication) loginIdentity(request *http.Request) (*auth.Identity, e
 	return a.resolve(request.Context(), strings.TrimSpace(body.Key))
 }
 
+// formerSession is the session a browser holds before a sign-in replaces it.
+type formerSession struct {
+	cookie   string
+	identity *auth.Identity
+}
+
+// formerSession reads the request's session, before anything replaces it. It reads the store, not
+// the guard: a browser without a session is no refused authentication to report.
+func (a *Authentication) formerSession(request *http.Request) formerSession {
+	var identity *auth.Identity
+	if current, err := a.sessions.Open(request); err == nil {
+		identity, _ = current.Identity(request.Context()) // nobody: nothing to re-validate
+	}
+	return formerSession{cookie: a.sessionCookie(request), identity: identity}
+}
+
+// replaced ends what a former session held, once a new one took its place (a key's sign-in and
+// the provider's alike): its log streams, and the sockets of its identity re-validate at once, as
+// at a sign-out.
+func (a *Authentication) replaced(former formerSession) {
+	if former.cookie != "" {
+		a.endStreams(func(stream *heldStream) bool { return stream.session == former.cookie })
+	}
+	if former.identity != nil {
+		a.revalidate(former.identity.UserID)
+	}
+}
+
 // startSession issues a fresh session for identity: the request's former one ends (fixation). A
 // key revoked while the session was being issued (its mark set after the key was read) ends it
 // at once; one revoked later finds the session through its mark, which outlives it.
 func (a *Authentication) startSession(writer http.ResponseWriter, request *http.Request, identity *auth.Identity) error {
+	former := a.formerSession(request)
 	started, err := a.sessions.Start(request.Context(), writer, request)
 	if err != nil {
 		return err
 	}
-	// Start revoked the request's former session: its log streams end with it, at once.
-	if former := a.sessionCookie(request); former != "" {
-		a.endStreams(func(stream *heldStream) bool { return stream.session == former })
-	}
+	a.replaced(former) // Start revoked it
 	if err := started.SaveIdentity(request.Context(), identity); err != nil {
 		return err
 	}
@@ -298,7 +348,7 @@ func (a *Authentication) resolve(ctx context.Context, key string) (*auth.Identit
 }
 
 // keyRefresher re-checks the key a session signed in with (session.Refresher): a revoked key
-// ends the session.
+// ends the session, and so does another role, which only a person's row gets (B159).
 type keyRefresher struct {
 	keys *service.KeyService
 }
@@ -318,6 +368,9 @@ func (r keyRefresher) Refresh(ctx context.Context, _ session.Session, identity *
 	}
 	if found.Role == model.RoleAgent {
 		return nil, auth.ErrUnauthenticated // a session never acts as an agent (B82)
+	}
+	if !slices.Contains(identity.Roles, string(found.Role)) {
+		return nil, auth.ErrUnauthenticated // a session never turns into one of another role
 	}
 	return actor.IdentityOf(*found), nil
 }

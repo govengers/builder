@@ -5,7 +5,7 @@ import { describeError, pausedSentence } from '@/errors'
 import { retryAfterMilliseconds } from '@/session'
 import { daySeries } from './figures'
 import { measuredSizes, measuredStages } from './stages'
-import { isOpen, shortID, statusLooks, statusOf, verdictWord } from './status'
+import { isOpen, shortID, statusLabel, statusLooks, statusOf, verdictWord } from './status'
 import { between, elapsed, formatClock, median, stageSpans, startOfDay, startOfNextDay, timeline, timeToVerdict } from './time'
 
 const at = (seconds: number): string => new Date(Date.UTC(2026, 11, 3, 10, 0, seconds)).toISOString()
@@ -16,7 +16,7 @@ function run(change: Partial<RunItem>): RunItem {
     id: '0192f0aa-0000-7000-8000-00000000abcd', project: 'shop', recipe: 'check', command: ['just', 'check'], timeoutSeconds: 600, kind: 'check',
     image: 'example.com/go:1', imageDigest: null, state: 'waiting', verdict: null, commit: null, tree: null, exitCode: null, timedOut: false, summary: '',
     requestedBy: 'k', requestedByName: 'ci', cancelledBy: null, parentRun: null, part: null, shardIndex: null, shardTotal: null, fresh: false, replayed: false, sourceRun: null, savedSeconds: null, filesPrunedAt: null, createdAt: at(0), queuedAt: null, startedAt: null, finishedAt: null, cancelledAt: null,
-    serverVersion: null, stageDurations: null, maintenanceUntil: null, agentId: null, agentName: null, load: null,
+    serverVersion: null, stageDurations: null, maintenanceUntil: null, waitingFor: null, waitingFailure: null, agentId: null, agentName: null, load: null,
     stages: {
       pushBeganAt: null, pushReceivedAt: null, packBytes: null, packObjects: null, slotGrantedAt: null, checkoutBeganAt: null, checkoutEndedAt: null,
       checkoutFiles: null, checkoutBytes: null, sandboxPreparedAt: null, imageReadyAt: null, networkCreatedAt: null, containerCreatedAt: null,
@@ -120,6 +120,10 @@ describe('time', () => {
 })
 
 describe('status', () => {
+  test('a run that waits for its commit says so, one that waits for its push keeps the look', () => {
+    expect(statusLabel({ waitingFor: 'commit' })).toBe('Waiting for its commit')
+    expect(statusLabel({ waitingFor: 'push' })).toBeUndefined()
+  })
   test('a finished run shows its verdict, an open one its state, every one a label and a glyph', () => {
     expect(statusOf({ state: 'finished', verdict: 'red', timedOut: false })).toBe('red')
     expect(statusOf({ state: 'finished', verdict: 'red', timedOut: true })).toBe('timedOut')

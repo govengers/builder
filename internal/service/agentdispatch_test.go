@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -832,4 +833,271 @@ func TestAReplacementReplaysNoGreenBeforeItsReport(t *testing.T) {
 
 	agent.report(t, application, projectID, digest)
 	awaitRun(t, application, third, func(run model.Run) bool { return run.State != model.RunStateQueued })
+}
+
+// A draining agent's slots go at once, and it hears `drained` only once no assignment of it is
+// being written any more, after the one that was (B153). A new connection asks again.
+func TestADrainingAgentHearsDrainedAfterWhatWasOnItsWay(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(hello)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", run)
+	require.NoError(t, err)
+	agent.Capacity(2, 2, 0) // the assignment's write waits for the row lock
+	awaitLockWaiter(t, holder)
+
+	draining := protocol.CapacityReport{Type: protocol.TypeCapacity, Occupied: []uuid.UUID{}, Draining: true}
+	agent.Send(draining)
+	noFrameButTargets(t, agent, 3*time.Second) // an assignment is being written
+	require.NoError(t, locking.Rollback(t.Context()))
+
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, run, assign.Assignment)
+	var drained protocol.Drained
+	agent.Read(protocol.TypeDrained, &drained)
+	next := requestRef(t, application, commit)
+	agent.Send(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Free: 1, SeenSeq: 1, Occupied: []uuid.UUID{run}})
+	noFrameButTargets(t, agent, time.Second) // no assignment after `drained`, whatever a report says
+	require.Equal(t, model.RunStateQueued, awaitRun(t, application, next, func(model.Run) bool { return true }).State)
+
+	hello.Capacity = protocol.Capacity{Draining: true}
+	hello.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + run.String() + `","fence":1}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(hello)
+	again.Read(protocol.TypeDrained, &drained)
+}
+
+// noFrameButTargets reads for within and fails at any frame but the pool's targets.
+func noFrameButTargets(t *testing.T, agent *testapplication.FakeAgent, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		frame, err := agent.Next(time.Until(deadline))
+		if errors.Is(err, testapplication.ErrNoFrame) {
+			return
+		}
+		require.NoError(t, err)
+		kind, err := protocol.TypeOf(frame)
+		require.NoError(t, err)
+		require.Equal(t, protocol.TypePoolTargets, kind, string(frame))
+	}
+}
+
+// lost is a connected agent and the assignment the record holds for it that its connection does not have.
+type lost struct {
+	agent    *testapplication.FakeAgent
+	agentKey uuid.UUID
+	key      string
+	hello    protocol.Hello
+	assigned *model.Run
+}
+
+// drainingWithout is an agent that is connected and has no free slot yet, and a run that the record
+// holds as its own while its connection does not have it: an assignment whose commit's answer was
+// lost.
+func drainingWithout(t *testing.T, application *testapplication.Application) lost {
+	t.Helper()
+	agentKey, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(hello)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	assigned, err := application.Runs.Assign(t.Context(), run, service.AgentTake{
+		Agent: agentKey, Session: hello.Session, Taken: time.Now(), Digest: func(uuid.UUID, string) string { return "" },
+	})
+	require.NoError(t, err)
+	return lost{agent: agent, agentKey: agentKey, key: key, hello: hello, assigned: assigned}
+}
+
+var drainingReport = protocol.CapacityReport{Type: protocol.TypeCapacity, Occupied: []uuid.UUID{}, Draining: true}
+
+// `drained` follows the assignments the record holds for the connection's agent, also one the
+// dispatch never learned it committed (B153).
+func TestADrainedAnswerFollowsAnAssignmentWhoseAnswerWasLost(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	made := drainingWithout(t, application)
+	agent, assigned := made.agent, made.assigned
+
+	agent.Send(drainingReport)
+
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, assigned.ID, assign.Assignment)
+	var drained protocol.Drained
+	agent.Read(protocol.TypeDrained, &drained)
+}
+
+// A paused server answers no drain: what it committed it cannot know.
+func TestAPausedServerAnswersNoDrain(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	made := drainingWithout(t, application)
+	agent, assigned := made.agent, made.assigned
+	application.Execution.Dispatcher.Pause()
+
+	agent.Send(drainingReport)
+
+	noFrameButTargets(t, agent, time.Second)
+	require.NoError(t, application.Execution.Dispatcher.Resume(t.Context()))
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, assigned.ID, assign.Assignment)
+	var drained protocol.Drained
+	agent.Read(protocol.TypeDrained, &drained)
+}
+
+// An assignment an agent holds of an earlier fence is not the one the record holds: the welcome
+// delivers that one before `drained`.
+func TestADrainingAgentThatHoldsAnEarlierFenceGetsTheCurrentOne(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	made := drainingWithout(t, application)
+	agentKey, hello, assigned, key := made.agentKey, made.hello, made.assigned, made.key
+	moved, err := application.Runs.ImageMovedOnAgent(t.Context(), assigned.ID, agentKey, assigned.Fence(),
+		map[string]string{assigned.Image: "sha256:" + strings.Repeat("b", 64)})
+	require.NoError(t, err)
+	hello.Capacity = protocol.Capacity{Draining: true}
+	hello.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + assigned.ID.String() + `","fence":1}`)}
+
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	welcome := again.Hello(hello)
+
+	require.Len(t, welcome.Assignments, 1)
+	require.Equal(t, moved.Fence(), welcome.Assignments[0].Fence)
+	var drained protocol.Drained
+	again.Read(protocol.TypeDrained, &drained)
+}
+
+// A drain reported while a reassignment is being written is answered once that write sent its
+// assign.
+func TestADrainedAnswerFollowsAReassignment(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	agent.Capacity(2, 2, 0)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	holder := connect(t, application.Pool.Config().ConnString())
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", run)
+	require.NoError(t, err)
+	stored, err := application.Runs.ByID(t.Context(), run)
+	require.NoError(t, err)
+	agent.Send(protocol.Stale{Type: protocol.TypeStale, Assignment: run, Fence: assign.Fence, Digests: map[string]string{stored.Image: "sha256:" + strings.Repeat("b", 64)}})
+	awaitLockWaiter(t, holder) // the move's write is in flight
+
+	agent.Send(drainingReport)
+
+	noFrameButTargets(t, agent, time.Second)
+	require.NoError(t, locking.Rollback(t.Context()))
+	var next protocol.Assign
+	agent.Read(protocol.TypeAssign, &next)
+	require.Equal(t, assign.Fence+1, next.Fence)
+	var drained protocol.Drained
+	agent.Read(protocol.TypeDrained, &drained)
+}
+
+// A drain reported while a real leader is paused waits, and is answered once the server leads
+// again: the dispatch resumes before that, so the start of the leading has to wake it (B81, B153).
+func TestADrainReportedWhilePausedIsAnsweredOnceTheServerLeadsAgain(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	observer := connect(t, url)
+	resumes := make(gate)
+	// after the pause no change feed listens again until the test ends: `drained` must not need one
+	var listensHeld atomic.Bool
+	release := make(chan struct{})
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait,
+		Execution: testapplication.ExecutionOptions{OnAgents: true},
+		BeforeStatement: func(_ *pgx.Conn, statement string) {
+			if listensHeld.Load() && strings.HasPrefix(strings.ToUpper(statement), "LISTEN") {
+				<-release
+			}
+		},
+	})
+	t.Cleanup(func() { close(release) }) // before the application's stop, which waits for the feeds
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	listensHeld.Store(true)
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+
+	agent.Send(drainingReport)
+
+	noFrameButTargets(t, agent, time.Second)
+	close(resumes)
+	var drained protocol.Drained
+	agent.Read(protocol.TypeDrained, &drained)
+}
+
+// A green run whose command wrote nothing has an empty log on disk before its verdict is in the
+// record, so it answers the next run of its key (B74), with its logEnd or with the bound alone.
+func TestARunThatWroteNothingAnswersTheNext(t *testing.T) {
+	t.Parallel()
+	for name, logEnd := range map[string]bool{"with its logEnd": true, "at the bound": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			timer, armed := deadlines()
+			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: timer})
+			projectID, commit := project(t, application)
+			agent := connectAnswerAgent(t, application, "agent-1")
+			digest := "sha256:" + strings.Repeat("d", 64)
+			agent.report(t, application, projectID, digest)
+			agent.Capacity(2, 1, 0)
+			first := requestRef(t, application, commit)
+			assign := agent.finish(t, digest, "green")
+			awaitRun(t, application, first, func(run model.Run) bool { return run.State == model.RunStateFinished })
+			require.FileExists(t, application.Execution.Logs.Path(first))
+			bound := awaitTimer(t, armed, func(delay time.Duration) bool { return delay == time.Minute })
+			if logEnd {
+				agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence})
+			} else {
+				bound.work()
+			}
+			require.Eventually(t, func() bool {
+				look, err := application.Execution.Logs.Look(first, 1, first)
+				return err == nil && !look.Claimed
+			}, 5*time.Second, 10*time.Millisecond)
+
+			again := requestRef(t, application, commit)
+
+			result := awaitRun(t, application, again, func(run model.Run) bool {
+				return run.State == model.RunStateFinished || run.State == model.RunStateRunning
+			})
+			require.Equal(t, &first, result.AnsweredFrom)
+		})
+	}
+}
+
+// With EXECUTION=server a new units run is refused (B80), planner or not.
+func TestServerExecutionRefusesAUnitsRunOfTheTestApplication(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AgentUnits: &planOf{units: 1}, ServerExecutes: true})
+	id, _ := project(t, application)
+	_, err := application.Pool.Exec(t.Context(), "UPDATE recipes SET command = NULL, units = $2 WHERE project_id = $1", id, unitsDeclaration)
+	require.NoError(t, err)
+
+	_, err = application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+
+	var refusal *livewireclient.Error
+	require.ErrorAs(t, err, &refusal)
+	require.Contains(t, refusal.Fields["recipe"], "only on agents")
 }

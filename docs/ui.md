@@ -18,6 +18,7 @@ Screenshots: `docs/screenshots/` (Live and Run, dark and light).
 | `just ui-check` | type check and unit tests, the edit loop |
 | `just ui-build` | the production build the server embeds |
 | `just test-typescript` | `ui-check` and `ui-build`: CI's TypeScript job |
+| `just part-ui` | the check's part on the browser image: what `test-typescript` runs, beside every browser journey |
 | `just ui-e2e` | the browser journeys the change needs (`browser-select`), skipped on a green record (TST-020) |
 | `just ui-e2e-all` | every journey, the nightly run |
 
@@ -54,17 +55,25 @@ has a glyph and a label besides its colour.
 
 ## Sign-in
 
-A browser signs in with an API key of the role `admin` or `member` (an `agent` key signs no browser in, B82): `POST /auth/login` with `{"key": "..."}` (JSON from a page of
+With single sign-on (design B159, docs/deployment.md) `GET /auth/methods` names its address and the sign-in page goes
+there at once: the provider signs the person in and sends the browser back to the page asked for. The page stays,
+with a "Sign in" button, a sentence and the key form behind "Use an API key", after a failed sign-in
+(`/login?code=...`), after a sign-out (`?signedOut=1`, and in the browser's other tabs until somebody signs in),
+when a forward did not keep the browser signed in within 15 seconds and when the browser cannot record it. The
+button after a failure leads back to the page the forward was made for; after `state_mismatch` or `login_expired`
+the page first asks whether another tab has signed in, and goes on then.
+
+Without single sign-on, and behind "Use an API key", a browser signs in with an API key of the role `admin` or `member` (an `agent` key signs no browser in, B82): `POST /auth/login` with `{"key": "..."}` (JSON from a page of
 the same origin only) exchanges it for a server-side session (govengers/auth `session.Store`). The
-cookie `__Host-builder_session` is HttpOnly, Secure and SameSite=Strict and carries 32 random
+cookie `__Host-builder_session` is HttpOnly, Secure and SameSite=Strict (Lax with single sign-on, whose callback
+comes from the provider's site) and carries 32 random
 bytes. The key passes through the page once, in that request body: it is not stored, never in a
 URL, and the field is emptied whatever the answer. Every API route and the live socket accept the
 key in a header (scripts, the CLI) or the session (the browser); a browser cannot set a header on
 a WebSocket, so the cookie of the upgrade authenticates it. A browser's write (every method but
 GET, HEAD and OPTIONS) and every WebSocket upgrade under `/api/` and `/auth/` must come from the
 server's own origin or one of `ALLOWED_ORIGINS` (Sec-Fetch-Site, else Origin against Host): the
-cookie is SameSite=Strict, which keeps other sites out but not a sibling subdomain or another
-port. A script or the CLI sends neither header and passes; the git routes never take the cookie.
+cookie's SameSite keeps out neither a sibling subdomain nor another port, so this check is the defence. A script or the CLI sends neither header and passes; the git routes never take the cookie.
 
 Every write holds its acting key until it commits, so a key revoked meanwhile writes nothing (401);
 a revocation locks the active admin keys first. A batch that contains `revokeKey` may therefore
@@ -94,10 +103,10 @@ change ends the live pair before the request that changes the cookie and builds 
 |-------|------|-------|
 | `/login` | sign in with a key | `POST /auth/login` |
 | `/` | Live: the figures, every open run, the runs that ended today | the live object `runFigures` (every number), two live lists of runs (open; ended since midnight; the sparklines are drawn from the newest page of the second) |
-| `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times (an agent's run also when its agent received it and when its verdict reached the leader), the agent (its name), the stages the server measured and their sizes, the load on its command (design B133), the live log, cancel | the live run, the log stream (B72) |
+| `/runs/:id` | Run: status, verdict, summary, exit code, commit, tree, image, digest, times (an agent's run also when its agent received it and when its verdict reached the leader), the agent (its name), the stages the server measured and their sizes, the load on its command (design B133), the live log, cancel; a units run's units (B122 to B128): the first failure, the counts and each attempt with its state, attempt number, agent, time and failed tests, what failed first, at most 200; an attempt's log opens in the card | the live run, the log stream (B72), the live list `runUnits` and object `runUnitCounts` of that run |
 | `/projects`, `/projects/:name` | the projects, create and edit for an admin; a recipe with units (B119) is shown read-only, its declaration kept as stored by an edit (editing units comes with W11's second slice) | the live list and object of projects |
 | `/keys` | API keys (an admin's, in the navigation for admins only): create with a role, the secret shown once, revoke behind a confirmation | the live list of keys, `createKey`, `revokeKey` |
-| `/fleet` | Fleet (an admin's, in the navigation for admins only): every agent with its state, version, limits, slots and connection, its running runs under it, forget a gone agent behind a confirmation | the live list of agents, the live list `agentRuns` (the running runs agents hold), `forgetAgent`, `runHousekeeping` |
+| `/fleet` | Fleet (an admin's, in the navigation for admins only): every agent with its state (a connected agent without slots is `draining`), version, limits, slots and connection, its running runs under it, forget a gone agent behind a confirmation | the live list of agents, the live list `agentRuns` (the running runs agents hold), `forgetAgent`, `runHousekeeping` |
 | `/insights` | Insights: the period's runs, green share, fix loops and time saved; where the time goes by group of stages per week; the verdicts per week; the time to verdict per day; the fix loops per week; the time saved by replay per week; every project or one (searched), 4 to 26 weeks | the live object `insights` (B118) and the live list of projects |
 
 No page polls (B43). The only timer redraws the ticking clocks; the Live page's day moves with
@@ -153,6 +162,9 @@ for the list's first snapshot. Revoking is one key at a time behind a confirmati
 active admin key cannot be revoked (409, said as such). Revoking the key this browser signed in
 with ends this session too, which the confirmation says; the key's other sessions, sockets and log
 streams end at once (B1).
+
+A person who signs in at the identity provider has a row with the badge "single sign-on". Revoking it says that the
+person can no longer sign in, and that this cannot be undone.
 
 ## Fleet (W15a)
 

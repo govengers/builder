@@ -43,6 +43,9 @@ func (c executionConfiguration) validate() error {
 	if c.runsAtOnce < 1 || c.sandboxCPUs < 1 || c.sandboxMemoryMebibytes < 1 || c.sandboxProcesses < 1 || c.packMaximumMebibytes < 1 || c.workspaceMaximumMebibytes < 1 || c.workspaceMaximumFiles < 1 || c.waitingDeadlineSeconds < 1 {
 		return errors.New("RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES, PACK_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_FILES and WAITING_DEADLINE_SECONDS must be at least 1")
 	}
+	if c.blobDiskFloorGibibytes < 0 {
+		return errors.New("BLOB_DISK_FLOOR_GIBIBYTES must be at least 0")
+	}
 	if err := model.CheckSandboxTmpfs(int64(c.sandboxTmpfsMebibytes)*mebibyte, int64(c.sandboxMemoryMebibytes)*mebibyte); err != nil {
 		return fmt.Errorf("SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w", c.sandboxTmpfsMebibytes, c.sandboxMemoryMebibytes, err)
 	}
@@ -312,12 +315,26 @@ func newDispatcher(options *applicationOptions, businessServices *services, with
 	if err != nil {
 		return nil, err
 	}
+	unitLogs, err := unitLogsOf(options, businessServices, with)
+	if err != nil {
+		return nil, err
+	}
 	return service.NewDispatcher(&service.DispatcherOptions{
+		UnitLogs:   unitLogs,
 		RunService: businessServices.runs, IntakeService: with.intake, ExecutionService: with.executions, AnswerService: with.answers,
 		Sandboxes: with.reached.serverSandboxes(), Logs: with.reached.logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter,
 		Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace, Agents: onAgents,
 		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
+	})
+}
+
+// unitLogsOf writes the logs of units runs (B128). Only agents execute such runs, but what the
+// record owes is written whatever executes now: a server switched back to M1's executor finds it.
+func unitLogsOf(options *applicationOptions, businessServices *services, with *dispatching) (*service.UnitLogService, error) {
+	return service.NewUnitLogService(&service.UnitLogServiceOptions{
+		RunRepository: businessServices.runRecords, RunUnitRepository: businessServices.unitRecords, Logs: with.reached.logs,
+		Emitter: options.Emitter, Leadership: options.Leader,
 	})
 }
 
@@ -329,7 +346,9 @@ func agentsOf(options *applicationOptions, businessServices *services, with *dis
 	return service.NewAgentDispatch(&service.AgentDispatchOptions{
 		AgentHub: businessServices.agents, RunService: businessServices.runs, Logs: with.reached.logs, Emitter: options.Emitter,
 		Stages: with.executions, Registerer: options.Metrics, Namespace: server.Namespace, CacheWriters: businessServices.keys,
+		Units:      businessServices.units,
 		NoAffinity: !options.Execution.affinity,
+		PullWait:   time.Duration(options.Execution.waitingDeadlineSeconds) * time.Second,
 	})
 }
 
@@ -352,7 +371,12 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	// what a run would execute under now: M1's executor, or the connected agents that reported its
 	// image (B74, B83)
 	executors := answerExecutors(values.executionMode, businessServices.agents, service.ServerExecutors{Images: reached.images(), Policy: policy})
+	files, err := blobs.NewStore(filepath.Join(values.dataDirectory, blobs.DirectoryName))
+	if err != nil {
+		return nil, nil, err
+	}
 	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
+		Blobs:      files,
 		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Executors: executors,
 		Logs: reached.logs, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
 		Registerer: options.Metrics, Namespace: server.Namespace,
@@ -388,12 +412,14 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 		RunService: businessServices.runs, Failures: executions, ProjectRepository: businessServices.projectRecords,
 		Consolidations: businessServices.housekeepingRecords, Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
 		WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second, Leadership: options.Leader,
+		Origins: businessServices.origins,
 	})
 	if err != nil {
 		return nil, err
 	}
 	logService, err := service.NewLogService(&service.LogServiceOptions{
-		RunService: businessServices.runs, Logs: logs, Leadership: options.Leader, Registerer: options.Metrics, Namespace: server.Namespace,
+		RunService: businessServices.runs, Units: businessServices.unitViews, Logs: logs, Leadership: options.Leader, Registerer: options.Metrics, Namespace: server.Namespace,
+		LogOwed: businessServices.slots.owesLog,
 	})
 	if err != nil {
 		return nil, err
@@ -411,7 +437,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	agentBlobs, blobsController, err := newAgentBlobs(businessServices, dispatcher, reached.room, values.dataDirectory)
+	agentBlobs, blobsController, err := newAgentBlobs(businessServices, dispatcher, reached.room, values.dataDirectory, values.blobDiskFloorGibibytes)
 	if err != nil {
 		return nil, err
 	}
@@ -453,14 +479,16 @@ func newAgentObjects(keys *service.KeyService, holdings service.AgentHoldings, r
 
 // newAgentBlobs wires the routes of the files between agents (B144), on what the dispatcher's
 // agents hold.
-func newAgentBlobs(businessServices *services, assignments service.AgentAssignments, room *service.RoomLedger, dataDirectory string) (*service.AgentBlobs, *controller.AgentBlobsController, error) {
+func newAgentBlobs(businessServices *services, assignments service.AgentAssignments, room *service.RoomLedger, dataDirectory string, floorGibibytes int) (*service.AgentBlobs, *controller.AgentBlobsController, error) {
 	store, err := blobs.NewStore(filepath.Join(dataDirectory, blobs.DirectoryName))
 	if err != nil {
 		return nil, nil, err
 	}
+	bounds := model.DefaultBlobBounds()
+	bounds.DiskFloor = int64(floorGibibytes) << 30
 	agentBlobs, err := service.NewAgentBlobs(&service.AgentBlobsOptions{
 		KeyService: businessServices.keys, Assignments: assignments, Record: businessServices.runBlobs, Store: store, Room: room,
-		Bounds: model.DefaultBlobBounds(),
+		Bounds: bounds,
 	})
 	if err != nil {
 		return nil, nil, err

@@ -96,6 +96,10 @@ type Assignment struct {
 	Output func(data []byte) []byte
 }
 
+// Pin names the objects of this assignment's fence in the agent's object store (B92): a pair's
+// unpin still queued never takes the pin of the assignment's next fence.
+func (a Assignment) Pin() string { return a.ID.String() + "-" + strconv.FormatInt(a.Fence, 10) }
+
 // Limits are a sandbox's limits (B90).
 type Limits struct {
 	CPUs      float64
@@ -221,6 +225,8 @@ type Checkout func(ctx context.Context, assignment Assignment, workspace string)
 type SummaryError struct {
 	Summary string
 	Err     error
+	// Unread is a failure before any object was read: no store is at fault.
+	Unread bool
 }
 
 func (e *SummaryError) Error() string { return e.Summary + ": " + e.Err.Error() }
@@ -364,7 +370,7 @@ func (e *Executor) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
 		e.mutex.Unlock()
 		directory := filepath.Join(root, entry.Name())
 		if !writing && !held(run) {
-			errs = append(errs, e.RemoveBuild(run), e.RemovePlan(run))
+			errs = append(errs, e.RemoveBuild(run), e.RemovePlan(run), e.RemoveFiles(run))
 		}
 		if _, err := os.Stat(filepath.Join(directory, outcomeFile)); writing || held(run) || !errors.Is(err, os.ErrNotExist) {
 			continue // executing, held by the state machine, or its outcome names it (or cannot be read: kept)
@@ -408,6 +414,11 @@ type Result struct {
 	// caller copies from it with CopyOutputs between Execute and Release, which removes it (B123).
 	// Empty when the sandbox's directories were never made (its image missing, for example).
 	Outputs string
+	// Workspace is the sandbox's workspace directory, for CopyDeclared between Execute and Release
+	// (B140), empty as Outputs is.
+	Workspace string
+	// Exited says that the command ended by itself and the runner said so, whatever the verdict.
+	Exited bool
 	// Digest is the id of the image the sandbox ran, looked up from the assignment's reference
 	// (B74, B91), empty when the lookup failed; LogBytes the length of the run's log file, closed
 	// with B71's bound applied and synced: `finished`'s logBytes (B89), 0 when the durable close
@@ -465,6 +476,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 		result.Digest = box.image
 		if box.laidOut {
 			result.Outputs = filepath.Join(box.directory, outputsDirectory)
+			result.Workspace = filepath.Join(box.directory, workspaceDirectory)
 		}
 		result.release = func(ctx context.Context) error { return e.release(ctx, box) }
 	}
@@ -478,7 +490,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 			e.terminate(box) // the self-fence and the stop: the sandbox ends before any log I/O (B85, B86)
 		}
 		collected := time.Now()
-		result.Outcome = Verdict(evidence)
+		result.Outcome, result.Exited = Verdict(evidence), evidence.Exited != nil
 		e.metrics.observe(evidence)
 		if follow != nil {
 			result.Stages.Handoff = between(box.claimed, follow.startedAt)
@@ -610,7 +622,7 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 	imageID, err := e.options.Runtime.Digest(ctx, assignment.Image)
 	stages.Image = timed(began)
 	if errors.Is(err, model.ErrImageMissing) {
-		return box, &SummaryError{Summary: "the image is missing: " + assignment.Image, Err: err} // as M1 names it
+		return box, &SummaryError{Summary: model.SummaryImageMissing + assignment.Image, Err: err} // as M1 names it
 	}
 	if err != nil {
 		return box, fmt.Errorf("look the image up: %w", err)
@@ -636,7 +648,7 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 	}
 	stages.Network = timed(stage)
 	stage = time.Now()
-	if err := e.options.Checkout(ctx, assignment, filepath.Join(box.directory, "workspace")); err != nil {
+	if err := e.options.Checkout(ctx, assignment, filepath.Join(box.directory, workspaceDirectory)); err != nil {
 		if _, ok := errors.AsType[*SummaryError](err); ok {
 			return box, err
 		}
@@ -664,7 +676,7 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 
 // layOut makes the sandbox's directories and M1's cache directories and listens for its runner.
 func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
-	for _, directory := range []string{"socket", "workspace", inputsDirectory, outputsDirectory} {
+	for _, directory := range []string{"socket", workspaceDirectory, inputsDirectory, outputsDirectory} {
 		if err := os.MkdirAll(filepath.Join(box.directory, directory), 0o755); err != nil { //nolint:gosec // G301: the sandbox's user reads them
 			return err
 		}
@@ -733,7 +745,7 @@ func (e *Executor) labels(assignment Assignment) map[string]string {
 // below the data directory, the limits, no capability, no new privileges, no health check.
 func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]string) containers.ContainerSpec {
 	mounts := []containers.Mount{
-		{Source: filepath.Join(box.directory, "workspace"), Target: "/workspace"},
+		{Source: filepath.Join(box.directory, workspaceDirectory), Target: "/workspace"},
 		{Source: filepath.Join(box.directory, "socket"), Target: "/run/builder", ReadOnly: true},
 		{Source: e.options.RunnerBinary, Target: "/opt/builder/builder", ReadOnly: true},
 		{Source: filepath.Join(box.directory, inputsDirectory), Target: "/opt/builder/inputs", ReadOnly: true}, // B123, every sandbox
@@ -1133,7 +1145,9 @@ func (e *Executor) take(ctx context.Context, follow *following, message protocol
 }
 
 // drained reads what the runner sent before its connection ended: an `exited` already in the
-// queue still counts (B88's order), else the runner ended.
+// queue still counts (B88's order), else the runner ended. Its connection can end before the
+// runtime knows how its container did, so the runtime's word on memory is asked for once it told
+// that end, or drainBound passed: a kill that took the runner too is known only then.
 func (e *Executor) drained(ctx context.Context, follow *following) Evidence {
 	for {
 		select {
@@ -1142,6 +1156,12 @@ func (e *Executor) drained(ctx context.Context, follow *following) Evidence {
 				return evidence
 			}
 		default:
+			select {
+			case <-follow.box.died:
+			case <-time.After(drainBound):
+			case <-ctx.Done():
+				return Evidence{Stopped: true}
+			}
 			return e.ended(ctx, follow.box)
 		}
 	}

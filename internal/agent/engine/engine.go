@@ -11,9 +11,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	cerrdefs "github.com/containerd/errdefs"
@@ -52,6 +55,8 @@ type Engine struct {
 	instance string
 	login    Login
 	metrics  *containers.Metrics
+	// volumes holds, by an image's id, the paths it declares volumes at, as its lookup read them.
+	volumes sync.Map
 }
 
 var _ containers.Runtime = (*Engine)(nil)
@@ -94,6 +99,12 @@ func (e *Engine) Ping(ctx context.Context) error {
 // as its inspection names it (B74's key, the field the server's M1 executor reads too), read at
 // each lookup within callTimeout; model.ErrImageMissing when the runtime holds no image under it.
 func (e *Engine) Digest(ctx context.Context, reference string) (string, error) {
+	id, _, err := e.lookUp(ctx, reference)
+	return id, err
+}
+
+// lookUp is Digest, and answers the paths the image declares volumes at, kept for its creations.
+func (e *Engine) lookUp(ctx context.Context, reference string) (string, []string, error) {
 	calling, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	began := time.Now()
@@ -101,13 +112,18 @@ func (e *Engine) Digest(ctx context.Context, reference string) (string, error) {
 	missing := err != nil && cerrdefs.IsNotFound(err)
 	if missing {
 		e.metrics.Observe(callImageInspect, began, nil) // a missing image is an answer, not a failed call
-		return "", fmt.Errorf("image %s: %w", reference, model.ErrImageMissing)
+		return "", nil, fmt.Errorf("image %s: %w", reference, model.ErrImageMissing)
 	}
 	e.metrics.Observe(callImageInspect, began, err)
 	if err != nil {
-		return "", fmt.Errorf("inspect image %s: %w", reference, err)
+		return "", nil, fmt.Errorf("inspect image %s: %w", reference, err)
 	}
-	return inspected.ID, nil
+	var declared []string
+	if inspected.Config != nil {
+		declared = slices.Sorted(maps.Keys(inspected.Config.Volumes))
+	}
+	e.volumes.Store(inspected.ID, declared)
+	return inspected.ID, declared, nil
 }
 
 // Watch runs the one event stream until ctx ends, telling the die and oom events of the agent's

@@ -67,6 +67,43 @@ func (q *Queries) GetAssignment(ctx context.Context, id uuid.UUID) (Assignment, 
 	return i, err
 }
 
+const getBuildAssignment = `-- name: GetBuildAssignment :one
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id, timed_out, load, payload FROM assignments WHERE run_id = $1 AND kind = 'build' ORDER BY assigned_at DESC, id DESC LIMIT 1
+`
+
+// The run's build, the latest if it was given out again.
+func (q *Queries) GetBuildAssignment(ctx context.Context, runID uuid.UUID) (Assignment, error) {
+	row := q.db.QueryRow(ctx, getBuildAssignment, runID)
+	var i Assignment
+	err := row.Scan(
+		&i.ID,
+		&i.RunID,
+		&i.Kind,
+		&i.Unit,
+		&i.Attempt,
+		&i.AgentID,
+		&i.AgentSession,
+		&i.Fence,
+		&i.State,
+		&i.AssignedAt,
+		&i.EndedAt,
+		&i.Verdict,
+		&i.ExitCode,
+		&i.Summary,
+		&i.ImageDigest,
+		&i.LogBytes,
+		&i.DeliveredAt,
+		&i.ReportedAt,
+		&i.AgentStages,
+		&i.SandboxKind,
+		&i.SandboxID,
+		&i.TimedOut,
+		&i.Load,
+		&i.Payload,
+	)
+	return i, err
+}
+
 const listHeadAssignmentsOfRuns = `-- name: ListHeadAssignmentsOfRuns :many
 SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id, timed_out, load, payload FROM assignments WHERE run_id = ANY($1::uuid[]) AND kind IN ('command', 'build')
 `
@@ -224,13 +261,81 @@ func (q *Queries) ListHeldUnitAssignmentsOfAgent(ctx context.Context, agentID uu
 	return items, nil
 }
 
+const listUnitAssignmentsEndedSince = `-- name: ListUnitAssignmentsEndedSince :many
+SELECT id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, exit_code, summary, image_digest, log_bytes, delivered_at, reported_at, agent_stages, sandbox_kind, sandbox_id, timed_out, load, payload FROM assignments
+WHERE state <> 'assigned' AND kind <> 'command' AND ended_at >= $1::timestamptz
+    AND (ended_at, id) > ($2::timestamptz, $3::uuid)
+ORDER BY ended_at, id
+LIMIT $4
+`
+
+type ListUnitAssignmentsEndedSinceParams struct {
+	Since        time.Time
+	AfterEndedAt time.Time
+	AfterID      uuid.UUID
+	Maximum      int32
+}
+
+// The builds' and units' assignments that ended since a time (B89): their logs' copies may still
+// take the last fence's bytes. A page at a time after the assignment (after_ended_at, after_id)
+// the previous page ended with.
+func (q *Queries) ListUnitAssignmentsEndedSince(ctx context.Context, arg ListUnitAssignmentsEndedSinceParams) ([]Assignment, error) {
+	rows, err := q.db.Query(ctx, listUnitAssignmentsEndedSince,
+		arg.Since,
+		arg.AfterEndedAt,
+		arg.AfterID,
+		arg.Maximum,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Assignment{}
+	for rows.Next() {
+		var i Assignment
+		if err := rows.Scan(
+			&i.ID,
+			&i.RunID,
+			&i.Kind,
+			&i.Unit,
+			&i.Attempt,
+			&i.AgentID,
+			&i.AgentSession,
+			&i.Fence,
+			&i.State,
+			&i.AssignedAt,
+			&i.EndedAt,
+			&i.Verdict,
+			&i.ExitCode,
+			&i.Summary,
+			&i.ImageDigest,
+			&i.LogBytes,
+			&i.DeliveredAt,
+			&i.ReportedAt,
+			&i.AgentStages,
+			&i.SandboxKind,
+			&i.SandboxID,
+			&i.TimedOut,
+			&i.Load,
+			&i.Payload,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockHeldAssignmentsOfRun = `-- name: LockHeldAssignmentsOfRun :many
-SELECT id FROM assignments WHERE run_id = $1 AND state = 'assigned' AND kind <> 'command' ORDER BY id LIMIT 1001 FOR UPDATE
+SELECT id FROM assignments WHERE run_id = $1 AND state = 'assigned' AND kind <> 'command' ORDER BY id LIMIT 2502 FOR UPDATE
 `
 
 // The build's and units' assignments of a run that agents hold, locked until the transaction ends:
-// a cancel's (B123). Through assignments_run; held ones are bounded by the slots of the run's agent,
-// one row beyond that bound so that a full page shows.
+// a cancel's (B123), in id order. Through assignments_run; held ones are bounded by the run's units
+// and its build (B120), one row beyond that bound so that a full page shows.
 func (q *Queries) LockHeldAssignmentsOfRun(ctx context.Context, runID uuid.UUID) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, lockHeldAssignmentsOfRun, runID)
 	if err != nil {

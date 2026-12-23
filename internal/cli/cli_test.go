@@ -8,21 +8,29 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire/client"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/cli"
 	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/netfail"
+	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/internal/push"
 	"github.com/govengers/builder/internal/snapshot"
 	"github.com/govengers/builder/pkg/api"
@@ -574,6 +582,91 @@ func TestLogSourceRefusesARunThatExecuted(t *testing.T) {
 	require.Contains(t, harness.stderr.String(), "run "+runID+" was not answered from the record")
 }
 
+func TestLogTriesItsLookupsWhileTheServerIsAway(t *testing.T) {
+	away := []error{
+		&client.Error{Status: http.StatusServiceUnavailable},
+		&url.Error{Op: "Get", URL: "https://builder.example.com", Err: errors.New("connection refused")},
+		fmt.Errorf("livewire: GET /runs/{id}: the response was cut off: %w", &netfail.InterruptedError{Cause: io.ErrUnexpectedEOF}),
+		fmt.Errorf("livewire: GET /runs/{id}: the response was cut off: %w", context.DeadlineExceeded),
+	}
+	for _, flags := range [][]string{{"--source"}, {"--part", "unit"}} {
+		harness := newHarness(t)
+		harness.api.lookupErrors = slices.Clone(away)
+		harness.options.Lookups = patience.Limits{InitialBackoff: time.Millisecond}
+
+		harness.run(append([]string{"log", runID}, flags...)...)
+
+		stderr := harness.stderr.String()
+		require.Equal(t, 1, strings.Count(stderr, "lost the server while following run "+runID), stderr)
+		require.Equal(t, 1, strings.Count(stderr, "the server is back"), stderr)
+	}
+}
+
+// Over HTTP/2 a proxy resets the stream of an answer it cannot finish; that answer is read again.
+func TestLogTriesALookupAgainWhoseHTTP2AnswerWasReset(t *testing.T) {
+	for _, flags := range [][]string{{"--source"}, {"--part", "unit"}} {
+		var requests, overHTTP2 atomic.Int32
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			if request.ProtoMajor == 2 {
+				overHTTP2.Add(1)
+			}
+			if requests.Add(1) > 1 {
+				http.NotFound(writer, request) // final: the lookup ends here
+				return
+			}
+			_, _ = io.WriteString(writer, `{"`)
+			assert.NoError(t, http.NewResponseController(writer).Flush())
+			panic(http.ErrAbortHandler) // resets the stream
+		}))
+		server.EnableHTTP2 = true
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		harness := newHarness(t)
+		harness.options.NewAPI = func(cli.Connection) (cli.API, error) {
+			return cli.NewAPIClient(&cli.APIClientOptions{ServerURL: server.URL, APIKey: "key", Transport: server.Client().Transport})
+		}
+		harness.options.NewFollower = func(cli.Connection) (cli.LogFollower, error) { return harness.follower, nil }
+		harness.options.Lookups = patience.Limits{InitialBackoff: time.Millisecond}
+
+		require.Equal(t, cli.ExitFailure, harness.run(append([]string{"log", runID}, flags...)...))
+
+		require.Equal(t, int32(2), requests.Load(), harness.stderr.String())
+		require.Equal(t, int32(2), overHTTP2.Load())
+		require.Contains(t, harness.stderr.String(), "lost the server while following run "+runID)
+	}
+}
+
+func TestLogEndsALookupAtAnAnswerThatDoesNotDecode(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.lookupErrors = []error{fmt.Errorf("the response does not decode: %w", &json.SyntaxError{}), errors.New("read again")}
+
+	require.Equal(t, cli.ExitFailure, harness.run("log", "--source", runID))
+
+	require.Len(t, harness.api.lookupErrors, 1, "one read")
+}
+
+func TestLogEndsALookupAtARefusal(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+		harness := newHarness(t)
+		harness.api.lookupErrors = []error{&client.Error{Status: status}, errors.New("read again")}
+
+		require.Equal(t, cli.ExitFailure, harness.run("log", "--source", runID))
+
+		require.Len(t, harness.api.lookupErrors, 1, "one read")
+	}
+}
+
+func TestLogGivesUpALookupWithTheCommandToRepeat(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.lookupErrors = slices.Repeat([]error{&client.Error{Status: http.StatusBadGateway}}, 1000)
+	harness.options.Lookups = patience.Limits{Patience: 50 * time.Millisecond, InitialBackoff: 10 * time.Millisecond}
+
+	require.Equal(t, cli.ExitFailure, harness.run("log", "--part", "unit", "--source", runID))
+
+	require.Contains(t, harness.stderr.String(), "no progress from the server for 50ms")
+	require.Contains(t, harness.stderr.String(), "follow it again with: builder log "+runID+" --part unit --source")
+}
+
 func TestLogDetachesOnInterrupt(t *testing.T) {
 	harness := newHarness(t)
 	harness.follower.interrupt = true
@@ -715,16 +808,21 @@ func TestNewRefusesMissingCollaborators(t *testing.T) {
 
 // harness runs the CLI against fakes of the API, the snapshot, the push and the log stream.
 type harness struct {
-	t              *testing.T
-	options        cli.Options
-	api            *fakeAPI
-	follower       *fakeFollower
+	unit     follow.Unit // the unit the follower was made for
+	t        *testing.T
+	options  cli.Options
+	api      *fakeAPI
+	follower *fakeFollower
+	// said, when set, collects what is written, for a test that waits for a line.
+	said           *said
 	stdout         *bytes.Buffer
 	stderr         *bytes.Buffer
 	connection     cli.Connection
 	connections    []string
 	snapshots      int
 	snapshotError  error
+	line           string
+	lineError      error
 	snapshotted    []string // the commits SnapshotCommit was asked for
 	commitError    error
 	commitTakes    time.Duration
@@ -764,6 +862,7 @@ func newHarness(t *testing.T) *harness {
 			return built.api, nil
 		},
 		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
+			built.unit, connection.Unit = connection.Unit, follow.Unit{}
 			if connection != built.connection {
 				return nil, errors.New("the follower got another connection than the API")
 			}
@@ -774,6 +873,7 @@ func newHarness(t *testing.T) *harness {
 			built.snapshots++
 			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.snapshotError
 		},
+		Line: func(context.Context, string) (string, error) { return built.line, built.lineError },
 		SnapshotCommit: func(_ context.Context, _ string, of string) (snapshot.Snapshot, error) {
 			built.snapshotted = append(built.snapshotted, of)
 			time.Sleep(built.commitTakes)
@@ -804,6 +904,9 @@ func (h *harness) run(arguments ...string) cli.ExitCode {
 	h.t.Helper()
 	h.stdout, h.stderr = &bytes.Buffer{}, &bytes.Buffer{}
 	h.options.Stdout, h.options.Stderr = h.stdout, h.stderr
+	if h.said != nil {
+		h.options.Stdout, h.options.Stderr = h.said.through(h.stdout), h.said.through(h.stderr)
+	}
 	if h.failStdout {
 		h.options.Stdout = fullDisk{}
 	}
@@ -818,15 +921,24 @@ func (h *harness) run(arguments ...string) cli.ExitCode {
 }
 
 type fakeAPI struct {
-	onRequest    func(ctx context.Context)
-	parts        []cli.Run
-	partsError   error
-	partReads    []string
-	runErrors    int // reads of the run that fail before it answers
+	onRequest  func(ctx context.Context)
+	parts      []cli.Run
+	partsError error
+	partReads  []string
+	// failure is the first failure the run names while it is followed.
+	failure     *api.FirstFailure
+	toldFailure chan struct{}
+	runErrors   int // reads of the run that fail before it answers
+	// lookupErrors are the failures of the first reads of a run or its parts, one each.
+	lookupErrors []error
 	waitingReads int // reads of the run that answer waiting before it answers run
 	// maintenanceUntil is the window's end a waiting read names (design B117).
 	maintenanceUntil *time.Time
 	reads            int
+	// watched are the pushes of a watch of the run; nil pushes none.
+	watched chan cli.Run
+	// watching, when set, is handed the context of each watch.
+	watching chan context.Context
 	// firstReads are the answers of the first reads of a run, one each, before run.
 	firstReads []cli.Run
 	mutex      sync.Mutex
@@ -846,6 +958,13 @@ type fakeAPI struct {
 	cancels      []string
 	filters      []cli.RunFilter
 	cancelError  error
+}
+
+func (f *fakeAPI) WatchRun(ctx context.Context, _ string) (<-chan cli.Run, error) {
+	if f.watching != nil {
+		f.watching <- ctx
+	}
+	return f.watched, nil
 }
 
 func (f *fakeAPI) RequestRun(ctx context.Context, request cli.RunRequest) (cli.RequestedRun, error) {
@@ -877,6 +996,9 @@ func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	f.reads++
+	if err := f.lookupError(); err != nil {
+		return cli.Run{}, err
+	}
 	if f.runErrors > 0 {
 		f.runErrors--
 		return cli.Run{}, errors.New("the server could not be reached")
@@ -893,11 +1015,36 @@ func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
 	return f.run, nil
 }
 
+// FirstFailure answers failure at once, else waits for the follow's end.
+func (f *fakeAPI) FirstFailure(ctx context.Context, _ string) (*api.FirstFailure, error) {
+	f.mutex.Lock()
+	failure := f.failure
+	f.mutex.Unlock()
+	if failure != nil {
+		defer close(f.toldFailure)
+		return failure, nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 func (f *fakeAPI) RunParts(_ context.Context, id string) ([]cli.Run, error) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	f.partReads = append(f.partReads, id)
+	if err := f.lookupError(); err != nil {
+		return nil, err
+	}
 	return f.parts, f.partsError
+}
+
+func (f *fakeAPI) lookupError() error {
+	if len(f.lookupErrors) == 0 {
+		return nil
+	}
+	next := f.lookupErrors[0]
+	f.lookupErrors = f.lookupErrors[1:]
+	return next
 }
 
 func (f *fakeAPI) CancelRun(_ context.Context, id string) (cli.Run, error) {
@@ -928,17 +1075,19 @@ type fakeFollower struct {
 	followed      string
 	// reconnectAt, when not 0, is a second connection the fake reports at that offset.
 	reconnectAt int64
+	// until, when set, holds the follow open until it returns.
+	until func()
 }
 
 func (f *fakeFollower) reset() {
 	f.called, f.offset = false, 0
 }
 
-func (f *fakeFollower) Follow(ctx context.Context, id string, offset int64, output io.Writer, connected follow.Connected) (follow.End, error) {
+func (f *fakeFollower) Follow(ctx context.Context, id string, offset int64, output io.Writer, events follow.Events) (follow.End, error) {
 	f.called, f.offset, f.followed = true, offset, id
-	connected(offset, 1)
+	events.Connected(offset, 1)
 	if f.reconnectAt > 0 {
-		connected(f.reconnectAt, 2)
+		events.Connected(f.reconnectAt, 2)
 	}
 	if _, err := io.WriteString(output, f.log); err != nil {
 		return follow.End{}, err
@@ -947,6 +1096,10 @@ func (f *fakeFollower) Follow(ctx context.Context, id string, offset int64, outp
 		f.interruptWith() // Ctrl-C while the log streams
 		<-ctx.Done()
 		return follow.End{}, ctx.Err()
+	}
+	if f.until != nil {
+		f.until()
+		f.until = nil
 	}
 	if len(f.firstEnds) > 0 {
 		first := f.firstEnds[0]

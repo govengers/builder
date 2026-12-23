@@ -34,10 +34,8 @@ type PartsService struct {
 	leader      Leadership
 	logOwed     func(run uuid.UUID) bool
 	partLogWait time.Duration
+	workers     runWorkers
 	mutex       sync.Mutex
-	// working are the split runs a worker settles now; a value in one's channel: it was asked
-	// again meanwhile.
-	working map[uuid.UUID]chan struct{}
 	// late are the ended parts whose log is not complete yet, since when the merge found it so.
 	late map[uuid.UUID]time.Time
 	// written are the parts whose block is in the log and whose mark is not in the record yet: a
@@ -68,36 +66,32 @@ func NewPartsService(options *PartsServiceOptions) (*PartsService, error) {
 	if logOwed == nil {
 		logOwed = func(uuid.UUID) bool { return false }
 	}
-	return &PartsService{
+	service := &PartsService{
 		logOwed: logOwed,
 		runs:    options.RunService, logs: options.Logs, emitter: options.Emitter, leader: options.Leadership,
-		partLogWait: defaultPartLogWait, working: map[uuid.UUID]chan struct{}{}, late: map[uuid.UUID]time.Time{}, written: map[uuid.UUID]bool{},
-	}, nil
+		partLogWait: defaultPartLogWait, late: map[uuid.UUID]time.Time{}, written: map[uuid.UUID]bool{},
+	}
+	service.workers = runWorkers{emitter: options.Emitter, leader: options.Leadership, event: "run.merge_parts", settle: service.Settle, final: finalError}
+	return service, nil
 }
 
 // Submit asks for the split run to be settled, on a goroutine spawn starts: one worker per split
 // run, and a request while it works makes it look once more. ctx is the server's.
 func (s *PartsService) Submit(ctx context.Context, parent uuid.UUID, spawn func(work func())) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	if again, working := s.working[parent]; working {
-		select {
-		case again <- struct{}{}:
-		default: // asked again already
-		}
-		return
-	}
-	s.working[parent] = make(chan struct{}, 1)
-	// spawn does not call back into the service, so it may run under the lock
-	spawn(func() { s.work(ctx, parent) })
+	s.workers.submit(ctx, parent, spawn)
 }
 
 // Recover does at once what no part may run before (B138): it cancels the open parts of every
 // split run that ended without them, and ends every running one whose parts are not the ones it
 // declares. It reads them in batches, and answers the split runs due, which the caller submits
 // for their merge. A start, a resume and a resynchronisation call it before they recover or offer
-// a run.
+// a run. A server that executes runs itself first ends those that move files between parts (B140).
 func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
+	if s.runs.serverExecutes {
+		if err := s.refuseFiles(ctx); err != nil {
+			return nil, err
+		}
+	}
 	due, err := s.runs.SplitRunsDue(ctx)
 	if err != nil {
 		return nil, err
@@ -121,6 +115,45 @@ func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
 	return due, errors.Join(failures...)
 }
 
+// refuseFiles ends errored every split run that has not ended and moves files between its parts:
+// one a server that ran agents left. Executed here, its closing part would be judged without them.
+func (s *PartsService) refuseFiles(ctx context.Context) error {
+	open, err := s.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, run := range open {
+		if !run.Split() || !run.Recipe.MovesFiles() {
+			continue
+		}
+		ended, err := s.endMovingFiles(ctx, run)
+		if errors.Is(err, model.ErrConflict) {
+			continue // ended meanwhile
+		}
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		s.logs.End(run.ID)
+		parts, err := s.runs.partsOf(ctx, run.ID)
+		if err == nil {
+			err = s.abort(ctx, *ended, parts)
+		}
+		failures = append(failures, err)
+	}
+	return errors.Join(failures...)
+}
+
+// endMovingFiles ends the run errored; one that still waits for its first push has no commit a
+// verdict could be of, and is cancelled as a waiting run is that never gets one (B66).
+func (s *PartsService) endMovingFiles(ctx context.Context, run model.Run) (*model.Run, error) {
+	if run.State == model.RunStateWaiting && run.Commit == "" {
+		return s.runs.AbortWaiting(ctx, run.ID, model.SummaryMovesFiles)
+	}
+	return s.runs.Finish(ctx, run.ID, model.Errored(model.SummaryMovesFiles), model.Stages{})
+}
+
 // read reads a split run that runs or ended, with its parts; nil for any other run.
 func (s *PartsService) read(ctx context.Context, id uuid.UUID) (*model.Run, []model.Run, error) {
 	parent, err := s.runs.ByID(ctx, id)
@@ -135,53 +168,6 @@ func (s *PartsService) read(ctx context.Context, id uuid.UUID) (*model.Run, []mo
 		return nil, nil, err
 	}
 	return parent, parts, nil
-}
-
-func (s *PartsService) work(ctx context.Context, parent uuid.UUID) {
-	idle := false
-	defer func() {
-		if !idle { // a panic: the next Submit starts another worker
-			s.mutex.Lock()
-			delete(s.working, parent)
-			s.mutex.Unlock()
-		}
-	}()
-	for !idle {
-		s.settleWithRetry(ctx, parent)
-		s.mutex.Lock()
-		select {
-		case <-s.working[parent]:
-			idle = ctx.Err() != nil
-		default:
-			idle = true
-		}
-		if idle {
-			delete(s.working, parent)
-		}
-		s.mutex.Unlock()
-	}
-}
-
-// settleWithRetry settles the split run, a unit of work of its own, again with backoff while the
-// server lives; a paused server waits for its lead (B81).
-func (s *PartsService) settleWithRetry(ctx context.Context, parent uuid.UUID) {
-	we := wideevent.Begin(s.emitter, "run.merge_parts")
-	defer we.Emit()
-	we.UUID("run.id", parent)
-	attempts, err := retry(ctx, func() error {
-		if err := awaitLeader(ctx, s.leader); err != nil {
-			return err
-		}
-		fenced, release := fence(wideevent.NewContext(ctx, we), s.leader)
-		defer release()
-		return s.Settle(fenced, parent)
-	}, finalError)
-	we.Int("run.merge_attempts", attempts)
-	if err != nil {
-		we.Failure(err)
-		return
-	}
-	we.Success()
 }
 
 // Settle does what the record says is left to do for the split run: a running one takes its ended
@@ -214,8 +200,8 @@ func (s *PartsService) Settle(ctx context.Context, id uuid.UUID) error {
 // complete, pruned or has been waited for long enough, or the split run is asked for again. It
 // waits on the logs' changes.
 func (s *PartsService) awaitLogs(ctx context.Context, parent uuid.UUID, late failedLogs) error {
+	again := s.workers.again(parent)
 	s.mutex.Lock()
-	again := s.working[parent] // nil without a worker
 	wait := s.partLogWait
 	for part := range late {
 		wait = min(wait, s.partLogWait-time.Since(s.late[part]))
@@ -322,17 +308,49 @@ func (s *PartsService) merge(ctx context.Context, parent model.Run, parts []mode
 	if slices.ContainsFunc(parts, func(part model.Run) bool { return part.PartMergedAt == nil }) {
 		return late, nil
 	}
-	return late, s.finish(ctx, parent.ID, declared, parts)
+	return late, s.finish(ctx, parent, declared, parts)
 }
 
-// finish gives the split run whose parts are all in its log their one verdict (B138).
-func (s *PartsService) finish(ctx context.Context, parent uuid.UUID, declared int, parts []model.Run) error {
+// finish gives the split run whose parts are all in its log their one verdict (B138). A declared
+// closing part that has not run is inserted instead while every part is green (B140).
+func (s *PartsService) finish(ctx context.Context, parent model.Run, declared int, parts []model.Run) error {
+	closing, unrun := pendingClosing(parent, parts)
+	if unrun && !slices.ContainsFunc(parts, func(part model.Run) bool { return part.Verdict != model.VerdictGreen }) {
+		// on the whole tree: a part with inputs sits at the commit of its own cut tree (B141)
+		commit, err := workspaceCommit(parent)
+		if err != nil {
+			return err
+		}
+		closing.Commit = commit
+		err = s.runs.InsertClosing(ctx, closing) // its end brings the split run here again
+		refused, over := errors.AsType[model.ClosingInputsError](err)
+		if !over {
+			return err
+		}
+		return s.conclude(ctx, parent.ID, model.Errored(string(refused)), "[builder] "+string(refused)+"\n")
+	}
 	slices.SortStableFunc(parts, func(left, right model.Run) int { return left.PartMergedAt.Compare(*right.PartMergedAt) })
+	outcome, line := model.MergeParts(declared, parts), ""
+	if unrun {
+		outcome, line = model.ClosingNotRun(outcome, parts)
+	}
+	return s.conclude(ctx, parent.ID, outcome, line)
+}
+
+// conclude ends the split run with its outcome, line the last its log gets.
+func (s *PartsService) conclude(ctx context.Context, parent uuid.UUID, outcome model.Outcome, line string) error {
 	size := int64(0)
+	if err := s.append(parent, func(log *runlog.Writer) error {
+		_, err := log.Write([]byte(line))
+		return err
+	}); err != nil {
+		return err
+	}
+	// read after the durable close: what a full log held back is written by then
 	if err := s.append(parent, func(log *runlog.Writer) error { size = log.Size(); return nil }); err != nil {
 		return err
 	}
-	_, err := s.runs.Finish(ctx, parent, model.MergeParts(declared, parts), model.Stages{LogBytes: &size})
+	_, err := s.runs.Finish(ctx, parent, outcome, model.Stages{LogBytes: &size})
 	if errors.Is(err, model.ErrConflict) {
 		return nil // cancelled meanwhile: its cancel stands
 	}
@@ -341,6 +359,15 @@ func (s *PartsService) finish(ctx context.Context, parent uuid.UUID, declared in
 	}
 	s.logs.End(parent)
 	return nil
+}
+
+// pendingClosing is the split run's closing part while the record holds no run of it (B140).
+func pendingClosing(parent model.Run, parts []model.Run) (model.Run, bool) {
+	closing, declared := parent.ClosingRun("")
+	if !declared || slices.ContainsFunc(parts, func(part model.Run) bool { return part.Part == closing.Part }) {
+		return model.Run{}, false
+	}
+	return closing, true
 }
 
 // open writes the split run's first line, which names its parts, once, and answers the log's size.

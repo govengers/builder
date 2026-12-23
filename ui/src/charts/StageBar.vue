@@ -4,7 +4,7 @@
 // a tooltip and an aria-label; the current stage is striped, so it reads without colour.
 import { computed } from 'vue'
 import type { RunItem } from '@/api/types'
-import { formatClock, stageNames, stageSpans } from '@/runs/time'
+import { formatClock, stageName, stageSpans } from '@/runs/time'
 import { tipHandlers, tipLabel, type TipContent } from './tip'
 
 const props = defineProps<{ run: RunItem; now: number; thin?: boolean | undefined }>()
@@ -15,7 +15,7 @@ const spans = computed(() => {
   return all.map((span) => ({ ...span, share: span.milliseconds / total }))
 })
 const content = (span: (typeof spans.value)[number]): TipContent => ({
-  title: stageNames[span.stage] + (span.current ? ', now' : ''),
+  title: stageName(span.stage, props.run.waitingFor) + (span.current ? ', now' : ''),
   rows: [['time', formatClock(span.milliseconds)], ['share of this run', `${Math.round(span.share * 100)} %`]],
 })
 </script>

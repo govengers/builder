@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -34,18 +33,22 @@ const (
 // bodyLimit caps how much of an answer the registry client takes in (RES-005).
 const bodyLimit = 4 << 20
 
-// Digest asks the registry, not the node, for the manifest's digest, anew at every call (B91); the
-// pod is created from that digest. A reference without a registry counts as a missing image.
+// Digest asks the registry, not the node, for the manifest's digest (B91), at most lookupBound
+// with the tries a limiting registry takes; the pod is created from that digest. An answer serves
+// for digestFresh. A reference without a registry counts as a missing image.
 func (p *Pods) Digest(ctx context.Context, value string) (string, error) {
-	calling, cancel := context.WithTimeout(ctx, callTimeout)
+	calling, cancel := context.WithTimeout(ctx, lookupBound)
 	defer cancel()
-	began := time.Now()
-	digest, err := p.digest(calling, value)
-	if errors.Is(err, model.ErrImageMissing) {
-		p.metrics.Observe(callImage, began, nil) // a missing image is an answer, not a failed call
-	} else {
-		p.metrics.Observe(callImage, began, err)
-	}
+	digest, err := p.shared(calling, value, func() (string, error) {
+		began := time.Now()
+		digest, err := p.digest(calling, value)
+		if errors.Is(err, model.ErrImageMissing) {
+			p.metrics.Observe(callImage, began, nil) // a missing image is an answer, not a failed call
+		} else {
+			p.metrics.Observe(callImage, began, err)
+		}
+		return digest, err
+	})
 	if err != nil {
 		return "", fmt.Errorf("look image %s up: %w", value, err)
 	}
@@ -112,11 +115,11 @@ func (p *Pods) ask(ctx context.Context, method string, named reference.Named, wh
 	case http.StatusNotFound:
 		return answer{}, model.ErrImageMissing
 	default:
-		return answer{}, fmt.Errorf("the registry %s answers %d", domain, response.status)
+		return answer{}, fmt.Errorf("the registry %s answers %d%s", domain, response.status, leftAlone(response.header))
 	}
 }
 
-// send sends one request and reads its answer's body, within bodyLimit.
+// send sends one request and reads its answer.
 func (p *Pods) send(ctx context.Context, method, address, authorization string) (answer, error) {
 	request, err := http.NewRequestWithContext(ctx, method, address, http.NoBody)
 	if err != nil {
@@ -126,15 +129,7 @@ func (p *Pods) send(ctx context.Context, method, address, authorization string) 
 	if authorization != "" {
 		request.Header.Set("Authorization", authorization)
 	}
-	response, err := p.do(request)
-	if err != nil {
-		return answer{}, err
-	}
-	body, err := io.ReadAll(io.LimitReader(response.Body, bodyLimit))
-	if err := errors.Join(err, response.Body.Close()); err != nil {
-		return answer{}, err
-	}
-	return answer{status: response.StatusCode, header: response.Header, body: body}, nil
+	return p.do(request)
 }
 
 // inURL are the parts of a URL that may be a secret: a user's login and the query, which in the
@@ -145,21 +140,12 @@ var inURL = regexp.MustCompile(`(://)[^/\s"]*@|\?[^\s"]*`)
 func redacted(text string) string { return inURL.ReplaceAllString(text, "$1") }
 
 // transportError is a failed request told without the secrets of its address: its text ends up in
-// a run's summary.
+// a run's summary. What it wraps is matched, never handed out: its parts carry the whole address.
 type transportError struct{ cause error }
 
 func (t transportError) Error() string { return redacted(t.cause.Error()) }
 
-func (t transportError) Unwrap() error { return t.cause }
-
-// do sends a request; every request of this package goes through it.
-func (p *Pods) do(request *http.Request) (*http.Response, error) {
-	response, err := p.options.HTTP.Do(request)
-	if err != nil {
-		return nil, transportError{err}
-	}
-	return response, nil
-}
+func (t transportError) Is(target error) bool { return errors.Is(t.cause, target) }
 
 // maximumRedirects is how many redirects a lookup follows, as Go's own client does.
 const maximumRedirects = 10
@@ -229,15 +215,14 @@ func (p *Pods) authorize(ctx context.Context, domain, host, challenge string) (s
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("the registry %s gives no token: %s", domain, response.Status)
+	if response.status != http.StatusOK {
+		return "", fmt.Errorf("the registry %s gives no token: %d %s%s", domain, response.status, http.StatusText(response.status), leftAlone(response.header))
 	}
 	var token struct {
 		Token       string `json:"token"`
 		AccessToken string `json:"access_token"`
 	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, bodyLimit)).Decode(&token); err != nil {
+	if err := json.Unmarshal(response.body, &token); err != nil {
 		return "", fmt.Errorf("read the token of registry %s: %w", domain, err)
 	}
 	if token.Token == "" {

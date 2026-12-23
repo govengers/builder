@@ -39,14 +39,15 @@ func ignoreInKernel(signal syscall.Signal) error {
 	return nil
 }
 
-// isDefault says whether the signal's disposition is SIG_DFL.
-func isDefault(signal syscall.Signal) (bool, error) {
+// disposition is the signal's handler as the kernel holds it: signalDefault, signalIgnored or the
+// address of a function.
+func disposition(signal syscall.Signal) (uintptr, error) {
 	var current kernelSigaction
 	_, _, errno := syscall.RawSyscall6(syscall.SYS_RT_SIGACTION, uintptr(signal), 0, uintptr(unsafe.Pointer(&current)), signalSetSize, 0, 0) //nolint:gosec // G103: rt_sigaction takes the kernel's struct
 	if errno != 0 {
-		return false, errno
+		return 0, errno
 	}
-	return current.handler == signalDefault, nil
+	return current.handler, nil
 }
 
 // catchInKernel gives the signal a handler that does nothing, behind Go's runtime. Unlike SIG_IGN

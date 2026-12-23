@@ -70,6 +70,13 @@ services:
       # Needed only until another admin key exists (README.md, "The bootstrap admin key").
       BOOTSTRAP_ADMIN_KEY: ${BOOTSTRAP_ADMIN_KEY:-}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      # Single sign-on at an identity provider (docs/deployment.md): all four or none.
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      EXTERNAL_URL: ${EXTERNAL_URL:-}
+      OIDC_ADMIN_ROLE: ${OIDC_ADMIN_ROLE:-builder-admin}
+      OIDC_MEMBER_ROLE: ${OIDC_MEMBER_ROLE:-builder-user}
       DEVELOPMENT_LOGS: "false"
       READINESS_DELAY_SECONDS: ${READINESS_DELAY_SECONDS:-5}
       DATA_DIRECTORY: ${DATA_DIRECTORY:-/var/lib/builder}
@@ -87,6 +94,7 @@ services:
       WORKSPACE_MAXIMUM_MEBIBYTES: ${WORKSPACE_MAXIMUM_MEBIBYTES:-2048}
       WORKSPACE_MAXIMUM_FILES: ${WORKSPACE_MAXIMUM_FILES:-200000}
       WAITING_DEADLINE_SECONDS: ${WAITING_DEADLINE_SECONDS:-600}
+      BLOB_DISK_FLOOR_GIBIBYTES: ${BLOB_DISK_FLOOR_GIBIBYTES:-20}
       AGENT_GRACE_SECONDS: ${AGENT_GRACE_SECONDS:-75}
       AFFINITY: ${AFFINITY:-true}
       TIME_ZONE: ${TIME_ZONE:-UTC}
@@ -137,7 +145,11 @@ services:
     profiles: [agent]
     image: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
     entrypoint: ["/sbin/tini", "--", "/builder", "agent"]
-    restart: unless-stopped
+    # on-failure, not unless-stopped: a drained agent exits 0 and stays down (B153); a stop by SIGTERM exits 143,
+    # so a reboot of the host starts the agent again.
+    restart: on-failure
+    # named, so that a SIGUSR1 sent with docker is not taken for a stop, which would end the restarts
+    stop_signal: SIGTERM
     depends_on:
       server:
         condition: service_healthy
@@ -160,12 +172,15 @@ services:
       METRICS_ADDRESS: ":9091"
       BUILDER_URL: http://server:8080
       BUILDER_AGENT_KEY: ${BUILDER_AGENT_KEY:-}
+      RUNTIME: docker # this host's engine; a cluster's agent is deploy/kubernetes (B156)
       DOCKER_SOCKET: /var/run/docker.sock
       # This host's agent reads the server's repositories by path (B134); compose.agent.yaml is another host's.
       OBJECTS_FROM: directory
       AGENT_IMAGE: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
       CGROUP_ROOT: /sys/fs/cgroup
       RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
+      # The only projects this agent takes work of, names separated by commas (B158); empty for every one.
+      PROJECTS: ${PROJECTS:-}
       SANDBOX_CPUS: ${SANDBOX_CPUS:-4}
       SANDBOX_MEMORY_MEBIBYTES: ${SANDBOX_MEMORY_MEBIBYTES:-8192}
       SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-4096}

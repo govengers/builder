@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"syscall"
+	"unsafe"
 )
 
 // faultSignals lists the signals Go's runtime treats as a fault of the process (sigtable: SIGILL,
@@ -21,53 +22,74 @@ func faultSignals() []syscall.Signal {
 
 // Harden keeps every descriptor the runner inherited away from the command, makes the process
 // non-dumpable, so a process of the job (same uid, no capability) can neither trace it nor read
-// its memory, has the kernel drop the fault signals and gives every signal Go leaves at its
-// default a handler that does nothing (B87). A real fault of the runner then
-// kills it instead of panicking, which B88 already reads as `errored`. The command does not
-// inherit the ignored dispositions: Go's runtime resets every signal it handled to the default in
-// the child before execve.
-func Harden() error {
+// its memory, gives every signal it inherited as ignored, and every one Go leaves at its default,
+// a handler that does nothing, and has the kernel drop the fault signals (B87). A real fault of
+// the runner then kills it instead of panicking, which B88 already reads as `errored`. The command
+// inherits none of it: a handler ends at execve, and Go's runtime resets every signal it handled
+// to the default in the child before execve, the fault signals among them. It returns the runner's
+// `oom_score_adj`, which only a process that is still dumpable can open.
+func Harden() (*OOMScore, error) {
 	if err := closeInheritedOnExec(); err != nil {
-		return fmt.Errorf("keep inherited descriptors from the command: %w", err)
+		return nil, fmt.Errorf("keep inherited descriptors from the command: %w", err)
 	}
+	score := openOOMScore()
 	if err := prctl(syscall.PR_SET_DUMPABLE, 0); err != nil {
-		return fmt.Errorf("make the runner non-dumpable: %w", err)
+		return nil, fmt.Errorf("make the runner non-dumpable: %w", err)
 	}
+	if err := catchWhatWouldReachTheJob(); err != nil {
+		return nil, err
+	}
+	// after the catching, which would take these back: it replaces every ignore it finds
 	for _, faultSignal := range faultSignals() {
 		if err := ignoreInKernel(faultSignal); err != nil {
-			return fmt.Errorf("ignore %s: %w", faultSignal, err)
+			return nil, fmt.Errorf("ignore %s: %w", faultSignal, err)
 		}
 	}
-	return catchTheDefaults()
+	return score, nil
 }
 
 // highestSignal is the kernel's last signal, SIGRTMAX.
 const highestSignal = 64
 
-// catchTheDefaults gives every signal still at its default, whose default would end the process,
-// a handler that does nothing: Go's runtime leaves 32 and 34 (and any it does not handle) at
-// SIG_DFL. As PID 1 the runner should not die of them, and the kernel drops a SIG_DFL signal to
-// a namespace's init only when it is sent, and only when the thread the signal is sent to (for
+// catchWhatWouldReachTheJob gives a handler that does nothing to two kinds of signal. One the
+// runner inherited as ignored, whichever it is: an ignore survives execve, so the job would start
+// with it (a container runtime in a cluster starts its containers with 34 ignored), and Go's
+// runtime resets only the signals it handles itself. And one still at its default, whose default
+// would end the process: Go's runtime leaves 32 and 34 (and any it does not handle) at SIG_DFL.
+// As PID 1 the runner should not die of them, and the kernel drops a SIG_DFL signal to a
+// namespace's init only when it is sent, and only when the thread the signal is sent to (for
 // kill(1), the leader) does not block it at that moment; Go blocks every signal on a thread while
 // that thread forks the command or creates a thread, so a sibling's signal 32 sent then kills
 // PID 1 (measured: exits 160 and 162 under load, B87). A handler, unlike SIG_IGN, does not reach
 // the command: execve resets every handled signal to its default.
-func catchTheDefaults() error {
+func catchWhatWouldReachTheJob() error {
 	for number := 1; number <= highestSignal; number++ {
 		signal := syscall.Signal(number)
-		if signal == syscall.SIGKILL || signal == syscall.SIGSTOP || cannotEndTheProcess(signal) {
+		if signal == syscall.SIGKILL || signal == syscall.SIGSTOP {
 			continue
 		}
-		atDefault, err := isDefault(signal)
+		handler, err := disposition(signal)
 		if err != nil {
 			return fmt.Errorf("read the disposition of signal %d: %w", number, err)
 		}
-		if !atDefault {
+		if handler != signalIgnored && (handler != signalDefault || cannotEndTheProcess(signal)) {
 			continue
 		}
 		if err := catchInKernel(signal); err != nil {
 			return fmt.Errorf("catch signal %d: %w", number, err)
 		}
+	}
+	return nil
+}
+
+// unblockAll empties the calling thread's signal mask, which the runner inherited and which
+// survives execve like an ignore: Go's ForkExec gives the child the mask of the thread that forks.
+func unblockAll() error {
+	const setMask = 2 // SIG_SETMASK
+	var none uint64
+	_, _, errno := syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, setMask, uintptr(unsafe.Pointer(&none)), 0, unsafe.Sizeof(none), 0, 0) //nolint:gosec // G103: rt_sigprocmask takes the kernel's sigset_t
+	if errno != 0 {
+		return errno
 	}
 	return nil
 }

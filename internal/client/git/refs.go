@@ -153,7 +153,7 @@ func (r *Repositories) gitWritingRefs(ctx context.Context, directory string, cal
 	if call.stdin != nil && !rewindable {
 		return output, err
 	}
-	removeError := recoverRefLocks(ctx, call.refs)
+	removeError := r.recoverRefLocks(ctx, call.refs)
 	if removeError != nil {
 		return output, errors.Join(err, removeError)
 	}
@@ -194,10 +194,10 @@ func lockedOut(err error) bool {
 }
 
 // recoverRefLocks removes the stale ref locks of the repository under its refs lock held
-// exclusive, waiting at most recoveryWait, and adds what it removed to the unit of work's wide
+// exclusive, waiting at most r.recoveryWait, and adds what it removed to the unit of work's wide
 // event: a unit of work may recover more than once (a discard is three writes).
-func recoverRefLocks(ctx context.Context, repository string) error {
-	removed, err := removeStaleRefLocks(ctx, repository, recoveryWait)
+func (r *Repositories) recoverRefLocks(ctx context.Context, repository string) error {
+	removed, err := removeStaleRefLocks(ctx, repository, r.recoveryWait)
 	we := wideevent.FromContext(ctx)
 	we.String("git.ref_lock_recovery.repository", filepath.Base(repository))
 	combineInt(we, "git.ref_lock_recovery.attempts", 1, add)

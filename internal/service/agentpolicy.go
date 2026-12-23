@@ -40,6 +40,46 @@ func (h *AgentHub) AgentPolicy(key uuid.UUID) string {
 	return ""
 }
 
+// mayTakeAny is the one rule of who may take a unit of run (B143): a connected agent that
+// executes under the policy of the run's build and holds the run's image, as whole runs are routed,
+// at exactly the digest the build ran. A run whose digest the dispatch does not know yet goes to
+// none. All the agents are asked in one hold of the mutex, under which reports and policies change:
+// an image that moves from one to another meanwhile is never seen with neither.
+func (h *AgentHub) mayTakeAny(run model.Run, keys ...uuid.UUID) bool {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	for _, key := range keys {
+		digest := h.pool.Digest(key, run.ProjectID, run.Image)
+		if digest != "" && digest == run.ImageDigest && h.runsUnderLocked(key, run) {
+			return true
+		}
+	}
+	return false
+}
+
+// pullsImageAny says whether one of these agents, which runs under the run's policy, is pulling
+// the run's image (B145).
+func (h *AgentHub) pullsImageAny(run model.Run, keys ...uuid.UUID) bool {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	for _, key := range keys {
+		if h.pool.Coming(key, run.Image) && h.runsUnderLocked(key, run) {
+			return true
+		}
+	}
+	return false
+}
+
+// runsUnderLocked says whether the agent's runs execute under the policy of the run's build; the
+// caller holds the mutex.
+func (h *AgentHub) runsUnderLocked(key uuid.UUID, run model.Run) bool {
+	policy := ""
+	if link, found := h.current[key]; found {
+		policy = link.policy
+	}
+	return run.ExecutionPolicy == "" || run.Shard.Policy(policy) == run.ExecutionPolicy
+}
+
 // ExecutorKey is what an agent would execute a run under, beside its tree and recipe (B74): the
 // digest it reported for the run's image and its runs' execution policy.
 type ExecutorKey struct {
@@ -55,7 +95,9 @@ func (h *AgentHub) ExecutorKeys(_ context.Context, run model.Run) ([]ExecutorKey
 	h.mutex.Lock()
 	links := make(map[uuid.UUID]string, len(h.current))
 	for key, link := range h.current {
-		links[key] = link.policy
+		if link.projects.Takes(run.Project) { // B158: no other agent's green answers for one that may not run it
+			links[key] = link.policy
+		}
 	}
 	h.mutex.Unlock()
 	keys := []ExecutorKey{}

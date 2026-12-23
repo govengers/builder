@@ -1,0 +1,101 @@
+package service
+
+import (
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/model"
+	"github.com/stretchr/testify/require"
+)
+
+// The free slots go to the waiting units and runs as one queue (B139).
+func TestTheFreeSlotsAreSharedByWaitingUnitsAndRuns(t *testing.T) {
+	t.Parallel()
+	first, second, other := uuid.New(), uuid.New(), uuid.New()
+	start := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC)
+	after := func(seconds int) time.Time { return start.Add(time.Duration(seconds) * time.Second) }
+	units := func(project uuid.UUID, count, since int) model.WaitingUnits {
+		return model.WaitingUnits{Project: project, Units: count, Since: after(since)}
+	}
+	run := func(project uuid.UUID, queued int) waitingRun {
+		return waitingRun{run: uuid.New(), project: project, queuedAt: after(queued)}
+	}
+
+	for name, table := range map[string]struct {
+		free      int
+		executing map[uuid.UUID]int
+		limits    map[uuid.UUID]int
+		units     []model.WaitingUnits
+		runs      []waitingRun
+		refused   uuid.UUID // the project whose runs the agent does not take
+		shares    map[uuid.UUID]int
+	}{
+		"one project's units take every slot": {free: 4, units: []model.WaitingUnits{units(first, 10, 0)}, shares: map[uuid.UUID]int{first: 4}},
+		"no more than wait":                   {free: 4, units: []model.WaitingUnits{units(first, 2, 0)}, shares: map[uuid.UUID]int{first: 2}},
+		"two projects take turns, the older first": {
+			free: 5, units: []model.WaitingUnits{units(first, 10, 1), units(second, 10, 0)}, shares: map[uuid.UUID]int{first: 2, second: 3},
+		},
+		"the project that executes the fewest first": {
+			free: 3, executing: map[uuid.UUID]int{first: 2}, units: []model.WaitingUnits{units(first, 10, 0), units(second, 10, 1)},
+			shares: map[uuid.UUID]int{first: 1, second: 2},
+		},
+		"a limit counts what executes": {
+			free: 4, executing: map[uuid.UUID]int{first: 1}, limits: map[uuid.UUID]int{first: 2}, units: []model.WaitingUnits{units(first, 10, 0)},
+			shares: map[uuid.UUID]int{first: 1},
+		},
+		"a project at its limit is passed over": {
+			free: 3, executing: map[uuid.UUID]int{first: 2}, limits: map[uuid.UUID]int{first: 2},
+			units: []model.WaitingUnits{units(first, 10, 0), units(second, 10, 1)}, shares: map[uuid.UUID]int{second: 3},
+		},
+		"a waiting run keeps its share": {
+			free: 4, units: []model.WaitingUnits{units(first, 10, 0)}, runs: []waitingRun{run(second, 1)}, shares: map[uuid.UUID]int{first: 3},
+		},
+		"the older of a run and units first": {free: 1, units: []model.WaitingUnits{units(first, 10, 1)}, runs: []waitingRun{run(second, 0)}},
+		"a waiting part is as old as its split run": {
+			free: 1, units: []model.WaitingUnits{units(first, 10, 1)},
+			runs: []waitingRun{{run: uuid.New(), project: second, splitQueuedAt: after(0), queuedAt: after(2)}},
+		},
+		"units before a run as old": {
+			free: 1, units: []model.WaitingUnits{units(first, 10, 0)}, runs: []waitingRun{run(second, 0)}, shares: map[uuid.UUID]int{first: 1},
+		},
+		"a run of the units' project counts in their limit": {
+			free: 4, limits: map[uuid.UUID]int{first: 2}, units: []model.WaitingUnits{units(first, 10, 1)}, runs: []waitingRun{run(first, 0)},
+			shares: map[uuid.UUID]int{first: 1},
+		},
+		"a run the agent does not take holds no slot back": {
+			free: 2, units: []model.WaitingUnits{units(first, 10, 1)}, runs: []waitingRun{run(other, 0)}, refused: other, shares: map[uuid.UUID]int{first: 2},
+		},
+		"nothing waits":   {free: 2},
+		"no slot is free": {units: []model.WaitingUnits{units(first, 1, 0)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			queue := turns{limits: table.limits}
+			for _, waiting := range table.runs {
+				queue.add(waiting)
+			}
+			executing := map[uuid.UUID]int{}
+			for project, count := range table.executing {
+				executing[project] = count
+			}
+			shares := table.shares
+			if shares == nil {
+				shares = map[uuid.UUID]int{}
+			}
+
+			got, granted := queue.share(table.free, executing, table.units,
+				func(waiting *waitingRun) bool { return waiting.project != table.refused })
+
+			require.Equal(t, shares, got)
+			units := 0
+			for _, count := range got {
+				units += count
+			}
+			require.LessOrEqual(t, units+granted, table.free)
+			require.Len(t, queue.waiting, len(table.runs), "it takes nothing")
+			require.Len(t, executing, len(table.executing), "and counts nothing")
+		})
+	}
+}

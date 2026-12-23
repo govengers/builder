@@ -112,6 +112,9 @@ func (s *OriginService) compareChanges(ctx context.Context, changes *projectChan
 	}
 	if listed {
 		s.keepTargets(changed)
+		for _, id := range s.waitedProjects() { // one that lost its mirror meanwhile wakes its runs
+			changed[id] = true
+		}
 	}
 	var moved, unread []uuid.UUID
 	for project := range changed {
@@ -180,7 +183,9 @@ func (s *OriginService) compare(ctx context.Context, id uuid.UUID) (moved, read 
 			state.seen = false
 			s.forget(id, state)
 		}
+		waiting := s.waitingRuns(id) // nothing to wait for anymore
 		s.mutex.Unlock()
+		s.wake(waiting)
 		return false, true
 	}
 	s.rememberTarget(ctx, project)

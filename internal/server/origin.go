@@ -11,8 +11,9 @@ import (
 
 // newCrossOrigin refuses a browser's cross-origin request under /api/ and /auth/ (AUTH-002): a
 // write (every method but GET, HEAD and OPTIONS) and a WebSocket upgrade. The session cookie is
-// SameSite=Strict, which keeps other sites out but not a sibling subdomain or another port of
-// this site, and the API reads a body whatever its Content-Type; so a request a browser marks as
+// SameSite=Strict, or Lax with single sign-on (B159); neither keeps out a sibling subdomain or
+// another port of this site, and the API reads a body whatever its Content-Type; so this check is
+// the defence: a request a browser marks as
 // coming from another origin (Sec-Fetch-Site, else Origin against Host) is refused with 403
 // whatever authenticates it. A script or the CLI sends neither header and passes. trusted are
 // the origins of ALLOWED_ORIGINS. The git routes take no cookie and are not checked.

@@ -529,13 +529,14 @@ func TestAStalledCheckBeforeTheWindowGivesTheLocksBack(t *testing.T) {
 	repositories, err := git.New(&git.Options{Runner: stallingRunner{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
+	repositories.ShortenCheckWait(time.Second)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	began := time.Now()
 	collected := repositories.Collect(t.Context(), project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
 	require.Equal(t, model.CollectionFailed, collected.Result)
 	require.ErrorIs(t, collected.Reason, context.DeadlineExceeded)
-	require.Less(t, time.Since(began), 20*time.Second, "within the checks' bound")
+	require.Less(t, time.Since(began), 10*time.Second, "within the checks' bound, not the one of production")
 	gate, lock := repositories.CollectionFiles(project)
 	require.True(t, lockedBy(t, gate, syscall.LOCK_EX), "the gate is open again")
 	require.True(t, lockedBy(t, lock, syscall.LOCK_EX), "the lock is free again")
@@ -625,9 +626,10 @@ func (s slowRunner) Run(ctx context.Context, invocation process.Invocation) (pro
 // bound still collect (B117).
 func TestTheChecksBeforeAWindowAreBoundedEachOnItsOwn(t *testing.T) {
 	t.Parallel()
-	repositories, err := git.New(&git.Options{Runner: slowRunner{delay: 6 * time.Second}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	repositories, err := git.New(&git.Options{Runner: slowRunner{delay: 4 * time.Second}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
+	repositories.ShortenCheckWait(7 * time.Second)
 	project := uuid.Must(uuid.NewV7())
 	require.NoError(t, repositories.Ensure(t.Context(), project))
 	caller := newCheckout(t)
@@ -635,7 +637,7 @@ func TestTheChecksBeforeAWindowAreBoundedEachOnItsOwn(t *testing.T) {
 	commit := caller.commit(caller.tree())
 	caller.git("push", "--quiet", repositories.Path(project), commit+":refs/bases/"+uuid.Must(uuid.NewV7()).String())
 	collected := repositories.Collect(t.Context(), project, model.CollectOptions{Drain: time.Second, Bound: generous, Admit: admitted})
-	require.Equal(t, model.CollectionCollected, collected.Result, "6 s + 6 s of checks, each within its 10 s: %v", collected.Reason)
+	require.Equal(t, model.CollectionCollected, collected.Result, "4 s + 4 s of checks, each within its 7 s: %v", collected.Reason)
 }
 
 // The cleanup checks its context per file, not per quarantine: a quarantine of many files stops

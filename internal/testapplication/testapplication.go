@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/google/uuid"
+	authginadapter "github.com/govengers/auth/ginadapter"
 	"github.com/govengers/auth/seal"
 	"github.com/govengers/jobs"
 	jobsauth "github.com/govengers/jobs/authadapter"
@@ -65,6 +66,8 @@ type Application struct {
 	Figures  *service.FiguresService
 	Facts    *service.FactService
 	Insights *service.InsightsService
+	// UnitViews reads a run's units.
+	UnitViews *service.RunUnitViewService
 	// Execution is the git remote, the executor on fake Sandboxes and the log stream; its
 	// Dispatcher runs.
 	Execution *Execution
@@ -185,13 +188,15 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	prepared := newRemote(t, options)
 	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
 		RunRepository: repositories.Runs, Pins: prepared.Remote, Trees: trees(options, prepared.Remote), TreeBounds: treeBounds(options),
-		CountTimeout: options.CountTimeout, ServerVersion: "test", Units: cancellerOf(options.AgentUnits),
+		CountTimeout: options.CountTimeout, ServerVersion: "test", Units: cancellerOf(options.AgentUnits), ServerExecutes: options.ServerExecutes || options.RefuseFiles,
 	})
 	require.NoError(t, err)
 	application.newRecords(t, repositories, prepared.registerer(options), cmp.Or(options.TimeZone, time.UTC))
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
+	served := httptest.NewUnstartedServer(nil) // its address is known before it serves: single sign-on's external URL
 	identities, err := authentication.New(&authentication.Options{
-		KeyService: application.Keys, InsecureCookie: true, RefreshInterval: options.SessionRefresh, MaximumSessionAge: options.SessionAge,
+		KeyService: application.Keys, Observer: authginadapter.Observe, InsecureCookie: true, RefreshInterval: options.SessionRefresh, MaximumSessionAge: options.SessionAge,
+		SingleSignOn: singleSignOnAt(options.SingleSignOn, "http://"+served.Listener.Addr().String()),
 	})
 	require.NoError(t, err)
 	application.Identities = identities
@@ -219,9 +224,21 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	router, err := server.NewRouter(routerOptions)
 	require.NoError(t, err)
 	application.Handler = router
-	application.Server = httptest.NewServer(router)
+	served.Config.Handler = router
+	served.Start()
+	application.Server = served
 	run(t, application, !options.Idle)
 	return application
+}
+
+// singleSignOnAt is options with the address the application is served at, nil for none.
+func singleSignOnAt(options *authentication.SingleSignOnOptions, externalURL string) *authentication.SingleSignOnOptions {
+	if options == nil {
+		return nil
+	}
+	served := *options
+	served.ExternalURL = externalURL
+	return &served
 }
 
 // newRecords builds the services of the fact records (B41), their rollups (B118) and the live
@@ -237,6 +254,10 @@ func (a *Application) newRecords(t *testing.T, repositories *Repositories, metri
 	require.NoError(t, err)
 	a.Insights, err = service.NewInsightsService(&service.InsightsServiceOptions{RollupRepository: repositories.Rollups, TimeZone: zone})
 	require.NoError(t, err)
+	units, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: a.Pool})
+	require.NoError(t, err)
+	a.UnitViews, err = service.NewRunUnitViewService(&service.RunUnitViewServiceOptions{RunRepository: repositories.Runs, RunUnitRepository: units})
+	require.NoError(t, err)
 	_, err = a.Facts.Maintain(t.Context())
 	require.NoError(t, err)
 	a.Figures, err = service.NewFiguresService(&service.FiguresServiceOptions{
@@ -251,8 +272,14 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	pool := application.Pool
 	metrics, err := prometheusadapter.New(&prometheusadapter.Options{Registerer: telemetry.NewRegistry(), Namespace: server.Namespace})
 	require.NoError(t, err)
+	var commitWaits controller.CommitWaits
+	if application.Execution.Origins != nil {
+		commitWaits = application.Execution.Origins
+	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
+		CommitWaits:    commitWaits,
 		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures, InsightsService: application.Insights, AgentHub: application.Agents,
+		RunUnitViewService:  application.UnitViews,
 		HousekeepingService: application.Execution.Housekeeping,
 		Observer:            server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
 	})
@@ -289,7 +316,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 			hooks = leadership.Hooks{Pause: func() {
 				application.Pool.Reset()
 				application.Execution.Dispatcher.Pause()
-			}, Establish: application.Execution.Dispatcher.Resume}
+			}, Establish: application.Execution.Dispatcher.Resume, Led: application.Agents.Leading}
 		}
 		go func() { led <- application.Leader.Run(ctx, hooks) }()
 	} else {

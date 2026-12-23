@@ -296,6 +296,7 @@ func TestComposePassesEverySettingWithItsDefault(t *testing.T) {
 func TestTheWorkspaceFilesDefaultIsTheModels(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, strconv.Itoa(model.DefaultWorkspaceMaximumFiles), declaredSettings(t)["WORKSPACE_MAXIMUM_FILES"].defaultValue)
+	require.Equal(t, strconv.FormatInt(model.BlobDiskFloor>>30, 10), declaredSettings(t)["BLOB_DISK_FLOOR_GIBIBYTES"].defaultValue)
 }
 
 // compose.yaml chooses no EXECUTION: an .env without it (one from before the agents) fails every

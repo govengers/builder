@@ -13,10 +13,16 @@ import (
 type API interface {
 	RequestRun(ctx context.Context, request RunRequest) (RequestedRun, error)
 	Run(ctx context.Context, id string) (Run, error)
+	// WatchRun answers the run as it is and again after each change, until ctx ends or the watch
+	// fails, which closes the channel.
+	WatchRun(ctx context.Context, id string) (<-chan Run, error)
 	CancelRun(ctx context.Context, id string) (Run, error)
 	Runs(ctx context.Context, filter RunFilter) ([]Run, error)
 	// RunParts are the parts of a split run in declared order, none of any other run.
 	RunParts(ctx context.Context, id string) ([]Run, error)
+	// FirstFailure waits until the run names its first red unit (design B124) and answers it; an
+	// error once it cannot tell, or ctx ends.
+	FirstFailure(ctx context.Context, id string) (*api.FirstFailure, error)
 }
 
 // RunState is where a run is (B62).
@@ -59,6 +65,8 @@ type Run struct {
 	StartedAt   *time.Time `json:"startedAt,omitempty"`
 	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
 	CancelledAt *time.Time `json:"cancelledAt,omitempty"`
+	// FirstFailure is a units run's first red unit (design B124), nil without one.
+	FirstFailure *api.FirstFailure `json:"firstFailure,omitempty"`
 	// StageDurations are the server's times of the stages the run passed (design B8).
 	StageDurations []StageDuration `json:"stageDurations,omitempty"`
 	// ParentRun is the split run a part belongs to (design B136), Part its name, ShardIndex and
@@ -83,6 +91,10 @@ type Run struct {
 	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
 	// a push of the run while it waited (design B117).
 	MaintenanceUntil *time.Time `json:"maintenanceUntil,omitempty"`
+	// WaitingFor is what a waiting run waits for, "push" or "commit" (design B113), empty for a run
+	// that does not wait; WaitingFailure why the last fetch of the origin failed meanwhile.
+	WaitingFor     string `json:"waitingFor,omitempty"`
+	WaitingFailure string `json:"waitingFailure,omitempty"`
 }
 
 // StageDuration is how long a run spent in one stage on the server (design B8).
@@ -99,6 +111,8 @@ type RunRequest struct {
 	Recipe  string
 	Ref     string
 	Fresh   bool
+	// Line is where the caller works (B127), empty to replace no run.
+	Line string
 	// RequestID names the request in all its attempts and repeats: the server answers every
 	// request with one id with the run the first one created (B131). It is required.
 	RequestID uuid.UUID

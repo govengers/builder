@@ -15,9 +15,10 @@ import Button from '@/ui/Button/Button.vue'
 import Icon from '@/ui/Icon/Icon.vue'
 import { segmentClasses, segmentStyle } from './ansi'
 import { LogBuffer } from './buffer'
-import { LogStream, type LogEnd, type LogStatus } from './stream'
+import { LogStream, type LogEnd, type LogStatus, type LogUnit } from './stream'
 
-const props = defineProps<{ run: string; state: RunState }>()
+/** With unit, the log of that attempt, and state says how the attempt stands. */
+const props = defineProps<{ run: string; state: RunState; unit?: LogUnit }>()
 
 /** The height of one line in px: the window's arithmetic and the CSS agree on it. */
 const lineHeight = 20
@@ -41,8 +42,14 @@ function start(): void {
   version.value++
   stream = new LogStream({
     runID: props.run,
+    unit: props.unit,
     onBytes: (bytes) => {
       buffer.value.append(bytes)
+      schedule()
+    },
+    onRestart: () => {
+      buffer.value = new LogBuffer()
+      buffer.value.append(new TextEncoder().encode('[builder] the unit was taken back from its agent: this is the next agent\'s log, from its beginning\n'))
       schedule()
     },
     onEnd: (closing) => {
@@ -101,7 +108,7 @@ const size = computed(() => {
 
 // A run without a log, or a dropped stream waiting for its backoff, is asked again when the run moves.
 watch(() => props.state, () => stream?.retry())
-watch(() => props.run, start)
+watch(() => [props.run, props.unit?.name, props.unit?.attempt], start)
 
 let resize: ResizeObserver | undefined
 onMounted(() => {

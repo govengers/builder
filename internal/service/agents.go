@@ -25,6 +25,8 @@ type AgentRecords interface {
 	Forget(ctx context.Context, key uuid.UUID) (*model.Agent, error)
 	Reconciled(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
+	SetPulling(ctx context.Context, key uuid.UUID, generation int64, images []string) error
+	Drain(ctx context.Context, key uuid.UUID, generation int64) error
 	Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
 	Absent(ctx context.Context, connected []uuid.UUID) ([]uuid.UUID, error)
@@ -62,6 +64,9 @@ type AgentObserver interface {
 	// PoolChanged follows a change of what the pool says of the agents' images: a report the hub
 	// took, or new targets (B91).
 	PoolChanged()
+	// Leading follows the server becoming the active leader (B81), at its start and after every
+	// pause.
+	Leading()
 	// Revoked is an agent whose key was revoked or deleted, connected or not.
 	Revoked(key uuid.UUID)
 	// Owners are the agents that own running runs, connected or not: their keys are checked
@@ -142,14 +147,18 @@ type AgentHub struct {
 	current map[uuid.UUID]*agentLink
 	// absentSince is since when each expected agent without a connection has been without one.
 	absentSince map[uuid.UUID]time.Time
-	closed      bool
+	// drains wakes the writes of the draining agents' capacity; undrained holds the generation of
+	// each agent's write still to do, which outlives the connection: a drained agent is gone at once.
+	drains    chan struct{}
+	undrained map[uuid.UUID]int64
+	closed    bool
 	// seen is the highest generation the hub admitted per agent, kept across disconnects: a
 	// connect of a lower one, delayed past a newer one's whole connection, is not admitted.
 	seen map[uuid.UUID]int64
 	// runtimes is, per agent and session, the runtime its hello named (B150), kept across
 	// disconnects: the session the record holds, the one it held before (a list read may still
 	// show it), and those whose write did not answer.
-	runtimes map[uuid.UUID]map[uuid.UUID]string
+	runtimes map[uuid.UUID]map[uuid.UUID]helloNamed
 	// held is, per agent, the session of its last written hello.
 	held map[uuid.UUID]uuid.UUID
 	// keyLocks serialise per agent its admission, its revocation and the reconciliation's mark
@@ -159,6 +168,8 @@ type AgentHub struct {
 	// wakes the worker that checks them.
 	checking map[uuid.UUID]bool
 	checked  chan struct{}
+	// pulled wakes the writer of what the agents pull.
+	pulled chan struct{}
 	// retrying are the keys whose check failed, checked again after a backoff (one armed retry,
 	// checkTries the failed passes in a row).
 	retrying   map[uuid.UUID]bool
@@ -175,6 +186,10 @@ type agentLink struct {
 	welcomed bool
 	// policy is the execution policy of the agent's runs, from its hello's limits (B74, B83).
 	policy string
+	// draining says that the connection's agent reported its drain (B153).
+	draining bool
+	// projects are the hello's (B158).
+	projects model.AgentProjects
 }
 
 // AgentHubOptions configure an AgentHub. AgentRecords, AgentKeys, ChangeFeed (the record's
@@ -208,8 +223,8 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
 		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, absentSince: map[uuid.UUID]time.Time{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
-		runtimes: map[uuid.UUID]map[uuid.UUID]string{}, held: map[uuid.UUID]uuid.UUID{},
-		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
+		runtimes: map[uuid.UUID]map[uuid.UUID]helloNamed{}, held: map[uuid.UUID]uuid.UUID{},
+		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1), pulled: make(chan struct{}, 1), drains: make(chan struct{}, 1), undrained: map[uuid.UUID]int64{},
 		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
 	}
 	hub.connected = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
@@ -266,10 +281,76 @@ func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, fr
 	if frameType == protocol.TypePool { // the hub's own: the pool's reports (B91)
 		return h.receivePool(key, generation, frame)
 	}
-	if h.observer == nil {
-		return nil
+	if h.observer != nil { // first: a draining agent's slots go before anything is written
+		if err := h.observer.Received(key, generation, frameType, frame); err != nil {
+			return err
+		}
 	}
-	return h.observer.Received(key, generation, frameType, frame)
+	if frameType == protocol.TypeCapacity {
+		h.noteDrain(key, generation, frame)
+	}
+	return nil
+}
+
+// noteDrain has the record learn of a draining agent's connection (the fleet shows it, B153), off
+// the socket's reader; the observer reads and judges the frame itself.
+func (h *AgentHub) noteDrain(key uuid.UUID, generation int64, frame []byte) {
+	var report protocol.CapacityReport
+	if protocol.Decode(frame, &report) != nil || !report.Draining {
+		return
+	}
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	if link, found := h.current[key]; found && link.generation == generation && !link.draining {
+		link.draining, h.undrained[key] = true, generation
+		signal(h.drains)
+	}
+}
+
+// writeDrains records the draining connections as they come, until ctx ends.
+func (h *AgentHub) writeDrains(ctx context.Context) {
+	defer func() { _ = recover() }() // CON-001: a panic here only ends the drains' writes
+	retry := newAgentRetry(func() { signal(h.drains) })
+	defer retry.stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-h.drains:
+			retry.after(h.recordDrains(ctx))
+		}
+	}
+}
+
+// recordDrains writes the capacity of every draining connection the record does not have yet; one
+// that failed, a pause's among them, is tried again. A newer connection's record stays its own.
+func (h *AgentHub) recordDrains(ctx context.Context) reconcileOutcome {
+	h.mutex.Lock()
+	pending := maps.Clone(h.undrained)
+	h.mutex.Unlock()
+	outcome := reconciled
+	for key, generation := range pending {
+		we := wideevent.Begin(h.emitter, "agent.drain")
+		we.UUID("agent.key", key).Int64("agent.generation", generation)
+		writing, release := h.fence(ctx)
+		bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
+		err := h.records.Drain(bounded, key, generation)
+		cancel()
+		release()
+		if err != nil && !errors.Is(err, model.ErrNotFound) {
+			we.Bool("degraded", true).Failure(err)
+			outcome = reconcileFailed
+		} else {
+			h.mutex.Lock()
+			if h.undrained[key] == generation {
+				delete(h.undrained, key)
+			}
+			h.mutex.Unlock()
+			we.Success()
+		}
+		we.Emit()
+	}
+	return outcome
 }
 
 // ReceiveLog hands a binary frame of an agent's connection to the observer, if it is the agent's
@@ -283,6 +364,14 @@ func (h *AgentHub) ReceiveLog(key uuid.UUID, generation int64, frame []byte) err
 
 // Grace is B85's grace, as welcome tells it.
 func (h *AgentHub) Grace() time.Duration { return h.grace }
+
+// Leading tells the observer that the server has become the active leader
+// (leadership.Hooks.Led): not the change feed's resync, which waits for its connection.
+func (h *AgentHub) Leading() {
+	if h.observer != nil {
+		h.observer.Leading()
+	}
+}
 
 // Admit answers ErrNotLeading while the server does not lead: a dial is closed with 4503.
 func (h *AgentHub) Admit() error {
@@ -347,7 +436,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		connection.Close(protocol.CloseReplaced, "replaced")
 		return generation, AgentWelcome{}, nil
 	}
-	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello)})
+	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello), projects: hello.Projects})
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
@@ -374,15 +463,22 @@ func (h *AgentHub) admitLocked(key uuid.UUID, link *agentLink) {
 	h.pool.forget(key) // a report is its connection's: the new one sends its own
 }
 
-// noteRuntime keeps the runtime a hello names (B150) under its session, so it is read only
+// helloNamed is what a hello names that the record does not hold: the runtime (B150) and the
+// projects (B158).
+type helloNamed struct {
+	runtime  string
+	projects model.AgentProjects
+}
+
+// noteRuntime keeps what a hello names (helloNamed) under its session, so it is read only
 // beside a record of that session.
 func (h *AgentHub) noteRuntime(key uuid.UUID, hello model.AgentConnection) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 	if h.runtimes[key] == nil {
-		h.runtimes[key] = map[uuid.UUID]string{}
+		h.runtimes[key] = map[uuid.UUID]helloNamed{}
 	}
-	h.runtimes[key][hello.Session] = model.AgentRuntime(hello.Runtime)
+	h.runtimes[key][hello.Session] = helloNamed{runtime: model.AgentRuntime(hello.Runtime), projects: hello.Projects}
 }
 
 // keepRuntime records that the record holds this session: its runtime stays, and that of the
@@ -391,19 +487,20 @@ func (h *AgentHub) keepRuntime(key, session uuid.UUID) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 	named := h.runtimes[key]
-	kept := map[uuid.UUID]string{session: named[session]}
+	kept := map[uuid.UUID]helloNamed{session: named[session]}
 	if before, found := named[h.held[key]]; found {
 		kept[h.held[key]] = before
 	}
 	h.runtimes[key], h.held[key] = kept, session
 }
 
-// nameRuntimes gives each agent the runtime of the session its record holds.
+// nameRuntimes gives each agent the runtime and projects of the session its record holds.
 func (h *AgentHub) nameRuntimes(agents []model.Agent) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 	for index := range agents {
-		agents[index].Runtime = h.runtimes[agents[index].KeyID][agents[index].Session]
+		named := h.runtimes[agents[index].KeyID][agents[index].Session]
+		agents[index].Runtime, agents[index].Projects = named.runtime, named.projects
 	}
 }
 
@@ -572,6 +669,8 @@ func (h *AgentHub) Run(ctx context.Context) error {
 			}
 		}
 	})
+	workers.Go(func() { h.recordPullingUntil(checking) })
+	workers.Go(func() { h.writeDrains(checking) })
 	err := h.feed.Run(ctx, func(change livewire.Change) {
 		if change.Table == "projects" { // a project's image may have changed: the pool's targets (B91)
 			signal(refreshPool)
@@ -592,6 +691,7 @@ func (h *AgentHub) Run(ctx context.Context) error {
 		signal(reconcile)
 		signal(checkAll)
 		signal(refreshPool)
+		signal(h.drains)
 	})
 	stopChecking()
 	workers.Wait()
@@ -932,6 +1032,9 @@ func (h *AgentHub) Forget(ctx context.Context, key uuid.UUID) (*model.Agent, err
 	}
 	named := []model.Agent{*forgotten}
 	h.nameRuntimes(named)
+	if err := h.markUnknownProjects(ctx, named); err != nil {
+		return nil, err
+	}
 	return &named[0], nil
 }
 
@@ -952,6 +1055,9 @@ func (h *AgentHub) List(ctx context.Context) ([]model.Agent, error) {
 		return nil, err
 	}
 	h.nameRuntimes(agents)
+	if err := h.markUnknownProjects(ctx, agents); err != nil {
+		return nil, err
+	}
 	return agents, nil
 }
 

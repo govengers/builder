@@ -22,10 +22,11 @@ import (
 	"github.com/govengers/builder/internal/model"
 )
 
-// Opening the gate lets the scheduler take the pod. A deadline of one second, long passed for a
+// Opening the gate lets the scheduler take the pod; only this package's gate is lifted, another
+// controller's keeps holding it. A deadline of one second, long passed for a
 // running pod, has the kubelet end its processes and keep the object with its status.
 const (
-	openGate    = `{"spec":{"schedulingGates":null}}`
+	openGate    = `{"spec":{"schedulingGates":[{"$patch":"delete","name":"` + startGate + `"}]}}`
 	endDeadline = `{"spec":{"activeDeadlineSeconds":1}}`
 )
 
@@ -35,14 +36,18 @@ func (p *Pods) CreateContainer(ctx context.Context, spec containers.ContainerSpe
 	if err != nil {
 		return "", fmt.Errorf("container create: %w", err)
 	}
-	err = p.call(ctx, callCreate, callTimeout, func(calling context.Context) error {
-		judged, err := p.checkImageVolumes(calling, spec)
+	err = p.call(ctx, callCreate, lookupBound+callTimeout, func(calling context.Context) error {
+		reading, read := context.WithTimeout(calling, lookupBound) // the registry's tries take no time of the API's
+		defer read()
+		judged, err := p.checkImageVolumes(reading, spec)
 		if err != nil {
 			return err
 		}
 		repository, _, _ := strings.Cut(pod.Spec.Containers[0].Image, "@")
 		pod.Spec.Containers[0].Image = repository + "@" + judged
-		_, err = p.pods.Create(calling, pod, metav1.CreateOptions{})
+		creating, created := context.WithTimeout(calling, callTimeout)
+		defer created()
+		_, err = p.pods.Create(creating, pod, metav1.CreateOptions{})
 		return err
 	})
 	if err != nil {
@@ -56,7 +61,7 @@ func (p *Pods) CreateContainer(ctx context.Context, spec containers.ContainerSpe
 // Otherwise the error at the bound quotes what the cluster last said about the pod.
 func (p *Pods) StartContainer(ctx context.Context, id string) error {
 	return p.call(ctx, callStart, p.startBound, func(starting context.Context) error {
-		if err := p.patch(starting, id, openGate); err != nil {
+		if err := p.patch(starting, id, types.StrategicMergePatchType, openGate); err != nil {
 			return err
 		}
 		held := "nothing was heard of the pod"
@@ -107,7 +112,7 @@ func (p *Pods) end(ctx context.Context, id string) (asked bool, err error) {
 		case !stateOf(pod).FinishedAt.IsZero():
 			return false, nil
 		case pod.Spec.NodeName != "":
-			err := p.patch(ctx, id, endDeadline)
+			err := p.patch(ctx, id, types.MergePatchType, endDeadline)
 			return err == nil, ignoreNotFound(err)
 		}
 		err = p.delete(ctx, id, &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
@@ -156,8 +161,8 @@ func (p *Pods) get(ctx context.Context, name string) (*corev1.Pod, error) {
 	return pod, nil
 }
 
-func (p *Pods) patch(ctx context.Context, name, patch string) error {
-	_, err := p.pods.Patch(ctx, name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+func (p *Pods) patch(ctx context.Context, name string, kind types.PatchType, patch string) error {
+	_, err := p.pods.Patch(ctx, name, kind, []byte(patch), metav1.PatchOptions{})
 	return err
 }
 
@@ -315,15 +320,32 @@ func finishedAt(named metav1.Time) time.Time {
 func heldBy(pod *corev1.Pod) string {
 	for _, status := range pod.Status.ContainerStatuses {
 		if waiting := status.State.Waiting; waiting != nil && waiting.Reason != "" {
-			return strings.TrimSuffix(waiting.Reason+": "+redacted(waiting.Message), ": ")
+			held := strings.TrimSuffix(waiting.Reason+": "+redacted(waiting.Message), ": ")
+			if waiting.Reason == containerCreating {
+				held += creatingHint + unmet(pod)
+			}
+			return held
 		}
 	}
+	return cmp.Or(strings.TrimPrefix(unmet(pod), "; "), "phase "+string(pod.Status.Phase))
+}
+
+// The kubelet's waiting reason while it makes a container, and what a start that ends in it says:
+// the reason itself is only told by the pod's events, which the agent has no right to.
+const (
+	containerCreating = "ContainerCreating"
+	creatingHint      = ": the node has not made the container, the pod's events say why (a node without an uncovered " +
+		"mount of /sys and /proc holds every pod with a user namespace of its own here)"
+)
+
+// unmet is the first condition of the pod that does not hold, after "; ", or nothing.
+func unmet(pod *corev1.Pod) string {
 	for _, condition := range pod.Status.Conditions {
 		if condition.Status == corev1.ConditionFalse && condition.Reason != "" {
-			return strings.TrimSuffix(condition.Reason+": "+redacted(condition.Message), ": ")
+			return "; " + strings.TrimSuffix(condition.Reason+": "+redacted(condition.Message), ": ")
 		}
 	}
-	return "phase " + string(pod.Status.Phase)
+	return ""
 }
 
 // errNotExecuted is a start after which no process of the sandbox is known to have run.
@@ -345,13 +367,23 @@ func neverRan(pod *corev1.Pod) error {
 			if !slices.Contains(unstartedReasons, ended.Reason) {
 				return nil
 			}
-			return fmt.Errorf("%s: %s: %w", ended.Reason, redacted(ended.Message), errNotExecuted)
+			return fmt.Errorf("%s: %s%s: %w", ended.Reason, redacted(ended.Message), unmappable(ended.Message), errNotExecuted)
 		}
 	}
 	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 		return fmt.Errorf("%s: %s: %w", cmp.Or(pod.Status.Reason, string(pod.Status.Phase)), redacted(pod.Status.Message), errNotExecuted)
 	}
 	return nil
+}
+
+// unmappable says in plain words what the runtime's message of a failed idmapped mount means for
+// whoever set the agent up, "" for any other message.
+func unmappable(message string) string {
+	if !strings.Contains(message, "MOUNT_ATTR_IDMAP") {
+		return ""
+	}
+	return " (the file system of the agent's claim cannot be mounted into a user namespace, as overlayfs and NFS cannot: " +
+		"give the claim a storage class on a file system such as ext4, xfs or btrfs)"
 }
 
 // errPullForbidden is a pull the node has no right to.

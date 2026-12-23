@@ -41,6 +41,7 @@ const (
 const (
 	summaryInvalidName = "the package's directory or import path is not valid UTF-8 text"
 	summaryLongName    = "the package's import path or directory is too long"
+	summaryUnplannable = "the package's directory is too long or holds a character a build's plan cannot"
 )
 
 // RunUnit is one attempt of a unit of a run: the durable record of its place in the queue and of
@@ -67,6 +68,15 @@ type RunUnit struct {
 	// Decision and DecidedAt are set exactly when it is decided.
 	Decision  *UnitDecision
 	DecidedAt *time.Time
+}
+
+// UnitHistory is what a unit of a project's recipe did before, which orders a run's units (B124).
+type UnitHistory struct {
+	// Median is of its last executed attempts' durations, nil without any.
+	Median *time.Duration
+	// Failed says it is red in the newest run of the recipe, of the run's line if it has one, that
+	// executed a unit.
+	Failed bool
 }
 
 // UnitBinary is a unit's test binary: the build report's index of it and the agent's hash (B120).
@@ -124,6 +134,19 @@ func NewRunUnit(run Run, importPath, directory string) RunUnit {
 	unit.Unit, unit.Directory = quotedName(importPath, maximumUnitName), quotedName(directory, maximumUnitDirectory)
 	unit.State = UnitDecided
 	unit.Decision = &UnitDecision{Outcome: VerdictRed, Source: UnitBuild, Notice: UnitInvalidName, Summary: summary}
+	return unit
+}
+
+// InvalidUnit is the attempt of a candidate no plan can name (B120): decided red at once, its
+// names quoted.
+func InvalidUnit(run Run, importPath, directory string) RunUnit {
+	unit := NewRunUnit(run, importPath, directory)
+	if unit.State == UnitDecided {
+		return unit
+	}
+	unit.Unit, unit.Directory = quotedName(importPath, maximumUnitName), quotedName(directory, maximumUnitDirectory)
+	unit.State = UnitDecided
+	unit.Decision = &UnitDecision{Outcome: VerdictRed, Source: UnitBuild, Notice: UnitInvalidName, Summary: summaryUnplannable}
 	return unit
 }
 
@@ -230,4 +253,12 @@ func (u RunUnit) conflict(move string) error {
 // cleanText is text as the database stores it: bytes that are not UTF-8 as U+FFFD, no NUL.
 func cleanText(text string) string {
 	return strings.ReplaceAll(strings.ToValidUTF8(text, "�"), "\x00", "")
+}
+
+// WaitingUnits are the units of one project's units runs that wait for a slot: how many, and since
+// when the oldest of their runs is queued.
+type WaitingUnits struct {
+	Project uuid.UUID
+	Units   int
+	Since   time.Time
 }

@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/govengers/builder/internal/client/git"
 
 	"github.com/google/uuid"
 
@@ -25,6 +28,20 @@ func (d *Dispatcher) ResumeSplits(ctx context.Context) error {
 	_, err := d.resumeSplits(ctx)
 	return err
 }
+
+// OnCopying calls hook as the build's log is about to be followed.
+func (s *UnitLogService) OnCopying(hook func()) { s.copying = hook }
+
+// OnFound calls hook once FollowUnit read the attempt, before it follows the attempt's log.
+func (s *LogService) OnFound(hook func()) { s.found = hook }
+
+// RecoverCopies takes up the copies of what just ended, as a starting leader does.
+func (d *Dispatcher) RecoverCopies(ctx context.Context) []error {
+	return d.agents.(*AgentDispatch).recoverCopies(ctx)
+}
+
+// Resynchronise reads the record again as the feed's reconnect does.
+func (d *Dispatcher) Resynchronise(ctx context.Context) { d.resynchronise(ctx) }
 
 // TakeSlot takes the run's slot as a start does, before the loop that takes starts looked at it.
 func (d *Dispatcher) TakeSlot(run uuid.UUID) {
@@ -139,7 +156,7 @@ func (s *ExecutionService) Finish(ctx, server context.Context, run *model.Run, o
 
 // FinishRecovered writes a verdict a stopped server left to the record, as the startup does.
 func (d *Dispatcher) FinishRecovered(ctx context.Context, run uuid.UUID, outcome model.Outcome) error {
-	return d.finishRecovered(ctx, ctx, run, keptOutcome{Outcome: outcome})
+	return d.finishRecovered(ctx, ctx, model.Run{ID: run}, keptOutcome{Outcome: outcome})
 }
 
 // Stop stops what the dispatcher started and waits for it, as the end of Run does.
@@ -263,4 +280,100 @@ func (d *Dispatcher) LimitOf(project uuid.UUID) int {
 		return agents.scheduler.queue.limits[project]
 	}
 	return 0
+}
+
+// ServerExecutes switches a run service to EXECUTION=server, as a restart with it would.
+func ServerExecutes(runs *RunService) { runs.serverExecutes = true }
+
+// IntakeAskedAgain says whether the run's intake retry was asked for while it ran (takeRef).
+func (d *Dispatcher) IntakeAskedAgain(run uuid.UUID) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return d.taking[run]
+}
+
+// ParkedAfterPush is how many wait for the run's intake to be let go (AfterPush).
+func (s *IntakeService) ParkedAfterPush(run uuid.UUID) int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if current, found := s.admissions[run]; found {
+		return len(current.after)
+	}
+	return 0
+}
+
+// Running says whether a fetch of the project is admitted and not ended.
+func (s *OriginService) Running(project uuid.UUID) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	state, found := s.states[project]
+	return found && state.running
+}
+
+// LastStart is when the project's last fetch was admitted.
+func (s *OriginService) LastStart(project uuid.UUID) time.Time {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.state(project).lastStart
+}
+
+// SetRoomFree replaces what the data volume's ledger reads as free.
+func (s *OriginService) SetRoomFree(free func() (int64, error)) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.room = NewRoomLedgerOf(free)
+}
+
+// Resync is what the change feed's resynchronisation does.
+func (d *Dispatcher) Resync() { d.onResync() }
+
+// pausingPublication acts inside a publication: after its refs moved, and in place of its import.
+type pausingPublication struct {
+	publishingRepositories
+	published func()
+	importing func() error
+}
+
+func (p *pausingPublication) PackCount(project uuid.UUID) (int, error) {
+	if p.published != nil {
+		p.published()
+	}
+	return p.publishingRepositories.PackCount(project)
+}
+
+func (p *pausingPublication) ImportMirror(project uuid.UUID, fetched *git.MirrorFetched) error {
+	if p.importing != nil {
+		if err := p.importing(); err != nil {
+			return err
+		}
+	}
+	return p.publishingRepositories.ImportMirror(project, fetched)
+}
+
+// OnPublication has published called after a publication moved the refs, before it returns, and
+// importing before each import, whose error it then is. Set while no fetch runs.
+func (s *OriginService) OnPublication(published func(), importing func() error) {
+	s.publisher.repositories = &pausingPublication{publishingRepositories: s.publisher.repositories, published: published, importing: importing}
+}
+
+// WrapPins replaces what holds a run's commit.
+func (s *RunService) WrapPins(wrap func(Pins) Pins) { s.pins = wrap(s.pins) }
+
+// Waits says whether a Settle found nothing more to do yet: the log stays owed.
+func Waits(err error) bool {
+	var pending *pendingError
+	return errors.As(err, &pending)
+}
+
+// TakeUnit makes an assignment the dispatch's, as the planning's source hands it out.
+func (d *Dispatcher) TakeUnit(assignment model.Assignment) {
+	agents := d.agents.(*AgentDispatch)
+	agents.mutex.Lock()
+	defer agents.mutex.Unlock()
+	agents.takeUnit(assignment, agents.unitRuns)
+}
+
+// UnitEnded tells the dispatch the record holds the end of the fence of an assignment.
+func (d *Dispatcher) UnitEnded(id, agent uuid.UUID, fence int64) {
+	d.agents.(*AgentDispatch).unitEnded(model.Assignment{ID: id, Fence: fence, State: model.AssignmentStateFinished}, agent, fence)
 }

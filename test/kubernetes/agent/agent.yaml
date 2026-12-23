@@ -1,0 +1,47 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: builder-agent
+spec:
+  replicas: 0
+  template:
+    spec:
+      containers:
+        - name: agent
+          env:
+            - name: BUILDER_URL
+              value: http://server.builder-server.svc:8080
+            - name: SANDBOX_PRIORITY_CLASS
+              value: builder-sandbox
+            - name: RUNS_AT_ONCE
+              value: "1"
+            - name: SANDBOX_CPUS
+              value: "1"
+            - name: SANDBOX_MEMORY_MEBIBYTES
+              value: "512"
+            - name: SANDBOX_TMPFS_MEBIBYTES
+              value: "128"
+            - name: SSL_CERT_FILE
+              value: /etc/registry-ca/ca.crt
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          volumeMounts:
+            - name: registry-ca
+              mountPath: /etc/registry-ca
+      volumes:
+        - name: registry-ca
+          configMap:
+            name: registry-ca
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

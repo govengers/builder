@@ -3,26 +3,58 @@ package service
 import (
 	"bytes"
 	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // imageWaitLimit is how often the loss of an agent that held a run's image starts its wait for one
 // anew, so an agent that comes and goes cannot keep the run for ever.
 const imageWaitLimit = 48
 
+// departureCount is how often a whole run waited anew for an agent with its image (route, B83).
+type departureCount struct {
+	// departure is the last loss of an agent the run waited anew for, departures how many it did
+	// (imageWaitLimit).
+	departure  time.Time
+	departures int
+}
+
+// until counts a loss at departed, one since offered and later than any counted, and answers when
+// the wait that began at offered ends.
+func (c *departureCount) until(offered, departed time.Time, wait time.Duration) time.Time {
+	if departed.After(offered) && departed.After(c.departure) && c.departures < imageWaitLimit {
+		c.departure = departed
+		c.departures++
+	}
+	since := offered
+	if c.departure.After(since) {
+		since = c.departure
+	}
+	return since.Add(wait)
+}
+
 // route answers the agent an assignment of run goes to now (design B83): of the agents with a
 // free slot, those that hold the run's image by routes, the one that last executed the run's
 // affinity key unless it is much busier than another (B155), else the one with the most free
 // slots, equal ones by key. It answers none while the agents that hold the image are busy. While no connected
 // agent holds it, the run waits imageWait for one, counted from the later of its offer and the
-// last loss of an agent that held the image, of which it counts imageWaitLimit on the run. until
-// is when that wait ends; after it any free agent takes the run and ends it errored "the image is missing". The caller holds the
-// mutex.
+// last loss of an agent that held the image or was to, of which it counts imageWaitLimit on the
+// run. until is when that wait ends; after it any free agent takes the run and ends it errored
+// "the image is missing". While the image is coming (B145) the run waits until pullWait after it
+// was queued, whenever it was offered, and no shorter than it would without the pull. Only agents that
+// take the run's project are asked (B158); while no connected one does, the run stays queued. The
+// caller holds the mutex.
 func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispatchedAgent, until time.Time) {
 	image := projectImage{project: run.project, reference: run.image}
 	var holder, other choice
 	last := d.warm.last(run.affinity)
 	reported := false
 	for _, candidate := range d.agents {
+		if !candidate.takesProject(run.projectName) {
+			continue // B158: it neither takes the run nor counts as a holder of its image
+		}
 		holds := routes.holds[candidate.key][image]
 		reported = reported || holds
 		if !d.takes(candidate) {
@@ -36,19 +68,69 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 	if reported {
 		return holder.agent(), time.Time{}
 	}
-	if departed := routes.departed[image]; departed.After(run.offered) && departed.After(run.departure) && run.departures < imageWaitLimit {
-		run.departure = departed
-		run.departures++
+	departed := routes.departed[image]
+	if ceased := routes.ceased[run.image]; ceased.After(departed) {
+		departed = ceased
 	}
-	since := run.offered
-	if run.departure.After(since) {
-		since = run.departure
+	end := run.until(run.offered, departed, d.imageWait)
+	if d.pullWait > 0 && routes.coming[run.image] {
+		if pulled := run.queuedAt.Add(d.pullWait); pulled.After(end) {
+			end = pulled // never shorter than without the pull
+		}
 	}
-	end := since.Add(d.imageWait)
 	if routes.now.Before(end) {
 		return nil, end
 	}
 	return other.agent(), time.Time{}
+}
+
+// mayTake says whether the agent may take a unit of run: it takes new work of the run's project
+// and holds its image (AgentHub.mayTakeAny). The caller holds the mutex.
+func (d *AgentDispatch) mayTake(key uuid.UUID, run model.Run) bool {
+	if agent, connected := d.agents[key]; connected && !agent.worksOn(run.Project) {
+		return false
+	}
+	// without a hub: a dispatch of a test, which has no reports
+	return d.hub == nil || d.hub.mayTakeAny(run, key)
+}
+
+// worksOn says whether the agent takes new work of the project: one it names (B158), while it
+// does not drain (B147).
+func (a *dispatchedAgent) worksOn(project string) bool {
+	return !a.draining && a.takesProject(project)
+}
+
+// workersOn are the connected agents that take new work of the project; the caller holds the mutex.
+func (d *AgentDispatch) workersOn(project string) []uuid.UUID {
+	keys := []uuid.UUID{}
+	for key, agent := range d.agents {
+		if agent.worksOn(project) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// takeableRuns are the units runs the agent may take a unit of: only theirs are asked for and
+// shared a slot (B143). The caller holds the mutex.
+func (d *AgentDispatch) takeableRuns(key uuid.UUID) map[uuid.UUID]bool {
+	runs := map[uuid.UUID]bool{}
+	for id, run := range d.unitRuns {
+		if d.mayTake(key, run) {
+			runs[id] = true
+		}
+	}
+	return runs
+}
+
+// fitUnit says whether agent takes a unit of run as the source read it: nil or ErrAgentUnfit.
+func (d *AgentDispatch) fitUnit(agent *dispatchedAgent, run model.Run) error {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.mayTake(agent.key, run) {
+		return nil
+	}
+	return ErrAgentUnfit
 }
 
 // imageRoutes is the walk's snapshot of the pool, whose mutex is a leaf under the dispatch's.
@@ -73,17 +155,26 @@ func (d *AgentDispatch) anyTakes() bool {
 	return false
 }
 
-// freer answers the agent of the two with more free slots, equal ones by key, so the choice is
-// stable; best may be nil.
+// freer answers the agent of the two with more free slots; of equal ones the restricted one, which
+// leaves an open agent's slot to the projects the restricted one does not take (B158), then by key,
+// so the choice is stable. best may be nil.
 func freer(best, agent *dispatchedAgent) *dispatchedAgent {
 	if best == nil {
 		return agent
 	}
-	more := agent.freeSlots() - best.freeSlots()
-	if more > 0 || (more == 0 && bytes.Compare(agent.key[:], best.key[:]) < 0) {
-		return agent
+	switch {
+	case agent.freeSlots() != best.freeSlots():
+		if agent.freeSlots() < best.freeSlots() {
+			return best
+		}
+	case agent.restricted() != best.restricted():
+		if best.restricted() {
+			return best
+		}
+	case bytes.Compare(agent.key[:], best.key[:]) > 0:
+		return best
 	}
-	return best
+	return agent
 }
 
 // armImageWait assigns again at end, when a run stops waiting for an agent with its image. One
@@ -117,6 +208,6 @@ func (d *AgentDispatch) disarmImageWait() {
 	}
 }
 
-// PoolChanged implements AgentObserver: a report may name an image a run waits for, and new
-// targets may take a hold away, after which the run's wait is to be armed.
+// PoolChanged implements AgentObserver: a report may name an image a run waits for, or take one
+// away, after which a units run's wait is to be armed.
 func (d *AgentDispatch) PoolChanged() { d.assign() }

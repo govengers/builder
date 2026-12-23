@@ -28,15 +28,19 @@ import (
 type RunService struct {
 	runs *repository.RunRepository
 	// units takes a units run's cancel (RunServiceOptions.Units).
-	units  UnitsCanceller
-	pins   Pins
-	trees  Trees
-	bounds model.TreeBounds
+	units UnitsCanceller
+	// unitsRefused says no new units run is taken.
+	unitsRefused bool
+	pins         Pins
+	trees        Trees
+	bounds       model.TreeBounds
 	// version is what the runs this server executes or ends record as its version (B41).
 	version string
 	// counts bounds the counts of trees at once (B92), countTimeout each from its start.
 	counts       chan struct{}
 	countTimeout time.Duration
+	// serverExecutes is EXECUTION=server, which moves no files between a split run's parts (B140).
+	serverExecutes bool
 	// flights are the counts under way by project and tree: a second count of a tree waits for
 	// the first and takes its answer (B92).
 	mutex   sync.Mutex
@@ -104,8 +108,12 @@ type RunServiceOptions struct {
 	// ServerVersion is what the runs this server executes or ends record as its version (B41),
 	// "dev" by default.
 	ServerVersion string
-	// Units takes a units run's cancel in its transaction, nil where no units run is executed.
+	// Units takes a units run's cancel in its transaction, nil where no units run was ever
+	// planned.
 	Units UnitsCanceller
+	// ServerExecutes is a server that executes the runs itself (EXECUTION=server): it refuses a
+	// recipe whose parts have files between them (B140).
+	ServerExecutes bool
 }
 
 // NewRunService fails without a dependency or with a bound below 1.
@@ -118,7 +126,7 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 		runs: options.RunRepository, pins: options.Pins, trees: options.Trees, bounds: options.TreeBounds,
 		version: cmp.Or(options.ServerVersion, "dev"),
 		counts:  make(chan struct{}, countsAtOnce), countTimeout: cmp.Or(options.CountTimeout, defaultCountTimeout),
-		flights: map[flightKey]*flight{}, units: options.Units,
+		flights: map[flightKey]*flight{}, units: options.Units, serverExecutes: options.ServerExecutes, unitsRefused: options.ServerExecutes || options.Units == nil,
 	}, nil
 }
 
@@ -139,6 +147,11 @@ func (s *RunService) List(ctx context.Context, listQuery *query.ListQuery) (*liv
 // ListOnAgents reads one page of the runs that agents hold, parts included.
 func (s *RunService) ListOnAgents(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[model.Run], error) {
 	return s.runs.List(ctx, listQuery)
+}
+
+// InsertClosing queues a split run's closing part once (B140).
+func (s *RunService) InsertClosing(ctx context.Context, closing model.Run) error {
+	return s.runs.InsertClosing(ctx, closing)
 }
 
 // Parts answers a split run's parts in declared order, none for another run, and
@@ -173,6 +186,20 @@ func (s *RunService) SplitRunsDue(ctx context.Context) ([]uuid.UUID, error) {
 // Get answers the run the query names.
 func (s *RunService) Get(ctx context.Context, listQuery *query.ListQuery) (*model.Run, error) {
 	return s.runs.Get(ctx, listQuery)
+}
+
+// unrunnable is why this server runs no run of the stored recipe, empty when it does.
+func (s *RunService) unrunnable(recipe model.Recipe) string {
+	switch {
+	case recipe.Units != nil && s.unitsRefused:
+		// with M1's executor the build's job, the agent's own binary, is never mounted (B80)
+		return "declares units, which run only on agents"
+	case recipe.Parts != nil && len(recipe.Parts) == 0:
+		return "declares parts this server cannot read"
+	case s.serverExecutes && recipe.MovesFiles():
+		return "moves files between its parts, which needs EXECUTION=agent"
+	}
+	return ""
 }
 
 // Request requests a run of a project's recipe for the caller. Every run starts waiting: for its
@@ -210,21 +237,12 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
-		if recipe.Units != nil {
-			// a recipe with units is stored and keyed now (B119, B130) and executed from W11's second
-			// slice on; until then a run of it is refused, never run as a command it does not have
-			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{
-				"recipe": fmt.Sprintf("recipe %s declares units, which this server does not run yet", recipe.Name),
-			}}
-		}
-		if recipe.Parts != nil && len(recipe.Parts) == 0 {
-			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{
-				"recipe": fmt.Sprintf("recipe %s declares parts this server cannot read", recipe.Name),
-			}}
+		if reason := s.unrunnable(recipe); reason != "" {
+			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("recipe %s %s", recipe.Name, reason)}}
 		}
 		return repository.NewRunParameters{
 			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
-			RequestedBy: caller.KeyID, RequestID: run.RequestID,
+			RequestedBy: caller.KeyID, RequestID: run.RequestID, Line: run.Line,
 		}, nil
 	})
 	if errors.Is(err, model.ErrNotFound) {
@@ -251,6 +269,11 @@ func (s *RunService) OpenRunsAmong(ctx context.Context, project uuid.UUID, ids [
 // the repository has no such commit, which errors the run (B69).
 func (s *RunService) Pin(ctx context.Context, project, run uuid.UUID, commit string) error {
 	return s.pins.Pin(ctx, project, run, commit)
+}
+
+// Announce has the live reads of a waiting run read it again, its row unchanged (B113).
+func (s *RunService) Announce(ctx context.Context, run uuid.UUID) error {
+	return s.runs.Announce(ctx, run)
 }
 
 // TreeCount is a tree counted at intake (B92): its totals, nil when the count stopped at a bound
@@ -583,17 +606,22 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 	}, s.unitsCancelled)
 }
 
-// unitsCancelled takes a units run's cancel in its transaction (B120, B123): the planning cancels
-// its queued units, and its build and each unit on an agent is given up and decided as given up. Nothing for an
-// M3 run.
+// unitsCancelled takes a units run's cancel in its transaction (B120, B123).
 func (s *RunService) unitsCancelled(ctx context.Context, run model.Run) error {
+	return s.endUnits(ctx, run, summaryRunCancelled)
+}
+
+// endUnits ends what is left of a units run with it: the planning cancels its queued units, and its
+// build and each unit on an agent is given up with summary and decided as given up. Nothing for an
+// M3 run.
+func (s *RunService) endUnits(ctx context.Context, run model.Run, summary string) error {
 	if s.units == nil || !run.IsUnits() {
 		return nil
 	}
 	if err := s.units.RunCancelled(ctx, run); err != nil {
 		return err
 	}
-	return s.runs.GiveUpUnits(ctx, run.ID, summaryRunCancelled, func(ctx context.Context, ended model.Assignment) error {
+	return s.runs.GiveUpUnits(ctx, run.ID, summary, func(ctx context.Context, ended model.Assignment) error {
 		return s.units.Decided(ctx, ended, nil)
 	})
 }
@@ -602,9 +630,54 @@ func (s *RunService) unitsCancelled(ctx context.Context, run model.Run) error {
 // commit's tree, with the totals of its tree (B92) and the stages of its push (B8). A split run
 // begins at once and its parts are queued with it (B136).
 func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals, stages model.Stages) (*model.Run, error) {
-	return s.runs.Queue(ctx, id, queuedWith(snapshot, &totals, stages), workspaceCommit, func(current model.Run) (model.Run, error) {
-		return s.finishedBy(current, model.Errored(model.SummaryUnreadableParts))
+	return s.QueueArrived(ctx, id, snapshot, Arrival{Totals: totals, Stages: stages})
+}
+
+// Arrival is what the intake learned about a run it queues.
+type Arrival struct {
+	Totals model.TreeTotals
+	Stages model.Stages
+	// Parts are the split run's part runs when the intake cut their trees (B141), nil for the
+	// ones the declaration makes of the run's own tree.
+	Parts []model.Run
+}
+
+// ShardCounts are the shard counts of the split run's parts with a target (B135); trees names
+// the tree of each part that runs on one of its own (B141).
+func (s *RunService) ShardCounts(ctx context.Context, parent model.Run, trees map[string]string) (map[string]int, error) {
+	return s.runs.ShardCounts(ctx, parent, trees)
+}
+
+// QueueArrived is Queue with everything the intake learned.
+func (s *RunService) QueueArrived(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, arrived Arrival) (*model.Run, error) {
+	partsOfRun := func(run model.Run) ([]model.Run, error) {
+		if arrived.Parts != nil {
+			return arrived.Parts, nil
+		}
+		commit, err := workspaceCommit(run)
+		if err != nil {
+			return nil, err
+		}
+		return run.PartRuns(commit), nil
+	}
+	return s.runs.Queue(ctx, id, repository.QueueSteps{
+		Move: queuedWith(snapshot, &arrived.Totals, arrived.Stages), PartsOf: partsOfRun, Then: s.unitsQueued,
+		Unreadable: func(current model.Run) (model.Run, error) {
+			return s.finishedBy(current, model.Errored(model.SummaryUnreadableParts))
+		},
 	})
+}
+
+// unitsQueued has the planning check a queued units run's plan in its queue's transaction (B120).
+func (s *RunService) unitsQueued(ctx context.Context, run model.Run) error {
+	if s.unitsRefused || !run.IsUnits() {
+		return nil
+	}
+	err := s.units.RunQueued(ctx, run)
+	if err != nil && !finalError(err) && ctx.Err() == nil {
+		return &planningError{cause: err} // the intake tries it again, for so long (B143)
+	}
+	return err
 }
 
 // QueueRefused queues a waiting run with its snapshot, the totals of its tree (nil for a count
@@ -612,8 +685,16 @@ func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Sna
 // refusal's outcome: a tree over B71's bounds or with a submodule is errored before it is offered
 // (B92). A run that no longer waits is model.ErrConflict.
 func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, counted TreeCount, stages model.Stages) (*model.Run, error) {
-	return s.runs.MoveThrough(ctx, id, "refuseRun", queuedWith(snapshot, counted.Totals, stages), func(current model.Run) (model.Run, error) {
+	return s.runs.MoveRefused(ctx, id, queuedWith(snapshot, counted.Totals, stages), func(current model.Run) (model.Run, error) {
 		return s.finishedBy(current, failureOutcome(counted.Refusal))
+	})
+}
+
+// QueueUnplanned queues a waiting run whose planning kept failing at its queue and ends it errored
+// in the same transaction, without planning it again (B143).
+func (s *RunService) QueueUnplanned(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals, stages model.Stages) (*model.Run, error) {
+	return s.runs.MoveUnplanned(ctx, id, queuedWith(snapshot, &totals, stages), func(current model.Run) (model.Run, error) {
+		return s.finishedBy(current, model.Errored(model.SummaryPlanningFailed))
 	})
 }
 
@@ -622,7 +703,7 @@ func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot mo
 // the run was taken for, the pushed snapshot's or its ref: a finished run names its commit, with
 // the stages of its push (B8). A run that no longer waits is model.ErrConflict.
 func (s *RunService) Refuse(ctx context.Context, id uuid.UUID, commit string, cause error, stages model.Stages) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "refuseRun", func(current model.Run) (model.Run, error) {
+	return s.runs.MoveRefused(ctx, id, func(current model.Run) (model.Run, error) {
 		if current.State != model.RunStateWaiting {
 			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run is refused at its intake: %w", id, current.State, model.ErrConflict)
 		}
@@ -782,6 +863,25 @@ func (s *RunService) GiveUpAssignmentOnAgent(ctx context.Context, id uuid.UUID, 
 	}, decided)
 }
 
+// TakeAssignmentAgain writes the given-up assignment taken.ID held again by taken's agent and
+// session with its payload, in the transaction ctx carries (B143).
+func (s *RunService) TakeAssignmentAgain(ctx context.Context, taken model.Assignment) (*model.Assignment, error) {
+	return s.runs.MoveAssignment(ctx, taken.ID, "takeAssignmentAgain", func(current model.Assignment) (model.Assignment, error) {
+		return current.TakenAgain(taken.Agent, taken.Session, taken.Payload)
+	}, nil)
+}
+
+// EndUnplanned ends a queued run errored whose planning kept failing (B143); one that is not queued
+// any more is model.ErrConflict.
+func (s *RunService) EndUnplanned(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "endUnplannedRun", func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateQueued {
+			return model.Run{}, fmt.Errorf("end run %s unplanned: it is %s: %w", id, current.State, model.ErrConflict)
+		}
+		return s.finishedBy(current, model.Errored(model.SummaryPlanningFailed))
+	})
+}
+
 // HeldUnitAssignments answers the builds' and units' assignments agents hold (B83, B85).
 func (s *RunService) HeldUnitAssignments(ctx context.Context) ([]model.Assignment, error) {
 	return s.runs.HeldUnitAssignments(ctx)
@@ -795,6 +895,16 @@ func (s *RunService) CreateAssignment(ctx context.Context, assignment model.Assi
 // AssignmentByID reads an assignment, or model.ErrNotFound.
 func (s *RunService) AssignmentByID(ctx context.Context, id uuid.UUID) (*model.Assignment, error) {
 	return s.runs.AssignmentByID(ctx, id)
+}
+
+// BuildAssignment reads a units run's build, model.ErrNotFound while it has none.
+func (s *RunService) BuildAssignment(ctx context.Context, run uuid.UUID) (*model.Assignment, error) {
+	return s.runs.BuildAssignment(ctx, run)
+}
+
+// UnitAssignmentsEndedSince answers every build's and unit's assignment that ended since a time (B89).
+func (s *RunService) UnitAssignmentsEndedSince(ctx context.Context, since time.Time) ([]model.Assignment, error) {
+	return s.runs.UnitAssignmentsEndedSince(ctx, since, endedPage)
 }
 
 // HeldUnitAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
@@ -903,6 +1013,31 @@ func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Out
 	})
 }
 
+// FinishRecovered is Finish of a run a stopped server left: a units run ends with its units and
+// its build, so none is left waiting for an agent no server may serve it to any more (B128).
+func (s *RunService) FinishRecovered(ctx context.Context, id uuid.UUID, outcome model.Outcome, stages model.Stages) (*model.Run, error) {
+	return s.runs.MoveEndingUnits(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
+		current.Stages = current.Stages.With(stages)
+		finished, err := s.finishedBy(current, outcome)
+		if err == nil && s.units != nil && current.IsUnits() {
+			finished.Assignment = current.Assignment // given up with its units, not by the move
+		}
+		return finished, err
+	}, func(ctx context.Context, finished model.Run) error {
+		return s.endUnits(ctx, finished, cmp.Or(outcome.Summary, model.SummaryServerRestarted))
+	})
+}
+
+// UnitJournal is what the record says of a units run's own log (B128).
+func (s *RunService) UnitJournal(ctx context.Context, run uuid.UUID) (*model.UnitJournal, error) {
+	return s.runs.UnitJournal(ctx, run)
+}
+
+// AttemptStanding is what the record says of a build's or unit's assignment of run (B128).
+func (s *RunService) AttemptStanding(ctx context.Context, run, assignment uuid.UUID) (*model.AttemptStanding, error) {
+	return s.runs.AttemptStanding(ctx, run, assignment)
+}
+
 // RecordMaintenance moves the waiting deadline of a run whose push a collection's window refused
 // past until, that window's end (B66, B117); a run that waits no more, or whose recorded end is
 // later, is left alone (B62).
@@ -948,6 +1083,21 @@ func (s *RunService) ExpireUnderMaintenance(ctx context.Context, id uuid.UUID, m
 		}
 		expired.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return expired, nil
+	})
+}
+
+// ExpireAwaitingCommit finishes errored a waiting run with ref whose commit did not come by its
+// deadline, the one armed for maintenanceUntil (B113), cause saying why. A window that moved the
+// deadline since answers ErrDeadlineMoved, a run that moved on model.ErrConflict.
+func (s *RunService) ExpireAwaitingCommit(ctx context.Context, id uuid.UUID, cause *model.CommitAwaitedError, maintenanceUntil *time.Time) (*model.Run, error) {
+	return s.runs.MoveAtDeadline(ctx, id, "expireRunAwaitingCommit", maintenanceUntil, func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateWaiting {
+			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run misses its deadline: %w", id, current.State, model.ErrConflict)
+		}
+		if err := deadlineStands(current, maintenanceUntil); err != nil {
+			return model.Run{}, err
+		}
+		return s.finishedBy(current, failureOutcome(cause))
 	})
 }
 

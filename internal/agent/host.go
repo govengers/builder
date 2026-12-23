@@ -17,8 +17,6 @@ import (
 
 	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/containers"
-	"github.com/govengers/builder/internal/agent/engine"
-	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/agent/socket"
@@ -28,8 +26,8 @@ import (
 
 // HostOptions are what the agent runs as who it is: its connection to the server and to the
 // container runtime (B80, B82) and its assignments (B83 to B86); every field is required but
-// Rhythm, StopBound, Relay, AgentDirectory and Login. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
-// DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*), Architecture
+// Rhythm, StopBound, Relay, AgentDirectory and DockerVolumeDirectory. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, Runtime makes
+// the client of the sandboxes' runtime (B149) for the instance's sandboxes; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*), Architecture
 // what it names (HostArchitecture, B130). Executions
 // builds what executes the assignments once the agent knows who it is and has its runtime's
 // client (W8f's executor, ExecutionsOf), with the agent's shutdown context, which ends once its
@@ -37,32 +35,40 @@ import (
 // releases (FileStore). Relay, nil until W8f-2b, builds the log relay (B89) once the agent's
 // socket exists, the one it sends through.
 type HostOptions struct {
-	ServerURL    string
-	Key          string
-	DockerSocket string
+	ServerURL string
+	Key       string
+	Runtime   func(instance string) (containers.Runtime, error)
+	// RuntimeName is the one the hello names (B150), model.RuntimeDocker or "" for Docker: the
+	// policy of the agent's runs tells its greens from the other runtime's by it.
+	RuntimeName  string
 	Runs         int
 	Limits       protocol.Limits
 	Architecture protocol.Architecture
 	Version      string
-	Emitter      wideevent.Emitter
-	Registerer   prometheus.Registerer
-	Namespace    string
+	// Projects are the only projects the agent takes work of (PROJECTS, B158), none for every one.
+	Projects   model.AgentProjects
+	Emitter    wideevent.Emitter
+	Registerer prometheus.Registerer
+	Namespace  string
 	// Rhythm is the socket's timing, zero for B82's and B85's.
 	Rhythm socket.Rhythm
 	// StopBound bounds the agent's stop, zero for B86's 25 s; PoolRhythm how often the pool reads
 	// its targets' digests again, zero for PoolRhythm (B83).
 	StopBound  time.Duration
 	PoolRhythm time.Duration
+	// Drain, nil for an agent that is never drained, takes the agent out of service once it is
+	// closed: no new run, what it holds finished, then its stop (under a drainSayer it stays
+	// instead, until its stop).
+	Drain      <-chan struct{}
 	Executions func(shutdown context.Context, identity Identity, sandboxes containers.Runtime) (Executions, error)
 	Store      runs.Store
 	Relay      func(sender *socket.Socket) Relay
 	// WorkspaceBounds takes the bounds of a workspace each welcome names (B82), the checkout's.
 	WorkspaceBounds *checkout.Bounds
 	// AgentDirectory is the agent's directory, on the data directory's volume, whose free space
-	// bounds the pulls (B145); empty, the agent pulls nothing. Login is the registry account it
-	// pulls with.
+	// bounds the pulls (B145); empty, or with a runtime that pulls nothing for the agent, it pulls
+	// nothing.
 	AgentDirectory string
-	Login          engine.Login
 	// DockerVolumeDirectory is a directory on the volume of Docker's images, whose free space
 	// bounds the pulls beside the data directory's; empty, that volume is not watched.
 	DockerVolumeDirectory string
@@ -103,6 +109,8 @@ type Host struct {
 	socket  atomic.Pointer[socket.Socket]
 	runtime atomic.Pointer[runtimeSide]
 	machine atomic.Pointer[runs.Machine]
+	// drained is a drain that reached its end (B153).
+	drained atomic.Bool
 	// cleaned is the start's removal of what an earlier process left, done (B86).
 	cleaned atomic.Bool
 	// sending, nil but in tests, is called before each frame is written: a slow sender.
@@ -113,10 +121,10 @@ type Host struct {
 
 // NewHost checks the options.
 func NewHost(options *HostOptions) (*Host, error) {
-	if options == nil || options.ServerURL == "" || options.Key == "" || options.DockerSocket == "" || options.Runs < 0 ||
+	if options == nil || options.ServerURL == "" || options.Key == "" || options.Runtime == nil || options.Runs < 0 ||
 		options.Limits.CPUs <= 0 || options.Limits.Memory <= 0 || options.Limits.Processes <= 0 || options.Version == "" ||
 		options.Emitter == nil || options.Registerer == nil || options.Executions == nil || options.Store == nil || options.WorkspaceBounds == nil {
-		return nil, errors.New("agent: the ServerURL, the Key, the DockerSocket, Runs, positive Limits, the Version, the Emitter, the Registerer, " +
+		return nil, errors.New("agent: the ServerURL, the Key, the Runtime, Runs, positive Limits, the Version, the Emitter, the Registerer, " +
 			"Executions, the Store and the WorkspaceBounds are required")
 	}
 	if err := protocol.CheckArchitecture(options.Architecture); err != nil {
@@ -174,7 +182,8 @@ func (h *Host) Checks() map[string]health.Check {
 // agent follows and cleans up its containers (W8f), begin only behind socket.Greeted. At ctx's end
 // the agent stops as B86 says while its socket still delivers: no free slot, its runs finished
 // errored "the agent stopped", their sandboxes removed and released, and those frames written;
-// then the socket closes. Start returns once every task it started ended.
+// then the socket closes. A closed Drain ends it too, ending no run (under a drainSayer only at
+// ctx's end after it): Start then answers errDrained. Start returns once every task it started ended.
 func (h *Host) Start(ctx context.Context, identity Identity) error {
 	shutdown, shut := context.WithCancel(context.Background()) // ends once the stop is done, or at any failed start
 	defer shut()
@@ -187,8 +196,9 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	var connection *socket.Socket
 	relay := &relayed{} // its relay is built once the socket exists, before anything calls it
 	pool := newPool(side.runtime.Digest, h.options.Emitter, cmp.Or(h.options.PoolRhythm, PoolRhythm))
+	pool.projects = h.options.Projects
 	machine, err := runs.New(runs.Options{
-		Runs: h.options.Runs, Executor: observing{Executor: executions, pool: pool}, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
+		Runs: h.options.Runs, Executor: observing{Executor: restricted{Executor: executions, projects: h.options.Projects}, pool: pool}, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
 		LogBytes: executions.LogBytes, Follow: relay.follow,
 		Settled: func(pair runs.Pair, why runs.Ending) { relay.settled(pair, why); executions.Settled(pair) },
 		Send: func(generation int64, frame any) error {
@@ -212,7 +222,10 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		ServerURL: h.options.ServerURL, Key: h.options.Key,
 		Hello: func() protocol.Hello {
 			hello := machine.Hello(identity.Session, h.options.Version, h.options.Limits)
-			hello.Architecture = h.options.Architecture
+			hello.Architecture, hello.Projects = h.options.Architecture, h.options.Projects
+			if model.AgentRuntime(h.options.RuntimeName) != model.RuntimeDocker { // absent for Docker (B150)
+				hello.Runtime = protocol.RuntimeName(h.options.RuntimeName)
+			}
 			return hello
 		},
 		Welcomed: relay.welcomedOf(machine, pool, h.options.WorkspaceBounds), Frame: relay.frameOf(machine, pool),
@@ -237,22 +250,25 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	// go out on it; the stop's task ends them all once it is done.
 	// The group's end, the stop done or a task failed, ends the shutdown context at once: removals
 	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
-	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)},
-		h.greeted(side, machine, pool))
+	err = runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)}, h.greeted(side, machine, pool))
+	if err == nil && h.Drained() {
+		return errDrained
+	}
+	return err
 }
 
 // greeted are the tasks that begin once the hello went out; with an AgentDirectory, one of them
 // pulls what the pool finds lacking (B145).
 func (h *Host) greeted(side runtimeSide, machine *runs.Machine, pool *pool) []task {
 	tasks := []task{
-		func(running context.Context) error { return h.prepare(running, side.executions, machine, side.opened) },
+		func(running context.Context) error { return h.prepare(running, side, machine) },
 		side.executions.Background,
 		side.watch,
 		pool.run,
 	}
-	if directory := h.options.AgentDirectory; directory != "" {
+	if directory := h.options.AgentDirectory; directory != "" && side.images != nil {
 		pulling := newImages(side.images, h.freeForImages, h.options.Emitter, pool.signal)
-		pool.looked = pulling.look
+		pool.looked, pool.pulls = pulling.look, pulling.states
 		tasks = append(tasks, func(running context.Context) error {
 			if h.options.DockerVolumeDirectory == "" {
 				sayUnwatched(running, side.images, filepath.Dir(directory), h.options.Emitter) // <data>/agent
@@ -273,23 +289,18 @@ func (h *Host) freeForImages() (int64, error) {
 	return min(free, docker), err
 }
 
-// The engine also names the cgroup driver the start check asks for (B88).
-var _ execute.CgroupHost = (*engine.Engine)(nil)
-
 // runtimeSide is the agent's runtime, the executions on it, and the first opening of its watch.
 type runtimeSide struct {
 	runtime    containers.Runtime
 	images     imageRuntime
+	sayer      drainSayer
 	executions Executions
 	opened     chan struct{}
 }
 
 // executions builds the runtime's client and the executions on it.
 func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeSide, error) {
-	client, err := engine.New(&engine.Options{
-		Socket: h.options.DockerSocket, Instance: identity.Instance.String(), Registerer: h.options.Registerer, Namespace: h.options.Namespace,
-		Login: h.options.Login,
-	})
+	client, err := h.options.Runtime(identity.Instance.String())
 	if err != nil {
 		return runtimeSide{}, err
 	}
@@ -298,7 +309,9 @@ func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeS
 		_ = client.Close()
 		return runtimeSide{}, err
 	}
-	return runtimeSide{runtime: client, images: client, executions: executions, opened: make(chan struct{})}, nil
+	images, _ := client.(imageRuntime) // Docker's client alone: a cluster's kubelet pulls (B145)
+	sayer, _ := client.(drainSayer)
+	return runtimeSide{runtime: client, images: images, sayer: sayer, executions: executions, opened: make(chan struct{})}, nil
 }
 
 // watch is the task of the runtime's events: those of the agent's containers go to the
@@ -327,13 +340,34 @@ func (s runtimeSide) route(once *sync.Once, event containers.Event) {
 	}
 }
 
-// stop is the task of the agent's stop at ctx's end (B86); it ends the other tasks once done.
+// Drained says whether the agent ended its work by a drain that was completed, not cut short.
+func (h *Host) Drained() bool { return h.drained.Load() }
+
+// stop is the task of the agent's stop at ctx's end (B86), or once a drained agent holds nothing;
+// it ends the other tasks once done. Under a runtime that would start it again (drainSayer) a
+// drained agent says so and stays until ctx ends.
 func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) task {
 	return func(running context.Context) error {
+		sayer := h.runtime.Load().sayer // stored before the tasks start
+		if sayer != nil {
+			h.say(ctx, running, sayer, false, h.options.Drain) // a container started again begins undrained
+		}
 		select {
 		case <-ctx.Done():
 		case <-running.Done():
 			return nil // another task ended the agent
+		case <-h.options.Drain:
+			h.drain(ctx, running, machine)
+			if sayer != nil && h.drained.Load() {
+				h.say(ctx, running, sayer, true, nil)
+				select {
+				case <-ctx.Done():
+				case <-running.Done():
+				}
+			}
+			if running.Err() != nil {
+				return nil
+			}
 		}
 		// One deadline for both, and Flush is best effort: the sender writes the stop's frames while
 		// Stop waits, and whatever is not written by the deadline (a late removal's released, a
@@ -447,19 +481,35 @@ const stopBound = 25 * time.Second
 // errStopDone ends the agent's tasks once its stop is done.
 var errStopDone = errors.New("the agent stopped")
 
+// accessChecked is a runtime that can say before its first use whether the agent may use it, as
+// pods can: without the right to them, the removal of the leftovers would only retry for ever.
+type accessChecked interface {
+	CheckAccess(ctx context.Context) error
+}
+
+// errDrained is Start's end after a drain: the one end of its work that no stop asked for.
+var errDrained = errors.New("agent: drained")
+
 // prepare readies the agent for its first assignment once its hello went out, while it reports no
-// free slot and is not ready: what an earlier process left removed (B86), the runtime's cgroups
-// proven (B88: a failure refuses the agent's start), and its event stream open, so no sandbox is
+// free slot and is not ready: the runtime's rights checked where it can say, what an earlier
+// process left removed (B86), a sandbox of it proven (B88, B156: a failure of either check refuses
+// the agent's start), and its event stream open, so no sandbox is
 // created before the stream that tells its end (B91). Then its slots count. It ends with ctx.
-func (h *Host) prepare(ctx context.Context, executions Executions, machine *runs.Machine, opened <-chan struct{}) error {
+func (h *Host) prepare(ctx context.Context, side runtimeSide, machine *runs.Machine) error {
+	executions := side.executions
+	if checked, ok := side.runtime.(accessChecked); ok {
+		if err := checked.CheckAccess(ctx); err != nil {
+			return fmt.Errorf("agent: the start check of the runtime's access: %w", err)
+		}
+	}
 	if err := h.removeLeftovers(ctx, executions, machine); err != nil {
 		return err
 	}
-	if err := executions.ProveCgroups(ctx); err != nil {
-		return fmt.Errorf("agent: the start check of the runtime's cgroups: %w", err)
+	if err := executions.Prove(ctx); err != nil {
+		return fmt.Errorf("agent: the start check of the runtime's sandbox: %w", err)
 	}
 	select {
-	case <-opened:
+	case <-side.opened:
 	case <-ctx.Done():
 		return ctx.Err()
 	}

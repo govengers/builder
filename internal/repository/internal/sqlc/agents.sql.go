@@ -42,7 +42,7 @@ FOR SHARE
 ON CONFLICT (key_id) DO UPDATE SET
     session = EXCLUDED.session, version = EXCLUDED.version, cpus = EXCLUDED.cpus, memory_bytes = EXCLUDED.memory_bytes,
     processes = EXCLUDED.processes, capacity = EXCLUDED.capacity, generation = agents.generation + 1,
-    connected_at = EXCLUDED.connected_at, disconnected_at = NULL
+    connected_at = EXCLUDED.connected_at, disconnected_at = NULL, pulling = '{}'
 RETURNING generation, forgotten_session, forgotten_at
 `
 
@@ -82,7 +82,7 @@ func (q *Queries) ConnectAgent(ctx context.Context, arg ConnectAgentParams) (Con
 }
 
 const disconnectAgent = `-- name: DisconnectAgent :execrows
-UPDATE agents SET disconnected_at = now()
+UPDATE agents SET disconnected_at = now(), pulling = '{}'
 WHERE key_id = $1 AND generation = $2 AND disconnected_at IS NULL
 `
 
@@ -94,6 +94,24 @@ type DisconnectAgentParams struct {
 // The end of the connection of a generation; a newer one's row stays as it is.
 func (q *Queries) DisconnectAgent(ctx context.Context, arg DisconnectAgentParams) (int64, error) {
 	result, err := q.db.Exec(ctx, disconnectAgent, arg.KeyID, arg.Generation)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const drainAgent = `-- name: DrainAgent :execrows
+UPDATE agents SET capacity = 0 WHERE key_id = $1 AND generation = $2 AND capacity > 0
+`
+
+type DrainAgentParams struct {
+	KeyID      uuid.UUID
+	Generation int64
+}
+
+// A connected agent that drains has no slots any more; its next hello names them anew.
+func (q *Queries) DrainAgent(ctx context.Context, arg DrainAgentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, drainAgent, arg.KeyID, arg.Generation)
 	if err != nil {
 		return 0, err
 	}
@@ -118,7 +136,7 @@ func (q *Queries) ForgetAgent(ctx context.Context, keyID uuid.UUID) (int64, erro
 
 const getAgent = `-- name: GetAgent :one
 SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
-    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at
+    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at, a.pulling
 FROM agents a JOIN api_keys k ON k.id = a.key_id
 WHERE a.key_id = $1
 `
@@ -137,6 +155,7 @@ type GetAgentRow struct {
 	DisconnectedAt   *time.Time
 	ForgottenSession *uuid.UUID
 	ForgottenAt      *time.Time
+	Pulling          []string
 }
 
 func (q *Queries) GetAgent(ctx context.Context, keyID uuid.UUID) (GetAgentRow, error) {
@@ -156,6 +175,7 @@ func (q *Queries) GetAgent(ctx context.Context, keyID uuid.UUID) (GetAgentRow, e
 		&i.DisconnectedAt,
 		&i.ForgottenSession,
 		&i.ForgottenAt,
+		&i.Pulling,
 	)
 	return i, err
 }
@@ -198,7 +218,7 @@ func (q *Queries) ListAbsentAgents(ctx context.Context, arg ListAbsentAgentsPara
 
 const listAgents = `-- name: ListAgents :many
 SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
-    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at
+    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at, a.pulling
 FROM agents a JOIN api_keys k ON k.id = a.key_id
 ORDER BY a.connected_at DESC, a.key_id DESC LIMIT 1000
 `
@@ -217,6 +237,7 @@ type ListAgentsRow struct {
 	DisconnectedAt   *time.Time
 	ForgottenSession *uuid.UUID
 	ForgottenAt      *time.Time
+	Pulling          []string
 }
 
 func (q *Queries) ListAgents(ctx context.Context) ([]ListAgentsRow, error) {
@@ -242,6 +263,7 @@ func (q *Queries) ListAgents(ctx context.Context) ([]ListAgentsRow, error) {
 			&i.DisconnectedAt,
 			&i.ForgottenSession,
 			&i.ForgottenAt,
+			&i.Pulling,
 		); err != nil {
 			return nil, err
 		}
@@ -292,4 +314,25 @@ func (q *Queries) ListStaleAgents(ctx context.Context, arg ListStaleAgentsParams
 		return nil, err
 	}
 	return items, nil
+}
+
+const setAgentPulling = `-- name: SetAgentPulling :execrows
+UPDATE agents SET pulling = $1
+WHERE key_id = $2 AND generation = $3 AND disconnected_at IS NULL AND pulling <> $1
+`
+
+type SetAgentPullingParams struct {
+	Pulling    []string
+	KeyID      uuid.UUID
+	Generation int64
+}
+
+// What the connection of generation says it pulls (B145); an older connection's word, and one that
+// changes nothing, writes nothing.
+func (q *Queries) SetAgentPulling(ctx context.Context, arg SetAgentPullingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setAgentPulling, arg.Pulling, arg.KeyID, arg.Generation)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

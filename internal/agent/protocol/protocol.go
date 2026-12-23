@@ -24,10 +24,12 @@ import (
 	"github.com/govengers/builder/internal/units"
 )
 
-// Subprotocol is the WebSocket subprotocol of version 3 (B130, B136): version 3 is version 2 with
-// `shard` in `assign`, which an agent of version 2 would drop and run a shard without knowing it.
-// Another version is refused with CloseVersion; nothing is negotiated.
-const Subprotocol = "builder-agent.3"
+// Subprotocol is the WebSocket subprotocol of version 4 (B130, B136, B140, B145, B153): version
+// 3 added `shard` to `assign`, which an agent of version 2 would drop and run a shard without
+// knowing it; version 4 adds `outputs` and `inputs`, which an agent of version 3 would drop and
+// end a part green whose files nothing kept, `pulls` in `pool` (B145) and the drain's `draining`
+// and `drained` (B153). Another version is refused with CloseVersion; nothing is negotiated.
+const Subprotocol = "builder-agent.4"
 
 // Route is the path of the agents' socket on the server (B82), which the agent dials.
 const Route = "/api/v1/agents/socket"
@@ -57,8 +59,10 @@ const (
 	TypeFinished = "finished"
 	TypeReleased = "released"
 	TypeSettled  = "settled"
-	TypeResend   = "resend"
-	TypeLogEnd   = "logEnd"
+	// TypeDrained is the leader's answer to a draining agent: no assignment comes any more (B153).
+	TypeDrained = "drained"
+	TypeResend  = "resend"
+	TypeLogEnd  = "logEnd"
 	// TypeUnitResults carries a unit run's assignment's results (B123), just before its finished.
 	TypeUnitResults = "unitResults"
 	// TypePoolTargets, TypePool and TypeStale are the pool's (B83, B91): the leader's targets, the
@@ -130,6 +134,8 @@ type Limits struct {
 type Capacity struct {
 	Runs int `json:"runs"`
 	Free int `json:"free"`
+	// Draining says that the agent drains (B153): it asks for `drained`.
+	Draining bool `json:"draining,omitempty"`
 }
 
 // AssignmentFence names one assignment of a run: the run and its fence (B83).
@@ -203,6 +209,8 @@ type Hello struct {
 	Occupied  []uuid.UUID       `json:"occupied"`
 	Holding   []json.RawMessage `json:"holding"`
 	Abandoned []AssignmentFence `json:"abandoned"`
+	// Projects are the only projects the agent takes work of (B158); absent for every project.
+	Projects model.AgentProjects `json:"projects,omitempty"`
 }
 
 // Held is an entry of a hello's holding list (B86): a run with its fence and, when the agent kept
@@ -240,6 +248,8 @@ func (h *Hello) validate() error {
 		return errors.New("version: 1 to 100 bytes of UTF-8 without control characters")
 	case h.Runtime != "" && !slices.Contains(model.AgentRuntimes, string(h.Runtime)):
 		return fmt.Errorf("runtime %q: one of %q", h.Runtime, model.AgentRuntimes)
+	case h.Projects.Check() != nil:
+		return fmt.Errorf("projects: %w", h.Projects.Check())
 	case h.Limits.CPUs <= 0 || h.Limits.Memory <= 0 || h.Limits.Processes <= 0 || h.Limits.Tmpfs < 0:
 		return errors.New("limits: cpus, memory and processes above 0, tmpfs not below 0")
 	case h.Capacity.Runs < 0:
@@ -293,6 +303,7 @@ type Welcome struct {
 // (0 until W9b: the agent reports the image's digest only), its fixtures and its base, none yet.
 type PoolTarget struct {
 	Project        uuid.UUID         `json:"project"`
+	ProjectName    string            `json:"projectName"`
 	Image          string            `json:"image"`
 	ReadySandboxes int               `json:"readySandboxes"`
 	Fixtures       []json.RawMessage `json:"fixtures"`
@@ -337,6 +348,8 @@ type Pool struct {
 	Type       string        `json:"type"`
 	Generation int64         `json:"generation"`
 	Projects   []PoolProject `json:"projects"`
+	// Pulls are the targets' images the runtime lacks and where their pulls stand.
+	Pulls []PoolPull `json:"pulls,omitempty"`
 }
 
 // PoolProject is a project of a pool report.
@@ -350,6 +363,9 @@ type PoolProject struct {
 func (p *Pool) validate() error {
 	if p.Type != TypePool || p.Generation < 0 {
 		return errors.New("pool: a generation")
+	}
+	if err := checkPulls(p.Pulls); err != nil {
+		return err
 	}
 	for _, project := range p.Projects {
 		if project.Project == uuid.Nil || project.Ready < 0 || project.Preparing < 0 {
@@ -426,6 +442,8 @@ type CapacityReport struct {
 	Free     int         `json:"free"`
 	SeenSeq  int64       `json:"seenSeq"`
 	Occupied []uuid.UUID `json:"occupied"`
+	// Draining says that the agent drains (B153): it asks for `drained`.
+	Draining bool `json:"draining,omitempty"`
 }
 
 func (c *CapacityReport) validate() error {
@@ -448,24 +466,28 @@ func (c *CapacityReport) validate() error {
 // default, so an assignment is never run as a kind it was not sent as. Run is the assignment's run,
 // the job's BUILDER_RUN_ID: required for a build and a unit, the assignment itself for a command.
 type Assign struct {
-	Type       string            `json:"type"`
-	Assignment uuid.UUID         `json:"assignment"`
-	Fence      int64             `json:"fence"`
-	Seq        int64             `json:"seq"`
-	Kind       string            `json:"kind"`
-	Run        uuid.UUID         `json:"run"`
-	Project    uuid.UUID         `json:"project"`
-	Commit     string            `json:"commit"`
-	Tree       string            `json:"tree"`
-	Image      string            `json:"image"`
-	Command    []string          `json:"command"`
-	Shard      *model.Shard      `json:"shard,omitempty"` // a shard of a split run's part (B135)
-	Build      *BuildAssignment  `json:"build,omitempty"`
-	Unit       *UnitAssignment   `json:"unit,omitempty"`
-	Timeout    int64             `json:"timeout"` // seconds
-	Manifest   []ManifestImage   `json:"manifest"`
-	Fixtures   []json.RawMessage `json:"fixtures"`
-	LogBytes   int64             `json:"logBytes"`
+	Type       string    `json:"type"`
+	Assignment uuid.UUID `json:"assignment"`
+	Fence      int64     `json:"fence"`
+	Seq        int64     `json:"seq"`
+	Kind       string    `json:"kind"`
+	Run        uuid.UUID `json:"run"`
+	Project    uuid.UUID `json:"project"`
+	// ProjectName is the project's name, which a restricted agent checks (B158).
+	ProjectName string            `json:"projectName"`
+	Commit      string            `json:"commit"`
+	Tree        string            `json:"tree"`
+	Image       string            `json:"image"`
+	Command     []string          `json:"command"`
+	Shard       *model.Shard      `json:"shard,omitempty"`   // a shard of a split run's part (B135)
+	Outputs     []string          `json:"outputs,omitempty"` // the files a part declares (B140)
+	Inputs      []model.PartInput `json:"inputs,omitempty"`  // the closing part's files (B140)
+	Build       *BuildAssignment  `json:"build,omitempty"`
+	Unit        *UnitAssignment   `json:"unit,omitempty"`
+	Timeout     int64             `json:"timeout"` // seconds
+	Manifest    []ManifestImage   `json:"manifest"`
+	Fixtures    []json.RawMessage `json:"fixtures"`
+	LogBytes    int64             `json:"logBytes"`
 }
 
 // The kinds of an assignment (B123, B130).
@@ -509,6 +531,9 @@ func (a *Assign) validate() error {
 	if a.Kind != KindCommand && a.Run == uuid.Nil {
 		return errors.New("assign: a build or a unit names its run")
 	}
+	if a.Kind != KindCommand && (len(a.Outputs) != 0 || len(a.Inputs) != 0) {
+		return errors.New("assign: only a command has a part's files")
+	}
 	switch a.Kind {
 	case KindCommand:
 		if a.Run != uuid.Nil && a.Run != a.Assignment {
@@ -517,7 +542,7 @@ func (a *Assign) validate() error {
 		if a.Build != nil || a.Unit != nil {
 			return errors.New("assign: a command carries neither a build nor a unit")
 		}
-		return nil
+		return partFiles(a.Outputs, a.Inputs)
 	case KindBuild:
 		if a.Build == nil || a.Unit != nil || len(a.Command) != 0 {
 			return errors.New("assign: a build carries its build, no unit and no command")
@@ -530,6 +555,22 @@ func (a *Assign) validate() error {
 		return a.Unit.validate()
 	}
 	return fmt.Errorf("assign: kind %q, not %s, %s or %s", a.Kind, KindCommand, KindBuild, KindUnit)
+}
+
+// partFiles refuses outputs that are no clean patterns and inputs without a clean name and a
+// SHA-256, so the agent never writes or reads outside its directories.
+func partFiles(outputs []string, inputs []model.PartInput) error {
+	for _, pattern := range outputs {
+		if !model.ValidOutputPattern(pattern) {
+			return fmt.Errorf("assign: the output %q is not a clean relative pattern", pattern)
+		}
+	}
+	for _, input := range inputs {
+		if !model.IsBlobName(input.Name) || !sha256Hex.MatchString(input.SHA256) {
+			return fmt.Errorf("assign: the input %q is a clean relative path and a SHA-256 in lowercase hex", input.Name)
+		}
+	}
+	return nil
 }
 
 func (b *BuildAssignment) validate() error {
@@ -831,4 +872,17 @@ func EncodeLog(log LogBytes) []byte {
 	binary.BigEndian.PutUint64(frame[16:24], uint64(log.Fence))  //nolint:gosec // G115: a fence is positive
 	binary.BigEndian.PutUint64(frame[24:32], uint64(log.Offset)) //nolint:gosec // G115: an offset is not negative
 	return append(frame, log.Data...)
+}
+
+// Drained says to a draining agent that no assignment comes any more on this connection: none is
+// being written, and those sent came before it (B153).
+type Drained struct {
+	Type string `json:"type"`
+}
+
+func (d *Drained) validate() error {
+	if d.Type != TypeDrained {
+		return fmt.Errorf("type %q, not %q", d.Type, TypeDrained)
+	}
+	return nil
 }

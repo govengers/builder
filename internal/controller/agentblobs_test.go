@@ -93,6 +93,23 @@ func TestAnAssignmentsFilesGoThroughTheServer(t *testing.T) {
 	require.NoFileExists(t, destination)
 }
 
+// A run holds a bounded number of files, however they are named: one more is refused, one of a
+// name it has already replaces it (B140, B144).
+func TestARunHoldsABoundedNumberOfFiles(t *testing.T) {
+	t.Parallel()
+	held := assignedToAnAgent(t)
+	files, assignment := agentFiles(t, held.application, held.key), held.assign.Assignment
+	path, hash := writtenFile(t, "content")
+	_, err := held.application.Pool.Exec(t.Context(), `INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient)
+		SELECT $1, 'more/' || number, $2, 7, false, false FROM generate_series(1, $3) AS number`, assignment, hash, model.MaximumRunFiles)
+	require.NoError(t, err)
+
+	_, err = files.Put(t.Context(), assignment, "one-more", path, false)
+	require.ErrorIs(t, err, hostshare.ErrFileTooLarge)
+	_, err = files.Put(t.Context(), assignment, "more/1", path, false)
+	require.NoError(t, err)
+}
+
 // blobRequest is a request on the files' route; the zero value of a field is the right one.
 type blobRequest struct {
 	method, hash, assignment, user, key, name, body string
@@ -163,7 +180,13 @@ func TestTheFilesAreServedToTheHolderOfTheAssignmentAlone(t *testing.T) {
 	}
 
 	require.Equal(t, http.StatusCreated, requestBlob(t, application, put))
-	require.Equal(t, http.StatusOK, requestBlob(t, application, with(func(r *blobRequest) { r.body = "not read" })), "the server has the hash")
+	require.Equal(t, http.StatusOK, requestBlob(t, application, with(func(r *blobRequest) { r.body = "ignored" })), "the server has the hash")
+	stored := filepath.Join(application.Execution.DataDirectory, blobs.DirectoryName, held.assign.Project.String(), hash)
+	require.NoError(t, os.Truncate(stored, 0))
+	require.Equal(t, http.StatusCreated, requestBlob(t, application, put), "a damaged blob is put again")
+	restored, err := os.ReadFile(stored) //nolint:gosec // G304: the test's file
+	require.NoError(t, err)
+	require.Equal(t, "content", string(restored))
 	require.Equal(t, http.StatusOK, requestBlob(t, application, with(func(r *blobRequest) { r.method = http.MethodHead })))
 	require.Equal(t, http.StatusNotFound, requestBlob(t, application, with(func(r *blobRequest) { r.method, r.key = http.MethodGet, other })))
 
@@ -222,26 +245,9 @@ func TestTheFilesBoundsAreRefused(t *testing.T) {
 func TestTheLeadershipsEndInterruptsAStalledBlobUpload(t *testing.T) {
 	t.Parallel()
 	held, lose := leadingWithAnAgent(t)
-	_, hash := writtenFile(t, "content")
-	body, unsent := io.Pipe()
-	t.Cleanup(func() { _ = unsent.Close() })
-	url := held.application.Server.URL + "/api/v1/agents/blobs/" + hash + "?assignment=" + held.assign.Assignment.String() + "&name=out"
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPut, url, body)
-	require.NoError(t, err)
-	request.ContentLength = 7
-	request.SetBasicAuth("agent", held.key)
-	status := make(chan int, 1)
-	go func() {
-		response, err := held.application.Server.Client().Do(request)
-		if err != nil {
-			status <- 0
-			return
-		}
-		_ = response.Body.Close()
-		status <- response.StatusCode
-	}()
-	_, err = unsent.Write([]byte("cont"))
-	require.NoError(t, err)
+	// taken before the leadership ends: the gate's refusal would reach a sender without
+	// `Expect: 100-continue`, as this one is, only after the body it stalls on
+	status, _ := takenUpload(t, held, "out")
 
 	lose()
 
@@ -322,6 +328,14 @@ func TestARunsFilesFollowItThroughTheRecord(t *testing.T) {
 // sends the rest and answers the status.
 func halfUpload(t *testing.T, held heldRun, name string) (finish func() int) {
 	t.Helper()
+	_, finish = takenUpload(t, held, name)
+	return finish
+}
+
+// takenUpload is an upload the server is taking which stalls after four of its seven bytes:
+// status is what it is answered, finish sends the rest and answers that.
+func takenUpload(t *testing.T, held heldRun, name string) (answered <-chan int, finish func() int) {
+	t.Helper()
 	_, hash := writtenFile(t, "content")
 	body, unsent := io.Pipe()
 	t.Cleanup(func() { _ = unsent.Close() })
@@ -348,7 +362,7 @@ func halfUpload(t *testing.T, held heldRun, name string) (finish func() int) {
 		entries, err := os.ReadDir(filepath.Join(held.application.Execution.DataDirectory, blobs.DirectoryName, held.assign.Project.String()))
 		return err == nil && len(entries) > before
 	}, 20*time.Second, 10*time.Millisecond)
-	return func() int {
+	return status, func() int {
 		_, err := unsent.Write([]byte("ent"))
 		require.NoError(t, err)
 		return <-status

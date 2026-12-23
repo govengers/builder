@@ -1,6 +1,7 @@
 package model_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -72,12 +73,51 @@ func TestAnAssignmentIsGivenUpOnceByItsAgentAndFence(t *testing.T) {
 }
 
 // An assignment's bound (B85, B123): a unit's is its timeout plus its sandbox's 30 s of grace, so
-// the binary's own timeout reports first; a build's, and an M3 command's, the recipe's timeout.
+// the binary's own timeout reports first; a build's, the recipe's timeout plus the upload of its
+// binaries (B143); an M3 command's, the recipe's timeout.
 func TestAnAssignmentsBoundIsItsKinds(t *testing.T) {
 	t.Parallel()
 	run := model.Run{Recipe: model.Recipe{Timeout: time.Hour, Units: &model.Units{Timeout: 10 * time.Minute}}}
 
 	require.Equal(t, 10*time.Minute+30*time.Second, run.AssignmentBound(model.AssignmentKindUnit))
-	require.Equal(t, time.Hour, run.AssignmentBound(model.AssignmentKindBuild))
+	require.Equal(t, time.Hour+model.BuildUploadBound, run.AssignmentBound(model.AssignmentKindBuild))
 	require.Equal(t, time.Hour, run.AssignmentBound(model.AssignmentKindCommand))
+}
+
+// Only a given-up unit's assignment is taken again, under the next fence and with nothing left of
+// the agent before (B143).
+func TestAGivenUpUnitAssignmentIsTakenAgain(t *testing.T) {
+	ended := time.Now()
+	given := model.Assignment{
+		ID: uuid.New(), Run: uuid.New(), Kind: model.AssignmentKindUnit, Unit: "example.com/shop", Attempt: 1, Agent: uuid.New(), Session: uuid.New(),
+		Fence: 2, State: model.AssignmentStateGivenUp, EndedAt: &ended, Delivered: &ended, Outcome: model.Errored(model.SummaryLostAgent),
+		SandboxID: "sandbox", Payload: json.RawMessage(`{"a":1}`),
+	}
+	agent, session, payload := uuid.New(), uuid.New(), json.RawMessage(`{"a":2}`)
+
+	taken, err := given.TakenAgain(agent, session, payload)
+
+	require.NoError(t, err)
+	require.Equal(t, model.Assignment{
+		ID: given.ID, Run: given.Run, Kind: model.AssignmentKindUnit, Unit: given.Unit, Attempt: 1, Agent: agent, Session: session, Fence: 3,
+		State: model.AssignmentStateAssigned, Payload: payload,
+	}, taken)
+	_, err = taken.TakenAgain(agent, session, payload)
+	require.ErrorIs(t, err, model.ErrConflict, "one held is not taken again")
+	given.Kind = model.AssignmentKindBuild
+	_, err = given.TakenAgain(agent, session, payload)
+	require.ErrorIs(t, err, model.ErrConflict, "a build is not")
+}
+
+// A units run is not finished by a verdict that names it while its build is held: only a command's
+// assignment is its run's verdict (B123).
+func TestARunIsNotFinishedByAVerdictWhileItsBuildIsHeld(t *testing.T) {
+	t.Parallel()
+	id, agent := uuid.New(), uuid.New()
+	build := model.Assignment{ID: uuid.New(), Run: id, Kind: model.AssignmentKindBuild, Agent: agent, Fence: 1, State: model.AssignmentStateAssigned}
+	run := model.Run{ID: id, State: model.RunStateRunning, Assignment: &build}
+
+	_, err := run.FinishedOn(model.AgentVerdict{Agent: agent, Fence: 1, Outcome: model.Outcome{Verdict: model.VerdictGreen}})
+
+	require.ErrorIs(t, err, model.ErrConflict)
 }

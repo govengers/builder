@@ -52,8 +52,9 @@ type Dispatcher struct {
 	observers []RunObserver
 	// parts merges the parts of split runs into them (B138); serving is the context its work runs
 	// on, the handling goroutine's, set before anything is dispatched.
-	parts   *PartsService
-	serving context.Context //nolint:containedctx // the server's, for work that outlives a change
+	parts    *PartsService
+	unitLogs *UnitLogService // nil where no units run is executed
+	serving  context.Context //nolint:containedctx // the server's, for work that outlives a change
 
 	mutex     sync.Mutex
 	deadlines map[uuid.UUID]armedDeadline
@@ -66,7 +67,10 @@ type Dispatcher struct {
 	lookups     map[uuid.UUID]*lookup
 	lookupOrder []*lookup
 	lookingUp   int
-	offered     map[uuid.UUID]bool
+	// taking are the runs whose intake is being retried (takeRef), true once another was asked for
+	// meanwhile.
+	taking  map[uuid.UUID]bool
+	offered map[uuid.UUID]bool
 	// timedQueues are the queued runs whose first read after their queue recorded how long it
 	// came after it (run.since_queued), until they end; only runs queued after createdAt are
 	// timed, so a restart never reports the wait of a run an earlier process queued.
@@ -147,6 +151,8 @@ type DispatcherOptions struct {
 	// Agents, when set, execute the runs (the agents' hub, EXECUTION=agent); without them M1's
 	// executor does, on ExecutionService, Sandboxes and Slots (B80).
 	Agents Agents
+	// UnitLogs writes the logs of units runs (B128), nil where none is executed.
+	UnitLogs *UnitLogService
 	// Leadership, when set, leads the dispatcher (B81): it starts paused, its first Resume is the
 	// start's reconciliation, and its writes are fenced by the leadership. Without one, Run
 	// reconciles at its start and nothing pauses.
@@ -181,7 +187,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	}
 	dispatcher = &Dispatcher{
 		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, answers: options.AnswerService,
-		sandboxes: options.Sandboxes, parts: parts, serving: context.Background(),
+		sandboxes: options.Sandboxes, parts: parts, unitLogs: options.UnitLogs, serving: context.Background(),
 		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc, observers: slices.Clone(options.Observers),
 		deadlines: map[uuid.UUID]armedDeadline{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, timedQueues: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
@@ -279,7 +285,7 @@ func (d *Dispatcher) Run(parent context.Context) error {
 			return err
 		}
 	}
-	d.intake.OnCountWaiting(func(run uuid.UUID) { d.countLater(ctx, run) })
+	d.intake.OnCountWaiting(func(run uuid.UUID) { d.takeLater(ctx, run) })
 	defer d.intake.OnCountWaiting(nil)
 	handling, stopHandling := context.WithCancel(ctx)
 	d.mutex.Lock()
@@ -291,6 +297,7 @@ func (d *Dispatcher) Run(parent context.Context) error {
 		defer close(handled)
 		d.handleChanges(handling)
 	})
+	d.relistUnitLogs()
 	d.goOwned(func() {
 		defer close(executed)
 		if executionError = d.agents.Run(handling); executionError != nil {
@@ -445,7 +452,7 @@ func (d *Dispatcher) reconcileRunning(ctx, server context.Context, running []mod
 		} else {
 			recovered = keptOutcome{Outcome: model.Errored(model.SummaryServerRestarted)}
 		}
-		if err := d.finishRecovered(ctx, server, run.ID, recovered); err != nil {
+		if err := d.finishRecovered(ctx, server, run, recovered); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -455,10 +462,11 @@ func (d *Dispatcher) reconcileRunning(ctx, server context.Context, running []mod
 
 // finishRecovered writes a recovered verdict to the record in one bounded attempt and removes its
 // file; a failed write leaves the file and is retried while the server lives (finishLater).
-func (d *Dispatcher) finishRecovered(ctx, server context.Context, run uuid.UUID, recovered keptOutcome) error {
+func (d *Dispatcher) finishRecovered(ctx, server context.Context, ended model.Run, recovered keptOutcome) error {
+	run := ended.ID
 	attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
 	defer cancel()
-	_, err := d.runs.Finish(attempt, run, recovered.Outcome, recovered.stages())
+	_, err := d.runs.FinishRecovered(attempt, run, recovered.Outcome, recovered.stages())
 	switch {
 	case errors.Is(err, model.ErrConflict):
 		// The run ended meanwhile; cancelled, it takes the kept stages beside its cancel (B8).
@@ -467,7 +475,7 @@ func (d *Dispatcher) finishRecovered(ctx, server context.Context, run uuid.UUID,
 		// The file a stopped server left may never have been synced: it carries the verdict
 		// while the write is retried (B66).
 		d.executions.keepOutcome(ctx, d.logs.Directory(run), err)
-		d.goOwned(func() { d.finishLater(server, run, recovered) })
+		d.goOwned(func() { d.finishLater(server, ended, recovered) })
 		return err
 	}
 	removeOutcome(d.logs.Directory(run))
@@ -485,7 +493,7 @@ func (d *Dispatcher) reconcileQueued(ctx, server context.Context, queued []model
 			continue
 		}
 		kept++
-		if err := d.finishRecovered(ctx, server, run.ID, recovered); err != nil {
+		if err := d.finishRecovered(ctx, server, run, recovered); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -547,6 +555,11 @@ func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []mod
 			ended++ // its intake ended it: no deadline, nothing to try again
 		case err == nil, errors.Is(err, ErrPushInFlight):
 			d.arm(server, run)
+		case planningFailed(err):
+			// Its planning is tried again with backoff, as after its push (B143), not only when
+			// its deadline runs out.
+			d.arm(server, run)
+			d.takeLater(server, run.ID)
 		case errors.As(err, &maintenance):
 			// A collection's window put the intake off: no failure, the deadline moves past the
 			// window's end (B117).
@@ -565,7 +578,8 @@ func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []mod
 
 // finishLater writes a recovered verdict to the record with backoff while the server lives, and
 // removes its file once the record holds it (B66).
-func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, recovered keptOutcome) {
+func (d *Dispatcher) finishLater(ctx context.Context, ended model.Run, recovered keptOutcome) {
+	run := ended.ID
 	we := wideevent.Begin(d.emitter, "startup.finish_recovered")
 	defer we.Emit()
 	we.UUID("run.id", run)
@@ -577,7 +591,7 @@ func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, recovered k
 		defer release()
 		attempt, cancel := context.WithTimeout(fenced, recordAttemptTimeout)
 		defer cancel()
-		_, err := d.runs.Finish(attempt, run, recovered.Outcome, recovered.stages())
+		_, err := d.runs.FinishRecovered(attempt, run, recovered.Outcome, recovered.stages())
 		return err
 	}, finalError)
 	we.Int("run.finish_attempts", attempts)
@@ -592,7 +606,7 @@ func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, recovered k
 	default:
 		removeOutcome(d.logs.Directory(run))
 	}
-	d.logs.End(run)
+	d.logs.End(run) // a units run's readers ask the record (B128)
 	we.Success()
 }
 
@@ -612,6 +626,9 @@ func (d *Dispatcher) Slots() (inUse, total int) {
 
 // Ready says whether the dispatcher runs with all of its slots: not while a leftover sandbox
 // the runtime did not remove holds one, or while the runtime cannot be asked for them (Agents),
+// OwesLog says whether an agent may still send bytes of the ended run's log (Agents.OwesLog).
+func (d *Dispatcher) OwesLog(run uuid.UUID) bool { return d.agents.OwesLog(run) }
+
 // or while a read of the record failed for good (readiness, design B66).
 func (d *Dispatcher) Ready(context.Context) error {
 	d.mutex.Lock()
@@ -673,6 +690,7 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 	first := !d.established
 	d.paused = false
 	d.mutex.Unlock()
+	d.intake.NewPeriod()
 	we.Bool("reconcile.first", first)
 	var err error
 	if first {
@@ -756,6 +774,9 @@ func (d *Dispatcher) onChange(change livewire.Change) {
 		d.limitsChanged = true
 		d.mutex.Unlock()
 		d.signal()
+	}
+	if change.Table == unitsTable {
+		d.unitsChanged(change.Partition)
 		return
 	}
 	if change.Table != runsTable {
@@ -857,6 +878,14 @@ func (d *Dispatcher) settleStages(ctx context.Context) {
 	})
 }
 
+// settleOwed takes up what was left while the change feed was away: the feed is back, so is the
+// record. Stages it refused while down go now (B8), and the owed logs of units runs are listed
+// (B128).
+func (d *Dispatcher) settleOwed(ctx context.Context) {
+	d.settleStages(ctx)
+	d.relistUnitLogs()
+}
+
 // resynchronise reads every waiting and queued run again, and every run this server executes
 // or whose log someone follows, so an end missed while the feed reconnected still stops an
 // execution and ends the log's followers (a unit of work of its own).
@@ -864,8 +893,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	for _, observer := range d.observers {
 		observer.Resync(ctx) // each a unit of work of its own, whatever the reads below find
 	}
-	// The feed is back, so is the record: stages it refused while down go now (B8).
-	d.settleStages(ctx)
+	d.settleOwed(ctx)
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
@@ -990,7 +1018,8 @@ func (d *Dispatcher) readLimits(ctx context.Context) (map[uuid.UUID]int, bool) {
 }
 
 // watched are the runs a resynchronisation reads one by one besides the open ones: those this
-// server executes, those whose log someone follows, and those whose read failed for good (the
+// server executes, those whose log someone follows, those that wait for their origin's fetch, so
+// one that ended unseen drops its wait, and those whose read failed for good (the
 // dispatcher's or an execution's), so a run that ended while the feed reconnected ends its report.
 // Each once, none of open.
 func (d *Dispatcher) watched(open []model.Run) []uuid.UUID {
@@ -1002,7 +1031,7 @@ func (d *Dispatcher) watched(open []model.Run) []uuid.UUID {
 	failed := slices.Collect(maps.Keys(d.unreadable))
 	d.mutex.Unlock()
 	var watched []uuid.UUID
-	for _, ids := range [][]uuid.UUID{d.agents.Executing(), d.logs.Followed(), failed, d.agents.Unreadable()} {
+	for _, ids := range [][]uuid.UUID{d.agents.Executing(), d.logs.Followed(), d.intake.AwaitingCommit(), failed, d.agents.Unreadable()} {
 		for _, id := range ids {
 			if !seen[id] {
 				seen[id] = true
@@ -1099,6 +1128,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 	if run.State != model.RunStateWaiting {
 		d.intake.LeftWaiting(run.ID)
 	}
+	d.writeUnitLog(run) // before the switch ends the log's followers
 	switch run.State {
 	case model.RunStateWaiting:
 		d.arm(ctx, run)
@@ -1116,7 +1146,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.disarm(run.ID)
 		d.forget(run.ID)
 		d.agents.Withdraw(run)
-		d.logs.End(run.ID)
+		d.logs.End(run.ID) // a units run's readers ask the record (B128)
 		// The record took a run's end: stages it refused earlier go now (B8).
 		d.settleStages(ctx)
 	case model.RunStateRunning:
@@ -1382,9 +1412,21 @@ func (d *Dispatcher) forget(run uuid.UUID) {
 	}
 }
 
-// countLater takes the intake of a landed push whose count found no free count (B92) once its push
-// let go of the run: as a run with ref's, until the run's deadline.
-func (d *Dispatcher) countLater(ctx context.Context, id uuid.UUID) {
+// Woken takes the intakes of the runs that wait for a commit again: a fetch of their origin ended
+// (B113).
+func (d *Dispatcher) Woken(runs []uuid.UUID) {
+	d.mutex.Lock()
+	server := d.serving
+	d.mutex.Unlock()
+	for _, id := range runs {
+		d.takeLater(server, id)
+	}
+}
+
+// takeLater takes the intake of a waiting run once nobody holds it: of a landed push whose count
+// found no free count (B92), or of a run whose origin was fetched (B113), which an intake under
+// way may not have seen. As a run with ref's, until the run's deadline.
+func (d *Dispatcher) takeLater(ctx context.Context, id uuid.UUID) {
 	d.intake.AfterPush(id, func() {
 		d.goOwned(func() {
 			var current *model.Run
@@ -1410,53 +1452,120 @@ func (d *Dispatcher) countLater(ctx context.Context, id uuid.UUID) {
 // request brought it here through the feed, so the request itself never counts. An intake that fails (the record or git for a moment) is tried
 // again with backoff until the run's deadline, which then takes it again or ends it (B66). An
 // intake of the run already under way decides it (ErrPushInFlight).
+//
+// A run whose retry is running already is noted: a wake that came after the running intake's
+// look would be lost otherwise, so that retry takes the intake once more when it is over.
 func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
+	if !d.own(run.ID) {
+		return // its one retry runs already, in a pause too: that one sees to this asking
+	}
 	d.goOwned(func() {
+		defer func() {
+			if d.disown(run.ID) {
+				d.takeLater(server, run.ID) // which reads the run again: one that moved on ends there
+			}
+		}()
 		we := wideevent.Begin(d.emitter, "run.intake")
 		defer we.Emit()
 		we.UUID("run.id", run.ID)
-		attempts, err := d.takeRefWithin(wideevent.NewContext(server, we), run)
+		outcome, attempts, err := d.takeRefWithin(wideevent.NewContext(server, we), run)
 		if attempts > 1 {
 			we.Int("run.intake_attempts", attempts)
 		}
 		switch {
 		case errors.Is(err, ErrPushInFlight):
 			we.String("run.intake", "under way").Success()
+		case errors.Is(err, ErrAwaitsOrigin):
+			we.String("run.intake", "waits for the origin").Success()
 		case errors.Is(err, model.ErrConflict):
 			we.String("run.intake", "the run moved on").Success()
 		case err != nil:
 			we.Failure(err)
+		case outcome.Run == nil:
+			// a landed push's intake without its snapshot: the run waits on, for its deadline
+			we.String("run.intake", "no push found").Success()
 		default:
 			we.String("run.intake", "decided").Success()
 		}
 	})
 }
 
-// takeRefWithin takes the intake of a run with ref until its waiting deadline. A collection's
+// own takes the run's intake retry, false while another has it, which is then noted; disown
+// gives the retry back and says whether it was asked for meanwhile.
+func (d *Dispatcher) own(run uuid.UUID) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if _, owned := d.taking[run]; owned {
+		d.taking[run] = true
+		return false
+	}
+	if d.taking == nil {
+		d.taking = map[uuid.UUID]bool{}
+	}
+	d.taking[run] = false
+	return true
+}
+
+func (d *Dispatcher) disown(run uuid.UUID) (asked bool) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	asked = d.taking[run]
+	delete(d.taking, run)
+	return asked
+}
+
+// takeRefWithin takes the intake of a run with ref until its waiting deadline and answers what the
+// last attempt decided. A collection's
 // window that moved the deadline (B117) takes it again until the moved one: its holds then wait
 // the window out.
-func (d *Dispatcher) takeRefWithin(server context.Context, run model.Run) (int, error) {
+func (d *Dispatcher) takeRefWithin(server context.Context, run model.Run) (IntakeOutcome, int, error) {
+	var outcome IntakeOutcome
 	total := 0
 	for {
 		ctx, cancel := context.WithDeadline(server, waitingDeadline(run, d.deadline))
 		attempts, err := retry(ctx, func() error {
 			// A paused server writes nothing (B81): each attempt waits for the leader, fenced.
-			if err := awaitLeader(ctx, d.leader); err != nil {
+			fenced, release, err := d.awaitPlanning(ctx, run.ID)
+			if err != nil {
 				return err
 			}
-			fenced, release := fence(ctx, d.leader)
 			defer release()
-			_, err := d.intake.Reconcile(fenced, run)
+			outcome, err = d.intake.Reconcile(fenced, run)
 			return err
-		}, func(err error) bool { return errors.Is(err, ErrPushInFlight) || isMaintenance(err) || finalError(err) })
+		}, intakeAnswered)
 		cancel()
 		total += attempts
 		var maintenance *model.MaintenanceError
 		if !errors.As(err, &maintenance) {
-			return total, err
+			return outcome, total, err
 		}
 		run.MaintenanceUntil = &maintenance.Until
 	}
+}
+
+// awaitPlanning waits until the server leads and the run's next planning is due (B143), and
+// returns the leadership's fence for that planning. A failed planning is not tried before its time,
+// which is looked at with the fence held, since a resume's own attempt may have set a new one; the
+// fence is let go before another wait.
+func (d *Dispatcher) awaitPlanning(ctx context.Context, run uuid.UUID) (context.Context, context.CancelFunc, error) {
+	for {
+		if err := sleep(ctx, d.intake.planningWait(run)); err != nil {
+			return nil, nil, err
+		}
+		if err := awaitLeader(ctx, d.leader); err != nil {
+			return nil, nil, err
+		}
+		fenced, release := fence(ctx, d.leader)
+		if d.intake.planningWait(run) == 0 {
+			return fenced, release, nil
+		}
+		release()
+	}
+}
+
+// intakeAnswered is an intake's error that another try right away would not change.
+func intakeAnswered(err error) bool {
+	return errors.Is(err, ErrPushInFlight) || errors.Is(err, ErrAwaitsOrigin) || isMaintenance(err) || finalError(err)
 }
 
 // isMaintenance is an intake that a collection's window put off (B117).
@@ -1663,10 +1772,11 @@ var errTakeoverExhausted = errors.New("the takeover kept failing past its bound"
 
 // takenAgain says whether a run's takeover at its deadline that failed with err is tried again
 // rather than the run ended: every failure but a decided one, a push that could not be accepted or
-// counted within the recovery's bound (ErrNotAccepted, ErrNoCount), a run that moved on
+// counted within the recovery's bound (ErrNotAccepted, ErrNoCount), a commit no fetch has brought
+// (ErrAwaitsOrigin), a run that moved on
 // (model.ErrConflict) or is not there (model.ErrNotFound).
 func takenAgain(err error) bool {
-	return err != nil && !errors.Is(err, ErrNotAccepted) && !errors.Is(err, ErrNoCount) &&
+	return err != nil && !errors.Is(err, ErrNotAccepted) && !errors.Is(err, ErrNoCount) && !errors.Is(err, ErrAwaitsOrigin) &&
 		!errors.Is(err, model.ErrConflict) && !errors.Is(err, model.ErrNotFound)
 }
 
@@ -1681,6 +1791,9 @@ func (d *Dispatcher) endExpired(ctx context.Context, run model.Run, err error) {
 	case landed:
 		// its push landed: never "no push received" (B92)
 		d.cancelExpired(ctx, run, model.SummaryNotAccepted)
+	case errors.Is(err, ErrAwaitsOrigin):
+		// whatever window moved its deadline: its commit is what it missed (B113)
+		d.endAwaitingCommit(ctx, run)
 	case exhausted || errors.Is(err, ErrNoCount):
 		// a run with ref whose intake kept failing, or found no free count: not taken, whatever
 		// window once moved its deadline (B66, B92)
@@ -1695,6 +1808,19 @@ func (d *Dispatcher) endExpired(ctx context.Context, run model.Run, err error) {
 	default:
 		d.cancelExpired(ctx, run, model.SummaryNoPush)
 	}
+}
+
+// endAwaitingCommit finishes errored a run whose deadline passed while it waited for its commit,
+// with why it never came (B113).
+func (d *Dispatcher) endAwaitingCommit(ctx context.Context, run model.Run) {
+	cause := d.intake.awaited(run.ID)
+	d.endWaiting(ctx, run, cause.Error(), func(attempt context.Context) error {
+		_, err := d.runs.ExpireAwaitingCommit(attempt, run.ID, cause, run.MaintenanceUntil)
+		if err == nil {
+			d.intake.failures.CountFailure(cause)
+		}
+		return err
+	})
 }
 
 // cancelExpired cancels a run whose deadline passed without its push taken, with summary (B66).

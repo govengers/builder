@@ -1,0 +1,30 @@
+# The agent of the end-to-end case (../agent_test.go): deploy/kubernetes' base, sized for a kind node, with the
+# registry's certificate. The test makes the namespace, the secret of the key and the configmap of the certificate,
+# and starts the one replica once it named the registry's address.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: builder-agents
+
+resources:
+  - ../../../deploy/kubernetes/base
+
+images:
+  - name: ghcr.io/govengers/builder
+    newName: kind-registry:5000/builder
+    newTag: ci
+
+replacements:
+  - source:
+      kind: StatefulSet
+      name: builder-agent
+      fieldPath: spec.template.spec.containers.[name=agent].image
+    targets:
+      - select:
+          kind: StatefulSet
+          name: builder-agent
+        fieldPaths:
+          - spec.template.spec.containers.[name=agent].env.[name=AGENT_IMAGE].value
+
+patches:
+  - path: agent.yaml

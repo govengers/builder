@@ -1,0 +1,93 @@
+# The server of the agent's end-to-end case (test/kubernetes/agent_test.go): for the kind cluster only. PostgreSQL
+# trusts every connection and the data is gone with the pods. The image, the registry's and the server's, is the
+# workflow's; the secret builder-server holds the run's bootstrap key.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: builder-server
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: builder-sandbox
+value: -100
+preemptionPolicy: Never
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: builder-server
+spec:
+  selector:
+    matchLabels: {app: postgres}
+  template:
+    metadata:
+      labels: {app: postgres}
+    spec:
+      containers:
+        - name: postgres
+          image: public.ecr.aws/docker/library/postgres:18-alpine
+          env:
+            - {name: POSTGRES_USER, value: builder}
+            - {name: POSTGRES_DB, value: builder}
+            - {name: POSTGRES_HOST_AUTH_METHOD, value: trust}
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-h", "127.0.0.1", "-U", "builder"]
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: builder-server
+spec:
+  selector: {app: postgres}
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: server
+  namespace: builder-server
+spec:
+  selector:
+    matchLabels: {app: server}
+  template:
+    metadata:
+      labels: {app: server}
+    spec:
+      enableServiceLinks: false
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      containers:
+        - name: server
+          image: kind-registry:5000/builder:ci
+          command: ["/sbin/tini", "--", "/server"]
+          env:
+            - {name: DATABASE_URL, value: "postgres://builder@postgres:5432/builder?sslmode=disable"}
+            - name: BOOTSTRAP_ADMIN_KEY
+              valueFrom:
+                secretKeyRef: {name: builder-server, key: key}
+            - {name: EXECUTION, value: agent}
+            - {name: READINESS_DELAY_SECONDS, value: "0"}
+          readinessProbe:
+            exec:
+              command: ["/server", "probe"]
+            periodSeconds: 2
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/builder}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: server
+  namespace: builder-server
+spec:
+  selector: {app: server}
+  ports:
+    - port: 8080

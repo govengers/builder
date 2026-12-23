@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/model"
@@ -55,6 +58,44 @@ func (runtimeNever) ListOwnNetworks(context.Context) ([]containers.NetworkSummar
 
 func (runtimeNever) CgroupDriver(context.Context) (string, string, error) { return "", "", errNever }
 
+// filesAtHand is the server's files in memory: what was put, by its hash, and the names.
+type filesAtHand struct {
+	mutex sync.Mutex
+	kept  map[string][]byte
+	names []string
+	fault error // every Put's and Get's, when set
+}
+
+func (f *filesAtHand) Put(_ context.Context, _ uuid.UUID, name, path string, _ bool) (string, error) {
+	content, err := os.ReadFile(path) //nolint:gosec // G304: the test's own file
+	if err != nil {
+		return "", err
+	}
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	if f.fault != nil {
+		return "", f.fault
+	}
+	sum := sha256.Sum256(content)
+	hash := hex.EncodeToString(sum[:])
+	f.kept[hash] = content
+	f.names = append(f.names, name)
+	return hash, nil
+}
+
+func (f *filesAtHand) Get(_ context.Context, _ uuid.UUID, hash, destination string, _ bool) error {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	content, found := f.kept[hash]
+	switch {
+	case f.fault != nil:
+		return f.fault
+	case !found:
+		return hostshare.ErrNoFile
+	}
+	return os.WriteFile(destination, content, 0o700) //nolint:gosec // G306: executable
+}
+
 // unitAgent is an amd64 agent's executions over a data directory, with one build whose binary 0 it
 // keeps.
 type unitAgent struct {
@@ -62,6 +103,7 @@ type unitAgent struct {
 	data       string
 	build      uuid.UUID
 	binarySHA  string
+	files      *filesAtHand
 }
 
 func newUnitAgent(t *testing.T) unitAgent {
@@ -88,10 +130,15 @@ func newUnitAgentWith(t *testing.T, outputsBytes int64) unitAgent {
 	_, err = executor.KeepBuild(t.Context(), build, outputs, 1<<20)
 	require.NoError(t, err)
 	sum := sha256.Sum256([]byte("a test binary"))
+	files := &filesAtHand{kept: map[string][]byte{hex.EncodeToString(sum[:]): []byte("a test binary")}}
+	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(data, "agent", "binaries"), Files: files})
+	require.NoError(t, err)
+	require.NoError(t, binaries.Load())
 	return unitAgent{
+		files: files,
 		executions: agent.ExecutionsOf(agent.ExecutionsOptions{
 			Executor: executor, Runtime: runtimeNever{}, Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
-			BuildOutputsBytes: outputsBytes,
+			BuildOutputsBytes: outputsBytes, Binaries: binaries,
 		}),
 		data: data, build: build, binarySHA: hex.EncodeToString(sum[:]),
 	}
@@ -122,7 +169,7 @@ func TestAUnitsJobIsItsBuildsBinary(t *testing.T) {
 	require.Equal(t, "internal/x", job.Directory)
 	require.Equal(t, 90*time.Second+30*time.Second, job.Timeout)
 	require.Equal(t, []execute.Input{{
-		Name: "0.test", Path: filepath.Join(unitAgent.data, "agent", "runs", unitAgent.build.String(), "bin", "0.test"), SHA256: unitAgent.binarySHA,
+		Name: "0.test", Path: filepath.Join(unitAgent.data, "agent", "binaries", unitAgent.binarySHA), SHA256: unitAgent.binarySHA,
 	}}, job.Inputs)
 	require.Equal(t, append([]string{"BUILDER_RUN_ID=" + assign.Run.String(), "BUILDER_ASSIGNMENT_ID=" + assign.Assignment.String()},
 		model.GoEnvironment{GoArch: "amd64", GoAMD64: "v1"}.JobVariables()...), job.Environment)
@@ -150,8 +197,8 @@ func TestAUnitRunsJobIsRefusedWhenItIsNotWhatWasKeyed(t *testing.T) {
 	_, refused = agent.JobOf(unitAgent.executions, build)
 	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the build names GOARCH arm64, the agent runs amd64"}, refused)
 
-	_, refused = agent.JobOf(unitAgent.executions, unitAgent.unit(func(unit *protocol.UnitAssignment) { unit.Binary.Index = 7 }))
-	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the agent keeps no test binary 7.test of the unit's build"}, refused)
+	_, refused = agent.JobOf(unitAgent.executions, unitAgent.unit(func(unit *protocol.UnitAssignment) { unit.Binary.SHA256 = strings.Repeat("0", 64) }))
+	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the unit's test binary 0.test could not be fetched: the server has no such file of the run"}, refused)
 	unit, refused := agent.JobOf(unitAgent.executions, unitAgent.unit(func(*protocol.UnitAssignment) {}))
 	require.Nil(t, refused)
 	require.Equal(t, unitAgent.binarySHA, unit.Inputs[0].SHA256, "the placed binary is checked by the hash its build's agent took")
@@ -226,4 +273,48 @@ func TestABuildPastItsOutputsBoundIsErrored(t *testing.T) {
 	require.Nil(t, results)
 	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the build's outputs exceed 64 bytes"}, failed)
 	require.Equal(t, "4 GiB", agent.SizeOf(agent.DefaultBuildOutputsBytes), "a setting in GiB is named so")
+}
+
+// A build's binaries are on the server before it answers its results, so a unit on a host that
+// never ran the build takes its binary from there; a build whose binaries cannot be stored is
+// errored (B143).
+func TestABuildStoresItsBinariesBeforeItAnswers(t *testing.T) {
+	t.Parallel()
+	unitAgent := newUnitAgent(t)
+	outputs := func() string {
+		directory := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(directory, "0.test"), []byte("built here"), 0o700)) //nolint:gosec // G306: executable
+		require.NoError(t, os.WriteFile(filepath.Join(directory, units.ReportName), []byte("[]"), 0o600))
+		return directory
+	}
+	exited := 0
+	result := execute.Result{Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exited}, Outputs: outputs()}
+
+	results, failed := agent.BuildResultsOf(t.Context(), unitAgent.executions, uuid.New(), result)
+
+	require.Nil(t, failed)
+	require.NotNil(t, results)
+	require.Equal(t, []string{"binaries/0.test"}, unitAgent.files.names)
+	sum := sha256.Sum256([]byte("built here"))
+	require.FileExists(t, filepath.Join(unitAgent.data, "agent", "binaries", hex.EncodeToString(sum[:])), "the host's own units need no transfer")
+
+	unitAgent.files.fault = hostshare.ErrNoServerRoom
+	result.Outputs = outputs()
+	results, failed = agent.BuildResultsOf(t.Context(), unitAgent.executions, uuid.New(), result)
+	require.Nil(t, results)
+	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the build's test binaries could not be stored: the server has no room for them"}, failed)
+}
+
+// A transfer the caller's end cut is named so, though it reads like an unreachable server.
+func TestACutTransferIsNamedByItsCallersEnd(t *testing.T) {
+	t.Parallel()
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Now())
+	defer cancelExpired()
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	cut := fmt.Errorf("%w: cut", hostshare.ErrUnavailable)
+
+	require.Equal(t, "the transfer ran out of its time", agent.TransferFault(expired, cut))
+	require.Equal(t, "the run was stopped", agent.TransferFault(stopped, cut))
+	require.Equal(t, "the server could not be reached", agent.TransferFault(t.Context(), cut))
 }

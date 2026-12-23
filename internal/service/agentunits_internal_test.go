@@ -41,10 +41,10 @@ func TestAUnitsEndForgetsOnlyItsOwnFence(t *testing.T) {
 	unit.Fence = 2
 	dispatch.units[unit.ID], dispatch.running[unit.ID] = unit, dispatched{agent: agent.key, fence: 2}
 
-	dispatch.unitEnded(unit.ID, agent.key, 1)
-	dispatch.unitEnded(unit.ID, uuid.New(), 2)
+	dispatch.unitEnded(finishedAt(unit, 1), agent.key, 1)
+	dispatch.unitEnded(finishedAt(unit, 2), uuid.New(), 2)
 	require.Contains(t, dispatch.units, unit.ID, "another fence's or agent's end")
-	dispatch.unitEnded(unit.ID, agent.key, 2)
+	dispatch.unitEnded(finishedAt(unit, 2), agent.key, 2)
 	require.NotContains(t, dispatch.units, unit.ID)
 	require.NotContains(t, dispatch.running, unit.ID)
 }
@@ -61,7 +61,7 @@ func TestAUnitEndedWhileAWelcomeIsPreparedIsNotTakenBack(t *testing.T) {
 	dispatch.mutex.Unlock()
 
 	end := dispatch.beginRead() // the welcome's read of the record: the unit is held
-	dispatch.unitEnded(unit.ID, agent.key, 1)
+	dispatch.unitEnded(finishedAt(unit, 1), agent.key, 1)
 	dispatch.redeliver(agent, model.AgentConnection{}, nil, []model.Assignment{unit}, helloActions{})
 	end()
 
@@ -173,7 +173,7 @@ func TestAUnitEndedWhileAResumeReadsIsNotTakenBack(t *testing.T) {
 	dispatch.mutex.Unlock()
 
 	end := dispatch.beginRead() // the resume's read: the unit is held
-	dispatch.unitEnded(unit.ID, agent.key, 1)
+	dispatch.unitEnded(finishedAt(unit, 1), agent.key, 1)
 	dispatch.mutex.Lock()
 	dispatch.takeUnitAssignments([]model.Assignment{unit}, []model.Run{run})
 	dispatch.mutex.Unlock()
@@ -184,7 +184,11 @@ func TestAUnitEndedWhileAResumeReadsIsNotTakenBack(t *testing.T) {
 
 // recordOf drives a resume's reads of the record: the running runs and the held units.
 func recordOf(dispatch *AgentDispatch, running func() []model.Run, units func() []model.Assignment) {
-	dispatch.hub = &AgentHub{grace: time.Minute, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1)}
+	pool := newAgentPool(nil, 0)
+	if dispatch.hub != nil {
+		pool = dispatch.hub.pool
+	}
+	dispatch.hub = &AgentHub{grace: time.Minute, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1), pool: pool}
 	dispatch.runningRuns = func(context.Context) ([]model.Run, error) { return running(), nil }
 	dispatch.heldUnits = func(context.Context) ([]model.Assignment, error) { return units(), nil }
 }
@@ -198,7 +202,7 @@ func TestAResumeTakesNoUnitBackThatEndedWhileItRead(t *testing.T) {
 	unit := heldUnitOf(agent, run.ID)
 	dispatch.units[unit.ID], dispatch.running[unit.ID] = unit, dispatched{agent: agent.key, fence: 1}
 	recordOf(dispatch, func() []model.Run { return []model.Run{run} }, func() []model.Assignment {
-		dispatch.unitEnded(unit.ID, agent.key, 1)
+		dispatch.unitEnded(finishedAt(unit, 1), agent.key, 1)
 		return []model.Assignment{unit}
 	})
 
@@ -247,7 +251,7 @@ func TestAGiveUpOfAUnitTheDispatchDoesNotHoldIsTheUnits(t *testing.T) {
 	var given []uuid.UUID
 	dispatch.giveUpUnit = func(_ context.Context, id uuid.UUID, _ model.GiveUp, _ func(context.Context, model.Assignment) error) (*model.Assignment, error) {
 		given = append(given, id)
-		return &model.Assignment{ID: id}, nil
+		return &model.Assignment{ID: id, Agent: agent.key, Fence: 1, State: model.AssignmentStateGivenUp}, nil
 	}
 	unit := uuid.New()
 

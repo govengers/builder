@@ -51,6 +51,7 @@ import (
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/units"
 	"github.com/govengers/builder/internal/web"
 )
 
@@ -84,6 +85,7 @@ type configuration struct {
 	developmentLogs       bool
 	readinessDelaySeconds int
 	insecureSessionCookie bool
+	singleSignOn          singleSignOnConfiguration
 	// agentGraceSeconds is B85's grace, at least minimumAgentGraceSeconds.
 	agentGraceSeconds int
 	execution         executionConfiguration
@@ -128,6 +130,7 @@ type executionConfiguration struct {
 	workspaceMaximumMebibytes int
 	workspaceMaximumFiles     int
 	waitingDeadlineSeconds    int
+	blobDiskFloorGibibytes    int
 	answerMaximumAgeHours     int
 }
 
@@ -208,7 +211,7 @@ func run() error {
 // working directory as well (config.LoadConfig).
 func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error) {
 	values := &configuration{}
-	err := config.LoadConfigWithOptions([]config.Value{
+	err := config.LoadConfigWithOptions(append([]config.Value{
 		config.String("DATABASE_URL").NotEmpty().Sensitive().Into(&values.databaseURL),
 		config.Int("DATABASE_MAXIMUM_CONNECTIONS").Default(20).Into(&values.maximumConnections),
 		config.String("LISTEN_ADDRESS").Default(":8080").Into(&values.listenAddress),
@@ -232,6 +235,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("PACK_MAXIMUM_MEBIBYTES").Default(500).Into(&values.execution.packMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
+		config.Int("BLOB_DISK_FLOOR_GIBIBYTES").Default(20).Into(&values.execution.blobDiskFloorGibibytes), // B144; model.BlobDiskFloor by test
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
 		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds),          // B85
 		config.String("TIME_ZONE").Default("UTC").Into(&values.figures.timeZoneName),           // the day of the live figures (B43)
@@ -249,7 +253,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("TRUST_MAXIMUM_COMMITS_PER_BRANCH").Default(50000).Into(&values.origin.trustPerBranch),
 		config.Int("TRUST_MAXIMUM_COMMITS").Default(200000).Into(&values.origin.trustPerProject),
 		config.Int("ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES").Default(8192).Into(&values.origin.repositoryMaximumMebibytes),
-	}, options)
+	}, values.singleSignOn.values()...), options)
 	if err != nil {
 		return nil, err
 	}
@@ -271,13 +275,16 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	if values.figures.timeZone, err = time.LoadLocation(values.figures.timeZoneName); err != nil {
 		return nil, fmt.Errorf("TIME_ZONE %q: %w", values.figures.timeZoneName, err)
 	}
-	if err := values.housekeeping.validate(); err != nil {
-		return nil, err
-	}
-	if err := values.origin.validate(); err != nil {
+	if err := values.validateSections(); err != nil {
 		return nil, err
 	}
 	return values, values.execution.validate()
+}
+
+// validateSections checks the settings that come in groups.
+func (c *configuration) validateSections() error {
+	_, singleSignOnError := c.singleSignOn.options()
+	return errors.Join(c.housekeeping.validate(), c.origin.validate(), singleSignOnError)
 }
 
 // newEmitter writes the wide events as JSON lines, or for a terminal in development (LOG-013).
@@ -285,7 +292,7 @@ func newEmitter(development bool) (wideevent.Emitter, error) {
 	if development {
 		return wideevent.NewDevEmitter(&wideevent.DevEmitterOptions{Writer: os.Stderr})
 	}
-	return wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr}), nil
+	return wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: server.NewRefusalLevels(os.Stderr)}), nil
 }
 
 // openDatabase opens the pool of the leader's sessions (B81: named by installation and process,
@@ -365,8 +372,10 @@ type applicationOptions struct {
 	Execution      executionConfiguration
 	// InsecureSessionCookie drops the Secure attribute of the browser's session cookie.
 	InsecureSessionCookie bool
-	Figures               figuresConfiguration
-	Housekeeping          housekeepingConfiguration
+	// SingleSignOn lets people sign in at an identity provider; nil: keys only.
+	SingleSignOn *authentication.SingleSignOnOptions
+	Figures      figuresConfiguration
+	Housekeeping housekeepingConfiguration
 	// AgentGrace is B85's grace, which welcome tells the agents.
 	AgentGrace time.Duration
 	// AgentAbsence are the absent agents' series the standby registered; nil: the hub's own.
@@ -414,6 +423,9 @@ type services struct {
 	projects            *service.ProjectService
 	runs                *service.RunService
 	keys                *service.KeyService
+	units               *service.UnitPlanner // the planning of units runs
+	unitViews           *service.RunUnitViewService
+	unitRecords         *repository.RunUnitRepository
 	runRecords          *repository.RunRepository
 	projectRecords      *repository.ProjectRepository
 	housekeepingRecords *repository.HousekeepingRepository
@@ -449,6 +461,11 @@ func (d *dispatcherSlots) slots() (inUse, total int) {
 	return d.dispatcher.Slots()
 }
 
+// owesLog asks the dispatcher, made after the log service too, which logs are still owed.
+func (d *dispatcherSlots) owesLog(run uuid.UUID) bool {
+	return d.dispatcher != nil && d.dispatcher.OwesLog(run)
+}
+
 // newApplication wires stores, repositories, services, the registry and the engine, the job
 // worker and the router, in this order (LAY-002).
 func newApplication(ctx context.Context, options *applicationOptions) (*application, error) {
@@ -471,11 +488,11 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 	}
 	identities, err := authentication.New(&authentication.Options{
 		KeyService: businessServices.keys, Observer: authginadapter.Observe, InsecureCookie: options.InsecureSessionCookie,
+		SingleSignOn: options.SingleSignOn,
 	})
 	if err != nil {
 		return nil, err
 	}
-
 	agents, err := newAgents(options, businessServices, feedErrors) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	if err != nil {
 		return nil, err
@@ -484,7 +501,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 	if err != nil {
 		return nil, err
 	}
-	origins, webhooks, err := newOrigins(options, businessServices, reached, feedErrors)
+	origins, webhooks, err := newOrigins(options, businessServices, reached, feedErrors, executing.dispatcher.Woken)
 	if err != nil {
 		return nil, err
 	}
@@ -606,8 +623,12 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 		ProjectRepository: projectRepository, Mirror: created.publisher, Locks: locks, Leadership: options.Leader, Fetches: created.origins,
 		Secrets: created.secrets, Trust: created.trust,
 	})
+	if err := created.addUnits(pool, runRepository, remote); err != nil {
+		return nil, err
+	}
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
-		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version,
+		Units: created.units, RunRepository: runRepository, Pins: remote, Trees: remote,
+		TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version, ServerExecutes: options.Execution.executionMode == executionServer,
 	})
 	created.facts, failures[3] = service.NewFactService(&service.FactServiceOptions{
 		FactRepository: factRepository, Emitter: options.Emitter, RetentionDays: options.Figures.factRetentionDays,
@@ -634,7 +655,9 @@ func newEngine(
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys, HousekeepingService: housekeeping,
 		FiguresService: businessServices.figures, InsightsService: businessServices.insights, AgentHub: businessServices.agents,
-		Observer: server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
+		RunUnitViewService: businessServices.unitViews,
+		Observer:           server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
+		CommitWaits: businessServices.origins,
 	})
 	if err != nil {
 		return nil, err
@@ -707,7 +730,11 @@ func fenced(leader *leadership.Leader) jobs.Middleware {
 func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 	return func(name string, err error) {
 		we := wideevent.Begin(emitter, "health.check")
-		we.String("health.check", name).Failure(err)
+		we.String("health.check", name)
+		if errors.Is(err, errStandby) {
+			we.Bool("health.standby", true) // normal while another server leads
+		}
+		we.Failure(err)
 		we.Emit()
 	}
 }
@@ -764,7 +791,7 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 			}
 			return application.leader.WhileLeading(groupContext, application.worker.Run)
 		}))
-		return application.leader.Run(groupContext, leadership.Hooks{Pause: application.pause, Establish: application.dispatcher.Resume})
+		return application.leader.Run(groupContext, leadership.Hooks{Pause: application.pause, Establish: application.dispatcher.Resume, Led: application.agents.Leading})
 	}))
 	err := group.Wait()
 	// Every writer drained: only now the pool closes and the leader's lock goes (LAY-003, B81).
@@ -885,4 +912,24 @@ func recovering(work func() error) func() error {
 		}()
 		return work()
 	}
+}
+
+// plannedLayouts is how many trees' layouts the planner of units runs keeps.
+const plannedLayouts = 16
+
+// addUnits adds the services of units runs: their planning (B120), which reads a run's tree from
+// remote, and the reads of their units, both on one repository of the units.
+func (s *services) addUnits(pool *pgxpool.Pool, runs *repository.RunRepository, remote *git.Repositories) error {
+	stored, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: pool})
+	if err != nil {
+		return err
+	}
+	s.unitRecords = stored
+	if s.units, err = service.NewUnitPlanner(&service.UnitPlannerOptions{
+		RunRepository: runs, RunUnitRepository: stored, Trees: remote.Tree, Layouts: units.NewLayouts(plannedLayouts),
+	}); err != nil {
+		return err
+	}
+	s.unitViews, err = service.NewRunUnitViewService(&service.RunUnitViewServiceOptions{RunRepository: runs, RunUnitRepository: stored})
+	return err
 }

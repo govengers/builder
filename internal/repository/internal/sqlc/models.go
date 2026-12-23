@@ -24,6 +24,7 @@ type Agent struct {
 	DisconnectedAt   *time.Time
 	ForgottenSession *uuid.UUID
 	ForgottenAt      *time.Time
+	Pulling          []string
 }
 
 type ApiKey struct {
@@ -176,6 +177,13 @@ type Run struct {
 	ShardIndex         *int32
 	ShardTotal         *int32
 	PartMergedAt       *time.Time
+	Line               *string
+	PartFiles          []byte
+	FilesManifest      *string
+	PlanSha256         []byte
+	FirstFailure       []byte
+	UntestedPackages   *int64
+	ExcludedPackages   *int64
 }
 
 type RunBlob struct {
@@ -386,6 +394,19 @@ type RunUnit struct {
 	Tests           []byte
 	Log             *string
 	Summary         string
+}
+
+type RunUnitLine struct {
+	RunID   uuid.UUID
+	Unit    string
+	Attempt int64
+}
+
+type RunUnitLog struct {
+	RunID     uuid.UUID
+	Length    int64
+	BuildDone bool
+	Settled   bool
 }
 
 type TestFact struct {

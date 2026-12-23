@@ -93,12 +93,13 @@ func TestARunIsAnsweredFromTheRecordEndToEnd(t *testing.T) {
 	require.Equal(t, 0, code)
 	require.Equal(t, "checked\n", stdout, "the source's own log")
 
-	// Two identical runs at once: both answered, neither executed.
+	// Two identical runs at once: both answered, neither executed. --no-supersede, or the newer
+	// one of this worktree would cancel the older while it waits.
 	var racing sync.WaitGroup
 	raced := make([]string, 2)
 	for index := range raced {
 		racing.Go(func() {
-			_, raced[index], _ = server.cli(t, checkout.Directory, "run", "check", "--json")
+			_, raced[index], _ = server.cli(t, checkout.Directory, "run", "check", "--no-supersede", "--json")
 		})
 	}
 	racing.Wait()

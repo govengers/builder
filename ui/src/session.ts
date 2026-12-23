@@ -1,11 +1,12 @@
-// The app's one session: a browser signs in with an API key, which the server exchanges for an
-// HttpOnly, SameSite=Strict cookie (POST /auth/login, internal/authentication). The key passes
-// through this module once, in a request body; it is never stored, never in a URL, and no script
-// can read the cookie. As govengers/ui's session module does (D56, livewire D66): every identity
+// The app's one session: a browser signs in at the identity provider (single sign-on, design
+// B159) or with an API key, which the server exchanges for an HttpOnly cookie (POST /auth/login,
+// internal/authentication). The key passes through this module once, in a request body; it is
+// never stored, never in a URL, and no script can read the cookie. As govengers/ui's session module does (D56, livewire D66): every identity
 // change ends the livewire pair before the request that changes the cookie and builds the next
 // pair from what GET /auth/me answers afterwards. The pair is built here, nowhere else.
 import { shallowRef } from 'vue'
 import { createLivePair, type LivePair, type WebSocketLike } from './api/runtime'
+import { abandonFailedSignIn, bestEffort, finishSignIn, endSignOut, markSignedOut, seenSignOut } from './pages/Login/login'
 import { ReplaceableWebSocket } from './socket'
 
 /** Who the session acts as, as /auth/me answers it: the key's id, name and role. */
@@ -37,6 +38,11 @@ function pairOf(identity: Identity | null): LivePair {
   })
 }
 
+/** Where the browser's tabs hear of a sign-out (pages/Login/login.ts). */
+const browserMarks = bestEffort(() => localStorage)
+/** What this tab alone remembers of a sign-in. */
+const tabMarks = bestEffort(() => sessionStorage)
+
 export const identity = shallowRef<Identity | null>(null)
 export const pair = shallowRef<LivePair>(pairOf(null))
 
@@ -50,6 +56,8 @@ export const isAdmin = (): boolean => identity.value?.roles.includes('admin') ??
  * paused server never signs the browser out.
  */
 export async function resume(onPaused?: () => void): Promise<void> {
+  // before the first identity: the app's first resume is on the page the sign-in came back to
+  abandonFailedSignIn(globalThis.location, tabMarks)
   for (;;) {
     const response = await fetchIdentity()
     if (response.status === 503) {
@@ -68,19 +76,21 @@ const readBackMilliseconds = 5000
 /**
  * After a change the server refused or never answered: asks who the cookie names once, within
  * readBackMilliseconds, and keeps `before` unless the server answers who it is now. It never
- * waits out a pause: the failure is the caller's to show at once.
+ * waits out a pause: the failure is the caller's to show at once. It says whether the server
+ * named somebody.
  */
-async function readBack(before: Identity | null): Promise<void> {
+async function readBack(before: Identity | null): Promise<boolean> {
   try {
     const response = await fetchIdentity(AbortSignal.timeout(readBackMilliseconds))
     if (response.status === 401 || response.ok) {
       await adopt(response)
-      return
+      return response.ok
     }
   } catch {
     // unreachable or too slow: what the browser had stands
   }
   replace(before)
+  return false
 }
 
 function fetchIdentity(signal?: AbortSignal): Promise<Response> {
@@ -95,6 +105,7 @@ async function adopt(response: Response): Promise<void> {
   }
   if (!response.ok) throw new Error(`GET /auth/me answered ${response.status}`)
   replace((await response.json()) as Identity)
+  finishSignIn(tabMarks, browserMarks)
 }
 
 /** The longest wait a 503's Retry-After may ask for; a missing or unreadable one waits the default. */
@@ -110,22 +121,47 @@ export function retryAfterMilliseconds(response: Response): number {
 
 /** Signs in with an API key; throws a SignInError when the server refuses it. */
 export async function signIn(key: string): Promise<void> {
+  const signedOutBefore = seenSignOut(browserMarks)
   await change(() => fetch('/auth/login', {
     method: 'POST', credentials: 'same-origin', cache: 'no-store',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }),
   }))
+  endSignOut(browserMarks, signedOutBefore)
 }
 
-/** Ends the session. */
+/** Ends the session: builder's only, never the identity provider's. */
 export async function signOut(): Promise<void> {
-  await change(() => fetch('/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' }))
+  // before the request: the browser's other tabs hear of it as soon as the server does
+  const mark = markSignedOut(browserMarks, tabMarks, Date.now())
+  // a failed sign-out ends its own mark only when the server says the session is still there
+  await change(() => fetch('/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' }), () => endSignOut(browserMarks, mark))
+}
+
+/**
+ * The single sign-on address, null without single sign-on; a paused server is asked again, as in
+ * resume. An answer that says neither leaves the key form, which always works.
+ */
+export async function singleSignOnAddress(): Promise<string | null> {
+  try {
+    for (;;) {
+      const response = await fetch('/auth/methods', { cache: 'no-store' })
+      if (response.status === 503) {
+        await new Promise((resolve) => setTimeout(resolve, retryAfterMilliseconds(response)))
+        continue
+      }
+      return response.ok ? ((await response.json()) as { singleSignOn: string | null }).singleSignOn : null
+    }
+  } catch {
+    return null
+  }
 }
 
 /**
  * Ends the pair, sends the change, then rebuilds from /auth/me: after a completed change by
- * resume, after a failed one by one bounded read-back that keeps the identity the browser had.
+ * resume, after a failed one by one bounded read-back that keeps the identity the browser had,
+ * and calls stillSignedIn when the server names somebody then.
  */
-async function change(send: () => Promise<Response>): Promise<void> {
+async function change(send: () => Promise<Response>, stillSignedIn?: () => void): Promise<void> {
   const before = identity.value
   pair.value.end()
   let failure: SignInError | undefined
@@ -141,7 +177,7 @@ async function change(send: () => Promise<Response>): Promise<void> {
     await resume().catch(() => replace(null))
     return
   }
-  await readBack(before)
+  if (await readBack(before)) stillSignedIn?.()
   throw failure
 }
 

@@ -24,7 +24,7 @@ func proves(t *testing.T, shape func(*fakeRuntime)) (*fakeRuntime, string, error
 	})
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
-	return runtime, data, executor.ProveCgroups(t.Context(), "example.com/agent:1", "sha256:agent")
+	return runtime, data, executor.Prove(t.Context(), "example.com/agent:1", "sha256:agent", execute.Limits{})
 }
 
 // A probe container of the agent's own image whose cgroup is where the agent reads proves the
@@ -68,6 +68,6 @@ func TestTheStartCheckRefusesARuntimeThatNamesNoCgroupDriver(t *testing.T) {
 		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
 	})
 	require.NoError(t, err)
-	require.ErrorContains(t, executor.ProveCgroups(t.Context(), "example.com/agent:1", "sha256:agent"), "names no cgroup driver")
+	require.ErrorContains(t, executor.Prove(t.Context(), "example.com/agent:1", "sha256:agent", execute.Limits{}), "names no cgroup driver")
 	require.Empty(t, runtime.specs, "no probe")
 }

@@ -6,25 +6,32 @@ import type { AgentItem, RunItem } from '@/api/types'
 import { isPaused, pausedSentence } from '@/errors'
 
 /** An agent as the record knows it: connected now, gone (its connection ended), or forgotten by an admin. */
-export type AgentState = 'connected' | 'gone' | 'forgotten'
+export type AgentState = 'connected' | 'draining' | 'gone' | 'forgotten'
 
 /**
  * The agent's state from the record's chronology: a hello clears disconnectedAt and keeps
  * forgottenAt (B82, B85), so an agent that came back after it was forgotten is connected again, and
  * gone (forgettable anew) once that connection ends; it is forgotten only while no connection came
  * after the forget (a forget writes its own disconnect if none was written). The times are the
- * server's, one clock.
+ * server's, one clock. A connected agent without any slot is draining.
  */
 export function agentState(agent: AgentItem): AgentState {
-  if (agent.disconnectedAt === null) return 'connected'
+  if (agent.disconnectedAt === null) return agent.capacity === 0 ? 'draining' : 'connected'
   if (agent.forgottenAt !== null && Date.parse(agent.forgottenAt) >= Date.parse(agent.disconnectedAt)) return 'forgotten'
   return 'gone'
 }
 
-export const agentStateLabels: Record<AgentState, string> = { connected: 'connected', gone: 'gone', forgotten: 'forgotten' }
+export const agentStateLabels: Record<AgentState, string> = { connected: 'connected', draining: 'draining', gone: 'gone', forgotten: 'forgotten' }
+export const stateVariants = { connected: 'success', draining: 'warning', gone: 'neutral', forgotten: 'neutral' } as const satisfies Record<AgentState, string>
 
 /** Whether an admin may forget the agent: gone, not yet forgotten (the server refuses a connected one, B85). */
 export const forgettable = (agent: AgentItem): boolean => agentState(agent) === 'gone'
+
+/** The projects a restricted agent takes (B158), a name no project has said to be unknown. */
+export function projectsLine(agent: AgentItem): string {
+  const unknown = agent.unknownProjects ?? []
+  return `only ${(agent.projects ?? []).map((name) => (unknown.includes(name) ? `${name} (no such project)` : name)).join(', ')}`
+}
 
 /** The running runs by the agent they are assigned to, each list in the order it came (oldest first). */
 export function runsByAgent(runs: readonly RunItem[]): Map<string, RunItem[]> {
@@ -43,6 +50,7 @@ export function runsByAgent(runs: readonly RunItem[]): Map<string, RunItem[]> {
  * running run; once the one list is cut (the oldest runs of all agents first), the runs shown of it.
  */
 export function slotsLine(shown: number, capacity: number, cut: boolean): string {
+  if (capacity === 0) return cut ? `${shown} running shown, takes none` : `${shown} running, takes none`
   return cut ? `${shown} running shown, of ${capacity} slots` : `${shown} of ${capacity} slots running`
 }
 

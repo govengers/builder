@@ -28,7 +28,7 @@ import Page from '@/ui/Page/Page.vue'
 import PageHeader from '@/ui/PageHeader/PageHeader.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
 import { toast } from '@/ui/Toast/toast'
-import { agentState, agentStateLabels, forgetFailure, forgettable, runsByAgent, slotsLine } from './fleet'
+import { agentState, agentStateLabels, stateVariants, forgetFailure, forgettable, projectsLine, runsByAgent, slotsLine } from './fleet'
 
 /** The running runs one subscription reads; past it the page says how many it shows. */
 const runsLimit = 100
@@ -43,7 +43,7 @@ const grouped = computed(() => runsByAgent(running.items.value))
 const runningTotal = computed(() => running.total.value ?? running.items.value.length)
 /** The one list holds the oldest runsLimit running runs of all agents; past it each agent's count is of those shown. */
 const cut = computed(() => runningTotal.value > running.items.value.length)
-const connected = computed(() => agents.items.value.filter((agent) => agentState(agent) === 'connected'))
+const connected = computed(() => agents.items.value.filter((agent) => agent.disconnectedAt === null))
 const slots = computed(() => connected.value.reduce((sum, agent) => sum + agent.capacity, 0))
 const forbidden = computed(() => agents.error.value instanceof ApiError && agents.error.value.code === 'forbidden')
 const error = computed(() => (forbidden.value ? undefined : (agents.error.value ?? running.error.value)))
@@ -112,17 +112,19 @@ function retry(): void {
         :aria-labelledby="`agent-${agent.id}`">
         <header class="agent__head">
           <h2 :id="`agent-${agent.id}`">{{ agent.name }}</h2>
-          <Badge size="sm" :variant="agentState(agent) === 'connected' ? 'success' : 'neutral'" dot>{{ agentStateLabels[agentState(agent)] }}</Badge>
+          <Badge size="sm" :variant="stateVariants[agentState(agent)]" dot>{{ agentStateLabels[agentState(agent)] }}</Badge>
           <span class="sub num">{{ slotsLine((grouped.get(agent.id) ?? []).length, agent.capacity, cut) }}</span>
           <Button v-if="isAdmin() && forgettable(agent)" class="agent__forget" variant="ghost" size="sm" data-action="forgetAgent" @click="forgetting = agent">Forget</Button>
         </header>
         <dl class="facts">
           <dt>Version</dt><dd class="mono">{{ agent.version }}</dd>
           <template v-if="agent.runtime"><dt>Runtime</dt><dd>{{ agent.runtime }}</dd></template>
+          <template v-if="agent.projects?.length"><dt>Projects</dt><dd data-fact="projects">{{ projectsLine(agent) }}</dd></template>
           <dt>Limits of a sandbox</dt><dd class="num">{{ agent.cpus }} CPUs · {{ formatBytes(agent.memoryBytes, 'en') }} · {{ agent.processes }} processes</dd>
           <dt>Connection</dt><dd class="num">generation {{ agent.generation }} · since {{ formatDateTime(agent.connectedAt) }}</dd>
           <template v-if="agent.disconnectedAt"><dt>Gone</dt><dd class="num">{{ formatDateTime(agent.disconnectedAt) }}</dd></template>
           <template v-if="agent.forgottenAt"><dt>Forgotten</dt><dd class="num">{{ formatDateTime(agent.forgottenAt) }}</dd></template>
+          <template v-if="agent.pulling?.length"><dt>Pulling</dt><dd class="mono">{{ agent.pulling.join(', ') }}</dd></template>
           <dt>Session</dt><dd class="mono">{{ agent.session }}</dd>
         </dl>
         <div v-if="(grouped.get(agent.id) ?? []).length > 0" class="runs" :aria-label="`Running on ${agent.name}`">

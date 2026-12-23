@@ -1,6 +1,7 @@
 package git
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/units"
 )
 
 // HoldProject takes the project's lock as an Accept does, for tests outside the package; the
@@ -112,12 +114,31 @@ func ClassifyStepFailure(ctx context.Context, err error) error {
 const MirrorStderrBytes = mirrorStderrBytes
 
 // RecoverRefLocks runs a failed write's recovery of the repository's stale ref locks.
-func RecoverRefLocks(ctx context.Context, repository string) error {
-	return recoverRefLocks(ctx, repository)
+func (r *Repositories) RecoverRefLocks(ctx context.Context, repository string) error {
+	return r.recoverRefLocks(ctx, repository)
 }
 
 // ReadListing parses an `ls-tree -z` listing as Tree's Entries does.
-var ReadListing = readListing
+func ReadListing(answers *bufio.Reader, visit func(units.Entry) error) error {
+	return readListing(answers, 3, func(fields [][]byte, entryPath []byte) error {
+		return visit(units.Entry{Path: string(entryPath), Mode: string(fields[0]), ID: string(fields[2])})
+	})
+}
 
 // ShortenUploadWait bounds UploadPack's wait for its hold by within.
 func (r *Repositories) ShortenUploadWait(within time.Duration) { r.uploadWait = within }
+
+// ShortenCheckWait bounds each command of the checks before a window by within.
+func (r *Repositories) ShortenCheckWait(within time.Duration) { r.checkWait = within }
+
+// ShortenRecoveryWait bounds a failed ref write's wait for the refs lock by within.
+func (r *Repositories) ShortenRecoveryWait(within time.Duration) { r.recoveryWait = within }
+
+// HoldCut takes the place of the one cut that runs; the returned function frees it.
+func (r *Repositories) HoldCut() func() {
+	r.cutting <- struct{}{}
+	return func() { <-r.cutting }
+}
+
+// CutsWaiting is how many cuts wait for a collection's window.
+func (r *Repositories) CutsWaiting() int32 { return r.cutWaits.Load() }

@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
@@ -82,7 +81,7 @@ func unitFrame(run model.Run, assignment model.Assignment, seq, logBytes int64) 
 // sendUnit numbers a build's or unit's assign with the agent's next sequence, marks it delivered
 // and sends it, as sendAssign does a run's; the caller holds the mutex, which it releases.
 func (d *AgentDispatch) sendUnit(agent *dispatchedAgent, run model.Run, assignment model.Assignment) (int64, error) {
-	frame, err := unitFrame(run, assignment, agent.seq+1, d.copySizeLocked(assignment.ID))
+	frame, err := unitFrame(run, assignment, agent.seq+1, d.logSizeLocked(assignment.ID, assignment.Fence))
 	if err != nil {
 		d.mutex.Unlock()
 		return 0, err
@@ -113,85 +112,6 @@ func (d *AgentDispatch) unitBackstop(assignment model.Assignment, run model.Run)
 	d.armBackstopIn(assignment.ID, assignment.Agent, assignment.Fence, time.Until(assignment.AssignedAt.Add(bound)))
 }
 
-// createUnit writes a unit's assignment the source hands out, in the source's transaction (ctx's):
-// on the agent's current session, fence 1, with its payload.
-func (d *AgentDispatch) createUnit(ctx context.Context, agent *dispatchedAgent, next NewAssignment) (model.Assignment, error) {
-	payload, err := payloadOf(next.Payload)
-	if err != nil {
-		return model.Assignment{}, err
-	}
-	id, err := uuid.NewV7()
-	if err != nil {
-		return model.Assignment{}, err
-	}
-	created, err := d.createAssignment(ctx, model.Assignment{
-		ID: id, Run: next.Run, Kind: model.AssignmentKindUnit, Unit: next.Unit, Attempt: next.Attempt,
-		Agent: agent.key, Session: agent.session, Fence: 1, State: model.AssignmentStateAssigned, Payload: payload,
-	})
-	if err != nil {
-		return model.Assignment{}, err
-	}
-	return *created, nil
-}
-
-// agentLost tells the source that every assignment of a lost agent was given up (B85, B86), tried
-// again with backoff while the loss stands: each attempt under the leadership's fence and, for a
-// grace's end, the agent's lock, so no hello completes between its check and its write. A pause or
-// a stop ends it: the next start or resume tells it again.
-func (d *AgentDispatch) agentLost(ctx context.Context, end runEnd) {
-	if d.source == nil {
-		return
-	}
-	errStopped := errors.New("stopped: superseded, paused, or the agent is back")
-	attempts, err := retry(ctx, func() error {
-		return d.whileLost(ctx, end, errStopped, d.source.AgentLost)
-	}, func(err error) bool { return errors.Is(err, errStopped) })
-	if err != nil && !errors.Is(err, errStopped) && !errors.Is(err, context.Canceled) {
-		we := wideevent.Begin(d.emitter, "units.agent_lost")
-		we.UUID("agent.key", end.agent).Int("units.lost_attempts", attempts).Bool("degraded", true).Failure(err)
-		we.Emit()
-	}
-}
-
-// whileLost is one attempt of agentLost.
-func (d *AgentDispatch) whileLost(ctx context.Context, end runEnd, errStopped error, lost func(context.Context, uuid.UUID) error) error {
-	if end.absent {
-		unlockKey, err := d.hub.lockKey(ctx, end.agent)
-		if err != nil {
-			return err
-		}
-		defer unlockKey()
-	}
-	if !d.stillValid(end.valid) {
-		return errStopped
-	}
-	writing, release := d.hub.fence(ctx)
-	defer release()
-	attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
-	defer cancel()
-	return lost(attempt, end.agent)
-}
-
-// pinned arms, at a start or a resume, the grace of every agent that has queued units pinned to it
-// and no connection (B85), so a lost one is told lost although it holds nothing; the caller holds
-// the mutex.
-func (d *AgentDispatch) pinned(agents []uuid.UUID) {
-	for _, key := range agents {
-		if _, connected := d.agents[key]; !connected {
-			d.armGrace(key) // anew: one armed before a pause ran out in it
-		}
-	}
-}
-
-// pinnedAgents reads the agents that have queued units pinned to them (the source's), none without
-// a source.
-func (d *AgentDispatch) pinnedAgents(ctx context.Context) ([]uuid.UUID, error) {
-	if d.source == nil {
-		return nil, nil
-	}
-	return d.source.PinnedAgents(ctx)
-}
-
 // redeliverUnits takes the agent's builds and units as its own, as redeliver does its runs, and
 // answers the ones its welcome delivers again as they were assigned (B86): those of its session it
 // does not hold, none a hello decision ends, none the record ended meanwhile; the caller holds the
@@ -205,18 +125,24 @@ func (d *AgentDispatch) redeliverUnits(agent *dispatchedAgent, hello model.Agent
 	}
 	assignments := []protocol.Assign{}
 	for _, unit := range units {
-		if d.endedMeanwhile[unit.ID] || d.endedMeanwhile[unit.Run] {
+		if d.superseded(unit.ID, unit.Fence) {
 			continue
 		}
 		d.takeUnit(unit, runs)
+		if d.running[unit.ID].fence != unit.Fence {
+			continue // the read is from before the unit was taken again
+		}
 		if actions.excluded[unit.ID] {
 			agent.delivered[unit.ID] = unit.Fence
 		}
 		run, known := runs[unit.Run]
-		if !known || !agent.lacks(unit) {
+		if !known { // a unit of a run another agent built (B143)
+			run, known = d.unitRuns[unit.Run]
+		}
+		if !known || d.over(unit.Run) || !agent.lacks(unit) {
 			continue
 		}
-		if frame, err := unitFrame(run, unit, 0, d.copySizeLocked(unit.ID)); err == nil {
+		if frame, err := unitFrame(run, unit, 0, d.logSizeLocked(unit.ID, unit.Fence)); err == nil {
 			assignments = append(assignments, frame)
 		}
 		agent.delivered[unit.ID] = unit.Fence

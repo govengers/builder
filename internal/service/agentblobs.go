@@ -128,7 +128,8 @@ func (a *AgentBlobs) Put(ctx context.Context, assigned AssignedRun, upload Uploa
 	if err != nil {
 		return false, err
 	}
-	if known {
+	// one of another size is damaged (or the upload names other bytes): read and put in its place
+	if known && size == upload.Bytes {
 		blob.Bytes = size
 		return false, a.record.Record(ctx, blob, writer, a.bounds.RunBytes, func() error { return nil })
 	}

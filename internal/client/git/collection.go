@@ -58,7 +58,7 @@ func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options m
 	if err != nil {
 		return model.Collection{Result: model.CollectionFailed, Reason: err}
 	}
-	end, forget := r.noteWindow(project, options.Drain+options.Bound(packBytes)+checkCommands*checkTimeout+measureTimeout)
+	end, forget := r.noteWindow(project, options.Drain+options.Bound(packBytes)+checkCommands*r.checkWait+measureTimeout)
 	defer forget()
 	exclusiveContext, cancel := context.WithDeadline(ctx, end)
 	defer cancel()
@@ -92,7 +92,7 @@ func (r *Repositories) collectClosed(outer context.Context, project uuid.UUID, o
 		}
 		return
 	}
-	measuring, cancel := context.WithTimeout(ctx, checkTimeout)
+	measuring, cancel := context.WithTimeout(ctx, r.checkWait)
 	defer cancel()
 	if collection.Before, err = r.countObjects(measuring, path); err != nil {
 		collection.Result, collection.Reason = model.CollectionFailed, err
@@ -219,7 +219,7 @@ var errDangling = errors.New("a ref names a missing object")
 // checkRefs checks that every ref names an object the repository holds, each command within
 // checkTimeout.
 func (r *Repositories) checkRefs(ctx context.Context, path string) error {
-	listing, cancel := context.WithTimeout(ctx, checkTimeout)
+	listing, cancel := context.WithTimeout(ctx, r.checkWait)
 	defer cancel()
 	refs, err := r.git(listing, path, gitCall{arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)"}})
 	if err != nil {
@@ -237,7 +237,7 @@ func (r *Repositories) checkRefs(ctx context.Context, path string) error {
 	if objects.Len() == 0 {
 		return nil
 	}
-	checking, cancelCheck := context.WithTimeout(ctx, checkTimeout)
+	checking, cancelCheck := context.WithTimeout(ctx, r.checkWait)
 	defer cancelCheck()
 	answers, err := r.git(checking, path, gitCall{arguments: []string{"cat-file", "--batch-check=%(objectname)"}, stdin: strings.NewReader(objects.String())})
 	if err != nil {
@@ -480,7 +480,7 @@ func (l leftoverRemover) readBatch(path string) ([]os.DirEntry, error) {
 // writtenByReceivePack says whether the `.keep` at path is receive-pack's: a regular file whose
 // content begins with "receive-pack ", read without blocking.
 func writtenByReceivePack(path string) bool {
-	info, err := os.Lstat(path)
+	info, err := os.Lstat(path) //nolint:gosec // G703: a .keep of the pack directory
 	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}

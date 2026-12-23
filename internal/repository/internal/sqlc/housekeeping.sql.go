@@ -109,6 +109,10 @@ const listRunFiles = `-- name: ListRunFiles :many
 SELECT runs.id, runs.project_id, runs.state, run_files.pruned_at AS files_pruned_at
 FROM runs LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = ANY($1::uuid[])
+UNION ALL
+SELECT assignments.id, runs.project_id, runs.state, run_files.pruned_at AS files_pruned_at
+FROM assignments JOIN runs ON runs.id = assignments.run_id LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE assignments.id = ANY($1::uuid[]) AND assignments.id <> assignments.run_id
 `
 
 type ListRunFilesRow struct {
@@ -118,7 +122,8 @@ type ListRunFilesRow struct {
 	FilesPrunedAt *time.Time
 }
 
-// What housekeeping needs to know of the runs its listing of runs/ and of the refs found.
+// What housekeeping needs to know of the runs its listing of runs/ and of the refs found. A
+// build's or a unit's directory is named by its assignment's id, and is its run's (B143).
 func (q *Queries) ListRunFiles(ctx context.Context, ids []uuid.UUID) ([]ListRunFilesRow, error) {
 	rows, err := q.db.Query(ctx, listRunFiles, ids)
 	if err != nil {
@@ -152,6 +157,10 @@ WHERE run_files.pruned_at IS NULL AND run_files.ended_at < now() - make_interval
       WHERE open.state IN ('waiting', 'queued', 'running') AND open.project_id = runs.project_id AND open.commit_hash = runs.commit_hash
   )
   AND NOT EXISTS (
+      SELECT FROM runs AS split
+      WHERE split.id = runs.parent_run AND split.state IN ('waiting', 'queued', 'running')
+  )
+  AND NOT EXISTS (
       SELECT FROM runs AS answered
       WHERE answered.answered_from = run_files.run_id
         AND answered.finished_at >= now() - make_interval(secs => $1::float8)
@@ -171,7 +180,8 @@ type LockPrunableRunsParams struct {
 // pass and against an answer that names one as its source (B74), which holds the row FOR SHARE:
 // such a row is skipped. A run whose commit an open run of its project will check out keeps its
 // ref, and a run that answered another within the retention keeps its log for that answer's
-// readers: both wait for a later pass whole.
+// readers: both wait for a later pass whole. So does a part while its split run is open: the
+// closing part is still to be given its files (B140).
 func (q *Queries) LockPrunableRuns(ctx context.Context, arg LockPrunableRunsParams) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, lockPrunableRuns, arg.RetentionSeconds, arg.Maximum)
 	if err != nil {

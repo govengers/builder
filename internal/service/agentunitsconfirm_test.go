@@ -18,18 +18,20 @@ import (
 )
 
 // The digest a build reports is the run's before its units are offered, so they run in the image
-// their binaries were built in, though no agent reported it before (B91, B121).
+// their binaries were built in, on an agent that reports it (B91, B121, B143).
 func TestUnitsGoOutWithTheImageTheirBuildRanIn(t *testing.T) {
 	t.Parallel()
-	plan := &planOf{units: 1}
+	plan := &planOf{units: 1, image: "sha256:" + strings.Repeat("c", 64)}
 	setup := unitsRunWith(t, plan, nil, testapplication.NewHello())
 	application, agent := setup.application, setup.agent
+	holdsImageAt(agent, setup.project, "") // the build's agent has yet to read it
 	agent.Capacity(2, 2, 0)
 	var build, unit protocol.Assign
 	agent.Read(protocol.TypeAssign, &build)
 	require.Empty(t, build.Manifest[0].Digest, "no report of the image")
 	digest, exit := "sha256:"+strings.Repeat("c", 64), 0
 
+	holdsImageAt(agent, setup.project, digest) // the agent read the image it built in
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: build.Assignment, Fence: build.Fence, Digest: digest, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
 	agent.Capacity(2, 2, build.Seq)
 	agent.Read(protocol.TypeAssign, &unit)
