@@ -58,6 +58,8 @@ type AgentObserver interface {
 	// ReceivedLog is a binary frame of a current connection: log bytes (B89).
 	ReceivedLog(key uuid.UUID, generation int64, frame []byte) error
 	Disconnected(key uuid.UUID, generation int64)
+	// PoolReported follows a pool report of a current connection that the hub took (B91).
+	PoolReported(key uuid.UUID)
 	// Revoked is an agent whose key was revoked or deleted, connected or not.
 	Revoked(key uuid.UUID)
 	// Owners are the agents that own running runs, connected or not: their keys are checked
@@ -141,8 +143,11 @@ type AgentHub struct {
 	// connect of a lower one, delayed past a newer one's whole connection, is not admitted.
 	seen map[uuid.UUID]int64
 	// runtimes is, per agent and session, the runtime its hello named (B150), kept across
-	// disconnects: the session the record holds, and those whose write did not answer.
+	// disconnects: the session the record holds, the one it held before (a list read may still
+	// show it), and those whose write did not answer.
 	runtimes map[uuid.UUID]map[uuid.UUID]string
+	// held is, per agent, the session of its last written hello.
+	held map[uuid.UUID]uuid.UUID
 	// keyLocks serialise per agent its admission, its revocation and the reconciliation's mark
 	// of its row (lockKey).
 	keyLocks map[uuid.UUID]*keyLock
@@ -195,7 +200,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	}
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
-		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{}, runtimes: map[uuid.UUID]map[uuid.UUID]string{}, pool: newAgentPool(options.PoolProjects),
+		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{}, runtimes: map[uuid.UUID]map[uuid.UUID]string{}, held: map[uuid.UUID]uuid.UUID{}, pool: newAgentPool(options.PoolProjects),
 		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
 		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
 	}
@@ -243,7 +248,7 @@ func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, fr
 		return nil
 	}
 	if frameType == protocol.TypePool { // the hub's own: the pool's reports (B91)
-		return h.receivePool(key, frame)
+		return h.receivePool(key, generation, frame)
 	}
 	if h.observer == nil {
 		return nil
@@ -328,11 +333,11 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	}
 	h.seen[key] = generation
 	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello)}
+	h.pool.forget(key) // a report is its connection's: the new one sends its own
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
-		h.disconnect.WithLabelValues(DisconnectReplaced).Inc()
-		replaced.connection.Close(protocol.CloseReplaced, "replaced")
+		h.closeReplaced(replaced)
 	}
 	// A revocation that committed after the write found no connection of the key yet: the key
 	// is read once more, under the key's lock. A connection it closed is no connection at all.
@@ -358,11 +363,17 @@ func (h *AgentHub) noteRuntime(key uuid.UUID, hello model.AgentConnection) {
 	h.runtimes[key][hello.Session] = model.AgentRuntime(hello.Runtime)
 }
 
-// keepRuntime drops the runtimes of the agent's other sessions: the record holds this one.
+// keepRuntime records that the record holds this session: its runtime stays, and that of the
+// session held before, for a list read that began before the write; the others go.
 func (h *AgentHub) keepRuntime(key, session uuid.UUID) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
-	h.runtimes[key] = map[uuid.UUID]string{session: h.runtimes[key][session]}
+	named := h.runtimes[key]
+	kept := map[uuid.UUID]string{session: named[session]}
+	if before, found := named[h.held[key]]; found {
+		kept[h.held[key]] = before
+	}
+	h.runtimes[key], h.held[key] = kept, session
 }
 
 // nameRuntimes gives each agent the runtime of the session its record holds.
@@ -372,6 +383,12 @@ func (h *AgentHub) nameRuntimes(agents []model.Agent) {
 	for index := range agents {
 		agents[index].Runtime = h.runtimes[agents[index].KeyID][agents[index].Session]
 	}
+}
+
+// closeReplaced ends the connection a newer one of the agent took over from.
+func (h *AgentHub) closeReplaced(replaced *agentLink) {
+	h.disconnect.WithLabelValues(DisconnectReplaced).Inc()
+	replaced.connection.Close(protocol.CloseReplaced, "replaced")
 }
 
 // welcome asks the observer what the connection's welcome carries; one it cannot answer closes
@@ -475,12 +492,12 @@ func (h *AgentHub) Disconnect(ctx context.Context, key uuid.UUID, generation int
 	current := found && link.generation == generation
 	if current {
 		delete(h.current, key)
+		h.pool.forget(key) // its runtime may change before it says hello again
 	}
 	h.mutex.Unlock()
 	if !current {
 		return
 	}
-	h.pool.forget(key) // its runtime may change before it says hello again
 	h.disconnect.WithLabelValues(reason).Inc()
 	if h.observer != nil {
 		h.observer.Disconnected(key, generation)
