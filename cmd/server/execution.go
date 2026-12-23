@@ -43,6 +43,9 @@ func (c executionConfiguration) validate() error {
 	if c.runsAtOnce < 1 || c.sandboxCPUs < 1 || c.sandboxMemoryMebibytes < 1 || c.sandboxProcesses < 1 || c.packMaximumMebibytes < 1 || c.workspaceMaximumMebibytes < 1 || c.workspaceMaximumFiles < 1 || c.waitingDeadlineSeconds < 1 {
 		return errors.New("RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES, PACK_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_MEBIBYTES, WORKSPACE_MAXIMUM_FILES and WAITING_DEADLINE_SECONDS must be at least 1")
 	}
+	if c.blobDiskFloorGibibytes < 0 {
+		return errors.New("BLOB_DISK_FLOOR_GIBIBYTES must be at least 0")
+	}
 	if err := model.CheckSandboxTmpfs(int64(c.sandboxTmpfsMebibytes)*mebibyte, int64(c.sandboxMemoryMebibytes)*mebibyte); err != nil {
 		return fmt.Errorf("SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w", c.sandboxTmpfsMebibytes, c.sandboxMemoryMebibytes, err)
 	}
@@ -329,6 +332,7 @@ func agentsOf(options *applicationOptions, businessServices *services, with *dis
 	return service.NewAgentDispatch(&service.AgentDispatchOptions{
 		AgentHub: businessServices.agents, RunService: businessServices.runs, Logs: with.reached.logs, Emitter: options.Emitter,
 		Stages: with.executions, Registerer: options.Metrics, Namespace: server.Namespace, CacheWriters: businessServices.keys,
+		Units:      businessServices.units,
 		NoAffinity: !options.Execution.affinity,
 		PullWait:   time.Duration(options.Execution.waitingDeadlineSeconds) * time.Second,
 	})
@@ -419,7 +423,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	agentBlobs, blobsController, err := newAgentBlobs(businessServices, dispatcher, reached.room, values.dataDirectory)
+	agentBlobs, blobsController, err := newAgentBlobs(businessServices, dispatcher, reached.room, values.dataDirectory, values.blobDiskFloorGibibytes)
 	if err != nil {
 		return nil, err
 	}
@@ -461,14 +465,16 @@ func newAgentObjects(keys *service.KeyService, holdings service.AgentHoldings, r
 
 // newAgentBlobs wires the routes of the files between agents (B144), on what the dispatcher's
 // agents hold.
-func newAgentBlobs(businessServices *services, assignments service.AgentAssignments, room *service.RoomLedger, dataDirectory string) (*service.AgentBlobs, *controller.AgentBlobsController, error) {
+func newAgentBlobs(businessServices *services, assignments service.AgentAssignments, room *service.RoomLedger, dataDirectory string, floorGibibytes int) (*service.AgentBlobs, *controller.AgentBlobsController, error) {
 	store, err := blobs.NewStore(filepath.Join(dataDirectory, blobs.DirectoryName))
 	if err != nil {
 		return nil, nil, err
 	}
+	bounds := model.DefaultBlobBounds()
+	bounds.DiskFloor = int64(floorGibibytes) << 30
 	agentBlobs, err := service.NewAgentBlobs(&service.AgentBlobsOptions{
 		KeyService: businessServices.keys, Assignments: assignments, Record: businessServices.runBlobs, Store: store, Room: room,
-		Bounds: model.DefaultBlobBounds(),
+		Bounds: bounds,
 	})
 	if err != nil {
 		return nil, nil, err
