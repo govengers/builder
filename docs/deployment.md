@@ -579,6 +579,18 @@ docker build --platform linux/amd64 -f docker/sandbox.Dockerfile -t builder-sand
 The image is built for linux/amd64 only, the one host of version 1 (design B50); `--platform linux/amd64`
 builds it on any other host too, under emulation.
 
+A second image of the same file, the target `browser`, is the sandbox image with Node.js and the headless Chromium
+of the Playwright version in `ui/bun.lock`, for this repository's browser journeys (the part `ui-e2e` of
+`hack/recipes.json`). Its tag names that version, and a change of the version needs a new image on the host and the
+new reference in the project's recipes:
+
+```sh
+docker build --platform linux/amd64 -f docker/sandbox.Dockerfile --target browser \
+    -t "builder-browser:playwright-$(hack/playwright-version.sh)" .
+```
+
+`just ui-e2e` refuses an image whose Chromium belongs to another version than the lock file's.
+
 It holds user `builder` (uid 1000, home `/home/builder`), git 2.50 or later with SHA1_DC (from trixie-backports,
 as the origin mirror's tests need; the build fails on an older one or one without SHA1_DC), Go (the toolchain of
 `go.mod`, with gcc for `-race`, `GOTOOLCHAIN=local`), just, Bun, golangci-lint, and PostgreSQL 18 for govengers/postgrestest,
