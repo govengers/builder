@@ -635,7 +635,7 @@ The image is built for linux/amd64 only, the one host of version 1 (design B50);
 builds it on any other host too, under emulation.
 
 A second image of the same file, the target `browser`, is the sandbox image with Node.js and the headless Chromium
-of the Playwright version in `ui/bun.lock`, for this repository's browser journeys (the part `ui-e2e` of
+of the Playwright version in `ui/bun.lock`, for this repository's browser journeys (the part `ui` of
 `hack/recipes.json`). Its tag names that version, and a change of the version needs a new image on the host and the
 new reference in the project's recipes:
 

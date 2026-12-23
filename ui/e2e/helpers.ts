@@ -46,6 +46,18 @@ export async function createProject(client: APIRequestContext, name: string, com
 }
 
 /**
+ * A step of a recipe that waits until the journey opens it: `wait` is the shell command for the
+ * recipe (bounded to a minute), `open` lets it through. The recipe runs on this host (fakedocker).
+ */
+export function gate(): { wait: string; open: () => void } {
+  const file = join(tmpdir(), `builder-ui-e2e-gate-${randomBytes(8).toString('hex')}`)
+  return {
+    wait: `n=0; until [ -e '${file}' ]; do n=$((n+1)); [ $n -lt 600 ] || exit 9; sleep 0.1; done`,
+    open: () => writeFileSync(file, ''),
+  }
+}
+
+/**
  * Runs `builder run check --no-follow` (the built CLI, E2E_BUILDER) in a fresh git repository
  * against the journeys' server: the CLI snapshots the tree, requests the run and pushes it
  * (B10, B11). Answers the run's id from the CLI's JSON events; removes the repository and the CLI's
