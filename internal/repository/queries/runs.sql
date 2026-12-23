@@ -436,10 +436,11 @@ UPDATE runs SET state = 'cancelled', summary = @summary, cancelled_at = clock_ti
 WHERE parent_run = @parent_run::uuid AND state IN ('waiting', 'queued');
 
 -- name: ListPartBlobs :many
--- The files of a split run's parts, which its closing part is given (design B140).
+-- The files of the named parts of a split run, which a follower (design B168) or the closing part
+-- (B140) is given.
 SELECT run_blobs.run_id, run_blobs.name, run_blobs.sha256, run_blobs.bytes, run_blobs.executable
 FROM run_blobs JOIN runs ON runs.id = run_blobs.run_id
-WHERE runs.parent_run = @parent::uuid AND NOT run_blobs.transient
+WHERE runs.parent_run = @parent::uuid AND runs.part = ANY (@parts::text[]) AND NOT run_blobs.transient
 LIMIT @maximum;
 
 -- name: SetRunFilesManifest :exec
@@ -451,10 +452,12 @@ UPDATE runs SET files_manifest = @manifest::text WHERE id = @id;
 SELECT name, sha256, bytes, executable FROM run_blobs WHERE run_id = @run_id AND NOT transient
 LIMIT @maximum;
 
--- name: PutClosingFiles :exec
--- The closing part's files, in one statement under the split run's lock (design B140, DAT-013).
+-- name: PutPartInputs :exec
+-- The files a follower (design B168) or the closing part (B140) is given, in one statement under
+-- the split run's lock (DAT-013). A follower's are transient: they go once it ended, and are no
+-- files of its own for the closing part or for a run answered from it.
 INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient)
-SELECT @run_id, unnest(@names::text[]), unnest(@hashes::text[]), unnest(@sizes::bigint[]), unnest(@executables::boolean[]), false;
+SELECT @run_id, unnest(@names::text[]), unnest(@hashes::text[]), unnest(@sizes::bigint[]), unnest(@executables::boolean[]), @transient::boolean;
 
 -- name: ListShardCountsOfTree :many
 -- How many shards each of the parts ran in when its command last judged the tree (design B135),

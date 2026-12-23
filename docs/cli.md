@@ -172,13 +172,26 @@ first run's verdict stands. The CLI looks for submodules up to the server's defa
 and directories; a larger tree is pushed, and the server judges it, submodules included. With `--no-follow` the CLI returns before the server looked
 for the commit, so nothing is pushed.
 
-A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
-up to three times with backoff, unless the run names a window of the server's object collection
-that refused it (design B117: the server answers 503 with `Retry-After` and
-`Builder-Maintenance-Until` after 20 s; git may report it only as a broken connection, so the CLI
-reads the run): the CLI then pushes again at the window's end when that lies within 30 minutes of
+Both steps of a push, the read of the server's references and `git push`, ride out a change of
+leader: while no leader answers (HTTP 502, 503 or 504, a connection that is refused, reset or
+stalled, an answer cut on its way or ended in the middle of git's protocol) a step is tried again with backoff for 2 minutes from its first
+such failure, and one line on standard error says so; a leader's own failure that may pass (HTTP
+500 or 429) is tried three times. A read of the server's references
+that is not answered within 10 s counts as unanswered. A server's last word is not tried again,
+also where the connection broke behind it: a pack over the server's bound, a line of the
+server's (`remote: builder: ...`, the receive hook's among them), a 4xx other than 429. One such
+line is the opposite: where it says `, push it again`, the server could not take the push now,
+and the CLI sends it again within the same 2 minutes. Before every further attempt the CLI reads the run: one that left
+`waiting`, because an attempt whose answer was lost landed or because someone cancelled it, is not
+pushed again, and the CLI goes by what it read there should its next read fail. No attempt begins
+once the 2 minutes are over. An answer cut after `git` was told "ok" counts as unknown, not as success. Where the
+run names a window of the server's object collection that refused the push (design B117: the server
+answers 503 with `Retry-After` and `Builder-Maintenance-Until` after 20 s; git may report it only
+as a broken connection, so the CLI reads the run), the CLI instead pushes again at the window's end when that lies within 30 minutes of
 the push's start, and otherwise stops at once with "the project's repository is under maintenance
-until <time> at the latest" and exit 5; a transfer whose rate stays below 1 byte per second for 60 s in a
+until <time> at the latest" and exit 5.
+
+A transfer whose rate stays below 1 byte per second for 60 s in a
 row is given up (libcurl's low-speed rule, git's `http.lowSpeedLimit=1` and `http.lowSpeedTime=60`:
 the rate is averaged over the last 5 s, sent and received bytes together; git has no idle deadline
 of its own). The server sends a keepalive every second while it checks the pack and runs its hook;
@@ -188,7 +201,7 @@ then one recovery window, B66), under the 60 s of the low-speed rule, so a busy 
 behind the same run's earlier push before the server reads it is bounded only by the push
 duration (30 min) and is given up after about 60 s of silence. If the
 snapshot fails, the CLI cancels the run it requested and exits 4. Every push starts with a read of
-the server's references (the pre-flight); if that fails (the server cannot be reached or refuses
+the server's references (the pre-flight); if that fails (no leader answers for those 2 minutes, or the server refuses
 the push token), git push is not started, and the CLI cancels the run and exits 4. Once git push
 has started, a pack may have reached the server whatever git reports, so the CLI never cancels
 then: it reads the run once, follows it when it left `waiting` with the snapshot's tree (only the
@@ -489,6 +502,10 @@ Splitting the tests of one package changes what they may assume:
 
 What the CLI sends, for the server's side (design "API of M1", B64, B72):
 
+- Every request of the CLI names its release, `builder/<version>` in `User-Agent`, also those of
+  `builder api`, of the log's handshake and of git (`git/builder builder/<version>`); the server
+  writes it on the request's event (`request.user_agent`). Nothing is refused for it. Only the
+  socket of a followed run does not (docs/dependencies.md).
 - API (through the generated client, `pkg/apiclient`): `Authorization: Bearer <API key>` on `POST /api/v1/runs` (body `project`, `recipe`,
   optional `ref`), `GET /api/v1/runs/{id}`, `POST /api/v1/runs/{id}/cancel` and
   `GET /api/v1/runs?filter=...&limit=50`; mutations carry an `Idempotency-Key`.

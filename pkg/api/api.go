@@ -111,6 +111,9 @@ type RecipePart struct {
 	// TargetSeconds is how long the part's longest shard should take: the server then chooses the
 	// count of shards from recorded times, at most shards.
 	TargetSeconds *int `json:"targetSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
+	// Needs names parts declared before this one whose outputs it is given: it is queued once they
+	// ended green.
+	Needs []string `json:"needs,omitempty" validate:"omitempty,min=1,max=4,dive,required"`
 }
 
 // RecipeClosing is the part of a split recipe that runs after the others (design B140).

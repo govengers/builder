@@ -415,6 +415,9 @@ type ExecutionOptions struct {
 	// slows a count; nil for the real one. CountTimeout bounds one count, 20 s when zero (B92).
 	Trees        func(remote *git.Repositories) service.Trees
 	CountTimeout time.Duration
+	// RefusePartNeeds makes the API refuse needs, as cmd/server does; the test application takes
+	// them.
+	RefusePartNeeds bool
 	// RefuseFiles is a RunService of EXECUTION=server, which moves no files between parts (B140).
 	RefuseFiles bool
 	// PushHoldTimeout bounds a push's wait for its hold of the repository's objects, 20 s when

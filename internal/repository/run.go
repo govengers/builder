@@ -800,13 +800,32 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 		if err := queries.CopyRunBlobs(ctx, sqlc.CopyRunBlobsParams{RunID: id, SourceRunID: *next.AnsweredFrom}); err != nil {
 			return err
 		}
-		answered, err = getRun(ctx, queries, id)
-		return err
+		if answered, err = getRun(ctx, queries, id); err != nil {
+			return err
+		}
+		return holdsSourceFiles(ctx, queries, *answered)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("answer run %s: %w", id, mapError(err))
 	}
 	return answered, nil
+}
+
+// holdsSourceFiles refuses, model.ErrConflict, an answered run whose files are not exactly its
+// source's: a name both hold with other contents, or one the copy left out (B140).
+func holdsSourceFiles(ctx context.Context, queries *sqlc.Queries, answered model.Run) error {
+	source, err := getRun(ctx, queries, *answered.AnsweredFrom)
+	if err != nil || source.Files.None() {
+		return err
+	}
+	files, err := runFiles(ctx, queries, answered.ID)
+	if err != nil {
+		return err
+	}
+	if model.FilesManifest(files) != source.FilesManifest {
+		return fmt.Errorf("run %s holds other files than its source %s: %w", answered.ID, source.ID, model.ErrConflict)
+	}
+	return nil
 }
 
 // keepSourceFiles holds the source's row of run_files FOR SHARE, recording its end first when the

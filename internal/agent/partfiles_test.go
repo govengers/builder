@@ -2,9 +2,12 @@ package agent_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -46,6 +49,11 @@ func (f *fakeFiles) Get(_ context.Context, _ uuid.UUID, hash, destination string
 
 func executionsWithFiles(t *testing.T, files hostshare.Files) agent.Executions {
 	t.Helper()
+	return executionsWithStore(t, files, nil)
+}
+
+func executionsWithStore(t *testing.T, files hostshare.Files, binaries *hostshare.Binaries) agent.Executions {
+	t.Helper()
 	data := t.TempDir()
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
 	require.NoError(t, err)
@@ -55,7 +63,7 @@ func executionsWithFiles(t *testing.T, files hostshare.Files) agent.Executions {
 		Checkout: func(context.Context, execute.Assignment, string) error { return errNever },
 	})
 	require.NoError(t, err)
-	return agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeNever{}, Files: files})
+	return agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeNever{}, Files: files, Binaries: binaries})
 }
 
 func command(shape func(*protocol.Assign)) protocol.Assign {
@@ -163,4 +171,156 @@ func TestAnUploadEndsWithTheRunsBound(t *testing.T) {
 	require.NoError(t, bounded.Err(), "the run's bound ended it, not the test's")
 	require.NotNil(t, outcome)
 	assert.Equal(t, protocol.Outcome{Verdict: "errored", Summary: "the output cover.out could not be uploaded"}, *outcome)
+}
+
+// An input that is a program is kept by the host: a second follower on it asks the server for
+// nothing (B143, B168).
+func TestAProgramTwoFollowersAreGivenIsFetchedOnce(t *testing.T) {
+	t.Parallel()
+	program := "a test binary"
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(program)))
+	files := &fakeFiles{held: map[string]string{hash: program}}
+	stored := filepath.Join(t.TempDir(), "binaries")
+	store, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: stored, Files: files})
+	require.NoError(t, err)
+	require.NoError(t, store.Load())
+	executions := executionsWithStore(t, files, store)
+	follower := func() protocol.Assign {
+		return command(func(assign *protocol.Assign) {
+			assign.Inputs = []model.PartInput{{Name: "build/test", SHA256: hash, Executable: true}}
+		})
+	}
+	for range 2 {
+		job, outcome := agent.PartFiles(t.Context(), executions, follower(), execute.Result{})
+		require.Nil(t, outcome)
+		require.Equal(t, []string{"build/test=" + program}, job.Command)
+		require.NotContains(t, job.Inputs[0].Path, stored, "the store holds it only until it is placed")
+		clear(files.held)
+	}
+}
+
+// Any other input is kept by the host too, and placed as what it is: no program.
+func TestAnInputThatIsNoProgramIsFetchedOnceAndStaysNone(t *testing.T) {
+	t.Parallel()
+	content := "a fixture"
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+	files := &fakeFiles{held: map[string]string{hash: content}}
+	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(t.TempDir(), "binaries"), Files: files})
+	require.NoError(t, err)
+	require.NoError(t, binaries.Load())
+	executions := executionsWithStore(t, files, binaries)
+	for range 2 {
+		job, outcome := agent.PartFiles(t.Context(), executions, command(func(assign *protocol.Assign) {
+			assign.Inputs = []model.PartInput{{Name: "build/fixture", SHA256: hash}}
+		}), execute.Result{})
+		require.Nil(t, outcome)
+		require.Equal(t, []string{"build/fixture=" + content}, job.Command)
+		require.Equal(t, hash, job.Inputs[0].SHA256, "the placed file is checked against its name's hash")
+		require.Zero(t, job.Modes[0]&0o111)
+		clear(files.held)
+	}
+}
+
+// panickingFiles panic at every fetch.
+type panickingFiles struct{ fakeFiles }
+
+func (*panickingFiles) Get(context.Context, uuid.UUID, string, string, bool) error { panic("broken") }
+
+func TestAPanicInAFetchEndsTheAssignmentOnly(t *testing.T) {
+	t.Parallel()
+	_, refused := agent.PartFiles(t.Context(), executionsWithFiles(t, &panickingFiles{}), command(func(assign *protocol.Assign) {
+		assign.Inputs = []model.PartInput{{Name: "build/test", SHA256: "h1"}}
+	}), execute.Result{})
+
+	require.NotNil(t, refused)
+	require.Equal(t, "the input build/test could not be fetched", refused.Summary)
+}
+
+// The store holds a program only until it is placed: one the store has no room for is gone from it
+// while its assignment still has it (B143, B168). Where the store's filesystem does not link, the
+// assignment has a copy that runs.
+func TestAProgramStaysWithItsAssignmentNotWithTheStore(t *testing.T) {
+	t.Parallel()
+	program := "a test binary"
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(program)))
+	for name, linked := range map[string]bool{"linked": true, "copied": false} {
+		files := &fakeFiles{held: map[string]string{hash: program}}
+		stored := filepath.Join(t.TempDir(), "binaries")
+		store, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: stored, Files: files, MaximumBytes: 1})
+		require.NoError(t, err)
+		require.NoError(t, store.Load())
+		executions := executionsWithStore(t, files, store)
+		if !linked {
+			agent.FailLinks(executions)
+		}
+
+		inputs, done, refused := agent.Staged(t.Context(), executions, command(func(assign *protocol.Assign) {
+			assign.Inputs = []model.PartInput{{Name: "build/test", SHA256: hash, Executable: true}}
+		}))
+
+		require.Nil(t, refused, name)
+		kept, err := os.ReadDir(stored)
+		require.NoError(t, err)
+		require.Empty(t, kept, name)
+		content, err := os.ReadFile(inputs[0].Path)
+		require.NoError(t, err, name)
+		require.Equal(t, program, string(content), name)
+		information, err := os.Stat(inputs[0].Path)
+		require.NoError(t, err, name)
+		require.Equal(t, os.FileMode(0o555), information.Mode().Perm(), name)
+		done()
+	}
+}
+
+// runtimePrepares is a runtime that gets a sandbox as far as its inputs.
+type runtimePrepares struct{ runtimeNever }
+
+func (runtimePrepares) Digest(context.Context, string) (string, error) {
+	return "sha256:" + strings.Repeat("a", 64), nil
+}
+
+func (runtimePrepares) CreateNetwork(context.Context, string, map[string]string) error { return nil }
+
+func (runtimePrepares) RemoveNetwork(context.Context, string) error { return nil }
+
+// objectsAtHand have every commit.
+type objectsAtHand struct{ objectsFailing }
+
+func (*objectsAtHand) Fetch(context.Context, uuid.UUID, string, ...string) (string, error) {
+	return "", nil
+}
+
+// A program the server answers with other bytes than its hash names ends the assignment errored
+// before anything of it runs, though it is placed from the host's store (B123, B168).
+func TestAProgramWithOtherBytesNeverRuns(t *testing.T) {
+	t.Parallel()
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte("a test binary")))
+	files := &fakeFiles{held: map[string]string{hash: "another program"}}
+	data, err := os.MkdirTemp("/tmp", "parts") // a unix socket's path is short
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(data) })
+	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(data, "agent", "binaries"), Files: files})
+	require.NoError(t, err)
+	require.NoError(t, binaries.Load())
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
+	require.NoError(t, err)
+	runner := filepath.Join(data, "builder")
+	require.NoError(t, os.WriteFile(runner, []byte("the runner"), 0o700)) //nolint:gosec // G306: executable
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: runner,
+		Runtime: runtimePrepares{}, Cgroups: execute.Cgroups{Root: t.TempDir()}, Logs: logs,
+		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimePrepares{}, Files: files, Binaries: binaries, Objects: &objectsAtHand{}})
+	follower := command(func(assign *protocol.Assign) {
+		assign.Project, assign.Image, assign.Timeout, assign.Command = uuid.New(), "golang:1", 60, []string{"true"}
+		assign.Inputs = []model.PartInput{{Name: "build/test", SHA256: hash, Executable: true}}
+	})
+
+	execution := executions.Execute(t.Context(), follower, func(time.Time) { t.Error("the command was started") })
+
+	require.Equal(t, protocol.Outcome{Verdict: "errored", Summary: "the input is not the file its hash names: build/test"}, execution.Outcome)
+	_, err = execution.Release(t.Context())
+	require.NoError(t, err)
 }

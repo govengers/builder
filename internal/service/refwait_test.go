@@ -644,12 +644,23 @@ func TestTheRetriesOfAWaitingRunLeaveTheLadderWhereItWas(t *testing.T) {
 	id := requestRefRun(t, fixture.application, unknownCommit())
 	fetched(6) // more than the ladder has rungs, all within its second one
 
+	cancelled := time.Now()
 	_, err := fixture.application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: id}, nil)
 	require.NoError(t, err)
 	fixture.noWait(id)
-	after := fixture.fetches()
 
-	fetched(after + 2) // the retry that was armed for the run, then the ladder's second rung
+	// The retry armed for the run ends, then the ladder's second rung. It is known by the pause
+	// before it, since the retries of a waiting run come every 10 ms; how many fetches ran by the
+	// time this looks says nothing.
+	require.Eventually(t, func() bool {
+		ends := fixture.application.Events.MatchingTimed("project.id", fixture.project.String())
+		for i := 1; i < len(ends); i++ {
+			if ends[i].At.After(cancelled) && ends[i].At.Sub(ends[i-1].At) > 2*time.Second {
+				return true
+			}
+		}
+		return false
+	}, testapplication.AwaitDeadline, 10*time.Millisecond, "the ladder's second rung")
 	require.False(t, stale(), "the ladder's last rung is still due")
 }
 
@@ -1027,26 +1038,23 @@ func TestAnOriginChangedWhileAnAbsentCommitIsDecidedIsFetchedFirst(t *testing.T)
 // its retries would go on forever where every fetch fails alike.
 func TestAResyncDropsTheWaitOfARunThatEndedUnseen(t *testing.T) {
 	t.Parallel()
-	fixture := newMirrored(t, testapplication.ExecutionOptions{Origin: &testapplication.OriginOptions{
-		RetryLadder: []time.Duration{time.Hour},
-	}})
-	fixture.application.Execution.Origins.SetRoomFree(func() (int64, error) { return 0, nil })
-	id := requestRefRun(t, fixture.application, unknownCommit())
-	fixture.waits(id, 2)
-	exec := func(statement string) {
-		_, err := fixture.application.Pool.Exec(t.Context(), statement)
-		require.NoError(t, err)
-	}
-	exec("ALTER TABLE runs DISABLE TRIGGER livewire_notify")
-	_, err := fixture.application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: id}, nil)
+	fixture := newMirrored(t, testapplication.ExecutionOptions{})
+	// No change of the run is ever told and no intake of it looks for a commit, so nothing but the
+	// resynchronisation can drop the wait it is given here.
+	_, err := fixture.application.Pool.Exec(t.Context(), "ALTER TABLE runs DISABLE TRIGGER livewire_notify")
 	require.NoError(t, err)
-	exec("ALTER TABLE runs ENABLE TRIGGER livewire_notify")
-	_, waiting := fixture.application.Execution.Origins.Waits(id)
+	admin := fixture.application.Client(t, testapplication.AdminKey)
+	requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	_, err = admin.CancelRun(t.Context(), apiclient.CancelRunParameters{ID: requested.ID}, nil)
+	require.NoError(t, err)
+	fixture.application.Execution.Origins.Register(fixture.project, requested.ID)
+	_, waiting := fixture.application.Execution.Origins.Waits(requested.ID)
 	require.True(t, waiting, "the end went unseen")
 
 	fixture.application.Execution.Dispatcher.Resync()
 
-	fixture.noWait(id)
+	fixture.noWait(requested.ID)
 }
 
 // Whether a failed fetch climbs the ladder is decided when it is admitted: one a run asked for

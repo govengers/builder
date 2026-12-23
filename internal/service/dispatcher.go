@@ -172,7 +172,7 @@ func hostAfterFunc(delay time.Duration, work func()) (stop func() bool) {
 // still owed.
 func dispatcherParts(options *DispatcherOptions, logOwed func(run uuid.UUID) bool) (*PartsService, error) {
 	return NewPartsService(&PartsServiceOptions{
-		RunService: options.RunService, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership, LogOwed: logOwed,
+		RunService: options.RunService, Remote: options.IntakeService.remote, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership, LogOwed: logOwed,
 	})
 }
 
@@ -1586,15 +1586,18 @@ func isMaintenance(err error) bool {
 	return errors.As(err, &maintenance)
 }
 
-// armedDeadline is the waiting deadline of a run, armed at at; stop disarms it.
+// armedDeadline is the waiting deadline of a run and the one scheduling that owns it, from its
+// arming until its takeover is over: a timer that fired while another scheduling owns the deadline,
+// or none does, decides nothing, and nobody but the owner arms the same deadline again. stop stops
+// its timer.
 type armedDeadline struct {
 	at         time.Time
-	generation uint64 // which scheduling armed it: a retry of the same deadline is another one
+	generation uint64 // the scheduling's
 	stop       func() bool
 }
 
 // expiry is one armed expiry of a run's deadline due: its attempt-th try, armed by the
-// scheduling generation.
+// scheduling generation, 0 before it is armed.
 type expiry struct {
 	due        time.Time
 	attempt    int
@@ -1605,18 +1608,28 @@ type expiry struct {
 // the end of the collection's window that moved it plus the drain's bound (B117). A deadline is
 // armed once; a later one replaces it.
 func (d *Dispatcher) arm(ctx context.Context, run model.Run) {
-	due := waitingDeadline(run, d.deadline)
-	d.schedule(ctx, run, expiry{due: due, attempt: 1}, max(0, due.Sub(d.now())))
+	d.rearm(ctx, run, expiry{})
 }
 
-// schedule arms the expiry of run's deadline after wait: the first try at the deadline itself, a
-// later one after the backoff of a takeover that failed for a moment. Each scheduling is a
-// generation of its own, so the stop handle of an expiry that fired at once and armed its retry
-// before this call stored the handle never overwrites the retry's.
-func (d *Dispatcher) schedule(ctx context.Context, run model.Run, next expiry, wait time.Duration) {
+// rearm is arm by the expiry owner, which arms its run's deadline again whatever it is now.
+func (d *Dispatcher) rearm(ctx context.Context, run model.Run, owner expiry) {
+	due := waitingDeadline(run, d.deadline)
+	d.schedule(ctx, run, owner, expiry{due: due, attempt: 1}, max(0, due.Sub(d.now())))
+}
+
+// schedule arms the expiry next of run's deadline after wait: the first try at the deadline itself,
+// a later one after the backoff of a takeover that failed for a moment. The deadline's owner hands
+// it over to next; anybody else, the zero owner, only takes a deadline that nobody owns or that lies
+// before next's. Each scheduling is a generation of its own, so the stop handle of an expiry that
+// fired at once and armed its retry before this call stored the handle never overwrites the retry's.
+func (d *Dispatcher) schedule(ctx context.Context, run model.Run, owner, next expiry, wait time.Duration) {
 	d.mutex.Lock()
 	armed, found := d.deadlines[run.ID]
-	if (found && !next.due.After(armed.at)) || d.stopped || d.paused {
+	free := !found || next.due.After(armed.at)
+	if owner.generation != 0 {
+		free = d.ownsLocked(run.ID, owner)
+	}
+	if !free || d.stopped || d.paused {
 		d.mutex.Unlock()
 		return
 	}
@@ -1652,28 +1665,38 @@ func (d *Dispatcher) disarm(run uuid.UUID) {
 // armed again; a run whose deadline a window moved ends errored, not cancelled (B117). A run whose
 // takeover failed for a moment is tried again after a backoff (tryAgain); a pushed run is never
 // ended "no push received" while its push may have landed (B66, B92). A takeover a pause or the
-// server's stop ended decides nothing: the resume and the next start reconcile the run (B81).
+// server's stop ended decides nothing: the resume and the next start reconcile the run (B81). An
+// expiry that no longer owns the deadline does nothing but say so; the fence comes before the question,
+// so a loss of the leadership after it, which disarms every deadline, ends the takeover too.
 func (d *Dispatcher) expire(server context.Context, run model.Run, current expiry) {
-	if !d.claim(run.ID, current) {
-		return
-	}
+	fenced, release := fence(server, d.leader) // a pause ends it; the resume arms the deadline again
+	defer release()
 	we := wideevent.Begin(d.emitter, "run.expire")
 	defer we.Emit()
 	we.UUID("run.id", run.ID)
+	if !d.owns(run.ID, current) {
+		we.String("run.expire", expiryDisowned).Success()
+		return
+	}
+	// It owns the deadline until its takeover is over, and on while a push in flight decides.
+	parked := false
+	defer func() {
+		if !parked {
+			d.disownDeadline(run.ID, current)
+		}
+	}()
 	if current.attempt > 1 {
 		we.Int("run.expire_attempt", current.attempt)
 	}
 	// Bounded, and ended by the server's stop: it may wait on a project's repository.
-	fenced, release := fence(wideevent.NewContext(server, we), d.leader) // a pause ends it; the resume arms the deadline again
-	defer release()
-	ctx, cancel := context.WithTimeout(fenced, d.intake.RecoveryTimeout())
+	ctx, cancel := context.WithTimeout(wideevent.NewContext(fenced, we), d.intake.RecoveryTimeout())
 	if d.moved(ctx, &run, current.due) {
 		cancel()
 		we.String("run.expire", "a collection's window moved its deadline").Success()
-		d.arm(server, run)
+		d.rearm(server, run, current)
 		return
 	}
-	decided, err := d.intake.Reconcile(ctx, run)
+	decided, err := d.intake.ReconcileWhile(ctx, run, func() bool { return d.owns(run.ID, current) })
 	cancel()
 	if err != nil {
 		we.Err("run.reconcile_error", err)
@@ -1687,12 +1710,15 @@ func (d *Dispatcher) expire(server context.Context, run model.Run, current expir
 		we.String("run.expire", "its intake ended the run ("+decided.Run.Summary+")").Success()
 	case fenced.Err() != nil:
 		we.String("run.expire", "ended by a pause or the server's stop").Success()
+	case !d.owns(run.ID, current):
+		we.String("run.expire", expiryDisowned).Success()
 	case d.deferred(server, we, &run, current, err):
+		parked = errors.Is(err, ErrPushInFlight)
 	default:
 		if takenAgain(err) { // its tries outlasted their bound
 			err = fmt.Errorf("%w: %w", errTakeoverExhausted, err)
 		}
-		d.endExpired(wideevent.NewContext(server, we), run, err)
+		d.endExpired(wideevent.NewContext(server, we), run, current, err)
 	}
 }
 
@@ -1713,7 +1739,7 @@ func (d *Dispatcher) deferred(server context.Context, we *wideevent.Event, run *
 	case errors.As(err, &maintenance):
 		run.MaintenanceUntil = &maintenance.Until
 		we.String("run.expire", "a collection's window moved its deadline").Success()
-		d.arm(server, *run)
+		d.rearm(server, *run, current)
 		return true
 	case takenAgain(err):
 		return d.tryAgain(server, we, *run, current)
@@ -1736,23 +1762,37 @@ func (d *Dispatcher) tryAgain(server context.Context, we *wideevent.Event, run m
 	}
 	d.expiryRetries.Inc()
 	we.String("run.expire", "its intake failed for a moment; tried again").Success()
-	d.schedule(server, run, expiry{due: current.due, attempt: current.attempt + 1}, retryBackoff(current.attempt))
+	d.schedule(server, run, current, expiry{due: current.due, attempt: current.attempt + 1}, retryBackoff(current.attempt))
 	return true
 }
 
-// claim takes the armed expiry current of run; false when a later deadline replaced it after its
-// timer fired: that one decides (B117).
-func (d *Dispatcher) claim(run uuid.UUID, current expiry) bool {
+// expiryDisowned is what the event of an expiry says that no longer owns its deadline.
+const expiryDisowned = "its deadline is over or another expiry's"
+
+// errDeadlineLost is an expiry that no longer owns the deadline it acts on: whoever does decides.
+// It is no conflict: the run waits on, with what its push left.
+var errDeadlineLost = errors.New("the run's deadline is another expiry's")
+
+// owns says whether current owns run's deadline: not once a later deadline or its own next try
+// replaced it, nor once it was disarmed, by a pause or because the run waits no more.
+func (d *Dispatcher) owns(run uuid.UUID, current expiry) bool {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
+	return d.ownsLocked(run, current)
+}
+
+func (d *Dispatcher) ownsLocked(run uuid.UUID, current expiry) bool {
 	armed, found := d.deadlines[run]
-	if found && armed.at.After(current.due) {
-		return false
-	}
-	if found && armed.generation == current.generation {
+	return found && armed.generation == current.generation
+}
+
+// disownDeadline ends current's ownership of run's deadline, if it still has it: its takeover is over.
+func (d *Dispatcher) disownDeadline(run uuid.UUID, current expiry) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.ownsLocked(run, current) {
 		delete(d.deadlines, run)
 	}
-	return true
 }
 
 // moved reads the run again and moves its deadline past a window this server runs in its
@@ -1796,37 +1836,37 @@ func takenAgain(err error) bool {
 // why its last taking failed: errored under maintenance when a collection's window moved its
 // deadline and nothing of its own landed (B117), else cancelled with the summary that says what
 // it missed (B66, B92).
-func (d *Dispatcher) endExpired(ctx context.Context, run model.Run, err error) {
+func (d *Dispatcher) endExpired(ctx context.Context, run model.Run, current expiry, err error) {
 	exhausted := errors.Is(err, errTakeoverExhausted)
 	landed := run.Pushed && (errors.Is(err, ErrNotAccepted) || errors.Is(err, ErrNoCount) || exhausted)
 	switch {
 	case landed:
 		// its push landed: never "no push received" (B92)
-		d.cancelExpired(ctx, run, model.SummaryNotAccepted)
+		d.cancelExpired(ctx, run, current, model.SummaryNotAccepted)
 	case errors.Is(err, ErrAwaitsOrigin):
 		// whatever window moved its deadline: its commit is what it missed (B113)
-		d.endAwaitingCommit(ctx, run)
+		d.endAwaitingCommit(ctx, run, current)
 	case exhausted || errors.Is(err, ErrNoCount):
 		// a run with ref whose intake kept failing, or found no free count: not taken, whatever
 		// window once moved its deadline (B66, B92)
-		d.cancelExpired(ctx, run, model.SummaryNotTaken)
+		d.cancelExpired(ctx, run, current, model.SummaryNotTaken)
 	case run.MaintenanceUntil != nil:
-		d.endWaiting(ctx, run, model.SummaryMaintenance(*run.MaintenanceUntil), func(attempt context.Context) error {
+		d.endWaiting(ctx, run, current, model.SummaryMaintenance(*run.MaintenanceUntil), func(attempt context.Context) error {
 			_, err := d.runs.ExpireUnderMaintenance(attempt, run.ID, *run.MaintenanceUntil)
 			return err
 		})
 	case !run.Pushed:
-		d.cancelExpired(ctx, run, model.SummaryNotTaken)
+		d.cancelExpired(ctx, run, current, model.SummaryNotTaken)
 	default:
-		d.cancelExpired(ctx, run, model.SummaryNoPush)
+		d.cancelExpired(ctx, run, current, model.SummaryNoPush)
 	}
 }
 
 // endAwaitingCommit finishes errored a run whose deadline passed while it waited for its commit,
 // with why it never came (B113).
-func (d *Dispatcher) endAwaitingCommit(ctx context.Context, run model.Run) {
+func (d *Dispatcher) endAwaitingCommit(ctx context.Context, run model.Run, current expiry) {
 	cause := d.intake.awaited(run.ID)
-	d.endWaiting(ctx, run, cause.Error(), func(attempt context.Context) error {
+	d.endWaiting(ctx, run, current, cause.Error(), func(attempt context.Context) error {
 		_, err := d.runs.ExpireAwaitingCommit(attempt, run.ID, cause, run.MaintenanceUntil)
 		if err == nil {
 			d.intake.failures.CountFailure(cause)
@@ -1836,8 +1876,8 @@ func (d *Dispatcher) endAwaitingCommit(ctx context.Context, run model.Run) {
 }
 
 // cancelExpired cancels a run whose deadline passed without its push taken, with summary (B66).
-func (d *Dispatcher) cancelExpired(ctx context.Context, run model.Run, summary string) {
-	d.endWaiting(ctx, run, summary, func(attempt context.Context) error {
+func (d *Dispatcher) cancelExpired(ctx context.Context, run model.Run, current expiry, summary string) {
+	d.endWaiting(ctx, run, current, summary, func(attempt context.Context) error {
 		_, err := d.runs.ExpireWaiting(attempt, run.ID, summary, run.MaintenanceUntil)
 		return err
 	})
@@ -1848,7 +1888,7 @@ func (d *Dispatcher) cancelExpired(ctx context.Context, run model.Run, summary s
 // a fresh bounded context, tried again with backoff while the server lives (B66). end is guarded
 // on the deadline it expired for: a collection's window that moved it meanwhile arms the moved
 // one instead (B117).
-func (d *Dispatcher) endWaiting(ctx context.Context, run model.Run, summary string, end func(attempt context.Context) error) {
+func (d *Dispatcher) endWaiting(ctx context.Context, run model.Run, current expiry, summary string, end func(attempt context.Context) error) {
 	we := wideevent.FromContext(ctx)
 	attempts, err := retry(ctx, func() error {
 		if err := awaitLeader(ctx, d.leader); err != nil { // a paused server writes nothing (B81)
@@ -1856,6 +1896,9 @@ func (d *Dispatcher) endWaiting(ctx context.Context, run model.Run, summary stri
 		}
 		fenced, release := fence(ctx, d.leader)
 		defer release()
+		if !d.owns(run.ID, current) { // a pause between two attempts gave the deadline away
+			return errDeadlineLost
+		}
 		attempt, cancel := context.WithTimeout(fenced, recordAttemptTimeout)
 		defer cancel()
 		return end(attempt)
@@ -1866,9 +1909,16 @@ func (d *Dispatcher) endWaiting(ctx context.Context, run model.Run, summary stri
 	switch {
 	case errors.Is(err, ErrDeadlineMoved):
 		we.String("run.expire", "a collection's window moved its deadline").Success()
-		if current, readError := d.byID(ctx, run.ID); readError == nil {
-			d.arm(ctx, *current) // the change of the move arms it too; arming twice is harmless
+		// As its owner: a short window moves the recorded end and leaves the deadline as it is, and
+		// the change of the move found the deadline taken.
+		if moved, readError := d.byID(ctx, run.ID); readError == nil {
+			d.rearm(ctx, *moved, current)
+		} else {
+			d.schedule(ctx, run, current, expiry{due: current.due, attempt: current.attempt + 1}, retryBackoff(current.attempt))
 		}
+		return
+	case errors.Is(err, errDeadlineLost):
+		we.String("run.expire", expiryDisowned).Success()
 		return
 	case errors.Is(err, model.ErrConflict):
 		we.String("run.expire", "the run moved on").Success()

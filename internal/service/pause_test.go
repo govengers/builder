@@ -148,7 +148,8 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	awaitLeaderState(t, application.Leader, leadership.StatePaused)
 	expire() // the deadline falls into the absence: it writes nothing (B81)
 	// Joined before the resume: its event must not be counted as the resumed expiry's.
-	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "ended by a pause or the server's stop"})
+	// The pause ended it, or had disarmed its deadline by then.
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String()})
 	close(command.release) // the command ends and its log becomes whole while the database is away
 	whole := int64(len("before the database went\nafter the database went\n"))
 	var size int64
@@ -196,7 +197,7 @@ func restartUnderARun(t *testing.T, absence time.Duration) {
 	require.Equal(t, 1, reconciled["reconcile"].(map[string]any)["executing"], "the reconciliation left the executing run alone")
 
 	// The resume armed the waiting run's deadline again; it is due. A capture before it can only be
-	// the run with ref's, whose dispatcher armed it late: fired, it ends nothing (the run moved on).
+	// the run with ref's, whose dispatcher armed it late: fired, it ends nothing (that run waits no more).
 	for fired := 0; ; fired++ {
 		require.Less(t, fired, 3, "the waiting run's deadline was never armed again")
 		expiries := len(application.Events.Matching("name", "run.expire"))

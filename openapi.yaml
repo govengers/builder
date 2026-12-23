@@ -2775,6 +2775,12 @@
           "name": {
             "type": "string"
           },
+          "needs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "outputs": {
             "items": {
               "type": "string"

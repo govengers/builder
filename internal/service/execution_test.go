@@ -374,7 +374,7 @@ func TestAWaitingRunWithoutPushIsCancelledAtItsDeadline(t *testing.T) {
 	require.Nil(t, run.CancelledBy, "builder cancelled it, no key")
 
 	timer.fireAll()
-	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "the run moved on"})
+	application.Events.AwaitFields(t, map[string]string{"name": "run.expire", "run.id": requested.ID.String(), "run.expire": "its deadline is over or another expiry's"})
 }
 
 // silentFeed is a change feed that reports nothing until ctx ends: the reconciliation alone.
