@@ -292,6 +292,41 @@ func TestAPauseEndsTheRunningFetch(t *testing.T) {
 	harness.requireNoStart(t, 100*time.Millisecond)
 }
 
+// A pause cancels the leading period before the period's own goroutine ends it. Held in that
+// window, the service takes no request, and the running fetch's end starts no pending one.
+func TestAPausedPeriodStartsNoFetchBeforeItEnded(t *testing.T) {
+	held := &heldCleaning{cleaningRepositories: &cleaningRepositories{}, release: make(chan struct{})}
+	harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) { options.Repositories = held })
+	t.Cleanup(func() { close(held.release) }) // before the harness's cleanup, which waits for Run
+	require.Eventually(t, func() bool { return held.cleaned.Load() > 0 }, 10*time.Second, time.Millisecond)
+	running, pending := uuid.New(), uuid.New()
+	harness.service.Request(running)
+	require.Equal(t, running, harness.awaitStart(t))
+	harness.service.Request(pending) // the one slot is taken
+
+	harness.leadership.mutex.Lock()
+	harness.leadership.pause()
+	harness.leadership.mutex.Unlock()
+	late := uuid.New()
+	harness.service.Request(late)
+
+	require.False(t, harness.service.HoldsFetchState(late), "a request after the pause is dropped")
+	harness.events.Await(t, "project.id", running.String())
+	harness.requireNoStart(t, 100*time.Millisecond)
+}
+
+// heldCleaning holds the period's goroutine at its cleaning of the staging until the test releases it.
+type heldCleaning struct {
+	*cleaningRepositories
+	release chan struct{}
+}
+
+func (r *heldCleaning) CleanStaging() error {
+	r.cleaned.Add(1)
+	<-r.release
+	return nil
+}
+
 // waitForLeading waits until Run leads: its leading period cleaned the staging.
 func waitForLeading(t *testing.T, harness *originHarness) {
 	t.Helper()

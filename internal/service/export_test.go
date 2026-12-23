@@ -239,3 +239,12 @@ func (s *OriginService) FetchesRequested() bool {
 	}
 	return false
 }
+
+// HoldsFetchState says whether the leading period keeps admission state for the project, as a
+// taken request does.
+func (s *OriginService) HoldsFetchState(project uuid.UUID) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	_, found := s.states[project]
+	return found
+}
