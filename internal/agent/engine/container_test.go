@@ -28,6 +28,8 @@ type sandboxRuntime struct {
 	listed   []map[string]any
 	networks []map[string]any
 	info     map[string]any
+	// engine holds the images and the volumes they declare.
+	engine *fakeEngine
 }
 
 func (s *sandboxRuntime) serve(writer http.ResponseWriter, request *http.Request, path string) bool {
@@ -75,6 +77,8 @@ func sandboxEngine(t *testing.T) (*Engine, *sandboxRuntime) {
 	fake := newFakeEngine(t)
 	runtime := &sandboxRuntime{queries: map[string]string{}, status: map[string]int{}}
 	fake.sandboxes = runtime.serve
+	fake.images[image] = image
+	runtime.engine = fake
 	engine, err := New(&Options{
 		Socket: fake.socket, Instance: "instance-1", Registerer: prometheus.NewRegistry(), Namespace: "builder",
 	})
@@ -123,6 +127,65 @@ func TestASandboxIsCreatedAsB90Says(t *testing.T) {
 	require.Len(t, host.Mounts, 1)
 	require.True(t, host.Mounts[0].ReadOnly)
 	require.InDelta(t, 1, testutil.ToFloat64(engine.metrics.Calls.WithLabelValues(callContainerCreate, containers.OutcomeOK)), 0)
+}
+
+// An image whose declared volume lies over a mount of the sandbox or the kernel's file systems
+// is refused before a container is made of it; a volume elsewhere is the image's own.
+func TestAnImageWithAVolumeInTheWayIsNotMadeAContainer(t *testing.T) {
+	t.Parallel()
+	spec := containers.ContainerSpec{Name: "x", Image: image, Mounts: []containers.Mount{{Source: "/data", Target: "/workspace"}}}
+	for _, volume := range []string{"/sys/fs/cgroup", "/workspace/out"} {
+		engine, runtime := sandboxEngine(t) // an image's volumes never change under its id
+		runtime.engine.declare(volume)
+		_, err := engine.CreateContainer(t.Context(), spec)
+		require.ErrorIs(t, err, containers.ErrVolumeInTheWay, volume)
+		require.NotContains(t, runtime.requests, "POST /containers/create")
+	}
+
+	engine, runtime := sandboxEngine(t)
+	runtime.engine.declare("/var/lib/data")
+	_, err := engine.CreateContainer(t.Context(), spec)
+	require.NoError(t, err)
+}
+
+// Docker makes no volume where a mount or the tmpfs lies, so one at exactly such a path passes;
+// a path that reaches it only through a link does not (B90).
+func TestAVolumeAtExactlyAMountPasses(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	spec := containers.ContainerSpec{
+		Name: "x", Image: image, Tmpfs: 1, Mounts: []containers.Mount{{Source: "/data", Target: "/workspace"}, {Source: "/socket", Target: "/run/builder"}},
+	}
+	runtime.engine.declare("/tmp", "/workspace/")
+	_, err := engine.CreateContainer(t.Context(), spec)
+	require.NoError(t, err)
+	for _, volume := range []string{"/tmp/x", "/run", "/var/run/builder"} {
+		engine, runtime := sandboxEngine(t)
+		runtime.engine.declare(volume)
+		_, err := engine.CreateContainer(t.Context(), spec)
+		require.ErrorIs(t, err, containers.ErrVolumeInTheWay, volume)
+	}
+}
+
+// A creation takes the volumes from the image's lookup, and an image gone since is a missing
+// image and no failed call (B90, B91).
+func TestACreationUsesTheLookupAndAVanishedImageIsNoFailure(t *testing.T) {
+	t.Parallel()
+	engine, runtime := sandboxEngine(t)
+	spec := containers.ContainerSpec{Name: "x", Image: image}
+	_, err := engine.Digest(t.Context(), image)
+	require.NoError(t, err)
+	_, err = engine.CreateContainer(t.Context(), spec)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, runtime.engine.inspects.Load(), "one inspection, the lookup's")
+
+	runtime.engine.removeImage(image)
+	runtime.status["/containers/create"] = http.StatusNotFound
+	_, err = engine.CreateContainer(t.Context(), spec)
+	require.ErrorIs(t, err, model.ErrImageMissing)
+	for _, call := range []string{callContainerCreate, callImageInspect} {
+		require.InDelta(t, 0, testutil.ToFloat64(engine.metrics.Calls.WithLabelValues(call, containers.OutcomeError)), 0, call)
+	}
 }
 
 // Killing or removing a container that is gone, or a network that is gone, is done: the agent's
