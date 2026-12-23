@@ -14,12 +14,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -813,8 +815,9 @@ func TestAFailureOfItsOwnBesideALivePackedRefsLockAnswersAtOnce(t *testing.T) {
 	require.Less(t, time.Since(began), 5*time.Second, "no wait for the refs lock")
 }
 
-// A push recovers only a run's ref that a stale lock kept out: the ref missing and its lock there
-// recovers (the client's next push passes); the ref there beside its lock, or the ref missing
+// A push recovers only a run's ref that a stale lock keeps out: the ref missing and its lock there
+// recovers, before receive-pack for a lock a dead server left (the push passes) and after it for one
+// left meanwhile (the client's next push passes); the ref there beside its lock, or the ref missing
 // without its lock (a refusal of the hook), removes nothing, though another stale lock is there
 // (B75).
 func TestAPushRecoversOnlyARefAStaleLockKeptOut(t *testing.T) {
@@ -845,9 +848,8 @@ func TestAPushRecoversOnlyARefAStaleLockKeptOut(t *testing.T) {
 	kept := uuid.Must(uuid.NewV7())
 	keptLock := filepath.Join(runs, kept.String()+".lock")
 	require.NoError(t, os.WriteFile(keptLock, nil, 0o600))
-	require.Error(t, push(kept, "refs/runs/"+kept.String(), "package one\n"), "the stale lock keeps the push out")
+	require.NoError(t, push(kept, "refs/runs/"+kept.String(), "package one\n"), "the stale lock goes before the push")
 	require.NoFileExists(t, keptLock, "recovered")
-	require.NoError(t, push(kept, "refs/runs/"+kept.String(), "package one\n"), "the next push passes")
 
 	other := filepath.Join(path, "refs", "pins", "other.lock")
 	require.NoError(t, os.MkdirAll(filepath.Dir(other), 0o750))
@@ -865,17 +867,18 @@ func TestAPushRecoversOnlyARefAStaleLockKeptOut(t *testing.T) {
 	// The client goes once the answer starts: the request's context ends, the recovery runs on.
 	gone := uuid.Must(uuid.NewV7())
 	goneLock := filepath.Join(runs, gone.String()+".lock")
-	require.NoError(t, os.WriteFile(goneLock, nil, 0o600))
-	server := hangingUpServer(t, repositories, project, gone)
+	server := hangingUpServer(t, repositories, project, gone, goneLock)
 	caller.write("main.go", "package four\n")
 	_, _ = caller.push(server.URL+"/git/"+gone.String()+".git", caller.snapshot()+":refs/runs/"+gone.String())
 	server.Close()
 	require.NoFileExists(t, goneLock, "recovered after the request's context ended")
+	require.NoError(t, push(gone, "refs/runs/"+gone.String(), "package four\n"), "the next push passes")
 }
 
-// hangingUpServer serves pushes of run like runsServer, but ends the push's request context as
-// soon as receive-pack wrote its answer, as a client that hangs up after the report does.
-func hangingUpServer(t *testing.T, repositories *git.Repositories, project, run uuid.UUID) *httptest.Server {
+// hangingUpServer serves pushes of run like runsServer, but leaves lock behind once the push's
+// body is read, past the recovery before receive-pack, and ends the push's request context as soon
+// as receive-pack wrote its answer, as a client that hangs up after the report does.
+func hangingUpServer(t *testing.T, repositories *git.Repositories, project, run uuid.UUID, lock string) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch {
@@ -886,11 +889,26 @@ func hangingUpServer(t *testing.T, repositories *git.Repositories, project, run 
 			writer.Header().Set("Content-Type", "application/x-git-receive-pack-result")
 			ctx, hangUp := context.WithCancel(request.Context())
 			defer hangUp()
-			_ = repositories.Receive(ctx, project, run, request.Body, hangingUp{writer: writer, hangUp: hangUp})
+			body := &locking{reader: request.Body, lock: lock}
+			_ = repositories.Receive(ctx, project, run, body, hangingUp{writer: writer, hangUp: hangUp})
+			assert.NoError(t, body.err)
 		default:
 			http.NotFound(writer, request)
 		}
 	}))
+}
+
+// locking creates lock before the first byte it hands on: a lock that appears while a push runs.
+type locking struct {
+	reader io.Reader
+	lock   string
+	once   sync.Once
+	err    error
+}
+
+func (l *locking) Read(data []byte) (int, error) {
+	l.once.Do(func() { l.err = os.WriteFile(l.lock, nil, 0o600) })
+	return l.reader.Read(data)
 }
 
 // hangingUp writes the answer and ends the request's context once the answer's last pkt-line,

@@ -250,6 +250,9 @@ An entry housekeeping moved into `trash/` that turned out not to be the one it d
 `<id>.replaced` and counted in `builder_housekeeping_quarantined_entries`: something replaced a directory of the
 server's while a pass removed it. Look at it, then delete it by hand; no pass removes it.
 
+Write refs into a project's repository by hand only with the server stopped: the server removes ref locks of writers that
+do not hold its `builder-refs.lock`.
+
 From W17b each pass also collects the git objects that no ref reaches any more and that are older than 2 hours
 (design B117), one repository at a time in a window of at most 120 s plus 0.25 s per MiB of the repository's packs:
 about 6.5 minutes at 1 GiB, 36 minutes at the mirror's ceiling of 8 GiB. During it that repository's intakes, origin
