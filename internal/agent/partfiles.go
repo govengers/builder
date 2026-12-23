@@ -7,7 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"sync"
+
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
@@ -18,8 +22,11 @@ import (
 // declaredOutputsEntries bounds the entries the walk for a part's declared outputs lists (B140).
 const declaredOutputsEntries = 10_000
 
-// withPartFiles is a command's job with the files of a split run's part (B140): the closing part's
-// inputs, fetched by their sha256 before the job, and a part's declared outputs, taken from its
+// inputsAtOnce bounds the inputs of a part that are fetched side by side.
+const inputsAtOnce = 4
+
+// withPartFiles is a command's job with the files of a split run's part (B140): the inputs of a
+// follower (B168) or the closing part, fetched by their sha256 before the job, and a part's declared outputs, taken from its
 // workspace and put through the server after it, before its finished. The files on the host go
 // with the job.
 func (e *executions) withPartFiles(ctx context.Context, assign protocol.Assign, command job) (job, *protocol.Outcome) {
@@ -37,20 +44,59 @@ func (e *executions) withPartFiles(ctx context.Context, assign protocol.Assign, 
 	if err != nil {
 		return refuse("the part's files could not be placed")
 	}
-	for index, input := range assign.Inputs {
-		staged := filepath.Join(directory, strconv.Itoa(index))
-		if err := e.files.Get(ctx, assign.Assignment, input.SHA256, staged, input.Executable); err != nil {
-			return refuse("the input " + input.Name + " could not be fetched")
-		}
-		command.inputs = append(command.inputs, execute.Input{Name: input.Name, Path: staged})
+	inputs, release, missing := e.fetchInputs(ctx, assign, directory)
+	if missing != "" {
+		release()
+		return refuse("the input " + missing + " could not be fetched")
 	}
+	command.inputs = append(command.inputs, inputs...)
 	if len(assign.Outputs) > 0 {
 		command.results = func(ctx context.Context, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
 			return nil, e.putOutputs(ctx, assign, *result, filepath.Join(directory, "outputs"))
 		}
 	}
-	command.done = func() { _ = e.executor.RemoveFiles(assign.Assignment) }
+	command.done = func() {
+		release()
+		_ = e.executor.RemoveFiles(assign.Assignment)
+	}
 	return command, nil
+}
+
+// fetchInputs fetches the assignment's inputs, inputsAtOnce side by side, each placed with its
+// hash to be checked. Executable ones come through the host's store of test binaries (B143), so
+// followers on one host bring each once (B168); release lets the store have them again. missing
+// names the first input, in the assignment's order, that could not be fetched.
+func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, directory string) (inputs []execute.Input, release func(), missing string) {
+	inputs = make([]execute.Input, len(assign.Inputs))
+	releases, failed := make([]func(), len(assign.Inputs)), make([]error, len(assign.Inputs))
+	turns := make(chan struct{}, inputsAtOnce)
+	var fetches sync.WaitGroup
+	for index, input := range assign.Inputs {
+		turns <- struct{}{}
+		fetches.Go(func() {
+			defer func() { <-turns }()
+			path := filepath.Join(directory, strconv.Itoa(index))
+			if input.Executable && e.binaries != nil {
+				path, releases[index], failed[index] = e.binaries.Take(ctx, assign.Assignment, input.SHA256)
+			} else {
+				failed[index] = e.files.Get(ctx, assign.Assignment, input.SHA256, path, input.Executable)
+			}
+			inputs[index] = execute.Input{Name: input.Name, Path: path, SHA256: input.SHA256}
+		})
+	}
+	fetches.Wait()
+	release = func() {
+		for _, let := range releases {
+			if let != nil {
+				let()
+			}
+		}
+	}
+	if index := slices.IndexFunc(failed, func(err error) bool { return err != nil }); index >= 0 {
+		wideevent.FromContext(ctx).Err("files.input_error", failed[index])
+		return nil, release, assign.Inputs[index].Name
+	}
+	return inputs, release, ""
 }
 
 // putOutputs copies a part's declared outputs out of its workspace into staged and puts them

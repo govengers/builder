@@ -2,7 +2,9 @@ package agent_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -46,6 +48,11 @@ func (f *fakeFiles) Get(_ context.Context, _ uuid.UUID, hash, destination string
 
 func executionsWithFiles(t *testing.T, files hostshare.Files) agent.Executions {
 	t.Helper()
+	return executionsWithStore(t, files, nil)
+}
+
+func executionsWithStore(t *testing.T, files hostshare.Files, binaries *hostshare.Binaries) agent.Executions {
+	t.Helper()
 	data := t.TempDir()
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
 	require.NoError(t, err)
@@ -55,7 +62,7 @@ func executionsWithFiles(t *testing.T, files hostshare.Files) agent.Executions {
 		Checkout: func(context.Context, execute.Assignment, string) error { return errNever },
 	})
 	require.NoError(t, err)
-	return agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeNever{}, Files: files})
+	return agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeNever{}, Files: files, Binaries: binaries})
 }
 
 func command(shape func(*protocol.Assign)) protocol.Assign {
@@ -163,4 +170,28 @@ func TestAnUploadEndsWithTheRunsBound(t *testing.T) {
 	require.NoError(t, bounded.Err(), "the run's bound ended it, not the test's")
 	require.NotNil(t, outcome)
 	assert.Equal(t, protocol.Outcome{Verdict: "errored", Summary: "the output cover.out could not be uploaded"}, *outcome)
+}
+
+// An input that is a program is kept by the host: a second follower on it asks the server for
+// nothing (B143, B168).
+func TestAProgramTwoFollowersAreGivenIsFetchedOnce(t *testing.T) {
+	t.Parallel()
+	program := "a test binary"
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(program)))
+	files := &fakeFiles{held: map[string]string{hash: program}}
+	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(t.TempDir(), "binaries"), Files: files})
+	require.NoError(t, err)
+	require.NoError(t, binaries.Load())
+	executions := executionsWithStore(t, files, binaries)
+	follower := func() protocol.Assign {
+		return command(func(assign *protocol.Assign) {
+			assign.Inputs = []model.PartInput{{Name: "build/test", SHA256: hash, Executable: true}}
+		})
+	}
+	for range 2 {
+		job, outcome := agent.PartFiles(t.Context(), executions, follower(), execute.Result{})
+		require.Nil(t, outcome)
+		require.Equal(t, []string{"build/test=" + program}, job.Command)
+		clear(files.held)
+	}
 }

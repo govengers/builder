@@ -252,7 +252,12 @@ func (s *AnswerService) filesKept(ctx context.Context, source model.Run) (bool, 
 	if _, unwritten := source.Files.Unwritten(files); unwritten {
 		return false, nil
 	}
-	for _, input := range source.Files.Inputs {
+	// a follower's inputs (B168) went when it ended and are no files of its own
+	held := source.Files.Inputs
+	if source.Part != model.ClosingPartName {
+		held = nil
+	}
+	for _, input := range held {
 		name := model.ClosingInputsDirectory + "/" + input.Name
 		if !slices.ContainsFunc(files, func(file model.RunBlob) bool { return file.Name == name && file.SHA256 == input.SHA256 }) {
 			return false, nil

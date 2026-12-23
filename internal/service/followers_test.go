@@ -213,3 +213,17 @@ func TestFilesOfAnotherTreeAreGivenToNoFollower(t *testing.T) {
 	require.Equal(t, "service not run: the files of build are not this run's", run.Summary)
 	require.Len(t, partsOfRun(t, application, id), 2)
 }
+
+// A follower's verdict is found again for the same tree and the same files (B74, B168).
+func TestAGreenFollowerAnswersFromTheRecord(t *testing.T) {
+	t.Parallel()
+	split := startFollowed(t, nil, buildsAndTests()...)
+	split.release()
+	require.Equal(t, "3 parts green", awaitEnd(t, split.application, split.id).Summary)
+	first, err := split.application.Runs.ByID(t.Context(), split.id)
+	require.NoError(t, err)
+
+	again := awaitEnd(t, split.application, requestRef(t, split.application, first.Commit))
+
+	require.Equal(t, "3 parts green, 3 from the record", again.Summary)
+}
