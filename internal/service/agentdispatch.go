@@ -237,7 +237,11 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	delete(d.settling, run)
 	held, found := d.running[run]
 	if found {
-		d.endCopy(run, held)
+		if owesNoLogEnd(ended) {
+			d.closeCopy(run)
+		} else {
+			d.endCopy(run, held)
+		}
 	}
 	delete(d.tracks, run)
 	delete(d.running, run)
@@ -368,7 +372,7 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 		if endedAt == nil {
 			endedAt = run.CancelledAt
 		}
-		if endedAt == nil || run.AgentID == nil {
+		if endedAt == nil || run.AgentID == nil || owesNoLogEnd(run) {
 			continue
 		}
 		if run.Stages.LogBytes != nil && d.copySizeLocked(run.ID) >= *run.Stages.LogBytes {
@@ -465,8 +469,8 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 		delete(d.settling, run)
 		agent := d.agents[held.agent]
 		if err == nil && current.State.Ended() {
-			d.endCopyFrom(run, held, cmp.Or(current.FinishedAt, current.CancelledAt)) // as Withdraw's would (B89)
-			d.logs.End(run)                                                           // no change of it comes: B72's followers end with the copy
+			d.endCopyOf(*current, held) // as Withdraw's would (B89)
+			d.logs.End(run)             // no change of it comes: B72's followers end with the copy
 		}
 		d.mutex.Unlock()
 		if err == nil && agent != nil && current.State.Ended() {
