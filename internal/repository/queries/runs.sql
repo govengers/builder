@@ -418,3 +418,75 @@ LIMIT @maximum;
 -- The closing part's files, in one statement under the split run's lock (design B140, DAT-013).
 INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient)
 SELECT @run_id, unnest(@names::text[]), unnest(@hashes::text[]), unnest(@sizes::bigint[]), unnest(@executables::boolean[]), false;
+
+-- name: ListShardCountsOfTree :many
+-- How many shards each of the parts ran in when its command last judged the tree (design B135),
+-- as long as that run is kept. A split run of which a shard of the part timed out or was killed
+-- for memory does not count. commands maps a part's name to its command, trees to the tree its
+-- run is keyed by (design B141).
+SELECT DISTINCT ON (judged.part) judged.part::text AS part, coalesce(judged.shard_total, 1)::integer AS shards
+FROM runs AS judged
+WHERE judged.project_id = @project_id AND judged.recipe = @recipe AND judged.part = ANY (@parts::text[])
+    AND to_jsonb(judged.command) = @commands::jsonb -> judged.part
+    AND judged.tree_hash = ANY (@tree_hashes::text[]) AND judged.tree_hash = @trees::jsonb ->> judged.part
+    AND judged.parent_run IS NOT NULL AND judged.state = 'finished'
+    AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL AND judged.judged_order IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM runs AS shard
+        WHERE shard.parent_run = judged.parent_run AND shard.part = judged.part
+            AND (shard.timed_out OR shard.summary = @killed_for_memory::text)
+    )
+ORDER BY judged.part, judged.judged_order DESC
+LIMIT 32;
+
+-- name: ListShardTimings :many
+-- Of each of the parts, its newest split runs that say how long a shard count takes (design
+-- B135): every shard executed green. They are grouped
+-- from the part's newest executed shards alone, on the index runs_part_history, so the read does
+-- not grow with the record. The command is compared after that cut: compared within it, the
+-- planner expects few rows and reads the whole table instead.
+SELECT wanted.part::text AS part, split.shards, split.longest_seconds
+FROM unnest(@parts::text[]) AS wanted (part)
+CROSS JOIN LATERAL (
+    SELECT coalesce(newest.shard_total, 1)::integer AS shards,
+        coalesce(max(extract(epoch FROM newest.finished_at - newest.started_at)), 0)::float8 AS longest_seconds,
+        max(newest.finished_at) AS ended_at
+    FROM (
+        SELECT parent_run, shard_total, state, verdict, started_at, finished_at, command
+        FROM runs
+        WHERE runs.project_id = @project_id AND runs.recipe = @recipe AND runs.part = wanted.part
+            AND runs.parent_run IS NOT NULL
+            AND runs.answered_from IS NULL AND runs.finished_at > now() - make_interval(days => @days::integer)
+        ORDER BY runs.finished_at DESC
+        LIMIT 1600 -- 50 split runs of at most 32 shards
+    ) AS newest
+    WHERE to_jsonb(newest.command) = @commands::jsonb -> wanted.part
+    GROUP BY newest.parent_run, newest.shard_total
+    HAVING count(*) = coalesce(newest.shard_total, 1)
+        AND bool_and(newest.state = 'finished' AND newest.verdict = 'green' AND newest.started_at IS NOT NULL)
+    ORDER BY ended_at DESC
+    LIMIT @maximum::integer
+) AS split
+ORDER BY wanted.part, split.ended_at DESC
+LIMIT 1600;
+
+-- name: ListShardFailures :many
+-- Of each of the parts, the highest count of which a shard of its present command timed out or
+-- was killed for memory (design B135), for as long as that run is kept: one row from the index
+-- runs_part_failed, whose condition this one repeats word for word.
+SELECT wanted.part::text AS part, failed.shards
+FROM unnest(@parts::text[]) AS wanted (part)
+CROSS JOIN LATERAL (
+    SELECT coalesce(shard_total, 1)::integer AS shards
+    FROM runs
+    WHERE runs.project_id = @project_id AND runs.recipe = @recipe AND runs.part = wanted.part
+        AND runs.parent_run IS NOT NULL AND (runs.timed_out OR runs.summary = 'killed for memory')
+        AND to_jsonb(runs.command) = @commands::jsonb -> wanted.part
+    ORDER BY runs.shard_total DESC NULLS LAST
+    LIMIT 1
+) AS failed
+LIMIT 32;
+
+-- name: GetProjectMaximumRunning :one
+-- The project's limit of runs at once (design B139), which bounds a part's shards too (B135).
+SELECT maximum_running FROM projects WHERE id = @id;

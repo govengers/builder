@@ -44,7 +44,16 @@ func (s *IntakeService) cutParts(ctx context.Context, id uuid.UUID, snapshot mod
 	if err != nil {
 		return nil, fmt.Errorf("the inputs of the parts of run %s: %w", id, err)
 	}
-	parts := queued.PartRuns(commit)
+	// the shards are chosen here, by the tree each part is keyed by, so each is cut and held once
+	trees := make(map[string]string, len(cut))
+	for name, held := range cut {
+		trees[name] = held.Snapshot.Tree
+	}
+	counts, err := s.runs.ShardCounts(ctx, queued, trees)
+	if err != nil {
+		return nil, err
+	}
+	parts := queued.WithShards(counts).PartRuns(commit)
 	for index := range parts {
 		part := &parts[index]
 		if part.ID, err = uuid.NewV7(); err != nil {

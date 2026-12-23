@@ -144,6 +144,18 @@ func (q *Queries) GetNewerQueuedRun(ctx context.Context, arg GetNewerQueuedRunPa
 	return id, err
 }
 
+const getProjectMaximumRunning = `-- name: GetProjectMaximumRunning :one
+SELECT maximum_running FROM projects WHERE id = $1
+`
+
+// The project's limit of runs at once (design B139), which bounds a part's shards too (B135).
+func (q *Queries) GetProjectMaximumRunning(ctx context.Context, id uuid.UUID) (*int64, error) {
+	row := q.db.QueryRow(ctx, getProjectMaximumRunning, id)
+	var maximum_running *int64
+	err := row.Scan(&maximum_running)
+	return maximum_running, err
+}
+
 const getRun = `-- name: GetRun :one
 SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, runs.line, runs.part_files, runs.files_manifest, projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
@@ -1559,6 +1571,199 @@ func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesPara
 			&i.AgentName,
 			&i.FilesPrunedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listShardCountsOfTree = `-- name: ListShardCountsOfTree :many
+SELECT DISTINCT ON (judged.part) judged.part::text AS part, coalesce(judged.shard_total, 1)::integer AS shards
+FROM runs AS judged
+WHERE judged.project_id = $1 AND judged.recipe = $2 AND judged.part = ANY ($3::text[])
+    AND to_jsonb(judged.command) = $4::jsonb -> judged.part
+    AND judged.tree_hash = ANY ($5::text[]) AND judged.tree_hash = $6::jsonb ->> judged.part
+    AND judged.parent_run IS NOT NULL AND judged.state = 'finished'
+    AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL AND judged.judged_order IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM runs AS shard
+        WHERE shard.parent_run = judged.parent_run AND shard.part = judged.part
+            AND (shard.timed_out OR shard.summary = $7::text)
+    )
+ORDER BY judged.part, judged.judged_order DESC
+LIMIT 32
+`
+
+type ListShardCountsOfTreeParams struct {
+	ProjectID       uuid.UUID
+	Recipe          string
+	Parts           []string
+	Commands        []byte
+	TreeHashes      []string
+	Trees           []byte
+	KilledForMemory string
+}
+
+type ListShardCountsOfTreeRow struct {
+	Part   string
+	Shards int32
+}
+
+// How many shards each of the parts ran in when its command last judged the tree (design B135),
+// as long as that run is kept. A split run of which a shard of the part timed out or was killed
+// for memory does not count. commands maps a part's name to its command, trees to the tree its
+// run is keyed by (design B141).
+func (q *Queries) ListShardCountsOfTree(ctx context.Context, arg ListShardCountsOfTreeParams) ([]ListShardCountsOfTreeRow, error) {
+	rows, err := q.db.Query(ctx, listShardCountsOfTree,
+		arg.ProjectID,
+		arg.Recipe,
+		arg.Parts,
+		arg.Commands,
+		arg.TreeHashes,
+		arg.Trees,
+		arg.KilledForMemory,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListShardCountsOfTreeRow{}
+	for rows.Next() {
+		var i ListShardCountsOfTreeRow
+		if err := rows.Scan(&i.Part, &i.Shards); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listShardFailures = `-- name: ListShardFailures :many
+SELECT wanted.part::text AS part, failed.shards
+FROM unnest($1::text[]) AS wanted (part)
+CROSS JOIN LATERAL (
+    SELECT coalesce(shard_total, 1)::integer AS shards
+    FROM runs
+    WHERE runs.project_id = $2 AND runs.recipe = $3 AND runs.part = wanted.part
+        AND runs.parent_run IS NOT NULL AND (runs.timed_out OR runs.summary = 'killed for memory')
+        AND to_jsonb(runs.command) = $4::jsonb -> wanted.part
+    ORDER BY runs.shard_total DESC NULLS LAST
+    LIMIT 1
+) AS failed
+LIMIT 32
+`
+
+type ListShardFailuresParams struct {
+	Parts     []string
+	ProjectID uuid.UUID
+	Recipe    string
+	Commands  []byte
+}
+
+type ListShardFailuresRow struct {
+	Part   string
+	Shards int32
+}
+
+// Of each of the parts, the highest count of which a shard of its present command timed out or
+// was killed for memory (design B135), for as long as that run is kept: one row from the index
+// runs_part_failed, whose condition this one repeats word for word.
+func (q *Queries) ListShardFailures(ctx context.Context, arg ListShardFailuresParams) ([]ListShardFailuresRow, error) {
+	rows, err := q.db.Query(ctx, listShardFailures,
+		arg.Parts,
+		arg.ProjectID,
+		arg.Recipe,
+		arg.Commands,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListShardFailuresRow{}
+	for rows.Next() {
+		var i ListShardFailuresRow
+		if err := rows.Scan(&i.Part, &i.Shards); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listShardTimings = `-- name: ListShardTimings :many
+SELECT wanted.part::text AS part, split.shards, split.longest_seconds
+FROM unnest($1::text[]) AS wanted (part)
+CROSS JOIN LATERAL (
+    SELECT coalesce(newest.shard_total, 1)::integer AS shards,
+        coalesce(max(extract(epoch FROM newest.finished_at - newest.started_at)), 0)::float8 AS longest_seconds,
+        max(newest.finished_at) AS ended_at
+    FROM (
+        SELECT parent_run, shard_total, state, verdict, started_at, finished_at, command
+        FROM runs
+        WHERE runs.project_id = $2 AND runs.recipe = $3 AND runs.part = wanted.part
+            AND runs.parent_run IS NOT NULL
+            AND runs.answered_from IS NULL AND runs.finished_at > now() - make_interval(days => $4::integer)
+        ORDER BY runs.finished_at DESC
+        LIMIT 1600 -- 50 split runs of at most 32 shards
+    ) AS newest
+    WHERE to_jsonb(newest.command) = $5::jsonb -> wanted.part
+    GROUP BY newest.parent_run, newest.shard_total
+    HAVING count(*) = coalesce(newest.shard_total, 1)
+        AND bool_and(newest.state = 'finished' AND newest.verdict = 'green' AND newest.started_at IS NOT NULL)
+    ORDER BY ended_at DESC
+    LIMIT $6::integer
+) AS split
+ORDER BY wanted.part, split.ended_at DESC
+LIMIT 1600
+`
+
+type ListShardTimingsParams struct {
+	Parts     []string
+	ProjectID uuid.UUID
+	Recipe    string
+	Days      int32
+	Commands  []byte
+	Maximum   int32
+}
+
+type ListShardTimingsRow struct {
+	Part           string
+	Shards         int32
+	LongestSeconds float64
+}
+
+// Of each of the parts, its newest split runs that say how long a shard count takes (design
+// B135): every shard executed green. They are grouped
+// from the part's newest executed shards alone, on the index runs_part_history, so the read does
+// not grow with the record. The command is compared after that cut: compared within it, the
+// planner expects few rows and reads the whole table instead.
+func (q *Queries) ListShardTimings(ctx context.Context, arg ListShardTimingsParams) ([]ListShardTimingsRow, error) {
+	rows, err := q.db.Query(ctx, listShardTimings,
+		arg.Parts,
+		arg.ProjectID,
+		arg.Recipe,
+		arg.Days,
+		arg.Commands,
+		arg.Maximum,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListShardTimingsRow{}
+	for rows.Next() {
+		var i ListShardTimingsRow
+		if err := rows.Scan(&i.Part, &i.Shards, &i.LongestSeconds); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

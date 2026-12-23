@@ -630,6 +630,12 @@ type Arrival struct {
 	Parts []model.Run
 }
 
+// ShardCounts are the shard counts of the split run's parts with a target (B135); trees names
+// the tree of each part that runs on one of its own (B141).
+func (s *RunService) ShardCounts(ctx context.Context, parent model.Run, trees map[string]string) (map[string]int, error) {
+	return s.runs.ShardCounts(ctx, parent, trees)
+}
+
 // QueueArrived is Queue with everything the intake learned.
 func (s *RunService) QueueArrived(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, arrived Arrival) (*model.Run, error) {
 	partsOfRun := func(run model.Run) ([]model.Run, error) {

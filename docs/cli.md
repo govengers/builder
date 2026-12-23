@@ -318,7 +318,7 @@ an `event` or a field it does not know.
 | `maintenance` | `until` (RFC 3339, UTC) | the server's object collection refused the push (design B117); the CLI pushes again at `until` |
 | `following` | `run`, `offset` (the log byte the stream reads from; a line begun before it may still come as a `log` event after it), `attempt` (the connection's number in this follow, from 1; a failed connection or a retried unavailable answer counts too, while a refused one ends the follow) | the log stream connected: once at the start, then at each resume after a dropped or silent connection |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
-| `part` | `run` (the part's own run, which `builder log <run id>` follows), `parentRun`, `part`, `shardIndex` and `shardTotal` (null for a part of one shard), `state`, `verdict` (as in `end`), `exitCode`, `timedOut`, `summary`, `commandMs` and `queueMs` (the command's time and the wait for a slot; null when the part did not get there), `agent` (the agent that ran it, or null), `replayed`, `sourceRun`, `stages` (as in `end`) | a split run ended: one per part, in declared order, before its `end` |
+| `part` | `run` (the part's own run, which `builder log <run id>` follows), `parentRun`, `part`, `shardIndex` and `shardTotal` (null for a part of one shard without `targetSeconds`), `state`, `verdict` (as in `end`), `exitCode`, `timedOut`, `summary`, `commandMs` and `queueMs` (the command's time and the wait for a slot; null when the part did not get there), `agent` (the agent that ran it, or null), `replayed`, `sourceRun`, `stages` (as in `end`) | a split run ended: one per part, in declared order, before its `end` |
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `timedOut` (a `red` by the recipe's timeout, design B132), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none), `load` (the load on the command, design B133: {`cpuSeconds`, `cpuLimit`, `throttledPercent`, `cpuWaitSeconds`, `memoryWaitSeconds`, `ioWaitSeconds`, `memoryPeakBytes`, `memoryLimitBytes`, `neighbours`}, each null when unknown; `load` itself null when unknown) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state`, `summary` | the run was cancelled: by the CLI, or under it, as when a newer run of its line replaced it |
@@ -374,6 +374,24 @@ take the two as they are and need no script, only a shell that puts them in:
 
 ```json
 ["sh", "-c", "bunx playwright test --shard=$BUILDER_SHARD_INDEX/$BUILDER_SHARD_TOTAL"]
+```
+
+With `"targetSeconds"` on such a part, `shards` is the most it may have, and the server chooses
+the count when the run is queued, from how long the longest shard of the part's green runs of
+the last 30 days took with the same command: the fewest shards that meet the target. The same
+tree keeps the count it had, so it is still answered from the record, unless a shard of that run
+timed out or was killed for memory. It is at least half of the count of the last green run, and
+above the highest count of which a shard of this command ever timed out or was killed for
+memory: a hang in one branch keeps the count higher for all of them, at most at `shards`, until
+the server drops that run. That count stays remembered after the machines got more memory or the
+part more time, and a changed `shards` or `timeoutSeconds` leaves it too: only another command,
+or another name of the recipe or the part, begins anew. A part never run green yet gets
+`shards`, and the project's limit of runs at once bounds the count too. Such a part has both
+variables also where the server chooses one shard (1 of 1), so its command needs no special
+case.
+
+```json
+{"name": "cli", "command": ["hack/shard-tests.sh", "./internal/cli"], "shards": 8, "targetSeconds": 45}
 ```
 
 For the tests of one Go package, `hack/shard-tests.sh` of this repository is a script to copy into

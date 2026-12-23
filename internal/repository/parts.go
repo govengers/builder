@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -89,7 +90,13 @@ func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, pa
 	if len(queued.PartRuns("")) == 0 {
 		return moveWithin(ctx, queries, queued.ID, unreadable)
 	}
-	parts, err := partsOfRun(queued)
+	// The parts whose trees the intake cut come with their counts (B141): partsOfRun answers them
+	// as they are, and the counts chosen here are the ones of the parts made of the run's tree.
+	counts, err := chooseShards(ctx, queries, queued, nil)
+	if err != nil {
+		return nil, err
+	}
+	parts, err := partsOfRun(queued.WithShards(counts))
 	if err != nil {
 		return nil, err
 	}
@@ -98,6 +105,139 @@ func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, pa
 		return nil, err
 	}
 	return begun, insertPartRuns(ctx, queries, parts)
+}
+
+// The record a part's shard count is chosen from (B135).
+const (
+	shardHistoryDays = 30
+	shardHistoryRuns = 50
+)
+
+// shardReads are the reads a part's shard count is chosen from.
+type shardReads interface {
+	ListShardTimings(ctx context.Context, arg sqlc.ListShardTimingsParams) ([]sqlc.ListShardTimingsRow, error)
+	ListShardFailures(ctx context.Context, arg sqlc.ListShardFailuresParams) ([]sqlc.ListShardFailuresRow, error)
+	ListShardCountsOfTree(ctx context.Context, arg sqlc.ListShardCountsOfTreeParams) ([]sqlc.ListShardCountsOfTreeRow, error)
+	GetProjectMaximumRunning(ctx context.Context, id uuid.UUID) (*int64, error)
+}
+
+// ShardCounts are the shard counts of the split run's parts with a target (B135), by part name,
+// for the ones the intake makes before the queue: trees names the tree of each part that runs on
+// one of its own (B141).
+func (r *RunRepository) ShardCounts(ctx context.Context, parent model.Run, trees map[string]string) (map[string]int, error) {
+	counts, err := chooseShards(ctx, sqlc.New(r.transactions.database(ctx)), parent, trees)
+	if err != nil {
+		return nil, fmt.Errorf("choose the shards of the parts of run %s: %w", parent.ID, mapError(err))
+	}
+	return counts, nil
+}
+
+// chooseShards answers the shard counts of the split run's parts with a target: the count the
+// same tree ran in before, or its shards could not be answered from the record, else the one
+// model.ChooseShards takes from the part's record, at most the project's limit.
+func chooseShards(ctx context.Context, queries shardReads, parent model.Run, trees map[string]string) (map[string]int, error) {
+	targeted, names, commands := targetedParts(parent.Recipe.Parts)
+	if len(targeted) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(commands)
+	if err != nil {
+		return nil, fmt.Errorf("encode the commands of the parts: %w", err)
+	}
+	// The times first, the tree's own counts second: a run of this tree that ends in between is
+	// then in the second read, and its count wins over one chosen without it, so its shards are
+	// still answered from the record.
+	history, err := shardTimings(ctx, queries, parent, names, encoded)
+	if err != nil {
+		return nil, err
+	}
+	failed, err := shardFailures(ctx, queries, parent, names, encoded)
+	if err != nil {
+		return nil, err
+	}
+	keyed, hashes, err := keyTrees(parent, names, trees)
+	if err != nil {
+		return nil, err
+	}
+	earlier, err := queries.ListShardCountsOfTree(ctx, sqlc.ListShardCountsOfTreeParams{
+		ProjectID: parent.ProjectID, Recipe: parent.Recipe.Name, Parts: names, Commands: encoded, Trees: keyed, TreeHashes: hashes,
+		KilledForMemory: model.SummaryKilledForMemory,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the shards of the parts for the tree: %w", err)
+	}
+	limit, err := queries.GetProjectMaximumRunning(ctx, parent.ProjectID)
+	if err != nil {
+		return nil, fmt.Errorf("read the project's limit: %w", err)
+	}
+	counts := map[string]int{}
+	for _, part := range targeted {
+		most := part.Shards
+		if limit != nil {
+			most = min(most, int(*limit))
+		}
+		counts[part.Name] = model.ChooseShards(history[part.Name], failed[part.Name], part.Target, most)
+		index := slices.IndexFunc(earlier, func(row sqlc.ListShardCountsOfTreeRow) bool { return row.Part == part.Name })
+		if index >= 0 && int(earlier[index].Shards) <= most { // the limit goes before the record
+			counts[part.Name] = int(earlier[index].Shards)
+		}
+	}
+	return counts, nil
+}
+
+// targetedParts are the parts with a target, their names and their commands by name.
+func targetedParts(parts []model.Part) (targeted []model.Part, names []string, commands map[string][]string) {
+	commands = map[string][]string{}
+	for _, part := range parts {
+		if part.Target != 0 {
+			targeted, names, commands[part.Name] = append(targeted, part), append(names, part.Name), part.Command
+		}
+	}
+	return targeted, names, commands
+}
+
+// shardFailures are the highest counts of which a shard of the named parts did not finish.
+func shardFailures(ctx context.Context, queries shardReads, parent model.Run, names []string, commands []byte) (map[string]int, error) {
+	rows, err := queries.ListShardFailures(ctx, sqlc.ListShardFailuresParams{
+		ProjectID: parent.ProjectID, Recipe: parent.Recipe.Name, Parts: names, Commands: commands,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the counts of the parts that did not finish: %w", err)
+	}
+	failed := map[string]int{}
+	for _, row := range rows {
+		failed[row.Part] = int(row.Shards)
+	}
+	return failed, nil
+}
+
+// keyTrees is the tree each of the named parts runs on, by name as one document, and those
+// trees' hashes: the run's own tree where trees names none (B141).
+func keyTrees(parent model.Run, names []string, trees map[string]string) (keyed []byte, hashes []string, err error) {
+	byName := map[string]string{}
+	for _, name := range names {
+		byName[name] = cmp.Or(trees[name], parent.Tree)
+		hashes = append(hashes, byName[name])
+	}
+	if keyed, err = json.Marshal(byName); err != nil {
+		return nil, nil, fmt.Errorf("encode the trees of the parts: %w", err)
+	}
+	return keyed, hashes, nil
+}
+
+// shardTimings are the recorded times of the named parts, each the newest first.
+func shardTimings(ctx context.Context, queries shardReads, parent model.Run, names []string, commands []byte) (map[string][]model.ShardTiming, error) {
+	rows, err := queries.ListShardTimings(ctx, sqlc.ListShardTimingsParams{
+		ProjectID: parent.ProjectID, Recipe: parent.Recipe.Name, Parts: names, Commands: commands, Days: shardHistoryDays, Maximum: shardHistoryRuns,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the times of the parts: %w", err)
+	}
+	history := map[string][]model.ShardTiming{}
+	for _, row := range rows {
+		history[row.Part] = append(history[row.Part], model.ShardTiming{Shards: int(row.Shards), Longest: time.Duration(row.LongestSeconds * float64(time.Second))})
+	}
+	return history, nil
 }
 
 func insertPartRuns(ctx context.Context, queries *sqlc.Queries, parts []model.Run) error {

@@ -125,6 +125,7 @@ test('a recipe with parts is kept as stored: an edit of the image sends no recip
   expect(recipesOf(draftOf(gathering))).toEqual(gathering.recipes)
   expect(updateRequest(gathering, draftOf(gathering))).toEqual({})
   expect(partsSummary(parts, closing)).toBe('lint, unit (4 shards), then closing')
+  expect(partsSummary([{ name: 'cli', command: ['just', 'test'], shards: 8, targetSeconds: 45 }])).toBe('cli (up to 8 shards, 45 s)')
 })
 
 test('the run limit is sent when it changed, an emptied one clears it', () => {

@@ -14,7 +14,7 @@ import (
 // partName is a part as --part names it and the table shows it: "lint", or "unit/2" for the second
 // shard of unit.
 func partName(part Run) string {
-	if part.ShardIndex == nil {
+	if part.ShardIndex == nil || part.ShardTotal != nil && *part.ShardTotal == 1 {
 		return part.Part
 	}
 	return part.Part + "/" + strconv.Itoa(*part.ShardIndex)
