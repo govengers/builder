@@ -114,3 +114,23 @@ func TestLogRefusesAPartThatIsNotOne(t *testing.T) {
 	require.Equal(t, cli.ExitFailure, harness.run("log", runID, "--part", "lint"))
 	require.Contains(t, harness.stderr.String(), "has no parts")
 }
+
+func TestAnEmptyPartIsRefused(t *testing.T) {
+	harness := splitHarness(t)
+
+	require.Equal(t, cli.ExitFailure, harness.run("log", runID, "--part="))
+
+	require.Contains(t, harness.stderr.String(), "--part needs a part")
+}
+
+// A run that cannot be read after its end may be split all the same: its parts are asked for, and
+// the verdict stands.
+func TestAnUnreadRunStillShowsItsParts(t *testing.T) {
+	harness := splitHarness(t)
+	harness.api.runErrors = 100
+
+	require.Equal(t, cli.ExitRed, harness.run("log", runID))
+
+	require.Contains(t, harness.stderr.String(), "run "+runID+" could not be read")
+	require.Contains(t, harness.stderr.String(), "unit/2")
+}

@@ -50,6 +50,11 @@ func FuzzDelta(f *testing.F) {
 
 func TestÄpsilon(t *testing.T) {}
 func Test_zeta(t *testing.T)   {}
+
+// text that reads like a test is none
+const text = `
+func Test.*(t *testing.T) {}
+`
 GO
 all="Example_gamma FuzzDelta TestAlpha TestAlphaTwo TestBeta Test_zeta TestÄpsilon"
 
@@ -77,6 +82,43 @@ expect "without the variables everything runs" "$all" \
     "$(cd "$scratch" && env -u BUILDER_SHARD_INDEX -u BUILDER_SHARD_TOTAL GOWORK=off GOFLAGS= \
         "$here/shard-tests.sh" ./pkg -v -count=1 | sed -nE 's/^=== RUN +([^/]+)$/\1/p' | sorted)"
 expect "a surplus shard runs nothing" "" "$(ran 8 9 | sorted)"
+
+# status prints the exit status of the given shard of 2 with the flags after it
+status() {
+    local index="$1"
+    shift
+    (cd "$scratch" && BUILDER_SHARD_INDEX="$index" BUILDER_SHARD_TOTAL=2 GOWORK=off GOFLAGS= \
+        "$here/shard-tests.sh" ./pkg -count=1 "$@" > "$scratch/output" 2>&1) && echo 0 || echo $?
+}
+
+expect "a shard says how many it selected" 0 "$(status 1)"
+expect "the count" "shard-tests: shard 1 of 2: 4 of 7 tests of ./pkg" "$(grep '^shard-tests:' "$scratch/output")"
+for flag in -run=TestBeta -skip=TestBeta -run -test.run=TestBeta; do
+    expect "$flag is refused" 2 "$(status 1 "$flag")"
+done
+expect "-run is refused behind -args too" 2 "$(status 2 -args -test.run=TestBeta)"
+
+for flag in -json --json -json=true --json=true; do
+    expect "$flag is kept from the listing" 0 "$(status 1 "$flag")"
+    expect "the count with $flag" "shard-tests: shard 1 of 2: 4 of 7 tests of ./pkg" "$(grep '^shard-tests:' "$scratch/output")"
+done
+
+mkdir "$scratch/none"
+printf 'package none\n' > "$scratch/none/a.go"
+for index in 1 2; do
+    expect "a package without tests fails shard $index" 1 "$(cd "$scratch" && BUILDER_SHARD_INDEX="$index" BUILDER_SHARD_TOTAL=2 GOWORK=off GOFLAGS= \
+        "$here/shard-tests.sh" ./none > /dev/null 2>&1 && echo 0 || echo $?)"
+done
+
+# flags for the test binary leave the package the tested one
+mkdir "$scratch/fails"
+printf 'package fails\n\nimport "testing"\n\nfunc TestFails(t *testing.T) { t.Fatal("no") }\n' > "$scratch/fails/a_test.go"
+failed=0
+for index in 1 2; do
+    (cd "$scratch" && BUILDER_SHARD_INDEX="$index" BUILDER_SHARD_TOTAL=2 GOWORK=off GOFLAGS= \
+        "$here/shard-tests.sh" ./fails -count=1 -args -test.short > "$scratch/output" 2>&1) || failed=$((failed + 1))
+done
+expect "a failing test fails its shard with -args" 1 "$failed"
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures failures" >&2

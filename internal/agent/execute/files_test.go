@@ -155,3 +155,32 @@ func TestAKeptFileIsWrittenWhenItsDirectoryWentInBetween(t *testing.T) { //nolin
 	require.NoError(t, err)
 	require.Equal(t, int64(2), read.Fence)
 }
+
+// The run's directory removed by the remover of another of its files, between this one's sync of
+// it and its own removal, is no error; any other failure to remove it stays one. Not parallel: it
+// replaces the sync.
+func TestADirectoryAnotherRemoverTookIsNoError(t *testing.T) {
+	original := *execute.SyncDirectory
+	t.Cleanup(func() { *execute.SyncDirectory = original })
+	data := t.TempDir()
+	directory := execute.RunDirectory(data, uuid.New())
+	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Assignment: uuid.New(), Fence: 1}))
+	*execute.SyncDirectory = func(synced string) error {
+		err := original(synced)
+		if synced == directory {
+			require.NoError(t, os.Remove(directory))
+		}
+		return err
+	}
+	require.NoError(t, execute.RemoveOutcome(directory))
+
+	if os.Geteuid() == 0 {
+		return // no permission stops root
+	}
+	*execute.SyncDirectory = original
+	require.NoError(t, execute.WriteOutcome(directory, protocol.Held{Assignment: uuid.New(), Fence: 1}))
+	runs := filepath.Dir(directory)
+	require.NoError(t, os.Chmod(runs, 0o500))                       //nolint:gosec // G302: a directory
+	t.Cleanup(func() { require.NoError(t, os.Chmod(runs, 0o700)) }) //nolint:gosec // G302: a directory
+	require.ErrorIs(t, execute.RemoveOutcome(directory), os.ErrPermission)
+}

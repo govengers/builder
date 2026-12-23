@@ -63,14 +63,14 @@ type Run struct {
 	StageDurations []StageDuration `json:"stageDurations,omitempty"`
 	// ParentRun is the split run a part belongs to (design B136), Part its name, ShardIndex and
 	// ShardTotal which shard of the part it is; all empty for a run that is no part.
-	ParentRun  string `json:"parentRun,omitempty"`
-	Part       string `json:"part,omitempty"`
-	ShardIndex *int   `json:"shardIndex,omitempty"`
-	ShardTotal *int   `json:"shardTotal,omitempty"`
+	ParentRun  string `json:"-"`
+	Part       string `json:"-"`
+	ShardIndex *int   `json:"-"`
+	ShardTotal *int   `json:"-"`
 	// Split is a run whose recipe is split into parts.
 	Split bool `json:"-"`
 	// AgentID is the agent that executed the run, empty where none did.
-	AgentID string `json:"agentId,omitempty"`
+	AgentID string `json:"-"`
 	// Load is the load on the run's command (design B133), nil when unknown.
 	Load *api.RunLoad `json:"load,omitempty"`
 	// Replayed is a run answered from the record (design B74): green from SourceRun, which saved

@@ -44,6 +44,9 @@ func findPart(runID string, parts []Run, name string) (string, error) {
 
 // part answers the run of the part of runID that name names.
 func (l logVerb) part(ctx context.Context, runID, name string) (string, error) {
+	if name == "" {
+		return "", fmt.Errorf("--%s needs a part: <name> or <name>/<shard>", flagPart)
+	}
 	parts, err := l.api.RunParts(ctx, runID)
 	if err != nil {
 		return "", fmt.Errorf("read the parts of run %s: %w", runID, err)
@@ -52,9 +55,12 @@ func (l logVerb) part(ctx context.Context, runID, name string) (string, error) {
 }
 
 // partsOfEnded are the parts of an ended split run, none for any other run. A failed read is said
-// and leaves them out: the run's verdict stands.
-func partsOfEnded(ctx context.Context, api API, output reporter, run Run) []Run {
-	if !run.Split {
+// and the run's verdict stands. unread is the failed read of the run itself: whether it is split is
+// not known then, so its parts are asked for, and a run that is not split has none.
+func partsOfEnded(ctx context.Context, api API, output reporter, run Run, unread error) []Run {
+	if unread != nil {
+		output.runUnread(run.ID, unread)
+	} else if !run.Split {
 		return nil
 	}
 	parts, err := api.RunParts(ctx, run.ID)

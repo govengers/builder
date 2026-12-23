@@ -38,6 +38,9 @@ type reporter interface {
 	// partsUnread is a split run whose parts could not be read for its table; it goes to standard
 	// error in both forms.
 	partsUnread(runID string, failure error)
+	// runUnread is an ended run that could not be read, so its times and summary are missing; it
+	// goes to standard error in both forms.
+	runUnread(runID string, failure error)
 	detached(runID string)
 	cancelled(run Run)
 	listed(run Run)
@@ -124,6 +127,10 @@ func (h *humanReporter) ended(outcome runOutcome) {
 	for _, line := range partTable(outcome.Parts) {
 		h.line("%s", line)
 	}
+}
+
+func (h *humanReporter) runUnread(runID string, failure error) {
+	h.line("run %s could not be read, its times and summary are missing: %v", runID, failure)
 }
 
 func (h *humanReporter) partsUnread(runID string, failure error) {
@@ -310,6 +317,10 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 	if outcome.Exit == ExitFailure {
 		j.stderr.ended(outcome)
 	}
+}
+
+func (j *jsonReporter) runUnread(runID string, failure error) {
+	j.stderr.runUnread(runID, failure)
 }
 
 func (j *jsonReporter) partsUnread(runID string, failure error) {

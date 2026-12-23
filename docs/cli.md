@@ -256,7 +256,9 @@ Not for people: the agent of a host (design B80), a service of its own beside th
 directory: a second one waits as a standby until the first ends, and a standby stopped while it
 waits ends without an error. Its instance id is written once into `<data>/agent/instance-id`, its
 session is new at every start (B82). It dials the server's agents' socket at `BUILDER_URL` with
-its key `BUILDER_AGENT_KEY` (an API key of the role `agent`), says hello with its slots
+its key `BUILDER_AGENT_KEY` (an API key of the role `agent`), takes a run's objects from the server's
+repositories below its data directory (`OBJECTS_FROM=directory`, the default, on the server's host) or from the
+server's upload-pack routes (`OBJECTS_FROM=server`, an agent on another host, design B134), says hello with its slots
 (`RUNS_AT_ONCE`, default 4) and its sandboxes' limits (`SANDBOX_CPUS` 4, `SANDBOX_MEMORY_MEBIBYTES`
 8192, `SANDBOX_PROCESSES` 4096, a tmpfs at `/tmp` of `SANDBOX_TMPFS_MEBIBYTES` 4096, at most half of the memory) and its architecture (its own `GOARCH` with `UNIT_GOAMD64`, default
 `v1`, or `UNIT_GOARM64`, default `v8.0`, the level unit runs' binaries are built for; it refuses to
@@ -295,7 +297,7 @@ an `event` or a field it does not know.
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `timedOut` (a `red` by the recipe's timeout, design B132), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none), `load` (the load on the command, design B133: {`cpuSeconds`, `cpuLimit`, `throttledPercent`, `cpuWaitSeconds`, `memoryWaitSeconds`, `ioWaitSeconds`, `memoryPeakBytes`, `memoryLimitBytes`, `neighbours`}, each null when unknown; `load` itself null when unknown) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state` | the CLI cancelled the run |
-| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown), of a part of a split run also `parentRun`, `part`, `shardIndex` and `shardTotal` (the last two only for a shard), and `agentId` (absent when no agent ran it) | one per run of `runs` |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown) | one per run of `runs` |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4, or 5 for a push refused past its budget) | the CLI could not do its work |
 
@@ -316,18 +318,24 @@ something, `errored` means try again.
 ## Splitting a check
 
 A recipe with `parts` instead of a `command` runs them as runs of their own, as many at once as
-slots are free (design B135 to B138):
+slots are free (design B135 to B138). It is one of the project's recipes, as the API of projects
+takes them:
 
 ```json
 {
   "name": "check",
+  "kind": "check",
+  "timeoutSeconds": 1200,
   "parts": [
-    {"name": "e2e", "command": "hack/shard-tests.sh ./test/e2e", "shards": 3, "timeoutSeconds": 900},
-    {"name": "unit", "command": "go test ./internal/..."},
-    {"name": "lint", "command": "just lint"}
+    {"name": "cli", "command": ["hack/shard-tests.sh", "./internal/cli", "-count=1"], "shards": 3, "timeoutSeconds": 600},
+    {"name": "model", "command": ["go", "test", "./internal/model", "./internal/runlog"]},
+    {"name": "lint", "command": ["just", "lint"]}
   ]
 }
 ```
+
+`kind` and `timeoutSeconds` are required, and a part without a `timeoutSeconds` of its own has the
+recipe's. A `command` is a list of arguments and runs without a shell: nothing in it is expanded.
 
 Make a part of what needs nothing another part made: every part starts from the same tree in a
 sandbox of its own, and nothing one writes reaches another. Every part ends, whatever the others
@@ -337,14 +345,23 @@ submitted again after a red run executes only what was not green.
 
 A part with `shards` of 2 or more runs its command that many times, with `BUILDER_SHARD_INDEX`
 (from 1) and `BUILDER_SHARD_TOTAL` in the environment. The command does the dividing. Some tools
-take the two as they are and need no script: `playwright test
---shard=$BUILDER_SHARD_INDEX/$BUILDER_SHARD_TOTAL`, or a list of packages with every n-th line
-picked. For the tests of one Go package, `hack/shard-tests.sh` of this repository is a script to
-copy:
+take the two as they are and need no script, only a shell that puts them in:
+
+```json
+["sh", "-c", "bunx playwright test --shard=$BUILDER_SHARD_INDEX/$BUILDER_SHARD_TOTAL"]
+```
+
+For the tests of one Go package, `hack/shard-tests.sh` of this repository is a script to copy into
+yours:
 
 ```
 hack/shard-tests.sh <package directory> [go test flags]
 ```
+
+It gives the flags to `go test`, so a package whose tests are behind a build tag takes `-tags`
+with it. With 2 shards or more it refuses `-run` and `-skip`, which it needs for the division
+itself. It asks the compiled package for its tests (`go test -list`) and says on standard error
+how many of them the shard selected; a package without any test fails every shard.
 
 Which shard runs what has to follow from the tree and the two variables alone, never from recorded
 times: a shard is answered from the record by its index and total, and a division that moves would
@@ -352,7 +369,8 @@ answer for tests that never ran.
 
 Splitting the tests of one package changes what they may assume:
 
-- `TestMain` runs once in every shard, so a database it starts is one per shard.
+- `TestMain` runs in every shard, twice with the script (once to list the tests), so a database it
+  starts is one per shard.
 - A test that needs what another left behind fails once they land in different shards;
   `go test -shuffle=on` finds that before the split does.
 - Subtests stay with their test: a package whose time sits in one test does not get faster.

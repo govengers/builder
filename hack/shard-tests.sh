@@ -5,8 +5,9 @@
 #   hack/shard-tests.sh <package directory> [go test flags]
 #
 # A test's shard follows from the tree and the two variables alone, never from recorded times. The last
-# shard skips what the others name instead of naming its own tests, so a test this reading of the source
-# misses runs there and not nowhere.
+# shard skips what the others name instead of naming its own tests, so a test the listing misses runs
+# there and not nowhere. The directory goes before the flags: behind an -args it would be an argument of
+# the test binary, and go would test the current directory.
 set -euo pipefail
 
 directory="$1"
@@ -14,20 +15,56 @@ shift
 index="${BUILDER_SHARD_INDEX:-1}"
 total="${BUILDER_SHARD_TOTAL:-1}"
 
-# names prints the package's top-level tests, fuzz targets and examples, one a line in byte order. A name
-# may hold letters outside ASCII, so it ends at the parenthesis or a type parameter list.
-names() {
-    { grep -hE '^func (Test|Fuzz|Example)[^([]*\(' "$directory"/*_test.go || [ $? = 1 ]; } |
-        sed -E 's/^func //; s/[[(].*$//' | { grep -vx TestMain || [ $? = 1 ]; } | LC_ALL=C sort -u
+if [ "$total" -eq 1 ]; then
+    exec go test "$directory" "$@"
+fi
+
+# go takes the last -run and the last -skip, so one of the caller's would undo the division
+for flag in "$@"; do
+    case "$flag" in
+    -run | -run=* | --run | --run=* | -test.run | -test.run=* | --test.run | --test.run=* | \
+        -skip | -skip=* | --skip | --skip=* | -test.skip | -test.skip=* | --test.skip | --test.skip=*)
+        echo "shard-tests: $flag: -run and -skip divide the tests among the shards and cannot be given" >&2
+        exit 2
+        ;;
+    esac
+done
+
+# The names come from the compiled package, not from its source text. -json would hide them.
+listing=()
+for flag in "$@"; do
+    case "$flag" in
+    -json | -json=* | --json | --json=*) ;;
+    *) listing+=("$flag") ;;
+    esac
+done
+if ! listed="$(go test "$directory" -list '^(Test|Fuzz|Example)' ${listing[@]+"${listing[@]}"})"; then
+    printf '%s\n' "$listed" >&2
+    exit 1
+fi
+names="$(printf '%s\n' "$listed" | { LC_ALL=C grep -E '^(Test|Fuzz|Example)[^[:space:]]*$' || [ $? = 1 ]; } | LC_ALL=C sort -u)"
+
+# of_shard prints the names of the shard it is given, one a line
+of_shard() {
+    printf '%s' "${names:+$names$'\n'}" | awk -v i="$1" -v n="$total" 'NR % n == i % n'
 }
 
-if [ "$total" -eq 1 ]; then
-    exec go test "$@" "$directory"
+count="$(printf '%s' "${names:+$names$'\n'}" | awk 'END { print NR }')"
+selected="$(of_shard "$index" | awk 'END { print NR }')"
+echo "shard-tests: shard $index of $total: $selected of $count tests of $directory" >&2
+# a wrong directory or a missing tag must not leave every shard green
+if [ "$count" -eq 0 ]; then
+    echo "shard-tests: $directory has no tests" >&2
+    exit 1
 fi
+if [ "$selected" -eq 0 ] && [ "$count" -ge "$index" ]; then
+    echo "shard-tests: no test selected though the package has one for this shard" >&2
+    exit 1
+fi
+
 if [ "$index" -lt "$total" ]; then
-    mine="$(names | awk -v i="$index" -v n="$total" 'NR % n == i' | paste -sd '|' -)"
     # a surplus shard has no test: ^()$ matches none
-    exec go test -run "^($mine)\$" "$@" "$directory"
+    exec go test "$directory" -run "^($(of_shard "$index" | paste -sd '|' -))\$" "$@"
 fi
-others="$(names | awk -v n="$total" 'NR % n != 0' | paste -sd '|' -)"
-exec go test -skip "^($others)\$" "$@" "$directory"
+others="$(printf '%s' "${names:+$names$'\n'}" | awk -v n="$total" 'NR % n != 0' | paste -sd '|' -)"
+exec go test "$directory" -skip "^($others)\$" "$@"

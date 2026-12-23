@@ -132,7 +132,8 @@ func (e *executions) ProveCgroups(ctx context.Context) error {
 // The budget before a run's command (B85, B92, B117 (6)): its fetch and its sandbox's preparation
 // share preparationBudget, the 15 minutes of preparation B85's backstop allows before the
 // command; the fetch waits for the server's hold within it, again with backoff while the server's
-// repository lacks the commit, and the preparation gets what the fetch left.
+// repository lacks the commit or the server cannot serve it (B134), and the preparation gets what
+// the fetch left.
 const (
 	fetchBackoffFirst = 500 * time.Millisecond
 	fetchBackoffCap   = 10 * time.Second
@@ -219,14 +220,14 @@ func jobEnvironment(assign protocol.Assign) []string {
 }
 
 // fetch copies the commit's objects into the store under pin by budget, again with backoff while
-// the server's repository lacks the commit; any other failure ends it.
+// the failure is one that passes (retriedFetch); any other ends it.
 func (e *executions) fetch(ctx context.Context, budget time.Time, project uuid.UUID, pin, commit string) error {
 	bounded, cancel := context.WithDeadline(ctx, budget)
 	defer cancel()
 	wait := fetchBackoffFirst
 	for {
 		_, err := e.objects.Fetch(bounded, project, pin, commit)
-		if !errors.Is(err, hostshare.ErrCommitMissing) {
+		if !retriedFetch(err) {
 			return err
 		}
 		timer := time.NewTimer(wait)
@@ -240,16 +241,31 @@ func (e *executions) fetch(ctx context.Context, budget time.Time, project uuid.U
 	}
 }
 
+// retriedFetch says whether a later try may succeed: the commit not there yet (B117, unless the
+// source says it never will be), or a server that could not serve the fetch now (B134). A hold of the server's repositories by path that ran
+// out (ErrHeld alone) has used the budget up.
+func retriedFetch(err error) bool {
+	if errors.Is(err, hostshare.ErrCommitMissing) {
+		return !errors.Is(err, hostshare.ErrCommitFinal)
+	}
+	return errors.Is(err, hostshare.ErrUnavailable)
+}
+
 // fetchSummary is the verdict of a run whose objects could not be fetched: its cause named, never a
 // path of the agent's host.
 func fetchSummary(err error) string {
 	switch {
+	case errors.Is(err, hostshare.ErrHeld) && errors.Is(err, hostshare.ErrUnavailable):
+		// a 503: a standby, a pause, a proxy or a collection, the agent cannot tell which
+		return "the run's objects could not be fetched: the server could not serve them (unavailable, or the repository under maintenance)"
 	case errors.Is(err, hostshare.ErrHeld):
 		return "the run's objects could not be fetched: the project's repository was under maintenance"
 	case errors.Is(err, hostshare.ErrCommitMissing):
 		return "the run's objects could not be fetched: the project's repository lacks the commit"
 	case errors.Is(err, hostshare.ErrNoRepository):
 		return "the run's objects could not be fetched: the server has no repository of the project"
+	case errors.Is(err, hostshare.ErrUnavailable) && !errors.Is(err, context.Canceled):
+		return "the run's objects could not be fetched: the server could not be reached"
 	case errors.Is(err, hostshare.ErrTimedOut), errors.Is(err, context.DeadlineExceeded):
 		return "the run's objects could not be fetched: the fetch ran out of its time"
 	case errors.Is(err, context.Canceled):

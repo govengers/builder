@@ -46,8 +46,8 @@ func (c *CLI) logCommand() *cli.Command {
 				return err
 			}
 			verb := logVerb{api: api, follower: follower, reporter: c.reporterFor(command)}
-			if name := command.String(flagPart); name != "" {
-				if runID, err = verb.part(ctx, runID, name); err != nil {
+			if command.IsSet(flagPart) {
+				if runID, err = verb.part(ctx, runID, command.String(flagPart)); err != nil {
 					return err
 				}
 			}
@@ -90,11 +90,11 @@ func (l logVerb) follow(ctx context.Context, runID string, offset int64) error {
 	if err != nil {
 		return fmt.Errorf("follow run %s: %w", runID, err)
 	}
-	run, _ := runAfterEnd(ctx, l.api, runID, end) // the end frame says all the summary needs
+	run, unread := runAfterEnd(ctx, l.api, runID, end) // the end frame says all the verdict needs
 	measured := durations{}
 	measured.Queue, measured.Run = stageDurations(run)
 	measured.Total = runTotal(run)
-	return report(l.reporter, run, partsOfEnded(ctx, l.api, l.reporter, run), measured)
+	return report(l.reporter, run, partsOfEnded(ctx, l.api, l.reporter, run, unread), measured)
 }
 
 func (c *CLI) runsCommand() *cli.Command {
