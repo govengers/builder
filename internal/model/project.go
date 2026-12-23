@@ -34,6 +34,7 @@ const (
 	maximumSettingBranch   = 255 // the database's bound of a default branch and of a pattern
 	maximumProtected       = 20
 	maximumWarmRecipes     = 5
+	maximumRunningLimit    = 1000
 )
 
 var (
@@ -51,6 +52,7 @@ type Recipe struct {
 	Name    string
 	Command []string // nil for a recipe with units
 	Units   *Units   // nil for a recipe with a command
+	Parts   []Part   // nil for a recipe that is not split (B135)
 	Timeout time.Duration
 	Kind    RecipeKind
 }
@@ -64,6 +66,8 @@ type Project struct {
 	OriginURL *string
 	Recipes   []Recipe
 	OriginSettings
+	// MaximumRunning is the most runs of the project that execute at once (B139), nil for no limit.
+	MaximumRunning *int
 	// OriginGeneration is raised by every change of the origin, its default branch, its protected
 	// branches or its credential; OriginURLGeneration only by a change of the origin's URL, which
 	// names the origin the mirror holds (B110, B111).
@@ -228,6 +232,9 @@ func (p Project) Changes(before Project) []FieldChange {
 	if !slices.Equal(p.WarmRecipes, before.WarmRecipes) {
 		changes = append(changes, FieldChange{Field: "warmRecipes", Before: before.WarmRecipes, After: p.WarmRecipes})
 	}
+	if !samePointed(p.MaximumRunning, before.MaximumRunning) {
+		changes = append(changes, FieldChange{Field: "maximumRunning", Before: before.MaximumRunning, After: p.MaximumRunning})
+	}
 	// The audit names a secret's change by its state, never its value (EVT-006).
 	if !sameOrigin(p.Secrets.Credential, before.Secrets.Credential) {
 		changes = append(changes, FieldChange{Field: "originCredential", Before: credentialState(before.Secrets), After: credentialState(p.Secrets)})
@@ -267,8 +274,13 @@ func sameOrigin(left, right *string) bool {
 	return (left == nil) == (right == nil) && (left == nil || *left == *right)
 }
 
+func samePointed(left, right *int) bool {
+	return (left == nil) == (right == nil) && (left == nil || *left == *right)
+}
+
 func sameRecipe(left, right Recipe) bool {
 	return left.Name == right.Name && slices.Equal(left.Command, right.Command) && sameUnits(left.Units, right.Units) &&
+		(left.Parts == nil) == (right.Parts == nil) && CanonicalParts(left.Parts) == CanonicalParts(right.Parts) &&
 		left.Timeout == right.Timeout && left.Kind == right.Kind
 }
 
@@ -288,7 +300,7 @@ type NewProject struct {
 // WithDefaults answers the project with its recipes' defaults filled in: a units declaration's
 // unset timeout (B119).
 func (p NewProject) WithDefaults() NewProject {
-	p.Recipes = withUnitDefaults(p.Recipes)
+	p.Recipes = withRecipeDefaults(p.Recipes)
 	return p
 }
 
@@ -317,6 +329,10 @@ type ProjectChange struct {
 	// Credential sets the origin's credential, which the service seals; ClearCredential removes it.
 	Credential      *OriginCredential
 	ClearCredential bool
+	// MaximumRunning sets the most runs executing at once, ClearMaximumRunning removes the limit
+	// (B139).
+	MaximumRunning      *int
+	ClearMaximumRunning bool
 	// ClearWebhookSecret removes the webhook secret and the former one, so an installation can
 	// leave SEAL_KEYS once no project holds a sealed value (B110).
 	ClearWebhookSecret bool
@@ -357,7 +373,7 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 		changed.OriginURL = c.OriginURL
 	}
 	if c.Recipes != nil {
-		changed.Recipes = withUnitDefaults(c.Recipes)
+		changed.Recipes = withRecipeDefaults(c.Recipes)
 	}
 	switch {
 	case c.DefaultBranch != nil && *c.DefaultBranch == "":
@@ -370,6 +386,12 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	}
 	if c.WarmRecipes != nil {
 		changed.WarmRecipes = slices.Clone(c.WarmRecipes)
+	}
+	if c.MaximumRunning != nil {
+		changed.MaximumRunning = c.MaximumRunning
+	}
+	if c.ClearMaximumRunning {
+		changed.MaximumRunning = nil
 	}
 	if c.ClearOriginURL {
 		changed.OriginURL, changed.OriginSettings = nil, OriginSettings{}
@@ -387,11 +409,21 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	if c.ClearOriginURL && (c.OriginURL != nil || c.DefaultBranch != nil || c.ProtectedBranches != nil || c.WarmRecipes != nil) {
 		broken.add("clearOriginUrl", "not together with originUrl, defaultBranch, protectedBranches or warmRecipes")
 	}
+	validateMaximumRunning(broken, c.MaximumRunning, c.ClearMaximumRunning)
 	validateSettings(broken, changed.Image, changed.OriginURL, changed.Recipes)
 	// A project of an older server keeps its https origin without a default branch until a change
 	// touches the origin: it is then not mirrored, and its status says why.
 	validateOriginSettings(broken, changed.OriginURL, changed.OriginSettings, changed.Recipes, c.OriginURL != nil || c.DefaultBranch != nil)
 	return changed, broken.err()
+}
+
+func validateMaximumRunning(broken violations, maximum *int, clearing bool) {
+	switch {
+	case maximum != nil && clearing:
+		broken.add("clearMaximumRunning", "not together with maximumRunning")
+	case maximum != nil && (*maximum < 1 || *maximum > maximumRunningLimit):
+		broken.add("maximumRunning", "1 to 1000")
+	}
 }
 
 // validateOriginSettings checks B110's settings beside the URL.
@@ -441,14 +473,41 @@ func validateWarmRecipes(broken violations, settings OriginSettings, recipes []R
 }
 
 func validateSettings(broken violations, image string, originURL *string, recipes []Recipe) {
-	// A leading '-' would read as a flag of the runtime's command line.
-	if image == "" || len(image) > maximumImageLength || !storableText(image) || strings.ContainsFunc(image, isSpace) || strings.HasPrefix(image, "-") {
-		broken.add("image", "an image reference of valid UTF-8 without spaces and not starting with '-', at most 255 bytes")
+	if !validImage(image) {
+		broken.add("image", imageRule)
 	}
 	if originURL != nil && !validOriginURL(*originURL) {
 		broken.add("originUrl", "an https, http, ssh or git URL with a host, without credentials, query or fragment")
 	}
 	validateRecipes(broken, recipes)
+	if differentImages(image, recipes) > MaximumImages {
+		broken.add("recipes", "at most 8 different images, the project's own and its parts'")
+	}
+}
+
+// differentImages counts the images a project names, its own among them.
+func differentImages(image string, recipes []Recipe) int {
+	named := map[string]bool{image: true}
+	for _, recipe := range recipes {
+		for _, part := range recipe.Parts {
+			if part.Image != "" {
+				named[part.Image] = true
+			}
+		}
+	}
+	return len(named)
+}
+
+// MaximumImages bounds the different images of one project (B135): each is a target of the agents'
+// pool, whose report is one frame.
+const MaximumImages = 8
+
+// imageRule is what validImage asks of a project's image and of a part's (B135).
+const imageRule = "an image reference of valid UTF-8 without spaces and not starting with '-', at most 255 bytes"
+
+func validImage(image string) bool {
+	// A leading '-' would read as a flag of the runtime's command line.
+	return image != "" && len(image) <= maximumImageLength && storableText(image) && !strings.ContainsFunc(image, isSpace) && !strings.HasPrefix(image, "-")
 }
 
 func validOriginURL(text string) bool {
@@ -486,14 +545,16 @@ func validateRecipes(broken violations, recipes []Recipe) {
 		}
 		seen[recipe.Name] = true
 		switch {
-		case recipe.Units != nil && recipe.Command != nil:
-			broken.add(field, "exactly one of command and units")
+		case recipe.Parts != nil && (recipe.Command != nil || recipe.Units != nil), recipe.Units != nil && recipe.Command != nil:
+			broken.add(field, "exactly one of command, units and parts")
+		case recipe.Parts != nil:
+			validateParts(broken, field+".parts", recipe.Parts)
 		case recipe.Units != nil && recipe.Kind == RecipeKindFull:
 			broken.add(field+".units", "only for a recipe of kind check: a full recipe's verdict may read the world")
 		case recipe.Units != nil:
 			validateUnits(broken, field+".units", *recipe.Units, recipe.Timeout)
 		case !validCommand(recipe.Command):
-			broken.add(field+".command", "1 to 100 arguments of valid UTF-8 without NUL, the first not empty, each at most 4096 bytes; or units instead")
+			broken.add(field+".command", "1 to 100 arguments of valid UTF-8 without NUL, the first not empty, each at most 4096 bytes; or units or parts instead")
 		}
 		if recipe.Timeout < time.Second || recipe.Timeout > maximumRecipeTimeout || recipe.Timeout%time.Second != 0 {
 			broken.add(field+".timeoutSeconds", "1 to 86400")
@@ -517,7 +578,8 @@ func isSpace(character rune) bool {
 	return character == ' ' || character == '\t' || character == '\n' || character == '\r'
 }
 
-// ProjectImage is a project's image reference, a target of the agents' pool (B91).
+// ProjectImage is an image reference a project runs, its own or a part's (B135): a target of the
+// agents' pool (B91).
 type ProjectImage struct {
 	Project uuid.UUID
 	Image   string

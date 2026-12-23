@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -141,9 +142,7 @@ func (d *AgentDispatch) verdictDone(ctx context.Context, registered verdictKey, 
 		}
 		we.Success()
 	case unit && errors.Is(err, model.ErrConflict):
-		d.forget(registered, verdict)
-		d.unitEnded(run, verdict.key, finished.Fence) // ended or moved meanwhile: its record stands, settled now
-		we.Bool("run.finish_repeated", true).Success()
+		return d.unitRefused(ctx, registered, verdict, finished)
 	case errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound):
 		// A run the record moved past, or an assignment the dispatch no longer has (a build's or
 		// unit's that ended): the record says which, and an ended one is settled.
@@ -159,6 +158,28 @@ func (d *AgentDispatch) verdictDone(ctx context.Context, registered verdictKey, 
 	default:
 		return false
 	}
+	return true
+}
+
+// unitRefused takes a build's or unit's verdict its guard refused, by what the record shows: an
+// ended one is settled under the fence the agent named; one still held is another fence's or
+// agent's report, answered nothing. It says whether the verdict is done: not while the read fails.
+func (d *AgentDispatch) unitRefused(ctx context.Context, registered verdictKey, verdict *pendingVerdict, finished protocol.Finished) bool {
+	we := wideevent.FromContext(ctx)
+	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+	defer cancel()
+	assignment, err := d.readAssignment(reading, registered.run)
+	if err != nil {
+		we.Err("run.settle_error", err)
+		return false
+	}
+	d.forget(registered, verdict)
+	if assignment.Held() {
+		we.Bool("run.finish_refused", true).Success()
+		return true
+	}
+	d.unitEnded(registered.run, verdict.key, finished.Fence)
+	we.Bool("run.finish_repeated", true).Success()
 	return true
 }
 
@@ -188,6 +209,17 @@ func (d *AgentDispatch) reportedAgain(verdict *pendingVerdict, reports int) bool
 	return verdict.reports != reports
 }
 
+// withPullFailure names, for a run that ended without its image, why the agent's pull of it failed,
+// as its newest report says it (B145).
+func (d *AgentDispatch) withPullFailure(agent uuid.UUID, outcome model.Outcome) model.Outcome {
+	if image, missing := strings.CutPrefix(outcome.Summary, model.SummaryImageMissing); missing {
+		if reason := d.hub.pool.PullFailure(agent, image); reason != "" {
+			outcome.Summary = model.SummaryLine(model.SummaryImageNotPulled + reason)
+		}
+	}
+	return outcome
+}
+
 // writeVerdict is one attempt of a verdict's write, fenced and bounded.
 func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdict, finished protocol.Finished) error {
 	writing, release := d.hub.fence(ctx)
@@ -204,7 +236,7 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdic
 	}
 	reported := model.AgentVerdict{
 		Agent: verdict.key, Fence: finished.Fence, Digest: finished.Digest, LogBytes: finished.LogBytes,
-		Outcome:     finished.Outcome.Model(),
+		Outcome:     d.withPullFailure(verdict.key, finished.Outcome.Model()),
 		Stages:      model.Stages{Delivered: d.delivered(finished.Assignment), Reported: new(verdict.reported), Agent: agentStages},
 		SandboxKind: d.sandboxKind(finished.Assignment), Load: load,
 	}
@@ -234,7 +266,7 @@ func (d *AgentDispatch) forget(registered verdictKey, verdict *pendingVerdict) {
 func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, generation int64, finished protocol.Finished) bool {
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
-	run, err := d.readEnd(reading, finished.Assignment)
+	run, _, err := d.readEnd(reading, finished.Assignment)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("run.settle_error", err)
 		return false
@@ -246,8 +278,9 @@ func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, gener
 	frame.Promote = d.promotes(ctx, *run, key, finished.Fence)
 	d.mutex.Lock()
 	agent, found := d.agents[key]
+	withheld := d.withholds(frame.Assignment, frame.Fence)
 	d.mutex.Unlock()
-	if found && agent.generation == generation {
+	if found && agent.generation == generation && !withheld {
 		agent.send(frame)
 	}
 	return true

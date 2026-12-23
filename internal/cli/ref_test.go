@@ -33,6 +33,7 @@ func lackingRun() cli.Run {
 func TestRunPushesTheRefTheServerLacks(t *testing.T) {
 	harness := newHarness(t)
 	lack(harness)
+	harness.line = "a line" // the fallback's run carries none: it is not this worktree's work (B142)
 
 	exit := harness.run("run", "check", "--fresh", "--ref", refCommit)
 

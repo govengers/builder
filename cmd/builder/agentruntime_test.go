@@ -1,9 +1,11 @@
 package main
 
 import (
+	"io"
 	"os"
 	"testing"
 
+	"github.com/govengers/config/v2"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/kubernetes/fake"
@@ -17,6 +19,7 @@ func inCluster(t *testing.T) {
 	for name, value := range map[string]string{
 		"BUILDER_URL": "https://builder.example.com", "BUILDER_AGENT_KEY": "bld_key", "AGENT_IMAGE": "registry.example.com/agent:1",
 		"RUNTIME": "kubernetes", "AGENT_NODE": "node-1", "AGENT_CLAIM": "data-agent-0", "AGENT_POD_NAME": "agent-0", "AGENT_POD_UID": "1",
+		"REGISTRY": "", "REGISTRY_USER": "", "REGISTRY_PASSWORD": "", // not the developer's own
 	} {
 		t.Setenv(name, value)
 	}
@@ -26,11 +29,18 @@ func inCluster(t *testing.T) {
 	}
 }
 
-// RUNTIME is docker by default; kubernetes takes its own settings and none of Docker's (B152).
+// RUNTIME is docker by default; kubernetes takes its own settings and none of Docker's (B156).
 func TestTheAgentsRuntimeSettings(t *testing.T) { //nolint:paralleltest // t.Setenv
 	inCluster(t)
 	values, err := loadAgentSettings()
 	require.NoError(t, err)
+	printed := printedSettings(t)
+	require.Contains(t, printed, "BUILDER_URL", "one table of every setting")
+	require.Contains(t, printed, "AGENT_CLAIM")
+	require.NotContains(t, printed, "bld_key")
+	owner := values.cluster.owner()
+	require.True(t, *owner.Controller, "a drain refuses a pod that declares no controller")
+	require.Equal(t, "agent-0", owner.Name)
 	sandboxes := kubernetesRuntime(values, fake.NewClientset(), "agents", prometheus.NewRegistry())
 	require.Equal(t, execute.RunnersWord{}, sandboxes.evidence)
 	require.Nil(t, sandboxes.cgroups)
@@ -54,4 +64,19 @@ func TestTheAgentsRuntimeSettings(t *testing.T) { //nolint:paralleltest // t.Set
 	t.Setenv("RUNTIME", "podman")
 	_, err = loadAgentSettings()
 	require.ErrorContains(t, err, `RUNTIME is "podman", not docker or kubernetes`)
+}
+
+// printedSettings is what the agent's start prints of its settings.
+func printedSettings(t *testing.T) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	stdout := os.Stdout
+	os.Stdout = writer
+	defer func() { os.Stdout = stdout }()
+	config.Print()
+	require.NoError(t, writer.Close())
+	printed, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	return string(printed)
 }

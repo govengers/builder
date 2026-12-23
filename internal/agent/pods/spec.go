@@ -57,6 +57,9 @@ func (p *Pods) pod(spec containers.ContainerSpec) (*corev1.Pod, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !admitted(networkLabel, spec.Network) { // without it no NetworkPolicy would select the pod
+		return nil, fmt.Errorf("the network %q is no label value of Kubernetes", spec.Network)
+	}
 	metadata, err := metadataOf(spec)
 	if err != nil {
 		return nil, err
@@ -86,9 +89,7 @@ func metadataOf(spec containers.ContainerSpec) (metav1.ObjectMeta, error) {
 			selectable[name] = value
 		}
 	}
-	if admitted(networkLabel, spec.Network) {
-		selectable[networkLabel] = spec.Network
-	}
+	selectable[networkLabel] = spec.Network
 	return metav1.ObjectMeta{Name: spec.Name, Labels: selectable, Annotations: map[string]string{labelsAnnotation: string(whole)}}, nil
 }
 
@@ -240,16 +241,17 @@ func (p *Pods) mounts(spec containers.ContainerSpec) ([]corev1.Volume, []corev1.
 var errNotOnAVolume = errors.New("is on none of the agent's volumes")
 
 // onVolume finds the claim behind source and source's path below the volume's root; of volumes
-// mounted inside one another the innermost holds the file.
+// mounted inside one another the innermost holds the file. A volume's root itself cannot be
+// shown to a sandbox.
 func (p *Pods) onVolume(source string) (claim, path string, err error) {
 	longest := -1
 	for _, held := range p.options.Volumes {
 		relative, relErr := filepath.Rel(held.MountedAt, source)
-		if relErr == nil && relative != "." && filepath.IsLocal(relative) && len(filepath.Clean(held.MountedAt)) > longest {
+		if relErr == nil && filepath.IsLocal(relative) && len(filepath.Clean(held.MountedAt)) > longest {
 			longest, claim, path = len(filepath.Clean(held.MountedAt)), held.Claim, filepath.ToSlash(relative)
 		}
 	}
-	if longest < 0 {
+	if longest < 0 || path == "." {
 		return "", "", fmt.Errorf("the mount's source %s %w", source, errNotOnAVolume)
 	}
 	return claim, path, nil

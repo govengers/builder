@@ -17,6 +17,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
@@ -34,6 +35,13 @@ type HousekeepingRecord interface {
 	BackfillRunFiles(ctx context.Context, after uuid.UUID, maximum int) (uuid.UUID, int, error)
 	RequestPass(ctx context.Context) (uuid.UUID, error)
 	RequestCollection(ctx context.Context, project uuid.UUID, eventual bool) error
+}
+
+// BlobSweeper is what housekeeping's sweep of the files between agents asks (AgentBlobs, B144).
+type BlobSweeper interface {
+	DropEndedTransient(ctx context.Context) (int64, error)
+	Named(ctx context.Context, project uuid.UUID, hashes []string) (map[string]bool, error)
+	Removing(remove func())
 }
 
 // HousekeepingRemote is what housekeeping does to the projects' repositories (B75).
@@ -88,6 +96,7 @@ const (
 // expires retired base refs, consolidates a repository's packs when an accept asks, and collects
 // the repositories' unreachable objects in exclusive windows (B117). The record's rows stay.
 type HousekeepingService struct {
+	blobs      BlobSweeper
 	record     HousekeepingRecord
 	remote     HousekeepingRemote
 	sandboxes  Sandboxes
@@ -144,20 +153,22 @@ type HousekeepingServiceOptions struct {
 	// Room admits a collection's window (B117): the data volume's one ledger, built once in main,
 	// in which the origin's fetches (W5b) reserve too (B112).
 	Room *RoomLedger
+	// Blobs sweeps the files between agents (B144).
+	Blobs BlobSweeper
 }
 
 // NewHousekeepingService fails without a dependency or when its metrics are registered already.
 func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingService, error) {
 	if options == nil || options.Record == nil || options.Remote == nil || (options.ServerExecutes && options.Sandboxes == nil) || options.ExecutionService == nil ||
-		options.Logs == nil || options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.Registerer == nil || options.Room == nil {
+		options.Logs == nil || options.Reconciled == nil || !filepath.IsAbs(options.DataDirectory) || options.Retention <= 0 || options.Registerer == nil || options.Room == nil || options.Blobs == nil {
 		return nil, errors.New("housekeeping service: Record, Remote, Sandboxes (when the server executes), ExecutionService, Logs, Reconciled, an absolute DataDirectory, " +
-			"a positive Retention, the Room and the Registerer are required")
+			"a positive Retention, the Room, the Blobs and the Registerer are required")
 	}
 	service := &HousekeepingService{
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
 		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, now: options.Now, serverExecutes: options.ServerExecutes,
 		cacheBound: cmp.Or(options.CacheProjectMaximumBytes, imagecache.DefaultProjectMaximumBytes),
-		remover:    remover{beforeOpen: options.BeforeOpen}, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
+		remover:    remover{beforeOpen: options.BeforeOpen}, blobs: options.Blobs, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
 	}
 	if service.now == nil {
 		service.now = time.Now
@@ -236,7 +247,7 @@ func classify(ctx context.Context, stepping, failures error) (string, error) {
 }
 
 // run runs the steps in order: complete the record of the runs' ends, mark, then remove what the
-// marks and the record say, then the refs, then the caches.
+// marks and the record say, then the refs, the caches and the files between agents.
 func (s *HousekeepingService) run(ctx context.Context, report *passReport, daily bool) error {
 	data, err := os.OpenRoot(s.data)
 	if err != nil {
@@ -274,6 +285,9 @@ func (s *HousekeepingService) run(ctx context.Context, report *passReport, daily
 		return err
 	}
 	if err := s.sweepCaches(ctx, removing, report); err != nil {
+		return err
+	}
+	if err := s.sweepBlobs(ctx, removing, report); err != nil {
 		return err
 	}
 	// After the retention, which made the objects of pruned runs unreachable (B117).
@@ -706,7 +720,7 @@ func (r *passReport) discardCacheThen(ctx context.Context, removing remover, cac
 	})
 }
 
-// measure records the sizes of git/, runs/ and cache/ and the age of the oldest run whose files
+// measure records the sizes of git/, runs/, cache/ and blobs/ and the age of the oldest run whose files
 // are kept, within what is left of the pass's time.
 func (s *HousekeepingService) measure(ctx context.Context, report *passReport) error {
 	data, err := os.OpenRoot(s.data)
@@ -715,7 +729,7 @@ func (s *HousekeepingService) measure(ctx context.Context, report *passReport) e
 	}
 	defer func() { _ = data.Close() }() // a directory handle
 	var failures []error
-	for kind, name := range map[model.DataKind]string{model.DataGit: repositoryDirectory, model.DataRuns: runsDirectory, model.DataCache: cachesDirectory} {
+	for kind, name := range map[model.DataKind]string{model.DataGit: repositoryDirectory, model.DataRuns: runsDirectory, model.DataCache: cachesDirectory, model.DataBlobs: blobs.DirectoryName} {
 		measured, err := s.remover.size(ctx, data, name)
 		if err != nil {
 			failures = append(failures, err)
@@ -937,7 +951,7 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 	metrics := &housekeepingMetrics{
 		removed: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "housekeeping", Name: "removed_total",
-			Help: "What housekeeping removed, by kind: log, workspace, ref, orphan, cache (a directory), cache_entry (an entry evicted over the bound).",
+			Help: "What housekeeping removed, by kind: log, workspace, ref, orphan, cache (a directory), cache_entry (an entry evicted over the bound), blob (a file between agents).",
 		}, []string{"kind"}),
 		removedSize: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Subsystem: "housekeeping", Name: "removed_bytes_total",
@@ -958,7 +972,7 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 		}),
 		dataSize: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "data_directory", Name: "bytes",
-			Help: "Bytes of the files of the data directory after the last housekeeping pass, by part: git, runs, cache.",
+			Help: "Bytes of the files of the data directory after the last housekeeping pass, by part: git, runs, cache, blobs.",
 		}, []string{"kind"}),
 	}
 	for _, kind := range model.RemovedKinds() {

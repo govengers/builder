@@ -482,3 +482,55 @@ func send(t *testing.T, request *http.Request) answer {
 	body, readErr := io.ReadAll(response.Body)
 	return answer{status: response.StatusCode, body: body, readErr: readErr}
 }
+
+// upstreamFunc is an Upstream of a test's own.
+type upstreamFunc func(request *http.Request) (*http.Response, error)
+
+func (f upstreamFunc) Do(request *http.Request) (*http.Response, error) { return f(request) }
+
+// readerFunc is an io.Reader of a test's own.
+type readerFunc func(data []byte) (int, error)
+
+func (f readerFunc) Read(data []byte) (int, error) { return f(data) }
+
+// A transport reads once past a body's length, when the origin may have answered already and the
+// relay's server has closed git's request: that read ends like the body, or the transport drops
+// the connection the answer is still coming on ("use of closed network connection").
+func TestTheRequestOfKnownLengthEndsThoughTheAnswerHasBegun(t *testing.T) {
+	t.Parallel()
+	past := make(chan error, 1)
+	upstream := upstreamFunc(func(request *http.Request) (*http.Response, error) {
+		if _, err := io.ReadFull(request.Body, make([]byte, request.ContentLength)); err != nil {
+			return nil, err
+		}
+		answered := false
+		answer := readerFunc(func(data []byte) (int, error) {
+			if !answered {
+				answered = true
+				return copy(data, "first"), nil // the relay sends it on before it reads again
+			}
+			_, err := request.Body.Read(make([]byte, 1))
+			past <- err
+			return 0, io.EOF
+		})
+		header := http.Header{"Content-Type": {"application/x-git-upload-pack-result"}}
+		return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(answer), Request: request}, nil
+	})
+	address, err := url.Parse("http://origin.example.com/project.git")
+	require.NoError(t, err)
+	session := open(t, newRelay(t, &origin.Options{Upstream: upstream}), origin.Target{URL: address})
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, session.URL()+"git-upload-pack", strings.NewReader("0000"))
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/x-git-upload-pack-request")
+
+	client := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(client.CloseIdleConnections)
+	response, err := client.Do(request)
+	require.NoError(t, err)
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+
+	require.Equal(t, "first", string(body))
+	require.Equal(t, io.EOF, <-past)
+}

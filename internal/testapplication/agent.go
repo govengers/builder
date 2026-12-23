@@ -67,7 +67,7 @@ func (a *Application) agentDispatch(t *testing.T, options ExecutionOptions, exec
 	dispatch, err := service.NewAgentDispatch(&service.AgentDispatchOptions{
 		AgentHub: a.Agents, RunService: a.Runs, Logs: execution.Logs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
 		Stages: execution.Executions, Registerer: metrics, Namespace: server.Namespace,
-		AfterFunc: options.AgentAfterFunc, ImageWait: cmp.Or(options.AgentImageWait, -1), VerdictBackoff: options.AgentVerdictBackoff, Decider: options.AgentDecider, CacheWriters: a.Keys,
+		AfterFunc: options.AgentAfterFunc, ImageWait: cmp.Or(options.AgentImageWait, -1), PullWait: options.AgentPullWait, VerdictBackoff: options.AgentVerdictBackoff, Units: options.AgentUnits, CacheWriters: a.Keys,
 	})
 	require.NoError(t, err)
 	return dispatch

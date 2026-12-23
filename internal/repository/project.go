@@ -214,6 +214,7 @@ type auditedRecipe struct {
 	Name           string          `json:"name"`
 	Command        []string        `json:"command"`
 	Units          json.RawMessage `json:"units,omitempty"`
+	Parts          json.RawMessage `json:"parts,omitempty"`
 	TimeoutSeconds int             `json:"timeoutSeconds"`
 	Kind           string          `json:"kind"`
 }
@@ -234,7 +235,7 @@ func auditedValue(value any) any {
 	audited := make([]auditedRecipe, 0, len(recipes))
 	for _, recipe := range recipes {
 		audited = append(audited, auditedRecipe{
-			Name: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe), TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: string(recipe.Kind),
+			Name: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe), Parts: partsColumn(recipe), TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: string(recipe.Kind),
 		})
 	}
 	return audited
@@ -244,6 +245,7 @@ func saveProject(ctx context.Context, queries *sqlc.Queries, project model.Proje
 	row, err := queries.UpdateProject(ctx, sqlc.UpdateProjectParams{
 		ID: project.ID, Image: project.Image, OriginUrl: project.OriginURL, DefaultBranch: project.DefaultBranch,
 		ProtectedBranches: orEmpty(project.ProtectedBranches), WarmRecipes: orEmpty(project.WarmRecipes),
+		MaximumRunning:   maximumRunningColumn(project.MaximumRunning),
 		OriginGeneration: project.OriginGeneration, OriginUrlGeneration: project.OriginURLGeneration,
 		OriginCredential: project.Secrets.Credential, OriginCredentialSetAt: project.Secrets.CredentialSetAt,
 		OriginCredentialClearedAt: project.Secrets.CredentialClearedAt, OriginCredentialClearedReason: project.Secrets.CredentialClearedReason,
@@ -271,7 +273,7 @@ func insertRecipes(ctx context.Context, queries *sqlc.Queries, projectID uuid.UU
 	for position, recipe := range recipes {
 		rows = append(rows, sqlc.InsertRecipesParams{
 			ProjectID: projectID, Name: recipe.Name, Position: int32(position),
-			Command: recipe.Command, Units: unitsColumn(recipe),
+			Command: recipe.Command, Units: unitsColumn(recipe), Parts: partsColumn(recipe),
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind),
 		})
@@ -315,7 +317,7 @@ func recipesOf(ctx context.Context, queries *sqlc.Queries, projectIDs []uuid.UUI
 	recipesByProject := make(map[uuid.UUID][]model.Recipe, len(projectIDs))
 	for _, row := range rows {
 		recipesByProject[row.ProjectID] = append(recipesByProject[row.ProjectID], model.Recipe{
-			Name: row.Name, Command: row.Command, Units: unitsOf(row.Units), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
+			Name: row.Name, Command: row.Command, Units: unitsOf(row.Units), Parts: partsOf(row.Parts), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		})
 	}
 	return recipesByProject, nil
@@ -330,6 +332,7 @@ func toProject(row sqlc.Project, recipes []model.Recipe) *model.Project {
 		OriginSettings: model.OriginSettings{
 			DefaultBranch: row.DefaultBranch, ProtectedBranches: orEmpty(row.ProtectedBranches), WarmRecipes: orEmpty(row.WarmRecipes),
 		},
+		MaximumRunning:   maximumRunningOf(row.MaximumRunning),
 		OriginGeneration: row.OriginGeneration, OriginURLGeneration: row.OriginUrlGeneration,
 		Secrets: model.OriginSecrets{
 			Credential: row.OriginCredential, CredentialSetAt: row.OriginCredentialSetAt,
@@ -401,6 +404,9 @@ func (r *ProjectRepository) Images(ctx context.Context) ([]model.ProjectImage, e
 		}
 		for _, row := range page {
 			images = append(images, model.ProjectImage{Project: row.ID, Image: row.Image})
+			for _, image := range row.PartImages {
+				images = append(images, model.ProjectImage{Project: row.ID, Image: image})
+			}
 		}
 		if len(page) < int(r.mirroredPage) {
 			return images, nil
@@ -457,4 +463,18 @@ func unitsOf(column []byte) *model.Units {
 		return &model.Units{}
 	}
 	return units
+}
+
+func maximumRunningColumn(maximum *int) *int64 {
+	if maximum == nil {
+		return nil
+	}
+	return new(int64(*maximum))
+}
+
+func maximumRunningOf(column *int64) *int {
+	if column == nil {
+		return nil
+	}
+	return new(int(*column))
 }

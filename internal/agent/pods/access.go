@@ -13,7 +13,7 @@ import (
 var verbs = []string{"create", "delete", "get", "list", "watch", "patch"}
 
 // CheckAccess asks the API server whether the agent may do with pods what this runtime does, and
-// names every right that is missing (B152).
+// names every right that is missing (B156).
 func (p *Pods) CheckAccess(ctx context.Context) error {
 	var missing []string
 	for _, verb := range verbs {

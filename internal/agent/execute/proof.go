@@ -24,7 +24,7 @@ const (
 // never a run that would be `errored` for what the runtime cannot do. Where the evidence is read
 // from the host's cgroups the runtime's cgroup setup is proven (B88); where it is the runner's
 // word (B148), a sandbox with limits, mounted as a run's, is proven by running a command in it
-// (B152).
+// (B156).
 func (e *Executor) Prove(ctx context.Context, reference, image string, limits Limits) error {
 	if _, ofThisHost := e.options.Evidence.(hostEvidence); ofThisHost {
 		return e.proveCgroups(ctx, reference, image)

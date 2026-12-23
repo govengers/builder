@@ -108,13 +108,22 @@ Contracts B119 to B130 of `docs/design.md`. M4 starts after W8f, W9a, W9b and W1
 | W13 | Bun and Playwright units. Adds the Bun and Playwright tests to the Tests page W11 owns. | open |
 | W14 | Flakiness: flips, context, classes, burn-in, the Flakiness page (B42). | open |
 
+## The repository's own check in parts
+
+| Package | Scope | Status |
+|---------|-------|--------|
+| S5 | The project's `check` recipe in parts (B135), declared in `hack/recipes.json` and set on the live project by an operator: `internal/service` by test name in three shards (`hack/shard-tests.sh`), the other packages' unit tests, `test-typescript`, and the end-to-end suite with lint and the short checks; six runs that fit six of a host's eight slots. `test/recipes` holds the parts to what `check-sandbox` runs; `vulncheck` stays a recipe of its own. The coverage threshold needs the profiles of all parts, so until a part's outputs reach a closing part it is judged by the recipe `coverage` (kind `full`, `just test`) and by the nightly run in CI. | in review |
+
+Done when: the median of three `--fresh` runs, warm and with six free slots, is under 65 s and every part's time is
+named; the same tree again is answered in under 2 s; the run after a `red` executes only the red part.
+
 ## M5: the rest of the pages and version 2
 
 | Package | Scope | Status |
 |---------|-------|--------|
 | W15a | The admin pages for the merged server, three pull requests, merged. S1 Keys (#81): create with a role and a client-chosen id, the secret shown once, a lost answer named by its id and revoked behind a confirmation, revoke one key at a time. S2 Fleet (#84): the live agents (connected, gone, forgotten by the record's chronology), their running runs from one read (`agentRuns`, narrowed by literals so every plan reads a partial index), `forgetAgent` for a gone agent; `agentId` on runs; `test/fakeagent` for the journeys. S3 (#85): the Run page names a run's agent and adds Delivered and Reported to its times; housekeeping on demand on Fleet; the stage-name test against `openapi.yaml`. Along the way: the API's Stage enum gained the agent's stages (#86), and livewire's reads plan with their values (#89, #90). Left open: the Run page's agent and agent times have no browser journey (the journeys' server runs `EXECUTION=server`, so no run has an agent; unit tests cover them), and Live needed no change (its slots come from the agents in agent mode). | merged |
 | W15b | Insights (B118): the rollups of the fact records per day of `TIME_ZONE` and scope, kept by the fact service after its batches, the live read `insights`, and the Insights page (where the time goes by stage, the verdicts, the time to verdict, the fix loops, the time saved by replay). Two pull requests, merged: the server's rollups and read (#93), then the page (#94). The other pages of the former W15 ship with their data: Tests with W11 and W13, Cache with W10a and W10b, the rest of Fleet with W9b. | merged |
-| W16 | Agents on other hosts: registration, routing by architecture and capacity (a unit run's units on the agent that built their binaries, one architecture per run, B130; which architecture a lookup uses when the agents differ), remote cache access (B50). Routing by image (B84: a run goes only to an agent whose pool report names its image) is done. | in progress: an agent on another host fetches its objects from the server (B134) |
+| W16 | Agents on other hosts: registration, routing by architecture and capacity (a unit run's units on the agent that built their binaries, one architecture per run, B130; which architecture a lookup uses when the agents differ), remote cache access (B50). Routing by image (B84: a run goes only to an agent whose pool report names its image) is done. | in progress: an agent on another host fetches its objects from the server (B134), and files between agents go through it (B144) |
 
 ## Open items
 

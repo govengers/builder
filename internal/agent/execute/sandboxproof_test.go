@@ -40,7 +40,7 @@ const ownUsers = "         0    1310720      65536\n"
 var counted = protocol.Evidence{Processes: 2}
 
 // Where the evidence is the runner's the start check runs a command in a sandbox as a run gets it,
-// of no project, and leaves nothing behind (B152).
+// of no project, and leaves nothing behind (B156).
 func TestTheStartCheckProvesASandbox(t *testing.T) {
 	t.Parallel()
 	runtime, data, err := provesSandbox(t, ownUsers, 0, counted)

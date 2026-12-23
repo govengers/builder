@@ -104,9 +104,9 @@ type Pods struct {
 	options Options
 	pods    typedcorev1.PodInterface
 	metrics *containers.Metrics
-	// volumes are the paths each image declares volumes at, by its digest: content, which never
+	// images is what was found in each image (checked), by its digest: content, which never
 	// changes.
-	volumes    sync.Map
+	images     sync.Map
 	startBound time.Duration
 }
 

@@ -23,6 +23,7 @@ import (
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/containers"
+	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -68,7 +69,7 @@ type agentSettings struct {
 	metricsAddress string
 	serverURL      string
 	key            string
-	// runtime is what runs the sandboxes: model.RuntimeDocker or -Kubernetes (B152).
+	// runtime is what runs the sandboxes: model.RuntimeDocker or -Kubernetes (B156).
 	runtime                string
 	dockerSocket           string
 	cluster                clusterSettings
@@ -91,6 +92,10 @@ type agentSettings struct {
 	objectsFrom string
 	// architecture is what the hello names, from the two levels and this host (B130).
 	architecture protocol.Architecture
+	// login is the account of the one registry the agent pulls from with it (B145), or empty.
+	login engine.Login
+	// dockerVolumeDirectory is a directory on the volume of Docker's images (B145), or empty.
+	dockerVolumeDirectory string
 }
 
 // metricsAddressSetting is the agent's internal listener (MET-001), which the probe reads alone.
@@ -98,16 +103,28 @@ func metricsAddressSetting(into *string) config.Value {
 	return config.String("METRICS_ADDRESS").Default(":9091").Into(into)
 }
 
+// runtimeSetting is what runs the sandboxes, read first and alone: it says which settings the agent has.
+func runtimeSetting(into *string) config.Value {
+	return config.String("RUNTIME").Default("docker").Into(into)
+}
+
 // loadAgentSettings reads the agent's settings from the environment (CFG-006).
 func loadAgentSettings() (*agentSettings, error) {
-	var values agentSettings
-	err := config.LoadConfigWithOptions([]config.Value{
+	var (
+		values   agentSettings
+		password string // held as a Secret from here on
+	)
+	if err := config.LoadConfigWithOptions([]config.Value{runtimeSetting(&values.runtime)}, nil); err != nil {
+		return nil, fmt.Errorf("the agent's settings: %w", err)
+	}
+	// one load of all of them: config.Print shows the last one's
+	declared := []config.Value{
 		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.dataDirectory), // the shared root of B80
 		metricsAddressSetting(&values.metricsAddress),
 		config.String("BUILDER_URL").NotEmpty().Into(&values.serverURL),
 		config.String("BUILDER_AGENT_KEY").NotEmpty().Sensitive().Into(&values.key),
 		config.String("OBJECTS_FROM").Default("directory").Into(&values.objectsFrom), // B134: server for an agent on another host
-		config.String("RUNTIME").Default("docker").Into(&values.runtime),
+		runtimeSetting(&values.runtime),
 		config.String("DOCKER_SOCKET").Default("/var/run/docker.sock").Into(&values.dockerSocket),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.runsAtOnce),
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
@@ -120,11 +137,22 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.String("UNIT_GOAMD64").Default("v1").Into(&values.unitGoAMD64),                                // the unit binaries' level on amd64, B130
 		config.String("UNIT_GOARM64").Default("v8.0").Into(&values.unitGoARM64),                              // and on arm64
 		config.Int("UNIT_OUTPUTS_MAXIMUM_GIBIBYTES").Default(4).Into(&values.unitOutputsGibibytes),           // a build's outputs, B123
-	}, nil)
+	}
+	if values.runtime == model.RuntimeKubernetes {
+		declared = append(declared, values.cluster.settings()...)
+	} else { // the agent pulls with Docker alone; a cluster's kubelet pulls (B145)
+		declared = append(declared,
+			config.String("REGISTRY").Default("").Into(&values.login.Registry), // the registry the login is for, B145
+			config.String("REGISTRY_USER").Default("").Into(&values.login.User),
+			config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&password),
+			config.String("DOCKER_VOLUME_DIRECTORY").Default("").Into(&values.dockerVolumeDirectory)) // on the volume of Docker's images, B145
+	}
+	err := config.LoadConfigWithOptions(declared, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
-	if err := values.loadRuntimeSettings(); err != nil {
+	values.login.Password = engine.NewSecret(password)
+	if err := values.checkRuntimeSettings(); err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
 	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 || values.unitOutputsGibibytes < 1 {
@@ -141,11 +169,32 @@ func loadAgentSettings() (*agentSettings, error) {
 	if values.cacheProjectMaximumBytes, err = imagecache.ProjectMaximumBytes(values.cacheProjectMaximumGibibytes); err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
+	if err := checkLogin(values.login); err != nil {
+		return nil, fmt.Errorf("the agent's settings: %w", err)
+	}
+	if values.dockerVolumeDirectory != "" && !filepath.IsAbs(values.dockerVolumeDirectory) {
+		return nil, fmt.Errorf("the agent's settings: DOCKER_VOLUME_DIRECTORY is %q, no absolute path", values.dockerVolumeDirectory)
+	}
 	// before the lock: a level the host cannot run, or Go does not read, takes no directory
 	if values.architecture, err = agent.HostArchitecture(values.unitGoAMD64, values.unitGoARM64); err != nil {
 		return nil, err
 	}
 	return &values, nil
+}
+
+// checkLogin refuses half a registry login, and a REGISTRY that is no bare host as image
+// references name it: such a login would never be sent.
+func checkLogin(login engine.Login) error {
+	if login.Empty() {
+		return nil
+	}
+	if login.Registry == "" || login.User == "" || login.Password.Value() == "" {
+		return errors.New("REGISTRY, REGISTRY_USER and REGISTRY_PASSWORD are set together or not at all")
+	}
+	if host, named := engine.RegistryOf(login.Registry + "/image"); !named || host != login.Registry {
+		return errors.New("REGISTRY is a host, with its port if any, as image references name it: registry.example.com")
+	}
+	return nil
 }
 
 // limits are the sandboxes' limits as the hello names them, the tmpfs among them (B83, B90): the
@@ -199,9 +248,10 @@ func serveAgent() error {
 		return err
 	}
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: values.serverURL, Key: values.key, Runtime: sandboxes.client, Runs: values.runsAtOnce, Limits: limits,
-		Architecture: values.architecture,
-		Version:      version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
+		ServerURL: values.serverURL, Key: values.key, Runtime: sandboxes.client, RuntimeName: values.runtime, Runs: values.runsAtOnce, Limits: limits,
+		Architecture:   values.architecture,
+		AgentDirectory: agentDirectory, DockerVolumeDirectory: values.dockerVolumeDirectory,
+		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
 		Executions: executionsOf(values, sandboxes, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),
 		Relay:      relayOf(logged, registry, emitter),
@@ -233,11 +283,20 @@ func executionsOf(
 	values *agentSettings, runtime sandboxRuntime, logged *runLogs, workspaces execute.Checkout, observed observers,
 ) func(context.Context, agent.Identity, containers.Runtime) (agent.Executions, error) {
 	unpins := agent.NewUnpinner(observed.objects, observed.emitter)
-	checkout := agent.UnpinningCheckout(unpins, workspaces) // the checkout's unpin, in the background (B92)
+	// A store that lacks objects is repaired (B146), then the run's pin goes, in the background (B92).
+	checkout := agent.UnpinningCheckout(unpins, agent.RepairingCheckout(observed.objects, workspaces))
 	limits := values.limits()
 	return func(shutdown context.Context, identity agent.Identity, sandboxes containers.Runtime) (agent.Executions, error) {
 		agentDirectory := filepath.Join(values.dataDirectory, "agent")
 		if err := workspace.RequireExactNames(agentDirectory); err != nil {
+			return nil, err
+		}
+		// Here, not at the store's making: the agent holds its data directory now (B82).
+		if err := observed.objects.Load(); err != nil {
+			return nil, err
+		}
+		binaries, err := unitBinaries(values, agentDirectory)
+		if err != nil {
 			return nil, err
 		}
 		runner, err := agent.InstallRunner(agentDirectory, version)
@@ -253,11 +312,25 @@ func executionsOf(
 			return nil, err
 		}
 		return agent.ExecutionsOf(agent.ExecutionsOptions{
-			Executor: executor, Runtime: sandboxes, Objects: observed.objects, Unpins: unpins, Limits: limits,
+			Executor: executor, Runtime: sandboxes, Objects: observed.objects, Unpins: unpins, Binaries: binaries, Limits: limits,
 			TmpfsBytes: limits.Tmpfs, ProbeImage: values.agentImage,
 			Architecture: values.architecture, BuildOutputsBytes: int64(values.unitOutputsGibibytes) << 30,
 		}), nil
 	}
+}
+
+// unitBinaries are the units' test binaries on the agent's host (B143), moved through the server's
+// files; read while the agent holds its directory.
+func unitBinaries(values *agentSettings, agentDirectory string) (*hostshare.Binaries, error) {
+	files, err := hostshare.NewServerFiles(&hostshare.ServerFilesOptions{ServerURL: values.serverURL, Key: values.key})
+	if err != nil {
+		return nil, err
+	}
+	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(agentDirectory, "binaries"), Files: files})
+	if err != nil {
+		return nil, err
+	}
+	return binaries, binaries.Load()
 }
 
 // objectStore is the agent's store of the runs' objects (B80, B92), its git processes in home, an

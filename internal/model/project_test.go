@@ -132,3 +132,30 @@ func TestCheckRevocation(t *testing.T) {
 	require.True(t, model.Caller{Role: model.RoleAdmin}.IsAdmin())
 	require.False(t, model.Caller{Role: model.RoleMember}.IsAdmin())
 }
+
+// A project's limit of runs executing at once is 1 to 1000, removed by its clear and never set and
+// cleared in one change; its change is audited (B139).
+func TestAProjectsRunLimit(t *testing.T) {
+	t.Parallel()
+	current := model.Project{Image: "sandbox:1"}
+
+	limited, err := model.ProjectChange{MaximumRunning: new(6)}.Apply(current)
+	require.NoError(t, err)
+	require.Equal(t, new(6), limited.MaximumRunning)
+	require.Equal(t, []model.FieldChange{{Field: "maximumRunning", Before: (*int)(nil), After: new(6)}}, limited.Changes(current))
+
+	kept, err := model.ProjectChange{}.Apply(limited)
+	require.NoError(t, err)
+	require.Empty(t, kept.Changes(limited))
+
+	cleared, err := model.ProjectChange{ClearMaximumRunning: true}.Apply(limited)
+	require.NoError(t, err)
+	require.Nil(t, cleared.MaximumRunning)
+
+	for _, refused := range []model.ProjectChange{
+		{MaximumRunning: new(0)}, {MaximumRunning: new(1001)}, {MaximumRunning: new(2), ClearMaximumRunning: true},
+	} {
+		_, err := refused.Apply(current)
+		require.Error(t, err)
+	}
+}

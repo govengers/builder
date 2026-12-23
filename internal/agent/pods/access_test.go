@@ -21,7 +21,7 @@ func (c *cluster) grant(verbs ...string) {
 	})
 }
 
-// The start check names every right on pods the service account lacks (B152).
+// The start check names every right on pods the service account lacks (B156).
 func TestTheAccessCheckNamesEveryMissingRight(t *testing.T) {
 	t.Parallel()
 	allowed := newCluster(t)

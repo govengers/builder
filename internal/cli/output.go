@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/govengers/builder/internal/snapshot"
@@ -24,6 +26,7 @@ type reporter interface {
 	// refNotPushed is a commit of --ref the server lacks that cannot be pushed; the run's verdict
 	// stands. It goes to standard error in both forms.
 	refNotPushed(ref string, failure error)
+	noLine(failure error)
 	// maintenance is a push the server's object collection refused, tried again at until.
 	maintenance(until time.Time)
 	// retrying is the request of a run sent again: its attempt-th attempt after wait, because of
@@ -35,6 +38,12 @@ type reporter interface {
 	// log is the writer the log of run goes to; its Close flushes what it holds.
 	log(runID string) io.WriteCloser
 	ended(outcome runOutcome)
+	// partsUnread is a split run whose parts could not be read for its table; it goes to standard
+	// error in both forms.
+	partsUnread(runID string, failure error)
+	// runUnread is an ended run that could not be read, so its times and summary are missing; it
+	// goes to standard error in both forms.
+	runUnread(runID string, failure error)
 	detached(runID string)
 	cancelled(run Run)
 	listed(run Run)
@@ -44,7 +53,9 @@ type reporter interface {
 
 // runOutcome is how a followed run ended, with the durations the CLI measured or read.
 type runOutcome struct {
-	Run       Run
+	Run Run
+	// Parts are an ended split run's parts, none of any other run.
+	Parts     []Run
 	Exit      ExitCode
 	Durations durations
 }
@@ -84,6 +95,10 @@ func (h *humanReporter) pushingRef(lacking Run) {
 	h.line("run %s: %s; %s is judged as a snapshot: its tree is pushed from this repository", lacking.ID, lacking.Summary, short(lacking.Commit))
 }
 
+func (h *humanReporter) noLine(failure error) {
+	h.line("this run replaces no earlier one: %s", failure)
+}
+
 func (h *humanReporter) refNotPushed(ref string, failure error) {
 	h.line("--ref %s cannot be pushed instead: %v", ref, failure)
 }
@@ -116,6 +131,17 @@ func (h *humanReporter) ended(outcome runOutcome) {
 	for _, line := range stageTable(outcome.Run.StageDurations) {
 		h.line("%s", line)
 	}
+	for _, line := range partTable(outcome.Parts) {
+		h.line("%s", line)
+	}
+}
+
+func (h *humanReporter) runUnread(runID string, failure error) {
+	h.line("run %s could not be read, its times and summary are missing: %v", runID, failure)
+}
+
+func (h *humanReporter) partsUnread(runID string, failure error) {
+	h.line("the parts of run %s could not be read: %v", runID, failure)
 }
 
 func (h *humanReporter) detached(runID string) {
@@ -123,6 +149,10 @@ func (h *humanReporter) detached(runID string) {
 }
 
 func (h *humanReporter) cancelled(run Run) {
+	if run.Summary != "" {
+		h.line("run %s %s: %s", run.ID, run.State, run.Summary)
+		return
+	}
 	h.line("run %s %s", run.ID, run.State)
 }
 
@@ -131,7 +161,20 @@ func (h *humanReporter) listed(run Run) {
 	if verdict == "" {
 		verdict = "-"
 	}
-	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-9s  %s  %s  %s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339)) // a failed write is recorded by CLI.Run, which then exits 4
+	agent := ""
+	if run.Agent != "" {
+		agent = "  " + oneLine(run.Agent)
+	}
+	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-9s  %s  %s  %s%s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339), agent) // a failed write is recorded by CLI.Run, which then exits 4
+}
+
+// oneLine is text as it prints on one line without steering the terminal: a name that holds a
+// control or another character that does not print is quoted with its escapes.
+func oneLine(text string) string {
+	if strings.IndexFunc(text, func(r rune) bool { return !unicode.IsGraphic(r) }) < 0 {
+		return text
+	}
+	return strconv.QuoteToGraphic(text)
 }
 
 func (h *humanReporter) version(version string) {
@@ -263,6 +306,10 @@ func (j *jsonReporter) pushingRef(lacking Run) {
 	j.emit(map[string]any{"event": "pushingRef", "run": lacking.ID, "commit": lacking.Commit, "summary": lacking.Summary})
 }
 
+func (j *jsonReporter) noLine(failure error) {
+	j.stderr.noLine(failure)
+}
+
 func (j *jsonReporter) refNotPushed(ref string, failure error) {
 	j.stderr.refNotPushed(ref, failure)
 }
@@ -291,10 +338,21 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 		"load":        run.Load,
 		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
 	}
-	j.emit(event)
+	for _, part := range outcome.Parts {
+		j.emit(partEvent(run.ID, part))
+	}
+	j.emit(event) // the last event of a followed run
 	if outcome.Exit == ExitFailure {
 		j.stderr.ended(outcome)
 	}
+}
+
+func (j *jsonReporter) runUnread(runID string, failure error) {
+	j.stderr.runUnread(runID, failure)
+}
+
+func (j *jsonReporter) partsUnread(runID string, failure error) {
+	j.stderr.partsUnread(runID, failure)
 }
 
 func (j *jsonReporter) detached(runID string) {
@@ -303,7 +361,7 @@ func (j *jsonReporter) detached(runID string) {
 }
 
 func (j *jsonReporter) cancelled(run Run) {
-	j.emit(map[string]any{"event": "cancelled", "run": run.ID, "state": run.State})
+	j.emit(map[string]any{"event": "cancelled", "run": run.ID, "state": run.State, "summary": run.Summary})
 }
 
 func (j *jsonReporter) listed(run Run) {

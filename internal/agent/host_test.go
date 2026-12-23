@@ -23,6 +23,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/socket"
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 )
 
@@ -144,6 +145,33 @@ func TestTheAgentConnectsAndIsReadyWithItsRuntime(t *testing.T) {
 		status, body := started.get(t, health.ReadinessRoute)
 		return status == http.StatusServiceUnavailable && strings.Contains(body, `"runtime":"failed"`)
 	}, liveness, 50*time.Millisecond, "not ready once the runtime is silent")
+}
+
+// An agent whose sandboxes are pods says so in its hello, so that the server's policy of its runs
+// never takes a Docker agent's green for its own nor the reverse (B150, B156).
+func TestTheHelloNamesAKubernetesRuntime(t *testing.T) {
+	t.Parallel()
+	for name, named := range map[string]string{model.RuntimeKubernetes: model.RuntimeKubernetes, "": model.RuntimeDocker, model.RuntimeDocker: model.RuntimeDocker} {
+		application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+		_, key := application.IssueAgentKey(t, "agent-1")
+		runtimeSocket, _ := runtimeAnswering(t)
+		host, err := agent.NewHost(&agent.HostOptions{
+			Architecture: architecture, WorkspaceBounds: &checkout.Bounds{}, ServerURL: application.Server.URL, Key: key,
+			Runtime: dockerAt(runtimeSocket), RuntimeName: name, Runs: 1, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+			Version: "test", Emitter: newEvents().emitter(), Registerer: telemetry.NewRegistry(), Namespace: "builder",
+			Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
+		})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+		ended := make(chan error, 1)
+		go func() { ended <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: uuid.New()}) }()
+		require.Eventually(t, func() bool {
+			list, err := application.Client(t, testapplication.AdminKey).GetAgents(t.Context())
+			return err == nil && len(list.Items) == 1 && list.Items[0].Runtime == named
+		}, liveness, 50*time.Millisecond, "a hello naming %q", name)
+		cancel()
+		require.NoError(t, <-ended)
+	}
 }
 
 // The runtime's event stream, whose hooks are where W8f cleans up, opens only once the first hello

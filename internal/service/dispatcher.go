@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -49,6 +50,10 @@ type Dispatcher struct {
 	// agents execute the runs the record did not answer (B80).
 	agents    Agents
 	observers []RunObserver
+	// parts merges the parts of split runs into them (B138); serving is the context its work runs
+	// on, the handling goroutine's, set before anything is dispatched.
+	parts   *PartsService
+	serving context.Context //nolint:containedctx // the server's, for work that outlives a change
 
 	mutex     sync.Mutex
 	deadlines map[uuid.UUID]armedDeadline
@@ -68,17 +73,19 @@ type Dispatcher struct {
 	timedQueues map[uuid.UUID]bool
 	createdAt   time.Time
 	// toOffer are the runs released for their offer, in order; offering says one caller drains it.
-	toOffer  []model.Run
+	toOffer  []offering
 	offering bool
 	// deadlineHandled, for tests, is called after a lookup's deadline was handled.
 	deadlineHandled func(run uuid.UUID)
 	resync          bool
+	limitsChanged   bool
 	wake            chan struct{}
 	work            sync.WaitGroup
 	stopped         bool
 	// paused is a server that lost its database (B81): it starts nothing and arms no deadline;
 	// resumes carries each Resume to the goroutine that handles the changes.
 	paused  bool
+	hold    hold
 	resumes chan resumption
 	// established is a dispatcher whose start was reconciled: later resumes are a pause's.
 	established bool
@@ -107,6 +114,9 @@ type Dispatcher struct {
 	unreadableList error
 	readFailures   prometheus.Counter
 	expiryRetries  prometheus.Counter
+	// limits are the projects' limits and what the split runs' recovery lets of them hold
+	// (limits.go); only the loop's goroutine touches it.
+	limits projectLimits
 }
 
 // DispatcherOptions are the dependencies of a Dispatcher. Every service, Sandboxes, Logs,
@@ -148,6 +158,14 @@ func hostAfterFunc(delay time.Duration, work func()) (stop func() bool) {
 	return time.AfterFunc(delay, work).Stop
 }
 
+// dispatcherParts is the PartsService of a dispatcher of options, whose agents say which logs are
+// still owed.
+func dispatcherParts(options *DispatcherOptions, logOwed func(run uuid.UUID) bool) (*PartsService, error) {
+	return NewPartsService(&PartsServiceOptions{
+		RunService: options.RunService, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership, LogOwed: logOwed,
+	})
+}
+
 // NewDispatcher checks the options and builds its Scheduler.
 func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	if options == nil || options.RunService == nil || options.IntakeService == nil || options.ExecutionService == nil || options.AnswerService == nil ||
@@ -155,10 +173,16 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		options.WaitingDeadline <= 0 || options.Registerer == nil {
 		return nil, errors.New("dispatcher: the services, Sandboxes (without Agents), Logs, ChangeFeed, Emitter, Registerer and a positive WaitingDeadline are required")
 	}
-	dispatcher := &Dispatcher{
+	var dispatcher *Dispatcher
+	// the agents are set below, before any run is merged
+	parts, err := dispatcherParts(options, func(run uuid.UUID) bool { return dispatcher.agents.OwesLog(run) })
+	if err != nil {
+		return nil, err
+	}
+	dispatcher = &Dispatcher{
 		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, answers: options.AnswerService,
-		sandboxes: options.Sandboxes,
-		logs:      options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
+		sandboxes: options.Sandboxes, parts: parts, serving: context.Background(),
+		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc, observers: slices.Clone(options.Observers),
 		deadlines: map[uuid.UUID]armedDeadline{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, timedQueues: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		resumes: make(chan resumption), reconciled: make(chan struct{}), ended: make(chan struct{}),
@@ -178,10 +202,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	dispatcher.createdAt = dispatcher.now()
 	dispatcher.leader, dispatcher.led = options.Leadership, options.Leadership != nil
 	dispatcher.paused = dispatcher.led
-	dispatcher.lookupDeadline = options.LookupDeadline
-	if dispatcher.lookupDeadline <= 0 {
-		dispatcher.lookupDeadline = defaultLookupDeadline
-	}
+	dispatcher.lookupDeadline = cmp.Or(max(options.LookupDeadline, 0), defaultLookupDeadline)
 	if dispatcher.afterFunc == nil {
 		dispatcher.afterFunc = hostAfterFunc
 	}
@@ -201,6 +222,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		dispatcher.agents = local
 	}
 	dispatcher.agents.Pause(dispatcher.led)
+	dispatcher.agents.Hold(true) // until a resynchronisation releases them (B139)
 	for _, collector := range []prometheus.Collector{dispatcher.readFailures, dispatcher.expiryRetries} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("dispatcher: register metrics: %w", err)
@@ -260,6 +282,9 @@ func (d *Dispatcher) Run(parent context.Context) error {
 	d.intake.OnCountWaiting(func(run uuid.UUID) { d.countLater(ctx, run) })
 	defer d.intake.OnCountWaiting(nil)
 	handling, stopHandling := context.WithCancel(ctx)
+	d.mutex.Lock()
+	d.serving = handling
+	d.mutex.Unlock()
 	handled, executed := make(chan struct{}), make(chan struct{})
 	var executionError error
 	d.goOwned(func() {
@@ -357,7 +382,18 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 	we := wideevent.Begin(d.emitter, "startup.reconcile")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
+	// Before any part is recovered: the parts of a split run that ended are cancelled (B138).
+	due, err := d.parts.Recover(ctx)
+	if err != nil {
+		we.Failure(err)
+		return err
+	}
 	failures := d.agents.Reconcile(ctx, server)
+	if err := unread(failures); err != nil {
+		we.Failure(err)
+		return err
+	}
+	d.submitSplits(due) // the agents know now which logs they owe
 	running, err := d.runs.InStates(ctx, model.RunStateRunning)
 	if err != nil {
 		we.Failure(err)
@@ -365,6 +401,7 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 	}
 	// A run the agents keep waits for its agent (B85, B86); the others are finished as B66 says.
 	running = slices.DeleteFunc(running, d.agents.Keeps)
+	running = slices.DeleteFunc(running, model.Run.Split) // nothing executes them: their parts do (B136)
 	failures = append(failures, d.reconcileRunning(ctx, server, running)...)
 	queued, err := d.runs.InStates(ctx, model.RunStateQueued)
 	if err != nil {
@@ -384,6 +421,15 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 		we.Err("reconcile.error", err).Bool("degraded", true)
 	}
 	we.Success()
+	return nil
+}
+
+// unread is the failure among the Agents' that leaves them without their record
+// (ErrRecordUnread), nil if none does: the others are reported and passed.
+func unread(failures []error) error {
+	if err := errors.Join(failures...); errors.Is(err, ErrRecordUnread) {
+		return err
+	}
 	return nil
 }
 
@@ -593,7 +639,7 @@ func (d *Dispatcher) Pause() {
 		delete(d.deadlines, run)
 	}
 	d.mutex.Unlock()
-	d.agents.Pause(true)
+	d.hold.pause(d.agents)
 }
 
 // Resume reconciles from the record and dispatches (B81): the first time as at a start (B66), after
@@ -649,9 +695,11 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 		close(d.reconciled) // housekeeping may go now (B75)
 	}
 	d.agents.Pause(false)
+	d.hold.lead()
 	d.startLookups(server)
-	if !first {
-		// A resume reads the open runs again; at the start the feed's first resynchronisation does.
+	if d.led || !first {
+		// A resume reads the open runs again and releases the Agents (B139); at a start without
+		// a leadership the feed's first resynchronisation does.
 		d.onResync()
 	}
 	we.Success()
@@ -662,7 +710,15 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 // server executes: they ran on through the pause.
 func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 	we := wideevent.FromContext(ctx)
+	due, err := d.parts.Recover(ctx)
+	if err != nil {
+		return err
+	}
 	failures := d.agents.Resumed(ctx)
+	if err := unread(failures); err != nil {
+		return err
+	}
+	d.submitSplits(due)
 	executing := d.agents.Executing()
 	elsewhere := func(runs []model.Run) []model.Run {
 		return slices.DeleteFunc(runs, func(run model.Run) bool { return slices.Contains(executing, run.ID) })
@@ -673,6 +729,7 @@ func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 	}
 	// A run the Agents keep waits for its agent (B85, B86), as at the start.
 	running = slices.DeleteFunc(elsewhere(running), d.agents.Keeps)
+	running = slices.DeleteFunc(running, model.Run.Split)
 	failures = append(failures, d.reconcileRunning(ctx, server, running)...)
 	queued, err := d.runs.InStates(ctx, model.RunStateQueued)
 	if err != nil {
@@ -694,6 +751,13 @@ func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 // onChange notes a changed run for the handling goroutine; the feed's callbacks must return at
 // once.
 func (d *Dispatcher) onChange(change livewire.Change) {
+	if change.Table == projectsTable { // a project's limit may have changed (B139)
+		d.mutex.Lock()
+		d.limitsChanged = true
+		d.mutex.Unlock()
+		d.signal()
+		return
+	}
 	if change.Table != runsTable {
 		return
 	}
@@ -734,11 +798,14 @@ func (d *Dispatcher) handleChanges(ctx context.Context) {
 		case <-d.wake:
 		}
 		d.mutex.Lock()
-		pending, resync := d.pending, d.resync
-		d.pending, d.resync = map[uuid.UUID]bool{}, false
+		pending, resync, limitsChanged := d.pending, d.resync, d.limitsChanged
+		d.pending, d.resync, d.limitsChanged = map[uuid.UUID]bool{}, false, false
 		d.mutex.Unlock()
-		if resync {
+		switch {
+		case resync:
 			d.resynchronise(ctx)
+		case limitsChanged:
+			d.readLimitsChange(ctx)
 		}
 		d.handleAll(ctx, slices.Collect(maps.Keys(pending)))
 	}
@@ -802,13 +869,17 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
+	splitError, read := d.recoverWithinLimits(ctx)
+	if !read {
+		return
+	}
 	// A failed read is tried again with the next retry round (readFailed), never in place: change
 	// handling goes on meanwhile. Each page is bounded, not the whole list: a long backlog on a
 	// slow database still completes.
 	open, err := d.runs.InStatesEachPageWithin(ctx, recordAttemptTimeout, model.RunStateWaiting, model.RunStateQueued)
 	if err != nil {
 		we.Failure(err)
-		d.readFailed(ctx, err, true)
+		d.heldReadFailed(ctx, err)
 		return
 	}
 	// The open runs were read: the list is answered, and every run read here is dispatched below,
@@ -818,6 +889,9 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	d.mutex.Unlock()
 	slices.SortFunc(open, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
 	for _, run := range open {
+		if splitError != nil && run.IsPart() {
+			continue // its split run may have been cancelled: the retry offers it
+		}
 		d.dispatch(ctx, run)
 	}
 	watched := d.watched(open)
@@ -832,10 +906,87 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 		}
 		d.dispatch(ctx, *run)
 	}
+	if splitError != nil {
+		// reported once: a failure above has been already, unless a retry is what it needs
+		if answered || transientFailure(splitError) {
+			d.readFailed(ctx, splitError, true)
+		}
+		answered = false
+	}
 	if answered {
 		d.readsAnswered()
 	}
+	d.releaseBehind(open)
 	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
+}
+
+// resumeSplits recovers the split runs at a resynchronisation, and says whether it did. A paused
+// server writes nothing (B81), so its resume does it instead, and a pause ends this one.
+func (d *Dispatcher) resumeSplits(ctx context.Context) (recovered bool, err error) {
+	d.mutex.Lock()
+	paused := d.paused
+	d.mutex.Unlock()
+	if paused {
+		return false, nil
+	}
+	fenced, release := fence(ctx, d.leader)
+	defer release()
+	if err := d.recoverSplits(fenced); err != nil {
+		wideevent.FromContext(ctx).Err("resync.split_error", err)
+		return false, err
+	}
+	return true, nil
+}
+
+// recoverSplits cancels the parts of split runs that ended while nobody looked and submits the
+// split runs whose parts ended meanwhile (B138).
+func (d *Dispatcher) recoverSplits(ctx context.Context) error {
+	due, err := d.parts.Recover(ctx)
+	if err != nil {
+		return err
+	}
+	d.submitSplits(due)
+	return nil
+}
+
+func (d *Dispatcher) submitSplits(parents []uuid.UUID) {
+	for _, parent := range parents {
+		d.submitSplit(parent)
+	}
+}
+
+// readLimitsChange reads the projects' limits after a change of a project, a unit of work of its
+// own.
+func (d *Dispatcher) readLimitsChange(ctx context.Context) {
+	we := wideevent.Begin(d.emitter, "run.limits")
+	defer we.Emit()
+	if limits, read := d.readLimits(wideevent.NewContext(ctx, we)); read {
+		d.applyLimits(limits)
+		we.Success()
+	}
+}
+
+// heldReadFailed reports the failed read of the limits or of the open runs. Without them the
+// Agents stay held (B139), so also one that failed for good is tried again.
+func (d *Dispatcher) heldReadFailed(ctx context.Context, err error) {
+	d.readFailed(ctx, err, true)
+	if ctx.Err() == nil && !transientFailure(err) {
+		d.retryLater(true)
+	}
+}
+
+// readLimits reads the projects' limits of runs executing at once (B139). A failed read leaves
+// the former ones and asks for a resynchronisation.
+func (d *Dispatcher) readLimits(ctx context.Context) (map[uuid.UUID]int, bool) {
+	read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	defer cancel()
+	limits, err := d.runs.ProjectLimits(read)
+	if err != nil {
+		wideevent.FromContext(ctx).Failure(err)
+		d.heldReadFailed(ctx, err)
+		return nil, false
+	}
+	return limits, true
 }
 
 // watched are the runs a resynchronisation reads one by one besides the open ones: those this
@@ -970,6 +1121,25 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.settleStages(ctx)
 	case model.RunStateRunning:
 	}
+	d.mergeParts(run)
+}
+
+// mergeParts submits the split run a change concerns (B138): a split run that runs or was
+// cancelled, and the parent of a part that ended and is not merged.
+func (d *Dispatcher) mergeParts(run model.Run) {
+	switch {
+	case run.Split() && (run.State == model.RunStateRunning || run.State == model.RunStateCancelled):
+		d.submitSplit(run.ID)
+	case run.Unmerged():
+		d.submitSplit(*run.ParentRun)
+	}
+}
+
+func (d *Dispatcher) submitSplit(parent uuid.UUID) {
+	d.mutex.Lock()
+	serving := d.serving
+	d.mutex.Unlock()
+	d.parts.Submit(serving, parent, d.goOwned)
 }
 
 // answerer answers a queued run from the record (AnswerService); claim decides once whether the
@@ -994,7 +1164,8 @@ type lookup struct {
 	decision lookupDecision
 	done     bool // the lookup concluded: answered, not, or given up at its deadline
 	answered bool
-	ended    bool // the run ended meanwhile: it is not offered
+	ended    bool    // the run ended meanwhile: it is not offered
+	release  *uint64 // set on the mark releaseBehind puts in the order, which has no run
 }
 
 // lookupDecision is the one decision of a lookup, taken once: the answer moves the run, or the
@@ -1019,7 +1190,7 @@ const (
 func (d *Dispatcher) offer(ctx context.Context, run model.Run) {
 	d.mutex.Lock()
 	if d.offered[run.ID] {
-		d.toOffer = append(d.toOffer, run)
+		d.toOffer = append(d.toOffer, offering{run: run})
 		d.mutex.Unlock()
 		d.drainOffers()
 		return
@@ -1039,12 +1210,17 @@ func (d *Dispatcher) offer(ctx context.Context, run model.Run) {
 		added.started, added.done = true, true // no lookup: the run executes, in its turn
 	}
 	d.lookups[run.ID] = added
-	position, _ := slices.BinarySearchFunc(d.lookupOrder, added, compareLookups)
-	d.lookupOrder = slices.Insert(d.lookupOrder, position, added)
+	d.insertLookup(added)
 	d.releaseLookups()
 	d.mutex.Unlock()
 	d.drainOffers()
 	d.startLookups(ctx)
+}
+
+// insertLookup puts a lookup at its place in the order; the caller holds the mutex.
+func (d *Dispatcher) insertLookup(added *lookup) {
+	position, _ := slices.BinarySearchFunc(d.lookupOrder, added, compareLookups)
+	d.lookupOrder = slices.Insert(d.lookupOrder, position, added)
 }
 
 func compareLookups(left, right *lookup) int {
@@ -1144,10 +1320,14 @@ func (d *Dispatcher) releaseLookups() {
 	for len(d.lookupOrder) > 0 && d.lookupOrder[0].done {
 		head := d.lookupOrder[0]
 		d.lookupOrder = d.lookupOrder[1:]
+		if head.release != nil {
+			d.toOffer = append(d.toOffer, offering{release: head.release})
+			continue
+		}
 		delete(d.lookups, head.run.ID)
 		if !head.answered && !head.ended {
 			d.offered[head.run.ID] = true
-			d.toOffer = append(d.toOffer, head.run)
+			d.toOffer = append(d.toOffer, offering{run: head.run})
 		}
 	}
 }
@@ -1183,7 +1363,11 @@ func (d *Dispatcher) drainOffers() {
 		next := d.toOffer[0]
 		d.toOffer = d.toOffer[1:]
 		d.mutex.Unlock()
-		d.agents.Offer(next, queuedAt(next))
+		if next.release != nil {
+			d.hold.release(d.agents, *next.release)
+			continue
+		}
+		d.agents.Offer(next.run, queuedAt(next.run))
 	}
 }
 
@@ -1581,4 +1765,13 @@ func (d *Dispatcher) redispatch(ctx context.Context, id uuid.UUID) {
 func (d *Dispatcher) Holds(agent, project uuid.UUID) bool {
 	holdings, onAgents := d.agents.(AgentHoldings)
 	return onAgents && holdings.Holds(agent, project)
+}
+
+// Assigned implements AgentAssignments as Holds does AgentHoldings.
+func (d *Dispatcher) Assigned(agent, assignment uuid.UUID) (AssignedRun, bool) {
+	assignments, onAgents := d.agents.(AgentAssignments)
+	if !onAgents {
+		return AssignedRun{}, false
+	}
+	return assignments.Assigned(agent, assignment)
 }

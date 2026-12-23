@@ -2,8 +2,11 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -60,6 +63,32 @@ func (e *Engine) RemoveNetwork(ctx context.Context, name string) error {
 	})
 }
 
+// checkImageVolumes refuses an image that declares a volume in the sandbox's way: the runtime
+// makes an anonymous volume of each, writable and filled from the image. It makes none where a
+// mount or a tmpfs of the sandbox lies already, so a volume at exactly such a path passes. The
+// paths are compared cleaned, no link followed: beside a mount at /run/x the runtime makes a
+// volume at /var/run/x.
+func (e *Engine) checkImageVolumes(ctx context.Context, spec containers.ContainerSpec) error {
+	var declared []string
+	if known, found := e.volumes.Load(spec.Image); found {
+		declared, _ = known.([]string)
+	} else {
+		var err error
+		if _, declared, err = e.lookUp(ctx, spec.Image); err != nil {
+			return err
+		}
+	}
+	var mounted []string
+	for _, bind := range spec.Mounts {
+		mounted = append(mounted, path.Clean(bind.Target))
+	}
+	if spec.Tmpfs > 0 {
+		mounted = append(mounted, model.SandboxTmpfsPath)
+	}
+	declared = slices.DeleteFunc(slices.Clone(declared), func(volume string) bool { return slices.Contains(mounted, path.Clean(volume)) })
+	return containers.CheckImageVolumes(declared, spec)
+}
+
 // CreateContainer creates a sandbox's container and answers its full id (B90). An image that is
 // not an id is refused: a reference would let the run's key and what ran diverge (B74).
 func (e *Engine) CreateContainer(ctx context.Context, spec containers.ContainerSpec) (string, error) {
@@ -69,6 +98,9 @@ func (e *Engine) CreateContainer(ctx context.Context, spec containers.ContainerS
 	mounts := make([]mount.Mount, 0, len(spec.Mounts))
 	for _, bind := range spec.Mounts {
 		mounts = append(mounts, mount.Mount{Type: mount.TypeBind, Source: bind.Source, Target: bind.Target, ReadOnly: bind.ReadOnly})
+	}
+	if err := e.checkImageVolumes(ctx, spec); err != nil {
+		return "", fmt.Errorf("container create: %w", err)
 	}
 	processes := spec.Processes
 	var tmpfs map[string]string
@@ -91,12 +123,28 @@ func (e *Engine) CreateContainer(ctx context.Context, spec containers.ContainerS
 		},
 		NetworkingConfig: &network.NetworkingConfig{},
 	}
+	return e.create(ctx, spec, options)
+}
+
+// create makes the container. An image that vanished since its lookup is model.ErrImageMissing,
+// an answer and no failed call.
+func (e *Engine) create(ctx context.Context, spec containers.ContainerSpec, options client.ContainerCreateOptions) (string, error) {
 	var id string
+	var vanished error
 	err := e.call(ctx, callContainerCreate, callTimeout, func(calling context.Context) error {
 		created, err := e.client.ContainerCreate(calling, options)
 		id = created.ID
+		if cerrdefs.IsNotFound(err) { // the image's, or something else's: the lookup says
+			if _, _, looked := e.lookUp(calling, spec.Image); errors.Is(looked, model.ErrImageMissing) {
+				vanished = fmt.Errorf("container create: image %s: %w", spec.Reference, model.ErrImageMissing)
+				return nil
+			}
+		}
 		return err
 	})
+	if vanished != nil {
+		return "", vanished
+	}
 	return id, err
 }
 
@@ -207,6 +255,19 @@ func (e *Engine) CgroupDriver(ctx context.Context) (driver, version string, err 
 		return nil
 	})
 	return driver, version, err
+}
+
+// RootDirectory answers the directory the runtime keeps its data in, as its host names it.
+func (e *Engine) RootDirectory(ctx context.Context) (root string, err error) {
+	err = e.call(ctx, callInfo, callTimeout, func(calling context.Context) error {
+		info, infoErr := e.client.Info(calling, client.InfoOptions{})
+		if infoErr != nil {
+			return infoErr
+		}
+		root = info.Info.DockerRootDir
+		return nil
+	})
+	return root, err
 }
 
 // gone answers nil for an error that says the object is in the state asked for already: an answer,

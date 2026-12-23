@@ -15,6 +15,8 @@ type API interface {
 	Run(ctx context.Context, id string) (Run, error)
 	CancelRun(ctx context.Context, id string) (Run, error)
 	Runs(ctx context.Context, filter RunFilter) ([]Run, error)
+	// RunParts are the parts of a split run in declared order, none of any other run.
+	RunParts(ctx context.Context, id string) ([]Run, error)
 }
 
 // RunState is where a run is (B62).
@@ -59,6 +61,16 @@ type Run struct {
 	CancelledAt *time.Time `json:"cancelledAt,omitempty"`
 	// StageDurations are the server's times of the stages the run passed (design B8).
 	StageDurations []StageDuration `json:"stageDurations,omitempty"`
+	// ParentRun is the split run a part belongs to (design B136), Part its name, ShardIndex and
+	// ShardTotal which shard of the part it is; all empty for a run that is no part.
+	ParentRun  string `json:"-"`
+	Part       string `json:"-"`
+	ShardIndex *int   `json:"-"`
+	ShardTotal *int   `json:"-"`
+	// Split is a run whose recipe is split into parts.
+	Split bool `json:"-"`
+	// AgentID is the agent that executed the run, empty where none did.
+	AgentID string `json:"-"`
 	// Load is the load on the run's command (design B133), nil when unknown.
 	Load *api.RunLoad `json:"load,omitempty"`
 	// Replayed is a run answered from the record (design B74): green from SourceRun, which saved
@@ -66,6 +78,8 @@ type Run struct {
 	Replayed     bool   `json:"replayed"`
 	SourceRun    string `json:"sourceRun,omitempty"`
 	SavedSeconds *int   `json:"savedSeconds,omitempty"`
+	// Agent is the name of the agent the run was assigned to, empty for a run no agent took.
+	Agent string `json:"agent,omitempty"`
 	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
 	// a push of the run while it waited (design B117).
 	MaintenanceUntil *time.Time `json:"maintenanceUntil,omitempty"`
@@ -85,6 +99,8 @@ type RunRequest struct {
 	Recipe  string
 	Ref     string
 	Fresh   bool
+	// Line is where the caller works (B127), empty to replace no run.
+	Line string
 	// RequestID names the request in all its attempts and repeats: the server answers every
 	// request with one id with the run the first one created (B131). It is required.
 	RequestID uuid.UUID

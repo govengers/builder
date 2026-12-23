@@ -14,12 +14,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/workspace"
 )
 
 // Executions executes the agent's assignments on its runtime (W8f): the state machine's
@@ -45,7 +47,7 @@ type Executions interface {
 // agent's store first (stage `fetch`, B80, B92, B99), pinned by the pair (pairPin) until the execution
 // ended; then it runs in a sandbox of its own id (never reused, B90) under the agent's limits, with
 // the job's environment of B87. The workspace's checkout reads the store itself: the execution,
-// and with it the checkout, starts only once the run's fetch succeeded. The start check (B88, B152)
+// and with it the checkout, starts only once the run's fetch succeeded. The start check (B88, B156)
 // proves a sandbox of the runtime with probeImage, the agent's own image, by the id the runtime
 // answers for it (B74).
 func ExecutionsOf(options ExecutionsOptions) Executions {
@@ -59,6 +61,7 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
 		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
 		boundInterval: cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
+		binaries:      options.Binaries,
 		architecture:  options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
 	}
 }
@@ -72,6 +75,8 @@ type ExecutionsOptions struct {
 	Runtime  execute.Runtime
 	Objects  hostshare.Objects
 	Unpins   *Unpinner
+	// Binaries are the units' test binaries, which a unit run's build and units need (B143).
+	Binaries *hostshare.Binaries
 	Limits   protocol.Limits
 	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
 	TmpfsBytes int64
@@ -101,6 +106,7 @@ type executions struct {
 	sweepInterval time.Duration
 	boundInterval time.Duration
 	architecture  protocol.Architecture
+	binaries      *hostshare.Binaries
 	// buildOutputsBytes bounds a build's outputs (B123).
 	buildOutputsBytes int64
 }
@@ -146,15 +152,18 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	began := time.Now()
 	budget := began.Add(preparationBudget)
 	err := e.fetch(ctx, budget, assign.Project, pin, assign.Commit)
-	fetched := time.Since(began)
 	if err != nil {
+		fetched := time.Since(began)
 		return runs.Execution{
 			Outcome: protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: fetchSummary(err)},
 			Stages:  execute.Stages{Fetch: &fetched}.JSON(),
 			Release: func(context.Context) (runs.Release, error) { unpin(); return runs.Release{}, nil }, // a partial fetch's pin
 		}
 	}
-	job, refused := e.jobOf(assign)
+	bounded, cancel := context.WithDeadline(ctx, budget) // a unit's binary comes within it too
+	job, refused := e.jobOf(bounded, assign)
+	cancel()
+	fetched := time.Since(began)
 	if refused != nil {
 		return runs.Execution{
 			Outcome: *refused, Stages: execute.Stages{Fetch: &fetched}.JSON(),
@@ -209,10 +218,14 @@ func manifestDigest(assign protocol.Assign) string {
 }
 
 // jobEnvironment is what a command's job frame adds to the sandbox's environment (B87, B90): the
-// run's id and the assignment's, equal for an M3 run (B130); a build's and a unit's frame is
-// model.UnitJobVariables.
+// run's id and the assignment's, equal for an M3 run (B130), and a shard's variables (B135); a
+// build's and a unit's frame is model.UnitJobVariables.
 func jobEnvironment(assign protocol.Assign) []string {
-	return []string{model.RunIDVariable + "=" + assign.Assignment.String(), model.AssignmentIDVariable + "=" + assign.Assignment.String()}
+	variables := []string{model.RunIDVariable + "=" + assign.Assignment.String(), model.AssignmentIDVariable + "=" + assign.Assignment.String()}
+	if assign.Shard != nil {
+		variables = append(variables, assign.Shard.Variables()...)
+	}
+	return variables
 }
 
 // fetch copies the commit's objects into the store under pin by budget, again with backoff while
@@ -258,6 +271,8 @@ func fetchSummary(err error) string {
 		return "the run's objects could not be fetched: the project's repository was under maintenance"
 	case errors.Is(err, hostshare.ErrCommitMissing):
 		return "the run's objects could not be fetched: the project's repository lacks the commit"
+	case errors.Is(err, hostshare.ErrStoreDamaged):
+		return "the run's objects could not be fetched: the agent's object store is damaged while other runs read it"
 	case errors.Is(err, hostshare.ErrNoRepository):
 		return "the run's objects could not be fetched: the server has no repository of the project"
 	case errors.Is(err, hostshare.ErrUnavailable) && !errors.Is(err, context.Canceled):
@@ -269,6 +284,56 @@ func fetchSummary(err error) string {
 	default:
 		return "the run's objects could not be fetched"
 	}
+}
+
+// summaryDamaged is the verdict of a run whose checkout missed objects of a store other runs read.
+const summaryDamaged = "the sandbox could not be prepared: the agent's object store lacks objects of the run's tree while other runs read it"
+
+// RepairingCheckout is checkout, and once more into the emptied workspace when it failed for objects
+// the store lacks and the store was repaired (B146). The tree's own fault is not the store's.
+func RepairingCheckout(objects hostshare.Objects, checkout execute.Checkout) execute.Checkout {
+	return func(ctx context.Context, assignment execute.Assignment, directory string) error {
+		failed := checkout(ctx, assignment, directory)
+		if failed == nil || ctx.Err() != nil || errors.Is(failed, workspace.ErrTree) {
+			return failed
+		}
+		repaired, err := objects.Repair(ctx, assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}), assignment.Commit)
+		switch {
+		case errors.Is(err, hostshare.ErrStoreDamaged):
+			return &execute.SummaryError{Summary: summaryDamaged, Err: errors.Join(failed, err)}
+		case err != nil:
+			wideevent.FromContext(ctx).Err("store.repair_error", err)
+			return failed
+		case !repaired:
+			return failed
+		}
+		if err := emptyWorkspace(directory); err != nil {
+			return errors.Join(failed, err)
+		}
+		return checkout(ctx, assignment, directory)
+	}
+}
+
+// emptyWorkspace removes what a failed checkout left in the workspace and keeps the directory.
+func emptyWorkspace(directory string) error {
+	root, err := os.OpenRoot(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if err := root.RemoveAll(entry.Name()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UnpinningCheckout is checkout followed, once it succeeded, by the unpin of the run's objects,

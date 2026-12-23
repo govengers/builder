@@ -10,15 +10,18 @@ import (
 const imageWaitLimit = 48
 
 // route answers the agent an assignment of run goes to now (design B83): of the agents with a
-// free slot, those that hold the run's image by routes, the one with the most free slots, equal
-// ones by key. It answers none while the agents that hold the image are busy. While no connected
+// free slot, those that hold the run's image by routes, the one that last executed the run's
+// affinity key unless it is much busier than another (B155), else the one with the most free
+// slots, equal ones by key. It answers none while the agents that hold the image are busy. While no connected
 // agent holds it, the run waits imageWait for one, counted from the later of its offer and the
-// last loss of an agent that held the image, of which it counts imageWaitLimit on the run. until
-// is when that wait ends; after it any free agent takes the run and ends it errored "the image is missing". The caller holds the
-// mutex.
+// last loss of an agent that held the image or was to, of which it counts imageWaitLimit on the
+// run. until is when that wait ends; after it any free agent takes the run and ends it errored
+// "the image is missing". While the image is coming (B145) the run waits until pullWait after it
+// was queued, whenever it was offered, and no shorter than it would without the pull. The caller holds the mutex.
 func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispatchedAgent, until time.Time) {
 	image := projectImage{project: run.project, reference: run.image}
-	var holder, other *dispatchedAgent
+	var holder, other choice
+	last := d.warm.last(run.affinity)
 	reported := false
 	for _, candidate := range d.agents {
 		holds := routes.holds[candidate.key][image]
@@ -26,15 +29,19 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 		if !d.takes(candidate) {
 			continue
 		}
-		other = freer(other, candidate)
+		other.consider(candidate, last)
 		if holds {
-			holder = freer(holder, candidate)
+			holder.consider(candidate, last)
 		}
 	}
 	if reported {
-		return holder, time.Time{}
+		return holder.agent(), time.Time{}
 	}
-	if departed := routes.departed[image]; departed.After(run.offered) && departed.After(run.departure) && run.departures < imageWaitLimit {
+	departed := routes.departed[image]
+	if ceased := routes.ceased[run.image]; ceased.After(departed) {
+		departed = ceased
+	}
+	if departed.After(run.offered) && departed.After(run.departure) && run.departures < imageWaitLimit {
 		run.departure = departed
 		run.departures++
 	}
@@ -43,10 +50,15 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 		since = run.departure
 	}
 	end := since.Add(d.imageWait)
+	if d.pullWait > 0 && routes.coming[run.image] {
+		if pulled := run.queuedAt.Add(d.pullWait); pulled.After(end) {
+			end = pulled // never shorter than without the pull
+		}
+	}
 	if routes.now.Before(end) {
 		return nil, end
 	}
-	return other, time.Time{}
+	return other.agent(), time.Time{}
 }
 
 // imageRoutes is the walk's snapshot of the pool, whose mutex is a leaf under the dispatch's.

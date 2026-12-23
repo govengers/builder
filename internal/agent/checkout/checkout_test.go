@@ -14,6 +14,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
@@ -93,6 +94,43 @@ func TestAWorkspaceThatDoesNotMatchItsTreeIsNamedSo(t *testing.T) {
 	summarized, ok := errors.AsType[*execute.SummaryError](err)
 	require.True(t, ok, "%v", err)
 	require.Equal(t, "the workspace does not match the tree", summarized.Summary)
+}
+
+// A store that lacks a tree of the run's commit is repaired and the checkout tried once more into
+// the emptied workspace; while another run reads the store, the run ends with that reason (B146).
+func TestACheckoutRepairsAStoreThatLacksObjects(t *testing.T) {
+	t.Parallel()
+	for _, read := range []bool{false, true} {
+		fixture := newFixture(t)
+		commit := fixture.commit(map[string]string{"a.txt": "a\n"})
+		run := uuid.New()
+		_, err := fixture.store.Fetch(t.Context(), fixture.project, run.String()+"-1", commit)
+		require.NoError(t, err)
+		if read {
+			fixture.fetched(t, commit)
+		}
+		assignment := execute.Assignment{ID: run, Fence: 1, Project: fixture.project, Commit: commit, Tree: gitInput(fixture.repository, "", "rev-parse", commit+"^{tree}")}
+		directory := fixture.store.GitDirectory(fixture.project)
+		object := git(t, directory, "cat-file", "commit", commit) + "\n"
+		require.NoError(t, os.RemoveAll(filepath.Join(directory, "objects", "pack")))
+		require.NoError(t, os.Mkdir(filepath.Join(directory, "objects", "pack"), 0o750))
+		require.Equal(t, commit, gitInput(directory, object, "hash-object", "-w", "-t", "commit", "--stdin"))
+		repairing := agent.RepairingCheckout(fixture.store, fixture.checkout(t, model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 20}))
+		workspaceDirectory := filepath.Join(t.TempDir(), "workspace")
+
+		err = repairing(t.Context(), assignment, workspaceDirectory)
+
+		if read {
+			summarized, ok := errors.AsType[*execute.SummaryError](err)
+			require.True(t, ok, "%v", err)
+			require.Equal(t, "the sandbox could not be prepared: the agent's object store lacks objects of the run's tree while other runs read it", summarized.Summary)
+			continue
+		}
+		require.NoError(t, err)
+		content, err := os.ReadFile(filepath.Join(workspaceDirectory, "a.txt")) //nolint:gosec // G304: the test's own workspace
+		require.NoError(t, err)
+		require.Equal(t, "a\n", string(content))
+	}
 }
 
 // Any other failure is summarized without a path of the host (the store's directory, the

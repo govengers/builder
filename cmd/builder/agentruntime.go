@@ -31,9 +31,9 @@ const (
 const namespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 
 // dockerSettings are read with the Docker runtime alone.
-var dockerSettings = []string{"DOCKER_SOCKET", "CGROUP_ROOT"}
+var dockerSettings = []string{"DOCKER_SOCKET", "CGROUP_ROOT", "DOCKER_VOLUME_DIRECTORY"}
 
-// clusterSettings are what an agent with RUNTIME=kubernetes reads beside the others (B152).
+// clusterSettings are what an agent with RUNTIME=kubernetes reads beside the others (B156).
 type clusterSettings struct {
 	node    string // the agent's pod's node, where its sandboxes run
 	claim   string // the volume claim the agent's pod mounts at DATA_DIRECTORY
@@ -48,8 +48,30 @@ type clusterSettings struct {
 	registryPassword string
 }
 
-// loadRuntimeSettings reads and checks what belongs to the chosen runtime (CFG-006).
-func (s *agentSettings) loadRuntimeSettings() error {
+// settings are the declarations of what RUNTIME=kubernetes reads beside the others (CFG-006).
+func (c *clusterSettings) settings() []config.Value {
+	return []config.Value{
+		config.String("AGENT_NODE").NotEmpty().Into(&c.node),
+		config.String("AGENT_CLAIM").NotEmpty().Into(&c.claim),
+		config.String("AGENT_POD_NAME").NotEmpty().Into(&c.podName),
+		config.String("AGENT_POD_UID").NotEmpty().Into(&c.podUID),
+		config.String("SANDBOX_PULL_SECRET").Default("").Into(&c.pullSecret),
+		config.String("SANDBOX_PRIORITY_CLASS").Default("").Into(&c.priorityClass),
+		config.String("REGISTRY").Default("").Into(&c.registry),
+		config.String("REGISTRY_USER").Default("").Into(&c.registryUser),
+		config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&c.registryPassword),
+	}
+}
+
+// owner is the agent's pod as the controller of its sandboxes' pods: the cluster clears them away
+// with it, and a drain of the node takes them without --force.
+func (c *clusterSettings) owner() *metav1.OwnerReference {
+	controller := true
+	return &metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: c.podName, UID: types.UID(c.podUID), Controller: &controller}
+}
+
+// checkRuntimeSettings checks what belongs to the chosen runtime, once read.
+func (s *agentSettings) checkRuntimeSettings() error {
 	switch s.runtime {
 	case model.RuntimeDocker:
 		return nil
@@ -62,21 +84,7 @@ func (s *agentSettings) loadRuntimeSettings() error {
 			return fmt.Errorf("%s is set, which RUNTIME=%s does not read", name, s.runtime)
 		}
 	}
-	cluster := &s.cluster
-	err := config.LoadConfigWithOptions([]config.Value{
-		config.String("AGENT_NODE").NotEmpty().Into(&cluster.node),
-		config.String("AGENT_CLAIM").NotEmpty().Into(&cluster.claim),
-		config.String("AGENT_POD_NAME").NotEmpty().Into(&cluster.podName),
-		config.String("AGENT_POD_UID").NotEmpty().Into(&cluster.podUID),
-		config.String("SANDBOX_PULL_SECRET").Default("").Into(&cluster.pullSecret),
-		config.String("SANDBOX_PRIORITY_CLASS").Default("").Into(&cluster.priorityClass),
-		config.String("REGISTRY").Default("").Into(&cluster.registry),
-		config.String("REGISTRY_USER").Default("").Into(&cluster.registryUser),
-		config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&cluster.registryPassword),
-	}, nil)
-	if err != nil {
-		return err
-	}
+	cluster := s.cluster
 	if (cluster.registry == "") != (cluster.registryUser == "") || (cluster.registry == "") != (cluster.registryPassword == "") {
 		return errors.New("REGISTRY, REGISTRY_USER and REGISTRY_PASSWORD are set together or not at all")
 	}
@@ -100,7 +108,7 @@ func sandboxRuntimeOf(values *agentSettings, registry prometheus.Registerer) (sa
 	if values.runtime != model.RuntimeKubernetes {
 		return sandboxRuntime{
 			client: func(instance string) (containers.Runtime, error) {
-				return engine.New(&engine.Options{Socket: values.dockerSocket, Instance: instance, Registerer: registry, Namespace: "builder"})
+				return engine.New(&engine.Options{Socket: values.dockerSocket, Instance: instance, Registerer: registry, Namespace: "builder", Login: values.login})
 			},
 			cgroups: execute.Cgroups{Root: values.cgroupRoot},
 		}, nil
@@ -121,8 +129,7 @@ func sandboxRuntimeOf(values *agentSettings, registry prometheus.Registerer) (sa
 	return kubernetesRuntime(values, client, strings.TrimSpace(string(namespace)), registry), nil
 }
 
-// kubernetesRuntime is the runtime of sandboxes as pods beside the agent's own, which owns them,
-// so that the cluster clears them away with it.
+// kubernetesRuntime is the runtime of sandboxes as pods beside the agent's own, which owns them.
 func kubernetesRuntime(values *agentSettings, client kubernetes.Interface, namespace string, registry prometheus.Registerer) sandboxRuntime {
 	cluster := values.cluster
 	logins := map[string]pods.Login{}
@@ -135,7 +142,7 @@ func kubernetesRuntime(values *agentSettings, client kubernetes.Interface, names
 			return pods.New(&pods.Options{
 				Client: client, Namespace: namespace, Node: cluster.node, Instance: instance,
 				Volumes:    []pods.AgentVolume{{MountedAt: values.dataDirectory, Claim: cluster.claim}},
-				Owner:      &metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: cluster.podName, UID: types.UID(cluster.podUID)},
+				Owner:      cluster.owner(),
 				PullSecret: cluster.pullSecret, PriorityClass: cluster.priorityClass, Logins: logins,
 				Registerer: registry, MetricsNamespace: "builder",
 			})

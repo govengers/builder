@@ -8,13 +8,17 @@ import { computed, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { calls, live } from '@/api/api'
 import { ApiError } from '@/api/runtime'
-import { useLive, useLiveList, useLivePair } from '@/api/vue'
+import { useLive, useLivePair } from '@/api/vue'
 import { useNow } from '@/clock'
 import StatusBadge from '@/charts/StatusBadge.vue'
 import StageBar from '@/charts/StageBar.vue'
 import LogView from '@/log/LogView.vue'
+import ImagePull from '@/pages/Run/ImagePull.vue'
+import PartsCard from '@/pages/Run/PartsCard.vue'
 import { agentLabel } from '@/runs/agent'
+import type { RunItem } from '@/api/types'
 import { loadFacts } from '@/runs/load'
+import { partLabel } from '@/runs/parts'
 import { measuredSizes, measuredStages } from '@/runs/stages'
 import { isOpen, shortID, statusOf, verdictWord } from '@/runs/status'
 import { elapsed, formatClock, timeline } from '@/runs/time'
@@ -38,12 +42,19 @@ const run = computed(() => read.data.value)
 const notFound = computed(() => read.error.value instanceof ApiError && (read.error.value.code === 'not_found' || read.error.value.code === 'invalid_request'))
 
 const mayCancel = computed(() => run.value !== undefined && isOpen(run.value) && (isAdmin() || run.value.requestedBy === identity.value?.userId))
-const confirming = ref(false)
+// the dialog keeps the run it was opened for, whatever the page shows when it is confirmed
+const asked = ref<{ id: string; name: string }>()
+const confirming = computed({ get: () => asked.value !== undefined, set: (open: boolean) => { if (!open) asked.value = undefined } })
+function ask(current: RunItem): void {
+  asked.value = { id: current.id, name: `${current.project} · ${current.recipe}` }
+}
 const cancelling = ref(false)
 async function cancel(): Promise<void> {
+  const target = asked.value
+  if (target === undefined) return
   cancelling.value = true
   try {
-    await pair.value.connection.call(calls.cancelRun, { id: props.id }, undefined)
+    await pair.value.connection.call(calls.cancelRun, { id: target.id }, undefined)
     confirming.value = false
   } catch (error) {
     toast({ message: error instanceof ApiError && error.code === 'conflict' ? 'The run ended before the cancel arrived.' : isPaused(error) ? `The run could not be cancelled: ${pausedSentence}.` : 'The run could not be cancelled.', variant: 'danger' })
@@ -59,12 +70,13 @@ const facts = computed(() => {
   return [
     ['Project', current.project],
     ['Recipe', `${current.recipe} (${current.kind}, timeout ${current.timeoutSeconds} s)`],
-    ['Command', (current.command ?? []).join(' ')],
+    // a split run has no command and no sandbox of its own: its parts have
+    ...(current.parts ? [] : [['Command', (current.command ?? []).join(' ')] as const]),
     ['Requested by', current.requestedByName],
     ['Commit', current.commit ?? 'not pushed yet'],
     ['Tree', current.tree ?? 'not pushed yet'],
     ['Image', current.image],
-    ['Image digest', current.imageDigest ?? 'recorded when the sandbox starts'],
+    ...(current.parts ? [] : [['Image digest', current.imageDigest ?? 'recorded when the sandbox starts'] as const]),
     ['Exit code', current.exitCode === null ? '-' : String(current.exitCode)],
     ...(current.replayed
       ? [['Answered from', `run ${current.sourceRun ? shortID(current.sourceRun) : '-'}, green for this tree${current.savedSeconds === null ? '' : `, saved ${formatClock(current.savedSeconds * 1000)}`}`] as const]
@@ -74,16 +86,13 @@ const facts = computed(() => {
     ...(current.maintenanceUntil === null || current.state !== 'waiting'
       ? []
       : [['Push refused', `the repository's maintenance window refused its push; it ends by ${formatDateTime(current.maintenanceUntil)}, and the run waits past it`] as const]),
-    ...(current.agentId === null ? [] : [['Agent', agentName(current.agentId)] as const]),
+    ...(current.agentId === null ? [] : [['Agent', agentLabel(current.agentId, current.agentName)] as const]),
     ...loadFacts(current),
     ...measuredSizes(current),
     ...(current.serverVersion === null ? [] : [['Server version', current.serverVersion] as const]),
   ] as const
 })
 const stages = computed(() => (run.value === undefined ? undefined : measuredStages(run.value)))
-// an admin reads the agents (the Fleet page's list) and sees the agent's name; anyone else its id
-const agents = isAdmin() ? useLiveList(live.agents, {}) : undefined
-const agentName = (id: string): string => agentLabel(id, agents?.items.value)
 const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
 </script>
 
@@ -101,7 +110,7 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
       <PageHeader :title="`${run.project} · ${run.recipe}`" :back="{ name: 'live' }" back-label="Live">
         <template #subtitle><span class="mono">{{ run.id }}</span></template>
         <template v-if="mayCancel" #actions>
-          <Button variant="danger" data-action="cancelRun" @click="confirming = true">
+          <Button variant="danger" data-action="cancelRun" @click="ask(run)">
             <template #icon><Icon name="x" /></template>Cancel run
           </Button>
         </template>
@@ -118,8 +127,15 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
           was green for this tree<template v-if="run.savedSeconds !== null">, saving {{ formatClock(run.savedSeconds * 1000) }}</template>.
         </p>
         <p v-else-if="run.summary" class="summary__text">{{ run.summary }}</p>
+        <p v-if="run.parentRun" class="summary__text summary__part" data-part-of>
+          Part {{ partLabel(run) }} of the split run
+          <RouterLink :to="{ name: 'run', params: { id: run.parentRun } }">{{ shortID(run.parentRun) }}</RouterLink>
+        </p>
+        <!-- only an admin reads the agents -->
+        <ImagePull v-if="run.state === 'queued' && isAdmin()" :image="run.image" />
       </section>
       <StageBar :run="run" :now="now" />
+      <PartsCard v-if="run.parts" :key="run.id" :id="run.id" :now="now" :open="isOpen(run)" />
 
       <div class="grid">
         <section class="card" aria-labelledby="facts">
@@ -159,7 +175,7 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
       </section>
 
       <Dialog v-model="confirming" title="Cancel this run?" variant="danger"
-        :description="`${run.project} · ${run.recipe} stops now and gets no verdict.`">
+        :description="`${asked?.name} stops now and gets no verdict.`">
         <template #actions>
           <Button @click="confirming = false">Keep running</Button>
           <Button variant="danger" :loading="cancelling" data-action="confirmCancelRun" @click="cancel">Cancel run</Button>
@@ -177,6 +193,7 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
 .summary__verdict { color: var(--ui-muted); font-size: var(--ui-text-sm); }
 .summary__verdict b { color: var(--ui-ink); }
 .summary__text { flex-basis: 100%; color: var(--ui-ink-2); }
+.summary__part { min-width: 0; overflow-wrap: anywhere; }
 .grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: var(--ui-space-4); align-items: start; }
 .card { display: grid; gap: var(--ui-space-3); min-width: 0; padding: var(--ui-space-4) var(--ui-space-5); border: var(--ui-border-width) solid var(--ui-border); border-radius: var(--ui-radius-card); background: var(--ui-surface); }
 h2 { font-size: var(--ui-text-sm); font-weight: var(--ui-weight-semibold); }

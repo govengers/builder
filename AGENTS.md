@@ -9,6 +9,10 @@ review, run `builder run check` from a clean worktree at exactly the commit you 
 `BUILDER_API_KEY` and `BUILDER_PROJECT` from your environment, never a file of the repository), and report the
 run id, the verdict line, the commit and the snapshot's tree id (the CLI's first line). Before a merge, run it
 on the merge result (a temporary worktree with `origin/main` merged into the head) and report that tree too.
+The project's `check` runs in parts (design B135, `hack/recipes.json`): a part that is green is answered from the
+record, so the run after a `red` executes what failed. A change of what `check-sandbox` runs changes a part with it
+(`test/recipes` fails otherwise). The parts judge no coverage: `builder run coverage` runs the whole suite against the
+threshold, before a change that adds code without tests is merged.
 What builder's sandbox cannot run stays local or in CI: `just openapi-check` (it needs history), `just ui-e2e`
 when `ui/` changed (a browser), `builder run vulncheck` when `go.mod` or `go.sum` changed, `just test-docker` (the
 Docker workflow runs it on every pull request that touches the code it compiles), and the server image's build and

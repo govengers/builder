@@ -5,9 +5,9 @@
 -- conflict). A repeat of a run that still waits for its push takes the new push token's hash: the
 -- first answer, and its token, may never have reached the client. The run's id and its token's
 -- hash say which happened.
-INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, queued_at)
-VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh, sqlc.narg(request_id),
-        CASE WHEN @state::text = 'queued' THEN now() END)
+INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, parts, queued_at, line)
+VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh, sqlc.narg(request_id), @parts,
+        CASE WHEN @state::text = 'queued' THEN now() END, sqlc.narg(line))
 ON CONFLICT (requested_by, project_id, request_id) WHERE request_id IS NOT NULL DO UPDATE SET
     push_token_hash = CASE WHEN runs.state = 'waiting' AND runs.push_token_hash IS NOT NULL THEN EXCLUDED.push_token_hash ELSE runs.push_token_hash END
 WHERE runs.recipe = EXCLUDED.recipe AND runs.fresh = EXCLUDED.fresh
@@ -35,15 +35,17 @@ WHERE id = @id AND recipe = @recipe AND fresh = @fresh
 RETURNING push_token_hash;
 
 -- name: ListRunsByIDs :many
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.id = ANY(@ids::uuid[]);
 
 -- name: GetRun :one
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.id = @id;
 
 -- name: GetRunAt :one
@@ -97,9 +99,10 @@ SELECT push_token_hash FROM runs WHERE id = @id;
 -- name: ListRunsInStates :many
 -- The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
 -- oldest first, one page after the run (after_created_at, after_id).
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after_created_at::timestamptz, @after_id::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT @maximum;
@@ -186,6 +189,7 @@ WHERE runs.project_id = @project_id AND runs.tree_hash = @tree_hash AND runs.ima
   AND runs.workspace_commit = @workspace_commit AND runs.execution_policy = @execution_policy
   AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
   AND runs.command IS NOT DISTINCT FROM sqlc.narg(command)::text[] AND runs.units IS NOT DISTINCT FROM sqlc.narg(units)::jsonb
+  AND runs.shard_index IS NOT DISTINCT FROM sqlc.narg(shard_index)::integer AND runs.shard_total IS NOT DISTINCT FROM sqlc.narg(shard_total)::integer
   AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
   AND runs.judged_order IS NOT NULL
 ORDER BY runs.judged_order DESC
@@ -209,6 +213,7 @@ WHERE runs.id = @id AND runs.state = 'queued'
       AND judged.workspace_commit = @workspace_commit AND judged.execution_policy = @execution_policy
       AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
       AND judged.command IS NOT DISTINCT FROM sqlc.narg(command)::text[] AND judged.units IS NOT DISTINCT FROM sqlc.narg(units)::jsonb
+      AND judged.shard_index IS NOT DISTINCT FROM sqlc.narg(shard_index)::integer AND judged.shard_total IS NOT DISTINCT FROM sqlc.narg(shard_total)::integer
       AND judged.kind = @kind AND judged.timeout_seconds = @timeout_seconds
       AND judged.judged_order IS NOT NULL
     ORDER BY judged.judged_order DESC
@@ -261,3 +266,127 @@ FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON 
 WHERE runs.state = 'running' AND runs.agent_id = @agent_id
 ORDER BY runs.started_at, runs.id
 LIMIT 1000;
+
+-- name: SetRunImageDigest :exec
+UPDATE runs SET image_digest = @image_digest WHERE id = @id AND state = 'running';
+
+-- name: InsertPartRun :exec
+-- One part of a split run, queued in the transaction that begins it (design B136), with a UUIDv7
+-- ascending in the declared order, so the queue keeps it.
+INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash,
+    tree_files, tree_bytes, tree_submodules, requested_by, fresh, parent_run, part, shard_index, shard_total, queued_at)
+VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, 'queued', @commit_hash, @tree_hash,
+    @tree_files, @tree_bytes, @tree_submodules, @requested_by, @fresh, @parent_run, @part, @shard_index, @shard_total, clock_timestamp());
+
+-- name: ListPartRuns :many
+-- A split run's parts in declared order (design B136), on the index runs_parts.
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
+WHERE runs.parent_run = @parent_run::uuid
+ORDER BY runs.id
+LIMIT 64; -- a recipe's parts make at most 64 runs (B135)
+
+-- name: ListRunsByID :many
+-- The runs of the ids, for a batch of split runs due (design B138).
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
+WHERE runs.id = ANY(@ids::uuid[])
+ORDER BY runs.id
+LIMIT 100; -- one batch of split runs
+
+-- name: ListPartRunsOf :many
+-- The parts of a batch of split runs, each one's in declared order, on the index runs_parts.
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
+WHERE runs.parent_run = ANY(@parent_runs::uuid[])
+ORDER BY runs.parent_run, runs.id
+LIMIT 6400; -- 100 split runs of at most 64 parts each (B135)
+
+-- name: MarkPartMerged :execrows
+-- A part's end is in its split run's log (design B138): once, after the block is written.
+UPDATE runs SET part_merged_at = clock_timestamp()
+WHERE id = @id AND parent_run IS NOT NULL AND part_merged_at IS NULL AND state IN ('finished', 'cancelled');
+
+-- name: ListSplitRunsDue :many
+-- The split runs a start and a resynchronisation look at again (design B138): every running one,
+-- and every ended one that still has an open part, one page after the id after.
+SELECT due.id FROM (
+    SELECT id FROM runs WHERE state = 'running' AND parts IS NOT NULL
+    UNION
+    SELECT parent.id FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
+    WHERE part.state IN ('waiting', 'queued', 'running') AND parent.state IN ('finished', 'cancelled')
+) AS due
+WHERE due.id > @after::uuid
+ORDER BY due.id
+LIMIT @maximum;
+
+-- name: LockRunLine :exec
+-- Orders, until the transaction ends, the queueing of the runs of one line (B142): it is taken
+-- before any run's row is locked, so two of them never wait for each other, and what one reads of
+-- the line after it includes every queue that held it before.
+SELECT pg_advisory_xact_lock(hashtextextended(@line_key::text, 0));
+
+-- name: GetNewerQueuedRun :one
+-- A newer run of the line that was ever queued (B142), so the older one that is queued now is the
+-- one replaced, however the newer one has fared since. A run refused at its intake keeps no line
+-- (ForgetRunLine). Run ids are UUIDv7s of the request's time, so newer is greater.
+SELECT id FROM runs
+WHERE id > @older AND requested_by = @requested_by AND project_id = @project_id AND recipe = @recipe
+    AND line = @line::text AND queued_at IS NOT NULL
+ORDER BY id DESC
+LIMIT 1;
+
+-- name: LockSplitRunsOfLine :exec
+-- Holds the older split runs of a line until the transaction ends (B142), before any of their
+-- parts is locked: whoever locks both takes the split run's row first.
+SELECT id FROM runs AS older
+WHERE older.state = 'running' AND older.parts IS NOT NULL
+    AND older.requested_by = @requested_by AND older.project_id = @project_id AND older.recipe = @recipe
+    AND older.line = @line::text AND older.id < @newer
+ORDER BY older.id
+FOR UPDATE;
+
+-- name: LockPartsOfLine :exec
+-- Holds the parts of the older split runs of a line until the transaction ends (B142), so none of
+-- them starts between SupersedeRuns seeing none started and their end.
+SELECT part.id FROM runs AS older JOIN runs AS part ON part.parent_run = older.id
+WHERE older.state = 'running' AND older.parts IS NOT NULL
+    AND older.requested_by = @requested_by AND older.project_id = @project_id AND older.recipe = @recipe
+    AND older.line = @line::text AND older.id < @newer
+ORDER BY part.id
+FOR UPDATE OF part;
+
+-- name: ForgetRunLine :exec
+-- A run refused at its intake replaces no other run and is taken for none that did (B142).
+UPDATE runs SET line = NULL WHERE id = @id;
+
+-- name: SupersedeRuns :many
+-- The runs a newer one of their line replaces as it is queued (B142): a page of the older runs of
+-- its requester, project, recipe and line that have not started. A split run runs from its queue
+-- on, and has started once one of its parts has.
+UPDATE runs SET state = 'cancelled', summary = @summary, cancelled_at = clock_timestamp()
+WHERE id IN (
+    SELECT older.id FROM runs AS older
+    WHERE (older.state IN ('waiting', 'queued') OR older.state = 'running' AND older.parts IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM runs AS part
+                WHERE part.parent_run = older.id AND (part.state = 'running' OR part.started_at IS NOT NULL)
+            ))
+        AND older.requested_by = @requested_by AND older.project_id = @project_id AND older.recipe = @recipe
+        AND older.line = @line::text AND older.id < @newer
+    ORDER BY older.id
+    LIMIT @maximum
+    FOR UPDATE
+)
+RETURNING id, (parts IS NOT NULL)::boolean AS split;
+
+-- name: CancelOpenParts :exec
+-- The open parts of a split run that was replaced before any of them started (B138, B142).
+UPDATE runs SET state = 'cancelled', summary = @summary, cancelled_at = clock_timestamp()
+WHERE parent_run = @parent_run::uuid AND state IN ('waiting', 'queued');

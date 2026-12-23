@@ -24,9 +24,11 @@ import (
 	"github.com/govengers/builder/internal/units"
 )
 
-// Subprotocol is the WebSocket subprotocol of version 2 (B130); another version is refused with
-// CloseVersion.
-const Subprotocol = "builder-agent.2"
+// Subprotocol is the WebSocket subprotocol of version 4 (B130, B136, B145): version 3 added `shard`
+// to `assign`, which an agent of version 2 would drop and run a shard without knowing it; version 4
+// adds `pulls` to `pool` (B145), and is the one the outputs of parts and the drain come in with.
+// Another version is refused with CloseVersion; nothing is negotiated.
+const Subprotocol = "builder-agent.4"
 
 // Route is the path of the agents' socket on the server (B82), which the agent dials.
 const Route = "/api/v1/agents/socket"
@@ -336,6 +338,8 @@ type Pool struct {
 	Type       string        `json:"type"`
 	Generation int64         `json:"generation"`
 	Projects   []PoolProject `json:"projects"`
+	// Pulls are the targets' images the runtime lacks and where their pulls stand.
+	Pulls []PoolPull `json:"pulls,omitempty"`
 }
 
 // PoolProject is a project of a pool report.
@@ -349,6 +353,9 @@ type PoolProject struct {
 func (p *Pool) validate() error {
 	if p.Type != TypePool || p.Generation < 0 {
 		return errors.New("pool: a generation")
+	}
+	if err := checkPulls(p.Pulls); err != nil {
+		return err
 	}
 	for _, project := range p.Projects {
 		if project.Project == uuid.Nil || project.Ready < 0 || project.Preparing < 0 {
@@ -458,6 +465,7 @@ type Assign struct {
 	Tree       string            `json:"tree"`
 	Image      string            `json:"image"`
 	Command    []string          `json:"command"`
+	Shard      *model.Shard      `json:"shard,omitempty"` // a shard of a split run's part (B135)
 	Build      *BuildAssignment  `json:"build,omitempty"`
 	Unit       *UnitAssignment   `json:"unit,omitempty"`
 	Timeout    int64             `json:"timeout"` // seconds

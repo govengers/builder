@@ -24,13 +24,20 @@ import (
 type Objects interface {
 	// Fetch copies every tree and blob of each commit into the agent's store of the project, not
 	// their history, and pins them by refs/pins/<pin>/<commit> in the same git process, so nothing
-	// lands unpinned. When it returns nil, each pinned commit's trees and blobs are complete in the
+	// lands unpinned; a commit a pin of the store already names is pinned without asking the source
+	// (B146). When it returns nil, each pinned commit's trees and blobs are complete in the
 	// store (a fetch of the commits themselves at depth 1, no filter): a pack of a pinned tree
 	// needs no walk. It answers the store's git directory.
 	Fetch(ctx context.Context, project uuid.UUID, pin string, commits ...string) (string, error)
-	// Unpin deletes every ref of the pin; the objects stay until a prune (W9b). A pin is a
+	// Unpin deletes every ref of the pin; the objects stay until the store is replaced (B146). A pin is a
 	// directory of refs, refs/pins/<pin>/: nothing writes a ref refs/pins/<pin> itself.
 	Unpin(ctx context.Context, project uuid.UUID, pin string) error
+	// Load reads the stores an earlier agent left; the agent calls it once, holding its data
+	// directory, before it takes work.
+	Load() error
+	// Repair makes the commit, pinned under pin, complete again in a store that lacks one of its
+	// objects, and says whether it did; ErrStoreDamaged while another caller reads the store.
+	Repair(ctx context.Context, project uuid.UUID, pin, commit string) (bool, error)
 	// UnpinAllBut deletes every pin of every project's store that keep does not keep: the pins an
 	// agent that ended between a fetch and its unpin left behind (B92). The agent calls it at its
 	// start, before it offers a slot.
@@ -82,16 +89,18 @@ type Store struct {
 	// writes a shallow store's `shallow` file under a lock of its own, which a second fetch at once
 	// fails on, and every lock file found at the start of a turn is stale.
 	fetching sync.Map // uuid.UUID -> chan struct{} of capacity 1
-	// accounts are the stores' sizes, kept as running totals: every store is read whole once, at New
+	// accounts are the stores' sizes, kept as running totals: every store is read whole once, at Load
 	// (a new one at its first fetch), and every later fetch adds the files of its new pack.
 	accountsMutex sync.Mutex
 	accounts      map[uuid.UUID]*account
+	// bounds are what a store may grow to before it is replaced (B146).
+	bounds storeBounds
 	// afterStart is a test's seam (export_test.go): it runs once a fetch's supervisor started, with
 	// its pid.
 	afterStart func(supervisor int)
 }
 
-// account is one store's size: its bytes, its packs, and the files of its packs directory known.
+// account is one store's size: its bytes, its packs and the files of its packs directory known.
 type account struct {
 	bytes int64
 	packs int
@@ -119,14 +128,14 @@ func New(options *Options) (*Store, error) {
 	if resolved.Timeout <= 0 {
 		resolved.Timeout = defaultTimeout
 	}
-	store := &Store{options: resolved, afterStart: func(int) {}, accounts: map[uuid.UUID]*account{}}
+	store := &Store{options: resolved, afterStart: func(int) {}, accounts: map[uuid.UUID]*account{}, bounds: defaultStoreBounds}
 	store.bytes = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_bytes",
-		Help: "Bytes of the agent's object stores, all projects together; each fetch's own store is on its wide event. It only grows until W9b prunes and compacts the stores (design B92).",
+		Help: "Bytes of the agent's object stores, all projects together; each fetch's own store is on its wide event. A store over its bounds is replaced by a new one (design B146).",
 	})
 	store.packs = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_packs",
-		Help: "Packs of the agent's object stores, all projects together: one more per fetch until W9b compacts them, and each slows a preparation's lookups (design B92).",
+		Help: "Packs of the agent's object stores, all projects together: one more per fetch of a commit the store lacked, until the store is replaced; each slows a preparation's lookups (design B146).",
 	})
 	for _, collector := range []prometheus.Collector{store.bytes, store.packs} {
 		if err := resolved.Registerer.Register(collector); err != nil {
@@ -137,10 +146,17 @@ func New(options *Options) (*Store, error) {
 	if store.source == nil {
 		store.source = &directorySource{store: store}
 	}
-	if err := store.readAll(); err != nil {
-		return nil, err
-	}
 	return store, nil
+}
+
+// Load implements Objects: it removes the replaced stores an earlier agent left and reads the size
+// of every store. Only the agent that holds the data directory's lock may call it (B82): another
+// one's stores change under it.
+func (s *Store) Load() error {
+	if err := s.removeReplaced(); err != nil {
+		return err
+	}
+	return s.readAll()
 }
 
 // GitDirectory is the agent's store of the project.

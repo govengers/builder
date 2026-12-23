@@ -19,6 +19,7 @@ export interface AgentItem {
   connectedAt: string
   disconnectedAt: string | null
   forgottenAt: string | null
+  pulling: string[] | null
 }
 
 /** github.com/govengers/builder/pkg/api.CreateKeyRequest */
@@ -121,6 +122,7 @@ export interface ProjectItem {
   defaultBranch: string | null
   protectedBranches: string[] | null
   warmRecipes: string[] | null
+  maximumRunning: number | null
   originCredential: OriginCredentialState
   originWebhookSecretRotatedAt: string | null
   createdBy: string
@@ -134,12 +136,22 @@ export interface Recipe {
   name: string
   command: string[] | null
   units?: RecipeUnits
+  parts?: RecipePart[]
   timeoutSeconds: number
   kind: RecipeKind
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeKind */
 export type RecipeKind = 'check' | 'full'
+
+/** github.com/govengers/builder/pkg/api.RecipePart */
+export interface RecipePart {
+  name: string
+  command: string[] | null
+  shards?: number
+  timeoutSeconds?: number
+  image?: string
+}
 
 /** github.com/govengers/builder/pkg/api.RecipeUnits */
 export interface RecipeUnits {
@@ -159,6 +171,7 @@ export interface RequestRunRequest {
   ref?: string
   fresh?: boolean
   requestId?: string
+  line?: string
 }
 
 /** github.com/govengers/builder/pkg/api.RequestedRunItem */
@@ -200,6 +213,11 @@ export interface RunItem {
   recipe: string
   command: string[] | null
   units?: RecipeUnits
+  parts?: RecipePart[]
+  parentRun: string | null
+  part: string | null
+  shardIndex: number | null
+  shardTotal: number | null
   timeoutSeconds: number
   kind: RecipeKind
   image: string
@@ -229,6 +247,7 @@ export interface RunItem {
   filesPrunedAt: string | null
   maintenanceUntil: string | null
   agentId: string | null
+  agentName: string | null
   load: RunLoad | null
 }
 
@@ -308,6 +327,8 @@ export interface UpdateProjectRequest {
   defaultBranch?: string
   protectedBranches?: string[] | null
   warmRecipes?: string[] | null
+  maximumRunning?: number
+  clearMaximumRunning?: boolean
   originCredential?: OriginCredential
   clearOriginCredential?: boolean
   clearOriginWebhookSecret?: boolean

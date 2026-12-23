@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -20,10 +22,11 @@ import (
 	"github.com/govengers/builder/internal/model"
 )
 
-// Opening the gate lets the scheduler take the pod. A deadline of one second, long passed for a
+// Opening the gate lets the scheduler take the pod; only this package's gate is lifted, another
+// controller's keeps holding it. A deadline of one second, long passed for a
 // running pod, has the kubelet end its processes and keep the object with its status.
 const (
-	openGate    = `{"spec":{"schedulingGates":null}}`
+	openGate    = `{"spec":{"schedulingGates":[{"$patch":"delete","name":"` + startGate + `"}]}}`
 	endDeadline = `{"spec":{"activeDeadlineSeconds":1}}`
 )
 
@@ -34,10 +37,13 @@ func (p *Pods) CreateContainer(ctx context.Context, spec containers.ContainerSpe
 		return "", fmt.Errorf("container create: %w", err)
 	}
 	err = p.call(ctx, callCreate, callTimeout, func(calling context.Context) error {
-		if err := p.checkImageVolumes(calling, spec); err != nil {
+		judged, err := p.checkImageVolumes(calling, spec)
+		if err != nil {
 			return err
 		}
-		_, err := p.pods.Create(calling, pod, metav1.CreateOptions{})
+		repository, _, _ := strings.Cut(pod.Spec.Containers[0].Image, "@")
+		pod.Spec.Containers[0].Image = repository + "@" + judged
+		_, err = p.pods.Create(calling, pod, metav1.CreateOptions{})
 		return err
 	})
 	if err != nil {
@@ -51,7 +57,7 @@ func (p *Pods) CreateContainer(ctx context.Context, spec containers.ContainerSpe
 // Otherwise the error at the bound quotes what the cluster last said about the pod.
 func (p *Pods) StartContainer(ctx context.Context, id string) error {
 	return p.call(ctx, callStart, p.startBound, func(starting context.Context) error {
-		if err := p.patch(starting, id, openGate); err != nil {
+		if err := p.patch(starting, id, types.StrategicMergePatchType, openGate); err != nil {
 			return err
 		}
 		held := "nothing was heard of the pod"
@@ -80,21 +86,9 @@ func (p *Pods) StartContainer(ctx context.Context, id string) error {
 // ever act on a deadline, so it is deleted, and the kill returns once it is gone.
 func (p *Pods) KillContainer(ctx context.Context, id string) error {
 	return p.call(ctx, callKill, killBound, func(killing context.Context) error {
-		pod, err := p.get(killing, id)
-		if pod == nil || err != nil {
+		asked, err := p.end(killing, id)
+		if !asked || err != nil {
 			return err
-		}
-		switch {
-		case !stateOf(pod).FinishedAt.IsZero():
-			return nil
-		case pod.Spec.NodeName == "":
-			if err := p.delete(killing, id); err != nil {
-				return err
-			}
-		default:
-			if err := p.patch(killing, id, endDeadline); err != nil {
-				return ignoreNotFound(err)
-			}
 		}
 		return p.await(killing, id, func(pod *corev1.Pod) (bool, error) {
 			return pod == nil || !stateOf(pod).FinishedAt.IsZero(), nil
@@ -102,11 +96,33 @@ func (p *Pods) KillContainer(ctx context.Context, id string) error {
 	})
 }
 
+// end asks for the pod's end: asked is false for a pod that is gone or over already. A pod is
+// deleted only as it was seen on no node: one the scheduler bound meanwhile may have run, and is
+// looked at again.
+func (p *Pods) end(ctx context.Context, id string) (asked bool, err error) {
+	for {
+		pod, err := p.get(ctx, id)
+		switch {
+		case pod == nil || err != nil:
+			return false, err
+		case !stateOf(pod).FinishedAt.IsZero():
+			return false, nil
+		case pod.Spec.NodeName != "":
+			err := p.patch(ctx, id, types.MergePatchType, endDeadline)
+			return err == nil, ignoreNotFound(err)
+		}
+		err = p.delete(ctx, id, &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
+		if !apierrors.IsConflict(err) {
+			return err == nil, err
+		}
+	}
+}
+
 // RemoveContainer deletes the pod and waits until the API server no longer has it: the kubelet
 // releases the object after the processes are gone, unless the grace is zero, so it never is.
 func (p *Pods) RemoveContainer(ctx context.Context, id string) error {
 	return p.call(ctx, callRemove, removeBound, func(removing context.Context) error {
-		if err := p.delete(removing, id); err != nil {
+		if err := p.delete(removing, id, nil); err != nil {
 			return err
 		}
 		return p.await(removing, id, func(pod *corev1.Pod) (bool, error) { return pod == nil, nil })
@@ -141,14 +157,15 @@ func (p *Pods) get(ctx context.Context, name string) (*corev1.Pod, error) {
 	return pod, nil
 }
 
-func (p *Pods) patch(ctx context.Context, name, patch string) error {
-	_, err := p.pods.Patch(ctx, name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+func (p *Pods) patch(ctx context.Context, name string, kind types.PatchType, patch string) error {
+	_, err := p.pods.Patch(ctx, name, kind, []byte(patch), metav1.PatchOptions{})
 	return err
 }
 
-// delete requests the deletion; an absent pod needs none.
-func (p *Pods) delete(ctx context.Context, name string) error {
-	return ignoreNotFound(p.pods.Delete(ctx, name, metav1.DeleteOptions{GracePeriodSeconds: new(int64(1))}))
+// delete requests the deletion, only of the pod that meets the preconditions where they are
+// given; an absent pod needs none.
+func (p *Pods) delete(ctx context.Context, name string, unchanged *metav1.Preconditions) error {
+	return ignoreNotFound(p.pods.Delete(ctx, name, metav1.DeleteOptions{GracePeriodSeconds: new(int64(1)), Preconditions: unchanged}))
 }
 
 func ignoreNotFound(err error) error {
@@ -158,36 +175,62 @@ func ignoreNotFound(err error) error {
 	return err
 }
 
-// rewatch is the wait before a watch that ended is opened again.
-const rewatch = 200 * time.Millisecond
+// The wait before a watch that ended is opened again, and the bound it doubles up to while the
+// API server fails (RES-003).
+const (
+	rewatch    = 200 * time.Millisecond
+	rewatchCap = 5 * time.Second
+)
 
 // await calls done with each new state of the pod, nil for no pod, until done returns true or an
-// error. A list or watch that fails is tried again until ctx ends, since the API server restarts
-// and throttles; only a refusal of the agent's rights ends the wait at once.
+// error. A list or watch that may pass if asked again is tried again, after a wait that grows,
+// until ctx ends, since the API server restarts and throttles; another refusal ends the wait.
 func (p *Pods) await(ctx context.Context, name string, done func(pod *corev1.Pod) (bool, error)) error {
 	byName := fields.OneTermEqualSelector("metadata.name", name).String()
 	var failed error // the latest failed list or watch, told when ctx ends
+	wait := rewatch
 	for {
-		finished, err, transient := p.awaitOnce(ctx, name, byName, done)
+		finished, err, refused := p.awaitOnce(ctx, name, byName, done)
 		switch {
-		case transient == nil && (finished || err != nil):
+		case refused == nil && (finished || err != nil):
 			return err
-		case apierrors.IsForbidden(transient) || apierrors.IsUnauthorized(transient):
-			return transient
-		case transient != nil:
-			failed = transient
+		case refused == nil:
+			wait = rewatch
+		case !passing(refused):
+			return refused
+		default:
+			failed = refused
+		}
+		pause := wait
+		if seconds, suggested := apierrors.SuggestsClientDelay(refused); suggested {
+			pause = max(pause, time.Duration(seconds)*time.Second)
 		}
 		select {
 		case <-ctx.Done():
 			return errors.Join(ctx.Err(), failed)
-		case <-time.After(rewatch):
+		case <-time.After(pause + rand.N(pause/5+1)): //nolint:gosec // G404: jitter needs no cryptographic randomness
+		}
+		if refused != nil {
+			wait = min(2*wait, rewatchCap)
 		}
 	}
 }
 
+// passing says whether a failed request may succeed if it is sent again: the API server failed,
+// throttles or no longer has the version asked from, or no answer of its came at all.
+func passing(err error) bool {
+	var answered apierrors.APIStatus
+	if !errors.As(err, &answered) {
+		return true
+	}
+	code := answered.Status().Code
+	return code >= http.StatusInternalServerError || code == http.StatusTooManyRequests ||
+		code == http.StatusRequestTimeout || code == http.StatusGone
+}
+
 // awaitOnce lists the pod and watches from the list's version, which closes the gap between both,
-// until done is finished or the watch ends. transient is the API server's failure, err done's.
-func (p *Pods) awaitOnce(ctx context.Context, name, byName string, done func(pod *corev1.Pod) (bool, error)) (finished bool, err, transient error) {
+// until done is finished or the watch ends. refused is the API server's failure, err done's.
+func (p *Pods) awaitOnce(ctx context.Context, name, byName string, done func(pod *corev1.Pod) (bool, error)) (finished bool, err, refused error) {
 	listed, err := p.pods.List(ctx, metav1.ListOptions{FieldSelector: byName})
 	if err != nil {
 		return false, nil, err
@@ -206,22 +249,25 @@ func (p *Pods) awaitOnce(ctx context.Context, name, byName string, done func(pod
 		return false, nil, err
 	}
 	defer watching.Stop()
-	finished, err = follow(ctx, watching, name, done)
+	finished, err, refused = follow(ctx, watching, name, done)
 	if ctx.Err() != nil {
 		return false, nil, nil
 	}
-	return finished, err, nil
+	return finished, err, refused
 }
 
-// follow drains one watch into done.
-func follow(ctx context.Context, watching watch.Interface, name string, done func(pod *corev1.Pod) (bool, error)) (bool, error) {
+// follow drains one watch into done, until the watch ends or reports a failure, refused.
+func follow(ctx context.Context, watching watch.Interface, name string, done func(pod *corev1.Pod) (bool, error)) (finished bool, err, refused error) {
 	for {
 		select {
 		case <-ctx.Done():
-			return false, ctx.Err()
+			return false, ctx.Err(), nil
 		case event, open := <-watching.ResultChan():
-			if !open || event.Type == watch.Error {
-				return false, nil
+			switch {
+			case !open:
+				return false, nil, nil
+			case event.Type == watch.Error:
+				return false, nil, apierrors.FromObject(event.Object)
 			}
 			pod, ok := event.Object.(*corev1.Pod)
 			if !ok || pod.Name != name {
@@ -231,7 +277,7 @@ func follow(ctx context.Context, watching watch.Interface, name string, done fun
 				pod = nil
 			}
 			if finished, err := done(pod); finished || err != nil {
-				return finished, err
+				return finished, err, nil
 			}
 		}
 	}
@@ -270,7 +316,7 @@ func finishedAt(named metav1.Time) time.Time {
 func heldBy(pod *corev1.Pod) string {
 	for _, status := range pod.Status.ContainerStatuses {
 		if waiting := status.State.Waiting; waiting != nil && waiting.Reason != "" {
-			held := strings.TrimSuffix(waiting.Reason+": "+waiting.Message, ": ")
+			held := strings.TrimSuffix(waiting.Reason+": "+redacted(waiting.Message), ": ")
 			if waiting.Reason == containerCreating {
 				held += creatingHint + unmet(pod)
 			}
@@ -292,7 +338,7 @@ const (
 func unmet(pod *corev1.Pod) string {
 	for _, condition := range pod.Status.Conditions {
 		if condition.Status == corev1.ConditionFalse && condition.Reason != "" {
-			return "; " + strings.TrimSuffix(condition.Reason+": "+condition.Message, ": ")
+			return "; " + strings.TrimSuffix(condition.Reason+": "+redacted(condition.Message), ": ")
 		}
 	}
 	return ""
@@ -317,11 +363,11 @@ func neverRan(pod *corev1.Pod) error {
 			if !slices.Contains(unstartedReasons, ended.Reason) {
 				return nil
 			}
-			return fmt.Errorf("%s: %s: %w", ended.Reason, ended.Message, errNotExecuted)
+			return fmt.Errorf("%s: %s: %w", ended.Reason, redacted(ended.Message), errNotExecuted)
 		}
 	}
 	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
-		return fmt.Errorf("%s: %s: %w", cmp.Or(pod.Status.Reason, string(pod.Status.Phase)), pod.Status.Message, errNotExecuted)
+		return fmt.Errorf("%s: %s: %w", cmp.Or(pod.Status.Reason, string(pod.Status.Phase)), redacted(pod.Status.Message), errNotExecuted)
 	}
 	return nil
 }
@@ -336,15 +382,15 @@ func refusedImage(pod *corev1.Pod) error {
 		if waiting == nil {
 			continue
 		}
-		message := strings.ToLower(waiting.Message)
+		message, said := strings.ToLower(waiting.Message), redacted(waiting.Message)
 		switch {
 		case waiting.Reason == "InvalidImageName":
-			return fmt.Errorf("%s: %w", waiting.Message, model.ErrImageMissing)
+			return fmt.Errorf("%s: %w", said, model.ErrImageMissing)
 		case waiting.Reason != "ErrImagePull" && waiting.Reason != "ImagePullBackOff":
 		case strings.Contains(message, "not found"):
-			return fmt.Errorf("%s: %w", waiting.Message, model.ErrImageMissing)
+			return fmt.Errorf("%s: %w", said, model.ErrImageMissing)
 		case strings.Contains(message, "unauthorized"), strings.Contains(message, "authorization failed"), strings.Contains(message, "403 forbidden"):
-			return fmt.Errorf("%s: %w", waiting.Message, errPullForbidden)
+			return fmt.Errorf("%s: %w", said, errPullForbidden)
 		}
 	}
 	return nil

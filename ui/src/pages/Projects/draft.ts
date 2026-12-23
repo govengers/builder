@@ -2,15 +2,17 @@
 // command is an argument list kept exactly as stored, an argument per field, never split, joined
 // or trimmed; an update sends only the fields that changed, so editing the image leaves the
 // recipes untouched. The origin's settings (its default branch, the protected patterns and the
-// warm recipes) are edited one per line. A recipe with units (B119) is shown and kept as stored:
-// its declaration is not edited here yet, and its command stays null.
-import type { CreateProjectRequest, ProjectItem, Recipe, RecipeKind, RecipeUnits, UpdateProjectRequest } from '@/api/types'
+// warm recipes) are edited one per line. A recipe with units (B119) or parts (B135) is shown and
+// kept as stored: its declaration is not edited here yet, and its command stays null.
+import type { CreateProjectRequest, ProjectItem, Recipe, RecipeKind, RecipePart, RecipeUnits, UpdateProjectRequest } from '@/api/types'
 
 export interface RecipeDraft {
   name: string
   arguments: string[]
   /** The recipe's units declaration, kept exactly as stored; none for a command recipe. */
   units?: RecipeUnits
+  /** The recipe's parts declaration, kept exactly as stored; none for a command recipe. */
+  parts?: RecipePart[]
   timeoutSeconds: number | null
   kind: RecipeKind
 }
@@ -24,6 +26,8 @@ export interface ProjectDraft {
   protectedBranches: string
   /** One recipe's name per line. */
   warmRecipes: string
+  /** The most runs executing at once, null for no limit; a new project has none. */
+  maximumRunning: number | null
   recipes: RecipeDraft[]
 }
 
@@ -32,21 +36,25 @@ export const firstRecipe = (): RecipeDraft => ({ name: 'check', arguments: ['jus
 
 /** The form's state of a project, or of a new one. */
 export function draftOf(project: ProjectItem | undefined): ProjectDraft {
-  if (project === undefined) return { name: '', image: '', origin: '', defaultBranch: '', protectedBranches: '', warmRecipes: '', recipes: [firstRecipe()] }
+  if (project === undefined) return { name: '', image: '', origin: '', defaultBranch: '', protectedBranches: '', warmRecipes: '', maximumRunning: null, recipes: [firstRecipe()] }
   return {
     name: project.name, image: project.image, origin: project.originUrl ?? '', defaultBranch: project.defaultBranch ?? '',
     protectedBranches: (project.protectedBranches ?? []).join('\n'), warmRecipes: (project.warmRecipes ?? []).join('\n'),
+    maximumRunning: project.maximumRunning,
     recipes: (project.recipes ?? []).map((recipe) => ({
-      name: recipe.name, arguments: [...(recipe.command ?? [])], ...(recipe.units ? { units: recipe.units } : {}),
+      name: recipe.name, arguments: [...(recipe.command ?? [])], ...(recipe.units ? { units: recipe.units } : {}), ...(recipe.parts ? { parts: recipe.parts } : {}),
       timeoutSeconds: recipe.timeoutSeconds, kind: recipe.kind,
     })),
   }
 }
 
-/** The recipes of a draft as the API takes them: the arguments exactly as typed, or the units as stored with no command. */
+/** The recipes of a draft as the API takes them: the arguments exactly as typed, or the units or parts as stored with no command. */
 export function recipesOf(draft: ProjectDraft): Recipe[] {
-  return draft.recipes.map((recipe) => recipe.units
-    ? { name: recipe.name.trim(), command: null, units: recipe.units, timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind }
+  return draft.recipes.map((recipe) => recipe.units || recipe.parts
+    ? {
+        name: recipe.name.trim(), command: null, ...(recipe.units ? { units: recipe.units } : {}), ...(recipe.parts ? { parts: recipe.parts } : {}),
+        timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind,
+      }
     : { name: recipe.name.trim(), command: [...recipe.arguments], timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind })
 }
 
@@ -69,6 +77,11 @@ export function unitsSummary(units: RecipeUnits): string {
     ...((units.uncached ?? []).length > 0 ? [`uncached ${(units.uncached ?? []).join(', ')}`] : []),
   ]
   return `${units.kind} ${(units.packages ?? []).join(' ')}${details.length > 0 ? ` (${details.join('; ')})` : ''}`
+}
+
+/** A parts declaration in one line, in its declared order: "lint, unit (4 shards)". */
+export function partsSummary(parts: RecipePart[]): string {
+  return parts.map((part) => ((part.shards ?? 1) > 1 ? `${part.name} (${part.shards} shards)` : part.name)).join(', ')
 }
 
 /** The entries of a one-per-line field: each line trimmed, the empty ones dropped. */
@@ -101,6 +114,13 @@ export function createRequest(draft: ProjectDraft): CreateProjectRequest {
   return request
 }
 
+/** An edit of a project as it was when the dialog opened: its draft, and the request for what
+ * that draft changed. A change another admin makes meanwhile is in neither, so it is never undone. */
+export function editOf(project: ProjectItem): { draft: ProjectDraft, request: (draft: ProjectDraft) => UpdateProjectRequest } {
+  const opened = JSON.parse(JSON.stringify(project)) as ProjectItem
+  return { draft: draftOf(opened), request: (draft) => updateRequest(opened, draft) }
+}
+
 /** The request that changes project into the draft: only what differs; empty when nothing does.
  * An emptied origin clears it with its settings; a list emptied sends the empty list. */
 export function updateRequest(project: ProjectItem, draft: ProjectDraft): UpdateProjectRequest {
@@ -123,8 +143,14 @@ export function updateRequest(project: ProjectItem, draft: ProjectDraft): Update
     const warmRecipes = linesOf(draft.warmRecipes)
     if (JSON.stringify(warmRecipes) !== JSON.stringify(project.warmRecipes ?? [])) request.warmRecipes = warmRecipes
   }
+  // An emptied number field holds no number: it clears the limit.
+  const maximumRunning = typeof draft.maximumRunning === 'number' ? draft.maximumRunning : null
+  if (maximumRunning !== project.maximumRunning) {
+    if (maximumRunning === null) request.clearMaximumRunning = true
+    else request.maximumRunning = maximumRunning
+  }
   const recipes = recipesOf(draft)
-  const stored = (project.recipes ?? []).map((recipe) => (recipe.units ? recipe : { ...recipe, command: recipe.command ?? [] }))
+  const stored = (project.recipes ?? []).map((recipe) => (recipe.units || recipe.parts ? recipe : { ...recipe, command: recipe.command ?? [] }))
   if (JSON.stringify(recipes) !== JSON.stringify(stored)) request.recipes = recipes
   return request
 }

@@ -34,6 +34,7 @@ func (r iteratorForInsertRecipes) Values() ([]interface{}, error) {
 		r.rows[0].Position,
 		r.rows[0].Command,
 		r.rows[0].Units,
+		r.rows[0].Parts,
 		r.rows[0].TimeoutSeconds,
 		r.rows[0].Kind,
 	}, nil
@@ -44,5 +45,5 @@ func (r iteratorForInsertRecipes) Err() error {
 }
 
 func (q *Queries) InsertRecipes(ctx context.Context, arg []InsertRecipesParams) (int64, error) {
-	return q.db.CopyFrom(ctx, []string{"recipes"}, []string{"project_id", "name", "position", "command", "units", "timeout_seconds", "kind"}, &iteratorForInsertRecipes{rows: arg})
+	return q.db.CopyFrom(ctx, []string{"recipes"}, []string{"project_id", "name", "position", "command", "units", "parts", "timeout_seconds", "kind"}, &iteratorForInsertRecipes{rows: arg})
 }

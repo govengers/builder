@@ -1,4 +1,4 @@
-# A builder agent in a cluster (design B152): one agent, its sandboxes as pods beside it. Not applied by itself:
+# A builder agent in a cluster (design B156): one agent, its sandboxes as pods beside it. Not applied by itself:
 # an overlay per node names what differs (../overlays/example). docs/deployment.md, "An agent in a cluster".
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization

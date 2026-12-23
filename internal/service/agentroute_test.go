@@ -259,3 +259,29 @@ func TestTheEndOfTheHoldersConnectionStartsTheWaitAnew(t *testing.T) {
 		})
 	}
 }
+
+// The second run of a recipe goes to the agent that executed the first, though another has more
+// free slots; the event says how it went (B155).
+func TestARunGoesBackToTheAgentThatExecutedItsRecipe(t *testing.T) {
+	t.Parallel()
+	application := routed(t, time.Hour)
+	projectID, commit := project(t, application)
+	first := connectAnswerAgent(t, application, "agent-1")
+	second := connectAnswerAgent(t, application, "agent-2")
+	first.holds(t, application, projectID, firstImage)
+	second.holds(t, application, projectID, firstImage)
+	second.Capacity(8, 0, 0)
+	first.Capacity(8, 8, 0)
+	earlier := requestRef(t, application, commit)
+	seen := first.assigned(t, earlier).Seq
+
+	second.Capacity(8, 8, 0)
+	first.Capacity(8, 7, seen)
+	later := requestRef(t, application, commit)
+	first.assigned(t, later)
+
+	for run, outcome := range map[uuid.UUID]string{earlier: "none", later: "kept"} {
+		event := application.Events.AwaitFields(t, map[string]string{"name": "run.assign", "run.id": run.String()})
+		require.Equal(t, outcome, event["assign"].(map[string]any)["affinity"])
+	}
+}

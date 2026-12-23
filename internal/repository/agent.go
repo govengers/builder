@@ -15,7 +15,12 @@ import (
 // AgentRepository stores the agents that connected (design B82), each write with its audit row.
 type AgentRepository struct {
 	transactions transactions
+	// absentPage is how many absent agents Absent reads at once.
+	absentPage int32
 }
+
+// absentPage is AgentRepository's page of absent agents.
+const absentPage = 1000
 
 // AgentRepositoryOptions are the dependencies of an AgentRepository; both are required.
 type AgentRepositoryOptions struct {
@@ -32,7 +37,7 @@ func NewAgentRepository(options *AgentRepositoryOptions) (*AgentRepository, erro
 	if err != nil {
 		return nil, err
 	}
-	return &AgentRepository{transactions: created}, nil
+	return &AgentRepository{transactions: created, absentPage: absentPage}, nil
 }
 
 // Connect records an agent's hello and raises its generation, which it answers: the connection
@@ -99,6 +104,22 @@ func (r *AgentRepository) Disconnect(ctx context.Context, key uuid.UUID, generat
 	return nil
 }
 
+// SetPulling records the images the connection of generation says it pulls (B145).
+func (r *AgentRepository) SetPulling(ctx context.Context, key uuid.UUID, generation int64, images []string) error {
+	change := Change{Operation: "setAgentPulling", Parameters: map[string]any{"agent": key, "generation": generation}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		written, err := queries.SetAgentPulling(ctx, sqlc.SetAgentPullingParams{KeyID: key, Generation: generation, Pulling: images})
+		if err == nil && written == 0 {
+			return errNoChange
+		}
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("record what agent %s pulls: %w", key, mapError(err))
+	}
+	return nil
+}
+
 // Stale answers the agents marked connected but the connections of kept (key and generation), at
 // most staleAgentsAPass, and whether more may be left: the disconnects a pause or a stop lost, and
 // the rows of a process that died (B82).
@@ -134,6 +155,26 @@ func (r *AgentRepository) List(ctx context.Context) ([]model.Agent, error) {
 	return agents, nil
 }
 
+// Absent answers the keys of the agents that should be connected and are not among connected:
+// not revoked, and not forgotten since their last connection. It reads them page by page, all.
+func (r *AgentRepository) Absent(ctx context.Context, connected []uuid.UUID) ([]uuid.UUID, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	// a NULL array would leave out every agent
+	asked := sqlc.ListAbsentAgentsParams{Connected: append([]uuid.UUID{}, connected...), PageSize: r.absentPage}
+	absent := []uuid.UUID{}
+	for {
+		page, err := queries.ListAbsentAgents(ctx, asked)
+		if err != nil {
+			return nil, fmt.Errorf("list the absent agents: %w", mapError(err))
+		}
+		absent = append(absent, page...)
+		if len(page) < int(r.absentPage) {
+			return absent, nil
+		}
+		asked.After = page[len(page)-1]
+	}
+}
+
 // Reconciled ends the forgotten treatment of the agent's session (B85) for the forget of
 // forgottenAt: its forgotten hello's runs were given up, and its later hellos are ordinary ones. A
 // newer forget stays.
@@ -158,6 +199,6 @@ func agentOf(row sqlc.ListAgentsRow) model.Agent {
 		KeyID: row.KeyID, Name: row.Name, Session: row.Session, Version: row.Version,
 		Limits:   model.AgentLimits{CPUs: row.Cpus, MemoryBytes: row.MemoryBytes, Processes: int(row.Processes)},
 		Capacity: int(row.Capacity), Generation: row.Generation, ConnectedAt: row.ConnectedAt, DisconnectedAt: row.DisconnectedAt,
-		ForgottenSession: row.ForgottenSession, ForgottenAt: row.ForgottenAt,
+		ForgottenSession: row.ForgottenSession, ForgottenAt: row.ForgottenAt, Pulling: row.Pulling,
 	}
 }

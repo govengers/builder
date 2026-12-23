@@ -5,7 +5,7 @@ RETURNING *;
 
 -- name: UpdateProject :one
 UPDATE projects SET image = @image, origin_url = @origin_url, default_branch = @default_branch,
-    protected_branches = @protected_branches, warm_recipes = @warm_recipes,
+    protected_branches = @protected_branches, warm_recipes = @warm_recipes, maximum_running = @maximum_running,
     origin_generation = @origin_generation, origin_url_generation = @origin_url_generation,
     origin_credential = @origin_credential, origin_credential_set_at = @origin_credential_set_at,
     origin_credential_cleared_at = @origin_credential_cleared_at, origin_credential_cleared_reason = @origin_credential_cleared_reason,
@@ -34,8 +34,8 @@ SELECT * FROM projects WHERE id = ANY(@ids::uuid[]);
 DELETE FROM recipes WHERE project_id = @project_id;
 
 -- name: InsertRecipes :copyfrom
-INSERT INTO recipes (project_id, name, position, command, units, timeout_seconds, kind)
-VALUES (@project_id, @name, @position, @command, @units, @timeout_seconds, @kind);
+INSERT INTO recipes (project_id, name, position, command, units, parts, timeout_seconds, kind)
+VALUES (@project_id, @name, @position, @command, @units, @parts, @timeout_seconds, @kind);
 
 -- name: ListRecipesByProjectIDs :many
 SELECT * FROM recipes WHERE project_id = ANY(@project_ids::uuid[]) ORDER BY project_id, position;
@@ -49,8 +49,17 @@ SELECT * FROM projects WHERE name = @name FOR SHARE;
 SELECT * FROM projects WHERE id = @id;
 
 -- name: ListProjectImages :many
--- One page of every project's image, the pool's targets (B91), after the id the former page ended at.
-SELECT id, image FROM projects
+-- One page of the images every project runs, the pool's targets (B91), after the id the former page
+-- ended at: its own, and every other one a part of its recipes names (B135).
+SELECT id, image, ARRAY(
+    SELECT DISTINCT part->>'image' FROM recipes, jsonb_array_elements(
+        -- anything but a list reads as no parts: one damaged row must not end every project's read
+        CASE WHEN jsonb_typeof(recipes.parts) = 'array' THEN recipes.parts ELSE '[]'::jsonb END
+    ) AS part
+    WHERE recipes.project_id = projects.id AND part->>'image' <> projects.image
+    ORDER BY 1
+)::text[] AS part_images
+FROM projects
 WHERE id > @after
 ORDER BY id
 LIMIT @page_size;
@@ -81,3 +90,11 @@ SELECT DISTINCT ON (key_id) key_id::text AS key_id, id, origin_url, webhook::boo
 ) AS sealed
 ORDER BY key_id, former, id
 LIMIT @row_limit; -- one row per key ID: a ring holds a handful of keys
+
+-- name: ListProjectLimits :many
+-- One page of the projects that bound their runs executing at once (B139), after the id the former
+-- page ended at.
+SELECT id, maximum_running::bigint AS maximum_running FROM projects
+WHERE maximum_running IS NOT NULL AND id > @after
+ORDER BY id
+LIMIT @page_size;

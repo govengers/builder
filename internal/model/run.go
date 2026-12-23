@@ -2,6 +2,7 @@ package model
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"regexp"
@@ -115,6 +116,8 @@ type Run struct {
 	TreeTotals *TreeTotals
 	// Fresh is a run its requester asked to execute whatever the record holds (B74).
 	Fresh bool
+	// Line is where its requester works (B127), empty for none.
+	Line string
 	// AnsweredFrom is the executed run whose verdict answered this one, SavedSeconds that run's
 	// execution time (B74); both nil for a run that executed.
 	AnsweredFrom *uuid.UUID
@@ -135,14 +138,48 @@ type Run struct {
 	// refused.
 	MaintenanceUntil *time.Time
 	// AgentID is the key of the agent the run is assigned to, nil for a run no agent took (B83):
-	// every assignment of a run goes to one agent. Assignment is an M3 run's one assignment (its
-	// id the run's), whose copy the run is (B123, B130); nil for a run no agent took, and in the
-	// API's reads, which do not need it.
-	AgentID    *uuid.UUID
+	// every assignment of a run goes to one agent. Assignment is the run's first: an M3 run's one
+	// (its id the run's), whose copy the run is (B123, B130), or a units run's build, whose end is
+	// its own (B120); nil for a run no agent took, and in the API's reads, which do not need it.
+	AgentID *uuid.UUID
+	// AgentName is the name of that agent's key, set by the API's reads only, as RequestedByName.
+	AgentName  string
 	Assignment *Assignment
+	// ParentRun is the split run a part belongs to (B136), nil for any other run; Part is the
+	// part's name and Shard which of its shards the run is. PartMergedAt is when the parent took
+	// the part's end into its log and verdict (B138).
+	ParentRun    *uuid.UUID
+	Part         string
+	Shard        Shard
+	PartMergedAt *time.Time
 	// JudgedOrder is the run's place in the order of its key's judged runs (B74), read with the
 	// newest judged run of a key only: the newest of several keys' is the one that stands.
 	JudgedOrder *int64
+}
+
+// IsUnits says whether the run is cut into units (B119): its assignments are its build and its
+// units, never a command of its own.
+func (r Run) IsUnits() bool { return r.Recipe.Units != nil }
+
+// BuildAssigned answers the queued units run running on the agent take names with its
+// build's assignment (B120, B123): one guarded move, the build a fresh assignment of the run with
+// its payload. The run's agent is the one every unit of it runs on.
+func (r Run) BuildAssigned(take Take, payload json.RawMessage) (Run, error) {
+	if !r.IsUnits() {
+		return Run{}, fmt.Errorf("run %s has no units to build: %w", r.ID, ErrInvalid)
+	}
+	moved, err := r.Assigned(take)
+	if err != nil {
+		return Run{}, err
+	}
+	build, err := uuid.NewV7()
+	if err != nil {
+		return Run{}, fmt.Errorf("an id for the build of run %s: %w", r.ID, err)
+	}
+	moved.Assignment = &Assignment{
+		ID: build, Run: r.ID, Kind: AssignmentKindBuild, Agent: take.Agent, Session: take.Session, Fence: 1, State: AssignmentStateAssigned, Payload: payload,
+	}
+	return moved, nil
 }
 
 // Fence is the fence of the run's assignment, 0 for a run no agent took (B83).
@@ -197,7 +234,7 @@ func (r Run) Assigned(take Take) (Run, error) {
 	moved.Assignment = &Assignment{
 		ID: r.ID, Run: r.ID, Kind: AssignmentKindCommand, Agent: agent, Session: session, Fence: r.Fence() + 1, State: AssignmentStateAssigned,
 	}
-	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, take.ExecutionPolicy
+	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, r.Shard.Policy(take.ExecutionPolicy)
 	moved.Stages.SlotGranted = &take.Taken // B99: the queue ends when the run's agent is taken
 	return moved, nil
 }
@@ -205,6 +242,13 @@ func (r Run) Assigned(take Take) (Run, error) {
 // MaximumReassignments bounds how often a run whose image moved is assigned again (B83): its fence
 // counts its assignments, and a run leaves queued once.
 const MaximumReassignments = 3
+
+// SummaryImageMissing begins the summary of a run whose image its executor does not hold, and
+// SummaryImageNotPulled that of one whose pull failed.
+const (
+	SummaryImageMissing   = "the image is missing: "
+	SummaryImageNotPulled = "the image cannot be pulled: "
+)
 
 // SummaryImagesMoved ends a run whose image moved at every assignment (B83).
 const SummaryImagesMoved = "the images kept moving"
@@ -315,6 +359,8 @@ const (
 	SummaryAgentDidNotReport = "the agent did not report"
 	// SummaryRunEnded is a build's or unit's assignment still held when its run had ended (W11).
 	SummaryRunEnded = "its run ended"
+	// SummaryImageMovedSinceBuild is a unit whose image moved after its run's build (B121).
+	SummaryImageMovedSinceBuild = "the image moved after the build"
 )
 
 // SummaryMaintenance is the summary of a run whose waiting deadline a collection's window moved
@@ -345,7 +391,9 @@ type Outcome struct {
 // queued with the same snapshot answers it as it is (B66: the move is idempotent); another
 // snapshot is model.ErrConflict.
 func (r Run) Queued(snapshot Snapshot) (Run, error) {
-	if r.State == RunStateQueued && r.Commit == snapshot.Commit && r.Tree == snapshot.Tree {
+	// a split run leaves queued in the transaction that queues it (B136)
+	queued := r.State == RunStateQueued || r.Split() && r.State == RunStateRunning
+	if queued && r.Commit == snapshot.Commit && r.Tree == snapshot.Tree {
 		return r, nil
 	}
 	broken := violations{}
@@ -396,7 +444,7 @@ func (r Run) Started(start Start) (Run, error) {
 		return Run{}, err
 	}
 	moved.ImageDigest, moved.Tree = start.ImageDigest, start.Tree
-	moved.WorkspaceCommit, moved.ExecutionPolicy = start.WorkspaceCommit, start.ExecutionPolicy
+	moved.WorkspaceCommit, moved.ExecutionPolicy = start.WorkspaceCommit, r.Shard.Policy(start.ExecutionPolicy)
 	return moved, nil
 }
 
@@ -507,7 +555,7 @@ func TimedOut(timeout time.Duration) Outcome {
 // SummaryLine cuts text to what a run's summary holds: its first line, at most 500 bytes of
 // valid UTF-8 without NUL, never splitting a character.
 func SummaryLine(text string) string {
-	line, _, _ := strings.Cut(strings.ReplaceAll(strings.ToValidUTF8(text, "�"), "\x00", ""), "\n")
+	line, _, _ := strings.Cut(cleanText(text), "\n")
 	line = strings.TrimSuffix(line, "\r")
 	if len(line) <= maximumSummaryLength {
 		return line
@@ -529,7 +577,16 @@ type NewRun struct {
 	// RequestID is the client's id of this request, nil without one: a request repeated with the
 	// same key, project and request id answers the run the first one created (B131).
 	RequestID *uuid.UUID
+	// Line names where the caller works, empty for none: queued, the run replaces the older runs
+	// of its line that have not started (B127, B142).
+	Line string
 }
+
+// linePattern is a line: the hex of a SHA-256.
+var linePattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// SummarySuperseded is the summary of a run that run replaced before it started (B142).
+func SummarySuperseded(run uuid.UUID) string { return "superseded by run " + run.String() }
 
 // Validate names the fields of the run that break a rule.
 func (r NewRun) Validate() error {
@@ -545,6 +602,9 @@ func (r NewRun) Validate() error {
 	}
 	if r.RequestID != nil && *r.RequestID == uuid.Nil {
 		broken.add("requestId", "a UUID other than the nil UUID")
+	}
+	if r.Line != "" && !linePattern.MatchString(r.Line) {
+		broken.add("line", "64 lower-case hex digits")
 	}
 	return broken.err()
 }
@@ -575,6 +635,7 @@ type AnswerKey struct {
 	Units           string // the recipe's canonical units declaration (B119, B130), "" for a command
 	Kind            RecipeKind
 	Timeout         time.Duration
+	Shard           Shard // the zero value for a run that is no shard (B137)
 }
 
 // LockID is the key's number for the database's advisory lock that orders an answer and the
@@ -586,6 +647,9 @@ func (k AnswerKey) LockID() int64 {
 	if k.Units != "" {
 		_, _ = fmt.Fprintf(hash, "\x00%s", k.Units) // a command recipe's number stays what it was
 	}
+	if k.Shard.Total != 0 {
+		_, _ = fmt.Fprintf(hash, "\x00%d/%d", k.Shard.Index, k.Shard.Total)
+	}
 	return int64(hash.Sum64()) //nolint:gosec // G115: the lock's number is the hash's bits
 }
 
@@ -593,7 +657,7 @@ func (k AnswerKey) LockID() int64 {
 func (r Run) AnswerKey() AnswerKey {
 	return AnswerKey{
 		Project: r.ProjectID, Tree: r.Tree, WorkspaceCommit: r.WorkspaceCommit, ImageDigest: r.ImageDigest, ExecutionPolicy: r.ExecutionPolicy,
-		Command: r.Recipe.Command, Units: r.Recipe.UnitsCanonical(), Kind: r.Recipe.Kind, Timeout: r.Recipe.Timeout,
+		Command: r.Recipe.Command, Units: r.Recipe.UnitsCanonical(), Kind: r.Recipe.Kind, Timeout: r.Recipe.Timeout, Shard: r.Shard,
 	}
 }
 

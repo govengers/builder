@@ -725,6 +725,8 @@ type harness struct {
 	connections    []string
 	snapshots      int
 	snapshotError  error
+	line           string
+	lineError      error
 	snapshotted    []string // the commits SnapshotCommit was asked for
 	commitError    error
 	commitTakes    time.Duration
@@ -774,6 +776,7 @@ func newHarness(t *testing.T) *harness {
 			built.snapshots++
 			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.snapshotError
 		},
+		Line: func(context.Context, string) (string, error) { return built.line, built.lineError },
 		SnapshotCommit: func(_ context.Context, _ string, of string) (snapshot.Snapshot, error) {
 			built.snapshotted = append(built.snapshotted, of)
 			time.Sleep(built.commitTakes)
@@ -819,6 +822,9 @@ func (h *harness) run(arguments ...string) cli.ExitCode {
 
 type fakeAPI struct {
 	onRequest    func(ctx context.Context)
+	parts        []cli.Run
+	partsError   error
+	partReads    []string
 	runErrors    int // reads of the run that fail before it answers
 	waitingReads int // reads of the run that answer waiting before it answers run
 	// maintenanceUntil is the window's end a waiting read names (design B117).
@@ -888,6 +894,13 @@ func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
 		return cli.Run{ID: f.run.ID, State: cli.RunStateWaiting, MaintenanceUntil: f.maintenanceUntil}, nil
 	}
 	return f.run, nil
+}
+
+func (f *fakeAPI) RunParts(_ context.Context, id string) ([]cli.Run, error) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	f.partReads = append(f.partReads, id)
+	return f.parts, f.partsError
 }
 
 func (f *fakeAPI) CancelRun(_ context.Context, id string) (cli.Run, error) {
@@ -1011,4 +1024,31 @@ func TestRunSaysTheLoadOfARunThatIsNotGreen(t *testing.T) {
 	require.True(t, is, "the end event carries the load")
 	require.InDelta(t, 45, load["throttledPercent"], 0)
 	require.InDelta(t, 2, load["neighbours"], 0)
+}
+
+// A run an agent took ends its line with the agent's name, and --json carries it.
+func TestRunsNamesTheAgentOfARun(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.run.Agent = "agent-1"
+
+	require.Equal(t, cli.ExitGreen, harness.run("runs"))
+	require.Equal(t, runID+"  finished   green      project  check  2026-12-01T10:00:00Z  agent-1\n", harness.stdout.String())
+}
+
+func TestRunsJSONCarriesTheAgent(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.run.Agent = "agent-1"
+
+	require.Equal(t, cli.ExitGreen, harness.run("runs", "--json"))
+	require.Equal(t, "agent-1", decodeEvents(t, harness.stdout.String())[0]["agent"])
+}
+
+// An agent's name stays on its run's line, whatever characters its key was given.
+func TestRunsEscapesAnAgentsName(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.run.Agent = "builder\nnight\x1b[2J"
+
+	require.Equal(t, cli.ExitGreen, harness.run("runs"))
+	require.Contains(t, harness.stdout.String(), `  "builder\nnight\x1b[2J"`+"\n")
+	require.Equal(t, 1, strings.Count(harness.stdout.String(), "\n"))
 }

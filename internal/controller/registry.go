@@ -100,6 +100,10 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 	return registry, registry.Add(append(declarations.projectDeclarations(),
 		declarations.runResource(),
 		declarations.agentRunResource(),
+		livewire.NewList("runParts", "/runs/{id}/parts", &livewire.ListOptions[api.RunItem, api.RunParameters]{
+			Description: "The parts of a split run (design B136), in declared order; empty for any other run.",
+			Tables:      []string{"runs"}, Read: isKey, Load: declarations.listRunParts,
+		}),
 		livewire.NewMutation("requestRun", http.MethodPost, "/runs", &livewire.MutationOptions[livewire.NoParameters, api.RequestRunRequest, api.RequestedRunItem]{
 			Description: "Requests a run of a project's recipe. Without ref it waits for its snapshot, pushed to refName with the push token, which the answer shows once; with ref, a commit on the project's origin, it waits for its intake, which counts its tree and queues it or ends it errored; it needs no push and gets no token.",
 			Check:       isMember, Status: http.StatusCreated, SecretResponse: true, Handle: declarations.requestRun,
@@ -199,7 +203,7 @@ func (c *controllers) projectResource() *livewire.Resource {
 
 func (c *controllers) runResource() *livewire.Resource {
 	return livewire.NewResource("runs", "/runs", &livewire.ResourceOptions[api.RunItem]{
-		Description:  "The runs, newest first; filter by project and state.",
+		Description:  "The runs, newest first, without the parts of split runs (design B136); filter by project and state.",
 		Tables:       []string{"runs"},
 		Read:         isKey,
 		Fields:       c.runs.Fields(),
@@ -240,13 +244,21 @@ func (c *controllers) agentRunResource() *livewire.Resource {
 		Cursor:       true,
 		Scope:        c.runs.RunningOnAgents,
 		List: func(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[api.RunItem], error) {
-			page, err := c.runs.List(ctx, listQuery)
+			page, err := c.runs.ListOnAgents(ctx, listQuery)
 			if err != nil {
 				return nil, responseError(err)
 			}
 			return &livewire.Page[api.RunItem]{Items: mapItems(page.Items, toRunItem), Total: page.Total, Next: page.Next}, nil
 		},
 	})
+}
+
+func (c *controllers) listRunParts(ctx context.Context, parameters *api.RunParameters) ([]api.RunItem, error) {
+	parts, err := c.runs.Parts(ctx, parameters.ID)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return mapItems(parts, toRunItem), nil
 }
 
 func (c *controllers) createProject(ctx context.Context, _ *livewire.NoParameters, body *api.CreateProjectRequest) (*api.ProjectItem, error) {
@@ -281,6 +293,7 @@ func (c *controllers) updateProject(ctx context.Context, parameters *api.Project
 		Image: body.Image, OriginURL: body.OriginURL, ClearOriginURL: body.ClearOriginURL,
 		DefaultBranch: body.DefaultBranch, ProtectedBranches: replacement(body.ProtectedBranches), WarmRecipes: replacement(body.WarmRecipes),
 		ClearCredential: body.ClearOriginCredential, ClearWebhookSecret: body.ClearOriginWebhookSecret,
+		MaximumRunning: body.MaximumRunning, ClearMaximumRunning: body.ClearMaximumRunning,
 	}
 	if body.OriginCredential != nil {
 		change.Credential = &model.OriginCredential{User: body.OriginCredential.User, Token: body.OriginCredential.Token}
@@ -305,8 +318,12 @@ func replacement(list *[]string) []string {
 }
 
 func (c *controllers) requestRun(ctx context.Context, _ *livewire.NoParameters, body *api.RequestRunRequest) (*api.RequestedRunItem, error) {
+	var line string
+	if body.Line != nil {
+		line = *body.Line
+	}
 	requested, err := c.runs.Request(ctx, model.NewRun{
-		Project: body.Project, Recipe: body.Recipe, Ref: body.Ref, Fresh: body.Fresh != nil && *body.Fresh, RequestID: body.RequestID,
+		Project: body.Project, Recipe: body.Recipe, Ref: body.Ref, Fresh: body.Fresh != nil && *body.Fresh, RequestID: body.RequestID, Line: line,
 	})
 	if err != nil {
 		return nil, responseError(err)

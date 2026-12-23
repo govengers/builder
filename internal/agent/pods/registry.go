@@ -28,6 +28,7 @@ var manifestTypes = strings.Join([]string{
 const (
 	defaultDomain = "docker.io"
 	defaultHost   = "registry-1.docker.io"
+	hubRealmHost  = "auth.docker.io"
 )
 
 // bodyLimit caps how much of an answer the registry client takes in (RES-005).
@@ -97,7 +98,7 @@ func (p *Pods) ask(ctx context.Context, method string, named reference.Named, wh
 		return answer{}, err
 	}
 	if response.status == http.StatusUnauthorized {
-		authorization, err := p.authorize(ctx, domain, response.header.Get("Www-Authenticate"))
+		authorization, err := p.authorize(ctx, domain, host, response.header.Get("Www-Authenticate"))
 		if err != nil {
 			return answer{}, err
 		}
@@ -125,7 +126,7 @@ func (p *Pods) send(ctx context.Context, method, address, authorization string) 
 	if authorization != "" {
 		request.Header.Set("Authorization", authorization)
 	}
-	response, err := p.options.HTTP.Do(request)
+	response, err := p.do(request)
 	if err != nil {
 		return answer{}, err
 	}
@@ -134,6 +135,30 @@ func (p *Pods) send(ctx context.Context, method, address, authorization string) 
 		return answer{}, err
 	}
 	return answer{status: response.StatusCode, header: response.Header, body: body}, nil
+}
+
+// inURL are the parts of a URL that may be a secret: a user's login and the query, which in the
+// address a registry redirects a blob to is the signature that gives access.
+var inURL = regexp.MustCompile(`(://)[^/\s"]*@|\?[^\s"]*`)
+
+// redacted is a text told without what of its URLs may be a secret.
+func redacted(text string) string { return inURL.ReplaceAllString(text, "$1") }
+
+// transportError is a failed request told without the secrets of its address: its text ends up in
+// a run's summary. What it wraps is matched, never handed out: its parts carry the whole address.
+type transportError struct{ cause error }
+
+func (t transportError) Error() string { return redacted(t.cause.Error()) }
+
+func (t transportError) Is(target error) bool { return errors.Is(t.cause, target) }
+
+// do sends a request; every request of this package goes through it.
+func (p *Pods) do(request *http.Request) (*http.Response, error) {
+	response, err := p.options.HTTP.Do(request)
+	if err != nil {
+		return nil, transportError{err}
+	}
+	return response, nil
 }
 
 // maximumRedirects is how many redirects a lookup follows, as Go's own client does.
@@ -164,9 +189,10 @@ func keptSafe(client *http.Client) *http.Client {
 // challengeValue is one name="value" of a Www-Authenticate header.
 var challengeValue = regexp.MustCompile(`(\w+)="([^"]*)"`)
 
-// authorize answers the registry's challenge: the domain's login itself for Basic, a token of the
-// named realm for Bearer. A login goes to https only.
-func (p *Pods) authorize(ctx context.Context, domain, challenge string) (string, error) {
+// authorize answers the challenge of the registry at host: the domain's login itself for Basic, a
+// token of the named realm for Bearer. The realm is the registry's own host, Docker Hub's alone
+// being another: a challenge cannot send the login elsewhere. A login goes to https only.
+func (p *Pods) authorize(ctx context.Context, domain, host, challenge string) (string, error) {
 	login, known := p.options.Logins[domain]
 	scheme, parameters, _ := strings.Cut(challenge, " ")
 	if strings.EqualFold(scheme, "Basic") && known {
@@ -182,6 +208,9 @@ func (p *Pods) authorize(ctx context.Context, domain, challenge string) (string,
 	if !strings.EqualFold(scheme, "Bearer") || err != nil || realm.Scheme != "https" {
 		return "", fmt.Errorf("the registry %s refuses the lookup and offers no way to log in that the agent has", domain)
 	}
+	if realm.Host != host && (host != defaultHost || realm.Host != hubRealmHost) {
+		return "", fmt.Errorf("the registry %s asks for a token of another host, %q, which the agent sends no login to", domain, realm.Host)
+	}
 	query := realm.Query()
 	for _, name := range []string{"service", "scope"} {
 		if values[name] != "" {
@@ -196,7 +225,7 @@ func (p *Pods) authorize(ctx context.Context, domain, challenge string) (string,
 	if known {
 		request.SetBasicAuth(login.Username, login.Password)
 	}
-	response, err := p.options.HTTP.Do(request)
+	response, err := p.do(request)
 	if err != nil {
 		return "", err
 	}

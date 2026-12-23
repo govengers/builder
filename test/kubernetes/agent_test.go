@@ -15,12 +15,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -51,6 +53,16 @@ func (i *installation) kubectl(t *testing.T, arguments ...string) string {
 	return string(output)
 }
 
+// secret puts a key into a secret through the API, so that it is in no command's arguments and no
+// failed command's message.
+func (i *installation) secret(t *testing.T, namespace, name, key string) {
+	t.Helper()
+	_, err := i.client.CoreV1().Secrets(namespace).Create(t.Context(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: name}, StringData: map[string]string{"key": key},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+}
+
 // post sends the server a request with the bootstrap key and reads its answer of status 201.
 func (i *installation) post(t *testing.T, route string, body, into any) {
 	t.Helper()
@@ -69,6 +81,29 @@ func (i *installation) post(t *testing.T, route string, body, into any) {
 	if into != nil {
 		require.NoError(t, json.Unmarshal(answer, into))
 	}
+}
+
+// runtimes are the runtimes the server's list names of its agents.
+func (i *installation) runtimes(t *testing.T) []string {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, i.url+"/api/v1/agents", nil)
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer "+i.key)
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	defer func() { _ = response.Body.Close() }()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	var listed struct {
+		Items []struct {
+			Runtime string `json:"runtime"`
+		} `json:"items"`
+	}
+	require.NoError(t, json.NewDecoder(response.Body).Decode(&listed))
+	runtimes := make([]string, 0, len(listed.Items))
+	for _, agent := range listed.Items {
+		runtimes = append(runtimes, agent.Runtime)
+	}
+	return runtimes
 }
 
 // forward makes the server reachable on a port of the loopback until the test ends.
@@ -105,17 +140,21 @@ func (i *installation) run(ctx context.Context, directory, script string) (int, 
 	return 0, string(output), err
 }
 
-// sandboxes counts the agent's sandboxes, those that run when running is set.
-func (i *installation) sandboxes(ctx context.Context, running bool) (int, error) {
+// sandboxes are the UIDs of the agent's sandboxes, of those that run when running is set.
+func (i *installation) sandboxes(ctx context.Context, running bool) ([]types.UID, error) {
 	options := metav1.ListOptions{LabelSelector: sandboxPods}
 	if running {
 		options.FieldSelector = "status.phase=Running"
 	}
 	listed, err := i.client.CoreV1().Pods(agentNamespace).List(ctx, options)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return len(listed.Items), nil
+	found := make([]types.UID, 0, len(listed.Items))
+	for _, pod := range listed.Items {
+		found = append(found, pod.UID)
+	}
+	return found, nil
 }
 
 // ready waits for the agent's pod to pass its readiness, which it does only after its start check.
@@ -140,7 +179,7 @@ func install(t *testing.T) *installation {
 		client: client, kubeconfig: os.Getenv("BUILDER_KIND_KUBECONFIG"), cli: os.Getenv("BUILDER_KIND_CLI"), key: fmt.Sprintf("%x", random),
 	}
 	installed.kubectl(t, "create", "namespace", serverNamespace)
-	installed.kubectl(t, "--namespace", serverNamespace, "create", "secret", "generic", "builder-server", "--from-literal=key="+installed.key)
+	installed.secret(t, serverNamespace, "builder-server", installed.key)
 	installed.kubectl(t, "apply", "-f", "server.yaml")
 	installed.kubectl(t, "--namespace", serverNamespace, "rollout", "status", "deployment/server", "--timeout=5m")
 	installed.forward(t)
@@ -157,7 +196,7 @@ func install(t *testing.T) *installation {
 	installed.kubectl(t, "create", "namespace", agentNamespace)
 	installed.kubectl(t, "label", "namespace", agentNamespace, "pod-security.kubernetes.io/enforce=restricted")
 	installed.kubectl(t, "--namespace", agentNamespace, "create", "configmap", "registry-ca", "--from-file=ca.crt="+os.Getenv("BUILDER_KIND_REGISTRY_CA"))
-	installed.kubectl(t, "--namespace", agentNamespace, "create", "secret", "generic", "builder-agent-key", "--from-literal=key="+issued.Key)
+	installed.secret(t, agentNamespace, "builder-agent-key", issued.Key)
 	installed.kubectl(t, "apply", "-k", "agent")
 	patch := fmt.Sprintf(`{"spec":{"replicas":1,"template":{"spec":{"hostAliases":[{"ip":%q,"hostnames":["kind-registry"]}]}}}}`, address)
 	_, err = client.AppsV1().StatefulSets(agentNamespace).Patch(t.Context(), "builder-agent", types.StrategicMergePatchType,
@@ -167,11 +206,12 @@ func install(t *testing.T) *installation {
 	return installed
 }
 
-// The agent of the manifests in a cluster (B152): its start check passes under the restricted
+// The agent of the manifests in a cluster (B156): its start check passes under the restricted
 // level with only its Role, a run is green, red, or errored for memory and never red, and a
 // deleted agent leaves its run errored and no sandbox behind, after which the next one works.
 func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 	installed := install(t)
+	require.Equal(t, []string{"kubernetes"}, installed.runtimes(t), "the hello names the runtime (B150)")
 	directory := t.TempDir()
 	output, err := exec.CommandContext(t.Context(), "git", "init", "--quiet", directory).CombinedOutput()
 	require.NoError(t, err, string(output))
@@ -184,6 +224,10 @@ func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 		{script: "echo judged; exit 0", code: 0, says: "judged"},
 		{script: "echo broken; exit 1", code: 1, says: "broken"},
 		{script: "exec tail /dev/zero", code: 2, says: "killed for memory"},
+		// B157: the cluster's DNS answers, a pod of another namespace does not (the node itself, where this
+		// cluster's API server runs, is exempt from every policy); the sleep lets the policy reach the pod
+		{script: "sleep 5; nc -w 3 kube-dns.kube-system.svc.cluster.local 53 </dev/null || exit 1; " +
+			"nc -w 3 server.builder-server.svc.cluster.local 8080 </dev/null && exit 1; echo walled", code: 0, says: "walled"},
 	} {
 		code, said, err := installed.run(t.Context(), directory, run.script)
 		require.NoError(t, err, said)
@@ -196,17 +240,30 @@ func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 		said string
 		err  error
 	}
+	// an earlier run's sandbox may still be there: its verdict comes before its removal
+	earlier, err := installed.sandboxes(t.Context(), false)
+	require.NoError(t, err)
 	interrupted := make(chan ended, 1)
 	go func() {
 		code, said, err := installed.run(t.Context(), directory, "sleep 500")
 		interrupted <- ended{code, said, err}
 	}()
+	var interruptedSandbox types.UID
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		running, err := installed.sandboxes(t.Context(), true)
 		assert.NoError(collect, err)
-		assert.Equal(collect, 1, running)
+		started := slices.DeleteFunc(running, func(uid types.UID) bool { return slices.Contains(earlier, uid) })
+		if assert.Len(collect, started, 1) {
+			interruptedSandbox = started[0]
+		}
 	}, 3*time.Minute, time.Second)
 	installed.kubectl(t, "--namespace", agentNamespace, "delete", "pod", agentPod)
+	// the two minutes count from the deletion, so the sandbox is looked for before the verdict
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		left, err := installed.sandboxes(t.Context(), false)
+		assert.NoError(collect, err)
+		assert.NotContains(collect, left, interruptedSandbox)
+	}, 2*time.Minute, 2*time.Second)
 	select {
 	case result := <-interrupted:
 		require.NoError(t, result.err, result.said)
@@ -214,11 +271,6 @@ func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 	case <-time.After(5 * time.Minute):
 		t.Fatal("the run did not end after the agent's pod was deleted")
 	}
-	require.EventuallyWithT(t, func(collect *assert.CollectT) {
-		left, err := installed.sandboxes(t.Context(), false)
-		assert.NoError(collect, err)
-		assert.Zero(collect, left)
-	}, 2*time.Minute, 2*time.Second)
 
 	installed.ready(t)
 	code, said, err := installed.run(t.Context(), directory, "echo again")

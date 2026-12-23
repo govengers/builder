@@ -49,6 +49,12 @@ func (o *objectsFailing) Fetch(_ context.Context, _ uuid.UUID, pin string, commi
 
 func (*objectsFailing) UnpinAllBut(context.Context, func(string) bool) error { return nil }
 
+func (*objectsFailing) Load() error { return nil }
+
+func (*objectsFailing) Repair(context.Context, uuid.UUID, string, string) (bool, error) {
+	return false, nil
+}
+
 func (o *objectsFailing) Unpin(_ context.Context, _ uuid.UUID, pin string) error {
 	o.mutex.Lock()
 	o.attempts++
@@ -175,6 +181,18 @@ func TestAFetchOfACommitTheServerLacksIsNotTriedAgain(t *testing.T) {
 
 	require.Len(t, objects.fetches, 1)
 	require.Equal(t, "the run's objects could not be fetched: the project's repository lacks the commit", execution.Outcome.Summary)
+}
+
+// A fetch that found the store damaged and read by other runs says so.
+func TestAFetchFromADamagedStoreIsNamedSo(t *testing.T) {
+	t.Parallel()
+	objects := &objectsFailing{failures: []error{fmt.Errorf("%w: update-ref", hostshare.ErrStoreDamaged)}}
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Objects: objects})
+
+	execution := executions.Execute(t.Context(), protocol.Assign{Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}, func(time.Time) {})
+
+	require.Len(t, objects.fetches, 1)
+	require.Equal(t, "the run's objects could not be fetched: the agent's object store is damaged while other runs read it", execution.Outcome.Summary)
 }
 
 // UnpinningCheckout unpins the run's objects once the checkout succeeded, and leaves them pinned for

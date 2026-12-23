@@ -247,33 +247,35 @@ func TestRunsWhoseReadsFailedAreOfferedInQueuedOrder(t *testing.T) {
 	require.Equal(t, older.String(), executed[0]["run"].(map[string]any)["id"], "the older run had the slot first")
 }
 
-// A read that fails for good is reported (the event, a metric, readiness) and not tried again;
-// its runs stay queued and the next resynchronisation that reads offers them.
-func TestAReadThatFailedForGoodIsReportedAndWaitsForTheNextResync(t *testing.T) {
+// A read of the open runs that fails for good is reported (the event, a metric, readiness) and,
+// as the Agents stay held without it, tried again: the server recovers by itself (B139).
+func TestAReadOfTheOpenRunsThatFailedForGoodIsReportedAndTriedAgain(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	_, commit := project(t, application)
 	run := requestRef(t, application, commit)
 	refusing := application.NewRefusingRuns(t)
-	resyncs := make(chan struct{})
 	afterFunc, armed := timers()
 	dispatcher, registry := newDispatcher(t, application, dispatching{
-		runs: refusing.Service, afterFunc: afterFunc, feed: scriptedFeed{listening: func() { refusing.Break.Store(true) }, resyncs: resyncs},
+		runs: refusing.Service, afterFunc: afterFunc, feed: scriptedFeed{listening: func() {
+			refusing.Pass.Store(1) // the limits; the reads of the split runs due and of the open runs fail
+			refusing.Break.Store(true)
+		}},
 	})
 	runDispatcher(t, dispatcher)
 
 	application.Events.AwaitFields(t, map[string]string{"name": "run.resync", "outcome": "failure", "read.permanent": "true"})
 	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports it")
 	require.InDelta(t, 1, counted(t, registry, "runs_dispatch_read_failures_total"), 0)
-	require.Empty(t, armed, "nothing is tried again")
-	require.EqualValues(t, 1, refusing.Failures.Load())
+	retry := testapplication.Receive(t, armed, testapplication.AwaitDeadline, "armed")
+	require.EqualValues(t, 2, refusing.Failures.Load(), "the reads of the split runs due and of the open runs, reported once")
 	queued, err := application.Runs.ByID(t.Context(), run)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, queued.State, "the run stays queued")
 
 	refusing.Break.Store(false)
-	testapplication.Send(t, resyncs, struct{}{}, testapplication.AwaitDeadline, "resyncs")
-	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict, "the next resync offers it")
+	retry()
+	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, run).Verdict, "the retry offers it")
 	require.NoError(t, dispatcher.Ready(t.Context()))
 }
 
@@ -447,7 +449,7 @@ func TestAWatchedRunWhoseReadFailedForGoodInAResyncIsReported(t *testing.T) {
 	refusing := application.NewRefusingRuns(t)
 	dispatcher, registry := newDispatcher(t, application, dispatching{
 		runs: refusing.Service, feed: scriptedFeed{listening: func() {
-			refusing.Pass.Store(1) // the read of the open runs; the watched run's read fails
+			refusing.Pass.Store(3) // the limits, the split runs due and the open runs; the watched run's read fails
 			refusing.Break.Store(true)
 		}},
 	})
