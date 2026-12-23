@@ -51,6 +51,7 @@ type Options struct {
 	Environment []string      // the container's fixed environment (B90), the job's is added
 	Others      Others        // production: NamespaceKiller
 	Cgroup      string        // the runner's own cgroup, production: CgroupDirectory; empty: its evidence is unknown
+	OOMScore    *OOMScore     // production: Harden's; nil: the job starts as the runner is
 	DrainBound  time.Duration // default 5 s (B87)
 	WriteBound  time.Duration // default 5 s
 }

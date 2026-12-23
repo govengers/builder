@@ -500,7 +500,11 @@ patches:
 ```
 
 Without enforcement by the cluster's network plugin nothing is blocked: a job then reaches every service of
-the cluster, and only trusted projects belong there.
+the cluster, and only trusted projects belong there. Where
+it is enforced, a sandbox pod that was just started may still reach what the policy forbids for its first
+seconds, until the plugin has its rules (Kubernetes asks a plugin to isolate a pod before its containers start;
+not every one does). A pod from the ready pool is past that. So only trusted projects belong on such a cluster,
+or it takes a network plugin that holds a pod back until its policy is in force.
 
 Not isolated:
 
