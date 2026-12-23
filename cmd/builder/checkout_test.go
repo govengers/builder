@@ -145,7 +145,7 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 	tree := git(t, repository, "100644 blob "+blob+"\tfile.txt\n", "mktree")
 	commit := git(t, repository, "", "commit-tree", tree, "-m", "the run's commit")
 
-	objects, err := objectStore(filepath.Join(data, "agent", "home"), data, prometheus.NewRegistry())
+	objects, err := objectStore(filepath.Join(data, "agent", "home"), &agentSettings{dataDirectory: data}, prometheus.NewRegistry())
 	require.NoError(t, err)
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
 	require.NoError(t, err)
@@ -338,7 +338,7 @@ func TestAFetchWaitsOutACollectionsWindow(t *testing.T) {
 		time.Sleep(1500 * time.Millisecond) //nolint:forbidigo // the window's length
 		_ = gate.Close()
 	}()
-	objects, err := objectStore(filepath.Join(data, "agent", "home"), data, prometheus.NewRegistry())
+	objects, err := objectStore(filepath.Join(data, "agent", "home"), &agentSettings{dataDirectory: data}, prometheus.NewRegistry())
 	require.NoError(t, err)
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
 	require.NoError(t, err)

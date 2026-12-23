@@ -16,8 +16,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/govengers/builder/internal/model"
 	"go.yaml.in/yaml/v3"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // The files a deployment reads the server's settings from, relative to this package.
@@ -25,6 +26,9 @@ const (
 	deploymentDocument = "../../docs/deployment.md"
 	composeFile        = "../../deploy/compose/compose.yaml"
 	environmentExample = "../../deploy/compose/.env.example"
+	// an agent on another host than the server's (B134)
+	agentComposeFile        = "../../deploy/compose/compose.agent.yaml"
+	agentEnvironmentExample = "../../deploy/compose/.env.agent.example"
 )
 
 // runtimeVariables are read by the Go runtime, not by the server's configuration.
@@ -180,7 +184,13 @@ type composeVolume struct {
 // readCompose parses compose.yaml: its services, and the document's tree for the interpolations.
 func readCompose(t *testing.T) (map[string]composeService, *yaml.Node) {
 	t.Helper()
-	content, err := os.ReadFile(composeFile)
+	return readComposeFile(t, composeFile)
+}
+
+// readComposeFile is readCompose of another compose file.
+func readComposeFile(t *testing.T, path string) (map[string]composeService, *yaml.Node) {
+	t.Helper()
+	content, err := os.ReadFile(path) //nolint:gosec // G304: one of the deployment files this file's constants name
 	require.NoError(t, err)
 	var document struct {
 		Services map[string]composeService `yaml:"services"`
@@ -206,9 +216,9 @@ var interpolation = regexp.MustCompile(`\$\{([A-Z][A-Z0-9_]*)(:-([^}]*))?`)
 
 // composeVariables reads every ${NAME...} in the values of compose.yaml (comments are not read)
 // with the defaults written for it.
-func composeVariables(t *testing.T) map[string][]string {
+func composeVariables(t *testing.T, path string) map[string][]string {
 	t.Helper()
-	_, tree := readCompose(t)
+	_, tree := readComposeFile(t, path)
 	variables := map[string][]string{}
 	var walk func(node *yaml.Node)
 	walk = func(node *yaml.Node) {
@@ -226,15 +236,15 @@ func composeVariables(t *testing.T) map[string][]string {
 		}
 	}
 	walk(tree)
-	require.NotEmpty(t, variables, "no variables read by %s", composeFile)
+	require.NotEmpty(t, variables, "no variables read by %s", path)
 	return variables
 }
 
 // exampleValues reads NAME=value lines of .env.example.
-func exampleValues(t *testing.T) map[string]string {
+func exampleValues(t *testing.T, path string) map[string]string {
 	t.Helper()
 	values := map[string]string{}
-	for _, line := range lines(t, environmentExample) {
+	for _, line := range lines(t, path) {
 		if name, value, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(line, "#") {
 			values[name] = value
 		}
@@ -292,34 +302,58 @@ func TestComposeRequiresExecution(t *testing.T) {
 // agentSource is the agent's settings' source (cmd/builder, loadAgentSettings).
 const agentSource = "../builder/agent.go"
 
-// The agent's service passes every setting of the agent and nothing else, each ${NAME:-default}
-// with the agent's own default: a value in .env reaches the agent (W8g).
+// The agent's service of both files passes every setting of the agent and nothing else, each
+// ${NAME:-default} with the agent's own default: a value in .env reaches the agent (W8g, B134).
 func TestComposePassesEveryAgentSettingWithItsDefault(t *testing.T) {
 	t.Parallel()
 	declared := declaredIn(t, []string{agentSource})
-	services, _ := readCompose(t)
-	environment := services["agent"].Environment
-	forwarded := slices.DeleteFunc(slices.Sorted(maps.Keys(environment)), func(name string) bool {
-		return slices.Contains(runtimeVariables, name)
-	})
-	require.Equal(t, slices.Sorted(maps.Keys(declared)), forwarded, "the agent's environment in compose.yaml: every setting, nothing else")
-	for name, value := range environment {
-		match := interpolation.FindStringSubmatch(value)
-		if match == nil || match[1] != name || match[2] == "" || match[0]+"}" != value {
-			continue // a value compose fixes or composes
+	for _, path := range []string{composeFile, agentComposeFile} {
+		services, _ := readComposeFile(t, path)
+		environment := services["agent"].Environment
+		forwarded := slices.DeleteFunc(slices.Sorted(maps.Keys(environment)), func(name string) bool {
+			return slices.Contains(runtimeVariables, name)
+		})
+		require.Equal(t, slices.Sorted(maps.Keys(declared)), forwarded, "the agent's environment in %s: every setting, nothing else", path)
+		for name, value := range environment {
+			match := interpolation.FindStringSubmatch(value)
+			if match == nil || match[1] != name || match[2] == "" || match[0]+"}" != value {
+				continue // a value compose fixes or composes
+			}
+			require.Equal(t, declared[name].defaultValue, match[3], "%s's default of the agent's %s", path, name)
 		}
-		require.Equal(t, declared[name].defaultValue, match[3], "compose.yaml's default of the agent's %s", name)
 	}
+}
+
+// compose.agent.yaml is compose.yaml's agent for another host (B134): it fetches from the server,
+// mounts nothing of the server's data, and requires the server's URL and its own key.
+func TestTheAgentOfAnotherHostReachesTheServerAlone(t *testing.T) {
+	t.Parallel()
+	local, _ := readCompose(t)
+	services, _ := readComposeFile(t, agentComposeFile)
+	require.Len(t, services, 1, "the agent only")
+	agent := services["agent"]
+	require.Equal(t, "directory", local["agent"].Environment["OBJECTS_FROM"])
+	require.Equal(t, "server", agent.Environment["OBJECTS_FROM"])
+	require.Regexp(t, `^\$\{BUILDER_URL:\?`, agent.Environment["BUILDER_URL"])
+	require.Regexp(t, `^\$\{BUILDER_AGENT_KEY:\?`, agent.Environment["BUILDER_AGENT_KEY"])
+	for _, node := range agent.Volumes {
+		var volume composeVolume
+		require.NoError(t, node.Decode(&volume))
+		require.NotContains(t, volume.Source, "/git", "no mount of the server's repositories")
+	}
+	require.Len(t, agent.Volumes, len(local["agent"].Volumes)-1, "compose.yaml's mounts but the repositories'")
 }
 
 func TestTheEnvironmentExampleHoldsWhatComposeReadsWithItsDefaults(t *testing.T) {
 	t.Parallel()
-	variables := composeVariables(t)
-	example := exampleValues(t)
-	require.Equal(t, slices.Sorted(maps.Keys(variables)), slices.Sorted(maps.Keys(example)), ".env.example: a line for every variable compose.yaml reads, nothing else")
-	for name, defaults := range variables {
-		for _, defaultValue := range defaults {
-			require.Equal(t, defaultValue, example[name], ".env.example's %s against compose.yaml's ${%s:-...}", name, name)
+	for path, examplePath := range map[string]string{composeFile: environmentExample, agentComposeFile: agentEnvironmentExample} {
+		variables := composeVariables(t, path)
+		example := exampleValues(t, examplePath)
+		require.Equal(t, slices.Sorted(maps.Keys(variables)), slices.Sorted(maps.Keys(example)), "%s: a line for every variable %s reads, nothing else", examplePath, path)
+		for name, defaults := range variables {
+			for _, defaultValue := range defaults {
+				require.Equal(t, defaultValue, example[name], "%s's %s against ${%s:-...} of %s", examplePath, name, name, path)
+			}
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testdatabase"
@@ -29,6 +31,10 @@ import (
 var postgres = testdatabase.NewServer()
 
 func TestMain(m *testing.M) {
+	// The test binary is also the fetch's supervisor of an agent's real store (B117 (6)).
+	if len(os.Args) > 2 && os.Args[1] == "agent" && os.Args[2] == hostshare.SupervisorCommand {
+		os.Exit(hostshare.Supervise(os.Args[3:], os.Stdin, os.Stderr))
+	}
 	gin.SetMode(gin.ReleaseMode)
 	goleak.VerifyTestMain(postgres.Main(m))
 }

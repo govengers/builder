@@ -125,6 +125,31 @@ func TestTheRunsObjectsAreFetchedFirst(t *testing.T) {
 	require.Contains(t, stages, "fetch")
 }
 
+// A server under maintenance or out of reach is tried again, as a commit not there yet is (B134);
+// when the time runs out first, the summary says which.
+func TestAFetchFromAServerOutOfReachIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	objects := &objectsFailing{failures: []error{hostshare.ErrUnavailable, hostshare.ErrHeld, hostshare.ErrNoRepository}}
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
+	running(t, executions.Background)
+	assign := protocol.Assign{Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}
+
+	execution := executions.Execute(t.Context(), assign, func(time.Time) {})
+
+	require.Len(t, objects.fetches, 3, "tried again after each passing failure, not after the final one")
+	require.Contains(t, execution.Outcome.Summary, "no repository")
+
+	unreachable := &objectsFailing{failures: []error{hostshare.ErrUnavailable, hostshare.ErrUnavailable, hostshare.ErrUnavailable}}
+	bounded, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	executions = agent.ExecutionsOf(agent.ExecutionsOptions{Objects: unreachable, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
+	running(t, executions.Background)
+
+	execution = executions.Execute(bounded, assign, func(time.Time) {})
+
+	require.Equal(t, "the run's objects could not be fetched: the server could not be reached", execution.Outcome.Summary)
+}
+
 // UnpinningCheckout unpins the run's objects once the checkout succeeded, and leaves them pinned for
 // the release when it failed (B92).
 func TestTheCheckoutUnpinsOnceItSucceeded(t *testing.T) {

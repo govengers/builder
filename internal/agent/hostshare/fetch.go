@@ -24,11 +24,12 @@ import (
 const waitDelay = 5 * time.Second
 
 // Fetch implements Objects (B80 (1), B92, B117 (6)): it creates the store once, owns it (takeStore),
-// takes the server's hold, and starts one `git fetch` at depth 1 of the commits from the server's repository by path,
-// writing refs/pins/<pin>/<commit> in the same process, under a timeout process of its own that
-// kills it after Options.Timeout. The lock's descriptor goes to that process group and the agent
-// closes its own right after the start, so the hold ends with the fetch. A canceled ctx kills the
-// group and waits for it.
+// opens the source, and starts one `git fetch` at depth 1 of the commits from it, writing
+// refs/pins/<pin>/<commit> in the same process, under a timeout process of its own that kills it
+// after Options.Timeout. The descriptors of the store's lock and of what the source holds go to
+// that process group and the agent closes its own right after the start, so a hold ends with the
+// fetch. A canceled ctx kills the group and waits for it. A failure the source names itself
+// (Remote.Close) is the fetch's, over git's words for it.
 func (s *Store) Fetch(ctx context.Context, project uuid.UUID, pin string, commits ...string) (string, error) {
 	if err := checkPin(pin, commits); err != nil {
 		return "", err
@@ -36,7 +37,7 @@ func (s *Store) Fetch(ctx context.Context, project uuid.UUID, pin string, commit
 	if len(commits) == 0 {
 		return "", errors.New("hostshare: a fetch needs a commit")
 	}
-	if err := s.ensureStore(ctx, project); err != nil {
+	if err := s.ensureStore(ctx, project, commits[0]); err != nil {
 		return "", err
 	}
 	release, err := s.admit(ctx, project)
@@ -44,34 +45,43 @@ func (s *Store) Fetch(ctx context.Context, project uuid.UUID, pin string, commit
 		return "", fmt.Errorf("hostshare: wait for another fetch of %s: %w", project, err)
 	}
 	defer release()
-	if err := s.requireServerRepository(project); err != nil {
-		return "", err
-	}
-	store := s.GitDirectory(project)
-	owned, err := takeStore(ctx, store)
-	if err != nil {
-		return "", err
-	}
-	if err := s.removeStaleLocks(project); err != nil {
-		_ = owned.Close()
-		return "", err
-	}
-	repository := s.serverRepository(project)
-	lock, err := takeHold(ctx, repository)
-	if err != nil {
-		_ = owned.Close()
-		return "", err
-	}
-	arguments := append(baseArguments(), "-c", "protocol.file.allow=always", "-c", "uploadpack.allowAnySHA1InWant=true",
-		"--git-dir="+store, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--no-auto-gc", "--depth=1", repository)
-	for _, commit := range commits {
-		arguments = append(arguments, "+"+commit+":refs/pins/"+pin+"/"+commit)
-	}
-	if err := s.runFetch(ctx, []*os.File{lock, owned}, arguments); err != nil {
+	if err := s.fetchInto(ctx, project, pin, commits); err != nil {
 		return "", fmt.Errorf("hostshare: fetch %d commits of %s for %s: %w", len(commits), project, pin, err)
 	}
 	s.measure(ctx, project)
-	return store, nil
+	return s.GitDirectory(project), nil
+}
+
+// fetchInto owns the store, opens the source and runs the fetch; the caller holds the store's turn.
+func (s *Store) fetchInto(ctx context.Context, project uuid.UUID, pin string, commits []string) error {
+	store := s.GitDirectory(project)
+	owned, err := takeStore(ctx, store)
+	if err != nil {
+		return err
+	}
+	if err := s.removeStaleLocks(project); err != nil {
+		_ = owned.Close()
+		return err
+	}
+	remote, err := s.source.Open(ctx, project)
+	if err != nil {
+		_ = owned.Close()
+		return err
+	}
+	arguments := baseArguments()
+	for _, entry := range remote.Configuration {
+		arguments = append(arguments, "-c", entry)
+	}
+	arguments = append(arguments, "--git-dir="+store, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--no-auto-gc", "--depth=1", remote.URL)
+	for _, commit := range commits {
+		arguments = append(arguments, "+"+commit+":refs/pins/"+pin+"/"+commit)
+	}
+	err = s.runFetch(ctx, append(remote.Held, owned), arguments)
+	failed := remote.Close()
+	if err != nil && failed != nil && ctx.Err() == nil && !errors.Is(err, ErrTimedOut) {
+		return fmt.Errorf("%w (git: %v)", failed, err) //nolint:errorlint // git's text must not classify what the source named
+	}
+	return err
 }
 
 // admit waits, until ctx ends, for the project's store to have no fetch running, and answers the
@@ -89,7 +99,7 @@ func (s *Store) admit(ctx context.Context, project uuid.UUID) (func(), error) {
 }
 
 // runFetch runs the fetch under its supervisor (Supervise, B117 (6)): a process of its own that
-// gets the held files (the server's lock and the store's, its descriptors 3 and 4) and the read
+// gets the held files (the source's and the store's lock, its descriptors 3 and up) and the read
 // end of a pipe as its standard input, starts git in a process group of its own with them and
 // kills that group at the deadline or when the agent goes. The agent closes its own copies right
 // after the start, so both are held exactly as long as the fetch's processes live; it ends a fetch
@@ -111,7 +121,7 @@ func (s *Store) runFetch(ctx context.Context, held []*os.File, arguments []strin
 		return err
 	}
 	seconds := strconv.Itoa(max(1, int(s.options.Timeout.Seconds())))
-	supervision := append(append(slices.Clone(s.options.Supervisor[1:]), "--deadline", seconds, "--", s.options.Git), arguments...)
+	supervision := append(append(slices.Clone(s.options.Supervisor[1:]), "--held", strconv.Itoa(len(held)), "--deadline", seconds, "--", s.options.Git), arguments...)
 	command := exec.CommandContext(ctx, s.options.Supervisor[0], supervision...) //nolint:gosec // G204: the agent's own executable and arguments
 	command.Env = s.environment()
 	command.Stdin = pipes.reader
