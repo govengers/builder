@@ -8,7 +8,7 @@
 
 # The UI: static files, so it builds once on the build platform for every image platform. It carries no version
 # stamp, so equal sources give an equal bundle. Bun's image is not in Amazon's mirror of the Docker library.
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS ui
+FROM --platform=$BUILDPLATFORM oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8 AS ui
 WORKDIR /src/ui
 COPY ui/package.json ui/bun.lock ./
 RUN bun install --frozen-lockfile
