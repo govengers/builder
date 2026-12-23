@@ -31,6 +31,22 @@ Every verb exits with one of these (design B63, B132):
 
 The verdict is read only from the server's end frame, never guessed from a closed connection.
 
+**A server that goes away while a run is followed** (`run` once the run exists, `log`, also of a
+part, and the reads `log --part` and `log --source` need first), as while it is replaced, is not the
+run's end: the CLI tries again after growing waits of at most about 5 seconds, longer if the server
+asks for it (`Retry-After` on the log stream), and resumes the log where it stopped. It says one
+line on standard error when the server gives no answer (no connection, a proxy's 502, 503 or 504,
+or an answer that stopped on its way) and one when it is back, also with `--json`. Ctrl-C works
+during a wait and a handshake. A refusal (401, 403, 404) ends at once, and so does a name that does
+not resolve or a certificate the CLI does not trust before the stream ever opened. The follow ends
+after 2 minutes without progress, whatever the server answered in them, and after 6 answered
+attempts without progress (the attempts without an answer are not counted). After a failure, a
+stream on which the server gives no sign of life is given up with those 2 minutes too. Progress is
+a byte of the log, its end, or a stream that stayed open for 5 seconds; one given up as silent
+counts only if the server was heard on it for longer than the 2 minutes. The CLI then exits 4 and
+prints the run's id with the command that follows it again; the run itself is not touched. Before
+the run exists, the request of a run is tried at most 6 times, as before.
+
 ## Configuration
 
 Each setting comes from the first of these that has it:
@@ -165,7 +181,8 @@ already taken the push, that cancels a run that is queued or running.
 Text output: progress lines and the summary go to standard error, the log to standard output, so
 `builder run check > log.txt` keeps the log alone. Among the progress lines, `following run <id>`
 says the log stream connected, and `following run <id> again from byte N (attempt K)` each resume
-after a dropped or silent connection.
+after a dropped or silent connection. After a server that was away, the two lines of "Exit codes"
+say it instead.
 
 A run an agent executed as one command also has its load (design B133), one line under the
 summary line: the CPU used, the share of the scheduler's periods in which the CPU limit throttled
@@ -322,7 +339,7 @@ an `event` or a field it does not know.
 | `pushed` | `run`, `ref`, `commit` (the commit pushed: the snapshot itself, or its tree on a base), `durationMs` | the snapshot reached the server |
 | `pushingRef` | `run`, `commit`, `summary` | the server does not have the commit of `--ref`; its tree is pushed to another run now |
 | `maintenance` | `until` (RFC 3339, UTC) | the server's object collection refused the push (design B117); the CLI pushes again at `until` |
-| `following` | `run`, `offset` (the log byte the stream reads from; a line begun before it may still come as a `log` event after it), `attempt` (the connection's number in this follow, from 1; a failed connection or a retried unavailable answer counts too, while a refused one ends the follow) | the log stream connected: once at the start, then at each resume after a dropped or silent connection |
+| `following` | `run`, `offset` (the log byte the stream reads from; a line begun before it may still come as a `log` event after it), `attempt` (the connection's number in this follow, from 1; a failed connection or a retried unavailable answer counts too, while a refused one ends the follow) | the log stream connected: once at the start, then at each resume after a dropped or silent connection, or once the server is back |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
 | `part` | `run` (the part's own run, which `builder log <run id>` follows), `parentRun`, `part`, `shardIndex` and `shardTotal` (null for a part of one shard without `targetSeconds`), `state`, `verdict` (as in `end`), `exitCode`, `timedOut`, `summary`, `commandMs` and `queueMs` (the command's time and the wait for a slot; null when the part did not get there), `agent` (the agent that ran it, or null), `replayed`, `sourceRun`, `stages` (as in `end`) | a split run ended: one per part, in declared order, before its `end` |
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `timedOut` (a `red` by the recipe's timeout, design B132), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none), `load` (the load on the command, design B133: {`cpuSeconds`, `cpuLimit`, `throttledPercent`, `cpuWaitSeconds`, `memoryWaitSeconds`, `ioWaitSeconds`, `memoryPeakBytes`, `memoryLimitBytes`, `neighbours`}, each null when unknown; `load` itself null when unknown) | the run ended |
@@ -445,7 +462,7 @@ uploaded.
 - Log: a WebSocket at `/api/v1/runs/{id}/log?offset=N` with the bearer key; binary frames are log
   bytes, a text frame `{"type":"end",...}` ends it. A close with code 1008 (an offset beyond the log, or a log housekeeping pruned, B75) is
   final: the CLI reports its reason and exits 4. A connection silent for 75 s (no data, no
-  ping) or dropped is resumed at the offset reached, up to six attempts in a row without progress.
+  ping) or dropped is resumed at the offset reached, within the bounds of "Exit codes".
 
 ## `builder api`: every route of the API
 

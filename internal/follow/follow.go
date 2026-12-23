@@ -1,7 +1,8 @@
 // Package follow reads the log of a run from the server's log stream (B72): the bytes from an
 // offset, then live, then the end frame with the verdict. A dropped or silent connection is
-// resumed at the offset reached; a verdict is only ever read from the end frame, never inferred
-// from a closed connection.
+// resumed at the offset reached, also across a server that gives no answer for a while, as while it
+// is replaced; a verdict is only ever read from the end frame, never inferred from a closed
+// connection.
 package follow
 
 import (
@@ -10,13 +11,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/govengers/builder/internal/netfail"
+	"github.com/govengers/builder/internal/patience"
 )
 
 // ErrRefused is a log stream the server refused: at the handshake (an unknown run, a wrong API
@@ -51,13 +55,9 @@ type Options struct {
 	// `<ServerURL>/api/v1/runs/{id}/log` over ws or wss.
 	ServerURL string
 	APIKey    string
-	// MaximumAttempts bounds the connections in a row that end without a byte of progress
-	// (default 6).
-	MaximumAttempts int
-	// InitialBackoff is the wait after the first failed connection (default 200 ms); it doubles
-	// up to MaximumBackoff (default 5 s).
-	InitialBackoff time.Duration
-	MaximumBackoff time.Duration
+	// Limits bound how long a follow goes on without progress: a byte of the log, the end frame,
+	// or a connection that held for MaximumBackoff.
+	patience.Limits
 	// IdleTimeout is how long a connection may stay silent, neither data nor ping, before it is
 	// given up and resumed (default 75 s: the server pings every 30 s, B72).
 	IdleTimeout      time.Duration
@@ -65,9 +65,6 @@ type Options struct {
 }
 
 const (
-	defaultMaximumAttempts  = 6
-	defaultInitialBackoff   = 200 * time.Millisecond
-	defaultMaximumBackoff   = 5 * time.Second
 	defaultIdleTimeout      = 75 * time.Second
 	defaultHandshakeTimeout = 10 * time.Second
 	pongTimeout             = 5 * time.Second
@@ -118,15 +115,7 @@ func streamBase(serverURL string) (*url.URL, error) {
 }
 
 func applyDefaults(options *Options) {
-	if options.MaximumAttempts <= 0 {
-		options.MaximumAttempts = defaultMaximumAttempts
-	}
-	if options.InitialBackoff <= 0 {
-		options.InitialBackoff = defaultInitialBackoff
-	}
-	if options.MaximumBackoff <= 0 {
-		options.MaximumBackoff = defaultMaximumBackoff
-	}
+	options.Limits = options.WithDefaults()
 	if options.IdleTimeout <= 0 {
 		options.IdleTimeout = defaultIdleTimeout
 	}
@@ -135,23 +124,31 @@ func applyDefaults(options *Options) {
 	}
 }
 
-// Connected hears of each connection to the log stream once its handshake succeeded: the offset
-// it reads from and its attempt, counting every connection tried for this Follow from 1.
-type Connected func(offset int64, attempt int)
+// Events hear of a follow's connections; each may be nil.
+type Events struct {
+	// Connected hears of each connection to the log stream once its handshake succeeded: the offset
+	// it reads from and its attempt, counting every connection tried for this Follow from 1.
+	Connected func(offset int64, attempt int)
+	// Lost hears once that the server gives no answer, why, and for how long it is tried again.
+	Lost func(cause error, patience time.Duration)
+	// Back, when set, hears instead of Connected of the connection that opened after a Lost.
+	Back func(offset int64, attempt int)
+}
 
 // Follow writes the log of the run to output, starting at offset, until the end frame, and
-// answers it. A connection that drops or stays silent is resumed at the offset reached, after a
-// backoff; MaximumAttempts connections in a row without progress give up with the last error.
-// A refused handshake answers ErrRefused at once, a cancelled ctx its error. connected, when not
-// nil, hears of every connection that opened.
-func (f *Follower) Follow(ctx context.Context, runID string, offset int64, output io.Writer, connected Connected) (End, error) {
-	failures := 0
+// answers it. A connection that drops or stays silent is resumed at the offset reached, as long
+// as the Limits allow (see patience.Budget). A refused handshake answers ErrRefused at once, so
+// does a name or certificate that fails before any connection opened, a cancelled ctx its error.
+func (f *Follower) Follow(ctx context.Context, runID string, offset int64, output io.Writer, events Events) (End, error) {
+	session := session{budget: patience.New(f.options.Limits), patience: f.options.Patience, events: events}
 	for attempt := 1; ; attempt++ {
-		reached, end, err := f.stream(ctx, runID, offset, output, func() {
-			if connected != nil {
-				connected(offset, attempt)
-			}
-		})
+		life := life{silentUntil: session.budget.Deadline()}
+		started := time.Now()
+		bounded, stop := session.budget.Bound(ctx)
+		connect := f.connect(bounded, runID, offset, func() { session.opened(offset, attempt) })
+		reached, end, err := f.stream(ctx, connect, offset, output, &life)
+		cut := life.heard.IsZero() && session.budget.Over()
+		stop()
 		if err == nil && end.Offset == reached {
 			return end, nil
 		}
@@ -161,21 +158,136 @@ func (f *Follower) Follow(ctx context.Context, runID string, offset int64, outpu
 		if ctx.Err() != nil {
 			return End{}, ctx.Err()
 		}
-		if !resumable(err) {
+		// a name or certificate that never worked is a wrong setting, not a server that is away
+		if !resumable(err) || (!session.everOpened && netfail.Unhealable(err)) {
 			return End{}, err
 		}
-		if reached > offset {
-			failures = 0
-		}
+		progressed := reached > offset || life.held(f.options.MaximumBackoff, f.options.Patience, err)
 		offset = reached
-		failures++
-		if failures >= f.options.MaximumAttempts {
-			return End{}, fmt.Errorf("follow run %s: gave up after %d attempts at offset %d: %w", runID, failures, offset, err)
-		}
-		if err := f.wait(ctx, failures); err != nil {
-			return End{}, err
+		failure := life.failure(started, progressed, err)
+		failure.Cut = cut
+		if err := session.retry(ctx, failure); err != nil {
+			return End{}, givenUp(runID, offset, err)
 		}
 	}
+}
+
+// givenUp names the run and the offset in the error of a follow that has no further attempt;
+// a ctx that ended stays as it is.
+func givenUp(runID string, offset int64, err error) error {
+	var spent *patience.SpentError
+	if !errors.As(err, &spent) {
+		return err
+	}
+	return fmt.Errorf("follow run %s: %w at offset %d: %w", runID, spent, offset, spent.Cause)
+}
+
+// session is what a follow knows across its connections.
+type session struct {
+	budget     *patience.Budget
+	patience   time.Duration
+	events     Events
+	everOpened bool // a connection of this follow has opened
+	lost       bool // the server gave no answer, and no connection opened since
+}
+
+func (s *session) opened(offset int64, attempt int) {
+	s.events.opened(offset, attempt, s.lost)
+	s.everOpened, s.lost = true, false
+}
+
+// retry waits for the connection after failure, or answers why there is none; it says once that
+// the server is lost.
+func (s *session) retry(ctx context.Context, failure patience.Failure) error {
+	if failure.Unanswered && !s.lost {
+		s.lost = true
+		if s.events.Lost != nil {
+			s.events.Lost(failure.Cause, s.patience)
+		}
+	}
+	wait, err := s.budget.Next(failure)
+	if err != nil {
+		return err
+	}
+	return s.budget.Await(ctx, wait)
+}
+
+// life is what a connection heard from the server.
+type life struct {
+	// silentUntil is how long the connection may stay without any sign of life; zero: only the
+	// idle deadline bounds it.
+	silentUntil time.Time
+	opened      time.Time // zero: the connection never opened
+	heard       time.Time // the last frame, ping or pong; zero: none
+}
+
+// failure is the failed connection, tried at started, as the budget takes it.
+func (l life) failure(started time.Time, progressed bool, err error) patience.Failure {
+	since := started
+	switch {
+	case l.opened.IsZero():
+	case !silent(err):
+		since = time.Now() // the connection lived until now
+	case !l.heard.IsZero():
+		since = l.heard // given up as silent: nothing was heard since
+	default:
+		since = l.opened
+	}
+	return patience.Failure{Since: since, Unanswered: noAnswer(err), Progressed: progressed, RetryAfter: retryAfter(err), Cause: err}
+}
+
+// held says whether the connection lasted long enough to count as progress, so that a quiet
+// run's connections do not add up: it stayed open for atLeast. One given up as silent did not
+// hold, unless the server was heard on it for longer than the whole patience: what came before
+// such a connection is long over.
+func (l life) held(atLeast, patience time.Duration, err error) bool {
+	switch {
+	case l.opened.IsZero():
+		return false
+	case silent(err):
+		return l.heard.Sub(l.opened) >= patience
+	default:
+		return time.Since(l.opened) >= atLeast
+	}
+}
+
+// silent says whether a connection ended at a read deadline.
+func silent(err error) bool {
+	var timeout net.Error
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
+// connect dials the run's log stream at offset, within ctx; opened runs once the handshake
+// succeeded.
+func (f *Follower) connect(ctx context.Context, runID string, offset int64, opened func()) func() (*websocket.Conn, error) {
+	return func() (*websocket.Conn, error) {
+		connection, err := f.dial(ctx, runID, offset)
+		if err == nil {
+			opened()
+		}
+		return connection, err
+	}
+}
+
+func (e Events) opened(offset int64, attempt int, afterLoss bool) {
+	switch {
+	case afterLoss && e.Back != nil:
+		e.Back(offset, attempt)
+	case e.Connected != nil:
+		e.Connected(offset, attempt)
+	}
+}
+
+// unansweredError is a connection the server did not answer: none was made, or a proxy answered
+// that no server is there.
+type unansweredError struct{ cause error }
+
+func (e *unansweredError) Error() string { return e.cause.Error() }
+func (e *unansweredError) Unwrap() error { return e.cause }
+
+func noAnswer(err error) bool {
+	var unanswered *unansweredError
+	return errors.As(err, &unanswered)
 }
 
 // resumableError is a connection that failed in a way a new connection may not.
@@ -189,20 +301,22 @@ func resumable(err error) bool {
 	return errors.As(err, &resumableFailure)
 }
 
-// stream reads one connection: the bytes from offset until the end frame or a failure; opened
-// runs once the handshake succeeded. It answers the offset reached either way.
-func (f *Follower) stream(ctx context.Context, runID string, offset int64, output io.Writer, opened func()) (int64, End, error) {
-	connection, err := f.dial(ctx, runID, offset)
+// stream reads one connection, which connect dials: the bytes from offset until the end frame
+// or a failure; life records when it opened and what was heard. It answers the offset reached
+// either way.
+func (f *Follower) stream(ctx context.Context, connect func() (*websocket.Conn, error), offset int64, output io.Writer, life *life) (int64, End, error) {
+	connection, err := connect()
 	if err != nil {
 		return offset, End{}, err
 	}
-	opened()
+	life.opened = time.Now()
 	defer func() { _ = connection.Close() }() // the stream is read-only; a close error says nothing
 	stopClosing := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stopClosing()
 
-	reader := &frameReader{connection: connection, idleTimeout: f.options.IdleTimeout}
+	reader := &frameReader{connection: connection, idleTimeout: f.options.IdleTimeout, life: life}
 	reader.prepare()
+	defer reader.askForLife()()
 	for {
 		end, written, err := reader.next(output)
 		offset += written
@@ -223,7 +337,7 @@ func (f *Follower) dial(ctx context.Context, runID string, offset int64) (*webso
 	address := f.base.JoinPath("api", "v1", "runs", runID, "log")
 	address.RawQuery = url.Values{"offset": {strconv.FormatInt(offset, 10)}}.Encode()
 	header := http.Header{"Authorization": {"Bearer " + f.options.APIKey}}
-	connection, response, err := f.dialer.DialContext(ctx, address.String(), header)
+	connection, response, err := f.dialAbortable(ctx, address.String(), header)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close() // the handshake's body is not read
 	}
@@ -233,7 +347,55 @@ func (f *Follower) dial(ctx context.Context, runID string, offset int64) (*webso
 	if response != nil && refusedStatus(response.StatusCode) {
 		return nil, fmt.Errorf("log stream of run %s: HTTP %d: %w", runID, response.StatusCode, ErrRefused)
 	}
-	return nil, &resumableError{cause: fmt.Errorf("connect to the log stream of run %s: %w", runID, err)}
+	failure := fmt.Errorf("connect to the log stream of run %s: %w", runID, err)
+	if response == nil {
+		return nil, &resumableError{cause: &unansweredError{cause: failure}}
+	}
+	if noServerStatus(response.StatusCode) {
+		failure = &unansweredError{cause: failure}
+	}
+	if seconds, err := strconv.Atoi(response.Header.Get("Retry-After")); err == nil && seconds > 0 {
+		failure = &retryAfterError{cause: failure, after: time.Duration(seconds) * time.Second}
+	}
+	return nil, &resumableError{cause: failure}
+}
+
+// dialAbortable is the dialer's DialContext with a handshake that ends with ctx: the dialer
+// itself only takes ctx's deadline, a cancellation would wait for the handshake's timeout.
+func (f *Follower) dialAbortable(ctx context.Context, address string, header http.Header) (*websocket.Conn, *http.Response, error) {
+	dialer := *f.dialer
+	stop := func() bool { return false }
+	dialer.NetDialContext = func(dialContext context.Context, network, host string) (net.Conn, error) {
+		connection, err := (&net.Dialer{}).DialContext(dialContext, network, host)
+		if err == nil {
+			stop = context.AfterFunc(ctx, func() { _ = connection.Close() })
+		}
+		return connection, err
+	}
+	defer func() { stop() }()
+	return dialer.DialContext(ctx, address, header)
+}
+
+// retryAfterError is an answer that asks for a wait before the next attempt (RES-003).
+type retryAfterError struct {
+	cause error
+	after time.Duration
+}
+
+func (e *retryAfterError) Error() string { return e.cause.Error() }
+func (e *retryAfterError) Unwrap() error { return e.cause }
+
+func retryAfter(err error) time.Duration {
+	var asked *retryAfterError
+	if errors.As(err, &asked) {
+		return asked.after
+	}
+	return 0
+}
+
+// noServerStatus is a proxy's answer for a server that is not there.
+func noServerStatus(status int) bool {
+	return status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
 }
 
 // refusedStatus is a handshake answer that a retry would get again (RES-002).
@@ -241,30 +403,24 @@ func refusedStatus(status int) bool {
 	return status >= 400 && status < 500 && status != http.StatusTooManyRequests
 }
 
-func (f *Follower) wait(ctx context.Context, failures int) error {
-	backoff := min(f.options.InitialBackoff<<(failures-1), f.options.MaximumBackoff)
-	backoff += rand.N(backoff/5 + 1) //nolint:gosec // G404: jitter needs no cryptographic randomness
-	timer := time.NewTimer(backoff)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 // frameReader reads the frames of one connection. Every frame and every ping pushes the read
 // deadline out by the idle timeout: a deadline, not a poll (B1).
 type frameReader struct {
 	connection  *websocket.Conn
 	idleTimeout time.Duration
+	life        *life
+	asking      *time.Timer // the ping still to be sent; nil: none
 }
 
+// prepare sets the first read deadline and takes pongs as signs of life.
 func (r *frameReader) prepare() {
 	r.extendDeadline()
+	r.connection.SetPongHandler(func(string) error {
+		r.hear()
+		return nil
+	})
 	r.connection.SetPingHandler(func(data string) error {
-		r.extendDeadline()
+		r.hear()
 		err := r.connection.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(pongTimeout))
 		if errors.Is(err, websocket.ErrCloseSent) {
 			return nil
@@ -274,7 +430,35 @@ func (r *frameReader) prepare() {
 }
 
 func (r *frameReader) extendDeadline() {
-	_ = r.connection.SetReadDeadline(time.Now().Add(r.idleTimeout)) // fails only on a closed connection, which the next read reports
+	deadline := time.Now().Add(r.idleTimeout)
+	if r.life.heard.IsZero() && !r.life.silentUntil.IsZero() && r.life.silentUntil.Before(deadline) {
+		deadline = r.life.silentUntil
+	}
+	_ = r.connection.SetReadDeadline(deadline) // fails only on a closed connection, which the next read reports
+}
+
+// askForLife pings the server if a connection bounded by the patience has not been heard from
+// halfway through what is left: the server's own pings come every 30 s only, which may be too
+// late. A healthy server answers at once; one that sends anything first is not asked, so that no
+// ping of ours is in the way when it closes. The returned function stops the schedule.
+func (r *frameReader) askForLife() (stop func()) {
+	if r.life.silentUntil.IsZero() {
+		return func() {}
+	}
+	ask := time.AfterFunc(time.Until(r.life.silentUntil)/2, func() {
+		_ = r.connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(pongTimeout)) // a failed write shows in the next read
+	})
+	r.asking = ask
+	return func() { ask.Stop() }
+}
+
+// hear takes a sign of life of the server.
+func (r *frameReader) hear() {
+	r.life.heard = time.Now()
+	if r.asking != nil {
+		r.asking.Stop()
+	}
+	r.extendDeadline()
 }
 
 // next copies the next binary frame to output as it arrives, however large (a replay of the
@@ -292,7 +476,7 @@ func (r *frameReader) next(output io.Writer) (*End, int64, error) {
 		if err != nil {
 			return nil, 0, &resumableError{cause: fmt.Errorf("read the log stream: %w", err)}
 		}
-		r.extendDeadline()
+		r.hear()
 		switch messageType {
 		case websocket.BinaryMessage:
 			written, err := r.copyFrame(output, message)
@@ -312,7 +496,7 @@ func (r *frameReader) copyFrame(output io.Writer, message io.Reader) (int64, err
 	for {
 		read, readError := message.Read(buffer)
 		if read > 0 {
-			r.extendDeadline()
+			r.hear()
 			if _, err := output.Write(buffer[:read]); err != nil {
 				return written, fmt.Errorf("write the log: %w", err)
 			}

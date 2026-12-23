@@ -21,6 +21,7 @@ import (
 
 	"github.com/govengers/builder/internal/cli"
 	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/internal/push"
 	"github.com/govengers/builder/internal/snapshot"
 )
@@ -55,8 +56,52 @@ func TestRunFollowsAPushWhoseAnswerTheServerDropped(t *testing.T) {
 	require.False(t, server.cancelled.Load(), "the run is not cancelled")
 }
 
-func runAgainst(t *testing.T, server *wireServer) (cli.ExitCode, string, string) {
+// A server replaced while the CLI follows a run is said once when it is lost and once when it is
+// back, and the verdict is the run's (B72).
+func TestRunOutlivesAServerThatIsSwapped(t *testing.T) {
+	server := newWireServer(t)
+	server.swap = 20
+
+	exit, stdout, stderr := runAgainst(t, server)
+
+	require.Equal(t, cli.ExitRed, exit, stderr)
+	require.Equal(t, "the recipe ran\nand failed\n", stdout)
+	require.Equal(t, 1, strings.Count(stderr, "lost the server while following run "+runID), stderr)
+	require.Equal(t, 1, strings.Count(stderr, "the server is back; following run "+runID+" again from byte 15"), stderr)
+	require.NotContains(t, stderr, "(attempt", "no line per attempt")
+}
+
+func TestRunGivesUpAServerThatNeverComesBack(t *testing.T) {
+	server := newWireServer(t)
+	server.swap, server.patience = -1, 100*time.Millisecond
+
+	exit, _, stderr := runAgainst(t, server)
+
+	require.Equal(t, cli.ExitFailure, exit, stderr)
+	require.Contains(t, stderr, "no progress from the server for 100ms")
+	require.Contains(t, stderr, "follow it again with: builder log "+runID)
+}
+
+func TestLogGivesUpAServerThatNeverComesBack(t *testing.T) {
+	server := newWireServer(t)
+	exit, _, stderr := runAgainst(t, server) // the run that is followed again has to exist
+	require.Equal(t, cli.ExitRed, exit, stderr)
+	server.swap, server.patience = -1, 100*time.Millisecond
+	server.streamed.Store(0)
+
+	exit, _, stderr = runAgainst(t, server, "log", runID)
+
+	require.Equal(t, cli.ExitFailure, exit, stderr)
+	require.Contains(t, stderr, "no progress from the server for 100ms")
+	require.Contains(t, stderr, "follow it again with: builder log "+runID)
+}
+
+// runAgainst runs the CLI against server with arguments, by default `run check`.
+func runAgainst(t *testing.T, server *wireServer, arguments ...string) (cli.ExitCode, string, string) {
 	t.Helper()
+	if len(arguments) == 0 {
+		arguments = []string{"run", "check"}
+	}
 	repository := t.TempDir()
 	commitInRepository(t, repository)
 	writeFile(t, filepath.Join(repository, "uncommitted.txt"), "in the snapshot\n")
@@ -74,7 +119,9 @@ func runAgainst(t *testing.T, server *wireServer) (cli.ExitCode, string, string)
 			return cli.NewAPIClient(&cli.APIClientOptions{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
 		},
 		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
-			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
+			return follow.New(&follow.Options{
+				ServerURL: connection.ServerURL, APIKey: connection.APIKey, Limits: patience.Limits{Patience: server.patience, InitialBackoff: time.Millisecond, MaximumBackoff: 10 * time.Millisecond},
+			})
 		},
 		TakeSnapshot:   snapshot.Take,
 		Line:           snapshot.Line,
@@ -82,7 +129,7 @@ func runAgainst(t *testing.T, server *wireServer) (cli.ExitCode, string, string)
 		PushSnapshot:   pusher.Push,
 	})
 	require.NoError(t, err)
-	exit := application.Run(t.Context(), []string{"builder", "run", "check"})
+	exit := application.Run(t.Context(), append([]string{"builder"}, arguments...))
 	return exit, stdout.String(), stderr.String()
 }
 
@@ -96,6 +143,12 @@ type wireServer struct {
 	received       atomic.Bool
 	refusedRetries atomic.Int32
 	cancelled      atomic.Bool
+	// swap drops the first log stream after its first chunk and gives no answer to this many
+	// requests of it after that, or, below zero, to every one.
+	swap     int32
+	streamed atomic.Int32
+	// patience is the follower's, its default when zero.
+	patience time.Duration
 }
 
 func newWireServer(t *testing.T) *wireServer {
@@ -189,13 +242,25 @@ func (w *wireServer) getRun(writer http.ResponseWriter, _ *http.Request) {
 }
 
 func (w *wireServer) streamLog(writer http.ResponseWriter, request *http.Request) {
-	require.Equal(w.t, "0", request.URL.Query().Get("offset"))
 	require.NotEmpty(w.t, w.git("rev-parse", "refs/runs/"+runID), "the log is followed after the push")
+	number := w.streamed.Add(1)
+	if number > 1 && (w.swap < 0 || number <= 1+w.swap) {
+		writer.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
 	upgrader := websocket.Upgrader{}
 	connection, err := upgrader.Upgrade(writer, request, nil)
 	require.NoError(w.t, err)
 	defer func() { _ = connection.Close() }()
-	for _, chunk := range []string{"the recipe ran\n", "and failed\n"} {
+	if number == 1 && w.swap != 0 {
+		require.NoError(w.t, connection.WriteMessage(websocket.BinaryMessage, []byte("the recipe ran\n")))
+		return
+	}
+	chunks := []string{"the recipe ran\n", "and failed\n"}
+	if request.URL.Query().Get("offset") != "0" {
+		chunks = chunks[1:]
+	}
+	for _, chunk := range chunks {
 		require.NoError(w.t, connection.WriteMessage(websocket.BinaryMessage, []byte(chunk)))
 	}
 	end := `{"type":"end","state":"finished","verdict":"red","exitCode":1,"offset":26}`

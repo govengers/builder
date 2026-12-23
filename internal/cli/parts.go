@@ -47,9 +47,13 @@ func (l logVerb) part(ctx context.Context, runID, name string) (string, error) {
 	if name == "" {
 		return "", fmt.Errorf("--%s needs a part: <name> or <name>/<shard>", flagPart)
 	}
-	parts, err := l.api.RunParts(ctx, runID)
+	var parts []Run
+	err := l.lookUp(ctx, runID, func(ctx context.Context) (err error) {
+		parts, err = l.api.RunParts(ctx, runID)
+		return err
+	})
 	if err != nil {
-		return "", fmt.Errorf("read the parts of run %s: %w", runID, err)
+		return "", fmt.Errorf("read the parts of run %s: %w%s", runID, err, l.followAgain(err))
 	}
 	return findPart(runID, parts, name)
 }
