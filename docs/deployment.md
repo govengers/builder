@@ -506,6 +506,20 @@ Draining a node: `kubectl drain <node> --ignore-daemonsets --delete-emptydir-dat
 its sandboxes; their runs end as at an agent's restart. The claim stays bound to its node, so the agent is
 pending until `kubectl uncordon <node>`.
 
+To change an agent in a cluster without losing a run, drain it (design B153), wait until it says it is drained,
+and then change it:
+
+```
+kubectl exec builder-agent-<node>-0 -c agent -- kill -USR1 1
+kubectl wait --for=jsonpath='{.metadata.annotations.builder\.drained}'=true pod/builder-agent-<node>-0 --timeout=1h
+kubectl apply -k <overlay>
+```
+
+A drained agent does not end, since its StatefulSet would start it again: it stays connected without a slot and
+ready, with the annotation `builder.drained` on its pod, until its pod goes. The change may be the upgrade above,
+`kubectl delete -k <overlay>`, a node's drain, or, to take runs again with nothing changed,
+`kubectl delete pod builder-agent-<node>-0`. Queued runs wait meanwhile.
+
 Upgrade: set the server's release in the overlay (`images`) and apply it, with the server's own upgrade
 (below). The pod is replaced; its runs end as at an agent's restart, and the new pod removes the sandboxes
 left before it takes a run. Removal: `kubectl delete -k <overlay>`, then delete the agent's claim

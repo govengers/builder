@@ -246,7 +246,8 @@ const (
 const mebibyte = 1 << 20
 
 // serveAgent wires the agent and runs it until SIGTERM or an interrupt, or until it is drained
-// (SIGUSR1); drained says that a drain was completed, not cut short.
+// (SIGUSR1); drained says that a drain was completed, not cut short. With RUNTIME=kubernetes a
+// drained agent stays until SIGTERM (B153).
 func serveAgent() (drained bool, err error) {
 	signalled, release := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer release()
