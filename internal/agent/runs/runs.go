@@ -8,6 +8,8 @@
 package runs
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -44,7 +46,7 @@ const (
 	Reported State = "reported"
 	Settled  State = "settled"
 	Stopping State = "stopping"
-	// Abandoned is a pair the self-fence stopped (B85), listed until a leader took the list.
+	// Abandoned is a pair the self-fence stopped (B85), listed until the leader settles it.
 	Abandoned State = "abandoned"
 	// Rejected is a pair whose image moved (B83): it ran nothing, and its `stale` goes out until
 	// the leader's next fence or settled takes it.
@@ -169,9 +171,11 @@ type Machine struct {
 	newest map[uuid.UUID]int64
 	// seenSeq is the highest assign sequence of the current generation processed (B84).
 	seenSeq int64
-	// abandoned are the pairs the self-fence stopped, listed in hellos until a welcome of a hello
-	// that listed them; hello is the list the last hello carried (B85).
-	abandoned map[Pair]bool
+	// abandoned are the pairs the self-fence stopped, listed in every hello until a settled names
+	// them or a higher fence replaces them (B85); fences counts the self-fences, which orders them.
+	// hello is the list the last hello carried.
+	abandoned map[Pair]abandonment
+	fences    int
 	hello     []Pair
 	// fenced holds every start until a welcome restores the leader's authority (B85).
 	fenced bool
@@ -255,7 +259,7 @@ func New(options Options) (*Machine, error) {
 		options.Backoff = backoffFirst
 	}
 	machine := &Machine{
-		options: options, pairs: map[Pair]*pair{}, newest: map[uuid.UUID]int64{}, abandoned: map[Pair]bool{}, cleaning: options.Cleaning,
+		options: options, pairs: map[Pair]*pair{}, newest: map[uuid.UUID]int64{}, abandoned: map[Pair]abandonment{}, cleaning: options.Cleaning,
 		releases: map[Pair]protocol.Released{}, outboxWake: make(chan struct{}, 1), removalsWake: make(chan struct{}, 1), hooksWake: make(chan struct{}, 1), changed: make(chan struct{}), closing: make(chan struct{}),
 	}
 	closed, endClose := context.WithCancel(context.Background())
@@ -327,7 +331,7 @@ func (m *Machine) keptResults(held protocol.Held) (*protocol.UnitResults, bool) 
 
 // Hello is the agent's hello as its state stands (B82, B86): its slots with none free, the runs
 // whose slots it occupies, the runs it holds an outcome or an execution of (with the log it has),
-// the runs it abandoned. The welcome of this hello takes its abandoned list.
+// the runs it abandoned. The welcome of this hello ends their logs.
 func (m *Machine) Hello(session uuid.UUID, version string, limits protocol.Limits) protocol.Hello {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
@@ -367,8 +371,9 @@ func encode(held protocol.Held) json.RawMessage {
 }
 
 // Welcomed takes a new generation's welcome (B82, B83, B85): its sequences start again, what an
-// older connection queued goes, the leader took the abandonments the hello listed (later ones go
-// in the next hello), its authority is back, and each delivered assignment is taken as an assign.
+// older connection queued goes, the leader wants no more of the logs of the abandonments the hello
+// listed (they stay listed: a welcome does not say that their end is written, B85), its authority
+// is back, and each delivered assignment is taken as an assign.
 // Nothing is sent before the connection delivers (Deliver).
 func (m *Machine) Welcomed(welcome protocol.Welcome) {
 	m.mutex.Lock()
@@ -376,17 +381,59 @@ func (m *Machine) Welcomed(welcome protocol.Welcome) {
 	m.outbox = nil
 	m.seenSeq = 0
 	for _, key := range m.hello {
-		delete(m.abandoned, key)
+		listed, found := m.abandoned[key]
+		if !found {
+			continue // a settled took it meanwhile
+		}
+		listed.welcomed = true
+		m.abandoned[key] = listed
 		if kept, found := m.pairs[key]; found {
 			m.tellSettled(key, kept, EndAbandoned)
 		}
 	}
 	m.hello = nil
+	m.boundAbandoned()
 	m.fenced = false
 	m.mutex.Unlock()
 	for _, assign := range welcome.Assignments {
 		m.assign(assign, false)
 	}
+}
+
+// abandonment is a pair's place in the list: the self-fence that gave it up, and whether a welcome
+// has taken a hello that listed it, which alone lets the bound drop it.
+type abandonment struct {
+	fence    int
+	welcomed bool
+}
+
+// maximumTaken bounds the abandoned pairs that a welcome has taken and that stay listed: each
+// costs the leader one read inside the welcome.
+const maximumTaken = 64
+
+// boundAbandoned drops the oldest of those beyond the bound, never one that no welcome has seen.
+// The pairs of one self-fence are as old as their assignments, whose ids are UUIDv7. The lock is
+// held.
+func (m *Machine) boundAbandoned() {
+	var taken []Pair
+	for key, listed := range m.abandoned {
+		if listed.welcomed {
+			taken = append(taken, key)
+		}
+	}
+	if len(taken) <= maximumTaken {
+		return
+	}
+	slices.SortFunc(taken, func(left, right Pair) int {
+		return cmp.Or(cmp.Compare(m.abandoned[left].fence, m.abandoned[right].fence), bytes.Compare(left.Assignment[:], right.Assignment[:]))
+	})
+	dropped := taken[:len(taken)-maximumTaken]
+	for _, key := range dropped {
+		delete(m.abandoned, key)
+	}
+	we := wideevent.Begin(m.options.Emitter, "runs.abandoned_dropped")
+	we.Int("runs.dropped", len(dropped)).Bool("degraded", true).Success()
+	we.Emit()
 }
 
 // Deliver queues, on a connection that just began to deliver, what the leader must hear again
@@ -481,6 +528,7 @@ func (m *Machine) assign(assign protocol.Assign, report bool) {
 // its slot; one that executes stops; a decided one's outcome goes, never reported again. Every
 // one that occupies its slot keeps it until its release. The lock is held.
 func (m *Machine) retire(key Pair, kept *pair) {
+	delete(m.abandoned, key) // a higher fence: the leader ended this one first
 	m.tellSettled(key, kept, EndRetired)
 	switch kept.state {
 	case Received:
@@ -506,6 +554,9 @@ func (m *Machine) retire(key Pair, kept *pair) {
 func (m *Machine) settle(settled protocol.Settled) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+	maps.DeleteFunc(m.abandoned, func(key Pair, _ abandonment) bool {
+		return key.Assignment == settled.Assignment && (settled.Fence == 0 || key.Fence == settled.Fence)
+	})
 	for key, kept := range m.pairs {
 		if key.Assignment != settled.Assignment || (settled.Fence != 0 && key.Fence != settled.Fence) {
 			continue
@@ -868,16 +919,17 @@ func (m *Machine) Fence() {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	m.fenced = true
+	m.fences++
 	m.drainedBy = 0 // another leader is asked again
 	for key, kept := range m.pairs {
 		switch {
 		case kept.state == Received:
 			kept.state, kept.occupies = Abandoned, false
-			m.abandoned[key] = true
+			m.abandoned[key] = abandonment{fence: m.fences}
 		case kept.state.executes():
 			kept.state = Abandoned
 			kept.stop()
-			m.abandoned[key] = true
+			m.abandoned[key] = abandonment{fence: m.fences}
 		}
 	}
 	m.signalChanged() // a waiting pair ran nothing: a drain waits for it no longer

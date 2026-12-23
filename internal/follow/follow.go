@@ -160,7 +160,8 @@ func New(options *Options) (*Follower, error) {
 func streamBase(serverURL string) (*url.URL, error) {
 	base, err := url.Parse(serverURL)
 	if err != nil {
-		return nil, fmt.Errorf("follow: server URL %q: %w", serverURL, err)
+		// neither the URL nor the parser's error, which repeats it: it may carry a secret
+		return nil, errors.New("follow: the server URL does not parse")
 	}
 	switch base.Scheme {
 	case "http":
@@ -168,7 +169,7 @@ func streamBase(serverURL string) (*url.URL, error) {
 	case "https":
 		base.Scheme = "wss"
 	default:
-		return nil, fmt.Errorf("follow: server URL %q is not http or https", serverURL)
+		return nil, errors.New("follow: the server URL is not http or https")
 	}
 	return base, nil
 }

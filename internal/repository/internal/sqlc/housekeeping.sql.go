@@ -287,3 +287,13 @@ func (q *Queries) SetLocalLockTimeout(ctx context.Context, timeout string) error
 	_, err := q.db.Exec(ctx, setLocalLockTimeout, timeout)
 	return err
 }
+
+const setLocalStatementTimeout = `-- name: SetLocalStatementTimeout :exec
+SELECT set_config('statement_timeout', $1::text, true)
+`
+
+// Bounds each statement of the rest of the transaction.
+func (q *Queries) SetLocalStatementTimeout(ctx context.Context, timeout string) error {
+	_, err := q.db.Exec(ctx, setLocalStatementTimeout, timeout)
+	return err
+}

@@ -153,6 +153,15 @@ const (
 	HousekeepingDailyPassKey = "housekeeping.pass.daily"
 )
 
+// BlobTotalKind drops ended unit runs' binaries and keeps the files between agents under their
+// total between the passes (B144): every BlobTotalInterval, on the housekeeping queue; a failed
+// one is left to the next.
+var BlobTotalKind = jobs.NewKind[struct{}]("housekeeping.blob_total", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 1})
+
+// BlobTotalInterval is how often the files' total is kept: the agents write some gigabytes an
+// hour, so the total is passed by little.
+const BlobTotalInterval = 10 * time.Minute
+
 // CacheBoundKind bounds every project's image caches between the passes (B70): every
 // CacheBoundInterval, on the housekeeping queue; a failed one is left to the next.
 var CacheBoundKind = jobs.NewKind[struct{}]("housekeeping.cache_bound", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 1})

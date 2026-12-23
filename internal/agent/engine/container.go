@@ -44,6 +44,9 @@ var sandboxCalls = []string{
 // to delete (B86, B90).
 const removeTimeout = 2 * time.Minute
 
+// startTimeout bounds a container's start: a loaded daemon has taken 30 s for one (B90).
+const startTimeout = time.Minute
+
 // imageID is the form of an image's id as Digest answers it (B74).
 var imageID = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
@@ -148,12 +151,22 @@ func (e *Engine) create(ctx context.Context, spec containers.ContainerSpec, opti
 	return id, err
 }
 
-// StartContainer starts a container.
+// StartContainer starts a container, within startTimeout. The daemon goes on with a start whose
+// caller gave up, so a start that ran into that bound, but not one ctx ended, is judged by the
+// container's state: one that runs is started. It is never started a second time.
 func (e *Engine) StartContainer(ctx context.Context, id string) error {
-	return e.call(ctx, callContainerStart, callTimeout, func(calling context.Context) error {
+	err := e.call(ctx, callContainerStart, e.startTimeout, func(calling context.Context) error {
 		_, err := e.client.ContainerStart(calling, id, client.ContainerStartOptions{})
 		return err
 	})
+	if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		return err
+	}
+	state, inspectErr := e.InspectContainer(ctx, id)
+	if inspectErr == nil && state.Running {
+		return nil
+	}
+	return errors.Join(err, inspectErr)
 }
 
 // KillContainer sends the container SIGKILL; one that ended already is killed.

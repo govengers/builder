@@ -323,6 +323,8 @@ type Execution struct {
 type ExecutionOptions struct {
 	// BlobBounds bound the files between agents, the server's without a disk floor when zero.
 	BlobBounds model.BlobBounds
+	// BlobsMaximumBytes bounds the files between agents together (B144), no bound when zero.
+	BlobsMaximumBytes int64
 	// SessionRefresh is how often a browser session re-checks its key and a held log stream its
 	// identity, a minute when zero; SessionAge a session's lifetime, 12 hours when zero.
 	SessionRefresh time.Duration
@@ -574,6 +576,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.serverSandboxes(options), ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
 		Room: room, Blobs: execution.BlobSweeper, Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes, ServerExecutes: !options.AgentExecution && !options.OnAgents,
+		BlobsMaximumBytes: options.BlobsMaximumBytes,
 	})
 	require.NoError(t, err)
 	execution.HousekeepingRecords = repositories.Housekeeping

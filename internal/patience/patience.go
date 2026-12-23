@@ -112,7 +112,11 @@ func (b *Budget) Next(failure Failure) (time.Duration, error) {
 		}
 	}
 	b.waits++
-	return min(max(b.backoff(b.waits), failure.RetryAfter), left), nil
+	asked := min(failure.RetryAfter, left) // before the jitter, which the longest waits would overflow
+	if asked > 0 {
+		asked += jitter(asked) // above what was asked, so that callers told the same wait spread
+	}
+	return min(max(b.backoff(b.waits), asked), left), nil
 }
 
 // Await waits wait, as Next answered it. It answers ctx's error if that ends first, and a
@@ -160,7 +164,12 @@ func (b *Budget) backoff(waits int) time.Duration {
 	if shift := waits - 1; shift < 30 {
 		backoff = min(b.limits.InitialBackoff<<shift, b.limits.MaximumBackoff)
 	}
-	return backoff + rand.N(backoff/5+1) //nolint:gosec // G404: jitter needs no cryptographic randomness
+	return backoff + jitter(backoff)
+}
+
+// jitter is up to a fifth of wait.
+func jitter(wait time.Duration) time.Duration {
+	return rand.N(wait/5 + 1) //nolint:gosec // G404: jitter needs no cryptographic randomness
 }
 
 // Pause waits wait, or until ctx ends.

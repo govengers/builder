@@ -17,6 +17,12 @@ func Shortened(options Options, start, backoff time.Duration) Options {
 	return options
 }
 
+// WithSlowStart sets the length from which a container's start is said.
+func WithSlowStart(options Options, slow time.Duration) Options {
+	options.slowStart = slow
+	return options
+}
+
 // SetDecode replaces the session's decoding of the runner's frames.
 func (s *Session) SetDecode(decode func(frame protocol.Frame) (protocol.Message, error)) {
 	s.decode = decode
