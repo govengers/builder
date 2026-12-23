@@ -203,9 +203,9 @@ func (r *RunUnitRepository) Queued(ctx context.Context, run uuid.UUID, after *mo
 	return toRunUnits(rows)
 }
 
-// Waiting answers what each of the projects' running units runs have waiting for a slot.
-func (r *RunUnitRepository) Waiting(ctx context.Context, projects []uuid.UUID) ([]model.WaitingUnits, error) {
-	rows, err := r.read(ctx).ListWaitingUnits(ctx, projects)
+// Waiting answers what the named units runs have waiting for a slot, by project.
+func (r *RunUnitRepository) Waiting(ctx context.Context, runs []uuid.UUID) ([]model.WaitingUnits, error) {
+	rows, err := r.read(ctx).ListWaitingUnits(ctx, runs)
 	if err != nil {
 		return nil, fmt.Errorf("list the waiting units: %w", mapError(err))
 	}
@@ -216,17 +216,46 @@ func (r *RunUnitRepository) Waiting(ctx context.Context, projects []uuid.UUID) (
 	return waiting, nil
 }
 
-// RunsWithWaiting answers the running runs of the projects that have units waiting, oldest first.
-func (r *RunUnitRepository) RunsWithWaiting(ctx context.Context, projects []uuid.UUID) ([]model.ProjectRun, error) {
-	rows, err := r.read(ctx).ListRunsWithQueuedUnits(ctx, projects)
+// ToHandOut answers which of runs a hand-out takes units of, in their order: at most free runs of
+// each project of quota, by the time they were queued, a run with a red unit as if queued
+// redPenalty later.
+func (r *RunUnitRepository) ToHandOut(ctx context.Context, runs []uuid.UUID, quota map[uuid.UUID]int, redPenalty time.Duration) ([]uuid.UUID, error) {
+	parameters := sqlc.ListRunsToHandOutParams{Runs: runs, RedPenaltySeconds: redPenalty.Seconds()}
+	for project, free := range quota {
+		parameters.Projects, parameters.Free = append(parameters.Projects, project), append(parameters.Free, int64(free))
+	}
+	found, err := r.read(ctx).ListRunsToHandOut(ctx, parameters)
 	if err != nil {
-		return nil, fmt.Errorf("list the runs with waiting units: %w", mapError(err))
+		return nil, fmt.Errorf("list the runs to hand units out of: %w", mapError(err))
 	}
-	runs := make([]model.ProjectRun, len(rows))
-	for index, row := range rows {
-		runs[index] = model.ProjectRun{Run: row.ID, Project: row.ProjectID}
+	return found, nil
+}
+
+// unitHistoryAttempts are the executed attempts a unit's estimate is the median of (B124).
+const unitHistoryAttempts = 10
+
+// Histories answers what each of the units of run's recipe did before.
+func (r *RunUnitRepository) Histories(ctx context.Context, run model.Run, units []string) (map[string]model.UnitHistory, error) {
+	parameters := sqlc.ListUnitHistoriesParams{
+		ProjectID: run.ProjectID, Recipe: run.Recipe.Name, RunID: run.ID, Units: units, Attempts: unitHistoryAttempts,
 	}
-	return runs, nil
+	if run.Line != "" {
+		parameters.Line = &run.Line
+	}
+	rows, err := r.read(ctx).ListUnitHistories(ctx, parameters)
+	if err != nil {
+		return nil, fmt.Errorf("list the units' histories: %w", mapError(err))
+	}
+	histories := make(map[string]model.UnitHistory, len(rows))
+	for _, row := range rows {
+		history := model.UnitHistory{Failed: row.Failed}
+		if row.MedianUs >= 0 {
+			median := time.Duration(row.MedianUs) * time.Microsecond
+			history.Median = &median
+		}
+		histories[row.Unit] = history
+	}
+	return histories, nil
 }
 
 // Assigned says whether a unit of run is assigned.

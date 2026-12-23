@@ -70,6 +70,15 @@ type RunUnit struct {
 	DecidedAt *time.Time
 }
 
+// UnitHistory is what a unit of a project's recipe did before, which orders a run's units (B124).
+type UnitHistory struct {
+	// Median is of its last executed attempts' durations, nil without any.
+	Median *time.Duration
+	// Failed says it is red in the newest run of the recipe, of the run's line if it has one, that
+	// executed a unit.
+	Failed bool
+}
+
 // UnitBinary is a unit's test binary: the build report's index of it and the agent's hash (B120).
 type UnitBinary struct {
 	Index  int
@@ -252,9 +261,4 @@ type WaitingUnits struct {
 	Project uuid.UUID
 	Units   int
 	Since   time.Time
-}
-
-// ProjectRun names a run with its project.
-type ProjectRun struct {
-	Run, Project uuid.UUID
 }

@@ -111,16 +111,16 @@ func (d *AgentDispatch) workersOn(project string) []uuid.UUID {
 	return keys
 }
 
-// takeableProjects are the projects with a units run the agent may take a unit of, and those runs:
-// only theirs are asked for (B143). The caller holds the mutex.
-func (d *AgentDispatch) takeableProjects(key uuid.UUID) (projects, runs map[uuid.UUID]bool) {
-	projects, runs = map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
+// takeableRuns are the units runs the agent may take a unit of: only theirs are asked for and
+// shared a slot (B143). The caller holds the mutex.
+func (d *AgentDispatch) takeableRuns(key uuid.UUID) map[uuid.UUID]bool {
+	runs := map[uuid.UUID]bool{}
 	for id, run := range d.unitRuns {
 		if d.mayTake(key, run) {
-			projects[run.ProjectID], runs[id] = true, true
+			runs[id] = true
 		}
 	}
-	return projects, runs
+	return runs
 }
 
 // fitUnit says whether agent takes a unit of run as the source read it: nil or ErrAgentUnfit.

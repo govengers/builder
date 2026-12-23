@@ -251,7 +251,7 @@ func (fixture *given) handedOut(retake uuid.UUID) {
 	fixture.agent.pending, dispatch.inflight[fixture.agent.key] = 1, 1
 	period := dispatch.period
 	dispatch.mutex.Unlock()
-	dispatch.nextUnits(context.Background(), fixture.agent, unitSlots{free: 1, projects: map[uuid.UUID]bool{unitsRun.ProjectID: true}, period: period})
+	dispatch.nextUnits(context.Background(), fixture.agent, unitSlots{free: 1, runs: map[uuid.UUID]bool{unitsRun.ID: true}, period: period})
 }
 
 // end ends the assignment as the record would: a command run's feed, any other's give-up.
@@ -652,7 +652,7 @@ func TestAResumeBetweenTheUnitsOfABatchHasTheRestReadAgain(t *testing.T) {
 	connection := &resumingConnection{resume: func() { fixture.resume(t) }}
 	agent.connection = connection
 
-	dispatch.takeBatch(context.Background(), agent, batch, dispatch.period)
+	dispatch.takeBatch(context.Background(), &unitSlots{agent: agent, period: dispatch.period}, batch)
 
 	dispatch.mutex.Lock()
 	defer dispatch.mutex.Unlock()

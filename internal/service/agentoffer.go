@@ -3,8 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"maps"
-	"slices"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
@@ -29,8 +27,8 @@ func (d *AgentDispatch) offerUnits() {
 }
 
 // offerTo asks the source for the next units of an agent with free slots while a units run runs
-// that it may take one of; the caller holds the mutex. Their slots are held while the call runs, so the queued runs take
-// only what it leaves.
+// that it may take one of; the caller holds the mutex. Its free slots are held until the call has
+// read what waits and shared them with the queued runs (B139).
 func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
 	// held: no slot is allocated, the units' neither (B139).
 	if d.source == nil || d.holding || len(d.unitRuns) == 0 {
@@ -43,24 +41,15 @@ func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
 	if !d.takes(agent) { // any agent that takes work: no route by image
 		return
 	}
-	projects, runs := d.takeableProjects(agent.key)
-	if len(projects) == 0 {
+	runs := d.takeableRuns(agent.key)
+	if len(runs) == 0 {
 		return
 	}
 	free := agent.freeSlots()
 	d.offering[agent.key] = &unitOffer{}
 	agent.pending += free
 	d.inflight[agent.key]++
-	go d.nextUnits(d.ctx, agent, unitSlots{free: free, projects: projects, runs: runs, period: d.period})
-}
-
-// unitSlots are what one call of the source is made for: the agent's free slots, the projects
-// and runs whose units it may take, and the leading period that reserved them.
-type unitSlots struct {
-	free     int
-	projects map[uuid.UUID]bool
-	runs     map[uuid.UUID]bool
-	period   uint64
+	go d.nextUnits(d.ctx, agent, unitSlots{free: free, runs: runs, period: d.period})
 }
 
 // nextUnits takes the source's next units of the agent: each assignment is created in the source's
@@ -70,6 +59,7 @@ type unitSlots struct {
 // it meanwhile, never because it left slots.
 func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, slots unitSlots) {
 	free, period := slots.free, slots.period
+	slots.agent, slots.reserved, slots.offered = agent, free, map[uuid.UUID]int{}
 	we := wideevent.Begin(d.emitter, "units.assign")
 	defer we.Emit()
 	we.UUID("agent.key", agent.key).Int("agent.free", free)
@@ -78,10 +68,11 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, s
 	taken := 0
 	take := func(batch []model.Assignment) {
 		taken += len(batch)
-		d.takeBatch(ctx, agent, batch, slots.period)
+		slots.reserved -= len(batch) // takeBatch gives each one's pending back
+		d.takeBatch(ctx, &slots, batch)
 	}
 	writing, release := d.hub.fence(ctx)
-	failed, err := d.handOut(writing, agent, slots, take)
+	failed, err := d.handOut(writing, &slots, take)
 	release()
 	if err != nil {
 		we.Failure(err)
@@ -96,7 +87,7 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, s
 	if !d.owns(period) {
 		d.offering[agent.key].again = true // nothing of it was taken: asked again by the period that serves
 	}
-	agent.pending -= free - taken
+	d.release(&slots)
 	d.drain(agent.key)
 	if err != nil {
 		d.retryLater()
@@ -105,6 +96,9 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, s
 	delete(d.offering, agent.key) // only now: one call of an agent at a time, its sends included
 	if current := d.agents[agent.key]; offer.again && current != nil && d.serving() {
 		d.offerTo(current)
+	}
+	if err == nil { // a failed call's next try is retryLater's, which offers every agent
+		d.offerAnew(&slots) // before the runs: units hold their slots first
 	}
 	d.assignWaiting()
 }
@@ -115,7 +109,8 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, s
 // before the first or while one was sent, the rest is read again and only those the record still
 // shows held are taken: what ended in the pause told the dispatch nothing (as lockStanding does
 // for a run's write). The caller holds no mutex.
-func (d *AgentDispatch) takeBatch(ctx context.Context, agent *dispatchedAgent, batch []model.Assignment, period uint64) {
+func (d *AgentDispatch) takeBatch(ctx context.Context, slots *unitSlots, batch []model.Assignment) {
+	agent, period := slots.agent, slots.period
 	d.mutex.Lock()
 	for len(batch) > 0 {
 		if period != d.period {
@@ -131,6 +126,9 @@ func (d *AgentDispatch) takeBatch(ctx context.Context, agent *dispatchedAgent, b
 		batch = batch[1:]
 		agent.pending--                    // counted by its assign below, under this same hold of the mutex
 		d.takeUnit(assignment, d.unitRuns) // a run that ended meanwhile gives its unit up
+		if project := d.running[assignment.ID].project; slots.offered[project] > 0 {
+			d.countOffered(slots, project, -1) // it counts as running now
+		}
 		_, sent, err := d.sendHeld(agent, assignment.ID)
 		if err != nil {
 			wideevent.FromContext(ctx).Err("units.assign_error", err)
@@ -147,49 +145,6 @@ func (d *AgentDispatch) owned(period uint64) bool {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	return d.owns(period)
-}
-
-// handOut asks the source for units while slots are free and a project the agent may take has some
-// waiting, the longest waiting first; a project that leaves its share unused has no more for it. take gets what each call committed; a call
-// that failed answers what it had created.
-func (d *AgentDispatch) handOut(
-	ctx context.Context, agent *dispatchedAgent, slots unitSlots, take func([]model.Assignment),
-) ([]model.Assignment, error) {
-	if !d.owned(slots.period) {
-		return nil, nil
-	}
-	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
-	defer cancel()
-	waiting, err := d.source.Waiting(reading, slices.Collect(maps.Keys(slots.projects)))
-	if err != nil {
-		return nil, err
-	}
-	slices.SortStableFunc(waiting, func(left, right model.WaitingUnits) int { return left.Since.Compare(right.Since) })
-	for free := slots.free; d.owned(slots.period); {
-		quota, left := map[uuid.UUID]int{}, free
-		for _, units := range waiting {
-			if share := min(left, units.Units); share > 0 {
-				quota[units.Project], left = share, left-share
-			}
-		}
-		if len(quota) == 0 {
-			break
-		}
-		var created []model.Assignment
-		handed, err := d.next(ctx, agent, slots.runs, quota, &created)
-		if err != nil {
-			return created, err
-		}
-		take(created)
-		for _, count := range handed {
-			free -= count
-		}
-		for index := range waiting {
-			waiting[index].Units -= handed[waiting[index].Project]
-		}
-		waiting = slices.DeleteFunc(waiting, func(units model.WaitingUnits) bool { return handed[units.Project] < quota[units.Project] })
-	}
-	return nil, nil
 }
 
 // next is one call of the source within quota; it appends the assignments it created to created and

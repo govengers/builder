@@ -145,8 +145,7 @@ func TestAnAgentThatTakesNoWorkOfTheProjectServesNoUnitsRun(t *testing.T) {
 			dispatch.assign()
 
 			require.Len(t, source.armed, 1)
-			projects, _ := dispatch.takeableProjects(agent.key)
-			require.Empty(t, projects)
+			require.Empty(t, dispatch.takeableRuns(agent.key))
 			source.expire(t)
 			require.NotEqual(t, uuid.Nil, source.fire(t))
 			require.Equal(t, narrow.summary(source.run.Project), source.summary)

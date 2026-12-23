@@ -254,29 +254,138 @@ func (q *Queries) ListRunUnits(ctx context.Context, arg ListRunUnitsParams) ([]R
 	return items, nil
 }
 
-const listRunsWithQueuedUnits = `-- name: ListRunsWithQueuedUnits :many
-SELECT run.id, run.project_id FROM runs AS run
-WHERE run.state = 'running' AND run.project_id = ANY($1::uuid[])
-    AND EXISTS (SELECT FROM run_units AS unit WHERE unit.run_id = run.id AND unit.state = 'queued')
-ORDER BY run.id
+const listRunsToHandOut = `-- name: ListRunsToHandOut :many
+WITH open AS (
+    SELECT run.id, run.project_id, coalesce(run.queued_at, run.created_at)
+        + CASE WHEN EXISTS (SELECT FROM run_units AS red WHERE red.run_id = run.id AND red.outcome = 'red')
+            THEN make_interval(secs => $3::double precision) ELSE interval '0' END AS since
+    FROM runs AS run
+    WHERE run.id = ANY($4::uuid[]) AND run.state = 'running'
+        AND EXISTS (SELECT FROM run_units AS unit WHERE unit.run_id = run.id AND unit.state = 'queued')
+)
+SELECT ranked.id
+FROM (SELECT open.id, open.project_id, open.since, row_number() OVER (PARTITION BY open.project_id ORDER BY open.since, open.id) AS place FROM open) AS ranked
+JOIN (SELECT unnest($1::uuid[]) AS project_id, unnest($2::bigint[]) AS free) AS quota
+    ON quota.project_id = ranked.project_id
+WHERE ranked.place <= quota.free
+ORDER BY ranked.since, ranked.id
 `
 
-type ListRunsWithQueuedUnitsRow struct {
-	ID        uuid.UUID
-	ProjectID uuid.UUID
+type ListRunsToHandOutParams struct {
+	Projects          []uuid.UUID
+	Free              []int64
+	RedPenaltySeconds float64
+	Runs              []uuid.UUID
 }
 
-// The running runs of the projects that have units waiting, the oldest first, each with its project.
-func (q *Queries) ListRunsWithQueuedUnits(ctx context.Context, projects []uuid.UUID) ([]ListRunsWithQueuedUnitsRow, error) {
-	rows, err := q.db.Query(ctx, listRunsWithQueuedUnits, projects)
+// Of the named runs those a hand-out takes units of, at most free of each project of the quota:
+// each has a unit waiting, so these fill it. In the order their units go out (B124), by the time
+// they were queued, a run with a red unit as if queued red_penalty later.
+// two unnests in one select list go row by row together (sqlc knows no unnest of two arrays)
+func (q *Queries) ListRunsToHandOut(ctx context.Context, arg ListRunsToHandOutParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listRunsToHandOut,
+		arg.Projects,
+		arg.Free,
+		arg.RedPenaltySeconds,
+		arg.Runs,
+	)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListRunsWithQueuedUnitsRow{}
+	items := []uuid.UUID{}
 	for rows.Next() {
-		var i ListRunsWithQueuedUnitsRow
-		if err := rows.Scan(&i.ID, &i.ProjectID); err != nil {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listUnitHistories = `-- name: ListUnitHistories :many
+WITH of_line AS (
+    SELECT earlier.id AS run_id FROM runs AS earlier
+    WHERE earlier.project_id = $1 AND earlier.recipe = $2 AND earlier.line = $5::text
+        AND earlier.id < $6
+        AND EXISTS (
+            SELECT FROM run_units AS done
+            WHERE done.run_id = earlier.id AND done.state = 'decided' AND done.source = 'executed'
+        )
+    ORDER BY earlier.id DESC
+    LIMIT 1
+), newest AS (
+    SELECT of_line.run_id FROM of_line
+    UNION ALL
+    (
+        SELECT executed.run_id FROM run_units AS executed
+        WHERE executed.project_id = $1 AND executed.recipe = $2
+            AND executed.state = 'decided' AND executed.source = 'executed'
+            AND executed.run_id < $6
+            AND NOT EXISTS (SELECT FROM of_line)
+        ORDER BY executed.run_id DESC
+        LIMIT 1
+    )
+)
+SELECT
+    named.unit::text AS unit,
+    coalesce((
+        SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY last.duration_ms * 1000)
+        FROM (
+            SELECT past.duration_ms FROM run_units AS past
+            WHERE past.project_id = $1 AND past.recipe = $2 AND past.unit = named.unit
+                AND past.state = 'decided' AND past.source = 'executed'
+            ORDER BY past.decided_at DESC
+            LIMIT $3
+        ) AS last
+    ), -1)::bigint AS median_us,
+    EXISTS (
+        SELECT FROM run_units AS red, newest
+        WHERE red.run_id = newest.run_id AND red.unit = named.unit AND red.outcome = 'red'
+    ) AS failed
+FROM unnest($4::text[]) AS named (unit)
+`
+
+type ListUnitHistoriesParams struct {
+	ProjectID uuid.UUID
+	Recipe    string
+	Attempts  int32
+	Units     []string
+	Line      *string
+	RunID     uuid.UUID
+}
+
+type ListUnitHistoriesRow struct {
+	Unit     string
+	MedianUs int64
+	Failed   bool
+}
+
+// What the units of a run's recipe did before (B124): the median of the last executed attempts'
+// durations in microseconds, -1 without any, and whether an attempt is red in the newest earlier run of the run's
+// line that executed a unit, or, without a line or such a run, in the newest earlier run of the
+// recipe that did.
+func (q *Queries) ListUnitHistories(ctx context.Context, arg ListUnitHistoriesParams) ([]ListUnitHistoriesRow, error) {
+	rows, err := q.db.Query(ctx, listUnitHistories,
+		arg.ProjectID,
+		arg.Recipe,
+		arg.Attempts,
+		arg.Units,
+		arg.Line,
+		arg.RunID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListUnitHistoriesRow{}
+	for rows.Next() {
+		var i ListUnitHistoriesRow
+		if err := rows.Scan(&i.Unit, &i.MedianUs, &i.Failed); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -291,10 +400,9 @@ const listWaitingUnits = `-- name: ListWaitingUnits :many
 SELECT run.project_id, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
 FROM run_units AS unit
 JOIN runs AS run ON run.id = unit.run_id
-WHERE unit.state = 'queued' AND run.state = 'running' AND run.project_id = ANY($1::uuid[])
+WHERE unit.state = 'queued' AND run.state = 'running' AND run.id = ANY($1::uuid[])
 GROUP BY run.project_id
 ORDER BY since, run.project_id
-LIMIT 1000
 `
 
 type ListWaitingUnitsRow struct {
@@ -303,10 +411,10 @@ type ListWaitingUnitsRow struct {
 	Since     time.Time
 }
 
-// What each of the projects' running units runs have waiting for a slot, the longest waiting first.
-// Bounded at 1000 projects (fewer than ten exist): one past them is offered only once others drain.
-func (q *Queries) ListWaitingUnits(ctx context.Context, projects []uuid.UUID) ([]ListWaitingUnitsRow, error) {
-	rows, err := q.db.Query(ctx, listWaitingUnits, projects)
+// What the named units runs have waiting for a slot, by project, the longest waiting first (B139).
+// The runs are those the dispatch knows the agent may take: read by primary key.
+func (q *Queries) ListWaitingUnits(ctx context.Context, runs []uuid.UUID) ([]ListWaitingUnitsRow, error) {
+	rows, err := q.db.Query(ctx, listWaitingUnits, runs)
 	if err != nil {
 		return nil, err
 	}

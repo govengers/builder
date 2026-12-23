@@ -51,22 +51,34 @@ ORDER BY rank, unit, attempt
 LIMIT @maximum;
 
 -- name: ListWaitingUnits :many
--- What each of the projects' running units runs have waiting for a slot, the longest waiting first.
--- Bounded at 1000 projects (fewer than ten exist): one past them is offered only once others drain.
+-- What the named units runs have waiting for a slot, by project, the longest waiting first (B139).
+-- The runs are those the dispatch knows the agent may take: read by primary key.
 SELECT run.project_id, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
 FROM run_units AS unit
 JOIN runs AS run ON run.id = unit.run_id
-WHERE unit.state = 'queued' AND run.state = 'running' AND run.project_id = ANY(@projects::uuid[])
+WHERE unit.state = 'queued' AND run.state = 'running' AND run.id = ANY(@runs::uuid[])
 GROUP BY run.project_id
-ORDER BY since, run.project_id
-LIMIT 1000;
+ORDER BY since, run.project_id;
 
--- name: ListRunsWithQueuedUnits :many
--- The running runs of the projects that have units waiting, the oldest first, each with its project.
-SELECT run.id, run.project_id FROM runs AS run
-WHERE run.state = 'running' AND run.project_id = ANY(@projects::uuid[])
-    AND EXISTS (SELECT FROM run_units AS unit WHERE unit.run_id = run.id AND unit.state = 'queued')
-ORDER BY run.id;
+-- name: ListRunsToHandOut :many
+-- Of the named runs those a hand-out takes units of, at most free of each project of the quota:
+-- each has a unit waiting, so these fill it. In the order their units go out (B124), by the time
+-- they were queued, a run with a red unit as if queued red_penalty later.
+WITH open AS (
+    SELECT run.id, run.project_id, coalesce(run.queued_at, run.created_at)
+        + CASE WHEN EXISTS (SELECT FROM run_units AS red WHERE red.run_id = run.id AND red.outcome = 'red')
+            THEN make_interval(secs => @red_penalty_seconds::double precision) ELSE interval '0' END AS since
+    FROM runs AS run
+    WHERE run.id = ANY(@runs::uuid[]) AND run.state = 'running'
+        AND EXISTS (SELECT FROM run_units AS unit WHERE unit.run_id = run.id AND unit.state = 'queued')
+)
+SELECT ranked.id
+FROM (SELECT open.*, row_number() OVER (PARTITION BY open.project_id ORDER BY open.since, open.id) AS place FROM open) AS ranked
+-- two unnests in one select list go row by row together (sqlc knows no unnest of two arrays)
+JOIN (SELECT unnest(@projects::uuid[]) AS project_id, unnest(@free::bigint[]) AS free) AS quota
+    ON quota.project_id = ranked.project_id
+WHERE ranked.place <= quota.free
+ORDER BY ranked.since, ranked.id;
 
 -- name: HasAssignedRunUnit :one
 -- Whether the record holds a unit of the run assigned: its agent's grace and backstops see to the
@@ -88,3 +100,49 @@ SELECT (SELECT coalesce(runs.untested_packages, 0) FROM runs WHERE runs.id = @ru
        count(*) FILTER (WHERE outcome = 'red' AND assignment_id IN
            (SELECT assignments.id FROM assignments WHERE assignments.run_id = @run_id AND assignments.timed_out)) AS timed_out
 FROM run_units WHERE run_units.run_id = @run_id;
+
+-- name: ListUnitHistories :many
+-- What the units of a run's recipe did before (B124): the median of the last executed attempts'
+-- durations in microseconds, -1 without any, and whether an attempt is red in the newest earlier run of the run's
+-- line that executed a unit, or, without a line or such a run, in the newest earlier run of the
+-- recipe that did.
+WITH of_line AS (
+    SELECT earlier.id AS run_id FROM runs AS earlier
+    WHERE earlier.project_id = @project_id AND earlier.recipe = @recipe AND earlier.line = sqlc.narg('line')::text
+        AND earlier.id < @run_id
+        AND EXISTS (
+            SELECT FROM run_units AS done
+            WHERE done.run_id = earlier.id AND done.state = 'decided' AND done.source = 'executed'
+        )
+    ORDER BY earlier.id DESC
+    LIMIT 1
+), newest AS (
+    SELECT of_line.run_id FROM of_line
+    UNION ALL
+    (
+        SELECT executed.run_id FROM run_units AS executed
+        WHERE executed.project_id = @project_id AND executed.recipe = @recipe
+            AND executed.state = 'decided' AND executed.source = 'executed'
+            AND executed.run_id < @run_id
+            AND NOT EXISTS (SELECT FROM of_line)
+        ORDER BY executed.run_id DESC
+        LIMIT 1
+    )
+)
+SELECT
+    named.unit::text AS unit,
+    coalesce((
+        SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY last.duration_ms * 1000)
+        FROM (
+            SELECT past.duration_ms FROM run_units AS past
+            WHERE past.project_id = @project_id AND past.recipe = @recipe AND past.unit = named.unit
+                AND past.state = 'decided' AND past.source = 'executed'
+            ORDER BY past.decided_at DESC
+            LIMIT @attempts
+        ) AS last
+    ), -1)::bigint AS median_us,
+    EXISTS (
+        SELECT FROM run_units AS red, newest
+        WHERE red.run_id = newest.run_id AND red.unit = named.unit AND red.outcome = 'red'
+    ) AS failed
+FROM unnest(@units::text[]) AS named (unit);

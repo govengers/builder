@@ -104,7 +104,7 @@ func TestARefusedUnitReportOfALaterFenceLeavesThatFence(t *testing.T) {
 	unit.Session, unit.Fence, unit.Payload = agent.session, 2, unitPayload()
 	fixture.units = []model.Assignment{unit}
 	agent.pending = 1
-	dispatch.takeBatch(t.Context(), agent, fixture.units, dispatch.period)
+	dispatch.takeBatch(t.Context(), &unitSlots{agent: agent, period: dispatch.period}, fixture.units)
 	require.Equal(t, []int64{2}, fixture.sent())
 }
 
@@ -139,7 +139,7 @@ func TestAnOldFencesEndLeavesTheNewerFencesLog(t *testing.T) {
 		fixture.units = []model.Assignment{unit}
 		agent.pending = 1
 		defer dispatch.beginRead()()
-		dispatch.takeBatch(t.Context(), agent, fixture.units, dispatch.period)
+		dispatch.takeBatch(t.Context(), &unitSlots{agent: agent, period: dispatch.period}, fixture.units)
 		return &ended, nil
 	}
 	require.NotNil(t, retry)

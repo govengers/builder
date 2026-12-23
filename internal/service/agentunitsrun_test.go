@@ -20,6 +20,7 @@ import (
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/units"
+	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
 
@@ -404,4 +405,131 @@ func (p *planOf) Unserved(ctx context.Context, run uuid.UUID, still func(model.R
 		return nil
 	}
 	return p.unserved(ctx, run, still)
+}
+
+// assigns takes the agent's next count assigns and counts them by kind.
+func assigns(agent *testapplication.FakeAgent, count int) map[string]int {
+	kinds := map[string]int{}
+	for range count {
+		var assign protocol.Assign
+		agent.Read(protocol.TypeAssign, &assign)
+		kinds[assign.Kind]++
+	}
+	return kinds
+}
+
+// builtWithoutASlot is a units run whose build has ended while its agent has no slot free: its
+// units wait.
+func builtWithoutASlot(t *testing.T, plan *planOf) unitsRunSetup {
+	t.Helper()
+	setup := unitsRunWith(t, plan, nil, testapplication.NewHello())
+	setup.agent.Capacity(4, 4, 0)
+	var build protocol.Assign
+	setup.agent.Read(protocol.TypeAssign, &build)
+	setup.agent.Capacity(4, 0, build.Seq)
+	exit := 0
+	setup.agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: build.Assignment, Fence: build.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	var built protocol.Settled
+	setup.agent.Read(protocol.TypeSettled, &built)
+	return setup
+}
+
+// The free slots go to the waiting units and the queued runs of another project in turns, not to
+// the units first (B139).
+func TestAnotherProjectsRunsShareTheSlotsWithUnits(t *testing.T) {
+	t.Parallel()
+	plan := &planOf{units: 10}
+	setup := builtWithoutASlot(t, plan)
+	application := setup.application
+	admin := application.Client(t, testapplication.AdminKey)
+	created, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{
+		Name: "other", Image: "example.com/sandbox:1",
+		Recipes: []api.Recipe{{Name: "check", Command: []string{"true"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
+	}, nil)
+	require.NoError(t, err)
+	require.NoError(t, application.Execution.Remote.Ensure(t.Context(), created.ID))
+	caller := testapplication.NewCheckout(t)
+	caller.Write("other.go", "package main\n")
+	commit := caller.Snapshot()
+	caller.Git("push", "--quiet", application.Execution.Remote.Path(created.ID), commit+":refs/bases/seed")
+	for range 2 {
+		requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "other", Recipe: "check", Ref: &commit}, nil)
+		require.NoError(t, err)
+		application.AwaitIntake(t, requested.ID)
+	}
+	require.Eventually(t, func() bool {
+		_, waiting := application.Execution.Dispatcher.Counts()
+		return waiting == 2
+	}, 10*time.Second, 5*time.Millisecond)
+
+	setup.agent.Capacity(4, 4, 0)
+
+	require.Equal(t, map[string]int{protocol.KindUnit: 2, protocol.KindCommand: 2}, assigns(setup.agent, 4))
+}
+
+// Units count against their project's most runs executing at once: each end lets one more go
+// (B139).
+func TestAProjectsUnitsStayWithinItsMaximumRunning(t *testing.T) {
+	t.Parallel()
+	plan := &planOf{units: 5}
+	setup := builtWithoutASlot(t, plan)
+	limit := 2
+	_, err := setup.application.Client(t, testapplication.AdminKey).UpdateProject(t.Context(),
+		apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{MaximumRunning: &limit}, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return setup.application.Execution.Dispatcher.LimitOf(setup.project) == limit }, 10*time.Second, 5*time.Millisecond)
+
+	setup.agent.Capacity(4, 4, 0)
+	var first, second protocol.Assign
+	setup.agent.Read(protocol.TypeAssign, &first)
+	setup.agent.Read(protocol.TypeAssign, &second)
+	handed := func() int {
+		plan.mutex.Lock()
+		defer plan.mutex.Unlock()
+		return plan.handed
+	}
+	require.Equal(t, 2, handed())
+
+	exit := 0
+	setup.agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: first.Assignment, Fence: first.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	setup.agent.Capacity(4, 3, second.Seq)
+	var third protocol.Assign
+	setup.agent.Read(protocol.TypeAssign, &third)
+	require.Equal(t, 3, handed())
+}
+
+// A project's limit of one holds whatever offers its units: two slots of one agent, and two agents
+// at once (B139).
+func TestALimitOfOneHandsOutOneUnit(t *testing.T) {
+	t.Parallel()
+	for name, agents := range map[string]int{"two slots of one agent": 1, "two agents at once": 2} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			plan := &planOf{units: 4}
+			setup := builtWithoutASlot(t, plan)
+			application := setup.application
+			limit := 1
+			_, err := application.Client(t, testapplication.AdminKey).UpdateProject(t.Context(),
+				apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{MaximumRunning: &limit}, nil)
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return application.Execution.Dispatcher.LimitOf(setup.project) == limit }, 10*time.Second, 5*time.Millisecond)
+			handed := func() int {
+				plan.mutex.Lock()
+				defer plan.mutex.Unlock()
+				return plan.handed
+			}
+
+			if agents == 2 {
+				_, key := application.IssueAgentKey(t, "agent-2")
+				second := application.DialAgent(t, testapplication.AgentDial{Key: key})
+				second.Hello(testapplication.NewHello())
+				holdsImage(second, setup.project)
+				second.Capacity(2, 2, 0)
+			}
+			setup.agent.Capacity(4, 2, 0)
+
+			require.Eventually(t, func() bool { return handed() > 0 }, 10*time.Second, 5*time.Millisecond)
+			require.Never(t, func() bool { return handed() > limit }, 2*time.Second, 20*time.Millisecond)
+		})
+	}
 }
