@@ -208,7 +208,7 @@ func (t Termination) Outcome(timeout time.Duration) (Outcome, bool) {
 	case TerminationTimedOut:
 		return TimedOut(timeout), true
 	case TerminationOutOfMemory:
-		return Errored("the sandbox was killed for memory"), true
+		return Errored(SummaryKilledForMemory), true
 	case TerminationNotStarted:
 		return Errored("the sandbox did not start: " + t.Detail), true
 	case TerminationLost:

@@ -95,6 +95,9 @@ type RecipePart struct {
 	// Inputs, when set, are all the part's run holds of the tree (design B141): 1 to 50 paths,
 	// each a path.Match pattern relative to /workspace, ending in "/..." for a subtree.
 	Inputs []string `json:"inputs,omitempty"`
+	// TargetSeconds is how long the part's longest shard should take: the server then chooses the
+	// count of shards from recorded times, at most shards.
+	TargetSeconds *int `json:"targetSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
 }
 
 // RecipeClosing is the part of a split recipe that runs after the others (design B140).

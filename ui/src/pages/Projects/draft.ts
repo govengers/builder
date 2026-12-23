@@ -83,7 +83,11 @@ export function unitsSummary(units: RecipeUnits): string {
 
 /** A parts declaration in one line, in its declared order: "lint, unit (4 shards), then closing". */
 export function partsSummary(parts: RecipePart[], closing?: RecipeClosing | null): string {
-  const listed = parts.map((part) => ((part.shards ?? 1) > 1 ? `${part.name} (${part.shards} shards)` : part.name)).join(', ')
+  const listed = parts.map((part) => {
+    if ((part.shards ?? 1) <= 1) return part.name
+    if (part.targetSeconds) return `${part.name} (up to ${part.shards} shards, ${part.targetSeconds} s)`
+    return `${part.name} (${part.shards} shards)`
+  }).join(', ')
   return closing ? `${listed}, then closing` : listed
 }
 

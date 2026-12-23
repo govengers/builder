@@ -2757,6 +2757,10 @@
             "format": "int64",
             "type": "integer"
           },
+          "targetSeconds": {
+            "format": "int64",
+            "type": "integer"
+          },
           "timeoutSeconds": {
             "format": "int64",
             "type": "integer"

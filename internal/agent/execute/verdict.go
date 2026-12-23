@@ -11,7 +11,7 @@ import (
 
 // The summaries of an agent's verdict that B88 names.
 const (
-	SummaryKilledForMemory = "killed for memory"
+	SummaryKilledForMemory = model.SummaryKilledForMemory
 	SummaryRunnerEnded     = "the runner ended"
 	SummaryMemoryMissing   = "the memory evidence is missing"
 	SummaryEventsLost      = "the runtime's events were lost"

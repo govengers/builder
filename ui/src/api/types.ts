@@ -163,6 +163,7 @@ export interface RecipePart {
   image?: string
   outputs?: string[]
   inputs?: string[]
+  targetSeconds?: number
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeUnits */
