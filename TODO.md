@@ -19,6 +19,7 @@ it came from.
 - Switch-over (W8g-2): M1's executor stays as the tests' and a developer's path until a test agent replaces `test/fakedocker` in `internal/testapplication` and the e2e suite (about 30 test files run their runs on M1's executor); then M1's executor, `EXECUTION` and `compose.server-execution.yaml` go (W8g-1, docs/plan.md).
 - Alerts: `BuilderQueueBacklog` reads M1's scheduler's gauges (`builder_runs_waiting_for_slot`, `_executing`, `_slots`), which a server with the agents does not register, so with the agents it never fires; the agents' queue needs gauges of its own (W8g-1). `BuilderRunsErrored` reads `builder_sandbox_failures_total`, which only M1's executor and the intake's refusals count (the rule leaves most refusals out), so a run an agent ends errored (an image missing, a sandbox that did not start, a runner's death) alerts nowhere: the leader should count the agents' errored verdicts by class into it (W8g-1 review).
 - Alerts: a leader's fail-stop (B81) exits the process at once, so no counter of it is ever scraped; an alert needs the next start to say it (a gauge of the previous end's cause) or the process's restarts (W8g-1, moved to W8g-2).
+- Units (W11): a run whose planning fails for good is tried every second for as long as it is queued (younger runs pass it); it has to end errored after about 5 minutes, with the planner (review of pull request #215).
 
 ## For the shared workflow (govengers/.github go-service.yml), to its owner
 

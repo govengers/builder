@@ -358,6 +358,10 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
 	failures := d.agents.Reconcile(ctx, server)
+	if err := unread(failures); err != nil {
+		we.Failure(err)
+		return err
+	}
 	running, err := d.runs.InStates(ctx, model.RunStateRunning)
 	if err != nil {
 		we.Failure(err)
@@ -384,6 +388,15 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 		we.Err("reconcile.error", err).Bool("degraded", true)
 	}
 	we.Success()
+	return nil
+}
+
+// unread is the failure among the Agents' that leaves them without their record
+// (ErrRecordUnread), nil if none does: the others are reported and passed.
+func unread(failures []error) error {
+	if err := errors.Join(failures...); errors.Is(err, ErrRecordUnread) {
+		return err
+	}
 	return nil
 }
 
@@ -663,6 +676,9 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 	we := wideevent.FromContext(ctx)
 	failures := d.agents.Resumed(ctx)
+	if err := unread(failures); err != nil {
+		return err
+	}
 	executing := d.agents.Executing()
 	elsewhere := func(runs []model.Run) []model.Run {
 		return slices.DeleteFunc(runs, func(run model.Run) bool { return slices.Contains(executing, run.ID) })

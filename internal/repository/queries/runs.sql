@@ -261,3 +261,6 @@ FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON 
 WHERE runs.state = 'running' AND runs.agent_id = @agent_id
 ORDER BY runs.started_at, runs.id
 LIMIT 1000;
+
+-- name: SetRunImageDigest :exec
+UPDATE runs SET image_digest = @image_digest WHERE id = @id AND state = 'running';

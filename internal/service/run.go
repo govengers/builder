@@ -3,6 +3,7 @@ package service
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -25,7 +26,9 @@ import (
 // says; the executor reports the moves of a run through Queue, Start and Finish. It counts a
 // run's tree once at its intake and judges it by B71's bounds (B92).
 type RunService struct {
-	runs   *repository.RunRepository
+	runs *repository.RunRepository
+	// units takes a units run's cancel (RunServiceOptions.Units).
+	units  UnitsCanceller
 	pins   Pins
 	trees  Trees
 	bounds model.TreeBounds
@@ -101,6 +104,8 @@ type RunServiceOptions struct {
 	// ServerVersion is what the runs this server executes or ends record as its version (B41),
 	// "dev" by default.
 	ServerVersion string
+	// Units takes a units run's cancel in its transaction, nil where no units run is executed.
+	Units UnitsCanceller
 }
 
 // NewRunService fails without a dependency or with a bound below 1.
@@ -113,7 +118,7 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 		runs: options.RunRepository, pins: options.Pins, trees: options.Trees, bounds: options.TreeBounds,
 		version: cmp.Or(options.ServerVersion, "dev"),
 		counts:  make(chan struct{}, countsAtOnce), countTimeout: cmp.Or(options.CountTimeout, defaultCountTimeout),
-		flights: map[flightKey]*flight{},
+		flights: map[flightKey]*flight{}, units: options.Units,
 	}, nil
 }
 
@@ -528,8 +533,28 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 		return nil, err
 	}
 	wideevent.FromContext(ctx).UUID("run.id", id)
-	return s.runs.Move(ctx, id, "cancelRun", func(current model.Run) (model.Run, error) {
-		return current.Cancelled(caller)
+	return s.runs.MoveEndingUnits(ctx, id, "cancelRun", func(current model.Run) (model.Run, error) {
+		cancelled, err := current.Cancelled(caller)
+		if err == nil && s.units != nil && current.IsUnits() {
+			// its build is given up and decided with its units (unitsCancelled), not by the move
+			cancelled.Assignment = current.Assignment
+		}
+		return cancelled, err
+	}, s.unitsCancelled)
+}
+
+// unitsCancelled takes a units run's cancel in its transaction (B120, B123): the planning cancels
+// its queued units, and its build and each unit on an agent is given up and decided as given up. Nothing for an
+// M3 run.
+func (s *RunService) unitsCancelled(ctx context.Context, run model.Run) error {
+	if s.units == nil || !run.IsUnits() {
+		return nil
+	}
+	if err := s.units.RunCancelled(ctx, run); err != nil {
+		return err
+	}
+	return s.runs.GiveUpUnits(ctx, run.ID, summaryRunCancelled, func(ctx context.Context, ended model.Assignment) error {
+		return s.units.Decided(ctx, ended, nil)
 	})
 }
 
@@ -598,20 +623,57 @@ func (s *RunService) Start(ctx context.Context, id uuid.UUID, start model.Start,
 }
 
 // Assign moves a queued run to running on the agent take names, with its fence raised and its
-// manifest recorded (B83): one guarded move.
+// manifest recorded (B83): one guarded move. A units run's build payload is answered by take.Build
+// before that move's transaction opens, never inside it (its source may end the run in a
+// transaction of its own): the first move finds the run unbuilt and writes nothing, the second
+// carries the payload, and its guard refuses a run that ended meanwhile (B120).
 func (s *RunService) Assign(ctx context.Context, id uuid.UUID, take AgentTake) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "assignRun", func(current model.Run) (model.Run, error) {
+	var unbuilt *model.Run
+	assigned, err := s.runs.Move(ctx, id, "assignRun", s.assignMove(take, nil, &unbuilt))
+	if !errors.Is(err, errUnbuilt) || unbuilt == nil {
+		return assigned, err
+	}
+	if take.Build == nil {
+		return nil, fmt.Errorf("run %s has units, and this dispatch builds none: %w", id, model.ErrInvalid)
+	}
+	payload, err := take.Build(*unbuilt)
+	if err != nil {
+		return nil, err
+	}
+	return s.runs.Move(ctx, id, "assignRun", s.assignMove(take, payload, &unbuilt))
+}
+
+// errUnbuilt is the assign move of a units run whose build payload is not answered yet.
+var errUnbuilt = errors.New("the run's build is not answered yet")
+
+// assignMove is Assign's move: a units run with payload as its build's, or, without a payload, the
+// run kept in unbuilt and errUnbuilt.
+func (s *RunService) assignMove(take AgentTake, payload json.RawMessage, unbuilt **model.Run) func(current model.Run) (model.Run, error) {
+	return func(current model.Run) (model.Run, error) {
 		commit, err := workspaceCommit(current)
 		if err != nil {
 			return model.Run{}, err
 		}
-		assigned, err := current.Assigned(model.Take{
+		taken := model.Take{
 			Agent: take.Agent, Session: take.Session, Taken: take.Taken, ImageDigest: take.Digest(current.ProjectID, current.Image),
 			WorkspaceCommit: commit, ExecutionPolicy: take.Policy,
-		})
+		}
+		if current.IsUnits() { // its first assignment is its build (B120)
+			if payload == nil {
+				if current.State != model.RunStateQueued {
+					return current.Assigned(taken) // the guard's own answer
+				}
+				*unbuilt = &current
+				return model.Run{}, errUnbuilt
+			}
+			assigned, err := current.BuildAssigned(taken, payload)
+			assigned.ServerVersion = s.version
+			return assigned, err
+		}
+		assigned, err := current.Assigned(taken)
 		assigned.ServerVersion = s.version
 		return assigned, err
-	})
+	}
 }
 
 // AgentTake is a queued run's assignment to an agent (B83): the agent's key and the session of its
@@ -622,6 +684,8 @@ type AgentTake struct {
 	Taken          time.Time
 	Digest         DigestOf
 	Policy         string
+	// Build answers the payload of a units run's build (B120), nil where no units run is built.
+	Build func(run model.Run) (json.RawMessage, error)
 }
 
 // workspaceCommit is the commit a run's workspace sits at (B67, B74): P(T) of a pushed snapshot's
@@ -678,6 +742,11 @@ func (s *RunService) GiveUpAssignmentOnAgent(ctx context.Context, id uuid.UUID, 
 // HeldUnitAssignments answers the builds' and units' assignments agents hold (B83, B85).
 func (s *RunService) HeldUnitAssignments(ctx context.Context) ([]model.Assignment, error) {
 	return s.runs.HeldUnitAssignments(ctx)
+}
+
+// CreateAssignment writes a unit's new assignment in the transaction ctx carries (B123).
+func (s *RunService) CreateAssignment(ctx context.Context, assignment model.Assignment) (*model.Assignment, error) {
+	return s.runs.CreateAssignment(ctx, assignment)
 }
 
 // AssignmentByID reads an assignment, or model.ErrNotFound.
