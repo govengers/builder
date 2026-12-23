@@ -49,8 +49,17 @@ SELECT * FROM projects WHERE name = @name FOR SHARE;
 SELECT * FROM projects WHERE id = @id;
 
 -- name: ListProjectImages :many
--- One page of every project's image, the pool's targets (B91), after the id the former page ended at.
-SELECT id, image FROM projects
+-- One page of the images every project runs, the pool's targets (B91), after the id the former page
+-- ended at: its own, and every other one a part of its recipes names (B135).
+SELECT id, image, ARRAY(
+    SELECT DISTINCT part->>'image' FROM recipes, jsonb_array_elements(
+        -- anything but a list reads as no parts: one damaged row must not end every project's read
+        CASE WHEN jsonb_typeof(recipes.parts) = 'array' THEN recipes.parts ELSE '[]'::jsonb END
+    ) AS part
+    WHERE recipes.project_id = projects.id AND part->>'image' <> projects.image
+    ORDER BY 1
+)::text[] AS part_images
+FROM projects
 WHERE id > @after
 ORDER BY id
 LIMIT @page_size;

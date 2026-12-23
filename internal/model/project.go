@@ -443,14 +443,41 @@ func validateWarmRecipes(broken violations, settings OriginSettings, recipes []R
 }
 
 func validateSettings(broken violations, image string, originURL *string, recipes []Recipe) {
-	// A leading '-' would read as a flag of the runtime's command line.
-	if image == "" || len(image) > maximumImageLength || !storableText(image) || strings.ContainsFunc(image, isSpace) || strings.HasPrefix(image, "-") {
-		broken.add("image", "an image reference of valid UTF-8 without spaces and not starting with '-', at most 255 bytes")
+	if !validImage(image) {
+		broken.add("image", imageRule)
 	}
 	if originURL != nil && !validOriginURL(*originURL) {
 		broken.add("originUrl", "an https, http, ssh or git URL with a host, without credentials, query or fragment")
 	}
 	validateRecipes(broken, recipes)
+	if differentImages(image, recipes) > MaximumImages {
+		broken.add("recipes", "at most 8 different images, the project's own and its parts'")
+	}
+}
+
+// differentImages counts the images a project names, its own among them.
+func differentImages(image string, recipes []Recipe) int {
+	named := map[string]bool{image: true}
+	for _, recipe := range recipes {
+		for _, part := range recipe.Parts {
+			if part.Image != "" {
+				named[part.Image] = true
+			}
+		}
+	}
+	return len(named)
+}
+
+// MaximumImages bounds the different images of one project (B135): each is a target of the agents'
+// pool, whose report is one frame.
+const MaximumImages = 8
+
+// imageRule is what validImage asks of a project's image and of a part's (B135).
+const imageRule = "an image reference of valid UTF-8 without spaces and not starting with '-', at most 255 bytes"
+
+func validImage(image string) bool {
+	// A leading '-' would read as a flag of the runtime's command line.
+	return image != "" && len(image) <= maximumImageLength && storableText(image) && !strings.ContainsFunc(image, isSpace) && !strings.HasPrefix(image, "-")
 }
 
 func validOriginURL(text string) bool {
@@ -521,7 +548,8 @@ func isSpace(character rune) bool {
 	return character == ' ' || character == '\t' || character == '\n' || character == '\r'
 }
 
-// ProjectImage is a project's image reference, a target of the agents' pool (B91).
+// ProjectImage is an image reference a project runs, its own or a part's (B135): a target of the
+// agents' pool (B91).
 type ProjectImage struct {
 	Project uuid.UUID
 	Image   string

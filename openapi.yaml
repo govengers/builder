@@ -2679,6 +2679,9 @@
             "nullable": true,
             "type": "array"
           },
+          "image": {
+            "type": "string"
+          },
           "name": {
             "type": "string"
           },

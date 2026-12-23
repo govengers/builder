@@ -148,6 +148,7 @@ export interface RecipePart {
   command: string[] | null
   shards?: number
   timeoutSeconds?: number
+  image?: string
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeUnits */
