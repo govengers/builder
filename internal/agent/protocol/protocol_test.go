@@ -232,7 +232,7 @@ func TestAHellosRuntimeIsAKnownOneOrAbsent(t *testing.T) {
 	t.Parallel()
 	for runtime, valid := range map[string]bool{"": true, "docker": true, "kubernetes": true, "podman": false, "Docker": false} {
 		hello := protocol.Hello{
-			Type: protocol.TypeHello, Session: uuid.New(), Version: "1", Runtime: runtime,
+			Type: protocol.TypeHello, Session: uuid.New(), Version: "1", Runtime: protocol.RuntimeName(runtime),
 			Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
 			Limits:       protocol.Limits{CPUs: 1, Memory: 1, Processes: 1},
 		}
@@ -243,10 +243,26 @@ func TestAHellosRuntimeIsAKnownOneOrAbsent(t *testing.T) {
 		err = protocol.Decode(data, &decoded)
 		if valid {
 			require.NoError(t, err, runtime)
-			require.Equal(t, runtime, decoded.Runtime)
+			require.Equal(t, protocol.RuntimeName(runtime), decoded.Runtime)
 		} else {
 			require.ErrorIs(t, err, protocol.ErrMalformed, runtime)
 		}
+	}
+}
+
+// A hello that names no runtime leaves the field out (B150): null, "" and another type are
+// malformed.
+func TestAHellosEmptyRuntimeIsMalformed(t *testing.T) {
+	t.Parallel()
+	hello, err := json.Marshal(protocol.Hello{
+		Type: protocol.TypeHello, Session: uuid.New(), Version: "1", Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
+		Limits: protocol.Limits{CPUs: 1, Memory: 1, Processes: 1},
+	})
+	require.NoError(t, err)
+	require.NoError(t, protocol.Decode(hello, &protocol.Hello{}))
+	for _, value := range []string{`null`, `""`, `1`} {
+		named := append([]byte(`{"runtime":`+value+`,`), hello[1:]...)
+		require.ErrorIs(t, protocol.Decode(named, &protocol.Hello{}), protocol.ErrMalformed, value)
 	}
 }
 
