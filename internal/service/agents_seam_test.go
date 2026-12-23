@@ -38,6 +38,7 @@ func (a *fakeAgents) Keeps(run model.Run) bool                         { return 
 func (*fakeAgents) Slots() (int, int)                                  { return 1, 1 }
 func (*fakeAgents) Counts() (int, int)                                 { return 1, 0 }
 func (*fakeAgents) Pause(bool)                                         {}
+func (*fakeAgents) Limit(map[uuid.UUID]int)                            {}
 func (*fakeAgents) Ready() error                                       { return nil }
 func (*fakeAgents) Reconcile(context.Context, context.Context) []error { return nil }
 func (*fakeAgents) Resumed(context.Context) []error                    { return nil }

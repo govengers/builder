@@ -495,6 +495,27 @@ func (r *RunRepository) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, t
 // openRunsPage is how many open runs one query reads.
 const openRunsPage = 500
 
+// ProjectLimits answers the most runs executing at once of each project that bounds them (B139),
+// read a page at a time.
+func (r *RunRepository) ProjectLimits(ctx context.Context) (map[uuid.UUID]int, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	limits := map[uuid.UUID]int{}
+	after := uuid.Nil
+	for {
+		page, err := queries.ListProjectLimits(ctx, sqlc.ListProjectLimitsParams{After: after, PageSize: openRunsPage})
+		if err != nil {
+			return nil, fmt.Errorf("the projects' limits: %w", mapError(err))
+		}
+		for _, row := range page {
+			limits[row.ID] = int(row.MaximumRunning)
+		}
+		if len(page) < openRunsPage {
+			return limits, nil
+		}
+		after = page[len(page)-1].ID
+	}
+}
+
 // InStates reads every run in the states, oldest first, a page at a time.
 func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
 	return r.inStates(ctx, 0, states)

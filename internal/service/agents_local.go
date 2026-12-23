@@ -21,7 +21,7 @@ import (
 // chosen by EXECUTION: M1's executor in the server's process (server, localAgents) and the agents'
 // hub (agent, W8d).
 type Agents interface {
-	// Offer takes a queued run: it starts when a slot is free, else it waits, oldest first.
+	// Offer takes a queued run: it starts when a slot is free, else it waits for its turn (B139).
 	// An earlier failed read of the run to execute it is forgotten: it is read anew.
 	Offer(run model.Run, queuedAt time.Time)
 	// Withdraw drops a run that ended in the record from the slots and stops it.
@@ -39,6 +39,9 @@ type Agents interface {
 	// Slots answers the slots in use and their total; Counts the runs executing and waiting.
 	Slots() (inUse, total int)
 	Counts() (executing, waiting int)
+	// Limit sets the most runs of each project executing at once, none for a project without an
+	// entry, and gives the free slots away anew (B139).
+	Limit(limits map[uuid.UUID]int)
 	// Pause holds every free slot while the server does not lead (B81).
 	Pause(paused bool)
 	// Ready says why Agents cannot run with all of its slots or failed to read a run for good,
@@ -109,7 +112,7 @@ func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 // Offer implements Agents.
 func (a *localAgents) Offer(run model.Run, queuedAt time.Time) {
 	a.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
-	a.scheduler.Offer(run.ID, queuedAt)
+	a.scheduler.Offer(run.ID, run.ProjectID, queuedAt)
 }
 
 // Withdraw implements Agents: the run leaves the Scheduler and its execution stops.
@@ -140,6 +143,9 @@ func (a *localAgents) Slots() (inUse, total int) {
 
 // Counts implements Agents.
 func (a *localAgents) Counts() (executing, waiting int) { return a.scheduler.Counts() }
+
+// Limit implements Agents.
+func (a *localAgents) Limit(limits map[uuid.UUID]int) { a.scheduler.Limit(limits) }
 
 // Pause implements Agents.
 func (a *localAgents) Pause(paused bool) { a.scheduler.Pause(paused) }

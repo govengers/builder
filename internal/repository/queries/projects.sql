@@ -5,7 +5,7 @@ RETURNING *;
 
 -- name: UpdateProject :one
 UPDATE projects SET image = @image, origin_url = @origin_url, default_branch = @default_branch,
-    protected_branches = @protected_branches, warm_recipes = @warm_recipes,
+    protected_branches = @protected_branches, warm_recipes = @warm_recipes, maximum_running = @maximum_running,
     origin_generation = @origin_generation, origin_url_generation = @origin_url_generation,
     origin_credential = @origin_credential, origin_credential_set_at = @origin_credential_set_at,
     origin_credential_cleared_at = @origin_credential_cleared_at, origin_credential_cleared_reason = @origin_credential_cleared_reason,
@@ -81,3 +81,11 @@ SELECT DISTINCT ON (key_id) key_id::text AS key_id, id, origin_url, webhook::boo
 ) AS sealed
 ORDER BY key_id, former, id
 LIMIT @row_limit; -- one row per key ID: a ring holds a handful of keys
+
+-- name: ListProjectLimits :many
+-- One page of the projects that bound their runs executing at once (B139), after the id the former
+-- page ended at.
+SELECT id, maximum_running::integer AS maximum_running FROM projects
+WHERE maximum_running IS NOT NULL AND id > @after
+ORDER BY id
+LIMIT @page_size;

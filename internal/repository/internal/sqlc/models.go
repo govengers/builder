@@ -92,6 +92,7 @@ type Project struct {
 	OriginWebhookSecretRotatedAt   *time.Time
 	OriginWebhookSecretFormer      *string
 	OriginWebhookSecretFormerUntil *time.Time
+	MaximumRunning                 *int32
 }
 
 type Recipe struct {

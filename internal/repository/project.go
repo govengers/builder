@@ -244,6 +244,7 @@ func saveProject(ctx context.Context, queries *sqlc.Queries, project model.Proje
 	row, err := queries.UpdateProject(ctx, sqlc.UpdateProjectParams{
 		ID: project.ID, Image: project.Image, OriginUrl: project.OriginURL, DefaultBranch: project.DefaultBranch,
 		ProtectedBranches: orEmpty(project.ProtectedBranches), WarmRecipes: orEmpty(project.WarmRecipes),
+		MaximumRunning:   maximumRunningColumn(project.MaximumRunning),
 		OriginGeneration: project.OriginGeneration, OriginUrlGeneration: project.OriginURLGeneration,
 		OriginCredential: project.Secrets.Credential, OriginCredentialSetAt: project.Secrets.CredentialSetAt,
 		OriginCredentialClearedAt: project.Secrets.CredentialClearedAt, OriginCredentialClearedReason: project.Secrets.CredentialClearedReason,
@@ -330,6 +331,7 @@ func toProject(row sqlc.Project, recipes []model.Recipe) *model.Project {
 		OriginSettings: model.OriginSettings{
 			DefaultBranch: row.DefaultBranch, ProtectedBranches: orEmpty(row.ProtectedBranches), WarmRecipes: orEmpty(row.WarmRecipes),
 		},
+		MaximumRunning:   maximumRunningOf(row.MaximumRunning),
 		OriginGeneration: row.OriginGeneration, OriginURLGeneration: row.OriginUrlGeneration,
 		Secrets: model.OriginSecrets{
 			Credential: row.OriginCredential, CredentialSetAt: row.OriginCredentialSetAt,
@@ -457,4 +459,18 @@ func unitsOf(column []byte) *model.Units {
 		return &model.Units{}
 	}
 	return units
+}
+
+func maximumRunningColumn(maximum *int) *int32 {
+	if maximum == nil {
+		return nil
+	}
+	return new(int32(*maximum)) //nolint:gosec // G115: model.ProjectChange bounds it to 1000
+}
+
+func maximumRunningOf(column *int32) *int {
+	if column == nil {
+		return nil
+	}
+	return new(int(*column))
 }

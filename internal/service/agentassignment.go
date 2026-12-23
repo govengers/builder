@@ -64,7 +64,7 @@ func (d *AgentDispatch) takeUnitAssignments(held []model.Assignment, running []m
 // nothing else would end it. The caller holds the mutex.
 func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID]model.Run) {
 	d.units[assignment.ID] = assignment
-	d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence}
+	d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence, project: runs[assignment.Run].ProjectID}
 	if _, tracked := d.tracks[assignment.ID]; !tracked {
 		d.tracks[assignment.ID] = &runTrack{delivered: assignment.Delivered, sandbox: assignment.SandboxKind}
 	}
@@ -111,6 +111,7 @@ func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
 	if agent != nil {
 		agent.settle(id, fence, model.RunStateFinished, false) // a build's or unit's promotes no cache of its run
 	}
+	d.assign() // its project executes one run less (B139)
 }
 
 // readEnd reads how an assignment the dispatch had stands in the record, as a run: an M3 run's is

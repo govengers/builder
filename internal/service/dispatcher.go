@@ -73,6 +73,7 @@ type Dispatcher struct {
 	// deadlineHandled, for tests, is called after a lookup's deadline was handled.
 	deadlineHandled func(run uuid.UUID)
 	resync          bool
+	limitsChanged   bool
 	wake            chan struct{}
 	work            sync.WaitGroup
 	stopped         bool
@@ -694,6 +695,13 @@ func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 // onChange notes a changed run for the handling goroutine; the feed's callbacks must return at
 // once.
 func (d *Dispatcher) onChange(change livewire.Change) {
+	if change.Table == projectsTable { // a project's limit may have changed (B139)
+		d.mutex.Lock()
+		d.limitsChanged = true
+		d.mutex.Unlock()
+		d.signal()
+		return
+	}
 	if change.Table != runsTable {
 		return
 	}
@@ -734,11 +742,14 @@ func (d *Dispatcher) handleChanges(ctx context.Context) {
 		case <-d.wake:
 		}
 		d.mutex.Lock()
-		pending, resync := d.pending, d.resync
-		d.pending, d.resync = map[uuid.UUID]bool{}, false
+		pending, resync, limitsChanged := d.pending, d.resync, d.limitsChanged
+		d.pending, d.resync, d.limitsChanged = map[uuid.UUID]bool{}, false, false
 		d.mutex.Unlock()
-		if resync {
+		switch {
+		case resync:
 			d.resynchronise(ctx)
+		case limitsChanged:
+			d.readLimitsChange(ctx)
 		}
 		d.handleAll(ctx, slices.Collect(maps.Keys(pending)))
 	}
@@ -802,6 +813,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
+	d.readLimits(ctx) // before any run is offered (B139)
 	// A failed read is tried again with the next retry round (readFailed), never in place: change
 	// handling goes on meanwhile. Each page is bounded, not the whole list: a long backlog on a
 	// slow database still completes.
@@ -836,6 +848,31 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 		d.readsAnswered()
 	}
 	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
+}
+
+// readLimitsChange reads the projects' limits after a change of a project, a unit of work of its
+// own.
+func (d *Dispatcher) readLimitsChange(ctx context.Context) {
+	we := wideevent.Begin(d.emitter, "run.limits")
+	defer we.Emit()
+	if d.readLimits(wideevent.NewContext(ctx, we)) {
+		we.Success()
+	}
+}
+
+// readLimits reads the projects' limits of runs executing at once and gives them to the Agents
+// (B139). A failed read leaves the former ones and asks for a resynchronisation.
+func (d *Dispatcher) readLimits(ctx context.Context) bool {
+	read, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
+	defer cancel()
+	limits, err := d.runs.ProjectLimits(read)
+	if err != nil {
+		wideevent.FromContext(ctx).Failure(err)
+		d.readFailed(ctx, err, true)
+		return false
+	}
+	d.agents.Limit(limits)
+	return true
 }
 
 // watched are the runs a resynchronisation reads one by one besides the open ones: those this

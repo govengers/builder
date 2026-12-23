@@ -159,7 +159,7 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 		if d.endedMeanwhile[run.ID] {
 			continue // ended after the read: its settled, if any, follows the welcome
 		}
-		d.running[run.ID] = dispatched{agent: agent.key, fence: run.Fence()}
+		d.running[run.ID] = dispatched{agent: agent.key, fence: run.Fence(), project: run.ProjectID}
 		d.track(run)
 		d.armBackstop(run)
 		if actions.excluded[run.ID] {

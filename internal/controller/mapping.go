@@ -51,6 +51,7 @@ func toProjectItem(project model.Project) api.ProjectItem {
 			ClearedAt: project.Secrets.CredentialClearedAt, Reason: project.Secrets.CredentialClearedReason,
 		},
 		OriginWebhookSecretRotatedAt: project.Secrets.WebhookSecretRotatedAt,
+		MaximumRunning:               project.MaximumRunning,
 		CreatedBy:                    project.CreatedBy, UpdatedBy: project.UpdatedBy, CreatedAt: project.CreatedAt, UpdatedAt: project.UpdatedAt,
 	}
 }

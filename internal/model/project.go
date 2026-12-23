@@ -34,6 +34,7 @@ const (
 	maximumSettingBranch   = 255 // the database's bound of a default branch and of a pattern
 	maximumProtected       = 20
 	maximumWarmRecipes     = 5
+	maximumRunningLimit    = 1000
 )
 
 var (
@@ -64,6 +65,8 @@ type Project struct {
 	OriginURL *string
 	Recipes   []Recipe
 	OriginSettings
+	// MaximumRunning is the most runs of the project that execute at once (B139), nil for no limit.
+	MaximumRunning *int
 	// OriginGeneration is raised by every change of the origin, its default branch, its protected
 	// branches or its credential; OriginURLGeneration only by a change of the origin's URL, which
 	// names the origin the mirror holds (B110, B111).
@@ -228,6 +231,9 @@ func (p Project) Changes(before Project) []FieldChange {
 	if !slices.Equal(p.WarmRecipes, before.WarmRecipes) {
 		changes = append(changes, FieldChange{Field: "warmRecipes", Before: before.WarmRecipes, After: p.WarmRecipes})
 	}
+	if !samePointed(p.MaximumRunning, before.MaximumRunning) {
+		changes = append(changes, FieldChange{Field: "maximumRunning", Before: before.MaximumRunning, After: p.MaximumRunning})
+	}
 	// The audit names a secret's change by its state, never its value (EVT-006).
 	if !sameOrigin(p.Secrets.Credential, before.Secrets.Credential) {
 		changes = append(changes, FieldChange{Field: "originCredential", Before: credentialState(before.Secrets), After: credentialState(p.Secrets)})
@@ -264,6 +270,10 @@ func (p Project) WithGenerations(before Project) Project {
 }
 
 func sameOrigin(left, right *string) bool {
+	return (left == nil) == (right == nil) && (left == nil || *left == *right)
+}
+
+func samePointed(left, right *int) bool {
 	return (left == nil) == (right == nil) && (left == nil || *left == *right)
 }
 
@@ -317,6 +327,10 @@ type ProjectChange struct {
 	// Credential sets the origin's credential, which the service seals; ClearCredential removes it.
 	Credential      *OriginCredential
 	ClearCredential bool
+	// MaximumRunning sets the most runs executing at once, ClearMaximumRunning removes the limit
+	// (B139).
+	MaximumRunning      *int
+	ClearMaximumRunning bool
 	// ClearWebhookSecret removes the webhook secret and the former one, so an installation can
 	// leave SEAL_KEYS once no project holds a sealed value (B110).
 	ClearWebhookSecret bool
@@ -371,6 +385,12 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	if c.WarmRecipes != nil {
 		changed.WarmRecipes = slices.Clone(c.WarmRecipes)
 	}
+	if c.MaximumRunning != nil {
+		changed.MaximumRunning = c.MaximumRunning
+	}
+	if c.ClearMaximumRunning {
+		changed.MaximumRunning = nil
+	}
 	if c.ClearOriginURL {
 		changed.OriginURL, changed.OriginSettings = nil, OriginSettings{}
 	}
@@ -387,11 +407,21 @@ func (c ProjectChange) Apply(project Project) (Project, error) {
 	if c.ClearOriginURL && (c.OriginURL != nil || c.DefaultBranch != nil || c.ProtectedBranches != nil || c.WarmRecipes != nil) {
 		broken.add("clearOriginUrl", "not together with originUrl, defaultBranch, protectedBranches or warmRecipes")
 	}
+	validateMaximumRunning(broken, c.MaximumRunning, c.ClearMaximumRunning)
 	validateSettings(broken, changed.Image, changed.OriginURL, changed.Recipes)
 	// A project of an older server keeps its https origin without a default branch until a change
 	// touches the origin: it is then not mirrored, and its status says why.
 	validateOriginSettings(broken, changed.OriginURL, changed.OriginSettings, changed.Recipes, c.OriginURL != nil || c.DefaultBranch != nil)
 	return changed, broken.err()
+}
+
+func validateMaximumRunning(broken violations, maximum *int, clearing bool) {
+	switch {
+	case maximum != nil && clearing:
+		broken.add("clearMaximumRunning", "not together with maximumRunning")
+	case maximum != nil && (*maximum < 1 || *maximum > maximumRunningLimit):
+		broken.add("maximumRunning", "1 to 1000")
+	}
 }
 
 // validateOriginSettings checks B110's settings beside the URL.
