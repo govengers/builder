@@ -18,18 +18,14 @@ const (
 var errNotAFetch = errors.New("git: not a request of an agent's fetch")
 
 // CheckFetchRequest admits what an agent's `git fetch` at depth 1 sends and nothing else (design
-// B134): protocol version 2's command fetch with wants, haves and shallows by commit id, or the
-// lone flush git probes a server with before a large request. upload-pack's other arguments and
+// B134): protocol version 2's command fetch with wants, haves and shallows by commit id. git's
+// probe before a request over its postBuffer is not admitted: the agent's buffer is above the
+// server's bound, so it never sends one. upload-pack's other arguments and
 // commands would answer by ref name, hidden refs or not: `deepen-not` says whether a ref exists,
 // `want-ref` and `include-tag` follow refs.
 func CheckFetchRequest(request []byte) error {
-	rest := string(request)
-	if rest == pktFlush {
-		return nil
-	}
-	var line string
-	var err error
-	if line, rest, err = nextPacket(rest); err != nil || line != "command=fetch" {
+	line, rest, err := nextPacket(string(request))
+	if err != nil || line != "command=fetch" {
 		return errNotAFetch
 	}
 	for line != pktDelim {

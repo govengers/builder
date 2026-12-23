@@ -35,7 +35,7 @@ const (
 // serverPostBuffer keeps git's whole request in one piece up to more than the server admits
 // (8 MiB): above its postBuffer git sends a probe first, without the Git-Protocol header, which
 // the server refuses.
-const serverPostBuffer = "9437184"
+const serverPostBuffer = "16777216"
 
 // ServerSourceOptions configure NewServerSource: ServerURL is BUILDER_URL, Key the agent's key.
 type ServerSourceOptions struct {

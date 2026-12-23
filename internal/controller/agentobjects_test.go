@@ -204,8 +204,8 @@ func TestAStoreOfManyShallowCommitsFetches(t *testing.T) {
 	require.NoError(t, err)
 	shallows, err := os.ReadFile(filepath.Join(directory, "shallow")) //nolint:gosec // G304: the test's store
 	require.NoError(t, err)
-	// 23 000 lines of 52 bytes each are over git's 1 MiB
-	for index := range 23_000 {
+	// 30 000 lines of 52 bytes each are well over git's default postBuffer of 1 MiB
+	for index := range 30_000 {
 		shallows = fmt.Appendf(shallows, "%040x\n", index+1)
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(directory, "shallow"), shallows, 0o600)) //nolint:gosec // G703: the test's store
@@ -406,7 +406,7 @@ func TestAnUploadDuringACollectionIsAnswered503(t *testing.T) {
 	t.Cleanup(func() { _ = file.Close() })
 	require.NoError(t, syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
 
-	status := requestObjects(t, application, objectsRequest{project: assign.Project.String(), key: key, upload: true, body: []byte("0000")})
+	status := requestObjects(t, application, objectsRequest{project: assign.Project.String(), key: key, upload: true, body: fetchRequestOf(64)})
 
 	require.Equal(t, http.StatusServiceUnavailable, status, "after the hold's wait")
 }
