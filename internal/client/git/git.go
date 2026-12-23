@@ -209,6 +209,9 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 		return err
 	}
 	defer release()
+	// A server that died while it took this run's push left the ref's lock: it goes before the
+	// push, so the client's push to the next server passes at once.
+	r.recoverPush(ctx, project, run)
 	_, err = r.git(ctx, "", gitCall{
 		refs: r.Path(project), configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", r.Path(project)},
 		environment: []string{"BUILDER_PUSH_REF=" + runRefs + run.String()}, stdin: input, stdout: output,
@@ -220,10 +223,11 @@ func (r *Repositories) Receive(ctx context.Context, project, run uuid.UUID, inpu
 	return err
 }
 
-// recoverPush heals the repository after a push whose ref a stale lock kept out (B75):
-// receive-pack reports that in its answer and exits 0, and its input cannot be read again, so the
-// push is not run again. When the run's ref is not there and its lock is, the stale ref locks are
-// removed under the refs lock held exclusive (recoverRefLocks), so the client's next push passes.
+// recoverPush heals the repository for a push whose ref a stale lock keeps out (B75). When the
+// run's ref is not there and its lock is, the stale ref locks are removed under the refs lock held
+// exclusive (recoverRefLocks). Before receive-pack that lets this push pass; after it, for a lock
+// left meanwhile, the client's next one: receive-pack reports a locked ref in its answer and exits
+// 0, and its input cannot be read again, so the push is not run again.
 func (r *Repositories) recoverPush(ctx context.Context, project, run uuid.UUID) {
 	path := r.Path(project)
 	ref := filepath.Join(path, filepath.FromSlash(runRefs+run.String()))

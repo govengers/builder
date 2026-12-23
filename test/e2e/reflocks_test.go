@@ -51,10 +51,9 @@ func TestTheStartRemovesAStalePackedRefsLockBeforeTheFirstAccept(t *testing.T) {
 	require.Equal(t, created.ID.String(), locks[0].(map[string]any)["repository"])
 }
 
-// A push whose ref a stale lock keeps out fails, and heals the repository: receive-pack's input
-// cannot be read again, so the push is not run again, but its lock failure removes the stale
-// locks, the client's next push passes and the run is judged (B75).
-func TestAPushThatAStaleLockKeepsOutHealsTheNextPush(t *testing.T) {
+// A push whose run's ref has a stale lock, left by a server that died while it took the push,
+// passes at the first attempt: the lock goes before receive-pack, and the run is judged (B75).
+func TestAPushPassesAStaleLockOfItsRef(t *testing.T) {
 	t.Parallel()
 	server := start(t)
 	admin := server.client(t, adminKey)
@@ -74,15 +73,12 @@ func TestAPushThatAStaleLockKeepsOutHealsTheNextPush(t *testing.T) {
 	caller.Write("go.mod", "module example.com/builder\n")
 	refspec := caller.Snapshot() + ":" + requested.RefName
 	output, err := caller.Push(server.serverURL+"/git/builder.git", requested.ID.String(), *requested.PushToken, refspec)
-	require.Error(t, err, "the stale lock keeps the first push out: %s", output)
+	require.NoError(t, err, "the stale lock goes before the push: %s", output)
 	server.events.await(t, 10*time.Second, func(event map[string]any) bool {
 		recovery, found := event["git"].(map[string]any)
 		return found && recovery["ref_lock_recovery"] != nil
 	})
-
-	output, err = caller.Push(server.serverURL+"/git/builder.git", requested.ID.String(), *requested.PushToken, refspec)
-	require.NoError(t, err, output)
 	_, frame = server.follow(t, requested.ID.String())
 	require.NotNil(t, frame.Verdict)
-	require.Equal(t, "green", *frame.Verdict, "the next push passed")
+	require.Equal(t, "green", *frame.Verdict)
 }
