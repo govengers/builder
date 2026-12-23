@@ -29,19 +29,20 @@ import (
 
 // The calls the metrics name, those of a runtime whatever runs behind it.
 const (
-	callPing    = "ping"
-	callImage   = "image_inspect"
-	callEvents  = "events"
-	callCreate  = "container_create"
-	callStart   = "container_start"
-	callKill    = "container_kill"
-	callRemove  = "container_remove"
-	callInspect = "container_inspect"
-	callList    = "container_list"
-	callAccess  = "access_review"
+	callPing       = "ping"
+	callImage      = "image_inspect"
+	callEvents     = "events"
+	callCreate     = "container_create"
+	callStart      = "container_start"
+	callKill       = "container_kill"
+	callRemove     = "container_remove"
+	callInspect    = "container_inspect"
+	callList       = "container_list"
+	callAccess     = "access_review"
+	callSayDrained = "drain_mark"
 )
 
-var calls = []string{callPing, callImage, callEvents, callCreate, callStart, callKill, callRemove, callInspect, callList, callAccess}
+var calls = []string{callPing, callImage, callEvents, callCreate, callStart, callKill, callRemove, callInspect, callList, callAccess, callSayDrained}
 
 // The bounds of the runtime's calls (RES-001).
 const (

@@ -57,7 +57,8 @@ type HostOptions struct {
 	StopBound  time.Duration
 	PoolRhythm time.Duration
 	// Drain, nil for an agent that is never drained, takes the agent out of service once it is
-	// closed: no new run, what it holds finished, then its stop.
+	// closed: no new run, what it holds finished, then its stop (under a drainSayer it stays
+	// instead, until its stop).
 	Drain      <-chan struct{}
 	Executions func(shutdown context.Context, identity Identity, sandboxes containers.Runtime) (Executions, error)
 	Store      runs.Store
@@ -181,8 +182,8 @@ func (h *Host) Checks() map[string]health.Check {
 // agent follows and cleans up its containers (W8f), begin only behind socket.Greeted. At ctx's end
 // the agent stops as B86 says while its socket still delivers: no free slot, its runs finished
 // errored "the agent stopped", their sandboxes removed and released, and those frames written;
-// then the socket closes. A closed Drain ends it too, ending no run: Start then answers errDrained.
-// Start returns once every task it started ended.
+// then the socket closes. A closed Drain ends it too, ending no run (under a drainSayer only at
+// ctx's end after it): Start then answers errDrained. Start returns once every task it started ended.
 func (h *Host) Start(ctx context.Context, identity Identity) error {
 	shutdown, shut := context.WithCancel(context.Background()) // ends once the stop is done, or at any failed start
 	defer shut()
@@ -292,6 +293,7 @@ func (h *Host) freeForImages() (int64, error) {
 type runtimeSide struct {
 	runtime    containers.Runtime
 	images     imageRuntime
+	sayer      drainSayer
 	executions Executions
 	opened     chan struct{}
 }
@@ -308,7 +310,8 @@ func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeS
 		return runtimeSide{}, err
 	}
 	images, _ := client.(imageRuntime) // Docker's client alone: a cluster's kubelet pulls (B145)
-	return runtimeSide{runtime: client, images: images, executions: executions, opened: make(chan struct{})}, nil
+	sayer, _ := client.(drainSayer)
+	return runtimeSide{runtime: client, images: images, sayer: sayer, executions: executions, opened: make(chan struct{})}, nil
 }
 
 // watch is the task of the runtime's events: those of the agent's containers go to the
@@ -341,15 +344,27 @@ func (s runtimeSide) route(once *sync.Once, event containers.Event) {
 func (h *Host) Drained() bool { return h.drained.Load() }
 
 // stop is the task of the agent's stop at ctx's end (B86), or once a drained agent holds nothing;
-// it ends the other tasks once done.
+// it ends the other tasks once done. Under a runtime that would start it again (drainSayer) a
+// drained agent says so and stays until ctx ends.
 func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) task {
 	return func(running context.Context) error {
+		sayer := h.runtime.Load().sayer // stored before the tasks start
+		if sayer != nil {
+			h.say(ctx, running, sayer, false, h.options.Drain) // a container started again begins undrained
+		}
 		select {
 		case <-ctx.Done():
 		case <-running.Done():
 			return nil // another task ended the agent
 		case <-h.options.Drain:
 			h.drain(ctx, running, machine)
+			if sayer != nil && h.drained.Load() {
+				h.say(ctx, running, sayer, true, nil)
+				select {
+				case <-ctx.Done():
+				case <-running.Done():
+				}
+			}
 			if running.Err() != nil {
 				return nil
 			}
@@ -378,24 +393,6 @@ func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) 
 		we.Success()
 		return errStopDone
 	}
-}
-
-// drain takes the agent out of service and waits until it may end (runs.Machine.Drained), or ctx
-// or running ends: ctx's end is the usual stop, which ends what still runs.
-func (h *Host) drain(ctx, running context.Context, machine *runs.Machine) {
-	we := wideevent.Begin(h.options.Emitter, "agent.drain")
-	defer we.Emit()
-	waiting, cancel := context.WithCancel(ctx)
-	defer cancel()
-	defer context.AfterFunc(running, cancel)() // a bare cancel: it cannot fail
-	machine.Drain()
-	connection := h.socket.Load() // stored before the tasks start
-	if err := machine.Drained(waiting, connection.Connected); err != nil {
-		we.Bool("agent.drain.cut_short", true)
-		return
-	}
-	h.drained.Store(true)
-	we.Success()
 }
 
 // resyncBound bounds the runtime's questions after its event stream opened again (B88).

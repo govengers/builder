@@ -43,6 +43,8 @@ type installation struct {
 	cli        string
 	url        string
 	key        string
+	// project is the one `run` judges trees of
+	project string
 }
 
 // kubectl runs kubectl against the suite's cluster alone.
@@ -131,7 +133,7 @@ func (i *installation) run(ctx context.Context, directory, script string) (int, 
 	}
 	command := exec.CommandContext(ctx, i.cli, "run", "check")
 	command.Dir = directory
-	command.Env = append(os.Environ(), "BUILDER_URL="+i.url, "BUILDER_API_KEY="+i.key, "BUILDER_PROJECT=demo")
+	command.Env = append(os.Environ(), "BUILDER_URL="+i.url, "BUILDER_API_KEY="+i.key, "BUILDER_PROJECT="+i.project)
 	output, err := command.CombinedOutput()
 	var exited *exec.ExitError
 	if errors.As(err, &exited) {
@@ -176,7 +178,7 @@ func install(t *testing.T) *installation {
 	random := make([]byte, 32)
 	_, _ = rand.Read(random)
 	installed := &installation{
-		client: client, kubeconfig: os.Getenv("BUILDER_KIND_KUBECONFIG"), cli: os.Getenv("BUILDER_KIND_CLI"), key: fmt.Sprintf("%x", random),
+		client: client, kubeconfig: os.Getenv("BUILDER_KIND_KUBECONFIG"), cli: os.Getenv("BUILDER_KIND_CLI"), project: "demo", key: fmt.Sprintf("%x", random),
 	}
 	installed.kubectl(t, "create", "namespace", serverNamespace)
 	installed.secret(t, serverNamespace, "builder-server", installed.key)
@@ -276,4 +278,7 @@ func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 	code, said, err := installed.run(t.Context(), directory, "echo again")
 	require.NoError(t, err, said)
 	require.Zero(t, code, said)
+
+	t.Run("the files of parts reach the closing part", installed.closesOverParts)
+	t.Run("a drained agent ends its run first", installed.drains)
 }
