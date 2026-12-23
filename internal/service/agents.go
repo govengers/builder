@@ -330,9 +330,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
-		h.pool.forget(key) // the report is the connection's: the new one sends its own
-		h.disconnect.WithLabelValues(DisconnectReplaced).Inc()
-		replaced.connection.Close(protocol.CloseReplaced, "replaced")
+		h.closeReplaced(key, replaced)
 	}
 	// A revocation that committed after the write found no connection of the key yet: the key
 	// is read once more, under the key's lock. A connection it closed is no connection at all.
@@ -345,6 +343,14 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return 0, AgentWelcome{}, err
 	}
 	return generation, welcome, nil
+}
+
+// closeReplaced ends the connection a newer one of the agent took over from, and drops its pool
+// report: the new one sends its own.
+func (h *AgentHub) closeReplaced(key uuid.UUID, replaced *agentLink) {
+	h.pool.forget(key)
+	h.disconnect.WithLabelValues(DisconnectReplaced).Inc()
+	replaced.connection.Close(protocol.CloseReplaced, "replaced")
 }
 
 // welcome asks the observer what the connection's welcome carries; one it cannot answer closes

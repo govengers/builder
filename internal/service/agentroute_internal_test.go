@@ -29,51 +29,51 @@ func newRouting(wait time.Duration) routing {
 }
 
 // connect adds an agent of the key that starts with first and has free slots.
-func (r routing) connect(first byte, free int) *dispatchedAgent {
+func (routes routing) connect(first byte, free int) *dispatchedAgent {
 	agent := &dispatchedAgent{key: uuid.UUID{first}, runs: free, free: free}
-	r.agents[agent.key] = agent
+	routes.agents[agent.key] = agent
 	return agent
 }
 
-func (r routing) reports(agent *dispatchedAgent, digests map[string]string) {
-	r.hub.pool.report(agent.key, protocol.Pool{Projects: []protocol.PoolProject{{Project: r.project, Digests: digests}}})
+func (routes routing) reports(agent *dispatchedAgent, digests map[string]string) {
+	routes.hub.pool.report(agent.key, protocol.Pool{Projects: []protocol.PoolProject{{Project: routes.project, Digests: digests}}})
 }
 
-func (r routing) run() waitingRun {
-	return waitingRun{run: uuid.New(), project: r.project, image: routedImage, offered: time.Now()}
+func (routes routing) run() waitingRun {
+	return waitingRun{run: uuid.New(), project: routes.project, image: routedImage, offered: time.Now()}
 }
 
 // The run goes to the free agent with the most slots among those that report its image, equal
 // ones by key; an agent without the image never takes it while one reports it, busy or not.
 func TestTheRouteGoesByImageThenFreeSlotsThenKey(t *testing.T) {
 	t.Parallel()
-	r := newRouting(time.Hour)
+	routes := newRouting(time.Hour)
 	held := map[string]string{routedImage: "sha256:a"}
-	without := r.connect(1, 9)
-	second := r.connect(3, 2)
-	first := r.connect(2, 2)
-	r.reports(without, map[string]string{})
-	r.reports(second, held)
-	r.reports(first, held)
+	without := routes.connect(1, 9)
+	second := routes.connect(3, 2)
+	first := routes.connect(2, 2)
+	routes.reports(without, map[string]string{})
+	routes.reports(second, held)
+	routes.reports(first, held)
 
 	for range 20 { // the agents' map has no order of its own
-		agent, _ := r.route(r.run())
+		agent, _ := routes.route(routes.run())
 		require.Same(t, first, agent, "equal slots: the lower key")
 	}
 	second.free = 3
-	agent, _ := r.route(r.run())
+	agent, _ := routes.route(routes.run())
 	require.Same(t, second, agent, "more slots")
 
 	first.free, second.free = 0, 0
-	run := r.run()
+	run := routes.run()
 	run.offered = time.Now().Add(-2 * time.Hour)
-	agent, until := r.route(run)
+	agent, until := routes.route(run)
 	require.Nil(t, agent, "its agents are busy, however long it waited")
 	require.True(t, until.IsZero())
 
 	second.free = 1
-	r.forgetting[second.key] = &forgottenHello{}
-	agent, until = r.route(run)
+	routes.forgetting[second.key] = &forgottenHello{}
+	agent, until = routes.route(run)
 	require.Nil(t, agent, "a forgotten session takes nothing, and still has the image")
 	require.True(t, until.IsZero())
 }
@@ -82,22 +82,22 @@ func TestTheRouteGoesByImageThenFreeSlotsThenKey(t *testing.T) {
 // and the last agent's leave; then any free agent takes it.
 func TestARunWithoutAReportingAgentWaitsBounded(t *testing.T) {
 	t.Parallel()
-	r := newRouting(time.Hour)
-	free := r.connect(1, 1)
-	run := r.run()
+	routes := newRouting(time.Hour)
+	free := routes.connect(1, 1)
+	run := routes.run()
 
-	agent, until := r.route(run)
+	agent, until := routes.route(run)
 	require.Nil(t, agent)
 	require.Equal(t, run.offered.Add(time.Hour), until)
 
 	run.offered = time.Now().Add(-2 * time.Hour)
-	agent, _ = r.route(run)
+	agent, _ = routes.route(run)
 	require.Same(t, free, agent, "the wait is over")
 
-	r.agentLeft = time.Now()
-	agent, until = r.route(run)
+	routes.agentLeft = time.Now()
+	agent, until = routes.route(run)
 	require.Nil(t, agent, "the agent that had it may be reconnecting")
-	require.Equal(t, r.agentLeft.Add(time.Hour), until)
+	require.Equal(t, routes.agentLeft.Add(time.Hour), until)
 }
 
 // A digest of a reference that is no target any more stays while the connection lasts; one of the
