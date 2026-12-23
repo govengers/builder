@@ -156,6 +156,9 @@ func (r *RunRepository) GiveUpUnits(ctx context.Context, run uuid.UUID, summary 
 	if err != nil {
 		return fmt.Errorf("list the held units of run %s: %w", run, mapError(err))
 	}
+	if len(held) > heldUnitAssignmentsOfAgentBound {
+		return fmt.Errorf("list the held units of run %s: more than %d", run, heldUnitAssignmentsOfAgentBound)
+	}
 	for _, id := range held {
 		_, err := r.MoveAssignment(ctx, id, "giveUpAssignment", func(current model.Assignment) (model.Assignment, error) {
 			return current.GivenUpOn(model.GiveUp{Agent: current.Agent, Fence: current.Fence, Summary: summary})

@@ -50,8 +50,9 @@ SELECT * FROM assignments WHERE id = @id;
 
 -- name: LockHeldAssignmentsOfRun :many
 -- The build's and units' assignments of a run that agents hold, locked until the transaction ends:
--- a cancel's (B123). Through assignments_run.
-SELECT id FROM assignments WHERE run_id = @run_id AND state = 'assigned' AND kind <> 'command' ORDER BY id FOR UPDATE;
+-- a cancel's (B123). Through assignments_run; held ones are bounded by the slots of the run's agent,
+-- one row beyond that bound so that a full page shows.
+SELECT id FROM assignments WHERE run_id = @run_id AND state = 'assigned' AND kind <> 'command' ORDER BY id LIMIT 1001 FOR UPDATE;
 
 -- name: ListHeldUnitAssignments :many
 -- The builds' and units' assignments agents hold (B83, B85): what a leading period learns from the
