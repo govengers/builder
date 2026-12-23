@@ -48,6 +48,7 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 	if pending := d.forgetting[key]; pending != nil && pending.runs[finished.Assignment] {
 		return // a forgotten assignment: given up, its report refused (B85); settled follows the end
 	}
+	d.reportedRed(key, finished)
 	registered := verdictKey{run: finished.Assignment, agent: key}
 	if current := d.verdicts[registered]; current != nil {
 		switch {
@@ -66,6 +67,22 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 	}
 	d.verdicts[registered] = verdict
 	go d.finish(d.ctx, registered, verdict)
+}
+
+// reportedRed takes a red part's report before its verdict is written: the agent says its slot is
+// free right after, so the next run gets it without the record saying red yet (B139). The caller
+// holds the mutex.
+func (d *AgentDispatch) reportedRed(key uuid.UUID, finished protocol.Finished) {
+	if model.Verdict(finished.Outcome.Verdict) != model.VerdictRed {
+		return
+	}
+	owner, found := d.running[finished.Assignment]
+	if !found {
+		owner = d.writing[finished.Assignment] // reported before its write was answered
+	}
+	if owner.agent == key && owner.split != uuid.Nil {
+		d.queue.reddened(owner.split, time.Now())
+	}
 }
 
 // dropVerdict ends a pending verdict; the caller holds the mutex.

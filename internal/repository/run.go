@@ -643,7 +643,7 @@ func (r *RunRepository) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, t
 		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, mapError(err))
 	}
 	run := toRun(row.Run, row.Project, row.FilesPrunedAt)
-	run.SplitQueuedAt, run.SplitRedAt = timeOf(row.SplitQueuedAt), timeOf(row.SplitRedAt)
+	run.SplitQueuedAt, run.SplitRedAge = timeOf(row.SplitQueuedAt), ageOf(row.SplitRedAt, row.ReadAt)
 	if err := withAssignments(ctx, queries, []*model.Run{run}); err != nil {
 		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, err)
 	}
@@ -699,7 +699,7 @@ func (r *RunRepository) inStates(ctx context.Context, perPage time.Duration, sta
 		page := make([]*model.Run, 0, len(rows))
 		for _, row := range rows {
 			run := withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
-			run.SplitQueuedAt, run.SplitRedAt = timeOf(row.SplitQueuedAt), timeOf(row.SplitRedAt)
+			run.SplitQueuedAt, run.SplitRedAge = timeOf(row.SplitQueuedAt), ageOf(row.SplitRedAt, row.ReadAt)
 			page = append(page, run)
 		}
 		if err := withAssignments(ctx, queries, page); err != nil {
@@ -829,7 +829,7 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 		return nil, err
 	}
 	run := withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
-	run.SplitQueuedAt, run.SplitRedAt = timeOf(row.SplitQueuedAt), timeOf(row.SplitRedAt)
+	run.SplitQueuedAt, run.SplitRedAge = timeOf(row.SplitQueuedAt), ageOf(row.SplitRedAt, row.ReadAt)
 	return run, withAssignments(ctx, queries, []*model.Run{run})
 }
 
@@ -932,6 +932,15 @@ func timeOf(column *time.Time) time.Time {
 		return time.Time{}
 	}
 	return *column
+}
+
+// ageOf is how long before now since was, both of the database's clock, nil without since.
+func ageOf(since *time.Time, now time.Time) *time.Duration {
+	if since == nil {
+		return nil
+	}
+	age := now.Sub(*since)
+	return &age
 }
 
 func textOf(column *string) string {

@@ -229,6 +229,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	}
 	dispatcher.agents.Pause(dispatcher.led)
 	dispatcher.agents.Hold(true) // until a resynchronisation releases them (B139)
+	options.RunService.OnRedPart(dispatcher.agents.Reddened)
 	for _, collector := range []prometheus.Collector{dispatcher.readFailures, dispatcher.expiryRetries} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("dispatcher: register metrics: %w", err)
@@ -1161,9 +1162,6 @@ func (d *Dispatcher) mergeParts(run model.Run) {
 	case run.Split() && (run.State == model.RunStateRunning || run.State == model.RunStateCancelled):
 		d.submitSplit(run.ID)
 	case run.Unmerged():
-		if run.Verdict == model.VerdictRed && run.FinishedAt != nil {
-			d.agents.Reddened(*run.ParentRun, *run.FinishedAt)
-		}
 		d.submitSplit(*run.ParentRun)
 	}
 }

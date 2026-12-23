@@ -2,12 +2,12 @@ package service_test
 
 import (
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
@@ -53,24 +53,26 @@ func TestOnlyARedPartPutsItsSplitRunBehindTheOthers(t *testing.T) {
 			agent.free(1)
 			assign, split, _ := agent.take(t)
 			require.Equal(t, first, split)
-			agent.free(0)
-			if table.verdict == "" {
+			switch {
+			case table.verdict == "":
 				_, err := application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: assign.Assignment}, nil)
 				require.NoError(t, err)
-			} else {
+				awaitWaiting(t, application, 3)
+				agent.free(1)
+			case table.restarted:
+				agent.free(0)
 				agent.endAs(assign, table.verdict, 1)
-			}
-			awaitWaiting(t, application, 3)
-			require.Eventually(t, func() bool { executing, _ := application.Execution.Dispatcher.Counts(); return executing == 0 },
-				testapplication.AwaitDeadline, 5*time.Millisecond)
-			if table.restarted {
+				awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
 				application.Stop()
 				application = testapplication.NewLeading(t, options)
 				awaitWaiting(t, application, 3)
 				agent = connectSlotAgent(t, application, key, 1)
+				agent.free(1)
+			default:
+				// the agent's slot is free right after its report, whatever the server has written
+				agent.endAs(assign, table.verdict, 1)
+				agent.free(1)
 			}
-
-			agent.free(1)
 			_, split, _ = agent.take(t)
 
 			want := first

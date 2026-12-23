@@ -119,7 +119,7 @@ func (d *AgentDispatch) registerRun(run model.Run, key uuid.UUID) bool {
 		d.rebindCopy(run.ID, key, current.fence, fence)
 	}
 	d.taken(run.ID)
-	d.running[run.ID] = dispatched{agent: key, fence: fence, project: run.ProjectID}
+	d.running[run.ID] = dispatched{agent: key, fence: fence, project: run.ProjectID, split: splitOf(run)}
 	if d.commands == nil {
 		d.commands = map[uuid.UUID]model.Run{}
 	}

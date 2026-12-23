@@ -180,6 +180,8 @@ type dispatched struct {
 	agent   uuid.UUID
 	fence   int64
 	project uuid.UUID
+	// split is a part's split run, uuid.Nil for every other.
+	split uuid.UUID
 	// found is set on a writing entry whose commit a resume read.
 	found *model.Run
 	// generation is that of the log of a holder set aside by a pause: its assignment, which says
@@ -279,20 +281,22 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 	d.mutex.Lock()
 	_, held := d.running[run]
 	_, written := d.writing[run]
+	waiting := waitingRun{run: run, split: splitOf(offered), redAt: redAtOf(offered)}
+	d.queue.noteRed(waiting) // also of a run that waits already: the record may know more
 	if held || written || d.queue.has(run) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), redAt: offered.SplitRedAt, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: waiting.split, redAt: waiting.redAt, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
 }
 
-// Reddened implements Agents: the split run's waiting parts go behind all other waiting work.
-func (d *AgentDispatch) Reddened(split uuid.UUID, redAt time.Time) {
+// Reddened implements Agents.
+func (d *AgentDispatch) Reddened(split uuid.UUID) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	d.queue.reddened(split, redAt)
+	d.queue.reddened(split, time.Now())
 }
 
 // Withdraw implements Agents: a run that ended in the record leaves the queue, and its agent gets
@@ -844,7 +848,7 @@ func (d *AgentDispatch) assignAtMost(most int) (taken int) {
 		agent, _ := d.route(&next, routes)
 		next.last = d.warm.last(next.affinity)
 		agent.pending++
-		d.writing[next.run] = dispatched{agent: agent.key, project: next.project}
+		d.writing[next.run] = dispatched{agent: agent.key, project: next.project, split: next.split}
 		d.inflight[agent.key]++
 		ctx := d.ctx
 		go d.write(ctx, agent, next, d.period)

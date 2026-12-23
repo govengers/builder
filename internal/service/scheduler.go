@@ -57,6 +57,7 @@ func (s *Scheduler) Offer(run, project uuid.UUID, queuedAt time.Time) {
 
 func (s *Scheduler) offer(offered waitingRun) {
 	s.mutex.Lock()
+	s.queue.noteRed(offered) // also of a run that waits already: the record may know more
 	if _, running := s.running[offered.run]; running || s.queue.has(offered.run) {
 		s.mutex.Unlock()
 		return
