@@ -259,6 +259,8 @@ export interface RunItem {
   savedSeconds: number | null
   filesPrunedAt: string | null
   maintenanceUntil: string | null
+  waitingFor: WaitingFor | null
+  waitingFailure: string | null
   agentId: string | null
   agentName: string | null
   load: RunLoad | null
@@ -349,3 +351,6 @@ export interface UpdateProjectRequest {
 
 /** github.com/govengers/builder/pkg/api.Verdict */
 export type Verdict = 'green' | 'red' | 'errored'
+
+/** github.com/govengers/builder/pkg/api.WaitingFor */
+export type WaitingFor = 'push' | 'commit'

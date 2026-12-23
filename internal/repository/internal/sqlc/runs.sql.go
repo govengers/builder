@@ -12,6 +12,17 @@ import (
 	"github.com/google/uuid"
 )
 
+const announceWaitingRun = `-- name: AnnounceWaitingRun :exec
+UPDATE runs SET id = id WHERE id = $1 AND state = 'waiting'
+`
+
+// A write that changes nothing but notifies the live reads of a waiting run (B113): what they
+// answer of it besides its row changed.
+func (q *Queries) AnnounceWaitingRun(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, announceWaitingRun, id)
+	return err
+}
+
 const answerRun = `-- name: AnswerRun :execrows
 UPDATE runs SET
     state = 'finished', verdict = 'green', exit_code = 0, summary = $1,

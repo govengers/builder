@@ -7,10 +7,12 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/snapshot"
 )
 
@@ -35,6 +37,9 @@ type reporter interface {
 	// following is a connection to the log stream of run that opened: at offset, the attempt-th
 	// connection of this follow.
 	following(runID string, offset int64, attempt int)
+	// awaiting is a run with --ref that waits for its commit, which the server fetches from the
+	// project's origin (B113).
+	awaiting(run Run)
 	// log is the writer the log of run goes to; its Close flushes what it holds.
 	log(runID string) io.WriteCloser
 	ended(outcome runOutcome)
@@ -77,6 +82,8 @@ func reattachCommand(runID string) string {
 type humanReporter struct {
 	stdout io.Writer
 	stderr io.Writer
+	// mutex orders the lines: what a waiting run waits for is said beside the following.
+	mutex sync.Mutex
 }
 
 func (h *humanReporter) snapshotTaken(taken snapshot.Snapshot, duration time.Duration) {
@@ -117,6 +124,15 @@ func (h *humanReporter) following(runID string, offset int64, attempt int) {
 		return
 	}
 	h.line("following run %s again from byte %d (attempt %d)", runID, offset, attempt)
+}
+
+func (h *humanReporter) awaiting(run Run) {
+	why := ""
+	if run.WaitingFailure != "" {
+		why = "; the origin could not be fetched: " + run.WaitingFailure
+	}
+	h.line("run %s waits since %s for commit %s, which the server fetches from the project's origin%s",
+		run.ID, run.CreatedAt.Local().Format(time.RFC3339), short(run.Commit), why)
 }
 
 func (h *humanReporter) log(string) io.WriteCloser {
@@ -165,6 +181,12 @@ func (h *humanReporter) listed(run Run) {
 	if run.Agent != "" {
 		agent = "  " + oneLine(run.Agent)
 	}
+	switch run.WaitingFor {
+	case string(model.WaitingForPush):
+		agent += "  for its push"
+	case string(model.WaitingForCommit):
+		agent += "  for commit " + short(run.Commit)
+	}
 	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-9s  %s  %s  %s%s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339), agent) // a failed write is recorded by CLI.Run, which then exits 4
 }
 
@@ -186,6 +208,8 @@ func (h *humanReporter) failed(err error) {
 }
 
 func (h *humanReporter) line(format string, arguments ...any) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
 	_, _ = fmt.Fprintf(h.stderr, format+"\n", arguments...) // a failed write is recorded by CLI.Run, which then exits 4
 }
 
@@ -278,6 +302,7 @@ type jsonReporter struct {
 	encoder  *json.Encoder
 	failures *outputFailures
 	stderr   *humanReporter
+	mutex    sync.Mutex // orders the events, as humanReporter's does the lines
 }
 
 func newJSONReporter(stdout, stderr io.Writer, failures *outputFailures) *jsonReporter {
@@ -320,6 +345,13 @@ func (j *jsonReporter) maintenance(until time.Time) {
 
 func (j *jsonReporter) following(runID string, offset int64, attempt int) {
 	j.emit(map[string]any{"event": "following", "run": runID, "offset": offset, "attempt": attempt})
+}
+
+func (j *jsonReporter) awaiting(run Run) {
+	j.emit(map[string]any{
+		"event": "waiting", "run": run.ID, "waitingFor": run.WaitingFor, "commit": run.Commit,
+		"since": run.CreatedAt.UTC().Format(time.RFC3339), "failure": nullable(run.WaitingFailure),
+	})
 }
 
 func (j *jsonReporter) log(runID string) io.WriteCloser {
@@ -387,6 +419,8 @@ func (j *jsonReporter) emit(event any) {
 }
 
 func (j *jsonReporter) encode(event any) error {
+	j.mutex.Lock()
+	defer j.mutex.Unlock()
 	err := j.encoder.Encode(event)
 	if err != nil {
 		j.failures.record(fmt.Errorf("encode an event: %w", err))

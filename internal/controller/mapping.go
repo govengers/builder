@@ -115,6 +115,9 @@ func toRunItem(run model.Run) api.RunItem {
 	if run.Verdict != "" {
 		item.Verdict = new(api.Verdict(run.Verdict))
 	}
+	if waiting := run.WaitingFor(); waiting != "" {
+		item.WaitingFor = new(api.WaitingFor(waiting))
+	}
 	if run.IsPart() {
 		item.ParentRun, item.Part = run.ParentRun, &run.Part
 	}

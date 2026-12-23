@@ -727,7 +727,10 @@ func failureClass(err error) string {
 // failureOutcome is the errored outcome of a run that failed before its command ended (B63,
 // B69).
 func failureOutcome(err error) model.Outcome {
+	var awaited *model.CommitAwaitedError
 	switch {
+	case errors.As(err, &awaited): // why it never came, a closed set of words (B113)
+		return model.Errored(awaited.Error())
 	case errors.Is(err, model.ErrCommitNotFound):
 		return model.Errored(model.ErrCommitNotFound.Error())
 	case errors.Is(err, model.ErrSubmodules):

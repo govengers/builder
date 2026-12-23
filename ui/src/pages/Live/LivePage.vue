@@ -102,7 +102,7 @@ function retry(): void {
 
     <section class="kpis" aria-label="Figures">
       <StatTile label="Active runs" period="now" :value="loading || !figures ? undefined : String(figures.running + figures.waiting)"
-        :foot="`${figures?.running ?? 0} running · ${figures?.waiting ?? 0} waiting for push`" />
+        :foot="`${figures?.running ?? 0} running · ${figures?.waiting ?? 0} waiting`" />
       <StatTile label="Queued runs" period="now" :value="loading || !figures ? undefined : String(figures.queued)"
         :foot="`${figures?.slotsInUse ?? 0} of ${figures?.slotsTotal ?? 0} slots in use · median wait ${clockOrDash(figures?.queueWaitMedianMs)} (last hour)`" />
       <StatTile label="Time to verdict" :period="`median, ${today}`" :value="loading || !figures ? undefined : clockOrDash(figures.timeToVerdictMedianMs)"
@@ -122,7 +122,7 @@ function retry(): void {
         <div class="head">
           <h2 id="live-runs">Live runs</h2>
           <div class="legend" aria-label="Stages">
-            <span><i class="sw sw--waiting" />waiting for push</span><span><i class="sw sw--queued" />queued</span><span><i class="sw sw--running" />running</span>
+            <span><i class="sw sw--waiting" />waiting</span><span><i class="sw sw--queued" />queued</span><span><i class="sw sw--running" />running</span>
             <span><i class="sw sw--current" />stage now</span>
           </div>
         </div>

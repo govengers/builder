@@ -299,6 +299,7 @@ type Execution struct {
 	Sandboxes     *Sandboxes
 	Logs          *runlog.Logs
 	Intake        *service.IntakeService
+	Origins       *service.OriginService // nil without ExecutionOptions.Origin
 	Executions    *service.ExecutionService
 	Answers       *service.AnswerService
 	Policy        string // the execution policy's fingerprint
@@ -371,6 +372,9 @@ type ExecutionOptions struct {
 	// IntakeRemote replaces the git remote the intake works with, for a test that watches or
 	// steers it; nil for the real one.
 	IntakeRemote func(remote *git.Repositories) service.Remote
+	// Origin, when set, makes the server mirror its projects' origins, as cmd/server does (B112),
+	// and its intake wait for a commit a fetch may bring (B113).
+	Origin *OriginOptions
 	// BeforeOpen is housekeeping's seam between the inspection and the opening of a directory.
 	BeforeOpen func(name string)
 	// RecordAttemptTimeout bounds the executor's writes of a start or a verdict; zero is its default.
@@ -521,7 +525,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
 		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, Leadership: application.leadership(),
-		PushHoldTimeout: options.PushHoldTimeout,
+		PushHoldTimeout: options.PushHoldTimeout, Origins: execution.newOrigins(t, application, repositories, options),
 	})
 	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{
@@ -535,13 +539,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		},
 	})
 	require.NoError(t, err)
-	deadline, slots := options.WaitingDeadline, options.Slots
-	if deadline == 0 {
-		deadline = 10 * time.Minute
-	}
-	if slots == 0 {
-		slots = 4
-	}
+	deadline, slots := cmp.Or(options.WaitingDeadline, 10*time.Minute), cmp.Or(options.Slots, 4)
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.serverSandboxes(options),
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
@@ -555,6 +553,9 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		LookupDeadline: options.LookupDeadline, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
+	if execution.Origins != nil {
+		execution.runOrigins(t, application)
+	}
 	room := service.NewRoomLedger(execution.DataDirectory)
 	execution.BlobSweeper = execution.newRemoteControllers(t, application.Keys, repositories.RunBlobs, room, options.BlobBounds)
 	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout, Holder: application.Identities})

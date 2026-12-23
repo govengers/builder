@@ -4,6 +4,8 @@ import (
 	"context"
 	"time"
 
+	"github.com/govengers/builder/internal/client/git"
+
 	"github.com/google/uuid"
 
 	"github.com/govengers/builder/internal/model"
@@ -267,3 +269,70 @@ func (d *Dispatcher) LimitOf(project uuid.UUID) int {
 
 // ServerExecutes switches a run service to EXECUTION=server, as a restart with it would.
 func ServerExecutes(runs *RunService) { runs.serverExecutes = true }
+
+// ParkedAfterPush is how many wait for the run's intake to be let go (AfterPush).
+func (s *IntakeService) ParkedAfterPush(run uuid.UUID) int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if current, found := s.admissions[run]; found {
+		return len(current.after)
+	}
+	return 0
+}
+
+// Running says whether a fetch of the project is admitted and not ended.
+func (s *OriginService) Running(project uuid.UUID) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	state, found := s.states[project]
+	return found && state.running
+}
+
+// LastStart is when the project's last fetch was admitted.
+func (s *OriginService) LastStart(project uuid.UUID) time.Time {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.state(project).lastStart
+}
+
+// SetRoomFree replaces what the data volume's ledger reads as free.
+func (s *OriginService) SetRoomFree(free func() (int64, error)) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.room = NewRoomLedgerOf(free)
+}
+
+// Resync is what the change feed's resynchronisation does.
+func (d *Dispatcher) Resync() { d.onResync() }
+
+// pausingPublication acts inside a publication: after its refs moved, and in place of its import.
+type pausingPublication struct {
+	publishingRepositories
+	published func()
+	importing func() error
+}
+
+func (p *pausingPublication) PackCount(project uuid.UUID) (int, error) {
+	if p.published != nil {
+		p.published()
+	}
+	return p.publishingRepositories.PackCount(project)
+}
+
+func (p *pausingPublication) ImportMirror(project uuid.UUID, fetched *git.MirrorFetched) error {
+	if p.importing != nil {
+		if err := p.importing(); err != nil {
+			return err
+		}
+	}
+	return p.publishingRepositories.ImportMirror(project, fetched)
+}
+
+// OnPublication has published called after a publication moved the refs, before it returns, and
+// importing before each import, whose error it then is. Set while no fetch runs.
+func (s *OriginService) OnPublication(published func(), importing func() error) {
+	s.publisher.repositories = &pausingPublication{publishingRepositories: s.publisher.repositories, published: published, importing: importing}
+}
+
+// WrapPins replaces what holds a run's commit.
+func (s *RunService) WrapPins(wrap func(Pins) Pins) { s.pins = wrap(s.pins) }

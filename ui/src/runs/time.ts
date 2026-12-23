@@ -67,7 +67,13 @@ export function elapsed(run: RunItem, now: number): number {
 /** A stage of a run in M1 (design B62): waiting for its push, queued, running. */
 export type Stage = 'waiting' | 'queued' | 'running'
 
-export const stageNames: Record<Stage, string> = { waiting: 'Waiting for push', queued: 'Queued', running: 'Running' }
+/** A stage's name; what a run waits for is known only while it waits (B113). */
+export function stageName(stage: Stage, waitingFor: RunItem['waitingFor']): string {
+  if (stage === 'queued') return 'Queued'
+  if (stage === 'running') return 'Running'
+  if (waitingFor === null) return 'Waiting'
+  return waitingFor === 'commit' ? 'Waiting for its commit' : 'Waiting for push'
+}
 
 export interface StageSpan {
   stage: Stage

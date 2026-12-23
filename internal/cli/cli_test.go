@@ -715,10 +715,12 @@ func TestNewRefusesMissingCollaborators(t *testing.T) {
 
 // harness runs the CLI against fakes of the API, the snapshot, the push and the log stream.
 type harness struct {
-	t              *testing.T
-	options        cli.Options
-	api            *fakeAPI
-	follower       *fakeFollower
+	t        *testing.T
+	options  cli.Options
+	api      *fakeAPI
+	follower *fakeFollower
+	// said, when set, collects what is written, for a test that waits for a line.
+	said           *said
 	stdout         *bytes.Buffer
 	stderr         *bytes.Buffer
 	connection     cli.Connection
@@ -807,6 +809,9 @@ func (h *harness) run(arguments ...string) cli.ExitCode {
 	h.t.Helper()
 	h.stdout, h.stderr = &bytes.Buffer{}, &bytes.Buffer{}
 	h.options.Stdout, h.options.Stderr = h.stdout, h.stderr
+	if h.said != nil {
+		h.options.Stdout, h.options.Stderr = h.said.through(h.stdout), h.said.through(h.stderr)
+	}
 	if h.failStdout {
 		h.options.Stdout = fullDisk{}
 	}
@@ -830,6 +835,10 @@ type fakeAPI struct {
 	// maintenanceUntil is the window's end a waiting read names (design B117).
 	maintenanceUntil *time.Time
 	reads            int
+	// watched are the pushes of a watch of the run; nil pushes none.
+	watched chan cli.Run
+	// watching, when set, is handed the context of each watch.
+	watching chan context.Context
 	// firstReads are the answers of the first reads of a run, one each, before run.
 	firstReads []cli.Run
 	mutex      sync.Mutex
@@ -849,6 +858,13 @@ type fakeAPI struct {
 	cancels      []string
 	filters      []cli.RunFilter
 	cancelError  error
+}
+
+func (f *fakeAPI) WatchRun(ctx context.Context, _ string) (<-chan cli.Run, error) {
+	if f.watching != nil {
+		f.watching <- ctx
+	}
+	return f.watched, nil
 }
 
 func (f *fakeAPI) RequestRun(ctx context.Context, request cli.RunRequest) (cli.RequestedRun, error) {
@@ -931,6 +947,8 @@ type fakeFollower struct {
 	followed      string
 	// reconnectAt, when not 0, is a second connection the fake reports at that offset.
 	reconnectAt int64
+	// until, when set, holds the follow open until it returns.
+	until func()
 }
 
 func (f *fakeFollower) reset() {
@@ -950,6 +968,10 @@ func (f *fakeFollower) Follow(ctx context.Context, id string, offset int64, outp
 		f.interruptWith() // Ctrl-C while the log streams
 		<-ctx.Done()
 		return follow.End{}, ctx.Err()
+	}
+	if f.until != nil {
+		f.until()
+		f.until = nil
 	}
 	if len(f.firstEnds) > 0 {
 		first := f.firstEnds[0]

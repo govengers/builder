@@ -36,6 +36,12 @@ export function statusOf(run: Pick<RunItem, 'state' | 'verdict' | 'timedOut'>): 
   }
 }
 
+/** What a run's status says instead of its look's label: a run with a ref waits for its commit
+ * (B113), not for a push. Undefined where the look's label holds. */
+export function statusLabel(run: Pick<RunItem, 'waitingFor'>): string | undefined {
+  return run.waitingFor === 'commit' ? 'Waiting for its commit' : undefined
+}
+
 /** A verdict as a person reads it: "timed out" for a red by timeout (B132). */
 export function verdictWord(run: { verdict: RunItem['verdict']; timedOut: boolean }): string | null {
   return run.timedOut ? 'timed out' : run.verdict

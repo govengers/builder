@@ -84,6 +84,14 @@ type OriginService struct {
 	run     context.Context //nolint:containedctx // the current leading period's, which every fetch derives from
 	states  map[uuid.UUID]*originState
 	running int
+	// fetches counts the fetches started, waits are the runs that wait for one (origin_waits.go).
+	fetches uint64
+	waits   map[uuid.UUID]*originWait
+	// imports counts the publications under way per project, over every leading period.
+	imports map[uuid.UUID]int
+	woken   func(runs []uuid.UUID)
+	// fetching counts the fetches under way, which Run waits for before it returns.
+	fetching sync.WaitGroup
 }
 
 // originState is one project's admission (B112): at most one fetch, the interval between starts,
@@ -97,6 +105,12 @@ type originState struct {
 	lastStart  time.Time
 	timer      *time.Timer
 	failures   int
+	// rung is when the ladder's next retry is due, zero past its end; early says that the fetch
+	// asked for next is a sooner retry, for a run that waits, and counts whether the admitted one
+	// climbs the ladder (B113).
+	rung       time.Time
+	early      bool
+	counts     bool
 	staleSince map[MirrorStep]time.Time
 }
 
@@ -123,6 +137,9 @@ type OriginServiceOptions struct {
 	Emitter     wideevent.Emitter // required
 	// Ended, when set, is told every fetch's end: the intake's waiting runs and the trust index.
 	Ended func(project uuid.UUID, fetch OriginFetch)
+	// Woken, when set, is told the runs that wait for a project's fetch whenever one of it ended,
+	// or the project lost its mirror (B113): their intakes are taken again.
+	Woken func(runs []uuid.UUID)
 	// ChangeFeed brings the projects' changes after their commits (B112 (4)); without it a leading
 	// period's start fetches every mirrored project, and only fetchOrigin asks later.
 	ChangeFeed livewire.ChangeFeed
@@ -141,7 +158,7 @@ func NewOriginService(options *OriginServiceOptions) (*OriginService, error) {
 		projects: options.Projects, relay: options.Relay, repositories: options.Repositories, fetcher: options.Fetcher,
 		publisher: options.Publisher, leadership: options.Leadership, limits: options.Limits, interval: options.Interval,
 		atOnce: options.AtOnce, room: options.Room, unavailable: options.Unavailable, metrics: options.Metrics,
-		emitter: options.Emitter, ended: options.Ended, states: map[uuid.UUID]*originState{},
+		emitter: options.Emitter, ended: options.Ended, woken: options.Woken, states: map[uuid.UUID]*originState{}, waits: map[uuid.UUID]*originWait{}, imports: map[uuid.UUID]int{},
 		ladder: orLadder(options.RetryLadder), feed: options.ChangeFeed, secrets: orSecrets(options.Secrets),
 		targets: targetRegistry{byName: map[string]WebhookTarget{}, names: map[uuid.UUID]string{}},
 	}, nil
@@ -168,6 +185,9 @@ func (s *OriginService) Run(ctx context.Context) error {
 	if !s.mirrors() {
 		return nil // the start check's degraded event said why
 	}
+	// The fetches end with their period's context, a later period not waiting for them; Run does,
+	// so nothing of them writes after it returned.
+	defer s.fetching.Wait()
 	return s.leadership.WhileLeading(ctx, func(leadingContext context.Context) error {
 		s.begin(leadingContext)
 		defer s.end()
@@ -227,6 +247,11 @@ func (s *OriginService) end() {
 func (s *OriginService) Request(project uuid.UUID) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
+	s.request(project)
+}
+
+// request is Request for a caller that holds the mutex.
+func (s *OriginService) request(project uuid.UUID) {
 	if !s.isLeading() || !s.mirrors() {
 		return
 	}
@@ -258,13 +283,12 @@ func (s *OriginService) schedule() {
 	if !s.isLeading() {
 		return
 	}
-	now := time.Now()
 	for _, project := range s.pendingInOrder() {
 		state := s.states[project]
 		if state.running {
 			continue // its end schedules again
 		}
-		if wait := state.lastStart.Add(s.interval).Sub(now); wait > 0 {
+		if wait := time.Until(state.lastStart.Add(s.interval)); wait > 0 {
 			s.arm(project, state, wait)
 			continue
 		}
@@ -282,14 +306,27 @@ func (s *OriginService) schedule() {
 			if s.running > 0 && errors.Is(err, model.ErrNoRoom) {
 				return // the running fetches' reservations may be what is short: their end schedules again
 			}
-			state.pending = false
+			s.admit(project, state) // a failed start: the next waits the interval
 			s.refused(project, state, fmt.Errorf("the data volume lacks room for a fetch: %w", err))
 			continue
 		}
-		state.pending, state.running, state.lastStart = false, true, now
+		s.admit(project, state)
+		state.running = true
 		s.running++
-		go s.fetch(s.run, project, release)
+		s.fetches++
+		s.fetching.Add(1)
+		go s.fetch(s.run, project, s.fetches, release)
 	}
+}
+
+// admit takes the project's pending fetch as started now, after the disk's reservation, which may
+// have taken a while, and decides whether its failure climbs the retry ladder: not one a waiting
+// run asked for before the ladder's next rung is due (B113), whatever happens to the run while it
+// runs. The caller holds the mutex.
+func (s *OriginService) admit(project uuid.UUID, state *originState) {
+	now := time.Now()
+	state.counts = (!state.early && !s.awaited(project)) || !now.Before(state.rung)
+	state.pending, state.early, state.lastStart = false, false, now
 }
 
 func (s *OriginService) pendingInOrder() []uuid.UUID {
@@ -331,12 +368,15 @@ func (s *OriginService) refused(project uuid.UUID, state *originState, err error
 	we := wideevent.Begin(s.emitter, "origin.fetch")
 	we.String("project.id", project.String()).String("fetch.outcome", string(OutcomeNoRoom)).Err("fetch.error", err)
 	we.Emit()
+	s.noteFailure(project, classifyFailure(err))
 	s.decided(project, state, bothFailed())
 }
 
 // decided takes a fetch's outcome per step (true: failed) into the project's admission: a failed
 // step's mirror is stale once the retry ladder is used up, a step that succeeded is not; a failed
-// step puts the project on the ladder's next rung, both steps succeeding take it off (B112).
+// step puts the project on the ladder's next rung, both steps succeeding take it off (B112). A
+// failure that comes for a waiting run before the ladder's next rung is due climbs nothing (B113):
+// the runs' retries never use up the ladder.
 func (s *OriginService) decided(project uuid.UUID, state *originState, failedSteps map[MirrorStep]bool) {
 	now, failed := time.Now(), false
 	for step, stepFailed := range failedSteps {
@@ -345,15 +385,18 @@ func (s *OriginService) decided(project uuid.UUID, state *originState, failedSte
 			continue
 		}
 		failed = true
-		if _, stale := state.staleSince[step]; !stale && state.failures >= len(s.ladder) {
+		if _, stale := state.staleSince[step]; !stale && state.counts && state.failures >= len(s.ladder) {
 			state.staleSince[step] = now
 		}
 	}
 	switch {
 	case failed:
+		if state.counts {
+			s.climb(state, now)
+		}
 		s.retry(project, state)
 	case len(failedSteps) == len(mirrorSteps):
-		state.failures = 0
+		state.failures, state.rung = 0, time.Time{}
 	}
 	if s.metrics != nil {
 		s.metrics.stale(project, state.staleSince)
@@ -362,29 +405,47 @@ func (s *OriginService) decided(project uuid.UUID, state *originState, failedSte
 
 // forget drops a project's retries and stale status: it has no mirrored origin (anymore).
 func (s *OriginService) forget(project uuid.UUID, state *originState) {
-	state.failures, state.staleSince = 0, map[MirrorStep]time.Time{}
+	state.failures, state.rung, state.staleSince = 0, time.Time{}, map[MirrorStep]time.Time{}
 	if s.metrics != nil {
 		s.metrics.forget(project)
 	}
 }
 
-// retry puts the project on the retry ladder's next rung; after the last one it waits for a
-// later request.
-func (s *OriginService) retry(project uuid.UUID, state *originState) {
+// climb takes the project to the ladder's next rung, past whose end nothing is due.
+func (s *OriginService) climb(state *originState, now time.Time) {
 	state.failures++
-	if state.failures > len(s.ladder) {
+	state.rung = time.Time{}
+	if state.failures <= len(s.ladder) {
+		state.rung = now.Add(s.ladder[state.failures-1])
+	}
+}
+
+// retry arms the project's next fetch: at the ladder's due rung; past the last one it waits for a
+// later request. While a run waits for a commit it tries again after the first rung where that is
+// sooner (B113).
+func (s *OriginService) retry(project uuid.UUID, state *originState) {
+	var delay time.Duration
+	due := !state.rung.IsZero()
+	if due {
+		delay = max(0, time.Until(state.rung))
+	}
+	early := s.awaited(project) && (!due || s.ladder[0] < delay)
+	switch {
+	case early:
+		delay = s.ladder[0]
+	case !due:
 		return
 	}
 	if state.timer != nil {
 		state.timer.Stop()
 	}
 	run := s.run
-	state.timer = time.AfterFunc(s.ladder[state.failures-1], func() {
+	state.timer = time.AfterFunc(delay, func() {
 		s.mutex.Lock()
-		current := s.run
-		s.mutex.Unlock()
-		if current == run && current != nil {
-			s.Request(project)
+		defer s.mutex.Unlock()
+		if s.run == run && run != nil {
+			s.state(project).early = early
+			s.request(project)
 		}
 	})
 }
@@ -401,13 +462,14 @@ func (s *OriginService) record(_ context.Context, name string, project uuid.UUID
 
 // finished ends a fetch's admission and schedules again; a fetch of a former leading period
 // changes nothing of the current one.
-func (s *OriginService) finished(run context.Context, project uuid.UUID, fetch OriginFetch) {
+func (s *OriginService) finished(run context.Context, project uuid.UUID, number uint64, fetch OriginFetch) []uuid.UUID {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	state, found := s.states[project]
 	if !found || s.run == nil || s.run != run {
-		return
+		return nil
 	}
+	waiting := s.fetchEnded(project, number, fetch) // before the admission reads the waits
 	state.running = false
 	s.running--
 	if fetch.NotMirrored {
@@ -416,6 +478,7 @@ func (s *OriginService) finished(run context.Context, project uuid.UUID, fetch O
 		s.decided(project, state, fetch.failedSteps())
 	}
 	s.schedule()
+	return waiting
 }
 
 // StaleSince answers since when a step's mirror of the project is stale, zero when it is not.
@@ -429,7 +492,8 @@ func (s *OriginService) StaleSince(project uuid.UUID, step MirrorStep) time.Time
 }
 
 // fetch runs one fetch of a project within its budget and reports its end.
-func (s *OriginService) fetch(run context.Context, project uuid.UUID, release func()) {
+func (s *OriginService) fetch(run context.Context, project uuid.UUID, number uint64, release func()) {
+	defer s.fetching.Done()
 	began := time.Now()
 	ctx, cancel := context.WithTimeout(run, s.limits.Budget)
 	defer cancel()
@@ -440,7 +504,7 @@ func (s *OriginService) fetch(run context.Context, project uuid.UUID, release fu
 		s.ended(project, fetch)
 	}
 	release() // before the admission schedules again
-	s.finished(run, project, fetch)
+	s.wake(s.finished(run, project, number, fetch))
 }
 
 // fetchSteps marks the mirror, opens the relay session and runs both steps.
@@ -454,6 +518,7 @@ func (s *OriginService) fetchSteps(ctx context.Context, id uuid.UUID) OriginFetc
 		fetch.NotMirrored = true
 		return fetch
 	}
+	fetch.Generation = project.OriginGeneration
 	address, err := url.Parse(*project.OriginURL)
 	if err != nil {
 		return fetch.failedBefore(fmt.Errorf("the origin's URL: %w", err))
@@ -518,11 +583,17 @@ func (s *OriginService) runStep(ctx context.Context, run stepRun, step MirrorSte
 	}
 	defer func() { _ = s.repositories.RemoveScratch(result.Fetched.Directory) }() // a leftover goes at the next leading start
 	publication.Listed, publication.Fetched = result.Listed, result.Fetched
-	published, err := s.publisher.Publish(ctx, publication)
+	published, err := s.publish(ctx, publication)
 	if err != nil {
 		return stepOutcome(err, nil)
 	}
 	return stepOutcome(nil, &stepFetched{published: published, packBytes: result.Fetched.PackBytes})
+}
+
+// publish imports and publishes a step's fetch, marked for the runs that wait (B113).
+func (s *OriginService) publish(ctx context.Context, publication MirrorPublication) (*MirrorPublished, error) {
+	defer s.importing(publication.Project)()
+	return s.publisher.Publish(ctx, publication)
 }
 
 // report emits the fetch's wide event and counts it (B116).

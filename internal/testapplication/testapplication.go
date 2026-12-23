@@ -266,7 +266,12 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	pool := application.Pool
 	metrics, err := prometheusadapter.New(&prometheusadapter.Options{Registerer: telemetry.NewRegistry(), Namespace: server.Namespace})
 	require.NoError(t, err)
+	var commitWaits controller.CommitWaits
+	if application.Execution.Origins != nil {
+		commitWaits = application.Execution.Origins
+	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
+		CommitWaits:    commitWaits,
 		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures, InsightsService: application.Insights, AgentHub: application.Agents,
 		HousekeepingService: application.Execution.Housekeeping,
 		Observer:            server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),

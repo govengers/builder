@@ -89,6 +89,7 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 
 	project, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{
 		Name: "mirrored", Image: "sandbox:1", OriginURL: new(origin.URL + "/.git"), DefaultBranch: new("main"),
+		Recipes: []api.Recipe{{Name: "check", Command: []string{"true"}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
 	}, nil)
 	require.NoError(t, err)
 
@@ -158,6 +159,17 @@ func TestACreatedProjectMirrorsItsOriginEndToEnd(t *testing.T) {
 		metrics := server.metrics(t)
 		return strings.Contains(metrics, "builder_trust_withdrawals_total 1") && strings.Contains(metrics, "builder_trust_index_commits 2")
 	}, time.Minute, 100*time.Millisecond, "main withdrawn by the publication and built from the new head: the first and the rewritten commit")
+
+	// A push without any delivery, and a run of its commit right after it: the server fetches the
+	// origin for it and judges it (B113).
+	runCommand(t, work, "git", "-c", "user.name=a", "-c", "user.email=a@example.com", "commit", "--quiet", "--allow-empty", "-m", "undelivered")
+	undelivered := runCommand(t, work, "git", "rev-parse", "HEAD")
+	requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "mirrored", Recipe: "check", Ref: &undelivered}, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		run, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+		return err == nil && run.Verdict != nil && *run.Verdict == api.VerdictGreen
+	}, time.Minute, 100*time.Millisecond, "the pushed commit is fetched and judged green")
 }
 
 // deliver posts a push delivery signed as GitHub signs it and answers the status.
