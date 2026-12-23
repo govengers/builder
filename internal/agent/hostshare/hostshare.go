@@ -29,16 +29,21 @@ type Objects interface {
 	// store (a fetch of the commits themselves at depth 1, no filter): a pack of a pinned tree
 	// needs no walk. It answers the store's git directory.
 	Fetch(ctx context.Context, project uuid.UUID, pin string, commits ...string) (string, error)
-	// Unpin deletes every ref of the pin; the objects stay until the store is replaced (B146). A pin is a
-	// directory of refs, refs/pins/<pin>/: nothing writes a ref refs/pins/<pin> itself.
-	Unpin(ctx context.Context, project uuid.UUID, pin string) error
+	// Unpin ends the pin's read, at once; its refs go with a later fetch, the objects only with
+	// their store (B146). A pin is a directory of refs, refs/pins/<pin>/: nothing writes a ref
+	// refs/pins/<pin> itself.
+	Unpin(project uuid.UUID, pin string)
+	// RemoveUnread removes the stores no pin reads that a fetch no longer takes, and what an earlier
+	// removal left. It answers the stores it could not take out of their names.
+	RemoveUnread(ctx context.Context) error
 	// Load reads the stores an earlier agent left; the agent calls it once, holding its data
 	// directory, before it takes work.
 	Load() error
-	// Repair makes the commit, pinned under pin, complete again in a store that lacks one of its
-	// objects, and says whether it did; ErrStoreDamaged while another caller reads the store.
-	Repair(ctx context.Context, project uuid.UUID, pin, commit string) (bool, error)
-	// UnpinAllBut deletes every pin of every project's store that keep does not keep: the pins an
+	// Repair brings the commit, pinned under pin, into a new store, or the one that already took
+	// the place of the store the pin reads: for a checkout that failed to read it.
+	Repair(ctx context.Context, project uuid.UUID, pin, commit string) error
+	// UnpinAllBut deletes every pin of every project's newest store that keep does not keep, and
+	// removes the older ones: what an
 	// agent that ended between a fetch and its unpin left behind (B92). The agent calls it at its
 	// start, before it offers a slot.
 	UnpinAllBut(ctx context.Context, keep func(pin string) bool) error
@@ -83,17 +88,20 @@ type Store struct {
 	source  Source
 	bytes   prometheus.Gauge
 	packs   prometheus.Gauge
-	// creating guards each project's store while it is created, once.
-	creating sync.Map // uuid.UUID -> *sync.Mutex
-	// fetching admits one git process per project's store at a time, a fetch or an unpin: git
+	// handovers counts the stores left for a new one, by why (handOver).
+	handovers *prometheus.CounterVec
+	// fetching admits one git process per project's store at a time: git
 	// writes a shallow store's `shallow` file under a lock of its own, which a second fetch at once
 	// fails on, and every lock file found at the start of a turn is stale.
 	fetching sync.Map // uuid.UUID -> chan struct{} of capacity 1
+	// readers are the generation each caller's pin reads (generations.go).
+	readersMutex sync.Mutex
+	readers      map[reader]string
 	// accounts are the stores' sizes, kept as running totals: every store is read whole once, at Load
 	// (a new one at its first fetch), and every later fetch adds the files of its new pack.
 	accountsMutex sync.Mutex
-	accounts      map[uuid.UUID]*account
-	// bounds are what a store may grow to before it is replaced (B146).
+	accounts      map[string]*account // by the generation's directory
+	// bounds are what a store may grow to before it is handed over to a new one (B146).
 	bounds storeBounds
 	// afterStart is a test's seam (export_test.go): it runs once a fetch's supervisor started, with
 	// its pid.
@@ -128,16 +136,23 @@ func New(options *Options) (*Store, error) {
 	if resolved.Timeout <= 0 {
 		resolved.Timeout = defaultTimeout
 	}
-	store := &Store{options: resolved, afterStart: func(int) {}, accounts: map[uuid.UUID]*account{}, bounds: defaultStoreBounds}
+	store := &Store{options: resolved, afterStart: func(int) {}, accounts: map[string]*account{}, readers: map[reader]string{}, bounds: defaultStoreBounds}
 	store.bytes = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_bytes",
-		Help: "Bytes of the agent's object stores, all projects together; each fetch's own store is on its wide event. A store over its bounds is replaced by a new one (design B146).",
+		Help: "Bytes of the agent's object stores, all projects together; each fetch's own store is on its wide event. A store over its bounds hands over to a new one (design B146).",
 	})
 	store.packs = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_packs",
-		Help: "Packs of the agent's object stores, all projects together: one more per fetch of a commit the store lacked, until the store is replaced; each slows a preparation's lookups (design B146).",
+		Help: "Packs of the agent's object stores, all projects together: one more per fetch of a commit the store lacked, until the store is handed over; each slows a preparation's lookups (design B146).",
 	})
-	for _, collector := range []prometheus.Collector{store.bytes, store.packs} {
+	store.handovers = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_handovers_total",
+		Help: "Projects' object stores left for a new, empty one: outgrown its bounds, or broken (it could not be fetched into or lacked objects). The wide event of the fetch or checkout names the project (design B146).",
+	}, []string{"reason"})
+	for _, reason := range []handover{outgrownStore, brokenStore} {
+		store.handovers.WithLabelValues(string(reason)) // 0 rather than absent before the first
+	}
+	for _, collector := range []prometheus.Collector{store.bytes, store.packs, store.handovers} {
 		if err := resolved.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("hostshare: register metrics: %w", err)
 		}
@@ -149,19 +164,18 @@ func New(options *Options) (*Store, error) {
 	return store, nil
 }
 
-// Load implements Objects: it removes the replaced stores an earlier agent left and reads the size
-// of every store. Only the agent that holds the data directory's lock may call it (B82): another
-// one's stores change under it.
+// Load implements Objects: it removes the replaced and half-made stores an earlier agent left and
+// reads the size of every store; none of them fails the start. Only the agent that holds the data
+// directory's lock may call it (B82): another one's stores change under it.
 func (s *Store) Load() error {
-	if err := s.removeReplaced(); err != nil {
+	half, err := entriesNamed(s.stores(), ".", "")
+	if err != nil {
 		return err
 	}
+	for _, directory := range half {
+		_ = os.RemoveAll(directory) // a replaced one that stays is read below, and tried again at the sweep
+	}
 	return s.readAll()
-}
-
-// GitDirectory is the agent's store of the project.
-func (s *Store) GitDirectory(project uuid.UUID) string {
-	return filepath.Join(s.options.DataDirectory, "agent", "git", project.String()+".git")
 }
 
 // pinPattern is a pin: one ref component, as a sandbox's or a run's id is.

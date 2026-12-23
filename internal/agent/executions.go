@@ -148,7 +148,7 @@ const (
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
 	pin := pairPin(runs.Pair{Assignment: assign.Assignment, Fence: assign.Fence})
-	unpin := func() { e.unpins.QueueReleased(assign.Project, pin) } // in the background: no run waits for it
+	unpin := func() { e.unpins.Unpin(assign.Project, pin) } // at once: only removals wait in the background
 	began := time.Now()
 	budget := began.Add(preparationBudget)
 	err := e.fetch(ctx, budget, assign.Project, pin, assign.Commit)
@@ -271,8 +271,6 @@ func fetchSummary(err error) string {
 		return "the run's objects could not be fetched: the project's repository was under maintenance"
 	case errors.Is(err, hostshare.ErrCommitMissing):
 		return "the run's objects could not be fetched: the project's repository lacks the commit"
-	case errors.Is(err, hostshare.ErrStoreDamaged):
-		return "the run's objects could not be fetched: the agent's object store is damaged while other runs read it"
 	case errors.Is(err, hostshare.ErrNoRepository):
 		return "the run's objects could not be fetched: the server has no repository of the project"
 	case errors.Is(err, hostshare.ErrUnavailable) && !errors.Is(err, context.Canceled):
@@ -286,25 +284,18 @@ func fetchSummary(err error) string {
 	}
 }
 
-// summaryDamaged is the verdict of a run whose checkout missed objects of a store other runs read.
-const summaryDamaged = "the sandbox could not be prepared: the agent's object store lacks objects of the run's tree while other runs read it"
-
-// RepairingCheckout is checkout, and once more into the emptied workspace when it failed for objects
-// the store lacks and the store was repaired (B146). The tree's own fault is not the store's.
+// RepairingCheckout is checkout, and once more into the emptied workspace when it failed: the
+// objects are then fetched into a new store (B146). The tree's own fault is not the store's, nor is
+// a checkout refused before it read any.
 func RepairingCheckout(objects hostshare.Objects, checkout execute.Checkout) execute.Checkout {
 	return func(ctx context.Context, assignment execute.Assignment, directory string) error {
 		failed := checkout(ctx, assignment, directory)
-		if failed == nil || ctx.Err() != nil || errors.Is(failed, workspace.ErrTree) {
+		var refused *execute.SummaryError
+		if failed == nil || ctx.Err() != nil || errors.Is(failed, workspace.ErrTree) || errors.As(failed, &refused) && refused.Unread {
 			return failed
 		}
-		repaired, err := objects.Repair(ctx, assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}), assignment.Commit)
-		switch {
-		case errors.Is(err, hostshare.ErrStoreDamaged):
-			return &execute.SummaryError{Summary: summaryDamaged, Err: errors.Join(failed, err)}
-		case err != nil:
+		if err := objects.Repair(ctx, assignment.Project, assignment.Pin(), assignment.Commit); err != nil {
 			wideevent.FromContext(ctx).Err("store.repair_error", err)
-			return failed
-		case !repaired:
 			return failed
 		}
 		if err := emptyWorkspace(directory); err != nil {
@@ -337,13 +328,13 @@ func emptyWorkspace(directory string) error {
 }
 
 // UnpinningCheckout is checkout followed, once it succeeded, by the unpin of the run's objects,
-// queued on unpins: the workspace holds the tree then (B92), and the launch never waits for it.
+// through unpins: the workspace holds the tree then (B92), and the launch waits for no removal.
 func UnpinningCheckout(unpins *Unpinner, checkout execute.Checkout) execute.Checkout {
 	return func(ctx context.Context, assignment execute.Assignment, workspace string) error {
 		if err := checkout(ctx, assignment, workspace); err != nil {
 			return err
 		}
-		unpins.QueueCheckedOut(assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}))
+		unpins.Unpin(assignment.Project, assignment.Pin())
 		return nil
 	}
 }
@@ -354,7 +345,7 @@ func (e *executions) LogBytes(pair runs.Pair) int64 { return e.executor.LogBytes
 // still queued never takes the pin of the assignment's next fence (an M3 assignment's id is its
 // run's, which a reassignment keeps).
 func pairPin(pair runs.Pair) string {
-	return pair.Assignment.String() + "-" + strconv.FormatInt(pair.Fence, 10)
+	return execute.Assignment{ID: pair.Assignment, Fence: pair.Fence}.Pin()
 }
 
 // pinKind is what a pin in the agent's object store names.
