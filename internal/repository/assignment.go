@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository/internal/sqlc"
@@ -18,6 +19,11 @@ import (
 func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *model.Assignment) (bool, error) {
 	if next == nil || (current != nil && sameAssignment(*next, *current)) {
 		return true, nil
+	}
+	if next.Held() && (current == nil || next.Fence != current.Fence) {
+		if err := holdAgent(ctx, queries, next.Agent); err != nil {
+			return false, err
+		}
 	}
 	var expectedFence int64
 	expectedState := ""
@@ -39,6 +45,17 @@ func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *
 	}
 	written, err := queries.WriteAssignment(ctx, parameters)
 	return written > 0, err
+}
+
+// holdAgent holds the key of the agent a new fence goes to (FOR SHARE) until the transaction
+// ends, so its revocation either precedes the take, which then fails with model.ErrKeyRevoked and
+// leaves the run as it was, or waits for the take's commit and finds the assignment (B82).
+func holdAgent(ctx context.Context, queries *sqlc.Queries, agent uuid.UUID) error {
+	_, err := queries.ShareActiveAPIKey(ctx, agent)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("agent %s: %w", agent, model.ErrKeyRevoked)
+	}
+	return err
 }
 
 // sameAssignment says whether a move left the assignment as it was: same fence and state.
