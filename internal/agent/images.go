@@ -276,8 +276,8 @@ func canonical(image string) string {
 	return reference.TagNameOnly(named).String()
 }
 
-// load reads the list. One that cannot be read is said and taken as empty: what it named then stays
-// on the host.
+// load reads the list of pulled images. A damaged list is reported and counts as empty, so the
+// images it held are never removed.
 func (i *images) load() {
 	data, err := os.ReadFile(filepath.Join(i.directory, imagesFile))
 	if errors.Is(err, os.ErrNotExist) {
