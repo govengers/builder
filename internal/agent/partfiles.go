@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/execute"
@@ -63,8 +66,8 @@ func (e *executions) withPartFiles(ctx context.Context, assign protocol.Assign, 
 }
 
 // fetchInputs fetches the assignment's inputs, inputsAtOnce side by side, each placed with its
-// hash to be checked. Executable ones come through the host's store of test binaries (B143), so
-// followers on one host bring each once (B168); release lets the store have them again. missing
+// hash to be checked. They come through the host's store (B143), so followers on one host bring
+// each once (B168); release lets the store have them again. missing
 // names the first input, in the assignment's order, that could not be fetched.
 func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, directory string) (inputs []execute.Input, release func(), missing string) {
 	inputs = make([]execute.Input, len(assign.Inputs))
@@ -75,12 +78,13 @@ func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, di
 		turns <- struct{}{}
 		fetches.Go(func() {
 			defer func() { <-turns }()
-			path := filepath.Join(directory, strconv.Itoa(index))
-			if input.Executable && e.binaries != nil {
-				path, releases[index], failed[index] = e.binaries.Take(ctx, assign.Assignment, input.SHA256)
-			} else {
-				failed[index] = e.files.Get(ctx, assign.Assignment, input.SHA256, path, input.Executable)
-			}
+			defer func() { // the assignment's end, never the agent's (CON-001)
+				if recovered := recover(); recovered != nil {
+					failed[index] = fmt.Errorf("the fetch of an input panicked: %v", recovered)
+				}
+			}()
+			var path string
+			path, releases[index], failed[index] = e.fetchInput(ctx, assign.Assignment, input, filepath.Join(directory, strconv.Itoa(index)))
 			inputs[index] = execute.Input{Name: input.Name, Path: path, SHA256: input.SHA256}
 		})
 	}
@@ -97,6 +101,36 @@ func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, di
 		return nil, release, assign.Inputs[index].Name
 	}
 	return inputs, release, ""
+}
+
+// fetchInput brings one input and answers the file to place: a program is the host store's own,
+// any other a copy of it at path, as the store's file is executable. Without a store it is fetched
+// to path.
+func (e *executions) fetchInput(ctx context.Context, assignment uuid.UUID, input model.PartInput, path string) (string, func(), error) {
+	if e.binaries == nil {
+		return path, nil, e.files.Get(ctx, assignment, input.SHA256, path, input.Executable)
+	}
+	kept, release, err := e.binaries.Take(ctx, assignment, input.SHA256)
+	if err != nil || input.Executable {
+		return kept, release, err
+	}
+	defer release()
+	return path, nil, copyFile(kept, path)
+}
+
+// copyFile writes the bytes of source to destination, which is not there yet, readable and not
+// executable.
+func copyFile(source, destination string) error {
+	origin, err := os.Open(source) //nolint:gosec // G304: a file of the agent's own store
+	if err != nil {
+		return err
+	}
+	target, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o444) //nolint:gosec // G304, G302: the agent's own directory; the sandbox's user reads it
+	if err != nil {
+		return errors.Join(err, origin.Close())
+	}
+	_, err = io.Copy(target, origin)
+	return errors.Join(err, origin.Close(), target.Close())
 }
 
 // putOutputs copies a part's declared outputs out of its workspace into staged and puts them

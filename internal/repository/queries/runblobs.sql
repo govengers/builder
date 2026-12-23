@@ -36,10 +36,13 @@ LIMIT 1;
 
 -- name: CopyRunBlobs :exec
 -- A run answered from the record has its source's files (B144), but what only its build needed.
+-- One of the same name as a file the run was only given (a follower's input, B168) replaces it.
 INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient)
 SELECT @run_id, name, sha256, bytes, executable, transient FROM run_blobs
 WHERE run_blobs.run_id = @source_run_id AND NOT transient
-ON CONFLICT (run_id, name) DO NOTHING;
+ON CONFLICT (run_id, name) DO UPDATE
+SET sha256 = excluded.sha256, bytes = excluded.bytes, executable = excluded.executable, transient = excluded.transient
+WHERE run_blobs.transient;
 
 -- name: DeleteRunBlobs :exec
 -- The files of runs whose files housekeeping takes (B75).

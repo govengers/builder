@@ -110,8 +110,12 @@ func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
 			case !parent.Split():
 			case parent.State.Ended():
 				failures = append(failures, s.abort(ctx, parent, parts[parent.ID]))
-			case parent.State == model.RunStateRunning && !parent.Holds(parts[parent.ID]):
-				failures = append(failures, s.refuse(ctx, parent, parts[parent.ID]))
+			case parent.State == model.RunStateRunning:
+				summary, err := s.unfit(ctx, parent, parts[parent.ID])
+				if err == nil && summary != "" {
+					err = s.refuse(ctx, parent, parts[parent.ID], summary)
+				}
+				failures = append(failures, err)
 			}
 		}
 	}
@@ -185,9 +189,13 @@ func (s *PartsService) Settle(ctx context.Context, id uuid.UUID) error {
 			return err
 		case parent.State.Ended():
 			return s.abort(ctx, *parent, parts)
-		// a split run is never judged by other parts than the ones it declares
-		case !parent.Holds(parts):
-			return s.refuse(ctx, *parent, parts)
+		}
+		summary, err := s.unfit(ctx, *parent, parts)
+		if err != nil {
+			return err
+		}
+		if summary != "" {
+			return s.refuse(ctx, *parent, parts, summary)
 		}
 		late, inserted, err := s.merge(ctx, *parent, parts)
 		if err == nil && inserted {
@@ -258,10 +266,24 @@ func (s *PartsService) forget(part uuid.UUID) {
 	delete(s.late, part)
 }
 
+// unfit is why the record's runs cannot be judged as the split run's parts, "" when they can: a
+// split run is never judged by other parts than the ones it declares (B136), nor by a follower
+// that was not given all of what it needs (B168).
+func (s *PartsService) unfit(ctx context.Context, parent model.Run, parts []model.Run) (string, error) {
+	if !parent.Holds(parts) {
+		return model.SummaryUnreadableParts, nil
+	}
+	err := s.runs.GivenWhole(ctx, parent)
+	if broken, lacks := errors.AsType[model.PartInputsError](err); lacks {
+		return string(broken), nil
+	}
+	return "", err
+}
+
 // refuse ends a running split run errored whose parts it cannot read, or are not the ones it has,
 // and cancels what is open of them.
-func (s *PartsService) refuse(ctx context.Context, parent model.Run, parts []model.Run) error {
-	ended, err := s.runs.Finish(ctx, parent.ID, model.Errored(model.SummaryUnreadableParts), model.Stages{})
+func (s *PartsService) refuse(ctx context.Context, parent model.Run, parts []model.Run, summary string) error {
+	ended, err := s.runs.Finish(ctx, parent.ID, model.Errored(summary), model.Stages{})
 	if errors.Is(err, model.ErrConflict) {
 		return nil // cancelled meanwhile: its change settles it again
 	}

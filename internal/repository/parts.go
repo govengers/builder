@@ -443,6 +443,38 @@ func recordedFiles(ctx context.Context, queries *sqlc.Queries, parts []model.Run
 	return recorded, nil
 }
 
+// GivenWhole says, as a model.PartInputsError, why a follower's run of the split run was not
+// given all the files of the parts it needs (B168), nil when every one was.
+func (r *RunRepository) GivenWhole(ctx context.Context, parent model.Run) error {
+	queries := sqlc.New(r.transactions.database(ctx))
+	parts, err := splitParts(ctx, queries, parent.ID)
+	if err != nil {
+		return fmt.Errorf("list the parts of run %s: %w", parent.ID, mapError(err))
+	}
+	for _, part := range parent.Recipe.Parts {
+		if len(part.Needs) == 0 || !slices.ContainsFunc(parts, func(run model.Run) bool { return run.Part == part.Name }) {
+			continue
+		}
+		recorded, err := recordedFiles(ctx, queries, parts, part.Needs)
+		if err != nil {
+			return fmt.Errorf("read the sources of run %s: %w", parent.ID, mapError(err))
+		}
+		files, err := partBlobs(ctx, queries, parent.ID, part.Needs)
+		if err != nil {
+			return fmt.Errorf("list the files of run %s: %w", parent.ID, mapError(err))
+		}
+		for _, run := range parts {
+			if run.Part != part.Name {
+				continue
+			}
+			if err := run.GivenWhole(part.Needs, recorded, files); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // splitParts are the runs of a split run's parts, in id order, as a transaction reads them.
 func splitParts(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID) ([]model.Run, error) {
 	rows, err := queries.ListPartRuns(ctx, parent)

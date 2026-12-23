@@ -7,12 +7,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	livewireclient "github.com/govengers/livewire/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
+	"github.com/govengers/builder/pkg/apiclient"
 )
 
 // buildsAndTests are a part that leaves a test binary and two shards that need it.
@@ -158,6 +160,8 @@ func TestFollowersAreQueuedOnce(t *testing.T) {
 	require.NoError(t, err)
 	needed := parent.PartRuns(parent.Commit)[0]
 	needed.ParentRun = &parent.ID
+	_, err = application.Pool.Exec(t.Context(), "UPDATE runs SET part_merged_at = now() WHERE parent_run = $1 AND part = 'build'", id)
+	require.NoError(t, err)
 	insertion := model.Insertion{Runs: parent.FollowerRuns(parent.Recipe.Parts[1], parent.Commit), Needs: []model.Run{needed}}
 	var queued [2][]model.Run
 	var asked sync.WaitGroup
@@ -241,4 +245,93 @@ func TestAGreenFollowerAnswersFromTheRecord(t *testing.T) {
 	again := awaitEnd(t, split.application, requestRef(t, split.application, first.Commit))
 
 	require.Equal(t, "3 parts green, 3 from the record", again.Summary)
+}
+
+// Until the server does all of B168 the API takes no recipe with needs, at its creation or later.
+func TestARecipeWithNeedsIsRefusedByBothRoutes(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, RefusePartNeeds: true})
+	client := application.Client(t, testapplication.AdminKey)
+	needing := []api.Recipe{{Name: "check", TimeoutSeconds: 600, Kind: api.RecipeKindCheck, Parts: []api.RecipePart{
+		{Name: "build", Command: []string{"true"}, Outputs: []string{"out"}}, {Name: "service", Command: []string{"true"}, Needs: []string{"build"}},
+	}}}
+
+	_, created := client.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: needing}, nil)
+	requireRefusedField(t, created, "recipes[0].parts[1].needs")
+	_, err := client.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1"}, nil)
+	require.NoError(t, err)
+	_, updated := client.UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Recipes: needing}, nil)
+	requireRefusedField(t, updated, "recipes[0].parts[1].needs")
+}
+
+func requireRefusedField(t *testing.T, err error, field string) {
+	t.Helper()
+	var refusal *livewireclient.Error
+	require.ErrorAs(t, err, &refusal)
+	require.Contains(t, refusal.Fields, field)
+}
+
+// A follower whose record lost one of its inputs, or holds other bytes or another mode for it,
+// ends its split run errored before it runs (B168).
+func TestAFollowerThatWasNotGivenAllItsFilesEndsTheSplitRun(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]string{
+		"an input lost": "part_files #- '{inputs,0}'",
+		"other bytes":   "jsonb_set(part_files, '{inputs,0,sha256}', '\"00\"')",
+		"another mode":  "jsonb_set(part_files, '{inputs,0,executable}', 'true')",
+	} {
+		application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+		parts := buildsAndTests()
+		parts[0].Outputs = []string{"sandbox/*"}
+		_, commit := splitProject(t, application, append(parts, api.RecipePart{Name: "lint"})...)
+		id, first := queuedSplit(t, application, commit)
+		keepFile(t, application, first[0].ID, "sandbox/test")
+		keepFile(t, application, first[0].ID, "sandbox/more")
+		finishPart(t, application, first[0], model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+		require.NoError(t, newMerger(t, application).Settle(t.Context(), id))
+		require.Len(t, partsOfRun(t, application, id), 4, name)
+		_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET part_files = "+change+" WHERE parent_run = $1 AND part = 'service' AND shard_index = 2", id)
+		require.NoError(t, err, name)
+
+		require.NoError(t, newMerger(t, application).Settle(t.Context(), id))
+
+		run, err := application.Runs.ByID(t.Context(), id)
+		require.NoError(t, err)
+		require.Equal(t, "service not run: it was not given all the files of build", run.Summary, name)
+		require.True(t, partsOfRun(t, application, id)["service 2/2"].State.Ended(), name)
+	}
+}
+
+// A follower's own output may have the name of a file it was given: an answered follower still
+// hands it to the closing part.
+func TestAnAnsweredFollowersOutputNamedAsItsInputReachesTheClosingPart(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	build, service := make(chan uuid.UUID, 1), make(chan uuid.UUID, 1)
+	releaseBuild, releaseService := make(chan struct{}), make(chan struct{})
+	application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{
+		"build": held(build, releaseBuild), "service": held(service, releaseService),
+		"cover": testapplication.Exits("too little\n", 1),
+	}))
+	commit := closingProject(t, application,
+		api.RecipePart{Name: "build", Outputs: []string{"sandbox/test"}},
+		api.RecipePart{Name: "service", Needs: []string{"build"}, Outputs: []string{"inputs/..."}})
+	id := requestRef(t, application, commit)
+	keepFile(t, application, <-build, "sandbox/test")
+	close(releaseBuild)
+	follower := <-service
+	// what the follower's upload of its own output does to the row it was given under that name
+	_, err := application.Pool.Exec(t.Context(), "UPDATE run_blobs SET transient = false WHERE run_id = $1 AND name = 'inputs/build/sandbox/test'", follower)
+	require.NoError(t, err)
+	close(releaseService)
+	first := awaitEnd(t, application, id)
+	require.Equal(t, model.VerdictRed, first.Verdict, first.Summary)
+
+	again := awaitEnd(t, application, requestRef(t, application, commit))
+
+	require.Equal(t, model.VerdictRed, again.Verdict, again.Summary)
+	parts := partsOfRun(t, application, again.ID)
+	require.NotNil(t, parts["service"].AnsweredFrom)
+	require.Equal(t, partsOfRun(t, application, id)["closing"].Files.Inputs, parts["closing"].Files.Inputs)
+	require.Len(t, parts["closing"].Files.Inputs, 1)
 }

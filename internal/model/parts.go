@@ -391,25 +391,26 @@ func mergedGreen(run Run) bool {
 	return run.State.Ended() && run.Verdict == VerdictGreen && run.PartMergedAt != nil
 }
 
-// lacking is how many parts of the declaration, the closing one included, have not all their
-// runs among parts.
+// lacking is how many parts of the declaration, the closing one included, do not have exactly
+// their runs among parts: each shard once, all of one total.
 func (r Run) lacking(parts []Run) int {
 	lacking := 0
 	for _, part := range r.Recipe.Parts {
-		runs, want := 0, part.Shards
+		var got []Shard
 		for _, run := range parts {
-			if run.Part != part.Name {
-				continue
-			}
-			runs++
-			if part.Target != 0 {
-				want = max(run.Shard.Total, 1)
+			if run.Part == part.Name {
+				got = append(got, run.Shard)
 			}
 		}
-		if part.Closing {
-			want = 1
+		if part.Target != 0 && len(got) > 0 {
+			part.Shards = max(got[0].Total, 1)
 		}
-		if runs != want {
+		slices.SortFunc(got, func(left, right Shard) int { return cmp.Compare(left.Index, right.Index) })
+		var want []Shard
+		for _, run := range r.shardRuns(part, "") {
+			want = append(want, run.Shard)
+		}
+		if len(got) == 0 || !slices.Equal(got, want) {
 			lacking++
 		}
 	}
@@ -450,7 +451,7 @@ func MergeParts(parent Run, declared int, parts []Run) Outcome {
 	case len(red) > 0:
 		return Outcome{
 			Verdict: VerdictRed, TimedOut: !slices.ContainsFunc(red, func(part Run) bool { return !part.TimedOut }), ExitCode: partsExitCode(red),
-			Summary: SummaryLine(partsSummary("red", red, len(parts)) + blocking(parent.Followers(parts).Never, errored)),
+			Summary: withSuffix(partsSummary("red", red, len(parts)), blocking(parent.Followers(parts).Never, errored)),
 		}
 	case len(errored) > 0:
 		return Outcome{Verdict: VerdictErrored, Summary: partsSummary("errored", errored, len(parts))}
@@ -476,6 +477,14 @@ func partsExitCode(red []Run) *int {
 		return nil
 	}
 	return red[first].ExitCode
+}
+
+// withSuffix is the summary ended by suffix, cut before it where both do not fit.
+func withSuffix(summary, suffix string) string {
+	if room := maximumSummaryLength - len(suffix); len(summary) > room {
+		summary = strings.ToValidUTF8(summary[:max(room, 0)], "")
+	}
+	return SummaryLine(summary + suffix)
 }
 
 // blocking names, for a red summary, the errored parts that kept a follower from running: they

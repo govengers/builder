@@ -16,7 +16,9 @@ const copyRunBlobs = `-- name: CopyRunBlobs :exec
 INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient)
 SELECT $1, name, sha256, bytes, executable, transient FROM run_blobs
 WHERE run_blobs.run_id = $2 AND NOT transient
-ON CONFLICT (run_id, name) DO NOTHING
+ON CONFLICT (run_id, name) DO UPDATE
+SET sha256 = excluded.sha256, bytes = excluded.bytes, executable = excluded.executable, transient = excluded.transient
+WHERE run_blobs.transient
 `
 
 type CopyRunBlobsParams struct {
@@ -25,6 +27,7 @@ type CopyRunBlobsParams struct {
 }
 
 // A run answered from the record has its source's files (B144), but what only its build needed.
+// One of the same name as a file the run was only given (a follower's input, B168) replaces it.
 func (q *Queries) CopyRunBlobs(ctx context.Context, arg CopyRunBlobsParams) error {
 	_, err := q.db.Exec(ctx, copyRunBlobs, arg.RunID, arg.SourceRunID)
 	return err

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"os"
 	"time"
 
@@ -39,6 +40,7 @@ type JobView struct {
 	Directory   string
 	Timeout     time.Duration
 	Inputs      []execute.Input
+	Modes       []fs.FileMode // of the placed inputs, in their order
 }
 
 // JobOf is the job executions build for assign, or the outcome it ends with before anything runs;
@@ -81,6 +83,11 @@ func PartFiles(ctx context.Context, e Executions, assign protocol.Assign, result
 			return view, &protocol.Outcome{Summary: err.Error()}
 		}
 		view.Command = append(view.Command, input.Name+"="+string(content))
+		information, err := os.Stat(input.Path)
+		if err != nil {
+			return view, &protocol.Outcome{Summary: err.Error()}
+		}
+		view.Modes = append(view.Modes, information.Mode().Perm())
 	}
 	_, outcome := made.results(ctx, &result)
 	return view, outcome

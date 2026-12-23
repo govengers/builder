@@ -195,3 +195,40 @@ func TestAProgramTwoFollowersAreGivenIsFetchedOnce(t *testing.T) {
 		clear(files.held)
 	}
 }
+
+// Any other input is kept by the host too, and placed as what it is: no program.
+func TestAnInputThatIsNoProgramIsFetchedOnceAndStaysNone(t *testing.T) {
+	t.Parallel()
+	content := "a fixture"
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+	files := &fakeFiles{held: map[string]string{hash: content}}
+	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(t.TempDir(), "binaries"), Files: files})
+	require.NoError(t, err)
+	require.NoError(t, binaries.Load())
+	executions := executionsWithStore(t, files, binaries)
+	for range 2 {
+		job, outcome := agent.PartFiles(t.Context(), executions, command(func(assign *protocol.Assign) {
+			assign.Inputs = []model.PartInput{{Name: "build/fixture", SHA256: hash}}
+		}), execute.Result{})
+		require.Nil(t, outcome)
+		require.Equal(t, []string{"build/fixture=" + content}, job.Command)
+		require.Equal(t, hash, job.Inputs[0].SHA256, "the placed file is checked against its name's hash")
+		require.Zero(t, job.Modes[0]&0o111)
+		clear(files.held)
+	}
+}
+
+// panickingFiles panic at every fetch.
+type panickingFiles struct{ fakeFiles }
+
+func (*panickingFiles) Get(context.Context, uuid.UUID, string, string, bool) error { panic("broken") }
+
+func TestAPanicInAFetchEndsTheAssignmentOnly(t *testing.T) {
+	t.Parallel()
+	_, refused := agent.PartFiles(t.Context(), executionsWithFiles(t, &panickingFiles{}), command(func(assign *protocol.Assign) {
+		assign.Inputs = []model.PartInput{{Name: "build/test", SHA256: "h1"}}
+	}), execute.Result{})
+
+	require.NotNil(t, refused)
+	require.Equal(t, "the input build/test could not be fetched", refused.Summary)
+}

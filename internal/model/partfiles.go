@@ -131,11 +131,27 @@ func FollowerInputs(follower string, wanted, parts []Run, files map[uuid.UUID][]
 	return partInputs(follower, needed, files)
 }
 
-// preparedFor says whether got is the green run of want: of the same split run, with its command,
+// GivenWhole says why the follower's run, which needs the parts of those names, was not given
+// all they ended with, nil when it was: each file by name, hash and executable flag. parts are its
+// split run's, files those of the needed ones.
+func (r Run) GivenWhole(needs []string, parts []Run, files map[uuid.UUID][]RunBlob) error {
+	needed := slices.DeleteFunc(slices.Clone(parts), func(part Run) bool { return !slices.Contains(needs, part.Part) })
+	inputs, _, err := partInputs(r.Part, needed, files)
+	if err != nil {
+		return err
+	}
+	byName := func(left, right PartInput) int { return strings.Compare(left.Name, right.Name) }
+	if len(needed) != len(needs) || !slices.Equal(slices.SortedFunc(slices.Values(inputs), byName), slices.SortedFunc(slices.Values(r.Files.Inputs), byName)) {
+		return PartInputsError(SummaryLine(r.Part + " not run: it was not given all the files of " + strings.Join(needs, " and ")))
+	}
+	return nil
+}
+
+// preparedFor says whether got is the green and merged run of want: of the same split run, with its command,
 // timeout and image, at its commit and tree.
 func preparedFor(want, got Run) bool {
 	return want.ParentRun != nil && got.ParentRun != nil && *want.ParentRun == *got.ParentRun &&
-		got.State == RunStateFinished && got.Verdict == VerdictGreen && declaredAs([]Run{want}, []Run{got}) &&
+		mergedGreen(got) && declaredAs([]Run{want}, []Run{got}) &&
 		want.Commit == got.Commit && want.Tree == got.Tree
 }
 

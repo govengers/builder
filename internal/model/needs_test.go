@@ -3,6 +3,7 @@ package model_test
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -441,4 +442,39 @@ func TestASplitRunIsGreenOnlyWhenEveryDeclaredRunIs(t *testing.T) {
 		}
 	}
 	require.Greater(t, checked, 10_000)
+}
+
+// The merge itself counts each shard once, all of one total: the same shard twice is no whole.
+func TestASplitRunWithAShardTwiceIsNotGreen(t *testing.T) {
+	t.Parallel()
+	split := model.Run{ID: uuid.Must(uuid.NewV7()), Recipe: splitRecipe(part("unit", 2))}
+	runs := declaredRuns(split.Recipe.Parts)
+	for index := range runs {
+		runs[index] = ended(runs[index], model.VerdictGreen)
+	}
+	require.Equal(t, model.VerdictGreen, model.MergeParts(split, 2, runs).Verdict)
+	for name, shard := range map[string]model.Shard{"the first twice": {Index: 1, Total: 2}, "another total": {Index: 2, Total: 3}} {
+		changed := slices.Clone(runs)
+		changed[1].Shard = shard
+		require.Equal(t, "1 declared parts did not run", model.MergeParts(split, 2, changed).Summary, name)
+	}
+}
+
+// Red parts that fill the summary leave room for the errored part that kept a follower.
+func TestALongRedSummaryStillNamesWhatKeptAFollower(t *testing.T) {
+	t.Parallel()
+	long := part(strings.Repeat("l", 60), 16)
+	build := part("build", 1)
+	build.Outputs = []string{"out"}
+	service := part("service", 1)
+	service.Needs = []string{"build"}
+	split := model.Run{ID: uuid.Must(uuid.NewV7()), Recipe: splitRecipe(build, service, long)}
+	runs := inserted(split.PartRuns("c0"))
+	runs[0] = ended(runs[0], model.VerdictErrored)
+	for index := 1; index < len(runs); index++ {
+		runs[index] = ended(runs[index], model.VerdictRed)
+	}
+	summary := model.MergeParts(split, len(runs), runs).Summary
+	require.True(t, strings.HasSuffix(summary, "; errored: build"), summary)
+	require.LessOrEqual(t, len(summary), 500)
 }
