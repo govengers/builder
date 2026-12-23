@@ -389,6 +389,7 @@ type end struct {
 	State    string  `json:"state"`
 	Verdict  *string `json:"verdict"`
 	ExitCode *int    `json:"exitCode"`
+	TimedOut bool    `json:"timedOut"`
 	Offset   int64   `json:"offset"`
 }
 
@@ -467,6 +468,26 @@ func TestTheEndFrameCarriesTheVerdict(t *testing.T) {
 
 	_, frame = dialLog(t, application, requested.ID, int64(len(log))).readToEnd(t)
 	require.Equal(t, int64(len(log)), frame.Offset, "a reader at the end gets the end frame alone")
+}
+
+func TestTheEndFrameAndTheRunSayATimeout(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder")
+	application.Execution.Sandboxes.SetScript(testapplication.Ends(model.Termination{Kind: model.TerminationTimedOut, ExitCode: 137}))
+	caller := testapplication.NewCheckout(t)
+	caller.Write("a.txt", "a")
+	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+
+	_, frame := dialLog(t, application, requested.ID, 0).readToEnd(t)
+
+	require.Equal(t, "red", *frame.Verdict)
+	require.True(t, frame.TimedOut)
+	item, err := application.Client(t, testapplication.AdminKey).GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+	require.NoError(t, err)
+	require.True(t, item.TimedOut)
 }
 
 // smallSendBuffers hands out the server's connections with a send buffer of a few KiB, so a reader

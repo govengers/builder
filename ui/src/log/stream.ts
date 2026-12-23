@@ -1,6 +1,7 @@
 // The client of a run's log stream (design B72): `GET /api/v1/runs/{id}/log?offset=N` upgraded to
 // a WebSocket. Binary frames are log bytes from the offset, then live; once the run ended and
-// every byte was sent, one text frame {"type":"end","state","verdict","exitCode","offset"} follows
+// every byte was sent, one text frame {"type":"end","state","verdict","exitCode",
+// "timedOut","offset"} follows
 // and the server closes. A connection that drops before that frame is opened again from the
 // bytes received, after a backoff; a closed socket never says anything about the verdict. A
 // socket that fails before it opened is asked once over plain HTTP why: a 404 means the run has
@@ -16,6 +17,7 @@ export interface LogEnd {
   state: RunState
   verdict: Verdict | null
   exitCode: number | null
+  timedOut: boolean
   offset: number
 }
 
@@ -64,7 +66,7 @@ export function parseEnd(text: string): LogEnd | undefined {
   try {
     const frame = JSON.parse(text) as Partial<LogEnd>
     if (frame.type !== 'end' || typeof frame.state !== 'string' || typeof frame.offset !== 'number') return undefined
-    return { type: 'end', state: frame.state, verdict: frame.verdict ?? null, exitCode: frame.exitCode ?? null, offset: frame.offset }
+    return { type: 'end', state: frame.state, verdict: frame.verdict ?? null, exitCode: frame.exitCode ?? null, timedOut: frame.timedOut ?? false, offset: frame.offset }
   } catch {
     return undefined
   }
