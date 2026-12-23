@@ -38,7 +38,7 @@ func NewRunUnitRepository(options *RunUnitRepositoryOptions) (*RunUnitRepository
 	return &RunUnitRepository{transactions: transactions{pool: options.Pool}}, nil
 }
 
-// write runs work in the caller's transaction, or else in one of its own.
+// write runs work in the caller's transaction; without one it opens its own.
 func (r *RunUnitRepository) write(ctx context.Context, work func(queries *sqlc.Queries) error) error {
 	if transaction := postgresadapter.TransactionFrom(ctx); transaction != nil {
 		return work(sqlc.New(transaction))
