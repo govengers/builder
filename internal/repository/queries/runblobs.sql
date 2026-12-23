@@ -1,7 +1,7 @@
 -- name: ShareRunningAssignment :one
 -- The assignment an upload writes for, while it still runs as that agent's with that fence (B144):
--- shared until the transaction ends, so it cannot settle under the row being written. Before the
--- run's lock, the order of a move's writes.
+-- shared until the transaction ends, so it cannot settle under the row being written. After the
+-- run's lock (LockRunForBlobs), the one lock order (B143).
 SELECT id FROM assignments
 WHERE id = @id AND run_id = @run_id AND agent_id = @agent_id AND fence = @fence AND state = 'assigned'
 FOR SHARE;

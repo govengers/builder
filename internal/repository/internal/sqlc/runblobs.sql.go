@@ -197,8 +197,8 @@ type ShareRunningAssignmentParams struct {
 }
 
 // The assignment an upload writes for, while it still runs as that agent's with that fence (B144):
-// shared until the transaction ends, so it cannot settle under the row being written. Before the
-// run's lock, the order of a move's writes.
+// shared until the transaction ends, so it cannot settle under the row being written. After the
+// run's lock (LockRunForBlobs), the one lock order (B143).
 func (q *Queries) ShareRunningAssignment(ctx context.Context, arg ShareRunningAssignmentParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, shareRunningAssignment,
 		arg.ID,

@@ -189,19 +189,70 @@ func (r *RunUnitRepository) OfRun(ctx context.Context, run uuid.UUID) ([]model.R
 	}
 }
 
-// Queued is a page of at most maximum waiting units of all runs, ordered by run and rank, after
-// the last unit of the page before (nil for the first): what the queue is built from again at a
-// start or resume.
-func (r *RunUnitRepository) Queued(ctx context.Context, after *model.RunUnit, maximum int) ([]model.RunUnit, error) {
-	page := sqlc.ListQueuedRunUnitsParams{AfterRank: -1, Maximum: int32(maximum)} //nolint:gosec // a page's size
+// Queued is a page of at most maximum waiting units of run in the order of their ranks, after
+// the unit the page before ended with.
+func (r *RunUnitRepository) Queued(ctx context.Context, run uuid.UUID, after *model.RunUnit, maximum int) ([]model.RunUnit, error) {
+	parameters := sqlc.ListQueuedRunUnitsParams{RunID: run, AfterRank: -1, Maximum: int32(maximum)} //nolint:gosec // G115: the caller's page
 	if after != nil {
-		page.AfterRun, page.AfterRank, page.AfterUnit, page.AfterAttempt = after.Run, int64(after.Rank), after.Unit, int64(after.Attempt)
+		parameters.AfterRank, parameters.AfterUnit, parameters.AfterAttempt = int64(after.Rank), after.Unit, int64(after.Attempt)
 	}
-	rows, err := r.read(ctx).ListQueuedRunUnits(ctx, page)
+	rows, err := r.read(ctx).ListQueuedRunUnits(ctx, parameters)
 	if err != nil {
-		return nil, fmt.Errorf("list the queued units: %w", mapError(err))
+		return nil, fmt.Errorf("list the waiting units of run %s: %w", run, mapError(err))
 	}
 	return toRunUnits(rows)
+}
+
+// Waiting answers what each of the projects' running units runs have waiting for a slot.
+func (r *RunUnitRepository) Waiting(ctx context.Context, projects []uuid.UUID) ([]model.WaitingUnits, error) {
+	rows, err := r.read(ctx).ListWaitingUnits(ctx, projects)
+	if err != nil {
+		return nil, fmt.Errorf("list the waiting units: %w", mapError(err))
+	}
+	waiting := make([]model.WaitingUnits, len(rows))
+	for index, row := range rows {
+		waiting[index] = model.WaitingUnits{Project: row.ProjectID, Units: int(row.Units), Since: row.Since}
+	}
+	return waiting, nil
+}
+
+// RunsWithWaiting answers the running runs of the projects that have units waiting, oldest first.
+func (r *RunUnitRepository) RunsWithWaiting(ctx context.Context, projects []uuid.UUID) ([]model.ProjectRun, error) {
+	rows, err := r.read(ctx).ListRunsWithQueuedUnits(ctx, projects)
+	if err != nil {
+		return nil, fmt.Errorf("list the runs with waiting units: %w", mapError(err))
+	}
+	runs := make([]model.ProjectRun, len(rows))
+	for index, row := range rows {
+		runs[index] = model.ProjectRun{Run: row.ID, Project: row.ProjectID}
+	}
+	return runs, nil
+}
+
+// Assigned says whether a unit of run is assigned.
+func (r *RunUnitRepository) Assigned(ctx context.Context, run uuid.UUID) (bool, error) {
+	assigned, err := r.read(ctx).HasAssignedRunUnit(ctx, run)
+	if err != nil {
+		return false, fmt.Errorf("look for an assigned unit of run %s: %w", run, mapError(err))
+	}
+	return assigned, nil
+}
+
+// Tally is what run's unit attempts came to.
+func (r *RunUnitRepository) Tally(ctx context.Context, run uuid.UUID) (model.UnitTally, error) {
+	var row sqlc.TallyRunUnitsRow
+	err := r.write(ctx, func(queries *sqlc.Queries) error {
+		var err error
+		row, err = queries.TallyRunUnits(ctx, run)
+		return err
+	})
+	if err != nil {
+		return model.UnitTally{}, fmt.Errorf("tally the units of run %s: %w", run, mapError(err))
+	}
+	return model.UnitTally{
+		Waiting: int(row.Waiting), Green: int(row.Green), Red: int(row.Red), Errored: int(row.Errored), TimedOut: int(row.TimedOut),
+		Skipped: model.SkippedPackages{Untested: int(row.Untested), Excluded: int(row.Excluded)},
+	}, nil
 }
 
 // CancelQueued cancels every unit of run that still waits and returns their number.
