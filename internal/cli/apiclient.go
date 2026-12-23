@@ -33,8 +33,11 @@ type APIClient struct {
 // APIClientOptions configure an APIClient. ServerURL is the server's base URL without the API's
 // path; RequestTimeout bounds each request with its answer's body (default 30 s, RES-001).
 type APIClientOptions struct {
-	ServerURL      string
-	APIKey         string
+	ServerURL string
+	APIKey    string
+	// Version is the CLI's release, sent as `User-Agent: builder/<version>` with every request,
+	// so the server's events say who is behind; empty is "dev".
+	Version        string
 	RequestTimeout time.Duration
 	// Patience bounds how long the request of a run is tried while the server is away or answers
 	// that it cannot serve (B131); zero values take patience's defaults, 2 minutes.
@@ -99,7 +102,7 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 		APIKey:  options.APIKey,
 		// The generated client's RequestTimeout bounds its socket only; the REST calls need a
 		// client of their own whose timeout covers the answer's body.
-		HTTP:           &http.Client{Timeout: timeout, Transport: heeding(netfail.Transport(transport))},
+		HTTP:           &http.Client{Timeout: timeout, Transport: heeding(NamedTransport(netfail.Transport(transport), options.Version))},
 		RequestTimeout: timeout,
 	})
 	if err != nil {
@@ -110,6 +113,25 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 		recovery = defaultRecovery
 	}
 	return &APIClient{client: generated, patience: options.Patience, recovery: recovery}, nil
+}
+
+// UserAgent names the CLI's release in its requests; empty is "dev".
+func UserAgent(version string) string { return "builder/" + cmp.Or(version, "dev") }
+
+// NamedTransport sends every request with the CLI's release as its User-Agent.
+func NamedTransport(base http.RoundTripper, version string) http.RoundTripper {
+	return userAgent{base: base, value: UserAgent(version)}
+}
+
+type userAgent struct {
+	base  http.RoundTripper
+	value string
+}
+
+func (u userAgent) RoundTrip(request *http.Request) (*http.Response, error) {
+	request = request.Clone(request.Context()) // a RoundTripper leaves the caller's request alone
+	request.Header.Set("User-Agent", u.value)
+	return u.base.RoundTrip(request)
 }
 
 // RequestRun requests a run under the request's id, and sends the request again with the same

@@ -260,6 +260,30 @@ func TestRunPushesAgainAfterAWindowWithinItsBudget(t *testing.T) {
 	require.Contains(t, harness.stderr.String(), "under maintenance until")
 }
 
+// Between two attempts of a push the run is read: one that left waiting, whether its push
+// landed or someone cancelled it, is not pushed again; one that still waits, or cannot be read
+// while the server is away, is.
+func TestRunSaysAPushIsSettledOnceItsRunLeftWaiting(t *testing.T) {
+	harness := newHarness(t)
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check"))
+
+	for _, testCase := range []struct {
+		state   cli.RunState
+		away    int
+		settled bool
+	}{
+		{state: cli.RunStateWaiting},
+		{state: cli.RunStateQueued, away: 1},
+		{state: cli.RunStateQueued, settled: true},
+		{state: cli.RunStateRunning, settled: true},
+		{state: cli.RunStateCancelled, settled: true},
+	} {
+		harness.api.run.State, harness.api.runErrors = testCase.state, testCase.away
+
+		require.Equal(t, testCase.settled, harness.settled(t.Context()), "state %s, reads away %d", testCase.state, testCase.away)
+	}
+}
+
 // A window that ends past the push's budget stops the CLI at once with exit code 5, naming the
 // time, and leaves the run, which the server ends errored (design B117).
 func TestRunStopsWithExitFiveWhenAWindowOutlastsItsBudget(t *testing.T) {
@@ -895,6 +919,7 @@ type harness struct {
 	commitError    error
 	commitTakes    time.Duration
 	pushes         []push.Target
+	settled        func(context.Context) bool // the last push's question whether to go on
 	pushedCommit   string
 	pushError      error
 	pushErrors     []error // the errors of the first pushes, one each, before pushError
@@ -948,8 +973,9 @@ func newHarness(t *testing.T) *harness {
 			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.commitError
 		},
 		PushSnapshot: func(ctx context.Context, _ string, taken snapshot.Snapshot, target push.Target) (string, error) {
-			require.NotNil(t, target.Refused, "a refusal of the server's object collection is not retried blindly")
-			target.Refused = nil
+			require.NotNil(t, target.Settled, "a push that landed or was refused by a collection is not retried blindly")
+			require.NotNil(t, target.Waiting, "a push that waits for a server says so")
+			built.settled, target.Settled, target.Waiting = target.Settled, nil, nil
 			built.pushes = append(built.pushes, target)
 			built.pushedCommit = taken.Commit
 			if built.interruptPush {
@@ -1270,4 +1296,39 @@ func TestRunsEscapesAnAgentsName(t *testing.T) {
 	require.Equal(t, cli.ExitGreen, harness.run("runs"))
 	require.Contains(t, harness.stdout.String(), `  "builder\nnight\x1b[2J"`+"\n")
 	require.Equal(t, 1, strings.Count(harness.stdout.String(), "\n"))
+}
+
+// What was read of the run to decide whether to push again is not thrown away: when the read
+// after the failed push fails, the CLI follows the run it knows to be queued.
+func TestRunFollowsTheRunItReadWhenTheNextReadFails(t *testing.T) {
+	harness := newHarness(t)
+	queued := cli.Run{ID: runID, Project: "project", Recipe: "check", State: cli.RunStateQueued, Tree: tree}
+	harness.api.firstReads = []cli.Run{queued}
+	harness.options.PushSnapshot = func(ctx context.Context, _ string, _ snapshot.Snapshot, target push.Target) (string, error) {
+		require.True(t, target.Settled(ctx))
+		harness.api.runErrors = 1
+		return "", errors.New("error: RPC failed; curl 56 the answer was cut")
+	}
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitGreen, exit, harness.stderr.String())
+	require.True(t, harness.follower.called)
+}
+
+// A cancellation seen while the push waited is honoured also when the push then fails before a
+// pack was sent and the next read fails: nothing is cancelled a second time.
+func TestRunHonoursACancellationSeenBeforeAPushThatSentNothing(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.firstReads = []cli.Run{{ID: runID, Project: "project", Recipe: "check", State: cli.RunStateCancelled}}
+	harness.options.PushSnapshot = func(ctx context.Context, _ string, _ snapshot.Snapshot, target push.Target) (string, error) {
+		require.True(t, target.Settled(ctx))
+		harness.api.runErrors = 1
+		return "", fmt.Errorf("%w: the server could not be reached", push.ErrNotSent)
+	}
+
+	exit := harness.run("run", "check")
+
+	require.Equal(t, cli.ExitCancelled, exit, harness.stderr.String())
+	require.Empty(t, harness.api.cancels)
 }
