@@ -37,3 +37,6 @@ func (r *ProjectRepository) SetMirroredPage(size int32) {
 func (r *ProjectRepository) SetKeyIDBound(bound int32) {
 	r.keyIDBound = bound
 }
+
+// SetAbsentPage makes Absent read pages of size agents.
+func SetAbsentPage(r *AgentRepository, size int32) { r.absentPage = size }

@@ -233,6 +233,9 @@ func (s *Sandboxes) createArguments(job model.Job, network, digest string) []str
 		arguments = append(arguments, "--mount", "type=bind,source="+cache.Path+",target=/cache/"+cache.Name)
 	}
 	arguments = append(arguments, "--env", "BUILDER_RUN_ID="+job.Run.String())
+	for _, variable := range job.Shard.Variables() {
+		arguments = append(arguments, "--env", variable)
+	}
 	arguments = append(arguments, s.labels(job.Run)...)
 	arguments = append(arguments, "--entrypoint", job.Command[0], digest)
 	return append(arguments, job.Command[1:]...)

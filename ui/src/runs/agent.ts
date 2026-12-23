@@ -1,11 +1,6 @@
-// How a page names the agent of a run (design B82): an admin, who reads the agents' list, sees its
-// name; a member, who may not read the list, sees its id; an agent the list no longer holds (a
-// newer key's agent took the place, or the list is still loading) is named by its id too.
-import type { AgentItem } from '@/api/types'
+// How a run's page names its agent (design B152): by the name the run's read carries, for every
+// reader; a server older than that sends none, and the agent is named by its short id.
 import { shortID } from './status'
 
-/** The agent's name from agents when it is listed, else "agent <short id>"; agents is undefined for a member. */
-export function agentLabel(id: string, agents: readonly AgentItem[] | undefined): string {
-  const agent = agents?.find((each) => each.id === id)
-  return agent === undefined ? `agent ${shortID(id)}` : agent.name
-}
+/** The agent's name, else "agent <short id>". */
+export const agentLabel = (id: string, name: string | null | undefined): string => name ?? `agent ${shortID(id)}`

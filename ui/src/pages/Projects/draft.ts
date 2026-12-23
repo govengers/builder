@@ -2,15 +2,17 @@
 // command is an argument list kept exactly as stored, an argument per field, never split, joined
 // or trimmed; an update sends only the fields that changed, so editing the image leaves the
 // recipes untouched. The origin's settings (its default branch, the protected patterns and the
-// warm recipes) are edited one per line. A recipe with units (B119) is shown and kept as stored:
-// its declaration is not edited here yet, and its command stays null.
-import type { CreateProjectRequest, ProjectItem, Recipe, RecipeKind, RecipeUnits, UpdateProjectRequest } from '@/api/types'
+// warm recipes) are edited one per line. A recipe with units (B119) or parts (B135) is shown and
+// kept as stored: its declaration is not edited here yet, and its command stays null.
+import type { CreateProjectRequest, ProjectItem, Recipe, RecipeKind, RecipePart, RecipeUnits, UpdateProjectRequest } from '@/api/types'
 
 export interface RecipeDraft {
   name: string
   arguments: string[]
   /** The recipe's units declaration, kept exactly as stored; none for a command recipe. */
   units?: RecipeUnits
+  /** The recipe's parts declaration, kept exactly as stored; none for a command recipe. */
+  parts?: RecipePart[]
   timeoutSeconds: number | null
   kind: RecipeKind
 }
@@ -40,16 +42,19 @@ export function draftOf(project: ProjectItem | undefined): ProjectDraft {
     protectedBranches: (project.protectedBranches ?? []).join('\n'), warmRecipes: (project.warmRecipes ?? []).join('\n'),
     maximumRunning: project.maximumRunning,
     recipes: (project.recipes ?? []).map((recipe) => ({
-      name: recipe.name, arguments: [...(recipe.command ?? [])], ...(recipe.units ? { units: recipe.units } : {}),
+      name: recipe.name, arguments: [...(recipe.command ?? [])], ...(recipe.units ? { units: recipe.units } : {}), ...(recipe.parts ? { parts: recipe.parts } : {}),
       timeoutSeconds: recipe.timeoutSeconds, kind: recipe.kind,
     })),
   }
 }
 
-/** The recipes of a draft as the API takes them: the arguments exactly as typed, or the units as stored with no command. */
+/** The recipes of a draft as the API takes them: the arguments exactly as typed, or the units or parts as stored with no command. */
 export function recipesOf(draft: ProjectDraft): Recipe[] {
-  return draft.recipes.map((recipe) => recipe.units
-    ? { name: recipe.name.trim(), command: null, units: recipe.units, timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind }
+  return draft.recipes.map((recipe) => recipe.units || recipe.parts
+    ? {
+        name: recipe.name.trim(), command: null, ...(recipe.units ? { units: recipe.units } : {}), ...(recipe.parts ? { parts: recipe.parts } : {}),
+        timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind,
+      }
     : { name: recipe.name.trim(), command: [...recipe.arguments], timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind })
 }
 
@@ -72,6 +77,11 @@ export function unitsSummary(units: RecipeUnits): string {
     ...((units.uncached ?? []).length > 0 ? [`uncached ${(units.uncached ?? []).join(', ')}`] : []),
   ]
   return `${units.kind} ${(units.packages ?? []).join(' ')}${details.length > 0 ? ` (${details.join('; ')})` : ''}`
+}
+
+/** A parts declaration in one line, in its declared order: "lint, unit (4 shards)". */
+export function partsSummary(parts: RecipePart[]): string {
+  return parts.map((part) => ((part.shards ?? 1) > 1 ? `${part.name} (${part.shards} shards)` : part.name)).join(', ')
 }
 
 /** The entries of a one-per-line field: each line trimmed, the empty ones dropped. */
@@ -140,7 +150,7 @@ export function updateRequest(project: ProjectItem, draft: ProjectDraft): Update
     else request.maximumRunning = maximumRunning
   }
   const recipes = recipesOf(draft)
-  const stored = (project.recipes ?? []).map((recipe) => (recipe.units ? recipe : { ...recipe, command: recipe.command ?? [] }))
+  const stored = (project.recipes ?? []).map((recipe) => (recipe.units || recipe.parts ? recipe : { ...recipe, command: recipe.command ?? [] }))
   if (JSON.stringify(recipes) !== JSON.stringify(stored)) request.recipes = recipes
   return request
 }

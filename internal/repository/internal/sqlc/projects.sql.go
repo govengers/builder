@@ -171,6 +171,7 @@ type InsertRecipesParams struct {
 	Position       int32
 	Command        []string
 	Units          []byte
+	Parts          []byte
 	TimeoutSeconds int32
 	Kind           string
 }
@@ -211,7 +212,15 @@ func (q *Queries) ListMirroredProjectIDs(ctx context.Context, arg ListMirroredPr
 }
 
 const listProjectImages = `-- name: ListProjectImages :many
-SELECT id, image FROM projects
+SELECT id, image, ARRAY(
+    SELECT DISTINCT part->>'image' FROM recipes, jsonb_array_elements(
+        -- anything but a list reads as no parts: one damaged row must not end every project's read
+        CASE WHEN jsonb_typeof(recipes.parts) = 'array' THEN recipes.parts ELSE '[]'::jsonb END
+    ) AS part
+    WHERE recipes.project_id = projects.id AND part->>'image' <> projects.image
+    ORDER BY 1
+)::text[] AS part_images
+FROM projects
 WHERE id > $1
 ORDER BY id
 LIMIT $2
@@ -223,11 +232,13 @@ type ListProjectImagesParams struct {
 }
 
 type ListProjectImagesRow struct {
-	ID    uuid.UUID
-	Image string
+	ID         uuid.UUID
+	Image      string
+	PartImages []string
 }
 
-// One page of every project's image, the pool's targets (B91), after the id the former page ended at.
+// One page of the images every project runs, the pool's targets (B91), after the id the former page
+// ended at: its own, and every other one a part of its recipes names (B135).
 func (q *Queries) ListProjectImages(ctx context.Context, arg ListProjectImagesParams) ([]ListProjectImagesRow, error) {
 	rows, err := q.db.Query(ctx, listProjectImages, arg.After, arg.PageSize)
 	if err != nil {
@@ -237,7 +248,7 @@ func (q *Queries) ListProjectImages(ctx context.Context, arg ListProjectImagesPa
 	items := []ListProjectImagesRow{}
 	for rows.Next() {
 		var i ListProjectImagesRow
-		if err := rows.Scan(&i.ID, &i.Image); err != nil {
+		if err := rows.Scan(&i.ID, &i.Image, &i.PartImages); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -337,7 +348,7 @@ func (q *Queries) ListProjectsByIDs(ctx context.Context, ids []uuid.UUID) ([]Pro
 }
 
 const listRecipesByProjectIDs = `-- name: ListRecipesByProjectIDs :many
-SELECT project_id, name, position, command, timeout_seconds, kind, units FROM recipes WHERE project_id = ANY($1::uuid[]) ORDER BY project_id, position
+SELECT project_id, name, position, command, timeout_seconds, kind, units, parts FROM recipes WHERE project_id = ANY($1::uuid[]) ORDER BY project_id, position
 `
 
 func (q *Queries) ListRecipesByProjectIDs(ctx context.Context, projectIds []uuid.UUID) ([]Recipe, error) {
@@ -357,6 +368,7 @@ func (q *Queries) ListRecipesByProjectIDs(ctx context.Context, projectIds []uuid
 			&i.TimeoutSeconds,
 			&i.Kind,
 			&i.Units,
+			&i.Parts,
 		); err != nil {
 			return nil, err
 		}

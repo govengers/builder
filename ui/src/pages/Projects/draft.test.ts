@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import type { ProjectItem, RecipeUnits } from '@/api/types'
-import { createRequest, draftOf, lineOfEntry, recipesOf, unitTimeoutConflict, unitsSummary, updateRequest, editOf } from './draft'
+import { createRequest, draftOf, editOf, lineOfEntry, partsSummary, recipesOf, unitTimeoutConflict, unitsSummary, updateRequest } from './draft'
 
 const awkward = ['sh', '-c', 'echo first\necho second', '  leading spaces', '', 'trailing ']
 const project: ProjectItem = {
@@ -103,6 +103,22 @@ test('a units recipe\'s timeout below its unit timeout is named beside the field
   expect(unitTimeoutConflict(recipe)).toBeUndefined()
   expect(unitTimeoutConflict({ ...recipe, timeoutSeconds: 300 })).toBe('At least 600 s: this recipe\'s unit timeout, which is set through the API.')
   expect(unitTimeoutConflict({ name: 'check', arguments: ['just'], timeoutSeconds: 1, kind: 'check' })).toBeUndefined()
+})
+
+test('a recipe with parts is kept as stored: an edit of the image sends no recipes', () => {
+  const parts = [{ name: 'lint', command: ['just', 'lint'], shards: 1, timeoutSeconds: 600 }, { name: 'unit', command: ['just', 'test'], shards: 4, timeoutSeconds: 900 }]
+  const project = {
+    id: '0192f0aa-0000-7000-8000-000000000001', name: 'shop', image: 'example.com/go:1', originUrl: null, defaultBranch: null, protectedBranches: [], warmRecipes: [], maximumRunning: null,
+    originCredential: { set: false, setAt: null, clearedAt: null, reason: null }, originWebhookSecretRotatedAt: null,
+    recipes: [{ name: 'check', command: null, parts, timeoutSeconds: 900, kind: 'check' as const }],
+    createdBy: '0192f0aa-0000-7000-8000-000000000002', updatedBy: '0192f0aa-0000-7000-8000-000000000002', createdAt: '2026-12-06T10:00:00Z', updatedAt: '2026-12-06T10:00:00Z',
+  }
+  const draft = draftOf(project)
+  expect(recipesOf(draft)).toEqual([{ name: 'check', command: null, parts, timeoutSeconds: 900, kind: 'check' }])
+  expect(updateRequest(project, draft)).toEqual({})
+  draft.image = 'example.com/go:2'
+  expect(updateRequest(project, draft)).toEqual({ image: 'example.com/go:2' })
+  expect(partsSummary(parts)).toBe('lint, unit (4 shards)')
 })
 
 test('the run limit is sent when it changed, an emptied one clears it', () => {

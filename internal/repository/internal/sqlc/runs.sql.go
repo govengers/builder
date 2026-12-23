@@ -25,13 +25,14 @@ WHERE runs.id = $9 AND runs.state = 'queued'
       AND judged.workspace_commit = $4 AND judged.execution_policy = $5
       AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
       AND judged.command IS NOT DISTINCT FROM $11::text[] AND judged.units IS NOT DISTINCT FROM $12::jsonb
-      AND judged.kind = $13 AND judged.timeout_seconds = $14
+      AND judged.shard_index IS NOT DISTINCT FROM $13::integer AND judged.shard_total IS NOT DISTINCT FROM $14::integer
+      AND judged.kind = $15 AND judged.timeout_seconds = $16
       AND judged.judged_order IS NOT NULL
     ORDER BY judged.judged_order DESC
     LIMIT 1)
   AND EXISTS (
     SELECT 1 FROM runs AS green WHERE green.id = $6 AND green.verdict = 'green'
-      AND green.finished_at >= clock_timestamp() - make_interval(secs => $15::double precision))
+      AND green.finished_at >= clock_timestamp() - make_interval(secs => $17::double precision))
 `
 
 type AnswerRunParams struct {
@@ -47,6 +48,8 @@ type AnswerRunParams struct {
 	ProjectID         uuid.UUID
 	Command           []string
 	Units             []byte
+	ShardIndex        *int32
+	ShardTotal        *int32
 	Kind              string
 	TimeoutSeconds    int32
 	MaximumAgeSeconds float64
@@ -71,6 +74,8 @@ func (q *Queries) AnswerRun(ctx context.Context, arg AnswerRunParams) (int64, er
 		arg.ProjectID,
 		arg.Command,
 		arg.Units,
+		arg.ShardIndex,
+		arg.ShardTotal,
 		arg.Kind,
 		arg.TimeoutSeconds,
 		arg.MaximumAgeSeconds,
@@ -82,9 +87,10 @@ func (q *Queries) AnswerRun(ctx context.Context, arg AnswerRunParams) (int64, er
 }
 
 const getRun = `-- name: GetRun :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.id = $1
 `
 
@@ -92,6 +98,7 @@ type GetRunRow struct {
 	Run             Run
 	Project         string
 	RequestedByName string
+	AgentName       *string
 	FilesPrunedAt   *time.Time
 }
 
@@ -160,15 +167,22 @@ func (q *Queries) GetRun(ctx context.Context, id uuid.UUID) (GetRunRow, error) {
 		&i.Run.RequestID,
 		&i.Run.TimedOut,
 		&i.Run.Load,
+		&i.Run.Parts,
+		&i.Run.ParentRun,
+		&i.Run.Part,
+		&i.Run.ShardIndex,
+		&i.Run.ShardTotal,
+		&i.Run.PartMergedAt,
 		&i.Project,
 		&i.RequestedByName,
+		&i.AgentName,
 		&i.FilesPrunedAt,
 	)
 	return i, err
 }
 
 const getRunAt = `-- name: GetRunAt :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, projects.name AS project, run_files.pruned_at AS files_pruned_at, clock_timestamp()::timestamptz AS read_at
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project, run_files.pruned_at AS files_pruned_at, clock_timestamp()::timestamptz AS read_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = $1
 `
@@ -247,6 +261,12 @@ func (q *Queries) GetRunAt(ctx context.Context, id uuid.UUID) (GetRunAtRow, erro
 		&i.Run.RequestID,
 		&i.Run.TimedOut,
 		&i.Run.Load,
+		&i.Run.Parts,
+		&i.Run.ParentRun,
+		&i.Run.Part,
+		&i.Run.ShardIndex,
+		&i.Run.ShardTotal,
+		&i.Run.PartMergedAt,
 		&i.Project,
 		&i.FilesPrunedAt,
 		&i.ReadAt,
@@ -313,9 +333,63 @@ func (q *Queries) GetTreeTotals(ctx context.Context, arg GetTreeTotalsParams) (G
 	return i, err
 }
 
+const insertPartRun = `-- name: InsertPartRun :exec
+INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash,
+    tree_files, tree_bytes, tree_submodules, requested_by, fresh, parent_run, part, shard_index, shard_total, queued_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, 'queued', $8, $9,
+    $10, $11, $12, $13, $14, $15, $16, $17, $18, clock_timestamp())
+`
+
+type InsertPartRunParams struct {
+	ID             uuid.UUID
+	ProjectID      uuid.UUID
+	Recipe         string
+	Command        []string
+	TimeoutSeconds int32
+	Kind           string
+	Image          string
+	CommitHash     *string
+	TreeHash       *string
+	TreeFiles      *int64
+	TreeBytes      *int64
+	TreeSubmodules *int64
+	RequestedBy    uuid.UUID
+	Fresh          bool
+	ParentRun      *uuid.UUID
+	Part           *string
+	ShardIndex     *int32
+	ShardTotal     *int32
+}
+
+// One part of a split run, queued in the transaction that begins it (design B136), with a UUIDv7
+// ascending in the declared order, so the queue keeps it.
+func (q *Queries) InsertPartRun(ctx context.Context, arg InsertPartRunParams) error {
+	_, err := q.db.Exec(ctx, insertPartRun,
+		arg.ID,
+		arg.ProjectID,
+		arg.Recipe,
+		arg.Command,
+		arg.TimeoutSeconds,
+		arg.Kind,
+		arg.Image,
+		arg.CommitHash,
+		arg.TreeHash,
+		arg.TreeFiles,
+		arg.TreeBytes,
+		arg.TreeSubmodules,
+		arg.RequestedBy,
+		arg.Fresh,
+		arg.ParentRun,
+		arg.Part,
+		arg.ShardIndex,
+		arg.ShardTotal,
+	)
+	return err
+}
+
 const insertRun = `-- name: InsertRun :one
-INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, queued_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, parts, queued_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
         CASE WHEN $9::text = 'queued' THEN now() END)
 ON CONFLICT (requested_by, project_id, request_id) WHERE request_id IS NOT NULL DO UPDATE SET
     push_token_hash = CASE WHEN runs.state = 'waiting' AND runs.push_token_hash IS NOT NULL THEN EXCLUDED.push_token_hash ELSE runs.push_token_hash END
@@ -340,6 +414,7 @@ type InsertRunParams struct {
 	RequestedBy    uuid.UUID
 	Fresh          bool
 	RequestID      *uuid.UUID
+	Parts          []byte
 }
 
 type InsertRunRow struct {
@@ -369,6 +444,7 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (InsertRun
 		arg.RequestedBy,
 		arg.Fresh,
 		arg.RequestID,
+		arg.Parts,
 	)
 	var i InsertRunRow
 	err := row.Scan(&i.ID, &i.PushTokenHash)
@@ -391,7 +467,7 @@ func (q *Queries) KeepSourceFiles(ctx context.Context, id uuid.UUID) (bool, erro
 }
 
 const listAgentRunsEndedSince = `-- name: ListAgentRunsEndedSince :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, projects.name AS project, run_files.pruned_at AS files_pruned_at
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.agent_id IS NOT NULL AND runs.state IN ('finished', 'cancelled')
   AND coalesce(runs.finished_at, runs.cancelled_at) >= $1::timestamptz
@@ -492,6 +568,12 @@ func (q *Queries) ListAgentRunsEndedSince(ctx context.Context, arg ListAgentRuns
 			&i.Run.RequestID,
 			&i.Run.TimedOut,
 			&i.Run.Load,
+			&i.Run.Parts,
+			&i.Run.ParentRun,
+			&i.Run.Part,
+			&i.Run.ShardIndex,
+			&i.Run.ShardTotal,
+			&i.Run.PartMergedAt,
 			&i.Project,
 			&i.FilesPrunedAt,
 		); err != nil {
@@ -505,8 +587,232 @@ func (q *Queries) ListAgentRunsEndedSince(ctx context.Context, arg ListAgentRuns
 	return items, nil
 }
 
+const listPartRuns = `-- name: ListPartRuns :many
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
+WHERE runs.parent_run = $1::uuid
+ORDER BY runs.id
+LIMIT 64
+`
+
+type ListPartRunsRow struct {
+	Run             Run
+	Project         string
+	RequestedByName string
+	AgentName       *string
+	FilesPrunedAt   *time.Time
+}
+
+// A split run's parts in declared order (design B136), on the index runs_parts.
+func (q *Queries) ListPartRuns(ctx context.Context, parentRun uuid.UUID) ([]ListPartRunsRow, error) {
+	rows, err := q.db.Query(ctx, listPartRuns, parentRun)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPartRunsRow{}
+	for rows.Next() {
+		var i ListPartRunsRow
+		if err := rows.Scan(
+			&i.Run.ID,
+			&i.Run.ProjectID,
+			&i.Run.Recipe,
+			&i.Run.Command,
+			&i.Run.TimeoutSeconds,
+			&i.Run.Kind,
+			&i.Run.Image,
+			&i.Run.ImageDigest,
+			&i.Run.State,
+			&i.Run.Verdict,
+			&i.Run.CommitHash,
+			&i.Run.TreeHash,
+			&i.Run.ExitCode,
+			&i.Run.Summary,
+			&i.Run.PushTokenHash,
+			&i.Run.RequestedBy,
+			&i.Run.CancelledBy,
+			&i.Run.CreatedAt,
+			&i.Run.QueuedAt,
+			&i.Run.StartedAt,
+			&i.Run.FinishedAt,
+			&i.Run.CancelledAt,
+			&i.Run.Fresh,
+			&i.Run.AnsweredFrom,
+			&i.Run.SavedSeconds,
+			&i.Run.WorkspaceCommit,
+			&i.Run.ExecutionPolicy,
+			&i.Run.JudgedOrder,
+			&i.Run.TreeFiles,
+			&i.Run.TreeBytes,
+			&i.Run.TreeSubmodules,
+			&i.Run.PushBeganAt,
+			&i.Run.PushReceivedAt,
+			&i.Run.PackBytes,
+			&i.Run.PackObjects,
+			&i.Run.SlotGrantedAt,
+			&i.Run.CheckoutBeganAt,
+			&i.Run.CheckoutEndedAt,
+			&i.Run.CheckoutFiles,
+			&i.Run.CheckoutBytes,
+			&i.Run.SandboxPreparedAt,
+			&i.Run.ImageReadyAt,
+			&i.Run.NetworkCreatedAt,
+			&i.Run.ContainerCreatedAt,
+			&i.Run.SandboxCreatedAt,
+			&i.Run.CommandStartedAt,
+			&i.Run.CommandEndedAt,
+			&i.Run.SandboxRemovedAt,
+			&i.Run.LogBytes,
+			&i.Run.ServerVersion,
+			&i.Run.AgentID,
+			&i.Run.AgentSession,
+			&i.Run.AssignmentFence,
+			&i.Run.MaintenanceUntil,
+			&i.Run.DeliveredAt,
+			&i.Run.ReportedAt,
+			&i.Run.Units,
+			&i.Run.AgentStages,
+			&i.Run.RequestID,
+			&i.Run.TimedOut,
+			&i.Run.Load,
+			&i.Run.Parts,
+			&i.Run.ParentRun,
+			&i.Run.Part,
+			&i.Run.ShardIndex,
+			&i.Run.ShardTotal,
+			&i.Run.PartMergedAt,
+			&i.Project,
+			&i.RequestedByName,
+			&i.AgentName,
+			&i.FilesPrunedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPartRunsOf = `-- name: ListPartRunsOf :many
+
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
+WHERE runs.parent_run = ANY($1::uuid[])
+ORDER BY runs.parent_run, runs.id
+LIMIT 6400
+`
+
+type ListPartRunsOfRow struct {
+	Run             Run
+	Project         string
+	RequestedByName string
+	AgentName       *string
+	FilesPrunedAt   *time.Time
+}
+
+// one batch of split runs
+// The parts of a batch of split runs, each one's in declared order, on the index runs_parts.
+func (q *Queries) ListPartRunsOf(ctx context.Context, parentRuns []uuid.UUID) ([]ListPartRunsOfRow, error) {
+	rows, err := q.db.Query(ctx, listPartRunsOf, parentRuns)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPartRunsOfRow{}
+	for rows.Next() {
+		var i ListPartRunsOfRow
+		if err := rows.Scan(
+			&i.Run.ID,
+			&i.Run.ProjectID,
+			&i.Run.Recipe,
+			&i.Run.Command,
+			&i.Run.TimeoutSeconds,
+			&i.Run.Kind,
+			&i.Run.Image,
+			&i.Run.ImageDigest,
+			&i.Run.State,
+			&i.Run.Verdict,
+			&i.Run.CommitHash,
+			&i.Run.TreeHash,
+			&i.Run.ExitCode,
+			&i.Run.Summary,
+			&i.Run.PushTokenHash,
+			&i.Run.RequestedBy,
+			&i.Run.CancelledBy,
+			&i.Run.CreatedAt,
+			&i.Run.QueuedAt,
+			&i.Run.StartedAt,
+			&i.Run.FinishedAt,
+			&i.Run.CancelledAt,
+			&i.Run.Fresh,
+			&i.Run.AnsweredFrom,
+			&i.Run.SavedSeconds,
+			&i.Run.WorkspaceCommit,
+			&i.Run.ExecutionPolicy,
+			&i.Run.JudgedOrder,
+			&i.Run.TreeFiles,
+			&i.Run.TreeBytes,
+			&i.Run.TreeSubmodules,
+			&i.Run.PushBeganAt,
+			&i.Run.PushReceivedAt,
+			&i.Run.PackBytes,
+			&i.Run.PackObjects,
+			&i.Run.SlotGrantedAt,
+			&i.Run.CheckoutBeganAt,
+			&i.Run.CheckoutEndedAt,
+			&i.Run.CheckoutFiles,
+			&i.Run.CheckoutBytes,
+			&i.Run.SandboxPreparedAt,
+			&i.Run.ImageReadyAt,
+			&i.Run.NetworkCreatedAt,
+			&i.Run.ContainerCreatedAt,
+			&i.Run.SandboxCreatedAt,
+			&i.Run.CommandStartedAt,
+			&i.Run.CommandEndedAt,
+			&i.Run.SandboxRemovedAt,
+			&i.Run.LogBytes,
+			&i.Run.ServerVersion,
+			&i.Run.AgentID,
+			&i.Run.AgentSession,
+			&i.Run.AssignmentFence,
+			&i.Run.MaintenanceUntil,
+			&i.Run.DeliveredAt,
+			&i.Run.ReportedAt,
+			&i.Run.Units,
+			&i.Run.AgentStages,
+			&i.Run.RequestID,
+			&i.Run.TimedOut,
+			&i.Run.Load,
+			&i.Run.Parts,
+			&i.Run.ParentRun,
+			&i.Run.Part,
+			&i.Run.ShardIndex,
+			&i.Run.ShardTotal,
+			&i.Run.PartMergedAt,
+			&i.Project,
+			&i.RequestedByName,
+			&i.AgentName,
+			&i.FilesPrunedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunningOfAgent = `-- name: ListRunningOfAgent :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, projects.name AS project, run_files.pruned_at AS files_pruned_at
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.state = 'running' AND runs.agent_id = $1
 ORDER BY runs.started_at, runs.id
@@ -591,6 +897,12 @@ func (q *Queries) ListRunningOfAgent(ctx context.Context, agentID *uuid.UUID) ([
 			&i.Run.RequestID,
 			&i.Run.TimedOut,
 			&i.Run.Load,
+			&i.Run.Parts,
+			&i.Run.ParentRun,
+			&i.Run.Part,
+			&i.Run.ShardIndex,
+			&i.Run.ShardTotal,
+			&i.Run.PartMergedAt,
 			&i.Project,
 			&i.FilesPrunedAt,
 		); err != nil {
@@ -604,10 +916,124 @@ func (q *Queries) ListRunningOfAgent(ctx context.Context, agentID *uuid.UUID) ([
 	return items, nil
 }
 
-const listRunsByIDs = `-- name: ListRunsByIDs :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+const listRunsByID = `-- name: ListRunsByID :many
+
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
+WHERE runs.id = ANY($1::uuid[])
+ORDER BY runs.id
+LIMIT 100
+`
+
+type ListRunsByIDRow struct {
+	Run             Run
+	Project         string
+	RequestedByName string
+	AgentName       *string
+	FilesPrunedAt   *time.Time
+}
+
+// a recipe's parts make at most 64 runs (B135)
+// The runs of the ids, for a batch of split runs due (design B138).
+func (q *Queries) ListRunsByID(ctx context.Context, ids []uuid.UUID) ([]ListRunsByIDRow, error) {
+	rows, err := q.db.Query(ctx, listRunsByID, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunsByIDRow{}
+	for rows.Next() {
+		var i ListRunsByIDRow
+		if err := rows.Scan(
+			&i.Run.ID,
+			&i.Run.ProjectID,
+			&i.Run.Recipe,
+			&i.Run.Command,
+			&i.Run.TimeoutSeconds,
+			&i.Run.Kind,
+			&i.Run.Image,
+			&i.Run.ImageDigest,
+			&i.Run.State,
+			&i.Run.Verdict,
+			&i.Run.CommitHash,
+			&i.Run.TreeHash,
+			&i.Run.ExitCode,
+			&i.Run.Summary,
+			&i.Run.PushTokenHash,
+			&i.Run.RequestedBy,
+			&i.Run.CancelledBy,
+			&i.Run.CreatedAt,
+			&i.Run.QueuedAt,
+			&i.Run.StartedAt,
+			&i.Run.FinishedAt,
+			&i.Run.CancelledAt,
+			&i.Run.Fresh,
+			&i.Run.AnsweredFrom,
+			&i.Run.SavedSeconds,
+			&i.Run.WorkspaceCommit,
+			&i.Run.ExecutionPolicy,
+			&i.Run.JudgedOrder,
+			&i.Run.TreeFiles,
+			&i.Run.TreeBytes,
+			&i.Run.TreeSubmodules,
+			&i.Run.PushBeganAt,
+			&i.Run.PushReceivedAt,
+			&i.Run.PackBytes,
+			&i.Run.PackObjects,
+			&i.Run.SlotGrantedAt,
+			&i.Run.CheckoutBeganAt,
+			&i.Run.CheckoutEndedAt,
+			&i.Run.CheckoutFiles,
+			&i.Run.CheckoutBytes,
+			&i.Run.SandboxPreparedAt,
+			&i.Run.ImageReadyAt,
+			&i.Run.NetworkCreatedAt,
+			&i.Run.ContainerCreatedAt,
+			&i.Run.SandboxCreatedAt,
+			&i.Run.CommandStartedAt,
+			&i.Run.CommandEndedAt,
+			&i.Run.SandboxRemovedAt,
+			&i.Run.LogBytes,
+			&i.Run.ServerVersion,
+			&i.Run.AgentID,
+			&i.Run.AgentSession,
+			&i.Run.AssignmentFence,
+			&i.Run.MaintenanceUntil,
+			&i.Run.DeliveredAt,
+			&i.Run.ReportedAt,
+			&i.Run.Units,
+			&i.Run.AgentStages,
+			&i.Run.RequestID,
+			&i.Run.TimedOut,
+			&i.Run.Load,
+			&i.Run.Parts,
+			&i.Run.ParentRun,
+			&i.Run.Part,
+			&i.Run.ShardIndex,
+			&i.Run.ShardTotal,
+			&i.Run.PartMergedAt,
+			&i.Project,
+			&i.RequestedByName,
+			&i.AgentName,
+			&i.FilesPrunedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRunsByIDs = `-- name: ListRunsByIDs :many
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.id = ANY($1::uuid[])
 `
 
@@ -615,6 +1041,7 @@ type ListRunsByIDsRow struct {
 	Run             Run
 	Project         string
 	RequestedByName string
+	AgentName       *string
 	FilesPrunedAt   *time.Time
 }
 
@@ -689,8 +1116,15 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 			&i.Run.RequestID,
 			&i.Run.TimedOut,
 			&i.Run.Load,
+			&i.Run.Parts,
+			&i.Run.ParentRun,
+			&i.Run.Part,
+			&i.Run.ShardIndex,
+			&i.Run.ShardTotal,
+			&i.Run.PartMergedAt,
 			&i.Project,
 			&i.RequestedByName,
+			&i.AgentName,
 			&i.FilesPrunedAt,
 		); err != nil {
 			return nil, err
@@ -704,7 +1138,7 @@ func (q *Queries) ListRunsByIDs(ctx context.Context, ids []uuid.UUID) ([]ListRun
 }
 
 const listRunsForFigures = `-- name: ListRunsForFigures :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, projects.name AS project
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.id > $1::uuid
   AND (runs.state IN ('waiting', 'queued', 'running')
@@ -806,6 +1240,12 @@ func (q *Queries) ListRunsForFigures(ctx context.Context, arg ListRunsForFigures
 			&i.Run.RequestID,
 			&i.Run.TimedOut,
 			&i.Run.Load,
+			&i.Run.Parts,
+			&i.Run.ParentRun,
+			&i.Run.Part,
+			&i.Run.ShardIndex,
+			&i.Run.ShardTotal,
+			&i.Run.PartMergedAt,
 			&i.Project,
 		); err != nil {
 			return nil, err
@@ -819,9 +1259,10 @@ func (q *Queries) ListRunsForFigures(ctx context.Context, arg ListRunsForFigures
 }
 
 const listRunsInStates = `-- name: ListRunsInStates :many
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.state = ANY($1::text[]) AND (runs.created_at, runs.id) > ($2::timestamptz, $3::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT $4
@@ -838,6 +1279,7 @@ type ListRunsInStatesRow struct {
 	Run             Run
 	Project         string
 	RequestedByName string
+	AgentName       *string
 	FilesPrunedAt   *time.Time
 }
 
@@ -919,13 +1361,59 @@ func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesPara
 			&i.Run.RequestID,
 			&i.Run.TimedOut,
 			&i.Run.Load,
+			&i.Run.Parts,
+			&i.Run.ParentRun,
+			&i.Run.Part,
+			&i.Run.ShardIndex,
+			&i.Run.ShardTotal,
+			&i.Run.PartMergedAt,
 			&i.Project,
 			&i.RequestedByName,
+			&i.AgentName,
 			&i.FilesPrunedAt,
 		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSplitRunsDue = `-- name: ListSplitRunsDue :many
+SELECT due.id FROM (
+    SELECT id FROM runs WHERE state = 'running' AND parts IS NOT NULL
+    UNION
+    SELECT parent.id FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
+    WHERE part.state IN ('waiting', 'queued', 'running') AND parent.state IN ('finished', 'cancelled')
+) AS due
+WHERE due.id > $1::uuid
+ORDER BY due.id
+LIMIT $2
+`
+
+type ListSplitRunsDueParams struct {
+	After   uuid.UUID
+	Maximum int32
+}
+
+// The split runs a start and a resynchronisation look at again (design B138): every running one,
+// and every ended one that still has an open part, one page after the id after.
+func (q *Queries) ListSplitRunsDue(ctx context.Context, arg ListSplitRunsDueParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listSplitRunsDue, arg.After, arg.Maximum)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -955,6 +1443,22 @@ func (q *Queries) LockQueuedRun(ctx context.Context, id uuid.UUID) (string, erro
 	var state string
 	err := row.Scan(&state)
 	return state, err
+}
+
+const markPartMerged = `-- name: MarkPartMerged :execrows
+
+UPDATE runs SET part_merged_at = clock_timestamp()
+WHERE id = $1 AND parent_run IS NOT NULL AND part_merged_at IS NULL AND state IN ('finished', 'cancelled')
+`
+
+// 100 split runs of at most 64 parts each (B135)
+// A part's end is in its split run's log (design B138): once, after the block is written.
+func (q *Queries) MarkPartMerged(ctx context.Context, id uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, markPartMerged, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const moveRun = `-- name: MoveRun :execrows
@@ -1099,14 +1603,15 @@ func (q *Queries) MoveRun(ctx context.Context, arg MoveRunParams) (int64, error)
 }
 
 const newestJudgedRun = `-- name: NewestJudgedRun :one
-SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, projects.name AS project,
+SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, projects.name AS project,
     (runs.finished_at >= now() - make_interval(secs => $1::double precision))::boolean AS within_age
 FROM runs JOIN projects ON projects.id = runs.project_id
 WHERE runs.project_id = $2 AND runs.tree_hash = $3 AND runs.image_digest = $4
   AND runs.workspace_commit = $5 AND runs.execution_policy = $6
   AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
   AND runs.command IS NOT DISTINCT FROM $7::text[] AND runs.units IS NOT DISTINCT FROM $8::jsonb
-  AND runs.kind = $9 AND runs.timeout_seconds = $10
+  AND runs.shard_index IS NOT DISTINCT FROM $9::integer AND runs.shard_total IS NOT DISTINCT FROM $10::integer
+  AND runs.kind = $11 AND runs.timeout_seconds = $12
   AND runs.judged_order IS NOT NULL
 ORDER BY runs.judged_order DESC
 LIMIT 1
@@ -1121,6 +1626,8 @@ type NewestJudgedRunParams struct {
 	ExecutionPolicy   *string
 	Command           []string
 	Units             []byte
+	ShardIndex        *int32
+	ShardTotal        *int32
 	Kind              string
 	TimeoutSeconds    int32
 }
@@ -1146,6 +1653,8 @@ func (q *Queries) NewestJudgedRun(ctx context.Context, arg NewestJudgedRunParams
 		arg.ExecutionPolicy,
 		arg.Command,
 		arg.Units,
+		arg.ShardIndex,
+		arg.ShardTotal,
 		arg.Kind,
 		arg.TimeoutSeconds,
 	)
@@ -1212,6 +1721,12 @@ func (q *Queries) NewestJudgedRun(ctx context.Context, arg NewestJudgedRunParams
 		&i.Run.RequestID,
 		&i.Run.TimedOut,
 		&i.Run.Load,
+		&i.Run.Parts,
+		&i.Run.ParentRun,
+		&i.Run.Part,
+		&i.Run.ShardIndex,
+		&i.Run.ShardTotal,
+		&i.Run.PartMergedAt,
 		&i.Project,
 		&i.WithinAge,
 	)
@@ -1394,4 +1909,18 @@ func (q *Queries) RepeatRun(ctx context.Context, arg RepeatRunParams) ([]byte, e
 	var push_token_hash []byte
 	err := row.Scan(&push_token_hash)
 	return push_token_hash, err
+}
+
+const setRunImageDigest = `-- name: SetRunImageDigest :exec
+UPDATE runs SET image_digest = $1 WHERE id = $2 AND state = 'running'
+`
+
+type SetRunImageDigestParams struct {
+	ImageDigest *string
+	ID          uuid.UUID
+}
+
+func (q *Queries) SetRunImageDigest(ctx context.Context, arg SetRunImageDigestParams) error {
+	_, err := q.db.Exec(ctx, setRunImageDigest, arg.ImageDigest, arg.ID)
+	return err
 }

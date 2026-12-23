@@ -20,6 +20,12 @@ func (d *Dispatcher) Offer(run uuid.UUID) {
 	d.agents.Offer(model.Run{ID: run}, time.Now())
 }
 
+// ResumeSplits recovers the split runs as a resynchronisation does.
+func (d *Dispatcher) ResumeSplits(ctx context.Context) error {
+	_, err := d.resumeSplits(ctx)
+	return err
+}
+
 // TakeSlot takes the run's slot as a start does, before the loop that takes starts looked at it.
 func (d *Dispatcher) TakeSlot(run uuid.UUID) {
 	d.agents.(*localAgents).scheduler.Reserve(run)

@@ -15,8 +15,12 @@ type waitingRun struct {
 	// The agents' dispatch routes by the run's image (agentroute.go): when it took the run, and
 	// whether a free slot was passed over for the image. The Scheduler leaves them zero.
 	image          string
+	affinity       affinityKey
+	last           uuid.UUID // who last executed affinity, when the run was given away
 	offered        time.Time
 	waitedForImage bool
+	// notBefore is when a run whose planning failed is tried again; meanwhile younger runs pass it.
+	notBefore time.Time
 	// departure is the last end of a holder of its image the run waited anew for, departures how
 	// many it did (imageWaitLimit).
 	departure  time.Time

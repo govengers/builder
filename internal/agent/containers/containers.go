@@ -34,6 +34,10 @@ type Runtime interface {
 }
 
 // Sandboxes is what one execution needs (B88, B90).
+//
+// No method returns an exit status: how a command ended is known from the runner inside the
+// sandbox alone. A sandbox that ends without that word, evicted, killed for memory or removed
+// under a running command, has therefore decided nothing about the run.
 type Sandboxes interface {
 	// Digest names the content behind reference as it is now (sha256:...), asked anew each time
 	// (B91); model.ErrImageMissing when there is no such image.
@@ -46,11 +50,13 @@ type Sandboxes interface {
 	// the one the methods below and the events use.
 	CreateContainer(ctx context.Context, spec ContainerSpec) (string, error)
 	// StartContainer sets the sandbox's first process going. It does not return before that
-	// process was started; it may have exited by then.
+	// process was started; it may have exited by then. It fails when that process could not be
+	// executed.
 	StartContainer(ctx context.Context, id string) error
 	// KillContainer stops every process of the sandbox without a grace for the job; one that no
 	// longer runs counts as killed. InspectContainer still answers for it afterwards: B88 reads
-	// there whether memory ran out.
+	// there whether memory ran out. Only a sandbox that no machine ever took, in which nothing
+	// ran, may be gone instead.
 	KillContainer(ctx context.Context, id string) error
 	// RemoveContainer deletes the sandbox, running or not, by the id or the name it was created
 	// under; an absent one counts as deleted. The agent deletes the sandbox's directories as soon
@@ -103,7 +109,6 @@ type ContainerState struct {
 
 // NetworkSummary is a network found by ListOwnNetworks.
 type NetworkSummary struct {
-	ID     string
 	Name   string
 	Labels map[string]string
 }
@@ -113,7 +118,6 @@ type ContainerSummary struct {
 	ID     string
 	Name   string
 	Labels map[string]string
-	State  string
 }
 
 // EventKind says which report an Event is.

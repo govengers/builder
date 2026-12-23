@@ -144,6 +144,39 @@ func TestTheHelloNamesTheSandboxesLimits(t *testing.T) { //nolint:paralleltest /
 	require.Equal(t, protocol.Limits{CPUs: 3, Memory: 2048 << 20, Processes: 700, Tmpfs: 512 << 20}, values.limits())
 }
 
+// The registry login is all three settings or none, its registry a bare host.
+func TestTheAgentsRegistryLoginIsWholeOrNone(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("BUILDER_URL", "https://builder.example.com")
+	t.Setenv("BUILDER_AGENT_KEY", "bld_key")
+	t.Setenv("AGENT_IMAGE", "example.com/agent:1")
+	// a developer's own login never reaches the test, nor its failures
+	for _, setting := range []string{"REGISTRY", "REGISTRY_USER", "REGISTRY_PASSWORD"} {
+		t.Setenv(setting, "")
+	}
+	values, err := loadAgentSettings()
+	require.NoError(t, err)
+	require.Zero(t, values.login)
+
+	t.Setenv("REGISTRY_PASSWORD", "s3cret-password")
+	_, err = loadAgentSettings()
+	require.ErrorContains(t, err, "set together or not at all")
+	require.NotContains(t, err.Error(), "s3cret")
+
+	t.Setenv("REGISTRY_USER", "puller")
+	for _, refused := range []string{"https://registry.example.com", "registry.example.com/", "registry", "registry.example.com/team"} {
+		t.Setenv("REGISTRY", refused)
+		_, err = loadAgentSettings()
+		require.ErrorContains(t, err, "REGISTRY is a host", refused)
+	}
+
+	t.Setenv("REGISTRY", "registry.example.com:5000")
+	values, err = loadAgentSettings()
+	require.NoError(t, err)
+	require.Equal(t, "registry.example.com:5000", values.login.Registry)
+	require.Equal(t, "puller", values.login.User)
+	require.Equal(t, "s3cret-password", values.login.Password.Value())
+}
+
 // OBJECTS_FROM is `directory` (the default) or `server` (B134); any other value refuses the start,
 // and the server's source takes an http and an https BUILDER_URL.
 func TestTheAgentsObjectSource(t *testing.T) { //nolint:paralleltest // t.Setenv

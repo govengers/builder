@@ -56,7 +56,7 @@ func (c *brokenConnection) Close(code int, _ string) { c.code = code }
 func TestAnAssignThatCannotBeSentClosesTheConnection(t *testing.T) {
 	t.Parallel()
 	connection := &brokenConnection{}
-	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
+	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}, opened: true}
 	dispatch := &AgentDispatch{agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, logs: newLogs(t)}
 
 	dispatch.mutex.Lock()
@@ -75,13 +75,13 @@ func (*recordingConnection) Close(int, string)      {}
 // newDispatchOf is a dispatch with one connected agent whose welcome went out.
 func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *dispatchedAgent) {
 	t.Helper()
-	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
+	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}, opened: true}
 	return &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]dispatched{},
-		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
+		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, takenMeanwhile: map[uuid.UUID]bool{},
 		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
 		tracks: map[uuid.UUID]*runTrack{}, units: map[uuid.UUID]model.Assignment{}, backstops: map[uuid.UUID]*deadline{},
-		graces:    map[uuid.UUID]*deadline{},
+		graces: map[uuid.UUID]*deadline{}, warm: newAffinityMemory(affinityKeys), unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{}, withheld: map[uuid.UUID]withheldBuild{}, settlingUnits: map[uuid.UUID]uuid.UUID{},
 		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
 }
@@ -96,10 +96,10 @@ func TestAnAssignmentAResumeFoundInFlightIsStillSentByItsWrite(t *testing.T) {
 	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = dispatched{agent: agent.key}, 1, 1
 	dispatch.running[run.ID] = dispatched{agent: agent.key, fence: 1} // the resume's read of the record
 
-	outcome, seq := dispatch.afterWrite(agent, waitingRun{run: run.ID}, &run, nil)
+	result := dispatch.afterWrite(agent, waitingRun{run: run.ID}, 0, &run, nil)
 
-	require.Equal(t, assignSent, outcome)
-	require.Equal(t, int64(1), seq)
+	require.Equal(t, assignSent, result.outcome)
+	require.Equal(t, int64(1), result.seq)
 	require.Len(t, connection.frames, 1)
 }
 
@@ -107,7 +107,7 @@ func TestAnAssignmentAResumeFoundInFlightIsStillSentByItsWrite(t *testing.T) {
 func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
 	t.Parallel()
 	connection := &recordingConnection{}
-	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}}
+	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}}
 	first, second := uuid.New(), uuid.New()
 
 	agent.settle(first, 1, model.RunStateCancelled, false)
@@ -270,11 +270,16 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 	recent, old := uuid.New(), uuid.New()
 	endedRecently, endedLongAgo := time.Now().Add(-10*time.Second), time.Now().Add(-2*time.Minute)
 	reported := uuid.New() // its verdict reported an empty log, which its copy holds
+	lost, restarted, revoked, said := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) {
 		return []model.Run{
 			{ID: recent, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 3}, CancelledAt: &endedRecently},
 			{ID: old, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}, FinishedAt: &endedLongAgo},
 			{ID: reported, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}, FinishedAt: &endedRecently, Stages: model.Stages{LogBytes: new(int64(0))}},
+			givenUpRun(lost, agent.key, model.SummaryLostAgent, endedRecently),
+			givenUpRun(restarted, agent.key, model.SummaryAgentRestarted, endedRecently),
+			givenUpRun(revoked, agent.key, model.SummaryAgentRevoked, endedRecently),
+			{ID: said, AgentID: &agent.key, Summary: model.SummaryLostAgent, Assignment: &model.Assignment{Fence: 1, State: model.AssignmentStateFinished}, FinishedAt: &endedRecently},
 		}, nil
 	}
 
@@ -283,9 +288,13 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 	require.Contains(t, dispatch.copies, recent)
 	require.NotContains(t, dispatch.copies, old)
 	require.NotContains(t, dispatch.copies, reported, "its copy holds what its verdict reported")
+	require.NotContains(t, dispatch.copies, lost, "given up: no logEnd is owed")
+	require.NotContains(t, dispatch.copies, restarted, "given up: no logEnd is owed")
+	require.NotContains(t, dispatch.copies, revoked, "given up: no logEnd is owed")
+	require.Contains(t, dispatch.copies, said, "the agent's own verdict of those words: its tail is owed")
 	require.True(t, dispatch.copies[recent].ending)
 	require.Equal(t, int64(3), dispatch.copies[recent].fence)
-	require.Len(t, delays, 1)
+	require.Len(t, delays, 2)
 	require.InDelta(t, (50 * time.Second).Seconds(), delays[0].Seconds(), 1, "its original bound: 60 s after its end")
 }
 
@@ -304,7 +313,16 @@ func TestARunFoundEndedKeepsItsBoundFromItsEnd(t *testing.T) {
 	longAgo, lately := time.Now().Add(-2*time.Minute), time.Now().Add(-10*time.Second)
 	dispatch.settling[old] = dispatched{agent: agent.key, fence: 1}
 	dispatch.settling[recent] = dispatched{agent: agent.key, fence: 1}
+	lost, restarted := uuid.New(), uuid.New()
+	summaries := map[uuid.UUID]string{lost: model.SummaryLostAgent, restarted: model.SummaryAgentRestarted}
+	for id := range summaries {
+		dispatch.settling[id] = dispatched{agent: agent.key, fence: 1}
+	}
 	dispatch.readRun = func(_ context.Context, id uuid.UUID) (*model.Run, error) {
+		if summary, found := summaries[id]; found {
+			run := givenUpRun(id, agent.key, summary, lately)
+			return &run, nil
+		}
 		if id == old {
 			return &model.Run{ID: id, State: model.RunStateCancelled, CancelledAt: &longAgo}, nil
 		}
@@ -315,8 +333,18 @@ func TestARunFoundEndedKeepsItsBoundFromItsEnd(t *testing.T) {
 
 	require.NotContains(t, dispatch.copies, old, "its bound passed: complete at once")
 	require.Contains(t, dispatch.copies, recent)
+	require.NotContains(t, dispatch.copies, lost, "given up: no logEnd is owed")
+	require.NotContains(t, dispatch.copies, restarted, "given up: no logEnd is owed")
 	require.Len(t, delays, 1)
 	require.InDelta(t, (50 * time.Second).Seconds(), delays[0].Seconds(), 1)
+}
+
+// givenUpRun is a run the server gave up at ended with summary.
+func givenUpRun(id, agent uuid.UUID, summary string, ended time.Time) model.Run {
+	return model.Run{
+		ID: id, AgentID: &agent, State: model.RunStateFinished, Summary: summary, FinishedAt: &ended,
+		Assignment: &model.Assignment{Fence: 1, State: model.AssignmentStateGivenUp},
+	}
 }
 
 // A held outcome that names unit results is not recorded from the hello: its finished comes again
@@ -400,6 +428,31 @@ func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 	require.Equal(t, unit, dispatch.units[unit.ID])
 }
 
+// A start or a resume arms the grace of every agent that has queued units pinned to it and no
+// connection, so a lost one is told lost although it holds nothing (B85, PR 4); a connected one
+// gets none.
+func TestAPinnedAgentWithoutAConnectionGetsItsGrace(t *testing.T) {
+	t.Parallel()
+	dispatch, connected := newDispatchOf(t, &recordingConnection{})
+	var delays []time.Duration
+	dispatch.afterFunc = func(delay time.Duration, _ func()) func() bool {
+		delays = append(delays, delay)
+		return func() bool { return true }
+	}
+	dispatch.hub = &AgentHub{grace: 75 * time.Second}
+	lost := uuid.New()
+
+	dispatch.mutex.Lock()
+	dispatch.pinned([]uuid.UUID{lost, connected.key})
+	_, armed := dispatch.graces[lost]
+	_, armedConnected := dispatch.graces[connected.key]
+	dispatch.mutex.Unlock()
+
+	require.True(t, armed)
+	require.False(t, armedConnected)
+	require.Equal(t, []time.Duration{75 * time.Second}, delays)
+}
+
 // An assignment that is running and still being written, as a resume leaves one, counts once for
 // its project.
 func TestAnAssignmentBothRunningAndBeingWrittenCountsOnce(t *testing.T) {
@@ -413,6 +466,21 @@ func TestAnAssignmentBothRunningAndBeingWrittenCountsOnce(t *testing.T) {
 	require.Equal(t, map[uuid.UUID]int{project: 2}, dispatch.executingByProject())
 }
 
+// A units run's build a resume found while it is written is held under the assignment's id and
+// written under the run's: it counts once too.
+func TestABuildBothHeldAndBeingWrittenCountsOnce(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	build := heldUnitOf(agent, uuid.New())
+	run := model.Run{ID: build.Run, ProjectID: uuid.New(), AgentID: &agent.key, Assignment: &build, Recipe: model.Recipe{Units: &model.Units{}}}
+	dispatch.writing[run.ID] = dispatched{agent: agent.key, project: run.ProjectID}
+
+	dispatch.resumeRuns([]model.Run{run})
+	dispatch.takeUnit(build, map[uuid.UUID]model.Run{run.ID: run})
+
+	require.Equal(t, map[uuid.UUID]int{run.ProjectID: 1}, dispatch.executingByProject())
+}
+
 // A resume that found the commit of an assignment still being written tells the write: when that
 // ends without its answer, the run is delivered, not queued again behind itself (B139).
 func TestAnAssignmentFoundAtAResumeIsDeliveredThoughItsWriteFails(t *testing.T) {
@@ -423,9 +491,45 @@ func TestAnAssignmentFoundAtAResumeIsDeliveredThoughItsWriteFails(t *testing.T) 
 	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = dispatched{agent: agent.key, project: run.ProjectID}, 1, 1
 
 	require.Empty(t, dispatch.resumeRuns([]model.Run{run}), "left to the write")
-	outcome, _ := dispatch.afterWrite(agent, waitingRun{run: run.ID, project: run.ProjectID}, nil, context.DeadlineExceeded)
+	result := dispatch.afterWrite(agent, waitingRun{run: run.ID, project: run.ProjectID}, 0, nil, context.DeadlineExceeded)
 
-	require.Equal(t, assignSent, outcome)
+	require.Equal(t, assignSent, result.outcome)
 	require.Len(t, connection.frames, 1)
 	require.Empty(t, dispatch.queue.waiting)
+}
+
+// The write whose answer a resume overtook ends as the resume found the record: the run is
+// delivered and the fence it carries is the event's (B139).
+func TestAWriteThatFailsAfterAResumeFoundItsCommitEndsSent(t *testing.T) {
+	t.Parallel()
+	connection := &recordingConnection{}
+	dispatch, agent, _ := servingDispatch(t, connection)
+	run := model.Run{ID: uuid.New(), ProjectID: uuid.New(), AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}}
+	waiting := waitingRun{run: run.ID, project: run.ProjectID}
+	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = dispatched{agent: agent.key, project: run.ProjectID}, 1, 1
+	dispatch.takeRun = func(context.Context, uuid.UUID, AgentTake) (*model.Run, error) {
+		dispatch.mutex.Lock()
+		defer dispatch.mutex.Unlock()
+		dispatch.resumeRuns([]model.Run{run})
+		return nil, context.DeadlineExceeded
+	}
+
+	dispatch.write(t.Context(), agent, waiting)
+
+	require.Len(t, connection.frames, 1)
+}
+
+// A build whose frame cannot be made fails its assignment with that error, which the write logs.
+func TestABuildThatCannotBeSentAnswersWhy(t *testing.T) {
+	t.Parallel()
+	dispatch, agent, _ := servingDispatch(t, &recordingConnection{})
+	build := heldUnitOf(agent, uuid.New())
+	build.Kind, build.Payload = model.AssignmentKindBuild, []byte("no payload")
+	run := model.Run{ID: build.Run, AgentID: &agent.key, Assignment: &build, Recipe: model.Recipe{Units: &model.Units{}}}
+	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = dispatched{agent: agent.key}, 1, 1
+
+	result := dispatch.afterWrite(agent, waitingRun{run: run.ID}, dispatch.period, &run, nil)
+
+	require.Equal(t, assignFailed, result.outcome)
+	require.Error(t, result.failure)
 }

@@ -43,6 +43,7 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `DOCKER_ENGINE_API` | `false` | The image digest of a queued run's answer lookup (design B74) is one request to the runtime's Engine API instead of a process of the command line, about 60 ms less on a run's way to its slot (B99); the compose file sets `true`. The server resolves one engine at its start, `DOCKER_HOST`'s `unix://` socket, else `/var/run/docker.sock`, and runs every command line pinned to it (`DOCKER_HOST` set, `DOCKER_CONTEXT` removed), so no context, now or later, sends a call elsewhere. A host that is no unix socket, a TLS setting, or a `DOCKER_BINARY` other than `docker` refuses the start. |
 | `RUNS_AT_ONCE` | `4` | Runs executing at once (design B71); the rest wait `queued` for their turn ("Sharing the slots between projects"). |
 | `EXECUTION` | `agent` | Who executes the runs (design B80): `agent`, the agents over their socket, each run given to an agent with a free slot (B83, B84), or `server`, M1's executor in the server's process, which needs the Docker socket (`compose.server-execution.yaml`) and refuses to start without a reachable runtime; `compose.yaml` requires the variable; `DOCKER_*`, `RUNS_AT_ONCE` and `SANDBOX_*` count only for `server`, the agent has its own (docs/cli.md). Read "Changes an upgrade needs" before an upgrade. |
+| `AFFINITY` | `true` | With `EXECUTION=agent`: a run goes back to the agent that last executed its project's recipe, whose caches are warm, unless that agent has more than 2 busy slots above the emptiest one that could take it (design B155). Kept in memory, so a restart forgets it; it never makes a run wait. `false` routes by image and free slots alone; the `run.assign` event's `assign.affinity` (`kept`, `moved`, `none`) is reported either way. |
 | `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
 | `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |
@@ -86,6 +87,7 @@ ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.
 | `/api/v1/runs/{id}/log?offset=N` (WebSocket, design B72) | `LISTEN_ADDRESS` | `Authorization: Bearer <API key>` |
 | `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
 | `POST /api/v1/hooks/projects/{project}/origin` (design B112) | `LISTEN_ADDRESS` | the delivery's signature under the project's webhook secret: GitHub's `X-Hub-Signature-256` or Standard Webhooks; 401 for every failure, 503 from a standby |
+| `HEAD`, `GET`, `PUT /api/v1/agents/blobs/<sha256>?assignment=<id>` (design B144; a `PUT` with `name` and `executable` besides) | `LISTEN_ADDRESS` | HTTP basic: the user `agent` and the agent key that holds that running assignment |
 | `GET /api/v1/agents/objects/<project id>.git/info/refs?service=git-upload-pack`, `POST /api/v1/agents/objects/<project id>.git/git-upload-pack` (design B134) | `LISTEN_ADDRESS` | HTTP basic: the user `agent` and an agent key that holds a running assignment of the project; git protocol version 2 |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
@@ -93,7 +95,11 @@ ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.
 ## Metrics
 
 `/metrics` serves Prometheus' text format; `deploy/prometheus/` holds a scrape configuration and alert rules to
-start from (MET-008). The series that say how builder is doing, all prefixed `builder_`:
+start from (MET-008); `just alerts-test` tests rules with promtool. With several hosts the scrape configuration lists
+every host's agent; an agent of another host publishes `/metrics` on loopback unless `AGENT_METRICS_BIND` names a
+private address Prometheus reaches. `/metrics` has no authentication, and a sandbox's egress is open: bind a
+private address only, never a public one. A port Docker publishes passes by the host's `INPUT` rules, ufw's
+included; restrict it in the `DOCKER-USER` chain or in a firewall outside the host. The series that say how builder is doing, all prefixed `builder_`:
 
 | Metric | Labels | Meaning |
 |--------|--------|---------|
@@ -107,6 +113,8 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 | `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out. With the agents only the intake's refusals count here (TODO.md) |
 | `execution` | `mode` | 1 for the server's `EXECUTION` (`agent` or `server`), 0 for the other: the alerts tell a server with agents from one without |
 | `agents_connected` | | agents with a current connection to the leader (B82) |
+| `agents_absent` | | agents with a key that is not revoked, not forgotten since their last connection, and no current connection to the leader (B152). An agent that is gone for good is forgotten (Fleet page) or its key revoked |
+| `agents_absent_seconds` | | for how long the one of them that is absent the longest has been so without a break, as this leader saw it (a new leader counts anew); the alert `BuilderAgentGone` fires above 600 |
 | `runs_lost_total` | `reason` | runs the leader ended for a lost agent or an agent that did not report (B85, B86) |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
 | `origin_fetches_total` | `outcome`, `step` | steps of the origins' fetches (design B116): `published`, `unchanged`, `failed`, `bounded`, `discarded`, `no_room`; a fetch refused its start or failed before its steps counts in both steps |
@@ -183,11 +191,14 @@ advertises `object-format=sha1`, and the push never reaches it.
 
 The bounds of M1 are the pack's size, the tree's size and its file count (design B71); there is no quota on the
 file system, so put the data directory on a volume of its own, where a full disk stops builder and nothing else.
+The files agents pass to each other (design B144) live in `blobs/` of the data directory, at most 4 GiB per run;
+the server refuses an upload that would leave the volume under 20 GiB free, so give it that much beside what the
+runs need.
 
 Housekeeping (design B75) keeps the data directory bounded: a pass daily at `HOUSEKEEPING_AT` and after every
 start removes the files of every run that ended more than `RUN_RETENTION_DAYS` ago (`runs/<run id>/` with its log)
 and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, the caches of
-projects that no longer exist, and of living projects the caches of images they left: an image's `go-build` and
+projects that no longer exist, the files between agents that no run names any more, and of living projects the caches of images they left: an image's `go-build` and
 `golangci-lint` go 2 days after their last use, never while a run uses them, and never the project's newest (the
 image a run used last); the project-level `go-build` and `golangci-lint` of a server before the split per image
 go at the first pass (design B70). With `EXECUTION=agent`, a living project's caches are the agents' (each agent lays them out below its own data directory as above: the downloads per project, `go-build` and `golangci-lint` per image, design B90) and the server's housekeeping leaves them alone; every image switch adds a set to an agent's `cache/<project id>/images/` (a cold `go-build` of this repository takes about 700 MB, with `-race` and the linter's cache about 1 to 2 GB per image, per project, per agent), and each agent sweeps its own every hour by the server's rule: an image's caches 2 days after their last use (the start of the newest sandbox that mounted them), never while one of its sandboxes mounts them, never the project's newest; it removes the per-project `go-build` and `golangci-lint` it kept before this layout at once, and the event `execute.cache_sweep` says how many directories a sweep removed. Every 15 minutes each agent also bounds a project's image caches to its own `CACHE_PROJECT_MAXIMUM_GIBIBYTES` (default 10, 1 to 10240) by the server's rule (oldest entries untouched for an hour first, down to 90 %, never an entry a sandbox executing now may have read), and the event `execute.cache_bound` names each project's eviction; plan an agent's disk like the server's, projects × (bound + one day's growth). The rule holds while every sandbox mounts its caches at its start: once agents pool ready sandboxes (W9b), a pooled sandbox mounts an image's caches long before its run, and the pool's claim must note the use. A deleted project's caches stay on the agents (the agent does not know the record) until an operator removes `cache/<project id>/`. After a switch from `EXECUTION=server` to `EXECUTION=agent`, the server's own `cache/<project id>/images/` stays until an operator removes it by hand. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds
@@ -334,6 +345,43 @@ Back to M1's executor: `docker compose -p builder stop agent`; in `.env` set `EX
 held end as at an agent's restart (B86). A server with `EXECUTION=server` refuses every agent's hello with 4410, so
 an agent left running says why it gets no run, once a minute.
 
+## Images the agents pull
+
+An agent pulls a project's sandbox image once the project names one its host lacks (design B145), so a new image
+reaches every host without anybody touching them: push it to a registry, then set it on the project. The reference
+names its registry (`registry.example.com/team/sandbox@sha256:...`); one that does not is never pulled and has to be
+built or loaded on each host. Prefer a reference by digest: a tag that moved in the registry is not pulled again.
+
+For a registry that wants a login, set all three on each agent, for an account that may only pull:
+
+- `REGISTRY`: the registry's host, with its port if any, exactly as the references name it. The login is sent to no
+  other.
+- `REGISTRY_USER`: the account.
+- `REGISTRY_PASSWORD`: its password or token.
+
+The agent's `DOCKER_CONFIG` plays no part: it speaks the Engine API. A registry that hands the login to a token
+service of its own is that registry's business, as with every Docker client.
+
+To switch a project to a new image, push it, set it on the project, and request runs only once every agent holds it,
+which each says by a successful `agent.image_pull`: the project's setting is what tells the agents to pull. A run waits
+only its grace (75 s, design B83) for an agent that reports the image, and a large image takes longer to pull, so a run
+requested right after the change ends `errored` "the image is missing".
+
+Nothing is pulled while the volume of the agent's data directory, or that of Docker's images, has less than 20 GiB
+free. `DOCKER_VOLUME_DIRECTORY` names a directory in the agent's container that lies on Docker's volume; the compose
+files mount an empty Docker volume there, read-only, and only its free space is read. With the containerd image
+store, images lie below containerd's directory: where that is another disk than Docker's volumes, mount a directory
+of that disk there instead. Without the setting only the data directory's volume is watched, and the agent says so
+once at its start (`agent.images`) when Docker's root directory is not below the data directory.
+
+A pull that fails, or that leaves no image behind, is tried again after 1, 5 and then every 15 minutes, and said on the
+wide event `agent.image_pull`.
+
+The agents remove no image yet. Remove the ones no project names any more by hand on each host, with
+`docker image ls` and `docker image rm <reference>`; Docker refuses one a container uses. An image a project still names
+is pulled again. `docker image prune --all` also removes the sandbox images built or loaded by hand, which no agent
+brings back.
+
 ## An agent on another host
 
 The server's host has one agent; every further host runs `deploy/compose/compose.agent.yaml` (copy
@@ -353,11 +401,12 @@ design B134). It needs:
 ## Upgrading the server and the agents
 
 The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's
-subprotocol (`builder-agent.2`). A server and an agent of different versions refuse each other with 4409; the agent
+subprotocol (`builder-agent.3`). A server and an agent of different versions refuse each other with 4409; the agent
 keeps dialing at its backoff's cap (30 s) and says the refusal once a minute, so an upgrade that changes the version
 upgrades both, in either order: an agent connects once both speak one version. Runs in flight end as at
 an agent's restart (B86). An agent of version 2 reads the outcomes and releases a version-1 agent kept in its data
-directory unchanged.
+directory unchanged. Version 3 (design B136) is version 2 with `shard` in `assign`: its kept files are version 2's, so
+what follows about version 2 holds for version 3 too.
 
 A downgrade to version 1 works while every assignment is a run's (M3): version 2 writes the kept files with the
 run's id in the field version 1 reads. Once an agent ran unit runs (W11), remove its kept files
@@ -365,6 +414,42 @@ run's id in the field version 1 reads. Once an agent ran unit runs (W11), remove
 their runs end as at an agent's restart. Version 1 does not read version 2's pins of the runs' objects
 (`<assignment id>-<fence>`, B92): its start's sweep keeps them as none of its own, so their objects stay in the
 agent's store until it runs version 2 again, whose sweep removes them.
+
+### One host after the other
+
+With the agents' protocol unchanged, a fleet upgrades one host at a time while the others keep executing. A release
+that changes the protocol (the first paragraph of this section) is not rolling: agents of the other version are
+refused until they are upgraded, and runs wait meanwhile.
+
+Before the first step, every host has the images of the runs it shall take. A run goes to an agent that has its
+image. While no connected agent has it, the run waits 75 s (`AGENT_GRACE_SECONDS`) and then any free agent takes it
+and ends it `errored` "the image is missing". So an image only one host has stops being served when that host is
+upgraded, unless the host is back within that time.
+
+1. The server's host, the server only. Set the new `BUILDER_TAG` in `.env`, then `docker compose -p builder pull`
+   (the old containers keep running) and `docker compose -p builder up -d --wait server`. Keep the gap short: an
+   agent that has heard nothing from a leader for 45 s stops its sandboxes (B85). Running runs are sure to survive
+   a restart after which the server is ready again at most 35 s after it ended; a longer one can end them
+   `errored` "lost the agent".
+2. Then that host's agent, and each further host in turn:
+   - stop: `docker compose -p builder stop agent` (another host: `docker compose -f compose.agent.yaml stop`);
+   - new tag: `BUILDER_TAG` in that host's `.env`, and `pull` with the same files;
+   - start: `docker compose -p builder up -d --wait agent` (another host:
+     `docker compose -f compose.agent.yaml up -d --wait`).
+
+   Wait until the Fleet page shows the agent connected before the next host.
+
+What happens to runs:
+
+- A run that executes on the stopped agent ends `errored` "the agent stopped" within seconds. No other agent runs it
+  again: request it again. There is no drain yet, so pick a moment when the Fleet page shows no run on that host; a
+  run can still be assigned between that look and the stop.
+- A queued run stays queued and goes to another agent that has its image, or to this one once it is back (the image
+  rule above).
+
+Lost connections, as measured on two hosts: a killed agent is noticed after about 76 s and its runs end `errored`
+"lost the agent"; a network cut of 30 s is survived and the run finishes; a cut of more than 90 s ends the run
+`errored` "lost the agent".
 
 ## Running with Docker Compose
 

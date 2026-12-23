@@ -118,6 +118,7 @@ type executionConfiguration struct {
 	// (M1's executor, the tests' and a developer's); executionDefaulted says that EXECUTION was not
 	// set, so the default decided (said at the start: a host that left it unset changed with W8g).
 	executionMode             string
+	affinity                  bool
 	executionDefaulted        bool
 	sandboxCPUs               int
 	sandboxMemoryMebibytes    int
@@ -223,6 +224,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Bool("DOCKER_ENGINE_API").Default(false).Into(&values.execution.dockerEngineAPI),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.execution.runsAtOnce),
 		config.String("EXECUTION").Default("agent").Into(&values.execution.executionMode), // B80, W8g: agent, or server (M1's executor)
+		config.Bool("AFFINITY").Default(true).Into(&values.execution.affinity),            // B155
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.execution.sandboxProcesses),
@@ -367,7 +369,9 @@ type applicationOptions struct {
 	Housekeeping          housekeepingConfiguration
 	// AgentGrace is B85's grace, which welcome tells the agents.
 	AgentGrace time.Duration
-	Origin     originConfiguration
+	// AgentAbsence are the absent agents' series the standby registered; nil: the hub's own.
+	AgentAbsence *service.AgentAbsence
+	Origin       originConfiguration
 }
 
 // application is the wired service: what serve runs and the tests drive.
@@ -419,6 +423,7 @@ type services struct {
 	agents              *service.AgentHub
 	agentRecords        *repository.AgentRepository
 	keyRecords          *repository.KeyRepository
+	runBlobs            *repository.RunBlobRepository
 	// slots is the dispatcher's, which the figures read; newExecution sets it (dispatcherSlots).
 	slots *dispatcherSlots
 	// The origin mirror's: the project service resets the mirror and requests fetches through
@@ -497,7 +502,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 		return nil, err
 	}
 	router, err := server.NewRouter(&server.Options{
-		Engine: engine, Public: publicRoutes(executing.git.Register, executing.objects.Register, webhooks.Register), Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
+		Engine: engine, Public: publicRoutes(executing.git.Register, executing.objects.Register, executing.blobs.Register, webhooks.Register), Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
 		Health: options.Health, Version: options.Version, Available: options.Leader.Available, Fence: options.Leader.FenceContext,
 		UI: ui, TrustedOrigins: options.AllowedOrigins,
 	})
@@ -565,12 +570,13 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 	factRepository, factFailure := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
 	agentRepository, agentFailure := repository.NewAgentRepository(&repository.AgentRepositoryOptions{Pool: pool, Auditor: auditor})
 	rollupRepository, rollupFailure := repository.NewRollupRepository(&repository.RollupRepositoryOptions{Pool: pool})
-	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure, factFailure, agentFailure, rollupFailure); err != nil {
+	runBlobRepository, runBlobFailure := repository.NewRunBlobRepository(&repository.RunBlobRepositoryOptions{Pool: pool, Auditor: auditor})
+	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure, factFailure, agentFailure, rollupFailure, runBlobFailure); err != nil {
 		return nil, err
 	}
 	created := services{
 		runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository, agentRecords: agentRepository,
-		keyRecords: keyRepository, slots: &dispatcherSlots{}, origins: &originRequests{},
+		keyRecords: keyRepository, runBlobs: runBlobRepository, slots: &dispatcherSlots{}, origins: &originRequests{},
 	}
 	// The projects' admission boundaries (B114), one set for the publisher, the change of an origin
 	// and the trust index.

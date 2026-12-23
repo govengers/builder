@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
@@ -272,6 +273,7 @@ func (c *clients) sandboxPolicy() []string {
 type execution struct {
 	git          *controller.GitController
 	objects      *controller.AgentObjectsController
+	blobs        *controller.AgentBlobsController
 	logs         *controller.LogController
 	dispatcher   *service.Dispatcher
 	housekeeping *service.HousekeepingService
@@ -327,6 +329,7 @@ func agentsOf(options *applicationOptions, businessServices *services, with *dis
 	return service.NewAgentDispatch(&service.AgentDispatchOptions{
 		AgentHub: businessServices.agents, RunService: businessServices.runs, Logs: with.reached.logs, Emitter: options.Emitter,
 		Stages: with.executions, Registerer: options.Metrics, Namespace: server.Namespace, CacheWriters: businessServices.keys,
+		NoAffinity: !options.Execution.affinity,
 	})
 }
 
@@ -408,6 +411,10 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
+	agentBlobs, blobsController, err := newAgentBlobs(businessServices, dispatcher, reached.room, values.dataDirectory)
+	if err != nil {
+		return nil, err
+	}
 	logController, err := controller.NewLogController(&controller.LogControllerOptions{LogService: logService, AllowedOrigins: options.AllowedOrigins, Holder: streams})
 	if err != nil {
 		return nil, err
@@ -416,11 +423,12 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	housekeepingOptions.Record, housekeepingOptions.Remote, housekeepingOptions.Sandboxes = businessServices.housekeepingRecords, remote, sandboxes
 	housekeepingOptions.ExecutionService, housekeepingOptions.Logs, housekeepingOptions.Reconciled = executions, logs, dispatcher.AwaitReconciled
 	housekeepingOptions.Room, housekeepingOptions.Registerer, housekeepingOptions.Namespace = reached.room, options.Metrics, server.Namespace
+	housekeepingOptions.Blobs = agentBlobs
 	housekeeping, err := service.NewHousekeepingService(&housekeepingOptions)
 	if err != nil {
 		return nil, err
 	}
-	return &execution{git: gitController, objects: agentObjects, logs: logController, dispatcher: dispatcher, housekeeping: housekeeping}, nil
+	return &execution{git: gitController, objects: agentObjects, blobs: blobsController, logs: logController, dispatcher: dispatcher, housekeeping: housekeeping}, nil
 }
 
 // housekeepingSettings are the housekeeping options the settings decide: the data directory, the
@@ -441,4 +449,22 @@ func newAgentObjects(keys *service.KeyService, holdings service.AgentHoldings, r
 		return nil, err
 	}
 	return controller.NewAgentObjectsController(objects)
+}
+
+// newAgentBlobs wires the routes of the files between agents (B144), on what the dispatcher's
+// agents hold.
+func newAgentBlobs(businessServices *services, assignments service.AgentAssignments, room *service.RoomLedger, dataDirectory string) (*service.AgentBlobs, *controller.AgentBlobsController, error) {
+	store, err := blobs.NewStore(filepath.Join(dataDirectory, blobs.DirectoryName))
+	if err != nil {
+		return nil, nil, err
+	}
+	agentBlobs, err := service.NewAgentBlobs(&service.AgentBlobsOptions{
+		KeyService: businessServices.keys, Assignments: assignments, Record: businessServices.runBlobs, Store: store, Room: room,
+		Bounds: model.DefaultBlobBounds(),
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	created, err := controller.NewAgentBlobsController(agentBlobs)
+	return agentBlobs, created, err
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -270,8 +271,15 @@ func TestAFailedReadOfTheAssignmentsIsNeverPassedOver(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	refusing := application.NewRefusingRuns(t)
+	// a hub of its own that nothing runs: the application's is running, and a dispatch is given to a
+	// hub before that
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy, AgentRecords: &scriptedRecords{}, AgentKeys: activeKeys{},
+		ChangeFeed: quietFeed{}, Emitter: application.Events, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
 	dispatch, err := service.NewAgentDispatch(&service.AgentDispatchOptions{
-		AgentHub: application.Agents, RunService: refusing.Service, Logs: application.Execution.Logs, Emitter: application.Events,
+		AgentHub: hub, RunService: refusing.Service, Logs: application.Execution.Logs, Emitter: application.Events,
 		Registerer: prometheus.NewRegistry(), Stages: application.Execution.Executions, CacheWriters: application.Keys,
 	})
 	require.NoError(t, err)
@@ -283,4 +291,149 @@ func TestAFailedReadOfTheAssignmentsIsNeverPassedOver(t *testing.T) {
 		require.ErrorIs(t, errors.Join(dispatch.Resumed(t.Context())...), service.ErrRecordUnread, "passing %d", passing)
 		refusing.Break.Store(false)
 	}
+}
+
+// unrecovered is a dispatcher whose limits of the project builder were read and whose recovery of
+// the split runs then failed, for good.
+type unrecovered struct {
+	application *testapplication.Application
+	refusing    *testapplication.RefusingRuns
+	agents      scheduledAgents
+	changes     chan livewire.Change
+	retry       func()
+	commit      string
+}
+
+func withProjectLimit(t *testing.T, application *testapplication.Application, limit int) {
+	t.Helper()
+	_, err := application.Client(t, testapplication.AdminKey).UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"},
+		api.UpdateProjectRequest{MaximumRunning: &limit}, nil)
+	require.NoError(t, err)
+}
+
+// resyncFailing is how failResync lets the resynchronisation fail.
+type resyncFailing struct {
+	former, next, runs int
+	// passing are the statements that succeed: 1 the limits, the read of the split runs due
+	// fails; 0 the read of the limits fails.
+	passing int64
+	// atArm runs when the retry is armed, before the dispatcher does anything else.
+	atArm func(scheduledAgents, []uuid.UUID)
+}
+
+// failResync starts a dispatcher on three slots with runs queued and a limit of former, of which
+// it starts as many as that allows, and resynchronises with the limit set to next while a read
+// fails for good.
+func failResync(t *testing.T, failing resyncFailing) (unrecovered, []uuid.UUID) {
+	t.Helper()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := project(t, application)
+	withProjectLimit(t, application, failing.former)
+	for range failing.runs {
+		requestRef(t, application, commit)
+	}
+	fixture := unrecovered{
+		application: application, refusing: application.NewRefusingRuns(t), agents: newScheduledAgents(t, 3),
+		changes: make(chan livewire.Change), commit: commit,
+	}
+	afterFunc, armed := timers()
+	resyncs := make(chan struct{})
+	var started []uuid.UUID
+	var once sync.Once
+	dispatcher, _ := newDispatcher(t, application, dispatching{
+		runs: fixture.refusing.Service, agents: fixture.agents, feed: scriptedFeed{resyncs: resyncs, changes: fixture.changes},
+		afterFunc: func(after time.Duration, work func()) func() bool {
+			if failing.atArm != nil {
+				once.Do(func() { failing.atArm(fixture.agents, started) })
+			}
+			return afterFunc(after, work)
+		},
+	})
+	runDispatcher(t, dispatcher)
+	for range min(failing.former, failing.runs) {
+		started = append(started, fixture.agents.started(t))
+	}
+	withProjectLimit(t, application, failing.next)
+	fixture.refusing.Pass.Store(failing.passing)
+	fixture.refusing.Break.Store(true)
+	testapplication.Send(t, resyncs, struct{}{}, testapplication.AwaitDeadline, "resyncs")
+	fixture.retry = testapplication.Receive(t, armed, testapplication.AwaitDeadline, "the failed read is tried again")
+	fixture.awaitResyncs(t, 2) // the failing round goes on after its retry is armed
+	return fixture, started
+}
+
+// awaitResyncs waits until that many resynchronisations ended.
+func (fixture unrecovered) awaitResyncs(t *testing.T, ended int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(fixture.application.Events.Matching("name", "run.resync")) == ended },
+		testapplication.AwaitDeadline, 5*time.Millisecond)
+}
+
+// changeLimit sets the project's limit and tells the dispatcher of the change.
+func (fixture unrecovered) changeLimit(t *testing.T, limit int) {
+	t.Helper()
+	withProjectLimit(t, fixture.application, limit)
+	fixture.refusing.Break.Store(false)
+	testapplication.Send(t, fixture.changes, livewire.Change{Table: "projects", Operation: livewire.ChangeUpdate, ID: uuid.NewString()},
+		testapplication.AwaitDeadline, "changes")
+}
+
+// A raised limit must not start a part that still waits for a split run which may have been
+// cancelled: neither the resynchronisation whose recovery failed nor a later change of the project
+// applies it. The recovery is tried again by itself, and then the limit holds (B138, B139).
+func TestARaisedLimitWaitsForTheRecoveryOfTheSplitRuns(t *testing.T) {
+	t.Parallel()
+	fixture, _ := failResync(t, resyncFailing{former: 1, next: 2, runs: 3, passing: 1})
+	fixture.agents.requireNoStart(t)
+	fixture.changeLimit(t, 3)
+	fixture.application.Events.AwaitFields(t, map[string]string{"name": "run.limits", "outcome": "success"})
+	fixture.agents.requireNoStart(t)
+
+	fixture.retry()
+
+	fixture.agents.started(t)
+	fixture.agents.started(t)
+}
+
+// A raise that arrives after the recovery acts at once.
+func TestARaisedLimitActsOnceTheSplitRunsAreRecovered(t *testing.T) {
+	t.Parallel()
+	fixture, _ := failResync(t, resyncFailing{former: 1, next: 1, runs: 2, passing: 1})
+	fixture.refusing.Break.Store(false)
+	fixture.retry()
+	fixture.awaitResyncs(t, 3) // the start's, the failed one, the retry's
+	fixture.agents.requireNoStart(t)
+
+	fixture.changeLimit(t, 2)
+
+	fixture.agents.started(t)
+}
+
+// A lowered limit that was read holds though the recovery of the split runs failed, from before
+// the retry is armed.
+func TestALoweredLimitHoldsThoughTheRecoveryFailed(t *testing.T) {
+	t.Parallel()
+	fixture, started := failResync(t, resyncFailing{
+		former: 2, next: 1, runs: 3, passing: 1,
+		atArm: func(agents scheduledAgents, started []uuid.UUID) { agents.scheduler.Done(started[0]) },
+	})
+
+	fixture.agents.requireNoStart(t)
+	fixture.agents.scheduler.Done(started[1])
+
+	fixture.agents.started(t)
+}
+
+// A resynchronisation whose read of the limits failed recovered nothing: a raise heard before the
+// retry waits for it, though an earlier recovery succeeded.
+func TestARaisedLimitWaitsThoughOnlyTheReadOfTheLimitsFailed(t *testing.T) {
+	t.Parallel()
+	fixture, _ := failResync(t, resyncFailing{former: 1, next: 1, runs: 2})
+
+	fixture.changeLimit(t, 2)
+	fixture.application.Events.AwaitFields(t, map[string]string{"name": "run.limits", "outcome": "success"})
+	fixture.agents.requireNoStart(t)
+	fixture.retry()
+
+	fixture.agents.started(t)
 }
