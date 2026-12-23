@@ -271,9 +271,7 @@ jobs:
           test "$answered" -lt 1000
       - name: A run through an agent as another host's (compose.agent.yaml, B134)
         working-directory: deploy/compose
-        env:
-          BUILDER_URL: http://127.0.0.1:8080
-          BUILDER_PROJECT: m1
+        # no BUILDER_URL in the step's environment: compose would take it over .env.agent's
         run: |
           set -euo pipefail
           admin="$(sed -n 's/^BOOTSTRAP_ADMIN_KEY=//p' .env)"
@@ -300,14 +298,13 @@ jobs:
           "${remote[@]}" up -d --wait --wait-timeout 180
           # it has no way to the server's repositories: the mounts are its own directories and the host's
           ! docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' builder-agent-agent-1 | grep -q '/git'
-          export BUILDER_API_KEY="$admin"
           tree="$RUNNER_TEMP/remote"
           git init --quiet "$tree"
           echo 'module example.com/remote' > "$tree/go.mod"
-          (cd "$tree" && "$RUNNER_TEMP/builder" run check --json > "$RUNNER_TEMP/remote.json")
+          (cd "$tree" && BUILDER_URL=http://127.0.0.1:8080 BUILDER_PROJECT=m1 BUILDER_API_KEY="$admin" "$RUNNER_TEMP/builder" run check --json > "$RUNNER_TEMP/remote.json")
           jq -e 'select(.event == "end") | .replayed == false and .exit == 0' "$RUNNER_TEMP/remote.json" > /dev/null
           run="$(jq -r 'select(.event == "requested") | .run' "$RUNNER_TEMP/remote.json")"
-          curl -sf -H "Authorization: Bearer $admin" "$BUILDER_URL/api/v1/runs/$run" | jq -e --arg agent "$agent" '.agentId == $agent' > /dev/null
+          curl -sf -H "Authorization: Bearer $admin" "http://127.0.0.1:8080/api/v1/runs/$run" | jq -e --arg agent "$agent" '.agentId == $agent' > /dev/null
           "${remote[@]}" down
           trap - EXIT
           docker compose -p builder up -d --wait --wait-timeout 180 agent
