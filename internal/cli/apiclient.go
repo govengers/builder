@@ -253,7 +253,7 @@ func toRun(item api.RunItem) Run {
 	run := Run{
 		ID: item.ID.String(), Project: item.Project, Recipe: item.Recipe, State: RunState(item.State),
 		Verdict: Verdict(valueOf(item.Verdict)), Commit: valueOf(item.Commit), Tree: valueOf(item.Tree),
-		ExitCode: item.ExitCode, Summary: item.Summary, CreatedAt: item.CreatedAt, QueuedAt: item.QueuedAt,
+		ExitCode: item.ExitCode, TimedOut: item.TimedOut, Summary: item.Summary, CreatedAt: item.CreatedAt, QueuedAt: item.QueuedAt,
 		StartedAt: item.StartedAt, FinishedAt: item.FinishedAt, CancelledAt: item.CancelledAt,
 		StageDurations: toStageDurations(item.StageDurations),
 		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds, MaintenanceUntil: item.MaintenanceUntil,

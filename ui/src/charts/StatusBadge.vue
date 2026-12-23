@@ -16,6 +16,7 @@ const look = computed(() => statusLooks[props.status])
       <path v-else-if="look.glyph === 'check'" d="M2.5 6.5l2.5 2.5 4.5-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
       <path v-else-if="look.glyph === 'cross'" d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
       <path v-else-if="look.glyph === 'warning'" d="M6 1.5l4.8 8.5H1.2zM6 5v2.2M6 8.6v.1" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" />
+      <g v-else-if="look.glyph === 'clock'" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="6" cy="6" r="4.5" /><path d="M6 3.5V6l1.8 1.2" /></g>
       <g v-else-if="look.glyph === 'slash'" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6" cy="6" r="4.2" /><path d="M3.1 8.9l5.8-5.8" /></g>
       <path v-else-if="look.glyph === 'hourglass'" d="M3 1.5h6M3 10.5h6M3.5 1.5c0 3 5 3 5 4.5s-5 1.5-5 4.5M8.5 1.5c0 3-5 3-5 4.5s5 1.5 5 4.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
       <g v-else fill="currentColor"><circle cx="2.5" cy="6" r="1.4" /><circle cx="6" cy="6" r="1.4" /><circle cx="9.5" cy="6" r="1.4" /></g>

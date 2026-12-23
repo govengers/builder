@@ -126,7 +126,7 @@ func (e *executions) ProveCgroups(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("look the agent's image %s up: %w", e.probeImage, err)
 	}
-	return e.executor.ProveCgroups(ctx, id)
+	return e.executor.ProveCgroups(ctx, e.probeImage, id)
 }
 
 // The budget before a run's command (B85, B92, B117 (6)): its fetch and its sandbox's preparation
@@ -167,7 +167,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 		Environment: job.environment, Directory: job.directory, Limits: e.limits, Started: started, PrepareBy: budget, Output: job.output,
 	})
 	result.Stages.Fetch = &fetched
-	outcome := protocol.Outcome{Verdict: string(result.Outcome.Verdict), ExitCode: result.Outcome.ExitCode, Summary: result.Outcome.Summary}
+	outcome := protocol.OutcomeOf(result.Outcome)
 	results, failed := job.results(ctx, result) // after `exited`, before the release (B123)
 	if failed != nil {
 		outcome, results = *failed, nil
