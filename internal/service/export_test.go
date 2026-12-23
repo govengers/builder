@@ -228,18 +228,6 @@ func (d *Dispatcher) DeliveredOf(id uuid.UUID) *time.Time {
 	return d.agents.(*AgentDispatch).delivered(id)
 }
 
-// FetchesRequested says whether a fetch was requested in the leading period: pending or begun.
-func (s *OriginService) FetchesRequested() bool {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	for _, state := range s.states {
-		if state.pending || !state.lastStart.IsZero() {
-			return true
-		}
-	}
-	return false
-}
-
 // HoldsFetchState says whether the leading period keeps admission state for the project, as a
 // taken request does.
 func (s *OriginService) HoldsFetchState(project uuid.UUID) bool {
@@ -247,4 +235,11 @@ func (s *OriginService) HoldsFetchState(project uuid.UUID) bool {
 	defer s.mutex.Unlock()
 	_, found := s.states[project]
 	return found
+}
+
+// CompareOnResync runs the following goroutine's work on a resync, on the caller's goroutine.
+func (s *OriginService) CompareOnResync(ctx context.Context) {
+	changes := newProjectChanges()
+	changes.onResync()
+	s.compareChanges(ctx, changes)
 }

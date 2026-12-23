@@ -122,6 +122,9 @@ func (s *OriginService) compareChanges(ctx context.Context, changes *projectChan
 			moved = append(moved, project)
 		}
 	}
+	if ctx.Err() != nil {
+		return // the period ended during the reads: nothing is loaded and no fetch is asked for
+	}
 	if len(unread) > 0 {
 		retry := time.AfterFunc(s.ladder[0], func() { changes.retry(unread) })
 		context.AfterFunc(ctx, func() { retry.Stop() }) // the leading period's end stops it
@@ -164,6 +167,7 @@ func (s *OriginService) compare(ctx context.Context, id uuid.UUID) (moved, read 
 	project, err := s.projects.ByID(ctx, id)
 	if err != nil && !errors.Is(err, model.ErrNotFound) {
 		s.forgetTarget(id)
+		s.unsee(id) // the read that succeeds asks for a fetch: deliveries are refused until then
 		if ctx.Err() == nil {
 			s.record(ctx, "origin.compare", id, err)
 		}
@@ -186,6 +190,15 @@ func (s *OriginService) compare(ctx context.Context, id uuid.UUID) (moved, read 
 	state.seen, state.generation = true, project.OriginGeneration
 	s.mutex.Unlock()
 	return !seen, true
+}
+
+// unsee makes the project's next successful read count as a moved origin.
+func (s *OriginService) unsee(id uuid.UUID) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if state, found := s.states[id]; found {
+		state.seen = false
+	}
 }
 
 // targetRegistry is the mirrored projects by name as the webhook route verifies against them,
