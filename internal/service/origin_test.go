@@ -327,6 +327,44 @@ func (r *heldCleaning) CleanStaging() error {
 	return nil
 }
 
+// A pause that falls into a fetch's reservation starts and records nothing, and what was reserved
+// is given back.
+func TestAPauseDuringAReservationStartsAndRecordsNothing(t *testing.T) {
+	for name, refusal := range map[string]error{"reserved": nil, "no room": model.ErrNoRoom} {
+		t.Run(name, func(t *testing.T) {
+			room := &pausingRoom{refusal: refusal}
+			harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) { options.Room = room })
+			waitForLeading(t, harness)
+			room.pause = func() {
+				harness.leadership.mutex.Lock()
+				defer harness.leadership.mutex.Unlock()
+				harness.leadership.pause()
+			}
+
+			harness.service.Request(uuid.New()) // reserves before it returns
+
+			require.Empty(t, harness.events.Matching("fetch.outcome", "no_room"))
+			require.Equal(t, refusal == nil, room.released.Load())
+			harness.requireNoStart(t, 100*time.Millisecond)
+		})
+	}
+}
+
+// pausingRoom pauses the leadership while it answers a reservation.
+type pausingRoom struct {
+	pause    func()
+	refusal  error
+	released atomic.Bool
+}
+
+func (r *pausingRoom) Reserve(int64) (func(), error) {
+	r.pause()
+	if r.refusal != nil {
+		return nil, r.refusal
+	}
+	return func() { r.released.Store(true) }, nil
+}
+
 // waitForLeading waits until Run leads: its leading period cleaned the staging.
 func waitForLeading(t *testing.T, harness *originHarness) {
 	t.Helper()

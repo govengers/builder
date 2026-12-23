@@ -272,6 +272,12 @@ func (s *OriginService) schedule() {
 			return // a fetch's end schedules again
 		}
 		release, err := s.room.Reserve(s.limits.ScratchBytes)
+		if !s.isLeading() { // paused during the reservation, which may take a while: nothing counts
+			if err == nil {
+				release()
+			}
+			return
+		}
 		if err != nil {
 			if s.running > 0 && errors.Is(err, model.ErrNoRoom) {
 				return // the running fetches' reservations may be what is short: their end schedules again
