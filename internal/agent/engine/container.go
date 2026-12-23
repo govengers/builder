@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"github.com/moby/moby/api/types/network"
 	"github.com/moby/moby/client"
 
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -41,60 +41,8 @@ var sandboxCalls = []string{
 // to delete (B86, B90).
 const removeTimeout = 2 * time.Minute
 
-// ErrNotFound is an inspection of a container the runtime does not have (any more): an answer.
-var ErrNotFound = errors.New("no such container")
-
 // imageID is the form of an image's id as Digest answers it (B74).
 var imageID = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-
-// ContainerSpec is a sandbox's container (B90): created from the image's id Digest answered, never
-// its reference (B74, B91), with no capability, no new privileges and no health check.
-type ContainerSpec struct {
-	Name       string
-	Image      string // the image's id Digest returned (sha256:...), never a reference (B74)
-	Labels     map[string]string
-	User       string
-	Entrypoint []string
-	Env        []string
-	Mounts     []Mount
-	Network    string
-	CPUs       float64
-	Memory     int64 // and its swap: the same bound
-	Processes  int64
-	// Tmpfs is the size of the tmpfs at /tmp, 0 for none (B90).
-	Tmpfs int64
-}
-
-// Mount is a bind mount of a host path below the data directory (B80: the agent mounts its paths
-// at the host's paths).
-type Mount struct {
-	Source   string
-	Target   string
-	ReadOnly bool
-}
-
-// ContainerState is what the runtime says of a container: whether it runs, whether the kernel
-// killed it for memory, and when it ended.
-type ContainerState struct {
-	Running    bool
-	OOMKilled  bool
-	FinishedAt time.Time
-}
-
-// NetworkSummary is one of the agent's own networks, as a listing names it.
-type NetworkSummary struct {
-	ID     string
-	Name   string
-	Labels map[string]string
-}
-
-// ContainerSummary is one of the agent's own containers, as a listing names it.
-type ContainerSummary struct {
-	ID     string
-	Name   string
-	Labels map[string]string
-	State  string
-}
 
 // CreateNetwork creates a sandbox's network (B90), bridged, under its name.
 func (e *Engine) CreateNetwork(ctx context.Context, name string, labels map[string]string) error {
@@ -114,7 +62,7 @@ func (e *Engine) RemoveNetwork(ctx context.Context, name string) error {
 
 // CreateContainer creates a sandbox's container and answers its full id (B90). An image that is
 // not an id is refused: a reference would let the run's key and what ran diverge (B74).
-func (e *Engine) CreateContainer(ctx context.Context, spec ContainerSpec) (string, error) {
+func (e *Engine) CreateContainer(ctx context.Context, spec containers.ContainerSpec) (string, error) {
 	if !imageID.MatchString(spec.Image) {
 		return "", fmt.Errorf("container create: the image %q is not an image's id (sha256:<64 hex>)", spec.Image)
 	}
@@ -179,8 +127,8 @@ func (e *Engine) RemoveContainer(ctx context.Context, id string) error {
 
 // InspectContainer answers the container's state as the runtime keeps it (B88's slow path);
 // ErrNotFound for a container it does not have.
-func (e *Engine) InspectContainer(ctx context.Context, id string) (ContainerState, error) {
-	var state ContainerState
+func (e *Engine) InspectContainer(ctx context.Context, id string) (containers.ContainerState, error) {
+	var state containers.ContainerState
 	missing := false
 	err := e.call(ctx, callContainerInspect, callTimeout, func(calling context.Context) error {
 		inspected, err := e.client.ContainerInspect(calling, id, client.ContainerInspectOptions{})
@@ -200,18 +148,18 @@ func (e *Engine) InspectContainer(ctx context.Context, id string) (ContainerStat
 		return nil
 	})
 	if err == nil && missing {
-		return state, fmt.Errorf("container inspect %s: %w", id, ErrNotFound)
+		return state, fmt.Errorf("container inspect %s: %w", id, containers.ErrNotFound)
 	}
 	return state, err
 }
 
 // ListOwnContainers lists every container of the agent's instance, running or not: what a
 // reopened event stream may have missed, and the leftovers at the agent's start (B86, B88).
-func (e *Engine) ListOwnContainers(ctx context.Context) ([]ContainerSummary, error) {
-	var summaries []ContainerSummary
+func (e *Engine) ListOwnContainers(ctx context.Context) ([]containers.ContainerSummary, error) {
+	var summaries []containers.ContainerSummary
 	err := e.call(ctx, callContainerList, callTimeout, func(calling context.Context) error {
 		listed, err := e.client.ContainerList(calling, client.ContainerListOptions{
-			All: true, Filters: client.Filters{}.Add("label", AgentLabel+"="+e.instance),
+			All: true, Filters: client.Filters{}.Add("label", containers.AgentLabel+"="+e.instance),
 		})
 		if err != nil {
 			return err
@@ -221,7 +169,7 @@ func (e *Engine) ListOwnContainers(ctx context.Context) ([]ContainerSummary, err
 			if len(item.Names) > 0 {
 				name = strings.TrimPrefix(item.Names[0], "/")
 			}
-			summaries = append(summaries, ContainerSummary{ID: item.ID, Name: name, Labels: item.Labels, State: string(item.State)})
+			summaries = append(summaries, containers.ContainerSummary{ID: item.ID, Name: name, Labels: item.Labels, State: string(item.State)})
 		}
 		return nil
 	})
@@ -230,17 +178,17 @@ func (e *Engine) ListOwnContainers(ctx context.Context) ([]ContainerSummary, err
 
 // ListOwnNetworks lists every network of the agent's instance: the leftovers of a crashed agent,
 // which would exhaust the runtime's address pools (B86).
-func (e *Engine) ListOwnNetworks(ctx context.Context) ([]NetworkSummary, error) {
-	var summaries []NetworkSummary
+func (e *Engine) ListOwnNetworks(ctx context.Context) ([]containers.NetworkSummary, error) {
+	var summaries []containers.NetworkSummary
 	err := e.call(ctx, callNetworkList, callTimeout, func(calling context.Context) error {
 		listed, err := e.client.NetworkList(calling, client.NetworkListOptions{
-			Filters: client.Filters{}.Add("label", AgentLabel+"="+e.instance),
+			Filters: client.Filters{}.Add("label", containers.AgentLabel+"="+e.instance),
 		})
 		if err != nil {
 			return err
 		}
 		for _, item := range listed.Items {
-			summaries = append(summaries, NetworkSummary{ID: item.ID, Name: item.Name, Labels: item.Labels})
+			summaries = append(summaries, containers.NetworkSummary{ID: item.ID, Name: item.Name, Labels: item.Labels})
 		}
 		return nil
 	})
