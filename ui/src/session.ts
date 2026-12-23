@@ -6,7 +6,7 @@
 // pair from what GET /auth/me answers afterwards. The pair is built here, nowhere else.
 import { shallowRef } from 'vue'
 import { createLivePair, type LivePair, type WebSocketLike } from './api/runtime'
-import { abandonFailedSignIn, bestEffort, finishSignIn, forgetSignOut, markSignedOut } from './pages/Login/login'
+import { abandonFailedSignIn, bestEffort, finishSignIn, endSignOut, markSignedOut, seenSignOut } from './pages/Login/login'
 import { ReplaceableWebSocket } from './socket'
 
 /** Who the session acts as, as /auth/me answers it: the key's id, name and role. */
@@ -121,19 +121,20 @@ export function retryAfterMilliseconds(response: Response): number {
 
 /** Signs in with an API key; throws a SignInError when the server refuses it. */
 export async function signIn(key: string): Promise<void> {
+  const signedOutBefore = seenSignOut(browserMarks)
   await change(() => fetch('/auth/login', {
     method: 'POST', credentials: 'same-origin', cache: 'no-store',
     headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }),
   }))
-  forgetSignOut(browserMarks)
+  endSignOut(browserMarks, signedOutBefore)
 }
 
 /** Ends the session: builder's only, never the identity provider's. */
 export async function signOut(): Promise<void> {
   // before the request: the browser's other tabs hear of it as soon as the server does
-  markSignedOut(browserMarks, tabMarks, Date.now())
-  // a failed sign-out takes the mark back only when the server says the session is still there
-  await change(() => fetch('/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' }), () => forgetSignOut(browserMarks))
+  const mark = markSignedOut(browserMarks, tabMarks, Date.now())
+  // a failed sign-out ends its own mark only when the server says the session is still there
+  await change(() => fetch('/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' }), () => endSignOut(browserMarks, mark))
 }
 
 /**

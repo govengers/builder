@@ -4,7 +4,10 @@
 /** How long after a forward to single sign-on the page does not forward again: no loop. */
 export const forwardPauseMilliseconds = 15_000
 const forwardedAt = 'builder.forwardedAt'
+// The newest sign-out, and apart from it the newest one a sign-in has ended: each is only ever
+// written, so no tab takes away a sign-out another one made meanwhile.
 const signedOutAt = 'builder.signedOutAt'
+const endedSignOutAt = 'builder.endedSignOutAt'
 const signingIn = 'builder.signingIn'
 const returnTo = 'builder.returnTo'
 
@@ -39,12 +42,13 @@ export type Arrival = 'forward' | 'offer' | 'looping'
 
 /**
  * What an arrival at the sign-in page with single sign-on does. A failed sign-in (`code`) and a
- * sign-out (`signedOut` in the query, or one this browser made and nobody has signed in since,
+ * sign-out (`signedOut` in the query, or one this browser made and no sign-in has ended,
  * which its other tabs follow) stay on the page. A forward is recorded in `tab`, so a second one
  * right after it shows the page instead; one that cannot be recorded is not made.
  */
 export function arrive(query: Record<string, unknown>, now: number, tab: Kept, browser: Kept): Arrival {
-  if (query['code'] !== undefined || query['signedOut'] !== undefined || browser.getItem(signedOutAt) !== null) return 'offer'
+  const signOutStands = seenSignOut(browser) !== '' && seenSignOut(browser) !== browser.getItem(endedSignOutAt)
+  if (query['code'] !== undefined || query['signedOut'] !== undefined || signOutStands) return 'offer'
   const forwarded = tab.getItem(forwardedAt)
   if (forwarded !== null && now - Number(forwarded) < forwardPauseMilliseconds) return 'looping'
   return tab.setItem(forwardedAt, String(now)) ? 'forward' : 'offer'
@@ -70,15 +74,24 @@ export function keepReturnTarget(tab: Kept, path: string): void {
   tab.setItem(returnTo, path)
 }
 
-/** The person signs out: a sign-in this tab started before counts no more. */
-export function markSignedOut(browser: Kept, tab: Kept, now: number): void {
+/** The person signs out: a sign-in this tab started before counts no more. The sign-out's mark. */
+export function markSignedOut(browser: Kept, tab: Kept, now: number): string {
   tab.removeItem(signingIn)
   browser.setItem(signedOutAt, String(now))
+  return String(now)
 }
 
-/** The person is signed in: by a key, or the server says the sign-out did not take. */
-export function forgetSignOut(browser: Kept): void {
-  browser.removeItem(signedOutAt)
+/** The mark of the newest sign-out, empty without one. */
+export function seenSignOut(browser: Kept): string {
+  return browser.getItem(signedOutAt) ?? ''
+}
+
+/**
+ * The person is signed in, by a key or a sign-in at the provider, or the server says the sign-out
+ * did not take: that ends the sign-out of this mark, and no later one.
+ */
+export function endSignOut(browser: Kept, mark: string): void {
+  if (mark !== '') browser.setItem(endedSignOutAt, mark)
 }
 
 /**
@@ -86,7 +99,7 @@ export function forgetSignOut(browser: Kept): void {
  * none. The sign-out stands until the sign-in came back with an identity.
  */
 export function startSignIn(tab: Kept, browser: Kept): void {
-  tab.setItem(signingIn, browser.getItem(signedOutAt) ?? '')
+  tab.setItem(signingIn, seenSignOut(browser))
 }
 
 /**
@@ -100,13 +113,13 @@ export function abandonFailedSignIn(page: { pathname: string; search: string } |
 /**
  * The tab learned that it is signed in. Only after a sign-in it started does that end a sign-out,
  * and only the one that sign-in saw: another tab may ask who it is while this browser's sign-out is
- * still under way, or may have signed out since the sign-in started.
+ * still under way.
  */
 export function finishSignIn(tab: Kept, browser: Kept): void {
   const seen = tab.getItem(signingIn)
   if (seen === null) return
   tab.removeItem(signingIn)
-  if ((browser.getItem(signedOutAt) ?? '') === seen) forgetSignOut(browser)
+  endSignOut(browser, seen)
 }
 
 /** The single sign-on address that comes back to `returnTo`, never to the sign-in page. */
