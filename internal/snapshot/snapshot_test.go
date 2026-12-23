@@ -428,3 +428,37 @@ func gitDirectoryEntries(t *testing.T, root string) []string {
 	}
 	return names
 }
+
+func TestOfCommitSnapshotsTheTreeOfAnEarlierCommit(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("file", "first")
+	repository.git("add", "-A")
+	repository.git("commit", "-q", "-m", "first")
+	first := repository.git("rev-parse", "HEAD")
+	want, err := snapshot.Take(t.Context(), repository.root)
+	require.NoError(t, err)
+	repository.write("file", "second")
+	repository.git("commit", "-q", "-a", "-m", "second")
+	repository.git("replace", first, "HEAD")
+
+	taken, err := snapshot.OfCommit(t.Context(), repository.root, first)
+
+	require.NoError(t, err)
+	require.Equal(t, want, taken, "the snapshot the working tree gave at that commit, replace refs ignored")
+}
+
+func TestOfCommitRefusesWhatItCannotSnapshot(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("file", "content")
+	repository.git("add", "-A")
+	repository.git("commit", "-q", "-m", "first")
+
+	_, err := snapshot.OfCommit(t.Context(), repository.root, strings.Repeat("e", 40))
+	require.ErrorIs(t, err, snapshot.ErrNoCommit)
+
+	repository.git("update-index", "--add", "--cacheinfo", "160000,"+repository.git("rev-parse", "HEAD")+",module")
+	repository.git("commit", "-q", "-m", "gitlink")
+
+	_, err = snapshot.OfCommit(t.Context(), repository.root, repository.git("rev-parse", "HEAD"))
+	require.ErrorIs(t, err, snapshot.ErrSubmodule)
+}

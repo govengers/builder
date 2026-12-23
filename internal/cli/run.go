@@ -14,6 +14,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/govengers/builder/internal/git"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/push"
 	"github.com/govengers/builder/internal/snapshot"
 )
@@ -41,7 +42,7 @@ func (c *CLI) runCommand() *cli.Command {
 		Usage:     "snapshot the working tree, push it and follow the recipe's run to its verdict",
 		ArgsUsage: "<recipe>",
 		Flags: []cli.Flag{
-			&cli.StringFlag{Name: flagRef, Usage: "judge this commit of the project's origin instead of the working tree; nothing is pushed"},
+			&cli.StringFlag{Name: flagRef, Usage: "judge this commit instead of the working tree; pushed only when the server lacks it"},
 			&cli.BoolFlag{Name: flagNoFollow, Usage: "return once the run is requested and pushed"},
 			&cli.BoolFlag{Name: flagCancelOnInterrupt, Usage: "cancel the run on Ctrl-C instead of leaving it running"},
 			&cli.BoolFlag{Name: flagFresh, Usage: "execute the recipe even when an earlier green run of the same tree, recipe and image could answer it"},
@@ -70,8 +71,11 @@ type runVerb struct {
 	fresh             bool
 	// requestID names this verb's request of its run in every attempt and repeat (B131).
 	requestID uuid.UUID
-	started   time.Time
-	measured  durations
+	// takeSnapshot answers what a run without --ref pushes: the working tree, or the commit of
+	// a --ref the server lacks.
+	takeSnapshot func(ctx context.Context) (snapshot.Snapshot, error)
+	started      time.Time
+	measured     durations
 }
 
 func (c *CLI) newRunVerb(command *cli.Command) (*runVerb, error) {
@@ -91,15 +95,26 @@ func (c *CLI) newRunVerb(command *cli.Command) (*runVerb, error) {
 	if err != nil {
 		return nil, err
 	}
-	requestID, err := uuid.NewV7()
+	requestID, err := newRequestID()
 	if err != nil {
-		return nil, fmt.Errorf("make a request id: %w", err)
+		return nil, err
+	}
+	takeWorkingTree := func(ctx context.Context) (snapshot.Snapshot, error) {
+		return c.options.TakeSnapshot(ctx, c.options.WorkingDirectory)
 	}
 	return &runVerb{
 		cli: c, api: api, follower: follower, reporter: c.reporterFor(command), settings: resolved,
 		recipe: recipe, ref: command.String(flagRef), noFollow: command.Bool(flagNoFollow),
-		cancelOnInterrupt: command.Bool(flagCancelOnInterrupt), fresh: command.Bool(flagFresh), requestID: requestID, started: started,
+		cancelOnInterrupt: command.Bool(flagCancelOnInterrupt), fresh: command.Bool(flagFresh), requestID: requestID, takeSnapshot: takeWorkingTree, started: started,
 	}, nil
+}
+
+func newRequestID() (uuid.UUID, error) {
+	requestID, err := uuid.NewV7()
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("make a request id: %w", err)
+	}
+	return requestID, nil
 }
 
 func (r *runVerb) execute(ctx context.Context) error {
@@ -114,7 +129,7 @@ func (r *runVerb) execute(ctx context.Context) error {
 	return r.followToEnd(ctx, requested.Run.ID)
 }
 
-// submit requests the run and, without --ref, snapshots and pushes the working tree. The
+// submit requests the run and, without --ref, takes its snapshot and pushes it. The
 // snapshot and the request run at once (B7); a run whose snapshot or push failed is cancelled,
 // so it does not wait for a push that never comes.
 func (r *runVerb) submit(ctx context.Context) (RequestedRun, error) {
@@ -162,7 +177,7 @@ func (r *runVerb) snapshotWhileRequesting(ctx context.Context) (snapshot.Snapsho
 	group.Go(recovering(func() error {
 		snapshotStarted := time.Now()
 		var err error
-		taken, err = r.cli.options.TakeSnapshot(ctx, r.cli.options.WorkingDirectory)
+		taken, err = r.takeSnapshot(ctx)
 		r.measured.Snapshot = new(time.Since(snapshotStarted))
 		return err
 	}))
@@ -323,8 +338,9 @@ func (r *runVerb) cancel(ctx context.Context, runID string) (Run, error) {
 	return r.api.CancelRun(cleanup, runID)
 }
 
-// followToEnd follows the log to the end frame and reports the outcome. An interrupt detaches,
-// or with --cancel-on-interrupt cancels the run.
+// followToEnd follows the log to the end frame and reports the outcome. A run with --ref whose
+// commit the server lacks is followed by a run that pushes it. An interrupt detaches, or with
+// --cancel-on-interrupt cancels the run.
 func (r *runVerb) followToEnd(ctx context.Context, runID string) error {
 	end, err := followLog(ctx, r.follower, r.reporter, runID, 0)
 	if err != nil && ctx.Err() != nil {
@@ -336,6 +352,9 @@ func (r *runVerb) followToEnd(ctx context.Context, runID string) error {
 	run := runAfterEnd(ctx, r.api, runID, end)
 	r.measured.Queue, r.measured.Run = stageDurations(run)
 	r.measured.Total = time.Since(r.started)
+	if taken, lacking := r.lackingCommit(ctx, run); lacking {
+		return r.executeSnapshot(ctx, run, taken)
+	}
 	return report(r.reporter, run, r.measured)
 }
 
@@ -350,6 +369,36 @@ func (r *runVerb) interrupted(ctx context.Context, runID string) error {
 	}
 	r.reporter.cancelled(cancelled)
 	return &verdictError{code: ExitCancelled}
+}
+
+// lackingCommit answers the snapshot to push instead of --ref: the run ended because the
+// server does not have the commit (B69), and the repository here does.
+func (r *runVerb) lackingCommit(ctx context.Context, run Run) (snapshot.Snapshot, bool) {
+	if r.ref == "" || run.Verdict != VerdictErrored || run.Tree != "" || run.Summary != model.ErrCommitNotFound.Error() {
+		return snapshot.Snapshot{}, false
+	}
+	taken, err := r.cli.options.SnapshotCommit(ctx, r.cli.options.WorkingDirectory, run.Commit)
+	if errors.Is(err, snapshot.ErrNoCommit) {
+		return snapshot.Snapshot{}, false
+	}
+	if err != nil {
+		r.reporter.failed(fmt.Errorf("--ref %s cannot be pushed instead: %w", r.ref, err))
+		return snapshot.Snapshot{}, false
+	}
+	return taken, true
+}
+
+// executeSnapshot is the verb once more, as a run the snapshot of --ref's commit is pushed to.
+// It is another run, so it gets a request id of its own (B131).
+func (r *runVerb) executeSnapshot(ctx context.Context, lacking Run, taken snapshot.Snapshot) error {
+	requestID, err := newRequestID()
+	if err != nil {
+		return err
+	}
+	r.reporter.pushingRef(lacking)
+	r.requestID, r.ref, r.measured = requestID, "", durations{}
+	r.takeSnapshot = func(context.Context) (snapshot.Snapshot, error) { return taken, nil }
+	return r.execute(ctx)
 }
 
 // resolveCommit answers the full commit id of ref: a revision the repository in directory knows

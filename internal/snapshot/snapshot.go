@@ -29,6 +29,9 @@ const (
 	snapshotMessage  = "builder snapshot"
 )
 
+// ErrNoCommit is a commit the repository does not hold.
+var ErrNoCommit = errors.New("the repository holds no such commit")
+
 const gitlinkMode = "160000"
 
 // Snapshot is the commit of a working tree: P(T) of B67, the parentless commit with the fixed
@@ -75,6 +78,37 @@ func Take(ctx context.Context, directory string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	return Snapshot{Commit: commit, Tree: tree}, nil
+}
+
+// OfCommit snapshots the tree of a commit that the repository at directory holds: P(T) of the
+// commit's own tree, so the commit's history stays here and the working tree plays no part. A
+// commit the repository lacks answers ErrNoCommit, a tree with a gitlink ErrSubmodule. Replace
+// refs are ignored: the tree is the named commit's.
+func OfCommit(ctx context.Context, directory, commit string) (Snapshot, error) {
+	read := func(arguments ...string) ([]byte, error) {
+		return git.Run(ctx, git.Invocation{
+			Directory:   directory,
+			Arguments:   append([]string{"--no-replace-objects"}, arguments...),
+			Environment: git.WithoutRepositoryOverrides(os.Environ()),
+		})
+	}
+	output, err := read("rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{tree}")
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("snapshot: the tree of %s: %w: %w", commit, ErrNoCommit, err)
+	}
+	tree := strings.TrimSpace(string(output))
+	listing, err := read("ls-tree", "-r", "-z", "--full-tree", tree)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("snapshot: list the tree of %s: %w", commit, err)
+	}
+	if err := refuseGitlinks(listing); err != nil {
+		return Snapshot{}, err
+	}
+	written, err := writeSnapshotCommit(ctx, directory, tree)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{Commit: written, Tree: tree}, nil
 }
 
 // repository is a work tree as git resolves it from a directory inside it.
@@ -223,15 +257,21 @@ func (i privateIndex) refuseGitlinks(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("snapshot: list the private index: %w", err)
 	}
-	gitlinks := gitlinkPaths(output)
+	return refuseGitlinks(output)
+}
+
+// refuseGitlinks answers ErrSubmodule for a listing of entries (mode first, path after a tab)
+// that holds a gitlink.
+func refuseGitlinks(listing []byte) error {
+	gitlinks := gitlinkPaths(listing)
 	if len(gitlinks) > 0 {
 		return fmt.Errorf("snapshot: %s: %w", strings.Join(gitlinks, ", "), ErrSubmodule)
 	}
 	return nil
 }
 
-// gitlinkPaths answers the paths of the gitlink entries in `git ls-files --stage -z` output
-// ("<mode> <object> <stage>\t<path>\0" per entry).
+// gitlinkPaths answers the paths of the gitlink entries in `git ls-files --stage -z` or
+// `git ls-tree -r -z` output ("<mode> <...>\t<path>\0" per entry).
 func gitlinkPaths(listing []byte) []string {
 	var gitlinks []string
 	for _, entry := range splitEntries(listing) {
