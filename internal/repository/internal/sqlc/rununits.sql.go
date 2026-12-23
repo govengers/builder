@@ -174,12 +174,28 @@ func (q *Queries) ListQueuedRunUnits(ctx context.Context, arg ListQueuedRunUnits
 }
 
 const listRunUnits = `-- name: ListRunUnits :many
-SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary FROM run_units WHERE run_id = $1 ORDER BY unit, attempt LIMIT 10001
+SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary FROM run_units
+WHERE run_id = $1 AND (unit, attempt) > ($2::text, $3::bigint)
+ORDER BY unit, attempt
+LIMIT $4
 `
 
-// A run's unit attempts; a run selects at most 2 500 units, each with few attempts.
-func (q *Queries) ListRunUnits(ctx context.Context, runID uuid.UUID) ([]RunUnit, error) {
-	rows, err := q.db.Query(ctx, listRunUnits, runID)
+type ListRunUnitsParams struct {
+	RunID        uuid.UUID
+	AfterUnit    string
+	AfterAttempt int64
+	Maximum      int32
+}
+
+// A page of a run's unit attempts after the one the page before ended with, none for the first
+// page: no unit's name is empty.
+func (q *Queries) ListRunUnits(ctx context.Context, arg ListRunUnitsParams) ([]RunUnit, error) {
+	rows, err := q.db.Query(ctx, listRunUnits,
+		arg.RunID,
+		arg.AfterUnit,
+		arg.AfterAttempt,
+		arg.Maximum,
+	)
 	if err != nil {
 		return nil, err
 	}

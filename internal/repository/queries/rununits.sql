@@ -34,8 +34,12 @@ SELECT * FROM run_units WHERE run_id = @run_id AND unit = @unit AND attempt = @a
 SELECT * FROM run_units WHERE assignment_id = @assignment_id;
 
 -- name: ListRunUnits :many
--- A run's unit attempts; a run selects at most 2 500 units, each with few attempts.
-SELECT * FROM run_units WHERE run_id = @run_id ORDER BY unit, attempt LIMIT 10001;
+-- A page of a run's unit attempts after the one the page before ended with, none for the first
+-- page: no unit's name is empty.
+SELECT * FROM run_units
+WHERE run_id = @run_id AND (unit, attempt) > (@after_unit::text, @after_attempt::bigint)
+ORDER BY unit, attempt
+LIMIT @maximum;
 
 -- name: ListQueuedRunUnits :many
 -- A page of every run's waiting units in the order of their runs and ranks, after the unit the

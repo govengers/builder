@@ -30,11 +30,18 @@ const (
 // decides it errored.
 const MaximumUnitRequeues = 2
 
-// maximumUnitName bounds a unit's import path and directory in bytes, as assignments.unit (00041).
-const maximumUnitName = 4096
+// The bounds of a unit's import path and directory in bytes (00051): the import path is part of
+// the index entries, which hold at most a third of a page.
+const (
+	maximumUnitName      = 2048
+	maximumUnitDirectory = 4096
+)
 
-// summaryInvalidName is the verdict of a unit whose names the database cannot store as they are.
-const summaryInvalidName = "the package's directory or import path is not valid UTF-8 text"
+// The verdicts of a unit whose names the database cannot store as they are.
+const (
+	summaryInvalidName = "the package's directory or import path is not valid UTF-8 text"
+	summaryLongName    = "the package's import path or directory is too long"
+)
 
 // RunUnit is one attempt of a unit of a run: the durable record of its place in the queue and of
 // its decision, also of a unit that never got an assignment.
@@ -101,31 +108,35 @@ type RunUnitTests struct {
 
 // NewRunUnit is the first attempt of a unit of run, waiting for an agent; its caller sets its
 // rank and binary. A unit whose import path or directory cannot be stored as it is (not UTF-8, a
-// NUL) is decided red at once, both names written quoted.
+// NUL, past its bound) is decided red at once, such names written quoted or cut.
 func NewRunUnit(run Run, importPath, directory string) RunUnit {
 	unit := RunUnit{
 		Run: run.ID, Unit: importPath, Attempt: 1, Directory: directory, Project: run.ProjectID, Recipe: run.Recipe.Name,
 		State: UnitQueued,
 	}
+	summary := summaryInvalidName
 	if storableText(importPath) && storableText(directory) {
-		return unit
+		if len(importPath) <= maximumUnitName && len(directory) <= maximumUnitDirectory {
+			return unit
+		}
+		summary = summaryLongName
 	}
-	unit.Unit, unit.Directory = quotedName(importPath), quotedName(directory)
+	unit.Unit, unit.Directory = quotedName(importPath, maximumUnitName), quotedName(directory, maximumUnitDirectory)
 	unit.State = UnitDecided
-	unit.Decision = &UnitDecision{Outcome: VerdictRed, Source: UnitBuild, Notice: UnitInvalidName, Summary: summaryInvalidName}
+	unit.Decision = &UnitDecision{Outcome: VerdictRed, Source: UnitBuild, Notice: UnitInvalidName, Summary: summary}
 	return unit
 }
 
-// quotedName is name in Go's quoted ASCII form, unique for every name; one that would pass the
-// column's bound is cut and ends in its hash.
-func quotedName(name string) string {
+// quotedName is name in Go's quoted ASCII form, unique for every name; one that would pass
+// maximum is cut and ends in its hash.
+func quotedName(name string, maximum int) string {
 	quoted := strconv.QuoteToASCII(name)
-	if len(quoted) <= maximumUnitName {
+	if len(quoted) <= maximum {
 		return quoted
 	}
 	sum := sha256.Sum256([]byte(name))
 	suffix := "..." + hex.EncodeToString(sum[:])
-	return quoted[:maximumUnitName-len(suffix)] + suffix
+	return quoted[:maximum-len(suffix)] + suffix
 }
 
 // Assigned answers the waiting unit held under assignment.
@@ -194,8 +205,9 @@ func (u RunUnit) Cancelled() (RunUnit, error) {
 }
 
 // AgentLost answers the unit assignment holds after its agent was lost: waiting again, at most
-// MaximumUnitRequeues times, then decided errored (B143). It keeps the assignment's id, which
-// the next hold takes again with a higher fence: a run has one assignment per unit attempt.
+// MaximumUnitRequeues times, then decided errored (B143). It keeps the assignment's id: a run
+// has one assignment per unit attempt, so the next hold takes the given up one again with a
+// higher fence, a move of Assignment that the planner brings.
 func (u RunUnit) AgentLost(assignment uuid.UUID) (RunUnit, error) {
 	if !u.heldBy(assignment) {
 		return RunUnit{}, u.conflict("lose the agent of")

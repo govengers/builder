@@ -8,8 +8,9 @@ SET LOCAL statement_timeout = '60s';
 -- again: a retry is a new row with the next attempt.
 CREATE TABLE run_units (
     run_id           uuid NOT NULL REFERENCES runs (id) ON DELETE NO ACTION,
-    -- the package's import path, as assignments.unit
-    unit             text NOT NULL CHECK (unit <> '' AND octet_length(unit) <= 4096),
+    -- the package's import path, as assignments.unit; its bound keeps an index entry within a
+    -- page
+    unit             text NOT NULL CHECK (unit <> '' AND octet_length(unit) <= 2048),
     attempt          bigint NOT NULL CHECK (attempt > 0),
     -- the package's directory below the workspace
     directory        text NOT NULL CHECK (octet_length(directory) <= 4096),
@@ -28,7 +29,7 @@ CREATE TABLE run_units (
     source           text CHECK (source IN ('executed', 'build', 'replayed', 'attached')),
     notice           text CHECK (notice IN ('compile-failed', 'no-report', 'not-cached', 'stored-red', 'flaky', 'invalid-name')),
     replayed_run     uuid,
-    replayed_unit    text CHECK (octet_length(replayed_unit) <= 4096),
+    replayed_unit    text CHECK (octet_length(replayed_unit) <= 2048),
     replayed_attempt bigint CHECK (replayed_attempt > 0),
     full_key         bytea CHECK (octet_length(full_key) = 32),
     duration_ms      bigint CHECK (duration_ms >= 0),

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/livewire/postgresadapter"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -18,9 +19,10 @@ import (
 )
 
 // RunUnitRepository stores the unit attempts of units runs: their place in their run's queue and
-// their decisions. Builder writes them on its own, so its writes are not audited.
+// their decisions. Builder writes them on its own, so its writes are not audited. Every method
+// joins the caller's transaction in ctx: a unit moves together with its assignment (B123).
 type RunUnitRepository struct {
-	pool *pgxpool.Pool
+	transactions transactions
 }
 
 // RunUnitRepositoryOptions are the dependencies of a RunUnitRepository.
@@ -33,15 +35,25 @@ func NewRunUnitRepository(options *RunUnitRepositoryOptions) (*RunUnitRepository
 	if options == nil || options.Pool == nil {
 		return nil, errors.New("run unit repository: Pool is required")
 	}
-	return &RunUnitRepository{pool: options.Pool}, nil
+	return &RunUnitRepository{transactions: transactions{pool: options.Pool}}, nil
+}
+
+// write runs work in the caller's transaction, or else in one of its own.
+func (r *RunUnitRepository) write(ctx context.Context, work func(queries *sqlc.Queries) error) error {
+	if transaction := postgresadapter.TransactionFrom(ctx); transaction != nil {
+		return work(sqlc.New(transaction))
+	}
+	return database.InTransaction(ctx, r.transactions.pool, func(transaction pgx.Tx) error { return work(sqlc.New(transaction)) })
+}
+
+func (r *RunUnitRepository) read(ctx context.Context) *sqlc.Queries {
+	return sqlc.New(r.transactions.database(ctx))
 }
 
 // Insert writes unit attempts, each queued or decided at once, all or none. One that exists is
 // model.ErrConflict, one of a state or content the table refuses model.ErrInvalid.
 func (r *RunUnitRepository) Insert(ctx context.Context, attempts []model.RunUnit) error {
-	err := database.InTransaction(ctx, r.pool, func(transaction pgx.Tx) error {
-		return insertRunUnits(ctx, sqlc.New(transaction), attempts)
-	})
+	err := r.write(ctx, func(queries *sqlc.Queries) error { return insertRunUnits(ctx, queries, attempts) })
 	if err != nil {
 		return fmt.Errorf("insert %d unit attempts: %w", len(attempts), mapError(err))
 	}
@@ -78,14 +90,16 @@ func insertRunUnits(ctx context.Context, queries *sqlc.Queries, attempts []model
 
 // Move writes what move decides of a unit attempt, only while the attempt is as move saw it: a
 // move that lost a race is decided again on what stands now, so move refuses what it no longer
-// applies to. It answers the attempt as written.
+// applies to; one that lost it to a lost agent is model.ErrConflict, since the holding it saw is
+// gone even where the same assignment holds the unit again. A decided or cancelled attempt takes
+// no move. It answers the attempt as written.
 func (r *RunUnitRepository) Move(
 	ctx context.Context, run uuid.UUID, unit string, attempt int, move func(model.RunUnit) (model.RunUnit, error),
 ) (*model.RunUnit, error) {
 	var moved *model.RunUnit
-	err := database.InTransaction(ctx, r.pool, func(transaction pgx.Tx) error {
+	err := r.write(ctx, func(queries *sqlc.Queries) error {
 		var err error
-		moved, err = moveRunUnit(ctx, sqlc.New(transaction), sqlc.GetRunUnitParams{RunID: run, Unit: unit, Attempt: int64(attempt)}, move)
+		moved, err = moveRunUnit(ctx, queries, sqlc.GetRunUnitParams{RunID: run, Unit: unit, Attempt: int64(attempt)}, move)
 		return err
 	})
 	if err != nil {
@@ -94,16 +108,22 @@ func (r *RunUnitRepository) Move(
 	return moved, nil
 }
 
-// moveRunUnit is Move inside the caller's transaction. It ends: a lost race means the attempt
-// went on, and it cannot go on for ever (at most model.MaximumUnitRequeues times back).
+// moveRunUnit is Move inside a transaction. It ends: a lost race means the attempt went on, and
+// without a requeue it cannot go on for ever.
 func moveRunUnit(
 	ctx context.Context, queries *sqlc.Queries, key sqlc.GetRunUnitParams, move func(model.RunUnit) (model.RunUnit, error),
 ) (*model.RunUnit, error) {
+	seen := int64(-1)
 	for {
 		row, err := queries.GetRunUnit(ctx, key)
 		if err != nil {
 			return nil, err
 		}
+		if state := model.RunUnitState(row.State); state == model.UnitDecided || state == model.UnitCancelled ||
+			(seen >= 0 && row.Requeues != seen) {
+			return nil, fmt.Errorf("it is %s after %d lost agents: %w", state, row.Requeues, model.ErrConflict)
+		}
+		seen = row.Requeues
 		current, err := toRunUnit(row)
 		if err != nil {
 			return nil, err
@@ -137,7 +157,7 @@ func moveRunUnit(
 
 // ByAssignment is the unit attempt assignment holds or held, model.ErrNotFound without one.
 func (r *RunUnitRepository) ByAssignment(ctx context.Context, assignment uuid.UUID) (*model.RunUnit, error) {
-	row, err := sqlc.New(r.pool).GetRunUnitByAssignment(ctx, &assignment)
+	row, err := r.read(ctx).GetRunUnitByAssignment(ctx, &assignment)
 	if err != nil {
 		return nil, fmt.Errorf("get the unit of assignment %s: %w", assignment, mapError(err))
 	}
@@ -148,13 +168,25 @@ func (r *RunUnitRepository) ByAssignment(ctx context.Context, assignment uuid.UU
 	return &unit, nil
 }
 
-// OfRun are a run's unit attempts, ordered by unit and attempt.
+// runUnitsPage is how many attempts OfRun reads at once: a run's 2 500 units, retried up to ten
+// times (B125), are more than one.
+const runUnitsPage = 10000
+
+// OfRun are all of a run's unit attempts, ordered by unit and attempt.
 func (r *RunUnitRepository) OfRun(ctx context.Context, run uuid.UUID) ([]model.RunUnit, error) {
-	rows, err := sqlc.New(r.pool).ListRunUnits(ctx, run)
-	if err != nil {
-		return nil, fmt.Errorf("list the units of run %s: %w", run, mapError(err))
+	var rows []sqlc.RunUnit
+	page := sqlc.ListRunUnitsParams{RunID: run, Maximum: runUnitsPage}
+	for {
+		read, err := r.read(ctx).ListRunUnits(ctx, page)
+		if err != nil {
+			return nil, fmt.Errorf("list the units of run %s: %w", run, mapError(err))
+		}
+		rows = append(rows, read...)
+		if len(read) < runUnitsPage {
+			return toRunUnits(rows)
+		}
+		page.AfterUnit, page.AfterAttempt = read[len(read)-1].Unit, read[len(read)-1].Attempt
 	}
-	return toRunUnits(rows)
 }
 
 // Queued is a page of at most maximum waiting units of all runs, ordered by run and rank, after
@@ -165,7 +197,7 @@ func (r *RunUnitRepository) Queued(ctx context.Context, after *model.RunUnit, ma
 	if after != nil {
 		page.AfterRun, page.AfterRank, page.AfterUnit, page.AfterAttempt = after.Run, int64(after.Rank), after.Unit, int64(after.Attempt)
 	}
-	rows, err := sqlc.New(r.pool).ListQueuedRunUnits(ctx, page)
+	rows, err := r.read(ctx).ListQueuedRunUnits(ctx, page)
 	if err != nil {
 		return nil, fmt.Errorf("list the queued units: %w", mapError(err))
 	}
@@ -174,7 +206,12 @@ func (r *RunUnitRepository) Queued(ctx context.Context, after *model.RunUnit, ma
 
 // CancelQueued cancels every unit of run that still waits and returns their number.
 func (r *RunUnitRepository) CancelQueued(ctx context.Context, run uuid.UUID) (int, error) {
-	cancelled, err := sqlc.New(r.pool).CancelQueuedRunUnits(ctx, run)
+	var cancelled int64
+	err := r.write(ctx, func(queries *sqlc.Queries) error {
+		var err error
+		cancelled, err = queries.CancelQueuedRunUnits(ctx, run)
+		return err
+	})
 	if err != nil {
 		return 0, fmt.Errorf("cancel the queued units of run %s: %w", run, mapError(err))
 	}

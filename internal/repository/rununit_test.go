@@ -1,15 +1,22 @@
 package repository_test
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/livewire"
+
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/testapplication"
@@ -72,8 +79,13 @@ func TestUnitAttemptsAreWrittenWaitingOrDecided(t *testing.T) {
 	require.Len(t, attempts, 4)
 
 	long := model.NewRunUnit(*run, "example.com/f", "f")
-	long.Unit = strings.Repeat("a", 4097)
+	long.Unit = strings.Repeat("a", 2049)
 	require.ErrorIs(t, stored.Insert(t.Context(), []model.RunUnit{long}), model.ErrInvalid)
+
+	// a name at its bound that compresses badly still fits its index entries
+	random := make([]byte, 1024)
+	_, _ = rand.Read(random)
+	require.NoError(t, stored.Insert(t.Context(), []model.RunUnit{model.NewRunUnit(*run, hex.EncodeToString(random), "g")}))
 }
 
 // A unit is held under an assignment, found by it, waits again when its agent is lost and is
@@ -166,4 +178,67 @@ func TestTheQueueOfUnitsIsReadByRunAndRankAndCancelled(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, page, 1)
 	require.Equal(t, second.ID, page[0].Run)
+}
+
+// A move that saw a holding does not write over a later one: the agent lost and the unit held
+// again under the same assignment, between its read and its write.
+func TestAMoveOfAnEarlierHoldingWritesNothing(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	stored := unitRepository(t, pool)
+	run := assigned(t, repositories, agentKey(t, repositories), uuid.New())
+	assignment, unit := run.ID, "example.com/a"
+	require.NoError(t, stored.Insert(t.Context(), []model.RunUnit{model.NewRunUnit(*run, unit, "a")}))
+	move := func(change func(model.RunUnit) (model.RunUnit, error)) (*model.RunUnit, error) {
+		return stored.Move(t.Context(), run.ID, unit, 1, change)
+	}
+	take := func(current model.RunUnit) (model.RunUnit, error) { return current.Assigned(assignment) }
+	lose := func(current model.RunUnit) (model.RunUnit, error) { return current.AgentLost(assignment) }
+	_, err := move(take)
+	require.NoError(t, err)
+
+	raced := false
+	_, err = move(func(current model.RunUnit) (model.RunUnit, error) {
+		if !raced {
+			raced = true
+			_, err := move(lose)
+			require.NoError(t, err)
+			_, err = move(take)
+			require.NoError(t, err)
+		}
+		return current.AgentLost(assignment)
+	})
+
+	require.ErrorIs(t, err, model.ErrConflict)
+	held, err := stored.ByAssignment(t.Context(), assignment)
+	require.NoError(t, err)
+	require.Equal(t, model.UnitAssigned, held.State)
+	require.Equal(t, 1, held.Requeues)
+}
+
+// A unit's writes join the caller's transaction, so they commit and roll back with it.
+func TestUnitAttemptsAreWrittenInTheCallersTransaction(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	stored, run := unitRepository(t, pool), queuedRun(t, repositories)
+	require.NoError(t, stored.Insert(t.Context(), []model.RunUnit{model.NewRunUnit(*run, "example.com/a", "a")}))
+	undone := errors.New("the caller rolls back")
+
+	err := database.InTransaction(t.Context(), pool, func(transaction pgx.Tx) error {
+		ctx := livewire.WithTransaction(t.Context(), transaction)
+		require.NoError(t, stored.Insert(ctx, []model.RunUnit{model.NewRunUnit(*run, "example.com/b", "b")}))
+		cancelled, err := stored.CancelQueued(ctx, run.ID)
+		require.NoError(t, err)
+		require.Equal(t, 2, cancelled)
+		attempts, err := stored.OfRun(ctx, run.ID)
+		require.NoError(t, err)
+		require.Len(t, attempts, 2)
+		return undone
+	})
+
+	require.ErrorIs(t, err, undone)
+	attempts, err := stored.OfRun(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.Len(t, attempts, 1)
+	require.Equal(t, model.UnitQueued, attempts[0].State)
 }

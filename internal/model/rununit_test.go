@@ -22,9 +22,10 @@ func TestAUnitWithNamesTheDatabaseCannotStoreIsDecidedRed(t *testing.T) {
 	t.Parallel()
 	long := "example.com/" + strings.Repeat("\xff", 2000)
 	cases := map[string]struct{ unit, directory, stored string }{
-		"a NUL in the directory":  {"example.com/a", "a\x00b", `"example.com/a"`},
-		"a name that is no UTF-8": {"example.com/\xff", "a", `"example.com/\xff"`},
-		"a long one":              {long, "a", ""},
+		"a NUL in the directory":      {"example.com/a", "a\x00b", `"example.com/a"`},
+		"a name that is no UTF-8":     {"example.com/\xff", "a", `"example.com/\xff"`},
+		"a long one that is no UTF-8": {long, "a", ""},
+		"an import path too long":     {"example.com/" + strings.Repeat("a", 3000), "a", ""},
 	}
 	for name, test := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -38,7 +39,7 @@ func TestAUnitWithNamesTheDatabaseCannotStoreIsDecidedRed(t *testing.T) {
 			require.Equal(t, model.UnitInvalidName, unit.Decision.Notice)
 			require.True(t, utf8.ValidString(unit.Unit))
 			require.NotContains(t, unit.Directory, "\x00")
-			require.LessOrEqual(t, len(unit.Unit), 4096)
+			require.LessOrEqual(t, len(unit.Unit), 2048)
 			if test.stored != "" {
 				require.Equal(t, test.stored, unit.Unit)
 			}
