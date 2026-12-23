@@ -55,7 +55,8 @@ func TestTheRunnerAsPIDOneOfASandbox(t *testing.T) {
 		_, output, exited := agent.Run(runnertest.Shell(`for i in 1 2 3; do (sh -c 'exit 0' &); done; (sleep 300 &); echo done`))
 		require.Less(t, time.Since(begun), 5*time.Second)
 		require.Equal(t, "done\n", output)
-		require.Equal(t, protocol.Exited{At: exited.At}, exited, "the drain reached the pipe's end: nothing was cut")
+		require.Equal(t, protocol.Exited{At: exited.At, Evidence: protocol.Evidence{Processes: 1}}, exited,
+			"the drain reached the pipe's end: nothing was cut; the runner read itself alone in its cgroup, and no kill (B148)")
 		require.Equal(t, 1, sandbox.processes(t), "only the runner is left, which B88's read relies on")
 		agent.Probe(2)
 		agent.Send(protocol.Release{})

@@ -24,7 +24,11 @@ const (
 // agent's own image (reference, and its id, B74) with no capability and no network, its runner as PID 1; the
 // agent reads `cgroup.procs` and `memory.events` while the runner waits for a job, then releases
 // it. A failure refuses the agent's start, never a run that would be `errored` for missing evidence.
+// Where the evidence is not the host's cgroups (Options.Evidence, B148) there is nothing to prove.
 func (e *Executor) ProveCgroups(ctx context.Context, reference, image string) (err error) {
+	if _, ofThisHost := e.options.Evidence.(hostEvidence); !ofThisHost {
+		return nil
+	}
 	host, ok := e.options.Runtime.(CgroupHost)
 	if !ok {
 		return errors.New("the runtime names no cgroup driver; the agent's memory evidence is read from the host's cgroups (B88)")
