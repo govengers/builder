@@ -43,10 +43,11 @@ type Options struct {
 	// and files.
 	NewAPI      func(connection Connection) (API, error)
 	NewFollower func(connection Connection) (LogFollower, error)
-	// TakeSnapshot is snapshot.Take (B67), PushSnapshot a push.Pusher's Push (B64, B68), which
+	// TakeSnapshot is snapshot.Take (B67), SnapshotCommit snapshot.OfCommit (B11), PushSnapshot a push.Pusher's Push (B64, B68), which
 	// answers the commit it pushed.
-	TakeSnapshot func(ctx context.Context, directory string) (snapshot.Snapshot, error)
-	PushSnapshot func(ctx context.Context, directory string, taken snapshot.Snapshot, target push.Target) (string, error)
+	TakeSnapshot   func(ctx context.Context, directory string) (snapshot.Snapshot, error)
+	SnapshotCommit func(ctx context.Context, directory, commit string) (snapshot.Snapshot, error)
+	PushSnapshot   func(ctx context.Context, directory string, taken snapshot.Snapshot, target push.Target) (string, error)
 	// APICommands, when set, is mounted as `builder api`: the generated command of every API
 	// route (pkg/command). It gets the arguments after `api`, the program's name first, and
 	// answers its own exit code; the CLI exits 4 for any that is not 0 (B63).
@@ -63,8 +64,8 @@ type CLI struct {
 // New answers a CLI, or an error naming a missing collaborator.
 func New(options *Options) (*CLI, error) {
 	if options == nil || options.Stdout == nil || options.Stderr == nil || options.NewAPI == nil ||
-		options.NewFollower == nil || options.TakeSnapshot == nil || options.PushSnapshot == nil {
-		return nil, errors.New("cli: Stdout, Stderr, NewAPI, NewFollower, TakeSnapshot and PushSnapshot are required")
+		options.NewFollower == nil || options.TakeSnapshot == nil || options.SnapshotCommit == nil || options.PushSnapshot == nil {
+		return nil, errors.New("cli: Stdout, Stderr, NewAPI, NewFollower, TakeSnapshot, SnapshotCommit and PushSnapshot are required")
 	}
 	if options.WorkingDirectory == "" {
 		return nil, errors.New("cli: WorkingDirectory is required")

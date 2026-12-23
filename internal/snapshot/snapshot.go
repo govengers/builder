@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/govengers/builder/internal/git"
+	"github.com/govengers/builder/internal/model"
 )
 
 // ErrSubmodule is a working tree that holds a submodule or an embedded repository (a gitlink),
@@ -28,6 +29,13 @@ const (
 	snapshotDate     = "946684800 +0000"
 	snapshotMessage  = "builder snapshot"
 )
+
+// ErrNoCommit is a commit the repository does not hold.
+var ErrNoCommit = errors.New("the repository holds no such commit")
+
+// ErrIncomplete is a commit of which the repository lacks objects (a partial clone), so its
+// tree cannot be pushed.
+var ErrIncomplete = errors.New("objects of its tree are not in this repository (a partial clone)")
 
 const gitlinkMode = "160000"
 
@@ -75,6 +83,134 @@ func Take(ctx context.Context, directory string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	return Snapshot{Commit: commit, Tree: tree}, nil
+}
+
+// OfCommit snapshots the tree of a commit that the repository at directory holds: P(T) of the
+// commit's own tree, so the commit's history stays here and the working tree plays no part. A
+// commit the repository lacks (a tree or blob is none) answers ErrNoCommit, a tree with a
+// gitlink ErrSubmodule, one with objects not fetched yet ErrIncomplete. Replace
+// refs are ignored: the tree is the named commit's.
+func OfCommit(ctx context.Context, directory, commit string) (Snapshot, error) {
+	tree, err := committedTree(ctx, directory, commit)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	// --no-object-names and the stream: nothing of the listing, its paths least, is kept.
+	missing := &missingObjects{}
+	listing := committed(directory, "rev-list", "--objects", "--missing=print", "--no-object-names", tree)
+	listing.Output = missing
+	if _, err := git.Run(ctx, listing); err != nil {
+		return Snapshot{}, fmt.Errorf("snapshot: the objects of %s: %w", commit, err)
+	}
+	if missing.count > 0 {
+		return Snapshot{}, fmt.Errorf("snapshot: %d %w; fetch them with: git archive %s >/dev/null", missing.count, ErrIncomplete, commit)
+	}
+	gitlinks, err := committedGitlinks(ctx, directory, tree)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("snapshot: list the tree of %s: %w", commit, err)
+	}
+	if err := refuseGitlinks(gitlinks); err != nil {
+		return Snapshot{}, err
+	}
+	written, err := writeSnapshotCommit(ctx, directory, tree)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{Commit: written, Tree: tree}, nil
+}
+
+// committedTree answers the tree the commit's object names, whether the repository holds that
+// tree or not.
+func committedTree(ctx context.Context, directory, commit string) (string, error) {
+	output, err := git.Run(ctx, committed(directory, "rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{commit}"))
+	var exitError *git.ExitError
+	if errors.As(err, &exitError) && exitError.ExitCode == 1 {
+		return "", fmt.Errorf("snapshot: %s: %w", commit, ErrNoCommit)
+	}
+	if err != nil {
+		return "", fmt.Errorf("snapshot: resolve %s: %w", commit, err)
+	}
+	object, err := git.Run(ctx, committed(directory, "cat-file", "commit", strings.TrimSpace(string(output))))
+	if err != nil {
+		return "", fmt.Errorf("snapshot: read the commit %s: %w", commit, err)
+	}
+	header, _, _ := strings.Cut(string(object), "\n")
+	tree, found := strings.CutPrefix(header, "tree ")
+	if !found {
+		return "", fmt.Errorf("snapshot: the commit %s names no tree", commit)
+	}
+	return tree, nil
+}
+
+// committed is git reading the repository's objects as they are: replace refs ignored, and
+// nothing fetched that a partial clone lacks (git 2.45 and later read GIT_NO_LAZY_FETCH).
+func committed(directory string, arguments ...string) git.Invocation {
+	return git.Invocation{
+		Directory:   directory,
+		Arguments:   append([]string{"--no-replace-objects"}, arguments...),
+		Environment: append(git.WithoutRepositoryOverrides(os.Environ()), "GIT_NO_LAZY_FETCH=1"),
+	}
+}
+
+// committedGitlinks answers the paths of tree's gitlinks. A recursive listing expands every
+// repeated subtree, so a small repository can name 10^12 entries, empty directories among them:
+// it is read as a stream, directories counted (-t), and ends beyond the server's default bound
+// of files (B71). The exact judgement of such a tree,
+// its submodules included, is the server's.
+func committedGitlinks(ctx context.Context, directory, tree string) ([]string, error) {
+	listing, stop := context.WithCancel(ctx)
+	defer stop()
+	entries := &treeEntries{limit: model.DefaultWorkspaceMaximumFiles, full: stop}
+	invocation := committed(directory, "ls-tree", "-r", "-t", "-z", "--full-tree", tree)
+	invocation.Output = entries
+	if _, err := git.Run(listing, invocation); err != nil && (entries.count <= entries.limit || ctx.Err() != nil) {
+		return nil, err
+	}
+	return entries.gitlinks, nil
+}
+
+// treeEntries reads `git ls-tree -r -t -z` output entry by entry, keeps the gitlinks' paths and
+// calls full once there are more than limit entries; what follows is dropped.
+type treeEntries struct {
+	pending  []byte
+	count    int
+	limit    int
+	full     func()
+	gitlinks []string
+}
+
+func (t *treeEntries) Write(data []byte) (int, error) {
+	t.pending = append(t.pending, data...)
+	for t.count <= t.limit {
+		entry, rest, complete := bytes.Cut(t.pending, []byte{0})
+		if !complete {
+			return len(data), nil
+		}
+		t.gitlinks = append(t.gitlinks, gitlinkPaths(entry)...)
+		t.pending = rest
+		if t.count++; t.count > t.limit {
+			t.full()
+		}
+	}
+	t.pending = nil
+	return len(data), nil
+}
+
+// missingObjects counts the absent objects of `git rev-list --missing=print` output, each a line
+// "?<object>", as it comes.
+type missingObjects struct {
+	count  int
+	inLine bool
+}
+
+func (m *missingObjects) Write(data []byte) (int, error) {
+	for _, character := range data {
+		if !m.inLine && character == '?' {
+			m.count++
+		}
+		m.inLine = character != '\n'
+	}
+	return len(data), nil
 }
 
 // repository is a work tree as git resolves it from a directory inside it.
@@ -223,15 +359,19 @@ func (i privateIndex) refuseGitlinks(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("snapshot: list the private index: %w", err)
 	}
-	gitlinks := gitlinkPaths(output)
+	return refuseGitlinks(gitlinkPaths(output))
+}
+
+// refuseGitlinks answers ErrSubmodule when the tree holds a gitlink.
+func refuseGitlinks(gitlinks []string) error {
 	if len(gitlinks) > 0 {
 		return fmt.Errorf("snapshot: %s: %w", strings.Join(gitlinks, ", "), ErrSubmodule)
 	}
 	return nil
 }
 
-// gitlinkPaths answers the paths of the gitlink entries in `git ls-files --stage -z` output
-// ("<mode> <object> <stage>\t<path>\0" per entry).
+// gitlinkPaths answers the paths of the gitlink entries in `git ls-files --stage -z` or
+// `git ls-tree -r -z` output ("<mode> <...>\t<path>\0" per entry).
 func gitlinkPaths(listing []byte) []string {
 	var gitlinks []string
 	for _, entry := range splitEntries(listing) {

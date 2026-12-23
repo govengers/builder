@@ -28,6 +28,9 @@ type Invocation struct {
 	// MaximumOutputBytes bounds git's standard output and standard error each; crossing it kills
 	// git and fails the run. Zero leaves standard output unbounded and standard error at 1 MiB.
 	MaximumOutputBytes int
+	// Output, when set, gets git's standard output as it comes, instead of the answer of Run; its
+	// writer bounds what it keeps.
+	Output io.Writer
 }
 
 // waitDelay bounds how long Run waits for git's output after ctx ended and the process group
@@ -66,6 +69,9 @@ func Run(ctx context.Context, invocation Invocation) ([]byte, error) {
 	stdout := &cappedBuffer{limit: invocation.MaximumOutputBytes, exceed: group.Kill}
 	stderr := &cappedBuffer{limit: stderrLimit, exceed: group.Kill}
 	command.Stdout = stdout
+	if invocation.Output != nil {
+		command.Stdout = invocation.Output
+	}
 	command.Stderr = stderr
 	err := process.RunInGroup(command, group)
 	if stdout.exceeded || stderr.exceeded {
