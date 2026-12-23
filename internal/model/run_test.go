@@ -156,9 +156,18 @@ func TestOutcomeRules(t *testing.T) {
 	}
 }
 
+// Only a red run can be one its timeout ended (B132).
+func TestOnlyARedRunTimedOut(t *testing.T) {
+	t.Parallel()
+	for _, verdict := range []model.Verdict{model.VerdictGreen, model.VerdictErrored} {
+		_, err := model.Run{State: model.RunStateRunning}.Finished(model.Outcome{Verdict: verdict, ExitCode: new(0), TimedOut: true})
+		require.ErrorIs(t, err, model.ErrInvalid, verdict)
+	}
+}
+
 func TestTimedOut(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, model.Outcome{Verdict: model.VerdictRed, Summary: "timed out after 90 s"}, model.TimedOut(90*time.Second))
+	require.Equal(t, model.Outcome{Verdict: model.VerdictRed, TimedOut: true, Summary: "timed out after 90 s"}, model.TimedOut(90*time.Second))
 }
 
 func TestSummaryLine(t *testing.T) {

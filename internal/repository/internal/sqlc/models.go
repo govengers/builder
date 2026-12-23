@@ -60,6 +60,7 @@ type Assignment struct {
 	AgentStages  []byte
 	SandboxKind  *string
 	SandboxID    *string
+	TimedOut     bool
 	Payload      []byte
 }
 
@@ -164,6 +165,7 @@ type Run struct {
 	Units              []byte
 	AgentStages        []byte
 	RequestID          *uuid.UUID
+	TimedOut           bool
 }
 
 type RunFact struct {

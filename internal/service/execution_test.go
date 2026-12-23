@@ -133,6 +133,7 @@ func TestTheVerdictComesFromHowTheSandboxEnded(t *testing.T) {
 			require.Equal(t, testCase.verdict, run.Verdict)
 			require.True(t, strings.HasPrefix(run.Summary, testCase.summary), run.Summary)
 			require.Equal(t, testCase.code, run.ExitCode)
+			require.Equal(t, testCase.name == "timeout", run.TimedOut)
 		})
 	}
 }
@@ -395,7 +396,7 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 	decided := requestRef(t, application, commit)
 	testapplication.Receive(t, started, testapplication.AwaitDeadline, "started")
 	// the verdict of decided was kept beside its log, its write to the record never happened
-	encoded, err := json.Marshal(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"})
+	encoded, err := json.Marshal(model.TimedOut(5 * time.Second))
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(application.Execution.Logs.Directory(decided), "outcome.json"), encoded, 0o600))
 	pushed, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
@@ -430,6 +431,7 @@ func TestTheDispatcherReconcilesWhatAStoppedServerLeft(t *testing.T) {
 	kept, err := application.Runs.ByID(t.Context(), decided)
 	require.NoError(t, err)
 	require.Equal(t, model.VerdictRed, kept.Verdict, "the verdict kept beside the log is the one recorded")
+	require.True(t, kept.TimedOut, "a kept timeout stays one (B132)")
 	require.NoFileExists(t, filepath.Join(application.Execution.Logs.Directory(decided), "outcome.json"))
 	green := awaitExecution(t, application, pushed.ID)
 	require.Equal(t, model.VerdictGreen, green.Verdict, "the waiting run whose push arrived was queued and ran")
