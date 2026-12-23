@@ -16,8 +16,6 @@ import (
 
 	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/containers"
-	"github.com/govengers/builder/internal/agent/engine"
-	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/agent/socket"
@@ -26,8 +24,8 @@ import (
 
 // HostOptions are what the agent runs as who it is: its connection to the server and to the
 // container runtime (B80, B82) and its assignments (B83 to B86); every field is required but
-// Rhythm, StopBound and Relay. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
-// DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*), Architecture
+// Rhythm, StopBound and Relay. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, Runtime makes
+// the client of the sandboxes' runtime (B149) for the instance's sandboxes; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*), Architecture
 // what it names (HostArchitecture, B130). Executions
 // builds what executes the assignments once the agent knows who it is and has its runtime's
 // client (W8f's executor, ExecutionsOf), with the agent's shutdown context, which ends once its
@@ -37,7 +35,7 @@ import (
 type HostOptions struct {
 	ServerURL    string
 	Key          string
-	DockerSocket string
+	Runtime      func(instance string) (containers.Runtime, error)
 	Runs         int
 	Limits       protocol.Limits
 	Architecture protocol.Architecture
@@ -101,10 +99,10 @@ type Host struct {
 
 // NewHost checks the options.
 func NewHost(options *HostOptions) (*Host, error) {
-	if options == nil || options.ServerURL == "" || options.Key == "" || options.DockerSocket == "" || options.Runs < 0 ||
+	if options == nil || options.ServerURL == "" || options.Key == "" || options.Runtime == nil || options.Runs < 0 ||
 		options.Limits.CPUs <= 0 || options.Limits.Memory <= 0 || options.Limits.Processes <= 0 || options.Version == "" ||
 		options.Emitter == nil || options.Registerer == nil || options.Executions == nil || options.Store == nil || options.WorkspaceBounds == nil {
-		return nil, errors.New("agent: the ServerURL, the Key, the DockerSocket, Runs, positive Limits, the Version, the Emitter, the Registerer, " +
+		return nil, errors.New("agent: the ServerURL, the Key, the Runtime, Runs, positive Limits, the Version, the Emitter, the Registerer, " +
 			"Executions, the Store and the WorkspaceBounds are required")
 	}
 	if err := protocol.CheckArchitecture(options.Architecture); err != nil {
@@ -226,15 +224,12 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	// The group's end, the stop done or a task failed, ends the shutdown context at once: removals
 	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
 	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)}, []task{
-		func(running context.Context) error { return h.prepare(running, executions, machine, side.opened) },
+		func(running context.Context) error { return h.prepare(running, side, machine) },
 		executions.Background,
 		side.watch,
 		pool.run,
 	})
 }
-
-// The engine also names the cgroup driver the start check asks for (B88).
-var _ execute.CgroupHost = (*engine.Engine)(nil)
 
 // runtimeSide is the agent's runtime, the executions on it, and the first opening of its watch.
 type runtimeSide struct {
@@ -245,9 +240,7 @@ type runtimeSide struct {
 
 // executions builds the runtime's client and the executions on it.
 func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeSide, error) {
-	client, err := engine.New(&engine.Options{
-		Socket: h.options.DockerSocket, Instance: identity.Instance.String(), Registerer: h.options.Registerer, Namespace: h.options.Namespace,
-	})
+	client, err := h.options.Runtime(identity.Instance.String())
 	if err != nil {
 		return runtimeSide{}, err
 	}
@@ -405,19 +398,32 @@ const stopBound = 25 * time.Second
 // errStopDone ends the agent's tasks once its stop is done.
 var errStopDone = errors.New("the agent stopped")
 
+// accessChecked is a runtime that can say before its first use whether the agent may use it, as
+// pods can: without the right to them, the removal of the leftovers would only retry for ever.
+type accessChecked interface {
+	CheckAccess(ctx context.Context) error
+}
+
 // prepare readies the agent for its first assignment once its hello went out, while it reports no
-// free slot and is not ready: what an earlier process left removed (B86), the runtime's cgroups
-// proven (B88: a failure refuses the agent's start), and its event stream open, so no sandbox is
+// free slot and is not ready: the runtime's rights checked where it can say, what an earlier
+// process left removed (B86), a sandbox of it proven (B88, B152: a failure of either check refuses
+// the agent's start), and its event stream open, so no sandbox is
 // created before the stream that tells its end (B91). Then its slots count. It ends with ctx.
-func (h *Host) prepare(ctx context.Context, executions Executions, machine *runs.Machine, opened <-chan struct{}) error {
+func (h *Host) prepare(ctx context.Context, side runtimeSide, machine *runs.Machine) error {
+	executions := side.executions
+	if checked, ok := side.runtime.(accessChecked); ok {
+		if err := checked.CheckAccess(ctx); err != nil {
+			return fmt.Errorf("agent: the start check of the runtime's access: %w", err)
+		}
+	}
 	if err := h.removeLeftovers(ctx, executions, machine); err != nil {
 		return err
 	}
-	if err := executions.ProveCgroups(ctx); err != nil {
-		return fmt.Errorf("agent: the start check of the runtime's cgroups: %w", err)
+	if err := executions.Prove(ctx); err != nil {
+		return fmt.Errorf("agent: the start check of the runtime's sandbox: %w", err)
 	}
 	select {
-	case <-opened:
+	case <-side.opened:
 	case <-ctx.Done():
 		return ctx.Err()
 	}

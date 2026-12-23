@@ -148,7 +148,7 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: dockerSocket, Runs: 1, Limits: limits, Version: "test",
+		ServerURL:       leader.server.URL, Key: "a key", Runtime: dockerAt(dockerSocket), Runs: 1, Limits: limits, Version: "test",
 		Emitter: emitter, Registerer: telemetry.NewRegistry(), Namespace: "builder", StopBound: 5 * time.Second,
 		Store: agent.NewFileStore(filepath.Join(data, "agent"), emitter),
 		Executions: func(shutdown context.Context, identity agent.Identity, sandboxes containers.Runtime) (agent.Executions, error) {

@@ -64,11 +64,14 @@ func runAgent(arguments []string, stderr io.Writer) int {
 
 // agentSettings are the agent's settings of W8e so far (B101).
 type agentSettings struct {
-	dataDirectory          string
-	metricsAddress         string
-	serverURL              string
-	key                    string
+	dataDirectory  string
+	metricsAddress string
+	serverURL      string
+	key            string
+	// runtime is what runs the sandboxes: model.RuntimeDocker or -Kubernetes (B152).
+	runtime                string
 	dockerSocket           string
+	cluster                clusterSettings
 	runsAtOnce             int
 	sandboxCPUs            int
 	sandboxMemoryMebibytes int
@@ -104,6 +107,7 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.String("BUILDER_URL").NotEmpty().Into(&values.serverURL),
 		config.String("BUILDER_AGENT_KEY").NotEmpty().Sensitive().Into(&values.key),
 		config.String("OBJECTS_FROM").Default("directory").Into(&values.objectsFrom), // B134: server for an agent on another host
+		config.String("RUNTIME").Default(model.RuntimeDocker).Into(&values.runtime),
 		config.String("DOCKER_SOCKET").Default("/var/run/docker.sock").Into(&values.dockerSocket),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.runsAtOnce),
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
@@ -118,6 +122,9 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.Int("UNIT_OUTPUTS_MAXIMUM_GIBIBYTES").Default(4).Into(&values.unitOutputsGibibytes),           // a build's outputs, B123
 	}, nil)
 	if err != nil {
+		return nil, fmt.Errorf("the agent's settings: %w", err)
+	}
+	if err := values.loadRuntimeSettings(); err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
 	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 || values.unitOutputsGibibytes < 1 {
@@ -187,11 +194,15 @@ func serveAgent() error {
 	if err != nil {
 		return err
 	}
+	sandboxes, err := sandboxRuntimeOf(values, registry)
+	if err != nil {
+		return err
+	}
 	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
+		ServerURL: values.serverURL, Key: values.key, Runtime: sandboxes.client, Runs: values.runsAtOnce, Limits: limits,
 		Architecture: values.architecture,
 		Version:      version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
-		Executions: executionsOf(values, limits, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
+		Executions: executionsOf(values, sandboxes, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),
 		Relay:      relayOf(logged, registry, emitter),
 	})
@@ -215,14 +226,15 @@ func serveAgent() error {
 
 // executionsOf builds the agent's executions once it holds its directory and knows its instance:
 // its file system refused when it takes two names for one (the workspace writer's package
-// comment), its runner installed (B87), W8f's executor on the runtime's client with the host's
-// cgroups (B88) and W9a's workspaces, each sandbox under limits, each run's objects fetched first,
+// comment), its runner installed (B87), W8f's executor on the runtime's client with the evidence
+// that runtime has (B88, B148) and W9a's workspaces, each sandbox under limits, each run's objects fetched first,
 // their pins removed in the background (B92).
 func executionsOf(
-	values *agentSettings, limits protocol.Limits, logged *runLogs, workspaces execute.Checkout, observed observers,
+	values *agentSettings, runtime sandboxRuntime, logged *runLogs, workspaces execute.Checkout, observed observers,
 ) func(context.Context, agent.Identity, containers.Runtime) (agent.Executions, error) {
 	unpins := agent.NewUnpinner(observed.objects, observed.emitter)
 	checkout := agent.UnpinningCheckout(unpins, workspaces) // the checkout's unpin, in the background (B92)
+	limits := values.limits()
 	return func(shutdown context.Context, identity agent.Identity, sandboxes containers.Runtime) (agent.Executions, error) {
 		agentDirectory := filepath.Join(values.dataDirectory, "agent")
 		if err := workspace.RequireExactNames(agentDirectory); err != nil {
@@ -234,7 +246,7 @@ func executionsOf(
 		}
 		executor, err := execute.New(execute.Options{
 			DataDirectory: values.dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: sandboxes,
-			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logged.logs, Logged: logged, Checkout: checkout, Shutdown: shutdown, Emitter: observed.emitter,
+			Cgroups: runtime.cgroups, Evidence: runtime.evidence, Logs: logged.logs, Logged: logged, Checkout: checkout, Shutdown: shutdown, Emitter: observed.emitter,
 			Registerer: observed.registerer, Namespace: "builder", CacheProjectMaximumBytes: values.cacheProjectMaximumBytes,
 		})
 		if err != nil {

@@ -108,7 +108,7 @@ func TestTheAgentConnectsAndIsReadyWithItsRuntime(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
+		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: recorded.emitter(),
 		Registerer: registry, Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -158,7 +158,7 @@ func TestTheEventStreamWaitsForTheFirstHello(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       refusing.URL, Key: "bld_key", DockerSocket: runtimeSocket, Runs: 1, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
+		ServerURL:       refusing.URL, Key: "bld_key", Runtime: dockerAt(runtimeSocket), Runs: 1, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64},
 		Version: "test", Emitter: newEvents().emitter(), Registerer: telemetry.NewRegistry(), Namespace: "builder",
 		Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{BackoffFirst: 50 * time.Millisecond, BackoffCap: 100 * time.Millisecond},
@@ -179,7 +179,7 @@ func TestAHostRefusesAServerURLWithoutAHost(t *testing.T) {
 		_, err := agent.NewHost(&agent.HostOptions{
 			Architecture:    architecture,
 			WorkspaceBounds: &checkout.Bounds{},
-			ServerURL:       serverURL, Key: "bld_key", DockerSocket: "/var/run/docker.sock", Runs: 1,
+			ServerURL:       serverURL, Key: "bld_key", Runtime: dockerAt("/var/run/docker.sock"), Runs: 1,
 			Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, Version: "test", Emitter: newEvents().emitter(),
 			Registerer: telemetry.NewRegistry(), Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		})
@@ -201,7 +201,7 @@ func TestAHostRefusesAnArchitectureItsHelloCannotName(t *testing.T) {
 		_, err := agent.NewHost(&agent.HostOptions{
 			Architecture:    refused,
 			WorkspaceBounds: &checkout.Bounds{},
-			ServerURL:       "https://builder.example.com", Key: "bld_key", DockerSocket: "/var/run/docker.sock", Runs: 1,
+			ServerURL:       "https://builder.example.com", Key: "bld_key", Runtime: dockerAt("/var/run/docker.sock"), Runs: 1,
 			Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, Version: "test", Emitter: newEvents().emitter(),
 			Registerer: telemetry.NewRegistry(), Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		})

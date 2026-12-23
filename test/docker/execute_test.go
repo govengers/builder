@@ -233,7 +233,7 @@ func (s *agentSide) requireNothingLeft(t *testing.T) {
 func TestTheAgentsStartCheckProvesThisHostsCgroups(t *testing.T) {
 	t.Parallel()
 	side := newAgentSide(t, false)
-	require.NoError(t, side.executor.ProveCgroups(t.Context(), image, side.imageID))
+	require.NoError(t, side.executor.Prove(t.Context(), image, side.imageID, agentexecute.Limits{}))
 }
 
 // A run end to end on the runtime: the workspace checked out, the output relayed, the status
