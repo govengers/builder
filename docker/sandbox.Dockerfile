@@ -30,7 +30,7 @@ FROM node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d027
 # build stage (`just sandbox-versions` checks the minor versions of both against go.mod; Dependabot moves the
 # patch versions). It brings gcc for -race and GOTOOLCHAIN=local: a project that needs a newer Go fails instead of
 # downloading one per run. Its git is replaced by the one from backports below.
-FROM golang:1.26@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS sandbox
+FROM golang:1.27@sha256:3e9fdd830830e9c6005d172aefd8a14aa1fd193c9975c6cb244b7810173f6d1a AS sandbox
 
 # git from trixie-backports: trixie's own git is 2.47, and the origin mirror's prerequisite (B111) is 2.50 or later
 # built with SHA1_DC, so its tests would skip in this image. Not pinned: backports keeps only the newest release,
