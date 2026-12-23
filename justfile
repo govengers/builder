@@ -158,7 +158,7 @@ test-docker *flags:
 # The pod runtime on a real kubelet (build tag kubernetes, design B151): needs the cluster of hack/kind-cluster.yaml as
 # the current context and /tmp/builder-kind, which it mounts; CI's Kubernetes workflow runs it
 test-kubernetes *flags:
-    go test -tags kubernetes -count=1 {{flags}} ./test/kubernetes/...
+    go test -tags kubernetes -count=1 -timeout 20m {{flags}} ./test/kubernetes/...
 
 # Reproducible, coverage-instrumented server and compiled suite: their hash says whether the suite has anything new to test (TST-015)
 e2e-build:

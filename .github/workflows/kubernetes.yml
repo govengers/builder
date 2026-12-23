@@ -48,6 +48,9 @@ jobs:
         run: |
           mkdir -p /tmp/builder-kind
           kind create cluster --config hack/kind-cluster.yaml --wait 3m
+          # A pod in a user namespace of its own mounts its /sys and /proc only if the node holds a mount of each
+          # that nothing covers; a kind node, itself a container, holds none until they are made.
+          docker exec kind-control-plane sh -ec 'mkdir -p /mnt/sys /mnt/proc && mount -t sysfs sysfs /mnt/sys && mount -t proc proc /mnt/proc'
       - name: just test-kubernetes
         run: just test-kubernetes -v
       - name: What the cluster saw
