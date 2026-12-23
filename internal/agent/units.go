@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/units"
@@ -48,12 +50,13 @@ type job struct {
 // jobOf is the job of an assignment by its kind (B123, B130): a command's recipe, a build's
 // `builder units build` with its plan, a unit's test binary of its build; an error is the outcome
 // the assignment ends with before anything runs.
-func (e *executions) jobOf(assign protocol.Assign) (job, *protocol.Outcome) {
+// A unit's binary is brought to the host first, within ctx.
+func (e *executions) jobOf(ctx context.Context, assign protocol.Assign) (job, *protocol.Outcome) {
 	switch assign.Kind {
 	case protocol.KindBuild:
 		return e.buildJob(assign)
 	case protocol.KindUnit:
-		return e.unitJob(assign)
+		return e.unitJob(ctx, assign)
 	}
 	return job{
 		command: assign.Command, environment: jobEnvironment(assign), timeout: time.Duration(assign.Timeout) * time.Second,
@@ -74,7 +77,8 @@ func (e *executions) architectureOf(kind string, environment model.GoEnvironment
 }
 
 // buildJob is a build's job (B120): the agent's own binary's `units build`, the plan as its input,
-// the run's Go environment; after it, the agent keeps its binaries and answers its results.
+// the run's Go environment; after it, the agent gives its binaries to the server and answers its
+// results.
 func (e *executions) buildJob(assign protocol.Assign) (job, *protocol.Outcome) {
 	build := assign.Build
 	if refused := e.architectureOf("build", build.Environment); refused != nil {
@@ -94,7 +98,8 @@ func (e *executions) buildJob(assign protocol.Assign) (job, *protocol.Outcome) {
 	}, nil
 }
 
-// buildResults keeps a build's binaries and answers its results (B120, B123). Outputs past their
+// buildResults keeps a build's binaries, gives them to the server and answers its results (B120,
+// B123, B143): a build that answered has them stored, so its units run wherever they are sent. Outputs past their
 // bytes are the build's errored "the build's outputs exceed <n> GiB"; others the job made unreadable
 // or past their bounds leave it without a report, so its candidates did not report; the agent's own
 // faults are errored.
@@ -114,6 +119,10 @@ func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result e
 	case err != nil:
 		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's outputs could not be kept"}
 	}
+	if fault, err := e.giveBinaries(ctx, build, kept.Binaries); err != nil {
+		wideevent.FromContext(ctx).Err("binaries.give_error", err)
+		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's test binaries could not be stored: " + fault}
+	}
 	encoded, err := units.EncodeBuildResults(kept) // the later compile logs as their notice until they fit the frame
 	if err != nil {
 		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's results exceed the frame's bound"}
@@ -121,19 +130,65 @@ func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result e
 	return encoded, nil
 }
 
-// unitJob is a unit's job (B123): its build's test binary, checked against the sha256 its build's
+// giveBinaries stores every binary of the build on the server, within the preparation's budget; a
+// failure is answered with its name for the summary too.
+func (e *executions) giveBinaries(ctx context.Context, build uuid.UUID, binaries []units.BuiltBinary) (string, error) {
+	bounded, cancel := context.WithTimeout(ctx, preparationBudget)
+	defer cancel()
+	for _, binary := range binaries {
+		path, err := e.executor.BuildBinary(build, binary.Index)
+		var stored string
+		if err == nil {
+			stored, err = e.binaries.Give(bounded, build, "binaries/"+units.BinaryName(binary.Index), path)
+		}
+		if err == nil && stored != binary.SHA256 {
+			err = fmt.Errorf("%w: %s", execute.ErrInputChanged, units.BinaryName(binary.Index))
+		}
+		if err != nil {
+			return transferFault(bounded, err), err
+		}
+	}
+	return "", nil
+}
+
+// transferFault names why a test binary did not move between the agent and the server, never by a
+// path of the agent's host. ctx is the transfer's caller's: its end comes first, since a transfer it
+// cut reads like an unreachable server.
+func transferFault(ctx context.Context, err error) string {
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return "the transfer ran out of its time"
+	case ctx.Err() != nil:
+		return "the run was stopped"
+	case errors.Is(err, hostshare.ErrNoFile):
+		return "the server has no such file of the run"
+	case errors.Is(err, hostshare.ErrFileTooLarge):
+		return "over the server's bound for a run's files"
+	case errors.Is(err, hostshare.ErrNoServerRoom):
+		return "the server has no room for them"
+	case errors.Is(err, hostshare.ErrFileMismatch):
+		return "the bytes did not arrive as sent"
+	case errors.Is(err, hostshare.ErrUnavailable):
+		return "the server could not be reached"
+	default:
+		return "the agent could not move them"
+	}
+}
+
+// unitJob is a unit's job (B123): its build's test binary, from the host or the server, checked against the sha256 its build's
 // agent took, run in its package's directory with its flags and the fixed ones; its stream read as
 // it comes.
-func (e *executions) unitJob(assign protocol.Assign) (job, *protocol.Outcome) {
+func (e *executions) unitJob(ctx context.Context, assign protocol.Assign) (job, *protocol.Outcome) {
 	unit := assign.Unit
 	if refused := e.architectureOf("unit", unit.Environment); refused != nil {
 		return job{}, refused
 	}
-	binary, err := e.executor.BuildBinary(unit.Build, unit.Binary.Index)
-	if err != nil {
-		return job{}, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the agent keeps no test binary " + units.BinaryName(unit.Binary.Index) + " of the unit's build"}
-	}
 	name := units.BinaryName(unit.Binary.Index)
+	binary, release, err := e.binaries.Take(ctx, assign.Assignment, unit.Binary.SHA256)
+	if err != nil {
+		wideevent.FromContext(ctx).Err("binaries.take_error", err)
+		return job{}, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's test binary " + name + " could not be fetched: " + transferFault(ctx, err)}
+	}
 	command := append([]string{units.InputsDirectory + "/" + name}, unitFlags...)
 	command = append(command, "-test.timeout="+strconv.FormatInt(unit.TimeoutSeconds, 10)+"s")
 	for _, flag := range unit.Flags {
@@ -162,7 +217,10 @@ func (e *executions) unitJob(assign protocol.Assign) (job, *protocol.Outcome) {
 			_ = writing.Close()
 			return unitResults(ctx, result, <-streamed)
 		},
-		done: func() { _ = writing.Close() },
+		done: func() {
+			_ = writing.Close()
+			release()
+		},
 	}, nil
 }
 

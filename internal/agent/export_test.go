@@ -41,7 +41,7 @@ type JobView struct {
 // JobOf is the job executions build for assign, or the outcome it ends with before anything runs;
 // the job's host-side work is ended at once.
 func JobOf(e Executions, assign protocol.Assign) (JobView, *protocol.Outcome) {
-	made, refused := e.(*executions).jobOf(assign)
+	made, refused := e.(*executions).jobOf(context.Background(), assign)
 	if refused != nil {
 		return JobView{}, refused
 	}
@@ -59,3 +59,6 @@ func BuildResultsOf(ctx context.Context, e Executions, build uuid.UUID, result e
 
 // SizeOf names a bound of bytes as its setting does.
 var SizeOf = sizeOf
+
+// TransferFault names why a test binary did not move.
+var TransferFault = transferFault

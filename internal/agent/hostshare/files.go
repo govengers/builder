@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"sync"
 	"syscall"
 	"time"
 
@@ -74,15 +73,7 @@ type serverFiles struct {
 	client     *http.Client
 	stall      time.Duration
 	retryFirst time.Duration
-	// turns are the hashes with a transfer running or waiting.
-	turnsMutex sync.Mutex
-	turns      map[string]*fileTurn
-}
-
-// fileTurn is one hash's turn: its slot, and how many hold or wait for it.
-type fileTurn struct {
-	slot  chan struct{}
-	users int
+	turns      *turns // one transfer per hash at a time
 }
 
 // NewServerFiles checks the options and builds the client: no proxy of the environment, no
@@ -99,7 +90,7 @@ func NewServerFiles(options *ServerFilesOptions) (Files, error) {
 	transport.ExpectContinueTimeout = fileContinueWait
 	transport.DisableCompression = true
 	files := &serverFiles{
-		turns: map[string]*fileTurn{}, base: base, key: options.Key, stall: options.Stall, retryFirst: options.RetryFirst,
+		turns: newTurns(), base: base, key: options.Key, stall: options.Stall, retryFirst: options.RetryFirst,
 		client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 	if files.stall == 0 {
@@ -143,7 +134,7 @@ func (f *serverFiles) Get(ctx context.Context, assignment uuid.UUID, hash, desti
 // ErrUnavailable is tried again, with a growing wait. attempt's ctx ends when nothing moved for
 // the stall window; moved restarts it.
 func (f *serverFiles) transfer(ctx context.Context, hash string, attempt func(ctx context.Context, moved func()) error) error {
-	release, err := f.admit(ctx, hash)
+	release, err := f.turns.admit(ctx, hash)
 	if err != nil {
 		return err
 	}
@@ -167,33 +158,6 @@ func (f *serverFiles) transfer(ctx context.Context, hash string, attempt func(ct
 			return errors.Join(err, ctx.Err())
 		}
 		wait = min(2*wait, fileRetryCap)
-	}
-}
-
-// admit waits, until ctx ends, for the hash's turn and answers its release; the last user's takes
-// the turn away.
-func (f *serverFiles) admit(ctx context.Context, hash string) (func(), error) {
-	f.turnsMutex.Lock()
-	turn := f.turns[hash]
-	if turn == nil {
-		turn = &fileTurn{slot: make(chan struct{}, 1)}
-		f.turns[hash] = turn
-	}
-	turn.users++
-	f.turnsMutex.Unlock()
-	leave := func() {
-		f.turnsMutex.Lock()
-		defer f.turnsMutex.Unlock()
-		if turn.users--; turn.users == 0 {
-			delete(f.turns, hash)
-		}
-	}
-	select {
-	case turn.slot <- struct{}{}:
-		return func() { <-turn.slot; leave() }, nil
-	case <-ctx.Done():
-		leave()
-		return nil, ctx.Err()
 	}
 }
 
