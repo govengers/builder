@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/govengers/builder/internal/cgroup"
 	"github.com/govengers/builder/internal/runner/protocol"
 )
 
@@ -44,6 +45,7 @@ func (l *eventLoop) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	counted := readCounters(cgroupOnly(l.runner.options.Cgroup)) // before the command (B133)
 	command, err := l.start(job)
 	if err != nil {
 		if err := l.runner.send(protocol.Failed{Reason: err.Error()}); err != nil {
@@ -70,7 +72,7 @@ func (l *eventLoop) run(ctx context.Context) error {
 		}
 		return err
 	}
-	if err := l.finish(command, exited, pumped); err != nil {
+	if err := l.finish(command, exited, pumped, counted); err != nil {
 		return err
 	}
 	return l.awaitRelease(ctx)
@@ -78,7 +80,7 @@ func (l *eventLoop) run(ctx context.Context) error {
 
 // finish kills and reaps every other process and drains the output, both within the bound
 // counted from the command's end, then reads the cgroup's evidence and sends `exited`.
-func (l *eventLoop) finish(command *command, exited protocol.Exited, pumped <-chan pumpResult) error {
+func (l *eventLoop) finish(command *command, exited protocol.Exited, pumped <-chan pumpResult, baseline cgroup.Counters) error {
 	deadline := time.Now().Add(l.runner.options.DrainBound)
 	if err := command.output.SetReadDeadline(deadline); err != nil {
 		return fmt.Errorf("bound the drain: %w", err)
@@ -99,7 +101,7 @@ func (l *eventLoop) finish(command *command, exited protocol.Exited, pumped <-ch
 			return err
 		}
 	}
-	exited.Evidence = readEvidence(cgroupOnly(l.runner.options.Cgroup)) // after the last kill (B148)
+	exited.Evidence = readEvidence(cgroupOnly(l.runner.options.Cgroup), baseline) // after the last kill (B148)
 	return l.runner.send(exited)
 }
 

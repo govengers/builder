@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/cgroup"
 	"github.com/govengers/builder/internal/runner/protocol"
 )
 
@@ -33,7 +34,22 @@ func TestTheRunnerReadsItsCgroup(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(directory, file), []byte(content), 0o600))
 			}
 		}
-		require.Equal(t, test.expected, readEvidence(directory), name)
+		test.expected.Load = protocol.Load(cgroup.Uncounted())
+		require.Equal(t, test.expected, readEvidence(directory, cgroup.Uncounted()), name)
 	}
-	require.Equal(t, protocol.Evidence{Processes: unknown, OOMKills: unknown}, readEvidence(""), "told of no cgroup")
+	require.Equal(t, protocol.UnreadEvidence(), readEvidence("", cgroup.Uncounted()), "told of no cgroup")
+}
+
+// The evidence carries what the cgroup counted since the command began (B133).
+func TestTheRunnerCountsFromTheCommandsStart(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	write := func(usage string) {
+		require.NoError(t, os.WriteFile(filepath.Join(directory, "cpu.stat"), []byte("usage_usec "+usage+"\n"), 0o600))
+	}
+	write("100")
+	baseline := readCounters(directory)
+	write("350")
+
+	require.Equal(t, int64(250), readEvidence(directory, baseline).Load.UsageMicros)
 }

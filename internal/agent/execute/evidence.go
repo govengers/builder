@@ -3,7 +3,7 @@ package execute
 import (
 	"errors"
 
-	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/cgroup"
 	"github.com/govengers/builder/internal/runner/protocol"
 )
 
@@ -12,8 +12,10 @@ import (
 type EvidenceSource interface {
 	Processes(containerID string, reported protocol.Evidence) (int, error)
 	OOMKills(containerID string, reported protocol.Evidence) (int64, error)
-	// Load is what the cgroup has counted so far (B133); false: this source measures none.
-	Load(containerID string) (model.Load, bool)
+	// Baseline is what the cgroup counted before the job (B133).
+	Baseline(containerID string) cgroup.Counters
+	// Load is what the command counted, asked after `exited`.
+	Load(containerID string, baseline cgroup.Counters, reported protocol.Evidence) cgroup.Counters
 }
 
 // hostEvidence reads the cgroup on the agent's host, out of the sandbox's reach: the runner's
@@ -28,15 +30,19 @@ func (h hostEvidence) OOMKills(containerID string, _ protocol.Evidence) (int64, 
 	return h.cgroups.OOMKills(containerID)
 }
 
-func (h hostEvidence) Load(containerID string) (model.Load, bool) {
-	return h.cgroups.Load(containerID), true
+func (h hostEvidence) Baseline(containerID string) cgroup.Counters {
+	return h.cgroups.Load(containerID)
+}
+
+func (h hostEvidence) Load(containerID string, baseline cgroup.Counters, _ protocol.Evidence) cgroup.Counters {
+	return h.cgroups.Load(containerID).Since(baseline)
 }
 
 // ErrNotReported is a figure the runner could not read of its cgroup.
 var ErrNotReported = errors.New("the runner could not read this of its cgroup")
 
 // RunnersWord is the evidence of a sandbox whose cgroup the agent cannot read, as a pod's: what
-// the runner read of its own (B148). It measures no load.
+// the runner read of its own (B148).
 type RunnersWord struct{}
 
 // Processes of EvidenceSource.
@@ -55,5 +61,10 @@ func (RunnersWord) OOMKills(_ string, reported protocol.Evidence) (int64, error)
 	return reported.OOMKills, nil
 }
 
-// Load of EvidenceSource: the runner reports none.
-func (RunnersWord) Load(string) (model.Load, bool) { return model.Load{}, false }
+// Baseline of EvidenceSource: the runner takes its own, so there is none to keep.
+func (RunnersWord) Baseline(string) cgroup.Counters { return cgroup.Uncounted() }
+
+// Load of EvidenceSource: the runner counted from the job to the command's end.
+func (RunnersWord) Load(_ string, _ cgroup.Counters, reported protocol.Evidence) cgroup.Counters {
+	return cgroup.Counters(reported.Load)
+}

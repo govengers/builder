@@ -20,6 +20,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent/containers"
+	"github.com/govengers/builder/internal/cgroup"
 	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
@@ -980,7 +981,7 @@ func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assig
 	}
 	follow := &following{executor: e, box: box, assignment: assignment, writer: writer}
 	// the handoff: what the cgroup counted and who was there before the job (B133)
-	follow.baseline, _ = e.options.Evidence.Load(box.container)
+	follow.baseline = e.options.Evidence.Baseline(box.container)
 	follow.neighbours = e.neighbours.watch()
 	defer follow.neighbours() // a command without `exited` ends its watch here
 	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment, Directory: assignment.Directory}, time.Now().Add(sendTimeout)); err != nil {
@@ -1012,7 +1013,7 @@ type following struct {
 	exitedSeen time.Time // when `exited` reached the agent
 	timedOut   bool
 	logErr     error // the first failed write of the log; nothing more is written then
-	baseline   model.Load
+	baseline   cgroup.Counters
 	neighbours func() (most int) // ends the watch and answers it
 	load       *model.Load       // measured at `exited`
 }
@@ -1022,11 +1023,9 @@ type following struct {
 func (f *following) exited(ctx context.Context, exited protocol.Exited) Evidence {
 	f.exitedAt, f.exitedSeen = exited.At, time.Now()
 	neighbours := int64(f.neighbours()) // the command ended: who comes during the reads is no neighbour of it
-	if counted, measured := f.executor.options.Evidence.Load(f.box.container); measured {
-		load, limits := loadSince(f.baseline, counted), f.assignment.Limits
-		load.CPULimit, load.MemoryLimitBytes, load.Neighbours = &limits.CPUs, &limits.Memory, &neighbours
-		f.load = &load
-	}
+	load, limits := loadOf(f.executor.options.Evidence.Load(f.box.container, f.baseline, exited.Evidence)), f.assignment.Limits
+	load.CPULimit, load.MemoryLimitBytes, load.Neighbours = &limits.CPUs, &limits.Memory, &neighbours
+	f.load = &load
 	evidence := f.executor.collect(ctx, f.box, exited)
 	evidence.TimedOut, evidence.Timeout = f.timedOut, f.assignment.Timeout
 	return evidence
