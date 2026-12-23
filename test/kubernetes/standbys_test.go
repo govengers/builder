@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -23,7 +24,8 @@ import (
 )
 
 const (
-	leaderSlice = "builder-leader"
+	leaderSlice     = "builder-leader"
+	epochAnnotation = "builder.govengers.github.io/leader-epoch"
 	// nodePort is test/kubernetes/standbys/service.yaml's.
 	nodePort = "30080"
 	// takeover is what a change of leader may take, the node's drain included.
@@ -208,7 +210,12 @@ func (i *installation) controlPlane(t *testing.T) string {
 	return ""
 }
 
-// greenThrough runs a check, disturbs the installation while its sandbox runs, and requires it green.
+// outlasting is how long a disturbed run's job takes: longer than the slowest rolling restart, so that
+// the run is still open when the new leader is there.
+const outlasting = "sleep 180; echo lived"
+
+// greenThrough runs a check, disturbs the installation while its sandbox runs, and requires it green,
+// with a new leader that was there before the verdict.
 func (i *installation) greenThrough(t *testing.T, directory string, disturb func(t *testing.T)) {
 	t.Helper()
 	earlier, err := i.sandboxes(t.Context(), false)
@@ -220,11 +227,15 @@ func (i *installation) greenThrough(t *testing.T, directory string, disturb func
 	}
 	verdict := make(chan ended, 1)
 	go func() {
-		code, said, err := i.run(t.Context(), directory, "sleep 90; echo lived")
+		code, said, err := i.run(t.Context(), directory, outlasting)
 		verdict <- ended{code, said, err}
 	}()
 	i.started(t, earlier)
+	before := i.epoch(t)
 	disturb(t)
+	i.settled(t)
+	require.Greater(t, i.epoch(t), before, "no other leadership came")
+	require.Empty(t, verdict, "the run ended before the new leader was there")
 	select {
 	case result := <-verdict:
 		require.NoError(t, result.err, result.said)
@@ -232,6 +243,28 @@ func (i *installation) greenThrough(t *testing.T, directory string, disturb func
 	case <-time.After(8 * time.Minute):
 		t.Fatal("the run did not end")
 	}
+}
+
+// epoch is the leadership's, as the leader's slice says it.
+func (i *installation) epoch(t *testing.T) int64 {
+	t.Helper()
+	slice, err := i.client.DiscoveryV1().EndpointSlices(serverNamespace).Get(t.Context(), leaderSlice, metav1.GetOptions{})
+	require.NoError(t, err)
+	epoch, err := strconv.ParseInt(slice.Annotations[epochAnnotation], 10, 64)
+	require.NoError(t, err)
+	return epoch
+}
+
+// restarts is how often the servers' containers were started again, all together.
+func (i *installation) restarts(ctx context.Context) (int32, error) {
+	pods, err := i.servers(ctx)
+	var restarts int32
+	for _, pod := range pods {
+		for _, status := range pod.Status.ContainerStatuses {
+			restarts += status.RestartCount
+		}
+	}
+	return restarts, err
 }
 
 // deleteLeader deletes the leader's pod and waits for another pod or a new one to lead.
@@ -254,6 +287,14 @@ func (i *installation) updatesTheUnready(t *testing.T) {
 	leader := i.settled(t)
 	const migrate = "INSERT INTO goose_db_version (version_id, is_applied) VALUES (99999, true)"
 	const undo = "DELETE FROM goose_db_version WHERE version_id = 99999"
+	// builder-2 is replaced first: it must be a standby here
+	for range 6 {
+		if leader = i.settled(t); leader.Name != "builder-2" {
+			break
+		}
+		i.kubectl(t, "--namespace", serverNamespace, "delete", "pod", leader.Name)
+	}
+	require.NotEqual(t, "builder-2", leader.Name)
 	i.query(t.Context(), t, migrate)
 	migrated := true
 	t.Cleanup(func() {
@@ -332,12 +373,17 @@ func (i *installation) drainLeader(t *testing.T) {
 // restored stands for a database restored to an earlier state by a slice far ahead of it: no server writes
 // itself in until all are stopped, the slice is deleted and they are started again.
 func (i *installation) restored(t *testing.T, directory string) {
+	before, err := i.restarts(t.Context())
+	require.NoError(t, err)
 	i.kubectl(t, "--namespace", serverNamespace, "annotate", "--overwrite", "endpointslice", leaderSlice,
-		"builder.govengers.github.io/leader-epoch=1000000")
-	require.Never(t, func() bool {
-		slice, err := i.client.DiscoveryV1().EndpointSlices(serverNamespace).Get(t.Context(), leaderSlice, metav1.GetOptions{})
-		return err == nil && slice.Annotations["builder.govengers.github.io/leader-epoch"] != "1000000"
-	}, 30*time.Second, 2*time.Second, "a leader published itself past a higher epoch")
+		epochAnnotation+"=1000000")
+	// Each server that comes to lead finds the higher epoch and ends: again and again.
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		now, err := i.restarts(t.Context())
+		assert.NoError(collect, err)
+		assert.GreaterOrEqual(collect, now, before+2)
+	}, 2*takeover, 2*time.Second)
+	require.EqualValues(t, 1000000, i.epoch(t), "a server wrote itself past a higher epoch")
 
 	i.kubectl(t, "--namespace", serverNamespace, "scale", "statefulset/builder", "--replicas=0")
 	i.kubectl(t, "--namespace", serverNamespace, "wait", "--for=delete", "pod", "-l", "app.kubernetes.io/name=builder", "--timeout=5m")
