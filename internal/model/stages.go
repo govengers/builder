@@ -259,6 +259,13 @@ func (r Run) StageDurations() []StageDuration {
 			{StageRecord, r.FinishedAt},
 		}
 	}
+	switch {
+	case r.Split():
+		// a split run passes no sandbox: what follows its queue is its parts' time (B138)
+		boundaries = boundaries[:3]
+	case r.IsPart():
+		boundaries = boundaries[3:] // a part is queued as it is created (B136)
+	}
 	durations := make([]StageDuration, 0, len(boundaries)+len(agentStages)+1)
 	previous := r.CreatedAt
 	for _, boundary := range boundaries {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,12 +22,13 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/agent/socket"
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/model"
 )
 
 // HostOptions are what the agent runs as who it is: its connection to the server and to the
 // container runtime (B80, B82) and its assignments (B83 to B86); every field is required but
-// Rhythm, StopBound and Relay. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
+// Rhythm, StopBound, Relay, AgentDirectory and Login. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
 // DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*), Architecture
 // what it names (HostArchitecture, B130). Executions
 // builds what executes the assignments once the agent knows who it is and has its runtime's
@@ -56,6 +58,14 @@ type HostOptions struct {
 	Relay      func(sender *socket.Socket) Relay
 	// WorkspaceBounds takes the bounds of a workspace each welcome names (B82), the checkout's.
 	WorkspaceBounds *checkout.Bounds
+	// AgentDirectory is the agent's directory, on the data directory's volume, whose free space
+	// bounds the pulls (B145); empty, the agent pulls nothing. Login is the registry account it
+	// pulls with.
+	AgentDirectory string
+	Login          engine.Login
+	// DockerVolumeDirectory is a directory on the volume of Docker's images, whose free space
+	// bounds the pulls beside the data directory's; empty, that volume is not watched.
+	DockerVolumeDirectory string
 }
 
 // Relay copies the runs' logs to the leader (B89, W8f-2b). It is safe for concurrent use: its
@@ -97,6 +107,8 @@ type Host struct {
 	cleaned atomic.Bool
 	// sending, nil but in tests, is called before each frame is written: a slow sender.
 	sending func()
+	// freeBytes reads a volume's free space before a pull; datadir.FreeBytes but in tests.
+	freeBytes func(directory string) (int64, error)
 }
 
 // NewHost checks the options.
@@ -113,7 +125,7 @@ func NewHost(options *HostOptions) (*Host, error) {
 	if _, err := socket.URL(options.ServerURL); err != nil {
 		return nil, fmt.Errorf("agent: %w", err) // before the lock: a typo takes no directory
 	}
-	return &Host{options: *options}, nil
+	return &Host{options: *options, freeBytes: datadir.FreeBytes}, nil
 }
 
 // errNotStarted is a readiness asked before the agent holds its directory.
@@ -225,12 +237,40 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	// go out on it; the stop's task ends them all once it is done.
 	// The group's end, the stop done or a task failed, ends the shutdown context at once: removals
 	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
-	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)}, []task{
-		func(running context.Context) error { return h.prepare(running, executions, machine, side.opened) },
-		executions.Background,
+	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)},
+		h.greeted(side, machine, pool))
+}
+
+// greeted are the tasks that begin once the hello went out; with an AgentDirectory, one of them
+// pulls what the pool finds lacking (B145).
+func (h *Host) greeted(side runtimeSide, machine *runs.Machine, pool *pool) []task {
+	tasks := []task{
+		func(running context.Context) error { return h.prepare(running, side.executions, machine, side.opened) },
+		side.executions.Background,
 		side.watch,
 		pool.run,
-	})
+	}
+	if directory := h.options.AgentDirectory; directory != "" {
+		pulling := newImages(side.images, h.freeForImages, h.options.Emitter, pool.signal)
+		pool.looked = pulling.look
+		tasks = append(tasks, func(running context.Context) error {
+			if h.options.DockerVolumeDirectory == "" {
+				sayUnwatched(running, side.images, filepath.Dir(directory), h.options.Emitter) // <data>/agent
+			}
+			return pulling.run(running)
+		})
+	}
+	return tasks
+}
+
+// freeForImages is the least free space of the volumes a pull may fill.
+func (h *Host) freeForImages() (int64, error) {
+	free, err := h.freeBytes(h.options.AgentDirectory)
+	if err != nil || h.options.DockerVolumeDirectory == "" {
+		return free, err
+	}
+	docker, err := h.freeBytes(h.options.DockerVolumeDirectory)
+	return min(free, docker), err
 }
 
 // The engine also names the cgroup driver the start check asks for (B88).
@@ -239,6 +279,7 @@ var _ execute.CgroupHost = (*engine.Engine)(nil)
 // runtimeSide is the agent's runtime, the executions on it, and the first opening of its watch.
 type runtimeSide struct {
 	runtime    containers.Runtime
+	images     imageRuntime
 	executions Executions
 	opened     chan struct{}
 }
@@ -247,6 +288,7 @@ type runtimeSide struct {
 func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeSide, error) {
 	client, err := engine.New(&engine.Options{
 		Socket: h.options.DockerSocket, Instance: identity.Instance.String(), Registerer: h.options.Registerer, Namespace: h.options.Namespace,
+		Login: h.options.Login,
 	})
 	if err != nil {
 		return runtimeSide{}, err
@@ -256,7 +298,7 @@ func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeS
 		_ = client.Close()
 		return runtimeSide{}, err
 	}
-	return runtimeSide{runtime: client, executions: executions, opened: make(chan struct{})}, nil
+	return runtimeSide{runtime: client, images: client, executions: executions, opened: make(chan struct{})}, nil
 }
 
 // watch is the task of the runtime's events: those of the agent's containers go to the

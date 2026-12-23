@@ -36,6 +36,8 @@ type waitingRun struct {
 	image          string
 	offered        time.Time
 	waitedForImage bool
+	// notBefore is when a run whose planning failed is tried again; meanwhile younger runs pass it.
+	notBefore time.Time
 	// departure is the last end of a holder of its image the run waited anew for, departures how
 	// many it did (imageWaitLimit).
 	departure  time.Time

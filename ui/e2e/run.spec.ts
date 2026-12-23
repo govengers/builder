@@ -137,3 +137,48 @@ test('a sign-out in one tab closes the log stream of another and that tab goes t
   // the first tab's log stream and socket were closed with 4401: it lands on sign-in, with the way back
   await expect(page).toHaveURL(new RegExp(`/login\\?redirect=%2Fruns%2F${id}`))
 })
+
+test('a split run lists its parts, and a red part\'s log opens while another part still runs', async ({ page }) => {
+  test.setTimeout(60_000)
+  const admin = await api()
+  const project = unique('split')
+  const long = 'l'.repeat(63) // the longest name, with nothing to break it at
+  const parts = [
+    { name: long, command: ['true'] },
+    { name: 'broken', command: ['sh', '-c', 'echo boom; exit 1'] },
+    { name: 'slow', command: ['sh', '-c', 'sleep 20'] },
+  ]
+  const created = await admin.post('projects', { data: { name: project, image: 'example.com/builder/go:1', recipes: [{ name: 'check', parts, timeoutSeconds: 600, kind: 'check' }] } })
+  expect(created.status(), await created.text()).toBe(201)
+  const id = builderRun(project)
+  await signIn(page)
+  await page.setViewportSize({ width: 390, height: 844 }) // a phone
+  await page.goto(`/runs/${id}`)
+
+  const broken = page.locator('[data-part="broken"]')
+  await expect(broken.getByText('Red', { exact: true })).toBeVisible({ timeout: 30_000 })
+  await expect(page.locator('[data-part="slow"]').getByText('Running', { exact: true })).toBeVisible()
+  await expect(broken.getByText(/^ran /)).toBeVisible()
+  await expect(page.locator(`[data-part="${long}"]`)).toBeVisible()
+  // the card stays within the phone and holds its names; the top bar's own width is not its matter
+  const card = page.getByRole('region', { name: 'Parts' })
+  expect(await card.evaluate((element) => [element.scrollWidth - element.clientWidth, Math.max(0, element.getBoundingClientRect().right - 390)])).toEqual([0, 0])
+  await expect(page.getByText('Image digest')).toHaveCount(0) // a split run has no sandbox
+  await broken.getByRole('link', { name: 'broken' }).click()
+  await expect(page.locator('[data-part-of]')).toContainText('Part broken of the split run') // the part's page, then its log
+  const log = page.getByRole('region', { name: 'Log' })
+  await expect(log.getByText('boom')).toBeVisible()
+  await expect(log.getByText('[builder]')).toHaveCount(0) // only the split run's log has the merge's lines
+
+  await page.locator('[data-part-of] a').click()
+  await expect(broken).toBeVisible()
+  // a dialog left open on a part does not come back to the split run, where it would cancel every part
+  await page.locator('[data-part="slow"]').getByRole('link', { name: 'slow' }).click()
+  await page.getByRole('button', { name: 'Cancel run' }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.goBack()
+  await expect(broken).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await awaitState(admin, id, 'finished')
+  await expect(page.locator('[data-part="slow"]').getByText('Green', { exact: true })).toBeVisible()
+})

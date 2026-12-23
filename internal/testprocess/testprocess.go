@@ -1,3 +1,5 @@
+//go:build unix
+
 // Package testprocess tells the tests whether a process or a process group they ended is gone.
 //
 // A killed process stays a zombie until its parent reaps it. In B70's sandbox PID 1 is the run's

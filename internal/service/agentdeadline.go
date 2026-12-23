@@ -25,6 +25,26 @@ const (
 // neither removes that one nor acts.
 type deadline struct {
 	stop func() bool
+	// overdue is its callback's work, kept when it fired in a pause: the pause's end runs it,
+	// unless the resume armed a newer deadline in its place.
+	overdue func()
+}
+
+// takeOverdue answers the work of the deadlines that fired in the pause; the caller holds the
+// mutex.
+func (d *AgentDispatch) takeOverdue() []func() {
+	var overdue []func()
+	for _, armed := range d.graces {
+		if armed.overdue != nil {
+			overdue, armed.overdue = append(overdue, armed.overdue), nil
+		}
+	}
+	for _, armed := range d.backstops {
+		if armed.overdue != nil {
+			overdue, armed.overdue = append(overdue, armed.overdue), nil
+		}
+	}
+	return overdue
 }
 
 // armGrace arms the agent's grace from now (B85): the later of the end of its connection and the
@@ -54,7 +74,8 @@ func (d *AgentDispatch) disarmGrace(key uuid.UUID) {
 
 // graceEnded gives the agent's running runs away (`errored` "lost the agent", B85) while armed is
 // still its grace: not once the agent connected, a newer grace was armed or the server stopped,
-// and not in a pause (the resume arms the grace again from its acquisition).
+// and not in a pause: the resume arms the grace again from its acquisition, and one that fires
+// before the pause ends waits for its end.
 func (d *AgentDispatch) graceEnded(key uuid.UUID, armed *deadline) {
 	d.mutex.Lock()
 	if d.graces[key] != armed {
@@ -68,7 +89,12 @@ func (d *AgentDispatch) graceEnded(key uuid.UUID, armed *deadline) {
 		return
 	}
 	_, connected := d.agents[key]
-	skip := connected || d.paused || d.stopped || ctx == nil || ctx.Err() != nil
+	if d.paused && !d.stopped && !connected {
+		armed.overdue = func() { d.graceEnded(key, armed) }
+		d.mutex.Unlock()
+		return
+	}
+	skip := connected || d.stopped || ctx == nil || ctx.Err() != nil
 	if skip {
 		delete(d.graces, key)
 	}
@@ -112,7 +138,8 @@ func (d *AgentDispatch) armEndIn(id, key uuid.UUID, fence int64, delay time.Dura
 		return
 	}
 	armed := &deadline{}
-	armed.stop = d.afterFunc(max(delay, 0), func() {
+	var expired func()
+	expired = func() {
 		d.mutex.Lock()
 		if d.backstops[id] != armed {
 			d.mutex.Unlock()
@@ -124,8 +151,13 @@ func (d *AgentDispatch) armEndIn(id, key uuid.UUID, fence int64, delay time.Dura
 			d.mutex.Unlock()
 			return
 		}
+		if paused && !stopped {
+			armed.overdue = expired
+			d.mutex.Unlock()
+			return
+		}
 		d.mutex.Unlock()
-		if ctx != nil && ctx.Err() == nil && !paused && !stopped {
+		if ctx != nil && ctx.Err() == nil && !stopped {
 			d.giveUp(ctx, runEnd{run: id, agent: key, fence: fence, summary: summary, valid: func() bool {
 				return d.backstops[id] == armed && !d.paused
 			}})
@@ -135,7 +167,8 @@ func (d *AgentDispatch) armEndIn(id, key uuid.UUID, fence int64, delay time.Dura
 			delete(d.backstops, id)
 		}
 		d.mutex.Unlock()
-	})
+	}
+	armed.stop = d.afterFunc(max(delay, 0), expired)
 	d.backstops[id] = armed
 }
 
@@ -153,7 +186,7 @@ func (d *AgentDispatch) disarmBackstop(run uuid.UUID) {
 func (d *AgentDispatch) armFromRecord(running []model.Run) {
 	disconnected := map[uuid.UUID]bool{}
 	for _, run := range running {
-		if run.AgentID == nil {
+		if run.AgentID == nil || run.IsUnits() { // a units run's deadlines are its build's and units'
 			continue
 		}
 		d.armBackstop(run)
@@ -166,7 +199,8 @@ func (d *AgentDispatch) armFromRecord(running []model.Run) {
 	}
 }
 
-// Owners implements AgentObserver: the agents that own running runs.
+// Owners implements AgentObserver: the agents that own running runs, or have units runs pinned
+// to them.
 func (d *AgentDispatch) Owners() []uuid.UUID {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -179,6 +213,11 @@ func (d *AgentDispatch) ownersLocked() []uuid.UUID {
 	for _, owner := range d.running {
 		if !slices.Contains(owners, owner.agent) {
 			owners = append(owners, owner.agent)
+		}
+	}
+	for _, run := range d.unitRuns {
+		if run.AgentID != nil && !slices.Contains(owners, *run.AgentID) {
+			owners = append(owners, *run.AgentID)
 		}
 	}
 	return owners
@@ -233,12 +272,18 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 		return
 	}
 	for _, run := range running {
+		if run.IsUnits() {
+			continue // its build and units are given up below
+		}
 		end.run, end.fence = run.ID, run.Fence()
 		d.giveUp(ctx, end)
 	}
 	for _, unit := range units {
 		end.run, end.fence, end.unit = unit.ID, unit.Fence, true
 		d.giveUp(ctx, end)
+	}
+	if d.stillValid(valid) {
+		d.agentLost(ctx, end) // the agent's units runs that still wait end (B85, PR 4)
 	}
 }
 
@@ -376,7 +421,7 @@ func reconcileHello(hello model.AgentConnection, held []model.Assignment) helloA
 func heldBy(running []model.Run, units []model.Assignment) []model.Assignment {
 	held := make([]model.Assignment, 0, len(running)+len(units))
 	for _, run := range running {
-		if run.Assignment != nil {
+		if run.Assignment != nil && !run.IsUnits() { // a units run's build is among units
 			held = append(held, *run.Assignment)
 		}
 	}
