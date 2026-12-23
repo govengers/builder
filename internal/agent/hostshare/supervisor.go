@@ -16,7 +16,7 @@ import (
 )
 
 // SupervisorCommand is the agent's hidden subcommand that supervises one fetch: `builder agent
-// fetch-supervisor --deadline <seconds> -- git ...`. Internal: only hostshare starts it, and the
+// fetch-supervisor --held <files> --deadline <seconds> -- git ...`. Internal: only hostshare starts it, and the
 // agent's usage does not name it.
 const SupervisorCommand = "fetch-supervisor"
 
@@ -28,13 +28,13 @@ const (
 	supervisorBadRequest = 126
 )
 
-// heldDescriptors are the files the agent hands the supervisor, its descriptors 3 and 4: the
-// server's lock (B117 (6)) and the store's (storeLock), which git's group inherits.
-var heldDescriptors = []uintptr{3, 4}
+// firstHeld is the first descriptor of the files the agent hands the supervisor: the store's lock
+// (storeLock) and whatever the fetch's source holds (the server's lock, B117 (6)), which git's
+// group inherits. Their number is `--held`.
+const firstHeld = 3
 
 // Supervise is the fetch supervisor (B117 (6)), a process of its own beside the agent: it starts
-// git in a process group of its own with the files the agent holds for the fetch (its descriptors
-// 3 and 4: the server's lock, the store's), and kills that whole group, git's upload-pack and
+// git in a process group of its own with the files the agent holds for the fetch (firstHeld), and kills that whole group, git's upload-pack and
 // pack-objects included, and waits for it, at the deadline or as soon as the agent goes, which its
 // standard input (the agent's end of a pipe) tells by its end, and on Linux its parent-death
 // signal (SIGTERM, caught) too. So the server's lock is held no longer than the fetch, and never
@@ -43,7 +43,7 @@ var heldDescriptors = []uintptr{3, 4}
 // code: git's, or 124 for the deadline, 125 for the agent gone, 126 for a bad request.
 // Run as a process of its own only: it takes descriptor 3 for the lock and closes it.
 func Supervise(arguments []string, stdin io.Reader, stderr io.Writer) int {
-	deadline, command, err := parseSupervision(arguments)
+	asked, err := parseSupervision(arguments)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "builder agent %s: %v\n", SupervisorCommand, err)
 		return supervisorBadRequest
@@ -61,11 +61,11 @@ func Supervise(arguments []string, stdin io.Reader, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "builder agent %s: %v\n", SupervisorCommand, err)
 		return supervisorAgentGone
 	}
-	held := heldFiles()
-	timer := time.AfterFunc(deadline, func() { cancel(errDeadline) })
+	held := heldFiles(asked.held)
+	timer := time.AfterFunc(asked.deadline, func() { cancel(errDeadline) })
 	defer timer.Stop()
 	watchTheAgent(ctx, cancel, stdin, terminated)
-	git := exec.CommandContext(ctx, command[0], command[1:]...) //nolint:gosec // G204: the agent's own git and arguments
+	git := exec.CommandContext(ctx, asked.command[0], asked.command[1:]...) //nolint:gosec // G204: the agent's own git and arguments
 	git.Env = os.Environ()
 	git.Stdout, git.Stderr = os.Stdout, stderr
 	git.ExtraFiles = held
@@ -93,13 +93,14 @@ func Supervise(arguments []string, stdin io.Reader, stderr io.Writer) int {
 	return 0
 }
 
-// heldFiles are the files the agent handed: both always, since a descriptor not handed may be one
-// the runtime opened itself. Close-on-exec: git gets them by ExtraFiles alone, never by leaking.
-func heldFiles() []*os.File {
-	held := make([]*os.File, 0, len(heldDescriptors))
-	for _, descriptor := range heldDescriptors {
-		syscall.CloseOnExec(int(descriptor))
-		held = append(held, os.NewFile(descriptor, "a file the agent holds for the fetch"))
+// heldFiles are the count files the agent handed: exactly those, since a descriptor not handed may
+// be one the runtime opened itself. Close-on-exec: git gets them by ExtraFiles alone, never by
+// leaking.
+func heldFiles(count int) []*os.File {
+	held := make([]*os.File, 0, count)
+	for descriptor := firstHeld; descriptor < firstHeld+count; descriptor++ {
+		syscall.CloseOnExec(descriptor)
+		held = append(held, os.NewFile(uintptr(descriptor), "a file the agent holds for the fetch"))
 	}
 	return held
 }
@@ -127,16 +128,31 @@ var (
 	errAgentGone = errors.New("the agent went")
 )
 
-// parseSupervision reads `--deadline <seconds> -- <command...>`.
-func parseSupervision(arguments []string) (time.Duration, []string, error) {
-	if len(arguments) < 4 || arguments[0] != "--deadline" || arguments[2] != "--" {
-		return 0, nil, errors.New("usage: --deadline <seconds> -- <command...>")
+// maximumHeld bounds --held: a fetch holds the store's lock and at most its source's.
+const maximumHeld = 2
+
+// supervision is what the supervisor's command line asks: the number of files it was handed, the
+// deadline and the command.
+type supervision struct {
+	held     int
+	deadline time.Duration
+	command  []string
+}
+
+// parseSupervision reads `--held <files> --deadline <seconds> -- <command...>`.
+func parseSupervision(arguments []string) (supervision, error) {
+	if len(arguments) < 6 || arguments[0] != "--held" || arguments[2] != "--deadline" || arguments[4] != "--" {
+		return supervision{}, errors.New("usage: --held <files> --deadline <seconds> -- <command...>")
 	}
-	seconds, err := strconv.Atoi(arguments[1])
+	held, err := strconv.Atoi(arguments[1])
+	if err != nil || held < 0 || held > maximumHeld {
+		return supervision{}, fmt.Errorf("the number of held files %q is not 0 to %d", arguments[1], maximumHeld)
+	}
+	seconds, err := strconv.Atoi(arguments[3])
 	if err != nil || seconds <= 0 {
-		return 0, nil, fmt.Errorf("the deadline %q is no positive number of seconds", arguments[1])
+		return supervision{}, fmt.Errorf("the deadline %q is no positive number of seconds", arguments[3])
 	}
-	return time.Duration(seconds) * time.Second, arguments[3:], nil
+	return supervision{held: held, deadline: time.Duration(seconds) * time.Second, command: arguments[5:]}, nil
 }
 
 // goRun runs work on a goroutine of its own and answers its error; a panic is recovered into an

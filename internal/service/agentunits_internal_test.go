@@ -280,3 +280,26 @@ func TestAReleasedIsWrittenUnderTheFence(t *testing.T) {
 
 	require.True(t, fenced)
 }
+
+// An agent holds the projects of the assignments it owns, a unit's by its run's project, and no
+// other (B134).
+func TestAnAgentHoldsTheProjectsOfItsAssignments(t *testing.T) {
+	t.Parallel()
+	project, run, key := uuid.New(), uuid.New(), uuid.New()
+	dispatch, _ := newDispatchOf(t, &recordingConnection{})
+	armedDelays(dispatch) // no real timer of a unit's backstop
+	command := model.Run{ID: uuid.New(), ProjectID: project}
+	dispatch.running[command.ID] = dispatched{agent: key, fence: 1}
+	dispatch.track(command)
+
+	require.True(t, dispatch.Holds(key, project))
+	require.False(t, dispatch.Holds(uuid.New(), project), "another agent")
+	require.False(t, dispatch.Holds(key, uuid.New()), "another project")
+
+	delete(dispatch.running, command.ID)
+	require.False(t, dispatch.Holds(key, project), "its assignment ended")
+
+	other := uuid.New()
+	dispatch.takeUnit(model.Assignment{ID: uuid.New(), Run: run, Agent: key, Fence: 1}, map[uuid.UUID]model.Run{run: {ID: run, ProjectID: other}})
+	require.True(t, dispatch.Holds(key, other), "a unit's assignment, by its run")
+}

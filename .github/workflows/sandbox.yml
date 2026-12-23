@@ -14,6 +14,8 @@ name: Sandbox and compose
 #   started by the agent, the verdict green; and the real `builder` CLI judging a working tree green (exit 0)
 #   and red (exit 1) and re-attaching to a log by offset. Then the same tree twice: the second answered from
 #   the record with the agent's digest and policy (B74, B83), both times in the job summary. Then the
+#   agent is stopped and compose.agent.yaml's, with its own data directory and key and nothing of the server's,
+#   runs one tree green (B134). Then the
 #   path of a host that has not switched: compose.yaml with compose.server-execution.yaml (COMPOSE_FILE), the
 #   server with its socket back, one run through M1's executor; and an .env without EXECUTION is refused.
 # The reusable go-service workflow builds only the server image. Nothing is pushed.
@@ -267,6 +269,55 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           echo "executed in $executed ms, answered in $answered ms"
           test "$answered" -lt 1000
+      - name: A run through an agent as another host's (compose.agent.yaml, B134)
+        working-directory: deploy/compose
+        # no BUILDER_URL in the step's environment: compose would take it over .env.agent's
+        run: |
+          set -euo pipefail
+          admin="$(sed -n 's/^BOOTSTRAP_ADMIN_KEY=//p' .env)"
+          issued="$(curl -sf -H "Authorization: Bearer $admin" -H 'Content-Type: application/json' \
+            -d '{"name":"agent-2","role":"agent"}' http://127.0.0.1:8080/api/v1/keys)"
+          key="$(jq -r .key <<< "$issued")"
+          echo "::add-mask::$key"
+          agent="$(jq -r .id <<< "$issued")"
+          docker compose -p builder stop agent
+          sudo mkdir -p /var/lib/builder-agent/agent /var/lib/builder-agent/cache && sudo chown -R 1000:1000 /var/lib/builder-agent
+          umask 077
+          {
+            echo BUILDER_IMAGE=builder-server
+            echo BUILDER_TAG=ci
+            echo BUILDER_URL=http://server:8080
+            echo "BUILDER_AGENT_KEY=$key"
+            echo "DOCKER_GID=$(stat -c %g /var/run/docker.sock)"
+            echo DATA_DIRECTORY=/var/lib/builder-agent
+          } > .env.agent
+          # one Docker host here: the server's network stands for the way to another host
+          printf 'services:\n  agent:\n    networks: [server]\nnetworks:\n  server:\n    name: builder_default\n    external: true\n' > "$RUNNER_TEMP/one-host.yaml"
+          remote=(env -u BUILDER_URL docker compose -f compose.agent.yaml -f "$RUNNER_TEMP/one-host.yaml" --env-file .env.agent)
+          trap '"${remote[@]}" logs --no-color --tail 100; "${remote[@]}" down' EXIT
+          "${remote[@]}" up -d --wait --wait-timeout 180
+          # it has no way to the server's repositories: the mounts are its own directories and the host's
+          mounts="$(docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' builder-agent-agent-1)"
+          echo "$mounts"
+          grep -q '^/var/lib/builder-agent/' <<< "$mounts"
+          if grep -vE '^(/var/lib/builder-agent/.*|/var/run/docker\.sock|/run/docker\.sock|/sys/fs/cgroup|)$' <<< "$mounts"; then
+            echo "the remote agent mounts more than its own directories and the host's" >&2
+            exit 1
+          fi
+          tree="$RUNNER_TEMP/remote"
+          git init --quiet "$tree"
+          echo 'module example.com/remote' > "$tree/go.mod"
+          (cd "$tree" && BUILDER_URL=http://127.0.0.1:8080 BUILDER_PROJECT=m1 BUILDER_API_KEY="$admin" "$RUNNER_TEMP/builder" run check --json > "$RUNNER_TEMP/remote.json")
+          jq -e 'select(.event == "end") | .replayed == false and .exit == 0' "$RUNNER_TEMP/remote.json" > /dev/null
+          run="$(jq -r 'select(.event == "requested") | .run' "$RUNNER_TEMP/remote.json")"
+          curl -sf -H "Authorization: Bearer $admin" "http://127.0.0.1:8080/api/v1/runs/$run" | tee "$RUNNER_TEMP/remote-run.json" | jq '{id, agentId, verdict}'
+          jq -e --arg agent "$agent" '.agentId == $agent' "$RUNNER_TEMP/remote-run.json" > /dev/null
+          # the run's command ran in the fetched tree: it tests for go.mod and names its run
+          BUILDER_URL=http://127.0.0.1:8080 BUILDER_API_KEY="$admin" "$RUNNER_TEMP/builder" log "$run" | tee "$RUNNER_TEMP/remote.log"
+          grep -q "green from $run" "$RUNNER_TEMP/remote.log"
+          "${remote[@]}" down
+          trap - EXIT
+          docker compose -p builder up -d --wait --wait-timeout 180 agent
       - name: PID 1 reaps orphans (tini), and the server alone as PID 1 does not (control)
         working-directory: deploy/compose
         run: |

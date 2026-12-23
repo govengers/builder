@@ -73,6 +73,7 @@ func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID
 		d.tracks[assignment.ID] = &runTrack{launchFrom: run.QueuedAt, delivered: assignment.Delivered, sandbox: assignment.SandboxKind}
 	}
 	if found {
+		d.tracks[assignment.ID].project = run.ProjectID
 		d.unitBackstop(assignment, run)
 	} else {
 		d.armEndIn(assignment.ID, assignment.Agent, assignment.Fence, 0, model.SummaryRunEnded)
