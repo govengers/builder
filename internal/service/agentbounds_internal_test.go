@@ -317,6 +317,10 @@ func TestAPausedLeaderWithStandbysLetsItsAgentsGoAfter20Seconds(t *testing.T) {
 	t.Parallel()
 	connection := &closedConnection{}
 	hub, armed := pausedHub(true, connection)
+	var letGo [][]int // what the agent had been told at each call
+	hub.OnDismissal(func() func() {
+		return func() { letGo = append(letGo, connection.closedWith()) }
+	})
 
 	hub.Paused()
 	dispatch, _, _ := boundsDispatch(t, true)
@@ -329,8 +333,12 @@ func TestAPausedLeaderWithStandbysLetsItsAgentsGoAfter20Seconds(t *testing.T) {
 	require.Equal(t, 20*time.Second, (*armed)[0].delay)
 	require.False(t, (*armed)[0].stopped)
 	require.Empty(t, connection.closedWith())
+	require.Empty(t, letGo)
 	(*armed)[0].work()
 	require.Equal(t, []int{protocol.CloseNotLeader}, connection.closedWith())
+	require.Equal(t, [][]int{{protocol.CloseNotLeader}}, letGo, "everything else goes at the same deadline, after the agents")
+	(*armed)[0].work()
+	require.Len(t, letGo, 1)
 
 	kept := &closedConnection{}
 	leading, timers := pausedHub(true, kept)

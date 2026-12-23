@@ -492,8 +492,11 @@ func TestAReloadLoosensNoAdmittedSession(t *testing.T) {
 	t.Parallel()
 	url := testdatabase.NewRestartable(t).URL()
 	installation := uuid.New()
+	// Nothing else may commit, or wait for a standby, while the test looks for the raise's wait.
+	timing := leadership.DefaultTiming()
+	timing.Confirm, timing.Unconfirmed, timing.Report, timing.Still = time.Hour, time.Hour, time.Hour, time.Hour
 	candidate := func() *candidate {
-		return newCandidateWith(t, url, installation, func(options *leadership.Options) { options.Standbys = true })
+		return newCandidateWith(t, url, installation, func(options *leadership.Options) { options.Standbys, options.Timing = true, &timing })
 	}
 	leader := lead(t, candidate(), nil)
 	admitted, err := newPool(t, leader.candidate).Acquire(t.Context())
@@ -508,6 +511,11 @@ func TestAReloadLoosensNoAdmittedSession(t *testing.T) {
 		err := test.QueryRow(t.Context(), "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)").Scan(&waiting)
 		return err == nil && waiting
 	}, leaderEvent, 10*time.Millisecond, "the successor's wait for the lock")
+	require.Eventually(t, func() bool {
+		var reported int
+		err := test.QueryRow(t.Context(), "SELECT count(*) FROM server_processes WHERE process = $1", successor.Process()).Scan(&reported)
+		return err == nil && reported == 1
+	}, leaderEvent, 10*time.Millisecond, "the successor's one report") // the leader's came before its tables
 	unreplicated(t, test)
 
 	for _, statement := range []string{

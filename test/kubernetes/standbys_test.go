@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -18,14 +17,10 @@ import (
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
-
-// standbysServed says that a server beside another one starts and publishes its address. Until the server
-// does, the cases that need it wait: what runs is the manifests' acceptance, the account's rights and the
-// servers' places.
-const standbysServed = false
 
 const (
 	leaderSlice = "builder-leader"
@@ -57,10 +52,6 @@ func TestStandbys(t *testing.T) {
 	t.Run("the account may do what its Role says and nothing else", installed.mayItsRoleAlone)
 	t.Run("each server has a node of its own", installed.onNodesOfTheirOwn)
 
-	if !standbysServed {
-		t.Log("the takeover cases wait for a server that starts beside another one: standbysServed")
-		return
-	}
 	installed.settled(t)
 	installed.url = "http://" + installed.controlPlane(t) + ":" + nodePort
 	installed.judges(t, "http://builder."+serverNamespace+".svc:8080", registry)
@@ -81,6 +72,7 @@ func TestStandbys(t *testing.T) {
 			installed.settled(t)
 		})
 	}
+	t.Run("an update replaces standbys that may not lead", installed.updatesTheUnready)
 	t.Run("an older database leads again once the slice is deleted", func(t *testing.T) { installed.restored(t, directory) })
 }
 
@@ -248,9 +240,59 @@ func (i *installation) deleteLeader(t *testing.T) {
 	require.NotEqual(t, former, i.settled(t).UID)
 }
 
+// restart is a rolling update of all three, which waits for no old pod to be ready.
 func (i *installation) restart(t *testing.T) {
 	i.kubectl(t, "--namespace", serverNamespace, "rollout", "restart", "statefulset/builder")
 	i.kubectl(t, "--namespace", serverNamespace, "rollout", "status", "statefulset/builder", "--timeout=8m")
+}
+
+// updatesTheUnready stands for a release the database was migrated past: the standbys are not ready, and
+// a rolling update replaces such a pod all the same.
+func (i *installation) updatesTheUnready(t *testing.T) {
+	leader := i.settled(t)
+	const migrate = "INSERT INTO goose_db_version (version_id, is_applied) VALUES (99999, true)"
+	const undo = "DELETE FROM goose_db_version WHERE version_id = 99999"
+	i.query(t.Context(), t, migrate)
+	migrated := true
+	t.Cleanup(func() {
+		if migrated { // the test's context is over by now
+			i.query(context.WithoutCancel(t.Context()), t, undo)
+		}
+	})
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		pods, err := i.servers(t.Context())
+		assert.NoError(collect, err)
+		for _, pod := range pods {
+			if pod.UID != leader.UID {
+				assert.False(collect, i.answers(t.Context(), pod.Name, "/api/standby"), "%s is warm", pod.Name)
+			}
+		}
+	}, takeover, 2*time.Second)
+
+	// the highest ordinal is replaced first
+	replaced := func() types.UID {
+		pod, err := i.client.CoreV1().Pods(serverNamespace).Get(t.Context(), "builder-2", metav1.GetOptions{})
+		if err != nil {
+			return ""
+		}
+		return pod.UID
+	}
+	former := replaced()
+	i.kubectl(t, "--namespace", serverNamespace, "rollout", "restart", "statefulset/builder")
+	require.Eventually(t, func() bool { now := replaced(); return now != "" && now != former }, takeover, 2*time.Second)
+
+	i.query(t.Context(), t, undo)
+	migrated = false
+	i.kubectl(t, "--namespace", serverNamespace, "rollout", "status", "statefulset/builder", "--timeout=8m")
+	i.settled(t)
+}
+
+// query runs a statement in the suite's database.
+func (i *installation) query(ctx context.Context, t *testing.T, statement string) {
+	t.Helper()
+	output, err := exec.CommandContext(ctx, "kubectl", "--kubeconfig", i.kubeconfig, "--namespace", serverNamespace,
+		"exec", "deployment/postgres", "--", "psql", "-U", "builder", "-d", "builder", "-v", "ON_ERROR_STOP=1", "-c", statement).CombinedOutput()
+	require.NoError(t, err, "%s: %s", statement, output)
 }
 
 // drainLeader drains the node the leader is on, never the control plane's, which holds the database: a
@@ -276,18 +318,14 @@ func (i *installation) drainLeader(t *testing.T) {
 	i.kubectl(t, "drain", node, "--ignore-daemonsets", "--delete-emptydir-data", "--timeout=3m")
 }
 
-// restored stands for a database restored to an earlier state by a slice far ahead of it: no server is
-// published until all are stopped, the slice is deleted and they are started again.
+// restored stands for a database restored to an earlier state by a slice far ahead of it: no server writes
+// itself in until all are stopped, the slice is deleted and they are started again.
 func (i *installation) restored(t *testing.T, directory string) {
 	i.kubectl(t, "--namespace", serverNamespace, "annotate", "--overwrite", "endpointslice", leaderSlice,
 		"builder.govengers.github.io/leader-epoch=1000000")
 	require.Never(t, func() bool {
-		leader, err := i.leader(t.Context())
-		if err != nil {
-			return false
-		}
-		named, err := i.named(t.Context())
-		return err == nil && strings.Join(named, ",") == leader.Status.PodIP
+		slice, err := i.client.DiscoveryV1().EndpointSlices(serverNamespace).Get(t.Context(), leaderSlice, metav1.GetOptions{})
+		return err == nil && slice.Annotations["builder.govengers.github.io/leader-epoch"] != "1000000"
 	}, 30*time.Second, 2*time.Second, "a leader published itself past a higher epoch")
 
 	i.kubectl(t, "--namespace", serverNamespace, "scale", "statefulset/builder", "--replicas=0")

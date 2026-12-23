@@ -58,7 +58,7 @@ jobs:
         run: |
           kind create cluster --name standbys --config hack/kind-cluster-standbys.yaml --wait 3m --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
           echo "BUILDER_KIND_KUBECONFIG=$RUNNER_TEMP/kind.kubeconfig" >> "$GITHUB_ENV"
-          kubectl --kubeconfig "$RUNNER_TEMP/kind.kubeconfig" taint nodes --all node-role.kubernetes.io/control-plane-
+          kubectl --kubeconfig "$RUNNER_TEMP/kind.kubeconfig" taint nodes -l node-role.kubernetes.io/control-plane node-role.kubernetes.io/control-plane-
       - name: Registry with this build's images
         run: hack/kind-registry.sh standbys >> "$GITHUB_ENV"
       - name: just test-kubernetes-standbys

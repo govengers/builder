@@ -136,6 +136,7 @@ type AgentHub struct {
 	// afterFunc arms dismissal, a pause's closing of the agents (B85).
 	afterFunc  func(delay time.Duration, work func()) func() bool
 	dismissal  dismissal
+	dismissed  func() func() // OnDismissal
 	connected  prometheus.GaugeFunc
 	dials      *prometheus.CounterVec
 	disconnect *prometheus.CounterVec
@@ -424,12 +425,24 @@ func (h *AgentHub) dismiss(pause uint64) {
 	defer func() { _ = recover() }() // CON-001: a panic here only leaves connections open
 	h.mutex.Lock()
 	var links []*agentLink
+	var letGo func()
 	if h.dismissal.take(pause) {
 		links = slices.Collect(maps.Values(h.current))
+		if h.dismissed != nil {
+			letGo = h.dismissed()
+		}
 	}
 	h.mutex.Unlock()
 	closeLinks(links, protocol.CloseNotLeader, "not the leader")
+	if letGo != nil {
+		letGo()
+	}
 }
+
+// OnDismissal sets what else a paused leader lets go of at the same deadline (B162): take is
+// called at the deadline, while the pause is checked, and must only take what is open then; what it
+// answers closes that, after the agents were told. Call it before the leadership runs.
+func (h *AgentHub) OnDismissal(take func() (release func())) { h.dismissed = take }
 
 // dismissal is the armed closing of a paused leader's agents, under a lock of its own.
 type dismissal struct {

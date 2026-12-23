@@ -47,6 +47,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/leaderaddress"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
@@ -92,7 +93,15 @@ type configuration struct {
 	// minimumStandbyGraceSeconds with standbys.
 	agentGraceSeconds int
 	// standbys says that other servers wait to take over (B85).
-	standbys     bool
+	standbys bool
+	// podAddress is where the other servers reach this one (POD_ADDRESS), "" when not known.
+	podAddress string
+	// leaderService is the cluster's Service whose address the leader writes (LEADER_SERVICE, B164),
+	// "" for none; podNamespace is its namespace and this pod's.
+	leaderService string
+	podNamespace  string
+	// clusterAPI reaches the cluster's API, for leaderService alone.
+	clusterAPI   func() (*leaderaddress.API, error)
 	execution    executionConfiguration
 	figures      figuresConfiguration
 	housekeeping housekeepingConfiguration
@@ -227,7 +236,7 @@ func run() error {
 // loadConfiguration reads and checks the configuration; options nil reads a .env in the
 // working directory as well (config.LoadConfig).
 func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error) {
-	values := &configuration{}
+	values := &configuration{clusterAPI: leaderaddress.InCluster}
 	err := config.LoadConfigWithOptions(append([]config.Value{
 		config.String("DATABASE_URL").NotEmpty().Sensitive().Into(&values.databaseURL),
 		config.Int("DATABASE_MAXIMUM_CONNECTIONS").Default(20).Into(&values.maximumConnections),
@@ -254,8 +263,11 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
 		config.Int("BLOB_DISK_FLOOR_GIBIBYTES").Default(20).Into(&values.execution.blobDiskFloorGibibytes), // B144; model.BlobDiskFloor by test
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
-		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds),          // B85
-		config.Bool("STANDBYS").Default(false).Into(&values.standbys),                          // B85
+		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds), // B85
+		config.Bool("STANDBYS").Default(false).Into(&values.standbys),                 // B85
+		config.String("POD_ADDRESS").Default("").Into(&values.podAddress),
+		config.String("LEADER_SERVICE").Default("").Into(&values.leaderService),
+		config.String("POD_NAMESPACE").Default("").Into(&values.podNamespace),
 		config.String("TIME_ZONE").Default("UTC").Into(&values.figures.timeZoneName),           // the day of the live figures (B43)
 		config.Int("FACT_RETENTION_DAYS").Default(365).Into(&values.figures.factRetentionDays), // how long the fact records stay (B41)
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
@@ -284,15 +296,6 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	if values.readinessDelaySeconds < 0 || values.readinessDelaySeconds > int(maximumReadinessDelay/time.Second) {
 		return nil, fmt.Errorf("READINESS_DELAY_SECONDS must be 0 to %d: the drain needs the rest of %s", int(maximumReadinessDelay/time.Second), shutdownLimit)
 	}
-	if values.agentGraceSeconds > overflowingGraceSeconds { // before it becomes a duration
-		return nil, fmt.Errorf("AGENT_GRACE_SECONDS must be at most %d (design B85)", overflowingGraceSeconds)
-	}
-	if values.agentGraceSeconds < minimumAgentGraceSeconds {
-		return nil, fmt.Errorf("AGENT_GRACE_SECONDS must be at least %d (design B85)", minimumAgentGraceSeconds)
-	}
-	if values.standbys && (values.agentGraceSeconds < minimumStandbyGraceSeconds || values.agentGraceSeconds > maximumStandbyGraceSeconds) {
-		return nil, fmt.Errorf("AGENT_GRACE_SECONDS must be %d to %d with STANDBYS (design B85)", minimumStandbyGraceSeconds, maximumStandbyGraceSeconds)
-	}
 	if values.figures.factRetentionDays < 1 || values.figures.factRetentionDays > maximumFactRetentionDays {
 		return nil, fmt.Errorf("FACT_RETENTION_DAYS must be 1 to %d", maximumFactRetentionDays)
 	}
@@ -302,13 +305,33 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	if err := values.validateSections(); err != nil {
 		return nil, err
 	}
+	if err := values.validateStandbys(); err != nil {
+		return nil, err
+	}
 	return values, values.execution.validate()
+}
+
+// validateStandbys checks the agents' grace and what STANDBYS needs of the other values.
+func (c *configuration) validateStandbys() error {
+	if c.agentGraceSeconds > overflowingGraceSeconds { // before it becomes a duration
+		return fmt.Errorf("AGENT_GRACE_SECONDS must be at most %d (design B85)", overflowingGraceSeconds)
+	}
+	if c.agentGraceSeconds < minimumAgentGraceSeconds {
+		return fmt.Errorf("AGENT_GRACE_SECONDS must be at least %d (design B85)", minimumAgentGraceSeconds)
+	}
+	if c.standbys && (c.agentGraceSeconds < minimumStandbyGraceSeconds || c.agentGraceSeconds > maximumStandbyGraceSeconds) {
+		return fmt.Errorf("AGENT_GRACE_SECONDS must be %d to %d with STANDBYS (design B85)", minimumStandbyGraceSeconds, maximumStandbyGraceSeconds)
+	}
+	if c.standbys && c.execution.executionMode == executionServer {
+		return errors.New("EXECUTION=server cannot be used with STANDBYS: its sandboxes are this host's (design B160)")
+	}
+	return nil
 }
 
 // validateSections checks the settings that come in groups.
 func (c *configuration) validateSections() error {
 	_, singleSignOnError := c.singleSignOn.options()
-	return errors.Join(c.housekeeping.validate(), c.origin.validate(), singleSignOnError)
+	return errors.Join(c.housekeeping.validate(), c.origin.validate(), c.validateLeaderAddress(), singleSignOnError)
 }
 
 // newEmitter writes the wide events as JSON lines, or for a terminal in development (LOG-013).
@@ -772,14 +795,16 @@ func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 // stops once the API drained. The router serves, and readiness may pass, only once the start's
 // reconciliation completed (B66); the leader's lock is released last.
 func serve(ctx context.Context, front *front, values *configuration, apiListener, metricsListener net.Listener) error {
+	front.bound = apiListener.Addr() // before lead reads it
 	group, groupContext := errgroup.WithContext(ctx)
+	accepted := newAcceptedConnections(apiListener)
 	// The engine outlives SIGTERM: live subscribers keep getting the changes that requests commit
 	// during the readiness delay and the drain; it stops after the API drained (LAY-003).
 	engineContext, stopEngine := context.WithCancel(context.WithoutCancel(groupContext))
 	defer stopEngine()
 	group.Go(recovering(func() error {
 		defer stopEngine()
-		if err := listen(groupContext, front.api, apiListener); err != nil {
+		if err := listen(groupContext, front.api, accepted); err != nil {
 			return err
 		}
 		api := drainer{health: front, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
@@ -815,8 +840,15 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 			if err := front.publish(groupContext, application, values.bootstrapAdminKey); err != nil {
 				return err
 			}
+			// Only now, with the router there to answer, may the clients be sent here (B164).
+			if front.address != nil {
+				group.Go(recovering(func() error { return keepPublished(groupContext, application.leader, front.address) }))
+			}
 			return application.leader.WhileLeading(groupContext, application.worker.Run)
 		}))
+		// Only a paused leader with standbys dismisses its agents, and then lets go of every
+		// other connection too (B162).
+		application.agents.OnDismissal(accepted.take)
 		return application.leader.Run(groupContext, application.leadershipHooks())
 	}))
 	err := group.Wait()

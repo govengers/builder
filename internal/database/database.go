@@ -7,8 +7,10 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
+	"sync"
 
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
 	livewirepostgres "github.com/govengers/livewire/postgresadapter"
@@ -99,7 +101,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 // own lock would take a second session.
 func MigrateSession(ctx context.Context, database *sql.DB) error {
 	// a warned commit of a migration leaves a schema that a failover may lose (B81)
-	return confirmed(ctx, func(ctx context.Context) error { return migrate(ctx, database) })
+	return Confirmed(ctx, func(ctx context.Context) error { return migrate(ctx, database) })
 }
 
 func migrate(ctx context.Context, database *sql.DB, options ...goose.ProviderOption) error {
@@ -158,3 +160,45 @@ func execute(statements ...string) func(ctx context.Context, transaction *sql.Tx
 		return nil
 	}
 }
+
+// ErrSchemaNewer is a database a newer release migrated.
+var ErrSchemaNewer = errors.New("the database's schema is newer than this release's")
+
+// RefuseNewerSchema fails with ErrSchemaNewer when the database holds a migration this release
+// has not (B160). It reads only, and passes a database nobody migrated yet.
+func RefuseNewerSchema(ctx context.Context, connection *pgx.Conn) error {
+	var migrated bool
+	if err := connection.QueryRow(ctx, "SELECT to_regclass('goose_db_version') IS NOT NULL").Scan(&migrated); err != nil {
+		return fmt.Errorf("read the schema's version: %w", err)
+	}
+	if !migrated {
+		return nil
+	}
+	var version int64
+	if err := connection.QueryRow(ctx, "SELECT coalesce(max(version_id), 0) FROM goose_db_version WHERE is_applied").Scan(&version); err != nil {
+		return fmt.Errorf("read the schema's version: %w", err)
+	}
+	newest, err := NewestMigration()
+	if err != nil {
+		return err
+	}
+	if version > newest {
+		return fmt.Errorf("version %d, this release knows %d: %w", version, newest, ErrSchemaNewer)
+	}
+	return nil
+}
+
+// NewestMigration is the version of this release's last migration.
+var NewestMigration = sync.OnceValues(func() (int64, error) {
+	unused, err := sql.Open("pgx", "") // never connected: the provider only lists
+	if err != nil {
+		return 0, fmt.Errorf("list the migrations: %w", err)
+	}
+	defer func() { _ = unused.Close() }()
+	provider, err := newProvider(unused)
+	if err != nil {
+		return 0, err
+	}
+	sources := provider.ListSources()
+	return sources[len(sources)-1].Version, nil
+})

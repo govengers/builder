@@ -67,10 +67,15 @@ type Assignment struct {
 }
 
 type Leadership struct {
-	Singleton      bool
-	InstallationID uuid.UUID
-	Epoch          int64
-	AcquiredAt     time.Time
+	Singleton            bool
+	InstallationID       uuid.UUID
+	Epoch                int64
+	AcquiredAt           time.Time
+	Process              *string
+	ConfirmedAt          *time.Time
+	ForcedAt             *time.Time
+	ForcedBy             *string
+	PromisedGraceSeconds int64
 }
 
 type Project struct {
@@ -407,6 +412,17 @@ type RunUnitLog struct {
 	Length    int64
 	BuildDone bool
 	Settled   bool
+}
+
+type ServerProcess struct {
+	Process       string
+	Node          string
+	Address       string
+	Release       string
+	SchemaVersion int64
+	State         string
+	Healthy       bool
+	SeenAt        time.Time
 }
 
 type TestFact struct {

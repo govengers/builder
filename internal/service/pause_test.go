@@ -1129,3 +1129,22 @@ func TestAnAgentThatLeftDuringAPauseIsMarkedDisconnectedAtTheResume(t *testing.T
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM livewire_audit WHERE mutation = 'disconnectAgent' AND parameters->>'agent' = $1", keyID.String()).Scan(&audited))
 	require.Equal(t, 1, audited, "with its audit row")
 }
+
+// The dispatcher confirms the leadership after it read the record and before it dispatches: a
+// confirmation that fails fails the resume, and the next one tries again (B162).
+func TestAResumeDispatchesOnlyAfterItsConfirmation(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: postgres.Database(t), Events: &testapplication.Events{},
+		Wait: func(context.Context, int) error { return nil },
+		Execution: testapplication.ExecutionOptions{Confirm: func(context.Context) error {
+			if calls.Add(1) == 1 {
+				return errors.New("no second instance")
+			}
+			return nil
+		}},
+	})
+	require.NoError(t, application.Leader.Available())
+	require.Equal(t, int32(2), calls.Load(), "the first establishment failed with it")
+}

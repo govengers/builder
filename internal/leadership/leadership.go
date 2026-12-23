@@ -99,17 +99,26 @@ type Hooks struct {
 // drawn at random when empty. Wait waits before the attempt-th attempt to resume; nil waits an
 // exponential backoff with jitter, from one second up to 15 s.
 type Options struct {
+	// Standbys lets several servers share the database (B160): a standby waits, the leader
+	// confirms its leadership, a standby ends one that stands still, and every session must commit
+	// to a second instance (synchronous_commit on or remote_apply). Release names this server's
+	// build in its row; Timing bounds it all, nil for the defaults.
+	Standbys bool
+	Release  string
+	// Address is host:port where the other servers reach this one, "" when it is not known.
+	Address string
+	// MayLead, if set, is asked before a server queues for the lock, while it waits and once more
+	// with the lock in hand: while it answers false, the server leads nothing and ends nobody.
+	MayLead      func() bool
+	Timing       *Timing
 	DatabaseURL  string
 	Installation uuid.UUID
 	Process      string
-	// Standbys says other servers wait to take over: every session must then commit to a second
-	// instance (synchronous_commit on or remote_apply).
-	Standbys   bool
-	Migrate    func(ctx context.Context, database *sql.DB) error
-	Repository *repository.LeadershipRepository
-	Emitter    wideevent.Emitter
-	Metrics    *Metrics
-	Wait       func(ctx context.Context, attempt int) error
+	Migrate      func(ctx context.Context, database *sql.DB) error
+	Repository   *repository.LeadershipRepository
+	Emitter      wideevent.Emitter
+	Metrics      *Metrics
+	Wait         func(ctx context.Context, attempt int) error
 }
 
 // Leader is a server's side of the leadership of its installation: Acquire takes it, Run
@@ -119,6 +128,7 @@ type Leader struct {
 	options       Options
 	name          string // the application_name of every session of this process
 	prefix        string // the application_name prefix of every session of the installation
+	lockName      string // the application_name of the lock session
 	configuration *pgx.ConnConfig
 	metrics       *Metrics
 
@@ -139,6 +149,19 @@ type Leader struct {
 	lost       chan string                     // the cause of a loss the next watch takes; one at a time
 	sessions   map[*pgx.Conn]uint64
 	fences     map[*fence]struct{}
+
+	timing   Timing
+	reporter *reporter      // the report session of the confirmations and looks, with standbys
+	reports  *reporter      // the report session of the process's own row
+	deposed  atomic.Bool    // a confirmation found another leader
+	slowed   atomic.Int64   // when the last report was slow or failed, in Unix nanoseconds
+	reported atomic.Int64   // when the last fast report was committed
+	stopped  chan struct{}  // closed by Close: ends the reports
+	ongoing  sync.WaitGroup // the reports
+	// committed is when the last report was committed, in Unix nanoseconds; outdated that the schema
+	// was last seen newer than this release's.
+	committed atomic.Int64
+	outdated  atomic.Bool
 }
 
 // New checks the options and draws the process id; it connects nothing.
@@ -156,26 +179,55 @@ func New(options *Options) (*Leader, error) {
 	if decoded, err := hex.DecodeString(resolved.Process); err != nil || len(decoded) != 8 {
 		return nil, errors.New("leadership: Process must be 16 hex digits")
 	}
+	timing := defaultTiming
+	if resolved.Timing != nil {
+		timing = *resolved.Timing
+	}
 	if resolved.Wait == nil {
-		resolved.Wait = backoff
+		ceiling := resumeCap
+		if resolved.Standbys {
+			ceiling = timing.Retry
+		}
+		resolved.Wait = backoffTo(ceiling)
 	}
 	prefix := SessionPrefix(resolved.Installation)
 	name := prefix + resolved.Process
-	configuration, err := lockConfiguration(resolved.DatabaseURL, name)
+	// The roles end the names only with standbys (B165): a lock session without one is never
+	// ended by a standby's forced takeover.
+	lockName := name
+	if resolved.Standbys {
+		lockName += lockRole
+	}
+	configuration, err := lockConfiguration(resolved.DatabaseURL, lockName)
 	if err != nil {
 		return nil, fmt.Errorf("leadership: %w", err)
 	}
-	return &Leader{
+	leader := &Leader{
+		timing: timing, stopped: make(chan struct{}), lockName: lockName,
 		options: resolved, name: name, prefix: prefix, configuration: configuration, metrics: resolved.Metrics,
 		state: StateStandby, changed: make(chan struct{}), lost: make(chan string, 1),
 		sessions: map[*pgx.Conn]uint64{}, fences: map[*fence]struct{}{},
-	}, nil
+	}
+	if resolved.Standbys {
+		dialBound(configuration, timing.Dial)
+		leader.reporter, err = newReporter(resolved.DatabaseURL, name+reportRole, timing.Dial, leader.admitReports)
+		if err == nil {
+			leader.reports, err = newReporter(resolved.DatabaseURL, name+reportRole, timing.Dial, leader.admitReports)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("leadership: %w", err)
+		}
+	}
+	return leader, nil
 }
 
 // SessionPrefix is the application_name prefix of every session of an installation.
 func SessionPrefix(installation uuid.UUID) string {
 	return sessionPrefix + hex.EncodeToString(installation[:]) + ":"
 }
+
+// Process is this server process's id, 16 hex digits.
+func (l *Leader) Process() string { return l.options.Process }
 
 // ApplicationName is the application_name of this process's sessions.
 func (l *Leader) ApplicationName() string { return l.name }
@@ -192,31 +244,42 @@ func (l *Leader) Epoch() int64 {
 // ends; refuses a database of another installation before it changes anything; migrates on the
 // lock session; writes the row if there is none and raises the epoch; drains every other session
 // of the installation; watches the lock session from then on; and only then admits the pool's
-// sessions. The server leads once Run established it.
-func (l *Leader) Acquire(ctx context.Context) error {
+// sessions. The server leads once Run established it. A start that fails reports itself no more.
+func (l *Leader) Acquire(ctx context.Context) (failed error) {
+	defer func() {
+		if failed != nil {
+			l.endReports()
+		}
+	}()
 	we := wideevent.Begin(l.options.Emitter, "leadership.acquire")
 	defer we.Emit()
 	we.String("leadership.session", l.name)
 	ctx = wideevent.NewContext(ctx, we)
-	session, err := l.lock(ctx)
+	var session *lockSession
+	var err error
+	if l.options.Standbys {
+		l.report()
+		session, err = l.waitForLock(ctx, 0)
+	} else {
+		session, err = l.lock(ctx)
+	}
 	if err != nil {
 		we.Failure(err)
 		return err
 	}
-	epoch, err := l.claim(ctx, session)
-	if err == nil {
-		err = l.drain(ctx, session)
-	}
+	held, stopConfirming, err := l.claim(ctx, session)
+	defer stopConfirming() // the ownership confirms from here on
 	if err != nil {
 		we.Failure(err)
 		return errors.Join(err, session.close())
 	}
-	l.mutex.Lock()
-	l.epoch = epoch
-	l.mutex.Unlock()
-	l.metrics.epoch.Set(float64(epoch))
-	l.own(session)
-	we.Int64("leadership.epoch", epoch).Success()
+	l.own(held)
+	if l.deposed.Load() {
+		l.disown()
+		we.Failure(ErrDeposed)
+		return ErrDeposed
+	}
+	we.Int64("leadership.epoch", l.Epoch()).Success()
 	return nil
 }
 
@@ -247,7 +310,7 @@ func (l *Leader) lock(ctx context.Context) (*lockSession, error) {
 		if err != nil {
 			return err
 		}
-		if err := l.admits(settings); err != nil {
+		if err := l.admitsOwn(settings, l.lockName); err != nil {
 			return err
 		}
 		if err := l.options.Repository.Lock(ctx, connection, LockKey); err != nil {
@@ -278,15 +341,49 @@ func foreign(owner uuid.UUID) error {
 	return fmt.Errorf("the database belongs to installation %s: %w", owner, ErrForeignInstallation)
 }
 
-// claim migrates on the lock session, then writes the row and raises the epoch.
-func (l *Leader) claim(ctx context.Context, session *lockSession) (int64, error) {
-	if err := l.options.Migrate(ctx, session.database); err != nil {
-		return 0, err
+// claim raises the epoch on the lock session, ends the sessions of former leaders and migrates.
+// With standbys that is the order, so the row names the lock's holder while it migrates, no former
+// session writes during the migration, and the leadership is confirmed from the raise on, so that
+// no standby ends a long migration. Without them, and for a database from before the row could name
+// a holder, the migration comes first. The caller stops the confirmation.
+func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained, stop func(), err error) {
+	stop = func() {}
+	raiseFirst := false
+	if l.options.Standbys {
+		err = session.run(ctx, func(connection *pgx.Conn) (err error) {
+			raiseFirst, err = l.options.Repository.Named(ctx, connection)
+			return err
+		})
 	}
+	if err == nil && !raiseFirst {
+		err = l.options.Migrate(ctx, session.database)
+	}
+	if err != nil {
+		return drained{}, stop, err
+	}
+	epoch, err := l.raise(ctx, session)
+	if err != nil {
+		return drained{}, stop, err
+	}
+	l.mutex.Lock()
+	l.epoch = epoch
+	l.mutex.Unlock()
+	l.metrics.epoch.Set(float64(epoch))
+	if l.options.Standbys {
+		stop = l.confirmUntil(epoch)
+	}
+	held, err = l.drain(ctx, session)
+	if err == nil && raiseFirst {
+		err = l.options.Migrate(ctx, session.database)
+	}
+	return held, stop, err
+}
+
+func (l *Leader) raise(ctx context.Context, session *lockSession) (int64, error) {
 	var epoch int64
 	err := session.run(ctx, func(connection *pgx.Conn) error {
 		var err error
-		epoch, err = l.options.Repository.Raise(ctx, connection, l.options.Installation)
+		epoch, err = l.options.Repository.Raise(ctx, connection, l.options.Installation, l.options.Process)
 		if errors.Is(err, repository.ErrForeignLeadership) {
 			// a row written between the check and the migration: read whose it is
 			owner, _, ownerError := l.options.Repository.Owner(ctx, connection)
@@ -297,14 +394,18 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (int64, error)
 	return epoch, err
 }
 
+// drained is a lock session whose drain ended. Only on one are the pool's sessions admitted (own),
+// so nothing of the record is read before every former session ended.
+type drained struct{ session *lockSession }
+
 // drain ends every session of the installation but the lock session and checks once that none
 // remains (B81). It runs before the pool exists, or while the pool admits no session (a resume),
 // so the sessions it ends are a former process's and this process's pre-pause ones: a statement
 // in flight on one of them has committed or never will once it returns.
-func (l *Leader) drain(ctx context.Context, session *lockSession) error {
+func (l *Leader) drain(ctx context.Context, session *lockSession) (drained, error) {
 	we := wideevent.FromContext(ctx)
-	return session.run(ctx, func(connection *pgx.Conn) error {
-		found, err := l.options.Repository.Drain(ctx, connection, l.prefix, terminateTimeout)
+	err := session.run(ctx, func(connection *pgx.Conn) error {
+		found, err := l.options.Repository.Drain(ctx, connection, l.prefix, len(l.name)+len(lockRole), terminateTimeout)
 		l.metrics.drained.Add(float64(found.Ended))
 		we.Int("leadership.drain_ended", found.Ended).Int("leadership.drain_unended", found.Unended).Int("leadership.drain_left", int(found.Survived))
 		if err != nil {
@@ -318,6 +419,10 @@ func (l *Leader) drain(ctx context.Context, session *lockSession) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return drained{}, err
+	}
+	return drained{session: session}, nil
 }
 
 // ownership is the lock session while the process holds the lock, with the watch that reports
@@ -327,13 +432,17 @@ type ownership struct {
 	stop    context.CancelFunc
 	done    chan struct{}
 	broken  bool // the session ended under the watch; read once done is closed
+	// confirmed is closed once the leadership was confirmed; nil without standbys.
+	confirmed  chan struct{}
+	confirming sync.WaitGroup
 }
 
 // own watches the drained lock session (an event, never a poll: it waits for a notification and
 // ends with the session) and admits the pool's sessions on a new generation. From here to the
 // release the loss of the session withdraws the admission at once, wherever the server stands:
 // establishing, leading or shutting down.
-func (l *Leader) own(session *lockSession) {
+func (l *Leader) own(ready drained) {
+	session := ready.session
 	watching, stop := context.WithCancel(context.Background())
 	held := &ownership{session: session, stop: stop, done: make(chan struct{})}
 	l.mutex.Lock()
@@ -342,6 +451,11 @@ func (l *Leader) own(session *lockSession) {
 	l.admitted = true
 	l.live.Store(l.generation)
 	l.mutex.Unlock()
+	if l.options.Standbys {
+		held.confirmed = make(chan struct{})
+		epoch := l.Epoch()
+		held.confirming.Go(func() { l.confirm(watching, epoch, held.confirmed) })
+	}
 	go func() {
 		defer close(held.done)
 		err := recovering(func() error { return session.wait(watching) })
@@ -364,6 +478,7 @@ func (l *Leader) unwatch() *lockSession {
 	}
 	held.stop()
 	<-held.done
+	held.confirming.Wait()
 	if held.broken {
 		_ = held.session.close() // lost already; the database ended it
 		return nil
@@ -392,9 +507,11 @@ const (
 	causeStatement   = "statement"
 	causeUnsettled   = "unsettled"
 	causeEstablish   = "establish"
+	causeUnconfirmed = "unconfirmed"
+	causeReplaced    = "replaced"
 )
 
-var causes = []string{causeLockSession, causeStatement, causeUnsettled, causeEstablish}
+var causes = []string{causeLockSession, causeStatement, causeUnsettled, causeEstablish, causeUnconfirmed, causeReplaced}
 
 // lose withdraws the admission at once, ending every fenced context, and tells Run, once per
 // generation: a loss of a session or a statement of an older generation changed nothing new.
@@ -481,8 +598,8 @@ func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error 
 	defer release()
 	bounded, cancel := context.WithTimeout(fenced, resumeAttemptTimeout)
 	defer cancel()
-	var err error
-	if hooks.Establish != nil {
+	err := l.awaitConfirmation(bounded)
+	if err == nil && hooks.Establish != nil {
 		err = hooks.Establish(bounded)
 	}
 	if err == nil {
@@ -558,6 +675,45 @@ func (l *Leader) resumeWithBackoff(ctx context.Context, hooks Hooks) error {
 	}
 }
 
+// takeKept takes the lock session the pause kept, nil for none.
+func (l *Leader) takeKept() *lockSession {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	kept := l.kept
+	l.kept = nil
+	return kept
+}
+
+// lockAgain answers the lock session a resume goes on with: the kept one, else a fresh one that
+// takes the lock. With standbys the lock may be a successor's: it is waited for as every candidate
+// does, for as long as it takes, unless another one raised the epoch; a kept one is given up when
+// this server may not lead any more. An error leaves no session open.
+func (l *Leader) lockAgain(ctx context.Context, kept *lockSession) (*lockSession, error) {
+	wideevent.FromContext(ctx).Bool("leadership.lock_kept", kept != nil)
+	if l.deposed.Load() {
+		err := fmt.Errorf("a confirmation found another leader: %w", ErrDeposed)
+		if kept != nil {
+			err = errors.Join(err, kept.close())
+		}
+		return nil, err
+	}
+	if kept == nil && l.options.Standbys {
+		return l.waitForLock(ctx, l.Epoch())
+	}
+	bounded, cancel := context.WithTimeout(ctx, resumeAttemptTimeout)
+	defer cancel()
+	if kept == nil {
+		return l.lock(bounded)
+	}
+	l.noteAcquired() // a kept lock too: a resume counts as an acquisition (B85)
+	if l.options.Standbys {
+		if err := l.eligible(bounded); err != nil {
+			return nil, errors.Join(err, kept.close())
+		}
+	}
+	return kept, nil
+}
+
 // resume is one attempt to hold the lock again after a pause (a unit of work with its own wide
 // event): the lock session the pause kept, else a fresh one that takes the lock; the epoch checked,
 // the drain, the watch and the admission. A kept session that fails the attempt is closed, so the
@@ -566,27 +722,20 @@ func (l *Leader) resume(ctx context.Context, attempt int) error {
 	we := wideevent.Begin(l.options.Emitter, "leadership.resume")
 	defer we.Emit()
 	we.Int("leadership.attempt", attempt).Int64("leadership.epoch", l.Epoch())
-	attemptContext, cancel := context.WithTimeout(wideevent.NewContext(ctx, we), resumeAttemptTimeout)
+	ctx = wideevent.NewContext(ctx, we)
+	session, err := l.lockAgain(ctx, l.takeKept())
+	// waiting for the lock takes as long as it takes: what follows it has a bound
+	attemptContext, cancel := context.WithTimeout(ctx, resumeAttemptTimeout)
 	defer cancel()
-	l.mutex.Lock()
-	session := l.kept
-	l.kept = nil
-	l.mutex.Unlock()
-	we.Bool("leadership.lock_kept", session != nil)
-	var err error
-	if session == nil {
-		session, err = l.lock(attemptContext)
-	} else {
-		l.noteAcquired() // a kept lock too: a resume counts as an acquisition (B85)
-	}
+	var held drained
 	if err == nil {
 		err = l.checkEpoch(attemptContext, session)
 		if err == nil {
-			err = l.drain(attemptContext, session)
+			held, err = l.drain(attemptContext, session)
 		}
-		if err != nil {
-			err = errors.Join(err, session.close())
-		}
+	}
+	if err != nil && session != nil {
+		err = errors.Join(err, session.close())
 	}
 	switch {
 	case errors.Is(err, ErrDeposed), errors.Is(err, ErrForeignInstallation):
@@ -596,26 +745,29 @@ func (l *Leader) resume(ctx context.Context, attempt int) error {
 		we.Err("leadership.error", err).Bool("degraded", true).Success() // still paused; the next attempt follows
 		return err
 	}
-	l.own(session)
+	l.own(held)
 	we.Success()
 	return nil
 }
 
 // checkEpoch goes on only if the row still holds this process's epoch (B81).
 func (l *Leader) checkEpoch(ctx context.Context, session *lockSession) error {
-	return session.run(ctx, func(connection *pgx.Conn) error {
-		owner, epoch, err := l.options.Repository.Owner(ctx, connection)
-		if err != nil {
-			return err
-		}
-		if owner != l.options.Installation {
-			return foreign(owner)
-		}
-		if mine := l.Epoch(); epoch != mine {
-			return fmt.Errorf("the epoch is %d, this server acquired %d: %w", epoch, mine, ErrDeposed)
-		}
-		return nil
-	})
+	return session.run(ctx, func(connection *pgx.Conn) error { return l.ownEpoch(ctx, connection) })
+}
+
+// ownEpoch is checkEpoch on any connection.
+func (l *Leader) ownEpoch(ctx context.Context, connection *pgx.Conn) error {
+	owner, epoch, err := l.options.Repository.Owner(ctx, connection)
+	if err != nil {
+		return err
+	}
+	if owner != l.options.Installation {
+		return foreign(owner)
+	}
+	if mine := l.Epoch(); epoch != mine {
+		return fmt.Errorf("the epoch is %d, this server acquired %d: %w", epoch, mine, ErrDeposed)
+	}
+	return nil
 }
 
 // Close releases the leadership once the server stopped: it withdraws the admission and closes
@@ -629,6 +781,7 @@ func (l *Leader) Close() {
 	l.becomeLocked(StateStandby)
 	l.mutex.Unlock()
 	l.disown()
+	l.endReports()
 }
 
 // becomeLocked changes the state and wakes whoever awaits a change; the caller holds the mutex.
@@ -642,10 +795,17 @@ func (l *Leader) becomeLocked(state State) {
 	l.changed = make(chan struct{})
 }
 
-// backoff waits before the attempt-th attempt to resume: exponential with jitter, capped.
-func backoff(ctx context.Context, attempt int) error {
-	delay := min(resumeFirst<<min(attempt-1, 8), resumeCap)
-	delay += mathrand.N(delay/5 + 1) //nolint:gosec // G404: jitter needs no cryptographic randomness
+// backoffTo waits before the attempt-th attempt to resume: exponential with jitter, capped at
+// ceiling.
+func backoffTo(ceiling time.Duration) func(ctx context.Context, attempt int) error {
+	return func(ctx context.Context, attempt int) error {
+		delay := min(resumeFirst<<min(attempt-1, 8), ceiling)
+		delay += mathrand.N(delay/5 + 1) //nolint:gosec // G404: jitter needs no cryptographic randomness
+		return sleep(ctx, delay)
+	}
+}
+
+func sleep(ctx context.Context, delay time.Duration) error {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {

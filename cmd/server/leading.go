@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/govengers/livewire"
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
@@ -19,6 +22,7 @@ import (
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/datadir"
+	"github.com/govengers/builder/internal/leaderaddress"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
@@ -37,8 +41,13 @@ type front struct {
 	metricsRegistry *prometheus.Registry
 	handler         atomic.Pointer[http.Handler]
 	current         atomic.Pointer[application]
-	// warm says that a server that waits has done all it can before it may lead (B164).
-	warm atomic.Bool
+	// couldLead answers what keeps a server that waits from taking over (B164), nil before it waits
+	// for the database's lock and without STANDBYS.
+	couldLead atomic.Pointer[func() error]
+	// bound is the address the API's listener took, nil before it listens.
+	bound net.Addr
+	// address names the leader in the cluster's Service (B164), nil without LEADER_SERVICE.
+	address *leaderaddress.Address
 	// draining says that the server stops: it is no standby to count on (B164).
 	draining atomic.Bool
 
@@ -69,6 +78,11 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 		return nil, err
 	}
 	created := &front{emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics, absence: absence, release: (*datadir.Held).Unlock}
+	if values.leaderService != "" { // registered here, so a standby reports it too
+		if created.address, err = newLeaderAddress(values, emitter, metrics); err != nil {
+			return nil, err
+		}
+	}
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{
 		"leadership": created.check(func(running *application) health.Check { return running.leader.Ready }),
 		"database":   created.check(func(running *application) health.Check { return running.ping }),
@@ -103,7 +117,7 @@ func (f *front) SetDraining() {
 func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if request.URL.Path == standbyRoute && (request.Method == http.MethodGet || request.Method == http.MethodHead) {
 		// the application is there from the first leadership on, through every pause
-		if !f.draining.Load() && (f.current.Load() != nil || f.warm.Load()) {
+		if !f.draining.Load() && (f.current.Load() != nil || f.warm()) {
 			f.health.LivenessHandler().ServeHTTP(writer, request)
 			return
 		}
@@ -112,6 +126,12 @@ func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	(*f.handler.Load()).ServeHTTP(writer, request)
+}
+
+// warm says whether this server, which waits, is one to count on: it could take over now.
+func (f *front) warm() bool {
+	couldLead := f.couldLead.Load()
+	return couldLead != nil && (*couldLead)() == nil
 }
 
 // check is a readiness check of the application, which fails while the server is a standby.
@@ -153,16 +173,23 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	front.mutex.Lock()
 	front.dataLock = dataLock
 	front.mutex.Unlock()
-	installation, err := installationOf(values.execution.dataDirectory, front.emitter)
+	installation, err := settledInstallation(ctx, values, front.emitter)
 	if err != nil {
-		return nil, err
+		return nil, stopped(ctx, err)
 	}
 	leader, err := leadership.New(&leadership.Options{
 		DatabaseURL: values.databaseURL, Installation: installation, Migrate: database.MigrateSession,
+		Standbys: values.standbys, Release: version, Address: peerAddress(values.podAddress, front.bound),
 		Repository: repository.NewLeadershipRepository(), Emitter: front.emitter, Metrics: front.leadership,
 	})
 	if err != nil {
 		return nil, err
+	}
+	// From here on the server only waits for the database's lock: among standbys it is one to count on
+	// while it could take that over (B164).
+	if values.standbys {
+		couldLead := leader.CouldLead
+		front.couldLead.Store(&couldLead)
 	}
 	if err := leader.Acquire(ctx); err != nil {
 		return nil, stopped(ctx, err)
@@ -296,12 +323,50 @@ func (a *application) ping(ctx context.Context) error {
 	return a.pool.Ping(ctx)
 }
 
+// settledInstallation is the id the server leads under. Without standbys the data directory's
+// file decides; with them every server has a directory of its own and the database's row decides
+// (B160): an empty directory takes its id, a directory of another installation refuses the start.
+func settledInstallation(ctx context.Context, values *configuration, emitter wideevent.Emitter) (uuid.UUID, error) {
+	directory := values.execution.dataDirectory
+	if !values.standbys {
+		return installationOf(directory, emitter)
+	}
+	held, err := datadir.Lookup(directory, installationFile)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	candidate := held
+	if candidate == uuid.Nil {
+		candidate = uuid.New()
+	}
+	installation, err := leadership.Installation(ctx, &leadership.SettleOptions{
+		DatabaseURL: values.databaseURL, Candidate: candidate, Migrate: database.MigrateSession,
+		Repository: repository.NewLeadershipRepository(),
+	})
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if held != uuid.Nil && held != installation {
+		return uuid.Nil, fmt.Errorf("the database belongs to installation %s, the data directory to %s: %w",
+			installation, held, leadership.ErrForeignInstallation)
+	}
+	return keepInstallation(directory, installation, emitter)
+}
+
 // leadershipHooks are what the server does with its leadership (leadership.Hooks).
 func (a *application) leadershipHooks() leadership.Hooks {
 	return leadership.Hooks{
-		Pause: a.pause, Establish: a.dispatcher.Resume, Led: a.agents.Leading,
+		Pause: a.pause, Establish: a.establish, Led: a.agents.Leading,
 		Withdrawn: a.agents.Paused, Restored: a.agents.Restored,
 	}
+}
+
+// establish runs each time the server takes or resumes its leadership, after the leadership was
+// confirmed and before anything is dispatched, appended to a log or answered to an agent.
+func (a *application) establish(ctx context.Context) error {
+	// S4: service.TakeOverLogs goes here, before the dispatcher unpauses. Nothing here may read a
+	// file a former leader wrote.
+	return a.dispatcher.Resume(ctx)
 }
 
 // pause is the application's side of a pause (B81): the pool's idle sessions go at once and the

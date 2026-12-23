@@ -21,6 +21,7 @@ import (
 	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
@@ -210,7 +211,12 @@ const installationFile = "installation-id"
 // data directory, published once (datadir.ID). An empty or broken id file is replaced with a new
 // id and a loud event. The caller holds the data directory's lock (lockDataDirectory).
 func installationOf(dataDirectory string, emitter wideevent.Emitter) (uuid.UUID, error) {
-	return datadir.ID(dataDirectory, installationFile, func(path string) {
+	return keepInstallation(dataDirectory, uuid.New(), emitter)
+}
+
+// keepInstallation answers the id the data directory holds, publishing id when it holds none.
+func keepInstallation(dataDirectory string, id uuid.UUID, emitter wideevent.Emitter) (uuid.UUID, error) {
+	return datadir.Keep(dataDirectory, installationFile, id, func(path string) {
 		we := wideevent.Begin(emitter, "startup.installation")
 		we.String("installation.file", path).Bool("degraded", true).Failure(errors.New("the installation id file holds no id; a new one replaces it"))
 		we.Emit()
@@ -322,7 +328,7 @@ func newDispatcher(options *applicationOptions, businessServices *services, with
 	return service.NewDispatcher(&service.DispatcherOptions{
 		UnitLogs:   unitLogs,
 		RunService: businessServices.runs, IntakeService: with.intake, ExecutionService: with.executions, AnswerService: with.answers,
-		Sandboxes: with.reached.serverSandboxes(), Logs: with.reached.logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter,
+		Sandboxes: with.reached.serverSandboxes(), Logs: with.reached.logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Confirm: options.Leader.Confirm, Emitter: options.Emitter,
 		Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace, Agents: onAgents,
 		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
@@ -343,7 +349,13 @@ func agentsOf(options *applicationOptions, businessServices *services, with *dis
 	if options.Execution.executionMode != executionAgent {
 		return nil, nil //nolint:nilnil // nil Agents: M1's executor
 	}
-	return service.NewAgentDispatch(agentDispatchOptions(options, businessServices, with))
+	promises, err := repository.NewGracePromises(options.Pool, options.Leader.Epoch)
+	if err != nil {
+		return nil, err
+	}
+	dispatch := agentDispatchOptions(options, businessServices, with)
+	dispatch.GracePromises = promises // with or without standbys: a promise outlives the setting
+	return service.NewAgentDispatch(dispatch)
 }
 
 // agentDispatchOptions are what the dispatch of the agents is wired to.

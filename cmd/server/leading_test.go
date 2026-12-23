@@ -125,12 +125,14 @@ func TestAServerIsStandbyReadyWhenItLeadsOrIsWarm(t *testing.T) {
 	}
 
 	require.Equal(t, http.StatusServiceUnavailable, status(standbyRoute), "a server that is not warm")
-	waiting.warm.Store(true)
+	couldLead := func() error { return nil }
+	waiting.couldLead.Store(&couldLead)
 	require.Equal(t, http.StatusOK, status(standbyRoute), "a warm standby")
 	require.Equal(t, http.StatusServiceUnavailable, status(health.ReadinessRoute))
 	require.Equal(t, http.StatusOK, status(health.LivenessRoute))
 
-	waiting.warm.Store(false)
+	couldLead = func() error { return errStandby }
+	require.Equal(t, http.StatusServiceUnavailable, status(standbyRoute), "a standby that could not take over")
 	waiting.current.Store(&application{})
 	require.Equal(t, http.StatusOK, status(standbyRoute), "a leader")
 

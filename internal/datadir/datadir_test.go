@@ -116,3 +116,20 @@ func TestASecondUnlockFails(t *testing.T) {
 	require.NoError(t, lock.Unlock())
 	require.Error(t, lock.Unlock(), "the file is closed: nothing to release")
 }
+
+// A read tells a missing id from a damaged one, which stays as it is for a person to restore.
+func TestLookupRefusesADamagedIDAndLeavesIt(t *testing.T) {
+	t.Parallel()
+	directory := t.TempDir()
+	id, err := datadir.Lookup(directory, "installation")
+	require.NoError(t, err)
+	require.Equal(t, uuid.Nil, id)
+
+	path := filepath.Join(directory, "installation")
+	require.NoError(t, os.WriteFile(path, []byte("damaged"), 0o600))
+	_, err = datadir.Lookup(directory, "installation")
+	require.ErrorContains(t, err, "installation holds no id")
+	content, err := os.ReadFile(path) //nolint:gosec // G304: the test's own directory
+	require.NoError(t, err)
+	require.Equal(t, "damaged", string(content))
+}

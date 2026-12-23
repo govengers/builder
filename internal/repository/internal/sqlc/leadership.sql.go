@@ -7,21 +7,138 @@ package sqlc
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 )
 
+const claimForcedTakeover = `-- name: ClaimForcedTakeover :execrows
+UPDATE leadership SET forced_at = clock_timestamp(), forced_by = $1::text
+WHERE singleton AND epoch = $2 AND confirmed_at IS NOT DISTINCT FROM $3::timestamptz
+    AND (forced_at IS NULL OR forced_at < clock_timestamp() - make_interval(secs => $4::float8)
+        OR (forced_at < clock_timestamp() - make_interval(secs => $5::float8) AND acquired_at < forced_at
+            AND (confirmed_at IS NULL OR confirmed_at < forced_at)))
+`
+
+type ClaimForcedTakeoverParams struct {
+	Process          string
+	Epoch            int64
+	ConfirmedAt      *time.Time
+	CooldownSeconds  float64
+	AbandonedSeconds float64
+}
+
+// One standby wins; at most once in the cooldown for the installation (B162), unless nobody raised
+// or confirmed since a claim 10 s old: its claimant died or stands still, and another finishes it.
+func (q *Queries) ClaimForcedTakeover(ctx context.Context, arg ClaimForcedTakeoverParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimForcedTakeover,
+		arg.Process,
+		arg.Epoch,
+		arg.ConfirmedAt,
+		arg.CooldownSeconds,
+		arg.AbandonedSeconds,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const confirmLeadership = `-- name: ConfirmLeadership :execrows
+UPDATE leadership SET confirmed_at = clock_timestamp()
+WHERE singleton AND epoch = $1 AND process = $2
+`
+
+type ConfirmLeadershipParams struct {
+	Epoch   int64
+	Process *string
+}
+
+// No row is a leader that another one replaced; PostgreSQL checks the condition again after a wait
+// for the raise's row lock.
+func (q *Queries) ConfirmLeadership(ctx context.Context, arg ConfirmLeadershipParams) (int64, error) {
+	result, err := q.db.Exec(ctx, confirmLeadership, arg.Epoch, arg.Process)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countInstallationSessions = `-- name: CountInstallationSessions :one
 SELECT count(*) FROM pg_catalog.pg_stat_activity
 WHERE application_name LIKE $1::text || '%' AND pid <> pg_backend_pid()
+    AND NOT (length(application_name) = $2::int AND right(application_name, 2) IN (':k', ':r'))
 `
 
-// The sessions of the installation besides the one that asks, after the drain.
-func (q *Queries) CountInstallationSessions(ctx context.Context, sessionPrefix string) (int64, error) {
-	row := q.db.QueryRow(ctx, countInstallationSessions, sessionPrefix)
+type CountInstallationSessionsParams struct {
+	SessionPrefix string
+	SparedLength  int32
+}
+
+// What the drain should have ended and is still there.
+func (q *Queries) CountInstallationSessions(ctx context.Context, arg CountInstallationSessionsParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countInstallationSessions, arg.SessionPrefix, arg.SparedLength)
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const deleteGoneServerProcesses = `-- name: DeleteGoneServerProcesses :exec
+DELETE FROM server_processes WHERE seen_at < clock_timestamp() - interval '1 day'
+`
+
+func (q *Queries) DeleteGoneServerProcesses(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, deleteGoneServerProcesses)
+	return err
+}
+
+const endLeaderSession = `-- name: EndLeaderSession :many
+SELECT pg_terminate_backend(l.pid, 5000) AS terminated
+FROM pg_catalog.pg_locks l, leadership s
+WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+    AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
+    AND l.classid = ($1::bigint >> 32)::oid AND l.objid = ($1::bigint & 4294967295)::oid
+    AND l.pid = $2::int AND s.epoch = $3 AND s.confirmed_at IS NOT DISTINCT FROM $4::timestamptz
+    AND (NOT $5::boolean OR s.forced_by = $6::text)
+LIMIT 1
+`
+
+type EndLeaderSessionParams struct {
+	LockKey     int64
+	Holder      int32
+	Epoch       int64
+	ConfirmedAt *time.Time
+	Claimed     bool
+	Process     string
+}
+
+// Ends the lock session that was observed, only while the row is as it was observed; claimed is
+// false for a holder that never raised the epoch, which is ended by its pid alone.
+func (q *Queries) EndLeaderSession(ctx context.Context, arg EndLeaderSessionParams) ([]bool, error) {
+	rows, err := q.db.Query(ctx, endLeaderSession,
+		arg.LockKey,
+		arg.Holder,
+		arg.Epoch,
+		arg.ConfirmedAt,
+		arg.Claimed,
+		arg.Process,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []bool{}
+	for rows.Next() {
+		var terminated bool
+		if err := rows.Scan(&terminated); err != nil {
+			return nil, err
+		}
+		items = append(items, terminated)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const getAdmission = `-- name: GetAdmission :one
@@ -68,16 +185,29 @@ func (q *Queries) GetLeadership(ctx context.Context) (GetLeadershipRow, error) {
 	return i, err
 }
 
+const getPromisedGrace = `-- name: GetPromisedGrace :one
+SELECT promised_grace_seconds FROM leadership WHERE singleton
+`
+
+func (q *Queries) GetPromisedGrace(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, getPromisedGrace)
+	var promised_grace_seconds int64
+	err := row.Scan(&promised_grace_seconds)
+	return promised_grace_seconds, err
+}
+
 const getSessionSettings = `-- name: GetSessionSettings :one
 SELECT current_setting('application_name')::text AS application_name,
     current_setting('client_min_messages')::text AS client_min_messages,
-    set_config('synchronous_commit', current_setting('synchronous_commit'), false)::text AS synchronous_commit
+    set_config('synchronous_commit', current_setting('synchronous_commit'), false)::text AS synchronous_commit,
+    current_setting('idle_in_transaction_session_timeout')::text AS idle_in_transaction
 `
 
 type GetSessionSettingsRow struct {
 	ApplicationName   string
 	ClientMinMessages string
 	SynchronousCommit string
+	IdleInTransaction string
 }
 
 // What is effective in the session, before the tables exist too; synchronous_commit stays, as in
@@ -85,7 +215,12 @@ type GetSessionSettingsRow struct {
 func (q *Queries) GetSessionSettings(ctx context.Context) (GetSessionSettingsRow, error) {
 	row := q.db.QueryRow(ctx, getSessionSettings)
 	var i GetSessionSettingsRow
-	err := row.Scan(&i.ApplicationName, &i.ClientMinMessages, &i.SynchronousCommit)
+	err := row.Scan(
+		&i.ApplicationName,
+		&i.ClientMinMessages,
+		&i.SynchronousCommit,
+		&i.IdleInTransaction,
+	)
 	return i, err
 }
 
@@ -101,6 +236,22 @@ func (q *Queries) InsertLeadership(ctx context.Context, installationID uuid.UUID
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const leadershipStandbyColumns = `-- name: LeadershipStandbyColumns :one
+SELECT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_attribute
+    WHERE attrelid = to_regclass('leadership') AND attname = 'confirmed_at' AND NOT attisdropped
+) AS present
+`
+
+// Whether the migration that names the leading process ran: a database from before it is migrated
+// before its epoch is raised.
+func (q *Queries) LeadershipStandbyColumns(ctx context.Context) (bool, error) {
+	row := q.db.QueryRow(ctx, leadershipStandbyColumns)
+	var present bool
+	err := row.Scan(&present)
+	return present, err
 }
 
 const leadershipTableExists = `-- name: LeadershipTableExists :one
@@ -127,29 +278,140 @@ func (q *Queries) LockLeadership(ctx context.Context, lockKey int64) error {
 	return err
 }
 
+const observeLeader = `-- name: ObserveLeader :one
+SELECT coalesce((
+    SELECT l.pid FROM pg_catalog.pg_locks l
+    WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+        AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
+        AND l.classid = ($1::bigint >> 32)::oid AND l.objid = ($1::bigint & 4294967295)::oid
+    LIMIT 1
+), 0)::int AS holder,
+    coalesce((
+        SELECT a.application_name FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+        WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+            AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
+            AND l.classid = ($1::bigint >> 32)::oid AND l.objid = ($1::bigint & 4294967295)::oid
+        LIMIT 1
+    ), '')::text AS holder_name,
+    epoch, process, confirmed_at
+FROM leadership WHERE singleton
+`
+
+type ObserveLeaderRow struct {
+	Holder      int32
+	HolderName  string
+	Epoch       int64
+	Process     *string
+	ConfirmedAt *time.Time
+}
+
+// What a standby looks at (B162): who holds the lock, and what the row says.
+func (q *Queries) ObserveLeader(ctx context.Context, lockKey int64) (ObserveLeaderRow, error) {
+	row := q.db.QueryRow(ctx, observeLeader, lockKey)
+	var i ObserveLeaderRow
+	err := row.Scan(
+		&i.Holder,
+		&i.HolderName,
+		&i.Epoch,
+		&i.Process,
+		&i.ConfirmedAt,
+	)
+	return i, err
+}
+
 const raiseLeadershipEpoch = `-- name: RaiseLeadershipEpoch :one
-UPDATE leadership SET epoch = epoch + 1, acquired_at = now()
-WHERE singleton AND installation_id = $1
+UPDATE leadership SET epoch = epoch + 1, acquired_at = clock_timestamp(), process = $1, confirmed_at = NULL
+WHERE singleton AND installation_id = $2
 RETURNING epoch
 `
 
-func (q *Queries) RaiseLeadershipEpoch(ctx context.Context, installationID uuid.UUID) (int64, error) {
-	row := q.db.QueryRow(ctx, raiseLeadershipEpoch, installationID)
+type RaiseLeadershipEpochParams struct {
+	Process        *string
+	InstallationID uuid.UUID
+}
+
+// acquired_at is the clock's time, not the statement's: the claim compares it (B162).
+func (q *Queries) RaiseLeadershipEpoch(ctx context.Context, arg RaiseLeadershipEpochParams) (int64, error) {
+	row := q.db.QueryRow(ctx, raiseLeadershipEpoch, arg.Process, arg.InstallationID)
 	var epoch int64
 	err := row.Scan(&epoch)
 	return epoch, err
+}
+
+const raisePromisedGrace = `-- name: RaisePromisedGrace :execrows
+UPDATE leadership SET promised_grace_seconds = greatest(promised_grace_seconds, $1::bigint)
+WHERE singleton AND epoch = $2
+`
+
+type RaisePromisedGraceParams struct {
+	Seconds int64
+	Epoch   int64
+}
+
+// No row is a leader another one replaced (B85).
+func (q *Queries) RaisePromisedGrace(ctx context.Context, arg RaisePromisedGraceParams) (int64, error) {
+	result, err := q.db.Exec(ctx, raisePromisedGrace, arg.Seconds, arg.Epoch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const reportServerProcess = `-- name: ReportServerProcess :exec
+INSERT INTO server_processes (process, address, release, schema_version, state, seen_at)
+VALUES ($1, $2, $3, $4, $5, clock_timestamp())
+ON CONFLICT (process) DO UPDATE SET address = EXCLUDED.address, release = EXCLUDED.release,
+    schema_version = EXCLUDED.schema_version, state = EXCLUDED.state, seen_at = EXCLUDED.seen_at
+`
+
+type ReportServerProcessParams struct {
+	Process       string
+	Address       string
+	Release       string
+	SchemaVersion int64
+	State         string
+}
+
+func (q *Queries) ReportServerProcess(ctx context.Context, arg ReportServerProcessParams) error {
+	_, err := q.db.Exec(ctx, reportServerProcess,
+		arg.Process,
+		arg.Address,
+		arg.Release,
+		arg.SchemaVersion,
+		arg.State,
+	)
+	return err
+}
+
+const setPromisedGrace = `-- name: SetPromisedGrace :execrows
+UPDATE leadership SET promised_grace_seconds = $1::bigint WHERE singleton AND epoch = $2
+`
+
+type SetPromisedGraceParams struct {
+	Seconds int64
+	Epoch   int64
+}
+
+func (q *Queries) SetPromisedGrace(ctx context.Context, arg SetPromisedGraceParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setPromisedGrace, arg.Seconds, arg.Epoch)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const terminateInstallationSessions = `-- name: TerminateInstallationSessions :many
 SELECT pid, pg_terminate_backend(pid, $1::bigint) AS terminated
 FROM pg_catalog.pg_stat_activity
 WHERE application_name LIKE $2::text || '%' AND pid <> pg_backend_pid()
+    AND NOT (length(application_name) = $3::int AND right(application_name, 2) IN (':k', ':r'))
 LIMIT 10000
 `
 
 type TerminateInstallationSessionsParams struct {
 	TimeoutMilliseconds int64
 	SessionPrefix       string
+	SparedLength        int32
 }
 
 type TerminateInstallationSessionsRow struct {
@@ -157,11 +419,11 @@ type TerminateInstallationSessionsRow struct {
 	Terminated bool
 }
 
-// The drain (B81): ends every session of the installation but the one that runs it, the leader's
-// lock session, each call waiting up to the timeout for the backend's end; terminated is false for
-// a backend that did not end in time or had ended already.
+// The drain (B81, B165): ends every session of the installation but the one that runs it and those
+// named exactly as a lock or a report session, each call waiting up to the timeout for the
+// backend's end; terminated is false for a backend that did not end in time or had ended already.
 func (q *Queries) TerminateInstallationSessions(ctx context.Context, arg TerminateInstallationSessionsParams) ([]TerminateInstallationSessionsRow, error) {
-	rows, err := q.db.Query(ctx, terminateInstallationSessions, arg.TimeoutMilliseconds, arg.SessionPrefix)
+	rows, err := q.db.Query(ctx, terminateInstallationSessions, arg.TimeoutMilliseconds, arg.SessionPrefix, arg.SparedLength)
 	if err != nil {
 		return nil, err
 	}
