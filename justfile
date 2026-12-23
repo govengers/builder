@@ -144,6 +144,24 @@ test-budget report:
 # Every unit test, uncached and shuffled: the nightly run and before a release (TST-014, TST-005)
 test-all: (test "-count=1" "-shuffle=on")
 
+# The parts of the project's own `check` recipe (hack/recipes.json, design B135), each a run of its own. Together
+# with test-typescript they are what check-sandbox runs, `test` divided between the first two; vulncheck is a recipe of
+# its own, and the coverage threshold stays with `test`, which sees the whole suite. test/recipes holds the division.
+# internal/service, the longest package, divided among the part's shards by test name
+part-service:
+    mkdir -p sandbox
+    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/service.json --raw-command -- hack/shard-tests.sh ./internal/service -json -race
+    "{{just_executable()}}" test-budget sandbox/service.json
+
+# Every other package's unit tests
+part-unit:
+    mkdir -p sandbox
+    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/unit.json -- -race $(go list ./... | grep -v -x "$(go list ./internal/service)")
+    "{{just_executable()}}" test-budget sandbox/unit.json
+
+# The end-to-end suite, then lint and the short checks
+part-rest: test-e2e lint generate-check db-check script-test
+
 # The database away for 60 s of wall time under a running run (build tag outage, design B81, plan W8b): a minute
 # long, so not in `test`; run it before a change of internal/leadership or the pause is merged
 test-outage *flags:
@@ -388,11 +406,13 @@ ui-e2e-all *flags:
 # generate-check, db-check, openapi-check and script-test in one job, CI's recipe job (ci.yml `recipes`)
 ci-checks: generate-check db-check openapi-check script-test
 
-# The decisions of the CI scripts that need no network: hack/fetch-postgres.sh's Retry-After, try budget, modes
+# The decisions of the CI scripts that need no network: hack/fetch-postgres.sh's Retry-After, try budget, modes,
+# and hack/shard-tests.sh
 script-test:
     hack/fetch-postgres_test.sh
     hack/postgrestest_test.sh
     hack/browser-select_test.sh
+    hack/shard-tests_test.sh
 
 # Everything CI runs on a change, in one go
 check: lint generate-check db-check openapi-check script-test test test-e2e test-typescript ui-e2e vulncheck
