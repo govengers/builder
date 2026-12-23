@@ -366,23 +366,8 @@ func (r *RunRepository) InsertFollowers(ctx context.Context, parent uuid.UUID, f
 		if err != nil || state != string(model.RunStateRunning) {
 			return cmp.Or(err, errNoChange)
 		}
-		parts, err := splitParts(ctx, queries, parent)
-		if err != nil {
-			return err
-		}
-		for _, follower := range followers {
-			if len(follower.Runs) == 0 || slices.ContainsFunc(parts, func(part model.Run) bool { return part.Part == follower.Runs[0].Part }) {
-				continue
-			}
-			if err := queueFollower(ctx, queries, parent, parts, follower); err != nil {
-				return err
-			}
-			inserted = append(inserted, follower.Runs...)
-		}
-		if len(inserted) == 0 {
-			return errNoChange
-		}
-		return nil
+		inserted, err = queueFollowers(ctx, queries, parent, followers)
+		return err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("queue the followers of run %s: %w", parent, mapError(err))
@@ -390,20 +375,49 @@ func (r *RunRepository) InsertFollowers(ctx context.Context, parent uuid.UUID, f
 	return inserted, nil
 }
 
-// queueFollower inserts the runs of one follower with the files of the parts it needs.
-func queueFollower(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID, parts []model.Run, follower model.Insertion) error {
-	names := make([]string, 0, len(follower.Needs))
-	for _, needed := range follower.Needs {
-		names = append(names, needed.Part)
+// queueFollowers inserts the runs of the followers that have none, each follower with the files of
+// the parts it needs, and answers them; errNoChange when every one has its runs. What all of them
+// need is read once: the split run's lock is held.
+func queueFollowers(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID, followers []model.Insertion) ([]model.Run, error) {
+	parts, err := splitParts(ctx, queries, parent)
+	if err != nil {
+		return nil, err
 	}
+	followers = slices.DeleteFunc(slices.Clone(followers), func(follower model.Insertion) bool {
+		return len(follower.Runs) == 0 || slices.ContainsFunc(parts, func(part model.Run) bool { return part.Part == follower.Runs[0].Part })
+	})
+	if len(followers) == 0 {
+		return nil, errNoChange
+	}
+	var names []string
+	for _, follower := range followers {
+		for _, needed := range follower.Needs {
+			names = append(names, needed.Part)
+		}
+	}
+	slices.Sort(names)
+	names = slices.Compact(names)
 	files, err := partBlobs(ctx, queries, parent, names)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	recorded, err := recordedFiles(ctx, queries, parts, names)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	var inserted []model.Run
+	for _, follower := range followers {
+		if err := queueFollower(ctx, queries, follower, recorded, files); err != nil {
+			return nil, err
+		}
+		inserted = append(inserted, follower.Runs...)
+	}
+	return inserted, nil
+}
+
+// queueFollower inserts the runs of one follower with the files of the parts it needs: recorded and
+// files are those of the parts any follower needs.
+func queueFollower(ctx context.Context, queries *sqlc.Queries, follower model.Insertion, recorded []model.Run, files map[uuid.UUID][]model.RunBlob) error {
 	inputs, held, err := model.FollowerInputs(follower.Runs[0].Part, follower.Needs, recorded, files)
 	if err != nil {
 		return err

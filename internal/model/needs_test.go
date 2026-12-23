@@ -463,6 +463,30 @@ func TestASplitRunWithAShardTwiceIsNotGreen(t *testing.T) {
 	}
 }
 
+// Followers kept by more parts than the summary holds are counted, never the closing part's reason
+// lost (B140, B168).
+func TestAFullSummaryCountsWhatKeptFollowersAndStillSaysClosing(t *testing.T) {
+	t.Parallel()
+	var declared []model.Part
+	for _, letter := range []string{"a", "b", "c", "d"} {
+		build := part(strings.Repeat(letter, 63), 1)
+		build.Outputs = []string{"out"}
+		service := part(strings.Repeat(letter, 62)+"z", 1)
+		service.Needs = []string{build.Name}
+		declared = append(declared, build, service)
+	}
+	split := model.Run{ID: uuid.Must(uuid.NewV7()), Recipe: splitRecipe(append(declared, closing())...)}
+	runs := inserted(split.PartRuns("c0"))
+	for index := range runs {
+		runs[index] = ended(runs[index], model.VerdictRed)
+	}
+
+	summary := model.MergeParts(split, len(runs), runs).Summary
+
+	require.LessOrEqual(t, len(summary), 500)
+	require.Contains(t, summary, "; and 2 more; closing not run: "+strings.Repeat("a", 63)+" is red; ")
+}
+
 // Red parts that fill the summary leave room for the errored part that kept a follower.
 func TestALongRedSummaryStillNamesWhatKeptAFollower(t *testing.T) {
 	t.Parallel()

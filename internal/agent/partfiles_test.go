@@ -235,6 +235,43 @@ func TestAPanicInAFetchEndsTheAssignmentOnly(t *testing.T) {
 	require.NotNil(t, refused)
 	require.Equal(t, "the input build/test could not be fetched", refused.Summary)
 }
+
+// The store holds a program only until it is placed: one the store has no room for is gone from it
+// while its assignment still has it (B143, B168). Where the store's filesystem does not link, the
+// assignment has a copy that runs.
+func TestAProgramStaysWithItsAssignmentNotWithTheStore(t *testing.T) {
+	t.Parallel()
+	program := "a test binary"
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(program)))
+	for name, linked := range map[string]bool{"linked": true, "copied": false} {
+		files := &fakeFiles{held: map[string]string{hash: program}}
+		stored := filepath.Join(t.TempDir(), "binaries")
+		store, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: stored, Files: files, MaximumBytes: 1})
+		require.NoError(t, err)
+		require.NoError(t, store.Load())
+		executions := executionsWithStore(t, files, store)
+		if !linked {
+			agent.FailLinks(executions)
+		}
+
+		inputs, done, refused := agent.Staged(t.Context(), executions, command(func(assign *protocol.Assign) {
+			assign.Inputs = []model.PartInput{{Name: "build/test", SHA256: hash, Executable: true}}
+		}))
+
+		require.Nil(t, refused, name)
+		kept, err := os.ReadDir(stored)
+		require.NoError(t, err)
+		require.Empty(t, kept, name)
+		content, err := os.ReadFile(inputs[0].Path)
+		require.NoError(t, err, name)
+		require.Equal(t, program, string(content), name)
+		information, err := os.Stat(inputs[0].Path)
+		require.NoError(t, err, name)
+		require.Equal(t, os.FileMode(0o555), information.Mode().Perm(), name)
+		done()
+	}
+}
+
 // runtimePrepares is a runtime that gets a sandbox as far as its inputs.
 type runtimePrepares struct{ runtimeNever }
 

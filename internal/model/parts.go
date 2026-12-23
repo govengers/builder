@@ -483,7 +483,8 @@ func partsExitCode(red []Run) *int {
 
 // failedSummary is the summary of a split run that is not green: what kept the rest from running
 // first, each needed part that did once (B168) and then the closing part (B140), and the failed
-// parts behind it, which the bound cuts.
+// parts behind it, which the bound cuts. Where the bound does not hold all that kept followers from
+// running, some are counted only, so the closing part's reason stays.
 func (r Run) failedSummary(verb string, failed, parts []Run) string {
 	var reasons []string
 	named := map[string]bool{}
@@ -493,12 +494,25 @@ func (r Run) failedSummary(verb string, failed, parts []Run) string {
 			reasons = append(reasons, never.reason())
 		}
 	}
+	unrun := ""
 	if closing, declared := r.ClosingPart(); declared && !slices.ContainsFunc(parts, ofPart(closing.Name)) {
-		if reason := ClosingNotRun(parts); reason != "" {
-			reasons = append(reasons, reason)
-		}
+		unrun = ClosingNotRun(parts)
+	}
+	if unrun == "" {
+		reasons = counted(reasons, maximumSummaryLength)
+	} else {
+		reasons = append(counted(reasons, maximumSummaryLength-len("; ")-len(unrun)), unrun)
 	}
 	return SummaryLine(strings.Join(append(reasons, partsSummary(verb, failed, len(parts))), "; "))
+}
+
+// counted is reasons as they fit into room bytes joined: as many as do, then how many more there are.
+func counted(reasons []string, room int) []string {
+	listed := reasons
+	for kept := len(reasons) - 1; kept >= 0 && len(strings.Join(listed, "; ")) > room; kept-- {
+		listed = append(slices.Clone(reasons[:kept]), fmt.Sprintf("and %d more", len(reasons)-kept))
+	}
+	return listed
 }
 
 // partsSummary names the parts that failed, in the order of their declaration (their ids').

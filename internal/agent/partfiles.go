@@ -93,8 +93,8 @@ func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, di
 }
 
 // fetchInput brings one input to path, a file of the assignment's own, so the store holds it no
-// longer than that takes: a program is a link to the host store's file, any other a copy, as that
-// file is executable. Without a store it is fetched to path.
+// longer than that takes: a program is a link to the host store's file, or a copy where the store
+// lies on another filesystem, any other input a copy that is not executable. Without a store it is fetched to path.
 func (e *executions) fetchInput(ctx context.Context, assignment uuid.UUID, input model.PartInput, path string) error {
 	if e.binaries == nil {
 		return e.files.Get(ctx, assignment, input.SHA256, path, input.Executable)
@@ -104,10 +104,13 @@ func (e *executions) fetchInput(ctx context.Context, assignment uuid.UUID, input
 		return err
 	}
 	defer release()
-	if input.Executable {
-		return os.Link(kept, path) // one filesystem, as the store's Give needs too
+	if !input.Executable {
+		return copyFile(kept, path)
 	}
-	return copyFile(kept, path)
+	if e.link(kept, path) == nil {
+		return nil
+	}
+	return errors.Join(copyFile(kept, path), os.Chmod(path, 0o555)) //nolint:gosec // G302: a program the sandbox's user runs, written by nobody (B123)
 }
 
 // copyFile writes the bytes of source to destination, which is not there yet, readable and not

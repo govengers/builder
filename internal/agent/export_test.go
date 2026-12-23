@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"time"
@@ -112,4 +113,18 @@ var UntilPassed = untilPassed
 func RestoreUnder(ctx context.Context, emitter wideevent.Emitter, sayer drainSayer, machine *runs.Machine) (<-chan struct{}, error) {
 	host := &Host{options: HostOptions{Emitter: emitter}}
 	return host.restore(ctx, sayer, machine)
+}
+
+// Staged is the job of assign while its host-side work goes on: done ends it.
+func Staged(ctx context.Context, e Executions, assign protocol.Assign) (inputs []execute.Input, done func(), refused *protocol.Outcome) {
+	made, refused := e.(*executions).jobOf(ctx, assign)
+	if refused != nil {
+		return nil, nil, refused
+	}
+	return made.inputs, made.done, nil
+}
+
+// FailLinks makes e run on a filesystem that does not link.
+func FailLinks(e Executions) {
+	e.(*executions).link = func(string, string) error { return errors.New("cross-device link") }
 }
