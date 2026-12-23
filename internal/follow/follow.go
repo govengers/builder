@@ -212,7 +212,7 @@ func (f *Follower) Follow(ctx context.Context, runID string, offset int64, outpu
 		if !resumable(err) || (!session.everOpened && netfail.Unhealable(err)) {
 			return End{}, err
 		}
-		progressed := reached > offset || life.held(f.options.MaximumBackoff, f.options.Patience, err)
+		progressed := life.delivered || life.held(f.options.MaximumBackoff, f.options.Patience, err)
 		offset = reached
 		failure := life.failure(started, progressed, err)
 		failure.Cut = cut
@@ -269,6 +269,7 @@ type life struct {
 	silentUntil time.Time
 	opened      time.Time // zero: the connection never opened
 	heard       time.Time // the last frame, ping or pong; zero: none
+	delivered   bool      // bytes of the log were written, wherever in it they stand
 }
 
 // failure is the failed connection, tried at started, as the budget takes it.
@@ -370,6 +371,7 @@ func (f *Follower) stream(ctx context.Context, followed *target, connect func() 
 	for {
 		received, written, err := reader.next(followed.output)
 		offset += written
+		life.delivered = life.delivered || written > 0
 		switch {
 		case err != nil:
 			return offset, End{}, err
