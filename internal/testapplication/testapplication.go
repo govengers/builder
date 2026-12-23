@@ -66,6 +66,8 @@ type Application struct {
 	Figures  *service.FiguresService
 	Facts    *service.FactService
 	Insights *service.InsightsService
+	// UnitViews reads a run's units.
+	UnitViews *service.RunUnitViewService
 	// Execution is the git remote, the executor on fake Sandboxes and the log stream; its
 	// Dispatcher runs.
 	Execution *Execution
@@ -186,7 +188,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	prepared := newRemote(t, options)
 	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
 		RunRepository: repositories.Runs, Pins: prepared.Remote, Trees: trees(options, prepared.Remote), TreeBounds: treeBounds(options),
-		CountTimeout: options.CountTimeout, ServerVersion: "test", Units: cancellerOf(options.AgentUnits), ServerExecutes: options.RefuseFiles,
+		CountTimeout: options.CountTimeout, ServerVersion: "test", Units: cancellerOf(options.AgentUnits), ServerExecutes: options.ServerExecutes || options.RefuseFiles,
 	})
 	require.NoError(t, err)
 	application.newRecords(t, repositories, prepared.registerer(options), cmp.Or(options.TimeZone, time.UTC))
@@ -252,6 +254,10 @@ func (a *Application) newRecords(t *testing.T, repositories *Repositories, metri
 	require.NoError(t, err)
 	a.Insights, err = service.NewInsightsService(&service.InsightsServiceOptions{RollupRepository: repositories.Rollups, TimeZone: zone})
 	require.NoError(t, err)
+	units, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: a.Pool})
+	require.NoError(t, err)
+	a.UnitViews, err = service.NewRunUnitViewService(&service.RunUnitViewServiceOptions{RunRepository: repositories.Runs, RunUnitRepository: units})
+	require.NoError(t, err)
 	_, err = a.Facts.Maintain(t.Context())
 	require.NoError(t, err)
 	a.Figures, err = service.NewFiguresService(&service.FiguresServiceOptions{
@@ -273,6 +279,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		CommitWaits:    commitWaits,
 		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures, InsightsService: application.Insights, AgentHub: application.Agents,
+		RunUnitViewService:  application.UnitViews,
 		HousekeepingService: application.Execution.Housekeeping,
 		Observer:            server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(application.Events, application.fenceContext()),
 	})

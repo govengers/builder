@@ -8,8 +8,6 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-
-	"github.com/google/uuid"
 )
 
 // ErrClosed is a write to a log whose writer was closed.
@@ -22,7 +20,7 @@ var ErrWriting = errors.New("runlog: the log has a writer")
 // window of the last mebibyte when the writer closes (package comment). It is safe for concurrent use.
 type Writer struct {
 	logs    *Logs
-	run     uuid.UUID
+	log     logKey
 	mutex   sync.Mutex
 	file    *os.File
 	written atomic.Int64 // bytes in the file, read without the mutex the I/O holds
@@ -86,9 +84,9 @@ func (w *Writer) close(durably bool) error {
 		err = w.logs.sync(w.file)
 	}
 	err = errors.Join(err, w.file.Close())
-	w.logs.closed(w.run, w.written.Load())
+	w.logs.closed(w.log, w.written.Load())
 	if err != nil {
-		return fmt.Errorf("runlog: close the log of run %s: %w", w.run, err)
+		return fmt.Errorf("runlog: close the log of run %s: %w", w.log.run, err)
 	}
 	return nil
 }
@@ -98,9 +96,9 @@ func (w *Writer) append(data []byte) error {
 		return nil
 	}
 	written, err := w.file.Write(data)
-	w.logs.grew(w.run, w.written.Add(int64(written)))
+	w.logs.grew(w.log, w.written.Add(int64(written)))
 	if err != nil {
-		return fmt.Errorf("runlog: write the log of run %s: %w", w.run, err)
+		return fmt.Errorf("runlog: write the log of run %s: %w", w.log.run, err)
 	}
 	return nil
 }
@@ -136,12 +134,13 @@ func (w *window) bytes() []byte {
 	return append(w.data[w.start:len(w.data):len(w.data)], w.data[:w.start]...)
 }
 
-// Follower reads one run's log by offset and waits for it to grow or end.
+// Follower reads one log by offset and waits for it to grow or end.
 type Follower struct {
-	logs *Logs
-	run  uuid.UUID
-	file *os.File
-	once sync.Once
+	logs  *Logs
+	log   logKey
+	entry *entry
+	file  *os.File
+	once  sync.Once
 }
 
 // Wait blocks until the log holds more than offset bytes, or it is complete: the run ended and
@@ -149,9 +148,9 @@ type Follower struct {
 func (f *Follower) Wait(ctx context.Context, offset int64) (size int64, complete bool, err error) {
 	for {
 		f.logs.mutex.Lock()
-		current := f.logs.entries[f.run]
-		size, complete = current.size, current.ended && !current.writing
-		changed, pruned := current.changed, current.pruned || f.logs.pruning[f.run]
+		current := f.entry
+		size, complete = f.stateLocked()
+		changed, pruned := current.changed, f.prunedLocked()
 		f.logs.mutex.Unlock()
 		if pruned {
 			return size, false, ErrPruned
@@ -171,11 +170,16 @@ func (f *Follower) Wait(ctx context.Context, offset int64) (size int64, complete
 func (f *Follower) State() (size int64, complete bool, err error) {
 	f.logs.mutex.Lock()
 	defer f.logs.mutex.Unlock()
-	current := f.logs.entries[f.run]
-	if current.pruned || f.logs.pruning[f.run] {
-		return current.size, false, ErrPruned
+	size, complete = f.stateLocked()
+	if f.prunedLocked() {
+		return size, false, ErrPruned
 	}
-	return current.size, current.ended && !current.writing, nil
+	return size, complete, nil
+}
+
+// stateLocked is the size and completeness of the log; the caller holds the mutex.
+func (f *Follower) stateLocked() (int64, bool) {
+	return f.entry.size, f.entry.ended && !f.entry.writing
 }
 
 // AdmitEnd says whether the follower may send the log's end: not once housekeeping took the log
@@ -184,14 +188,19 @@ func (f *Follower) State() (size int64, complete bool, err error) {
 func (f *Follower) AdmitEnd() bool {
 	f.logs.mutex.Lock()
 	defer f.logs.mutex.Unlock()
-	return !f.logs.entries[f.run].pruned && !f.logs.pruning[f.run]
+	return !f.prunedLocked()
 }
 
 // Pruned says whether housekeeping took the log (B75).
 func (f *Follower) Pruned() bool {
 	f.logs.mutex.Lock()
 	defer f.logs.mutex.Unlock()
-	return f.logs.entries[f.run].pruned || f.logs.pruning[f.run]
+	return f.prunedLocked()
+}
+
+// prunedLocked is Pruned; the caller holds the mutex.
+func (f *Follower) prunedLocked() bool {
+	return f.entry.pruned || f.logs.pruning[f.log.run]
 }
 
 // ReadAt reads the log's bytes at offset (io.ReaderAt).
@@ -219,9 +228,9 @@ func (f *Follower) open() error {
 	if f.file != nil {
 		return nil
 	}
-	file, err := os.Open(f.logs.Path(f.run))
+	file, err := os.Open(f.logs.path(f.log))
 	if err != nil {
-		return fmt.Errorf("runlog: open the log of run %s: %w", f.run, err)
+		return fmt.Errorf("runlog: open the log of run %s: %w", f.log.run, err)
 	}
 	f.file = file
 	return nil
@@ -232,9 +241,8 @@ func (f *Follower) Close() error {
 	var err error
 	f.once.Do(func() {
 		f.logs.mutex.Lock()
-		current := f.logs.entries[f.run]
-		current.followers--
-		f.logs.release(f.run, current)
+		f.entry.followers--
+		f.logs.release(f.log, f.entry)
 		f.logs.mutex.Unlock()
 		if f.file != nil {
 			err = f.file.Close()

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -27,6 +28,20 @@ func (d *Dispatcher) ResumeSplits(ctx context.Context) error {
 	_, err := d.resumeSplits(ctx)
 	return err
 }
+
+// OnCopying calls hook as the build's log is about to be followed.
+func (s *UnitLogService) OnCopying(hook func()) { s.copying = hook }
+
+// OnFound calls hook once FollowUnit read the attempt, before it follows the attempt's log.
+func (s *LogService) OnFound(hook func()) { s.found = hook }
+
+// RecoverCopies takes up the copies of what just ended, as a starting leader does.
+func (d *Dispatcher) RecoverCopies(ctx context.Context) []error {
+	return d.agents.(*AgentDispatch).recoverCopies(ctx)
+}
+
+// Resynchronise reads the record again as the feed's reconnect does.
+func (d *Dispatcher) Resynchronise(ctx context.Context) { d.resynchronise(ctx) }
 
 // TakeSlot takes the run's slot as a start does, before the loop that takes starts looked at it.
 func (d *Dispatcher) TakeSlot(run uuid.UUID) {
@@ -141,7 +156,7 @@ func (s *ExecutionService) Finish(ctx, server context.Context, run *model.Run, o
 
 // FinishRecovered writes a verdict a stopped server left to the record, as the startup does.
 func (d *Dispatcher) FinishRecovered(ctx context.Context, run uuid.UUID, outcome model.Outcome) error {
-	return d.finishRecovered(ctx, ctx, run, keptOutcome{Outcome: outcome})
+	return d.finishRecovered(ctx, ctx, model.Run{ID: run}, keptOutcome{Outcome: outcome})
 }
 
 // Stop stops what the dispatcher started and waits for it, as the end of Run does.
@@ -336,3 +351,22 @@ func (s *OriginService) OnPublication(published func(), importing func() error) 
 
 // WrapPins replaces what holds a run's commit.
 func (s *RunService) WrapPins(wrap func(Pins) Pins) { s.pins = wrap(s.pins) }
+
+// Waits says whether a Settle found nothing more to do yet: the log stays owed.
+func Waits(err error) bool {
+	var pending *pendingError
+	return errors.As(err, &pending)
+}
+
+// TakeUnit makes an assignment the dispatch's, as the planning's source hands it out.
+func (d *Dispatcher) TakeUnit(assignment model.Assignment) {
+	agents := d.agents.(*AgentDispatch)
+	agents.mutex.Lock()
+	defer agents.mutex.Unlock()
+	agents.takeUnit(assignment, agents.unitRuns)
+}
+
+// UnitEnded tells the dispatch the record holds the end of the fence of an assignment.
+func (d *Dispatcher) UnitEnded(id, agent uuid.UUID, fence int64) {
+	d.agents.(*AgentDispatch).unitEnded(model.Assignment{ID: id, Fence: fence, State: model.AssignmentStateFinished}, agent, fence)
+}

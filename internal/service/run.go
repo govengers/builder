@@ -28,10 +28,12 @@ import (
 type RunService struct {
 	runs *repository.RunRepository
 	// units takes a units run's cancel (RunServiceOptions.Units).
-	units  UnitsCanceller
-	pins   Pins
-	trees  Trees
-	bounds model.TreeBounds
+	units UnitsCanceller
+	// unitsRefused says no new units run is taken.
+	unitsRefused bool
+	pins         Pins
+	trees        Trees
+	bounds       model.TreeBounds
 	// version is what the runs this server executes or ends record as its version (B41).
 	version string
 	// counts bounds the counts of trees at once (B92), countTimeout each from its start.
@@ -106,7 +108,8 @@ type RunServiceOptions struct {
 	// ServerVersion is what the runs this server executes or ends record as its version (B41),
 	// "dev" by default.
 	ServerVersion string
-	// Units takes a units run's cancel in its transaction, nil where no units run is executed.
+	// Units takes a units run's cancel in its transaction, nil where no units run was ever
+	// planned.
 	Units UnitsCanceller
 	// ServerExecutes is a server that executes the runs itself (EXECUTION=server): it refuses a
 	// recipe whose parts have files between them (B140).
@@ -123,7 +126,7 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 		runs: options.RunRepository, pins: options.Pins, trees: options.Trees, bounds: options.TreeBounds,
 		version: cmp.Or(options.ServerVersion, "dev"),
 		counts:  make(chan struct{}, countsAtOnce), countTimeout: cmp.Or(options.CountTimeout, defaultCountTimeout),
-		flights: map[flightKey]*flight{}, units: options.Units, serverExecutes: options.ServerExecutes,
+		flights: map[flightKey]*flight{}, units: options.Units, serverExecutes: options.ServerExecutes, unitsRefused: options.ServerExecutes || options.Units == nil,
 	}, nil
 }
 
@@ -188,7 +191,7 @@ func (s *RunService) Get(ctx context.Context, listQuery *query.ListQuery) (*mode
 // unrunnable is why this server runs no run of the stored recipe, empty when it does.
 func (s *RunService) unrunnable(recipe model.Recipe) string {
 	switch {
-	case recipe.Units != nil && s.units == nil:
+	case recipe.Units != nil && s.unitsRefused:
 		// with M1's executor the build's job, the agent's own binary, is never mounted (B80)
 		return "declares units, which run only on agents"
 	case recipe.Parts != nil && len(recipe.Parts) == 0:
@@ -603,17 +606,22 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 	}, s.unitsCancelled)
 }
 
-// unitsCancelled takes a units run's cancel in its transaction (B120, B123): the planning cancels
-// its queued units, and its build and each unit on an agent is given up and decided as given up. Nothing for an
-// M3 run.
+// unitsCancelled takes a units run's cancel in its transaction (B120, B123).
 func (s *RunService) unitsCancelled(ctx context.Context, run model.Run) error {
+	return s.endUnits(ctx, run, summaryRunCancelled)
+}
+
+// endUnits ends what is left of a units run with it: the planning cancels its queued units, and its
+// build and each unit on an agent is given up with summary and decided as given up. Nothing for an
+// M3 run.
+func (s *RunService) endUnits(ctx context.Context, run model.Run, summary string) error {
 	if s.units == nil || !run.IsUnits() {
 		return nil
 	}
 	if err := s.units.RunCancelled(ctx, run); err != nil {
 		return err
 	}
-	return s.runs.GiveUpUnits(ctx, run.ID, summaryRunCancelled, func(ctx context.Context, ended model.Assignment) error {
+	return s.runs.GiveUpUnits(ctx, run.ID, summary, func(ctx context.Context, ended model.Assignment) error {
 		return s.units.Decided(ctx, ended, nil)
 	})
 }
@@ -662,7 +670,7 @@ func (s *RunService) QueueArrived(ctx context.Context, id uuid.UUID, snapshot mo
 
 // unitsQueued has the planning check a queued units run's plan in its queue's transaction (B120).
 func (s *RunService) unitsQueued(ctx context.Context, run model.Run) error {
-	if s.units == nil || !run.IsUnits() {
+	if s.unitsRefused || !run.IsUnits() {
 		return nil
 	}
 	err := s.units.RunQueued(ctx, run)
@@ -889,6 +897,16 @@ func (s *RunService) AssignmentByID(ctx context.Context, id uuid.UUID) (*model.A
 	return s.runs.AssignmentByID(ctx, id)
 }
 
+// BuildAssignment reads a units run's build, model.ErrNotFound while it has none.
+func (s *RunService) BuildAssignment(ctx context.Context, run uuid.UUID) (*model.Assignment, error) {
+	return s.runs.BuildAssignment(ctx, run)
+}
+
+// UnitAssignmentsEndedSince answers every build's and unit's assignment that ended since a time (B89).
+func (s *RunService) UnitAssignmentsEndedSince(ctx context.Context, since time.Time) ([]model.Assignment, error) {
+	return s.runs.UnitAssignmentsEndedSince(ctx, since, endedPage)
+}
+
 // HeldUnitAssignmentsOfAgent answers the builds' and units' assignments an agent holds (B83, B86).
 func (s *RunService) HeldUnitAssignmentsOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error) {
 	return s.runs.HeldUnitAssignmentsOfAgent(ctx, agent)
@@ -993,6 +1011,31 @@ func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Out
 		current.Stages = current.Stages.With(stages)
 		return s.finishedBy(current, outcome)
 	})
+}
+
+// FinishRecovered is Finish of a run a stopped server left: a units run ends with its units and
+// its build, so none is left waiting for an agent no server may serve it to any more (B128).
+func (s *RunService) FinishRecovered(ctx context.Context, id uuid.UUID, outcome model.Outcome, stages model.Stages) (*model.Run, error) {
+	return s.runs.MoveEndingUnits(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
+		current.Stages = current.Stages.With(stages)
+		finished, err := s.finishedBy(current, outcome)
+		if err == nil && s.units != nil && current.IsUnits() {
+			finished.Assignment = current.Assignment // given up with its units, not by the move
+		}
+		return finished, err
+	}, func(ctx context.Context, finished model.Run) error {
+		return s.endUnits(ctx, finished, cmp.Or(outcome.Summary, model.SummaryServerRestarted))
+	})
+}
+
+// UnitJournal is what the record says of a units run's own log (B128).
+func (s *RunService) UnitJournal(ctx context.Context, run uuid.UUID) (*model.UnitJournal, error) {
+	return s.runs.UnitJournal(ctx, run)
+}
+
+// AttemptStanding is what the record says of a build's or unit's assignment of run (B128).
+func (s *RunService) AttemptStanding(ctx context.Context, run, assignment uuid.UUID) (*model.AttemptStanding, error) {
+	return s.runs.AttemptStanding(ctx, run, assignment)
 }
 
 // RecordMaintenance moves the waiting deadline of a run whose push a collection's window refused

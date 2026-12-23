@@ -52,8 +52,9 @@ type Dispatcher struct {
 	observers []RunObserver
 	// parts merges the parts of split runs into them (B138); serving is the context its work runs
 	// on, the handling goroutine's, set before anything is dispatched.
-	parts   *PartsService
-	serving context.Context //nolint:containedctx // the server's, for work that outlives a change
+	parts    *PartsService
+	unitLogs *UnitLogService // nil where no units run is executed
+	serving  context.Context //nolint:containedctx // the server's, for work that outlives a change
 
 	mutex     sync.Mutex
 	deadlines map[uuid.UUID]armedDeadline
@@ -149,6 +150,8 @@ type DispatcherOptions struct {
 	// Agents, when set, execute the runs (the agents' hub, EXECUTION=agent); without them M1's
 	// executor does, on ExecutionService, Sandboxes and Slots (B80).
 	Agents Agents
+	// UnitLogs writes the logs of units runs (B128), nil where none is executed.
+	UnitLogs *UnitLogService
 	// Leadership, when set, leads the dispatcher (B81): it starts paused, its first Resume is the
 	// start's reconciliation, and its writes are fenced by the leadership. Without one, Run
 	// reconciles at its start and nothing pauses.
@@ -183,7 +186,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	}
 	dispatcher = &Dispatcher{
 		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, answers: options.AnswerService,
-		sandboxes: options.Sandboxes, parts: parts, serving: context.Background(),
+		sandboxes: options.Sandboxes, parts: parts, unitLogs: options.UnitLogs, serving: context.Background(),
 		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc, observers: slices.Clone(options.Observers),
 		deadlines: map[uuid.UUID]armedDeadline{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, timedQueues: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
@@ -293,6 +296,7 @@ func (d *Dispatcher) Run(parent context.Context) error {
 		defer close(handled)
 		d.handleChanges(handling)
 	})
+	d.relistUnitLogs()
 	d.goOwned(func() {
 		defer close(executed)
 		if executionError = d.agents.Run(handling); executionError != nil {
@@ -447,7 +451,7 @@ func (d *Dispatcher) reconcileRunning(ctx, server context.Context, running []mod
 		} else {
 			recovered = keptOutcome{Outcome: model.Errored(model.SummaryServerRestarted)}
 		}
-		if err := d.finishRecovered(ctx, server, run.ID, recovered); err != nil {
+		if err := d.finishRecovered(ctx, server, run, recovered); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -457,10 +461,11 @@ func (d *Dispatcher) reconcileRunning(ctx, server context.Context, running []mod
 
 // finishRecovered writes a recovered verdict to the record in one bounded attempt and removes its
 // file; a failed write leaves the file and is retried while the server lives (finishLater).
-func (d *Dispatcher) finishRecovered(ctx, server context.Context, run uuid.UUID, recovered keptOutcome) error {
+func (d *Dispatcher) finishRecovered(ctx, server context.Context, ended model.Run, recovered keptOutcome) error {
+	run := ended.ID
 	attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
 	defer cancel()
-	_, err := d.runs.Finish(attempt, run, recovered.Outcome, recovered.stages())
+	_, err := d.runs.FinishRecovered(attempt, run, recovered.Outcome, recovered.stages())
 	switch {
 	case errors.Is(err, model.ErrConflict):
 		// The run ended meanwhile; cancelled, it takes the kept stages beside its cancel (B8).
@@ -469,7 +474,7 @@ func (d *Dispatcher) finishRecovered(ctx, server context.Context, run uuid.UUID,
 		// The file a stopped server left may never have been synced: it carries the verdict
 		// while the write is retried (B66).
 		d.executions.keepOutcome(ctx, d.logs.Directory(run), err)
-		d.goOwned(func() { d.finishLater(server, run, recovered) })
+		d.goOwned(func() { d.finishLater(server, ended, recovered) })
 		return err
 	}
 	removeOutcome(d.logs.Directory(run))
@@ -487,7 +492,7 @@ func (d *Dispatcher) reconcileQueued(ctx, server context.Context, queued []model
 			continue
 		}
 		kept++
-		if err := d.finishRecovered(ctx, server, run.ID, recovered); err != nil {
+		if err := d.finishRecovered(ctx, server, run, recovered); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -572,7 +577,8 @@ func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []mod
 
 // finishLater writes a recovered verdict to the record with backoff while the server lives, and
 // removes its file once the record holds it (B66).
-func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, recovered keptOutcome) {
+func (d *Dispatcher) finishLater(ctx context.Context, ended model.Run, recovered keptOutcome) {
+	run := ended.ID
 	we := wideevent.Begin(d.emitter, "startup.finish_recovered")
 	defer we.Emit()
 	we.UUID("run.id", run)
@@ -584,7 +590,7 @@ func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, recovered k
 		defer release()
 		attempt, cancel := context.WithTimeout(fenced, recordAttemptTimeout)
 		defer cancel()
-		_, err := d.runs.Finish(attempt, run, recovered.Outcome, recovered.stages())
+		_, err := d.runs.FinishRecovered(attempt, run, recovered.Outcome, recovered.stages())
 		return err
 	}, finalError)
 	we.Int("run.finish_attempts", attempts)
@@ -599,7 +605,7 @@ func (d *Dispatcher) finishLater(ctx context.Context, run uuid.UUID, recovered k
 	default:
 		removeOutcome(d.logs.Directory(run))
 	}
-	d.logs.End(run)
+	d.logs.End(run) // a units run's readers ask the record (B128)
 	we.Success()
 }
 
@@ -767,6 +773,9 @@ func (d *Dispatcher) onChange(change livewire.Change) {
 		d.limitsChanged = true
 		d.mutex.Unlock()
 		d.signal()
+	}
+	if change.Table == unitsTable {
+		d.unitsChanged(change.Partition)
 		return
 	}
 	if change.Table != runsTable {
@@ -868,6 +877,14 @@ func (d *Dispatcher) settleStages(ctx context.Context) {
 	})
 }
 
+// settleOwed takes up what was left while the change feed was away: the feed is back, so is the
+// record. Stages it refused while down go now (B8), and the owed logs of units runs are listed
+// (B128).
+func (d *Dispatcher) settleOwed(ctx context.Context) {
+	d.settleStages(ctx)
+	d.relistUnitLogs()
+}
+
 // resynchronise reads every waiting and queued run again, and every run this server executes
 // or whose log someone follows, so an end missed while the feed reconnected still stops an
 // execution and ends the log's followers (a unit of work of its own).
@@ -875,8 +892,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	for _, observer := range d.observers {
 		observer.Resync(ctx) // each a unit of work of its own, whatever the reads below find
 	}
-	// The feed is back, so is the record: stages it refused while down go now (B8).
-	d.settleStages(ctx)
+	d.settleOwed(ctx)
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
@@ -1111,6 +1127,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 	if run.State != model.RunStateWaiting {
 		d.intake.LeftWaiting(run.ID)
 	}
+	d.writeUnitLog(run) // before the switch ends the log's followers
 	switch run.State {
 	case model.RunStateWaiting:
 		d.arm(ctx, run)
@@ -1128,7 +1145,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.disarm(run.ID)
 		d.forget(run.ID)
 		d.agents.Withdraw(run)
-		d.logs.End(run.ID)
+		d.logs.End(run.ID) // a units run's readers ask the record (B128)
 		// The record took a run's end: stages it refused earlier go now (B8).
 		d.settleStages(ctx)
 	case model.RunStateRunning:

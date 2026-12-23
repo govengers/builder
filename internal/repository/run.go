@@ -951,7 +951,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 			LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt, Agent: agentStagesFrom(row.AgentStages),
 		},
 	}
-	run.Load, run.Line = loadFrom(row.Load), textOf(row.Line)
+	run.Load, run.Line, run.FirstFailure = loadFrom(row.Load), textOf(row.Line), firstFailureOf(row.FirstFailure)
 	if row.WorkspaceCommit != nil {
 		run.WorkspaceCommit = *row.WorkspaceCommit
 	}

@@ -66,13 +66,13 @@ onAgentServer('the image an agent pulls shows on the fleet and on the run that w
   const image = 'example.com/builder/go:1' // createProject's
 
   await signIn(page, agentServer.adminKey)
-  const agent = await connectAgent(((await issued.json()) as { key: string }).key, agentServer.base, image)
+  const agent = await connectAgent(((await issued.json()) as { key: string }).key, agentServer.base, { FAKEAGENT_PULLING: image })
   try {
     await page.goto('/fleet')
     const pulling = page.locator(`[data-agent="${name}"]`).locator('dt:text-is("Pulling") + dd')
     await expect(pulling).toHaveText(image)
 
-    await page.goto(`/runs/${builderRun(project, agentServer.adminKey, agentServer.base)}`)
+    await page.goto(`/runs/${builderRun(project, { server: agentServer })}`)
     const waiting = page.getByText('waiting for the image to be pulled')
     await expect(waiting).toBeVisible()
     await agent.stop()

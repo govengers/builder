@@ -20,6 +20,9 @@ type API interface {
 	Runs(ctx context.Context, filter RunFilter) ([]Run, error)
 	// RunParts are the parts of a split run in declared order, none of any other run.
 	RunParts(ctx context.Context, id string) ([]Run, error)
+	// FirstFailure waits until the run names its first red unit (design B124) and answers it; an
+	// error once it cannot tell, or ctx ends.
+	FirstFailure(ctx context.Context, id string) (*api.FirstFailure, error)
 }
 
 // RunState is where a run is (B62).
@@ -62,6 +65,8 @@ type Run struct {
 	StartedAt   *time.Time `json:"startedAt,omitempty"`
 	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
 	CancelledAt *time.Time `json:"cancelledAt,omitempty"`
+	// FirstFailure is a units run's first red unit (design B124), nil without one.
+	FirstFailure *api.FirstFailure `json:"firstFailure,omitempty"`
 	// StageDurations are the server's times of the stages the run passed (design B8).
 	StageDurations []StageDuration `json:"stageDurations,omitempty"`
 	// ParentRun is the split run a part belongs to (design B136), Part its name, ShardIndex and

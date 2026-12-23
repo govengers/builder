@@ -67,3 +67,17 @@ SELECT * FROM assignments
 WHERE agent_id = @agent_id AND state = 'assigned' AND kind <> 'command'
 ORDER BY assigned_at, id
 LIMIT 1001;
+
+-- name: GetBuildAssignment :one
+-- The run's build, the latest if it was given out again.
+SELECT * FROM assignments WHERE run_id = @run_id AND kind = 'build' ORDER BY assigned_at DESC, id DESC LIMIT 1;
+
+-- name: ListUnitAssignmentsEndedSince :many
+-- The builds' and units' assignments that ended since a time (B89): their logs' copies may still
+-- take the last fence's bytes. A page at a time after the assignment (after_ended_at, after_id)
+-- the previous page ended with.
+SELECT * FROM assignments
+WHERE state <> 'assigned' AND kind <> 'command' AND ended_at >= @since::timestamptz
+    AND (ended_at, id) > (@after_ended_at::timestamptz, @after_id::uuid)
+ORDER BY ended_at, id
+LIMIT @maximum;

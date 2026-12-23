@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -22,8 +23,18 @@ import (
 	"github.com/govengers/builder/internal/service"
 )
 
-// LogRoute is the WebSocket of a run's log (B72), behind the API key.
-const LogRoute = BasePath + "/runs/:id/log"
+// LogRoute is the WebSocket of a run's log (B72), behind the API key. UnitLogRoute is one unit
+// attempt's (unit, and optionally attempt) and BuildLogRoute a units run's build's whole log
+// (B128): routes of their own, so a server without them answers 404, never the run's log.
+const (
+	LogRoute      = BasePath + "/runs/:id/log"
+	UnitLogRoute  = BasePath + "/runs/:id/unit-log"
+	BuildLogRoute = BasePath + "/runs/:id/build-log"
+)
+
+// LogKindHeader marks an answer of UnitLogRoute and BuildLogRoute, a refusal included: a 404
+// without it comes from a server that has no such route.
+const LogKindHeader = "Builder-Log"
 
 // logPruning is the reason of the close (1013, try again later) of a stream of a run whose
 // prune housekeeping announced: whether the log stays is not established, and a client resumes
@@ -33,6 +44,10 @@ const logPruning = "the log is being pruned; try again"
 // logPruned is the reason of the close (1008) of a stream of a run whose log housekeeping took
 // (B75): final like offsetBeyondTheLog, the log never comes back.
 const logPruned = "the log was pruned: the run ended longer ago than the retention"
+
+// logTakenBack is the reason of the close (1013) of a unit's stream whose unit was taken back from
+// its agent: the reader comes back and reads the next agent's log from its beginning (B128).
+const logTakenBack = "the unit was taken back from its agent; its next log follows"
 
 // offsetBeyondTheLog is the reason of the close (1008) of a stream asked for an offset past the
 // end of a complete log: final, asking again is answered the same.
@@ -105,35 +120,74 @@ func NewLogController(options *LogControllerOptions) (*LogController, error) {
 
 // Register adds the log's route to the API's router group, behind the API key.
 func (c *LogController) Register(api gin.IRouter) {
-	api.GET(LogRoute, c.stream)
+	api.GET(LogRoute, c.stream(c.followRun))
+	api.GET(UnitLogRoute, marked("unit"), c.stream(c.followUnit))
+	api.GET(BuildLogRoute, marked("build"), c.stream(c.followBuild))
+}
+
+func marked(kind string) gin.HandlerFunc {
+	return func(ginContext *gin.Context) { ginContext.Header(LogKindHeader, kind) }
+}
+
+// logFollow starts reading the log a route names of run.
+type logFollow func(ctx context.Context, ginContext *gin.Context, run uuid.UUID) (*service.LogReader, error)
+
+func (c *LogController) followRun(ctx context.Context, _ *gin.Context, run uuid.UUID) (*service.LogReader, error) {
+	return c.logs.Follow(ctx, run)
+}
+
+func (c *LogController) followBuild(ctx context.Context, _ *gin.Context, run uuid.UUID) (*service.LogReader, error) {
+	return c.logs.FollowBuild(ctx, run)
+}
+
+func (c *LogController) followUnit(ctx context.Context, ginContext *gin.Context, run uuid.UUID) (*service.LogReader, error) {
+	unit := ginContext.Query("unit")
+	attempt, err := strconv.Atoi(ginContext.DefaultQuery("attempt", "0"))
+	if unit == "" || err != nil || attempt < 0 {
+		return nil, livewire.Invalid(map[string]string{"unit": "a unit's import path or directory", "attempt": "an attempt, 1 or more"})
+	}
+	return c.logs.FollowUnit(ctx, run, unit, attempt)
 }
 
 // endFrame is the last frame of a log stream.
 type endFrame struct {
-	Type     string  `json:"type"`
-	State    string  `json:"state"`
-	Verdict  *string `json:"verdict"`
-	ExitCode *int    `json:"exitCode"`
-	TimedOut bool    `json:"timedOut"`
-	Offset   int64   `json:"offset"`
+	Type string `json:"type"`
+	// Kind is "unit" or "build" on those logs' routes, absent on the run's (B128).
+	Kind string `json:"kind,omitempty"`
+	// Attempt and Generation name the log whose bytes were sent, as its opening frame did.
+	Attempt    int     `json:"attempt,omitempty"`
+	Generation *int64  `json:"generation,omitempty"`
+	State      string  `json:"state"`
+	Verdict    *string `json:"verdict"`
+	ExitCode   *int    `json:"exitCode"`
+	TimedOut   bool    `json:"timedOut"`
+	Offset     int64   `json:"offset"`
 }
 
-func (c *LogController) stream(ginContext *gin.Context) {
+func (c *LogController) stream(follow logFollow) gin.HandlerFunc {
+	return func(ginContext *gin.Context) { c.serve(ginContext, follow) }
+}
+
+func (c *LogController) serve(ginContext *gin.Context, follow logFollow) {
 	ctx := ginContext.Request.Context()
 	we := wideevent.FromContext(ctx)
-	run, runError := uuid.Parse(ginContext.Param("id"))
-	offset, offsetError := strconv.ParseInt(ginContext.DefaultQuery("offset", "0"), 10, 64)
-	if runError != nil || offsetError != nil || offset < 0 {
-		writeRouteError(ginContext, livewire.Invalid(map[string]string{"offset": "a byte offset, 0 or more", "id": "a run id"}))
+	run, offset, err := requestedLog(ginContext)
+	if err != nil {
+		writeRouteError(ginContext, err)
 		return
 	}
 	we.Int64("log.offset", offset)
-	reader, err := c.logs.Follow(ctx, run)
-	if err != nil {
+	reader, err := follow(ctx, ginContext, run)
+	waits := errors.Is(err, service.ErrUnitWaits) // the stream opens and waits, as a queued run's does
+	if err != nil && !waits {
 		c.refuseFollow(ginContext, err)
 		return
 	}
-	defer func() { _ = reader.Close() }() // only the follower's file handle
+	defer func() {
+		if reader != nil {
+			_ = reader.Close() // only the follower's file handle
+		}
+	}()
 	if !c.begin() {
 		ginContext.AbortWithStatus(http.StatusServiceUnavailable) // the server is stopping
 		return
@@ -145,20 +199,88 @@ func (c *LogController) stream(ginContext *gin.Context) {
 		return // the upgrader answered the request
 	}
 	defer func() { _ = connection.Close() }() // the stream ended; its close says how
-	streaming, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	defer cancel()
-	stopOnClose := c.cancelOnClose(cancel)
-	defer stopOnClose()
-	stopOnGone := c.closeWhenGone(ginContext.Request, connection, cancel)
-	defer stopOnGone()
-	go c.readControlFrames(connection, cancel)
-	stopPinging := c.ping(streaming, connection, cancel)
-	defer stopPinging()
+	streaming, stop := c.watch(ginContext.Request, connection)
+	defer stop()
+	if waits {
+		if reader, err = c.await(streaming, ginContext, connection, run, follow); err != nil {
+			we.Err("log.stream_error", err).Success()
+			return
+		}
+	}
+	if offset, err = c.open(connection, reader, offset, ginContext.Query("generation")); err != nil {
+		we.Err("log.stream_error", err).Success()
+		return
+	}
 	sent, err := c.send(streaming, connection, reader, offset)
 	we.Int64("log.sent_bytes", sent-offset)
 	// A reader that went or fell behind ends its stream; it resumes by offset, the server did
 	// its part.
 	we.Err("log.stream_error", err).Success()
+}
+
+// watch keeps an open stream alive; the context it answers ends when the server stops, the
+// reader's identity is gone or the reader is.
+func (c *LogController) watch(request *http.Request, connection *websocket.Conn) (context.Context, func()) {
+	streaming, cancel := context.WithCancel(context.WithoutCancel(request.Context()))
+	stopOnClose := c.cancelOnClose(cancel)
+	stopOnGone := c.closeWhenGone(request, connection, cancel)
+	go c.readControlFrames(connection, cancel)
+	stopPinging := c.ping(streaming, connection, cancel)
+	return streaming, func() {
+		stopPinging()
+		stopOnGone()
+		stopOnClose()
+		cancel()
+	}
+}
+
+// requestedLog is the run and the offset a log route names.
+func requestedLog(ginContext *gin.Context) (uuid.UUID, int64, error) {
+	run, runError := uuid.Parse(ginContext.Param("id"))
+	offset, offsetError := strconv.ParseInt(ginContext.DefaultQuery("offset", "0"), 10, 64)
+	if runError != nil || offsetError != nil || offset < 0 {
+		return uuid.Nil, 0, livewire.Invalid(map[string]string{"offset": "a byte offset, 0 or more", "id": "a run id"})
+	}
+	return run, offset, nil
+}
+
+// await waits, on an open stream, for the unit no agent took yet to get its log.
+func (c *LogController) await(ctx context.Context, ginContext *gin.Context, connection *websocket.Conn, run uuid.UUID, follow logFollow) (*service.LogReader, error) {
+	reader, err := service.AwaitLog(ctx, func(ctx context.Context) (*service.LogReader, error) { return follow(ctx, ginContext, run) })
+	if err != nil {
+		c.close(connection, websocket.CloseGoingAway, "the stream ended")
+	}
+	return reader, err
+}
+
+// openFrame is the first frame of a unit's and a build's log: which log is read, so that a reader
+// that comes back by offset can name it (B128).
+type openFrame struct {
+	Type    string `json:"type"`
+	Attempt int    `json:"attempt,omitempty"`
+	// Generation is the fence of the assignment whose log is read, 0 for one made from the record.
+	Generation int64 `json:"generation"`
+	// Restarted says the reader named another generation, or an offset without one: what follows
+	// is the log from its beginning.
+	Restarted bool `json:"restarted,omitempty"`
+}
+
+// open sends a unit's and a build's first frame, none for a run's log, and answers the offset the
+// stream begins at. named is the generation the reader read before, empty for none.
+func (c *LogController) open(connection *websocket.Conn, reader *service.LogReader, offset int64, named string) (int64, error) {
+	if reader.Kind == "" {
+		return offset, nil
+	}
+	opened := openFrame{Type: "opened", Attempt: reader.Attempt, Generation: reader.Generation()}
+	// an offset counts only with the generation it was read from
+	if named != strconv.FormatInt(opened.Generation, 10) && (offset > 0 || named != "") {
+		opened.Restarted, offset = true, 0
+	}
+	message, err := json.Marshal(opened)
+	if err != nil {
+		return offset, err
+	}
+	return offset, c.write(connection, websocket.TextMessage, message)
 }
 
 // refuseFollow answers a log stream that could not start: the closes of B75 for a pruned log
@@ -201,6 +323,10 @@ func (c *LogController) send(ctx context.Context, connection *websocket.Conn, re
 	frame := make([]byte, frameBytes)
 	for {
 		size, complete, err := reader.Wait(ctx, offset)
+		if errors.Is(err, service.ErrTakenBack) {
+			c.close(connection, websocket.CloseTryAgainLater, logTakenBack)
+			return offset, nil
+		}
 		if errors.Is(err, runlog.ErrPruned) {
 			c.close(connection, websocket.CloseTryAgainLater, logPruning)
 			return offset, nil
@@ -259,7 +385,7 @@ func (c *LogController) sendBytes(connection *websocket.Conn, reader *service.Lo
 
 // end sends the end frame from the record and closes normally.
 func (c *LogController) end(ctx context.Context, connection *websocket.Conn, reader *service.LogReader, offset int64) error {
-	run, err := reader.Ended(ctx)
+	ending, err := reader.Ended(ctx)
 	if err != nil {
 		c.close(connection, websocket.CloseInternalServerErr, "the run could not be read")
 		return err
@@ -268,7 +394,7 @@ func (c *LogController) end(ctx context.Context, connection *websocket.Conn, rea
 	// final 1008, one whose prune is announced a resumable close, never a verdict; a prune
 	// announced after the admission comes after the end frame, which every byte of the log
 	// preceded.
-	if run.FilesPrunedAt != nil {
+	if ending.Pruned {
 		c.close(connection, websocket.ClosePolicyViolation, logPruned)
 		return nil
 	}
@@ -276,9 +402,12 @@ func (c *LogController) end(ctx context.Context, connection *websocket.Conn, rea
 		c.close(connection, websocket.CloseTryAgainLater, logPruning)
 		return nil
 	}
-	frame := endFrame{Type: "end", State: string(run.State), ExitCode: run.ExitCode, TimedOut: run.TimedOut, Offset: offset}
-	if run.Verdict != "" {
-		frame.Verdict = new(string(run.Verdict))
+	frame := endFrame{Type: "end", Kind: reader.Kind, State: string(ending.State), ExitCode: ending.ExitCode, TimedOut: ending.TimedOut, Offset: offset}
+	if reader.Kind != "" {
+		frame.Attempt, frame.Generation = reader.Attempt, new(reader.Generation())
+	}
+	if ending.Verdict != "" {
+		frame.Verdict = new(string(ending.Verdict))
 	}
 	if err := connection.SetWriteDeadline(time.Now().Add(c.writeTimeout)); err != nil {
 		return err

@@ -15,6 +15,7 @@ import (
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/generated"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
@@ -56,6 +57,8 @@ func gateReads(run *api.RequestedRunItem) []livewiretest.Read {
 		{Target: "projects.item", Parameters: map[string]string{"name": "builder"}},
 		{Target: "runs.item", Parameters: map[string]string{"id": run.ID.String()}},
 		{Target: "runParts", Parameters: map[string]string{"id": run.ID.String()}},
+		{Target: "runUnits", Parameters: map[string]string{"id": run.ID.String()}},
+		{Target: "runUnitCounts", Parameters: map[string]string{"id": run.ID.String()}},
 	}
 }
 
@@ -84,6 +87,10 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 			{Table: "recipes", Commit: func(ctx context.Context) error {
 				_, err := admin.UpdateProject(ctx, apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Recipes: []api.Recipe{full}}, nil)
 				return err
+			}},
+			// A unit's change reaches the reads of its run, which the trigger's partition names.
+			{Table: "run_units", Commit: func(ctx context.Context) error {
+				return insertUnit(ctx, application, run.ID)
 			}},
 			{Table: "runs", Commit: func(ctx context.Context) error {
 				_, err := admin.CancelRun(ctx, apiclient.CancelRunParameters{ID: run.ID}, nil)
@@ -131,6 +138,23 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 			}},
 		},
 	})
+}
+
+// insertUnit writes one waiting unit of the run, as the planner does.
+func insertUnit(ctx context.Context, application *testapplication.Application, id uuid.UUID) error {
+	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: application.Pool, Auditor: application.Audit})
+	if err != nil {
+		return err
+	}
+	units, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: application.Pool})
+	if err != nil {
+		return err
+	}
+	run, err := runs.ByID(ctx, id)
+	if err != nil {
+		return err
+	}
+	return units.Insert(ctx, []model.RunUnit{model.NewRunUnit(*run, "example.com/a", "a")})
 }
 
 // todaysRuns is how many runs the rollup of every project holds today.

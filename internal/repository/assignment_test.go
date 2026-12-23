@@ -318,6 +318,29 @@ func TestTheRunsAssignmentsAreReadThroughTheirKey(t *testing.T) {
 	require.NotContains(t, plan, "Seq Scan", plan)
 }
 
+// What a start and a resume ask for, the assignments ended a moment ago, is read through an index,
+// however many ended before.
+func TestTheAssignmentsEndedSinceAreReadThroughAnIndex(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	agent := agentKey(t, repositories)
+	run := assigned(t, repositories, agent, uuid.New())
+	_, err := pool.Exec(t.Context(), `
+		INSERT INTO assignments (id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict)
+		SELECT gen_random_uuid(), $1, 'unit', 'example.com/unit/' || g, 1, $2, gen_random_uuid(), 1, 'finished',
+			now() - interval '1 day', now() - interval '1 hour' - g * interval '1 second', 'green'
+		FROM generate_series(1, 30000) AS g`, run.ID, agent)
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), "ANALYZE assignments")
+	require.NoError(t, err)
+
+	plan := explain(t, pool, `EXPLAIN SELECT * FROM assignments WHERE state <> 'assigned' AND kind <> 'command' AND ended_at >= $1
+		AND (ended_at, id) > ($2, $3) ORDER BY ended_at, id LIMIT 100`, time.Now().Add(-time.Minute), time.Time{}, uuid.Nil)
+
+	require.Contains(t, plan, "assignments_ended")
+	require.NotContains(t, plan, "Seq Scan", plan)
+}
+
 // Every assignment of a run names the run's one agent (B123): a move that gives it another agent
 // is refused and writes nothing.
 func TestAnAssignmentOfAnotherAgentThanTheRunsIsRefused(t *testing.T) {

@@ -100,7 +100,6 @@ func TestARefusedUnitReportOfALaterFenceLeavesThatFence(t *testing.T) {
 
 	require.True(t, dispatch.verdictDone(t.Context(), verdictKey{run: unit.ID, agent: agent.key}, &pendingVerdict{key: agent.key}, protocol.Finished{Assignment: unit.ID, Fence: 2}, writtenVerdict{err: model.ErrConflict}))
 
-	require.NoError(t, dispatch.resetLog(unit.ID))
 	unit.Session, unit.Fence, unit.Payload = agent.session, 2, unitPayload()
 	fixture.units = []model.Assignment{unit}
 	agent.pending = 1
@@ -134,7 +133,6 @@ func TestAnOldFencesEndLeavesTheNewerFencesLog(t *testing.T) {
 	dispatch.readAssignment = func(context.Context, uuid.UUID) (*model.Assignment, error) {
 		ended := unit
 		ended.State, ended.EndedAt = model.AssignmentStateGivenUp, new(time.Now())
-		require.NoError(t, dispatch.resetLog(unit.ID))
 		unit.Agent, unit.Session, unit.Fence, unit.Payload = agent.key, agent.session, 2, unitPayload()
 		fixture.units = []model.Assignment{unit}
 		agent.pending = 1
@@ -155,7 +153,7 @@ func TestAnOldFencesEndLeavesTheNewerFencesLog(t *testing.T) {
 	}{{former, 1, "old"}, {agent.key, 2, "new"}} {
 		require.NoError(t, dispatch.ReceivedLog(frame.key, 0, protocol.EncodeLog(protocol.LogBytes{Assignment: unit.ID, Fence: frame.fence, Data: []byte(frame.data)})))
 	}
-	log, err := os.ReadFile(dispatch.logs.Path(unit.ID))
+	log, err := os.ReadFile(dispatch.logs.PathOf(unit.ID, 2))
 	require.NoError(t, err)
 	require.Equal(t, "new", string(log))
 }
@@ -265,4 +263,27 @@ func TestAnEndThatTakesALaterRegisteredFenceSettlesItToo(t *testing.T) {
 		}
 	}
 	require.Equal(t, []int64{1, 2}, settled)
+}
+
+// A give-up whose commit landed and whose answer was lost is read back from the record, and its
+// log's claim goes with it as after any other (B89).
+func TestAGiveUpReadBackReleasesTheLostAgentsLog(t *testing.T) {
+	t.Parallel()
+	fixture := newGiven(t)
+	dispatch, agent := fixture.dispatch, fixture.agent
+	run := unitsRunOn(agent)
+	unit := heldUnitOf(agent, run.ID)
+	unit.Kind = model.AssignmentKindBuild
+	dispatch.unitRuns[run.ID] = run
+	dispatch.takeUnit(unit, dispatch.unitRuns)
+	ended := unit
+	ended.State, ended.Outcome.Summary, ended.EndedAt = model.AssignmentStateGivenUp, model.SummaryLostAgent, new(time.Now())
+	fixture.gone, fixture.units, fixture.run = true, []model.Assignment{ended}, run.ID
+
+	require.True(t, dispatch.giveUp(t.Context(), runEnd{agent: agent.key, run: unit.ID, fence: unit.Fence, unit: true, summary: model.SummaryLostAgent}))
+
+	require.NotContains(t, dispatch.running, unit.ID)
+	look, err := dispatch.logs.Look(unit.ID, unit.Fence, unit.Run)
+	require.NoError(t, err)
+	require.False(t, look.Claimed)
 }

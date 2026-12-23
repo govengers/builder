@@ -3,8 +3,6 @@ package service
 import (
 	"cmp"
 	"errors"
-	"fmt"
-	"io/fs"
 	"os"
 	"time"
 
@@ -24,9 +22,11 @@ type runCopy struct {
 	copier *runlog.Copier // nil until the first frame
 	agent  uuid.UUID
 	fence  int64
-	ending bool
-	stop   func() bool // the logCompletion timer of an ended run
-	end    int64       // the length of the agent's closed file (logEnd), -1 before
+	// generation names the log it copies: a build's or unit's fence, 1 for a command run (B128).
+	generation int64
+	ending     bool
+	stop       func() bool // the logCompletion timer of an ended run
+	end        int64       // the length of the agent's closed file (logEnd), -1 before
 	// asked is the offset the last resend asked for, at askedAt: a gap is asked for once until
 	// the copy moves past it or resendAgain passed.
 	asked   int64
@@ -48,40 +48,53 @@ func (d *AgentDispatch) ReceivedLog(key uuid.UUID, _ int64, frame []byte) error 
 	if err != nil {
 		return err
 	}
-	copier := d.copierOf(key, log.Assignment, log.Fence)
-	if copier == nil {
+	current := d.copierOf(key, log.Assignment, log.Fence)
+	if current == nil {
 		return nil
 	}
-	size, err := copier.Append(log.Offset, log.Data)
+	size, err := current.Append(log.Offset, log.Data)
 	switch {
 	case errors.Is(err, runlog.ErrGap):
-		d.askResend(key, log.Assignment, size)
+		d.askResend(key, log.Assignment, size, current)
 	case err != nil && !errors.Is(err, runlog.ErrClosed):
 		we := wideevent.Begin(d.emitter, "run.log_copy")
 		we.UUID("run.id", log.Assignment).UUID("agent.key", key).Failure(err)
 		we.Emit()
 	}
-	d.copied(log.Assignment, size)
+	d.copied(log.Assignment, current, size)
 	return nil
 }
 
-// resetLog drops what the server has of a given-up unit's log before the unit is taken again: the
-// next agent's log begins at its start, not after its predecessor's bytes (B143). Until the next
-// fence is taken the log is no agent's copy, so the old one cannot write it again.
-func (d *AgentDispatch) resetLog(id uuid.UUID) error {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-	d.closeCopy(id)
-	d.copies[id] = &runCopy{end: -1, asked: -1}
-	if err := os.Remove(d.logs.Path(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("reset the log of assignment %s: %w", id, err)
+// generationOf is the generation of the log of the run or assignment id at fence: a build's or
+// unit's its fence, so each agent that takes it writes its own file, a command run's 1 whatever
+// its fence; the caller holds the mutex.
+func (d *AgentDispatch) generationOf(id uuid.UUID, fence int64) int64 {
+	if _, held := d.units[id]; held {
+		return fence
 	}
-	return nil
+	return 1
+}
+
+// claimLog is the run's or assignment's copy, claimed for owner now, before any byte of it comes;
+// the caller holds the mutex.
+func (d *AgentDispatch) claimLog(id uuid.UUID, owner dispatched, generation int64) *runCopy {
+	current := d.copies[id]
+	if current == nil {
+		current = &runCopy{agent: owner.agent, fence: owner.fence, generation: generation, end: -1, asked: -1}
+		d.copies[id] = current
+	}
+	if current.copier == nil {
+		if copier, err := d.logs.Copy(id, current.generation); err == nil {
+			current.copier = copier // another writer has the log otherwise: none of this owner
+		}
+	}
+	return current
 }
 
 // copierOf is the copy of the run's log for a frame of the agent's assignment of fence, opened at
-// its first frame; nil for a frame of another agent or fence, or of a run no agent owns.
-func (d *AgentDispatch) copierOf(key, run uuid.UUID, fence int64) *runlog.Copier {
+// its first frame; nil for a frame of another agent or fence, of a run no agent owns, or of a log
+// another writer has.
+func (d *AgentDispatch) copierOf(key, run uuid.UUID, fence int64) *runCopy {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	current := d.copies[run]
@@ -90,25 +103,31 @@ func (d *AgentDispatch) copierOf(key, run uuid.UUID, fence int64) *runlog.Copier
 		if !owned || owner.agent != key || owner.fence != fence {
 			return nil
 		}
-		current = &runCopy{agent: key, fence: fence, end: -1, asked: -1}
-		d.copies[run] = current
-	}
-	if current.agent != key || current.fence != fence {
+	} else if current.agent != key || current.fence != fence {
 		return nil
 	}
-	if current.copier == nil {
-		copier, err := d.logs.Copy(run)
-		if err != nil {
-			return nil // another writer has the log: none of this assignment
-		}
-		current.copier = copier
+	if current = d.claimLog(run, dispatched{agent: key, fence: fence}, d.generationOf(run, fence)); current.copier == nil {
+		return nil
 	}
-	return current.copier
+	return current
 }
 
-// copied notes that the run's copy holds size bytes: a verdict waiting for them is tried, and the
-// copy of an ended run whose agent closed its file at no more than size closes.
-func (d *AgentDispatch) copied(run uuid.UUID, size int64) {
+// Append writes a frame into the copy, which has its copier.
+func (c *runCopy) Append(offset int64, data []byte) (int64, error) {
+	return c.copier.Append(offset, data)
+}
+
+// copyOf is the run's copy now, nil for none.
+func (d *AgentDispatch) copyOf(run uuid.UUID) *runCopy {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return d.copies[run]
+}
+
+// copied notes that the copy of the run's log holds size bytes: a verdict waiting for them is
+// tried, and the copy of an ended run whose agent closed its file at no more than size closes,
+// unless another has taken its place meanwhile.
+func (d *AgentDispatch) copied(run uuid.UUID, measured *runCopy, size int64) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	for registered, verdict := range d.verdicts {
@@ -116,7 +135,7 @@ func (d *AgentDispatch) copied(run uuid.UUID, size int64) {
 			signal(verdict.wake)
 		}
 	}
-	if current := d.copies[run]; current != nil && current.ending && current.end >= 0 && size >= current.end {
+	if current := d.copies[run]; current != nil && current == measured && current.ending && current.end >= 0 && size >= current.end {
 		d.closeCopy(run)
 	}
 }
@@ -129,23 +148,37 @@ func (d *AgentDispatch) copySize(run uuid.UUID) int64 {
 	return d.copySizeLocked(run)
 }
 
-// copySizeLocked is copySize; the caller holds the mutex.
+// copySizeLocked is copySize; the caller holds the mutex. A copy knows which log it copies; the
+// dispatch may have forgotten its unit, or never held it (after a restart).
 func (d *AgentDispatch) copySizeLocked(run uuid.UUID) int64 {
-	if current := d.copies[run]; current != nil && current.copier != nil {
+	if current := d.copies[run]; current != nil {
+		return d.logSizeLocked(run, current.generation)
+	}
+	return d.logSizeLocked(run, d.generationOf(run, d.running[run].fence))
+}
+
+// logSizeLocked is the bytes the leader has of one generation of a log: its copy's, else its
+// file's; the caller holds the mutex.
+func (d *AgentDispatch) logSizeLocked(run uuid.UUID, generation int64) int64 {
+	if current := d.copies[run]; current != nil && current.copier != nil && current.generation == generation {
 		return current.copier.Size()
 	}
-	information, err := os.Stat(d.logs.Path(run))
+	information, err := os.Stat(d.logs.PathOf(run, generation))
 	if err != nil {
 		return 0
 	}
 	return information.Size()
 }
 
-// askResend asks the agent for the run's log from offset on (B89).
-func (d *AgentDispatch) askResend(key, run uuid.UUID, offset int64) {
+// askResend asks the agent for the run's log from offset on (B89): what the copy measured lacks, nil
+// for a run without one. Nothing once another copy has taken its place.
+func (d *AgentDispatch) askResend(key, run uuid.UUID, offset int64, measured *runCopy) {
 	d.mutex.Lock()
 	agent := d.agents[key]
-	if current := d.copies[run]; current != nil {
+	current := d.copies[run]
+	if current != measured {
+		agent = nil
+	} else if current != nil {
 		if current.asked == offset && time.Since(current.askedAt) < resendAgain {
 			agent = nil // asked already: the agent is sending from there
 		} else {
@@ -178,7 +211,7 @@ func (d *AgentDispatch) endLog(key uuid.UUID, end protocol.LogEnd) {
 	current := d.copies[end.Assignment]
 	if current == nil {
 		if owner, owned := d.running[end.Assignment]; owned && owner.agent == key && owner.fence == end.Fence {
-			current = &runCopy{agent: key, fence: end.Fence, end: -1, asked: -1}
+			current = &runCopy{agent: key, fence: end.Fence, generation: d.generationOf(end.Assignment, end.Fence), end: -1, asked: -1}
 			d.copies[end.Assignment] = current
 		}
 	}
@@ -187,12 +220,28 @@ func (d *AgentDispatch) endLog(key uuid.UUID, end protocol.LogEnd) {
 		return
 	}
 	current.end = end.Bytes
+	size := d.logSizeLocked(end.Assignment, current.generation)
 	d.mutex.Unlock()
-	if size := d.copySize(end.Assignment); size < end.Bytes {
-		d.askResend(key, end.Assignment, size)
+	if size < end.Bytes {
+		d.askResend(key, end.Assignment, size, current)
 		return
 	}
-	d.copied(end.Assignment, d.copySize(end.Assignment))
+	d.copied(end.Assignment, current, size)
+}
+
+// keepEmptyLog gives a log reported empty its file, before its verdict is recorded: it is a log,
+// and a run answered from this one reads it (B74). A copy's file opens with its first part, so
+// none would come of a command that wrote nothing. The write is outside the dispatch's lock.
+func (d *AgentDispatch) keepEmptyLog(key, run uuid.UUID, fence int64) {
+	current := d.copierOf(key, run, fence)
+	if current == nil {
+		return
+	}
+	if _, err := current.Append(0, nil); err != nil && !errors.Is(err, runlog.ErrClosed) {
+		we := wideevent.Begin(d.emitter, "run.log_copy")
+		we.UUID("run.id", run).Failure(err)
+		we.Emit()
+	}
 }
 
 // endCopy starts the completion of an ended run's copy (B89): frames of its last fence are taken
@@ -208,13 +257,13 @@ func (d *AgentDispatch) endCopyOf(ended model.Run, owner dispatched) {
 	endedAt := cmp.Or(ended.FinishedAt, ended.CancelledAt)
 	switch {
 	case owesNoLogEnd(ended):
-		d.closeCopy(ended.ID)
+		d.closeCopyUpTo(ended.ID, owner.fence)
 	case endedAt == nil:
 		d.endCopy(ended.ID, owner)
 	case time.Until(endedAt.Add(logCompletion)) > 0:
 		d.endCopyIn(ended.ID, owner, time.Until(endedAt.Add(logCompletion)))
 	default:
-		d.closeCopy(ended.ID)
+		d.closeCopyUpTo(ended.ID, owner.fence)
 	}
 }
 
@@ -222,26 +271,34 @@ func (d *AgentDispatch) endCopyOf(ended model.Run, owner dispatched) {
 // gone, revoked, abandoned the run or restarted without it, so no logEnd is waited for (B89). A verdict of
 // the agent's own with such a summary is no give-up: its log's tail is still owed.
 func owesNoLogEnd(ended model.Run) bool {
-	return ended.Assignment != nil && ended.Assignment.State == model.AssignmentStateGivenUp &&
-		(ended.Summary == model.SummaryLostAgent || ended.Summary == model.SummaryAgentRestarted || ended.Summary == model.SummaryAgentRevoked)
+	return ended.Assignment != nil && lostItsLog(ended.Assignment.State, ended.Summary)
+}
+
+// lostItsLog says whether an assignment was given up with its agent, which sends nothing more.
+func lostItsLog(state model.AssignmentState, summary string) bool {
+	return state == model.AssignmentStateGivenUp &&
+		(summary == model.SummaryLostAgent || summary == model.SummaryAgentRestarted || summary == model.SummaryAgentRevoked)
 }
 
 // endCopyIn is endCopy with the completion's bound after delay; the caller holds the mutex.
 func (d *AgentDispatch) endCopyIn(run uuid.UUID, owner dispatched, delay time.Duration) {
-	current := d.copies[run]
-	if current == nil {
-		current = &runCopy{agent: owner.agent, fence: owner.fence, end: -1, asked: -1}
-		d.copies[run] = current
+	d.endLogIn(run, owner, cmp.Or(owner.generation, d.generationOf(run, owner.fence)), delay)
+}
+
+// endLogIn ends the copy of one generation of a log after delay. An end of an earlier fence than
+// the copy's changes nothing: it touches its own fence's log alone. The caller holds the mutex.
+func (d *AgentDispatch) endLogIn(run uuid.UUID, owner dispatched, generation int64, delay time.Duration) {
+	if current := d.copies[run]; current != nil && current.fence != owner.fence {
+		if current.fence > owner.fence {
+			return
+		}
+		d.closeCopy(run)
 	}
-	if current.ending || current.fence > owner.fence { // an old fence's end leaves a newer one's copy
+	current := d.claimLog(run, owner, generation) // the followers wait for its end, not for none
+	if current.ending {
 		return
 	}
 	current.ending = true
-	if current.copier == nil {
-		if copier, err := d.logs.Copy(run); err == nil {
-			current.copier = copier // the followers wait for its end, not for none
-		}
-	}
 	if d.stopped {
 		return // the server stops: nothing is armed after
 	}
@@ -257,6 +314,17 @@ func (d *AgentDispatch) endCopyIn(run uuid.UUID, owner dispatched, delay time.Du
 	}
 }
 
+// releaseLost closes the copy of a build's or unit's log given up with its agent, which sends
+// nothing more: its claim would only hold readers and the run's log back (B89, B128).
+func (d *AgentDispatch) releaseLost(assignment model.Assignment) {
+	if !lostItsLog(assignment.State, assignment.Outcome.Summary) {
+		return
+	}
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.closeCopyUpTo(assignment.ID, assignment.Fence)
+}
+
 // OwesLog implements Agents: from the assignment until the run is withdrawn or settled, the
 // copy of its log may not have opened yet; afterwards the copy's writer says it.
 func (d *AgentDispatch) OwesLog(run uuid.UUID) bool {
@@ -267,6 +335,15 @@ func (d *AgentDispatch) OwesLog(run uuid.UUID) bool {
 	_, writing := d.writing[run]
 	current := d.copies[run]
 	return running || settling || writing || current != nil && current.copier == nil
+}
+
+// closeCopyUpTo closes the run's copy for an end of fence. A later fence's copy is another
+// taking's and stays: an end may be read, or retried, after the unit was taken again (B143). The
+// caller holds the mutex.
+func (d *AgentDispatch) closeCopyUpTo(run uuid.UUID, fence int64) {
+	if current := d.copies[run]; current != nil && current.fence <= fence {
+		d.closeCopy(run)
+	}
 }
 
 // closeCopy closes the run's copy, so B72's end frame follows its last byte; the caller holds the

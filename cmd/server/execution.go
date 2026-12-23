@@ -315,12 +315,26 @@ func newDispatcher(options *applicationOptions, businessServices *services, with
 	if err != nil {
 		return nil, err
 	}
+	unitLogs, err := unitLogsOf(options, businessServices, with)
+	if err != nil {
+		return nil, err
+	}
 	return service.NewDispatcher(&service.DispatcherOptions{
+		UnitLogs:   unitLogs,
 		RunService: businessServices.runs, IntakeService: with.intake, ExecutionService: with.executions, AnswerService: with.answers,
 		Sandboxes: with.reached.serverSandboxes(), Logs: with.reached.logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter,
 		Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
 		Registerer: options.Metrics, Namespace: server.Namespace, Agents: onAgents,
 		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
+	})
+}
+
+// unitLogsOf writes the logs of units runs (B128). Only agents execute such runs, but what the
+// record owes is written whatever executes now: a server switched back to M1's executor finds it.
+func unitLogsOf(options *applicationOptions, businessServices *services, with *dispatching) (*service.UnitLogService, error) {
+	return service.NewUnitLogService(&service.UnitLogServiceOptions{
+		RunRepository: businessServices.runRecords, RunUnitRepository: businessServices.unitRecords, Logs: with.reached.logs,
+		Emitter: options.Emitter, Leadership: options.Leader,
 	})
 }
 
@@ -404,7 +418,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 		return nil, err
 	}
 	logService, err := service.NewLogService(&service.LogServiceOptions{
-		RunService: businessServices.runs, Logs: logs, Leadership: options.Leader, Registerer: options.Metrics, Namespace: server.Namespace,
+		RunService: businessServices.runs, Units: businessServices.unitViews, Logs: logs, Leadership: options.Leader, Registerer: options.Metrics, Namespace: server.Namespace,
 		LogOwed: businessServices.slots.owesLog,
 	})
 	if err != nil {

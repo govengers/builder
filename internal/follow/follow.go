@@ -33,9 +33,15 @@ var ErrProtocol = errors.New("the log stream broke its protocol")
 
 // End is the end frame of a run's log: the run has ended and every byte up to Offset was sent.
 type End struct {
-	State    string `json:"state"`
-	Verdict  string `json:"verdict"`
-	ExitCode *int   `json:"exitCode"`
+	// Kind is "unit" or "build" for those logs, empty for a run's.
+	Kind string `json:"kind"`
+	// Attempt and Generation name the unit's or build's log that was read: the unit's attempt,
+	// and how often that log had begun anew. A server before them sends none.
+	Attempt    int    `json:"attempt"`
+	Generation *int64 `json:"generation"`
+	State      string `json:"state"`
+	Verdict    string `json:"verdict"`
+	ExitCode   *int   `json:"exitCode"`
 	// TimedOut is a red run by its timeout (B132); a server before it sends none.
 	TimedOut bool  `json:"timedOut"`
 	Offset   int64 `json:"offset"`
@@ -45,9 +51,50 @@ type End struct {
 type frame struct {
 	Type string `json:"type"`
 	End
+	// Restarted is the opening frame's word that the log is another generation than the reader
+	// named; Attempt and Generation name it there as at the end.
+	Restarted bool `json:"restarted"`
 }
 
-const frameTypeEnd = "end"
+const (
+	frameTypeEnd    = "end"
+	frameTypeOpened = "opened"
+)
+
+// restartedLine stands in the output where a log that began anew starts (B128).
+const restartedLine = "\n[builder] the %s was taken back from its agent: the log above is not whole. The next agent's follows from its beginning\n"
+
+// Unit names one unit attempt of a run, whose own log is followed instead of the run's (B128),
+// or the run's build.
+type Unit struct {
+	// Name is the package's import path or directory; empty for the run's log.
+	Name string
+	// Attempt is the attempt, the newest for 0.
+	Attempt int
+	// Build asks for the whole log of the run's build instead.
+	Build bool
+}
+
+// route is the log's route below the run's, and the query it takes.
+func (u Unit) route(query url.Values) string {
+	switch {
+	case u.Build:
+		return "build-log"
+	case u.Name == "":
+		return "log"
+	}
+	query.Set("unit", u.Name)
+	if u.Attempt > 0 {
+		query.Set("attempt", strconv.Itoa(u.Attempt))
+	}
+	return "unit-log"
+}
+
+// logKindHeader marks an answer of the unit's and the build's log route (B128).
+const logKindHeader = "Builder-Log"
+
+// ErrOlderServer is a server that has no route for a unit's or a build's log.
+var ErrOlderServer = errors.New("the server is older than the logs of single units and builds; the run's log is `builder log <run id>`")
 
 // Options configure a Follower. Zero durations and counts take the defaults.
 type Options struct {
@@ -58,6 +105,8 @@ type Options struct {
 	// Limits bound how long a follow goes on without progress: a byte of the log, the end frame,
 	// or a connection that held for MaximumBackoff.
 	patience.Limits
+	// Unit is the unit whose log is followed, none for a run's log.
+	Unit Unit
 	// IdleTimeout is how long a connection may stay silent, neither data nor ping, before it is
 	// given up and resumed (default 75 s: the server pings every 30 s, B72).
 	IdleTimeout      time.Duration
@@ -141,12 +190,13 @@ type Events struct {
 // does a name or certificate that fails before any connection opened, a cancelled ctx its error.
 func (f *Follower) Follow(ctx context.Context, runID string, offset int64, output io.Writer, events Events) (End, error) {
 	session := session{budget: patience.New(f.options.Limits), patience: f.options.Patience, events: events}
+	followed := &target{run: runID, unit: f.options.Unit, output: output}
 	for attempt := 1; ; attempt++ {
 		life := life{silentUntil: session.budget.Deadline()}
 		started := time.Now()
 		bounded, stop := session.budget.Bound(ctx)
-		connect := f.connect(bounded, runID, offset, func() { session.opened(offset, attempt) })
-		reached, end, err := f.stream(ctx, connect, offset, output, &life)
+		connect := f.connect(bounded, followed, offset, func() { session.opened(offset, attempt) })
+		reached, end, err := f.stream(ctx, followed, connect, offset, &life)
 		cut := life.heard.IsZero() && session.budget.Over()
 		stop()
 		if err == nil && end.Offset == reached {
@@ -257,11 +307,11 @@ func silent(err error) bool {
 	return errors.As(err, &timeout) && timeout.Timeout()
 }
 
-// connect dials the run's log stream at offset, within ctx; opened runs once the handshake
+// connect dials the followed log's stream at offset, within ctx; opened runs once the handshake
 // succeeded.
-func (f *Follower) connect(ctx context.Context, runID string, offset int64, opened func()) func() (*websocket.Conn, error) {
+func (f *Follower) connect(ctx context.Context, followed *target, offset int64, opened func()) func() (*websocket.Conn, error) {
 	return func() (*websocket.Conn, error) {
-		connection, err := f.dial(ctx, runID, offset)
+		connection, err := f.dial(ctx, followed, offset)
 		if err == nil {
 			opened()
 		}
@@ -301,10 +351,10 @@ func resumable(err error) bool {
 	return errors.As(err, &resumableFailure)
 }
 
-// stream reads one connection, which connect dials: the bytes from offset until the end frame
-// or a failure; life records when it opened and what was heard. It answers the offset reached
-// either way.
-func (f *Follower) stream(ctx context.Context, connect func() (*websocket.Conn, error), offset int64, output io.Writer, life *life) (int64, End, error) {
+// stream reads one connection, which connect dials: the bytes of followed from offset until the
+// end frame or a failure; life records when it opened and what was heard. It answers the offset
+// reached either way.
+func (f *Follower) stream(ctx context.Context, followed *target, connect func() (*websocket.Conn, error), offset int64, life *life) (int64, End, error) {
 	connection, err := connect()
 	if err != nil {
 		return offset, End{}, err
@@ -318,24 +368,62 @@ func (f *Follower) stream(ctx context.Context, connect func() (*websocket.Conn, 
 	reader.prepare()
 	defer reader.askForLife()()
 	for {
-		end, written, err := reader.next(output)
+		received, written, err := reader.next(followed.output)
 		offset += written
-		if err != nil || end != nil {
-			return offset, valueOf(end), err
+		switch {
+		case err != nil:
+			return offset, End{}, err
+		case received == nil:
+		case received.Type == frameTypeEnd:
+			return offset, received.End, nil
+		default:
+			if offset, err = followed.opened(*received, offset); err != nil {
+				return offset, End{}, err
+			}
 		}
 	}
 }
 
-func valueOf(end *End) End {
-	if end == nil {
-		return End{}
-	}
-	return *end
+// target is the log one Follow reads over its connections, and where it writes it.
+type target struct {
+	run  string
+	unit Unit
+	// generation is the log's as the last connection's opening frame named it, nil before one.
+	generation *int64
+	output     io.Writer
 }
 
-func (f *Follower) dial(ctx context.Context, runID string, offset int64) (*websocket.Conn, error) {
-	address := f.base.JoinPath("api", "v1", "runs", runID, "log")
-	address.RawQuery = url.Values{"offset": {strconv.FormatInt(offset, 10)}}.Encode()
+// opened keeps what the opening frame names, so that the next connection asks for the same log,
+// and answers the offset the stream goes on at: 0 for a log that began anew.
+func (t *target) opened(received frame, offset int64) (int64, error) {
+	if received.Attempt > 0 {
+		t.unit.Attempt = received.Attempt
+	}
+	t.generation = received.Generation
+	if !received.Restarted {
+		return offset, nil
+	}
+	what := "unit"
+	if t.unit.Build {
+		what = "build"
+	}
+	if _, err := fmt.Fprintf(t.output, restartedLine, what); err != nil {
+		return offset, fmt.Errorf("write the log: %w", err)
+	}
+	return 0, nil
+}
+
+// dial connects to the followed log from offset. A unit's newest attempt is resolved by the first
+// connection and held in followed, so a later one resumes the same log at the same offset.
+func (f *Follower) dial(ctx context.Context, followed *target, offset int64) (*websocket.Conn, error) {
+	runID, unit := followed.run, &followed.unit
+	query := url.Values{"offset": {strconv.FormatInt(offset, 10)}}
+	route := unit.route(query)
+	if followed.generation != nil {
+		query.Set("generation", strconv.FormatInt(*followed.generation, 10))
+	}
+	address := f.base.JoinPath("api", "v1", "runs", runID, route)
+	address.RawQuery = query.Encode()
 	header := http.Header{"Authorization": {"Bearer " + f.options.APIKey}}
 	connection, response, err := f.dialAbortable(ctx, address.String(), header)
 	if response != nil && response.Body != nil {
@@ -343,6 +431,9 @@ func (f *Follower) dial(ctx context.Context, runID string, offset int64) (*webso
 	}
 	if err == nil {
 		return connection, nil
+	}
+	if response != nil && response.StatusCode == http.StatusNotFound && route != "log" && response.Header.Get(logKindHeader) == "" {
+		return nil, fmt.Errorf("log stream of run %s: %w: %w", runID, ErrOlderServer, ErrRefused)
 	}
 	if response != nil && refusedStatus(response.StatusCode) {
 		return nil, fmt.Errorf("log stream of run %s: HTTP %d: %w", runID, response.StatusCode, ErrRefused)
@@ -462,10 +553,10 @@ func (r *frameReader) hear() {
 }
 
 // next copies the next binary frame to output as it arrives, however large (a replay of the
-// whole log is one frame, B71), and answers how many bytes it wrote; or it answers the end
-// frame. Unknown text frame types are skipped, so the server may add some; a text frame that is
+// whole log is one frame, B71), and answers how many bytes it wrote; or it answers the end or
+// the opening frame. Unknown text frame types are skipped, so the server may add some; a text frame that is
 // no JSON is a protocol error, which no new connection mends.
-func (r *frameReader) next(output io.Writer) (*End, int64, error) {
+func (r *frameReader) next(output io.Writer) (*frame, int64, error) {
 	for {
 		messageType, message, err := r.connection.NextReader()
 		var closeError *websocket.CloseError
@@ -482,9 +573,9 @@ func (r *frameReader) next(output io.Writer) (*End, int64, error) {
 			written, err := r.copyFrame(output, message)
 			return nil, written, err
 		case websocket.TextMessage:
-			end, err := r.readTextFrame(message)
-			if err != nil || end != nil {
-				return end, 0, err
+			received, err := r.readTextFrame(message)
+			if err != nil || received != nil {
+				return received, 0, err
 			}
 		}
 	}
@@ -511,7 +602,7 @@ func (r *frameReader) copyFrame(output io.Writer, message io.Reader) (int64, err
 	}
 }
 
-func (r *frameReader) readTextFrame(message io.Reader) (*End, error) {
+func (r *frameReader) readTextFrame(message io.Reader) (*frame, error) {
 	data, err := io.ReadAll(io.LimitReader(message, maximumTextFrameBytes+1))
 	if err != nil {
 		return nil, &resumableError{cause: fmt.Errorf("read the log stream: %w", err)}
@@ -523,8 +614,8 @@ func (r *frameReader) readTextFrame(message io.Reader) (*End, error) {
 	if err := json.Unmarshal(data, &received); err != nil {
 		return nil, fmt.Errorf("%w: a text frame that is no JSON object: %w", ErrProtocol, err)
 	}
-	if received.Type != frameTypeEnd {
-		return nil, nil //nolint:nilnil // an unknown frame type: no end, no error, the caller reads on
+	if received.Type != frameTypeEnd && received.Type != frameTypeOpened {
+		return nil, nil //nolint:nilnil // an unknown frame type: nothing, the caller reads on
 	}
-	return &received.End, nil
+	return &received, nil
 }

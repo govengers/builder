@@ -260,6 +260,8 @@ type RunItem struct {
 	Command []string     `json:"command"`
 	Units   *RecipeUnits `json:"units,omitempty"`
 	Parts   []RecipePart `json:"parts,omitempty"`
+	// FirstFailure is a units run's first red unit (B124), absent while it has none.
+	FirstFailure *FirstFailure `json:"firstFailure,omitempty"`
 	// ParentRun is the split run a part belongs to (design B136), Part its name, ShardIndex and
 	// ShardTotal which shard of the part it is.
 	ParentRun      *uuid.UUID `json:"parentRun"`

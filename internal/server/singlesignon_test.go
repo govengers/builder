@@ -480,7 +480,8 @@ func TestNoGetChangesStateButSingleSignOns(t *testing.T) {
 		"/api/health", "/api/ready", "/api/v1/agent-runs", "/api/v1/agents", "/api/v1/agents/blobs/:sha256",
 		"/api/v1/agents/objects/:project/info/refs", "/api/v1/agents/socket", "/api/v1/filters", "/api/v1/insights", "/api/v1/keys",
 		"/api/v1/projects", "/api/v1/projects/:name", "/api/v1/run-figures", "/api/v1/runs", "/api/v1/runs/:id",
-		"/api/v1/runs/:id/log", "/api/v1/runs/:id/parts", "/api/v1/socket", "/api/v1/version",
+		"/api/v1/runs/:id/build-log", "/api/v1/runs/:id/log", "/api/v1/runs/:id/parts", "/api/v1/runs/:id/unit-counts",
+		"/api/v1/runs/:id/unit-log", "/api/v1/runs/:id/units", "/api/v1/socket", "/api/v1/version",
 		"/auth/me", "/auth/methods", "/auth/oidc/callback", "/auth/oidc/login", "/git/:repository/info/refs",
 	}, read)
 }

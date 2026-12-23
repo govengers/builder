@@ -112,6 +112,9 @@ func toRunItem(run model.Run) api.RunItem {
 		FilesPrunedAt: run.FilesPrunedAt, MaintenanceUntil: run.MaintenanceUntil, AgentID: run.AgentID,
 		Load: toRunLoad(run.Load),
 	}
+	if failure := run.FirstFailure; failure != nil {
+		item.FirstFailure = &api.FirstFailure{Unit: failure.Unit, Attempt: failure.Attempt, Tests: failure.Tests, WillRetry: failure.WillRetry}
+	}
 	if run.Verdict != "" {
 		item.Verdict = new(api.Verdict(run.Verdict))
 	}

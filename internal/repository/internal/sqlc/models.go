@@ -396,6 +396,19 @@ type RunUnit struct {
 	Summary         string
 }
 
+type RunUnitLine struct {
+	RunID   uuid.UUID
+	Unit    string
+	Attempt int64
+}
+
+type RunUnitLog struct {
+	RunID     uuid.UUID
+	Length    int64
+	BuildDone bool
+	Settled   bool
+}
+
 type TestFact struct {
 	RunID                uuid.UUID
 	FinishedOn           pgtype.Date

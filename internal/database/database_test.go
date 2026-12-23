@@ -379,3 +379,39 @@ func TestAReadLeavesItsConnectionAsItFoundIt(t *testing.T) {
 	_ = read.Rollback(t.Context()) // the cancelled statement may already have ended the connection
 	asFound("a context cancelled during a statement")
 }
+
+// A units run under way as the server is updated owes its log from the update on (B128): nothing
+// else would ever write it. A finished one owes none, and one without a build yet owes it with
+// its build.
+func TestAnUpgradeOwesTheLogsOfUnitsRunsUnderWay(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	pool, err := database.NewPool(ctx, empty.Database(t), 4)
+	require.NoError(t, err)
+	defer pool.Close()
+	require.NoError(t, database.MigrateTo(ctx, pool, 68))
+	var admin, agent, project uuid.UUID
+	require.NoError(t, pool.QueryRow(ctx, "INSERT INTO api_keys (name, role, key_hash) VALUES ('admin', 'admin', decode(repeat('ab', 32), 'hex')) RETURNING id").Scan(&admin))
+	require.NoError(t, pool.QueryRow(ctx, "INSERT INTO api_keys (name, role, key_hash) VALUES ('agent', 'agent', decode(repeat('ac', 32), 'hex')) RETURNING id").Scan(&agent))
+	require.NoError(t, pool.QueryRow(ctx, "INSERT INTO projects (name, image, created_by, updated_by) VALUES ('builder', 'sandbox:1', $1, $1) RETURNING id", admin).Scan(&project))
+	run := func(state string, built bool) uuid.UUID {
+		var id uuid.UUID
+		require.NoError(t, pool.QueryRow(ctx, `INSERT INTO runs (project_id, recipe, units, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at, started_at, agent_id, finished_at, verdict)
+VALUES ($1, 'check', '{}', 60, 'check', 'sandbox:1', $2, repeat('a', 40), $3, now(), now(), $4,
+    CASE WHEN $2 = 'finished' THEN now() END, CASE WHEN $2 = 'finished' THEN 'green' END) RETURNING id`, project, state, admin, agent).Scan(&id))
+		if built {
+			_, err := pool.Exec(ctx, "INSERT INTO assignments (id, run_id, kind, agent_id, agent_session, fence, state, assigned_at) VALUES (gen_random_uuid(), $1, 'build', $2, gen_random_uuid(), 1, 'assigned', now())", id, agent)
+			require.NoError(t, err)
+		}
+		return id
+	}
+	running, _, _ := run("running", true), run("finished", true), run("queued", false)
+
+	require.NoError(t, database.Migrate(ctx, pool))
+
+	rows, err := pool.Query(ctx, "SELECT run_id FROM run_unit_logs WHERE NOT settled")
+	require.NoError(t, err)
+	owed, err := pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{running}, owed)
+}

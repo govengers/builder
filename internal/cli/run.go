@@ -397,8 +397,10 @@ func (r *runVerb) cancel(ctx context.Context, runID string) (Run, error) {
 // --cancel-on-interrupt cancels the run.
 func (r *runVerb) followToEnd(ctx context.Context, runID string) error {
 	stopTelling := r.tellAwaited(ctx, runID)
+	stop := sayFirstFailure(ctx, r.api, r.reporter, runID)
 	end, err := followLog(ctx, r.follower, r.reporter, runID, 0)
 	stopTelling()
+	stop()
 	if err != nil && ctx.Err() != nil {
 		return r.interrupted(ctx, runID)
 	}

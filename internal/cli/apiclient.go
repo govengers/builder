@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -208,6 +209,29 @@ func (c *APIClient) WatchRun(ctx context.Context, id string) (<-chan Run, error)
 	return runs, nil
 }
 
+// FirstFailure subscribes to the run and answers its first red unit once it has one (B124).
+func (c *APIClient) FirstFailure(ctx context.Context, id string) (*api.FirstFailure, error) {
+	runID, err := parseRunID(id)
+	if err != nil {
+		return nil, err
+	}
+	subscription, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pushes, err := c.client.SubscribeRunsItem(subscription, apiclient.RunsItemParameters{ID: runID})
+	if err != nil {
+		return nil, err
+	}
+	for push := range pushes {
+		if push.Kind == livewire.PushError {
+			return nil, push.Err
+		}
+		if push.Data.FirstFailure != nil {
+			return push.Data.FirstFailure, nil
+		}
+	}
+	return nil, cmp.Or(ctx.Err(), errors.New("the subscription of the run ended"))
+}
+
 // RunParts reads a split run's parts.
 func (c *APIClient) RunParts(ctx context.Context, id string) ([]Run, error) {
 	runID, err := parseRunID(id)
@@ -286,6 +310,7 @@ func toRun(item api.RunItem) Run {
 		StartedAt: item.StartedAt, FinishedAt: item.FinishedAt, CancelledAt: item.CancelledAt,
 		StageDurations: toStageDurations(item.StageDurations),
 		Load:           item.Load,
+		FirstFailure:   item.FirstFailure,
 		Agent:          valueOf(item.AgentName),
 		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds, MaintenanceUntil: item.MaintenanceUntil,
 		WaitingFor: string(valueOf(item.WaitingFor)), WaitingFailure: valueOf(item.WaitingFailure),

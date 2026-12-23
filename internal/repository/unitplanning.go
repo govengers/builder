@@ -103,3 +103,13 @@ func (r *RunRepository) FirstFailure(ctx context.Context, id uuid.UUID) (model.F
 	}
 	return failure, true, nil
 }
+
+// firstFailureOf is the stored first failure, nil for none. Only SetFirstFailure writes the
+// column, so what does not decode is no failure to show.
+func firstFailureOf(encoded []byte) *model.FirstFailure {
+	var failure model.FirstFailure
+	if encoded == nil || json.Unmarshal(encoded, &failure) != nil {
+		return nil
+	}
+	return &failure
+}

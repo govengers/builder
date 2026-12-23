@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/urfave/cli/v3"
@@ -13,10 +14,13 @@ import (
 )
 
 const (
-	flagOffset = "offset"
-	flagSource = "source"
-	flagPart   = "part"
-	flagState  = "state"
+	flagOffset  = "offset"
+	flagSource  = "source"
+	flagPart    = "part"
+	flagState   = "state"
+	flagUnit    = "unit"
+	flagBuild   = "build"
+	flagAttempt = "attempt"
 )
 
 func (c *CLI) logCommand() *cli.Command {
@@ -28,6 +32,9 @@ func (c *CLI) logCommand() *cli.Command {
 			&cli.Int64Flag{Name: flagOffset, Usage: "start at this byte of the log"},
 			&cli.BoolFlag{Name: flagSource, Usage: "of a run answered from the record, the log of the run that answered it"},
 			&cli.StringFlag{Name: flagPart, Usage: "of a split run, the log of one part: <name> or <name>/<shard>"},
+			&cli.StringFlag{Name: flagUnit, Usage: "of a units run, the log of one unit: its import path or directory"},
+			&cli.IntFlag{Name: flagAttempt, Usage: "with --unit, the attempt; the newest without"},
+			&cli.BoolFlag{Name: flagBuild, Usage: "of a units run, the whole log of its build"},
 		},
 		Action: func(ctx context.Context, command *cli.Command) error {
 			runID, err := requireArgument(command, "run id")
@@ -38,24 +45,24 @@ func (c *CLI) logCommand() *cli.Command {
 			if offset < 0 {
 				return fmt.Errorf("--%s %d is negative", flagOffset, offset)
 			}
+			unit, err := logUnit(command)
+			if err != nil {
+				return err
+			}
 			resolved, api, err := c.connect(command)
 			if err != nil {
 				return err
 			}
-			follower, err := c.follower(resolved)
+			follower, err := c.unitFollower(resolved, unit)
 			if err != nil {
 				return err
 			}
 			verb := logVerb{api: api, follower: follower, reporter: c.reporterFor(command), limits: c.options.Lookups, again: askedCommand(runID, command)}
-			if command.IsSet(flagPart) {
-				if runID, err = verb.part(ctx, runID, command.String(flagPart)); err != nil {
-					return err
-				}
+			if runID, err = verb.target(ctx, command, runID); err != nil {
+				return err
 			}
-			if command.Bool(flagSource) {
-				if runID, err = verb.source(ctx, runID); err != nil {
-					return err
-				}
+			if unit != (follow.Unit{}) {
+				return verb.followUnit(ctx, runID, unit.Name, offset)
 			}
 			return verb.follow(ctx, runID, offset)
 		},
@@ -71,7 +78,47 @@ func askedCommand(runID string, command *cli.Command) string {
 	if command.Bool(flagSource) {
 		asked += " --" + flagSource
 	}
+	if command.IsSet(flagUnit) {
+		asked += " --" + flagUnit + " " + command.String(flagUnit)
+	}
+	if command.IsSet(flagAttempt) {
+		asked += " --" + flagAttempt + " " + strconv.Itoa(command.Int(flagAttempt))
+	}
+	if command.Bool(flagBuild) {
+		asked += " --" + flagBuild
+	}
 	return asked
+}
+
+// logUnit is the unit --unit and --attempt name, or the build of --build; the zero unit is the
+// run's log.
+func logUnit(command *cli.Command) (follow.Unit, error) {
+	unit := follow.Unit{Name: command.String(flagUnit), Attempt: command.Int(flagAttempt), Build: command.Bool(flagBuild)}
+	if unit.Build && command.IsSet(flagUnit) {
+		return follow.Unit{}, fmt.Errorf("--%s is the build's log, --%s one unit's: one of them", flagBuild, flagUnit)
+	}
+	if command.IsSet(flagUnit) && unit.Name == "" {
+		return follow.Unit{}, fmt.Errorf("--%s names no unit", flagUnit)
+	}
+	if command.IsSet(flagAttempt) && (unit.Name == "" || unit.Attempt < 1) {
+		return follow.Unit{}, fmt.Errorf("--%s is 1 or more, of the unit --%s names", flagAttempt, flagUnit)
+	}
+	return unit, nil
+}
+
+// target is the run whose log is asked for: runID, with --part its part and with --source the run
+// that answered it.
+func (l logVerb) target(ctx context.Context, command *cli.Command, runID string) (string, error) {
+	var err error
+	if command.IsSet(flagPart) {
+		if runID, err = l.part(ctx, runID, command.String(flagPart)); err != nil {
+			return "", err
+		}
+	}
+	if command.Bool(flagSource) {
+		return l.source(ctx, runID)
+	}
+	return runID, nil
 }
 
 // logVerb is one `builder log`.
@@ -101,7 +148,9 @@ func (l logVerb) source(ctx context.Context, runID string) (string, error) {
 
 // follow writes the log, then the summary; its durations are the run's own.
 func (l logVerb) follow(ctx context.Context, runID string, offset int64) error {
+	stop := sayFirstFailure(ctx, l.api, l.reporter, runID)
 	end, err := followLog(ctx, l.follower, l.reporter, runID, offset)
+	stop()
 	if err != nil && ctx.Err() != nil {
 		l.reporter.detached(runID)
 		return &verdictError{code: ExitFailure}
@@ -114,6 +163,24 @@ func (l logVerb) follow(ctx context.Context, runID string, offset int64) error {
 	measured.Queue, measured.Run = stageDurations(run)
 	measured.Total = runTotal(run)
 	return report(l.reporter, run, partsOfEnded(ctx, l.api, l.reporter, run, unread), measured)
+}
+
+// followUnit writes a unit's log, then how the attempt ended, which decides the exit code.
+func (l logVerb) followUnit(ctx context.Context, runID, unit string, offset int64) error {
+	end, err := followLog(ctx, l.follower, l.reporter, runID, offset)
+	if err != nil && ctx.Err() != nil {
+		l.reporter.detached(runID)
+		return &verdictError{code: ExitFailure}
+	}
+	if err != nil {
+		return fmt.Errorf("follow unit %s of run %s: %w; follow it again with: %s", unit, runID, err, l.again)
+	}
+	exit := exitCodeOf(Run{State: RunState(end.State), Verdict: Verdict(end.Verdict), TimedOut: end.TimedOut})
+	l.reporter.unitEnded(runID, unit, end, exit)
+	if exit != ExitGreen {
+		return &verdictError{code: exit}
+	}
+	return nil
 }
 
 func (c *CLI) runsCommand() *cli.Command {
@@ -170,6 +237,24 @@ func (c *CLI) cancelCommand() *cli.Command {
 			c.reporterFor(command).cancelled(run)
 			return nil
 		},
+	}
+}
+
+// sayFirstFailure says a units run's first failure while its log is followed, as soon as the
+// run names it (B124), until stop, which waits for it. Nothing is said when it cannot be read:
+// the summary after the log says it too.
+func sayFirstFailure(ctx context.Context, runs API, output reporter, runID string) (stop func()) {
+	watching, cancel := context.WithCancel(ctx)
+	told := make(chan struct{})
+	go func() {
+		defer close(told)
+		if failure, err := runs.FirstFailure(watching, runID); err == nil && failure != nil {
+			output.firstFailure(runID, *failure)
+		}
+	}()
+	return func() {
+		cancel()
+		<-told
 	}
 }
 

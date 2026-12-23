@@ -105,6 +105,8 @@ type AgentDispatch struct {
 	takeRun    func(ctx context.Context, id uuid.UUID, take AgentTake) (*model.Run, error)
 	runningOf  func(ctx context.Context, agent uuid.UUID) ([]model.Run, error)
 	endedSince func(ctx context.Context, since time.Time) ([]model.Run, error)
+	// endedUnitsSince reads the builds' and units' assignments ended since a time.
+	endedUnitsSince func(ctx context.Context, since time.Time) ([]model.Assignment, error)
 	// reconciled ends a forget's treatment (the hub's Reconciled; a test's to time).
 	reconciled func(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error
 	giveUpOn   func(ctx context.Context, id uuid.UUID, end model.GiveUp) (*model.Run, error)
@@ -180,6 +182,9 @@ type dispatched struct {
 	project uuid.UUID
 	// found is set on a writing entry whose commit a resume read.
 	found *model.Run
+	// generation is that of the log of a holder set aside by a pause: its assignment, which says
+	// it, is forgotten meanwhile (B128). 0 for every other.
+	generation int64
 }
 
 // assignRetry is the wait before a failed assignment is tried again.
@@ -248,10 +253,11 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		finishUnit: options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
 		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
 		createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endUnplanned: options.RunService.EndUnplanned, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
-		readAssignment: options.RunService.AssignmentByID,
-		endedSince:     options.RunService.EndedOnAgentsSince,
-		reconciled:     options.AgentHub.Reconciled,
-		graces:         map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
+		readAssignment:  options.RunService.AssignmentByID,
+		endedSince:      options.RunService.EndedOnAgentsSince,
+		endedUnitsSince: options.RunService.UnitAssignmentsEndedSince,
+		reconciled:      options.AgentHub.Reconciled,
+		graces:          map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
 	}
 	if options.VerdictBackoff != nil {
 		dispatch.verdictBackoff = options.VerdictBackoff
@@ -302,7 +308,7 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	delete(d.settling, run)
 	if found {
 		if owesNoLogEnd(ended) {
-			d.closeCopy(run)
+			d.closeCopyUpTo(run, held.fence)
 		} else {
 			d.endCopy(run, held)
 		}
@@ -498,25 +504,53 @@ func (d *AgentDispatch) runningWithAssignments(ctx context.Context) ([]model.Run
 	return d.runs.InStates(ctx, model.RunStateRunning)
 }
 
-// recoverCopies takes up, at the start, the copies of the agents' runs that ended less than
-// logCompletion ago (B89): they take their last fence's bytes and logEnd until their original
-// bound, so a restart in the window leaves no log short. A run that ended before has its copy
-// complete already: its followers get their end. A read that fails is ErrRecordUnread: a split
-// run merged without the copies would close its log before a part's last bytes (B138).
+// recoverCopies takes up, at the start, the copies of the agents' runs, builds and units that
+// ended less than logCompletion ago (B89): they take their last fence's bytes and logEnd until
+// their original bound, so a restart in the window leaves no log short. What ended before has its
+// copy complete already: its followers get their end. A units run has no copy of its own: its log
+// is its writer's, and the record holds its state (B128). A read that fails is ErrRecordUnread: a
+// split run merged without the copies would close its log before a part's last bytes (B138).
 func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 	now := time.Now()
-	ended, err := d.endedSince(ctx, now.Add(-logCompletion))
-	if err != nil {
-		return []error{fmt.Errorf("%w: the ended runs: %w", ErrRecordUnread, err)}
-	}
+	// each list on its own; one that cannot be read fails the start, which is tried again: the
+	// returning frames of its logs would be refused
+	ended, runsError := d.endedSince(ctx, now.Add(-logCompletion))
+	units, unitsError := d.endedUnitsSince(ctx, now.Add(-logCompletion))
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
+	d.recoverUnitCopiesLocked(units, now)
+	d.recoverRunCopiesLocked(ended, now)
+	if err := errors.Join(runsError, unitsError); err != nil {
+		return []error{fmt.Errorf("%w: the ended logs: %w", ErrRecordUnread, err)}
+	}
+	return nil
+}
+
+// recoverUnitCopiesLocked takes up the copies of the units runs' builds and units that ended; the
+// caller holds the mutex.
+func (d *AgentDispatch) recoverUnitCopiesLocked(units []model.Assignment, now time.Time) {
+	for _, unit := range units {
+		if unit.EndedAt == nil || lostItsLog(unit.State, unit.Outcome.Summary) {
+			continue
+		}
+		if unit.LogBytes != nil && d.logSizeLocked(unit.ID, unit.Fence) >= *unit.LogBytes {
+			continue
+		}
+		if remaining := unit.EndedAt.Add(logCompletion).Sub(now); remaining > 0 {
+			d.endLogIn(unit.ID, dispatched{agent: unit.Agent, fence: unit.Fence}, unit.Fence, remaining)
+		}
+	}
+}
+
+// recoverRunCopiesLocked takes up the copies of the runs that ended, those of units runs apart:
+// their logs are their one writer's (B128). The caller holds the mutex.
+func (d *AgentDispatch) recoverRunCopiesLocked(ended []model.Run, now time.Time) {
 	for _, run := range ended {
 		endedAt := run.FinishedAt
 		if endedAt == nil {
 			endedAt = run.CancelledAt
 		}
-		if endedAt == nil || run.AgentID == nil || owesNoLogEnd(run) {
+		if endedAt == nil || run.AgentID == nil || run.IsUnits() || owesNoLogEnd(run) {
 			continue
 		}
 		if run.Stages.LogBytes != nil && d.copySizeLocked(run.ID) >= *run.Stages.LogBytes {
@@ -527,7 +561,6 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 			d.logs.End(run.ID)
 		}
 	}
-	return nil
 }
 
 // Resumed implements Agents: after a pause the assignments are read again from the record (B81),
@@ -681,8 +714,14 @@ func (d *AgentDispatch) settle(ctx context.Context, run uuid.UUID, held dispatch
 	}
 	// An old fence's end never touches the copy of a newer one, registered since the read.
 	if ended && d.running[run].fence <= held.fence {
-		d.endCopyOf(*current, held) // as Withdraw's would (B89)
-		d.logs.End(run)             // no change of it comes: B72's followers end with the copy
+		if current.Fence() > held.fence { // the record is past the fence set aside: no copy of it anew
+			d.closeCopyUpTo(run, held.fence)
+		} else {
+			d.endCopyOf(*current, held) // as Withdraw's would (B89)
+		}
+		if !current.IsUnits() { // a units run's log is its one writer's (B128)
+			d.logs.End(run) // no change of it comes: B72's followers end with the copy
+		}
 	}
 	d.mutex.Unlock()
 	if ended && agent != nil {

@@ -24,6 +24,8 @@ import (
 type Connection struct {
 	ServerURL string
 	APIKey    string
+	// Unit is the unit whose log the follower reads, none for a run's.
+	Unit follow.Unit
 }
 
 // LogFollower follows a run's log stream to its end frame (B72).
@@ -272,7 +274,12 @@ func (c *CLI) connect(command *cli.Command) (settings, API, error) {
 }
 
 func (c *CLI) follower(resolved settings) (LogFollower, error) {
-	return c.options.NewFollower(Connection{ServerURL: resolved.ServerURL, APIKey: resolved.APIKey})
+	return c.unitFollower(resolved, follow.Unit{})
+}
+
+// unitFollower is a follower of a unit's log, of a run's for the zero unit.
+func (c *CLI) unitFollower(resolved settings, unit follow.Unit) (LogFollower, error) {
+	return c.options.NewFollower(Connection{ServerURL: resolved.ServerURL, APIKey: resolved.APIKey, Unit: unit})
 }
 
 // requireArgument answers the single positional argument of a verb.

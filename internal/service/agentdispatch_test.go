@@ -1047,3 +1047,57 @@ func TestADrainReportedWhilePausedIsAnsweredOnceTheServerLeadsAgain(t *testing.T
 	var drained protocol.Drained
 	agent.Read(protocol.TypeDrained, &drained)
 }
+
+// A green run whose command wrote nothing has an empty log on disk before its verdict is in the
+// record, so it answers the next run of its key (B74), with its logEnd or with the bound alone.
+func TestARunThatWroteNothingAnswersTheNext(t *testing.T) {
+	t.Parallel()
+	for name, logEnd := range map[string]bool{"with its logEnd": true, "at the bound": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			timer, armed := deadlines()
+			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: timer})
+			projectID, commit := project(t, application)
+			agent := connectAnswerAgent(t, application, "agent-1")
+			digest := "sha256:" + strings.Repeat("d", 64)
+			agent.report(t, application, projectID, digest)
+			agent.Capacity(2, 1, 0)
+			first := requestRef(t, application, commit)
+			assign := agent.finish(t, digest, "green")
+			awaitRun(t, application, first, func(run model.Run) bool { return run.State == model.RunStateFinished })
+			require.FileExists(t, application.Execution.Logs.Path(first))
+			bound := awaitTimer(t, armed, func(delay time.Duration) bool { return delay == time.Minute })
+			if logEnd {
+				agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence})
+			} else {
+				bound.work()
+			}
+			require.Eventually(t, func() bool {
+				look, err := application.Execution.Logs.Look(first, 1, first)
+				return err == nil && !look.Claimed
+			}, 5*time.Second, 10*time.Millisecond)
+
+			again := requestRef(t, application, commit)
+
+			result := awaitRun(t, application, again, func(run model.Run) bool {
+				return run.State == model.RunStateFinished || run.State == model.RunStateRunning
+			})
+			require.Equal(t, &first, result.AnsweredFrom)
+		})
+	}
+}
+
+// With EXECUTION=server a new units run is refused (B80), planner or not.
+func TestServerExecutionRefusesAUnitsRunOfTheTestApplication(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{AgentUnits: &planOf{units: 1}, ServerExecutes: true})
+	id, _ := project(t, application)
+	_, err := application.Pool.Exec(t.Context(), "UPDATE recipes SET command = NULL, units = $2 WHERE project_id = $1", id, unitsDeclaration)
+	require.NoError(t, err)
+
+	_, err = application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+
+	var refusal *livewireclient.Error
+	require.ErrorAs(t, err, &refusal)
+	require.Contains(t, refusal.Fields["recipe"], "only on agents")
+}

@@ -79,6 +79,11 @@ func insertRunUnits(ctx context.Context, queries *sqlc.Queries, attempts []model
 		}
 		rows = append(rows, row)
 	}
+	if len(rows) > 0 { // the run's log is owed from its first unit on (B128)
+		if err := queries.OweRunUnitLog(ctx, rows[0].RunID); err != nil {
+			return err
+		}
+	}
 	var failed error
 	queries.InsertRunUnit(ctx, rows).Exec(func(index int, err error) {
 		if err != nil && failed == nil {

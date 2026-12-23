@@ -33,9 +33,19 @@ export interface SocketLike {
   close(code?: number): void
 }
 
+/** One unit attempt of a units run, whose own log is followed (B128). */
+export interface LogUnit {
+  name: string
+  attempt: number
+}
+
 export interface LogStreamOptions {
+  /** The log began anew: what was received is of an earlier attempt, and the bytes start at 0 again. */
+  onRestart?: () => void
   /** The run whose log to follow. */
   runID: string
+  /** Follows this unit's log instead of the run's. */
+  unit?: LogUnit | undefined
   /** Receives every chunk of bytes in order, with the offset after it. */
   onBytes: (bytes: Uint8Array, offset: number) => void
   /** Receives the closing frame, once. */
@@ -72,15 +82,28 @@ export function parseEnd(text: string): LogEnd | undefined {
   }
 }
 
+/** The first frame of a unit's log: the generation read, and whether the log began anew (B128). */
+function parseOpened(text: string): { generation: number; restarted: boolean } | undefined {
+  try {
+    const frame = JSON.parse(text) as { type?: unknown; generation?: unknown; restarted?: unknown }
+    if (frame.type !== 'opened' || typeof frame.generation !== 'number') return undefined
+    return { generation: frame.generation, restarted: frame.restarted === true }
+  } catch {
+    return undefined
+  }
+}
+
 export class LogStream {
   private offset = 0
+  /** The log's generation, named on a reconnect beside the offset; only a unit's log has one. */
+  private generation: number | undefined
   private socket: SocketLike | undefined
   private attempts = 0
   private cancelDelay: (() => void) | undefined
   private diagnosing = false
   private retryPending = false
   private state: LogStatus = 'connecting'
-  private readonly options: Required<Omit<LogStreamOptions, 'onStatus' | 'onSignedOut'>> & Pick<LogStreamOptions, 'onStatus' | 'onSignedOut'>
+  private readonly options: Required<Omit<LogStreamOptions, 'onStatus' | 'onSignedOut' | 'onRestart' | 'unit'>> & Pick<LogStreamOptions, 'onStatus' | 'onSignedOut' | 'onRestart' | 'unit'>
 
   constructor(options: LogStreamOptions) {
     this.options = {
@@ -136,7 +159,11 @@ export class LogStream {
     const { protocol, host } = this.options.origin
     const secure = protocol === 'https:'
     const prefix = scheme === 'ws' ? (secure ? 'wss' : 'ws') : secure ? 'https' : 'http'
-    return `${prefix}://${host}/api/v1/runs/${encodeURIComponent(this.options.runID)}/log?offset=${this.offset}`
+    const { runID, unit } = this.options
+    const route = unit === undefined ? 'log' : 'unit-log'
+    const of = unit === undefined ? '' : `&unit=${encodeURIComponent(unit.name)}&attempt=${unit.attempt}`
+    const read = this.generation === undefined ? '' : `&generation=${this.generation}`
+    return `${prefix}://${host}/api/v1/runs/${encodeURIComponent(runID)}/${route}?offset=${this.offset}${of}${read}`
   }
 
   /** One attempt: the socket before it, if any, is released, and its callbacks are ignored from now on. */
@@ -173,6 +200,15 @@ export class LogStream {
   private receive(data: unknown): void {
     if (this.state === 'ended' || this.state === 'closed') return
     if (typeof data === 'string') {
+      const opened = parseOpened(data)
+      if (opened !== undefined) {
+        this.generation = opened.generation
+        if (opened.restarted) {
+          this.offset = 0
+          this.options.onRestart?.()
+        }
+        return
+      }
       const end = parseEnd(data)
       if (end === undefined) return
       this.setStatus('ended')
