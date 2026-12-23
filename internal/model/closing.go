@@ -42,8 +42,8 @@ func validateOutputs(broken violations, entry string, parts []Part, index int) {
 	switch {
 	case part.Closing && (index != len(parts)-1 || index == 0 || part.Name != ClosingPartName):
 		broken.add(entry+".closing", "one closing part, after at least one other part")
-	case part.Closing && (part.Shards != 1 || part.Outputs != nil || part.Inputs != nil):
-		broken.add(entry+".closing", "a closing part has no shards, outputs or inputs: it runs on the whole tree")
+	case part.Closing && (part.Shards != 1 || part.Outputs != nil || part.Inputs != nil || part.Needs != nil):
+		broken.add(entry+".closing", "a closing part has no shards, outputs, inputs or needs: it runs on the whole tree, after every part")
 	case !part.Closing && part.Name == ClosingPartName:
 		broken.add(entry+".name", strconv.Quote(ClosingPartName)+" is the closing part's name")
 	}

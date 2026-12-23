@@ -323,14 +323,14 @@ func (s *PartsService) finish(ctx context.Context, parent model.Run, declared in
 		}
 		closing.Commit = commit
 		err = s.runs.InsertClosing(ctx, closing) // its end brings the split run here again
-		refused, over := errors.AsType[model.ClosingInputsError](err)
+		refused, over := errors.AsType[model.PartInputsError](err)
 		if !over {
 			return err
 		}
 		return s.conclude(ctx, parent.ID, model.Errored(string(refused)), "[builder] "+string(refused)+"\n")
 	}
 	slices.SortStableFunc(parts, func(left, right model.Run) int { return left.PartMergedAt.Compare(*right.PartMergedAt) })
-	outcome, line := model.MergeParts(declared, parts), ""
+	outcome, line := model.MergeParts(declared, parts, parent.Followers(parts)), ""
 	if unrun {
 		outcome, line = model.ClosingNotRun(outcome, parts)
 	}

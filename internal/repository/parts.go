@@ -331,7 +331,7 @@ func partFilesOf(column []byte) model.PartFiles {
 // run's lock, so a cancel is waited for and none is queued after it; a split run that has it
 // already, or runs no more, is left as it is. The same transaction gives its run the other
 // parts' files, so their contents live as long as it names them; files over a bound queue
-// nothing and are a model.ClosingInputsError.
+// nothing and are a model.PartInputsError.
 func (r *RunRepository) InsertClosing(ctx context.Context, closing model.Run) error {
 	parent := *closing.ParentRun
 	change := Change{Operation: "queueClosingPart", Parameters: map[string]string{"id": parent.String()}}

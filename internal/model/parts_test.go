@@ -103,18 +103,18 @@ func TestTheMergeOfPartsIsRedBeforeErroredBeforeGreen(t *testing.T) {
 
 	// merged unit first: its exit code; named in declared order
 	require.Equal(t, model.Outcome{Verdict: model.VerdictRed, ExitCode: new(3), Summary: "2 of 4 parts red: lint, unit 2/4"},
-		model.MergeParts(4, []model.Run{unit, lost, lint, green}))
-	require.Equal(t, model.VerdictErrored, model.MergeParts(2, []model.Run{green, cancelled}).Verdict)
+		model.MergeParts(4, []model.Run{unit, lost, lint, green}, model.Followers{}))
+	require.Equal(t, model.VerdictErrored, model.MergeParts(2, []model.Run{green, cancelled}, model.Followers{}).Verdict)
 
 	// a timeout is named; the split run timed out only when no command failed by itself
 	slow := ended("e2e", model.VerdictRed, nil)
 	slow.TimedOut = true
 	require.Equal(t, model.Outcome{Verdict: model.VerdictRed, TimedOut: true, Summary: "1 of 2 parts red: e2e (timed out)"},
-		model.MergeParts(2, []model.Run{slow, green}))
-	mixed := model.MergeParts(2, []model.Run{slow, lint})
+		model.MergeParts(2, []model.Run{slow, green}, model.Followers{}))
+	mixed := model.MergeParts(2, []model.Run{slow, lint}, model.Followers{})
 	require.False(t, mixed.TimedOut)
 	require.Equal(t, lint.ExitCode, mixed.ExitCode)
-	require.Equal(t, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0), Summary: "1 parts green"}, model.MergeParts(1, []model.Run{green}))
+	require.Equal(t, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0), Summary: "1 parts green"}, model.MergeParts(1, []model.Run{green}, model.Followers{}))
 }
 
 // Green is only ever the answer of exactly the declared parts, above none, all ended (B138).
@@ -132,7 +132,7 @@ func TestNoMergeIsGreenWithoutEveryDeclaredPart(t *testing.T) {
 		"one too many":              {declared: 1, parts: []model.Run{green, green}},
 		"one still running":         {declared: 2, parts: []model.Run{green, open}},
 	} {
-		outcome := model.MergeParts(merge.declared, merge.parts)
+		outcome := model.MergeParts(merge.declared, merge.parts, model.Followers{})
 		require.Equal(t, model.VerdictErrored, outcome.Verdict, name)
 		require.Nil(t, outcome.ExitCode, name)
 	}

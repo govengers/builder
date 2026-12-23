@@ -57,7 +57,7 @@ func TestTheClosingPartsInputsAreThePartsFiles(t *testing.T) {
 		"files": make([]model.RunBlob, model.MaximumClosingInputs+1),
 	} {
 		_, _, err := model.ClosingInputs([]model.Run{lint}, map[uuid.UUID][]model.RunBlob{lint.ID: over})
-		_, refused := errors.AsType[model.ClosingInputsError](err)
+		_, refused := errors.AsType[model.PartInputsError](err)
 		assert.True(t, refused, name)
 	}
 }
@@ -71,7 +71,7 @@ func TestAClosingPartIsNotGivenFilesShortOfADeclaredOutput(t *testing.T) {
 
 	_, _, err := model.ClosingInputs([]model.Run{part}, files)
 
-	require.Equal(t, model.ClosingInputsError("closing not run: the record holds no file of the output report/... of unit"), err)
+	require.Equal(t, model.PartInputsError("closing not run: the record holds no file of the output report/... of unit"), err)
 
 	files[part.ID] = append(files[part.ID], model.RunBlob{Run: part.ID, Name: "report/a.xml", SHA256: strings.Repeat("b", 64), Bytes: 1})
 	inputs, _, err := model.ClosingInputs([]model.Run{part}, files)
@@ -92,5 +92,5 @@ func TestOutputsOverTheFileBoundAreRefusedByTheBound(t *testing.T) {
 
 	_, _, err := model.ClosingInputs([]model.Run{part}, files)
 
-	require.Equal(t, model.ClosingInputsError("closing not run: the parts' outputs are over "+strconv.Itoa(model.MaximumClosingInputs)+" files"), err)
+	require.Equal(t, model.PartInputsError("closing not run: the parts' outputs are over "+strconv.Itoa(model.MaximumClosingInputs)+" files"), err)
 }

@@ -24,14 +24,16 @@ const MaximumPartOutputBytes = 1 << 30
 // among the run's files, and their place in the sandbox below /opt/builder.
 const ClosingInputsDirectory = "inputs"
 
-// PartFiles are the files of a split run's part (B140): a part's run declares Outputs, the closing
-// part's run is given Inputs. A run that is neither has none.
+// PartFiles are the files of a split run's part (B140): a part's run declares Outputs, a
+// follower's (B168) and the closing part's run are given Inputs. A run that is none of these has
+// none. Prepares marks the run of a part that others need: its outputs are theirs alone.
 type PartFiles struct {
-	Outputs []string    `json:"outputs,omitempty"`
-	Inputs  []PartInput `json:"inputs,omitempty"`
+	Outputs  []string    `json:"outputs,omitempty"`
+	Inputs   []PartInput `json:"inputs,omitempty"`
+	Prepares bool        `json:"prepares,omitempty"`
 }
 
-// PartInput is one file a closing part is given: its name below the inputs directory
+// PartInput is one file a follower or a closing part is given: its name below the inputs directory
 // (<part>/<path>, a shard's <part>/<index>/<path>) and the sha256 of its bytes.
 type PartInput struct {
 	Name       string `json:"name"`
@@ -68,7 +70,7 @@ func (f PartFiles) Policy(policy string) string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(append([]byte(policy+" files "), encoded...)))
 }
 
-// ClosingInputName is the name of a part's file as the closing part is given it.
+// ClosingInputName is the name of a part's file as a follower or the closing part is given it.
 func ClosingInputName(part Run, name string) string {
 	if part.Shard.Total != 0 {
 		return part.Part + "/" + strconv.Itoa(part.Shard.Index) + "/" + name
@@ -80,32 +82,66 @@ func ClosingInputName(part Run, name string) string {
 // with the run's shard (B137) and files (B140).
 func (r Run) Policy(executors string) string { return r.Files.Policy(r.Shard.Policy(executors)) }
 
-// ClosingInputsError is why the parts' outputs cannot be given to the closing part (B140): the
-// summary the split run ends errored with.
-type ClosingInputsError string
+// PartInputsError is why the outputs of parts cannot be given to a follower or the closing part
+// (B140, B168): the summary the split run ends errored with.
+type PartInputsError string
 
-func (r ClosingInputsError) Error() string { return string(r) }
+func (r PartInputsError) Error() string { return string(r) }
 
 // ClosingInputs are the files the closing part is given of its sibling parts' files (B140), in
-// the parts' order and by name, and the rows its run holds them under. A set over a bound is
-// refused whole, never cut, and so is one without a file of an output a part declared: every
-// part given here is green, so the record lost it, and the closing part would judge without it.
+// the parts' order and by name, and the rows its run holds them under; those of a preparing part
+// are its followers' alone (B168). files are bounded as a whole, whosever they are.
 func ClosingInputs(parts []Run, files map[uuid.UUID][]RunBlob) ([]PartInput, []RunBlob, error) {
+	given := slices.DeleteFunc(slices.Clone(parts), func(part Run) bool { return part.Files.Prepares })
+	return partInputs(ClosingPartName, given, files)
+}
+
+// FollowerInputs are the files a follower of that name is given of the parts it needs (B168), as
+// ClosingInputs answers them. wanted are the runs the split run gives those parts, each at its
+// commit and tree; files are taken only from the green run among parts that is one of them, else
+// none are given. files are those of the needed parts.
+func FollowerInputs(follower string, wanted, parts []Run, files map[uuid.UUID][]RunBlob) ([]PartInput, []RunBlob, error) {
+	needed := make([]Run, 0, len(wanted))
+	for _, want := range wanted {
+		index := slices.IndexFunc(parts, ofPart(want.Part))
+		if index < 0 || !preparedFor(want, parts[index]) {
+			return nil, nil, PartInputsError(SummaryLine(follower + " not run: the files of " + want.Part + " are not this run's"))
+		}
+		part := parts[index]
+		part.Files.Outputs = want.Files.Outputs // each declared one is owed
+		needed = append(needed, part)
+	}
+	return partInputs(follower, needed, files)
+}
+
+// preparedFor says whether got is the green run of want: of the same split run, with its command,
+// timeout and image, at its commit and tree.
+func preparedFor(want, got Run) bool {
+	return want.ParentRun != nil && got.ParentRun != nil && *want.ParentRun == *got.ParentRun &&
+		got.State == RunStateFinished && got.Verdict == VerdictGreen && declaredAs([]Run{want}, []Run{got}) &&
+		want.Commit == got.Commit && want.Tree == got.Tree
+}
+
+// partInputs are the files of parts, each green, as taker is given them. A set over a bound is
+// refused whole, never cut, and so is one without a file of an output a part declared: the record
+// lost it, and taker would judge without it.
+func partInputs(taker string, parts []Run, files map[uuid.UUID][]RunBlob) ([]PartInput, []RunBlob, error) {
 	var inputs []PartInput
 	var rows []RunBlob
 	var bytes int64
+	refused := func(why string) error { return PartInputsError(SummaryLine(taker + " not run: " + why)) }
 	count := 0
 	for _, held := range files {
 		count += len(held)
 	}
 	// before any output is looked for: files over the bound are read cut off
 	if count > MaximumClosingInputs {
-		return nil, nil, ClosingInputsError("closing not run: the parts' outputs are over " + strconv.Itoa(MaximumClosingInputs) + " files")
+		return nil, nil, refused("the parts' outputs are over " + strconv.Itoa(MaximumClosingInputs) + " files")
 	}
 	for _, part := range parts {
 		held := slices.Clone(files[part.ID])
 		if pattern, unwritten := part.Files.Unwritten(held); unwritten {
-			return nil, nil, ClosingInputsError(SummaryLine("closing not run: the record holds no file of the output " + pattern + " of " + part.PartLabel()))
+			return nil, nil, refused("the record holds no file of the output " + pattern + " of " + part.PartLabel())
 		}
 		slices.SortFunc(held, func(left, right RunBlob) int { return strings.Compare(left.Name, right.Name) })
 		for _, file := range held {
@@ -113,7 +149,7 @@ func ClosingInputs(parts []Run, files map[uuid.UUID][]RunBlob) ([]PartInput, []R
 			row := file
 			row.Name = ClosingInputsDirectory + "/" + name
 			if len(row.Name) > MaximumBlobNameBytes {
-				return nil, nil, ClosingInputsError("closing not run: the name of an output of " + part.PartLabel() + " is over " + strconv.Itoa(MaximumBlobNameBytes) + " bytes")
+				return nil, nil, refused("the name of an output of " + part.PartLabel() + " is over " + strconv.Itoa(MaximumBlobNameBytes) + " bytes")
 			}
 			bytes += file.Bytes
 			inputs = append(inputs, PartInput{Name: name, SHA256: file.SHA256, Executable: file.Executable})
@@ -121,7 +157,7 @@ func ClosingInputs(parts []Run, files map[uuid.UUID][]RunBlob) ([]PartInput, []R
 		}
 	}
 	if bytes > MaximumRunBlobBytes {
-		return nil, nil, ClosingInputsError(fmt.Sprintf("closing not run: the parts' outputs are %d bytes, over %d", bytes, MaximumRunBlobBytes))
+		return nil, nil, refused(fmt.Sprintf("the parts' outputs are %d bytes, over %d", bytes, MaximumRunBlobBytes))
 	}
 	return inputs, rows, nil
 }
