@@ -46,7 +46,7 @@ SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_b
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
     LEFT JOIN runs AS split ON split.id = runs.parent_run
-    LEFT JOIN runs AS red ON red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
+    LEFT JOIN runs AS red ON split.state NOT IN ('finished', 'cancelled') AND red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
     LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.id = @id;
 
@@ -56,7 +56,7 @@ WHERE runs.id = @id;
 SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at, split.queued_at AS split_queued_at, red.finished_at AS split_red_at, clock_timestamp()::timestamptz AS read_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
     LEFT JOIN runs AS split ON split.id = runs.parent_run
-    LEFT JOIN runs AS red ON red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
+    LEFT JOIN runs AS red ON split.state NOT IN ('finished', 'cancelled') AND red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
 WHERE runs.id = @id;
 
 -- name: MoveRun :execrows
@@ -107,7 +107,7 @@ SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_b
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
     LEFT JOIN runs AS split ON split.id = runs.parent_run
-    LEFT JOIN runs AS red ON red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
+    LEFT JOIN runs AS red ON split.state NOT IN ('finished', 'cancelled') AND red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
     LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after_created_at::timestamptz, @after_id::uuid)
 ORDER BY runs.created_at, runs.id

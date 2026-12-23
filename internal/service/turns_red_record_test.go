@@ -52,24 +52,25 @@ func redSplit(t *testing.T, application *testapplication.Application) (split, re
 // itself, should the server never have had the answer to its own write.
 func TestEveryReadOfARedSplitRunTellsTheSlots(t *testing.T) {
 	t.Parallel()
-	for name, delivered := range map[string]bool{"a waiting part at a resynchronisation": false, "the red part from the feed": true} {
+	for name, delivered := range map[string]bool{"a waiting part at a resynchronisation": false, "the red part from the feed too": true} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
-			split, red, waiting := redSplit(t, application)
+			split, red, _ := redSplit(t, application)
 			feed := scriptedFeed{}
 			if delivered {
-				_, err := application.Runs.Cancel(asAdmin(t, application), waiting)
-				require.NoError(t, err)
 				changes := make(chan livewire.Change, 1)
 				changes <- changed(red)
 				feed.changes = changes
 			}
-			agents := &fakeAgents{red: make(chan uuid.UUID, 1)}
+			agents := &fakeAgents{red: make(chan uuid.UUID, 2)}
 			dispatcher, _ := newDispatcher(t, application, dispatching{runs: application.Runs, feed: feed, agents: agents})
 			runDispatcher(t, dispatcher)
 
 			require.Equal(t, split, testapplication.Receive(t, agents.red, testapplication.AwaitDeadline, "told"))
+			if delivered { // the waiting part's read told it, the red one's does again
+				require.Equal(t, split, testapplication.Receive(t, agents.red, testapplication.AwaitDeadline, "told by the red part"))
+			}
 		})
 	}
 }
@@ -91,4 +92,19 @@ func TestAReadRunsRedEndKeepsAgeing(t *testing.T) {
 	age := time.Since(part.SplitRedAt)
 	require.GreaterOrEqual(t, age, time.Second, "the age at its read")
 	require.Less(t, age, time.Since(*ended.FinishedAt)+time.Second)
+}
+
+// A split run that ended has no red part to tell of: a cancelled sibling's change after it makes no
+// entry anew (B139).
+func TestAnEndedSplitRunsPartsSayNothingOfARedPart(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	split, _, waiting := redSplit(t, application)
+	_, err := application.Runs.Cancel(asAdmin(t, application), split)
+	require.NoError(t, err)
+
+	part, err := application.Runs.ByID(t.Context(), waiting)
+
+	require.NoError(t, err)
+	require.True(t, part.SplitRedAt.IsZero())
 }

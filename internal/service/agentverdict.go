@@ -68,23 +68,6 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 	go d.finish(d.ctx, registered, verdict)
 }
 
-// pendingRed says whether a part of the split run is reported red and not yet written. The agent
-// says its slot is free right after its report, so the next run gets it before the record says red
-// (B139). A report counts only from the run's own agent, connection and fence, and only while it
-// waits to be written: written, refused, given up or ended, it is gone. An assignment still being
-// written has no owner yet. The caller holds the mutex.
-func (d *AgentDispatch) pendingRed(split uuid.UUID) bool {
-	for registered, verdict := range d.verdicts {
-		owner, agent := d.running[registered.run], d.agents[registered.agent]
-		if model.Verdict(verdict.finished.Outcome.Verdict) == model.VerdictRed && owner.split == split &&
-			owner.agent == registered.agent && owner.fence == verdict.finished.Fence &&
-			agent != nil && agent.generation == verdict.generation {
-			return true
-		}
-	}
-	return false
-}
-
 // dropVerdict ends a pending verdict; the caller holds the mutex.
 func (d *AgentDispatch) dropVerdict(registered verdictKey) {
 	if verdict := d.verdicts[registered]; verdict != nil {

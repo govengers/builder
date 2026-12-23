@@ -59,9 +59,6 @@ type turns struct {
 	waiting []waitingRun // oldest first
 	// red says when the first part of a split run ended red, by split run, until the split run ends.
 	red map[uuid.UUID]time.Time
-	// pending, when set, says whether a part of the split run is reported red and not yet written,
-	// asked at every look: whatever ends the report ends its hold.
-	pending func(split uuid.UUID) bool
 	// limits are the projects' most runs executing at once; a project without an entry has none.
 	limits map[uuid.UUID]int
 }
@@ -94,16 +91,10 @@ func (t *turns) reddened(split uuid.UUID, redAt time.Time) {
 }
 
 // held says whether the run is a part that still goes behind the others: for redPartHold from the
-// first recorded red end of its split run, and while none is recorded, for as long as a red report
-// waits to be written.
+// first recorded red end of its split run.
 func (t *turns) held(waiting *waitingRun, now time.Time) bool {
-	if waiting.split == uuid.Nil {
-		return false
-	}
-	if first, recorded := t.red[waiting.split]; recorded {
-		return now.Before(first.Add(redPartHold))
-	}
-	return t.pending != nil && t.pending(waiting.split)
+	first, red := t.red[waiting.split]
+	return waiting.split != uuid.Nil && red && now.Before(first.Add(redPartHold))
 }
 
 // next takes the run whose turn it is among those eligible accepts, and counts it in running, the
@@ -163,7 +154,7 @@ func (t *turns) atLimit(project uuid.UUID, count int) bool {
 func (t *turns) share(
 	free int, executing map[uuid.UUID]int, units []model.WaitingUnits, eligible func(*waitingRun) bool,
 ) (shares map[uuid.UUID]int, granted int) {
-	runs := turns{waiting: slices.Clone(t.waiting), red: t.red, pending: t.pending, limits: t.limits}
+	runs := turns{waiting: slices.Clone(t.waiting), red: t.red, limits: t.limits}
 	running, left := maps.Clone(executing), slices.Clone(units)
 	if running == nil {
 		running = map[uuid.UUID]int{}

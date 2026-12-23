@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,58 +67,6 @@ func TestAPartOfARedSplitRunGoesBehindTheOthersForABoundedTime(t *testing.T) {
 
 			require.True(t, found)
 			require.Equal(t, table.next, next.run)
-		})
-	}
-}
-
-// A red report counts until it is written only from the run's own agent, connection and fence, and
-// once an end is recorded red, the record alone starts and ends the bound (B139).
-func TestAPendingRedReportCountsOnlyWhileItCanBeWritten(t *testing.T) {
-	t.Parallel()
-	key, part, split := uuid.New(), uuid.New(), uuid.New()
-	registered := verdictKey{run: part, agent: key}
-	for name, table := range map[string]struct {
-		change func(dispatch *AgentDispatch, verdict *pendingVerdict)
-		held   bool
-	}{
-		"reported":      {held: true},
-		"green":         {change: func(_ *AgentDispatch, v *pendingVerdict) { v.finished.Outcome.Verdict = "green" }},
-		"another fence": {change: func(_ *AgentDispatch, v *pendingVerdict) { v.finished.Fence++ }},
-		"another agent": {change: func(dispatch *AgentDispatch, _ *pendingVerdict) {
-			dispatch.running[part] = dispatched{agent: uuid.New(), fence: 2, split: split}
-		}},
-		"replaced":       {change: func(dispatch *AgentDispatch, _ *pendingVerdict) { dispatch.agents[key].generation++ }},
-		"disconnected":   {change: func(dispatch *AgentDispatch, _ *pendingVerdict) { delete(dispatch.agents, key) }},
-		"no longer runs": {change: func(dispatch *AgentDispatch, _ *pendingVerdict) { delete(dispatch.running, part) }},
-		"given up":       {change: func(dispatch *AgentDispatch, _ *pendingVerdict) { delete(dispatch.verdicts, registered) }},
-		"being written": {change: func(dispatch *AgentDispatch, _ *pendingVerdict) {
-			delete(dispatch.running, part)
-			dispatch.writing = map[uuid.UUID]dispatched{part: {agent: key}}
-		}},
-		"a second red after the bound": {change: func(dispatch *AgentDispatch, _ *pendingVerdict) {
-			dispatch.queue.reddened(split, time.Now().Add(-redPartHold))
-		}},
-		"recorded red within the bound": {held: true, change: func(dispatch *AgentDispatch, _ *pendingVerdict) {
-			dispatch.queue.reddened(split, time.Now())
-			delete(dispatch.verdicts, registered)
-		}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			verdict := &pendingVerdict{key: key, generation: 1, reported: time.Now(), finished: protocol.Finished{Fence: 2, Outcome: protocol.Outcome{Verdict: "red"}}}
-			dispatch := &AgentDispatch{
-				agents:   map[uuid.UUID]*dispatchedAgent{key: {key: key, generation: 1}},
-				running:  map[uuid.UUID]dispatched{part: {agent: key, fence: 2, split: split}},
-				verdicts: map[verdictKey]*pendingVerdict{registered: verdict},
-			}
-			dispatch.queue.pending = dispatch.pendingRed
-			if table.change != nil {
-				table.change(dispatch, verdict)
-			}
-
-			held := dispatch.queue.held(&waitingRun{split: split}, time.Now())
-
-			require.Equal(t, table.held, held)
 		})
 	}
 }

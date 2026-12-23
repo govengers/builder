@@ -172,7 +172,7 @@ SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
     LEFT JOIN runs AS split ON split.id = runs.parent_run
-    LEFT JOIN runs AS red ON red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
+    LEFT JOIN runs AS red ON split.state NOT IN ('finished', 'cancelled') AND red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
     LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.id = $1
 `
@@ -281,7 +281,7 @@ const getRunAt = `-- name: GetRunAt :one
 SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds, runs.kind, runs.image, runs.image_digest, runs.state, runs.verdict, runs.commit_hash, runs.tree_hash, runs.exit_code, runs.summary, runs.push_token_hash, runs.requested_by, runs.cancelled_by, runs.created_at, runs.queued_at, runs.started_at, runs.finished_at, runs.cancelled_at, runs.fresh, runs.answered_from, runs.saved_seconds, runs.workspace_commit, runs.execution_policy, runs.judged_order, runs.tree_files, runs.tree_bytes, runs.tree_submodules, runs.push_began_at, runs.push_received_at, runs.pack_bytes, runs.pack_objects, runs.slot_granted_at, runs.checkout_began_at, runs.checkout_ended_at, runs.checkout_files, runs.checkout_bytes, runs.sandbox_prepared_at, runs.image_ready_at, runs.network_created_at, runs.container_created_at, runs.sandbox_created_at, runs.command_started_at, runs.command_ended_at, runs.sandbox_removed_at, runs.log_bytes, runs.server_version, runs.agent_id, runs.agent_session, runs.assignment_fence, runs.maintenance_until, runs.delivered_at, runs.reported_at, runs.units, runs.agent_stages, runs.request_id, runs.timed_out, runs.load, runs.parts, runs.parent_run, runs.part, runs.shard_index, runs.shard_total, runs.part_merged_at, runs.line, runs.part_files, runs.files_manifest, runs.plan_sha256, runs.first_failure, runs.untested_packages, runs.excluded_packages, projects.name AS project, run_files.pruned_at AS files_pruned_at, split.queued_at AS split_queued_at, red.finished_at AS split_red_at, clock_timestamp()::timestamptz AS read_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
     LEFT JOIN runs AS split ON split.id = runs.parent_run
-    LEFT JOIN runs AS red ON red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
+    LEFT JOIN runs AS red ON split.state NOT IN ('finished', 'cancelled') AND red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
 WHERE runs.id = $1
 `
 
@@ -1542,7 +1542,7 @@ SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
     LEFT JOIN runs AS split ON split.id = runs.parent_run
-    LEFT JOIN runs AS red ON red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
+    LEFT JOIN runs AS red ON split.state NOT IN ('finished', 'cancelled') AND red.id = (SELECT id FROM runs AS part WHERE part.parent_run = runs.parent_run AND part.verdict = 'red' ORDER BY part.finished_at LIMIT 1)
     LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.state = ANY($1::text[]) AND (runs.created_at, runs.id) > ($2::timestamptz, $3::uuid)
 ORDER BY runs.created_at, runs.id

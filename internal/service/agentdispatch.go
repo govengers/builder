@@ -187,8 +187,6 @@ type dispatched struct {
 	agent   uuid.UUID
 	fence   int64
 	project uuid.UUID
-	// split is a part's split run, uuid.Nil for every other.
-	split uuid.UUID
 	// found is set on a writing entry whose commit a resume read.
 	found *model.Run
 	// generation is that of the log of a holder set aside by a pause: its assignment, which says
@@ -284,7 +282,6 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 	if dispatch.afterFunc == nil {
 		dispatch.afterFunc = hostAfterFunc
 	}
-	dispatch.queue.pending = dispatch.pendingRed
 	options.AgentHub.SetObserver(dispatch)
 	return dispatch, nil
 }
