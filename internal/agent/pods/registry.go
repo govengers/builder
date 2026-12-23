@@ -145,12 +145,12 @@ var inURL = regexp.MustCompile(`(://)[^/\s"]*@|\?[^\s"]*`)
 func redacted(text string) string { return inURL.ReplaceAllString(text, "$1") }
 
 // transportError is a failed request told without the secrets of its address: its text ends up in
-// a run's summary.
+// a run's summary. What it wraps is matched, never handed out: its parts carry the whole address.
 type transportError struct{ cause error }
 
 func (t transportError) Error() string { return redacted(t.cause.Error()) }
 
-func (t transportError) Unwrap() error { return t.cause }
+func (t transportError) Is(target error) bool { return errors.Is(t.cause, target) }
 
 // do sends a request; every request of this package goes through it.
 func (p *Pods) do(request *http.Request) (*http.Response, error) {
