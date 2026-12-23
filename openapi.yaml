@@ -57,6 +57,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "projects": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "pulling": {
             "items": {
               "type": "string"
@@ -70,6 +77,13 @@
           "session": {
             "format": "uuid",
             "type": "string"
+          },
+          "unknownProjects": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "version": {
             "type": "string"
@@ -89,7 +103,9 @@
           "connectedAt",
           "disconnectedAt",
           "forgottenAt",
-          "pulling"
+          "pulling",
+          "projects",
+          "unknownProjects"
         ],
         "type": "object"
       },

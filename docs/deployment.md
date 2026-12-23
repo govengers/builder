@@ -352,6 +352,11 @@ reaches every host without anybody touching them: push it to a registry, then se
 names its registry (`registry.example.com/team/sandbox@sha256:...`); one that does not is never pulled and has to be
 built or loaded on each host. Prefer a reference by digest: a tag that moved in the registry is not pulled again.
 
+An agent takes every project's runs and pulls every project's image. `PROJECTS` restricts one to the projects it
+names, separated by commas (design B158): for a host or a cluster that may only run trusted code. The server gives it
+no other project's work, and the agent refuses it itself. A run of a project no connected agent takes stays `queued`.
+The Fleet page names a restricted agent's projects and marks a name no project has.
+
 For a registry that wants a login, set all three on each agent, for an account that may only pull:
 
 - `REGISTRY`: the registry's host, with its port if any, exactly as the references name it. The login is sent to no

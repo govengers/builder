@@ -534,6 +534,10 @@ type AgentItem struct {
 	DisconnectedAt *time.Time `json:"disconnectedAt"`
 	ForgottenAt    *time.Time `json:"forgottenAt"` // when an admin declared it gone (B85)
 	Pulling        []string   `json:"pulling"`     // the images it pulls or is to pull (B145)
+	// Projects are the only projects the agent takes work of (B158), empty for every project;
+	// UnknownProjects those among them no project has the name of.
+	Projects        []string `json:"projects"`
+	UnknownProjects []string `json:"unknownProjects"`
 }
 
 // AgentParameters name one agent by its key.

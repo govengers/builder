@@ -27,6 +27,12 @@ export const stateVariants = { connected: 'success', draining: 'warning', gone: 
 /** Whether an admin may forget the agent: gone, not yet forgotten (the server refuses a connected one, B85). */
 export const forgettable = (agent: AgentItem): boolean => agentState(agent) === 'gone'
 
+/** The projects a restricted agent takes (B158), a name no project has said to be unknown. */
+export function projectsLine(agent: AgentItem): string {
+  const unknown = agent.unknownProjects ?? []
+  return `only ${(agent.projects ?? []).map((name) => (unknown.includes(name) ? `${name} (no such project)` : name)).join(', ')}`
+}
+
 /** The running runs by the agent they are assigned to, each list in the order it came (oldest first). */
 export function runsByAgent(runs: readonly RunItem[]): Map<string, RunItem[]> {
   const grouped = new Map<string, RunItem[]>()

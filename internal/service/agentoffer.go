@@ -29,7 +29,9 @@ func (d *AgentDispatch) offerUnits() {
 // the caller holds the mutex. Their slots are held while the call runs, so the queued runs take
 // only what it leaves.
 func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
-	if d.source == nil || d.holding || !d.runsUnits(agent.key) { // held: no slot is allocated, the units' neither (B139)
+	// held: no slot is allocated, the units' neither (B139). While a units run of another project
+	// still ends (B158), the source is not asked: it could make a unit of it.
+	if d.source == nil || d.holding || d.endForeignUnitRuns(agent) || !d.runsUnits(agent.key) {
 		return
 	}
 	free := agent.freeSlots()
@@ -184,6 +186,10 @@ func (a *dispatchedAgent) lacks(assignment model.Assignment) bool {
 func (d *AgentDispatch) deliverUnit(agent *dispatchedAgent, run model.Run, assignment model.Assignment) (seq int64, sent bool, err error) {
 	held, found := d.running[assignment.ID]
 	if d.agents[agent.key] != agent || !agent.lacks(assignment) || !found || held.agent != assignment.Agent || held.fence != assignment.Fence {
+		return 0, false, nil
+	}
+	if !agent.takesProject(run.Project) {
+		d.refuse(agent, run.Project, runEnd{run: assignment.ID, fence: assignment.Fence, unit: true})
 		return 0, false, nil
 	}
 	seq, err = d.sendUnit(agent, run, assignment)

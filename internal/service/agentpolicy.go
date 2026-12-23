@@ -55,7 +55,9 @@ func (h *AgentHub) ExecutorKeys(_ context.Context, run model.Run) ([]ExecutorKey
 	h.mutex.Lock()
 	links := make(map[uuid.UUID]string, len(h.current))
 	for key, link := range h.current {
-		links[key] = link.policy
+		if link.projects.Takes(run.Project) { // B158: no other agent's green answers for one that may not run it
+			links[key] = link.policy
+		}
 	}
 	h.mutex.Unlock()
 	keys := []ExecutorKey{}

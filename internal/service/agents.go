@@ -158,7 +158,7 @@ type AgentHub struct {
 	// runtimes is, per agent and session, the runtime its hello named (B150), kept across
 	// disconnects: the session the record holds, the one it held before (a list read may still
 	// show it), and those whose write did not answer.
-	runtimes map[uuid.UUID]map[uuid.UUID]string
+	runtimes map[uuid.UUID]map[uuid.UUID]helloNamed
 	// held is, per agent, the session of its last written hello.
 	held map[uuid.UUID]uuid.UUID
 	// keyLocks serialise per agent its admission, its revocation and the reconciliation's mark
@@ -188,6 +188,8 @@ type agentLink struct {
 	policy string
 	// draining says that the connection's agent reported its drain (B153).
 	draining bool
+	// projects are the hello's (B158).
+	projects model.AgentProjects
 }
 
 // AgentHubOptions configure an AgentHub. AgentRecords, AgentKeys, ChangeFeed (the record's
@@ -221,7 +223,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
 		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, absentSince: map[uuid.UUID]time.Time{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
-		runtimes: map[uuid.UUID]map[uuid.UUID]string{}, held: map[uuid.UUID]uuid.UUID{},
+		runtimes: map[uuid.UUID]map[uuid.UUID]helloNamed{}, held: map[uuid.UUID]uuid.UUID{},
 		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1), pulled: make(chan struct{}, 1), drains: make(chan struct{}, 1), undrained: map[uuid.UUID]int64{},
 		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
 	}
@@ -434,7 +436,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		connection.Close(protocol.CloseReplaced, "replaced")
 		return generation, AgentWelcome{}, nil
 	}
-	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello)})
+	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello), projects: hello.Projects})
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
@@ -461,15 +463,22 @@ func (h *AgentHub) admitLocked(key uuid.UUID, link *agentLink) {
 	h.pool.forget(key) // a report is its connection's: the new one sends its own
 }
 
-// noteRuntime keeps the runtime a hello names (B150) under its session, so it is read only
+// helloNamed is what a hello names that the record does not hold: the runtime (B150) and the
+// projects (B158).
+type helloNamed struct {
+	runtime  string
+	projects model.AgentProjects
+}
+
+// noteRuntime keeps what a hello names (helloNamed) under its session, so it is read only
 // beside a record of that session.
 func (h *AgentHub) noteRuntime(key uuid.UUID, hello model.AgentConnection) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 	if h.runtimes[key] == nil {
-		h.runtimes[key] = map[uuid.UUID]string{}
+		h.runtimes[key] = map[uuid.UUID]helloNamed{}
 	}
-	h.runtimes[key][hello.Session] = model.AgentRuntime(hello.Runtime)
+	h.runtimes[key][hello.Session] = helloNamed{runtime: model.AgentRuntime(hello.Runtime), projects: hello.Projects}
 }
 
 // keepRuntime records that the record holds this session: its runtime stays, and that of the
@@ -478,19 +487,20 @@ func (h *AgentHub) keepRuntime(key, session uuid.UUID) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 	named := h.runtimes[key]
-	kept := map[uuid.UUID]string{session: named[session]}
+	kept := map[uuid.UUID]helloNamed{session: named[session]}
 	if before, found := named[h.held[key]]; found {
 		kept[h.held[key]] = before
 	}
 	h.runtimes[key], h.held[key] = kept, session
 }
 
-// nameRuntimes gives each agent the runtime of the session its record holds.
+// nameRuntimes gives each agent the runtime and projects of the session its record holds.
 func (h *AgentHub) nameRuntimes(agents []model.Agent) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 	for index := range agents {
-		agents[index].Runtime = h.runtimes[agents[index].KeyID][agents[index].Session]
+		named := h.runtimes[agents[index].KeyID][agents[index].Session]
+		agents[index].Runtime, agents[index].Projects = named.runtime, named.projects
 	}
 }
 
@@ -1022,6 +1032,9 @@ func (h *AgentHub) Forget(ctx context.Context, key uuid.UUID) (*model.Agent, err
 	}
 	named := []model.Agent{*forgotten}
 	h.nameRuntimes(named)
+	if err := h.markUnknownProjects(ctx, named); err != nil {
+		return nil, err
+	}
 	return &named[0], nil
 }
 
@@ -1042,6 +1055,9 @@ func (h *AgentHub) List(ctx context.Context) ([]model.Agent, error) {
 		return nil, err
 	}
 	h.nameRuntimes(agents)
+	if err := h.markUnknownProjects(ctx, agents); err != nil {
+		return nil, err
+	}
 	return agents, nil
 }
 

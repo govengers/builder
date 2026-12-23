@@ -209,6 +209,8 @@ type Hello struct {
 	Occupied  []uuid.UUID       `json:"occupied"`
 	Holding   []json.RawMessage `json:"holding"`
 	Abandoned []AssignmentFence `json:"abandoned"`
+	// Projects are the only projects the agent takes work of (B158); absent for every project.
+	Projects model.AgentProjects `json:"projects,omitempty"`
 }
 
 // Held is an entry of a hello's holding list (B86): a run with its fence and, when the agent kept
@@ -246,6 +248,8 @@ func (h *Hello) validate() error {
 		return errors.New("version: 1 to 100 bytes of UTF-8 without control characters")
 	case h.Runtime != "" && !slices.Contains(model.AgentRuntimes, string(h.Runtime)):
 		return fmt.Errorf("runtime %q: one of %q", h.Runtime, model.AgentRuntimes)
+	case h.Projects.Check() != nil:
+		return fmt.Errorf("projects: %w", h.Projects.Check())
 	case h.Limits.CPUs <= 0 || h.Limits.Memory <= 0 || h.Limits.Processes <= 0 || h.Limits.Tmpfs < 0:
 		return errors.New("limits: cpus, memory and processes above 0, tmpfs not below 0")
 	case h.Capacity.Runs < 0:
@@ -299,6 +303,7 @@ type Welcome struct {
 // (0 until W9b: the agent reports the image's digest only), its fixtures and its base, none yet.
 type PoolTarget struct {
 	Project        uuid.UUID         `json:"project"`
+	ProjectName    string            `json:"projectName"`
 	Image          string            `json:"image"`
 	ReadySandboxes int               `json:"readySandboxes"`
 	Fixtures       []json.RawMessage `json:"fixtures"`
@@ -461,24 +466,26 @@ func (c *CapacityReport) validate() error {
 // default, so an assignment is never run as a kind it was not sent as. Run is the assignment's run,
 // the job's BUILDER_RUN_ID: required for a build and a unit, the assignment itself for a command.
 type Assign struct {
-	Type       string            `json:"type"`
-	Assignment uuid.UUID         `json:"assignment"`
-	Fence      int64             `json:"fence"`
-	Seq        int64             `json:"seq"`
-	Kind       string            `json:"kind"`
-	Run        uuid.UUID         `json:"run"`
-	Project    uuid.UUID         `json:"project"`
-	Commit     string            `json:"commit"`
-	Tree       string            `json:"tree"`
-	Image      string            `json:"image"`
-	Command    []string          `json:"command"`
-	Shard      *model.Shard      `json:"shard,omitempty"` // a shard of a split run's part (B135)
-	Build      *BuildAssignment  `json:"build,omitempty"`
-	Unit       *UnitAssignment   `json:"unit,omitempty"`
-	Timeout    int64             `json:"timeout"` // seconds
-	Manifest   []ManifestImage   `json:"manifest"`
-	Fixtures   []json.RawMessage `json:"fixtures"`
-	LogBytes   int64             `json:"logBytes"`
+	Type       string    `json:"type"`
+	Assignment uuid.UUID `json:"assignment"`
+	Fence      int64     `json:"fence"`
+	Seq        int64     `json:"seq"`
+	Kind       string    `json:"kind"`
+	Run        uuid.UUID `json:"run"`
+	Project    uuid.UUID `json:"project"`
+	// ProjectName is the project's name, which a restricted agent checks (B158).
+	ProjectName string            `json:"projectName"`
+	Commit      string            `json:"commit"`
+	Tree        string            `json:"tree"`
+	Image       string            `json:"image"`
+	Command     []string          `json:"command"`
+	Shard       *model.Shard      `json:"shard,omitempty"` // a shard of a split run's part (B135)
+	Build       *BuildAssignment  `json:"build,omitempty"`
+	Unit        *UnitAssignment   `json:"unit,omitempty"`
+	Timeout     int64             `json:"timeout"` // seconds
+	Manifest    []ManifestImage   `json:"manifest"`
+	Fixtures    []json.RawMessage `json:"fixtures"`
+	LogBytes    int64             `json:"logBytes"`
 }
 
 // The kinds of an assignment (B123, B130).

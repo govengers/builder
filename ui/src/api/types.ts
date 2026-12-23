@@ -20,6 +20,8 @@ export interface AgentItem {
   disconnectedAt: string | null
   forgottenAt: string | null
   pulling: string[] | null
+  projects: string[] | null
+  unknownProjects: string[] | null
 }
 
 /** github.com/govengers/builder/pkg/api.CreateKeyRequest */

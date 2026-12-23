@@ -528,6 +528,8 @@ type leaderFake struct {
 	mutex  sync.Mutex
 	frames []json.RawMessage
 	closed chan struct{}
+	// targets are the welcome's pool targets; set before the agent dials.
+	targets []protocol.PoolTarget
 	// silentClose makes the leader never answer the agent's close; set before the agent dials.
 	silentClose atomic.Bool
 }
@@ -554,10 +556,14 @@ func newLeaderFake(t *testing.T, run uuid.UUID, settles bool, after ...any) *lea
 			t.Cleanup(func() { close(hold) })
 			conn.SetCloseHandler(func(int, string) error { <-hold; return nil })
 		}
-		if _, _, err := conn.ReadMessage(); err != nil { // the hello
+		_, hello, err := conn.ReadMessage()
+		if err != nil {
 			return
 		}
-		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
+		fake.mutex.Lock()
+		fake.frames = append(fake.frames, hello)
+		fake.mutex.Unlock()
+		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75, PoolGeneration: 1, PoolTargets: fake.targets})
 		_ = conn.WriteJSON(protocol.Assign{Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: run, Fence: 1, Seq: 1, Project: uuid.New(), Command: []string{"true"}})
 		for _, frame := range after {
 			_ = conn.WriteJSON(frame)

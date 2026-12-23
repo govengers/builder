@@ -20,6 +20,7 @@ type dispatchedAgent struct {
 	key        uuid.UUID
 	generation int64
 	session    uuid.UUID
+	projects   model.AgentProjects // the hello's (B158)
 	connection AgentConnection
 	runs       int
 	// draining is an agent that takes no assignment any more (B153); confirmed that `drained` went
@@ -156,7 +157,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	agent := &dispatchedAgent{
-		key: key, generation: generation, session: hello.Session, connection: connection, runs: hello.Capacity, draining: hello.Draining, delivered: deliveries{},
+		key: key, generation: generation, session: hello.Session, projects: hello.Projects, connection: connection, runs: hello.Capacity, draining: hello.Draining, delivered: deliveries{},
 	}
 	d.mutex.Lock()
 	d.agents[key] = agent
@@ -173,6 +174,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	}
 	held := heldBy(running, units)
 	actions := reconcileHello(hello, held)
+	refuseForeign(hello.Projects, running, units, &actions)
 	assignments := d.redeliver(agent, hello, running, units, actions) // first: it says which builds wait
 	settled, builds, err := d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
 	if err != nil {

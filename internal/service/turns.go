@@ -9,9 +9,11 @@ import (
 
 // waitingRun is a queued run without a slot, ordered by when it was queued.
 type waitingRun struct {
-	run      uuid.UUID
-	project  uuid.UUID
-	queuedAt time.Time
+	run     uuid.UUID
+	project uuid.UUID
+	// projectName is what a restricted agent is matched by (B158), the agents' dispatch alone.
+	projectName string
+	queuedAt    time.Time
 	// The agents' dispatch routes by the run's image (agentroute.go): when it took the run, and
 	// whether a free slot was passed over for the image. The Scheduler leaves them zero.
 	image          string

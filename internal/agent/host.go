@@ -45,9 +45,11 @@ type HostOptions struct {
 	Limits       protocol.Limits
 	Architecture protocol.Architecture
 	Version      string
-	Emitter      wideevent.Emitter
-	Registerer   prometheus.Registerer
-	Namespace    string
+	// Projects are the only projects the agent takes work of (PROJECTS, B158), none for every one.
+	Projects   model.AgentProjects
+	Emitter    wideevent.Emitter
+	Registerer prometheus.Registerer
+	Namespace  string
 	// Rhythm is the socket's timing, zero for B82's and B85's.
 	Rhythm socket.Rhythm
 	// StopBound bounds the agent's stop, zero for B86's 25 s; PoolRhythm how often the pool reads
@@ -193,8 +195,9 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	var connection *socket.Socket
 	relay := &relayed{} // its relay is built once the socket exists, before anything calls it
 	pool := newPool(side.runtime.Digest, h.options.Emitter, cmp.Or(h.options.PoolRhythm, PoolRhythm))
+	pool.projects = h.options.Projects
 	machine, err := runs.New(runs.Options{
-		Runs: h.options.Runs, Executor: observing{Executor: executions, pool: pool}, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
+		Runs: h.options.Runs, Executor: observing{Executor: restricted{Executor: executions, projects: h.options.Projects}, pool: pool}, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
 		LogBytes: executions.LogBytes, Follow: relay.follow,
 		Settled: func(pair runs.Pair, why runs.Ending) { relay.settled(pair, why); executions.Settled(pair) },
 		Send: func(generation int64, frame any) error {
@@ -218,7 +221,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		ServerURL: h.options.ServerURL, Key: h.options.Key,
 		Hello: func() protocol.Hello {
 			hello := machine.Hello(identity.Session, h.options.Version, h.options.Limits)
-			hello.Architecture = h.options.Architecture
+			hello.Architecture, hello.Projects = h.options.Architecture, h.options.Projects
 			if model.AgentRuntime(h.options.RuntimeName) != model.RuntimeDocker { // absent for Docker (B150)
 				hello.Runtime = protocol.RuntimeName(h.options.RuntimeName)
 			}

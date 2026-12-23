@@ -146,6 +146,7 @@ func toRunLoad(load *model.Load) *api.RunLoad {
 func toAgentItem(agent model.Agent) api.AgentItem {
 	return api.AgentItem{
 		Pulling: append([]string{}, agent.Pulling...), ID: agent.KeyID, Name: agent.Name, Session: agent.Session, Version: agent.Version, Runtime: agent.Runtime, CPUs: agent.Limits.CPUs,
+		Projects: listed(agent.Projects), UnknownProjects: listed(agent.UnknownProjects),
 		MemoryBytes: agent.Limits.MemoryBytes, Processes: agent.Limits.Processes, Capacity: agent.Capacity, Generation: agent.Generation,
 		ConnectedAt: agent.ConnectedAt, DisconnectedAt: agent.DisconnectedAt, ForgottenAt: agent.ForgottenAt,
 	}
@@ -227,3 +228,6 @@ func toInsightsTotal(rollup model.RunRollup) api.InsightsTotal {
 		FixLoopSeconds: rollup.FixLoopSeconds, FixLoopMedianSeconds: rollup.FixLoopMedianSeconds, AbandonedLoops: rollup.AbandonedLoops,
 	}
 }
+
+// listed is names as a list the clients can always walk.
+func listed(names []string) []string { return append([]string{}, names...) }

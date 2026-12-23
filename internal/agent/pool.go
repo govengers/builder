@@ -30,6 +30,8 @@ type pool struct {
 	pulls   func(looked []targetImage) []protocol.PoolPull
 	emitter wideevent.Emitter
 	rhythm  time.Duration
+	// projects are the only ones whose targets the agent takes (B158).
+	projects model.AgentProjects
 
 	mutex sync.Mutex
 	// send writes a frame on the connection that delivers; set once the socket exists.
@@ -55,7 +57,7 @@ func (p *pool) welcomed(welcome protocol.Welcome) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	p.connection, p.delivering = welcome.Generation, false
-	p.generation, p.targets = welcome.PoolGeneration, welcome.PoolTargets
+	p.generation, p.targets = welcome.PoolGeneration, takenTargets(p.projects, welcome.PoolTargets)
 }
 
 // deliver reports the pool on the connection that began to deliver.
@@ -76,7 +78,7 @@ func (p *pool) retarget(data []byte) error {
 	p.mutex.Lock()
 	newer := targets.Generation > p.generation
 	if newer {
-		p.generation, p.targets = targets.Generation, targets.Targets
+		p.generation, p.targets = targets.Generation, takenTargets(p.projects, targets.Targets)
 	}
 	p.mutex.Unlock()
 	if newer {

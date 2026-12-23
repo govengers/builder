@@ -403,9 +403,9 @@ func (r *ProjectRepository) Images(ctx context.Context) ([]model.ProjectImage, e
 			return nil, fmt.Errorf("projects' images: %w", mapError(err))
 		}
 		for _, row := range page {
-			images = append(images, model.ProjectImage{Project: row.ID, Image: row.Image})
+			images = append(images, model.ProjectImage{Project: row.ID, Name: row.Name, Image: row.Image})
 			for _, image := range row.PartImages {
-				images = append(images, model.ProjectImage{Project: row.ID, Image: image})
+				images = append(images, model.ProjectImage{Project: row.ID, Name: row.Name, Image: image})
 			}
 		}
 		if len(page) < int(r.mirroredPage) {

@@ -171,6 +171,8 @@ services:
       AGENT_IMAGE: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
       CGROUP_ROOT: /sys/fs/cgroup
       RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
+      # The only projects this agent takes work of, names separated by commas (B158); empty for every one.
+      PROJECTS: ${PROJECTS:-}
       SANDBOX_CPUS: ${SANDBOX_CPUS:-4}
       SANDBOX_MEMORY_MEBIBYTES: ${SANDBOX_MEMORY_MEBIBYTES:-8192}
       SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-4096}

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,7 +31,16 @@ var lostReasons = map[string]string{
 	model.SummaryLostAgent: "lost_agent", model.SummaryAgentRestarted: "agent_restarted",
 	model.SummaryAgentRevoked: "agent_revoked", model.SummaryAgentDidNotReport: "did_not_report",
 	model.SummaryRunEnded: "run_ended", summaryRunCancelled: "run_cancelled", model.SummaryImageMovedSinceBuild: "image_moved",
-	model.SummaryImagesMoved: "images_moved",
+	model.SummaryImagesMoved:          "images_moved",
+	model.SummaryForeignProjectPrefix: "foreign_project",
+}
+
+// lostReason is the label of a summary a run was given up with.
+func lostReason(summary string) string {
+	if strings.HasPrefix(summary, model.SummaryForeignProjectPrefix) {
+		summary = model.SummaryForeignProjectPrefix // it names the project
+	}
+	return lostReasons[summary]
 }
 
 // The sandboxes of a launch, the label set of builder_runs_launch_seconds.

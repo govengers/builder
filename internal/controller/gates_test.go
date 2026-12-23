@@ -96,7 +96,9 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 			// An agent's hello writes its row (B82).
 			{Table: "agents", Commit: func(context.Context) error {
 				_, key := application.IssueAgentKey(t, "agent-"+uuid.NewString())
-				application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(testapplication.NewHello())
+				hello := testapplication.NewHello()
+				hello.Projects = model.AgentProjects{"later"} // no project's name until the last write (B158)
+				application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(hello)
 				return nil
 			}},
 			// The rollups change after the facts' batch of a run that ended (B118): a run with a
@@ -120,6 +122,11 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 			// The figures change when a run does: a request adds a waiting run (B43).
 			{Table: service.FiguresTable, Commit: func(ctx context.Context) error {
 				_, err := admin.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "full"}, nil)
+				return err
+			}},
+			// The agents list says which of an agent's projects no project is (B158).
+			{Table: "projects", Commit: func(ctx context.Context) error {
+				_, err := admin.CreateProject(ctx, projectRequest("later"), nil)
 				return err
 			}},
 		},

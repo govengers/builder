@@ -17,12 +17,16 @@ type Agent struct {
 	Version string
 	// Runtime is what the agent's sandboxes are made with (B150), of the newest hello this
 	// server took; empty for an agent that has not said hello to it. The record does not hold it.
-	Runtime        string
-	Limits         AgentLimits
-	Capacity       int
-	Generation     int64
-	ConnectedAt    time.Time
-	DisconnectedAt *time.Time
+	Runtime string
+	// Projects are the only projects that agent takes (B158), none for every project; of the same
+	// hello, and UnknownProjects those among them the server has no project of.
+	Projects        AgentProjects
+	UnknownProjects []string
+	Limits          AgentLimits
+	Capacity        int
+	Generation      int64
+	ConnectedAt     time.Time
+	DisconnectedAt  *time.Time
 	// ForgottenAt is when an admin declared the agent gone (B85), ForgottenSession its session then.
 	ForgottenSession *uuid.UUID
 	ForgottenAt      *time.Time
@@ -52,6 +56,7 @@ type AgentConnection struct {
 	GoLevel string
 	// Runtime is the runtime the hello names, empty for Docker (B150, AgentRuntime).
 	Runtime  string
+	Projects AgentProjects // the hello's (B158)
 	Limits   AgentLimits
 	Capacity int
 	// Draining says that the agent drains (B153).

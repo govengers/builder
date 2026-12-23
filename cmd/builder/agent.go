@@ -90,6 +90,7 @@ type agentSettings struct {
 	dockerSocket           string
 	cluster                clusterSettings
 	runsAtOnce             int
+	projects               model.AgentProjects // PROJECTS, B158
 	sandboxCPUs            int
 	sandboxMemoryMebibytes int
 	sandboxProcesses       int
@@ -129,6 +130,7 @@ func loadAgentSettings() (*agentSettings, error) {
 	var (
 		values   agentSettings
 		password string // held as a Secret from here on
+		projects string // parsed below
 	)
 	if err := config.LoadConfigWithOptions([]config.Value{runtimeSetting(&values.runtime)}, nil); err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
@@ -143,6 +145,7 @@ func loadAgentSettings() (*agentSettings, error) {
 		runtimeSetting(&values.runtime),
 		config.String("DOCKER_SOCKET").Default("/var/run/docker.sock").Into(&values.dockerSocket),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.runsAtOnce),
+		config.String("PROJECTS").Default("").Into(&projects), // the only projects the agent takes, B158
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.sandboxProcesses),
@@ -168,6 +171,9 @@ func loadAgentSettings() (*agentSettings, error) {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
 	values.login.Password = engine.NewSecret(password)
+	if values.projects, err = model.ParseAgentProjects(projects); err != nil {
+		return nil, fmt.Errorf("the agent's settings: PROJECTS: %w", err)
+	}
 	if err := values.checkRuntimeSettings(); err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
@@ -222,6 +228,14 @@ func (s *agentSettings) limits() protocol.Limits {
 	}
 }
 
+// host puts what the settings say of the agent into its host's options.
+func (s *agentSettings) host(options *agent.HostOptions) *agent.HostOptions {
+	options.ServerURL, options.Key, options.Runs = s.serverURL, s.key, s.runsAtOnce
+	options.Limits, options.Projects, options.Architecture = s.limits(), s.projects, s.architecture
+	options.RuntimeName = s.runtime
+	return options
+}
+
 // The values of OBJECTS_FROM.
 const (
 	objectsDirectory = "directory"
@@ -251,7 +265,6 @@ func serveAgent() (drained bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	limits := values.limits()
 	home := filepath.Join(agentDirectory, "home") // every git process's, empty (B111)
 	objects, err := objectStore(home, values, registry)
 	if err != nil {
@@ -266,15 +279,14 @@ func serveAgent() (drained bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: values.serverURL, Key: values.key, Runtime: sandboxes.client, RuntimeName: values.runtime, Runs: values.runsAtOnce, Limits: limits,
-		Architecture:   values.architecture,
+	host, err := agent.NewHost(values.host(&agent.HostOptions{
+		Runtime:        sandboxes.client,
 		AgentDirectory: agentDirectory, DockerVolumeDirectory: values.dockerVolumeDirectory,
 		Version: version, Drain: drain, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
 		Executions: executionsOf(values, sandboxes, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),
 		Relay:      relayOf(logged, registry, emitter),
-	})
+	}))
 	if err != nil {
 		return false, err
 	}

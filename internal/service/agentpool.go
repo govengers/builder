@@ -92,7 +92,7 @@ func (p *agentPool) refresh(ctx context.Context) (*protocol.PoolTargets, error) 
 	}
 	targets := make([]protocol.PoolTarget, 0, len(images))
 	for _, image := range images {
-		targets = append(targets, protocol.PoolTarget{Project: image.Project, Image: image.Image, Fixtures: []json.RawMessage{}})
+		targets = append(targets, protocol.PoolTarget{Project: image.Project, ProjectName: image.Name, Image: image.Image, Fixtures: []json.RawMessage{}})
 	}
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
@@ -131,7 +131,7 @@ func (p *agentPool) expireDepartures(now time.Time) {
 
 // sameTarget says whether two targets ask the same of an agent.
 func sameTarget(left, right protocol.PoolTarget) bool {
-	return left.Project == right.Project && left.Image == right.Image && left.ReadySandboxes == right.ReadySandboxes && left.Base == nil && right.Base == nil
+	return left.Project == right.Project && left.ProjectName == right.ProjectName && left.Image == right.Image && left.ReadySandboxes == right.ReadySandboxes && left.Base == nil && right.Base == nil
 }
 
 // report keeps an agent's newest report, replacing the one before. For the routing, an image that
@@ -279,7 +279,9 @@ func (h *AgentHub) refreshPool(ctx context.Context) {
 	}
 	h.mutex.Unlock()
 	for _, link := range links {
-		_ = link.connection.Send(*frame) // a failed send ends the connection; the next welcome names the targets
+		own := *frame
+		own.Targets = targetsFor(link.projects, frame.Targets)
+		_ = link.connection.Send(own) // a failed send ends the connection; the next welcome names the targets
 	}
 	if h.observer != nil {
 		h.observer.PoolChanged() // a hold may have been dropped: the runs' waits are armed anew
@@ -305,8 +307,9 @@ func (h *AgentHub) PoolWelcomed(key uuid.UUID, generation, sent int64) {
 	h.mutex.Lock()
 	link, found := h.current[key]
 	current := found && link.generation == generation
+	var projects model.AgentProjects
 	if current {
-		link.welcomed = true
+		link.welcomed, projects = true, link.projects
 	}
 	h.mutex.Unlock()
 	if !current {
@@ -314,13 +317,15 @@ func (h *AgentHub) PoolWelcomed(key uuid.UUID, generation, sent int64) {
 	}
 	targets, now := h.pool.Targets()
 	if now > sent {
-		_ = link.connection.Send(protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: now, Targets: targets})
+		_ = link.connection.Send(protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: now, Targets: targetsFor(projects, targets)})
 	}
 }
 
-// PoolTargets answers the pool's targets and their generation for a welcome (B91).
-func (h *AgentHub) PoolTargets() ([]protocol.PoolTarget, int64) {
-	return h.pool.Targets()
+// PoolTargets answers the pool's targets for an agent that takes projects, and their generation,
+// for a welcome (B91).
+func (h *AgentHub) PoolTargets(projects model.AgentProjects) ([]protocol.PoolTarget, int64) {
+	targets, generation := h.pool.Targets()
+	return targetsFor(projects, targets), generation
 }
 
 // PoolDigest answers the digest of reference the agent last reported for project, empty without one
