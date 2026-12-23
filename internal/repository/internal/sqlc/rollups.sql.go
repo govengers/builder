@@ -182,7 +182,7 @@ SELECT run_id, finished_at, project_id, project, recipe, verdict, replayed, save
     request_milliseconds, push_milliseconds, intake_milliseconds, queue_milliseconds, slot_milliseconds,
     checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds, container_milliseconds,
     events_milliseconds, start_milliseconds, launch_milliseconds, command_milliseconds, remove_milliseconds,
-    assign_milliseconds, deliver_milliseconds, report_milliseconds, record_milliseconds
+    assign_milliseconds, deliver_milliseconds, report_milliseconds, record_milliseconds, parent_run
 FROM run_facts
 WHERE finished_on BETWEEN $1::date AND $2::date
   AND finished_at >= $3::timestamptz AND finished_at < $4::timestamptz
@@ -233,6 +233,7 @@ type ListRollupFactsRow struct {
 	DeliverMilliseconds   *int64
 	ReportMilliseconds    *int64
 	RecordMilliseconds    *int64
+	ParentRun             *uuid.UUID
 }
 
 // The facts of one day of the server's TIME_ZONE (B118): the UTC partitions it spans, then its
@@ -286,6 +287,7 @@ func (q *Queries) ListRollupFacts(ctx context.Context, arg ListRollupFactsParams
 			&i.DeliverMilliseconds,
 			&i.ReportMilliseconds,
 			&i.RecordMilliseconds,
+			&i.ParentRun,
 		); err != nil {
 			return nil, err
 		}

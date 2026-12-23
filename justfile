@@ -398,11 +398,12 @@ ci-checks: generate-check db-check openapi-check script-test alerts-test
 alerts-test:
     hack/promtool.sh test rules deploy/prometheus/alerts_test.yml
 
-# The decisions of the CI scripts that need no network: hack/fetch-postgres.sh's Retry-After, try budget, modes
+# The decisions of the CI scripts that need no network: hack/fetch-postgres.sh's Retry-After, try budget, modes, and hack/shard-tests.sh
 script-test:
     hack/fetch-postgres_test.sh
     hack/postgrestest_test.sh
     hack/browser-select_test.sh
+    hack/shard-tests_test.sh
 
 # Everything CI runs on a change, in one go
 check: lint generate-check db-check openapi-check script-test alerts-test test test-e2e test-typescript ui-e2e vulncheck

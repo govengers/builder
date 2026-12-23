@@ -421,6 +421,7 @@ type services struct {
 	agents              *service.AgentHub
 	agentRecords        *repository.AgentRepository
 	keyRecords          *repository.KeyRepository
+	runBlobs            *repository.RunBlobRepository
 	// slots is the dispatcher's, which the figures read; newExecution sets it (dispatcherSlots).
 	slots *dispatcherSlots
 	// The origin mirror's: the project service resets the mirror and requests fetches through
@@ -499,7 +500,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 		return nil, err
 	}
 	router, err := server.NewRouter(&server.Options{
-		Engine: engine, Public: publicRoutes(executing.git.Register, executing.objects.Register, webhooks.Register), Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
+		Engine: engine, Public: publicRoutes(executing.git.Register, executing.objects.Register, executing.blobs.Register, webhooks.Register), Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
 		Health: options.Health, Version: options.Version, Available: options.Leader.Available, Fence: options.Leader.FenceContext,
 		UI: ui, TrustedOrigins: options.AllowedOrigins,
 	})
@@ -567,12 +568,13 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 	factRepository, factFailure := repository.NewFactRepository(&repository.FactRepositoryOptions{Pool: pool})
 	agentRepository, agentFailure := repository.NewAgentRepository(&repository.AgentRepositoryOptions{Pool: pool, Auditor: auditor})
 	rollupRepository, rollupFailure := repository.NewRollupRepository(&repository.RollupRepositoryOptions{Pool: pool})
-	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure, factFailure, agentFailure, rollupFailure); err != nil {
+	runBlobRepository, runBlobFailure := repository.NewRunBlobRepository(&repository.RunBlobRepositoryOptions{Pool: pool, Auditor: auditor})
+	if err := errors.Join(keyFailure, projectFailure, runFailure, housekeepingFailure, factFailure, agentFailure, rollupFailure, runBlobFailure); err != nil {
 		return nil, err
 	}
 	created := services{
 		runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository, agentRecords: agentRepository,
-		keyRecords: keyRepository, slots: &dispatcherSlots{}, origins: &originRequests{},
+		keyRecords: keyRepository, runBlobs: runBlobRepository, slots: &dispatcherSlots{}, origins: &originRequests{},
 	}
 	// The projects' admission boundaries (B114), one set for the publisher, the change of an origin
 	// and the trust index.

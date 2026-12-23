@@ -298,7 +298,7 @@ func backfill(t *testing.T, pool interface {
 	require.NoError(t, err)
 }
 
-// The runs' assignments are read by their ids through the primary key, never a scan.
+// The runs' first assignments are read by their runs through an index, never a scan.
 func TestTheRunsAssignmentsAreReadThroughTheirKey(t *testing.T) {
 	t.Parallel()
 	repositories, pool := testapplication.NewRepositories(t, postgres)
@@ -312,9 +312,9 @@ func TestTheRunsAssignmentsAreReadThroughTheirKey(t *testing.T) {
 	_, err = pool.Exec(t.Context(), "ANALYZE assignments")
 	require.NoError(t, err)
 
-	plan := explain(t, pool, "EXPLAIN SELECT * FROM assignments WHERE id = ANY ($1::uuid[])", []uuid.UUID{run.ID, uuid.New()})
+	plan := explain(t, pool, "EXPLAIN SELECT * FROM assignments WHERE run_id = ANY($1::uuid[]) AND kind IN ('command', 'build')", []uuid.UUID{run.ID, uuid.New()})
 
-	require.Contains(t, plan, "assignments_pkey", plan)
+	require.Regexp(t, `assignments_run|assignments_one_per_attempt`, plan)
 	require.NotContains(t, plan, "Seq Scan", plan)
 }
 
@@ -586,4 +586,36 @@ func TestAnAssignmentsEndThatDecidedRefusesIsNotWritten(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, held, 1)
 	require.Equal(t, unit, held[0].ID)
+}
+
+// The reads of the held units fail past their bounds, 1 000 of one agent and 10 000 of all, rather
+// than leave an assignment unknown (B83, B86).
+func TestTheHeldUnitReadsFailPastTheirBounds(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	agent := agentKey(t, repositories)
+	run := queuedOf(t, repositories)
+	hold := func(holder uuid.UUID, first, last int) {
+		_, err := pool.Exec(t.Context(), `INSERT INTO assignments (id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at)
+			SELECT gen_random_uuid(), $1, 'unit', 'example.com/shop/u' || n, 1, $2, gen_random_uuid(), 1, 'assigned', now()
+			FROM generate_series($3::int, $4::int) n`, run.ID, holder, first, last)
+		require.NoError(t, err)
+	}
+	hold(agent, 1, 1000)
+	held, err := repositories.Runs.HeldUnitAssignmentsOfAgent(t.Context(), agent)
+	require.NoError(t, err)
+	require.Len(t, held, 1000)
+
+	hold(agent, 1001, 1001)
+	_, err = repositories.Runs.HeldUnitAssignmentsOfAgent(t.Context(), agent)
+	require.ErrorContains(t, err, "more than 1000")
+
+	hold(agentKey(t, repositories), 1002, 10000)
+	held, err = repositories.Runs.HeldUnitAssignments(t.Context())
+	require.NoError(t, err)
+	require.Len(t, held, 10000)
+
+	hold(agent, 10001, 10001)
+	_, err = repositories.Runs.HeldUnitAssignments(t.Context())
+	require.ErrorContains(t, err, "more than 10000")
 }

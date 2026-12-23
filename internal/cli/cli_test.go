@@ -819,6 +819,9 @@ func (h *harness) run(arguments ...string) cli.ExitCode {
 
 type fakeAPI struct {
 	onRequest    func(ctx context.Context)
+	parts        []cli.Run
+	partsError   error
+	partReads    []string
 	runErrors    int // reads of the run that fail before it answers
 	waitingReads int // reads of the run that answer waiting before it answers run
 	// maintenanceUntil is the window's end a waiting read names (design B117).
@@ -888,6 +891,13 @@ func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
 		return cli.Run{ID: f.run.ID, State: cli.RunStateWaiting, MaintenanceUntil: f.maintenanceUntil}, nil
 	}
 	return f.run, nil
+}
+
+func (f *fakeAPI) RunParts(_ context.Context, id string) ([]cli.Run, error) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	f.partReads = append(f.partReads, id)
+	return f.parts, f.partsError
 }
 
 func (f *fakeAPI) CancelRun(_ context.Context, id string) (cli.Run, error) {

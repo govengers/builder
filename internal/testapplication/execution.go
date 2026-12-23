@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
@@ -303,6 +305,8 @@ type Execution struct {
 	Dispatcher    *service.Dispatcher
 	Git           *controller.GitController
 	AgentObjects  *controller.AgentObjectsController
+	AgentBlobs    *controller.AgentBlobsController
+	BlobSweeper   *service.AgentBlobs
 	LogStream     *controller.LogController
 	// Housekeeping runs a pass when a test calls its Pass; nothing schedules it.
 	Housekeeping        *service.HousekeepingService
@@ -315,6 +319,8 @@ type Execution struct {
 // deadlines and the log stream's write timeout, zero for the real ones. Idle keeps the dispatcher
 // from running, so a requested run stays as the test left it.
 type ExecutionOptions struct {
+	// BlobBounds bound the files between agents, the server's without a disk floor when zero.
+	BlobBounds model.BlobBounds
 	// SessionRefresh is how often a browser session re-checks its key and a held log stream its
 	// identity, a minute when zero; SessionAge a session's lifetime, 12 hours when zero.
 	SessionRefresh   time.Duration
@@ -372,8 +378,8 @@ type ExecutionOptions struct {
 	// AgentRhythm is the agents' socket's timing; its zero fields take B82's.
 	AgentRhythm controller.AgentRhythm
 	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor;
-	// AgentDecider decides the ends of builds' and units' assignments (W11), nil for none.
-	AgentDecider service.AssignmentDecider
+	// AgentUnits is the planning of units runs on the agents (W11), nil for none.
+	AgentUnits service.UnitsSource
 	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
 	OnAgents       bool
 	AgentAfterFunc func(delay time.Duration, work func()) func() bool
@@ -533,7 +539,8 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		LookupDeadline: options.LookupDeadline, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
-	execution.newRemoteControllers(t, application.Keys)
+	room := service.NewRoomLedger(execution.DataDirectory)
+	execution.BlobSweeper = execution.newRemoteControllers(t, application.Keys, repositories.RunBlobs, room, options.BlobBounds)
 	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout, Holder: application.Identities})
 	require.NoError(t, err)
 	retention := options.Retention
@@ -543,7 +550,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.serverSandboxes(options), ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
-		Room: service.NewRoomLedger(execution.DataDirectory), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes, ServerExecutes: !options.AgentExecution && !options.OnAgents,
+		Room: room, Blobs: execution.BlobSweeper, Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes, ServerExecutes: !options.AgentExecution && !options.OnAgents,
 	})
 	require.NoError(t, err)
 	execution.HousekeepingRecords = repositories.Housekeeping
@@ -574,9 +581,9 @@ func (a *Application) AwaitIntake(t *testing.T, run uuid.UUID) *model.Run {
 	return decided
 }
 
-// newRemoteControllers wires the routes of git's protocol: the push of a run, and what an agent
-// on another host fetches its objects from (B134).
-func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService) {
+// newRemoteControllers wires the routes of git's protocol, the push of a run and what an agent
+// on another host fetches its objects from (B134), and those of the files between agents (B144).
+func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService, records service.RunBlobs, room *service.RoomLedger, bounds model.BlobBounds) *service.AgentBlobs {
 	t.Helper()
 	var err error
 	e.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: e.Intake, MaximumPackBytes: MaximumPackBytes})
@@ -585,4 +592,18 @@ func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService)
 	require.NoError(t, err)
 	e.AgentObjects, err = controller.NewAgentObjectsController(objects)
 	require.NoError(t, err)
+	store, err := blobs.NewStore(filepath.Join(e.DataDirectory, blobs.DirectoryName))
+	require.NoError(t, err)
+	// Without bounds of the test's: the server's, but no floor under the machine's free disk.
+	if bounds == (model.BlobBounds{}) {
+		bounds = model.DefaultBlobBounds()
+		bounds.DiskFloor = 0
+	}
+	agentBlobs, err := service.NewAgentBlobs(&service.AgentBlobsOptions{
+		KeyService: keys, Assignments: e.Dispatcher, Record: records, Store: store, Room: room, Bounds: bounds,
+	})
+	require.NoError(t, err)
+	e.AgentBlobs, err = controller.NewAgentBlobsController(agentBlobs)
+	require.NoError(t, err)
+	return agentBlobs
 }

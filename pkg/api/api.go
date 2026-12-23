@@ -65,14 +65,29 @@ const (
 func Verdicts() []Verdict { return []Verdict{VerdictGreen, VerdictRed, VerdictErrored} }
 
 // Recipe is what the server runs to judge a tree: a command, an argument list, never a shell
-// line, or units the run is cut into (design B119), exactly one of the two. A recipe with units
-// has command null; timeoutSeconds bounds the run, units.timeoutSeconds one unit.
+// line, units the run is cut into (design B119), or named parts it is split into (design B135),
+// exactly one of the three. A recipe with units or parts has command null; timeoutSeconds bounds
+// the run, units.timeoutSeconds one unit, and is every part's default.
 type Recipe struct {
 	Name           string       `json:"name" validate:"required"`
 	Command        []string     `json:"command"`
 	Units          *RecipeUnits `json:"units,omitempty"`
+	Parts          []RecipePart `json:"parts,omitempty" validate:"omitempty,dive"`
 	TimeoutSeconds int          `json:"timeoutSeconds" validate:"required,min=1,max=86400"`
 	Kind           RecipeKind   `json:"kind" validate:"required,oneof=check full"`
+}
+
+// RecipePart is one part of a split recipe (design B135): a run of its own with this command, or
+// shards of it, each told which one it is by BUILDER_SHARD_INDEX (from 1) and BUILDER_SHARD_TOTAL.
+type RecipePart struct {
+	Name    string   `json:"name" validate:"required"`
+	Command []string `json:"command" validate:"required"`
+	// Shards is how many runs the part makes, 1 when unset.
+	Shards *int `json:"shards,omitempty" validate:"omitempty,min=1,max=32"`
+	// TimeoutSeconds bounds the part's command, the recipe's when unset.
+	TimeoutSeconds *int `json:"timeoutSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
+	// Image is the sandbox image of the part's runs, the project's when unset.
+	Image string `json:"image,omitempty" validate:"omitempty,max=255"`
 }
 
 // UnitKind is how a recipe's run is cut into units (design B119): Go's test binaries.
@@ -202,20 +217,27 @@ type ProjectParameters struct {
 // Verdict and the times of the states it has not reached are null; exitCode is null until the
 // recipe exited; createdAt is the request's time.
 type RunItem struct {
-	ID             uuid.UUID    `json:"id"`
-	Project        string       `json:"project"`
-	Recipe         string       `json:"recipe"`
-	Command        []string     `json:"command"`
-	Units          *RecipeUnits `json:"units,omitempty"`
-	TimeoutSeconds int          `json:"timeoutSeconds"`
-	Kind           RecipeKind   `json:"kind"`
-	Image          string       `json:"image"`
-	ImageDigest    *string      `json:"imageDigest"`
-	State          RunState     `json:"state"`
-	Verdict        *Verdict     `json:"verdict"`
-	Commit         *string      `json:"commit"`
-	Tree           *string      `json:"tree"`
-	ExitCode       *int         `json:"exitCode"`
+	ID      uuid.UUID    `json:"id"`
+	Project string       `json:"project"`
+	Recipe  string       `json:"recipe"`
+	Command []string     `json:"command"`
+	Units   *RecipeUnits `json:"units,omitempty"`
+	Parts   []RecipePart `json:"parts,omitempty"`
+	// ParentRun is the split run a part belongs to (design B136), Part its name, ShardIndex and
+	// ShardTotal which shard of the part it is.
+	ParentRun      *uuid.UUID `json:"parentRun"`
+	Part           *string    `json:"part"`
+	ShardIndex     *int       `json:"shardIndex"`
+	ShardTotal     *int       `json:"shardTotal"`
+	TimeoutSeconds int        `json:"timeoutSeconds"`
+	Kind           RecipeKind `json:"kind"`
+	Image          string     `json:"image"`
+	ImageDigest    *string    `json:"imageDigest"`
+	State          RunState   `json:"state"`
+	Verdict        *Verdict   `json:"verdict"`
+	Commit         *string    `json:"commit"`
+	Tree           *string    `json:"tree"`
+	ExitCode       *int       `json:"exitCode"`
 	// TimedOut is a red run its recipe's timeout ended (B132).
 	TimedOut    bool      `json:"timedOut"`
 	Summary     string    `json:"summary"`

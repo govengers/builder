@@ -196,6 +196,23 @@ func (c *APIClient) Run(ctx context.Context, id string) (Run, error) {
 	return toRun(*run), nil
 }
 
+// RunParts reads a split run's parts.
+func (c *APIClient) RunParts(ctx context.Context, id string) ([]Run, error) {
+	runID, err := parseRunID(id)
+	if err != nil {
+		return nil, err
+	}
+	page, err := c.client.GetRunParts(ctx, apiclient.RunPartsParameters{ID: runID})
+	if err != nil {
+		return nil, err
+	}
+	parts := make([]Run, 0, len(page.Items))
+	for _, item := range page.Items {
+		parts = append(parts, toRun(item))
+	}
+	return parts, nil
+}
+
 // CancelRun cancels a run.
 func (c *APIClient) CancelRun(ctx context.Context, id string) (Run, error) {
 	runID, err := parseRunID(id)
@@ -263,6 +280,13 @@ func toRun(item api.RunItem) Run {
 	if item.SourceRun != nil {
 		run.SourceRun = item.SourceRun.String()
 	}
+	if item.ParentRun != nil {
+		run.ParentRun = item.ParentRun.String()
+	}
+	if item.AgentID != nil {
+		run.AgentID = item.AgentID.String()
+	}
+	run.Part, run.ShardIndex, run.ShardTotal, run.Split = valueOf(item.Part), item.ShardIndex, item.ShardTotal, item.Parts != nil && item.ParentRun == nil
 	return run
 }
 
