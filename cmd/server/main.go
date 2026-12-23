@@ -449,6 +449,11 @@ func (d *dispatcherSlots) slots() (inUse, total int) {
 	return d.dispatcher.Slots()
 }
 
+// owesLog asks the dispatcher, made after the log service too, which logs are still owed.
+func (d *dispatcherSlots) owesLog(run uuid.UUID) bool {
+	return d.dispatcher != nil && d.dispatcher.OwesLog(run)
+}
+
 // newApplication wires stores, repositories, services, the registry and the engine, the job
 // worker and the router, in this order (LAY-002).
 func newApplication(ctx context.Context, options *applicationOptions) (*application, error) {
@@ -608,6 +613,7 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 	})
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
 		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version,
+		ServerExecutes: options.Execution.executionMode == executionServer,
 	})
 	created.facts, failures[3] = service.NewFactService(&service.FactServiceOptions{
 		FactRepository: factRepository, Emitter: options.Emitter, RetentionDays: options.Figures.factRetentionDays,

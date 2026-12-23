@@ -1,7 +1,9 @@
 package repository
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -98,25 +100,123 @@ func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, co
 
 func insertPartRuns(ctx context.Context, queries *sqlc.Queries, parts []model.Run) error {
 	for _, part := range parts {
-		id, err := uuid.NewV7() // ascending within the process: the declared order
-		if err != nil {
-			return fmt.Errorf("make a run id: %w", err)
-		}
-		parameters := sqlc.InsertPartRunParams{
-			ID: id, ProjectID: part.ProjectID, Recipe: part.Recipe.Name, Command: part.Recipe.Command,
-			TimeoutSeconds: int32(part.Recipe.Timeout / time.Second), //nolint:gosec // G115: model.Part bounds the timeout to a day
-			Kind:           string(part.Recipe.Kind), Image: part.Image, CommitHash: &part.Commit, TreeHash: &part.Tree,
-			RequestedBy: part.RequestedBy, Fresh: part.Fresh, ParentRun: part.ParentRun, Part: &part.Part,
-		}
-		parameters.ShardIndex, parameters.ShardTotal = shardColumns(part.Shard)
-		if totals := part.TreeTotals; totals != nil {
-			parameters.TreeFiles, parameters.TreeBytes, parameters.TreeSubmodules = &totals.Files, &totals.Bytes, &totals.Submodules
-		}
-		if err := queries.InsertPartRun(ctx, parameters); err != nil {
+		if _, err := insertPartRun(ctx, queries, part); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func insertPartRun(ctx context.Context, queries *sqlc.Queries, part model.Run) (uuid.UUID, error) {
+	id, err := uuid.NewV7() // ascending within the process: the declared order
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("make a run id: %w", err)
+	}
+	parameters := sqlc.InsertPartRunParams{
+		ID: id, ProjectID: part.ProjectID, Recipe: part.Recipe.Name, Command: part.Recipe.Command,
+		TimeoutSeconds: int32(part.Recipe.Timeout / time.Second), //nolint:gosec // G115: model.Part bounds the timeout to a day
+		Kind:           string(part.Recipe.Kind), Image: part.Image, CommitHash: &part.Commit, TreeHash: &part.Tree,
+		RequestedBy: part.RequestedBy, Fresh: part.Fresh, ParentRun: part.ParentRun, Part: &part.Part,
+		PartFiles: partFilesColumn(part.Files),
+	}
+	parameters.ShardIndex, parameters.ShardTotal = shardColumns(part.Shard)
+	if totals := part.TreeTotals; totals != nil {
+		parameters.TreeFiles, parameters.TreeBytes, parameters.TreeSubmodules = &totals.Files, &totals.Bytes, &totals.Submodules
+	}
+	return id, queries.InsertPartRun(ctx, parameters)
+}
+
+// partFilesColumn is a part's files as its column stores them, nil for none.
+func partFilesColumn(files model.PartFiles) []byte {
+	if files.None() {
+		return nil
+	}
+	encoded, err := json.Marshal(files)
+	if err != nil {
+		panic("repository: encode a part's files: " + err.Error()) // strings and booleans only
+	}
+	return encoded
+}
+
+// partFilesOf reads a part's files, none for a null column; only partFilesColumn writes it.
+func partFilesOf(column []byte) model.PartFiles {
+	files := model.PartFiles{}
+	if column != nil && json.Unmarshal(column, &files) != nil {
+		return model.PartFiles{}
+	}
+	return files
+}
+
+// InsertClosing queues the closing part of the running split run (design B140) under the split
+// run's lock, so a cancel is waited for and none is queued after it; a split run that has it
+// already, or runs no more, is left as it is. The same transaction gives its run the other
+// parts' files, so their contents live as long as it names them; files over a bound queue
+// nothing and are a model.ClosingInputsError.
+func (r *RunRepository) InsertClosing(ctx context.Context, closing model.Run) error {
+	parent := *closing.ParentRun
+	change := Change{Operation: "queueClosingPart", Parameters: map[string]string{"id": parent.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		state, err := queries.LockQueuedRun(ctx, parent)
+		if err != nil || state != string(model.RunStateRunning) {
+			return cmp.Or(err, errNoChange)
+		}
+		return queueClosing(ctx, queries, closing)
+	})
+	if err != nil {
+		return fmt.Errorf("queue the closing part of run %s: %w", parent, mapError(err))
+	}
+	return nil
+}
+
+// queueClosing inserts the closing part's run with the other parts' files, unless it is there.
+func queueClosing(ctx context.Context, queries *sqlc.Queries, closing model.Run) error {
+	parent := *closing.ParentRun
+	rows, err := queries.ListPartRuns(ctx, parent)
+	if err != nil {
+		return err
+	}
+	parts := make([]model.Run, 0, len(rows))
+	for _, row := range rows {
+		part := toRun(row.Run, row.Project, nil)
+		if part.Part == closing.Part {
+			return errNoChange
+		}
+		parts = append(parts, *part)
+	}
+	files, err := partBlobs(ctx, queries, parent)
+	if err != nil {
+		return err
+	}
+	inputs, held, err := model.ClosingInputs(parts, files)
+	if err != nil {
+		return err
+	}
+	closing.Files.Inputs = inputs
+	id, err := insertPartRun(ctx, queries, closing)
+	if err != nil {
+		return err
+	}
+	columns := sqlc.PutClosingFilesParams{RunID: id}
+	for _, blob := range held {
+		columns.Names, columns.Hashes = append(columns.Names, blob.Name), append(columns.Hashes, blob.SHA256)
+		columns.Sizes, columns.Executables = append(columns.Sizes, blob.Bytes), append(columns.Executables, blob.Executable)
+	}
+	return queries.PutClosingFiles(ctx, columns)
+}
+
+// partBlobs are the files of a split run's parts, by part run; what only a build needed is not
+// one of them.
+func partBlobs(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID) (map[uuid.UUID][]model.RunBlob, error) {
+	// one past the bound says that the files are over it
+	rows, err := queries.ListPartBlobs(ctx, sqlc.ListPartBlobsParams{Parent: parent, Maximum: model.MaximumClosingInputs + 1})
+	if err != nil {
+		return nil, err
+	}
+	files := map[uuid.UUID][]model.RunBlob{}
+	for _, row := range rows {
+		files[row.RunID] = append(files[row.RunID], model.RunBlob{Run: row.RunID, Name: row.Name, SHA256: row.Sha256, Bytes: row.Bytes, Executable: row.Executable})
+	}
+	return files, nil
 }
 
 // Parts reads a split run's parts in declared order, none for any other run.
@@ -224,4 +324,30 @@ func shardColumns(shard model.Shard) (index, total *int32) {
 		return nil, nil
 	}
 	return new(int32(shard.Index)), new(int32(shard.Total)) //nolint:gosec // G115: model bounds the shards to 32
+}
+
+// RunFiles are the names and hashes of a run's files.
+func (r *RunRepository) RunFiles(ctx context.Context, run uuid.UUID) ([]model.RunBlob, error) {
+	return runFiles(ctx, sqlc.New(r.transactions.database(ctx)), run)
+}
+
+// keepFilesManifest records what the run's files are as it ends (B140).
+func keepFilesManifest(ctx context.Context, queries *sqlc.Queries, run uuid.UUID) error {
+	files, err := runFiles(ctx, queries, run)
+	if err != nil {
+		return err
+	}
+	return queries.SetRunFilesManifest(ctx, sqlc.SetRunFilesManifestParams{ID: run, Manifest: model.FilesManifest(files)})
+}
+
+func runFiles(ctx context.Context, queries *sqlc.Queries, run uuid.UUID) ([]model.RunBlob, error) {
+	rows, err := queries.ListRunBlobNames(ctx, sqlc.ListRunBlobNamesParams{RunID: run, Maximum: model.MaximumRunFiles + 1}) // one more says they are too many
+	if err != nil {
+		return nil, fmt.Errorf("list the files of run %s: %w", run, mapError(err))
+	}
+	files := make([]model.RunBlob, 0, len(rows))
+	for _, row := range rows {
+		files = append(files, model.RunBlob{Run: run, Name: row.Name, SHA256: row.Sha256, Bytes: row.Bytes, Executable: row.Executable})
+	}
+	return files, nil
 }

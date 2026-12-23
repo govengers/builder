@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"time"
 
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/blobs"
+	"github.com/govengers/builder/internal/glob"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/runlog"
@@ -59,6 +62,7 @@ type AnswerService struct {
 	remote     Remote
 	executors  Executors
 	logs       *runlog.Logs
+	blobs      *blobs.Store
 	emitter    wideevent.Emitter
 	maximumAge time.Duration
 	now        func() time.Time
@@ -76,11 +80,14 @@ type AnswerServiceOptions struct {
 	Remote        Remote
 	Executors     Executors
 	Logs          *runlog.Logs
-	Emitter       wideevent.Emitter
-	MaximumAge    time.Duration
-	Now           func() time.Time
-	Registerer    prometheus.Registerer
-	Namespace     string
+	// Blobs are the files between agents; without them a source that has files never answers
+	// (B140).
+	Blobs      *blobs.Store
+	Emitter    wideevent.Emitter
+	MaximumAge time.Duration
+	Now        func() time.Time
+	Registerer prometheus.Registerer
+	Namespace  string
 }
 
 // NewAnswerService fails without a dependency or when its metrics are registered already.
@@ -93,7 +100,7 @@ func NewAnswerService(options *AnswerServiceOptions) (*AnswerService, error) {
 		return nil, errors.New("answer service: M1's Executors need the Images and the Policy")
 	}
 	service := &AnswerService{
-		runs: options.RunService, records: options.RunRepository, remote: options.Remote, executors: options.Executors, logs: options.Logs,
+		runs: options.RunService, records: options.RunRepository, remote: options.Remote, executors: options.Executors, logs: options.Logs, blobs: options.Blobs,
 		emitter: options.Emitter, maximumAge: options.MaximumAge, now: options.Now,
 		answered: prometheus.NewCounter(prometheus.CounterOpts{
 			Namespace: options.Namespace, Subsystem: "runs", Name: "answered_total",
@@ -219,7 +226,51 @@ func (s *AnswerService) sourceOf(ctx context.Context, keys []model.AnswerKey, ti
 	} else if err != nil {
 		return model.AnswerKey{}, nil, err
 	}
+	kept, err := s.filesKept(ctx, *newest)
+	timed("source_files")
+	if err != nil {
+		return model.AnswerKey{}, nil, err
+	}
+	if !kept {
+		return model.AnswerKey{}, nil, fmt.Errorf("%w: files of run %s are gone", errNoAnswer, newest.ID)
+	}
 	return newestKey, newest, nil
+}
+
+// filesKept says whether the source still has every file an answer would pass on (B140): for each
+// output it declares a file of it, for a closing part every input, and the bytes of each.
+func (s *AnswerService) filesKept(ctx context.Context, source model.Run) (bool, error) {
+	if source.Files.None() {
+		return true, nil
+	}
+	if s.blobs == nil {
+		return false, nil
+	}
+	files, err := s.records.RunFiles(ctx, source.ID)
+	if err != nil {
+		return false, err
+	}
+	for _, pattern := range source.Files.Outputs {
+		if !slices.ContainsFunc(files, func(file model.RunBlob) bool { return glob.Match(pattern, file.Name) }) {
+			return false, nil
+		}
+	}
+	for _, input := range source.Files.Inputs {
+		name := model.ClosingInputsDirectory + "/" + input.Name
+		if !slices.ContainsFunc(files, func(file model.RunBlob) bool { return file.Name == name && file.SHA256 == input.SHA256 }) {
+			return false, nil
+		}
+	}
+	if len(files) > model.MaximumRunFiles || model.FilesManifest(files) != source.FilesManifest {
+		return false, nil // one is gone or another since the run ended, or they are too many to tell
+	}
+	for _, file := range files {
+		size, found, err := s.blobs.Size(source.ProjectID, file.SHA256)
+		if err != nil || !found || size != file.Bytes {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // judgedAfter says whether run was judged after other, by their keys' judged order (B74).
@@ -276,7 +327,7 @@ func (s *AnswerService) keysOf(ctx context.Context, run model.Run, timed func(st
 	keys := make([]model.AnswerKey, 0, len(executors))
 	for _, executor := range executors {
 		keys = append(keys, model.AnswerKey{
-			Project: run.ProjectID, Tree: tree, WorkspaceCommit: commit, ImageDigest: executor.ImageDigest, ExecutionPolicy: run.Shard.Policy(executor.ExecutionPolicy),
+			Project: run.ProjectID, Tree: tree, WorkspaceCommit: commit, ImageDigest: executor.ImageDigest, ExecutionPolicy: run.Policy(executor.ExecutionPolicy),
 			Command: run.Recipe.Command, Units: run.Recipe.UnitsCanonical(), Kind: run.Recipe.Kind, Timeout: run.Recipe.Timeout,
 			Shard: run.Shard,
 		})

@@ -731,6 +731,17 @@ func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (IntakeOut
 		}
 		return IntakeOutcome{Run: decided}, nil
 	}
+	// run was read before the admission, so a push may have been taken since: a run that was queued
+	// is not taken again. The queue would refuse one that runs or ended as a conflict, which drops
+	// its refs. A cancelled run is taken: that drops what its push left.
+	current, err := s.runs.ByID(ctx, run.ID)
+	if err != nil {
+		return IntakeOutcome{}, err
+	}
+	if current.State != model.RunStateWaiting && current.State != model.RunStateCancelled {
+		s.LeftWaiting(run.ID)
+		return IntakeOutcome{Run: current}, nil
+	}
 	push := s.waitingCount(run)
 	decided, err := s.take(ctx, push, 0, false) // it never keeps: its caller's whole window counts
 	if err == nil {

@@ -215,11 +215,9 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		socket.Close(protocol.CloseServerExecutes, "the server executes the runs itself (EXECUTION=server)")
 		return uuid.Nil, 0, service.ConnectionExecutes
 	}
-	// The leader reads the architecture from its connection's event until W11's dispatch keeps it (B130).
-	wideevent.FromContext(ctx).String("agent.goarch", hello.GoArch).String("agent.go_level", hello.GoAMD64+hello.GoARM64).
-		String("agent.runtime", model.AgentRuntime(string(hello.Runtime)))
+	c.sayHello(ctx, hello)
 	generation, admitted, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
-		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Draining: hello.Capacity.Draining, GoArch: hello.GoArch, GoLevel: hello.GoAMD64 + hello.GoARM64, Runtime: string(hello.Runtime),
+		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Draining: hello.Capacity.Draining, GoArch: hello.GoArch, GoLevel: hello.GoAMD64 + hello.GoARM64, Runtime: string(hello.Runtime), Projects: hello.Projects,
 		Holding: heldRuns(key.ID, hello), Abandoned: abandonedRuns(hello),
 		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes, TmpfsBytes: hello.Limits.Tmpfs},
 	}, socket)
@@ -237,14 +235,26 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		socket.Close(websocket.CloseInternalServerErr, "the record refused the connection")
 		return uuid.Nil, 0, ""
 	}
-	c.welcome(socket, key.ID, generation, admitted)
+	c.welcome(socket, key.ID, hello.Projects, generation, admitted)
 	return key.ID, generation, service.ConnectionAccepted
+}
+
+// sayHello puts what the hello says of the agent on its connection's event: the leader reads the
+// architecture from there until W11's dispatch keeps it (B130); a restricted agent's projects,
+// those no project has the name of among them (B158).
+func (c *AgentSocketController) sayHello(ctx context.Context, hello *protocol.Hello) {
+	we := wideevent.FromContext(ctx).String("agent.goarch", hello.GoArch).String("agent.go_level", hello.GoAMD64+hello.GoARM64).
+		String("agent.runtime", model.AgentRuntime(string(hello.Runtime)))
+	if len(hello.Projects) > 0 {
+		we.String("agent.projects", strings.Join(hello.Projects, ",")).
+			String("agent.projects_unknown", strings.Join(c.hub.UnknownProjects(hello.Projects), ","))
+	}
 }
 
 // welcome sends the welcome and the settled frames that follow it (B82, B86); then the frames
 // the hub kept for the connection go.
-func (c *AgentSocketController) welcome(socket *agentSocket, key uuid.UUID, generation int64, admitted service.AgentWelcome) {
-	targets, poolGeneration := c.hub.PoolTargets() // the pool's targets as they stand (B91); a change follows as its own frame
+func (c *AgentSocketController) welcome(socket *agentSocket, key uuid.UUID, projects model.AgentProjects, generation int64, admitted service.AgentWelcome) {
+	targets, poolGeneration := c.hub.PoolTargets(projects) // the pool's targets as they stand (B91); a change follows as its own frame
 	frames := []any{protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
 		Assignments: admitted.Assignments, PoolTargets: targets, PoolGeneration: poolGeneration,

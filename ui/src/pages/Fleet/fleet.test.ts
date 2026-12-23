@@ -2,10 +2,10 @@ import { expect, test } from 'bun:test'
 import { ApiError } from '@/api/runtime'
 import type { AgentItem, RunItem } from '@/api/types'
 import { pausedSentence } from '@/errors'
-import { agentState, forgetFailure, forgettable, runsByAgent, slotsLine } from './fleet'
+import { agentState, forgetFailure, forgettable, projectsLine, runsByAgent, slotsLine } from './fleet'
 
 const agent = (change: Partial<AgentItem>): AgentItem => ({
-  id: 'a', name: 'agent-1', session: 's', version: '1', runtime: 'docker', cpus: 4, memoryBytes: 8 << 30, processes: 4096, capacity: 2, generation: 1,
+  id: 'a', name: 'agent-1', session: 's', version: '1', runtime: 'docker', projects: [], unknownProjects: [], cpus: 4, memoryBytes: 8 << 30, processes: 4096, capacity: 2, generation: 1,
   connectedAt: '2026-12-05T10:00:00Z', disconnectedAt: null, forgottenAt: null, pulling: [], ...change,
 })
 
@@ -52,4 +52,8 @@ test('an agent\'s slots line is exact while every running run is held, and says 
   expect(slotsLine(1, 0, false)).toBe('1 running, takes none')
   expect(slotsLine(held.get('a')?.length ?? 0, 2, false)).toBe('1 of 2 slots running')
   expect(slotsLine(held.get('c')?.length ?? 0, 2, true)).toBe('0 running shown, of 2 slots')
+})
+
+test('a restricted agent\'s projects are named, one no project has said to be unknown', () => {
+  expect(projectsLine(agent({ projects: ['one', 'two'], unknownProjects: ['two'] }))).toBe('only one, two (no such project)')
 })

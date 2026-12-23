@@ -353,7 +353,7 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) bool {
 	}
 	switch {
 	case err == nil:
-		d.metrics.lost.WithLabelValues(lostReasons[summary]).Inc()
+		d.metrics.lost.WithLabelValues(lostReason(summary)).Inc()
 		we.Success()
 		return true
 	case errors.Is(err, model.ErrConflict):

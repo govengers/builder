@@ -33,9 +33,14 @@ func splitProject(t *testing.T, application *testapplication.Application, parts 
 	for index := range parts {
 		parts[index].Command = []string{"just", parts[index].Name}
 	}
+	return seededProject(t, application, api.Recipe{Name: "check", Parts: parts, TimeoutSeconds: 600, Kind: api.RecipeKindCheck})
+}
+
+// seededProject creates the project builder with recipe and seeds its repository with a commit.
+func seededProject(t *testing.T, application *testapplication.Application, recipe api.Recipe) (uuid.UUID, string) {
+	t.Helper()
 	created, err := application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
-		Name: "builder", Image: "example.com/sandbox:1",
-		Recipes: []api.Recipe{{Name: "check", Parts: parts, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
+		Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{recipe},
 	}, nil)
 	require.NoError(t, err)
 	require.NoError(t, application.Execution.Remote.Ensure(t.Context(), created.ID))

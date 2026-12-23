@@ -69,12 +69,14 @@ func Verdicts() []Verdict { return []Verdict{VerdictGreen, VerdictRed, VerdictEr
 // exactly one of the three. A recipe with units or parts has command null; timeoutSeconds bounds
 // the run, units.timeoutSeconds one unit, and is every part's default.
 type Recipe struct {
-	Name           string       `json:"name" validate:"required"`
-	Command        []string     `json:"command"`
-	Units          *RecipeUnits `json:"units,omitempty"`
-	Parts          []RecipePart `json:"parts,omitempty" validate:"omitempty,dive"`
-	TimeoutSeconds int          `json:"timeoutSeconds" validate:"required,min=1,max=86400"`
-	Kind           RecipeKind   `json:"kind" validate:"required,oneof=check full"`
+	Name    string       `json:"name" validate:"required"`
+	Command []string     `json:"command"`
+	Units   *RecipeUnits `json:"units,omitempty"`
+	Parts   []RecipePart `json:"parts,omitempty" validate:"omitempty,dive"`
+	// Closing runs after every part ended green, one more part named closing (design B140).
+	Closing        *RecipeClosing `json:"closing,omitempty"`
+	TimeoutSeconds int            `json:"timeoutSeconds" validate:"required,min=1,max=86400"`
+	Kind           RecipeKind     `json:"kind" validate:"required,oneof=check full"`
 }
 
 // RecipePart is one part of a split recipe (design B135): a run of its own with this command, or
@@ -88,6 +90,15 @@ type RecipePart struct {
 	TimeoutSeconds *int `json:"timeoutSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
 	// Image is the sandbox image of the part's runs, the project's when unset.
 	Image string `json:"image,omitempty" validate:"omitempty,max=255"`
+	// Outputs are the files the closing part reads: path.Match patterns relative to /workspace.
+	Outputs []string `json:"outputs,omitempty" validate:"omitempty,max=20"`
+}
+
+// RecipeClosing is the part of a split recipe that runs after the others (design B140).
+type RecipeClosing struct {
+	Command []string `json:"command" validate:"required"`
+	// TimeoutSeconds bounds the closing command, the recipe's when unset.
+	TimeoutSeconds *int `json:"timeoutSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
 }
 
 // UnitKind is how a recipe's run is cut into units (design B119): Go's test binaries.
@@ -534,6 +545,10 @@ type AgentItem struct {
 	DisconnectedAt *time.Time `json:"disconnectedAt"`
 	ForgottenAt    *time.Time `json:"forgottenAt"` // when an admin declared it gone (B85)
 	Pulling        []string   `json:"pulling"`     // the images it pulls or is to pull (B145)
+	// Projects are the only projects the agent takes work of (B158), empty for every project;
+	// UnknownProjects those among them no project has the name of.
+	Projects        []string `json:"projects"`
+	UnknownProjects []string `json:"unknownProjects"`
 }
 
 // AgentParameters name one agent by its key.

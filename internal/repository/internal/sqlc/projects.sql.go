@@ -212,7 +212,7 @@ func (q *Queries) ListMirroredProjectIDs(ctx context.Context, arg ListMirroredPr
 }
 
 const listProjectImages = `-- name: ListProjectImages :many
-SELECT id, image, ARRAY(
+SELECT id, name, image, ARRAY(
     SELECT DISTINCT part->>'image' FROM recipes, jsonb_array_elements(
         -- anything but a list reads as no parts: one damaged row must not end every project's read
         CASE WHEN jsonb_typeof(recipes.parts) = 'array' THEN recipes.parts ELSE '[]'::jsonb END
@@ -233,6 +233,7 @@ type ListProjectImagesParams struct {
 
 type ListProjectImagesRow struct {
 	ID         uuid.UUID
+	Name       string
 	Image      string
 	PartImages []string
 }
@@ -248,7 +249,12 @@ func (q *Queries) ListProjectImages(ctx context.Context, arg ListProjectImagesPa
 	items := []ListProjectImagesRow{}
 	for rows.Next() {
 		var i ListProjectImagesRow
-		if err := rows.Scan(&i.ID, &i.Image, &i.PartImages); err != nil {
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Image,
+			&i.PartImages,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

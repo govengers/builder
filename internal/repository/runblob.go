@@ -37,7 +37,8 @@ func NewRunBlobRepository(options *RunBlobRepositoryOptions) (*RunBlobRepository
 
 // Record gives the writer's run the file, replacing one of its name, and calls publish, which puts
 // the bytes in place, once nothing refuses the file: model.ErrNotFound when the assignment or its
-// run runs no longer, model.ErrTooLarge when the run's files would pass maximum bytes together,
+// run runs no longer, model.ErrTooLarge when the run's files would pass maximum bytes together or
+// model.MaximumRunFiles in number,
 // model.ErrKeyRevoked when the key ctx acts as was revoked.
 func (r *RunBlobRepository) Record(ctx context.Context, blob model.RunBlob, writer model.BlobWriter, maximum int64, publish func() error) error {
 	change := Change{Operation: "putRunBlob", Parameters: map[string]any{"run": blob.Run.String(), "name": blob.Name, "sha256": blob.SHA256}}
@@ -53,8 +54,11 @@ func (r *RunBlobRepository) Record(ctx context.Context, blob model.RunBlob, writ
 		if err != nil {
 			return err
 		}
-		if held+blob.Bytes > maximum {
-			return fmt.Errorf("the run's files would be %d bytes, over %d: %w", held+blob.Bytes, maximum, model.ErrTooLarge)
+		if held.Bytes+blob.Bytes > maximum {
+			return fmt.Errorf("the run's files would be %d bytes, over %d: %w", held.Bytes+blob.Bytes, maximum, model.ErrTooLarge)
+		}
+		if held.Files >= model.MaximumRunFiles {
+			return fmt.Errorf("the run holds %d files already: %w", held.Files, model.ErrTooLarge)
 		}
 		if err := publish(); err != nil {
 			return err
@@ -75,7 +79,7 @@ func (r *RunBlobRepository) Held(ctx context.Context, run uuid.UUID, name string
 	if err != nil {
 		return 0, fmt.Errorf("sum the files of run %s: %w", run, mapError(err))
 	}
-	return held, nil
+	return held.Bytes, nil
 }
 
 // Size answers the size of the run's file of the hash to the reader's assignment,

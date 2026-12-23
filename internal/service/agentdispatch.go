@@ -117,7 +117,10 @@ type AgentDispatch struct {
 	// source call runs; withheld the builds whose settled waits for their run's end.
 	unitRuns map[uuid.UUID]model.Run
 	offering map[uuid.UUID]*unitOffer
-	withheld map[uuid.UUID]withheldBuild
+	// endingForeign are the units runs being ended because their agent no longer takes their
+	// project (B158).
+	endingForeign map[uuid.UUID]bool
+	withheld      map[uuid.UUID]withheldBuild
 	// settlingUnits are the runs of the units among settling: a build is not settled before them.
 	settlingUnits map[uuid.UUID]uuid.UUID
 	// recordSandbox writes the sandbox an assignment's released names (RunService.RecordSandbox).
@@ -227,7 +230,8 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		finishUnit: options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
 		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
 		createAssignment: options.RunService.CreateAssignment, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
-		withheld: map[uuid.UUID]withheldBuild{}, settlingUnits: map[uuid.UUID]uuid.UUID{},
+		endingForeign: map[uuid.UUID]bool{},
+		withheld:      map[uuid.UUID]withheldBuild{}, settlingUnits: map[uuid.UUID]uuid.UUID{},
 		readAssignment: options.RunService.AssignmentByID,
 		endedSince:     options.RunService.EndedOnAgentsSince,
 		reconciled:     options.AgentHub.Reconciled,
@@ -257,7 +261,7 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, project: offered.ProjectID, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
 }
@@ -1027,6 +1031,11 @@ func (d *AgentDispatch) assignedBefore(ctx context.Context, id uuid.UUID, agent 
 // connection and sends it; the caller holds the mutex, which sendAssign releases once the frame's
 // turn is taken, so the frames go out in the order of the commits.
 func (d *AgentDispatch) sendAssign(agent *dispatchedAgent, run model.Run) int64 {
+	if !agent.takesProject(run.Project) {
+		d.refuse(agent, run.Project, runEnd{run: run.ID, fence: run.Fence()})
+		d.mutex.Unlock()
+		return 0
+	}
 	agent.seq++
 	frame := assignFrame(run, agent.seq, d.copySizeLocked(run.ID))
 	agent.assigned = append(agent.assigned, agent.seq)
@@ -1089,7 +1098,7 @@ func (d *AgentDispatch) agentPolicy(agent uuid.UUID) string {
 func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
 	frame := protocol.Assign{
 		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.Fence(), Seq: seq, Kind: protocol.KindCommand, Run: run.ID,
-		Project: run.ProjectID, Commit: run.Commit,
+		Project: run.ProjectID, ProjectName: run.Project, Commit: run.Commit,
 		Tree: run.Tree, Image: run.Image, Command: run.Recipe.Command, Timeout: int64(run.Recipe.Timeout / time.Second),
 		Manifest: []protocol.ManifestImage{{Reference: run.Image, Digest: run.ImageDigest}},
 		Fixtures: []json.RawMessage{}, LogBytes: logBytes,
@@ -1097,5 +1106,6 @@ func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
 	if run.Shard.Total != 0 {
 		frame.Shard = &run.Shard
 	}
+	frame.Outputs, frame.Inputs = run.Files.Outputs, run.Files.Inputs
 	return frame
 }

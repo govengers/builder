@@ -2,6 +2,7 @@ package controller
 
 import (
 	"cmp"
+	"slices"
 	"time"
 
 	"github.com/govengers/builder/internal/model"
@@ -11,7 +12,7 @@ import (
 func toRecipes(recipes []api.Recipe) []model.Recipe {
 	return mapItems(recipes, func(recipe api.Recipe) model.Recipe {
 		timeout := time.Duration(recipe.TimeoutSeconds) * time.Second
-		return model.Recipe{Name: recipe.Name, Command: recipe.Command, Units: toUnits(recipe.Units), Parts: toParts(recipe.Parts), Timeout: timeout, Kind: model.RecipeKind(recipe.Kind)}
+		return model.Recipe{Name: recipe.Name, Command: recipe.Command, Units: toUnits(recipe.Units), Parts: toParts(recipe.Parts, recipe.Closing), Timeout: timeout, Kind: model.RecipeKind(recipe.Kind)}
 	})
 }
 
@@ -27,7 +28,7 @@ func toUnits(units *api.RecipeUnits) *model.Units {
 
 func toAPIRecipe(recipe model.Recipe) api.Recipe {
 	return api.Recipe{
-		Name: recipe.Name, Command: recipe.Command, Units: toAPIUnits(recipe.Units), Parts: toAPIParts(recipe.Parts),
+		Name: recipe.Name, Command: recipe.Command, Units: toAPIUnits(recipe.Units), Parts: toAPIParts(recipe.Parts), Closing: toAPIClosing(recipe),
 		TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: api.RecipeKind(recipe.Kind),
 	}
 }
@@ -42,26 +43,39 @@ func toAPIUnits(units *model.Units) *api.RecipeUnits {
 	}
 }
 
-func toParts(parts []api.RecipePart) []model.Part {
-	if parts == nil {
-		return nil
+// toParts is the declaration as the model holds it: the closing part, if any, is its last part,
+// also of a recipe without parts, which the model then refuses.
+func toParts(parts []api.RecipePart, closing *api.RecipeClosing) []model.Part {
+	unset := 0 // the defaults are filled in by model; a value given is at least 1 (the body's validation)
+	seconds := func(given *int) time.Duration { return time.Duration(*cmp.Or(given, &unset)) * time.Second }
+	var declared []model.Part
+	if parts != nil {
+		declared = mapItems(parts, func(part api.RecipePart) model.Part {
+			return model.Part{Name: part.Name, Command: part.Command, Shards: *cmp.Or(part.Shards, &unset), Timeout: seconds(part.TimeoutSeconds), Image: part.Image, Outputs: part.Outputs}
+		})
 	}
-	return mapItems(parts, func(part api.RecipePart) model.Part {
-		unset := 0 // the defaults are filled in by model; a value given is at least 1 (the body's validation)
-		return model.Part{
-			Name: part.Name, Command: part.Command, Shards: *cmp.Or(part.Shards, &unset),
-			Timeout: time.Duration(*cmp.Or(part.TimeoutSeconds, &unset)) * time.Second, Image: part.Image,
-		}
-	})
+	if closing != nil {
+		declared = append(declared, model.Part{Name: model.ClosingPartName, Command: closing.Command, Shards: 1, Timeout: seconds(closing.TimeoutSeconds), Closing: true})
+	}
+	return declared
 }
 
 func toAPIParts(parts []model.Part) []api.RecipePart {
 	if parts == nil {
 		return nil
 	}
-	return mapItems(parts, func(part model.Part) api.RecipePart {
-		return api.RecipePart{Name: part.Name, Command: part.Command, Shards: &part.Shards, TimeoutSeconds: new(int(part.Timeout / time.Second)), Image: part.Image}
+	ordinary := slices.DeleteFunc(slices.Clone(parts), func(part model.Part) bool { return part.Closing })
+	return mapItems(ordinary, func(part model.Part) api.RecipePart {
+		return api.RecipePart{Name: part.Name, Command: part.Command, Shards: &part.Shards, TimeoutSeconds: new(int(part.Timeout / time.Second)), Image: part.Image, Outputs: part.Outputs}
 	})
+}
+
+func toAPIClosing(recipe model.Recipe) *api.RecipeClosing {
+	part, found := model.Run{Recipe: recipe}.ClosingPart()
+	if !found {
+		return nil
+	}
+	return &api.RecipeClosing{Command: part.Command, TimeoutSeconds: new(int(part.Timeout / time.Second))}
 }
 
 func toProjectItem(project model.Project) api.ProjectItem {
@@ -146,6 +160,7 @@ func toRunLoad(load *model.Load) *api.RunLoad {
 func toAgentItem(agent model.Agent) api.AgentItem {
 	return api.AgentItem{
 		Pulling: append([]string{}, agent.Pulling...), ID: agent.KeyID, Name: agent.Name, Session: agent.Session, Version: agent.Version, Runtime: agent.Runtime, CPUs: agent.Limits.CPUs,
+		Projects: listed(agent.Projects), UnknownProjects: listed(agent.UnknownProjects),
 		MemoryBytes: agent.Limits.MemoryBytes, Processes: agent.Limits.Processes, Capacity: agent.Capacity, Generation: agent.Generation,
 		ConnectedAt: agent.ConnectedAt, DisconnectedAt: agent.DisconnectedAt, ForgottenAt: agent.ForgottenAt,
 	}
@@ -227,3 +242,6 @@ func toInsightsTotal(rollup model.RunRollup) api.InsightsTotal {
 		FixLoopSeconds: rollup.FixLoopSeconds, FixLoopMedianSeconds: rollup.FixLoopMedianSeconds, AbandonedLoops: rollup.AbandonedLoops,
 	}
 }
+
+// listed is names as a list the clients can always walk.
+func listed(names []string) []string { return append([]string{}, names...) }

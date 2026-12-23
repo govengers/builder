@@ -24,11 +24,11 @@ import (
 	"github.com/govengers/builder/internal/units"
 )
 
-// Subprotocol is the WebSocket subprotocol of version 4 (B130, B136, B145, B153): version 3 added
-// `shard` to `assign`, which an agent of version 2 would drop and run a shard without knowing it;
-// version 4 adds `pulls` to `pool` (B145) and the drain's `draining` and `drained` (B153), and is
-// the one the outputs of parts come in with. Another version is refused with CloseVersion; nothing
-// is negotiated.
+// Subprotocol is the WebSocket subprotocol of version 4 (B130, B136, B140, B145, B153): version
+// 3 added `shard` to `assign`, which an agent of version 2 would drop and run a shard without
+// knowing it; version 4 adds `outputs` and `inputs`, which an agent of version 3 would drop and
+// end a part green whose files nothing kept, `pulls` in `pool` (B145) and the drain's `draining`
+// and `drained` (B153). Another version is refused with CloseVersion; nothing is negotiated.
 const Subprotocol = "builder-agent.4"
 
 // Route is the path of the agents' socket on the server (B82), which the agent dials.
@@ -209,6 +209,8 @@ type Hello struct {
 	Occupied  []uuid.UUID       `json:"occupied"`
 	Holding   []json.RawMessage `json:"holding"`
 	Abandoned []AssignmentFence `json:"abandoned"`
+	// Projects are the only projects the agent takes work of (B158); absent for every project.
+	Projects model.AgentProjects `json:"projects,omitempty"`
 }
 
 // Held is an entry of a hello's holding list (B86): a run with its fence and, when the agent kept
@@ -246,6 +248,8 @@ func (h *Hello) validate() error {
 		return errors.New("version: 1 to 100 bytes of UTF-8 without control characters")
 	case h.Runtime != "" && !slices.Contains(model.AgentRuntimes, string(h.Runtime)):
 		return fmt.Errorf("runtime %q: one of %q", h.Runtime, model.AgentRuntimes)
+	case h.Projects.Check() != nil:
+		return fmt.Errorf("projects: %w", h.Projects.Check())
 	case h.Limits.CPUs <= 0 || h.Limits.Memory <= 0 || h.Limits.Processes <= 0 || h.Limits.Tmpfs < 0:
 		return errors.New("limits: cpus, memory and processes above 0, tmpfs not below 0")
 	case h.Capacity.Runs < 0:
@@ -299,6 +303,7 @@ type Welcome struct {
 // (0 until W9b: the agent reports the image's digest only), its fixtures and its base, none yet.
 type PoolTarget struct {
 	Project        uuid.UUID         `json:"project"`
+	ProjectName    string            `json:"projectName"`
 	Image          string            `json:"image"`
 	ReadySandboxes int               `json:"readySandboxes"`
 	Fixtures       []json.RawMessage `json:"fixtures"`
@@ -461,24 +466,28 @@ func (c *CapacityReport) validate() error {
 // default, so an assignment is never run as a kind it was not sent as. Run is the assignment's run,
 // the job's BUILDER_RUN_ID: required for a build and a unit, the assignment itself for a command.
 type Assign struct {
-	Type       string            `json:"type"`
-	Assignment uuid.UUID         `json:"assignment"`
-	Fence      int64             `json:"fence"`
-	Seq        int64             `json:"seq"`
-	Kind       string            `json:"kind"`
-	Run        uuid.UUID         `json:"run"`
-	Project    uuid.UUID         `json:"project"`
-	Commit     string            `json:"commit"`
-	Tree       string            `json:"tree"`
-	Image      string            `json:"image"`
-	Command    []string          `json:"command"`
-	Shard      *model.Shard      `json:"shard,omitempty"` // a shard of a split run's part (B135)
-	Build      *BuildAssignment  `json:"build,omitempty"`
-	Unit       *UnitAssignment   `json:"unit,omitempty"`
-	Timeout    int64             `json:"timeout"` // seconds
-	Manifest   []ManifestImage   `json:"manifest"`
-	Fixtures   []json.RawMessage `json:"fixtures"`
-	LogBytes   int64             `json:"logBytes"`
+	Type       string    `json:"type"`
+	Assignment uuid.UUID `json:"assignment"`
+	Fence      int64     `json:"fence"`
+	Seq        int64     `json:"seq"`
+	Kind       string    `json:"kind"`
+	Run        uuid.UUID `json:"run"`
+	Project    uuid.UUID `json:"project"`
+	// ProjectName is the project's name, which a restricted agent checks (B158).
+	ProjectName string            `json:"projectName"`
+	Commit      string            `json:"commit"`
+	Tree        string            `json:"tree"`
+	Image       string            `json:"image"`
+	Command     []string          `json:"command"`
+	Shard       *model.Shard      `json:"shard,omitempty"`   // a shard of a split run's part (B135)
+	Outputs     []string          `json:"outputs,omitempty"` // the files a part declares (B140)
+	Inputs      []model.PartInput `json:"inputs,omitempty"`  // the closing part's files (B140)
+	Build       *BuildAssignment  `json:"build,omitempty"`
+	Unit        *UnitAssignment   `json:"unit,omitempty"`
+	Timeout     int64             `json:"timeout"` // seconds
+	Manifest    []ManifestImage   `json:"manifest"`
+	Fixtures    []json.RawMessage `json:"fixtures"`
+	LogBytes    int64             `json:"logBytes"`
 }
 
 // The kinds of an assignment (B123, B130).
@@ -522,6 +531,9 @@ func (a *Assign) validate() error {
 	if a.Kind != KindCommand && a.Run == uuid.Nil {
 		return errors.New("assign: a build or a unit names its run")
 	}
+	if a.Kind != KindCommand && (len(a.Outputs) != 0 || len(a.Inputs) != 0) {
+		return errors.New("assign: only a command has a part's files")
+	}
 	switch a.Kind {
 	case KindCommand:
 		if a.Run != uuid.Nil && a.Run != a.Assignment {
@@ -530,7 +542,7 @@ func (a *Assign) validate() error {
 		if a.Build != nil || a.Unit != nil {
 			return errors.New("assign: a command carries neither a build nor a unit")
 		}
-		return nil
+		return partFiles(a.Outputs, a.Inputs)
 	case KindBuild:
 		if a.Build == nil || a.Unit != nil || len(a.Command) != 0 {
 			return errors.New("assign: a build carries its build, no unit and no command")
@@ -543,6 +555,22 @@ func (a *Assign) validate() error {
 		return a.Unit.validate()
 	}
 	return fmt.Errorf("assign: kind %q, not %s, %s or %s", a.Kind, KindCommand, KindBuild, KindUnit)
+}
+
+// partFiles refuses outputs that are no clean patterns and inputs without a clean name and a
+// SHA-256, so the agent never writes or reads outside its directories.
+func partFiles(outputs []string, inputs []model.PartInput) error {
+	for _, pattern := range outputs {
+		if !model.ValidOutputPattern(pattern) {
+			return fmt.Errorf("assign: the output %q is not a clean relative pattern", pattern)
+		}
+	}
+	for _, input := range inputs {
+		if !model.IsBlobName(input.Name) || !sha256Hex.MatchString(input.SHA256) {
+			return fmt.Errorf("assign: the input %q is a clean relative path and a SHA-256 in lowercase hex", input.Name)
+		}
+	}
+	return nil
 }
 
 func (b *BuildAssignment) validate() error {

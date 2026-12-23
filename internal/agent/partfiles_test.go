@@ -1,0 +1,139 @@
+package agent_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/agent/hostshare"
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
+)
+
+// fakeFiles is the files between agents in memory: held by hash, what was put by name.
+type fakeFiles struct {
+	held map[string]string
+	put  map[string]string
+	err  error
+}
+
+func (f *fakeFiles) Put(_ context.Context, _ uuid.UUID, name, path string, _ bool) (string, error) {
+	if f.err != nil {
+		return "", f.err
+	}
+	content, err := os.ReadFile(path) //nolint:gosec // G304: the test's file
+	f.put[name] = string(content)
+	return "", err
+}
+
+func (f *fakeFiles) Get(_ context.Context, _ uuid.UUID, hash, destination string, _ bool) error {
+	content, found := f.held[hash]
+	if !found {
+		return hostshare.ErrNoFile
+	}
+	return os.WriteFile(destination, []byte(content), 0o600)
+}
+
+func executionsWithFiles(t *testing.T, files hostshare.Files) agent.Executions {
+	t.Helper()
+	data := t.TempDir()
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
+	require.NoError(t, err)
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"),
+		Runtime: runtimeNever{}, Cgroups: execute.Cgroups{Root: t.TempDir()}, Logs: logs,
+		Checkout: func(context.Context, execute.Assignment, string) error { return errNever },
+	})
+	require.NoError(t, err)
+	return agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtimeNever{}, Files: files})
+}
+
+func command(shape func(*protocol.Assign)) protocol.Assign {
+	assign := protocol.Assign{Type: protocol.TypeAssign, Assignment: uuid.New(), Fence: 1, Kind: protocol.KindCommand}
+	shape(&assign)
+	return assign
+}
+
+func ended(t *testing.T, verdict model.Verdict, exit int, files map[string]string) execute.Result {
+	t.Helper()
+	workspace := t.TempDir()
+	for name, content := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(workspace, name), []byte(content), 0o600))
+	}
+	return execute.Result{Workspace: workspace, Exited: true, Outcome: model.Outcome{Verdict: verdict, ExitCode: &exit}}
+}
+
+// A part's declared outputs are put by name whether it is green or red; a green part that left one
+// unwritten is red, a red one keeps its own failure, and an upload that fails is errored (B140).
+func TestAPartsDeclaredOutputsArePut(t *testing.T) {
+	t.Parallel()
+	files := &fakeFiles{put: map[string]string{}}
+	executions := executionsWithFiles(t, files)
+	declares := command(func(assign *protocol.Assign) { assign.Outputs = []string{"cover.out", "report"} })
+
+	_, outcome := agent.PartFiles(t.Context(), executions, declares, ended(t, model.VerdictGreen, 0, map[string]string{"cover.out": "1", "report": "2"}))
+	require.Nil(t, outcome)
+	assert.Equal(t, map[string]string{"cover.out": "1", "report": "2"}, files.put)
+
+	_, outcome = agent.PartFiles(t.Context(), executions, declares, ended(t, model.VerdictGreen, 0, map[string]string{"cover.out": "1"}))
+	require.NotNil(t, outcome)
+	assert.Equal(t, protocol.Outcome{Verdict: "red", Summary: "the output report was not written"}, *outcome)
+
+	clear(files.put)
+	_, outcome = agent.PartFiles(t.Context(), executions, declares, ended(t, model.VerdictRed, 1, map[string]string{"cover.out": "kept"}))
+	assert.Nil(t, outcome)
+	assert.Equal(t, map[string]string{"cover.out": "kept"}, files.put)
+
+	files.err = hostshare.ErrFileTooLarge
+	_, outcome = agent.PartFiles(t.Context(), executions, declares, ended(t, model.VerdictGreen, 0, map[string]string{"cover.out": "1", "report": "2"}))
+	require.NotNil(t, outcome)
+	assert.Equal(t, protocol.Outcome{Verdict: "red", Summary: "the output cover.out is over the server's bound"}, *outcome)
+
+	// a run that ended errored keeps its reason when an upload fails after it
+	killed := ended(t, model.VerdictErrored, 137, map[string]string{"cover.out": "1", "report": "2"})
+	killed.Outcome.Summary = "killed for memory"
+	_, outcome = agent.PartFiles(t.Context(), executions, declares, killed)
+	assert.Nil(t, outcome)
+
+	// a file whose name no run's file may have makes a green part red, and nothing is put of it
+	files.err = nil
+	clear(files.put)
+	tabbed := command(func(assign *protocol.Assign) { assign.Outputs = []string{"*"} })
+	_, outcome = agent.PartFiles(t.Context(), executions, tabbed, ended(t, model.VerdictGreen, 0, map[string]string{"a\tb": "1"}))
+	require.NotNil(t, outcome)
+	assert.Equal(t, protocol.Outcome{Verdict: "red", Summary: `the output "a\tb" has a name no file of a run may have`}, *outcome)
+	assert.Empty(t, files.put)
+
+	files.err = hostshare.ErrNoServerRoom
+	_, outcome = agent.PartFiles(t.Context(), executions, declares, ended(t, model.VerdictGreen, 0, map[string]string{"cover.out": "1", "report": "2"}))
+	require.NotNil(t, outcome)
+	assert.Equal(t, "errored", outcome.Verdict)
+}
+
+// The closing part's inputs are fetched by their hashes and placed under their names; one the
+// server has not is the run's errored before anything runs (B140).
+func TestTheClosingPartsInputsAreFetched(t *testing.T) {
+	t.Parallel()
+	executions := executionsWithFiles(t, &fakeFiles{held: map[string]string{"h1": "one", "h2": "two"}})
+	closing := command(func(assign *protocol.Assign) {
+		assign.Inputs = []model.PartInput{{Name: "unit/1/cover.out", SHA256: "h1"}, {Name: "unit/2/cover.out", SHA256: "h2"}}
+	})
+
+	job, outcome := agent.PartFiles(t.Context(), executions, closing, execute.Result{})
+	require.Nil(t, outcome)
+	assert.Equal(t, []string{"unit/1/cover.out=one", "unit/2/cover.out=two"}, job.Command)
+
+	_, refused := agent.PartFiles(t.Context(), executions, command(func(assign *protocol.Assign) {
+		assign.Inputs = []model.PartInput{{Name: "lint/a", SHA256: "gone"}}
+	}), execute.Result{})
+	require.NotNil(t, refused)
+	assert.Equal(t, "the input lint/a could not be fetched", refused.Summary)
+}

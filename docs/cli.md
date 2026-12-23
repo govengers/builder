@@ -275,7 +275,7 @@ server's upload-pack routes (`OBJECTS_FROM=server`, an agent on another host, de
 start on a level its processor lacks, naming both, B130), copies at most `UNIT_OUTPUTS_MAXIMUM_GIBIBYTES` (default 4) of a unit run's build's outputs (B123; past it the build ends errored), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
 (default `/var/run/docker.sock`). It pulls the projects' images its host lacks, from the registries their references
 name, with the login `REGISTRY`, `REGISTRY_USER` and `REGISTRY_PASSWORD` for that one registry (B145,
-docs/deployment.md, "Images the agents pull"), and `DOCKER_VOLUME_DIRECTORY`, optional, a directory on the volume of Docker's images whose free space bounds the pulls too. Before it offers a slot it removes what an earlier process left,
+docs/deployment.md, "Images the agents pull"), and `DOCKER_VOLUME_DIRECTORY`, optional, a directory on the volume of Docker's images whose free space bounds the pulls too. `PROJECTS`, optional, names the only projects it takes work of, separated by commas (B158). Before it offers a slot it removes what an earlier process left,
 bounds each project's image caches to `CACHE_PROJECT_MAXIMUM_GIBIBYTES` (default 10, B70) every 15 minutes, proves the runtime's cgroups with a probe of its own image (`AGENT_IMAGE`, required) read below
 `CGROUP_ROOT` (default `/sys/fs/cgroup`, the host's, read-only), and refuses to start when they
 are not the systemd driver on cgroup v2 (B88). `METRICS_ADDRESS` (default `:9091`) serves

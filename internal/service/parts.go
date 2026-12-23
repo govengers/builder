@@ -96,8 +96,13 @@ func (s *PartsService) Submit(ctx context.Context, parent uuid.UUID, spawn func(
 // split run that ended without them, and ends every running one whose parts are not the ones it
 // declares. It reads them in batches, and answers the split runs due, which the caller submits
 // for their merge. A start, a resume and a resynchronisation call it before they recover or offer
-// a run.
+// a run. A server that executes runs itself first ends those that move files between parts (B140).
 func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
+	if s.runs.serverExecutes {
+		if err := s.refuseFiles(ctx); err != nil {
+			return nil, err
+		}
+	}
 	due, err := s.runs.SplitRunsDue(ctx)
 	if err != nil {
 		return nil, err
@@ -119,6 +124,45 @@ func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
 		}
 	}
 	return due, errors.Join(failures...)
+}
+
+// refuseFiles ends errored every split run that has not ended and moves files between its parts:
+// one a server that ran agents left. Executed here, its closing part would be judged without them.
+func (s *PartsService) refuseFiles(ctx context.Context) error {
+	open, err := s.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, run := range open {
+		if !run.Split() || !run.Recipe.MovesFiles() {
+			continue
+		}
+		ended, err := s.endMovingFiles(ctx, run)
+		if errors.Is(err, model.ErrConflict) {
+			continue // ended meanwhile
+		}
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		s.logs.End(run.ID)
+		parts, err := s.runs.partsOf(ctx, run.ID)
+		if err == nil {
+			err = s.abort(ctx, *ended, parts)
+		}
+		failures = append(failures, err)
+	}
+	return errors.Join(failures...)
+}
+
+// endMovingFiles ends the run errored; one that still waits for its first push has no commit a
+// verdict could be of, and is cancelled as a waiting run is that never gets one (B66).
+func (s *PartsService) endMovingFiles(ctx context.Context, run model.Run) (*model.Run, error) {
+	if run.State == model.RunStateWaiting && run.Commit == "" {
+		return s.runs.AbortWaiting(ctx, run.ID, model.SummaryMovesFiles)
+	}
+	return s.runs.Finish(ctx, run.ID, model.Errored(model.SummaryMovesFiles), model.Stages{})
 }
 
 // read reads a split run that runs or ended, with its parts; nil for any other run.
@@ -322,17 +366,43 @@ func (s *PartsService) merge(ctx context.Context, parent model.Run, parts []mode
 	if slices.ContainsFunc(parts, func(part model.Run) bool { return part.PartMergedAt == nil }) {
 		return late, nil
 	}
-	return late, s.finish(ctx, parent.ID, declared, parts)
+	return late, s.finish(ctx, parent, declared, parts)
 }
 
-// finish gives the split run whose parts are all in its log their one verdict (B138).
-func (s *PartsService) finish(ctx context.Context, parent uuid.UUID, declared int, parts []model.Run) error {
+// finish gives the split run whose parts are all in its log their one verdict (B138). A declared
+// closing part that has not run is inserted instead while every part is green (B140).
+func (s *PartsService) finish(ctx context.Context, parent model.Run, declared int, parts []model.Run) error {
+	closing, unrun := pendingClosing(parent, parts)
+	if unrun && !slices.ContainsFunc(parts, func(part model.Run) bool { return part.Verdict != model.VerdictGreen }) {
+		err := s.runs.InsertClosing(ctx, closing) // its end brings the split run here again
+		refused, over := errors.AsType[model.ClosingInputsError](err)
+		if !over {
+			return err
+		}
+		return s.conclude(ctx, parent.ID, model.Errored(string(refused)), "[builder] "+string(refused)+"\n")
+	}
 	slices.SortStableFunc(parts, func(left, right model.Run) int { return left.PartMergedAt.Compare(*right.PartMergedAt) })
+	outcome, line := model.MergeParts(declared, parts), ""
+	if unrun {
+		outcome, line = model.ClosingNotRun(outcome, parts)
+	}
+	return s.conclude(ctx, parent.ID, outcome, line)
+}
+
+// conclude ends the split run with its outcome, line the last its log gets.
+func (s *PartsService) conclude(ctx context.Context, parent uuid.UUID, outcome model.Outcome, line string) error {
 	size := int64(0)
+	if err := s.append(parent, func(log *runlog.Writer) error {
+		_, err := log.Write([]byte(line))
+		return err
+	}); err != nil {
+		return err
+	}
+	// read after the durable close: what a full log held back is written by then
 	if err := s.append(parent, func(log *runlog.Writer) error { size = log.Size(); return nil }); err != nil {
 		return err
 	}
-	_, err := s.runs.Finish(ctx, parent, model.MergeParts(declared, parts), model.Stages{LogBytes: &size})
+	_, err := s.runs.Finish(ctx, parent, outcome, model.Stages{LogBytes: &size})
 	if errors.Is(err, model.ErrConflict) {
 		return nil // cancelled meanwhile: its cancel stands
 	}
@@ -341,6 +411,16 @@ func (s *PartsService) finish(ctx context.Context, parent uuid.UUID, declared in
 	}
 	s.logs.End(parent)
 	return nil
+}
+
+// pendingClosing is the split run's closing part while the record holds no run of it (B140).
+func pendingClosing(parent model.Run, parts []model.Run) (model.Run, bool) {
+	closing, declared := parent.ClosingRun("")
+	if !declared || slices.ContainsFunc(parts, func(part model.Run) bool { return part.Part == closing.Part }) {
+		return model.Run{}, false
+	}
+	closing.Commit = parts[0].Commit // the commit every part's workspace sits at
+	return closing, true
 }
 
 // open writes the split run's first line, which names its parts, once, and answers the log's size.

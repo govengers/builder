@@ -37,6 +37,9 @@ const InputLogName = "testlog"
 // ErrBinaryMissing is a build's test binary the agent does not keep.
 var ErrBinaryMissing = errors.New("the agent keeps no such test binary of the build")
 
+// filesDirectory holds an assignment's files between agents, below its run's directory.
+const filesDirectory = "files"
+
 // WritePlan writes a build's plan into the agent's directory of the build, the file its job's
 // inputs take (B120), readable by everyone, and answers its path.
 func (e *Executor) WritePlan(build uuid.UUID, plan units.Plan) (string, error) {
@@ -55,6 +58,18 @@ func (e *Executor) WritePlan(build uuid.UUID, plan units.Plan) (string, error) {
 // RemovePlan removes a build's plan once its sandbox is gone; none is no error.
 func (e *Executor) RemovePlan(build uuid.UUID) error {
 	return removeDurably(RunDirectory(e.agentDirectory(), build), planFile)
+}
+
+// FilesDirectory makes and answers the agent's directory of an assignment's files between agents
+// (B140): a closing part's inputs before the job, a part's outputs after it.
+func (e *Executor) FilesDirectory(assignment uuid.UUID) (string, error) {
+	directory := filepath.Join(RunDirectory(e.agentDirectory(), assignment), filesDirectory)
+	return directory, os.MkdirAll(directory, 0o750)
+}
+
+// RemoveFiles removes that directory; none is no error.
+func (e *Executor) RemoveFiles(assignment uuid.UUID) error {
+	return os.RemoveAll(filepath.Join(RunDirectory(e.agentDirectory(), assignment), filesDirectory))
 }
 
 // KeepBuild copies a build's outputs into the agent's directory of the build within bytes and the

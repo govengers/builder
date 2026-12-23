@@ -23,6 +23,7 @@ type LogService struct {
 	leader  Leadership
 	readers prometheus.Gauge
 	dropped prometheus.Counter
+	logOwed func(run uuid.UUID) bool
 }
 
 // LogServiceOptions are the dependencies of a LogService; all are required but Leadership, nil for
@@ -31,6 +32,9 @@ type LogServiceOptions struct {
 	RunService *RunService
 	Logs       *runlog.Logs
 	Leadership Leadership
+	// LogOwed says whether an agent may still send bytes of an ended run's log (Agents.OwesLog);
+	// nil where no log is owed.
+	LogOwed    func(run uuid.UUID) bool
 	Registerer prometheus.Registerer
 	Namespace  string
 }
@@ -41,7 +45,7 @@ func NewLogService(options *LogServiceOptions) (*LogService, error) {
 		return nil, errors.New("log service: RunService, Logs and Registerer are required")
 	}
 	service := &LogService{
-		runs: options.RunService, logs: options.Logs, leader: options.Leadership,
+		runs: options.RunService, logs: options.Logs, leader: options.Leadership, logOwed: options.LogOwed,
 		readers: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: options.Namespace, Subsystem: "log", Name: "readers", Help: "Readers following a run's log now.",
 		}),
@@ -89,7 +93,10 @@ func (s *LogService) Follow(ctx context.Context, run uuid.UUID) (*LogReader, err
 	if current.FilesPrunedAt != nil {
 		return nil, errors.Join(fmt.Errorf("the log of run %s: %w", run, model.ErrFilesPruned), follower.Close())
 	}
-	if current.State == model.RunStateFinished || current.State == model.RunStateCancelled {
+	// A log an agent still owes is not ended here: the dispatcher ends it (B89). Ending it would
+	// complete it, for this reader and for a split run's merge, before its first byte.
+	ended := current.State == model.RunStateFinished || current.State == model.RunStateCancelled
+	if ended && (s.logOwed == nil || !s.logOwed(run)) {
 		s.logs.End(run)
 	}
 	s.readers.Inc()

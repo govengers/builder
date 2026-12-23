@@ -110,6 +110,7 @@ func (d *AgentDispatch) holdsUnitOf(run uuid.UUID) bool {
 func (d *AgentDispatch) unitsRunEnded(run uuid.UUID, state model.RunState) {
 	d.mutex.Lock()
 	delete(d.unitRuns, run)
+	delete(d.endingForeign, run)
 	var held []model.Assignment
 	for _, unit := range d.units {
 		if unit.Run == run {

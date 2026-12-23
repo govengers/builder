@@ -126,7 +126,7 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 		}),
 		livewire.NewList("agents", "/agents", &livewire.ListOptions[api.AgentItem, livewire.NoParameters]{
 			Description: "The agents that connected (design B82), the most recently connected first, at most 1000: each key's session, version, limits, slots and the generation of its current connection.",
-			Tables:      []string{"agents"}, Read: isAdmin, Load: declarations.listAgents,
+			Tables:      []string{"agents", "projects"}, Read: isAdmin, Load: declarations.listAgents,
 		}),
 		livewire.NewMutation("forgetAgent", http.MethodPost, "/agents/{id}/forget", &livewire.MutationOptions[api.AgentParameters, livewire.NoBody, api.AgentItem]{
 			Description: "Declares an agent gone (design B85), one that was stopped and will not come back: refused while it has a current connection. A later hello of its session is told to stop every run it holds.",

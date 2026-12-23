@@ -61,8 +61,8 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
 		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
 		boundInterval: cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
-		binaries:      options.Binaries,
-		architecture:  options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
+		binaries:      options.Binaries, files: options.Files,
+		architecture: options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
 	}
 }
 
@@ -77,7 +77,10 @@ type ExecutionsOptions struct {
 	Unpins   *Unpinner
 	// Binaries are the units' test binaries, which a unit run's build and units need (B143).
 	Binaries *hostshare.Binaries
-	Limits   protocol.Limits
+	// Files moves a split run's files between agents (B140, B144); without it an assignment that
+	// has such files is errored.
+	Files  hostshare.Files
+	Limits protocol.Limits
 	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
 	TmpfsBytes int64
 	ProbeImage string
@@ -107,6 +110,7 @@ type executions struct {
 	boundInterval time.Duration
 	architecture  protocol.Architecture
 	binaries      *hostshare.Binaries
+	files         hostshare.Files
 	// buildOutputsBytes bounds a build's outputs (B123).
 	buildOutputsBytes int64
 }

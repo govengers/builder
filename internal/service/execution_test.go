@@ -488,6 +488,30 @@ func TestADeadlineTakesAPushThatLandedButWasNotTaken(t *testing.T) {
 	require.Equal(t, commit, run.Commit)
 }
 
+// A reconciliation may hold a record read while the run still waited: once the run is past that,
+// taking it again keeps the refs of the run and decides nothing anew.
+func TestAReconciliationOfAStaleRecordKeepsAnEndedRunsRefs(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	projectID, _ := project(t, application)
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
+	require.NoError(t, err)
+	pushDirectly(t, application, projectID, requested.RefName)
+	_, err = application.Execution.Intake.Reconcile(t.Context(), *waiting)
+	require.NoError(t, err)
+	ended := awaitExecution(t, application, requested.ID)
+
+	taken, err := application.Execution.Intake.Reconcile(t.Context(), *waiting)
+
+	require.NoError(t, err)
+	require.True(t, taken.Ended())
+	require.Equal(t, ended.Tree, taken.Run.Tree)
+	_, err = application.Execution.Remote.Snapshot(t.Context(), projectID, requested.ID)
+	require.NoError(t, err, "the run's refs are kept")
+}
+
 func TestAPushToARunCancelledMeanwhileIsDroppedWithoutABase(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})

@@ -37,6 +37,8 @@ type RunService struct {
 	// counts bounds the counts of trees at once (B92), countTimeout each from its start.
 	counts       chan struct{}
 	countTimeout time.Duration
+	// serverExecutes is EXECUTION=server, which moves no files between a split run's parts (B140).
+	serverExecutes bool
 	// flights are the counts under way by project and tree: a second count of a tree waits for
 	// the first and takes its answer (B92).
 	mutex   sync.Mutex
@@ -106,6 +108,9 @@ type RunServiceOptions struct {
 	ServerVersion string
 	// Units takes a units run's cancel in its transaction, nil where no units run is executed.
 	Units UnitsCanceller
+	// ServerExecutes is a server that executes the runs itself (EXECUTION=server): it refuses a
+	// recipe whose parts have files between them (B140).
+	ServerExecutes bool
 }
 
 // NewRunService fails without a dependency or with a bound below 1.
@@ -118,7 +123,7 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 		runs: options.RunRepository, pins: options.Pins, trees: options.Trees, bounds: options.TreeBounds,
 		version: cmp.Or(options.ServerVersion, "dev"),
 		counts:  make(chan struct{}, countsAtOnce), countTimeout: cmp.Or(options.CountTimeout, defaultCountTimeout),
-		flights: map[flightKey]*flight{}, units: options.Units,
+		flights: map[flightKey]*flight{}, units: options.Units, serverExecutes: options.ServerExecutes,
 	}, nil
 }
 
@@ -139,6 +144,11 @@ func (s *RunService) List(ctx context.Context, listQuery *query.ListQuery) (*liv
 // ListOnAgents reads one page of the runs that agents hold, parts included.
 func (s *RunService) ListOnAgents(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[model.Run], error) {
 	return s.runs.List(ctx, listQuery)
+}
+
+// InsertClosing queues a split run's closing part once (B140).
+func (s *RunService) InsertClosing(ctx context.Context, closing model.Run) error {
+	return s.runs.InsertClosing(ctx, closing)
 }
 
 // Parts answers a split run's parts in declared order, none for another run, and
@@ -173,6 +183,21 @@ func (s *RunService) SplitRunsDue(ctx context.Context) ([]uuid.UUID, error) {
 // Get answers the run the query names.
 func (s *RunService) Get(ctx context.Context, listQuery *query.ListQuery) (*model.Run, error) {
 	return s.runs.Get(ctx, listQuery)
+}
+
+// unrunnable is why this server runs no run of the stored recipe, empty when it does.
+func (s *RunService) unrunnable(recipe model.Recipe) string {
+	switch {
+	case recipe.Units != nil:
+		// a recipe with units is stored and keyed now (B119, B130) and executed from W11's second
+		// slice on; until then a run of it is refused, never run as a command it does not have
+		return "declares units, which this server does not run yet"
+	case recipe.Parts != nil && len(recipe.Parts) == 0:
+		return "declares parts this server cannot read"
+	case s.serverExecutes && recipe.MovesFiles():
+		return "moves files between its parts, which needs EXECUTION=agent"
+	}
+	return ""
 }
 
 // Request requests a run of a project's recipe for the caller. Every run starts waiting: for its
@@ -210,17 +235,8 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		if !found {
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("a recipe of project %s", project.Name)}}
 		}
-		if recipe.Units != nil {
-			// a recipe with units is stored and keyed now (B119, B130) and executed from W11's second
-			// slice on; until then a run of it is refused, never run as a command it does not have
-			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{
-				"recipe": fmt.Sprintf("recipe %s declares units, which this server does not run yet", recipe.Name),
-			}}
-		}
-		if recipe.Parts != nil && len(recipe.Parts) == 0 {
-			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{
-				"recipe": fmt.Sprintf("recipe %s declares parts this server cannot read", recipe.Name),
-			}}
+		if reason := s.unrunnable(recipe); reason != "" {
+			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("recipe %s %s", recipe.Name, reason)}}
 		}
 		return repository.NewRunParameters{
 			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,

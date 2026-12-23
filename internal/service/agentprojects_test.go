@@ -1,0 +1,240 @@
+package service_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/pkg/api"
+)
+
+// connectRestrictedAgent dials an agent of a new key that takes only the projects.
+func connectRestrictedAgent(t *testing.T, application *testapplication.Application, name string, projects ...string) *answerAgent {
+	t.Helper()
+	keyID, key := application.IssueAgentKey(t, name)
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	hello := testapplication.NewHello()
+	hello.Projects = projects
+	welcome := agent.Hello(hello)
+	return &answerAgent{FakeAgent: agent, key: keyID, keyOf: key, hello: hello, welcome: welcome}
+}
+
+// A restricted agent is welcomed with the targets of its projects alone, gets their runs, and no
+// other project's run, however long that one waited and however free the agent is.
+func TestARestrictedAgentGetsItsProjectsAlone(t *testing.T) {
+	t.Parallel()
+	application := routed(t, 200*time.Millisecond)
+	_, commit := project(t, application)
+	_, requestOther := secondProject(t, application)
+
+	agent := connectRestrictedAgent(t, application, "agent-1", "other", "missing")
+	require.Len(t, agent.welcome.PoolTargets, 1)
+	require.Equal(t, "other", agent.welcome.PoolTargets[0].ProjectName)
+	agent.Capacity(4, 4, 0)
+
+	foreign := requestRef(t, application, commit)
+	time.Sleep(time.Second) //nolint:forbidigo // past the image wait: nothing happens is what the test shows
+	requireQueued(t, application, foreign)
+	own := requestOther()
+	require.Equal(t, "other", agent.assigned(t, own).ProjectName)
+	requireQueued(t, application, foreign)
+
+	listed, err := application.Client(t, testapplication.AdminKey).GetAgents(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{"other", "missing"}, listed.Items[0].Projects)
+	require.Equal(t, []string{"missing"}, listed.Items[0].UnknownProjects)
+	_, err = application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
+		Name: "missing", Image: "example.com/later:1",
+		Recipes: []api.Recipe{{Name: "check", Command: []string{"true"}, TimeoutSeconds: 60, Kind: api.RecipeKindCheck}},
+	}, nil)
+	require.NoError(t, err)
+	listed, err = application.Client(t, testapplication.AdminKey).GetAgents(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, listed.Items[0].UnknownProjects, "read from the record, at once")
+
+	awaitTargets(t, application, 3)
+	open := connectAnswerAgent(t, application, "agent-2")
+	require.Len(t, open.welcome.PoolTargets, 3)
+	open.Capacity(1, 1, 0)
+	assign := open.assigned(t, foreign)
+	require.NotEmpty(t, assign.ProjectName)
+	require.Equal(t, model.RunStateRunning, awaitRun(t, application, foreign, func(model.Run) bool { return true }).State)
+}
+
+// Both connected, each with a backlog: the restricted agent passes over an older run it may not
+// take, and
+// the free slot of the open one goes to the project that executes fewest (B139), which is never
+// the restricted agent's to give.
+func TestTheSharesOfTwoBacklogsWithAProjectOnlyOneAgentTakes(t *testing.T) {
+	t.Parallel()
+	application := routed(t, 200*time.Millisecond)
+	_, commit := project(t, application)
+	_, requestOther := secondProject(t, application)
+	restricted := connectRestrictedAgent(t, application, "agent-1", "other")
+	open := connectAnswerAgent(t, application, "agent-2")
+	restricted.Capacity(1, 0, 0)
+	open.Capacity(1, 0, 0)
+
+	own := requestRef(t, application, commit)
+	firstOther, secondOther := requestOther(), requestOther()
+	require.Eventually(t, func() bool { // intake ends before the run is offered: all three wait, then the slots open
+		_, waiting := application.Execution.Dispatcher.Counts()
+		return waiting == 3
+	}, 10*time.Second, 10*time.Millisecond)
+	time.Sleep(time.Second) //nolint:forbidigo // past the image wait of each: none is passed over for it
+
+	restricted.Capacity(1, 1, 0)
+	restricted.assigned(t, firstOther)
+	open.Capacity(1, 1, 0)
+	open.assigned(t, own) // secondOther is the restricted agent's to take next
+	requireQueued(t, application, secondOther)
+}
+
+// awaitTargets waits until the pool has read the record's projects: a change reaches it after the
+// call that made it answered, and a welcome before that lacks it.
+func awaitTargets(t *testing.T, application *testapplication.Application, count int) {
+	t.Helper()
+	require.Eventually(t, func() bool { targets, _ := application.Agents.PoolTargets(nil); return len(targets) == count },
+		5*time.Second, 10*time.Millisecond)
+}
+
+// A change of the pool reaches a restricted agent with the targets of its projects alone.
+func TestAChangedPoolSendsARestrictedAgentItsTargetsAlone(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, commit := project(t, application)
+	agent := connectRestrictedAgent(t, application, "agent-1", "other")
+	require.Empty(t, agent.welcome.PoolTargets)
+
+	secondProject(t, application) // "other", created after the welcome
+	var targets protocol.PoolTargets
+	agent.Read(protocol.TypePoolTargets, &targets)
+	require.Len(t, targets.Targets, 1, "not the first project's")
+	require.Equal(t, "other", targets.Targets[0].ProjectName)
+	require.NotEmpty(t, commit)
+
+	// The other sender: a change that came between the welcome's read and its write.
+	application.Agents.PoolWelcomed(agent.key, agent.welcome.Generation, 0)
+	var again protocol.PoolTargets
+	agent.Read(protocol.TypePoolTargets, &again)
+	require.Equal(t, targets.Targets, again.Targets)
+}
+
+// The green of an agent answers only for the projects it takes (B74, B158).
+func TestOnlyAnAgentThatTakesTheProjectAnswersForIt(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	projectID, commit := project(t, application)
+	digest := "sha256:" + strings.Repeat("d", 64)
+	agent := connectRestrictedAgent(t, application, "agent-1", "builder")
+	agent.report(t, application, projectID, digest)
+	agent.Capacity(2, 1, 0)
+
+	source := requestRef(t, application, commit)
+	agent.finish(t, digest, "green")
+	awaitRun(t, application, source, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	keepLog(t, application, source)
+	again := requestRef(t, application, commit)
+	answered := awaitRun(t, application, again, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, &source, answered.AnsweredFrom)
+
+	require.NoError(t, agent.Connection.Close())
+	require.Eventually(t, func() bool { return application.Agents.PoolDigest(agent.key, projectID, "example.com/sandbox:1") == "" },
+		5*time.Second, 10*time.Millisecond)
+	foreign := connectRestrictedAgent(t, application, "agent-2", "other")
+	foreign.report(t, application, projectID, digest) // a digest it holds all the same
+	third := requestRef(t, application, commit)
+	require.Contains(t, answerOf(t, application, third)["reason"], "no executor holds the image")
+}
+
+// A run pinned to a connection that no longer takes its project ends errored and is not in its
+// welcome, also when the session is the same.
+func TestAHelloThatNamesFewerProjectsEndsItsPinnedRun(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	first := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	first.Hello(hello)
+	first.Capacity(1, 1, 0)
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	first.Read(protocol.TypeAssign, &assign)
+
+	hello.Projects = model.AgentProjects{"other"}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	require.Empty(t, again.Hello(hello).Assignments)
+
+	endedWith(t, application, run, "the agent does not take project builder")
+}
+
+// The units after a build ask the same before one is made: a connection that does not take the
+// project gets no unit row, and the run pinned to it ends errored, once (B158).
+func TestNoUnitIsMadeForAConnectionThatDoesNotTakeItsProject(t *testing.T) {
+	t.Parallel()
+	for name, sameSession := range map[string]bool{"the same session": true, "a new session": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			plan := &planOf{units: 3}
+			hello := testapplication.NewHello()
+			setup := unitsRunWith(t, plan, nil, hello)
+			build := builds(t, setup.agent)
+			finishBuild(setup.agent, build, 0) // no free slot: the source is not asked yet
+			require.Eventually(t, func() bool { return len(plan.decisions()) == 1 }, 20*time.Second, 20*time.Millisecond)
+			require.NoError(t, setup.agent.Connection.Close())
+			if !sameSession {
+				hello.Session = uuid.New()
+			}
+			hello.Projects = model.AgentProjects{"other"}
+			again := setup.application.DialAgent(t, testapplication.AgentDial{Key: setup.key})
+			again.Hello(hello)
+			again.Capacity(2, 2, 0)
+
+			endedWith(t, setup.application, setup.run, "the agent does not take project builder")
+			require.Zero(t, unitRows(t, setup))
+			requireNoAssign(t, again)
+		})
+	}
+}
+
+// builds gives the units run's agent its slots and takes the build's assign.
+func builds(t *testing.T, agent *testapplication.FakeAgent) (build protocol.Assign) {
+	t.Helper()
+	agent.Capacity(2, 2, 0)
+	agent.Read(protocol.TypeAssign, &build)
+	return build
+}
+
+// finishBuild ends the build green.
+func finishBuild(agent *testapplication.FakeAgent, build protocol.Assign, free int) {
+	exit := 0
+	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: build.Assignment, Fence: build.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	agent.Capacity(2, free, build.Seq)
+}
+
+func unitRows(t *testing.T, setup unitsRunSetup) (rows int) {
+	t.Helper()
+	require.NoError(t, setup.application.Pool.QueryRow(t.Context(), "SELECT count(*) FROM assignments WHERE run_id = $1 AND kind = 'unit'", setup.run).Scan(&rows))
+	return rows
+}
+
+// requireNoAssign reads the agent's frames for a second: none of them assigns.
+func requireNoAssign(t *testing.T, agent *testapplication.FakeAgent) {
+	t.Helper()
+	for {
+		frame, err := agent.Next(time.Second)
+		if err != nil {
+			return
+		}
+		kind, err := protocol.TypeOf(frame)
+		require.NoError(t, err)
+		require.NotEqual(t, protocol.TypeAssign, kind, "%s", frame)
+	}
+}

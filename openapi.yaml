@@ -57,6 +57,13 @@
             "format": "int64",
             "type": "integer"
           },
+          "projects": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "pulling": {
             "items": {
               "type": "string"
@@ -70,6 +77,13 @@
           "session": {
             "format": "uuid",
             "type": "string"
+          },
+          "unknownProjects": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
           },
           "version": {
             "type": "string"
@@ -89,7 +103,9 @@
           "connectedAt",
           "disconnectedAt",
           "forgottenAt",
-          "pulling"
+          "pulling",
+          "projects",
+          "unknownProjects"
         ],
         "type": "object"
       },
@@ -2642,6 +2658,9 @@
       },
       "Recipe": {
         "properties": {
+          "closing": {
+            "$ref": "#/components/schemas/RecipeClosing"
+          },
           "command": {
             "items": {
               "type": "string"
@@ -2677,6 +2696,25 @@
         ],
         "type": "object"
       },
+      "RecipeClosing": {
+        "properties": {
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "timeoutSeconds": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
       "RecipeKind": {
         "enum": [
           "check",
@@ -2698,6 +2736,12 @@
           },
           "name": {
             "type": "string"
+          },
+          "outputs": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "shards": {
             "format": "int64",

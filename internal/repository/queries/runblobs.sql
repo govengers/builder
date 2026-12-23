@@ -12,8 +12,9 @@ FOR SHARE;
 SELECT id FROM runs WHERE id = @id AND state = 'running' FOR NO KEY UPDATE;
 
 -- name: GetRunBlobBytes :one
--- The bytes the run's files hold, the one of this name left out: it is being replaced.
-SELECT coalesce(sum(bytes), 0)::bigint AS bytes FROM run_blobs WHERE run_id = @run_id AND name <> @name;
+-- The bytes the run's files hold and their number, the one of this name left out: it is being
+-- replaced.
+SELECT coalesce(sum(bytes), 0)::bigint AS bytes, count(*) AS files FROM run_blobs WHERE run_id = @run_id AND name <> @name;
 
 -- name: PutRunBlob :exec
 INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient)

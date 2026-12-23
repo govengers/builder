@@ -17,13 +17,18 @@ const imageWaitLimit = 48
 // last loss of an agent that held the image or was to, of which it counts imageWaitLimit on the
 // run. until is when that wait ends; after it any free agent takes the run and ends it errored
 // "the image is missing". While the image is coming (B145) the run waits until pullWait after it
-// was queued, whenever it was offered, and no shorter than it would without the pull. The caller holds the mutex.
+// was queued, whenever it was offered, and no shorter than it would without the pull. Only agents that
+// take the run's project are asked (B158); while no connected one does, the run stays queued. The
+// caller holds the mutex.
 func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispatchedAgent, until time.Time) {
 	image := projectImage{project: run.project, reference: run.image}
 	var holder, other choice
 	last := d.warm.last(run.affinity)
 	reported := false
 	for _, candidate := range d.agents {
+		if !candidate.takesProject(run.projectName) {
+			continue // B158: it neither takes the run nor counts as a holder of its image
+		}
 		holds := routes.holds[candidate.key][image]
 		reported = reported || holds
 		if !d.takes(candidate) {
@@ -83,17 +88,26 @@ func (d *AgentDispatch) anyTakes() bool {
 	return false
 }
 
-// freer answers the agent of the two with more free slots, equal ones by key, so the choice is
-// stable; best may be nil.
+// freer answers the agent of the two with more free slots; of equal ones the restricted one, which
+// leaves an open agent's slot to the projects the restricted one does not take (B158), then by key,
+// so the choice is stable. best may be nil.
 func freer(best, agent *dispatchedAgent) *dispatchedAgent {
 	if best == nil {
 		return agent
 	}
-	more := agent.freeSlots() - best.freeSlots()
-	if more > 0 || (more == 0 && bytes.Compare(agent.key[:], best.key[:]) < 0) {
-		return agent
+	switch {
+	case agent.freeSlots() != best.freeSlots():
+		if agent.freeSlots() < best.freeSlots() {
+			return best
+		}
+	case agent.restricted() != best.restricted():
+		if best.restricted() {
+			return best
+		}
+	case bytes.Compare(agent.key[:], best.key[:]) > 0:
+		return best
 	}
-	return best
+	return agent
 }
 
 // armImageWait assigns again at end, when a run stops waiting for an agent with its image. One

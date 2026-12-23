@@ -398,6 +398,8 @@ type ExecutionOptions struct {
 	// slows a count; nil for the real one. CountTimeout bounds one count, 20 s when zero (B92).
 	Trees        func(remote *git.Repositories) service.Trees
 	CountTimeout time.Duration
+	// RefuseFiles is a RunService of EXECUTION=server, which moves no files between parts (B140).
+	RefuseFiles bool
 	// PushHoldTimeout bounds a push's wait for its hold of the repository's objects, 20 s when
 	// zero (B117).
 	PushHoldTimeout time.Duration
@@ -491,9 +493,15 @@ func (e *Execution) newExecutors(t *testing.T, application *Application, reposit
 	}
 	e.Answers, err = service.NewAnswerService(&service.AnswerServiceOptions{
 		RunService: application.Runs, RunRepository: repositories.Runs, Remote: e.Remote, Executors: executors, Logs: e.Logs,
+		Blobs:   e.blobStore(t),
 		Emitter: application.Events, MaximumAge: maximumAge, Now: options.Now, Registerer: metrics, Namespace: server.Namespace,
 	})
 	require.NoError(t, err)
+}
+
+// owesLog asks the dispatcher, made after the log service, which logs are still owed.
+func (e *Execution) owesLog(run uuid.UUID) bool {
+	return e.Dispatcher != nil && e.Dispatcher.OwesLog(run)
 }
 
 // newExecution wires the execution on its data directory and git remote, which execution holds
@@ -513,7 +521,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	})
 	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{
-		RunService: application.Runs, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace,
+		RunService: application.Runs, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace, LogOwed: execution.owesLog,
 	})
 	require.NoError(t, err)
 	pool := application.Pool
@@ -610,4 +618,12 @@ func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService,
 	e.AgentBlobs, err = controller.NewAgentBlobsController(agentBlobs)
 	require.NoError(t, err)
 	return agentBlobs
+}
+
+// blobStore is the files between agents of the application's data directory.
+func (e *Execution) blobStore(t *testing.T) *blobs.Store {
+	t.Helper()
+	store, err := blobs.NewStore(filepath.Join(e.DataDirectory, blobs.DirectoryName))
+	require.NoError(t, err)
+	return store
 }

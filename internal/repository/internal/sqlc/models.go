@@ -178,6 +178,8 @@ type Run struct {
 	ShardTotal         *int32
 	PartMergedAt       *time.Time
 	Line               *string
+	PartFiles          []byte
+	FilesManifest      *string
 }
 
 type RunBlob struct {
