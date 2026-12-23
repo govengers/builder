@@ -84,9 +84,10 @@ func newCLI() (*cli.CLI, error) {
 		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
 			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
 		},
-		TakeSnapshot: snapshot.Take,
-		PushSnapshot: pusher.Push,
-		APICommands:  apiCommands,
+		TakeSnapshot:   snapshot.Take,
+		SnapshotCommit: snapshot.OfCommit,
+		PushSnapshot:   pusher.Push,
+		APICommands:    apiCommands,
 	})
 }
 

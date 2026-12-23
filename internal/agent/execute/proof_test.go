@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/execute"
 )
 
@@ -23,7 +24,7 @@ func proves(t *testing.T, shape func(*fakeRuntime)) (*fakeRuntime, string, error
 	})
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
-	return runtime, data, executor.ProveCgroups(t.Context(), "sha256:agent")
+	return runtime, data, executor.ProveCgroups(t.Context(), "example.com/agent:1", "sha256:agent")
 }
 
 // A probe container of the agent's own image whose cgroup is where the agent reads proves the
@@ -34,6 +35,7 @@ func TestTheStartCheckProvesTheCgroupPath(t *testing.T) {
 	require.NoError(t, err)
 	spec := runtime.specs[0]
 	require.Equal(t, "sha256:agent", spec.Image, "the agent's image by its id")
+	require.Equal(t, "example.com/agent:1", spec.Reference)
 	require.Equal(t, "none", spec.Network)
 	require.Equal(t, "instance-1", spec.Labels["builder.agent"])
 	require.Len(t, runtime.removed, 1)
@@ -52,4 +54,20 @@ func TestTheStartCheckRefusesWhatIsNotProven(t *testing.T) {
 	runtime, _, err = proves(t, func(runtime *fakeRuntime) { runtime.noScope = true })
 	require.ErrorContains(t, err, "the sandbox's cgroup is not at "+runtime.cgroups.Path("id-"+runtime.specs[0].Name))
 	require.Len(t, runtime.removed, 1)
+}
+
+// A runtime that names no cgroup driver cannot give the evidence read from the host's cgroups, so
+// the agent does not start on it (B88, B149).
+func TestTheStartCheckRefusesARuntimeThatNamesNoCgroupDriver(t *testing.T) {
+	t.Parallel()
+	data := shortDirectory(t)
+	runtime := &fakeRuntime{t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Logs: logsOf(t, data), Instance: "instance-1", RunnerBinary: "builder",
+		Runtime: struct{ containers.Sandboxes }{runtime}, Cgroups: runtime.cgroups,
+		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	require.ErrorContains(t, executor.ProveCgroups(t.Context(), "example.com/agent:1", "sha256:agent"), "names no cgroup driver")
+	require.Empty(t, runtime.specs, "no probe")
 }
