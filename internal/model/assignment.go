@@ -61,6 +61,8 @@ type Assignment struct {
 	Delivered   *time.Time
 	Reported    *time.Time
 	AgentStages AgentStages
+	// Load is the load on its command as its agent reported it (B133), nil while unknown.
+	Load *Load
 	// SandboxKind is the sandbox the agent ran it in, `ready` or `cold` (its accepted, B91);
 	// SandboxID the sandbox's id (its released, B90). Empty while unknown.
 	SandboxKind string
@@ -85,7 +87,7 @@ func (a Assignment) FinishedOn(verdict AgentVerdict) (Assignment, error) {
 	ended.State, ended.Outcome, ended.ImageDigest = AssignmentStateFinished, verdict.Outcome, verdict.Digest
 	ended.LogBytes = new(verdict.LogBytes)
 	ended.Delivered, ended.Reported = verdict.Stages.Delivered, verdict.Stages.Reported
-	ended.AgentStages, ended.SandboxKind = verdict.Stages.Agent, verdict.SandboxKind
+	ended.AgentStages, ended.SandboxKind, ended.Load = verdict.Stages.Agent, verdict.SandboxKind, verdict.Load
 	return ended, nil
 }
 

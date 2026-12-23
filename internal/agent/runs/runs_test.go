@@ -85,7 +85,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 		e.mutex.Lock()
 		results := e.results
 		e.mutex.Unlock()
-		return runs.Execution{Outcome: outcome, Digest: "sha256:aaa", LogBytes: 12, Stages: json.RawMessage(`{}`), UnitResults: results, Release: release}
+		return runs.Execution{Outcome: outcome, Digest: "sha256:aaa", LogBytes: 12, Stages: json.RawMessage(`{}`), Load: json.RawMessage(`{"neighbours":1}`), UnitResults: results, Release: release}
 	case <-ctx.Done():
 		e.mutex.Lock()
 		e.stopped = append(e.stopped, key)
@@ -672,8 +672,12 @@ func TestFinishedWaitsForTheKeptOutcome(t *testing.T) {
 	run := uuid.New()
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
 	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
-	agent.wire.await(t, finishedOf(run))
+	sent := agent.wire.await(t, finishedOf(run))
+	require.JSONEq(t, `{"neighbours":1}`, string(sent.(protocol.Finished).Load), "the load goes with the verdict (B133)")
 	require.True(t, kept.hasOutcome(run))
+	held, err := kept.Outcomes()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"neighbours":1}`, string(held[0].Load), "and is kept with it, for the next hello")
 	require.LessOrEqual(t, kept.failOutcomes.Load(), int32(-1), "written after three failures")
 }
 
