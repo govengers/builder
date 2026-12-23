@@ -333,11 +333,10 @@ built or loaded on each host. Prefer a reference by digest: a tag that moved in 
 
 For a registry that wants a login, set all three on each agent, for an account that may only pull:
 
-| Variable | Meaning |
-|---|---|
-| `REGISTRY` | The registry's host, with its port if any, exactly as the references name it. The login is sent to no other. |
-| `REGISTRY_USER` | The account. |
-| `REGISTRY_PASSWORD` | Its password or token. |
+- `REGISTRY`: the registry's host, with its port if any, exactly as the references name it. The login is sent to no
+  other.
+- `REGISTRY_USER`: the account.
+- `REGISTRY_PASSWORD`: its password or token.
 
 The agent's `DOCKER_CONFIG` plays no part: it speaks the Engine API. A registry that hands the login to a token
 service of its own is that registry's business, as with every Docker client.
