@@ -32,6 +32,7 @@ func TestARestrictedAgentGetsItsProjectsAlone(t *testing.T) {
 	application := routed(t, 200*time.Millisecond)
 	_, commit := project(t, application)
 	_, requestOther := secondProject(t, application)
+	awaitTargets(t, application, 2)
 
 	agent := connectRestrictedAgent(t, application, "agent-1", "other", "missing")
 	require.Len(t, agent.welcome.PoolTargets, 1)
@@ -109,6 +110,8 @@ func TestAChangedPoolSendsARestrictedAgentItsTargetsAlone(t *testing.T) {
 	t.Parallel()
 	application := onAgents(t)
 	_, commit := project(t, application)
+	// a refresh after the welcome would send this agent the first project's change, without targets
+	awaitTargets(t, application, 1)
 	agent := connectRestrictedAgent(t, application, "agent-1", "other")
 	require.Empty(t, agent.welcome.PoolTargets)
 

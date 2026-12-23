@@ -23,6 +23,7 @@ func TestThePoolsTargetsAndAnAgentsReport(t *testing.T) {
 	application := onAgents(t)
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	first, commit := project(t, application)
+	awaitTargets(t, application, 1)
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	welcome := agent.Hello(testapplication.NewHello())
 	require.Positive(t, welcome.PoolGeneration)
