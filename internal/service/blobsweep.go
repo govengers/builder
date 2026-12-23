@@ -53,7 +53,7 @@ func (s *HousekeepingService) KeepBlobTotal(ctx context.Context) error {
 func (s *HousekeepingService) removeFiles(ctx context.Context, overTotal bool) error {
 	we := wideevent.FromContext(ctx)
 	// A removal that fails part way answers what it took until then.
-	expired, err := s.blobs.RemoveExpiredPartFiles(ctx, model.PartFilesKept)
+	expired, err := s.blobs.RemoveExpiredPartFiles(ctx, model.PartFilesKept, model.PreparingFilesKept)
 	s.metrics.trimmedRuns.Add(float64(len(expired.Runs)))
 	if len(expired.Runs) > 0 {
 		we.Int("housekeeping.blobs.expired_runs", len(expired.Runs)).Int64("housekeeping.blobs.expired_bytes", expired.Freed)

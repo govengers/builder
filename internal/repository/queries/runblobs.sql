@@ -125,12 +125,14 @@ ORDER BY ranked.rank
 LIMIT @maximum;
 
 -- name: ListPartsWithExpiredFiles :many
--- The ended parts whose split run ended longer ago than @kept_seconds and that still have files
--- (B140): only a closing part reads a part's files, and it has ended with its split run.
+-- The ended parts that still have files and whose split run ended longer ago than they keep them
+-- (B140): @preparing_seconds for a part others need, which its run's record says, @kept_seconds for
+-- every other. A part's files are read within its split run alone, which has ended.
 SELECT own.run_id FROM run_files AS own
 JOIN runs ON runs.id = own.run_id
 JOIN run_files AS split ON split.run_id = runs.parent_run
-WHERE split.ended_at < now() - make_interval(secs => @kept_seconds::float8)
+WHERE split.ended_at < now() - make_interval(secs => CASE WHEN runs.part_files->>'prepares' = 'true'
+        THEN @preparing_seconds::float8 ELSE @kept_seconds::float8 END)
   AND EXISTS (SELECT FROM run_blobs WHERE run_blobs.run_id = own.run_id)
 ORDER BY split.ended_at, own.run_id
 LIMIT @maximum;

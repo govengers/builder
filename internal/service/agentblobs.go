@@ -48,7 +48,7 @@ type RunBlobs interface {
 	Named(ctx context.Context, project uuid.UUID, hashes []string) (map[string]bool, error)
 	DropEndedTransient(ctx context.Context) (int64, error)
 	RemoveOverTotal(ctx context.Context, maximum int64) (model.BlobTrim, error)
-	RemoveExpiredPartFiles(ctx context.Context, kept time.Duration) (model.BlobTrim, error)
+	RemoveExpiredPartFiles(ctx context.Context, kept, preparing time.Duration) (model.BlobTrim, error)
 	NamedBytes(ctx context.Context) (named, open int64, err error)
 }
 
@@ -168,10 +168,10 @@ func (a *AgentBlobs) DropEndedTransient(ctx context.Context) (int64, error) {
 	return a.record.DropEndedTransient(ctx)
 }
 
-// RemoveExpiredPartFiles takes the files of parts whose split run ended longer than kept ago
+// RemoveExpiredPartFiles takes the files of parts whose split run ended longer than they keep them
 // (B140).
-func (a *AgentBlobs) RemoveExpiredPartFiles(ctx context.Context, kept time.Duration) (model.BlobTrim, error) {
-	return a.record.RemoveExpiredPartFiles(ctx, kept)
+func (a *AgentBlobs) RemoveExpiredPartFiles(ctx context.Context, kept, preparing time.Duration) (model.BlobTrim, error) {
+	return a.record.RemoveExpiredPartFiles(ctx, kept, preparing)
 }
 
 // NamedBytes is what the record names, and how much of it runs that have not ended hold (B144).
