@@ -228,6 +228,20 @@ export interface RunItem {
   filesPrunedAt: string | null
   maintenanceUntil: string | null
   agentId: string | null
+  load: RunLoad | null
+}
+
+/** github.com/govengers/builder/pkg/api.RunLoad */
+export interface RunLoad {
+  cpuSeconds: number | null
+  cpuLimit: number | null
+  throttledPercent: number | null
+  cpuWaitSeconds: number | null
+  memoryWaitSeconds: number | null
+  ioWaitSeconds: number | null
+  memoryPeakBytes: number | null
+  memoryLimitBytes: number | null
+  neighbours: number | null
 }
 
 /** github.com/govengers/builder/pkg/api.RunStages */

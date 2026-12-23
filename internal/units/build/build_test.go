@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/testprocess"
 	"github.com/govengers/builder/internal/units"
 	"github.com/govengers/builder/internal/units/build"
 )
@@ -251,7 +252,7 @@ func TestAStoppedBuildWritesNoReport(t *testing.T) {
 	require.NoError(t, err)
 	wrapper, compiling := filepath.Join(t.TempDir(), "go"), filepath.Join(t.TempDir(), "compiling")
 	script := "#!/bin/sh\nif [ \"$1\" = list ]; then exec '" + toolchain + "' \"$@\"; fi\ntouch '" + compiling + "'\nexec sleep 60\n"
-	require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700)) //nolint:gosec // G306: the test's toolchain, executable
+	testprocess.WriteExecutable(t, wrapper, script)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	go func() {
@@ -310,7 +311,7 @@ func TestTheBuildRunsNoGit(t *testing.T) {
 		require.NoError(t, command.Run(), arguments)
 	}
 	failing := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(failing, "git"), []byte("#!/bin/sh\nexit 1\n"), 0o700)) //nolint:gosec // G306: executable
+	testprocess.WriteExecutable(t, filepath.Join(failing, "git"), "#!/bin/sh\nexit 1\n")
 	outputs := t.TempDir()
 	require.NoError(t, build.Run(t.Context(), build.Options{
 		Workspace: workspace, Plan: writePlan(t, units.Plan{Patterns: []string{"./..."}, Candidates: []string{"cmd/tool"}}),
@@ -330,7 +331,7 @@ func TestAListingCutShortKeepsItsError(t *testing.T) {
 	require.NoError(t, err)
 	wrapper := filepath.Join(t.TempDir(), "go")
 	script := "#!/bin/sh\nif [ \"$1\" = list ]; then '" + toolchain + "' list -e -json ./tagged; echo 'go list broke here' >&2; exit 1; fi\nexec '" + toolchain + "' \"$@\"\n"
-	require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700)) //nolint:gosec // G306: the test's toolchain, executable
+	testprocess.WriteExecutable(t, wrapper, script)
 	outputs := t.TempDir()
 	require.NoError(t, build.Run(t.Context(), build.Options{
 		Workspace: writeFixture(t), Plan: writePlan(t, units.Plan{Patterns: []string{"./..."}, Candidates: []string{"tagged", "external"}}),
@@ -355,7 +356,7 @@ func TestACompileWhoseChildOutlivesItStillCompiled(t *testing.T) {
 	require.NoError(t, err)
 	wrapper := filepath.Join(t.TempDir(), "go")
 	script := "#!/bin/sh\n'" + toolchain + "' \"$@\"\nstatus=$?\nif [ \"$1\" != list ]; then sleep 8 >&2 & fi\nexit $status\n"
-	require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700)) //nolint:gosec // G306: the test's toolchain, executable
+	testprocess.WriteExecutable(t, wrapper, script)
 	outputs := t.TempDir()
 	require.NoError(t, build.Run(t.Context(), build.Options{
 		Workspace: writeFixture(t), Plan: writePlan(t, units.Plan{Patterns: []string{"./..."}, Candidates: []string{"tagged"}}),

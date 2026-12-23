@@ -13,6 +13,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 func TestAFetchedStepIsImportedAndPublishedUnderTheMirrorsGeneration(t *testing.T) {
@@ -359,7 +360,7 @@ func TestAMirrorTransactionEndedByItsContextIsAskedToEnd(t *testing.T) {
 	// A git whose ref transaction holds packed-refs.lock, as a deletion does, until it is asked to
 	// end: SIGTERM lets it remove the lock, which no cleanup of refs/origin/ would.
 	program := filepath.Join(t.TempDir(), "git")
-	writeExecutable(t, program, `#!/bin/sh
+	testprocess.WriteExecutable(t, program, `#!/bin/sh
 directory=""; previous=""; transaction=""
 for argument in "$@"; do
 	[ "$previous" = "-C" ] && directory="$argument"

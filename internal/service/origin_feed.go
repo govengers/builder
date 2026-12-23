@@ -113,11 +113,17 @@ func (s *OriginService) compareChanges(ctx context.Context, changes *projectChan
 	if listed {
 		s.keepTargets(changed)
 	}
-	var unread []uuid.UUID
+	var moved, unread []uuid.UUID
 	for project := range changed {
-		if !s.compare(ctx, project) {
+		switch isMoved, read := s.compare(ctx, project); {
+		case !read:
 			unread = append(unread, project)
+		case isMoved:
+			moved = append(moved, project)
 		}
+	}
+	if ctx.Err() != nil {
+		return // the period ended during the reads: nothing is loaded and no fetch is asked for
 	}
 	if len(unread) > 0 {
 		retry := time.AfterFunc(s.ladder[0], func() { changes.retry(unread) })
@@ -125,6 +131,11 @@ func (s *OriginService) compareChanges(ctx context.Context, changes *projectChan
 	}
 	if listed {
 		s.targetsLoaded()
+	}
+	// only now: a delivery answered as loading, which its sender does not retry, came before these
+	// fetches, which therefore see its push
+	for _, project := range moved {
+		s.Request(project)
 	}
 }
 
@@ -147,19 +158,20 @@ func (s *OriginService) mirroredIDs(ctx context.Context, name string) []uuid.UUI
 	}
 }
 
-// compare requests a fetch of a project whose mirrored origin the service has not seen at its
-// current origin generation; a project gone or no longer mirrored loses its retries and stale
-// status. A failed read answers false: the project's webhook target is dropped until a read
+// compare answers moved for a project whose mirrored origin the service has not seen at its
+// current origin generation, which the caller then requests a fetch of; a project gone or no
+// longer mirrored loses its retries and stale status. A failed read answers read false: the project's webhook target is dropped until a read
 // succeeds (fail closed: a rotated or cleared secret must not keep verifying), and the caller
 // compares it again.
-func (s *OriginService) compare(ctx context.Context, id uuid.UUID) bool {
+func (s *OriginService) compare(ctx context.Context, id uuid.UUID) (moved, read bool) {
 	project, err := s.projects.ByID(ctx, id)
 	if err != nil && !errors.Is(err, model.ErrNotFound) {
 		s.forgetTarget(id)
+		s.unsee(id) // the read that succeeds asks for a fetch: deliveries are refused until then
 		if ctx.Err() == nil {
 			s.record(ctx, "origin.compare", id, err)
 		}
-		return ctx.Err() != nil
+		return false, ctx.Err() != nil
 	}
 	if err != nil || !project.Mirrored() || project.DefaultBranch == nil {
 		s.forgetTarget(id) // gone, or not mirrored (anymore): nothing to fetch, no webhook
@@ -169,7 +181,7 @@ func (s *OriginService) compare(ctx context.Context, id uuid.UUID) bool {
 			s.forget(id, state)
 		}
 		s.mutex.Unlock()
-		return true
+		return false, true
 	}
 	s.rememberTarget(ctx, project)
 	s.mutex.Lock()
@@ -177,10 +189,16 @@ func (s *OriginService) compare(ctx context.Context, id uuid.UUID) bool {
 	seen := state.seen && state.generation == project.OriginGeneration
 	state.seen, state.generation = true, project.OriginGeneration
 	s.mutex.Unlock()
-	if !seen {
-		s.Request(id)
+	return !seen, true
+}
+
+// unsee makes the project's next successful read count as a moved origin.
+func (s *OriginService) unsee(id uuid.UUID) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if state, found := s.states[id]; found {
+		state.seen = false
 	}
-	return true
 }
 
 // targetRegistry is the mirrored projects by name as the webhook route verifies against them,

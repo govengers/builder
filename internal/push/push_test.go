@@ -21,6 +21,7 @@ import (
 
 	"github.com/govengers/builder/internal/push"
 	"github.com/govengers/builder/internal/snapshot"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 const (
@@ -66,8 +67,8 @@ func TestPushIgnoresTheCallersGitSetup(t *testing.T) {
 	caughtHook := filepath.Join(trap, "hook")
 	caughtAskpass := filepath.Join(trap, "askpass")
 	hooks := filepath.Join(trap, "hooks")
-	writeExecutable(t, filepath.Join(hooks, "pre-push"), "#!/bin/sh\necho hook >> '"+caughtHook+"'\nexit 1\n")
-	writeExecutable(t, filepath.Join(trap, "askpass.sh"), "#!/bin/sh\necho \"$@\" >> '"+caughtAskpass+"'\necho wrong\n")
+	testprocess.WriteExecutable(t, filepath.Join(hooks, "pre-push"), "#!/bin/sh\necho hook >> '"+caughtHook+"'\nexit 1\n")
+	testprocess.WriteExecutable(t, filepath.Join(trap, "askpass.sh"), "#!/bin/sh\necho \"$@\" >> '"+caughtAskpass+"'\necho wrong\n")
 	hostile := strings.Join([]string{
 		"[user]", "\tname = Test", "\temail = test@example.com",
 		"[credential]", "\thelper = \"!f() { cat >> '" + caughtCredential + "'; }; f\"",
@@ -82,7 +83,7 @@ func TestPushIgnoresTheCallersGitSetup(t *testing.T) {
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	caller := newCallerRepository(t)
 	caller.git("config", "--local", "url.http://127.0.0.1:9/.insteadOf", remote.server.URL+"/")
-	writeExecutable(t, filepath.Join(caller.root, ".git", "hooks", "pre-push"), "#!/bin/sh\nexit 1\n")
+	testprocess.WriteExecutable(t, filepath.Join(caller.root, ".git", "hooks", "pre-push"), "#!/bin/sh\nexit 1\n")
 	taken, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
 	t.Setenv("GIT_ASKPASS", filepath.Join(trap, "askpass.sh"))
@@ -737,15 +738,9 @@ func recordGitArguments(t *testing.T) string {
 	require.NoError(t, err)
 	shims := t.TempDir()
 	recorded := filepath.Join(shims, "arguments")
-	writeExecutable(t, filepath.Join(shims, "git"), "#!/bin/sh\necho \"$@\" >> '"+recorded+"'\nexec '"+real+"' \"$@\"\n")
+	testprocess.WriteExecutable(t, filepath.Join(shims, "git"), "#!/bin/sh\necho \"$@\" >> '"+recorded+"'\nexec '"+real+"' \"$@\"\n")
 	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return recorded
-}
-
-func writeExecutable(t *testing.T, path, content string) {
-	t.Helper()
-	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o750))
-	require.NoError(t, os.WriteFile(path, []byte(content), 0o700)) //nolint:gosec // G306: a test script must be executable
 }
 
 func newPusher(t *testing.T) *push.Pusher {
@@ -816,6 +811,5 @@ while read old new ref; do
 done
 `
 	path := filepath.Join(r.root, "project.git", "hooks", "pre-receive")
-	require.NoError(r.t, os.MkdirAll(filepath.Dir(path), 0o750))
-	require.NoError(r.t, os.WriteFile(path, []byte(hook), 0o700)) //nolint:gosec // G306: a hook must be executable
+	testprocess.WriteExecutable(r.t, path, hook)
 }

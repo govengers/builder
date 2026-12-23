@@ -12,6 +12,7 @@ import (
 
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // engineAt serves handler as the runtime's Engine API on a unix socket and answers its path and
@@ -137,7 +138,7 @@ func TestEveryCommandLineIsPinnedToTheEngine(t *testing.T) { //nolint:parallelte
 	t.Setenv("DOCKER_HOST", "")
 	standIn := filepath.Join(t.TempDir(), "docker")
 	script := "#!/bin/sh\nif [ \"$1\" = image ] && [ \"$2\" = inspect ]; then printf '[{\"Id\":\"%s|%s\"}]\\n' \"$DOCKER_HOST\" \"$DOCKER_CONTEXT\"; fi\n"
-	require.NoError(t, os.WriteFile(standIn, []byte(script), 0o700)) //nolint:gosec // G306: the stand-in runs
+	testprocess.WriteExecutable(t, standIn, script)
 	socket, _ := engineAt(t, func(writer http.ResponseWriter, _ *http.Request) {
 		http.Error(writer, "busy", http.StatusInternalServerError) // every lookup goes to the command line
 	})
