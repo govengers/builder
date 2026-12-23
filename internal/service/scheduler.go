@@ -36,6 +36,8 @@ type waitingRun struct {
 	image          string
 	offered        time.Time
 	waitedForImage bool
+	// notBefore is when a run whose planning failed is tried again; meanwhile younger runs pass it.
+	notBefore time.Time
 }
 
 // SchedulerOptions configures a Scheduler: Slots is the number of runs executing at once, Start

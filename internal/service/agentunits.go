@@ -48,6 +48,13 @@ type planningError struct{ cause error }
 
 func (e *planningError) Error() string { return "the planning failed: " + e.cause.Error() }
 
+// planningFailed says whether an assignment's write failed in the run's planning: the failure is
+// the run's, unlike the record's, which every run meets alike.
+func planningFailed(err error) bool {
+	var failed *planningError
+	return errors.As(err, &failed)
+}
+
 // unitFrame is the `assign` of a build or a unit (B123, B130): its run's tree, image and manifest,
 // and its own kind and payload; the error of a payload its row does not hold as written.
 func unitFrame(run model.Run, assignment model.Assignment, seq, logBytes int64) (protocol.Assign, error) {

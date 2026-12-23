@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
@@ -115,13 +116,20 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, f
 }
 
 // committed reads back the assignments of a call that failed: its commit may have landed and only
-// its answer been lost.
+// its answer been lost. A read that fails is tried again with backoff until the record answers,
+// the agent's offer held meanwhile: an assignment left unread would hold its run without an assign
+// or a backstop.
 func (d *AgentDispatch) committed(ctx context.Context, created []model.Assignment) []model.Assignment {
 	var held []model.Assignment
 	for _, assignment := range created {
-		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
-		current, err := d.readAssignment(reading, assignment.ID)
-		cancel()
+		var current *model.Assignment
+		_, err := retry(ctx, func() error {
+			reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+			defer cancel()
+			var err error
+			current, err = d.readAssignment(reading, assignment.ID)
+			return err
+		}, func(err error) bool { return errors.Is(err, model.ErrNotFound) }) // rolled back
 		if err == nil && current.Held() {
 			held = append(held, *current)
 		}

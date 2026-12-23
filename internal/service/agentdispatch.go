@@ -691,6 +691,11 @@ func (d *AgentDispatch) assignWaiting() {
 	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
 	for position := 0; position < len(d.waiting) && d.anyTakes(); {
 		next := d.waiting[position]
+		if time.Now().Before(next.notBefore) {
+			d.retryLater()
+			position++
+			continue
+		}
 		agent, until := d.route(next, routes)
 		if agent == nil {
 			d.waiting[position].waitedForImage = true
@@ -760,6 +765,9 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 		return
 	case outcome == assignFailed:
 		we.Failure(err)
+		if planningFailed(err) {
+			d.assign() // a run whose planning fails holds no slot from the runs behind it
+		}
 		return
 	case outcome == assignSent:
 		we.Int64("run.fence", assigned.Fence()).Int64("assign.seq", seq)
@@ -785,6 +793,9 @@ func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, a
 	switch {
 	case err != nil:
 		if !movedMeanwhile(err) {
+			if planningFailed(err) {
+				waiting.notBefore = time.Now().Add(assignRetry)
+			}
 			position, _ := slices.BinarySearchFunc(d.waiting, waiting, compareWaiting)
 			d.waiting = slices.Insert(d.waiting, position, waiting)
 			d.retryLater()

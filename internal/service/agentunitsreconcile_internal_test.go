@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -91,6 +92,24 @@ func (s twoUnits) Next(ctx context.Context, _ uuid.UUID, _ int, create func(cont
 		}
 	}
 	return nil
+}
+
+// A lost commit answer whose read-back fails too is read again until the record answers: the unit
+// is taken and sent without a pause or a reconnect (B83).
+func TestAReadBackThatFailsIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	dispatch.attemptTimeout = time.Second
+	unit := heldUnitOf(agent, uuid.New())
+	reads := 0
+	dispatch.readAssignment = func(context.Context, uuid.UUID) (*model.Assignment, error) {
+		if reads++; reads == 1 {
+			return nil, errors.New("the database is away")
+		}
+		return &unit, nil
+	}
+
+	require.Equal(t, []model.Assignment{unit}, dispatch.committed(context.Background(), []model.Assignment{unit}))
 }
 
 // countingConnection hands every frame to sent.

@@ -225,3 +225,27 @@ func TestACancelThatMeetsTheBuildsEndCancelsTheRun(t *testing.T) {
 	require.NoError(t, <-cancelled)
 	require.Equal(t, model.RunStateCancelled, awaitRun(t, application, setup.run, func(model.Run) bool { return true }).State)
 }
+
+// A run whose planning keeps failing holds no slot from the runs behind it, and is tried again.
+func TestARunWhosePlanningFailsIsPassedByYoungerRuns(t *testing.T) {
+	t.Parallel()
+	failures := make([]error, 1000)
+	for i := range failures {
+		failures[i] = model.ErrNotFound
+	}
+	plan := &planOf{units: 1, buildFailures: failures}
+	setup := unitsRunWith(t, plan, nil, testapplication.NewHello())
+	next := requestRef(t, setup.application, setup.commit)
+	setup.agent.Capacity(1, 1, 0)
+
+	var assign protocol.Assign
+	setup.agent.Read(protocol.TypeAssign, &assign)
+
+	require.Equal(t, next, assign.Run, "the younger run takes the one slot")
+	setup.agent.Capacity(1, 1, assign.Seq)
+	require.Eventually(t, func() bool {
+		plan.mutex.Lock()
+		defer plan.mutex.Unlock()
+		return plan.builds >= 3
+	}, 20*time.Second, 20*time.Millisecond, "the failing run is tried again")
+}
