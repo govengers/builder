@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"strconv"
@@ -43,6 +44,30 @@ func splitProject(t *testing.T, application *testapplication.Application, parts 
 	commit := caller.Snapshot()
 	caller.Git("push", "--quiet", application.Execution.Remote.Path(created.ID), commit+":refs/bases/seed")
 	return created.ID, commit
+}
+
+// The split recipe docs/cli.md shows is one the server takes as it stands.
+func TestTheDocumentedSplitRecipeIsAccepted(t *testing.T) {
+	t.Parallel()
+	document, err := os.ReadFile("../../docs/cli.md")
+	require.NoError(t, err)
+	_, section, found := strings.Cut(string(document), "## Splitting a check")
+	require.True(t, found)
+	_, section, found = strings.Cut(section, "```json\n")
+	require.True(t, found)
+	block, _, found := strings.Cut(section, "```")
+	require.True(t, found)
+	var recipe api.Recipe
+	decoder := json.NewDecoder(strings.NewReader(block))
+	decoder.DisallowUnknownFields()
+	require.NoError(t, decoder.Decode(&recipe))
+	require.NotEmpty(t, recipe.Parts)
+
+	_, err = testapplication.New(t, postgres).Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
+		Name: "documented", Image: "example.com/sandbox:1", Recipes: []api.Recipe{recipe},
+	}, nil)
+
+	require.NoError(t, err)
 }
 
 // byPart is a fake sandbox that runs each part as scripts says, green when it says nothing.
