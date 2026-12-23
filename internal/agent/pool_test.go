@@ -240,8 +240,8 @@ func TestThePoolTellsWhatTheRuntimeLacks(t *testing.T) {
 	t.Parallel()
 	runtime := &poolRuntime{digests: map[string]string{"example.com/there:1": digestOf("a"), "example.com/failing:1": "unreachable"}}
 	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}), time.Hour)
-	var named, lacking []string
-	pool.looked = func(all, missing []string) { named, lacking = all, missing }
+	var looked []targetImage
+	pool.looked = func(read []targetImage) { looked = read }
 	images := []string{"example.com/there:1", "example.com/absent:1", "example.com/failing:1"}
 	targets := make([]protocol.PoolTarget, 0, len(images))
 	for _, image := range images {
@@ -250,6 +250,9 @@ func TestThePoolTellsWhatTheRuntimeLacks(t *testing.T) {
 
 	pool.read(t.Context(), 1, targets)
 
-	require.Equal(t, images, named)
-	require.Equal(t, []string{"example.com/absent:1"}, lacking)
+	require.Equal(t, []targetImage{
+		{reference: "example.com/there:1", id: digestOf("a")},
+		{reference: "example.com/absent:1", lacking: true},
+		{reference: "example.com/failing:1"},
+	}, looked)
 }

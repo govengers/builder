@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,6 +62,9 @@ type HostOptions struct {
 	// empty, the agent pulls nothing. Login is the registry account it pulls with.
 	ImagesDirectory string
 	Login           engine.Login
+	// DockerVolumeDirectory is a directory on the volume of Docker's images, whose free space
+	// bounds the pulls beside the data directory's; empty, that volume is not watched.
+	DockerVolumeDirectory string
 }
 
 // Relay copies the runs' logs to the leader (B89, W8f-2b). It is safe for concurrent use: its
@@ -246,12 +250,26 @@ func (h *Host) greeted(side runtimeSide, machine *runs.Machine, pool *pool) []ta
 		pool.run,
 	}
 	if directory := h.options.ImagesDirectory; directory != "" {
-		free := func() (int64, error) { return h.freeBytes(directory) }
-		pulling := newImages(side.images, directory, free, h.options.Emitter, pool.signal)
+		pulling := newImages(side.images, directory, h.freeForImages, h.options.Emitter, pool.signal)
 		pool.looked = pulling.look
-		tasks = append(tasks, pulling.run)
+		tasks = append(tasks, func(running context.Context) error {
+			if h.options.DockerVolumeDirectory == "" {
+				sayUnwatched(running, side.images, filepath.Dir(directory), h.options.Emitter) // <data>/agent
+			}
+			return pulling.run(running)
+		})
 	}
 	return tasks
+}
+
+// freeForImages is the least free space of the volumes a pull may fill.
+func (h *Host) freeForImages() (int64, error) {
+	free, err := h.freeBytes(h.options.ImagesDirectory)
+	if err != nil || h.options.DockerVolumeDirectory == "" {
+		return free, err
+	}
+	docker, err := h.freeBytes(h.options.DockerVolumeDirectory)
+	return min(free, docker), err
 }
 
 // The engine also names the cgroup driver the start check asks for (B88).

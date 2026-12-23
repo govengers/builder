@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -170,4 +171,17 @@ func TestAnImageIsNamedAndRemovedWithoutForce(t *testing.T) {
 	require.NoError(t, engine.RemoveImage(t.Context(), "registry.example.com/sandbox:1"), "an absent image counts as removed")
 	calls.removing = http.StatusConflict
 	require.Error(t, engine.RemoveImage(t.Context(), "registry.example.com/sandbox:1"), "one in use stays")
+}
+
+// Whatever prints or encodes a login, its password stays out.
+func TestALoginNeverShowsItsPassword(t *testing.T) {
+	t.Parallel()
+	login := Login{Registry: "registry.example.com", User: "puller", Password: "s3cret-password"}
+	encoded, err := json.Marshal(login)
+	require.NoError(t, err)
+
+	for _, shown := range []string{fmt.Sprintf("%v %+v %#v %s %q", login, login, &login, login, login), fmt.Sprint(struct{ Login Login }{login}), string(encoded)} {
+		require.NotContains(t, shown, "s3cret")
+		require.Contains(t, shown, "registry.example.com")
+	}
 }

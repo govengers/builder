@@ -180,6 +180,8 @@ services:
       REGISTRY: ${REGISTRY:-}
       REGISTRY_USER: ${REGISTRY_USER:-}
       REGISTRY_PASSWORD: ${REGISTRY_PASSWORD:-}
+      # An empty volume of Docker's, so the pulls see the free space of Docker's own disk (B145).
+      DOCKER_VOLUME_DIRECTORY: /docker-volume
       GOMEMLIMIT: ${GOMEMLIMIT_AGENT:-920MiB}
     volumes:
       # At the host's paths: the agent hands them to the Docker daemon as the sandboxes' mounts (B80). Its own
@@ -202,6 +204,10 @@ services:
       - type: bind
         source: /var/run/docker.sock
         target: /var/run/docker.sock
+      - type: volume
+        source: docker-volume
+        target: /docker-volume
+        read_only: true
     mem_limit: ${BUILDER_AGENT_MEMORY:-1g}
     healthcheck:
       test: ["CMD", "/builder", "agent", "probe"]
@@ -214,4 +220,5 @@ services:
     logging: *logging
 
 volumes:
+  docker-volume:
   postgres:

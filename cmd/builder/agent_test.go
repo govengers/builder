@@ -151,6 +151,10 @@ func TestTheAgentsRegistryLoginIsWholeOrNone(t *testing.T) { //nolint:parallelte
 	t.Setenv("BUILDER_URL", "https://builder.example.com")
 	t.Setenv("BUILDER_AGENT_KEY", "bld_key")
 	t.Setenv("AGENT_IMAGE", "example.com/agent:1")
+	// a developer's own login never reaches the test, nor its failures
+	for _, setting := range []string{"REGISTRY", "REGISTRY_USER", "REGISTRY_PASSWORD"} {
+		t.Setenv(setting, "")
+	}
 	values, err := loadAgentSettings()
 	require.NoError(t, err)
 	require.Zero(t, values.login)

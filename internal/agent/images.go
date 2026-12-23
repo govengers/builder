@@ -24,12 +24,21 @@ type imageRuntime interface {
 	Pull(ctx context.Context, image string) error
 	ImageNames(ctx context.Context, image string) (string, []string, error)
 	RemoveImage(ctx context.Context, image string) error
+	RootDirectory(ctx context.Context) (string, error)
+}
+
+// targetImage is what the pool read of a target's image: its id, empty while the runtime lacks it
+// or the lookup failed.
+type targetImage struct {
+	reference string
+	id        string
+	lacking   bool
 }
 
 const (
 	// imagesFile lists, in the agent's directory, the images the agent pulled itself.
 	imagesFile = "images.json"
-	// pullFreeBytes is what the volume keeps free: below it nothing is pulled.
+	// pullFreeBytes is what a volume keeps free: below it nothing is pulled.
 	pullFreeBytes = 20 << 30
 	// unnamedImageLifetime is how long a pulled image stays once no target names it.
 	unnamedImageLifetime = 48 * time.Hour
@@ -38,8 +47,8 @@ const (
 // imageRetries are the waits after a failed pull or removal, the last one repeating.
 var imageRetries = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
 
-// ownImage is an image the agent pulled: the reference it pulled, the id it got, and since when no
-// target names it (zero while one does).
+// ownImage is an image the agent pulled: the reference it pulled, the id it got (empty until an
+// inspection after the pull answered it), and since when no target names it (zero while one does).
 type ownImage struct {
 	Reference    string    `json:"reference"`
 	ID           string    `json:"id"`
@@ -69,9 +78,10 @@ type images struct {
 	arrived func()
 
 	mutex   sync.Mutex
-	named   []string
-	lacking []string
-	wake    chan struct{}
+	targets []targetImage
+	// seen are the references and ids the targets named at any look since the last pass.
+	seen map[string]bool
+	wake chan struct{}
 
 	// the task's own
 	own      map[string]ownImage
@@ -83,17 +93,35 @@ type images struct {
 func newImages(runtime imageRuntime, directory string, free func() (int64, error), emitter wideevent.Emitter, arrived func()) *images {
 	return &images{
 		runtime: runtime, directory: directory, free: free, emitter: emitter, now: time.Now, arrived: arrived,
-		wake: make(chan struct{}, 1), own: map[string]ownImage{}, pulls: map[string]imageRetry{},
+		wake: make(chan struct{}, 1), seen: map[string]bool{}, own: map[string]ownImage{}, pulls: map[string]imageRetry{},
 		removals: map[string]imageRetry{}, unnamed: map[string]bool{},
 	}
 }
 
-// look takes what the pool read: the references the targets name and those the runtime lacks.
-func (i *images) look(named, lacking []string) {
+// look takes what the pool read of every target's image. What an earlier look named stays noted
+// until a pass took it, however long a pull holds the task.
+func (i *images) look(targets []targetImage) {
 	i.mutex.Lock()
-	i.named, i.lacking = named, lacking
+	i.targets = targets
+	noteNames(i.seen, targets)
 	i.mutex.Unlock()
 	i.signal()
+}
+
+// noteNames adds to names every target's reference in full, and its image's id.
+func noteNames(names map[string]bool, targets []targetImage) {
+	for _, target := range targets {
+		names[canonical(target.reference)] = true
+		if target.id != "" {
+			names[target.id] = true
+		}
+	}
+}
+
+func (i *images) newest() []targetImage {
+	i.mutex.Lock()
+	defer i.mutex.Unlock()
+	return i.targets
 }
 
 func (i *images) signal() {
@@ -120,18 +148,15 @@ func (i *images) run(ctx context.Context) error {
 // is chosen from the newest targets.
 func (i *images) pass(ctx context.Context) {
 	i.mutex.Lock()
-	named, lacking := i.named, i.lacking
+	targets, seen := i.targets, i.seen
+	i.seen = map[string]bool{}
 	i.mutex.Unlock()
-	i.age(named)
+	i.identify(ctx)
+	i.age(targets, seen)
 	for _, image := range i.expired() {
 		i.remove(ctx, image)
 	}
-	for image := range i.pulls {
-		if !slices.Contains(lacking, image) {
-			delete(i.pulls, image)
-		}
-	}
-	for _, image := range lacking {
+	for _, image := range i.due(targets) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -142,11 +167,28 @@ func (i *images) pass(ctx context.Context) {
 	}
 }
 
-// pull pulls image if it is due and still absent; it answers whether it tried.
-func (i *images) pull(ctx context.Context, image string) bool {
-	if i.now().Before(i.pulls[image].at) {
-		return false
+// due are the lacking images whose pull may be tried, the one that waited longest first, so images
+// whose pulls keep failing never keep another from its turn. A failed image's wait ends only once
+// no target names it or the runtime is seen to hold it: a failed lookup says neither.
+func (i *images) due(targets []targetImage) []string {
+	waiting := map[string]imageRetry{}
+	var lacking []string
+	for _, target := range targets {
+		retry, failed := i.pulls[target.reference]
+		if failed && target.id == "" {
+			waiting[target.reference] = retry
+		}
+		if target.lacking && !i.now().Before(retry.at) && !slices.Contains(lacking, target.reference) {
+			lacking = append(lacking, target.reference)
+		}
 	}
+	i.pulls = waiting
+	slices.SortStableFunc(lacking, func(left, right string) int { return waiting[left].at.Compare(waiting[right].at) })
+	return lacking
+}
+
+// pull pulls image if it is still absent; it answers whether it tried.
+func (i *images) pull(ctx context.Context, image string) bool {
 	host, named := engine.RegistryOf(image)
 	if !named {
 		if !i.unnamed[image] {
@@ -166,34 +208,55 @@ func (i *images) pull(ctx context.Context, image string) bool {
 	we := wideevent.Begin(i.emitter, "agent.image_pull")
 	defer we.Emit()
 	we.String("image.reference", image).String("image.registry", host)
-	id, err := i.fetch(ctx, image)
-	if err != nil {
+	if err := i.fetch(ctx, image); err != nil {
 		we.Bool("degraded", true).Failure(err)
 		i.pulls[image] = i.later(i.pulls[image])
 		return true
 	}
 	delete(i.pulls, image)
+	// the agent's from here on, even while the inspection that says its id fails
+	id, _, err := i.runtime.ImageNames(ctx, image)
 	i.own[image] = ownImage{Reference: image, ID: id}
 	i.save()
 	i.arrived()
+	if err != nil {
+		we.Bool("degraded", true).Failure(err)
+		return true
+	}
 	we.Success()
 	return true
 }
 
-// fetch pulls image if the volume has the room and answers the id it got.
-func (i *images) fetch(ctx context.Context, image string) (string, error) {
+// fetch pulls image if the volumes have the room.
+func (i *images) fetch(ctx context.Context, image string) error {
 	free, err := i.free()
 	if err != nil {
-		return "", err
+		return err
 	}
 	if free < pullFreeBytes {
-		return "", errors.New("less than 20 GiB are free: nothing is pulled")
+		return errors.New("less than 20 GiB are free: nothing is pulled")
 	}
-	if err := i.runtime.Pull(ctx, image); err != nil {
-		return "", err
+	return i.runtime.Pull(ctx, image)
+}
+
+// identify asks again for the id of an image whose inspection failed after its pull.
+func (i *images) identify(ctx context.Context) {
+	for image, own := range i.own {
+		if own.ID != "" {
+			continue
+		}
+		id, _, err := i.runtime.ImageNames(ctx, image)
+		switch {
+		case errors.Is(err, model.ErrImageMissing):
+			delete(i.own, image)
+		case err != nil:
+			continue
+		default:
+			own.ID = id
+			i.own[image] = own
+		}
+		i.save()
 	}
-	id, _, err := i.runtime.ImageNames(ctx, image)
-	return id, err
 }
 
 func (i *images) later(retry imageRetry) imageRetry {
@@ -202,18 +265,24 @@ func (i *images) later(retry imageRetry) imageRetry {
 	return retry
 }
 
-// age marks since when no target names a pulled image.
-func (i *images) age(named []string) {
+// age marks since when no target names a pulled image, by its reference or by its id: one image has
+// many names. One that any look since the last pass named starts its time anew.
+func (i *images) age(targets []targetImage, seen map[string]bool) {
+	named := map[string]bool{}
+	noteNames(named, targets)
 	changed := false
 	for image, own := range i.own {
-		switch isNamed := slices.Contains(named, image); {
-		case isNamed && !own.UnnamedSince.IsZero():
-			own.UnnamedSince = time.Time{}
-		case !isNamed && own.UnnamedSince.IsZero():
-			own.UnnamedSince = i.now()
-		default:
+		since := own.UnnamedSince
+		if seen[canonical(image)] || seen[own.ID] {
+			since = time.Time{}
+		}
+		if !named[canonical(image)] && !named[own.ID] && since.IsZero() {
+			since = i.now()
+		}
+		if since.Equal(own.UnnamedSince) {
 			continue
 		}
+		own.UnnamedSince = since
 		i.own[image], changed = own, true
 	}
 	if changed {
@@ -225,7 +294,7 @@ func (i *images) age(named []string) {
 func (i *images) expired() []string {
 	var due []string
 	for image, own := range i.own {
-		if !own.UnnamedSince.IsZero() && i.now().Sub(own.UnnamedSince) >= unnamedImageLifetime && !i.now().Before(i.removals[image].at) {
+		if own.ID != "" && !own.UnnamedSince.IsZero() && i.now().Sub(own.UnnamedSince) >= unnamedImageLifetime && !i.now().Before(i.removals[image].at) {
 			due = append(due, image)
 		}
 	}
@@ -233,19 +302,29 @@ func (i *images) expired() []string {
 	return due
 }
 
-// remove removes a pulled image, or forgets it without removing anything once it is not the agent's
-// anymore: another image stands under the reference, or somebody gave it a tag of their own.
+// remove removes a pulled image by its id, never a reference that may name another image by now,
+// and never while a target resolves to it or cannot be resolved. It forgets the image without
+// removing anything once it is not the agent's anymore: another image stands under the reference,
+// or somebody gave it a tag of their own.
 func (i *images) remove(ctx context.Context, image string) {
 	we := wideevent.Begin(i.emitter, "agent.image_remove")
 	defer we.Emit()
 	we.String("image.reference", image)
-	id, tags, err := i.runtime.ImageNames(ctx, image)
-	gone := errors.Is(err, model.ErrImageMissing)
-	ours := err == nil && id == i.own[image].ID && !slices.ContainsFunc(tags, func(tag string) bool { return !i.pulled(tag) })
-	if ours {
-		err = i.runtime.RemoveImage(ctx, image)
+	own := i.own[image]
+	used, err := i.used(ctx, own.ID)
+	if err == nil && used {
+		own.UnnamedSince = time.Time{}
+		i.own[image] = own
+		i.save()
+		we.Bool("image.removed", false)
+		we.Success()
+		return
 	}
-	if err != nil && !gone {
+	ours := false
+	if err == nil {
+		ours, err = i.removeOwn(ctx, image, own.ID)
+	}
+	if err != nil {
 		we.Bool("degraded", true).Failure(err)
 		i.removals[image] = i.later(i.removals[image])
 		return
@@ -255,6 +334,36 @@ func (i *images) remove(ctx context.Context, image string) {
 	delete(i.removals, image)
 	i.save()
 	we.Success()
+}
+
+// used says whether any target's reference resolves to the image id now.
+func (i *images) used(ctx context.Context, id string) (bool, error) {
+	for _, target := range i.newest() {
+		resolved, _, err := i.runtime.ImageNames(ctx, target.reference)
+		switch {
+		case errors.Is(err, model.ErrImageMissing):
+		case err != nil:
+			return false, err
+		case resolved == id:
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// removeOwn removes the image id if image still names it and every tag of it is one the agent
+// pulled; it answers whether that was so.
+func (i *images) removeOwn(ctx context.Context, image, id string) (bool, error) {
+	held, tags, err := i.runtime.ImageNames(ctx, image)
+	switch {
+	case errors.Is(err, model.ErrImageMissing):
+		return false, nil
+	case err != nil:
+		return false, err
+	case held != id || slices.ContainsFunc(tags, func(tag string) bool { return !i.pulled(tag) }):
+		return false, nil
+	}
+	return true, i.runtime.RemoveImage(ctx, id)
 }
 
 // pulled says whether the tag is a reference the agent pulled, however either is written.
@@ -267,13 +376,37 @@ func (i *images) pulled(tag string) bool {
 	return false
 }
 
-// canonical is a reference in full, its tag latest when it names neither a tag nor a digest.
+// canonical is a reference in full, its tag latest when it names neither a tag nor a digest, and
+// without its tag when it names a digest, which alone decides the image then.
 func canonical(image string) string {
 	named, err := reference.ParseNormalizedNamed(image)
 	if err != nil {
 		return image
 	}
+	if digested, ok := named.(reference.Digested); ok {
+		return named.Name() + "@" + digested.Digest().String()
+	}
 	return reference.TagNameOnly(named).String()
+}
+
+// sayUnwatched says, once at the start, that the free-space floor does not watch the volume of
+// Docker's images: its root is not below the data directory, or cannot be asked.
+func sayUnwatched(ctx context.Context, runtime imageRuntime, dataDirectory string, emitter wideevent.Emitter) {
+	root, err := runtime.RootDirectory(ctx)
+	if err == nil {
+		if below, err := filepath.Rel(dataDirectory, root); err == nil && filepath.IsLocal(below) {
+			return
+		}
+	}
+	we := wideevent.Begin(emitter, "agent.images")
+	defer we.Emit()
+	we.Bool("degraded", true).Bool("images.docker_volume_watched", false)
+	we.String("images.docker_root", root).String("images.advice", "Docker's volume is not watched: set DOCKER_VOLUME_DIRECTORY")
+	if err != nil {
+		we.Failure(err)
+		return
+	}
+	we.Success()
 }
 
 // load reads the list of pulled images. A damaged list is reported and counts as empty, so the

@@ -23,9 +23,8 @@ import (
 // reads them again. Ready sandboxes are W9b's: every target asks for none, so a report names none.
 type pool struct {
 	digest func(ctx context.Context, reference string) (string, error)
-	// looked, when set, is told each read: the targets' images and those the runtime lacks, not the
-	// ones whose lookup failed (B145).
-	looked  func(named, lacking []string)
+	// looked, when set, is told each read of the targets' images (B145).
+	looked  func([]targetImage)
 	emitter wideevent.Emitter
 	rhythm  time.Duration
 
@@ -186,23 +185,19 @@ func (p *pool) read(ctx context.Context, generation int64, targets []protocol.Po
 	lookups.Wait()
 	frame := protocol.Pool{Type: protocol.TypePool, Generation: generation, Projects: make([]protocol.PoolProject, 0, len(targets))}
 	read := make(map[uuid.UUID]map[string]string, len(targets))
-	var (
-		failed         []error
-		named, lacking []string
-	)
+	var failed []error
+	looked := make([]targetImage, 0, len(targets))
 	for index, target := range targets {
-		named = append(named, target.Image)
-		switch {
-		case errs[index] != nil:
+		if errs[index] != nil {
 			failed = append(failed, errs[index])
-		case len(digests[index]) == 0:
-			lacking = append(lacking, target.Image)
 		}
+		id := digests[index][target.Image]
+		looked = append(looked, targetImage{reference: target.Image, id: id, lacking: errs[index] == nil && id == ""})
 		read[target.Project] = digests[index]
 		frame.Projects = append(frame.Projects, protocol.PoolProject{Project: target.Project, Digests: digests[index]})
 	}
 	if p.looked != nil {
-		p.looked(named, lacking)
+		p.looked(looked)
 	}
 	return frame, read, failed
 }

@@ -50,6 +50,12 @@ services:
       UNIT_GOARM64: ${UNIT_GOARM64:-v8.0}
       # The most of a unit run's build's outputs (its test binaries) the agent copies (B123).
       UNIT_OUTPUTS_MAXIMUM_GIBIBYTES: ${UNIT_OUTPUTS_MAXIMUM_GIBIBYTES:-4}
+      # The login for one registry the agent pulls images from (B145): all three or none.
+      REGISTRY: ${REGISTRY:-}
+      REGISTRY_USER: ${REGISTRY_USER:-}
+      REGISTRY_PASSWORD: ${REGISTRY_PASSWORD:-}
+      # An empty volume of Docker's, so the pulls see the free space of Docker's own disk (B145).
+      DOCKER_VOLUME_DIRECTORY: /docker-volume
       GOMEMLIMIT: ${GOMEMLIMIT_AGENT:-920MiB}
     volumes:
       # At the host's paths: the agent hands them to the Docker daemon as the sandboxes' mounts (B80). Its own
@@ -67,6 +73,10 @@ services:
       - type: bind
         source: /var/run/docker.sock
         target: /var/run/docker.sock
+      - type: volume
+        source: docker-volume
+        target: /docker-volume
+        read_only: true
     mem_limit: ${BUILDER_AGENT_MEMORY:-1g}
     healthcheck:
       test: ["CMD", "/builder", "agent", "probe"]
@@ -81,3 +91,6 @@ services:
       options:
         max-size: 10m
         max-file: "5"
+
+volumes:
+  docker-volume:

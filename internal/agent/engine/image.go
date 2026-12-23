@@ -26,12 +26,22 @@ const (
 	pullTimeout = 5 * time.Minute
 )
 
-// Login is the one registry's account the agent pulls with (B145), empty for none.
+// Login is the one registry's account the agent pulls with (B145), empty for none. Printed or
+// encoded, it never shows its password.
 type Login struct {
 	// Registry is the host, with its port if any, as the references name it.
 	Registry string
 	User     string
-	Password string
+	Password string `json:"-"`
+}
+
+// Format prints the login without its password, under every verb.
+func (l Login) Format(state fmt.State, _ rune) {
+	password := ""
+	if l.Password != "" {
+		password = "[hidden]"
+	}
+	_, _ = fmt.Fprintf(state, "{Registry:%s User:%s Password:%s}", l.Registry, l.User, password)
 }
 
 // RegistryOf answers the registry a reference names, as it is written there. A reference that names

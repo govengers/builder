@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -22,7 +23,10 @@ type imageHost struct {
 	asked   []string
 	pulls   []string
 	removes []string
-	failing error // every pull and removal
+	failing error            // every pull and removal
+	blind   map[string]error // the inspections of these references
+	// afterPull, when set, happens once a pull succeeded.
+	afterPull func()
 }
 
 func (h *imageHost) Pull(_ context.Context, image string) error {
@@ -31,11 +35,17 @@ func (h *imageHost) Pull(_ context.Context, image string) error {
 		return h.failing
 	}
 	h.ids[image], h.tags[image] = digestOf("a"), []string{image}
+	if h.afterPull != nil {
+		h.afterPull()
+	}
 	return nil
 }
 
 func (h *imageHost) ImageNames(_ context.Context, image string) (string, []string, error) {
 	h.asked = append(h.asked, image)
+	if err := h.blind[image]; err != nil {
+		return "", nil, err
+	}
 	id, found := h.ids[image]
 	if !found {
 		return "", nil, fmt.Errorf("image %s: %w", image, model.ErrImageMissing)
@@ -48,9 +58,15 @@ func (h *imageHost) RemoveImage(_ context.Context, image string) error {
 	if h.failing != nil {
 		return h.failing
 	}
-	delete(h.ids, image)
+	for reference, id := range h.ids {
+		if id == image {
+			delete(h.ids, reference)
+		}
+	}
 	return nil
 }
+
+func (h *imageHost) RootDirectory(context.Context) (string, error) { return "/var/lib/docker", nil }
 
 // puller is the images task driven pass by pass, on a clock and a volume of the test's.
 type puller struct {
@@ -78,8 +94,22 @@ func restarted(driven *puller, directory string) *images {
 
 // read is one look of the pool and the pass it wakes.
 func (driven *puller) read(named, lacking []string) {
-	driven.look(named, lacking)
+	driven.look(driven.targets(named, lacking))
 	driven.pass(context.Background())
+}
+
+// targets are what the pool would read of the host: every named reference with the id it holds.
+func (driven *puller) targets(named, lacking []string) []targetImage {
+	read := make([]targetImage, 0, len(named))
+	for _, image := range named {
+		missing := slices.Contains(lacking, image)
+		target := targetImage{reference: image, lacking: missing}
+		if !missing && driven.host.blind[image] == nil {
+			target.id = driven.host.ids[image]
+		}
+		read = append(read, target)
+	}
+	return read
 }
 
 const sandbox = "registry.example.com/sandbox:1"
@@ -161,7 +191,7 @@ func TestAPulledImageNoTargetNamesForTwoDaysIsRemoved(t *testing.T) {
 	driven.clock = driven.clock.Add(time.Second)
 	driven.read(nil, nil)
 
-	require.Equal(t, []string{sandbox}, driven.host.removes)
+	require.Equal(t, []string{digestOf("a")}, driven.host.removes, "by its id")
 	require.Empty(t, restarted(driven, driven.directory).own)
 }
 
@@ -222,4 +252,131 @@ func TestAnUnreadableListOfImagesIsTakenAsEmpty(t *testing.T) {
 	driven.read([]string{sandbox}, []string{sandbox})
 
 	require.Equal(t, []string{sandbox}, driven.host.pulls)
+}
+
+// expire lets a pulled image's two days pass with these targets.
+func (driven *puller) expire(named ...string) {
+	driven.read(named, nil)
+	driven.clock = driven.clock.Add(unnamedImageLifetime)
+	driven.read(named, nil)
+}
+
+func TestImagesWhosePullsKeepFailingNeverKeepAnotherFromItsTurn(t *testing.T) {
+	t.Parallel()
+	driven := newPuller(t)
+	driven.host.failing = errors.New("timed out")
+	images := []string{}
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		images = append(images, "registry.example.com/"+name+":1")
+	}
+
+	for range 8 { // each pull takes its whole bound, so an earlier image is always due again
+		driven.read(images, images)
+		driven.clock = driven.clock.Add(5 * time.Minute)
+	}
+
+	require.Contains(t, driven.host.pulls, images[4])
+}
+
+func TestOneImageUnderAnotherNameIsStillNamed(t *testing.T) {
+	t.Parallel()
+	const untagged, latest = "registry.example.com/sandbox", "registry.example.com/sandbox:latest"
+	pinned := "registry.example.com/sandbox@" + digestOf("a")
+	for name, renamed := range map[string][2]string{"the default tag written out": {untagged, latest}, "pinned to its digest": {sandbox, pinned}, "written with tag and digest": {pinned, "registry.example.com/sandbox:1@" + digestOf("a")}} {
+		driven := newPuller(t)
+		driven.read([]string{renamed[0]}, []string{renamed[0]})
+		driven.host.ids[renamed[1]] = digestOf("a")
+
+		driven.expire(renamed[1])
+
+		require.Empty(t, driven.host.removes, name)
+		require.Len(t, driven.own, 1, name)
+	}
+}
+
+func TestNothingIsRemovedWhileATargetCannotBeResolved(t *testing.T) {
+	t.Parallel()
+	const other = "registry.example.com/other@sha256:0000"
+	driven := newPuller(t)
+	driven.read([]string{sandbox}, []string{sandbox})
+	driven.host.blind = map[string]error{other: errors.New("no answer")}
+
+	driven.expire(other)
+	require.Empty(t, driven.host.removes)
+
+	driven.host.blind = nil
+	driven.host.ids[other] = digestOf("a") // it turns out to be the image
+	driven.clock = driven.clock.Add(time.Hour)
+	driven.pass(context.Background())
+	require.Empty(t, driven.host.removes)
+	require.Len(t, driven.own, 1)
+}
+
+func TestAnImageNamedBetweenTwoPassesStartsItsDaysAnew(t *testing.T) {
+	t.Parallel()
+	driven := newPuller(t)
+	driven.read([]string{sandbox}, []string{sandbox})
+	driven.read(nil, nil)
+	driven.clock = driven.clock.Add(unnamedImageLifetime)
+
+	// two looks while the task is held by a pull: named again, then dropped again
+	driven.look(driven.targets([]string{sandbox}, nil))
+	driven.look(nil)
+	driven.pass(context.Background())
+
+	require.Empty(t, driven.host.removes)
+}
+
+func TestAFailedLookupKeepsTheWaitAfterAFailedPull(t *testing.T) {
+	t.Parallel()
+	driven := newPuller(t)
+	driven.host.failing = errors.New("denied")
+	driven.read([]string{sandbox}, []string{sandbox})
+
+	driven.host.blind = map[string]error{sandbox: errors.New("no answer")}
+	driven.read([]string{sandbox}, nil) // neither there nor lacking
+	driven.host.blind = nil
+	driven.read([]string{sandbox}, []string{sandbox})
+
+	require.Len(t, driven.host.pulls, 1)
+}
+
+func TestAPulledImageWhoseInspectionFailedStaysTheAgents(t *testing.T) {
+	t.Parallel()
+	driven := newPuller(t)
+	driven.host.afterPull = func() { driven.host.blind = map[string]error{sandbox: errors.New("no answer")} }
+	driven.read([]string{sandbox}, []string{sandbox})
+	require.Empty(t, restarted(driven, driven.directory).own[sandbox].ID)
+	require.Len(t, restarted(driven, driven.directory).own, 1)
+
+	driven.host.blind = nil
+	driven.expire()
+
+	require.Equal(t, []string{digestOf("a")}, driven.host.removes)
+}
+
+// The floor holds for the data directory's volume and, when one is watched, for Docker's.
+func TestThePullsSeeTheFullestVolume(t *testing.T) {
+	t.Parallel()
+	host := &Host{options: HostOptions{ImagesDirectory: "/data/agent"}}
+	free := map[string]int64{"/data/agent": 100, "/docker-volume": 7}
+	host.freeBytes = func(directory string) (int64, error) { return free[directory], nil }
+
+	alone, err := host.freeForImages()
+	require.NoError(t, err)
+	require.Equal(t, int64(100), alone)
+
+	host.options.DockerVolumeDirectory = "/docker-volume"
+	both, err := host.freeForImages()
+	require.NoError(t, err)
+	require.Equal(t, int64(7), both)
+}
+
+func TestAnUnwatchedDockerVolumeIsSaidOnce(t *testing.T) {
+	t.Parallel()
+	for data, said := range map[string]int{"/var/lib/builder": 1, "/var/lib": 0, "/var/lib/docker": 0} {
+		events := 0
+		sayUnwatched(context.Background(), &imageHost{}, data, wideevent.EmitterFunc(func(*wideevent.Event) { events++ }))
+		require.Equal(t, said, events, data)
+	}
 }

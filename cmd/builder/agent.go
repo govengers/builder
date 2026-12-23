@@ -91,6 +91,8 @@ type agentSettings struct {
 	architecture protocol.Architecture
 	// login is the account of the one registry the agent pulls from with it (B145), or empty.
 	login engine.Login
+	// dockerVolumeDirectory is a directory on the volume of Docker's images (B145), or empty.
+	dockerVolumeDirectory string
 }
 
 // metricsAddressSetting is the agent's internal listener (MET-001), which the probe reads alone.
@@ -122,6 +124,7 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.String("REGISTRY").Default("").Into(&values.login.Registry),                                   // the registry the login is for, B145
 		config.String("REGISTRY_USER").Default("").Into(&values.login.User),
 		config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&values.login.Password),
+		config.String("DOCKER_VOLUME_DIRECTORY").Default("").Into(&values.dockerVolumeDirectory), // on the volume of Docker's images, B145
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
@@ -142,6 +145,9 @@ func loadAgentSettings() (*agentSettings, error) {
 	}
 	if err := checkLogin(values.login); err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
+	}
+	if values.dockerVolumeDirectory != "" && !filepath.IsAbs(values.dockerVolumeDirectory) {
+		return nil, fmt.Errorf("the agent's settings: DOCKER_VOLUME_DIRECTORY is %q, no absolute path", values.dockerVolumeDirectory)
 	}
 	// before the lock: a level the host cannot run, or Go does not read, takes no directory
 	if values.architecture, err = agent.HostArchitecture(values.unitGoAMD64, values.unitGoARM64); err != nil {
@@ -214,7 +220,7 @@ func serveAgent() error {
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
 		Architecture:    values.architecture,
-		ImagesDirectory: agentDirectory, Login: values.login,
+		ImagesDirectory: agentDirectory, Login: values.login, DockerVolumeDirectory: values.dockerVolumeDirectory,
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
 		Executions: executionsOf(values, limits, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),
