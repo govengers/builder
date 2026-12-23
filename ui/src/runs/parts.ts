@@ -12,7 +12,12 @@ export function partLabel(run: Pick<RunItem, 'part' | 'shardIndex' | 'shardTotal
 /** How long the part waited for a slot, to now while it still waits; undefined before it was queued. */
 export function partWait(run: RunItem, now: number): number | undefined {
   if (run.queuedAt === null) return undefined
-  return between(run.queuedAt, run.startedAt ?? endedAt(run) ?? now)
+  return between(run.queuedAt, slotAt(run) ?? endedAt(run) ?? now)
+}
+
+/** When the part stopped waiting for a slot: its grant, else its start; what follows prepares it. */
+function slotAt(run: RunItem): string | undefined {
+  return run.stages.slotGrantedAt ?? run.startedAt ?? undefined
 }
 
 /** The time of an ended part's command as its stages measured it; undefined when it did not run. */
@@ -58,7 +63,8 @@ export function partBars(parts: readonly RunItem[], now: number): PartBar[] {
     const from = Date.parse(run.queuedAt ?? run.createdAt)
     const end = endedAt(run)
     const to = end === undefined ? now : Date.parse(end)
-    return { from, started: run.startedAt === null ? to : Date.parse(run.startedAt), to }
+    const slot = slotAt(run)
+    return { from, started: slot === undefined ? to : Date.parse(slot), to }
   })
   const origin = Math.min(...spans.map((span) => span.from))
   const length = between(origin, Math.max(...spans.map((span) => span.to))) || 1

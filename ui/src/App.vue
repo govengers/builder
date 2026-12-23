@@ -15,7 +15,10 @@ const route = useRoute()
   <template v-else>
     <AppHeader />
     <ConnectionBanner />
-    <main id="main" class="app-main"><RouterView /></main>
+      <!-- a page of another id is another page: no dialog or state of one run survives into the next -->
+      <main id="main" class="app-main">
+        <RouterView v-slot="{ Component, route: shown }"><component :is="Component" :key="String(shown.params.id ?? '')" /></RouterView>
+      </main>
   </template>
   <ChartTip />
   <Toast />

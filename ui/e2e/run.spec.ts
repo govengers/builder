@@ -163,11 +163,20 @@ test('a split run lists its parts, and a red part\'s log opens while another par
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0)
   await expect(page.getByText('Image digest')).toHaveCount(0) // a split run has no sandbox
   await broken.getByRole('link', { name: 'broken' }).click()
-  await expect(page.getByRole('region', { name: 'Log' }).getByText('boom')).toBeVisible()
-  await expect(page.locator('[data-part-of]')).toContainText('Part broken of the split run')
+  await expect(page.locator('[data-part-of]')).toContainText('Part broken of the split run') // the part's page, then its log
+  const log = page.getByRole('region', { name: 'Log' })
+  await expect(log.getByText('boom')).toBeVisible()
+  await expect(log.getByText('[builder]')).toHaveCount(0) // only the split run's log has the merge's lines
 
   await page.locator('[data-part-of] a').click()
   await expect(broken).toBeVisible()
+  // a dialog left open on a part does not come back to the split run, where it would cancel every part
+  await page.locator('[data-part="slow"]').getByRole('link', { name: 'slow' }).click()
+  await page.getByRole('button', { name: 'Cancel run' }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  await page.goBack()
+  await expect(broken).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
   await awaitState(admin, id, 'finished')
   await expect(page.locator('[data-part="slow"]').getByText('Green', { exact: true })).toBeVisible()
 })

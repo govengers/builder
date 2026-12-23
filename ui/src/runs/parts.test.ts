@@ -9,6 +9,7 @@ function part(change: Partial<RunItem>): RunItem {
   return {
     part: 'unit', shardIndex: null, shardTotal: null, state: 'queued', replayed: false, createdAt: at(0), queuedAt: at(0),
     startedAt: null, finishedAt: null, cancelledAt: null, agentId: null, stageDurations: null, ...change,
+    stages: { slotGrantedAt: null, ...change.stages },
   } as RunItem
 }
 
@@ -26,6 +27,12 @@ describe('parts of a split run', () => {
     expect(partWait(part({}), t0 + 3000)).toBe(3000)
     expect(partFacts(part({}), t0 + 3000, name)).toEqual(['waited 3.0 s'])
     expect(partWait(part({ state: 'waiting', queuedAt: null }), t0 + 3000)).toBeUndefined()
+  })
+
+  test('a part waits until its slot, not until its start', () => {
+    const granted = part({ state: 'running', startedAt: at(8), stages: { slotGrantedAt: at(1) } as RunItem['stages'] })
+    expect(partWait(granted, t0 + 9000)).toBe(1000)
+    expect(partBars([granted], t0 + 10_000)).toEqual([{ offset: 0, waiting: 0.1, running: 0.9 }])
   })
 
   test('a running part counts from its start, which is not called its command', () => {
