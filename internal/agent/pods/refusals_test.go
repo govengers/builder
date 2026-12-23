@@ -228,3 +228,12 @@ func TestASandboxTheClusterCannotShapeIsRefused(t *testing.T) {
 	_, _, err = fakes.pods.onVolume("/data/cache")
 	require.ErrorIs(t, err, errNotOnAVolume)
 }
+
+// A claim on a file system that cannot be idmapped is named as the cause, beside the runtime's
+// words; no other failed start gets that sentence.
+func TestAClaimThatCannotBeIdmappedIsNamed(t *testing.T) {
+	t.Parallel()
+	require.Contains(t, unmappable("failed to fulfil mount request: failed to set MOUNT_ATTR_IDMAP on /var/lib/kubelet/pods/1: invalid argument"),
+		"give the claim a storage class")
+	require.Empty(t, unmappable("exec: no such file or directory"))
+}

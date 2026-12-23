@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -77,7 +78,8 @@ type Login struct {
 	Password string
 }
 
-// Options configure New. Client, Namespace, Node, Instance, Volumes and Registerer are required.
+// Options configure New. Client, Namespace, Node, Instance, Volumes, Nameservers and Registerer are
+// required.
 type Options struct {
 	Client    kubernetes.Interface
 	Namespace string // where the sandboxes' pods are created
@@ -85,6 +87,9 @@ type Options struct {
 	Instance  string
 	// Volumes hold everything a sandbox may mount; a path outside of them cannot be shown to a pod.
 	Volumes []AgentVolume
+	// Nameservers are the cluster's DNS, the only thing a sandbox takes of the cluster's DNS
+	// settings: no search domain, neither the cluster's nor the node's.
+	Nameservers []string
 	// Owner, the agent's pod, makes the cluster clear the sandboxes away once the agent's pod is
 	// deleted. Without one they stay until the agent removes them.
 	Owner *metav1.OwnerReference
@@ -126,14 +131,15 @@ var _ containers.Runtime = (*Pods)(nil)
 // New validates the options without talking to the cluster.
 func New(options *Options) (*Pods, error) {
 	if options == nil || options.Client == nil || options.Namespace == "" || options.Node == "" || options.Instance == "" ||
-		len(options.Volumes) == 0 || options.Registerer == nil {
-		return nil, errors.New("pods: the Client, the Namespace, the Node, the Instance, the Volumes and the Registerer are required")
+		len(options.Volumes) == 0 || len(options.Nameservers) == 0 || options.Registerer == nil {
+		return nil, errors.New("pods: the Client, the Namespace, the Node, the Instance, the Volumes, the Nameservers and the Registerer are required")
 	}
 	if !admitted(containers.AgentLabel, options.Instance) { // the one label every selection goes by
 		return nil, fmt.Errorf("pods: the Instance %q is no label value of Kubernetes", options.Instance)
 	}
 	own := *options
 	own.Volumes = append([]AgentVolume(nil), options.Volumes...)
+	own.Nameservers = slices.Clone(options.Nameservers)
 	own.CPURequest = cmp.Or(own.CPURequest, defaultCPURequest)
 	own.HTTP = keptSafe(own.HTTP)
 	metrics, err := containers.NewMetrics(own.Registerer, own.MetricsNamespace, calls)

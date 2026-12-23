@@ -109,7 +109,9 @@ func labelsOf(pod *corev1.Pod) map[string]string {
 
 // podSpec holds the settings all sandboxes share. The scheduling gate keeps the pod from running
 // before StartContainer. The user namespace maps the pod's root to an unprivileged user of the
-// node.
+// node. A sandbox asks every name as it is: the cluster's DNS alone, without a search domain
+// (B151). With the cluster's default, a name of fewer than five dots is first asked with the node's
+// search domains behind it, and a wildcard there sends a job's download to another machine.
 func (p *Pods) podSpec(user, group int64) corev1.PodSpec {
 	spec := corev1.PodSpec{
 		SchedulingGates: []corev1.PodSchedulingGate{{Name: startGate}},
@@ -124,7 +126,12 @@ func (p *Pods) podSpec(user, group int64) corev1.PodSpec {
 		AutomountServiceAccountToken:  new(false),
 		EnableServiceLinks:            new(false),
 		HostUsers:                     new(false),
-		PriorityClassName:             p.options.PriorityClass,
+		DNSPolicy:                     corev1.DNSNone,
+		DNSConfig: &corev1.PodDNSConfig{
+			Nameservers: p.options.Nameservers,
+			Options:     []corev1.PodDNSConfigOption{{Name: "ndots", Value: new("1")}},
+		},
+		PriorityClassName: p.options.PriorityClass,
 		SecurityContext: &corev1.PodSecurityContext{
 			RunAsUser: &user, RunAsGroup: &group, RunAsNonRoot: new(true),
 			SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},

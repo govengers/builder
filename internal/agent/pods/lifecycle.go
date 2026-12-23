@@ -367,13 +367,23 @@ func neverRan(pod *corev1.Pod) error {
 			if !slices.Contains(unstartedReasons, ended.Reason) {
 				return nil
 			}
-			return fmt.Errorf("%s: %s: %w", ended.Reason, redacted(ended.Message), errNotExecuted)
+			return fmt.Errorf("%s: %s%s: %w", ended.Reason, redacted(ended.Message), unmappable(ended.Message), errNotExecuted)
 		}
 	}
 	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 		return fmt.Errorf("%s: %s: %w", cmp.Or(pod.Status.Reason, string(pod.Status.Phase)), redacted(pod.Status.Message), errNotExecuted)
 	}
 	return nil
+}
+
+// unmappable says in plain words what the runtime's message of a failed idmapped mount means for
+// whoever set the agent up, "" for any other message.
+func unmappable(message string) string {
+	if !strings.Contains(message, "MOUNT_ATTR_IDMAP") {
+		return ""
+	}
+	return " (the file system of the agent's claim cannot be mounted into a user namespace, as overlayfs and NFS cannot: " +
+		"give the claim a storage class on a file system such as ext4, xfs or btrfs)"
 }
 
 // errPullForbidden is a pull the node has no right to.

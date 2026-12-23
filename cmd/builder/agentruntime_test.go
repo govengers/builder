@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/govengers/config/v2"
@@ -41,7 +42,8 @@ func TestTheAgentsRuntimeSettings(t *testing.T) { //nolint:paralleltest // t.Set
 	owner := values.cluster.owner()
 	require.True(t, *owner.Controller, "a drain refuses a pod that declares no controller")
 	require.Equal(t, "agent-0", owner.Name)
-	sandboxes := kubernetesRuntime(values, fake.NewClientset(), "agents", prometheus.NewRegistry(), nil)
+	sandboxes := kubernetesRuntime(values, clusterPlace{client: fake.NewClientset(), namespace: "agents", nameservers: []string{"10.96.0.10"}},
+		prometheus.NewRegistry(), nil)
 	require.Equal(t, execute.RunnersWord{}, sandboxes.evidence)
 	require.Nil(t, sandboxes.cgroups)
 	runtime, err := sandboxes.client("instance-1")
@@ -79,4 +81,13 @@ func printedSettings(t *testing.T) string {
 	printed, err := io.ReadAll(reader)
 	require.NoError(t, err)
 	return string(printed)
+}
+
+// The sandboxes ask the DNS the agent's own pod asks, and nothing else of its resolver.
+func TestNameserversOfAResolvConf(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, []string{"10.96.0.10", "fd00::a"},
+		nameserversOf("search agents.svc.cluster.local example.com\nnameserver 10.96.0.10\n# nameserver 192.0.2.1\nnameserver fd00::a\noptions ndots:5\n"))
+	require.Len(t, nameserversOf(strings.Repeat("nameserver 192.0.2.1\n", 4)), maximumNameservers)
+	require.Empty(t, nameserversOf("search example.com\n"))
 }

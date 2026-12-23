@@ -48,7 +48,7 @@ func lookup(t *testing.T, server *httptest.Server, logins map[string]Login) *Pod
 	t.Helper()
 	runtime, err := New(&Options{
 		Client: fake.NewClientset(), Namespace: namespace, Node: "node-1", Instance: "instance-1", Logins: logins, HTTP: server.Client(),
-		Volumes: []AgentVolume{{MountedAt: "/data", Claim: "agent-data"}}, Registerer: prometheus.NewRegistry(),
+		Volumes: []AgentVolume{{MountedAt: "/data", Claim: "agent-data"}}, Nameservers: []string{"10.96.0.10"}, Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
 	return runtime
