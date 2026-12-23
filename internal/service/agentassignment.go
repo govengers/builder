@@ -67,11 +67,12 @@ func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID
 		d.takenMeanwhile[assignment.ID] = true
 	}
 	d.units[assignment.ID] = assignment
-	d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence}
 	run, found := runs[assignment.Run]
 	if !found { // assigned after the runs were read, and known since its build was written
 		run, found = d.unitRuns[assignment.Run]
 	}
+	// A build and each unit occupy a slot: each counts for its run's project (B139).
+	d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence, project: run.ProjectID}
 	if _, tracked := d.tracks[assignment.ID]; !tracked {
 		d.tracks[assignment.ID] = &runTrack{launchFrom: run.QueuedAt, delivered: assignment.Delivered, sandbox: assignment.SandboxKind}
 	}

@@ -67,6 +67,9 @@ func (a *dispatchedAgent) freeSlots() int {
 	return a.free - unseen - a.pending
 }
 
+// busySlots are the agent's slots that are not free; the caller holds the mutex.
+func (a *dispatchedAgent) busySlots() int { return a.runs - a.freeSlots() }
+
 // settle sends `settled` of the run, after the welcome (B83, B86).
 func (a *dispatchedAgent) settle(run uuid.UUID, fence int64, state model.RunState, promote bool) {
 	a.send(protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: fence, State: string(state), Promote: promote})
@@ -187,7 +190,7 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 		if d.endedMeanwhile[run.ID] || run.IsUnits() {
 			continue // ended after the read (its settled, if any, follows the welcome), or a units run's
 		}
-		d.running[run.ID] = dispatched{agent: agent.key, fence: run.Fence()}
+		d.running[run.ID] = dispatched{agent: agent.key, fence: run.Fence(), project: run.ProjectID}
 		d.track(run)
 		d.armBackstop(run)
 		if actions.excluded[run.ID] {

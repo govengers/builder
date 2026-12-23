@@ -121,6 +121,7 @@ export interface ProjectItem {
   defaultBranch: string | null
   protectedBranches: string[] | null
   warmRecipes: string[] | null
+  maximumRunning: number | null
   originCredential: OriginCredentialState
   originWebhookSecretRotatedAt: string | null
   createdBy: string
@@ -324,6 +325,8 @@ export interface UpdateProjectRequest {
   defaultBranch?: string
   protectedBranches?: string[] | null
   warmRecipes?: string[] | null
+  maximumRunning?: number
+  clearMaximumRunning?: boolean
   originCredential?: OriginCredential
   clearOriginCredential?: boolean
   clearOriginWebhookSecret?: boolean

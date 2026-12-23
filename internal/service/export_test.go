@@ -21,7 +21,10 @@ func (d *Dispatcher) Offer(run uuid.UUID) {
 }
 
 // ResumeSplits recovers the split runs as a resynchronisation does.
-func (d *Dispatcher) ResumeSplits(ctx context.Context) error { return d.resumeSplits(ctx) }
+func (d *Dispatcher) ResumeSplits(ctx context.Context) error {
+	_, err := d.resumeSplits(ctx)
+	return err
+}
 
 // TakeSlot takes the run's slot as a start does, before the loop that takes starts looked at it.
 func (d *Dispatcher) TakeSlot(run uuid.UUID) {
@@ -245,4 +248,19 @@ func (s *OriginService) CompareOnResync(ctx context.Context) {
 	changes := newProjectChanges()
 	changes.onResync()
 	s.compareChanges(ctx, changes)
+}
+
+// LimitOf is the most runs of the project the Agents start at once, 0 for no limit.
+func (d *Dispatcher) LimitOf(project uuid.UUID) int {
+	switch agents := d.agents.(type) {
+	case *AgentDispatch:
+		agents.mutex.Lock()
+		defer agents.mutex.Unlock()
+		return agents.queue.limits[project]
+	case *localAgents:
+		agents.scheduler.mutex.Lock()
+		defer agents.scheduler.mutex.Unlock()
+		return agents.scheduler.queue.limits[project]
+	}
+	return 0
 }

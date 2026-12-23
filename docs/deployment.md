@@ -41,8 +41,9 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `DATA_DIRECTORY` | `/var/lib/builder` | Absolute path of the host's data (layout below). Mount it at the same path on the host and in the server's container: the server hands its paths to the Docker daemon as bind mounts. |
 | `DOCKER_BINARY` | `docker` | The container runtime's command line (Docker or a compatible one), found on `PATH`. |
 | `DOCKER_ENGINE_API` | `false` | The image digest of a queued run's answer lookup (design B74) is one request to the runtime's Engine API instead of a process of the command line, about 60 ms less on a run's way to its slot (B99); the compose file sets `true`. The server resolves one engine at its start, `DOCKER_HOST`'s `unix://` socket, else `/var/run/docker.sock`, and runs every command line pinned to it (`DOCKER_HOST` set, `DOCKER_CONTEXT` removed), so no context, now or later, sends a call elsewhere. A host that is no unix socket, a TLS setting, or a `DOCKER_BINARY` other than `docker` refuses the start. |
-| `RUNS_AT_ONCE` | `4` | Runs executing at once (design B71); the rest wait `queued`, oldest first. |
+| `RUNS_AT_ONCE` | `4` | Runs executing at once (design B71); the rest wait `queued` for their turn ("Sharing the slots between projects"). |
 | `EXECUTION` | `agent` | Who executes the runs (design B80): `agent`, the agents over their socket, each run given to an agent with a free slot (B83, B84), or `server`, M1's executor in the server's process, which needs the Docker socket (`compose.server-execution.yaml`) and refuses to start without a reachable runtime; `compose.yaml` requires the variable; `DOCKER_*`, `RUNS_AT_ONCE` and `SANDBOX_*` count only for `server`, the agent has its own (docs/cli.md). Read "Changes an upgrade needs" before an upgrade. |
+| `AFFINITY` | `true` | With `EXECUTION=agent`: a run goes back to the agent that last executed its project's recipe, whose caches are warm, unless that agent has more than 2 busy slots above the emptiest one that could take it (design B155). Kept in memory, so a restart forgets it; it never makes a run wait. `false` routes by image and free slots alone; the `run.assign` event's `assign.affinity` (`kept`, `moved`, `none`) is reported either way. |
 | `SANDBOX_CPUS` | `4` | CPUs of one sandbox (`--cpus`). |
 | `SANDBOX_MEMORY_MEBIBYTES` | `8192` | Memory of one sandbox, without swap; a command over it is killed and its run `errored`. |
 | `SANDBOX_PROCESSES` | `4096` | Processes of one sandbox (`--pids-limit`). |
@@ -304,6 +305,15 @@ On SIGTERM the server answers readiness with 503, waits `READINESS_DELAY_SECONDS
 within the rest of 25 s, closes the WebSockets with 1001 and stops the live engine and the job worker. Runs executing
 stop: their sandboxes are removed, and the next start finishes a running run `errored`, "the server restarted", and
 executes a queued one again (design B66). Give the container a grace period of at least 30 s.
+
+## Sharing the slots between projects
+
+A free slot goes to the waiting run whose project executes the fewest runs now, among those to the oldest (design
+B139), so a project with many runs never holds another's back for longer than until its next run ends. To keep slots
+free for others at once, an admin bounds a project's runs executing at once: the field "Runs at once" of the project
+(`maximumRunning` of `PATCH /api/v1/projects/{name}`, 1 to 1000; `clearMaximumRunning` removes it). A change acts at
+once and stops nothing that executes. With 8 slots and two projects, for example, a limit of 6 on each leaves two
+slots free for the other.
 
 ## Switching to agents
 

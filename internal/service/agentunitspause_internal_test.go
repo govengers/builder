@@ -56,7 +56,7 @@ func TestAPausedDispatchSendsNoBuild(t *testing.T) {
 	run.Assignment = &build
 	dispatch.paused = true
 
-	dispatch.afterWrite(agent, waitingRun{run: run.ID}, dispatch.period, &run, nil)
+	require.NoError(t, dispatch.afterWrite(agent, waitingRun{run: run.ID}, dispatch.period, &run, nil).failure)
 
 	require.Empty(t, connection.frames)
 	require.Empty(t, dispatch.units)
@@ -285,13 +285,13 @@ func TestAResumeDequeuesARunningUnitsRun(t *testing.T) {
 	t.Parallel()
 	dispatch, agent, _ := servingDispatch(t, &recordingConnection{})
 	run := unitsRunOn(agent)
-	dispatch.waiting = []waitingRun{{run: run.ID}}
+	dispatch.queue.waiting = []waitingRun{{run: run.ID}}
 	dispatch.mutex.Lock()
 	defer dispatch.mutex.Unlock()
 
 	dispatch.resumeRuns([]model.Run{run})
 
-	require.Empty(t, dispatch.waiting)
+	require.Empty(t, dispatch.queue.waiting)
 }
 
 // emptyHanded is a source whose first call a resume overtakes, and which answers no unit.
@@ -363,4 +363,22 @@ func TestAStaleWrittenAfterAResumeIsSent(t *testing.T) {
 
 	require.Len(t, connection.frames, 1)
 	require.Equal(t, int64(2), connection.frames[0].(protocol.Assign).Fence)
+}
+
+// While allocation is held the source is asked for no unit, also not by an offer that returns and
+// offers again (B139).
+func TestAHeldDispatchAsksTheSourceForNoUnit(t *testing.T) {
+	t.Parallel()
+	dispatch, agent, _ := servingDispatch(t, &recordingConnection{})
+	run := unitsRunOn(agent)
+	dispatch.unitRuns[run.ID] = run
+	dispatch.source, dispatch.holding = resumedMeanwhile{run: run.ID}, true
+	agent.runs, agent.free = 1, 1
+
+	dispatch.mutex.Lock()
+	defer dispatch.mutex.Unlock()
+	dispatch.offerTo(agent)
+
+	require.Empty(t, dispatch.offering)
+	require.Zero(t, agent.pending)
 }

@@ -1986,6 +1986,11 @@
           "image": {
             "type": "string"
           },
+          "maximumRunning": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
           "name": {
             "type": "string"
           },
@@ -2040,6 +2045,7 @@
           "defaultBranch",
           "protectedBranches",
           "warmRecipes",
+          "maximumRunning",
           "originCredential",
           "originWebhookSecretRotatedAt",
           "createdBy",
@@ -4772,6 +4778,9 @@
       },
       "UpdateProjectRequest": {
         "properties": {
+          "clearMaximumRunning": {
+            "type": "boolean"
+          },
           "clearOriginCredential": {
             "type": "boolean"
           },
@@ -4786,6 +4795,10 @@
           },
           "image": {
             "type": "string"
+          },
+          "maximumRunning": {
+            "format": "int64",
+            "type": "integer"
           },
           "originCredential": {
             "$ref": "#/components/schemas/OriginCredential"

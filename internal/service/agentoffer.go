@@ -29,7 +29,7 @@ func (d *AgentDispatch) offerUnits() {
 // the caller holds the mutex. Their slots are held while the call runs, so the queued runs take
 // only what it leaves.
 func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
-	if d.source == nil || !d.runsUnits(agent.key) {
+	if d.source == nil || d.holding || !d.runsUnits(agent.key) { // held: no slot is allocated, the units' neither (B139)
 		return
 	}
 	free := agent.freeSlots()
@@ -183,7 +183,7 @@ func (a *dispatchedAgent) lacks(assignment model.Assignment) bool {
 // if, and only if, sent is true.
 func (d *AgentDispatch) deliverUnit(agent *dispatchedAgent, run model.Run, assignment model.Assignment) (seq int64, sent bool, err error) {
 	held, found := d.running[assignment.ID]
-	if d.agents[agent.key] != agent || !agent.lacks(assignment) || !found || held != (dispatched{agent: assignment.Agent, fence: assignment.Fence}) {
+	if d.agents[agent.key] != agent || !agent.lacks(assignment) || !found || held.agent != assignment.Agent || held.fence != assignment.Fence {
 		return 0, false, nil
 	}
 	seq, err = d.sendUnit(agent, run, assignment)

@@ -118,6 +118,7 @@ type executionConfiguration struct {
 	// (M1's executor, the tests' and a developer's); executionDefaulted says that EXECUTION was not
 	// set, so the default decided (said at the start: a host that left it unset changed with W8g).
 	executionMode             string
+	affinity                  bool
 	executionDefaulted        bool
 	sandboxCPUs               int
 	sandboxMemoryMebibytes    int
@@ -223,6 +224,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Bool("DOCKER_ENGINE_API").Default(false).Into(&values.execution.dockerEngineAPI),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.execution.runsAtOnce),
 		config.String("EXECUTION").Default("agent").Into(&values.execution.executionMode), // B80, W8g: agent, or server (M1's executor)
+		config.Bool("AFFINITY").Default(true).Into(&values.execution.affinity),            // B155
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.execution.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.execution.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.execution.sandboxProcesses),

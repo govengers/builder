@@ -74,6 +74,11 @@ func (d *Dispatcher) readFailed(ctx context.Context, err error, resync bool, ids
 		d.mutex.Unlock()
 		return
 	}
+	d.retryLater(resync, ids...)
+}
+
+// retryLater keeps the runs, or the whole resynchronisation, for the one retry timer.
+func (d *Dispatcher) retryLater(resync bool, ids ...uuid.UUID) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if d.stopped {

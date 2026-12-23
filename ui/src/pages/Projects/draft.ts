@@ -26,6 +26,8 @@ export interface ProjectDraft {
   protectedBranches: string
   /** One recipe's name per line. */
   warmRecipes: string
+  /** The most runs executing at once, null for no limit; a new project has none. */
+  maximumRunning: number | null
   recipes: RecipeDraft[]
 }
 
@@ -34,10 +36,11 @@ export const firstRecipe = (): RecipeDraft => ({ name: 'check', arguments: ['jus
 
 /** The form's state of a project, or of a new one. */
 export function draftOf(project: ProjectItem | undefined): ProjectDraft {
-  if (project === undefined) return { name: '', image: '', origin: '', defaultBranch: '', protectedBranches: '', warmRecipes: '', recipes: [firstRecipe()] }
+  if (project === undefined) return { name: '', image: '', origin: '', defaultBranch: '', protectedBranches: '', warmRecipes: '', maximumRunning: null, recipes: [firstRecipe()] }
   return {
     name: project.name, image: project.image, origin: project.originUrl ?? '', defaultBranch: project.defaultBranch ?? '',
     protectedBranches: (project.protectedBranches ?? []).join('\n'), warmRecipes: (project.warmRecipes ?? []).join('\n'),
+    maximumRunning: project.maximumRunning,
     recipes: (project.recipes ?? []).map((recipe) => ({
       name: recipe.name, arguments: [...(recipe.command ?? [])], ...(recipe.units ? { units: recipe.units } : {}), ...(recipe.parts ? { parts: recipe.parts } : {}),
       timeoutSeconds: recipe.timeoutSeconds, kind: recipe.kind,
@@ -111,6 +114,13 @@ export function createRequest(draft: ProjectDraft): CreateProjectRequest {
   return request
 }
 
+/** An edit of a project as it was when the dialog opened: its draft, and the request for what
+ * that draft changed. A change another admin makes meanwhile is in neither, so it is never undone. */
+export function editOf(project: ProjectItem): { draft: ProjectDraft, request: (draft: ProjectDraft) => UpdateProjectRequest } {
+  const opened = JSON.parse(JSON.stringify(project)) as ProjectItem
+  return { draft: draftOf(opened), request: (draft) => updateRequest(opened, draft) }
+}
+
 /** The request that changes project into the draft: only what differs; empty when nothing does.
  * An emptied origin clears it with its settings; a list emptied sends the empty list. */
 export function updateRequest(project: ProjectItem, draft: ProjectDraft): UpdateProjectRequest {
@@ -132,6 +142,12 @@ export function updateRequest(project: ProjectItem, draft: ProjectDraft): Update
     if (JSON.stringify(protectedBranches) !== JSON.stringify(project.protectedBranches ?? [])) request.protectedBranches = protectedBranches
     const warmRecipes = linesOf(draft.warmRecipes)
     if (JSON.stringify(warmRecipes) !== JSON.stringify(project.warmRecipes ?? [])) request.warmRecipes = warmRecipes
+  }
+  // An emptied number field holds no number: it clears the limit.
+  const maximumRunning = typeof draft.maximumRunning === 'number' ? draft.maximumRunning : null
+  if (maximumRunning !== project.maximumRunning) {
+    if (maximumRunning === null) request.clearMaximumRunning = true
+    else request.maximumRunning = maximumRunning
   }
   const recipes = recipesOf(draft)
   const stored = (project.recipes ?? []).map((recipe) => (recipe.units || recipe.parts ? recipe : { ...recipe, command: recipe.command ?? [] }))

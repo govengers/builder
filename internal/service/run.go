@@ -968,3 +968,9 @@ func (s *RunService) RecordCancelledStages(ctx context.Context, id uuid.UUID, st
 	_, err := s.runs.RecordCancelledStages(ctx, id, stages)
 	return err
 }
+
+// ProjectLimits answers the most runs executing at once of each project that has such a limit
+// (B139).
+func (s *RunService) ProjectLimits(ctx context.Context) (map[uuid.UUID]int, error) {
+	return s.runs.ProjectLimits(ctx)
+}

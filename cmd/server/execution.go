@@ -329,6 +329,7 @@ func agentsOf(options *applicationOptions, businessServices *services, with *dis
 	return service.NewAgentDispatch(&service.AgentDispatchOptions{
 		AgentHub: businessServices.agents, RunService: businessServices.runs, Logs: with.reached.logs, Emitter: options.Emitter,
 		Stages: with.executions, Registerer: options.Metrics, Namespace: server.Namespace, CacheWriters: businessServices.keys,
+		NoAffinity: !options.Execution.affinity,
 	})
 }
 

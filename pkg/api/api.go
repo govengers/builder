@@ -142,6 +142,9 @@ type ProjectItem struct {
 	DefaultBranch     *string  `json:"defaultBranch"`
 	ProtectedBranches []string `json:"protectedBranches"`
 	WarmRecipes       []string `json:"warmRecipes"`
+	// MaximumRunning is the most runs of the project that execute at once (design B139), null for
+	// no limit.
+	MaximumRunning *int `json:"maximumRunning"`
 	// OriginCredential says whether a private origin's credential is set, never the credential
 	// (design B110); OriginWebhookSecretRotatedAt when the webhook secret was last made.
 	OriginCredential             OriginCredentialState `json:"originCredential"`
@@ -199,6 +202,10 @@ type UpdateProjectRequest struct {
 	DefaultBranch     *string   `json:"defaultBranch,omitempty"`
 	ProtectedBranches *[]string `json:"protectedBranches,omitempty"`
 	WarmRecipes       *[]string `json:"warmRecipes,omitempty"`
+	// MaximumRunning sets the most runs of the project that execute at once, 1 to 1000;
+	// clearMaximumRunning removes the limit.
+	MaximumRunning      *int `json:"maximumRunning,omitempty"`
+	ClearMaximumRunning bool `json:"clearMaximumRunning,omitempty"`
 	// OriginCredential sets a private origin's credential; clearOriginCredential removes it.
 	OriginCredential      *OriginCredential `json:"originCredential,omitempty"`
 	ClearOriginCredential bool              `json:"clearOriginCredential,omitempty"`

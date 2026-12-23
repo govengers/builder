@@ -303,3 +303,18 @@ func TestAnAgentHoldsTheProjectsOfItsAssignments(t *testing.T) {
 	dispatch.takeUnit(model.Assignment{ID: uuid.New(), Run: run, Agent: key, Fence: 1}, map[uuid.UUID]model.Run{run: {ID: run, ProjectID: other}})
 	require.True(t, dispatch.Holds(key, other), "a unit's assignment, by its run")
 }
+
+// A build and each unit of a units run occupy a slot: each counts for the run's project (B139).
+func TestEveryAssignmentOfAUnitsRunCountsForItsProject(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	run := model.Run{ID: uuid.New(), ProjectID: uuid.New(), State: model.RunStateRunning, AgentID: &agent.key, Recipe: model.Recipe{Units: &model.Units{}}}
+
+	dispatch.mutex.Lock()
+	defer dispatch.mutex.Unlock()
+	for _, unit := range []model.Assignment{heldUnitOf(agent, run.ID), heldUnitOf(agent, run.ID)} {
+		dispatch.takeUnit(unit, map[uuid.UUID]model.Run{run.ID: run})
+	}
+
+	require.Equal(t, map[uuid.UUID]int{run.ProjectID: 2}, dispatch.executingByProject())
+}

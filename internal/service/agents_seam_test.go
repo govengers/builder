@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,17 +11,18 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 )
 
 // fakeAgents are an implementation of service.Agents that executes one run, keeps one at the
 // start, tells which runs were withdrawn, and whose execution ends with failure when set.
 type fakeAgents struct {
-	unread    error
 	executing uuid.UUID
 	keeps     uuid.UUID
 	withdrawn chan uuid.UUID
 	failure   error
+	unread    error
 }
 
 func (*fakeAgents) Offer(model.Run, time.Time) {}
@@ -40,6 +42,8 @@ func (a *fakeAgents) Keeps(run model.Run) bool { return run.ID == a.keeps }
 func (*fakeAgents) Slots() (int, int)          { return 1, 1 }
 func (*fakeAgents) Counts() (int, int)         { return 1, 0 }
 func (*fakeAgents) Pause(bool)                 {}
+func (*fakeAgents) Hold(bool)                  {}
+func (*fakeAgents) Limit(map[uuid.UUID]int)    {}
 func (*fakeAgents) Ready() error               { return nil }
 func (a *fakeAgents) Reconcile(context.Context, context.Context) []error {
 	if a.unread != nil {
@@ -124,4 +128,15 @@ func TestAnExecutionThatFailsEndsTheDispatcher(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the dispatcher outlived its execution")
 	}
+}
+
+// Without the record of the agents' work the dispatcher does not serve: its establishment fails
+// (B139: no run is given a slot beside assignments it does not count).
+func TestARecordTheAgentsCouldNotReadEndsTheStart(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	agents := &fakeAgents{unread: fmt.Errorf("%w: a test", service.ErrRecordUnread)}
+	dispatcher, _ := newDispatcher(t, application, dispatching{runs: application.Runs, feed: scriptedFeed{}, agents: agents})
+
+	require.ErrorIs(t, dispatcher.Run(t.Context()), service.ErrRecordUnread)
 }
