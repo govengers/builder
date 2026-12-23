@@ -269,7 +269,7 @@ func TestABuildPastItsOutputsBoundIsErrored(t *testing.T) {
 	outputs := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(outputs, "0.test"), make([]byte, 65), 0o700)) //nolint:gosec // G306: executable
 	exited := 0
-	results, failed := agent.BuildResultsOf(t.Context(), unitAgent.executions, uuid.New(), execute.Result{Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exited}, Outputs: outputs})
+	results, failed := agent.BuildResultsOf(t.Context(), unitAgent.executions, uuid.New(), &execute.Result{Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exited}, Outputs: outputs})
 	require.Nil(t, results)
 	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the build's outputs exceed 64 bytes"}, failed)
 	require.Equal(t, "4 GiB", agent.SizeOf(agent.DefaultBuildOutputsBytes), "a setting in GiB is named so")
@@ -285,15 +285,27 @@ func TestABuildStoresItsBinariesBeforeItAnswers(t *testing.T) {
 		directory := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(directory, "0.test"), []byte("built here"), 0o700)) //nolint:gosec // G306: executable
 		require.NoError(t, os.WriteFile(filepath.Join(directory, units.ReportName), []byte("[]"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(directory, units.StepsName), []byte(`{"list":1000000,"compile":2000000}`), 0o600))
 		return directory
 	}
 	exited := 0
-	result := execute.Result{Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exited}, Outputs: outputs()}
+	result := &execute.Result{Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exited}, Outputs: outputs()}
 
 	results, failed := agent.BuildResultsOf(t.Context(), unitAgent.executions, uuid.New(), result)
 
 	require.Nil(t, failed)
 	require.NotNil(t, results)
+	require.Contains(t, string(result.Stages.JSON()), `"list":1,"compile":2,"keep":`, "the job's steps and the agent's are its stages")
+	require.Contains(t, string(result.Stages.JSON()), `"upload":`)
+
+	// a build stopped before its end answers no results and keeps the times it has, only those
+	stopped := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(stopped, units.StepsName), []byte(`{"list":1000000}`), 0o600))
+	cut := &execute.Result{Outcome: model.Outcome{Verdict: model.VerdictRed, TimedOut: true}, Outputs: stopped}
+	none, refused := agent.BuildResultsOf(t.Context(), unitAgent.executions, uuid.New(), cut)
+	require.Nil(t, none)
+	require.Nil(t, refused)
+	require.JSONEq(t, `{"list":1}`, string(cut.Stages.JSON()))
 	require.Equal(t, []string{"binaries/0.test"}, unitAgent.files.names)
 	sum := sha256.Sum256([]byte("built here"))
 	require.FileExists(t, filepath.Join(unitAgent.data, "agent", "binaries", hex.EncodeToString(sum[:])), "the host's own units need no transfer")

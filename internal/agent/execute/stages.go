@@ -16,6 +16,9 @@ type Stages struct {
 	Fetch                                              *time.Duration
 	Claim, Image, Network, Checkout, Container, Events *time.Duration
 	Handoff, Command, Collect                          *time.Duration
+	// A build's own: List and Compile inside Command as its job measured them, Keep and
+	// Upload after it, its outputs copied and hashed and its binaries given to the server.
+	List, Compile, Keep, Upload *time.Duration
 }
 
 // stagesJSON is `finished.stages` (B86, B99): a flat object of milliseconds by stage name in
@@ -31,6 +34,10 @@ type stagesJSON struct {
 	Handoff   *int64 `json:"handoff,omitempty"`
 	Command   *int64 `json:"command,omitempty"`
 	Collect   *int64 `json:"collect,omitempty"`
+	List      *int64 `json:"list,omitempty"`
+	Compile   *int64 `json:"compile,omitempty"`
+	Keep      *int64 `json:"keep,omitempty"`
+	Upload    *int64 `json:"upload,omitempty"`
 }
 
 // JSON is the stages as `finished` carries them.
@@ -39,6 +46,8 @@ func (s Stages) JSON() json.RawMessage {
 		Fetch: milliseconds(s.Fetch), Claim: milliseconds(s.Claim), Image: milliseconds(s.Image), Network: milliseconds(s.Network),
 		Checkout: milliseconds(s.Checkout), Container: milliseconds(s.Container), Events: milliseconds(s.Events),
 		Handoff: milliseconds(s.Handoff), Command: milliseconds(s.Command), Collect: milliseconds(s.Collect),
+		List: milliseconds(s.List), Compile: milliseconds(s.Compile),
+		Keep: milliseconds(s.Keep), Upload: milliseconds(s.Upload),
 	})
 	return data
 }

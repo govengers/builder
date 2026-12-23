@@ -34,12 +34,14 @@ type Options struct {
 	Outputs     string
 	Go          string
 	Environment []string
+	// Log takes a line for each of the build's steps with its time, the job's log.
+	Log io.Writer
 }
 
 // waitDelay bounds how long a stopped toolchain's output may stay open after its process ended.
 const waitDelay = 5 * time.Second
 
-// Run builds the plan's candidates and writes their report. An error is the build's own failure
+// Run builds the plan's candidates, writes their report and the times of its steps. An error is the build's own failure
 // (no plan, no toolchain, a full disk): its candidates are then unreported, which the leader reads
 // as "the build did not report", never as compiled.
 func Run(ctx context.Context, options Options) error {
@@ -48,23 +50,45 @@ func Run(ctx context.Context, options Options) error {
 		return err
 	}
 	build := &job{options: options, environment: Environment(options.Environment), flags: flags(plan)}
+	began := time.Now()
 	listed, err := build.list(ctx, plan.Candidates)
 	if err != nil {
 		return err
 	}
-	report := make([]units.ReportEntry, len(plan.Candidates))
-	for index, candidate := range plan.Candidates {
-		report[index] = build.compile(ctx, index, candidate, listed[candidate])
+	var steps units.BuildSteps
+	steps.List = since(began)
+	build.say("list: %d candidates in %s", len(plan.Candidates), seconds(*steps.List))
+	build.keep(steps)
+	began = time.Now()
+	report, err := build.compileEach(ctx, plan.Candidates, listed, func() {
+		steps.Compile = since(began)
+		build.keep(steps)
+	})
+	if err != nil { // stopped: the compiles it cut are no failures of the tree, so no report
+		steps.Compile = since(began) // up to the stop, the cut compile's time with it
+		build.keep(steps)
+		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err // stopped: the compiles it cut are no failures of the tree, so no report
-	}
+	steps.Compile = since(began)
+	build.say("compiled in %s", seconds(*steps.Compile))
 	encoded, err := json.Marshal(report)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(options.Outputs, units.ReportName), encoded, 0o644) //nolint:gosec // G306: the agent reads it
+	if err := os.WriteFile(filepath.Join(options.Outputs, units.ReportName), encoded, 0o644); err != nil { //nolint:gosec // G306: the agent reads it
+		return err
+	}
+	build.keep(steps)
+	return nil
 }
+
+func (j *job) say(format string, arguments ...any) {
+	if j.options.Log != nil {
+		_, _ = fmt.Fprintf(j.options.Log, "build: "+format+"\n", arguments...) // a log that cannot be written fails no build
+	}
+}
+
+func seconds(duration time.Duration) string { return duration.Round(100 * time.Millisecond).String() }
 
 // job is one build: its options, its frozen environment and its flags, and go list's failure
 // where it listed only some candidates.
@@ -181,6 +205,36 @@ func (j *job) goCommand(ctx context.Context, arguments []string) *exec.Cmd {
 	command.Dir, command.Env = j.options.Workspace, j.environment
 	command.WaitDelay = waitDelay // a stopped toolchain's children never hold its output open
 	return command
+}
+
+// keep writes the steps' times so far, best effort: a figure fails no build. It is written after
+// every step, so that a build stopped or killed leaves what it measured.
+func (j *job) keep(steps units.BuildSteps) {
+	if encoded, err := json.Marshal(steps); err == nil {
+		_ = os.WriteFile(filepath.Join(j.options.Outputs, units.StepsName), encoded, 0o644) //nolint:gosec // G306: the agent reads it
+	}
+}
+
+func since(began time.Time) *time.Duration {
+	took := time.Since(began)
+	return &took
+}
+
+// compileEach compiles the candidates one after the other, telling done after each, and answers
+// their entries. A stopped build answers ctx's error, the compile it cut unsaid.
+func (j *job) compileEach(ctx context.Context, candidates []string, listed map[string]*listedPackage, done func()) ([]units.ReportEntry, error) {
+	report := make([]units.ReportEntry, len(candidates))
+	for index, candidate := range candidates {
+		began := time.Now()
+		entry := j.compile(ctx, index, candidate, listed[candidate])
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		report[index] = entry
+		j.say("%s %s: %s", entry.State, candidate, seconds(time.Since(began)))
+		done()
+	}
+	return report, nil
 }
 
 // compile compiles one candidate and answers its entry, writing its compiler output to its log.

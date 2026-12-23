@@ -39,6 +39,8 @@ type BuildLogSource struct {
 	ID    uuid.UUID
 	Fence int64
 	State AssignmentState
+	// Stages are its agent's, known with its verdict.
+	Stages AgentStages
 }
 
 // AttemptStanding is what the record says of one build's or unit's assignment, read at once: what

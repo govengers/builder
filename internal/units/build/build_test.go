@@ -1,6 +1,7 @@
 package build_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -64,6 +65,7 @@ type built struct {
 	workspace, outputs string
 	report             []units.ReportEntry
 	raw                []byte
+	log                string
 }
 
 func runBuild(t *testing.T, plan units.Plan) built {
@@ -77,8 +79,9 @@ func runBuild(t *testing.T, plan units.Plan) built {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	said := &bytes.Buffer{}
 	require.NoError(t, build.Run(ctx, build.Options{
-		Workspace: workspace, Plan: filepath.Join(inputs, units.PlanName), Outputs: outputs, Go: "go",
+		Log: said, Workspace: workspace, Plan: filepath.Join(inputs, units.PlanName), Outputs: outputs, Go: "go",
 		Environment: jobEnvironment(t),
 	}))
 	require.Equal(t, before, treeState(t, workspace), "nothing written into the checkout")
@@ -86,7 +89,7 @@ func runBuild(t *testing.T, plan units.Plan) built {
 	require.NoError(t, err)
 	var report []units.ReportEntry
 	require.NoError(t, json.Unmarshal(raw, &report))
-	return built{workspace: workspace, outputs: outputs, report: report, raw: raw}
+	return built{workspace: workspace, outputs: outputs, report: report, raw: raw, log: said.String()}
 }
 
 // treeState is every path of a tree with its size, mode and modification time.
@@ -137,6 +140,15 @@ func TestTheBuildReportsEveryCandidateOnce(t *testing.T) {
 	for _, index := range []int{1, 2, 3, 5, 6, 7} {
 		require.NoFileExists(t, filepath.Join(result.outputs, units.BinaryName(index)))
 	}
+	times, err := os.ReadFile(filepath.Join(result.outputs, units.StepsName))
+	require.NoError(t, err)
+	var steps units.BuildSteps
+	require.NoError(t, json.Unmarshal(times, &steps))
+	require.NotNil(t, steps.List)
+	require.Positive(t, *steps.Compile)
+	require.Contains(t, result.log, "build: list: 8 candidates in ")
+	require.Regexp(t, `(?m)^build: compiled external: \S+$`, result.log)
+
 	log, err := os.ReadFile(filepath.Join(result.outputs, units.LogName(7)))
 	require.NoError(t, err)
 	require.Contains(t, string(log), "malformed import path")

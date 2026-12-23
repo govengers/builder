@@ -192,7 +192,8 @@ func (q *Queries) GetAttemptStanding(ctx context.Context, arg GetAttemptStanding
 
 const getRunUnitJournal = `-- name: GetRunUnitJournal :one
 SELECT runs.state AS run_state, run_files.pruned_at AS files_pruned_at, run_unit_logs.length, run_unit_logs.build_done,
-    run_unit_logs.settled, build.id AS build_id, build.fence AS build_fence, build.state AS build_state
+    run_unit_logs.settled, build.id AS build_id, build.fence AS build_fence, build.state AS build_state,
+    build.agent_stages AS build_stages
 FROM runs
 LEFT JOIN run_files ON run_files.run_id = runs.id
 LEFT JOIN run_unit_logs ON run_unit_logs.run_id = runs.id
@@ -211,6 +212,7 @@ type GetRunUnitJournalRow struct {
 	BuildID       *uuid.UUID
 	BuildFence    *int64
 	BuildState    *string
+	BuildStages   []byte
 }
 
 // What the writer and a reader of a units run's own log go by, read in one statement: the run, its
@@ -227,6 +229,7 @@ func (q *Queries) GetRunUnitJournal(ctx context.Context, runID uuid.UUID) (GetRu
 		&i.BuildID,
 		&i.BuildFence,
 		&i.BuildState,
+		&i.BuildStages,
 	)
 	return i, err
 }
