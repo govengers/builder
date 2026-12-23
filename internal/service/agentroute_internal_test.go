@@ -294,3 +294,79 @@ func TestATargetAReportNoLongerNamesIsWaitedForAnew(t *testing.T) {
 	require.Nil(t, agent)
 	require.False(t, until.IsZero())
 }
+
+// Among the agents that could take a run, the one that last executed its key does, unless it has
+// more than affinitySlack busy slots above the emptiest; it is never a reason to wait (B155).
+func TestTheRouteGoesBackToTheAgentThatLastExecutedTheKey(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Hour)
+	held := map[string]string{routedImage: "sha256:a"}
+	empty := routes.connect(1, 8)
+	warm := routes.connect(2, 8)
+	routes.reports(empty, held)
+	routes.reports(warm, held)
+	run := routes.run()
+	run.affinity = affinityKey{project: routes.project, recipe: "check"}
+	routes.warm = newAffinityMemory(affinityKeys)
+	routes.warm.note(run.affinity, warm.key)
+	pick := func() *dispatchedAgent {
+		agent, _ := routes.pick(run)
+		return agent
+	}
+
+	warm.free = 6
+	require.Same(t, warm, pick(), "2 busy slots above the emptiest")
+	warm.free = 5
+	require.Same(t, empty, pick(), "3 above")
+	empty.free = 7
+	require.Same(t, warm, pick(), "counted from the emptiest, not from nothing")
+
+	warm.free = 0
+	require.Same(t, empty, pick(), "no free slot: not waited for")
+	warm.free, empty.free = 8, 8
+	bare := routes.connect(3, 8)
+	routes.warm.note(run.affinity, bare.key)
+	require.Same(t, empty, pick(), "without the image")
+	routes.warm.note(run.affinity, warm.key)
+
+	empty.free, warm.free = 8, 7
+	routes.warm = nil
+	require.Same(t, empty, pick(), "switched off")
+}
+
+// Each part and each of its shards leaves caches of its own behind (B155).
+func TestEveryPartAndShardHasAnAffinityKeyOfItsOwn(t *testing.T) {
+	t.Parallel()
+	run := model.Run{ProjectID: uuid.New(), Recipe: model.Recipe{Name: "check"}}
+	keys := map[affinityKey]bool{affinityOf(run): true}
+	for _, part := range []model.Run{
+		{ProjectID: run.ProjectID, Recipe: run.Recipe, Part: "lint"},
+		{ProjectID: run.ProjectID, Recipe: run.Recipe, Part: "unit", Shard: model.Shard{Index: 1, Total: 2}},
+		{ProjectID: run.ProjectID, Recipe: run.Recipe, Part: "unit", Shard: model.Shard{Index: 2, Total: 2}},
+	} {
+		keys[affinityOf(part)] = true
+	}
+	require.Len(t, keys, 4)
+}
+
+// The memory holds the keys noted last and no more; switched off, it holds none (B155).
+func TestTheAffinityMemoryIsBounded(t *testing.T) {
+	t.Parallel()
+	first, second, third := affinityKey{recipe: "first"}, affinityKey{recipe: "second"}, affinityKey{recipe: "third"}
+	agent, other := uuid.New(), uuid.New()
+	memory := newAffinityMemory(2)
+	memory.note(first, agent)
+	memory.note(second, agent)
+	memory.note(first, other) // noted again: the second is now the oldest
+	memory.note(third, agent)
+
+	require.Equal(t, other, memory.last(first))
+	require.Equal(t, uuid.Nil, memory.last(second), "forgotten")
+	require.Equal(t, agent, memory.last(third))
+	require.Len(t, memory.byKey, 2)
+	require.Equal(t, 2, memory.recent.Len())
+
+	var off *affinityMemory
+	off.note(first, agent)
+	require.Equal(t, uuid.Nil, off.last(first))
+}

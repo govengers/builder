@@ -86,6 +86,8 @@ type RecipePart struct {
 	Shards *int `json:"shards,omitempty" validate:"omitempty,min=1,max=32"`
 	// TimeoutSeconds bounds the part's command, the recipe's when unset.
 	TimeoutSeconds *int `json:"timeoutSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
+	// Image is the sandbox image of the part's runs, the project's when unset.
+	Image string `json:"image,omitempty" validate:"omitempty,max=255"`
 }
 
 // UnitKind is how a recipe's run is cut into units (design B119): Go's test binaries.
@@ -140,6 +142,9 @@ type ProjectItem struct {
 	DefaultBranch     *string  `json:"defaultBranch"`
 	ProtectedBranches []string `json:"protectedBranches"`
 	WarmRecipes       []string `json:"warmRecipes"`
+	// MaximumRunning is the most runs of the project that execute at once (design B139), null for
+	// no limit.
+	MaximumRunning *int `json:"maximumRunning"`
 	// OriginCredential says whether a private origin's credential is set, never the credential
 	// (design B110); OriginWebhookSecretRotatedAt when the webhook secret was last made.
 	OriginCredential             OriginCredentialState `json:"originCredential"`
@@ -197,6 +202,10 @@ type UpdateProjectRequest struct {
 	DefaultBranch     *string   `json:"defaultBranch,omitempty"`
 	ProtectedBranches *[]string `json:"protectedBranches,omitempty"`
 	WarmRecipes       *[]string `json:"warmRecipes,omitempty"`
+	// MaximumRunning sets the most runs of the project that execute at once, 1 to 1000;
+	// clearMaximumRunning removes the limit.
+	MaximumRunning      *int `json:"maximumRunning,omitempty"`
+	ClearMaximumRunning bool `json:"clearMaximumRunning,omitempty"`
 	// OriginCredential sets a private origin's credential; clearOriginCredential removes it.
 	OriginCredential      *OriginCredential `json:"originCredential,omitempty"`
 	ClearOriginCredential bool              `json:"clearOriginCredential,omitempty"`
@@ -269,6 +278,8 @@ type RunItem struct {
 	// AgentID is the key of the agent the run was assigned to (design B83), null for a run no
 	// agent took (it waits, was answered from the record, or the server executed it itself).
 	AgentID *uuid.UUID `json:"agentId"`
+	// AgentName is the name of that agent's key, null with agentId.
+	AgentName *string `json:"agentName"`
 	// Load is the load on the run's command (design B133), null when unknown: a run no agent
 	// executed to its command's end.
 	Load *RunLoad `json:"load"`

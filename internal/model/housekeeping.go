@@ -26,25 +26,28 @@ const (
 	RemovedCache RemovedKind = "cache"
 	// RemovedCacheEntry is an entry of a living project's image cache, evicted over the bound (B70).
 	RemovedCacheEntry RemovedKind = "cache_entry"
+	// RemovedBlob is a file between agents no run names any more (B144).
+	RemovedBlob RemovedKind = "blob"
 )
 
 // RemovedKinds are every kind, in the order the metrics list them.
 func RemovedKinds() []RemovedKind {
-	return []RemovedKind{RemovedLog, RemovedWorkspace, RemovedRef, RemovedOrphan, RemovedCache, RemovedCacheEntry}
+	return []RemovedKind{RemovedLog, RemovedWorkspace, RemovedRef, RemovedOrphan, RemovedCache, RemovedCacheEntry, RemovedBlob}
 }
 
 // DataKind is a part of the data directory whose size housekeeping measures.
 type DataKind string
 
-// The measured parts of the data directory: git/, runs/ and cache/.
+// The measured parts of the data directory: git/, runs/, cache/ and blobs/.
 const (
 	DataGit   DataKind = "git"
 	DataRuns  DataKind = "runs"
 	DataCache DataKind = "cache"
+	DataBlobs DataKind = "blobs"
 )
 
 // DataKinds are every measured part.
-func DataKinds() []DataKind { return []DataKind{DataGit, DataRuns, DataCache} }
+func DataKinds() []DataKind { return []DataKind{DataGit, DataRuns, DataCache, DataBlobs} }
 
 // PrunedRun is a run whose files housekeeping marked as taken (B75), and when.
 type PrunedRun struct {

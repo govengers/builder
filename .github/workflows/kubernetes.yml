@@ -1,0 +1,75 @@
+name: Kubernetes
+
+# The pod runtime on a real kubelet (`just test-kubernetes`, build tag kubernetes, design B151): a kind cluster on a
+# GitHub-hosted runner, whose images ship kind, on every pull request that touches what the suite compiles, on v* tags
+# and nightly; a red scheduled run or one dispatched on main opens an issue (TST-021). builder's own sandbox runs no
+# cluster, so builder cannot run this suite. It pulls the small public image alpine.
+on:
+  pull_request:
+    paths:
+      - internal/agent/containers/**
+      - internal/agent/pods/**
+      - internal/model/**
+      - test/kubernetes/**
+      - hack/kind-cluster.yaml
+      - justfile
+      - go.mod
+      - go.sum
+      - .github/workflows/kubernetes.yml
+  push:
+    tags: ["v*"]
+  schedule:
+    - cron: "53 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kubernetes-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-kubernetes:
+    name: just test-kubernetes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Go minor version from go.mod
+        id: go
+        run: echo "version=$(awk '/^go / { split($2, parts, "."); print parts[1] "." parts[2] ".x" }' go.mod)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          check-latest: true
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - name: Cluster
+        run: |
+          mkdir -p /tmp/builder-kind
+          kind create cluster --config hack/kind-cluster.yaml --wait 3m --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
+          echo "BUILDER_KIND_KUBECONFIG=$RUNNER_TEMP/kind.kubeconfig" >> "$GITHUB_ENV"
+          # A pod in a user namespace of its own mounts its /sys and /proc only if the node holds a mount of each
+          # that nothing covers; a kind node, itself a container, holds none until they are made.
+          docker exec kind-control-plane sh -ec 'mkdir -p /mnt/sys /mnt/proc && mount -t sysfs sysfs /mnt/sys && mount -t proc proc /mnt/proc'
+      - name: just test-kubernetes
+        run: just test-kubernetes -v
+      - name: What the cluster saw
+        if: failure()
+        run: |
+          export KUBECONFIG="$BUILDER_KIND_KUBECONFIG"
+          kubectl --namespace builder-suite get pods -o yaml
+          kubectl --namespace builder-suite get events
+
+  # A red scheduled run or one dispatched on main opens an issue, every further red run comments, the next green one
+  # closes it; a run dispatched on a branch alerts nobody (TST-021)
+  alert:
+    needs: test-kubernetes
+    if: ${{ always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    uses: govengers/.github/.github/workflows/nightly-alert.yml@v1
+    with:
+      result: ${{ needs.test-kubernetes.result }}
+      assignees: ${{ vars.CI_ALERT_ASSIGNEES }}
+    permissions:
+      issues: write # the issue of a red scheduled or dispatched run
+      actions: read # its failed jobs

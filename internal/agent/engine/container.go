@@ -169,7 +169,7 @@ func (e *Engine) ListOwnContainers(ctx context.Context) ([]containers.ContainerS
 			if len(item.Names) > 0 {
 				name = strings.TrimPrefix(item.Names[0], "/")
 			}
-			summaries = append(summaries, containers.ContainerSummary{ID: item.ID, Name: name, Labels: item.Labels, State: string(item.State)})
+			summaries = append(summaries, containers.ContainerSummary{ID: item.ID, Name: name, Labels: item.Labels})
 		}
 		return nil
 	})
@@ -188,7 +188,7 @@ func (e *Engine) ListOwnNetworks(ctx context.Context) ([]containers.NetworkSumma
 			return err
 		}
 		for _, item := range listed.Items {
-			summaries = append(summaries, containers.NetworkSummary{ID: item.ID, Name: item.Name, Labels: item.Labels})
+			summaries = append(summaries, containers.NetworkSummary{Name: item.Name, Labels: item.Labels})
 		}
 		return nil
 	})
@@ -209,6 +209,19 @@ func (e *Engine) CgroupDriver(ctx context.Context) (driver, version string, err 
 	return driver, version, err
 }
 
+// RootDirectory answers the directory the runtime keeps its data in, as its host names it.
+func (e *Engine) RootDirectory(ctx context.Context) (root string, err error) {
+	err = e.call(ctx, callInfo, callTimeout, func(calling context.Context) error {
+		info, infoErr := e.client.Info(calling, client.InfoOptions{})
+		if infoErr != nil {
+			return infoErr
+		}
+		root = info.Info.DockerRootDir
+		return nil
+	})
+	return root, err
+}
+
 // gone answers nil for an error that says the object is in the state asked for already: an answer,
 // observed as ok like Digest's missing image, not a failed call.
 func gone(err error, answers ...func(error) bool) error {
@@ -226,7 +239,7 @@ func (e *Engine) call(ctx context.Context, name string, bound time.Duration, wor
 	defer cancel()
 	began := time.Now()
 	err := work(calling)
-	e.metrics.observe(name, began, err)
+	e.metrics.Observe(name, began, err)
 	if err != nil {
 		return fmt.Errorf("%s: %w", strings.ReplaceAll(name, "_", " "), err)
 	}

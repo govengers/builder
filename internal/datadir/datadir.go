@@ -111,7 +111,7 @@ func ID(directory, name string, replaced func(path string)) (uuid.UUID, error) {
 	if err := os.Link(staged, path); err != nil {
 		return uuid.Nil, fmt.Errorf("publish %s: %w", path, err)
 	}
-	if err := syncDirectory(directory); err != nil {
+	if err := SyncDirectory(directory); err != nil {
 		return uuid.Nil, fmt.Errorf("sync %s: %w", directory, err)
 	}
 	return id, nil
@@ -126,7 +126,9 @@ func writeSynced(path string, content []byte) error {
 	return errors.Join(err, file.Sync(), file.Close())
 }
 
-func syncDirectory(path string) error {
+// SyncDirectory makes the entries of the directory durable: a file renamed into it, or a directory
+// made in it, survives a power loss.
+func SyncDirectory(path string) error {
 	directory, err := os.Open(path) //nolint:gosec // G304: the process's own data directory
 	if err != nil {
 		return err

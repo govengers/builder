@@ -43,6 +43,7 @@ const editing = ref(false)
       <section class="card">
         <dl class="facts">
           <dt>Image</dt><dd class="mono">{{ project.image }}</dd>
+          <dt>Runs at once</dt><dd>{{ project.maximumRunning ?? 'no limit' }}</dd>
           <dt>Origin</dt><dd class="mono">{{ project.originUrl ?? 'none' }}</dd>
           <template v-if="project.originUrl">
             <dt>Default branch</dt><dd class="mono">{{ project.defaultBranch ?? 'none' }}</dd>

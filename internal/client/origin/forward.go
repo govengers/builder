@@ -82,6 +82,10 @@ func (s *Session) forward(writer http.ResponseWriter, request *http.Request, rou
 		outgoing.body = body
 		if request.ContentLength >= 0 && request.ContentLength <= s.relay.maximumRequestBytes {
 			outgoing.contentLength = request.ContentLength // a chunked request of git stays chunked
+			// The transport reads once past the length. The origin may have answered by then, and
+			// this server closed git's request with the answer's first bytes: the failed read would
+			// drop the connection the answer comes on. So the body ends at its length.
+			outgoing.body = io.LimitReader(body, request.ContentLength)
 		}
 	}
 	answer, err := s.exchange(requestContext, cancel, route, outgoing)

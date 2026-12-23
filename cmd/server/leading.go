@@ -22,6 +22,7 @@ import (
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
+	"github.com/govengers/builder/internal/service"
 )
 
 // front is what the server serves from its start: the API's listener, first with the standby's
@@ -40,6 +41,8 @@ type front struct {
 	// leadership is the leadership's metrics, registered before the wait for the data
 	// directory's lock, so a standby reports itself.
 	leadership *leadership.Metrics
+	// absence are the absent agents' series, registered with it: a standby has them at 0 (B152).
+	absence *service.AgentAbsence
 
 	mutex    sync.Mutex
 	dataLock *datadir.Held // held until the process ends; released by close
@@ -57,7 +60,11 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 	if err != nil {
 		return nil, err
 	}
-	created := &front{emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics, release: (*datadir.Held).Unlock}
+	absence, err := service.NewAgentAbsence(metrics, server.Namespace)
+	if err != nil {
+		return nil, err
+	}
+	created := &front{emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics, absence: absence, release: (*datadir.Held).Unlock}
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{
 		"leadership": created.check(func(running *application) health.Check { return running.leader.Ready }),
 		"database":   created.check(func(running *application) health.Check { return running.ping }),
@@ -148,6 +155,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 		Origin:                values.origin,
 		InsecureSessionCookie: values.insecureSessionCookie,
 		AgentGrace:            time.Duration(values.agentGraceSeconds) * time.Second,
+		AgentAbsence:          front.absence,
 	})
 	if err != nil {
 		return nil, stopped(ctx, err) // a stop during the start's reads (the seal keys' check) is no failed start

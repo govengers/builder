@@ -127,7 +127,7 @@ func (r *RunRepository) Parts(ctx context.Context, parent uuid.UUID) ([]model.Ru
 	}
 	parts := make([]model.Run, 0, len(rows))
 	for _, row := range rows {
-		parts = append(parts, *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName))
+		parts = append(parts, *withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName))
 	}
 	return parts, nil
 }
@@ -149,11 +149,11 @@ func (r *RunRepository) WithParts(ctx context.Context, ids []uuid.UUID) ([]model
 	}
 	runs := make([]model.Run, 0, len(rows))
 	for _, row := range rows {
-		runs = append(runs, *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName))
+		runs = append(runs, *withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName))
 	}
 	parts := make(map[uuid.UUID][]model.Run, len(runs))
 	for _, row := range partRows {
-		part := *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName)
+		part := *withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
 		parts[*part.ParentRun] = append(parts[*part.ParentRun], part)
 	}
 	return runs, parts, nil

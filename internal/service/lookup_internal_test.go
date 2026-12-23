@@ -160,14 +160,14 @@ func TestAPanicInAnOfferLeavesTheNextDrainToItsCaller(t *testing.T) {
 	require.NoError(t, err)
 	dispatcher.agents = &localAgents{scheduler: scheduler, executions: &ExecutionService{unreadable: map[uuid.UUID]error{}}}
 	broken, next := queuedRun(), queuedRun()
-	dispatcher.toOffer = append(dispatcher.toOffer, broken)
+	dispatcher.toOffer = append(dispatcher.toOffer, offering{run: broken})
 	func() {
 		defer func() { require.NotNil(t, recover()) }()
 		dispatcher.drainOffers()
 	}()
 
 	dispatcher.mutex.Lock()
-	dispatcher.toOffer = append(dispatcher.toOffer, next)
+	dispatcher.toOffer = append(dispatcher.toOffer, offering{run: next})
 	dispatcher.mutex.Unlock()
 	dispatcher.drainOffers()
 	require.Equal(t, next.ID, <-offered)

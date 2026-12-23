@@ -183,3 +183,18 @@ func TestASplitRunsStagesEndAtItsQueueAndAPartsBeginThere(t *testing.T) {
 	child := model.Run{ParentRun: new(uuid.New()), CreatedAt: *second(1), QueuedAt: second(1), StartedAt: second(3), FinishedAt: second(5)}
 	require.Equal(t, []model.Stage{model.StageStart, model.StageRecord, model.StageTimeToVerdict}, stages(child))
 }
+
+// The parts of a split run are those of its declaration only with its commands and timeouts.
+func TestASplitRunHoldsOnlyTheCommandsItDeclares(t *testing.T) {
+	t.Parallel()
+	split := model.Run{Recipe: model.Recipe{Parts: []model.Part{{Name: "unit", Command: []string{"just", "unit"}, Shards: 1, Timeout: time.Minute}}}}
+	require.True(t, split.Holds(split.PartRuns("")))
+	for name, change := range map[string]func(part *model.Run){
+		"another command": func(part *model.Run) { part.Recipe.Command = []string{"just", "integration"} },
+		"another timeout": func(part *model.Run) { part.Recipe.Timeout = time.Hour },
+	} {
+		parts := split.PartRuns("")
+		change(&parts[0])
+		require.False(t, split.Holds(parts), name)
+	}
+}

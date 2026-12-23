@@ -11,7 +11,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -33,32 +32,26 @@ const (
 	callEvents       = "events"
 )
 
-// The bounds of the runtime's calls (RES-001) and of the event stream's reopening (RES-003).
-const (
-	// callTimeout bounds one call: a ping, an inspection, the opening of the event stream (to its
-	// response's header).
-	callTimeout = 10 * time.Second
-	// reopenFirst and reopenCap bound the wait before the event stream opens again; a stream that
-	// ran for steadyAfter resets it, a shorter one backs off like a failed opening.
-	reopenFirst = 100 * time.Millisecond
-	reopenCap   = 5 * time.Second
-	steadyAfter = 30 * time.Second
-)
+// callTimeout bounds one call (RES-001): a ping, an inspection, the opening of the event stream
+// (to its response's header).
+const callTimeout = 10 * time.Second
 
-// Options are the client's dependencies; every field is required. Socket is the runtime's unix
+// Options are the client's dependencies; every field but Login is required. Socket is the runtime's unix
 // socket (DOCKER_SOCKET); Instance the agent's instance, whose containers it lists and watches.
 type Options struct {
 	Socket     string
 	Instance   string
 	Registerer prometheus.Registerer
 	Namespace  string
+	Login      Login
 }
 
 // Engine is the agent's Engine API client.
 type Engine struct {
 	client   *client.Client
 	instance string
-	metrics  *metrics
+	login    Login
+	metrics  *containers.Metrics
 }
 
 var _ containers.Runtime = (*Engine)(nil)
@@ -68,9 +61,9 @@ func New(options *Options) (*Engine, error) {
 	if options == nil || options.Socket == "" || options.Instance == "" || options.Registerer == nil {
 		return nil, errors.New("engine: the Socket, the Instance and the Registerer are required")
 	}
-	metrics, err := newMetrics(options.Registerer, options.Namespace)
+	metrics, err := containers.NewMetrics(options.Registerer, options.Namespace, append([]string{callPing, callImageInspect, callImagePull, callEvents}, sandboxCalls...))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("engine: %w", err)
 	}
 	// The API version negotiated, the client's default; the hook tells the event stream that its
 	// response's header came, so an opening is told apart from the stream's end.
@@ -78,7 +71,7 @@ func New(options *Options) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("engine: %w", err)
 	}
-	return &Engine{client: engineClient, instance: options.Instance, metrics: metrics}, nil
+	return &Engine{client: engineClient, instance: options.Instance, login: options.Login, metrics: metrics}, nil
 }
 
 // Close releases the client's connections.
@@ -90,7 +83,7 @@ func (e *Engine) Ping(ctx context.Context) error {
 	defer cancel()
 	began := time.Now()
 	_, err := e.client.Ping(calling, client.PingOptions{NegotiateAPIVersion: true})
-	e.metrics.observe(callPing, began, err)
+	e.metrics.Observe(callPing, began, err)
 	if err != nil {
 		return fmt.Errorf("the container runtime does not answer: %w", err)
 	}
@@ -107,10 +100,10 @@ func (e *Engine) Digest(ctx context.Context, reference string) (string, error) {
 	inspected, err := e.client.ImageInspect(calling, reference)
 	missing := err != nil && cerrdefs.IsNotFound(err)
 	if missing {
-		e.metrics.observe(callImageInspect, began, nil) // a missing image is an answer, not a failed call
+		e.metrics.Observe(callImageInspect, began, nil) // a missing image is an answer, not a failed call
 		return "", fmt.Errorf("image %s: %w", reference, model.ErrImageMissing)
 	}
-	e.metrics.observe(callImageInspect, began, err)
+	e.metrics.Observe(callImageInspect, began, err)
 	if err != nil {
 		return "", fmt.Errorf("inspect image %s: %w", reference, err)
 	}
@@ -118,40 +111,17 @@ func (e *Engine) Digest(ctx context.Context, reference string) (string, error) {
 }
 
 // Watch runs the one event stream until ctx ends, telling the die and oom events of the agent's
-// own containers, and ActivityMissed each time it opened. A stream is opened from a time taken before its opening, so the
-// daemon replays what came between (a duplicate is harmless). One that ends is opened again after
-// a wait that doubles from reopenFirst to reopenCap, reset only by a stream that ran for
-// steadyAfter (RES-003), so a daemon or proxy that ends every stream at once is no hot loop.
+// own containers, and ActivityMissed each time it opened. A stream is opened from a time taken before
+// its opening, so the daemon replays what came between (a duplicate is harmless). One that ends is
+// opened again (containers.KeepOpen).
 func (e *Engine) Watch(ctx context.Context, tell func(containers.Event)) error {
-	wait := reopenFirst
-	for {
-		opened, steady := e.stream(ctx, tell)
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if opened {
-			e.metrics.restarts.Inc()
-		}
-		if steady {
-			wait = reopenFirst
-		}
-		timer := time.NewTimer(wait + rand.N(wait/5+1)) //nolint:gosec // G404: jitter needs no cryptographic randomness
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-		if !steady {
-			wait = min(2*wait, reopenCap)
-		}
-	}
+	return containers.KeepOpen(ctx, e.metrics, func(ctx context.Context) time.Time { return e.stream(ctx, tell) })
 }
 
 // stream opens the event stream once, within callTimeout to its response's header, and reads it
-// until it ends; it answers whether it opened (its header came with 200, even if the stream ended
-// right after) and whether it ran for steadyAfter from its opening.
-func (e *Engine) stream(ctx context.Context, tell func(containers.Event)) (bool, bool) {
+// until it ends; it answers when it opened (its header came with 200, even if the stream ended
+// right after), zero when it did not.
+func (e *Engine) stream(ctx context.Context, tell func(containers.Event)) time.Time {
 	streaming, cancel := context.WithCancel(ctx)
 	defer cancel()
 	header := make(chan struct{}, 1)
@@ -173,10 +143,10 @@ func (e *Engine) stream(ctx context.Context, tell func(containers.Event)) (bool,
 		if streaming.Err() != nil && ctx.Err() == nil {
 			err = fmt.Errorf("the event stream did not open within %s: %w", callTimeout, err)
 		}
-		e.metrics.observe(callEvents, since, err)
-		return false, false
+		e.metrics.Observe(callEvents, since, err)
+		return time.Time{}
 	}
-	e.metrics.observe(callEvents, since, nil)
+	e.metrics.Observe(callEvents, since, nil)
 	openedAt := time.Now()
 	tell(containers.Event{Kind: containers.ActivityMissed})
 	for {
@@ -186,7 +156,7 @@ func (e *Engine) stream(ctx context.Context, tell func(containers.Event)) (bool,
 				tell(event)
 			}
 		case <-result.Err: //nolint:errcheck // any end (EOF, a daemon restart, a decode error) is a reopening, counted by restarts
-			return true, time.Since(openedAt) >= steadyAfter
+			return openedAt
 		}
 	}
 }

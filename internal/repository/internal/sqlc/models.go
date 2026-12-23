@@ -62,6 +62,7 @@ type Assignment struct {
 	SandboxID    *string
 	TimedOut     bool
 	Load         []byte
+	Payload      []byte
 }
 
 type Leadership struct {
@@ -93,6 +94,7 @@ type Project struct {
 	OriginWebhookSecretRotatedAt   *time.Time
 	OriginWebhookSecretFormer      *string
 	OriginWebhookSecretFormerUntil *time.Time
+	MaximumRunning                 *int64
 }
 
 type Recipe struct {
@@ -175,6 +177,15 @@ type Run struct {
 	ShardTotal         *int32
 	PartMergedAt       *time.Time
 	Line               *string
+}
+
+type RunBlob struct {
+	RunID      uuid.UUID
+	Name       string
+	Sha256     string
+	Bytes      int64
+	Executable bool
+	Transient  bool
 }
 
 type RunFact struct {
@@ -348,6 +359,34 @@ type RunRollupsThrough struct {
 	ID       bool
 	Day      pgtype.Date
 	TimeZone string
+}
+
+type RunUnit struct {
+	RunID           uuid.UUID
+	Unit            string
+	Attempt         int64
+	Directory       string
+	ProjectID       uuid.UUID
+	Recipe          string
+	BinaryIndex     *int64
+	BinarySha256    []byte
+	Rank            int64
+	State           string
+	Requeues        int64
+	QueuedAt        *time.Time
+	AssignmentID    *uuid.UUID
+	Outcome         *string
+	Source          *string
+	Notice          *string
+	ReplayedRun     *uuid.UUID
+	ReplayedUnit    *string
+	ReplayedAttempt *int64
+	FullKey         []byte
+	DurationMs      *int64
+	DecidedAt       *time.Time
+	Tests           []byte
+	Log             *string
+	Summary         string
 }
 
 type TestFact struct {
