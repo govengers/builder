@@ -13,6 +13,11 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 
 ## Changes an upgrade needs
 
+- **The server removes the stale locks of its repositories and completes half-made ones (B75). No step for a
+  compose or Kubernetes deployment:** an update replaces the container or the pod, so every git of the old server
+  has ended before the new one starts. **A binary run without a container:** before the first start of this
+  version, end every git process the old server started. An older server's git holds none of the locks the new one
+  asks for, so the new one would remove the lock of one that still writes.
 - **W8g: `EXECUTION` defaults to `agent`, and `compose.yaml` requires it. An existing compose deployment upgrades,
   in `deploy/compose`, in this order:**
   1. **Add two lines to its `.env`: `EXECUTION=server` and
