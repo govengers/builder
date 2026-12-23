@@ -295,3 +295,22 @@ func TestAUnitsResultsAtTheBudgetsEdge(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, decoded.Evidence.Summarised, "one byte past: summarised")
 }
+
+// An exit status that is missing or null decodes as 0, a green unit: results without one are
+// refused (B123).
+func TestUnitResultsWithoutAnExitStatusAreRefused(t *testing.T) {
+	t.Parallel()
+	passed := unitResults()
+	passed.ExitStatus, passed.Evidence.Outcome = 0, units.OutcomeGreen
+	encoded, err := json.Marshal(passed)
+	require.NoError(t, err)
+	_, err = units.DecodeUnitRunResults(encoded)
+	require.NoError(t, err)
+
+	for name, replacement := range map[string]string{"missing": ``, "null": `"exitStatus":null,`} {
+		without := strings.Replace(string(encoded), `"exitStatus":0,`, replacement, 1)
+		require.NotEqual(t, string(encoded), without, name)
+		_, err = units.DecodeUnitRunResults([]byte(without))
+		require.ErrorIs(t, err, units.ErrResults, name)
+	}
+}

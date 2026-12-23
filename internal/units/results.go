@@ -207,12 +207,21 @@ func DecodeBuildResults(encoded []byte) (BuildResults, error) {
 	return results, results.Validate()
 }
 
-// DecodeUnitRunResults decodes a unit's results strictly and validates them.
+// DecodeUnitRunResults decodes a unit's results strictly and validates them. The exit status must
+// be there and not null: its zero is a green unit.
 func DecodeUnitRunResults(encoded []byte) (UnitRunResults, error) {
-	var results UnitRunResults
-	if err := decodeStrictly(encoded, &results); err != nil {
+	var decoded struct {
+		UnitRunResults
+		ExitStatus *int `json:"exitStatus"`
+	}
+	if err := decodeStrictly(encoded, &decoded); err != nil {
 		return UnitRunResults{}, err
 	}
+	if decoded.ExitStatus == nil {
+		return UnitRunResults{}, fmt.Errorf("%w: no exit status", ErrResults)
+	}
+	results := decoded.UnitRunResults
+	results.ExitStatus = *decoded.ExitStatus
 	return results, results.Validate()
 }
 

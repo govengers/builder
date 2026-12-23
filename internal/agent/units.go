@@ -39,12 +39,54 @@ type job struct {
 	environment []string
 	directory   string
 	timeout     time.Duration
-	inputs      []execute.Input
-	output      func(data []byte) []byte
+	// own is the job's timer of its own, which ends it before its sandbox's: a unit's
+	// -test.timeout; panicked is its log's word that it did. Zero and nil for a job that has none.
+	own      time.Duration
+	panicked *timeoutPanic
+	inputs   []execute.Input
+	output   func(data []byte) []byte
 	// results takes the job's results after its execution, an outcome that replaces the execution's
 	// when the agent could not take them; done ends what the job needs on the host.
 	results func(ctx context.Context, result execute.Result) (json.RawMessage, *protocol.Outcome)
 	done    func()
+}
+
+// timeoutPanic watches a log for the panic of Go's own test timer, anywhere in it: a test that
+// printed without a newline and then hung leaves the panic within a line.
+type timeoutPanic struct {
+	matched int
+	seen    bool
+}
+
+// timeoutPanicStart holds its first letter once, so a mismatch begins anew at the letter it met.
+const timeoutPanicStart = "panic: test timed out after "
+
+func (p *timeoutPanic) read(log []byte) {
+	for _, character := range log {
+		if p.seen {
+			return
+		}
+		if character != timeoutPanicStart[p.matched] {
+			p.matched = 0
+		}
+		if character == timeoutPanicStart[p.matched] {
+			p.matched++
+		}
+		p.seen = p.matched == len(timeoutPanicStart)
+	}
+}
+
+// judged is the execution's outcome, timed out where the job's own timer ran out first (B132): a
+// unit's binary ends itself at its -test.timeout, red with exit status 2 and Go's panic in its
+// log. Any other red is its tests', however long it took.
+func (j job) judged(result execute.Result) model.Outcome {
+	outcome := result.Outcome
+	if j.panicked == nil || !j.panicked.seen || outcome.Verdict != model.VerdictRed || outcome.TimedOut || outcome.ExitCode == nil || *outcome.ExitCode != 2 {
+		return outcome
+	}
+	timedOut := model.TimedOut(j.own)
+	timedOut.ExitCode = outcome.ExitCode
+	return timedOut
 }
 
 // jobOf is the job of an assignment by its kind (B123, B130): a command's recipe, a build's
@@ -199,7 +241,7 @@ func (e *executions) unitJob(ctx context.Context, assign protocol.Assign) (job, 
 		directory = "" // the workspace itself
 	}
 	reading, writing := io.Pipe()
-	text := &units.Text{}
+	text, panicked := &units.Text{}, &timeoutPanic{}
 	streamed := make(chan *units.Stream, 1)
 	go func() {
 		read, _ := units.ReadStream(reading) // an unreadable stream is an incomplete one
@@ -208,10 +250,12 @@ func (e *executions) unitJob(ctx context.Context, assign protocol.Assign) (job, 
 	}()
 	return job{
 		command: command, environment: model.UnitJobVariables(assign.Run, assign.Assignment, unit.Environment), directory: directory,
-		timeout: time.Duration(unit.TimeoutSeconds)*time.Second + unitTimeoutGrace, inputs: []execute.Input{{Name: name, Path: binary, SHA256: unit.Binary.SHA256}}, // hashed once placed
+		timeout: time.Duration(unit.TimeoutSeconds)*time.Second + unitTimeoutGrace, own: time.Duration(unit.TimeoutSeconds) * time.Second, panicked: panicked, inputs: []execute.Input{{Name: name, Path: binary, SHA256: unit.Binary.SHA256}}, // hashed once placed
 		output: func(data []byte) []byte {
 			_, _ = writing.Write(data)
-			return text.Convert(data) // the log is Go's plain test text, the stream the evidence's
+			log := text.Convert(data) // the log is Go's plain test text, the stream the evidence's
+			panicked.read(log)
+			return log
 		},
 		results: func(ctx context.Context, result execute.Result) (json.RawMessage, *protocol.Outcome) {
 			_ = writing.Close()

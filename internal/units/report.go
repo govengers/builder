@@ -183,6 +183,12 @@ const (
 	MaximumCandidateBytes = 256
 )
 
+// ValidCandidate says whether a plan can name the directory: clean, within its bound and one
+// JSON writes as itself. A package that is none is decided without a build (B120).
+func ValidCandidate(candidate string) bool {
+	return ValidDirectory(candidate) && len(candidate) <= MaximumCandidateBytes && plainJSON(candidate)
+}
+
 // ErrPlanTooLarge is a plan past its bounds: its build ends errored with the bound named.
 var ErrPlanTooLarge = errors.New("the plan exceeds the build's bounds")
 
