@@ -100,6 +100,24 @@ func (q *Queries) DisconnectAgent(ctx context.Context, arg DisconnectAgentParams
 	return result.RowsAffected(), nil
 }
 
+const drainAgent = `-- name: DrainAgent :execrows
+UPDATE agents SET capacity = 0 WHERE key_id = $1 AND generation = $2 AND capacity > 0
+`
+
+type DrainAgentParams struct {
+	KeyID      uuid.UUID
+	Generation int64
+}
+
+// A connected agent that drains has no slots any more; its next hello names them anew.
+func (q *Queries) DrainAgent(ctx context.Context, arg DrainAgentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, drainAgent, arg.KeyID, arg.Generation)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const forgetAgent = `-- name: ForgetAgent :execrows
 UPDATE agents SET forgotten_session = session, forgotten_at = now(), disconnected_at = coalesce(disconnected_at, now())
 WHERE key_id = $1

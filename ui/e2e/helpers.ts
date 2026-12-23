@@ -116,7 +116,7 @@ export async function awaitState(client: APIRequestContext, id: string, state: s
  * Connects an agent with the key (test/fakeagent, E2E_FAKEAGENT): it says hello with two slots and
  * holds the connection until stopped, which ends it, so the server records the agent as gone.
  */
-export async function connectAgent(key: string, base = process.env['E2E_BASE_URL']!, pulling = ''): Promise<{ stop: () => Promise<void> }> {
+export async function connectAgent(key: string, base = process.env['E2E_BASE_URL']!, pulling = ''): Promise<{ drain: () => void; stop: () => Promise<void> }> {
   const agent = spawn(resolve(import.meta.dirname, '..', process.env['E2E_FAKEAGENT']!), [], {
     env: { ...process.env, FAKEAGENT_URL: base, FAKEAGENT_KEY: key, FAKEAGENT_PULLING: pulling }, stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -130,6 +130,7 @@ export async function connectAgent(key: string, base = process.env['E2E_BASE_URL
     agent.on('exit', (code) => fail(new Error(`the agent ended (${code}) before its welcome: ${output}`)))
   })
   return {
+    drain: () => void agent.kill('SIGUSR1'),
     stop: async () => {
       if (agent.exitCode !== null || agent.signalCode !== null) return
       agent.kill('SIGTERM')

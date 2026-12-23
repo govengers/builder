@@ -54,6 +54,8 @@ type AgentConnection struct {
 	Runtime  string
 	Limits   AgentLimits
 	Capacity int
+	// Draining says that the agent drains (B153).
+	Draining bool
 	// Holding are the runs the agent holds an outcome or a running sandbox of (B86): welcome does
 	// not deliver them again. Abandoned are the runs it stopped for a lost leader (B85).
 	Holding   []HeldRun
@@ -79,3 +81,7 @@ type HeldRun struct {
 	// the agent sends again with them, never from the hello.
 	ResultsFollow bool
 }
+
+// RunningOfAgentMaximum is how many of an agent's running runs one read of the record answers: a
+// read that comes back with that many may not be all of them.
+const RunningOfAgentMaximum = 1000

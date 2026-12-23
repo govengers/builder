@@ -1137,10 +1137,11 @@ func (r *RunRepository) AdoptRunningAssignments(ctx context.Context) (int64, err
 	return adopted, nil
 }
 
-// RunningOfAgent answers the running runs of an agent, oldest first, at most 1000 (B83, B86).
+// RunningOfAgent answers the running runs of an agent, oldest first, at most
+// model.RunningOfAgentMaximum (B83, B86).
 func (r *RunRepository) RunningOfAgent(ctx context.Context, agent uuid.UUID) ([]model.Run, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
-	rows, err := queries.ListRunningOfAgent(ctx, &agent)
+	rows, err := queries.ListRunningOfAgent(ctx, sqlc.ListRunningOfAgentParams{AgentID: &agent, Maximum: model.RunningOfAgentMaximum})
 	if err != nil {
 		return nil, fmt.Errorf("list the running runs of agent %s: %w", agent, mapError(err))
 	}

@@ -1,9 +1,9 @@
 // Command fakeagent is an agent of the browser journeys, where no real agent runs: it dials the
 // agents' socket of FAKEAGENT_URL with the key FAKEAGENT_KEY (design B82), says hello with two
 // slots and limits of its own, prints "connected" once the welcome came, and then holds the
-// connection, pinging and answering pings, until it is signalled; it takes no run. Its end ends
-// the connection, so the server records the agent as gone. With FAKEAGENT_PULLING set, it reports
-// that it pulls that image (B145).
+// connection, pinging and answering pings, until it is signalled; it takes no run. SIGUSR1 has it
+// report no slot, as a draining agent does. Its end ends the connection, so the server records the
+// agent as gone. With FAKEAGENT_PULLING set, it reports that it pulls that image (B145).
 //
 // It is a test double of the socket's presence, not an agent: it runs nothing.
 package main
@@ -43,14 +43,11 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	dialer := websocket.Dialer{Subprotocols: []string{protocol.Subprotocol}, HandshakeTimeout: 5 * time.Second}
-	url := "ws" + strings.TrimPrefix(base, "http") + protocol.Route
-	connection, response, err := dialer.DialContext(ctx, url, http.Header{"Authorization": {"Bearer " + key}})
-	if response != nil {
-		_ = response.Body.Close()
-	}
+	drain := make(chan os.Signal, 1)
+	signal.Notify(drain, syscall.SIGUSR1)
+	connection, err := dial(ctx, base, key)
 	if err != nil {
-		return fmt.Errorf("dial %s: %w", url, err)
+		return err
 	}
 	defer func() { _ = connection.Close() }()
 	hello := protocol.Hello{
@@ -65,13 +62,8 @@ func run() error {
 	if err := connection.ReadJSON(&welcome); err != nil {
 		return fmt.Errorf("welcome: %w", err)
 	}
-	if image := os.Getenv("FAKEAGENT_PULLING"); image != "" {
-		if err := connection.WriteJSON(protocol.Pool{
-			Type: protocol.TypePool, Generation: welcome.PoolGeneration, Projects: []protocol.PoolProject{},
-			Pulls: []protocol.PoolPull{{Image: image, State: protocol.PullPulling}},
-		}); err != nil {
-			return fmt.Errorf("pool report: %w", err)
-		}
+	if err := reportPulling(connection, welcome.PoolGeneration); err != nil {
+		return err
 	}
 	fmt.Println("connected")
 	ended := make(chan error, 1)
@@ -90,6 +82,11 @@ func run() error {
 		case <-ctx.Done():
 			_ = connection.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "stopped"), time.Now().Add(time.Second))
 			return nil
+		case <-drain:
+			report := protocol.CapacityReport{Type: protocol.TypeCapacity, Occupied: []uuid.UUID{}, Draining: true}
+			if err := connection.WriteJSON(report); err != nil {
+				return fmt.Errorf("capacity: %w", err)
+			}
 		case err := <-ended:
 			return fmt.Errorf("the server ended the connection: %w", err)
 		case <-ticker.C:
@@ -98,4 +95,31 @@ func run() error {
 			}
 		}
 	}
+}
+
+// reportPulling says that the agent pulls the image of FAKEAGENT_PULLING, if one is set.
+func reportPulling(connection *websocket.Conn, generation int64) error {
+	if image := os.Getenv("FAKEAGENT_PULLING"); image != "" {
+		if err := connection.WriteJSON(protocol.Pool{
+			Type: protocol.TypePool, Generation: generation, Projects: []protocol.PoolProject{},
+			Pulls: []protocol.PoolPull{{Image: image, State: protocol.PullPulling}},
+		}); err != nil {
+			return fmt.Errorf("pool report: %w", err)
+		}
+	}
+	return nil
+}
+
+// dial connects to the agents' socket of the server at base with the key.
+func dial(ctx context.Context, base, key string) (*websocket.Conn, error) {
+	dialer := websocket.Dialer{Subprotocols: []string{protocol.Subprotocol}, HandshakeTimeout: 5 * time.Second}
+	url := "ws" + strings.TrimPrefix(base, "http") + protocol.Route
+	connection, response, err := dialer.DialContext(ctx, url, http.Header{"Authorization": {"Bearer " + key}})
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("dial %s: %w", url, err)
+	}
+	return connection, nil
 }

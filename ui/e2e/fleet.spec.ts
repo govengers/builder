@@ -26,6 +26,10 @@ onAgentServer('a connected agent shows live with its limits and slots; gone, it 
     await expect(section).toContainText('0 of 2 slots running')
     await expect(section.getByRole('button', { name: 'Forget' })).toHaveCount(0) // the server refuses a connected agent
 
+    agent.drain()
+    await expect(section).toHaveAttribute('data-state', 'draining')
+    await expect(section).toContainText('0 running, takes none')
+
     // its process ends: the record says it is gone, live (B1)
     await agent.stop()
     await expect(section).toHaveAttribute('data-state', 'gone')

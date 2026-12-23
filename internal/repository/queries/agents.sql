@@ -18,6 +18,10 @@ RETURNING generation, forgotten_session, forgotten_at;
 UPDATE agents SET disconnected_at = now(), pulling = '{}'
 WHERE key_id = @key_id AND generation = @generation AND disconnected_at IS NULL;
 
+-- name: DrainAgent :execrows
+-- A connected agent that drains has no slots any more; its next hello names them anew.
+UPDATE agents SET capacity = 0 WHERE key_id = @key_id AND generation = @generation AND capacity > 0;
+
 -- name: ListAgents :many
 SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
     a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at, a.pulling

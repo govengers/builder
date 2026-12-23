@@ -11,6 +11,8 @@ const agent = (change: Partial<AgentItem>): AgentItem => ({
 
 test('an agent is connected, gone or forgotten by its record; only a gone one may be forgotten', () => {
   expect(agentState(agent({}))).toBe('connected')
+  expect(agentState(agent({ capacity: 0 }))).toBe('draining')
+  expect(agentState(agent({ capacity: 0, disconnectedAt: '2026-12-05T11:00:00Z' }))).toBe('gone')
   expect(agentState(agent({ disconnectedAt: '2026-12-05T11:00:00Z' }))).toBe('gone')
   expect(agentState(agent({ disconnectedAt: '2026-12-05T11:00:00Z', forgottenAt: '2026-12-05T12:00:00Z' }))).toBe('forgotten')
   // a forget writes its own disconnect when none was written: the same instant
@@ -47,6 +49,7 @@ test('an agent\'s slots line is exact while every running run is held, and says 
   // three agents, the list cut at two runs: the oldest of all agents, so agent c shows none of its runs
   const run = (id: string, agentId: string) => ({ id, agentId }) as RunItem
   const held = runsByAgent([run('1', 'a'), run('2', 'b')])
+  expect(slotsLine(1, 0, false)).toBe('1 running, takes none')
   expect(slotsLine(held.get('a')?.length ?? 0, 2, false)).toBe('1 of 2 slots running')
   expect(slotsLine(held.get('c')?.length ?? 0, 2, true)).toBe('0 running shown, of 2 slots')
 })

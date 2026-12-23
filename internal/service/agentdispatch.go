@@ -144,6 +144,7 @@ type AgentDispatch struct {
 	// holding assigns nothing while the queued runs are not all offered yet (B139); unlike a
 	// pause it leaves the deadlines to run.
 	holding bool
+	pauses  int  // the pauses so far: a read that one crossed says nothing
 	retry   bool // a retry of the assignment is armed
 	// period counts the resumes: a resume takes over what a build's write or a source's call
 	// that began before it was making the dispatch's (owns).
@@ -393,6 +394,9 @@ func (d *AgentDispatch) Pause(paused bool) {
 	d.mutex.Lock()
 	d.paused = paused
 	var overdue []func()
+	if paused {
+		d.pauses++
+	}
 	if !paused {
 		overdue = d.takeOverdue()
 	}
@@ -402,6 +406,7 @@ func (d *AgentDispatch) Pause(paused bool) {
 	}
 	if !paused {
 		d.assign()
+		d.confirmAllDrained()
 	}
 }
 
@@ -432,7 +437,7 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 		case run.IsUnits():
 			d.takeUnitRun(run) // its held assignments are among units (B123)
 		case run.AgentID != nil:
-			d.running[run.ID] = dispatched{agent: *run.AgentID, fence: run.Fence(), project: run.ProjectID}
+			d.adopt(run.ID, *run.AgentID, run.Fence(), run.ProjectID)
 			d.track(run)
 		}
 	}
@@ -599,7 +604,7 @@ func (d *AgentDispatch) resumeRuns(running []model.Run) []runDelivery {
 			continue
 		}
 		delete(d.settling, run.ID)
-		d.running[run.ID] = dispatched{agent: *run.AgentID, fence: run.Fence(), project: run.ProjectID}
+		d.adopt(run.ID, *run.AgentID, run.Fence(), run.ProjectID)
 		d.track(run)
 		d.queue.remove(run.ID)
 		agent := d.agents[*run.AgentID]
@@ -749,6 +754,7 @@ func (d *AgentDispatch) Run(ctx context.Context) error {
 	}
 	go d.recordReleases(ctx)
 	d.assign()
+	d.confirmAllDrained()
 	<-ctx.Done()
 	return nil
 }
@@ -870,6 +876,7 @@ func (d *AgentDispatch) written(agent *dispatchedAgent, run uuid.UUID) (ended bo
 // welcome delivers it); a run the record ended meanwhile is never sent, a run that moved is
 // dropped, a failed write waits again.
 func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiting waitingRun) {
+	defer d.confirmDrained(agent.key) // after the assign's turn to be sent
 	we := wideevent.Begin(d.emitter, "run.assign")
 	defer we.Emit()
 	d.mutex.Lock()
@@ -984,7 +991,7 @@ func (d *AgentDispatch) afterWrite(
 		}
 		return assignResult{outcome: assignSent, fence: fence, seq: seq}
 	}
-	d.running[assigned.ID] = dispatched{agent: agent.key, fence: assigned.Fence(), project: assigned.ProjectID}
+	d.adopt(assigned.ID, agent.key, assigned.Fence(), assigned.ProjectID)
 	d.track(*assigned)
 	d.armBackstop(*assigned)
 	if d.agents[agent.key] != agent || agent.delivered.has(assigned.ID, assigned.Fence()) {
