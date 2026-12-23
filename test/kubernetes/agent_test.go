@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -282,15 +283,110 @@ func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 	t.Run("a drained agent ends its run first", installed.drains)
 }
 
+// enforcesPolicies asks the cluster, with a pod and a policy of the test's own, whether a
+// NetworkPolicy stops anything here: a pod reaches the server, one that a policy denies every
+// egress stops reaching it. Without that, what a sandbox reaches says nothing about the manifests.
+func (i *installation) enforcesPolicies(t *testing.T) bool {
+	t.Helper()
+	const probing = "builder-wall"
+	server, err := i.client.CoreV1().Services(serverNamespace).Get(t.Context(), "server", metav1.GetOptions{})
+	require.NoError(t, err)
+	reach := "nc -w 3 " + server.Spec.ClusterIP + " 8080 </dev/null >/dev/null" // an address: a denied pod has no DNS
+	_, err = i.client.CoreV1().Namespaces().Create(t.Context(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: probing}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = i.client.NetworkingV1().NetworkPolicies(probing).Create(t.Context(), &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "deny"},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"wall": "denied"}},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress},
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	ends := func(name, script string) corev1.PodPhase {
+		_, err := i.client.CoreV1().Pods(probing).Create(t.Context(), &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Labels: map[string]string{"wall": name}},
+			Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{
+				{Name: "probe", Image: "kind-registry:5000/sandbox:ci", Command: []string{"sh", "-c", script}},
+			}},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		var phase corev1.PodPhase
+		require.EventuallyWithT(t, func(collect *assert.CollectT) {
+			pod, err := i.client.CoreV1().Pods(probing).Get(t.Context(), name, metav1.GetOptions{})
+			if assert.NoError(collect, err) {
+				phase = pod.Status.Phase
+				assert.Contains(collect, []corev1.PodPhase{corev1.PodSucceeded, corev1.PodFailed}, phase)
+			}
+		}, 3*time.Minute, time.Second)
+		return phase
+	}
+	require.Equal(t, corev1.PodSucceeded, ends("open", reach), "a pod under no policy reaches the server")
+	return ends("denied", "for n in $(seq 10); do "+reach+" || exit 0; sleep 3; done; exit 1") == corev1.PodSucceeded
+}
+
 // walled judges a run that asks what its sandbox reaches (B157): the cluster's DNS answers, a pod
-// of another namespace does not (the node itself, where this cluster's API server runs, is exempt
-// from every policy); the sleep lets the policy reach the pod.
+// of another namespace does not. That pod, the server, is in the pod network, so a policy can keep
+// it from the sandbox also on a cluster of one node, whose node itself it never can. It is asked
+// again and again, since a policy reaches a new pod's rules some moments after its start; each
+// answer says from where and when, and after five seconds the wall has to stand.
 func (i *installation) walled(t *testing.T, directory string) {
-	code, said, err := i.run(t.Context(), directory, "sleep 5\n"+
-		"nc -w 3 kube-dns.kube-system.svc.cluster.local 53 </dev/null || { echo 'the DNS does not answer'; exit 1; }\n"+
-		"if nc -w 3 server.builder-server.svc.cluster.local 8080 </dev/null; then echo 'the server was reached'; exit 1; fi\n"+
-		"echo walled")
+	if !i.enforcesPolicies(t) {
+		const unenforced = "this cluster enforces no NetworkPolicy: a pod under one that denies all egress still reached the server after 30 s"
+		// in CI the suite is the only proof of the wall, so a skip there would read as proven
+		require.NotEqual(t, "true", os.Getenv("CI"), unenforced)
+		t.Skip(unenforced + ": the wall is not proven here")
+	}
+	code, said, err := i.run(t.Context(), directory, `name=server.builder-server.svc.cluster.local
+resolver=kube-dns.kube-system.svc.cluster.local
+from=$(hostname -i)
+echo "from $from as $(id)"
+sed 's/^/resolv.conf: /' /etc/resolv.conf
+lookup() { nslookup "$1" 2>&1 | awk '/^Name:/ {named=1} named && /^Address/ {print $NF; exit}'; }
+# try HOST PORT says what nc made of it, its exit code and seconds, and succeeds once connected
+try() {
+	tried=$(date +%s)
+	code=0
+	said=$(nc -v -w 3 "$1" "$2" </dev/null 2>&1) || code=$?
+	echo "nc $1:$2 from $from: exit $code after $(($(date +%s) - tried))s: $said"
+	return "$code"
+}
+broken() { echo "the probe itself does not work: $*"; exit 1; }
+resolved=$(lookup "$resolver")
+address=$(lookup "$name")
+test -n "$resolved" && test -n "$address" || broken "nslookup names no address: DNS '$resolved', server '$address'"
+echo "$resolver is $resolved, $name is $address"
+# the control: what the policy allows is reached the way the server is asked, or "closed" says nothing
+try "$resolved" 53 || broken "the DNS, which the policy allows, is not reached by its address"
+# said only, never judged: the same by name
+try "$resolver" 53 || true
+try "$name" 8080 || true
+# the DNS over TCP with a real query (an A record of kubernetes.default.svc.cluster.local, its length
+# before it), counted by the answer's bytes
+bytes=$( (printf '\000\066\022\064\001\000\000\001\000\000\000\000\000\000\012kubernetes\007default\003svc\007cluster\005local\000\000\001\000\001'; sleep 2) | nc -w 3 "$resolved" 53 | wc -c)
+echo "DNS over TCP from $from: $bytes bytes answered"
+began=$(date +%s)
+open=0
+for pause in 0 1 2 2 5 10; do
+	sleep "$pause"
+	age=$(($(date +%s) - began))
+	if try "$address" 8080; then
+		open=$age
+		echo "reached $name ($address:8080), ${age}s into the asking"
+		continue
+	fi
+	# closed is refused, on which busybox says nothing, or timed out, and nothing else: the probe
+	# before showed the server listening, so a refusal was made for it
+	case "$said" in
+	"" | *"timed out"* | *[Rr]efused*) echo "closed: $name ($address:8080), ${age}s into the asking" ;;
+	*) broken "neither refused nor timed out" ;;
+	esac
+done
+try "$resolved" 53 || broken "the DNS by address was reached before and is not now"
+test "$open" -lt 5 || { echo "the server was reached"; exit 1; }
+test "$bytes" -gt 0 || { echo "the DNS does not answer on TCP 53"; exit 1; }
+echo walled`)
 	require.NoError(t, err, said)
+	t.Log(said) // when the wall closed, also where it held in time
 	require.Zero(t, code, said)
 	require.Contains(t, said, "walled")
 }
