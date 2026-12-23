@@ -576,7 +576,8 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 
 // AwaitIntake answers a run with ref once its intake decided it (B92): queued, or finished
 // errored. It takes the intake itself when the dispatcher is idle or has not begun it, else
-// awaits the dispatcher's.
+// awaits the dispatcher's in the record: an intake's event may be one that only found another
+// under way.
 func (a *Application) AwaitIntake(t *testing.T, run uuid.UUID) *model.Run {
 	t.Helper()
 	current, err := a.Runs.ByID(t.Context(), run)
@@ -585,17 +586,15 @@ func (a *Application) AwaitIntake(t *testing.T, run uuid.UUID) *model.Run {
 		return current
 	}
 	_, err = a.Execution.Intake.Reconcile(t.Context(), *current)
-	switch {
-	case errors.Is(err, service.ErrPushInFlight):
-		a.Events.AwaitFields(t, map[string]string{"name": "run.intake", "run.id": run.String()})
-	case errors.Is(err, model.ErrConflict): // the dispatcher's intake decided it first
-	default:
+	// another intake of the run is under way, or decided it first
+	if !errors.Is(err, service.ErrPushInFlight) && !errors.Is(err, model.ErrConflict) {
 		require.NoError(t, err)
 	}
-	decided, err := a.Runs.ByID(t.Context(), run)
-	require.NoError(t, err)
-	require.NotEqual(t, model.RunStateWaiting, decided.State, "its intake decided it")
-	return decided
+	require.Eventually(t, func() bool {
+		current, err = a.Runs.ByID(t.Context(), run)
+		return err == nil && current.State != model.RunStateWaiting
+	}, AwaitDeadline, 10*time.Millisecond, "its intake decides it")
+	return current
 }
 
 // newRemoteControllers wires the routes of git's protocol, the push of a run and what an agent

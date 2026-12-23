@@ -69,12 +69,22 @@ func (h *codeHost) commit(name, content string) string {
 }
 
 // fixedProjects answer one mirrored project.
-type fixedProjects struct{ project *model.Project }
+type fixedProjects struct {
+	project *model.Project
+	// listed, when set, closes at the first listing: a leading period asks once it takes requests.
+	listed chan struct{}
+}
 
 func (p fixedProjects) ByID(context.Context, uuid.UUID) (*model.Project, error) {
 	return p.project, nil
 }
-func (p fixedProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) { return nil, nil }
+
+func (p fixedProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) {
+	if p.listed != nil {
+		close(p.listed)
+	}
+	return nil, nil
+}
 
 // fetchingOrigins is an origin service that fetches one project from a code host into real
 // repositories; fetch requests a fetch and answers its end.
@@ -98,13 +108,13 @@ func newFetchingOrigins(t *testing.T, host *codeHost, project *model.Project, se
 	})
 	require.NoError(t, err)
 	ended := make(chan service.OriginFetch, 4)
-	leadership := &leadingOnce{leading: make(chan struct{})}
+	listed := make(chan struct{})
 	origins, err := service.NewOriginService(&service.OriginServiceOptions{
-		Projects: fixedProjects{project: project}, Repositories: repositories, Fetcher: fetcher, Publisher: publisher,
+		Projects: fixedProjects{project: project, listed: listed}, Repositories: repositories, Fetcher: fetcher, Publisher: publisher,
 		Relay: func(ctx context.Context, target origin.Target) (service.RelaySession, error) {
 			return relay.Open(ctx, target)
 		},
-		Leadership: leadership, Limits: model.NewFetchLimits(64), Interval: time.Millisecond, AtOnce: 2,
+		Leadership: &leadingOnce{}, Limits: model.NewFetchLimits(64), Interval: time.Millisecond, AtOnce: 2,
 		Room: service.NewRoomLedgerOf(func() (int64, error) { return 1 << 40, nil }), Emitter: &testapplication.Events{},
 		Ended: func(_ uuid.UUID, fetch service.OriginFetch) { ended <- fetch }, Secrets: secrets,
 	})
@@ -116,7 +126,7 @@ func newFetchingOrigins(t *testing.T, host *codeHost, project *model.Project, se
 		cancel()
 		testapplication.Receive(t, done, testapplication.AwaitDeadline, "the origin service's end")
 	})
-	testapplication.Receive(t, leadership.leading, testapplication.AwaitDeadline, "leadership.leading")
+	testapplication.Receive(t, listed, testapplication.AwaitDeadline, "the period's listing")
 	return &fetchingOrigins{repositories: repositories, origins: origins, ended: ended}
 }
 

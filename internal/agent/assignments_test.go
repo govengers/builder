@@ -890,11 +890,11 @@ func TestNoAssignmentBeforeTheEventStreamOpened(t *testing.T) {
 	commit := project(t, application)
 	host := hosting{runtime: runtimeWithoutEvents(t), session: uuid.New(), store: newMemoryStore()}
 	hostedAs(t, application, key, host)
-	run := requestRef(t, application, commit)
-	time.Sleep(time.Second) //nolint:forbidigo // nothing happens is what the test shows
-	current, err := application.Runs.ByID(t.Context(), run)
-	require.NoError(t, err)
-	require.Equal(t, model.RunStateQueued, current.State, "no free slot before the event stream opened")
+	run := requestRef(t, application, commit) // queued: its intake decided it
+	require.Never(t, func() bool {
+		current, err := application.Runs.ByID(t.Context(), run)
+		return err == nil && current.State != model.RunStateQueued
+	}, time.Second, 10*time.Millisecond, "no free slot before the event stream opened")
 }
 
 // proofWaitingOnShutdown are fakeExecutions whose start check removes its probe on the agent's

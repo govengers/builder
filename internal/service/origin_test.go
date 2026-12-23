@@ -21,9 +21,8 @@ import (
 
 // leadingOnce leads from Run's start until the test pauses it.
 type leadingOnce struct {
-	mutex   sync.Mutex
-	pause   context.CancelFunc
-	leading chan struct{} // closed when the work began; nil makes none
+	mutex sync.Mutex
+	pause context.CancelFunc
 }
 
 func (l *leadingOnce) WhileLeading(ctx context.Context, work func(ctx context.Context) error) error {
@@ -31,12 +30,6 @@ func (l *leadingOnce) WhileLeading(ctx context.Context, work func(ctx context.Co
 	l.mutex.Lock()
 	l.pause = cancel
 	l.mutex.Unlock()
-	if l.leading != nil {
-		go func() {
-			time.Sleep(10 * time.Millisecond) // past the period's clean and start requests
-			close(l.leading)
-		}()
-	}
 	_ = work(leading)
 	<-ctx.Done()
 	return nil
