@@ -280,6 +280,7 @@ func TestANewAgentWaitsForTheLastProcessOfAnOldFetch(t *testing.T) {
 	hanging := hangingGit(t)
 	agent, supervisor := playAgentFetching(t, server, commit, hanging)
 	require.NoError(t, syscall.Kill(supervisor, syscall.SIGSTOP))
+	t.Cleanup(func() { _ = syscall.Kill(supervisor, syscall.SIGCONT) }) // a failure before the SIGCONT below leaves no stopped process
 	require.NoError(t, agent.Process.Kill())
 	_ = agent.Wait()
 	next := server.store(t)
