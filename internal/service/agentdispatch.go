@@ -144,7 +144,7 @@ type AgentDispatchOptions struct {
 	Logs                 *runlog.Logs
 	Emitter              wideevent.Emitter
 	RecordAttemptTimeout time.Duration
-	// ImageWait is how long a run waits for an agent that reported its image: zero is the hub's
+	// ImageWait bounds a run's wait for an agent that reported its image: zero is the hub's
 	// grace, negative none (a test's).
 	ImageWait time.Duration
 	AfterFunc func(delay time.Duration, work func()) func() bool
@@ -544,14 +544,14 @@ func (d *AgentDispatch) Stop() {
 func (d *AgentDispatch) assign() {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.ctx == nil || d.paused || d.ctx.Err() != nil {
+	if d.ctx == nil || d.paused || d.ctx.Err() != nil || len(d.queue.waiting) == 0 {
 		return
 	}
 	var earliest time.Time
 	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
 	executing := d.executingByProject()
 	routed := func(run *waitingRun) bool {
-		agent, until := d.route(*run, routes)
+		agent, until := d.route(run, routes)
 		if agent == nil {
 			run.waitedForImage = true
 			if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
@@ -565,7 +565,7 @@ func (d *AgentDispatch) assign() {
 		if !found {
 			break
 		}
-		agent, _ := d.route(next, routes)
+		agent, _ := d.route(&next, routes)
 		agent.pending++
 		d.writing[next.run] = dispatched{agent: agent.key, project: next.project}
 		d.inflight[agent.key]++

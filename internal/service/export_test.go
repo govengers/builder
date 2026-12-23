@@ -227,3 +227,34 @@ func (d *Dispatcher) HoldsUnit(id uuid.UUID) bool {
 func (d *Dispatcher) DeliveredOf(id uuid.UUID) *time.Time {
 	return d.agents.(*AgentDispatch).delivered(id)
 }
+
+// HoldsFetchState says whether the leading period keeps admission state for the project, as a
+// taken request does.
+func (s *OriginService) HoldsFetchState(project uuid.UUID) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	_, found := s.states[project]
+	return found
+}
+
+// CompareOnResync runs the following goroutine's work on a resync, on the caller's goroutine.
+func (s *OriginService) CompareOnResync(ctx context.Context) {
+	changes := newProjectChanges()
+	changes.onResync()
+	s.compareChanges(ctx, changes)
+}
+
+// LimitOf is the most runs of the project the Agents start at once, 0 for no limit.
+func (d *Dispatcher) LimitOf(project uuid.UUID) int {
+	switch agents := d.agents.(type) {
+	case *AgentDispatch:
+		agents.mutex.Lock()
+		defer agents.mutex.Unlock()
+		return agents.queue.limits[project]
+	case *localAgents:
+		agents.scheduler.mutex.Lock()
+		defer agents.scheduler.mutex.Unlock()
+		return agents.scheduler.queue.limits[project]
+	}
+	return 0
+}

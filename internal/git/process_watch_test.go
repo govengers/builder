@@ -21,7 +21,7 @@ func TestRunKillsGitAndItsHelpersWhenTheContextEnds(t *testing.T) {
 	shims := t.TempDir()
 	// A git whose helper ignores SIGTERM and keeps standard error open, as a hung remote helper does.
 	script := "#!/bin/sh\n(trap '' TERM INT; exec sleep 30) &\nexec sleep 30\n"
-	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	testprocess.WriteExecutable(t, filepath.Join(shims, "git"), script)
 	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
@@ -37,7 +37,7 @@ func TestRunKillsGitAtTheOutputBound(t *testing.T) {
 	shims := t.TempDir()
 	// A git whose helper floods standard error and would run for half a minute.
 	script := "#!/bin/sh\nwhile :; do echo flood >&2; done &\nexec sleep 30\n"
-	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	testprocess.WriteExecutable(t, filepath.Join(shims, "git"), script)
 	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
 	started := time.Now()
 
@@ -52,7 +52,7 @@ func TestRunKillsAHelperThatOutlivesGit(t *testing.T) {
 	marker := filepath.Join(shims, "helper.pid")
 	// git exits at once; its helper keeps standard error open and would flood it after a moment.
 	script := "#!/bin/sh\nsh -c 'echo $$ > \"" + marker + "\"; sleep 0.2; while :; do echo flood >&2; done' &\nwhile [ ! -s \"" + marker + "\" ]; do :; done\nexit 0\n"
-	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	testprocess.WriteExecutable(t, filepath.Join(shims, "git"), script)
 	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
 	started := time.Now()
 
@@ -80,7 +80,7 @@ func TestRunKillsAQuietHelperWhenGitExits(t *testing.T) {
 	marker := filepath.Join(shims, "helper.pid")
 	// git exits once its helper runs; the helper keeps standard error open and stays quiet.
 	script := "#!/bin/sh\nsh -c 'echo $$ > \"" + marker + "\"; exec sleep 30' &\nwhile [ ! -s \"" + marker + "\" ]; do :; done\nexit 0\n"
-	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	testprocess.WriteExecutable(t, filepath.Join(shims, "git"), script)
 	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
 	started := time.Now()
 

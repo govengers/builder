@@ -178,11 +178,12 @@ func TestAHelloDecidesAboutAbandonedHeldAndForeignSessionRuns(t *testing.T) {
 
 	restarted := testapplication.NewHello() // a new session
 	restarted.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + held.String() + `","fence":1,` +
-		`"outcome":{"verdict":"green","exitCode":0,"summary":""},"digest":"","logBytes":0,"stages":{}}`)}
+		`"outcome":{"verdict":"green","exitCode":0,"summary":""},"digest":"","logBytes":0,"stages":{},"load":{"neighbours":3}}`)}
 	third := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	require.Empty(t, third.Hello(restarted).Assignments)
 	recorded := awaitRun(t, application, held, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, recorded.Verdict, "the held outcome of the earlier session")
+	require.Equal(t, &model.Load{Neighbours: new(int64(3))}, recorded.Load, "with the load the agent kept (B133)")
 	endedWith(t, application, lost, model.SummaryAgentRestarted)
 }
 

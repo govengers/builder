@@ -18,6 +18,12 @@ type reporter interface {
 	snapshotTaken(taken snapshot.Snapshot, duration time.Duration)
 	requested(requested RequestedRun)
 	pushed(requested RequestedRun, commit string, duration time.Duration)
+	// pushingRef is a --ref run that ended because the server lacks its commit, which is pushed
+	// to another run now.
+	pushingRef(lacking Run)
+	// refNotPushed is a commit of --ref the server lacks that cannot be pushed; the run's verdict
+	// stands. It goes to standard error in both forms.
+	refNotPushed(ref string, failure error)
 	// maintenance is a push the server's object collection refused, tried again at until.
 	maintenance(until time.Time)
 	// retrying is the request of a run sent again: its attempt-th attempt after wait, because of
@@ -74,6 +80,14 @@ func (h *humanReporter) pushed(requested RequestedRun, commit string, duration t
 	h.line("pushed %s as %s in %s", short(commit), requested.RefName, roundDuration(duration))
 }
 
+func (h *humanReporter) pushingRef(lacking Run) {
+	h.line("run %s: %s; %s is judged as a snapshot: its tree is pushed from this repository", lacking.ID, lacking.Summary, short(lacking.Commit))
+}
+
+func (h *humanReporter) refNotPushed(ref string, failure error) {
+	h.line("--ref %s cannot be pushed instead: %v", ref, failure)
+}
+
 func (h *humanReporter) maintenance(until time.Time) {
 	h.line("the project's repository is under maintenance until %s at the latest; pushing again then", until.Local().Format(time.RFC3339))
 }
@@ -96,6 +110,9 @@ func (h *humanReporter) log(string) io.WriteCloser {
 
 func (h *humanReporter) ended(outcome runOutcome) {
 	h.line("%s", humanSummary(outcome))
+	if line := loadLine(outcome.Run); line != "" {
+		h.line("%s", line)
+	}
 	for _, line := range stageTable(outcome.Run.StageDurations) {
 		h.line("%s", line)
 	}
@@ -242,6 +259,14 @@ func (j *jsonReporter) retrying(attempt int, wait time.Duration, failure error) 
 	j.stderr.retrying(attempt, wait, failure)
 }
 
+func (j *jsonReporter) pushingRef(lacking Run) {
+	j.emit(map[string]any{"event": "pushingRef", "run": lacking.ID, "commit": lacking.Commit, "summary": lacking.Summary})
+}
+
+func (j *jsonReporter) refNotPushed(ref string, failure error) {
+	j.stderr.refNotPushed(ref, failure)
+}
+
 func (j *jsonReporter) maintenance(until time.Time) {
 	j.emit(map[string]any{"event": "maintenance", "until": until.UTC().Format(time.RFC3339)})
 }
@@ -263,6 +288,7 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 		"exitCode": run.ExitCode, "timedOut": run.TimedOut, "summary": run.Summary, "exit": outcome.Exit,
 		"durationsMs": durationsInMilliseconds(outcome.Durations),
 		"stages":      stagesOrEmpty(run.StageDurations),
+		"load":        run.Load,
 		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
 	}
 	j.emit(event)

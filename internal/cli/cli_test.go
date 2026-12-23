@@ -25,6 +25,7 @@ import (
 	"github.com/govengers/builder/internal/follow"
 	"github.com/govengers/builder/internal/push"
 	"github.com/govengers/builder/internal/snapshot"
+	"github.com/govengers/builder/pkg/api"
 )
 
 const (
@@ -724,6 +725,9 @@ type harness struct {
 	connections    []string
 	snapshots      int
 	snapshotError  error
+	snapshotted    []string // the commits SnapshotCommit was asked for
+	commitError    error
+	commitTakes    time.Duration
 	pushes         []push.Target
 	pushedCommit   string
 	pushError      error
@@ -770,6 +774,11 @@ func newHarness(t *testing.T) *harness {
 			built.snapshots++
 			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.snapshotError
 		},
+		SnapshotCommit: func(_ context.Context, _ string, of string) (snapshot.Snapshot, error) {
+			built.snapshotted = append(built.snapshotted, of)
+			time.Sleep(built.commitTakes)
+			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.commitError
+		},
 		PushSnapshot: func(ctx context.Context, _ string, taken snapshot.Snapshot, target push.Target) (string, error) {
 			require.NotNil(t, target.Refused, "a refusal of the server's object collection is not retried blindly")
 			target.Refused = nil
@@ -815,8 +824,10 @@ type fakeAPI struct {
 	// maintenanceUntil is the window's end a waiting read names (design B117).
 	maintenanceUntil *time.Time
 	reads            int
-	mutex            sync.Mutex
-	run              cli.Run
+	// firstReads are the answers of the first reads of a run, one each, before run.
+	firstReads []cli.Run
+	mutex      sync.Mutex
+	run        cli.Run
 	// requests are the run's requests without their id and hook, which requestIDs and retrying
 	// keep.
 	requests   []cli.RunRequest
@@ -867,6 +878,11 @@ func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
 		f.runErrors--
 		return cli.Run{}, errors.New("the server could not be reached")
 	}
+	if len(f.firstReads) > 0 {
+		first := f.firstReads[0]
+		f.firstReads = f.firstReads[1:]
+		return first, nil
+	}
 	if f.waitingReads > 0 {
 		f.waitingReads--
 		return cli.Run{ID: f.run.ID, State: cli.RunStateWaiting, MaintenanceUntil: f.maintenanceUntil}, nil
@@ -890,6 +906,8 @@ func (f *fakeAPI) Runs(_ context.Context, filter cli.RunFilter) ([]cli.Run, erro
 }
 
 type fakeFollower struct {
+	// firstEnds are the end frames of the first follows, one each, before end.
+	firstEnds     []follow.End
 	log           string
 	end           follow.End
 	err           error
@@ -919,6 +937,11 @@ func (f *fakeFollower) Follow(ctx context.Context, id string, offset int64, outp
 		f.interruptWith() // Ctrl-C while the log streams
 		<-ctx.Done()
 		return follow.End{}, ctx.Err()
+	}
+	if len(f.firstEnds) > 0 {
+		first := f.firstEnds[0]
+		f.firstEnds = f.firstEnds[1:]
+		return first, f.err
 	}
 	return f.end, f.err
 }
@@ -965,3 +988,27 @@ func commitInRepository(t *testing.T, directory string) string {
 type fullDisk struct{}
 
 func (fullDisk) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+// A followed run says its load under the verdict line, and --json carries it (B133).
+func TestRunSaysTheLoadOfARunThatIsNotGreen(t *testing.T) {
+	red := func(t *testing.T) *harness {
+		t.Helper()
+		harness := newHarness(t)
+		harness.api.run.Verdict, harness.api.run.ExitCode = cli.VerdictRed, new(1)
+		harness.api.run.Load = &api.RunLoad{ThrottledPercent: new(45.0), Neighbours: new(int64(2))}
+		harness.follower.end = follow.End{State: "finished", Verdict: "red", ExitCode: new(1), Offset: 13}
+		return harness
+	}
+
+	text := red(t)
+	require.Equal(t, cli.ExitRed, text.run("run", "check"))
+	require.Contains(t, text.stderr.String(), "\nload: throttled in 45% of periods  neighbours 2\n")
+
+	events := red(t)
+	require.Equal(t, cli.ExitRed, events.run("run", "check", "--json"))
+	decoded := decodeEvents(t, events.stdout.String())
+	load, is := decoded[len(decoded)-1]["load"].(map[string]any)
+	require.True(t, is, "the end event carries the load")
+	require.InDelta(t, 45, load["throttledPercent"], 0)
+	require.InDelta(t, 2, load["neighbours"], 0)
+}

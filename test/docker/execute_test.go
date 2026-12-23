@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/moby/moby/api/types/events"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/engine"
 	agentexecute "github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/client/docker"
@@ -40,6 +40,25 @@ type agentSide struct {
 	tree map[string]string
 }
 
+// routed hands the engine's events to the executor, as the agent's host does; dropOOM keeps the
+// oom events from it. The first ActivityMissed says on opened that the stream is open.
+func routed(executor *agentexecute.Executor, opened chan<- struct{}, dropOOM bool) func(containers.Event) {
+	first := true
+	return func(event containers.Event) {
+		switch {
+		case event.Kind == containers.ContainerExited:
+			executor.ContainerDied(event.Container)
+		case event.Kind == containers.MemoryKill && !dropOOM:
+			executor.ContainerOOM(event.Container)
+		case event.Kind == containers.ActivityMissed && !first:
+			go executor.Resync(context.Background())
+		case event.Kind == containers.ActivityMissed:
+			first = false
+			opened <- struct{}{}
+		}
+	}
+}
+
 // newAgentSide wires an executor the way the agent does; dropOOM drops the runtime's oom events,
 // as a daemon that never sends one (B88: 3 of 20 memory kills on Docker 28 came with neither).
 func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
@@ -54,23 +73,6 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	var executor *agentexecute.Executor
 	side.engine, err = engine.New(&engine.Options{
 		Socket: socket, Instance: side.instance, Registerer: prometheus.NewRegistry(), Namespace: "builder",
-		ContainerEvent: func(event events.Message) {
-			switch {
-			case event.Action == events.ActionDie:
-				executor.ContainerDied(event.Actor.ID)
-			case event.Action == events.ActionOOM && !dropOOM:
-				executor.ContainerOOM(event.Actor.ID)
-			}
-		},
-		Opened: func(reopened bool) {
-			if reopened {
-				go executor.Resync(context.Background())
-			}
-			select {
-			case opened <- struct{}{}:
-			default:
-			}
-		},
 	})
 	require.NoError(t, err)
 	executor, err = agentexecute.New(agentexecute.Options{
@@ -107,7 +109,7 @@ func newAgentSide(t *testing.T, dropOOM bool) *agentSide {
 	side.executor = executor
 	ctx, cancel := context.WithCancel(context.Background())
 	watched := make(chan error, 1)
-	go func() { watched <- side.engine.Watch(ctx) }()
+	go func() { watched <- side.engine.Watch(ctx, routed(executor, opened, dropOOM)) }()
 	t.Cleanup(func() {
 		cancel()
 		require.ErrorIs(t, <-watched, context.Canceled)
@@ -231,7 +233,7 @@ func (s *agentSide) requireNothingLeft(t *testing.T) {
 func TestTheAgentsStartCheckProvesThisHostsCgroups(t *testing.T) {
 	t.Parallel()
 	side := newAgentSide(t, false)
-	require.NoError(t, side.executor.ProveCgroups(t.Context(), side.imageID))
+	require.NoError(t, side.executor.ProveCgroups(t.Context(), image, side.imageID))
 }
 
 // A run end to end on the runtime: the workspace checked out, the output relayed, the status
@@ -275,6 +277,25 @@ func TestARunPastItsTimeoutIsRed(t *testing.T) {
 	require.Equal(t, model.VerdictRed, result.Outcome.Verdict)
 	require.Equal(t, "timed out after 1 s", result.Outcome.Summary)
 	require.True(t, result.Outcome.TimedOut)
+}
+
+// A command that wants twice its CPU limit reports that it was throttled, and one that ran alone
+// no neighbours (B133): the figures of this host's real cgroup.
+func TestTheLoadOfARunIsMeasuredOnTheRuntime(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	result, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", "timeout 5 yes >/dev/null & timeout 5 yes >/dev/null; wait")
+	load := result.Load
+	require.NotNil(t, load, result.Outcome.Summary)
+	require.NotNil(t, load.Periods)
+	require.NotNil(t, load.ThrottledPeriods)
+	require.Positive(t, *load.Periods)
+	require.Greater(t, float64(*load.ThrottledPeriods)/float64(*load.Periods), 0.4, "two busy processes on one CPU")
+	require.NotNil(t, load.UsageMicros)
+	require.Positive(t, *load.UsageMicros)
+	require.NotNil(t, load.CPUSomeMicros, "cpu.pressure")
+	require.NotNil(t, load.MemoryPeakBytes, "memory.peak")
+	require.Zero(t, *load.Neighbours)
 }
 
 // A job killed for memory is errored "killed for memory", with the runtime's oom event and without

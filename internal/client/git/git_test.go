@@ -24,6 +24,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 func TestMain(m *testing.M) {
@@ -155,7 +156,7 @@ func requireReceivePackWithoutAutoGC(t *testing.T, push func(remote string)) {
 	remote, seen := filepath.Join(t.TempDir(), "remote.git"), filepath.Join(t.TempDir(), "seen")
 	output, err := exec.CommandContext(t.Context(), "git", "init", "--quiet", "--bare", remote).CombinedOutput()
 	require.NoError(t, err, string(output))
-	writeExecutable(t, filepath.Join(remote, "hooks", "post-receive"), "#!/bin/sh\ngit config --get receive.autogc > "+seen+"\n")
+	testprocess.WriteExecutable(t, filepath.Join(remote, "hooks", "post-receive"), "#!/bin/sh\ngit config --get receive.autogc > "+seen+"\n")
 	push(remote)
 	recorded, err := os.ReadFile(seen) //nolint:gosec // G304: the test's own temporary file
 	require.NoError(t, err)

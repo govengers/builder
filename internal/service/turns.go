@@ -17,6 +17,10 @@ type waitingRun struct {
 	image          string
 	offered        time.Time
 	waitedForImage bool
+	// departure is the last end of a holder of its image the run waited anew for, departures how
+	// many it did (imageWaitLimit).
+	departure  time.Time
+	departures int
 }
 
 func compareWaiting(left, right waitingRun) int {

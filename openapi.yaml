@@ -2942,6 +2942,15 @@
           "kind": {
             "$ref": "#/components/schemas/RecipeKind"
           },
+          "load": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RunLoad"
+              }
+            ],
+            "nullable": true,
+            "type": "object"
+          },
           "maintenanceUntil": {
             "format": "date-time",
             "nullable": true,
@@ -3060,7 +3069,8 @@
           "savedSeconds",
           "filesPrunedAt",
           "maintenanceUntil",
-          "agentId"
+          "agentId",
+          "load"
         ],
         "type": "object"
       },
@@ -3094,6 +3104,67 @@
           "offset",
           "total",
           "items"
+        ],
+        "type": "object"
+      },
+      "RunLoad": {
+        "properties": {
+          "cpuLimit": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "cpuSeconds": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "cpuWaitSeconds": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "ioWaitSeconds": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "memoryLimitBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "memoryPeakBytes": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "memoryWaitSeconds": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "neighbours": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "throttledPercent": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          }
+        },
+        "required": [
+          "cpuSeconds",
+          "cpuLimit",
+          "throttledPercent",
+          "cpuWaitSeconds",
+          "memoryWaitSeconds",
+          "ioWaitSeconds",
+          "memoryPeakBytes",
+          "memoryLimitBytes",
+          "neighbours"
         ],
         "type": "object"
       },
