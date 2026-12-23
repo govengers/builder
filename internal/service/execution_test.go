@@ -751,7 +751,7 @@ func TestARunTurnedAwayForItsLeftoverRunsOnceTheLeftoverIsGone(t *testing.T) {
 	dispatcher, err := service.NewDispatcher(&service.DispatcherOptions{
 		RunService: application.Runs, IntakeService: application.Execution.Intake, ExecutionService: application.Execution.Executions,
 		AnswerService: application.Execution.Answers,
-		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: silentFeed{},
+		Sandboxes:     application.Execution.Sandboxes, Logs: application.Execution.Logs, ChangeFeed: scriptedFeed{},
 		Emitter: application.Events, Slots: 2, WaitingDeadline: time.Hour, Registerer: prometheus.NewRegistry(), AfterFunc: timer.AfterFunc,
 	})
 	require.NoError(t, err)

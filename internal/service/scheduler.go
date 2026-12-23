@@ -23,6 +23,8 @@ type Scheduler struct {
 	// paused holds every free slot while the server does not lead (B81), apart from blocked,
 	// which a runtime that cannot list its leftovers sets and clears.
 	paused bool
+	// holding holds them while the waiting runs are not all offered yet (B139).
+	holding bool
 }
 
 // SchedulerOptions configures a Scheduler: Slots is the number of runs executing at once, Start
@@ -92,8 +94,16 @@ func (s *Scheduler) Pause(paused bool) {
 	s.startWaiting(false)
 }
 
+// Hold holds every free slot while the runs that wait are not all offered yet, and on release
+// starts those whose turn it is among all of them (B139).
+func (s *Scheduler) Hold(held bool) {
+	s.mutex.Lock()
+	s.holding = held
+	s.startWaiting(false)
+}
+
 // held says whether the free slots are held; the caller holds the mutex.
-func (s *Scheduler) held() bool { return s.blocked || s.paused }
+func (s *Scheduler) held() bool { return s.blocked || s.paused || s.holding }
 
 // startWaiting starts the runs whose turn it is in the free slots unless they are held, and
 // unlocks the mutex the caller holds before it calls Changed, which it does when changed says the

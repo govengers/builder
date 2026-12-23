@@ -399,3 +399,33 @@ func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 	require.Equal(t, dispatched{agent: agent.key, fence: 1}, dispatch.running[unit.ID])
 	require.Equal(t, unit, dispatch.units[unit.ID])
 }
+
+// An assignment that is running and still being written, as a resume leaves one, counts once for
+// its project.
+func TestAnAssignmentBothRunningAndBeingWrittenCountsOnce(t *testing.T) {
+	t.Parallel()
+	run, project := uuid.New(), uuid.New()
+	dispatch := &AgentDispatch{
+		running: map[uuid.UUID]dispatched{run: {project: project}},
+		writing: map[uuid.UUID]dispatched{run: {project: project}, uuid.New(): {project: project}},
+	}
+
+	require.Equal(t, map[uuid.UUID]int{project: 2}, dispatch.executingByProject())
+}
+
+// A resume that found the commit of an assignment still being written tells the write: when that
+// ends without its answer, the run is delivered, not queued again behind itself (B139).
+func TestAnAssignmentFoundAtAResumeIsDeliveredThoughItsWriteFails(t *testing.T) {
+	t.Parallel()
+	connection := &recordingConnection{}
+	dispatch, agent := newDispatchOf(t, connection)
+	run := model.Run{ID: uuid.New(), ProjectID: uuid.New(), AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}}
+	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = dispatched{agent: agent.key, project: run.ProjectID}, 1, 1
+
+	require.Empty(t, dispatch.resumeRuns([]model.Run{run}), "left to the write")
+	outcome, _ := dispatch.afterWrite(agent, waitingRun{run: run.ID, project: run.ProjectID}, nil, context.DeadlineExceeded)
+
+	require.Equal(t, assignSent, outcome)
+	require.Len(t, connection.frames, 1)
+	require.Empty(t, dispatch.queue.waiting)
+}

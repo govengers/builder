@@ -19,7 +19,7 @@ import Icon from '@/ui/Icon/Icon.vue'
 import Input from '@/ui/Input/Input.vue'
 import Select from '@/ui/Select/Select.vue'
 import Textarea from '@/ui/Textarea/Textarea.vue'
-import { createRequest, draftOf, lineOfEntry, type ProjectDraft, unitTimeoutConflict, unitsSummary, updateRequest } from './draft'
+import { createRequest, draftOf, editOf, lineOfEntry, type ProjectDraft, unitTimeoutConflict, unitsSummary } from './draft'
 
 const props = defineProps<{ project?: ProjectItem | undefined }>()
 const open = defineModel<boolean>({ default: false })
@@ -30,12 +30,14 @@ const draft = ref<ProjectDraft>(draftOf(undefined))
 const fields = ref<Readonly<Record<string, string>>>({})
 const failure = ref<string>()
 const saving = ref(false)
+let edit: ReturnType<typeof editOf> | undefined
 const editing = computed(() => props.project !== undefined)
 const kinds = [{ value: 'check', label: 'check' }, { value: 'full', label: 'full' }]
 
 watch(open, (now) => {
   if (!now) return
-  draft.value = draftOf(props.project)
+  edit = props.project === undefined ? undefined : editOf(props.project)
+  draft.value = edit?.draft ?? draftOf(undefined)
   fields.value = {}
   failure.value = undefined
 }, { immediate: true })
@@ -59,10 +61,10 @@ async function save(): Promise<void> {
   failure.value = undefined
   try {
     let saved: ProjectItem
-    if (props.project === undefined) {
+    if (props.project === undefined || edit === undefined) {
       saved = await pair.value.connection.call(calls.createProject, {}, createRequest(draft.value))
     } else {
-      const change = updateRequest(props.project, draft.value)
+      const change = edit.request(draft.value)
       saved = Object.keys(change).length === 0 ? props.project : await pair.value.connection.call(calls.updateProject, { name: props.project.name }, change)
     }
     open.value = false

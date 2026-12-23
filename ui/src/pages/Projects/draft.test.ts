@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 import type { ProjectItem, RecipeUnits } from '@/api/types'
-import { createRequest, draftOf, lineOfEntry, recipesOf, unitTimeoutConflict, unitsSummary, updateRequest } from './draft'
+import { createRequest, draftOf, lineOfEntry, recipesOf, unitTimeoutConflict, unitsSummary, updateRequest, editOf } from './draft'
 
 const awkward = ['sh', '-c', 'echo first\necho second', '  leading spaces', '', 'trailing ']
 const project: ProjectItem = {
@@ -114,4 +114,13 @@ test('the run limit is sent when it changed, an emptied one clears it', () => {
   expect(updateRequest(limited, emptied)).toEqual({})
   emptied.maximumRunning = null
   expect(updateRequest(limited, emptied)).toEqual({ clearMaximumRunning: true })
+})
+
+test('an edit compares with the project as it was opened, so a change made meanwhile is not undone', () => {
+  const live: ProjectItem = JSON.parse(JSON.stringify(project)) as ProjectItem
+  const edit = editOf(live)
+  Object.assign(live, { maximumRunning: 1, image: 'example.com/go:9', originUrl: 'https://example.com/shop.git' })
+  expect(edit.request(edit.draft)).toEqual({})
+  edit.draft.image = 'example.com/go:2'
+  expect(edit.request(edit.draft)).toEqual({ image: 'example.com/go:2' })
 })

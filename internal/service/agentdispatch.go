@@ -118,6 +118,9 @@ type AgentDispatch struct {
 	metrics dispatchMetrics
 	stages  StageObserver
 	paused  bool
+	// holding assigns nothing while the queued runs are not all offered yet (B139); unlike a
+	// pause it leaves the deadlines to run.
+	holding bool
 	retry   bool // a retry of the assignment is armed
 }
 
@@ -127,6 +130,8 @@ type dispatched struct {
 	agent   uuid.UUID
 	fence   int64
 	project uuid.UUID
+	// found is set on a writing entry whose commit a resume read.
+	found *model.Run
 }
 
 // assignRetry is the wait before a failed assignment is tried again.
@@ -320,6 +325,16 @@ func (d *AgentDispatch) Pause(paused bool) {
 	}
 }
 
+// Hold implements Agents.
+func (d *AgentDispatch) Hold(held bool) {
+	d.mutex.Lock()
+	d.holding = held
+	d.mutex.Unlock()
+	if !held {
+		d.assign()
+	}
+}
+
 // Ready implements Agents.
 func (*AgentDispatch) Ready() error { return nil }
 
@@ -328,11 +343,11 @@ func (*AgentDispatch) Ready() error { return nil }
 func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 	running, err := d.runningWithAssignments(ctx)
 	if err != nil {
-		return []error{err}
+		return []error{fmt.Errorf("%w: the running runs: %w", ErrRecordUnread, err)}
 	}
 	units, err := d.heldUnits(ctx)
 	if err != nil {
-		return []error{err}
+		return []error{fmt.Errorf("%w: the held units: %w", ErrRecordUnread, err)}
 	}
 	d.mutex.Lock()
 	for _, run := range running {
@@ -400,17 +415,12 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	defer d.beginRead()()
 	running, err := d.runningWithAssignments(ctx)
 	if err != nil {
-		return []error{err}
+		return []error{fmt.Errorf("%w: the running runs: %w", ErrRecordUnread, err)}
 	}
 	units, err := d.heldUnits(ctx)
 	if err != nil {
-		return []error{err}
+		return []error{fmt.Errorf("%w: the held units: %w", ErrRecordUnread, err)}
 	}
-	type delivery struct {
-		agent *dispatchedAgent
-		run   model.Run
-	}
-	var deliveries []delivery
 	d.mutex.Lock()
 	for run, held := range d.running {
 		d.settling[run] = held // until the record says it still runs or how it ended
@@ -420,20 +430,7 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 		delete(d.settling, unit.ID)
 	}
 	d.takeUnitAssignments(units, running)
-	for _, run := range running {
-		if run.AgentID == nil {
-			continue
-		}
-		delete(d.settling, run.ID)
-		d.running[run.ID] = dispatched{agent: *run.AgentID, fence: run.Fence(), project: run.ProjectID}
-		d.track(run)
-		d.queue.remove(run.ID)
-		agent := d.agents[*run.AgentID]
-		_, written := d.writing[run.ID]
-		if !written && agent != nil && !agent.delivered[run.ID] && run.TakenBy(agent.session) {
-			deliveries = append(deliveries, delivery{agent: agent, run: run})
-		}
-	}
+	deliveries := d.resumeRuns(running)
 	for _, verdict := range d.verdicts {
 		signal(verdict.wake)
 	}
@@ -446,6 +443,38 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 		d.deliver(next.agent, next.run)
 	}
 	return failures
+}
+
+// runDelivery is a running run a connected agent's connection lacks.
+type runDelivery struct {
+	agent *dispatchedAgent
+	run   model.Run
+}
+
+// resumeRuns takes a resume's running runs again, and answers the ones to deliver; the caller
+// holds the mutex. A write still in flight is told what was read of its run: it delivers it,
+// whatever its own answer.
+func (d *AgentDispatch) resumeRuns(running []model.Run) []runDelivery {
+	var deliveries []runDelivery
+	for _, run := range running {
+		if run.AgentID == nil {
+			continue
+		}
+		delete(d.settling, run.ID)
+		d.running[run.ID] = dispatched{agent: *run.AgentID, fence: run.Fence(), project: run.ProjectID}
+		d.track(run)
+		d.queue.remove(run.ID)
+		agent := d.agents[*run.AgentID]
+		written, writing := d.writing[run.ID]
+		switch {
+		case writing && written.agent == *run.AgentID:
+			written.found = &run
+			d.writing[run.ID] = written
+		case !writing && agent != nil && !agent.delivered[run.ID] && run.TakenBy(agent.session):
+			deliveries = append(deliveries, runDelivery{agent: agent, run: run})
+		}
+	}
+	return deliveries
 }
 
 // settleEnded sends `settled` for each assignment that left running while the server was paused,
@@ -556,7 +585,7 @@ func (d *AgentDispatch) Stop() {
 func (d *AgentDispatch) assign() {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.ctx == nil || d.paused || d.ctx.Err() != nil || len(d.queue.waiting) == 0 {
+	if d.ctx == nil || d.paused || d.holding || d.ctx.Err() != nil || len(d.queue.waiting) == 0 {
 		return
 	}
 	var earliest time.Time
@@ -594,8 +623,11 @@ func (d *AgentDispatch) executingByProject() map[uuid.UUID]int {
 	for _, held := range d.running {
 		executing[held.project]++
 	}
-	for _, written := range d.writing {
-		executing[written.project]++
+	for id, written := range d.writing {
+		// An assignment a resume found committed is both until its write ends: it counts once.
+		if _, running := d.running[id]; !running {
+			executing[written.project]++
+		}
 	}
 	return executing
 }
@@ -635,14 +667,20 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 		assigned, err = d.assignedBefore(ctx, waiting.run, agent)
 	}
 	outcome, seq := d.afterWrite(agent, waiting, assigned, err)
+	moved := outcome == assignFailed && (errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound))
 	counted := outcome
-	if outcome == assignFailed && (errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound)) {
+	if moved {
 		counted = assignMoved
 	}
 	d.metrics.assignments.WithLabelValues(counted).Inc()
 	switch outcome {
 	case assignFailed:
 		we.Failure(err)
+		// A run that moved never executed: its slot and its project's turn are free now. Any
+		// other failure waits for its retry round.
+		if moved {
+			d.assign()
+		}
 		return
 	case assignSent:
 		we.Int64("run.fence", assigned.Fence()).Int64("assign.seq", seq)
@@ -664,7 +702,12 @@ const (
 // connection gets assign unless the connection went or has it already.
 func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, assigned *model.Run, err error) (string, int64) {
 	d.mutex.Lock()
+	found := d.writing[waiting.run].found
 	ended := d.written(agent, waiting.run)
+	if err != nil && found != nil {
+		// The commit landed, its answer did not: waiting again it would hold back itself.
+		assigned, err = found, nil
+	}
 	switch {
 	case err != nil:
 		if !errors.Is(err, model.ErrConflict) && !errors.Is(err, model.ErrNotFound) {

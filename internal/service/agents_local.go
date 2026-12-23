@@ -15,6 +15,10 @@ import (
 	"github.com/govengers/builder/internal/runlog"
 )
 
+// ErrRecordUnread is a Reconcile's or Resumed's failure to read the record it starts from: the
+// dispatcher's establishment fails with it and is tried again, rather than serve from half of it.
+var ErrRecordUnread = errors.New("the record of the agents' work could not be read")
+
 // Agents is where the dispatcher's queued runs execute (design B80): the dispatcher keeps the
 // record's side (lookups, deadlines, the reconciliation of the rows) and hands a run that the
 // record did not answer to Agents, which owns the slots. Version 1 has two implementations,
@@ -44,6 +48,9 @@ type Agents interface {
 	Limit(limits map[uuid.UUID]int)
 	// Pause holds every free slot while the server does not lead (B81).
 	Pause(paused bool)
+	// Hold holds every free slot while the queue of the record is not yet all offered, with the
+	// limits (B139). It holds nothing else: deadlines go on.
+	Hold(held bool)
 	// Ready says why Agents cannot run with all of its slots or failed to read a run for good,
 	// nil when neither.
 	Ready() error
@@ -149,6 +156,9 @@ func (a *localAgents) Limit(limits map[uuid.UUID]int) { a.scheduler.Limit(limits
 
 // Pause implements Agents.
 func (a *localAgents) Pause(paused bool) { a.scheduler.Pause(paused) }
+
+// Hold implements Agents.
+func (a *localAgents) Hold(held bool) { a.scheduler.Hold(held) }
 
 // Ready implements Agents: not while a leftover sandbox the runtime did not remove holds a slot,
 // or while the runtime cannot be asked for them (readiness, design B66).

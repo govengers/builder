@@ -258,7 +258,10 @@ func TestAReadThatFailedForGoodIsReportedAndWaitsForTheNextResync(t *testing.T) 
 	resyncs := make(chan struct{})
 	afterFunc, armed := timers()
 	dispatcher, registry := newDispatcher(t, application, dispatching{
-		runs: refusing.Service, afterFunc: afterFunc, feed: scriptedFeed{listening: func() { refusing.Break.Store(true) }, resyncs: resyncs},
+		runs: refusing.Service, afterFunc: afterFunc, feed: scriptedFeed{listening: func() {
+			refusing.Pass.Store(1) // the limits; the open runs' read fails
+			refusing.Break.Store(true)
+		}, resyncs: resyncs},
 	})
 	runDispatcher(t, dispatcher)
 

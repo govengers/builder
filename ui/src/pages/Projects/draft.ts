@@ -104,6 +104,13 @@ export function createRequest(draft: ProjectDraft): CreateProjectRequest {
   return request
 }
 
+/** An edit of a project as it was when the dialog opened: its draft, and the request for what
+ * that draft changed. A change another admin makes meanwhile is in neither, so it is never undone. */
+export function editOf(project: ProjectItem): { draft: ProjectDraft, request: (draft: ProjectDraft) => UpdateProjectRequest } {
+  const opened = JSON.parse(JSON.stringify(project)) as ProjectItem
+  return { draft: draftOf(opened), request: (draft) => updateRequest(opened, draft) }
+}
+
 /** The request that changes project into the draft: only what differs; empty when nothing does.
  * An emptied origin clears it with its settings; a list emptied sends the empty list. */
 export function updateRequest(project: ProjectItem, draft: ProjectDraft): UpdateProjectRequest {

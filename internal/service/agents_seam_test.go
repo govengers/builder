@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 )
 
@@ -20,6 +22,7 @@ type fakeAgents struct {
 	keeps     uuid.UUID
 	withdrawn chan uuid.UUID
 	failure   error
+	unread    error
 }
 
 func (*fakeAgents) Offer(model.Run, time.Time) {}
@@ -31,17 +34,23 @@ func (a *fakeAgents) Withdraw(run model.Run) {
 	}
 }
 
-func (*fakeAgents) Held(uuid.UUID) bool                                { return false }
-func (a *fakeAgents) Executing() []uuid.UUID                           { return []uuid.UUID{a.executing} }
-func (*fakeAgents) Unreadable() []uuid.UUID                            { return nil }
-func (a *fakeAgents) Keeps(run model.Run) bool                         { return run.ID == a.keeps }
-func (*fakeAgents) Slots() (int, int)                                  { return 1, 1 }
-func (*fakeAgents) Counts() (int, int)                                 { return 1, 0 }
-func (*fakeAgents) Pause(bool)                                         {}
-func (*fakeAgents) Limit(map[uuid.UUID]int)                            {}
-func (*fakeAgents) Ready() error                                       { return nil }
-func (*fakeAgents) Reconcile(context.Context, context.Context) []error { return nil }
-func (*fakeAgents) Resumed(context.Context) []error                    { return nil }
+func (*fakeAgents) Held(uuid.UUID) bool        { return false }
+func (a *fakeAgents) Executing() []uuid.UUID   { return []uuid.UUID{a.executing} }
+func (*fakeAgents) Unreadable() []uuid.UUID    { return nil }
+func (a *fakeAgents) Keeps(run model.Run) bool { return run.ID == a.keeps }
+func (*fakeAgents) Slots() (int, int)          { return 1, 1 }
+func (*fakeAgents) Counts() (int, int)         { return 1, 0 }
+func (*fakeAgents) Pause(bool)                 {}
+func (*fakeAgents) Hold(bool)                  {}
+func (*fakeAgents) Limit(map[uuid.UUID]int)    {}
+func (*fakeAgents) Ready() error               { return nil }
+func (a *fakeAgents) Reconcile(context.Context, context.Context) []error {
+	if a.unread != nil {
+		return []error{a.unread}
+	}
+	return nil
+}
+func (*fakeAgents) Resumed(context.Context) []error { return nil }
 func (a *fakeAgents) Run(ctx context.Context) error {
 	if a.failure != nil {
 		return a.failure
@@ -118,4 +127,15 @@ func TestAnExecutionThatFailsEndsTheDispatcher(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the dispatcher outlived its execution")
 	}
+}
+
+// Without the record of the agents' work the dispatcher does not serve: its establishment fails
+// (B139: no run is given a slot beside assignments it does not count).
+func TestARecordTheAgentsCouldNotReadEndsTheStart(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	agents := &fakeAgents{unread: fmt.Errorf("%w: a test", service.ErrRecordUnread)}
+	dispatcher, _ := newDispatcher(t, application, dispatching{runs: application.Runs, feed: scriptedFeed{}, agents: agents})
+
+	require.ErrorIs(t, dispatcher.Run(t.Context()), service.ErrRecordUnread)
 }

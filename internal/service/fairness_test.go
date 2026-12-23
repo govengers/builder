@@ -55,7 +55,7 @@ func serverQueue(t *testing.T, slots int) queueUnderTest {
 	starts := make(chan uuid.UUID, 64)
 	scheduler, err := service.NewScheduler(&service.SchedulerOptions{Slots: slots, Start: func(run uuid.UUID) { starts <- run }})
 	require.NoError(t, err)
-	scheduler.Block(true)
+	scheduler.Hold(true)
 	return &schedulerQueue{
 		t: t, scheduler: scheduler, starts: starts, limits: map[uuid.UUID]int{}, queued: time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC),
 		projects: map[string]uuid.UUID{projectA: uuid.New(), projectB: uuid.New()},
@@ -79,7 +79,7 @@ func (q *schedulerQueue) open() {
 		offer()
 	}
 	q.opened = true
-	q.scheduler.Block(false)
+	q.scheduler.Hold(false)
 }
 
 func (q *schedulerQueue) started() uuid.UUID {
@@ -288,8 +288,8 @@ func TestAChangedLimitActsAtOnce(t *testing.T) {
 	})
 }
 
-// Runs that all wait at once, as after a restart, start in their turns, in whatever order they
-// were offered.
+// Runs that all wait at once, as behind the hold after a start or a pause, start in their turns,
+// in whatever order they were offered.
 func TestWaitingRunsStartInTheirTurns(t *testing.T) {
 	t.Parallel()
 	forBothExecutors(t, 2, func(t *testing.T, queue queueUnderTest) {
@@ -300,4 +300,20 @@ func TestWaitingRunsStartInTheirTurns(t *testing.T) {
 		queue.finish(older)
 		require.Equal(t, younger, queue.started())
 	})
+}
+
+// A run that was cancelled or replaced before its assignment was written never executed: it
+// does not count for its project, and the next run gets the turn at once.
+func TestARunThatEndedBeforeItsAssignmentGivesItsTurnBack(t *testing.T) {
+	t.Parallel()
+	queue := agentQueue(t, 2).(*dispatchQueue)
+	queue.limit(projectA, 1)
+	ended, next := queue.offer(projectA), queue.offer(projectA)
+	// Cancelled in the record alone, so the walk still picks the run and its write conflicts.
+	_, err := queue.application.Runs.Cancel(asAdmin(t, queue.application), ended)
+	require.NoError(t, err)
+
+	queue.open()
+
+	require.Equal(t, next, queue.started())
 }

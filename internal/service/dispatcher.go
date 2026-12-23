@@ -68,7 +68,7 @@ type Dispatcher struct {
 	timedQueues map[uuid.UUID]bool
 	createdAt   time.Time
 	// toOffer are the runs released for their offer, in order; offering says one caller drains it.
-	toOffer  []model.Run
+	toOffer  []offering
 	offering bool
 	// deadlineHandled, for tests, is called after a lookup's deadline was handled.
 	deadlineHandled func(run uuid.UUID)
@@ -80,6 +80,7 @@ type Dispatcher struct {
 	// paused is a server that lost its database (B81): it starts nothing and arms no deadline;
 	// resumes carries each Resume to the goroutine that handles the changes.
 	paused  bool
+	hold    hold
 	resumes chan resumption
 	// established is a dispatcher whose start was reconciled: later resumes are a pause's.
 	established bool
@@ -202,6 +203,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		dispatcher.agents = local
 	}
 	dispatcher.agents.Pause(dispatcher.led)
+	dispatcher.agents.Hold(true) // until a resynchronisation releases them (B139)
 	for _, collector := range []prometheus.Collector{dispatcher.readFailures, dispatcher.expiryRetries} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("dispatcher: register metrics: %w", err)
@@ -359,6 +361,10 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
 	failures := d.agents.Reconcile(ctx, server)
+	if err := unread(failures); err != nil {
+		we.Failure(err)
+		return err
+	}
 	running, err := d.runs.InStates(ctx, model.RunStateRunning)
 	if err != nil {
 		we.Failure(err)
@@ -385,6 +391,15 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 		we.Err("reconcile.error", err).Bool("degraded", true)
 	}
 	we.Success()
+	return nil
+}
+
+// unread is the failure among the Agents' that leaves them without their record
+// (ErrRecordUnread), nil if none does: the others are reported and passed.
+func unread(failures []error) error {
+	if err := errors.Join(failures...); errors.Is(err, ErrRecordUnread) {
+		return err
+	}
 	return nil
 }
 
@@ -594,7 +609,7 @@ func (d *Dispatcher) Pause() {
 		delete(d.deadlines, run)
 	}
 	d.mutex.Unlock()
-	d.agents.Pause(true)
+	d.hold.pause(d.agents)
 }
 
 // Resume reconciles from the record and dispatches (B81): the first time as at a start (B66), after
@@ -650,9 +665,11 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 		close(d.reconciled) // housekeeping may go now (B75)
 	}
 	d.agents.Pause(false)
+	d.hold.lead()
 	d.startLookups(server)
-	if !first {
-		// A resume reads the open runs again; at the start the feed's first resynchronisation does.
+	if d.led || !first {
+		// A resume reads the open runs again and releases the Agents (B139); at a start without
+		// a leadership the feed's first resynchronisation does.
 		d.onResync()
 	}
 	we.Success()
@@ -664,6 +681,9 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 	we := wideevent.FromContext(ctx)
 	failures := d.agents.Resumed(ctx)
+	if err := unread(failures); err != nil {
+		return err
+	}
 	executing := d.agents.Executing()
 	elsewhere := func(runs []model.Run) []model.Run {
 		return slices.DeleteFunc(runs, func(run model.Run) bool { return slices.Contains(executing, run.ID) })
@@ -813,7 +833,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
-	// No run is offered without the limits (B139): a failed read ends here and is tried again.
+	// Without the limits the Agents stay held (B139): a failed read ends here and is tried again.
 	if !d.readLimits(ctx) {
 		return
 	}
@@ -850,6 +870,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	if answered {
 		d.readsAnswered()
 	}
+	d.releaseBehind(open)
 	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
 }
 
@@ -872,6 +893,9 @@ func (d *Dispatcher) readLimits(ctx context.Context) bool {
 	if err != nil {
 		wideevent.FromContext(ctx).Failure(err)
 		d.readFailed(ctx, err, true)
+		if ctx.Err() == nil && !transientFailure(err) {
+			d.retryLater(true) // no run starts without them, so even this one is tried again
+		}
 		return false
 	}
 	d.agents.Limit(limits)
@@ -1034,7 +1058,8 @@ type lookup struct {
 	decision lookupDecision
 	done     bool // the lookup concluded: answered, not, or given up at its deadline
 	answered bool
-	ended    bool // the run ended meanwhile: it is not offered
+	ended    bool    // the run ended meanwhile: it is not offered
+	release  *uint64 // set on the mark releaseBehind puts in the order, which has no run
 }
 
 // lookupDecision is the one decision of a lookup, taken once: the answer moves the run, or the
@@ -1059,7 +1084,7 @@ const (
 func (d *Dispatcher) offer(ctx context.Context, run model.Run) {
 	d.mutex.Lock()
 	if d.offered[run.ID] {
-		d.toOffer = append(d.toOffer, run)
+		d.toOffer = append(d.toOffer, offering{run: run})
 		d.mutex.Unlock()
 		d.drainOffers()
 		return
@@ -1079,12 +1104,17 @@ func (d *Dispatcher) offer(ctx context.Context, run model.Run) {
 		added.started, added.done = true, true // no lookup: the run executes, in its turn
 	}
 	d.lookups[run.ID] = added
-	position, _ := slices.BinarySearchFunc(d.lookupOrder, added, compareLookups)
-	d.lookupOrder = slices.Insert(d.lookupOrder, position, added)
+	d.insertLookup(added)
 	d.releaseLookups()
 	d.mutex.Unlock()
 	d.drainOffers()
 	d.startLookups(ctx)
+}
+
+// insertLookup puts a lookup at its place in the order; the caller holds the mutex.
+func (d *Dispatcher) insertLookup(added *lookup) {
+	position, _ := slices.BinarySearchFunc(d.lookupOrder, added, compareLookups)
+	d.lookupOrder = slices.Insert(d.lookupOrder, position, added)
 }
 
 func compareLookups(left, right *lookup) int {
@@ -1184,10 +1214,14 @@ func (d *Dispatcher) releaseLookups() {
 	for len(d.lookupOrder) > 0 && d.lookupOrder[0].done {
 		head := d.lookupOrder[0]
 		d.lookupOrder = d.lookupOrder[1:]
+		if head.release != nil {
+			d.toOffer = append(d.toOffer, offering{release: head.release})
+			continue
+		}
 		delete(d.lookups, head.run.ID)
 		if !head.answered && !head.ended {
 			d.offered[head.run.ID] = true
-			d.toOffer = append(d.toOffer, head.run)
+			d.toOffer = append(d.toOffer, offering{run: head.run})
 		}
 	}
 }
@@ -1223,7 +1257,11 @@ func (d *Dispatcher) drainOffers() {
 		next := d.toOffer[0]
 		d.toOffer = d.toOffer[1:]
 		d.mutex.Unlock()
-		d.agents.Offer(next, queuedAt(next))
+		if next.release != nil {
+			d.hold.release(d.agents, *next.release)
+			continue
+		}
+		d.agents.Offer(next.run, queuedAt(next.run))
 	}
 }
 
