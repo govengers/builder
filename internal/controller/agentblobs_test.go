@@ -245,26 +245,9 @@ func TestTheFilesBoundsAreRefused(t *testing.T) {
 func TestTheLeadershipsEndInterruptsAStalledBlobUpload(t *testing.T) {
 	t.Parallel()
 	held, lose := leadingWithAnAgent(t)
-	_, hash := writtenFile(t, "content")
-	body, unsent := io.Pipe()
-	t.Cleanup(func() { _ = unsent.Close() })
-	url := held.application.Server.URL + "/api/v1/agents/blobs/" + hash + "?assignment=" + held.assign.Assignment.String() + "&name=out"
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodPut, url, body)
-	require.NoError(t, err)
-	request.ContentLength = 7
-	request.SetBasicAuth("agent", held.key)
-	status := make(chan int, 1)
-	go func() {
-		response, err := held.application.Server.Client().Do(request)
-		if err != nil {
-			status <- 0
-			return
-		}
-		_ = response.Body.Close()
-		status <- response.StatusCode
-	}()
-	_, err = unsent.Write([]byte("cont"))
-	require.NoError(t, err)
+	// taken before the leadership ends: the gate's refusal would reach a sender without
+	// `Expect: 100-continue`, as this one is, only after the body it stalls on
+	status, _ := takenUpload(t, held, "out")
 
 	lose()
 
@@ -345,6 +328,14 @@ func TestARunsFilesFollowItThroughTheRecord(t *testing.T) {
 // sends the rest and answers the status.
 func halfUpload(t *testing.T, held heldRun, name string) (finish func() int) {
 	t.Helper()
+	_, finish = takenUpload(t, held, name)
+	return finish
+}
+
+// takenUpload is an upload the server is taking which stalls after four of its seven bytes:
+// status is what it is answered, finish sends the rest and answers that.
+func takenUpload(t *testing.T, held heldRun, name string) (answered <-chan int, finish func() int) {
+	t.Helper()
 	_, hash := writtenFile(t, "content")
 	body, unsent := io.Pipe()
 	t.Cleanup(func() { _ = unsent.Close() })
@@ -371,7 +362,7 @@ func halfUpload(t *testing.T, held heldRun, name string) (finish func() int) {
 		entries, err := os.ReadDir(filepath.Join(held.application.Execution.DataDirectory, blobs.DirectoryName, held.assign.Project.String()))
 		return err == nil && len(entries) > before
 	}, 20*time.Second, 10*time.Millisecond)
-	return func() int {
+	return status, func() int {
 		_, err := unsent.Write([]byte("ent"))
 		require.NoError(t, err)
 		return <-status
