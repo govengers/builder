@@ -205,7 +205,7 @@ func newLogs(t *testing.T) *runlog.Logs {
 func TestARevocationBeforeTheDispatchServesEndsTheRunsOnceItServes(t *testing.T) {
 	t.Parallel()
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
-	dispatch.hub, dispatch.attemptTimeout = &AgentHub{}, time.Second
+	dispatch.hub, dispatch.attemptTimeout = &AgentHub{pool: newAgentPool(nil, time.Minute)}, time.Second
 	dispatch.emitter = wideevent.EmitterFunc(func(*wideevent.Event) {})
 	metrics, err := newDispatchMetrics(prometheus.NewRegistry(), "builder")
 	require.NoError(t, err)

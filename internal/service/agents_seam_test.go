@@ -22,7 +22,7 @@ type fakeAgents struct {
 	failure   error
 }
 
-func (*fakeAgents) Offer(uuid.UUID, time.Time) {}
+func (*fakeAgents) Offer(model.Run, time.Time) {}
 
 func (a *fakeAgents) Withdraw(run model.Run) {
 	select {

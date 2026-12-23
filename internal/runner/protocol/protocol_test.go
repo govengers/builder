@@ -21,7 +21,8 @@ func TestEveryMessageTravelsThroughAFrameUnchanged(t *testing.T) {
 		protocol.Started{PID: 7, At: moment},
 		protocol.Failed{Reason: "exec: no such file"},
 		protocol.Output("line\n\x00binary"),
-		protocol.Exited{Status: 143, Signal: 15, At: moment, Cut: true},
+		protocol.Exited{Status: 143, Signal: 15, At: moment, Cut: true, Evidence: protocol.Evidence{Processes: 1, OOMKills: 2}},
+		protocol.Exited{At: moment, Evidence: protocol.Evidence{Processes: protocol.Unknown, OOMKills: protocol.Unknown}},
 		protocol.Echo{Nonce: 42},
 	}
 	fromAgent := []protocol.Message{
@@ -52,7 +53,7 @@ func TestAPointerToAMessageIsRefused(t *testing.T) {
 		&protocol.Started{PID: 7, At: moment},
 		&protocol.Failed{Reason: "exec: no such file"},
 		&output,
-		&protocol.Exited{Status: 0, At: moment},
+		&protocol.Exited{Status: 0, At: moment, Evidence: protocol.Evidence{Processes: 1}},
 		&protocol.Echo{Nonce: 1},
 		&protocol.Job{Command: []string{"true"}},
 		&protocol.Stop{GraceSeconds: 1},
@@ -135,13 +136,42 @@ func TestTheRunnersFramesAreValidated(t *testing.T) {
 		protocol.Hello{},
 		protocol.Started{PID: 1},
 		protocol.Failed{},
-		protocol.Exited{Status: 256, At: time.Now()},
-		protocol.Exited{Signal: 65, At: time.Now()},
+		protocol.Exited{Status: 256, At: time.Now(), Evidence: protocol.Evidence{Processes: 1}},
+		protocol.Exited{Signal: 65, At: time.Now(), Evidence: protocol.Evidence{Processes: 1}},
 		protocol.Exited{},
+		protocol.Exited{At: time.Now()}, // evidence nobody filled in: no runner in its cgroup
+		protocol.Exited{At: time.Now(), Evidence: protocol.Evidence{Processes: -2}},
+		protocol.Exited{At: time.Now(), Evidence: protocol.Evidence{Processes: 1, OOMKills: -2}},
 	}
 	for _, message := range invalid {
 		_, err := protocol.Encode(message)
 		require.ErrorIs(t, err, protocol.ErrBroken, "%#v", message)
+	}
+}
+
+// The evidence inside `exited` is as strict as a frame: a figure that is left out must not read
+// as 0 kills (B148).
+func TestAnIncompleteEvidenceBreaksTheProtocol(t *testing.T) {
+	t.Parallel()
+	exited := func(rest string) protocol.Frame {
+		return protocol.Frame{Type: protocol.TypeExited, Payload: []byte(`{"status":0,"signal":0,"at":"2026-12-03T12:00:00Z","cut":false` + rest + `}`)}
+	}
+	_, err := protocol.DecodeFromRunner(exited(`,"evidence":{"processes":1,"oomKills":0}`))
+	require.NoError(t, err)
+	for name, rest := range map[string]string{
+		"no evidence, as version 2 sends": ``,
+		"no oomKills":                     `,"evidence":{"processes":1}`,
+		"no processes":                    `,"evidence":{"oomKills":0}`,
+		"an empty object":                 `,"evidence":{}`,
+		"null":                            `,"evidence":null`,
+		"a null figure":                   `,"evidence":{"processes":1,"oomKills":null}`,
+		"an unknown field":                `,"evidence":{"processes":1,"oomKills":0,"more":1}`,
+		"a repeated field":                `,"evidence":{"processes":1,"oomKills":1,"oomKills":0}`,
+		"another case":                    `,"evidence":{"processes":1,"oomkills":0}`,
+		"not an object":                   `,"evidence":0`,
+	} {
+		_, err := protocol.DecodeFromRunner(exited(rest))
+		require.ErrorIs(t, err, protocol.ErrBroken, name)
 	}
 }
 

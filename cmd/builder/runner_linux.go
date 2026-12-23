@@ -43,6 +43,7 @@ func startRunner(arguments []string) error {
 		Directory:   runner.WorkspaceDirectory,
 		Environment: os.Environ(),
 		Others:      others,
+		Cgroup:      runner.CgroupDirectory,
 	})
 	if err != nil {
 		_ = connection.Close() // the runner never took it
