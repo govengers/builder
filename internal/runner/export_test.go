@@ -11,6 +11,9 @@ import (
 	"github.com/govengers/builder/internal/runner/protocol"
 )
 
+// IgnoreInKernel is what the runner's starter does to it in the signals' test.
+var IgnoreInKernel = ignoreInKernel
+
 // Break closes the score's file, so no write of it takes.
 func (s *OOMScore) Break() error { return s.file.Close() }
 

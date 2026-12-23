@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,6 +38,7 @@ import (
 // proved by the container tests (test/docker, runner_test.go).
 const (
 	variableBrokenScore = "RUNNER_TEST_BROKEN_SCORE"
+	variableInherit     = "RUNNER_TEST_INHERITS_IGNORED"
 	variableSocket      = "BUILDER_RUNNER_TEST_SOCKET"
 	variableDrain       = "BUILDER_RUNNER_TEST_DRAIN"
 	variableSpare       = "BUILDER_RUNNER_TEST_SPARE"
@@ -66,6 +68,9 @@ func TestMain(m *testing.M) {
 		os.Exit(runnertest.WriteForever())
 	case "starts":
 		os.Exit(startsAsTheRunnerDoes())
+	}
+	if os.Getenv(variableInherit) != "" {
+		os.Exit(execAsAStarterThatIgnores())
 	}
 	if socket := os.Getenv(variableSocket); socket != "" {
 		os.Exit(runAsRunner(socket))
@@ -206,11 +211,12 @@ func (b *lockedBuffer) String() string {
 }
 
 type runnerSettings struct {
-	brokenScore bool // no write of the runner's oom_score_adj takes
-	drain       time.Duration
-	write       time.Duration
-	spared      string
-	inherited   *os.File // a descriptor the runner's starter leaves open to it, without close-on-exec
+	inheritsIgnored bool // its starter ignores and blocks every signal it can
+	brokenScore     bool // no write of the runner's oom_score_adj takes
+	drain           time.Duration
+	write           time.Duration
+	spared          string
+	inherited       *os.File // a descriptor the runner's starter leaves open to it, without close-on-exec
 }
 
 func startRunner(t *testing.T, settings runnerSettings) *testAgent {
@@ -224,6 +230,9 @@ func startRunner(t *testing.T, settings runnerSettings) *testAgent {
 	process.Dir = directory
 	// GORACE: a binary built with -race sleeps 1 s before it exits unless told otherwise
 	process.Env = append(os.Environ(), "GORACE=atexit_sleep_ms=0", variableSocket+"="+socket, variableDrain+"="+strconv.Itoa(int(settings.drain/time.Millisecond)), variableSpare+"="+settings.spared, variableWrite+"="+strconv.Itoa(int(settings.write/time.Millisecond)))
+	if settings.inheritsIgnored {
+		process.Env = append(process.Env, variableInherit+"=1")
+	}
 	if settings.brokenScore {
 		process.Env = append(process.Env, variableBrokenScore+"=1")
 	}
@@ -333,6 +342,40 @@ func TestAJobRunsWhenTheRunnersScoreCannotBeWritten(t *testing.T) {
 	require.Equal(t, 0, exited.Status)
 	require.Contains(t, output, "builder runner: the job is not killed before the runner: ")
 	require.Contains(t, output, "ran\n")
+}
+
+// execAsAStarterThatIgnores executes this binary again as the runner, with every signal ignored
+// and blocked that can be: what a container runtime may hand a sandbox's first process.
+func execAsAStarterThatIgnores() int {
+	runtime.LockOSThread() // execve keeps the calling thread's mask
+	for number := 1; number <= 64; number++ {
+		signal := syscall.Signal(number)
+		if signal == syscall.SIGKILL || signal == syscall.SIGSTOP {
+			continue
+		}
+		if err := runner.IgnoreInKernel(signal); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, "ignore:", signal, err)
+			return 2
+		}
+	}
+	all := ^uint64(0)
+	if _, _, errno := syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, 0 /* SIG_BLOCK */, uintptr(unsafe.Pointer(&all)), 0, 8, 0, 0); errno != 0 { //nolint:gosec // G103: the kernel's sigset_t
+		_, _ = fmt.Fprintln(os.Stderr, "block:", errno)
+		return 2
+	}
+	environment := slices.DeleteFunc(os.Environ(), func(variable string) bool { return strings.HasPrefix(variable, variableInherit+"=") })
+	err := syscall.Exec("/proc/self/exe", os.Args, environment) //nolint:gosec // G204: this test binary
+	_, _ = fmt.Fprintln(os.Stderr, "exec:", err)
+	return 2
+}
+
+// The job starts with no signal ignored or blocked, whatever the runner inherited (B87).
+func TestTheJobInheritsNoIgnoredOrBlockedSignal(t *testing.T) {
+	t.Parallel()
+	agent := startRunner(t, runnerSettings{inheritsIgnored: true})
+	_, output, exited := agent.Run(protocol.Job{Command: []string{"grep", "-E", "^Sig(Blk|Ign):", "/proc/self/status"}, Environment: []string{}})
+	require.Equal(t, 0, exited.Status, output)
+	require.Equal(t, "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\n", output)
 }
 
 func TestTheJobsEnvironmentIsAddedForTheCommandAlone(t *testing.T) {

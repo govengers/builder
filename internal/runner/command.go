@@ -43,6 +43,12 @@ func start(score *OOMScore, job protocol.Job, directory string, containerEnviron
 	if err != nil {
 		return nil, fmt.Errorf("create the output pipe: %w", err)
 	}
+	// the caller keeps this thread (loop.run), so the mask emptied here is the one ForkExec copies
+	if err := unblockAll(); err != nil {
+		_ = readEnd.Close()
+		_ = writeEnd.Close()
+		return nil, fmt.Errorf("unblock the command's signals: %w", err)
+	}
 	pid, unraised, err := score.raised(func() (int, error) {
 		return syscall.ForkExec(program, job.Command, &syscall.ProcAttr{ //nolint:gosec // G204: running the job's command is the runner's purpose
 			Dir:   directory,
