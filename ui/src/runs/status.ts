@@ -3,7 +3,7 @@
 // docs/mockups/live.html).
 import type { RunItem } from '@/api/types'
 
-export type Status = 'waiting' | 'queued' | 'running' | 'green' | 'red' | 'errored' | 'cancelled'
+export type Status = 'waiting' | 'queued' | 'running' | 'green' | 'red' | 'timedOut' | 'errored' | 'cancelled'
 
 /** The status's tone: a token of charts/palette.css. */
 export type Tone = 'accent' | 'neutral' | 'good' | 'critical' | 'serious'
@@ -12,7 +12,7 @@ export interface StatusLook {
   label: string
   tone: Tone
   /** The glyph of StatusBadge: a shape that differs per status. */
-  glyph: 'hourglass' | 'queue' | 'spinner' | 'check' | 'cross' | 'warning' | 'slash'
+  glyph: 'hourglass' | 'queue' | 'spinner' | 'check' | 'cross' | 'warning' | 'slash' | 'clock'
 }
 
 export const statusLooks: Record<Status, StatusLook> = {
@@ -21,18 +21,24 @@ export const statusLooks: Record<Status, StatusLook> = {
   running: { label: 'Running', tone: 'accent', glyph: 'spinner' },
   green: { label: 'Green', tone: 'good', glyph: 'check' },
   red: { label: 'Red', tone: 'critical', glyph: 'cross' },
+  timedOut: { label: 'Timed out', tone: 'critical', glyph: 'clock' },
   errored: { label: 'Errored', tone: 'serious', glyph: 'warning' },
   cancelled: { label: 'Cancelled', tone: 'neutral', glyph: 'slash' },
 }
 
 /** The status of a run; a finished run without a verdict (never written by the server) is errored. */
-export function statusOf(run: Pick<RunItem, 'state' | 'verdict'>): Status {
+export function statusOf(run: Pick<RunItem, 'state' | 'verdict' | 'timedOut'>): Status {
   switch (run.state) {
     case 'finished':
-      return run.verdict ?? 'errored'
+      return run.timedOut ? 'timedOut' : (run.verdict ?? 'errored')
     default:
       return run.state
   }
+}
+
+/** A verdict as a person reads it: "timed out" for a red by timeout (B132). */
+export function verdictWord(run: { verdict: RunItem['verdict']; timedOut: boolean }): string | null {
+  return run.timedOut ? 'timed out' : run.verdict
 }
 
 /** Whether the run can still change: waiting, queued or running. */

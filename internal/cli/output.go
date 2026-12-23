@@ -124,11 +124,11 @@ func (h *humanReporter) cancelled(run Run) {
 }
 
 func (h *humanReporter) listed(run Run) {
-	verdict := string(run.Verdict)
+	verdict := verdictWord(run)
 	if verdict == "" {
 		verdict = "-"
 	}
-	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-7s  %s  %s  %s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339)) // a failed write is recorded by CLI.Run, which then exits 4
+	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-9s  %s  %s  %s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339)) // a failed write is recorded by CLI.Run, which then exits 4
 }
 
 func (h *humanReporter) version(version string) {
@@ -143,12 +143,21 @@ func (h *humanReporter) line(format string, arguments ...any) {
 	_, _ = fmt.Fprintf(h.stderr, format+"\n", arguments...) // a failed write is recorded by CLI.Run, which then exits 4
 }
 
+// verdictWord is a run's verdict as a person reads it: "timed out" for a red by timeout
+// (B132), empty without a verdict.
+func verdictWord(run Run) string {
+	if run.TimedOut {
+		return "timed out"
+	}
+	return string(run.Verdict)
+}
+
 // humanSummary is the one line after a followed run: verdict, exit code, durations, summary.
 func humanSummary(outcome runOutcome) string {
 	run := outcome.Run
 	parts := []string{string(run.State)}
-	if run.Verdict != "" {
-		parts[0] = string(run.Verdict)
+	if word := verdictWord(run); word != "" {
+		parts[0] = word
 	}
 	if run.ExitCode != nil {
 		parts = append(parts, fmt.Sprintf("exit %d", *run.ExitCode))
@@ -273,7 +282,7 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 	run := outcome.Run
 	event := map[string]any{
 		"event": "end", "run": run.ID, "state": run.State, "verdict": nullable(string(run.Verdict)),
-		"exitCode": run.ExitCode, "summary": run.Summary, "exit": outcome.Exit,
+		"exitCode": run.ExitCode, "timedOut": run.TimedOut, "summary": run.Summary, "exit": outcome.Exit,
 		"durationsMs": durationsInMilliseconds(outcome.Durations),
 		"stages":      stagesOrEmpty(run.StageDurations),
 		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
