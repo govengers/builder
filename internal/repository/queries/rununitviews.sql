@@ -104,7 +104,8 @@ WHERE run_unit_logs.run_id = @run_id AND NOT settled AND (
 -- What the writer and a reader of a units run's own log go by, read in one statement: the run, its
 -- log's row, and its build, the latest if it was given out again.
 SELECT runs.state AS run_state, run_files.pruned_at AS files_pruned_at, run_unit_logs.length, run_unit_logs.build_done,
-    run_unit_logs.settled, build.id AS build_id, build.fence AS build_fence, build.state AS build_state
+    run_unit_logs.settled, build.id AS build_id, build.fence AS build_fence, build.state AS build_state,
+    build.agent_stages AS build_stages
 FROM runs
 LEFT JOIN run_files ON run_files.run_id = runs.id
 LEFT JOIN run_unit_logs ON run_unit_logs.run_id = runs.id

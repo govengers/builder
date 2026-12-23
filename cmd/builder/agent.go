@@ -251,14 +251,14 @@ const mebibyte = 1 << 20
 func serveAgent() (drained bool, err error) {
 	signalled, release := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer release()
-	ctx, drain, ended := drainOnSignal(signalled)
+	emitter := wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr})
+	ctx, drain, ended := drainOnSignal(signalled, sayDrainSignal(emitter))
 	defer ended()
 	values, err := loadAgentSettings()
 	if err != nil {
 		return false, err
 	}
 	config.Print()
-	emitter := wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr})
 	registry := telemetry.NewRegistry()
 	agentDirectory := filepath.Join(values.dataDirectory, "agent")
 	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory}) // <data>/agent/runs/<assignment>/log (B89)
@@ -307,9 +307,11 @@ func serveAgent() (drained bool, err error) {
 	return host.Drained(), err
 }
 
-// drainOnSignal answers the agent's context and its drain: the first SIGUSR1 closes drain, the
-// second ends the context as a stop signal does. ended releases the signal.
-func drainOnSignal(parent context.Context) (ctx context.Context, drain <-chan struct{}, ended func()) {
+// drainOnSignal answers the agent's context and its drain: the first SIGUSR1 closes drain, and
+// every further one does nothing, so a tool that signals twice cannot end a draining or drained
+// agent, which its StatefulSet would start again (B153). said hears each signal, repeated for a
+// further one. ended releases the signal.
+func drainOnSignal(parent context.Context, said func(repeated bool)) (ctx context.Context, drain <-chan struct{}, ended func()) {
 	ctx, cancel := context.WithCancel(parent)
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, syscall.SIGUSR1)
@@ -317,22 +319,31 @@ func drainOnSignal(parent context.Context) (ctx context.Context, drain <-chan st
 	go func() {
 		defer close(done)
 		defer func() { _ = recover() }() // CON-001: a panic here only loses the drain
-		select {
-		case <-signals:
-			close(asked)
-		case <-ctx.Done():
-			return
-		}
-		select {
-		case <-signals:
-			cancel()
-		case <-ctx.Done():
+		for repeated := false; ; repeated = true {
+			select {
+			case <-signals:
+			case <-ctx.Done():
+				return
+			}
+			if !repeated {
+				close(asked)
+			}
+			said(repeated)
 		}
 	}()
 	return ctx, asked, func() {
 		signal.Stop(signals)
 		cancel()
 		<-done
+	}
+}
+
+// sayDrainSignal emits the event of a SIGUSR1 the agent got.
+func sayDrainSignal(emitter wideevent.Emitter) func(repeated bool) {
+	return func(repeated bool) {
+		we := wideevent.Begin(emitter, "agent.drain_signal")
+		defer we.Emit()
+		we.Bool("agent.drain_signal.repeated", repeated).Success()
 	}
 }
 

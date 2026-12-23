@@ -1,7 +1,9 @@
 package service_test
 
 import (
+	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,9 +33,12 @@ func TestAUnitsRunsLogIsTheLeaders(t *testing.T) {
 	running, err := logs.Follow(t.Context(), setup.run)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, running.Close()) }()
-	agent.SendLog(protocol.LogBytes{Assignment: build.Assignment, Fence: build.Fence, Data: []byte("compiling\n")})
+	agent.SendLog(protocol.LogBytes{Assignment: build.Assignment, Fence: build.Fence, Data: []byte("compiling!")})
 	exit := 0
-	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: build.Assignment, Fence: build.Fence, LogBytes: 10, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	agent.Send(protocol.Finished{
+		Type: protocol.TypeFinished, Assignment: build.Assignment, Fence: build.Fence, LogBytes: 10, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
+		Stages: json.RawMessage(`{"command":93000,"compile":88000,"upload":2000}`),
+	})
 	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: build.Assignment, Fence: build.Fence, Bytes: 10})
 	agent.Capacity(2, 2, build.Seq)
 	agent.Read(protocol.TypeAssign, &assign)
@@ -75,8 +80,10 @@ func TestAUnitsRunsLogIsTheLeaders(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, pending, "every line is marked")
 	lines := strings.Split(strings.TrimSuffix(whole, "\n"), "\n")
-	require.Len(t, lines, 5, whole)
-	require.Equal(t, "compiling", lines[0])
+	require.Len(t, lines, 6, whole)
+	require.Equal(t, "compiling!", lines[0], "the steps are on a line of their own")
+	require.Equal(t, "[builder] build steps: command 1m33s, compile 1m28s, upload 2s", lines[1])
+	lines = slices.Delete(lines, 1, 2)
 	require.Equal(t, "[builder] FAIL example.com/shop/broken (compile failed) - whole log: builder log "+setup.run.String()+" --unit example.com/shop/broken", lines[1])
 	require.Equal(t, "broken.go:1: undefined: x", lines[2])
 	require.Regexp(t, `^\[builder\] FAIL example\.com/shop/u1 on agent-1 - whole log: builder log `, lines[3])

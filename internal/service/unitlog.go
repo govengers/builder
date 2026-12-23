@@ -261,6 +261,11 @@ func (w *unitLog) appendBuild(ctx context.Context, journal *model.UnitJournal) (
 	if err != nil {
 		return fmt.Errorf("copy the log of build %s: %w", build.ID, err)
 	}
+	steps, err := stepsLine(follower, look.Size, build.Stages)
+	if err != nil {
+		return fmt.Errorf("copy the log of build %s: %w", build.ID, err)
+	}
+	tail = append(tail, steps...)
 	return w.append(ctx, tail, true, nil)
 }
 
@@ -280,6 +285,26 @@ func (w *unitLog) buildTail(follower *runlog.Follower, size int64) ([]byte, erro
 		return nil, err
 	}
 	return append(tail, rest...), nil
+}
+
+// stepsLine is the line naming a build's steps behind its log of size bytes, on a line of its own
+// also where the log ends within one; nothing for a build without step times.
+func stepsLine(follower *runlog.Follower, size int64, stages model.AgentStages) ([]byte, error) {
+	said := stages.BuildSummary()
+	if said == "" {
+		return nil, nil
+	}
+	var line []byte
+	if size > 0 {
+		last := make([]byte, 1)
+		if _, err := follower.ReadAt(last, size-1); err != nil {
+			return nil, err
+		}
+		if last[0] != '\n' {
+			line = append(line, '\n')
+		}
+	}
+	return fmt.Appendf(line, "[builder] build steps: %s\n", said), nil
 }
 
 // frameChunk is how much of the build's log is copied at once.
