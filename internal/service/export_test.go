@@ -285,6 +285,13 @@ func (d *Dispatcher) LimitOf(project uuid.UUID) int {
 // ServerExecutes switches a run service to EXECUTION=server, as a restart with it would.
 func ServerExecutes(runs *RunService) { runs.serverExecutes = true }
 
+// IntakeAskedAgain says whether the run's intake retry was asked for while it ran (takeRef).
+func (d *Dispatcher) IntakeAskedAgain(run uuid.UUID) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return d.taking[run]
+}
+
 // ParkedAfterPush is how many wait for the run's intake to be let go (AfterPush).
 func (s *IntakeService) ParkedAfterPush(run uuid.UUID) int {
 	s.mutex.Lock()

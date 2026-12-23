@@ -17,6 +17,7 @@ func TestARunsIntakeHasOneRetry(t *testing.T) {
 	require.False(t, dispatcher.own(run))
 	require.True(t, dispatcher.own(uuid.New()), "another run has its own")
 
-	dispatcher.disown(run)
+	require.True(t, dispatcher.disown(run), "it was asked for while it ran")
 	require.True(t, dispatcher.own(run))
+	require.False(t, dispatcher.disown(run), "the note went with the retry that was over")
 }

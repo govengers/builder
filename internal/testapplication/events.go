@@ -22,6 +22,7 @@ type Events struct {
 	mutex   sync.Mutex
 	events  []emitted
 	emitted chan struct{} // closed and replaced by every Emit
+	onEmit  func(fields map[string]any)
 }
 
 // emitted is an event's fields and when it was emitted.
@@ -30,8 +31,22 @@ type emitted struct {
 	fields map[string]any
 }
 
+// OnEmit has every later event call hook before it is kept, on its emitter's goroutine: a test
+// holds a unit of work at its end by blocking there.
+func (e *Events) OnEmit(hook func(fields map[string]any)) {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	e.onEmit = hook
+}
+
 // Emit keeps the event's fields and wakes every Await.
 func (e *Events) Emit(we *wideevent.Event) {
+	e.mutex.Lock()
+	hook := e.onEmit
+	e.mutex.Unlock()
+	if hook != nil {
+		hook(we.FieldsMap())
+	}
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
 	e.events = append(e.events, emitted{at: time.Now(), fields: we.FieldsMap()})

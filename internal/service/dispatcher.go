@@ -67,7 +67,8 @@ type Dispatcher struct {
 	lookups     map[uuid.UUID]*lookup
 	lookupOrder []*lookup
 	lookingUp   int
-	// taking are the runs whose intake is being retried (takeRef).
+	// taking are the runs whose intake is being retried (takeRef), true once another was asked for
+	// meanwhile.
 	taking  map[uuid.UUID]bool
 	offered map[uuid.UUID]bool
 	// timedQueues are the queued runs whose first read after their queue recorded how long it
@@ -1451,12 +1452,19 @@ func (d *Dispatcher) takeLater(ctx context.Context, id uuid.UUID) {
 // request brought it here through the feed, so the request itself never counts. An intake that fails (the record or git for a moment) is tried
 // again with backoff until the run's deadline, which then takes it again or ends it (B66). An
 // intake of the run already under way decides it (ErrPushInFlight).
+//
+// A run whose retry is running already is noted: a wake that came after the running intake's
+// look would be lost otherwise, so that retry takes the intake once more when it is over.
 func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
 	if !d.own(run.ID) {
-		return // its one retry runs already, in a pause too: whoever asks leaves the run to it
+		return // its one retry runs already, in a pause too: that one sees to this asking
 	}
 	d.goOwned(func() {
-		defer d.disown(run.ID)
+		defer func() {
+			if d.disown(run.ID) {
+				d.takeLater(server, run.ID) // which reads the run again: one that moved on ends there
+			}
+		}()
 		we := wideevent.Begin(d.emitter, "run.intake")
 		defer we.Emit()
 		we.UUID("run.id", run.ID)
@@ -1482,24 +1490,28 @@ func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
 	})
 }
 
-// own takes the run's intake retry, false while another has it; disown gives it back.
+// own takes the run's intake retry, false while another has it, which is then noted; disown
+// gives the retry back and says whether it was asked for meanwhile.
 func (d *Dispatcher) own(run uuid.UUID) bool {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.taking[run] {
+	if _, owned := d.taking[run]; owned {
+		d.taking[run] = true
 		return false
 	}
 	if d.taking == nil {
 		d.taking = map[uuid.UUID]bool{}
 	}
-	d.taking[run] = true
+	d.taking[run] = false
 	return true
 }
 
-func (d *Dispatcher) disown(run uuid.UUID) {
+func (d *Dispatcher) disown(run uuid.UUID) (asked bool) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
+	asked = d.taking[run]
 	delete(d.taking, run)
+	return asked
 }
 
 // takeRefWithin takes the intake of a run with ref until its waiting deadline and answers what the
