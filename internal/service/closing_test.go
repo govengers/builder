@@ -674,3 +674,26 @@ func TestAPartsFilesGoADayAfterItsSplitRunEnded(t *testing.T) {
 
 	require.Equal(t, "2 parts green", again.Summary, "nothing from the record, and no error")
 }
+
+// A closing part is given all a part ended with or nothing, also when the record lost a file of it
+// after it ended (B140).
+func TestAClosingPartIsNotGivenFilesAPartDidNotEndWith(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	commit := closingProject(t, application, api.RecipePart{Name: "lint", Outputs: []string{"report/..."}}, api.RecipePart{Name: "unit"})
+	id, parts := queuedSplit(t, application, commit)
+	keepFile(t, application, parts[0].ID, "report/a")
+	keepFile(t, application, parts[0].ID, "report/b")
+	for _, part := range parts {
+		finishPart(t, application, part, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	}
+	_, err := application.Pool.Exec(t.Context(), "DELETE FROM run_blobs WHERE run_id = $1 AND name = 'report/b'", parts[0].ID)
+	require.NoError(t, err)
+
+	require.NoError(t, newMerger(t, application).Settle(t.Context(), id))
+
+	run, err := application.Runs.ByID(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, "closing not run: the record holds other files of lint than it ended with", run.Summary)
+	require.Len(t, partsOfRun(t, application, id), 2)
+}

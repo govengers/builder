@@ -422,12 +422,12 @@ func queueFollower(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID,
 	return nil
 }
 
-// recordedFiles are parts with what each needed one that was answered from the record must hold:
-// its source's files (B168). A source that is gone records none.
-func recordedFiles(ctx context.Context, queries *sqlc.Queries, parts []model.Run, needed []string) ([]model.Run, error) {
+// recordedFiles are parts with what each of the giving ones that was answered from the record
+// must hold: its source's files (B140, B168). A source that is gone records none.
+func recordedFiles(ctx context.Context, queries *sqlc.Queries, parts []model.Run, giving []string) ([]model.Run, error) {
 	recorded := slices.Clone(parts)
 	for index, part := range recorded {
-		if part.AnsweredFrom == nil || !slices.Contains(needed, part.Part) {
+		if part.AnsweredFrom == nil || !slices.Contains(giving, part.Part) {
 			continue
 		}
 		source, err := getRun(ctx, queries, *part.AnsweredFrom)
@@ -477,7 +477,11 @@ func queueClosing(ctx context.Context, queries *sqlc.Queries, closing model.Run)
 	if err != nil {
 		return err
 	}
-	inputs, held, err := model.ClosingInputs(parts, files)
+	recorded, err := recordedFiles(ctx, queries, parts, giving)
+	if err != nil {
+		return err
+	}
+	inputs, held, err := model.ClosingInputs(recorded, files)
 	if err != nil {
 		return err
 	}

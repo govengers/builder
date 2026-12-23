@@ -2,6 +2,7 @@ package model_test
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -74,6 +75,7 @@ func TestAClosingPartIsNotGivenFilesShortOfADeclaredOutput(t *testing.T) {
 	require.Equal(t, model.PartInputsError("closing not run: the record holds no file of the output report/... of unit"), err)
 
 	files[part.ID] = append(files[part.ID], model.RunBlob{Run: part.ID, Name: "report/a.xml", SHA256: strings.Repeat("b", 64), Bytes: 1})
+	part.FilesManifest = model.FilesManifest(files[part.ID])
 	inputs, _, err := model.ClosingInputs([]model.Run{part}, files)
 
 	require.NoError(t, err)
@@ -93,4 +95,23 @@ func TestOutputsOverTheFileBoundAreRefusedByTheBound(t *testing.T) {
 	_, _, err := model.ClosingInputs([]model.Run{part}, files)
 
 	require.Equal(t, model.PartInputsError("closing not run: the parts' outputs are over "+strconv.Itoa(model.MaximumClosingInputs)+" files"), err)
+}
+
+// The closing part judges by all a part ended with or not at all (B140): one of two files of a
+// declared output lost is no smaller set to judge by.
+func TestAClosingPartIsNotGivenOtherFilesThanAPartEndedWith(t *testing.T) {
+	t.Parallel()
+	part := model.Run{ID: uuid.New(), Part: "unit", Files: model.PartFiles{Outputs: []string{"report/..."}}}
+	whole := []model.RunBlob{{Name: "report/a", SHA256: "1", Bytes: 1}, {Name: "report/b", SHA256: "2", Bytes: 1}}
+	part.FilesManifest = model.FilesManifest(whole)
+
+	for name, held := range map[string][]model.RunBlob{
+		"a row lost":  whole[:1],
+		"a row added": append(slices.Clone(whole), model.RunBlob{Name: "report/c", SHA256: "3"}),
+		"other bytes": {whole[0], {Name: "report/b", SHA256: "3", Bytes: 1}},
+	} {
+		inputs, _, err := model.ClosingInputs([]model.Run{part}, map[uuid.UUID][]model.RunBlob{part.ID: held})
+		require.ErrorIs(t, err, model.PartInputsError("closing not run: the record holds other files of unit than it ended with"), name)
+		require.Empty(t, inputs, name)
+	}
 }

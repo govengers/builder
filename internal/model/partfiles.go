@@ -128,16 +128,7 @@ func FollowerInputs(follower string, wanted, parts []Run, files map[uuid.UUID][]
 		part.Files.Outputs = want.Files.Outputs // each declared one is owed
 		needed = append(needed, part)
 	}
-	inputs, rows, err := partInputs(follower, needed, files)
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, part := range needed {
-		if FilesManifest(files[part.ID]) != part.FilesManifest {
-			return nil, nil, PartInputsError(SummaryLine(follower + " not run: the record holds other files of " + part.PartLabel() + " than it ended with"))
-		}
-	}
-	return inputs, rows, nil
+	return partInputs(follower, needed, files)
 }
 
 // preparedFor says whether got is the green run of want: of the same split run, with its command,
@@ -149,8 +140,9 @@ func preparedFor(want, got Run) bool {
 }
 
 // partInputs are the files of parts, each green, as taker is given them. A set over a bound is
-// refused whole, never cut, and so is one without a file of an output a part declared: the record
-// lost it, and taker would judge without it.
+// refused whole, never cut, and so is one of a part that declares outputs whose files are not all
+// its record names (FilesManifest; an answered run's is its source's): taker would judge without
+// one the record lost, or by another.
 func partInputs(taker string, parts []Run, files map[uuid.UUID][]RunBlob) ([]PartInput, []RunBlob, error) {
 	var inputs []PartInput
 	var rows []RunBlob
@@ -168,6 +160,9 @@ func partInputs(taker string, parts []Run, files map[uuid.UUID][]RunBlob) ([]Par
 		held := slices.Clone(files[part.ID])
 		if pattern, unwritten := part.Files.Unwritten(held); unwritten {
 			return nil, nil, refused("the record holds no file of the output " + pattern + " of " + part.PartLabel())
+		}
+		if len(part.Files.Outputs) > 0 && FilesManifest(held) != part.FilesManifest {
+			return nil, nil, refused("the record holds other files of " + part.PartLabel() + " than it ended with")
 		}
 		slices.SortFunc(held, func(left, right RunBlob) int { return strings.Compare(left.Name, right.Name) })
 		for _, file := range held {

@@ -262,6 +262,9 @@ func TestTheClosingPartIsNotGivenAPreparingPartsFiles(t *testing.T) {
 	for _, follower := range followers {
 		files[follower.ID] = []model.RunBlob{{Name: "cover.out", SHA256: "cc"}}
 	}
+	for index := range all {
+		all[index].FilesManifest = model.FilesManifest(files[all[index].ID])
+	}
 	inputs, _, err := model.ClosingInputs(all, files)
 	require.NoError(t, err)
 	var given []string
@@ -326,6 +329,7 @@ func TestAPreparingPartsFilesDoNotCountForTheClosingPart(t *testing.T) {
 	ready := prepared()
 	ready.files[ready.parts[0].ID] = make([]model.RunBlob, model.MaximumClosingInputs)
 	ready.files[ready.parts[1].ID] = []model.RunBlob{{Name: "lint.txt", SHA256: "bb"}}
+	ready.parts[1].FilesManifest = model.FilesManifest(ready.files[ready.parts[1].ID])
 	inputs, _, err := model.ClosingInputs(ready.parts, ready.files)
 	require.NoError(t, err)
 	require.Len(t, inputs, 1)
