@@ -104,6 +104,9 @@ func (a *dispatchedAgent) open() {
 // connection wait until AgentWelcome.Sent.
 func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error) {
 	d.mutex.Lock()
+	if _, replaced := d.agents[key]; replaced {
+		d.agentLeft = time.Now()
+	}
 	delete(d.agents, key) // the replaced connection takes no assignment while this one waits
 	d.disarmGrace(key)
 	d.mutex.Unlock()
@@ -273,12 +276,14 @@ func settledOf(run model.Run, key uuid.UUID, fence int64) (protocol.Settled, boo
 // Disconnected implements AgentObserver: the agent's slots go with its connection; its runs stay
 // its own (B85); its verdicts not written yet come again after its reconnect (B86).
 func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
+	defer d.assign() // once unlocked: a run that waited for this agent's image now waits bounded
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	// B85: the grace runs from the end of the current connection; a connection whose welcome
 	// failed has no entry, and nothing newer replaced it.
 	if agent, found := d.agents[key]; !found || agent.generation == generation {
 		delete(d.agents, key)
+		d.agentLeft = time.Now()
 		d.armGrace(key)
 	}
 	for registered, verdict := range d.verdicts {

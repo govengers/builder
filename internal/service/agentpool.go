@@ -70,7 +70,9 @@ func sameTarget(left, right protocol.PoolTarget) bool {
 	return left.Project == right.Project && left.Image == right.Image && left.ReadySandboxes == right.ReadySandboxes && left.Base == nil && right.Base == nil
 }
 
-// report keeps an agent's newest report, replacing the one before.
+// report keeps an agent's newest report, replacing the one before. The digest of a reference that
+// is no target any more stays while the connection lasts: a run queued before its project changed
+// its image still finds its agent (B83's stale covers a digest that moved since).
 func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
 	projects := make(map[uuid.UUID]map[string]string, len(pool.Projects))
 	for _, project := range pool.Projects {
@@ -78,7 +80,23 @@ func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
 	}
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	for project, former := range p.reports[agent] {
+		for reference, digest := range former {
+			if _, read := projects[project][reference]; read || p.targeted(project, reference) {
+				continue
+			}
+			if projects[project] == nil {
+				projects[project] = map[string]string{}
+			}
+			projects[project][reference] = digest
+		}
+	}
 	p.reports[agent] = projects
+}
+
+// targeted says whether reference is the project's target; the caller holds the mutex.
+func (p *agentPool) targeted(project uuid.UUID, reference string) bool {
+	return slices.ContainsFunc(p.targets, func(target protocol.PoolTarget) bool { return target.Project == project && target.Image == reference })
 }
 
 // forget drops an agent's report: its connection ended, its runtime may change meanwhile.
@@ -172,5 +190,8 @@ func (h *AgentHub) receivePool(key uuid.UUID, frame []byte) error {
 		return err
 	}
 	h.pool.report(key, pool)
+	if h.observer != nil {
+		h.observer.PoolReported(key)
+	}
 	return nil
 }

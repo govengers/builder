@@ -21,8 +21,8 @@ import (
 )
 
 // AgentDispatch gives the dispatcher's runs to the agents (EXECUTION=agent; design B83, B84): an
-// implementation of Agents on the agent hub. A queued run waits, oldest first, until an agent has
-// a free slot by the one formula of B84; the guarded assignment moves it to running on that
+// implementation of Agents on the agent hub. A queued run waits, oldest first, until an agent that
+// reported its image (agentroute.go) has a free slot by the one formula of B84; the guarded assignment moves it to running on that
 // agent's current session with its fence raised, and `assign` follows the commit on the agent's
 // connection, numbered by the connection's sequence. The agent's `capacity` frames say its free
 // slots; its `finished` writes the verdict guarded by its agent and fence (agentverdict.go); a run
@@ -42,6 +42,13 @@ type AgentDispatch struct {
 	ctx     context.Context //nolint:containedctx // Run's, which the writes it starts outlive their callers on
 	agents  map[uuid.UUID]*dispatchedAgent
 	waiting []waitingRun
+	// imageWait is how long a run whose image no connected agent reports waits for one, agentLeft
+	// when an agent's connection last went, and imageTimer the one timer of the waits' ends, armed
+	// at imageTimerEnd (agentroute.go).
+	imageWait     time.Duration
+	agentLeft     time.Time
+	imageTimer    *deadline
+	imageTimerEnd time.Time
 	// running are the assignments the agents own, by the record, by assignment id (an M3 run's is
 	// its run's): their agent and fence. Whether a connection has one is the connection's own
 	// (dispatchedAgent.delivered). units are the builds' and units' among them, whose ends move
@@ -137,7 +144,10 @@ type AgentDispatchOptions struct {
 	Logs                 *runlog.Logs
 	Emitter              wideevent.Emitter
 	RecordAttemptTimeout time.Duration
-	AfterFunc            func(delay time.Duration, work func()) func() bool
+	// ImageWait is how long a run waits for an agent that reported its image: zero is the hub's
+	// grace, negative none (a test's).
+	ImageWait time.Duration
+	AfterFunc func(delay time.Duration, work func()) func() bool
 	// Stages observes a verdict's stage durations (the execution's, B8); Registerer and Namespace
 	// take the dispatch's metrics. CacheWriters decide `settled`'s promote (B94).
 	VerdictBackoff func(attempt int) time.Duration
@@ -168,7 +178,8 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		hub: options.AgentHub, runs: options.RunService, cacheWriters: options.CacheWriters, logs: options.Logs, emitter: options.Emitter, copies: map[uuid.UUID]*runCopy{},
 		tracks: map[uuid.UUID]*runTrack{}, metrics: metrics, stages: options.Stages,
 		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), verdictBackoff: retryBackoff,
-		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, units: map[uuid.UUID]model.Assignment{},
+		imageWait: cmp.Or(options.ImageWait, options.AgentHub.Grace()),
+		agents:    map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, units: map[uuid.UUID]model.Assignment{},
 		writing: map[uuid.UUID]uuid.UUID{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
 		releases: make(chan agentReleased, releasesQueued),
 		ended:    map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, forgetting: map[uuid.UUID]*forgottenHello{},
@@ -191,8 +202,10 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 	return dispatch, nil
 }
 
-// Offer implements Agents: the run waits for an agent's free slot, oldest first.
-func (d *AgentDispatch) Offer(run uuid.UUID, queuedAt time.Time) {
+// Offer implements Agents: the run waits for the free slot of an agent with its image, oldest
+// first.
+func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
+	run := offered.ID
 	d.mutex.Lock()
 	_, held := d.running[run]
 	_, written := d.writing[run]
@@ -200,8 +213,9 @@ func (d *AgentDispatch) Offer(run uuid.UUID, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	position, _ := slices.BinarySearchFunc(d.waiting, waitingRun{run: run, queuedAt: queuedAt}, compareWaiting)
-	d.waiting = slices.Insert(d.waiting, position, waitingRun{run: run, queuedAt: queuedAt})
+	next := waitingRun{run: run, queuedAt: queuedAt, project: offered.ProjectID, image: offered.Image, offered: time.Now()}
+	position, _ := slices.BinarySearchFunc(d.waiting, next, compareWaiting)
+	d.waiting = slices.Insert(d.waiting, position, next)
 	d.mutex.Unlock()
 	d.assign()
 }
@@ -506,6 +520,7 @@ func (d *AgentDispatch) Stop() {
 	for run := range d.backstops {
 		d.disarmBackstop(run)
 	}
+	d.disarmImageWait()
 	for _, current := range d.copies {
 		if current.stop != nil {
 			current.stop() // the copy stays open: the process ends
@@ -517,42 +532,35 @@ func (d *AgentDispatch) Stop() {
 	}
 }
 
-// assign gives every waiting run it can an agent with a free slot, oldest run first, the agent
-// with the most free slots first; each assignment is written on a goroutine of its own.
+// assign gives every waiting run it can the agent route names, oldest run first; each assignment
+// is written on a goroutine of its own. A run that waits for its image's agents keeps its place
+// and holds back none that another agent takes.
 func (d *AgentDispatch) assign() {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if d.ctx == nil || d.paused || d.ctx.Err() != nil {
 		return
 	}
-	for len(d.waiting) > 0 {
-		agent := d.mostFree()
+	var earliest time.Time
+	for position := 0; position < len(d.waiting) && d.anyTakes(); {
+		next := d.waiting[position]
+		agent, until := d.route(next)
 		if agent == nil {
-			return
+			d.waiting[position].waitedForImage = true
+			if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
+				earliest = until
+			}
+			position++
+			continue
 		}
-		next := d.waiting[0]
-		d.waiting = d.waiting[1:]
+		d.waiting = slices.Delete(d.waiting, position, position+1)
 		agent.pending++
 		d.writing[next.run] = agent.key
 		d.inflight[agent.key]++
 		ctx := d.ctx
 		go d.write(ctx, agent, next)
 	}
-}
-
-// mostFree is the agent with the most free slots, nil when none has one; the caller holds the
-// mutex.
-func (d *AgentDispatch) mostFree() *dispatchedAgent {
-	var best *dispatchedAgent
-	for _, agent := range d.agents {
-		if _, forgetting := d.forgetting[agent.key]; forgetting {
-			continue // a forgotten session takes nothing until its hello is reconciled (B85)
-		}
-		if free := agent.freeSlots(); free > 0 && (best == nil || free > best.freeSlots()) {
-			best = agent
-		}
-	}
-	return best
+	d.armImageWait(earliest)
 }
 
 // written ends an assignment's write; the caller holds the mutex. It says whether the record
@@ -573,7 +581,8 @@ func (d *AgentDispatch) written(agent *dispatchedAgent, run uuid.UUID) (ended bo
 func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiting waitingRun) {
 	we := wideevent.Begin(d.emitter, "run.assign")
 	defer we.Emit()
-	we.UUID("run.id", waiting.run).UUID("agent.key", agent.key).Int64("agent.generation", agent.generation)
+	we.UUID("run.id", waiting.run).UUID("agent.key", agent.key).Int64("agent.generation", agent.generation).
+		Bool("assign.waited_for_image", waiting.waitedForImage)
 	ctx = wideevent.NewContext(ctx, we)
 	taken := time.Now()
 	writing, release := d.hub.fence(ctx)

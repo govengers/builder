@@ -376,6 +376,9 @@ type ExecutionOptions struct {
 	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
 	OnAgents       bool
 	AgentAfterFunc func(delay time.Duration, work func()) func() bool
+	// AgentImageWait is how long a run waits for an agent that reported its image; zero is no wait,
+	// since most fake agents report no pool.
+	AgentImageWait time.Duration
 	// ServerExecutes refuses every agent's hello with 4410, as a server with EXECUTION=server does.
 	ServerExecutes bool
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.
