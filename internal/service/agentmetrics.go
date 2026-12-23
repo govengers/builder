@@ -29,7 +29,8 @@ const assignMoved = "moved"
 var lostReasons = map[string]string{
 	model.SummaryLostAgent: "lost_agent", model.SummaryAgentRestarted: "agent_restarted",
 	model.SummaryAgentRevoked: "agent_revoked", model.SummaryAgentDidNotReport: "did_not_report",
-	model.SummaryRunEnded: "run_ended",
+	model.SummaryRunEnded: "run_ended", summaryRunCancelled: "run_cancelled", model.SummaryImageMovedSinceBuild: "image_moved",
+	model.SummaryImagesMoved: "images_moved",
 }
 
 // The sandboxes of a launch, the label set of builder_runs_launch_seconds.

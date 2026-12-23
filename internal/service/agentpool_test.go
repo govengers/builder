@@ -10,6 +10,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 )
@@ -60,6 +61,75 @@ func TestThePoolsTargetsAndAnAgentsReport(t *testing.T) {
 	require.NoError(t, agent.Connection.Close())
 	require.Eventually(t, func() bool { return application.Agents.PoolDigest(keyID, first, "example.com/sandbox:1") == "" },
 		5*time.Second, 10*time.Millisecond, "the report goes with the connection")
+}
+
+// The images a project's parts name are targets as its own is (B135), each once.
+func TestTheImagesOfAProjectsPartsAreTargets(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	named := func(name, image string) api.RecipePart {
+		return api.RecipePart{Name: name, Command: []string{"true"}, Image: image}
+	}
+	created, err := application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
+		Name: "split", Image: "example.com/sandbox:1",
+		Recipes: []api.Recipe{
+			{Name: "check", TimeoutSeconds: 60, Kind: api.RecipeKindCheck, Parts: []api.RecipePart{
+				named("lint", ""), named("same", "example.com/sandbox:1"), named("journeys", "example.com/browser:1"),
+			}},
+			{Name: "full", TimeoutSeconds: 60, Kind: api.RecipeKindFull, Parts: []api.RecipePart{named("journeys", "example.com/browser:1")}},
+		},
+	}, nil)
+	require.NoError(t, err)
+
+	welcome := application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(testapplication.NewHello())
+
+	require.Equal(t, []protocol.PoolTarget{
+		{Project: created.ID, Image: "example.com/sandbox:1", Fixtures: []json.RawMessage{}},
+		{Project: created.ID, Image: "example.com/browser:1", Fixtures: []json.RawMessage{}},
+	}, welcome.PoolTargets)
+}
+
+// An agent that sends a project once per image is read whole (B135): the newer red it judged is
+// never hidden by another agent's green because an entry of its report was lost (B74).
+func TestAReportWithAProjectTwiceKeepsEveryDigest(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	projectID, commit := project(t, application)
+	greenDigest, redDigest := "sha256:"+strings.Repeat("a", 64), "sha256:"+strings.Repeat("b", 64)
+	first := connectAnswerAgent(t, application, "agent-1")
+	first.report(t, application, projectID, greenDigest)
+	first.Capacity(2, 1, 0)
+	green := requestRef(t, application, commit)
+	first.finish(t, greenDigest, "green")
+	awaitRun(t, application, green, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	keepLog(t, application, green)
+	require.NoError(t, first.Connection.Close())
+	require.Eventually(t, func() bool { return len(mustKeys(t, application, projectID)) == 0 }, 5*time.Second, 10*time.Millisecond)
+
+	second := connectAnswerAgent(t, application, "agent-2")
+	second.Send(protocol.Pool{Type: protocol.TypePool, Generation: second.welcome.PoolGeneration, Projects: []protocol.PoolProject{
+		{Project: projectID, Digests: map[string]string{"example.com/sandbox:1": redDigest}},
+		{Project: projectID, Digests: map[string]string{"example.com/browser:1": greenDigest}},
+	}})
+	require.Eventually(t, func() bool {
+		return application.Agents.PoolDigest(second.key, projectID, "example.com/browser:1") == greenDigest
+	}, 5*time.Second, 10*time.Millisecond)
+	require.Equal(t, redDigest, application.Agents.PoolDigest(second.key, projectID, "example.com/sandbox:1"))
+	second.Capacity(2, 1, 0)
+	red := requestRef(t, application, commit)
+	second.finish(t, redDigest, "red")
+	awaitRun(t, application, red, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	second.Capacity(2, 0, 1) // no slot: the next run waits
+
+	back := application.DialAgent(t, testapplication.AgentDial{Key: first.keyOf})
+	first.welcome = back.Hello(first.hello)
+	first.FakeAgent = back
+	first.report(t, application, projectID, greenDigest)
+	third := requestRef(t, application, commit)
+	answer := answerOf(t, application, third)
+	require.Equal(t, false, answer["found"])
+	require.Contains(t, answer["reason"], "was red")
 }
 
 // An agent's stale assigns the run again to it with the digest it read, its fence raised and its

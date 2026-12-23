@@ -16,7 +16,7 @@ import (
 	"github.com/govengers/builder/internal/model"
 )
 
-// PoolProjects reads the pool's targets from the record: every project's image (B91).
+// PoolProjects reads the pool's targets from the record: the images every project runs (B91, B135).
 type PoolProjects interface {
 	Images(ctx context.Context) ([]model.ProjectImage, error)
 }
@@ -125,7 +125,13 @@ func sameTarget(left, right protocol.PoolTarget) bool {
 // changed its image still finds its agent.
 func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
 	projects := make(map[uuid.UUID]map[string]string, len(pool.Projects))
+	// An agent that sends a project once per image is read as one that sends it once: a digest lost
+	// here would leave its key out of the record's lookup, and its red hidden (B74).
 	for _, project := range pool.Projects {
+		if known := projects[project.Project]; known != nil {
+			maps.Copy(known, project.Digests)
+			continue
+		}
 		projects[project.Project] = project.Digests
 	}
 	p.mutex.Lock()

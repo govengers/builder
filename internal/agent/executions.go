@@ -209,10 +209,14 @@ func manifestDigest(assign protocol.Assign) string {
 }
 
 // jobEnvironment is what a command's job frame adds to the sandbox's environment (B87, B90): the
-// run's id and the assignment's, equal for an M3 run (B130); a build's and a unit's frame is
-// model.UnitJobVariables.
+// run's id and the assignment's, equal for an M3 run (B130), and a shard's variables (B135); a
+// build's and a unit's frame is model.UnitJobVariables.
 func jobEnvironment(assign protocol.Assign) []string {
-	return []string{model.RunIDVariable + "=" + assign.Assignment.String(), model.AssignmentIDVariable + "=" + assign.Assignment.String()}
+	variables := []string{model.RunIDVariable + "=" + assign.Assignment.String(), model.AssignmentIDVariable + "=" + assign.Assignment.String()}
+	if assign.Shard != nil {
+		variables = append(variables, assign.Shard.Variables()...)
+	}
+	return variables
 }
 
 // fetch copies the commit's objects into the store under pin by budget, again with backoff while

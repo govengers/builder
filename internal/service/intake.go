@@ -703,8 +703,10 @@ type IntakeOutcome struct {
 // Decided says whether the intake decided the run.
 func (o IntakeOutcome) Decided() bool { return o.Run != nil }
 
-// Queued says whether the intake queued the run.
-func (o IntakeOutcome) Queued() bool { return o.Run != nil && o.Run.State == model.RunStateQueued }
+// Queued says whether the intake queued the run; a split run runs at once (B136).
+func (o IntakeOutcome) Queued() bool {
+	return o.Run != nil && o.Run.State != model.RunStateWaiting && !o.Run.State.Ended()
+}
 
 // Ended says whether the intake ended the run (B92): nothing is left to try again (B66).
 func (o IntakeOutcome) Ended() bool { return o.Run != nil && o.Run.State.Ended() }
