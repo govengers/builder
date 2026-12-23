@@ -47,12 +47,6 @@ func (d *AgentDispatch) takeOverdue() []func() {
 	return overdue
 }
 
-// armGrace arms the agent's grace from now (B85): the later of the end of its connection and the
-// leader's acquisition, whichever the caller stands at. The caller holds the mutex.
-func (d *AgentDispatch) armGrace(key uuid.UUID) {
-	d.armGraceIn(key, d.hub.Grace())
-}
-
 // armGraceIn arms the agent's grace after delay; the caller holds the mutex.
 func (d *AgentDispatch) armGraceIn(key uuid.UUID, delay time.Duration) {
 	d.disarmGrace(key)
@@ -197,7 +191,7 @@ func (d *AgentDispatch) armFromRecord(running []model.Run) {
 		}
 	}
 	for key := range disconnected {
-		d.armGrace(key)
+		d.armAcquiredGrace(key)
 	}
 }
 

@@ -25,6 +25,12 @@ export class SignInError extends Error {
   }
 }
 
+/**
+ * How often the live connection pings. A socket silent for two intervals, so 10 to 15 s after the
+ * server stopped answering, is replaced: well inside the time a takeover by another server needs.
+ */
+export const livePingMilliseconds = 5000
+
 const identityKey = (identity: Identity | null): string => (identity === null ? '' : `${identity.provider}:${identity.subject}`)
 
 function pairOf(identity: Identity | null): LivePair {
@@ -32,6 +38,7 @@ function pairOf(identity: Identity | null): LivePair {
     identity: () => identityKey(identity),
     client: { baseURL: '/api/v1', onUnauthorized: signedOut },
     connection: {
+      pingInterval: livePingMilliseconds,
       url: () => `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/v1/socket`, onUnauthorized: signedOut,
       WebSocket: ReplaceableWebSocket as unknown as new (url: string) => WebSocketLike,
     },

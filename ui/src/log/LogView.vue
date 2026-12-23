@@ -15,7 +15,8 @@ import Button from '@/ui/Button/Button.vue'
 import Icon from '@/ui/Icon/Icon.vue'
 import { segmentClasses, segmentStyle } from './ansi'
 import { LogBuffer } from './buffer'
-import { LogStream, type LogEnd, type LogStatus, type LogUnit } from './stream'
+import { useLogStream } from './follow'
+import { type LogStream, type LogEnd, type LogStatus, type LogUnit } from './stream'
 
 /** With unit, the log of that attempt, and state says how the attempt stands. */
 const props = defineProps<{ run: string; state: RunState; unit?: LogUnit }>()
@@ -34,13 +35,13 @@ const scrollTop = ref(0)
 const viewport = ref(480)
 let frame = 0
 let stream: LogStream | undefined
+const openStream = useLogStream()
 
 function start(): void {
-  stream?.close()
   buffer.value = new LogBuffer()
   end.value = undefined
   version.value++
-  stream = new LogStream({
+  stream = openStream({
     runID: props.run,
     unit: props.unit,
     onBytes: (bytes) => {
@@ -117,7 +118,6 @@ onMounted(() => {
   if (scroller.value !== null) resize.observe(scroller.value)
 })
 onBeforeUnmount(() => {
-  stream?.close()
   resize?.disconnect()
   cancelAnimationFrame(frame)
 })

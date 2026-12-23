@@ -21,6 +21,13 @@ func newFenceClock(after time.Duration, fence func()) *fenceClock {
 	return &fenceClock{after: after, fence: fence}
 }
 
+// bound sets the silence after which the clock fences, from the next frame on.
+func (f *fenceClock) bound(after time.Duration) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	f.after = after
+}
+
 // start starts the clock, as if a frame came now: an agent that never reaches a leader fences too.
 func (f *fenceClock) start() {
 	f.mutex.Lock()

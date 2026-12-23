@@ -53,7 +53,7 @@ func (d *AgentDispatch) takeUnitAssignments(held []model.Assignment, running []m
 		}
 		d.takeUnit(assignment, runs)
 		if _, connected := d.agents[assignment.Agent]; !connected {
-			d.armGrace(assignment.Agent)
+			d.armAcquiredGrace(assignment.Agent)
 		}
 	}
 }

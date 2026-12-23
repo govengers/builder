@@ -257,7 +257,8 @@ func (c *AgentSocketController) welcome(socket *agentSocket, key uuid.UUID, proj
 	targets, poolGeneration := c.hub.PoolTargets(projects) // the pool's targets as they stand (B91); a change follows as its own frame
 	frames := []any{protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
-		Assignments: admitted.Assignments, PoolTargets: targets, PoolGeneration: poolGeneration,
+		FenceSeconds: protocol.FenceBound(c.hub.Fence() / time.Second),
+		Assignments:  admitted.Assignments, PoolTargets: targets, PoolGeneration: poolGeneration,
 		WorkspaceBounds: &protocol.WorkspaceBounds{MaximumFiles: c.bounds.MaximumFiles, MaximumBytes: c.bounds.MaximumBytes},
 	}}
 	for _, settled := range admitted.Settled {
