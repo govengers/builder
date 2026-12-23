@@ -297,11 +297,20 @@ func TestASourceWithoutItsFilesDoesNotAnswerAPart(t *testing.T) {
 	t.Parallel()
 	application := testapplication.New(t, postgres)
 	commit := closingProject(t, application, api.RecipePart{Name: "unit", Outputs: []string{"cover.out"}})
-	require.Equal(t, model.VerdictGreen, awaitEnd(t, application, requestRef(t, application, commit)).Verdict)
+	// run requests the commit and keeps the file its part declares, as an agent's upload would
+	run := func() model.Run {
+		started, release := make(chan uuid.UUID, 1), make(chan struct{})
+		application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{"unit": held(started, release)}))
+		id := requestRef(t, application, commit)
+		keepFile(t, application, testapplication.Receive(t, started, testapplication.AwaitDeadline, "the part's start"), "cover.out")
+		close(release)
+		return awaitEnd(t, application, id)
+	}
+	require.Equal(t, model.VerdictGreen, run().Verdict)
 	_, err := application.Execution.HousekeepingRecords.MarkPruned(t.Context(), 0, 10, func([]uuid.UUID) {})
 	require.NoError(t, err)
 
-	again := awaitEnd(t, application, requestRef(t, application, commit))
+	again := run()
 
 	require.Equal(t, "2 parts green", again.Summary, "nothing from the record")
 }
@@ -529,4 +538,39 @@ func TestCancellingEndsAQueuedClosingPart(t *testing.T) {
 
 	assert.Equal(t, model.RunStateCancelled, awaitEnd(t, application, id).State)
 	assert.Equal(t, model.RunStateCancelled, awaitEnd(t, application, partsOfRun(t, application, id)["closing"].ID).State)
+}
+
+// A part that ended longer ago than the retention keeps its files while its split run is open
+// (B75, B140): the closing part is still to be given them, also those of a part with inputs, whose
+// commit no other open run names.
+func TestHousekeepingKeepsTheFilesOfAnOpenSplitRunsParts(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	unitStarted, unitRelease := make(chan uuid.UUID, 1), make(chan struct{})
+	slowStarted, slowRelease := make(chan uuid.UUID, 1), make(chan struct{})
+	application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{
+		"unit": held(unitStarted, unitRelease), "slow": held(slowStarted, slowRelease),
+	}))
+	project, _ := seededClosingProject(t, application,
+		api.RecipePart{Name: "unit", Inputs: []string{"main.go"}, Outputs: []string{"cover.out"}}, api.RecipePart{Name: "slow"})
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n")
+	caller.Write("other.txt", "not an input\n")
+	commit := caller.Snapshot()
+	caller.Git("push", "--quiet", application.Execution.Remote.Path(project), commit+":refs/bases/two-files")
+	id := requestRef(t, application, commit)
+	unit := <-unitStarted
+	hash := keepFile(t, application, unit, "cover.out")
+	close(unitRelease)
+	<-slowStarted
+	awaitEnd(t, application, unit)
+
+	_, err := application.Pool.Exec(t.Context(), "UPDATE run_files SET ended_at = now() - interval '40 days' WHERE run_id = $1", unit)
+	require.NoError(t, err)
+	require.NoError(t, application.Execution.Housekeeping.Pass(t.Context()))
+	close(slowRelease)
+
+	run := awaitEnd(t, application, id)
+	require.Equal(t, model.VerdictGreen, run.Verdict, logOf(t, application, id))
+	require.Equal(t, []model.PartInput{{Name: "unit/cover.out", SHA256: hash}}, partsOfRun(t, application, id)["closing"].Files.Inputs)
 }

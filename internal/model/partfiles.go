@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/glob"
 )
 
 // The bounds of the files a split run's closing part is given (B140): what one assignment names,
@@ -35,6 +37,16 @@ type PartInput struct {
 	Name       string `json:"name"`
 	SHA256     string `json:"sha256"`
 	Executable bool   `json:"executable,omitempty"`
+}
+
+// Unwritten is the first declared output of which files hold none, false when each has one.
+func (f PartFiles) Unwritten(files []RunBlob) (string, bool) {
+	for _, pattern := range f.Outputs {
+		if !slices.ContainsFunc(files, func(file RunBlob) bool { return glob.Match(pattern, file.Name) }) {
+			return pattern, true
+		}
+	}
+	return "", false
 }
 
 // None says whether there are no files at all.
@@ -76,13 +88,25 @@ func (r ClosingInputsError) Error() string { return string(r) }
 
 // ClosingInputs are the files the closing part is given of its sibling parts' files (B140), in
 // the parts' order and by name, and the rows its run holds them under. A set over a bound is
-// refused whole, never cut.
+// refused whole, never cut, and so is one without a file of an output a part declared: every
+// part given here is green, so the record lost it, and the closing part would judge without it.
 func ClosingInputs(parts []Run, files map[uuid.UUID][]RunBlob) ([]PartInput, []RunBlob, error) {
 	var inputs []PartInput
 	var rows []RunBlob
 	var bytes int64
+	count := 0
+	for _, held := range files {
+		count += len(held)
+	}
+	// before any output is looked for: files over the bound are read cut off
+	if count > MaximumClosingInputs {
+		return nil, nil, ClosingInputsError("closing not run: the parts' outputs are over " + strconv.Itoa(MaximumClosingInputs) + " files")
+	}
 	for _, part := range parts {
 		held := slices.Clone(files[part.ID])
+		if pattern, unwritten := part.Files.Unwritten(held); unwritten {
+			return nil, nil, ClosingInputsError(SummaryLine("closing not run: the record holds no file of the output " + pattern + " of " + part.PartLabel()))
+		}
 		slices.SortFunc(held, func(left, right RunBlob) int { return strings.Compare(left.Name, right.Name) })
 		for _, file := range held {
 			name := ClosingInputName(part, file.Name)
@@ -96,10 +120,7 @@ func ClosingInputs(parts []Run, files map[uuid.UUID][]RunBlob) ([]PartInput, []R
 			rows = append(rows, row)
 		}
 	}
-	switch {
-	case len(inputs) > MaximumClosingInputs:
-		return nil, nil, ClosingInputsError("closing not run: the parts' outputs are over " + strconv.Itoa(MaximumClosingInputs) + " files")
-	case bytes > MaximumRunBlobBytes:
+	if bytes > MaximumRunBlobBytes {
 		return nil, nil, ClosingInputsError(fmt.Sprintf("closing not run: the parts' outputs are %d bytes, over %d", bytes, MaximumRunBlobBytes))
 	}
 	return inputs, rows, nil

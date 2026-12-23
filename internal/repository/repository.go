@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"time"
 
+	wideevent "github.com/govengers/wide-event-logger"
+
 	"github.com/govengers/auth"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/postgresadapter"
@@ -90,6 +92,19 @@ func (t transactions) writeAudited(ctx context.Context, change Change, work func
 			Status: statusOK, Duration: time.Since(started),
 		})
 	})
+}
+
+// writeAgainOnDeadlock is write tried once more when PostgreSQL aborted it to break a deadlock:
+// for a write of its own that nothing else tries again. Inside another transaction it is write,
+// since that one is aborted whole.
+func (t transactions) writeAgainOnDeadlock(ctx context.Context, change Change, work func(ctx context.Context, queries *sqlc.Queries) error) error {
+	err := t.write(ctx, change, work)
+	refused, ok := errors.AsType[*pgconn.PgError](err)
+	if !ok || refused.Code != deadlockDetected || postgresadapter.TransactionFrom(ctx) != nil {
+		return err
+	}
+	wideevent.FromContext(ctx).Err("repository.deadlock", err)
+	return t.write(ctx, change, work)
 }
 
 // fenced runs work only while the key the write acts as is still active (holdCaller), and never
@@ -173,6 +188,7 @@ func newTransactions(pool *pgxpool.Pool, auditor Auditor) (transactions, error) 
 const (
 	uniqueViolation     = "23505"
 	lockNotAvailable    = "55P03" // a lock_timeout passed
+	deadlockDetected    = "40P01"
 	foreignKeyViolation = "23503"
 	checkViolation      = "23514"
 	// characterNotInRepertoire is text PostgreSQL cannot store: invalid UTF-8 or U+0000.

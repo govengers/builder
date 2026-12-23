@@ -496,12 +496,13 @@ func (d *AgentDispatch) runningWithAssignments(ctx context.Context) ([]model.Run
 // recoverCopies takes up, at the start, the copies of the agents' runs that ended less than
 // logCompletion ago (B89): they take their last fence's bytes and logEnd until their original
 // bound, so a restart in the window leaves no log short. A run that ended before has its copy
-// complete already: its followers get their end.
+// complete already: its followers get their end. A read that fails is ErrRecordUnread: a split
+// run merged without the copies would close its log before a part's last bytes (B138).
 func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 	now := time.Now()
 	ended, err := d.endedSince(ctx, now.Add(-logCompletion))
 	if err != nil {
-		return []error{err}
+		return []error{fmt.Errorf("%w: the ended runs: %w", ErrRecordUnread, err)}
 	}
 	d.mutex.Lock()
 	defer d.mutex.Unlock()

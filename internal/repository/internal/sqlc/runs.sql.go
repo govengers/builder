@@ -1624,8 +1624,9 @@ SELECT part.id FROM runs AS older JOIN runs AS part ON part.parent_run = older.i
 WHERE older.state = 'running' AND older.parts IS NOT NULL
     AND older.requested_by = $1 AND older.project_id = $2 AND older.recipe = $3
     AND older.line = $4::text AND older.id < $5
+    AND part.state IN ('waiting', 'queued')
 ORDER BY part.id
-FOR UPDATE OF part
+FOR NO KEY UPDATE OF part
 `
 
 type LockPartsOfLineParams struct {
@@ -1636,8 +1637,9 @@ type LockPartsOfLineParams struct {
 	Newer       uuid.UUID
 }
 
-// Holds the parts of the older split runs of a line until the transaction ends (B142), so none of
-// them starts between SupersedeRuns seeing none started and their end.
+// Holds the parts of the older split runs of a line that have not started until the transaction
+// ends (B142), so none of them starts between SupersedeRuns seeing none started and their end. A
+// part that runs or ended is not held: it never is queued again.
 func (q *Queries) LockPartsOfLine(ctx context.Context, arg LockPartsOfLineParams) error {
 	_, err := q.db.Exec(ctx, lockPartsOfLine,
 		arg.RequestedBy,
@@ -1650,7 +1652,7 @@ func (q *Queries) LockPartsOfLine(ctx context.Context, arg LockPartsOfLineParams
 }
 
 const lockQueuedRun = `-- name: LockQueuedRun :one
-SELECT state FROM runs WHERE id = $1 FOR UPDATE
+SELECT state FROM runs WHERE id = $1 FOR NO KEY UPDATE
 `
 
 // Takes the row lock of a run an answer is about to move (design B74), before its guarded
@@ -1680,7 +1682,7 @@ WHERE older.state = 'running' AND older.parts IS NOT NULL
     AND older.requested_by = $1 AND older.project_id = $2 AND older.recipe = $3
     AND older.line = $4::text AND older.id < $5
 ORDER BY older.id
-FOR UPDATE
+FOR NO KEY UPDATE
 `
 
 type LockSplitRunsOfLineParams struct {
@@ -1692,7 +1694,12 @@ type LockSplitRunsOfLineParams struct {
 }
 
 // Holds the older split runs of a line until the transaction ends (B142), before any of their
-// parts is locked: whoever locks both takes the split run's row first.
+// parts is locked. The one order of a transaction that locks more than one of these: the
+// answer's key (advisory), then the split run's row, then its parts' rows by id, then run_files
+// and run_blobs; a part's end or answer takes its own part's row and never asks for the split
+// run's but for a key share, which its second write of the row takes and an answer's insert of a
+// source's run_files takes of that run. So these rows are held FOR NO KEY UPDATE, which lets a
+// key share pass; no key of runs is ever changed.
 func (q *Queries) LockSplitRunsOfLine(ctx context.Context, arg LockSplitRunsOfLineParams) error {
 	_, err := q.db.Exec(ctx, lockSplitRunsOfLine,
 		arg.RequestedBy,
@@ -2240,7 +2247,7 @@ WHERE id IN (
         AND older.line = $5::text AND older.id < $6
     ORDER BY older.id
     LIMIT $7
-    FOR UPDATE
+    FOR NO KEY UPDATE
 )
 RETURNING id, (parts IS NOT NULL)::boolean AS split
 `
