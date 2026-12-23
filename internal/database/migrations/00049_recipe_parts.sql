@@ -6,7 +6,7 @@ SET LOCAL statement_timeout = '60s';
 -- exactly one of the three: the parts' canonical JSON (model.CanonicalParts), bounded like the
 -- units. A run copies it with the recipe (B61); such a split run takes no slot, and each of its
 -- parts is a run of its own that names it (B136). The constraints are checked for new rows at
--- once and validated for the existing ones in 00048, which takes no lock that blocks writes.
+-- once and validated for the existing ones in 00050, which takes no lock that blocks writes.
 ALTER TABLE recipes ADD COLUMN parts jsonb;
 ALTER TABLE recipes DROP CONSTRAINT recipes_command_or_units;
 ALTER TABLE recipes ADD CONSTRAINT recipes_one_work

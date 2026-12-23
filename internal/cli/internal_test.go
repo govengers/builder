@@ -3,6 +3,7 @@ package cli
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,10 +18,12 @@ func TestExitCodeOf(t *testing.T) {
 	testCases := []struct {
 		state   RunState
 		verdict Verdict
+		timeout bool
 		want    ExitCode
 	}{
 		{state: RunStateFinished, verdict: VerdictGreen, want: ExitGreen},
 		{state: RunStateFinished, verdict: VerdictRed, want: ExitRed},
+		{state: RunStateFinished, verdict: VerdictRed, timeout: true, want: ExitTimedOut},
 		{state: RunStateFinished, verdict: VerdictErrored, want: ExitErrored},
 		{state: RunStateFinished, verdict: "", want: ExitFailure},
 		{state: RunStateCancelled, verdict: "", want: ExitCancelled},
@@ -28,8 +31,8 @@ func TestExitCodeOf(t *testing.T) {
 		{state: "", verdict: VerdictGreen, want: ExitFailure},
 	}
 	for _, testCase := range testCases {
-		t.Run(string(testCase.state)+" "+string(testCase.verdict), func(t *testing.T) {
-			require.Equal(t, testCase.want, exitCodeOf(testCase.state, testCase.verdict))
+		t.Run(fmt.Sprintf("%s %s %t", testCase.state, testCase.verdict, testCase.timeout), func(t *testing.T) {
+			require.Equal(t, testCase.want, exitCodeOf(Run{State: testCase.state, Verdict: testCase.verdict, TimedOut: testCase.timeout}))
 		})
 	}
 }
@@ -162,6 +165,9 @@ func TestHumanSummary(t *testing.T) {
 	}
 
 	require.Equal(t, "red  exit 2  run run-1  snapshot 123ms  run 1m1.23s  total 1m2s  timed out after 60 s", humanSummary(outcome))
+
+	outcome.Run.TimedOut = true
+	require.Equal(t, "timed out  exit 2  run run-1  snapshot 123ms  run 1m1.23s  total 1m2s  timed out after 60 s", humanSummary(outcome))
 }
 
 func TestLogLinesCutsAtACharacterBoundary(t *testing.T) {

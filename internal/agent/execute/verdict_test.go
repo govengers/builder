@@ -42,6 +42,7 @@ func TestTheVerdictFollowsB88sRule(t *testing.T) {
 			require.Equal(t, test.verdict, outcome.Verdict)
 			require.Equal(t, test.summary, outcome.Summary)
 			require.Equal(t, test.code, outcome.ExitCode)
+			require.Equal(t, test.evidence.TimedOut, outcome.TimedOut)
 		})
 	}
 }

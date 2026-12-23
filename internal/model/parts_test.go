@@ -75,6 +75,15 @@ func TestTheMergeOfPartsIsRedBeforeErroredBeforeGreen(t *testing.T) {
 	require.Equal(t, model.Outcome{Verdict: model.VerdictRed, ExitCode: new(3), Summary: "2 of 4 parts red: lint, unit 2/4"},
 		model.MergeParts([]model.Run{unit, lost, lint, green}))
 	require.Equal(t, model.VerdictErrored, model.MergeParts([]model.Run{green, cancelled}).Verdict)
+
+	// a timeout is named; the split run timed out only when no command failed by itself
+	slow := ended("e2e", model.VerdictRed, nil)
+	slow.TimedOut = true
+	require.Equal(t, model.Outcome{Verdict: model.VerdictRed, TimedOut: true, Summary: "1 of 2 parts red: e2e (timed out)"},
+		model.MergeParts([]model.Run{slow, green}))
+	mixed := model.MergeParts([]model.Run{slow, lint})
+	require.False(t, mixed.TimedOut)
+	require.Equal(t, lint.ExitCode, mixed.ExitCode)
 	require.Equal(t, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0), Summary: "1 parts green"}, model.MergeParts([]model.Run{green}))
 }
 

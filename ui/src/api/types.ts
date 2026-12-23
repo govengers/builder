@@ -222,6 +222,7 @@ export interface RunItem {
   commit: string | null
   tree: string | null
   exitCode: number | null
+  timedOut: boolean
   summary: string
   requestedBy: string
   requestedByName: string

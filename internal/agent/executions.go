@@ -167,7 +167,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 		Environment: job.environment, Directory: job.directory, Limits: e.limits, Started: started, PrepareBy: budget, Output: job.output,
 	})
 	result.Stages.Fetch = &fetched
-	outcome := protocol.Outcome{Verdict: string(result.Outcome.Verdict), ExitCode: result.Outcome.ExitCode, Summary: result.Outcome.Summary}
+	outcome := protocol.OutcomeOf(result.Outcome)
 	results, failed := job.results(ctx, result) // after `exited`, before the release (B123)
 	if failed != nil {
 		outcome, results = *failed, nil

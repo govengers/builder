@@ -165,7 +165,7 @@ func runAfterEnd(ctx context.Context, api API, runID string, end follow.End) Run
 	if err != nil {
 		run = Run{ID: runID}
 	}
-	run.State, run.Verdict, run.ExitCode = RunState(end.State), Verdict(end.Verdict), end.ExitCode
+	run.State, run.Verdict, run.ExitCode, run.TimedOut = RunState(end.State), Verdict(end.Verdict), end.ExitCode, end.TimedOut
 	return run
 }
 
@@ -199,7 +199,7 @@ func runTotal(run Run) time.Duration {
 
 // report writes the outcome of a followed run and ends the verb with its exit code.
 func report(output reporter, run Run, measured durations) error {
-	exit := exitCodeOf(run.State, run.Verdict)
+	exit := exitCodeOf(run)
 	output.ended(runOutcome{Run: run, Exit: exit, Durations: measured})
 	if exit != ExitGreen {
 		return &verdictError{code: exit}

@@ -60,6 +60,7 @@ type Assignment struct {
 	AgentStages  []byte
 	SandboxKind  *string
 	SandboxID    *string
+	TimedOut     bool
 }
 
 type Leadership struct {
@@ -164,6 +165,7 @@ type Run struct {
 	Units              []byte
 	AgentStages        []byte
 	RequestID          *uuid.UUID
+	TimedOut           bool
 	Parts              []byte
 	ParentRun          *uuid.UUID
 	Part               *string

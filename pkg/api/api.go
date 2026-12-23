@@ -236,8 +236,10 @@ type RunItem struct {
 	Commit         *string    `json:"commit"`
 	Tree           *string    `json:"tree"`
 	ExitCode       *int       `json:"exitCode"`
-	Summary        string     `json:"summary"`
-	RequestedBy    uuid.UUID  `json:"requestedBy"`
+	// TimedOut is a red run its recipe's timeout ended (B132).
+	TimedOut    bool      `json:"timedOut"`
+	Summary     string    `json:"summary"`
+	RequestedBy uuid.UUID `json:"requestedBy"`
 	// RequestedByName is the name of the key that requested the run.
 	RequestedByName string     `json:"requestedByName"`
 	CancelledBy     *uuid.UUID `json:"cancelledBy"`

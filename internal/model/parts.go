@@ -199,7 +199,8 @@ func SummaryCancelled(parent Run) string { return "run " + parent.ID.String() + 
 
 // MergeParts is the outcome of a split run whose every part ended (B138): red if any part is red,
 // else errored if any is errored or was cancelled, else green. parts are in the order they were
-// merged: the exit code is the first red one's.
+// merged: the exit code is that of the first red one whose command failed. A split run timed out
+// (B132) only when every red part did: a command that failed by itself outweighs a timeout.
 func MergeParts(parts []Run) Outcome {
 	var red, errored []Run
 	recorded := 0
@@ -215,7 +216,11 @@ func MergeParts(parts []Run) Outcome {
 	}
 	switch {
 	case len(red) > 0:
-		return Outcome{Verdict: VerdictRed, ExitCode: red[0].ExitCode, Summary: partsSummary("red", red, len(parts))}
+		failed := slices.IndexFunc(red, func(part Run) bool { return !part.TimedOut })
+		return Outcome{
+			Verdict: VerdictRed, TimedOut: failed < 0, ExitCode: red[max(failed, 0)].ExitCode,
+			Summary: partsSummary("red", red, len(parts)),
+		}
 	case len(errored) > 0:
 		return Outcome{Verdict: VerdictErrored, Summary: partsSummary("errored", errored, len(parts))}
 	}
@@ -231,7 +236,11 @@ func partsSummary(verb string, failed []Run, total int) string {
 	ordered := sortedByID(failed)
 	labels := make([]string, 0, len(ordered))
 	for _, part := range ordered {
-		labels = append(labels, part.PartLabel())
+		label := part.PartLabel()
+		if part.TimedOut {
+			label += " (timed out)"
+		}
+		labels = append(labels, label)
 	}
 	return SummaryLine(fmt.Sprintf("%d of %d parts %s: %s", len(failed), total, verb, strings.Join(labels, ", ")))
 }
