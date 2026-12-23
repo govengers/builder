@@ -65,6 +65,7 @@ func toRunItem(run model.Run) api.RunItem {
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
 		Fresh: run.Fresh, Replayed: run.AnsweredFrom != nil, SourceRun: run.AnsweredFrom, SavedSeconds: run.SavedSeconds,
 		FilesPrunedAt: run.FilesPrunedAt, MaintenanceUntil: run.MaintenanceUntil, AgentID: run.AgentID,
+		Load: toRunLoad(run.Load),
 	}
 	if run.Verdict != "" {
 		item.Verdict = new(api.Verdict(run.Verdict))
@@ -77,6 +78,37 @@ func toRunItem(run model.Run) api.RunItem {
 	}
 	if run.Tree != "" {
 		item.Tree = &run.Tree
+	}
+	return item
+}
+
+// toRunLoad is the load on a run's command in the API's units (B133), null when unknown. The CPU
+// wait is the sandbox's own CPU pressure less the time it was throttled: what it waited for its
+// neighbours.
+func toRunLoad(load *model.Load) *api.RunLoad {
+	if load == nil {
+		return nil
+	}
+	seconds := func(micros *int64) *float64 {
+		if micros == nil {
+			return nil
+		}
+		return new((time.Duration(*micros) * time.Microsecond).Seconds())
+	}
+	item := &api.RunLoad{
+		CPUSeconds: seconds(load.UsageMicros), CPULimit: load.CPULimit, ThrottledSeconds: seconds(load.ThrottledMicros),
+		MemoryWaitSeconds: seconds(load.MemorySomeMicros), IOWaitSeconds: seconds(load.IOSomeMicros),
+		MemoryPeakBytes: load.MemoryPeakBytes, MemoryLimitBytes: load.MemoryLimitBytes, Neighbours: load.Neighbours,
+	}
+	if load.Periods != nil && load.ThrottledPeriods != nil {
+		percent := 0.0
+		if *load.Periods > 0 {
+			percent = min(100*float64(*load.ThrottledPeriods)/float64(*load.Periods), 100)
+		}
+		item.ThrottledPercent = &percent
+	}
+	if load.CPUSomeMicros != nil && load.ThrottledMicros != nil {
+		item.CPUWaitSeconds = seconds(new(max(*load.CPUSomeMicros-*load.ThrottledMicros, 0)))
 	}
 	return item
 }

@@ -386,7 +386,7 @@ func heldBy(running []model.Run, units []model.Assignment) []model.Assignment {
 // finishedOf is the `finished` a held outcome stands for.
 func finishedOf(run uuid.UUID, verdict model.AgentVerdict) protocol.Finished {
 	return protocol.Finished{
-		Type: protocol.TypeFinished, Assignment: run, Fence: verdict.Fence, Digest: verdict.Digest, LogBytes: verdict.LogBytes, Stages: verdict.AgentStages,
+		Type: protocol.TypeFinished, Assignment: run, Fence: verdict.Fence, Digest: verdict.Digest, LogBytes: verdict.LogBytes, Stages: verdict.AgentStages, Load: verdict.AgentLoad,
 		Outcome: protocol.Outcome{Verdict: string(verdict.Outcome.Verdict), ExitCode: verdict.Outcome.ExitCode, Summary: verdict.Outcome.Summary},
 	}
 }

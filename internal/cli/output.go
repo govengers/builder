@@ -96,6 +96,9 @@ func (h *humanReporter) log(string) io.WriteCloser {
 
 func (h *humanReporter) ended(outcome runOutcome) {
 	h.line("%s", humanSummary(outcome))
+	if line := loadLine(outcome.Run); line != "" {
+		h.line("%s", line)
+	}
 	for _, line := range stageTable(outcome.Run.StageDurations) {
 		h.line("%s", line)
 	}
@@ -254,6 +257,7 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 		"exitCode": run.ExitCode, "summary": run.Summary, "exit": outcome.Exit,
 		"durationsMs": durationsInMilliseconds(outcome.Durations),
 		"stages":      stagesOrEmpty(run.StageDurations),
+		"load":        run.Load,
 		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
 	}
 	j.emit(event)

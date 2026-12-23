@@ -271,7 +271,7 @@ func heldRuns(key uuid.UUID, hello *protocol.Hello) []model.HeldRun {
 		entry := model.HeldRun{Run: run.Assignment, Fence: run.Fence, ResultsFollow: run.UnitResults != nil}
 		if run.Outcome != nil {
 			entry.Verdict = &model.AgentVerdict{
-				Agent: key, Fence: run.Fence, Digest: run.Digest, LogBytes: run.LogBytes, AgentStages: run.Stages,
+				Agent: key, Fence: run.Fence, Digest: run.Digest, LogBytes: run.LogBytes, AgentStages: run.Stages, AgentLoad: run.Load,
 				Outcome: model.Outcome{Verdict: model.Verdict(run.Outcome.Verdict), ExitCode: run.Outcome.ExitCode, Summary: run.Outcome.Summary},
 			}
 		}

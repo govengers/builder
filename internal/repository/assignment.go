@@ -27,7 +27,7 @@ func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *
 		ID: next.ID, RunID: next.Run, Kind: string(next.Kind), Unit: optionalText(next.Unit), AgentID: next.Agent, AgentSession: next.Session, Fence: next.Fence,
 		State: string(next.State), Verdict: optionalText(string(next.Outcome.Verdict)), Summary: next.Outcome.Summary,
 		ImageDigest: optionalText(next.ImageDigest), LogBytes: next.LogBytes, DeliveredAt: next.Delivered, ReportedAt: next.Reported,
-		AgentStages: agentStagesOf(next.AgentStages), SandboxKind: optionalText(next.SandboxKind),
+		AgentStages: agentStagesOf(next.AgentStages), Load: loadColumnOf(next.Load), SandboxKind: optionalText(next.SandboxKind),
 		ExpectedFence: expectedFence, ExpectedState: expectedState,
 	}
 	if next.Attempt > 0 {
@@ -76,7 +76,7 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 		ID: row.ID, Run: row.RunID, Kind: model.AssignmentKind(row.Kind), Agent: row.AgentID, Session: row.AgentSession, Fence: row.Fence,
 		State: model.AssignmentState(row.State), AssignedAt: row.AssignedAt, EndedAt: row.EndedAt,
 		Outcome: model.Outcome{Summary: row.Summary}, LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt,
-		AgentStages: agentStagesFrom(row.AgentStages),
+		AgentStages: agentStagesFrom(row.AgentStages), Load: loadFrom(row.Load),
 	}
 	if row.Verdict != nil {
 		assignment.Outcome.Verdict = model.Verdict(*row.Verdict)

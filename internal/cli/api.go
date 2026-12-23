@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/govengers/builder/pkg/api"
 )
 
 // API is what the verbs need of the server's API ("API of M1" in docs/design.md).
@@ -56,6 +58,8 @@ type Run struct {
 	CancelledAt *time.Time `json:"cancelledAt,omitempty"`
 	// StageDurations are the server's times of the stages the run passed (design B8).
 	StageDurations []StageDuration `json:"stageDurations,omitempty"`
+	// Load is the load on the run's command (design B133), nil when unknown.
+	Load *api.RunLoad `json:"load,omitempty"`
 	// Replayed is a run answered from the record (design B74): green from SourceRun, which saved
 	// SavedSeconds of execution.
 	Replayed     bool   `json:"replayed"`

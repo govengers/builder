@@ -132,7 +132,19 @@ already taken the push, that cancels a run that is queued or running.
 Text output: progress lines and the summary go to standard error, the log to standard output, so
 `builder run check > log.txt` keeps the log alone. Among the progress lines, `following run <id>`
 says the log stream connected, and `following run <id> again from byte N (attempt K)` each resume
-after a dropped or silent connection. The summary line, with the CLI's own times, and under
+after a dropped or silent connection.
+
+A run an agent executed also has its load (design B133), one line under the summary line: the
+CPU used, how long the CPU limit throttled the command, how long it waited for a CPU, for memory
+and for IO, the memory peak and the most other executions on the agent meanwhile. A run that is
+not green (red, timed out, errored) always says it; a green one only when throttling or one of
+the waits took more than 10 % of the command's time. `--json` always carries it.
+
+```
+load: cpu 18.5s (limit 2 cpus)  throttled 6s (45% of periods)  waited for cpu 300ms, memory 0s, io 400ms  memory peak 1.5 GiB of 4.0 GiB  neighbours 2
+```
+
+The summary line, with the CLI's own times, and under
 it the server's stage table (design B8: where the time between the request and the verdict went):
 
 ```
@@ -240,10 +252,10 @@ an `event` or a field it does not know.
 | `maintenance` | `until` (RFC 3339, UTC) | the server's object collection refused the push (design B117); the CLI pushes again at `until` |
 | `following` | `run`, `offset` (the log byte the stream reads from; a line begun before it may still come as a `log` event after it), `attempt` (the connection's number in this follow, from 1; a failed connection or a retried unavailable answer counts too, while a refused one ends the follow) | the log stream connected: once at the start, then at each resume after a dropped or silent connection |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
-| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none) | the run ended |
+| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none), `load` (the load on the command, design B133: {`cpuSeconds`, `cpuLimit`, `throttledSeconds`, `throttledPercent`, `cpuWaitSeconds`, `memoryWaitSeconds`, `ioWaitSeconds`, `memoryPeakBytes`, `memoryLimitBytes`, `neighbours`}, each null when unknown; `load` itself null when unknown) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state` | the CLI cancelled the run |
-| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds` | one per run of `runs` |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown) | one per run of `runs` |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4, or 5 for a push refused past its budget) | the CLI could not do its work |
 
@@ -255,7 +267,7 @@ A run, as an agent reads it:
 {"event":"pushed","run":"0195f2a4-...","ref":"refs/runs/0195f2a4-...","durationMs":170}
 {"event":"following","run":"0195f2a4-...","offset":0,"attempt":1}
 {"event":"log","run":"0195f2a4-...","text":"ok  github.com/govengers/builder/internal/cli  1.5s"}
-{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500},"replayed":false,"sourceRun":null,"savedSeconds":null,"stages":[{"stage":"request","milliseconds":1210},{"stage":"push","milliseconds":160},{"stage":"record","milliseconds":6},{"stage":"verdict","milliseconds":72220}]}
+{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500},"replayed":false,"sourceRun":null,"savedSeconds":null,"load":null,"stages":[{"stage":"request","milliseconds":1210},{"stage":"push","milliseconds":160},{"stage":"record","milliseconds":6},{"stage":"verdict","milliseconds":72220}]}
 ```
 
 Decide on the exit code or on the `end` event's `verdict`: `red` means the change broke

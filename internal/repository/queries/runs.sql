@@ -71,7 +71,7 @@ UPDATE runs SET
     image_ready_at = @image_ready_at, network_created_at = @network_created_at, container_created_at = @container_created_at,
     sandbox_created_at = @sandbox_created_at,
     command_started_at = @command_started_at, command_ended_at = @command_ended_at, sandbox_removed_at = @sandbox_removed_at,
-    log_bytes = @log_bytes, delivered_at = @delivered_at, reported_at = @reported_at, agent_stages = @agent_stages,
+    log_bytes = @log_bytes, delivered_at = @delivered_at, reported_at = @reported_at, agent_stages = @agent_stages, load = @load,
     server_version = @server_version,
     answered_from = @answered_from, saved_seconds = @saved_seconds,
     workspace_commit = @workspace_commit, execution_policy = @execution_policy,

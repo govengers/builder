@@ -60,6 +60,7 @@ type Assignment struct {
 	AgentStages  []byte
 	SandboxKind  *string
 	SandboxID    *string
+	Load         []byte
 }
 
 type Leadership struct {
@@ -163,6 +164,7 @@ type Run struct {
 	Units              []byte
 	AgentStages        []byte
 	RequestID          *uuid.UUID
+	Load               []byte
 }
 
 type RunFact struct {

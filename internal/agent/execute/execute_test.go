@@ -45,9 +45,10 @@ type fakeRuntime struct {
 	specs   []engine.ContainerSpec
 	removed []string
 	killed  bool
-	lost    bool   // a kill's die event is dropped, as a daemon with a slow subscriber does
-	driver  string // the cgroup driver, systemd if empty
-	noScope bool   // a started container gets no cgroup where the agent looks
+	lost    bool              // a kill's die event is dropped, as a daemon with a slow subscriber does
+	driver  string            // the cgroup driver, systemd if empty
+	noScope bool              // a started container gets no cgroup where the agent looks
+	atStart map[string]string // files of the started container's cgroup
 	state   engine.ContainerState
 
 	image    string                                // the assignment's image reference, reference if empty
@@ -149,6 +150,7 @@ func (r *fakeRuntime) StartContainer(_ context.Context, id string) error {
 		require.NoError(r.t, os.MkdirAll(runner.scope, 0o750))
 		runner.setProcesses(1)
 		runner.setKills(0)
+		writeCgroup(r.t, runner.scope, r.atStart)
 	}
 	var socket string
 	for _, mount := range spec.Mounts {
