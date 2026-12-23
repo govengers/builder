@@ -19,7 +19,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
@@ -268,7 +268,7 @@ func (e *Executor) Resync(ctx context.Context) {
 	for _, box := range boxes {
 		state, err := e.options.Runtime.InspectContainer(ctx, box.container)
 		switch {
-		case errors.Is(err, engine.ErrNotFound): // removed behind the agent's back: ended
+		case errors.Is(err, containers.ErrNotFound): // removed behind the agent's back: ended
 			box.end()
 		case err != nil:
 		case !state.Running && !state.FinishedAt.IsZero(): // one created and not started yet has no end time
@@ -677,7 +677,7 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 // startContainer creates the sandbox's container under its name, registers it for its events
 // before the start (a die right after it must find its sandbox) and starts it; the registration
 // is the stage `events`, the rest `container`.
-func (e *Executor) startContainer(ctx context.Context, box *sandbox, spec engine.ContainerSpec, stages *Stages) error {
+func (e *Executor) startContainer(ctx context.Context, box *sandbox, spec containers.ContainerSpec, stages *Stages) error {
 	box.containerName = spec.Name
 	stage := time.Now()
 	id, err := e.options.Runtime.CreateContainer(ctx, spec)
@@ -712,14 +712,14 @@ func (e *Executor) labels(assignment Assignment) map[string]string {
 	if labels == nil {
 		labels = map[string]string{}
 	}
-	labels["builder.sandbox"], labels["builder.agent"], labels["builder.project"] = assignment.Sandbox.String(), e.options.Instance, assignment.Project.String()
+	labels["builder.sandbox"], labels[containers.AgentLabel], labels["builder.project"] = assignment.Sandbox.String(), e.options.Instance, assignment.Project.String()
 	return labels
 }
 
 // spec is the sandbox's container (B90): the runner as PID 1, the fixed environment, the mounts
 // below the data directory, the limits, no capability, no new privileges, no health check.
-func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]string) engine.ContainerSpec {
-	mounts := []engine.Mount{
+func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]string) containers.ContainerSpec {
+	mounts := []containers.Mount{
 		{Source: filepath.Join(box.directory, "workspace"), Target: "/workspace"},
 		{Source: filepath.Join(box.directory, "socket"), Target: "/run/builder", ReadOnly: true},
 		{Source: e.options.RunnerBinary, Target: "/opt/builder/builder", ReadOnly: true},
@@ -727,11 +727,11 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 		{Source: filepath.Join(box.directory, outputsDirectory), Target: "/opt/builder/outputs"},
 	}
 	for _, cache := range model.SandboxCaches { // M1's directories, as M1 mounts them (B90, B70)
-		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, box.image, cache), Target: "/cache/" + cache.Name})
+		mounts = append(mounts, containers.Mount{Source: e.cacheDirectory(assignment.Project, box.image, cache), Target: "/cache/" + cache.Name})
 	}
 	environment := model.SandboxEnvironment() // the agent's runs' policy names it (model.AgentSandboxPolicy, B74)
-	return engine.ContainerSpec{
-		Name: sandboxName(assignment.Sandbox), Image: box.image, Labels: labels, User: model.AgentSandboxUser,
+	return containers.ContainerSpec{
+		Name: sandboxName(assignment.Sandbox), Image: box.image, Reference: assignment.Image, Labels: labels, User: model.AgentSandboxUser,
 		Entrypoint: model.AgentSandboxEntrypoint(), Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
 		Tmpfs: assignment.Limits.Tmpfs,
@@ -1204,7 +1204,7 @@ func (e *Executor) killConfirmed(box *sandbox) error {
 	killErr := e.options.Runtime.KillContainer(killing, box.container)
 	state, err := e.options.Runtime.InspectContainer(killing, box.container)
 	switch {
-	case errors.Is(err, engine.ErrNotFound):
+	case errors.Is(err, containers.ErrNotFound):
 		return nil // gone: removed behind the agent's back
 	case err != nil:
 		return errors.Join(killErr, fmt.Errorf("inspect the killed container: %w", err))

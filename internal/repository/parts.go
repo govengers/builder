@@ -32,8 +32,10 @@ func (r *RunRepository) ListTopLevel(ctx context.Context, listQuery *query.ListQ
 
 // Queue moves a run to queued as move says, and, in the same transaction, begins a split run
 // (design B136): it runs at once, and its parts are inserted queued, in declared order, at the
-// commit commitOf names. A repeat of the queue writes nothing (B66).
-func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(current model.Run) (model.Run, error), commitOf func(run model.Run) (string, error)) (*model.Run, error) {
+// commit commitOf names. A split run whose declaration makes no runs is ended as unreadable says
+// instead. A repeat of the queue writes nothing and answers the run, also one that lost its
+// guarded statement to the first (B66).
+func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(current model.Run) (model.Run, error), commitOf func(run model.Run) (string, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var queued *model.Run
 	change := Change{Operation: "queueRun", Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
@@ -45,22 +47,43 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 			queued = current
 			return errNoChange
 		}
-		if queued, err = moveWithin(ctx, queries, id, move); err != nil || !queued.Split() {
-			return err
-		}
-		commit, err := commitOf(*queued)
+		written, err := writeMove(ctx, queries, next, *current, toMoveRunParameters(next, *current))
 		if err != nil {
 			return err
 		}
-		if queued, err = moveWithin(ctx, queries, id, model.Run.Begun); err != nil {
+		if written == 0 {
+			if queued, err = retryLostMove(ctx, queries, id, move); err != nil {
+				return err
+			}
+			return errNoChange
+		}
+		if queued, err = getRun(ctx, queries, id); err != nil || !queued.Split() {
 			return err
 		}
-		return insertPartRuns(ctx, queries, queued.PartRuns(commit))
+		queued, err = beginSplit(ctx, queries, *queued, commitOf, unreadable)
+		return err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("queue run %s: %w", id, mapError(err))
 	}
 	return queued, nil
+}
+
+// beginSplit sets the queued split run running and inserts its parts, or ends it as unreadable
+// says when its declaration makes none.
+func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, commitOf func(run model.Run) (string, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	if len(queued.PartRuns("")) == 0 {
+		return moveWithin(ctx, queries, queued.ID, unreadable)
+	}
+	commit, err := commitOf(queued)
+	if err != nil {
+		return nil, err
+	}
+	begun, err := moveWithin(ctx, queries, queued.ID, model.Run.Begun)
+	if err != nil {
+		return nil, err
+	}
+	return begun, insertPartRuns(ctx, queries, begun.PartRuns(commit))
 }
 
 func insertPartRuns(ctx context.Context, queries *sqlc.Queries, parts []model.Run) error {
@@ -116,13 +139,25 @@ func (r *RunRepository) MarkPartMerged(ctx context.Context, part uuid.UUID) erro
 	return nil
 }
 
-// SplitRunsDue answers the split runs that are running, and the ended ones with an open part.
+// splitRunsPage is one page of SplitRunsDue.
+const splitRunsPage = 1000
+
+// SplitRunsDue answers every split run that is running, and every ended one with an open part.
 func (r *RunRepository) SplitRunsDue(ctx context.Context) ([]uuid.UUID, error) {
-	ids, err := sqlc.New(r.transactions.database(ctx)).ListSplitRunsDue(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list the split runs due: %w", mapError(err))
+	queries := sqlc.New(r.transactions.database(ctx))
+	var due []uuid.UUID
+	after := uuid.Nil
+	for {
+		page, err := queries.ListSplitRunsDue(ctx, sqlc.ListSplitRunsDueParams{After: after, Maximum: splitRunsPage})
+		if err != nil {
+			return nil, fmt.Errorf("list the split runs due: %w", mapError(err))
+		}
+		due = append(due, page...)
+		if len(page) < splitRunsPage {
+			return due, nil
+		}
+		after = page[len(page)-1]
 	}
-	return ids, nil
 }
 
 // partsColumn is a recipe's parts declaration as its column stores it, nil for none.

@@ -1137,18 +1137,26 @@ func (q *Queries) ListRunsInStates(ctx context.Context, arg ListRunsInStatesPara
 }
 
 const listSplitRunsDue = `-- name: ListSplitRunsDue :many
-SELECT id FROM runs WHERE state = 'running' AND parts IS NOT NULL
-UNION
-SELECT parent.id FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
-WHERE part.state IN ('waiting', 'queued', 'running') AND parent.state IN ('finished', 'cancelled')
-LIMIT 1000
+SELECT due.id FROM (
+    SELECT id FROM runs WHERE state = 'running' AND parts IS NOT NULL
+    UNION
+    SELECT parent.id FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
+    WHERE part.state IN ('waiting', 'queued', 'running') AND parent.state IN ('finished', 'cancelled')
+) AS due
+WHERE due.id > $1::uuid
+ORDER BY due.id
+LIMIT $2
 `
 
+type ListSplitRunsDueParams struct {
+	After   uuid.UUID
+	Maximum int32
+}
+
 // The split runs a start and a resynchronisation look at again (design B138): every running one,
-// and every ended one that still has an open part; past the bound, the next resynchronisation
-// takes the rest.
-func (q *Queries) ListSplitRunsDue(ctx context.Context) ([]uuid.UUID, error) {
-	rows, err := q.db.Query(ctx, listSplitRunsDue)
+// and every ended one that still has an open part, one page after the id after.
+func (q *Queries) ListSplitRunsDue(ctx context.Context, arg ListSplitRunsDueParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listSplitRunsDue, arg.After, arg.Maximum)
 	if err != nil {
 		return nil, err
 	}

@@ -83,9 +83,9 @@ type RecipePart struct {
 	Name    string   `json:"name" validate:"required"`
 	Command []string `json:"command" validate:"required"`
 	// Shards is how many runs the part makes, 1 when unset.
-	Shards int `json:"shards,omitempty" validate:"min=0,max=32"`
+	Shards *int `json:"shards,omitempty" validate:"omitempty,min=1,max=32"`
 	// TimeoutSeconds bounds the part's command, the recipe's when unset.
-	TimeoutSeconds int `json:"timeoutSeconds,omitempty" validate:"min=0,max=86400"`
+	TimeoutSeconds *int `json:"timeoutSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
 }
 
 // UnitKind is how a recipe's run is cut into units (design B119): Go's test binaries.

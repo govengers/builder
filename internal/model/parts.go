@@ -2,6 +2,7 @@ package model
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -134,6 +135,17 @@ const (
 	shardTotalVariable = "BUILDER_SHARD_TOTAL"
 )
 
+// Policy is the execution policy a shard's run is recorded and looked up under (B74, B137): the
+// executor's policy and which shard it is, hashed. A server that knows no shards can then neither
+// answer a whole run from a shard's verdict nor write a row a shard is answered from. A run that
+// is no shard keeps the executor's policy as it is.
+func (s Shard) Policy(policy string) string {
+	if s.Total == 0 || policy == "" {
+		return policy
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(fmt.Appendf(nil, "%s shard %d/%d", policy, s.Index, s.Total)))
+}
+
 // Variables are what a shard adds to its command's environment, none for a run that is no shard.
 func (s Shard) Variables() []string {
 	if s.Total == 0 {
@@ -194,14 +206,43 @@ func (r Run) PartRuns(commit string) []Run {
 	return runs
 }
 
-// SummaryCancelled is the summary of a part whose split run was cancelled (B138).
-func SummaryCancelled(parent Run) string { return "run " + parent.ID.String() + " was cancelled" }
+// Holds says whether parts, in id order, are the ones the split run's declaration makes: one run
+// for every declared part and shard, and at least one (B136). A declaration this server cannot
+// read makes none.
+func (r Run) Holds(parts []Run) bool {
+	declared := r.PartRuns("")
+	return len(declared) > 0 && slices.EqualFunc(declared, parts, func(want, got Run) bool {
+		return want.Part == got.Part && want.Shard == got.Shard
+	})
+}
 
-// MergeParts is the outcome of a split run whose every part ended (B138): red if any part is red,
+// SummaryUnreadableParts ends a split run whose declaration makes no runs, or others than it has:
+// a later server's, with a field this one does not know (B135).
+const SummaryUnreadableParts = "the recipe's parts cannot be read by this server"
+
+// SummaryParentEnded is the summary of a part whose split run ended without it (B138).
+func SummaryParentEnded(parent Run) string {
+	if parent.State == RunStateCancelled {
+		return "run " + parent.ID.String() + " was cancelled"
+	}
+	return "run " + parent.ID.String() + " ended without its parts"
+}
+
+// MergeParts is the outcome of a split run of declared parts whose every part ended (B138):
+// errored unless parts are exactly that many, above none, and all ended; else red if any part is red,
 // else errored if any is errored or was cancelled, else green. parts are in the order they were
 // merged: the exit code is that of the first red one whose command failed. A split run timed out
 // (B132) only when every red part did: a command that failed by itself outweighs a timeout.
-func MergeParts(parts []Run) Outcome {
+func MergeParts(declared int, parts []Run) Outcome {
+	ended := 0
+	for _, part := range parts {
+		if part.State.Ended() {
+			ended++
+		}
+	}
+	if declared <= 0 || ended != declared || len(parts) != declared {
+		return Errored(fmt.Sprintf("%d of %d declared parts ended", ended, max(declared, 0)))
+	}
 	var red, errored []Run
 	recorded := 0
 	for _, part := range parts {

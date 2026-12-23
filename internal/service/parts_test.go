@@ -106,7 +106,7 @@ func logOf(t *testing.T, application *testapplication.Application, id uuid.UUID)
 func TestASplitRunIsItsPartsMerged(t *testing.T) {
 	t.Parallel()
 	application := testapplication.New(t, postgres)
-	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "unit", Shards: 2}, api.RecipePart{Name: "e2e", TimeoutSeconds: 60})
+	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "unit", Shards: new(2)}, api.RecipePart{Name: "e2e", TimeoutSeconds: new(60)})
 
 	id := requestRef(t, application, commit)
 	run := awaitEnd(t, application, id)
@@ -314,13 +314,19 @@ func TestARestartCancelsThePartsOfARunCancelledMeanwhile(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "test"})
 	id, parts := queuedSplit(t, application, commit)
-	_, err := application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: id}, nil)
+	_, err := application.Runs.Start(t.Context(), parts[0].ID, model.Start{
+		ImageDigest: testapplication.DigestOf(parts[0].Image), Tree: parts[0].Tree, WorkspaceCommit: parts[0].Commit, ExecutionPolicy: application.Execution.Policy,
+	}, model.Stages{})
+	require.NoError(t, err)
+	_, err = application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: id}, nil)
 	require.NoError(t, err)
 
 	restart(t, application)
 
 	for _, part := range parts {
-		require.Equal(t, model.RunStateCancelled, awaitEnd(t, application, part.ID).State)
+		ended := awaitEnd(t, application, part.ID)
+		require.Equal(t, model.RunStateCancelled, ended.State, "the running one too, not ended as the stopped server's")
+		require.Equal(t, "run "+id.String()+" was cancelled", ended.Summary)
 	}
 }
 
@@ -330,14 +336,13 @@ func TestAPartWhoseMarkWasLostIsWrittenAgainAndCountedOnce(t *testing.T) {
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "test"})
 	id, parts := queuedSplit(t, application, commit)
-	merger, err := service.NewPartsService(&service.PartsServiceOptions{RunService: application.Runs, Logs: application.Execution.Logs, Emitter: application.Events})
-	require.NoError(t, err)
+	merger := newMerger(t, application)
 	finishPart(t, application, parts[0], model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1)})
 	require.NoError(t, merger.Settle(t.Context(), id))
 	require.NoError(t, merger.Settle(t.Context(), id))
 	require.Equal(t, 1, strings.Count(logOf(t, application, id), "[builder] RED lint "), "asked twice, written once")
 
-	_, err = application.Pool.Exec(t.Context(), "UPDATE runs SET part_merged_at = NULL WHERE id = $1", parts[0].ID)
+	_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET part_merged_at = NULL WHERE id = $1", parts[0].ID)
 	require.NoError(t, err)
 	require.NoError(t, merger.Settle(t.Context(), id))
 	finishPart(t, application, parts[1], model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
@@ -351,23 +356,32 @@ func TestAPartWhoseMarkWasLostIsWrittenAgainAndCountedOnce(t *testing.T) {
 	require.Equal(t, 1, strings.Count(log, "[builder] 2 parts: "), log)
 }
 
-// A failed part's long log keeps its beginning and its end within the split run's log.
-func TestALongLogOfAFailedPartIsCutInTheSplitRunsLog(t *testing.T) {
+// A failed part's log goes into the split run's log whole as long as it fits there, and is cut,
+// its beginning and its end, only when it does not (B138).
+func TestAFailedPartsLogIsCutOnlyWhenTheSplitRunsLogIsFull(t *testing.T) {
 	t.Parallel()
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{LogHead: 6000, LogTail: 2000})
-	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "test"})
-	long := "first line\n" + strings.Repeat("x"+strconv.Itoa(7)+"\n", 2000) + "the reason\n"
-	application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{"lint": testapplication.Exits(long, 1)}))
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{LogHead: 64000, LogTail: 2000})
+	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "test"}, api.RecipePart{Name: "vet", Shards: new(30)})
+	long := func(lines int) string {
+		return "first line\n" + strings.Repeat("x"+strconv.Itoa(7)+"\n", lines) + "the reason\n"
+	}
+	application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{"lint": testapplication.Exits(long(6000), 1)}))
 
-	id := requestRef(t, application, commit)
-	run := awaitEnd(t, application, id)
+	whole := awaitEnd(t, application, requestRef(t, application, commit))
+	require.Equal(t, model.VerdictRed, whole.Verdict)
+	require.Contains(t, logOf(t, application, whole.ID), long(6000)+"[builder] end of lint\n", "far above an even share of 32 parts, and whole")
 
-	require.Equal(t, model.VerdictRed, run.Verdict)
-	log := logOf(t, application, id)
-	require.Contains(t, log, "first line\n")
-	require.Contains(t, log, "the reason\n[builder] end of lint\n")
-	require.Contains(t, log, "bytes left out here; the whole log: builder log --source "+partsOfRun(t, application, id)["lint"].ID.String())
-	require.Less(t, len(log), 8000)
+	application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{
+		"lint": testapplication.Exits(long(30000), 1), "test": testapplication.Exits(long(30000), 1),
+	}))
+	caller := awaitEnd(t, application, requestFresh(t, application, commit))
+	log := logOf(t, application, caller.ID)
+	for _, label := range []string{"lint", "test"} {
+		require.Contains(t, log, "the reason\n[builder] end of "+label+"\n")
+		require.Contains(t, log, "bytes left out here; the whole log: builder log --source "+partsOfRun(t, application, caller.ID)[label].ID.String())
+	}
+	require.Equal(t, 2, strings.Count(log, "first line\n"))
+	require.Less(t, len(log), 64000, "within what the log writes at once")
 }
 
 // A pushed snapshot's parts execute at P(T), the commit a run of it executes at (B67), and are
@@ -409,7 +423,7 @@ func TestASplitRunsPartsAreAssignedToAnAgent(t *testing.T) {
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	agent.Hello(testapplication.NewHello())
 	agent.Capacity(3, 3, 0)
-	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "unit", Shards: 2})
+	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "unit", Shards: new(2)})
 
 	id := requestRef(t, application, commit)
 	shards := []model.Shard{}
@@ -438,4 +452,159 @@ func TestASplitRunsPartsAreAssignedToAnAgent(t *testing.T) {
 	require.Equal(t, "1 of 3 parts red: lint", run.Summary)
 	require.ElementsMatch(t, []model.Shard{{Index: 1, Total: 2}, {Index: 2, Total: 2}}, shards)
 	require.Contains(t, logOf(t, application, id), "lint: unused\n[builder] end of lint\n")
+}
+
+// A declaration this server cannot read, a later server's with a field it does not know, runs
+// nothing and is never green (B135, B136).
+func TestPartsTheServerCannotReadNeverRunAndNeverPass(t *testing.T) {
+	t.Parallel()
+	const unknown = `[{"name":"lint","command":["just","lint"],"shards":1,"timeoutSeconds":60,"after":[]}]`
+	t.Run("at a request", func(t *testing.T) {
+		t.Parallel()
+		application := testapplication.New(t, postgres)
+		_, commit := splitProject(t, application, api.RecipePart{Name: "lint"})
+		_, err := application.Pool.Exec(t.Context(), "UPDATE recipes SET parts = $1", unknown)
+		require.NoError(t, err)
+		_, err = application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
+		require.ErrorContains(t, err, "400 invalid_request")
+		var runs int
+		require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT count(*) FROM runs").Scan(&runs))
+		require.Zero(t, runs)
+	})
+	for name, stored := range map[string]string{"an unknown field": unknown, "no part": `[]`} {
+		t.Run("at the queue, "+name, func(t *testing.T) {
+			t.Parallel()
+			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+			_, commit := splitProject(t, application, api.RecipePart{Name: "lint"})
+			requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
+			require.NoError(t, err)
+			_, err = application.Pool.Exec(t.Context(), "UPDATE runs SET parts = $1", stored)
+			require.NoError(t, err)
+			queued, err := application.Runs.Queue(t.Context(), requested.ID, model.Snapshot{Commit: commit, Tree: commit}, model.TreeTotals{Files: 1, Bytes: 1}, model.Stages{})
+			require.NoError(t, err)
+			require.Equal(t, model.VerdictErrored, queued.Verdict)
+			require.Equal(t, model.SummaryUnreadableParts, queued.Summary)
+			parts, err := application.Runs.Parts(t.Context(), requested.ID)
+			require.NoError(t, err)
+			require.Empty(t, parts)
+		})
+	}
+	// a split run that runs already, under a server that reads its declaration as another
+	for name, stored := range map[string]string{
+		"unreadable": unknown, "other parts": `[{"name":"vet","command":["just","vet"],"shards":1,"timeoutSeconds":60}]`,
+	} {
+		t.Run("while it runs, "+name, func(t *testing.T) {
+			t.Parallel()
+			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+			_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "test"})
+			id, parts := queuedSplit(t, application, commit)
+			finishPart(t, application, parts[0], model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+			_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET parts = $1 WHERE id = $2", stored, id)
+			require.NoError(t, err)
+
+			restart(t, application)
+
+			run := awaitEnd(t, application, id)
+			require.Equal(t, model.VerdictErrored, run.Verdict)
+			require.Equal(t, model.SummaryUnreadableParts, run.Summary)
+			part := awaitEnd(t, application, parts[1].ID)
+			require.Equal(t, model.RunStateCancelled, part.State)
+			require.Equal(t, "run "+id.String()+" ended without its parts", part.Summary)
+		})
+	}
+}
+
+// A second queue of the same snapshot that loses to the first answers the run (B66), and the
+// parts are inserted once.
+func TestQueueingASplitRunTwiceAtOnceQueuesItOnce(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "test"})
+	for range 10 {
+		requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
+		require.NoError(t, err)
+		answers := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := application.Runs.Queue(context.WithoutCancel(t.Context()), requested.ID, model.Snapshot{Commit: commit, Tree: commit}, model.TreeTotals{Files: 1, Bytes: 1}, model.Stages{})
+				answers <- err
+			}()
+		}
+		require.NoError(t, <-answers)
+		require.NoError(t, <-answers)
+		parts, err := application.Runs.Parts(t.Context(), requested.ID)
+		require.NoError(t, err)
+		require.Len(t, parts, 2)
+	}
+}
+
+// A part that moves between the cancel's read and its write is read again and cancelled.
+func TestAPartThatMovedUnderItsCancelIsCancelledAllTheSame(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "test"})
+	id, parts := queuedSplit(t, application, commit)
+	_, err := application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: id}, nil)
+	require.NoError(t, err)
+	// the first write of a part's cancel changes no row, as one that lost to another move
+	_, err = application.Pool.Exec(t.Context(), `CREATE SEQUENCE lost_writes;
+		CREATE FUNCTION lose_one_write() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN IF nextval('lost_writes') = 1 THEN RETURN NULL; END IF; RETURN NEW; END $$;
+		CREATE TRIGGER lose_one_write BEFORE UPDATE ON runs FOR EACH ROW WHEN (NEW.parent_run IS NOT NULL AND NEW.state = 'cancelled')
+		EXECUTE FUNCTION lose_one_write()`)
+	require.NoError(t, err)
+
+	require.NoError(t, newMerger(t, application).Settle(t.Context(), id))
+
+	for _, part := range parts {
+		require.Equal(t, model.RunStateCancelled, awaitEnd(t, application, part.ID).State)
+	}
+}
+
+// Every split run due is found, past a page of the read.
+func TestEverySplitRunDueIsFoundPastOnePage(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "test"})
+	queuedSplit(t, application, commit)
+	_, err := application.Pool.Exec(t.Context(), `INSERT INTO runs (id, project_id, recipe, parts, timeout_seconds, kind, image, state, commit_hash, tree_hash, requested_by, fresh, queued_at, started_at)
+		SELECT gen_random_uuid(), project_id, recipe, parts, timeout_seconds, kind, image, state, commit_hash, tree_hash, requested_by, fresh, queued_at, started_at
+		FROM runs, generate_series(1, 2000) WHERE parts IS NOT NULL`)
+	require.NoError(t, err)
+
+	due, err := application.Runs.SplitRunsDue(t.Context())
+
+	require.NoError(t, err)
+	require.Len(t, due, 2001)
+}
+
+func newMerger(t *testing.T, application *testapplication.Application) *service.PartsService {
+	t.Helper()
+	merger, err := service.NewPartsService(&service.PartsServiceOptions{RunService: application.Runs, Logs: application.Execution.Logs, Emitter: application.Events})
+	require.NoError(t, err)
+	return merger
+}
+
+// requestFresh requests a run of the commit that the record may not answer.
+func requestFresh(t *testing.T, application *testapplication.Application, commit string) uuid.UUID {
+	t.Helper()
+	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit, Fresh: new(true)}, nil)
+	require.NoError(t, err)
+	return application.AwaitIntake(t, requested.ID).ID
+}
+
+// An explicit 0 is no default: a part's shards and timeout are at least 1 when given (B135).
+func TestAPartsGivenShardsAndTimeoutAreAtLeastOne(t *testing.T) {
+	t.Parallel()
+	client := testapplication.New(t, postgres).Client(t, testapplication.AdminKey)
+	for name, declared := range map[string]api.RecipePart{
+		"shards":  {Name: "lint", Command: []string{"just"}, Shards: new(0)},
+		"timeout": {Name: "lint", Command: []string{"just"}, TimeoutSeconds: new(0)},
+	} {
+		_, err := client.CreateProject(t.Context(), api.CreateProjectRequest{
+			Name: "builder", Image: "example.com/sandbox:1",
+			Recipes: []api.Recipe{{Name: "check", Parts: []api.RecipePart{declared}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
+		}, nil)
+		require.ErrorContains(t, err, "400 invalid_request", name)
+	}
 }

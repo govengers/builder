@@ -189,10 +189,16 @@ func TestAPartCountsItsStagesOnly(t *testing.T) {
 			Part: part, Stages: map[model.Stage]int64{model.StageCommand: 10},
 		}
 	}
+	// a part answered from the record: what it saved counts, its verdict does not, and it executed nothing
+	answered := fact(model.VerdictGreen, true)
+	answered.Replayed, answered.SavedSeconds = true, 40
 	rollups, states := model.RollUpDay(starts, starts.Add(24*time.Hour), starts.Add(24*time.Hour),
-		[]model.RollupFact{fact(model.VerdictGreen, false), fact(model.VerdictRed, true)}, nil)
+		[]model.RollupFact{fact(model.VerdictGreen, false), fact(model.VerdictRed, true), answered}, nil)
 	require.Equal(t, 1, rollups[0].Runs)
 	require.Zero(t, rollups[0].Red)
+	require.Equal(t, 1, rollups[0].Green)
+	require.Equal(t, 1, rollups[0].Replayed)
+	require.EqualValues(t, 40, rollups[0].SavedSeconds)
 	require.Equal(t, model.StageTotal{Milliseconds: 20, Runs: 2}, rollups[0].Stages[model.StageCommand])
 	require.Nil(t, states[0].OpenSince, "a red part opens no fix loop")
 }

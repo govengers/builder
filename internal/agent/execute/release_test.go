@@ -14,7 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runner/protocol"
@@ -131,8 +131,8 @@ func TestLeftoversGoInOrder(t *testing.T) {
 	data := shortDirectory(t)
 	runtime := &fakeRuntime{
 		t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, failRemovals: 1,
-		leftovers:    []engine.ContainerSummary{{ID: "old", Labels: map[string]string{"builder.sandbox": "s1"}}},
-		leftNetworks: []engine.NetworkSummary{{ID: "n", Name: "builder-sandbox-s1", Labels: map[string]string{"builder.sandbox": "s1"}}},
+		leftovers:    []containers.ContainerSummary{{ID: "old", Labels: map[string]string{"builder.sandbox": "s1"}}},
+		leftNetworks: []containers.NetworkSummary{{ID: "n", Name: "builder-sandbox-s1", Labels: map[string]string{"builder.sandbox": "s1"}}},
 	}
 	left := filepath.Join(data, "agent", "sandboxes", "s1")
 	require.NoError(t, os.MkdirAll(filepath.Join(left, "workspace"), 0o750))
@@ -159,7 +159,7 @@ func TestASandboxBeingPreparedIsNoLeftover(t *testing.T) {
 	sandbox := uuid.New()
 	runtime := &fakeRuntime{
 		t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")}, script: greenScript,
-		leftNetworks: []engine.NetworkSummary{{Name: "builder-sandbox-" + sandbox.String(), Labels: map[string]string{"builder.sandbox": sandbox.String()}}},
+		leftNetworks: []containers.NetworkSummary{{Name: "builder-sandbox-" + sandbox.String(), Labels: map[string]string{"builder.sandbox": sandbox.String()}}},
 	}
 	var executor *execute.Executor
 	var during error
