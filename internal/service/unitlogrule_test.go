@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -247,22 +248,35 @@ func TestARunThatEndedWithItsBuildHeldCompletesItsLog(t *testing.T) {
 	require.False(t, setup.owed(t))
 }
 
-// A debt the server heard nothing of is listed at its resume, and at no time between (B1).
+// A debt the server heard nothing of is listed at its resume, and at no time between (B1). The
+// debt is of a run without units: no change of it ever asks the writer for a log, so none can
+// arrive late and meet the debt. A units run's changes reach the server after their writes,
+// and one of them settled the debt before the resume.
 func TestAResumeListsTheOwedLogs(t *testing.T) {
 	t.Parallel()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentUnits: &planOf{units: 1}})
-	setup := startedUnitsRun(t, application)
-	setup.endBuild(t, buildOutput, "green", 0)
-	_, err := application.Runs.Finish(t.Context(), setup.run, model.Outcome{Verdict: model.VerdictRed}, model.Stages{})
+	_, commit := project(t, application)
+	run := requestRef(t, application, commit)
+	_, err := application.Runs.Finish(t.Context(), run, model.Errored(model.SummaryServerRestarted), model.Stages{})
 	require.NoError(t, err)
 	owed := func() bool {
-		owed, err := logOwed(context.Background(), application, setup.run)
+		owed, err := logOwed(context.Background(), application, run)
 		return err != nil || owed
 	}
-	require.Eventually(t, func() bool { return !owed() }, 30*time.Second, 100*time.Millisecond)
+	// both listings of a server that begins to serve have succeeded, Run's and the one of the change
+	// feed's first resynchronisation; a listing that failed says so under the same name and goes on
+	require.Eventually(t, func() bool {
+		succeeded := 0
+		for _, event := range application.Events.Matching("name", "run.unit_log_list") {
+			if event[wideevent.KeyOutcome] == wideevent.OutcomeSuccess {
+				succeeded++
+			}
+		}
+		return succeeded >= 2
+	}, testapplication.AwaitDeadline, 10*time.Millisecond, "both listings")
 
 	// a debt nothing signals: the table of the owed logs is not in the change feed
-	_, err = application.Pool.Exec(t.Context(), "UPDATE run_unit_logs SET settled = false WHERE run_id = $1", setup.run)
+	_, err = application.Pool.Exec(t.Context(), "INSERT INTO run_unit_logs (run_id) VALUES ($1)", run)
 	require.NoError(t, err)
 	require.Never(t, func() bool { return !owed() }, 3*time.Second, 100*time.Millisecond)
 
