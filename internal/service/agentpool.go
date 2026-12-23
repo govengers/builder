@@ -88,21 +88,23 @@ func (p *agentPool) refresh(ctx context.Context) (*protocol.PoolTargets, error) 
 	}
 	p.generation++
 	p.targets = targets
-	p.dropStaleHolds()
+	for agent := range p.holds {
+		p.dropUnnamedTargets(agent)
+	}
 	return &protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: p.generation, Targets: slices.Clone(targets)}, nil
 }
 
-// dropStaleHolds drops the holds of references that are targets again and that their agent's
-// newest report does not name: the hold is from before, and the agent may have lost the image
-// since. A run of the image waits for a report anew, as after a departure. The caller holds the
-// mutex.
-func (p *agentPool) dropStaleHolds() {
-	for agent, held := range p.holds {
-		for image := range held {
-			if p.targeted(image) && p.reports[agent][image.project][image.reference] == "" {
-				delete(held, image)
-				p.departed[image] = time.Now()
-			}
+// dropUnnamedTargets drops the agent's holds of targets its newest report does not name: the hold
+// is from before the reference was a target again, or the agent lost the image, or its lookup
+// failed this time. A run of the image waits for a report anew, as after a departure. The caller
+// holds the mutex.
+func (p *agentPool) dropUnnamedTargets(agent uuid.UUID) {
+	now := time.Now()
+	p.expireDepartures(now)
+	for image := range p.holds[agent] {
+		if p.targeted(image) && p.reports[agent][image.project][image.reference] == "" {
+			delete(p.holds[agent], image)
+			p.departed[image] = now
 		}
 	}
 }
@@ -134,7 +136,6 @@ func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
 		held = map[projectImage]bool{}
 		p.holds[agent] = held
 	}
-	maps.DeleteFunc(held, func(image projectImage, _ bool) bool { return p.targeted(image) })
 	for project, digests := range projects {
 		for reference, digest := range digests {
 			if digest != "" {
@@ -142,6 +143,7 @@ func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
 			}
 		}
 	}
+	p.dropUnnamedTargets(agent)
 }
 
 // targeted says whether image is its project's target; the caller holds the mutex.

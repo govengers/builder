@@ -23,7 +23,7 @@ type routing struct {
 
 // pick routes the run by the pool as it is now.
 func (routes routing) pick(run waitingRun) (*dispatchedAgent, time.Time) {
-	return routes.route(run, routes.imageRoutes())
+	return routes.route(&run, routes.imageRoutes())
 }
 
 func newRouting(wait time.Duration) routing {
@@ -129,26 +129,25 @@ func TestOnlyTheImagesOfADepartedAgentAreWaitedForAnew(t *testing.T) {
 	require.Same(t, free, agent, "no departed agent had reported its image")
 }
 
-// An agent that holds the image and comes and goes cannot keep a run for ever: from its offer the
-// run waits imageWaitLimit waits for one and no longer.
-func TestTheEndsOfAHoldersConnectionProlongAWaitOnlySoFar(t *testing.T) {
+// A run queued long behind its holder waits anew when the holder goes, however old it is; a holder
+// that comes and goes starts that wait imageWaitLimit times and no more.
+func TestTheLossOfAHolderStartsAWaitOnlySoOften(t *testing.T) {
 	t.Parallel()
-	routes := newRouting(time.Minute)
-	free := routes.connect(1, 1)
-	holder := routes.connect(2, 0)
-	routes.reports(holder, map[string]string{routedImage: "sha256:a"})
-	routes.hub.pool.forget(holder.key)
-	delete(routes.agents, holder.key)
+	routes := newRouting(time.Hour)
+	routes.connect(1, 1)
 	run := routes.run()
-
-	run.offered = time.Now().Add(-imageWaitLimit*time.Minute + 30*time.Second)
-	agent, until := routes.pick(run)
-	require.Nil(t, agent)
-	require.Equal(t, run.offered.Add(imageWaitLimit*time.Minute), until, "the limit, before the leave's wait ends")
-
-	run.offered = time.Now().Add(-imageWaitLimit * time.Minute)
-	agent, _ = routes.pick(run)
-	require.Same(t, free, agent)
+	run.offered = time.Now().Add(-100 * time.Hour)
+	image := projectImage{project: run.project, reference: run.image}
+	first := time.Now()
+	for loss := range imageWaitLimit + 1 {
+		snapshot := routes.imageRoutes()
+		departed := first.Add(time.Duration(loss) * time.Second)
+		snapshot.departed = map[projectImage]time.Time{image: departed}
+		agent, until := routes.route(&run, snapshot)
+		require.Nil(t, agent, "loss %d", loss)
+		counted := min(loss, imageWaitLimit-1)
+		require.Equal(t, first.Add(time.Duration(counted)*time.Second+time.Hour), until, "loss %d", loss)
+	}
 }
 
 // The runs of one walk are routed by one snapshot: a report that comes between two of them gives
@@ -159,10 +158,10 @@ func TestAWalkReadsOneStateOfTheReports(t *testing.T) {
 	holder := routes.connect(1, 1)
 	snapshot := routes.imageRoutes()
 	older, younger := routes.run(), routes.run()
-	agent, _ := routes.route(older, snapshot)
+	agent, _ := routes.route(&older, snapshot)
 	require.Nil(t, agent)
 	routes.reports(holder, map[string]string{routedImage: "sha256:a"})
-	agent, _ = routes.route(younger, snapshot)
+	agent, _ = routes.route(&younger, snapshot)
 	require.Nil(t, agent, "the next walk takes the older one first")
 }
 
@@ -254,7 +253,7 @@ func TestAWalkMeasuresItsWaitsAgainstOneMoment(t *testing.T) {
 	run := routes.run()
 	snapshot := routes.imageRoutes()
 	time.Sleep(2 * wait) //nolint:forbidigo // the walk crosses the run's deadline
-	agent, _ := routes.route(run, snapshot)
+	agent, _ := routes.route(&run, snapshot)
 	require.Nil(t, agent)
 }
 
@@ -276,4 +275,22 @@ func TestDeparturesExpireAndAnEmptyQueueReadsNoPool(t *testing.T) {
 
 	routes.ctx, routes.hub = t.Context(), &AgentHub{} // a snapshot of this one would panic
 	require.NotPanics(t, routes.assign)
+}
+
+// A target a newer report of its holder does not name (the image went, or its lookup failed) is
+// waited for anew, as after a departure.
+func TestATargetAReportNoLongerNamesIsWaitedForAnew(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Hour)
+	routes.connect(1, 1)
+	holder := routes.connect(2, 0)
+	routes.hub.pool.targets = []protocol.PoolTarget{{Project: routes.project, Image: routedImage}}
+	routes.reports(holder, map[string]string{routedImage: "sha256:a"})
+	run := routes.run()
+	run.offered = time.Now().Add(-2 * time.Hour)
+
+	routes.reports(holder, map[string]string{})
+	agent, until := routes.pick(run)
+	require.Nil(t, agent)
+	require.False(t, until.IsZero())
 }

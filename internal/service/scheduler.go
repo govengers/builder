@@ -36,6 +36,10 @@ type waitingRun struct {
 	image          string
 	offered        time.Time
 	waitedForImage bool
+	// departure is the last end of a holder of its image the run waited anew for, departures how
+	// many it did (imageWaitLimit).
+	departure  time.Time
+	departures int
 }
 
 // SchedulerOptions configures a Scheduler: Slots is the number of runs executing at once, Start

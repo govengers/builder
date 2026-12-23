@@ -20,10 +20,10 @@ const (
 	secondImage = "example.com/sandbox:2"
 )
 
-// routed is an application on agents whose runs wait up to wait for an agent with their image.
-func routed(t *testing.T, wait time.Duration) *testapplication.Application {
+// routed is an application on agents whose runs wait up to imageWait for an agent with their image.
+func routed(t *testing.T, imageWait time.Duration) *testapplication.Application {
 	t.Helper()
-	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentImageWait: wait})
+	return testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentImageWait: imageWait})
 }
 
 // holds sends the agent's pool report naming the project's images it has, none for an empty list,
