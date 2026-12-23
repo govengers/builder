@@ -296,6 +296,42 @@ func TestAFetchThatEndsWhileTheIntakeIsUnderWayIsNotLost(t *testing.T) {
 	fixture.taken(id, commit)
 }
 
+// The fetch's wake may reach the dispatcher after its intake gave its answer and before it gave
+// the run's retry back: the wake is not lost.
+func TestAWakeWhileTheIntakeIsNotYetGivenBackIsTakenAfterIt(t *testing.T) {
+	t.Parallel()
+	steps := &awaiting{}
+	fixture := newMirrored(t, testapplication.ExecutionOptions{Origin: &testapplication.OriginOptions{
+		Wrap: func(origins service.CommitOrigins) service.CommitOrigins { steps.CommitOrigins = origins; return steps },
+	}})
+	commit := fixture.unpublished()
+	fixture.gate.hold()
+	var looked, ended sync.Once
+	release := make(chan struct{})
+	open := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(open) // before the server's close, which waits for the held intake
+	fixture.application.Events.OnEmit(func(fields map[string]any) {
+		if fields["name"] == "run.intake" {
+			ended.Do(func() { <-release })
+		}
+	})
+	steps.after = func(run uuid.UUID, _ service.OriginAnswer) {
+		looked.Do(func() { // decided to wait; the fetch ends and wakes before the intake lets go
+			fixture.publish(commit)
+			fixture.gate.open()
+			require.Eventually(t, func() bool { return fixture.application.Execution.Intake.ParkedAfterPush(run) > 0 },
+				testapplication.AwaitDeadline, 10*time.Millisecond)
+		})
+	}
+
+	id := requestRefRun(t, fixture.application, commit)
+
+	require.Eventually(t, func() bool { return fixture.application.Execution.Dispatcher.IntakeAskedAgain(id) },
+		testapplication.AwaitDeadline, 10*time.Millisecond, "the wake finds the intake not given back")
+	open()
+	fixture.taken(id, commit)
+}
+
 func TestACommitTheProtectedStepBroughtIsTakenThoughTheOtherFailed(t *testing.T) {
 	t.Parallel()
 	fixture := newMirrored(t, testapplication.ExecutionOptions{Origin: &testapplication.OriginOptions{MaximumBranches: 1}})
