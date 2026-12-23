@@ -64,7 +64,7 @@ func TestASessionTakesTheFirstRunnerAndItsFrames(t *testing.T) {
 	frame, err := protocol.ReadFrame(connection)
 	require.NoError(t, err)
 	require.Equal(t, protocol.TypeJob, frame.Type)
-	send(t, connection, protocol.Exited{Status: 3, At: time.Now()})
+	send(t, connection, protocol.Exited{Status: 3, At: time.Now(), Evidence: unread})
 	require.Equal(t, 3, (<-session.Messages()).(protocol.Exited).Status)
 	require.NoError(t, connection.Close())
 	<-session.Ended()
@@ -84,7 +84,7 @@ func TestASessionRefusesNoRunnerAndAWrongFirstFrame(t *testing.T) {
 	wrong, err := execute.Listen(path)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = wrong.Close() })
-	send(t, runner(t, path), protocol.Exited{Status: 0, At: time.Now()})
+	send(t, runner(t, path), protocol.Exited{Status: 0, At: time.Now(), Evidence: unread})
 	_, err = wrong.Accept(context.Background(), time.Now().Add(5*time.Second))
 	require.ErrorIs(t, err, protocol.ErrBroken)
 }
@@ -176,17 +176,19 @@ func TestACloseDuringAcceptClosesTheConnection(t *testing.T) {
 	require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the runner sees its connection end")
 }
 
-// A runner of another protocol version is refused at its hello: version 2 carries the job's
-// directory (B130), and agent and runner are one binary.
+// A runner of another protocol version is refused at its hello, an older one (2, before `exited`
+// carried its evidence, B148) as a newer one.
 func TestASessionRefusesAnotherProtocolVersion(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, 2, protocol.Version)
-	path := filepath.Join(shortDirectory(t), "agent.sock")
-	session, err := execute.Listen(path)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = session.Close() })
-	connection := runner(t, path)
-	send(t, connection, protocol.Hello{Version: 1, PID: 1})
-	_, err = session.Accept(t.Context(), time.Now().Add(5*time.Second))
-	require.ErrorIs(t, err, protocol.ErrBroken)
+	require.Equal(t, 3, protocol.Version)
+	for _, version := range []int{protocol.Version - 1, protocol.Version + 1} {
+		path := filepath.Join(shortDirectory(t), "agent.sock")
+		session, err := execute.Listen(path)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = session.Close() })
+		connection := runner(t, path)
+		send(t, connection, protocol.Hello{Version: version, PID: 1})
+		_, err = session.Accept(t.Context(), time.Now().Add(5*time.Second))
+		require.ErrorIs(t, err, protocol.ErrBroken, "version %d", version)
+	}
 }
