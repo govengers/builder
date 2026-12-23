@@ -88,6 +88,9 @@ async function save(): Promise<void> {
       <Field label="Image" hint="The sandbox image the recipes run in, e.g. example.com/builder/go:1." :error="fieldError('image')" required>
         <Input v-model="draft.image" name="image" autocomplete="off" />
       </Field>
+      <Field v-if="editing" label="Runs at once" hint="Optional: the most runs of this project executing at once, 1 to 1000. Empty: no limit." :error="fieldError('maximumRunning')">
+        <Input v-model="draft.maximumRunning" name="maximumRunning" type="number" min="1" max="1000" />
+      </Field>
       <Field label="Origin URL" hint="Optional: the repository a run with a ref fetches from. Without credentials." :error="fieldError('originUrl')">
         <Input v-model="draft.origin" name="originUrl" type="url" autocomplete="off" />
       </Field>

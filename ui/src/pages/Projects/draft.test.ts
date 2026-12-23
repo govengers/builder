@@ -4,7 +4,7 @@ import { createRequest, draftOf, lineOfEntry, recipesOf, unitTimeoutConflict, un
 
 const awkward = ['sh', '-c', 'echo first\necho second', '  leading spaces', '', 'trailing ']
 const project: ProjectItem = {
-  id: 'p', name: 'shop', image: 'example.com/go:1', originUrl: null, defaultBranch: null, protectedBranches: null, warmRecipes: null,
+  id: 'p', name: 'shop', image: 'example.com/go:1', originUrl: null, defaultBranch: null, protectedBranches: null, warmRecipes: null, maximumRunning: null,
   originCredential: { set: false, setAt: null, clearedAt: null, reason: null }, originWebhookSecretRotatedAt: null,
   recipes: [{ name: 'check', command: awkward, timeoutSeconds: 600, kind: 'check' }, { name: 'none', command: null, timeoutSeconds: 60, kind: 'full' }],
   createdBy: 'k', updatedBy: 'k', createdAt: '2026-12-03T10:00:00Z', updatedAt: '2026-12-03T10:00:00Z',
@@ -87,7 +87,7 @@ test('a recipe with units is kept as stored: no command, its declaration unchang
     id: '0192f0aa-0000-7000-8000-000000000001', name: 'shop', image: 'example.com/go:1', originUrl: null, defaultBranch: null, protectedBranches: [], warmRecipes: [],
     originCredential: { set: false, setAt: null, clearedAt: null, reason: null }, originWebhookSecretRotatedAt: null,
     recipes: [{ name: 'units', command: null, units, timeoutSeconds: 1800, kind: 'check' as const }, { name: 'lint', command: ['just', 'lint'], timeoutSeconds: 600, kind: 'check' as const }],
-    createdBy: '0192f0aa-0000-7000-8000-000000000002', updatedBy: '0192f0aa-0000-7000-8000-000000000002', createdAt: '2026-12-06T10:00:00Z', updatedAt: '2026-12-06T10:00:00Z',
+    maximumRunning: null, createdBy: '0192f0aa-0000-7000-8000-000000000002', updatedBy: '0192f0aa-0000-7000-8000-000000000002', createdAt: '2026-12-06T10:00:00Z', updatedAt: '2026-12-06T10:00:00Z',
   }
   const draft = draftOf(project)
   expect(recipesOf(draft)[0]).toEqual({ name: 'units', command: null, units, timeoutSeconds: 1800, kind: 'check' })
@@ -103,4 +103,15 @@ test('a units recipe\'s timeout below its unit timeout is named beside the field
   expect(unitTimeoutConflict(recipe)).toBeUndefined()
   expect(unitTimeoutConflict({ ...recipe, timeoutSeconds: 300 })).toBe('At least 600 s: this recipe\'s unit timeout, which is set through the API.')
   expect(unitTimeoutConflict({ name: 'check', arguments: ['just'], timeoutSeconds: 1, kind: 'check' })).toBeUndefined()
+})
+
+test('the run limit is sent when it changed, an emptied one clears it', () => {
+  const draft = draftOf(project)
+  draft.maximumRunning = 4
+  expect(updateRequest(project, draft)).toEqual({ maximumRunning: 4 })
+  const limited: ProjectItem = { ...project, maximumRunning: 4 }
+  const emptied = draftOf(limited)
+  expect(updateRequest(limited, emptied)).toEqual({})
+  emptied.maximumRunning = null
+  expect(updateRequest(limited, emptied)).toEqual({ clearMaximumRunning: true })
 })

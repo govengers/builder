@@ -211,12 +211,12 @@ func forBothExecutors(t *testing.T, slots int, test func(t *testing.T, queue que
 // moment: nothing else starts.
 func requireCounts(t *testing.T, queue queueUnderTest, executing, waiting int) {
 	t.Helper()
-	is := func() bool {
+	settled := func() bool {
 		nowExecuting, nowWaiting := queue.counts()
 		return nowExecuting == executing && nowWaiting == waiting
 	}
-	require.Eventually(t, is, 10*time.Second, 5*time.Millisecond)
-	require.Never(t, func() bool { return !is() }, 200*time.Millisecond, 20*time.Millisecond)
+	require.Eventually(t, settled, 10*time.Second, 5*time.Millisecond)
+	require.Never(t, func() bool { return !settled() }, 200*time.Millisecond, 20*time.Millisecond)
 }
 
 // One project fills every slot and has more waiting: another project's run gets the next free one.
