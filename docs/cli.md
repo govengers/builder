@@ -43,7 +43,7 @@ after 2 minutes without progress, whatever the server answered in them, and afte
 attempts without progress (the attempts without an answer are not counted). After a failure, a
 stream on which the server gives no sign of life is given up with those 2 minutes too. Progress is
 a byte of the log, its end, or a stream that stayed open for 5 seconds; one given up as silent
-counts only if the server was heard on it for longer than the 2 minutes. The CLI then exits 4 and
+counts only if the server was heard on it for longer than 15 seconds. The CLI then exits 4 and
 prints the run's id with the command that follows it again; the run itself is not touched. Before
 the run exists, the request of a run is tried at most 6 times, as before.
 
@@ -482,8 +482,14 @@ message), is used; anything else is ignored, so no commit of the repository's hi
 uploaded.
 - Log: a WebSocket at `/api/v1/runs/{id}/log?offset=N` with the bearer key; binary frames are log
   bytes, a text frame `{"type":"end",...}` ends it. A close with code 1008 (an offset beyond the log, or a log housekeeping pruned, B75) is
-  final: the CLI reports its reason and exits 4. A connection silent for 75 s (no data, no
-  ping) or dropped is resumed at the offset reached, within the bounds of "Exit codes".
+  final: the CLI reports its reason and exits 4. A server that says nothing for 5 s is pinged; a
+  connection that gives no sign of life for 15 s (no data, no ping, no pong), as to a dead or
+  frozen server, or that dropped, is resumed at the offset reached, within the bounds of "Exit
+  codes". The 15 s count once a ping of the CLI was answered in this follow: the way to the server
+  has to pass pings and pongs end to end for the fast bound, and until one came a connection has
+  75 s. The time a stopped terminal or a full pipe holds the CLI's output is no silence. The CLI
+  sends pongs of its own every 5 s, so that the server keeps the connection while the output
+  blocks, in one long write or in many short ones.
 
 ## `builder api`: every route of the API
 

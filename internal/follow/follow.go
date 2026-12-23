@@ -108,18 +108,26 @@ type Options struct {
 	patience.Limits
 	// Unit is the unit whose log is followed, none for a run's log.
 	Unit Unit
-	// IdleTimeout is how long a connection may stay silent, neither data nor ping, before it is
-	// given up and resumed (default 75 s: the server pings every 30 s, B72).
+	// IdleTimeout is how long a connection may give no sign of life (data, ping or pong) before it
+	// is given up and resumed (default 15 s, B72). After a third of it the follower pings, so that
+	// a quiet server answers and a dead or frozen one is noticed. The bound holds once a pong was
+	// seen in this follow: until then the way may not carry pings, and a connection has
+	// unprovenFactor times as long. The time the output takes is no silence. The follower sends
+	// pongs of its own every third of it, so that the server keeps a connection whose output
+	// blocks.
 	IdleTimeout      time.Duration
-	HandshakeTimeout time.Duration // default 10 s
+	HandshakeTimeout time.Duration // default 5 s
 }
 
 const (
-	defaultIdleTimeout      = 75 * time.Second
-	defaultHandshakeTimeout = 10 * time.Second
-	pongTimeout             = 5 * time.Second
-	copyBufferBytes         = 32 << 10
-	maximumTextFrameBytes   = 64 << 10
+	defaultIdleTimeout      = 15 * time.Second
+	defaultHandshakeTimeout = 5 * time.Second
+	// unprovenFactor stretches the idle timeout, to 75 s by default, while no pong has come: the
+	// server's own pings come every 30 s.
+	unprovenFactor        = 5
+	pongTimeout           = 5 * time.Second
+	copyBufferBytes       = 32 << 10
+	maximumTextFrameBytes = 64 << 10
 )
 
 // Follower reads log streams of one server with one API key.
@@ -193,7 +201,7 @@ func (f *Follower) Follow(ctx context.Context, runID string, offset int64, outpu
 	session := session{budget: patience.New(f.options.Limits), patience: f.options.Patience, events: events}
 	followed := &target{run: runID, unit: f.options.Unit, output: output}
 	for attempt := 1; ; attempt++ {
-		life := life{silentUntil: session.budget.Deadline()}
+		life := life{silentUntil: session.budget.Deadline(), ponged: &session.ponged}
 		started := time.Now()
 		bounded, stop := session.budget.Bound(ctx)
 		connect := f.connect(bounded, followed, offset, func() { session.opened(offset, attempt) })
@@ -213,7 +221,7 @@ func (f *Follower) Follow(ctx context.Context, runID string, offset int64, outpu
 		if !resumable(err) || (!session.everOpened && netfail.Unhealable(err)) {
 			return End{}, err
 		}
-		progressed := life.delivered || life.held(f.options.MaximumBackoff, f.options.Patience, err)
+		progressed := life.delivered || life.held(f.options.MaximumBackoff, f.options.IdleTimeout, err)
 		offset = reached
 		failure := life.failure(started, progressed, err)
 		failure.Cut = cut
@@ -240,6 +248,7 @@ type session struct {
 	events     Events
 	everOpened bool // a connection of this follow has opened
 	lost       bool // the server gave no answer, and no connection opened since
+	ponged     bool // a ping of this follow was answered: the way carries both
 }
 
 func (s *session) opened(offset int64, attempt int) {
@@ -265,6 +274,7 @@ func (s *session) retry(ctx context.Context, failure patience.Failure) error {
 
 // life is what a connection heard from the server.
 type life struct {
+	ponged *bool // the follow's: a pong was seen
 	// silentUntil is how long the connection may stay without any sign of life; zero: only the
 	// idle deadline bounds it.
 	silentUntil time.Time
@@ -290,14 +300,14 @@ func (l life) failure(started time.Time, progressed bool, err error) patience.Fa
 
 // held says whether the connection lasted long enough to count as progress, so that a quiet
 // run's connections do not add up: it stayed open for atLeast. One given up as silent did not
-// hold, unless the server was heard on it for longer than the whole patience: what came before
-// such a connection is long over.
-func (l life) held(atLeast, patience time.Duration, err error) bool {
+// hold, unless the server was heard on it for longer than the idle timeout: it answered the
+// follower's pings, and the silence that ended it began after that.
+func (l life) held(atLeast, idleTimeout time.Duration, err error) bool {
 	switch {
 	case l.opened.IsZero():
 		return false
 	case silent(err):
-		return l.heard.Sub(l.opened) >= patience
+		return l.heard.Sub(l.opened) > idleTimeout
 	default:
 		return time.Since(l.opened) >= atLeast
 	}
@@ -369,6 +379,7 @@ func (f *Follower) stream(ctx context.Context, followed *target, connect func() 
 	reader := &frameReader{connection: connection, idleTimeout: f.options.IdleTimeout, life: life}
 	reader.prepare()
 	defer reader.askForLife()()
+	defer reader.sendPongs()()
 	for {
 		received, written, err := reader.next(followed.output)
 		offset += written
@@ -380,9 +391,11 @@ func (f *Follower) stream(ctx context.Context, followed *target, connect func() 
 		case received.Type == frameTypeEnd:
 			return offset, received.End, nil
 		default:
-			if offset, err = followed.opened(*received, offset); err != nil {
+			offset, err = followed.opened(*received, offset)
+			if err != nil {
 				return offset, End{}, err
 			}
+			reader.hear() // the line it may have written took time of the output's, not of the server's
 		}
 	}
 }
@@ -497,19 +510,20 @@ func refusedStatus(status int) bool {
 	return status >= 400 && status < 500 && status != http.StatusTooManyRequests
 }
 
-// frameReader reads the frames of one connection. Every frame and every ping pushes the read
-// deadline out by the idle timeout: a deadline, not a poll (B1).
+// frameReader reads the frames of one connection. Every sign of life pushes the read deadline
+// out by the idle timeout and the next ping by a third of it: deadlines, not a poll (B1).
 type frameReader struct {
 	connection  *websocket.Conn
 	idleTimeout time.Duration
 	life        *life
-	asking      *time.Timer // the ping still to be sent; nil: none
+	asking      *time.Timer // the next ping, unless the server is heard before
 }
 
 // prepare sets the first read deadline and takes pongs as signs of life.
 func (r *frameReader) prepare() {
 	r.extendDeadline()
 	r.connection.SetPongHandler(func(string) error {
+		*r.life.ponged = true
 		r.hear()
 		return nil
 	})
@@ -524,34 +538,62 @@ func (r *frameReader) prepare() {
 }
 
 func (r *frameReader) extendDeadline() {
-	deadline := time.Now().Add(r.idleTimeout)
+	allowed := r.idleTimeout
+	if !*r.life.ponged {
+		allowed *= unprovenFactor
+	}
+	deadline := time.Now().Add(allowed)
 	if r.life.heard.IsZero() && !r.life.silentUntil.IsZero() && r.life.silentUntil.Before(deadline) {
 		deadline = r.life.silentUntil
 	}
 	_ = r.connection.SetReadDeadline(deadline) // fails only on a closed connection, which the next read reports
 }
 
-// askForLife pings the server if a connection bounded by the patience has not been heard from
-// halfway through what is left: the server's own pings come every 30 s only, which may be too
-// late. A healthy server answers at once; one that sends anything first is not asked, so that no
-// ping of ours is in the way when it closes. The returned function stops the schedule.
+// askForLife pings a server that has been silent for a third of the idle timeout: its own pings
+// come every 30 s only, and a dead or frozen one sends nothing at all. A healthy server answers
+// at once. A connection bounded by the patience that has not been heard from is asked halfway
+// through what is left at the latest. The returned function stops the schedule.
 func (r *frameReader) askForLife() (stop func()) {
-	if r.life.silentUntil.IsZero() {
-		return func() {}
+	wait := r.quietBeforeAsking()
+	if !r.life.silentUntil.IsZero() {
+		wait = min(wait, time.Until(r.life.silentUntil)/2)
 	}
-	ask := time.AfterFunc(time.Until(r.life.silentUntil)/2, func() {
+	r.asking = time.AfterFunc(wait, func() {
 		_ = r.connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(pongTimeout)) // a failed write shows in the next read
 	})
-	r.asking = ask
-	return func() { ask.Stop() }
+	return func() { r.asking.Stop() }
+}
+
+func (r *frameReader) quietBeforeAsking() time.Duration { return r.idleTimeout / 3 }
+
+// sendPongs sends the server pongs of the follower's own, on one schedule for as long as the
+// connection is followed, until the returned function is called. While the output blocks, one long
+// write or many short ones in a row, no ping of the server is read and so none answered, and the
+// server gives up a client it has no pong from.
+func (r *frameReader) sendPongs() (stop func()) {
+	done := make(chan struct{})
+	every := time.NewTicker(r.quietBeforeAsking())
+	go func() {
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the pongs
+		for {
+			select {
+			case <-done:
+				return
+			case <-every.C:
+				_ = r.connection.WriteControl(websocket.PongMessage, nil, time.Now().Add(pongTimeout)) // a failed write shows in the next read
+			}
+		}
+	}()
+	return func() {
+		every.Stop()
+		close(done)
+	}
 }
 
 // hear takes a sign of life of the server.
 func (r *frameReader) hear() {
 	r.life.heard = time.Now()
-	if r.asking != nil {
-		r.asking.Stop()
-	}
+	r.asking.Reset(r.quietBeforeAsking())
 	r.extendDeadline()
 }
 
@@ -590,11 +632,13 @@ func (r *frameReader) copyFrame(output io.Writer, message io.Reader) (int64, err
 	for {
 		read, readError := message.Read(buffer)
 		if read > 0 {
-			r.hear()
-			if _, err := output.Write(buffer[:read]); err != nil {
+			r.asking.Stop() // a stopped terminal or a full pipe is no silence of the server
+			_, err := output.Write(buffer[:read])
+			if err != nil {
 				return written, fmt.Errorf("write the log: %w", err)
 			}
 			written += int64(read)
+			r.hear()
 		}
 		if errors.Is(readError, io.EOF) {
 			return written, nil
