@@ -167,6 +167,17 @@ func (f *Follower) Wait(ctx context.Context, offset int64) (size int64, complete
 	}
 }
 
+// State is what Wait answers, without waiting: the log's size and whether it is complete.
+func (f *Follower) State() (size int64, complete bool, err error) {
+	f.logs.mutex.Lock()
+	defer f.logs.mutex.Unlock()
+	current := f.logs.entries[f.run]
+	if current.pruned || f.logs.pruning[f.run] {
+		return current.size, false, ErrPruned
+	}
+	return current.size, current.ended && !current.writing, nil
+}
+
 // AdmitEnd says whether the follower may send the log's end: not once housekeeping took the log
 // (B75). It is decided under the lock Prune takes, so a prune comes either before it, and the
 // end is refused, or after it.

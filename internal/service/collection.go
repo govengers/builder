@@ -12,13 +12,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -67,13 +67,7 @@ type RoomLedger struct {
 // use: its cgroup's limit when it has one, else the host's available memory.
 func NewRoomLedger(directory string) *RoomLedger {
 	return &RoomLedger{
-		free: func() (int64, error) {
-			var stat syscall.Statfs_t
-			if err := syscall.Statfs(directory, &stat); err != nil {
-				return 0, fmt.Errorf("the data volume's free space: %w", err)
-			}
-			return int64(stat.Bavail * uint64(stat.Bsize)), nil //nolint:gosec // G115: a volume's bytes fit int64
-		},
+		free:   func() (int64, error) { return datadir.FreeBytes(directory) },
 		memory: availableMemory,
 	}
 }

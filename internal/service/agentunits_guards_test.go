@@ -108,9 +108,10 @@ func TestAUnitsBackstopThatLostToItsVerdictSettlesIt(t *testing.T) {
 		nil) // a verdict another leader wrote: this dispatch still holds the unit
 	require.NoError(t, err)
 
-	for range 2 { // the unit's backstop and its run's
-		go awaitTimer(t, armed, isBackstop).work()
-	}
+	// the unit's backstop: 15 min, its 60 s and its sandbox's 30 s, and 5 min (B85, B123)
+	go awaitTimer(t, armed, func(delay time.Duration) bool {
+		return delay > 20*time.Minute && delay <= 21*time.Minute+30*time.Second
+	}).work()
 	var settled protocol.Settled
 	setup.agent.Read(protocol.TypeSettled, &settled)
 

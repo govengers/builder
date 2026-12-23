@@ -463,6 +463,36 @@ func TestARunsRequestGivesUpAfterItsAttemptsAndOnAFinalRefusal(t *testing.T) {
 	require.Len(t, sent(), 1, "a conflict other than a refusal to replay is final")
 }
 
+// A split run and its parts carry what the table, the events and --part are made of.
+func TestAPIClientReadsASplitRunAndItsParts(t *testing.T) {
+	split := `{"id":"` + runID + `","project":"project","recipe":"check","state":"running","createdAt":"2026-12-01T10:00:00Z",
+"parts":[{"name":"unit","command":["x"],"shards":2}]}`
+	part := `{"id":"` + sourceRunID + `","project":"project","recipe":"check","state":"queued","createdAt":"2026-12-01T10:00:00Z",
+"parentRun":"` + runID + `","part":"unit","shardIndex":2,"shardTotal":2,"agentId":"` + sourceRunID + `"}`
+	apiClient := newAPIClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/api/v1/runs/"+runID+"/parts" {
+			_, _ = io.WriteString(writer, `{"items":[`+part+`]}`)
+			return
+		}
+		require.Equal(t, "/api/v1/runs/"+runID, request.URL.Path)
+		_, _ = io.WriteString(writer, split)
+	})
+
+	run, err := apiClient.Run(t.Context(), runID)
+	require.NoError(t, err)
+	require.True(t, run.Split)
+	parts, err := apiClient.RunParts(t.Context(), runID)
+	require.NoError(t, err)
+
+	require.Len(t, parts, 1)
+	require.False(t, parts[0].Split, "a part is not split")
+	require.Equal(t, runID, parts[0].ParentRun)
+	require.Equal(t, "unit", parts[0].Part)
+	require.Equal(t, new(2), parts[0].ShardIndex)
+	require.Equal(t, new(2), parts[0].ShardTotal)
+	require.Equal(t, sourceRunID, parts[0].AgentID)
+}
+
 func newAPIClient(t *testing.T, handler http.HandlerFunc) *cli.APIClient {
 	t.Helper()
 	testServer := httptest.NewServer(handler)

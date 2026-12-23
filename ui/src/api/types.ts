@@ -134,12 +134,22 @@ export interface Recipe {
   name: string
   command: string[] | null
   units?: RecipeUnits
+  parts?: RecipePart[]
   timeoutSeconds: number
   kind: RecipeKind
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeKind */
 export type RecipeKind = 'check' | 'full'
+
+/** github.com/govengers/builder/pkg/api.RecipePart */
+export interface RecipePart {
+  name: string
+  command: string[] | null
+  shards?: number
+  timeoutSeconds?: number
+  image?: string
+}
 
 /** github.com/govengers/builder/pkg/api.RecipeUnits */
 export interface RecipeUnits {
@@ -200,6 +210,11 @@ export interface RunItem {
   recipe: string
   command: string[] | null
   units?: RecipeUnits
+  parts?: RecipePart[]
+  parentRun: string | null
+  part: string | null
+  shardIndex: number | null
+  shardTotal: number | null
   timeoutSeconds: number
   kind: RecipeKind
   image: string

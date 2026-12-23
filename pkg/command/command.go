@@ -103,6 +103,9 @@ func Command() *cli.Command {
 			{Name: "agent-runs", Usage: "the reads of agentRuns", Commands: []*cli.Command{
 				readCommand("list", "GET /api/v1/agent-runs, the socket target agentRuns", "/agent-runs", agentRunsListQuery()),
 			}},
+			{Name: "run-parts", Usage: "the reads of runParts", Commands: []*cli.Command{
+				readCommand("list", "GET /api/v1/runs/{id}/parts, the socket target runParts", "/runs/{id}/parts", runPartsParameters()),
+			}},
 			{Name: "run-figures", Usage: "the reads of runFigures", Commands: []*cli.Command{
 				readCommand("get", "GET /api/v1/run-figures, the socket target runFigures", "/run-figures", runFiguresParameters()),
 			}},
@@ -139,6 +142,9 @@ func Command() *cli.Command {
 				}},
 				{Name: "agent-runs", Usage: "the live reads of agentRuns", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to agentRuns (GET /api/v1/agent-runs)", "agentRuns", agentRunsListQuery()),
+				}},
+				{Name: "run-parts", Usage: "the live reads of runParts", Commands: []*cli.Command{
+					subscribeCommand("list", "subscribes to runParts (GET /api/v1/runs/{id}/parts)", "runParts", runPartsParameters()),
 				}},
 				{Name: "run-figures", Usage: "the live reads of runFigures", Commands: []*cli.Command{
 					subscribeCommand("get", "subscribes to runFigures (GET /api/v1/run-figures)", "runFigures", runFiguresParameters()),
@@ -689,6 +695,12 @@ func agentRunsListQuery() []parameter {
 		{flag: "limit", wire: "limit", kind: kindInteger, usage: "the page size, clamped to the maximum (D14)"},
 		{flag: "offset", wire: "offset", kind: kindInteger, usage: "the rows to skip"},
 		{flag: "after", wire: "after", kind: kindString, usage: "the next of the previous page (cursor mode, D38)"},
+	}
+}
+
+func runPartsParameters() []parameter {
+	return []parameter{
+		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
 	}
 }
 

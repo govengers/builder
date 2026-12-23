@@ -55,6 +55,7 @@ func gateReads(run *api.RequestedRunItem) []livewiretest.Read {
 	return []livewiretest.Read{
 		{Target: "projects.item", Parameters: map[string]string{"name": "builder"}},
 		{Target: "runs.item", Parameters: map[string]string{"id": run.ID.String()}},
+		{Target: "runParts", Parameters: map[string]string{"id": run.ID.String()}},
 	}
 }
 
