@@ -78,6 +78,8 @@ type Run struct {
 	Replayed     bool   `json:"replayed"`
 	SourceRun    string `json:"sourceRun,omitempty"`
 	SavedSeconds *int   `json:"savedSeconds,omitempty"`
+	// Agent is the name of the agent the run was assigned to, empty for a run no agent took.
+	Agent string `json:"agent,omitempty"`
 	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
 	// a push of the run while it waited (design B117).
 	MaintenanceUntil *time.Time `json:"maintenanceUntil,omitempty"`

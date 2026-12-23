@@ -1022,3 +1022,30 @@ func TestRunSaysTheLoadOfARunThatIsNotGreen(t *testing.T) {
 	require.InDelta(t, 45, load["throttledPercent"], 0)
 	require.InDelta(t, 2, load["neighbours"], 0)
 }
+
+// A run an agent took ends its line with the agent's name, and --json carries it.
+func TestRunsNamesTheAgentOfARun(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.run.Agent = "agent-1"
+
+	require.Equal(t, cli.ExitGreen, harness.run("runs"))
+	require.Equal(t, runID+"  finished   green      project  check  2026-12-01T10:00:00Z  agent-1\n", harness.stdout.String())
+}
+
+func TestRunsJSONCarriesTheAgent(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.run.Agent = "agent-1"
+
+	require.Equal(t, cli.ExitGreen, harness.run("runs", "--json"))
+	require.Equal(t, "agent-1", decodeEvents(t, harness.stdout.String())[0]["agent"])
+}
+
+// An agent's name stays on its run's line, whatever characters its key was given.
+func TestRunsEscapesAnAgentsName(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.run.Agent = "builder\nnight\x1b[2J"
+
+	require.Equal(t, cli.ExitGreen, harness.run("runs"))
+	require.Contains(t, harness.stdout.String(), `  "builder\nnight\x1b[2J"`+"\n")
+	require.Equal(t, 1, strings.Count(harness.stdout.String(), "\n"))
+}

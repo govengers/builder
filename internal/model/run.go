@@ -139,7 +139,9 @@ type Run struct {
 	// every assignment of a run goes to one agent. Assignment is the run's first: an M3 run's one
 	// (its id the run's), whose copy the run is (B123, B130), or a units run's build, whose end is
 	// its own (B120); nil for a run no agent took, and in the API's reads, which do not need it.
-	AgentID    *uuid.UUID
+	AgentID *uuid.UUID
+	// AgentName is the name of that agent's key, set by the API's reads only, as RequestedByName.
+	AgentName  string
 	Assignment *Assignment
 	// ParentRun is the split run a part belongs to (B136), nil for any other run; Part is the
 	// part's name and Shard which of its shards the run is. PartMergedAt is when the parent took

@@ -94,7 +94,11 @@ ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.
 ## Metrics
 
 `/metrics` serves Prometheus' text format; `deploy/prometheus/` holds a scrape configuration and alert rules to
-start from (MET-008). The series that say how builder is doing, all prefixed `builder_`:
+start from (MET-008); `just alerts-test` tests rules with promtool. With several hosts the scrape configuration lists
+every host's agent; an agent of another host publishes `/metrics` on loopback unless `AGENT_METRICS_BIND` names a
+private address Prometheus reaches. `/metrics` has no authentication, and a sandbox's egress is open: bind a
+private address only, never a public one. A port Docker publishes passes by the host's `INPUT` rules, ufw's
+included; restrict it in the `DOCKER-USER` chain or in a firewall outside the host. The series that say how builder is doing, all prefixed `builder_`:
 
 | Metric | Labels | Meaning |
 |--------|--------|---------|
@@ -108,6 +112,8 @@ start from (MET-008). The series that say how builder is doing, all prefixed `bu
 | `sandbox_failures_total` | `class` | runs that ended errored before their command ran, refused at their intake (B92) or failed at their execution, by class: the infrastructure's `image_missing`, `not_started`, `out_of_memory`, `lost`, `infrastructure`, and the tree's `commit_not_found`, `submodules`, `workspace_too_large`, which the infrastructure alert leaves out. With the agents only the intake's refusals count here (TODO.md) |
 | `execution` | `mode` | 1 for the server's `EXECUTION` (`agent` or `server`), 0 for the other: the alerts tell a server with agents from one without |
 | `agents_connected` | | agents with a current connection to the leader (B82) |
+| `agents_absent` | | agents with a key that is not revoked, not forgotten since their last connection, and no current connection to the leader (B152). An agent that is gone for good is forgotten (Fleet page) or its key revoked |
+| `agents_absent_seconds` | | for how long the one of them that is absent the longest has been so without a break, as this leader saw it (a new leader counts anew); the alert `BuilderAgentGone` fires above 600 |
 | `runs_lost_total` | `reason` | runs the leader ended for a lost agent or an agent that did not report (B85, B86) |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
 | `origin_fetches_total` | `outcome`, `step` | steps of the origins' fetches (design B116): `published`, `unchanged`, `failed`, `bounded`, `discarded`, `no_room`; a fetch refused its start or failed before its steps counts in both steps |
@@ -398,6 +404,42 @@ run's id in the field version 1 reads. Once an agent ran unit runs (W11), remove
 their runs end as at an agent's restart. Version 1 does not read version 2's pins of the runs' objects
 (`<assignment id>-<fence>`, B92): its start's sweep keeps them as none of its own, so their objects stay in the
 agent's store until it runs version 2 again, whose sweep removes them.
+
+### One host after the other
+
+With the agents' protocol unchanged, a fleet upgrades one host at a time while the others keep executing. A release
+that changes the protocol (the first paragraph of this section) is not rolling: agents of the other version are
+refused until they are upgraded, and runs wait meanwhile.
+
+Before the first step, every host has the images of the runs it shall take. A run goes to an agent that has its
+image. While no connected agent has it, the run waits 75 s (`AGENT_GRACE_SECONDS`) and then any free agent takes it
+and ends it `errored` "the image is missing". So an image only one host has stops being served when that host is
+upgraded, unless the host is back within that time.
+
+1. The server's host, the server only. Set the new `BUILDER_TAG` in `.env`, then `docker compose -p builder pull`
+   (the old containers keep running) and `docker compose -p builder up -d --wait server`. Keep the gap short: an
+   agent that has heard nothing from a leader for 45 s stops its sandboxes (B85). Running runs are sure to survive
+   a restart after which the server is ready again at most 35 s after it ended; a longer one can end them
+   `errored` "lost the agent".
+2. Then that host's agent, and each further host in turn:
+   - stop: `docker compose -p builder stop agent` (another host: `docker compose -f compose.agent.yaml stop`);
+   - new tag: `BUILDER_TAG` in that host's `.env`, and `pull` with the same files;
+   - start: `docker compose -p builder up -d --wait agent` (another host:
+     `docker compose -f compose.agent.yaml up -d --wait`).
+
+   Wait until the Fleet page shows the agent connected before the next host.
+
+What happens to runs:
+
+- A run that executes on the stopped agent ends `errored` "the agent stopped" within seconds. No other agent runs it
+  again: request it again. There is no drain yet, so pick a moment when the Fleet page shows no run on that host; a
+  run can still be assigned between that look and the stop.
+- A queued run stays queued and goes to another agent that has its image, or to this one once it is back (the image
+  rule above).
+
+Lost connections, as measured on two hosts: a killed agent is noticed after about 76 s and its runs end `errored`
+"lost the agent"; a network cut of 30 s is survived and the run finishes; a cut of more than 90 s ends the run
+`errored` "lost the agent".
 
 ## Running with Docker Compose
 

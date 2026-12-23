@@ -561,7 +561,7 @@ func (r *RunRepository) inStates(ctx context.Context, perPage time.Duration, sta
 		}
 		page := make([]*model.Run, 0, len(rows))
 		for _, row := range rows {
-			page = append(page, withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName))
+			page = append(page, withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName))
 		}
 		if err := withAssignments(ctx, queries, page); err != nil {
 			return nil, fmt.Errorf("list the runs in %v: %w", states, err)
@@ -689,7 +689,7 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 	if err != nil {
 		return nil, err
 	}
-	run := withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName)
+	run := withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
 	return run, withAssignments(ctx, queries, []*model.Run{run})
 }
 
@@ -772,15 +772,18 @@ func hydrateRuns(ctx context.Context, database postgresadapter.DBTX, rows []post
 	}
 	runs := make(map[uuid.UUID]model.Run, len(found))
 	for _, row := range found {
-		runs[row.Run.ID] = *withRequester(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName)
+		runs[row.Run.ID] = *withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
 	}
 	return runs, nil
 }
 
-// withRequester sets the name of the key that requested the run, which only the API's reads join
-// (the UI shows it); the server's own reads leave it empty.
-func withRequester(run *model.Run, requestedByName string) *model.Run {
+// withNames sets the names of the keys that requested and executes the run, which only the API's
+// reads join (they are shown); the server's own reads leave them empty.
+func withNames(run *model.Run, requestedByName string, agentName *string) *model.Run {
 	run.RequestedByName = requestedByName
+	if agentName != nil {
+		run.AgentName = *agentName
+	}
 	return run
 }
 

@@ -102,6 +102,9 @@ func toRunItem(run model.Run) api.RunItem {
 	if run.Commit != "" {
 		item.Commit = &run.Commit
 	}
+	if run.AgentName != "" {
+		item.AgentName = &run.AgentName
+	}
 	if run.ImageDigest != "" {
 		item.ImageDigest = &run.ImageDigest
 	}

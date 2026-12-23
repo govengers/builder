@@ -12,8 +12,9 @@ scrape_configs:
     metrics_path: /metrics
     static_configs:
       - targets: ["server:9090"]
-  # the host's agent (W8g): its runtime calls, sandboxes and connection
+  # every host's agent (W8g): its runtime calls, sandboxes and connection. `agent` is the one of the server's
+  # compose project; each further host is scraped at its AGENT_METRICS_BIND (docs/deployment.md, "Metrics").
   - job_name: builder-agent
     metrics_path: /metrics
     static_configs:
-      - targets: ["agent:9091"]
+      - targets: ["agent:9091", "agent-2.example.com:9091", "agent-3.example.com:9091"]

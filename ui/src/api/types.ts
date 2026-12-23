@@ -244,6 +244,7 @@ export interface RunItem {
   filesPrunedAt: string | null
   maintenanceUntil: string | null
   agentId: string | null
+  agentName: string | null
   load: RunLoad | null
 }
 

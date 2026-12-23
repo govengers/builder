@@ -35,15 +35,17 @@ WHERE id = @id AND recipe = @recipe AND fresh = @fresh
 RETURNING push_token_hash;
 
 -- name: ListRunsByIDs :many
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.id = ANY(@ids::uuid[]);
 
 -- name: GetRun :one
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.id = @id;
 
 -- name: GetRunAt :one
@@ -97,9 +99,10 @@ SELECT push_token_hash FROM runs WHERE id = @id;
 -- name: ListRunsInStates :many
 -- The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
 -- oldest first, one page after the run (after_created_at, after_id).
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after_created_at::timestamptz, @after_id::uuid)
 ORDER BY runs.created_at, runs.id
 LIMIT @maximum;
@@ -277,27 +280,30 @@ VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, 'q
 
 -- name: ListPartRuns :many
 -- A split run's parts in declared order (design B136), on the index runs_parts.
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.parent_run = @parent_run::uuid
 ORDER BY runs.id
 LIMIT 64; -- a recipe's parts make at most 64 runs (B135)
 
 -- name: ListRunsByID :many
 -- The runs of the ids, for a batch of split runs due (design B138).
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.id = ANY(@ids::uuid[])
 ORDER BY runs.id
 LIMIT 100; -- one batch of split runs
 
 -- name: ListPartRunsOf :many
 -- The parts of a batch of split runs, each one's in declared order, on the index runs_parts.
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.parent_run = ANY(@parent_runs::uuid[])
 ORDER BY runs.parent_run, runs.id
 LIMIT 6400; -- 100 split runs of at most 64 parts each (B135)

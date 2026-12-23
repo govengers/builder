@@ -1,5 +1,6 @@
 // The parts of a split run (design B135, B136) as its page lists them: each is a run of its own.
 // Pure functions of the parts and `now` (milliseconds).
+import { agentLabel } from './agent'
 import type { RunItem } from '@/api/types'
 import { between, endedAt, formatClock } from './time'
 
@@ -29,8 +30,8 @@ export function partCommandTime(run: RunItem): number | undefined {
  * The facts of a part's row. A part answered from the record ran and waited nothing. A running
  * part counts from its start, preparation included, so that time is not called its command's.
  */
-export function partFacts(run: RunItem, now: number, agentName: (id: string) => string): string[] {
-  const agent = run.agentId === null ? [] : [agentName(run.agentId)]
+export function partFacts(run: RunItem, now: number): string[] {
+  const agent = run.agentId === null ? [] : [agentLabel(run.agentId, run.agentName)]
   if (run.replayed) return ['from the record', ...agent]
   const facts: string[] = []
   const command = partCommandTime(run)

@@ -271,6 +271,8 @@ type RunItem struct {
 	// AgentID is the key of the agent the run was assigned to (design B83), null for a run no
 	// agent took (it waits, was answered from the record, or the server executed it itself).
 	AgentID *uuid.UUID `json:"agentId"`
+	// AgentName is the name of that agent's key, null with agentId.
+	AgentName *string `json:"agentName"`
 	// Load is the load on the run's command (design B133), null when unknown: a run no agent
 	// executed to its command's end.
 	Load *RunLoad `json:"load"`

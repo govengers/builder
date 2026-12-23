@@ -27,6 +27,7 @@ type AgentRecords interface {
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
 	Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
+	Absent(ctx context.Context, connected []uuid.UUID) ([]uuid.UUID, error)
 }
 
 // AgentKeys reads the agents' keys (repository.KeyRepository).
@@ -139,7 +140,9 @@ type AgentHub struct {
 
 	mutex   sync.Mutex
 	current map[uuid.UUID]*agentLink
-	closed  bool
+	// absentSince is since when each expected agent without a connection has been without one.
+	absentSince map[uuid.UUID]time.Time
+	closed      bool
 	// seen is the highest generation the hub admitted per agent, kept across disconnects: a
 	// connect of a lower one, delayed past a newer one's whole connection, is not admitted.
 	seen map[uuid.UUID]int64
@@ -191,6 +194,9 @@ type AgentHubOptions struct {
 	ExecutionPolicy func(agent model.AgentConnection) string
 	Registerer      prometheus.Registerer
 	Namespace       string
+	// Absence are the absent agents' series registered before the hub exists, a standby's (B152);
+	// nil: the hub registers its own.
+	Absence *AgentAbsence
 }
 
 // NewAgentHub checks the options and registers the hub's metrics.
@@ -201,7 +207,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	}
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
-		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
+		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, absentSince: map[uuid.UUID]time.Time{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
 		runtimes: map[uuid.UUID]map[uuid.UUID]string{}, held: map[uuid.UUID]uuid.UUID{},
 		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
 		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
@@ -230,6 +236,14 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 			return nil, fmt.Errorf("agent hub: register metrics: %w", err)
 		}
 	}
+	absence := options.Absence
+	if absence == nil {
+		var err error
+		if absence, err = NewAgentAbsence(options.Registerer, options.Namespace); err != nil {
+			return nil, fmt.Errorf("agent hub: %w", err)
+		}
+	}
+	absence.hub.Store(hub)
 	return hub, nil
 }
 
@@ -333,9 +347,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		connection.Close(protocol.CloseReplaced, "replaced")
 		return generation, AgentWelcome{}, nil
 	}
-	h.seen[key] = generation
-	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello)}
-	h.pool.forget(key) // a report is its connection's: the new one sends its own
+	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello)})
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
@@ -352,6 +364,14 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return 0, AgentWelcome{}, err
 	}
 	return generation, welcome, nil
+}
+
+// admitLocked makes link the agent's current connection; the caller holds the hub's mutex.
+func (h *AgentHub) admitLocked(key uuid.UUID, link *agentLink) {
+	h.seen[key] = link.generation
+	h.current[key] = link
+	delete(h.absentSince, key)
+	h.pool.forget(key) // a report is its connection's: the new one sends its own
 }
 
 // noteRuntime keeps the runtime a hello names (B150) under its session, so it is read only
@@ -494,6 +514,7 @@ func (h *AgentHub) Disconnect(ctx context.Context, key uuid.UUID, generation int
 	current := found && link.generation == generation
 	if current {
 		delete(h.current, key)
+		h.absentSince[key] = time.Now()
 		h.pool.forget(key) // its runtime may change before it says hello again
 	}
 	h.mutex.Unlock()

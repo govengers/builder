@@ -14,13 +14,13 @@ import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
 
-const props = defineProps<{ id: string; now: number; open: boolean; agentName: (id: string) => string }>()
+const props = defineProps<{ id: string; now: number; open: boolean }>()
 const read = useLive(live.runParts, () => ({ id: props.id }))
 const rows = computed(() => {
   const items = read.data.value?.items ?? []
   const bars = partBars(items, props.now)
   return items.map((run, index) => ({
-    run, bar: bars[index]!, facts: partFacts(run, props.now, props.agentName),
+    run, bar: bars[index]!, facts: partFacts(run, props.now),
   }))
 })
 const percent = (share: number): string => `${share * 100}%`

@@ -24,6 +24,15 @@ SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.process
 FROM agents a JOIN api_keys k ON k.id = a.key_id
 ORDER BY a.connected_at DESC, a.key_id DESC LIMIT 1000;
 
+-- name: ListAbsentAgents :many
+-- The agents the fleet expects and does not hold a connection of: those with a key that is not
+-- revoked, not forgotten since their last connection and not among connected (builder_agents_absent).
+-- One page by key after the key after: the caller reads every page, a cut list would hide an absence.
+SELECT a.key_id FROM agents a JOIN api_keys k ON k.id = a.key_id
+WHERE k.revoked_at IS NULL AND (a.forgotten_at IS NULL OR a.connected_at > a.forgotten_at)
+    AND NOT (a.key_id = ANY(@connected::uuid[])) AND a.key_id > @after::uuid
+ORDER BY a.key_id LIMIT @page_size;
+
 -- name: GetAgent :one
 SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
     a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at

@@ -2919,6 +2919,10 @@
             "nullable": true,
             "type": "string"
           },
+          "agentName": {
+            "nullable": true,
+            "type": "string"
+          },
           "cancelledAt": {
             "format": "date-time",
             "nullable": true,
@@ -3133,6 +3137,7 @@
           "filesPrunedAt",
           "maintenanceUntil",
           "agentId",
+          "agentName",
           "load"
         ],
         "type": "object"
