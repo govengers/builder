@@ -584,6 +584,7 @@ FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester
     LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.parent_run = $1::uuid
 ORDER BY runs.id
+LIMIT 64
 `
 
 type ListPartRunsRow struct {
@@ -1132,10 +1133,12 @@ SELECT id FROM runs WHERE state = 'running' AND parts IS NOT NULL
 UNION
 SELECT parent.id FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
 WHERE part.state IN ('waiting', 'queued', 'running') AND parent.state IN ('finished', 'cancelled')
+LIMIT 1000
 `
 
 // The split runs a start and a resynchronisation look at again (design B138): every running one,
-// and every ended one that still has an open part.
+// and every ended one that still has an open part; past the bound, the next resynchronisation
+// takes the rest.
 func (q *Queries) ListSplitRunsDue(ctx context.Context) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, listSplitRunsDue)
 	if err != nil {
@@ -1181,10 +1184,12 @@ func (q *Queries) LockQueuedRun(ctx context.Context, id uuid.UUID) (string, erro
 }
 
 const markPartMerged = `-- name: MarkPartMerged :execrows
+
 UPDATE runs SET part_merged_at = clock_timestamp()
 WHERE id = $1 AND parent_run IS NOT NULL AND part_merged_at IS NULL AND state IN ('finished', 'cancelled')
 `
 
+// a recipe's parts make at most 64 runs (B135)
 // A part's end is in its split run's log (design B138): once, after the block is written.
 func (q *Queries) MarkPartMerged(ctx context.Context, id uuid.UUID) (int64, error) {
 	result, err := q.db.Exec(ctx, markPartMerged, id)

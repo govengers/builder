@@ -278,7 +278,8 @@ SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_b
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.parent_run = @parent_run::uuid
-ORDER BY runs.id;
+ORDER BY runs.id
+LIMIT 64; -- a recipe's parts make at most 64 runs (B135)
 
 -- name: MarkPartMerged :execrows
 -- A part's end is in its split run's log (design B138): once, after the block is written.
@@ -287,8 +288,10 @@ WHERE id = @id AND parent_run IS NOT NULL AND part_merged_at IS NULL AND state I
 
 -- name: ListSplitRunsDue :many
 -- The split runs a start and a resynchronisation look at again (design B138): every running one,
--- and every ended one that still has an open part.
+-- and every ended one that still has an open part; past the bound, the next resynchronisation
+-- takes the rest.
 SELECT id FROM runs WHERE state = 'running' AND parts IS NOT NULL
 UNION
 SELECT parent.id FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
-WHERE part.state IN ('waiting', 'queued', 'running') AND parent.state IN ('finished', 'cancelled');
+WHERE part.state IN ('waiting', 'queued', 'running') AND parent.state IN ('finished', 'cancelled')
+LIMIT 1000;
