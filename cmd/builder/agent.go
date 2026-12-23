@@ -107,7 +107,7 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.String("BUILDER_URL").NotEmpty().Into(&values.serverURL),
 		config.String("BUILDER_AGENT_KEY").NotEmpty().Sensitive().Into(&values.key),
 		config.String("OBJECTS_FROM").Default("directory").Into(&values.objectsFrom), // B134: server for an agent on another host
-		config.String("RUNTIME").Default(model.RuntimeDocker).Into(&values.runtime),
+		config.String("RUNTIME").Default("docker").Into(&values.runtime),
 		config.String("DOCKER_SOCKET").Default("/var/run/docker.sock").Into(&values.dockerSocket),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.runsAtOnce),
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),

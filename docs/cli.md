@@ -252,6 +252,13 @@ container's healthcheck. It executes each assignment in a cold sandbox (B86 to B
 executes the runs itself (`EXECUTION=server`) refuses its hello with 4410; the agent dials again at its
 backoff and says so once a minute.
 
+`RUNTIME` (default `docker`) says what runs the sandboxes. `kubernetes` is for an agent that is itself a
+pod (design B152, `docs/deployment.md`, "An agent in a cluster"): it reads `AGENT_NODE`, `AGENT_CLAIM`,
+`AGENT_POD_NAME` and `AGENT_POD_UID` (all required), `SANDBOX_PULL_SECRET` and `SANDBOX_PRIORITY_CLASS`
+(empty for none) and the registry's login `REGISTRY`, `REGISTRY_USER` and `REGISTRY_PASSWORD` (all three
+or none), and refuses to start with `DOCKER_SOCKET` or `CGROUP_ROOT` set. Its start check asks for the
+rights on pods and runs one command in a sandbox instead of the probe of the cgroups.
+
 ## JSON events
 
 With `--json` every line on standard output is one JSON object; `event` says which. Nothing else

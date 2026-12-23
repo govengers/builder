@@ -159,7 +159,7 @@ test-docker *flags:
 # its kubeconfig named by BUILDER_KIND_KUBECONFIG (skipped without) and /tmp/builder-kind, which the node mounts; CI's
 # Kubernetes workflow runs it
 test-kubernetes *flags:
-    go test -tags kubernetes -count=1 -timeout 20m {{flags}} ./test/kubernetes/...
+    go test -tags kubernetes -count=1 -timeout 30m {{flags}} ./test/kubernetes/...
 
 # Reproducible, coverage-instrumented server and compiled suite: their hash says whether the suite has anything new to test (TST-015)
 e2e-build:

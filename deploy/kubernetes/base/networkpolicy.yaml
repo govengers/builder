@@ -1,0 +1,26 @@
+# Nothing connects to a sandbox, and to the agent only for its metrics. Outgoing connections stay open (design B70):
+# a cluster that shall keep its own services from a job adds its egress rules for the sandboxes' label. A cluster
+# that does not enforce NetworkPolicies ignores all of this.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: builder-agent-sandboxes
+spec:
+  podSelector:
+    matchExpressions:
+      - key: builder.network # every sandbox's pod carries it
+        operator: Exists
+  policyTypes: ["Ingress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: builder-agent
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: builder-agent
+  policyTypes: ["Ingress"]
+  ingress:
+    - ports:
+        - port: 9091
