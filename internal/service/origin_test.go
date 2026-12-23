@@ -577,6 +577,36 @@ func TestAResyncDropsTheTargetsItDidNotList(t *testing.T) {
 	require.True(t, found)
 }
 
+// A delivery answered as loading is not retried by its sender, so the fetch that covers it must be
+// requested after the targets are loaded: no project's read of the first resync sees one requested.
+func TestNoFetchIsRequestedBeforeTheFirstResyncLoadedTheTargets(t *testing.T) {
+	projects := &requestWatchingProjects{generationsProjects: &generationsProjects{generations: map[uuid.UUID]int64{uuid.New(): 1, uuid.New(): 1}}}
+	feed := &gatedFeed{connects: make(chan struct{})}
+	origins, requested := newFollowingOrigins(t, projects.generationsProjects, &projectsFeed{changes: make(chan livewire.Change)}, func(options *service.OriginServiceOptions) {
+		options.Projects, options.ChangeFeed = projects, feed
+	})
+	projects.origins = origins // before the connect that starts the reads
+	feed.connects <- struct{}{}
+
+	awaitFetch(t, requested)
+	awaitFetch(t, requested)
+	require.False(t, projects.early.Load(), "a fetch was requested while a delivery was still answered as loading")
+}
+
+// requestWatchingProjects note a read that finds a fetch requested while the targets are loading.
+type requestWatchingProjects struct {
+	*generationsProjects
+	origins *service.OriginService
+	early   atomic.Bool
+}
+
+func (p *requestWatchingProjects) ByID(ctx context.Context, id uuid.UUID) (*model.Project, error) {
+	if _, _, err := p.origins.WebhookTarget(id.String()); errors.Is(err, service.ErrTargetsLoading) && p.origins.FetchesRequested() {
+		p.early.Store(true)
+	}
+	return p.generationsProjects.ByID(ctx, id)
+}
+
 // askedResyncs resyncs at its connect and whenever the test asks, as after a lost connection.
 type askedResyncs struct {
 	resyncs chan struct{}

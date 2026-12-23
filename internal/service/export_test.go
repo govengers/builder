@@ -227,3 +227,15 @@ func (d *Dispatcher) HoldsUnit(id uuid.UUID) bool {
 func (d *Dispatcher) DeliveredOf(id uuid.UUID) *time.Time {
 	return d.agents.(*AgentDispatch).delivered(id)
 }
+
+// FetchesRequested says whether a fetch was requested in the leading period: pending or begun.
+func (s *OriginService) FetchesRequested() bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	for _, state := range s.states {
+		if state.pending || !state.lastStart.IsZero() {
+			return true
+		}
+	}
+	return false
+}
