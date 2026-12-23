@@ -544,7 +544,7 @@ func TimedOut(timeout time.Duration) Outcome {
 // SummaryLine cuts text to what a run's summary holds: its first line, at most 500 bytes of
 // valid UTF-8 without NUL, never splitting a character.
 func SummaryLine(text string) string {
-	line, _, _ := strings.Cut(strings.ReplaceAll(strings.ToValidUTF8(text, "�"), "\x00", ""), "\n")
+	line, _, _ := strings.Cut(cleanText(text), "\n")
 	line = strings.TrimSuffix(line, "\r")
 	if len(line) <= maximumSummaryLength {
 		return line
