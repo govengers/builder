@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -185,4 +186,39 @@ func TestAChangedInputIsErroredByName(t *testing.T) {
 	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
 	require.Equal(t, "the input is not the file its hash names: 3.test", result.Outcome.Summary)
 	require.NoError(t, result.Release(t.Context()))
+}
+
+// A build's step times are read beside its outputs: they count against no bound, and any of them
+// that cannot be read leaves all absent, never zero (B99).
+func TestABuildsStepTimesCannotChangeItsEnd(t *testing.T) {
+	t.Parallel()
+	agent := newCachedAgent(t)
+	outputs := buildOutputs(t, "[]", nil)
+	var bytes int64
+	require.NoError(t, filepath.WalkDir(outputs, func(_ string, entry os.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		info, err := entry.Info()
+		bytes += info.Size()
+		return err
+	}))
+	steps := filepath.Join(outputs, units.StepsName)
+	require.NoError(t, os.WriteFile(steps, []byte(`{"list":1000000000}`), 0o600))
+	list := time.Second
+	require.Equal(t, units.BuildSteps{List: &list}, execute.ReadBuildSteps(outputs), "only what is there")
+	_, err := agent.executor.KeepBuild(t.Context(), uuid.New(), outputs, bytes)
+	require.NoError(t, err, "the file is past no bound")
+
+	for name, content := range map[string]string{
+		"a malformed time": `{"list":1000,"compile":"soon"}`, "a negative one": `{"list":-1}`, "one past a day": `{"compile":90000000000000}`,
+		"no JSON": `{`, "too large": `{"list":1}` + strings.Repeat(" ", 5<<10),
+	} {
+		require.NoError(t, os.WriteFile(steps, []byte(content), 0o600))
+		require.Equal(t, units.BuildSteps{}, execute.ReadBuildSteps(outputs), name)
+	}
+	require.NoError(t, os.Remove(steps))
+	require.Equal(t, units.BuildSteps{}, execute.ReadBuildSteps(outputs), "no file")
+	require.NoError(t, os.Symlink("report.json", steps))
+	require.Equal(t, units.BuildSteps{}, execute.ReadBuildSteps(outputs), "a link")
 }

@@ -11,24 +11,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The first SIGUSR1 drains, the second stops as a stop signal does. Not parallel: the signal is the
-// process's.
-func TestSIGUSR1DrainsAndASecondOneStops(t *testing.T) {
-	ctx, drain, ended := drainOnSignal(t.Context())
-	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGUSR1))
+// The first SIGUSR1 drains, every further one does nothing and is said. Not parallel: the signal is
+// the whole process's.
+func TestSIGUSR1DrainsAndAFurtherOneDoesNothing(t *testing.T) {
+	said := make(chan bool, 8)
+	ctx, drain, ended := drainOnSignal(t.Context(), func(repeated bool) { said <- repeated })
+	defer ended()
+	send := func(want bool) {
+		require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGUSR1))
+		select {
+		case repeated := <-said:
+			require.Equal(t, want, repeated)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the signal was not said")
+		}
+	}
+
+	send(false)
 	select {
 	case <-drain:
-	case <-time.After(5 * time.Second):
+	default:
 		t.Fatal("no drain")
 	}
-	require.NoError(t, ctx.Err(), "a drain ends no run")
-	require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGUSR1))
-	select {
-	case <-ctx.Done():
-	case <-time.After(5 * time.Second):
-		t.Fatal("no stop")
-	}
-	ended()
+	send(true)
+	send(true)
+	require.NoError(t, ctx.Err(), "no further signal ends the agent")
 }
 
 func TestOnlyACompletedDrainExitsZero(t *testing.T) {
