@@ -118,7 +118,7 @@ async function save(): Promise<void> {
             Units: <span class="mono">{{ unitsSummary(recipe.units) }}</span>. Declared through the API; this form keeps them as they are.
           </p>
           <p v-else-if="recipe.parts" class="recipe__units" :data-parts="recipe.name">
-            Parts: <span class="mono">{{ partsSummary(recipe.parts) }}</span>. Declared through the API, each with its own command and timeout; this form keeps them as they are.
+            Parts: <span class="mono">{{ partsSummary(recipe.parts, recipe.closing) }}</span>. Declared through the API, each with its own command and timeout; this form keeps them as they are.
           </p>
           <fieldset v-else class="recipe__command">
             <legend>Command: one argument per field, exactly as passed</legend>

@@ -58,10 +58,10 @@ func (e *executions) jobOf(ctx context.Context, assign protocol.Assign) (job, *p
 	case protocol.KindUnit:
 		return e.unitJob(ctx, assign)
 	}
-	return job{
+	return e.withPartFiles(ctx, assign, job{
 		command: assign.Command, environment: jobEnvironment(assign), timeout: time.Duration(assign.Timeout) * time.Second,
 		results: func(context.Context, execute.Result) (json.RawMessage, *protocol.Outcome) { return nil, nil }, done: func() {},
-	}, nil
+	})
 }
 
 // architectureOf refuses a unit run's Go environment that names another architecture than the

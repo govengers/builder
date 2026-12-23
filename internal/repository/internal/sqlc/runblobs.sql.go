@@ -55,7 +55,7 @@ func (q *Queries) DeleteRunBlobs(ctx context.Context, ids []uuid.UUID) error {
 }
 
 const getRunBlobBytes = `-- name: GetRunBlobBytes :one
-SELECT coalesce(sum(bytes), 0)::bigint AS bytes FROM run_blobs WHERE run_id = $1 AND name <> $2
+SELECT coalesce(sum(bytes), 0)::bigint AS bytes, count(*) AS files FROM run_blobs WHERE run_id = $1 AND name <> $2
 `
 
 type GetRunBlobBytesParams struct {
@@ -63,12 +63,18 @@ type GetRunBlobBytesParams struct {
 	Name  string
 }
 
-// The bytes the run's files hold, the one of this name left out: it is being replaced.
-func (q *Queries) GetRunBlobBytes(ctx context.Context, arg GetRunBlobBytesParams) (int64, error) {
+type GetRunBlobBytesRow struct {
+	Bytes int64
+	Files int64
+}
+
+// The bytes the run's files hold and their number, the one of this name left out: it is being
+// replaced.
+func (q *Queries) GetRunBlobBytes(ctx context.Context, arg GetRunBlobBytesParams) (GetRunBlobBytesRow, error) {
 	row := q.db.QueryRow(ctx, getRunBlobBytes, arg.RunID, arg.Name)
-	var bytes int64
-	err := row.Scan(&bytes)
-	return bytes, err
+	var i GetRunBlobBytesRow
+	err := row.Scan(&i.Bytes, &i.Files)
+	return i, err
 }
 
 const getRunBlobSize = `-- name: GetRunBlobSize :one

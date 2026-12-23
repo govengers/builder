@@ -24,11 +24,11 @@ import (
 	"github.com/govengers/builder/internal/units"
 )
 
-// Subprotocol is the WebSocket subprotocol of version 4 (B130, B136, B145, B153): version 3 added
-// `shard` to `assign`, which an agent of version 2 would drop and run a shard without knowing it;
-// version 4 adds `pulls` to `pool` (B145) and the drain's `draining` and `drained` (B153), and is
-// the one the outputs of parts come in with. Another version is refused with CloseVersion; nothing
-// is negotiated.
+// Subprotocol is the WebSocket subprotocol of version 4 (B130, B136, B140, B145, B153): version
+// 3 added `shard` to `assign`, which an agent of version 2 would drop and run a shard without
+// knowing it; version 4 adds `outputs` and `inputs`, which an agent of version 3 would drop and
+// end a part green whose files nothing kept, `pulls` in `pool` (B145) and the drain's `draining`
+// and `drained` (B153). Another version is refused with CloseVersion; nothing is negotiated.
 const Subprotocol = "builder-agent.4"
 
 // Route is the path of the agents' socket on the server (B82), which the agent dials.
@@ -479,7 +479,9 @@ type Assign struct {
 	Tree        string            `json:"tree"`
 	Image       string            `json:"image"`
 	Command     []string          `json:"command"`
-	Shard       *model.Shard      `json:"shard,omitempty"` // a shard of a split run's part (B135)
+	Shard       *model.Shard      `json:"shard,omitempty"`   // a shard of a split run's part (B135)
+	Outputs     []string          `json:"outputs,omitempty"` // the files a part declares (B140)
+	Inputs      []model.PartInput `json:"inputs,omitempty"`  // the closing part's files (B140)
 	Build       *BuildAssignment  `json:"build,omitempty"`
 	Unit        *UnitAssignment   `json:"unit,omitempty"`
 	Timeout     int64             `json:"timeout"` // seconds
@@ -529,6 +531,9 @@ func (a *Assign) validate() error {
 	if a.Kind != KindCommand && a.Run == uuid.Nil {
 		return errors.New("assign: a build or a unit names its run")
 	}
+	if a.Kind != KindCommand && (len(a.Outputs) != 0 || len(a.Inputs) != 0) {
+		return errors.New("assign: only a command has a part's files")
+	}
 	switch a.Kind {
 	case KindCommand:
 		if a.Run != uuid.Nil && a.Run != a.Assignment {
@@ -537,7 +542,7 @@ func (a *Assign) validate() error {
 		if a.Build != nil || a.Unit != nil {
 			return errors.New("assign: a command carries neither a build nor a unit")
 		}
-		return nil
+		return partFiles(a.Outputs, a.Inputs)
 	case KindBuild:
 		if a.Build == nil || a.Unit != nil || len(a.Command) != 0 {
 			return errors.New("assign: a build carries its build, no unit and no command")
@@ -550,6 +555,22 @@ func (a *Assign) validate() error {
 		return a.Unit.validate()
 	}
 	return fmt.Errorf("assign: kind %q, not %s, %s or %s", a.Kind, KindCommand, KindBuild, KindUnit)
+}
+
+// partFiles refuses outputs that are no clean patterns and inputs without a clean name and a
+// SHA-256, so the agent never writes or reads outside its directories.
+func partFiles(outputs []string, inputs []model.PartInput) error {
+	for _, pattern := range outputs {
+		if !model.ValidOutputPattern(pattern) {
+			return fmt.Errorf("assign: the output %q is not a clean relative pattern", pattern)
+		}
+	}
+	for _, input := range inputs {
+		if !model.IsBlobName(input.Name) || !sha256Hex.MatchString(input.SHA256) {
+			return fmt.Errorf("assign: the input %q is a clean relative path and a SHA-256 in lowercase hex", input.Name)
+		}
+	}
+	return nil
 }
 
 func (b *BuildAssignment) validate() error {

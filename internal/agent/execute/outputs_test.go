@@ -476,10 +476,10 @@ func TestASandboxHasItsInputsAndOutputs(t *testing.T) {
 	require.FileExists(t, binary, "the agent's file stays")
 }
 
-// An input whose name is not one clean component is refused before the container is created.
+// An input whose name is not a clean relative path is refused before the container is created.
 func TestAnInputMustHaveACleanName(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"", "..", "../x", "../workspace/planted", "a/b", ".", "line\nbreak"} {
+	for _, name := range []string{"", "..", "../x", "../workspace/planted", "a/../b", "a//b", "a/", "/a", "a/line\nbreak", ".", "line\nbreak"} {
 		data := shortDirectory(t)
 		existing := filepath.Join(data, "plan.json") // the source exists: only the name's check refuses it
 		require.NoError(t, os.WriteFile(existing, []byte("{}"), 0o600))

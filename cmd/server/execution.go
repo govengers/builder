@@ -353,7 +353,12 @@ func newExecutors(options *applicationOptions, businessServices *services, reach
 	// what a run would execute under now: M1's executor, or the connected agents that reported its
 	// image (B74, B83)
 	executors := answerExecutors(values.executionMode, businessServices.agents, service.ServerExecutors{Images: reached.images(), Policy: policy})
+	files, err := blobs.NewStore(filepath.Join(values.dataDirectory, blobs.DirectoryName))
+	if err != nil {
+		return nil, nil, err
+	}
 	answers, err := service.NewAnswerService(&service.AnswerServiceOptions{
+		Blobs:      files,
 		RunService: businessServices.runs, RunRepository: businessServices.runRecords, Remote: reached.remote, Executors: executors,
 		Logs: reached.logs, Emitter: options.Emitter, MaximumAge: time.Duration(values.answerMaximumAgeHours) * time.Hour,
 		Registerer: options.Metrics, Namespace: server.Namespace,
@@ -395,6 +400,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	}
 	logService, err := service.NewLogService(&service.LogServiceOptions{
 		RunService: businessServices.runs, Logs: logs, Leadership: options.Leader, Registerer: options.Metrics, Namespace: server.Namespace,
+		LogOwed: businessServices.slots.owesLog,
 	})
 	if err != nil {
 		return nil, err

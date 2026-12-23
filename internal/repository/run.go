@@ -500,7 +500,11 @@ func writeMove(ctx context.Context, queries *sqlc.Queries, next, current model.R
 	if err != nil || !kept {
 		return 0, err
 	}
-	return queries.MoveRun(ctx, parameters)
+	written, err := queries.MoveRun(ctx, parameters)
+	if err == nil && written > 0 && judgesItsKey(current, next) && !next.Files.None() {
+		err = keepFilesManifest(ctx, queries, next.ID) // the run may be answered from: with these files only
+	}
+	return written, err
 }
 
 // oneAgent refuses a move that would give a run's assignment another agent than the run's:
@@ -911,6 +915,7 @@ func textOf(column *string) string {
 func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	run := &model.Run{
 		ID: row.ID, ProjectID: row.ProjectID, Project: project, State: model.RunState(row.State), Image: row.Image,
+		Files: partFilesOf(row.PartFiles), FilesManifest: *cmp.Or(row.FilesManifest, new(string)),
 		Recipe: model.Recipe{
 			Name: row.Recipe, Command: row.Command, Units: unitsOf(row.Units), Parts: partsOf(row.Parts), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		},

@@ -372,7 +372,12 @@ func executionsOf(
 		if err != nil {
 			return nil, err
 		}
+		files, err := hostshare.NewServerFiles(&hostshare.ServerFilesOptions{ServerURL: values.serverURL, Key: values.key})
+		if err != nil {
+			return nil, err
+		}
 		return agent.ExecutionsOf(agent.ExecutionsOptions{
+			Files:    files,
 			Executor: executor, Runtime: sandboxes, Objects: observed.objects, Unpins: unpins, Binaries: binaries, Limits: limits,
 			TmpfsBytes: limits.Tmpfs, ProbeImage: values.agentImage,
 			Architecture: values.architecture, BuildOutputsBytes: int64(values.unitOutputsGibibytes) << 30,

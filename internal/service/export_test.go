@@ -264,3 +264,6 @@ func (d *Dispatcher) LimitOf(project uuid.UUID) int {
 	}
 	return 0
 }
+
+// ServerExecutes switches a run service to EXECUTION=server, as a restart with it would.
+func ServerExecutes(runs *RunService) { runs.serverExecutes = true }

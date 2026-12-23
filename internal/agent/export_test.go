@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -62,3 +63,23 @@ var SizeOf = sizeOf
 
 // TransferFault names why a test binary did not move.
 var TransferFault = transferFault
+
+// PartFiles runs a part's job around result: the job of assign, then what it makes of the
+// execution's result.
+func PartFiles(ctx context.Context, e Executions, assign protocol.Assign, result execute.Result) (JobView, *protocol.Outcome) {
+	made, refused := e.(*executions).jobOf(ctx, assign)
+	if refused != nil {
+		return JobView{}, refused
+	}
+	defer made.done()
+	view := JobView{Inputs: made.inputs}
+	for _, input := range made.inputs {
+		content, err := os.ReadFile(input.Path)
+		if err != nil {
+			return view, &protocol.Outcome{Summary: err.Error()}
+		}
+		view.Command = append(view.Command, input.Name+"="+string(content))
+	}
+	_, outcome := made.results(ctx, result)
+	return view, outcome
+}

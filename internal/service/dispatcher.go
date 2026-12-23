@@ -612,6 +612,9 @@ func (d *Dispatcher) Slots() (inUse, total int) {
 
 // Ready says whether the dispatcher runs with all of its slots: not while a leftover sandbox
 // the runtime did not remove holds one, or while the runtime cannot be asked for them (Agents),
+// OwesLog says whether an agent may still send bytes of the ended run's log (Agents.OwesLog).
+func (d *Dispatcher) OwesLog(run uuid.UUID) bool { return d.agents.OwesLog(run) }
+
 // or while a read of the record failed for good (readiness, design B66).
 func (d *Dispatcher) Ready(context.Context) error {
 	d.mutex.Lock()

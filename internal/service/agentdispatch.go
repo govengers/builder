@@ -1106,5 +1106,6 @@ func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
 	if run.Shard.Total != 0 {
 		frame.Shard = &run.Shard
 	}
+	frame.Outputs, frame.Inputs = run.Files.Outputs, run.Files.Inputs
 	return frame
 }

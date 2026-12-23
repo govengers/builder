@@ -148,10 +148,14 @@ type Run struct {
 	// ParentRun is the split run a part belongs to (B136), nil for any other run; Part is the
 	// part's name and Shard which of its shards the run is. PartMergedAt is when the parent took
 	// the part's end into its log and verdict (B138).
-	ParentRun    *uuid.UUID
-	Part         string
-	Shard        Shard
-	PartMergedAt *time.Time
+	ParentRun *uuid.UUID
+	Part      string
+	Shard     Shard
+	// Files are a part's outputs or the closing part's inputs (B140), none for any other run.
+	Files PartFiles
+	// FilesManifest is what a run with files held when it was judged (FilesManifest).
+	FilesManifest string
+	PartMergedAt  *time.Time
 	// JudgedOrder is the run's place in the order of its key's judged runs (B74), read with the
 	// newest judged run of a key only: the newest of several keys' is the one that stands.
 	JudgedOrder *int64
@@ -234,7 +238,7 @@ func (r Run) Assigned(take Take) (Run, error) {
 	moved.Assignment = &Assignment{
 		ID: r.ID, Run: r.ID, Kind: AssignmentKindCommand, Agent: agent, Session: session, Fence: r.Fence() + 1, State: AssignmentStateAssigned,
 	}
-	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, r.Shard.Policy(take.ExecutionPolicy)
+	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, r.Policy(take.ExecutionPolicy)
 	moved.Stages.SlotGranted = &take.Taken // B99: the queue ends when the run's agent is taken
 	return moved, nil
 }
@@ -444,7 +448,7 @@ func (r Run) Started(start Start) (Run, error) {
 		return Run{}, err
 	}
 	moved.ImageDigest, moved.Tree = start.ImageDigest, start.Tree
-	moved.WorkspaceCommit, moved.ExecutionPolicy = start.WorkspaceCommit, r.Shard.Policy(start.ExecutionPolicy)
+	moved.WorkspaceCommit, moved.ExecutionPolicy = start.WorkspaceCommit, r.Policy(start.ExecutionPolicy)
 	return moved, nil
 }
 

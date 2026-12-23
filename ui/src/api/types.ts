@@ -139,8 +139,15 @@ export interface Recipe {
   command: string[] | null
   units?: RecipeUnits
   parts?: RecipePart[]
+  closing?: RecipeClosing
   timeoutSeconds: number
   kind: RecipeKind
+}
+
+/** github.com/govengers/builder/pkg/api.RecipeClosing */
+export interface RecipeClosing {
+  command: string[] | null
+  timeoutSeconds?: number
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeKind */
@@ -153,6 +160,7 @@ export interface RecipePart {
   shards?: number
   timeoutSeconds?: number
   image?: string
+  outputs?: string[]
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeUnits */

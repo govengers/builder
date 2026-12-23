@@ -274,9 +274,9 @@ UPDATE runs SET image_digest = @image_digest WHERE id = @id AND state = 'running
 -- One part of a split run, queued in the transaction that begins it (design B136), with a UUIDv7
 -- ascending in the declared order, so the queue keeps it.
 INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash,
-    tree_files, tree_bytes, tree_submodules, requested_by, fresh, parent_run, part, shard_index, shard_total, queued_at)
+    tree_files, tree_bytes, tree_submodules, requested_by, fresh, parent_run, part, shard_index, shard_total, part_files, queued_at)
 VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, 'queued', @commit_hash, @tree_hash,
-    @tree_files, @tree_bytes, @tree_submodules, @requested_by, @fresh, @parent_run, @part, @shard_index, @shard_total, clock_timestamp());
+    @tree_files, @tree_bytes, @tree_submodules, @requested_by, @fresh, @parent_run, @part, @shard_index, @shard_total, @part_files, clock_timestamp());
 
 -- name: ListPartRuns :many
 -- A split run's parts in declared order (design B136), on the index runs_parts.
@@ -390,3 +390,24 @@ RETURNING id, (parts IS NOT NULL)::boolean AS split;
 -- The open parts of a split run that was replaced before any of them started (B138, B142).
 UPDATE runs SET state = 'cancelled', summary = @summary, cancelled_at = clock_timestamp()
 WHERE parent_run = @parent_run::uuid AND state IN ('waiting', 'queued');
+
+-- name: ListPartBlobs :many
+-- The files of a split run's parts, which its closing part is given (design B140).
+SELECT run_blobs.run_id, run_blobs.name, run_blobs.sha256, run_blobs.bytes, run_blobs.executable
+FROM run_blobs JOIN runs ON runs.id = run_blobs.run_id
+WHERE runs.parent_run = @parent::uuid AND NOT run_blobs.transient
+LIMIT @maximum;
+
+-- name: SetRunFilesManifest :exec
+-- What a run's files were when it ended (design B140).
+UPDATE runs SET files_manifest = @manifest::text WHERE id = @id;
+
+-- name: ListRunBlobNames :many
+-- A run's files, which a source of an answer must still have (design B140).
+SELECT name, sha256, bytes, executable FROM run_blobs WHERE run_id = @run_id AND NOT transient
+LIMIT @maximum;
+
+-- name: PutClosingFiles :exec
+-- The closing part's files, in one statement under the split run's lock (design B140, DAT-013).
+INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient)
+SELECT @run_id, unnest(@names::text[]), unnest(@hashes::text[]), unnest(@sizes::bigint[]), unnest(@executables::boolean[]), false;

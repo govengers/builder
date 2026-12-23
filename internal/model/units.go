@@ -2,13 +2,14 @@ package model
 
 import (
 	"encoding/json"
-	"path"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/govengers/builder/internal/glob"
 )
 
 // UnitKind is how a recipe's run is cut into units (B119): Go's test binaries in W11; Bun and
@@ -206,23 +207,10 @@ func validPatterns(patterns []string) bool {
 	return !hasDuplicates(patterns) && !slices.ContainsFunc(patterns, func(pattern string) bool { return !validUnitPattern(pattern) })
 }
 
-// validInputGlobs: the dialect of B119's inputs, each entry a path.Match pattern relative to
-// /workspace (its '*', '?', '[...]' and '\\' escapes within one segment), optionally ending in
-// "/..." for the whole subtree below what it matches; without a segment "..", "." or empty and
-// without a leading '/', valid UTF-8 without NUL, each at most 4096 bytes, unique.
+// validInputGlobs: the dialect of package glob (B119's inputs), each at most 4096 bytes, unique.
 func validInputGlobs(globs []string) bool {
-	if hasDuplicates(globs) {
-		return false
-	}
-	return !slices.ContainsFunc(globs, func(glob string) bool {
-		pattern := strings.TrimSuffix(glob, "/...")
-		if pattern == "" || len(glob) > maximumUnitPathBytes || !storableText(glob) || strings.HasPrefix(pattern, "/") {
-			return true
-		}
-		if _, err := path.Match(pattern, ""); err != nil {
-			return true // path.ErrBadPattern: an unclosed '[' or a trailing '\\'
-		}
-		return slices.ContainsFunc(strings.Split(pattern, "/"), func(segment string) bool { return segment == "" || segment == "." || segment == ".." })
+	return !hasDuplicates(globs) && !slices.ContainsFunc(globs, func(pattern string) bool {
+		return len(pattern) > maximumUnitPathBytes || !glob.Valid(pattern)
 	})
 }
 

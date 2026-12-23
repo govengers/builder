@@ -61,7 +61,7 @@ const editing = ref(false)
           <thead><tr><th>Name</th><th>Kind</th><th>Command</th><th>Timeout</th></tr></thead>
           <tbody>
             <tr v-for="recipe in project.recipes ?? []" :key="recipe.name">
-              <td>{{ recipe.name }}</td><td>{{ recipe.kind }}</td><td class="mono">{{ recipe.units ? `units: ${unitsSummary(recipe.units)}` : recipe.parts ? `parts: ${partsSummary(recipe.parts)}` : (recipe.command ?? []).join(' ') }}</td><td class="num">{{ recipe.timeoutSeconds }} s</td>
+              <td>{{ recipe.name }}</td><td>{{ recipe.kind }}</td><td class="mono">{{ recipe.units ? `units: ${unitsSummary(recipe.units)}` : recipe.parts ? `parts: ${partsSummary(recipe.parts, recipe.closing)}` : (recipe.command ?? []).join(' ') }}</td><td class="num">{{ recipe.timeoutSeconds }} s</td>
             </tr>
           </tbody>
         </table>

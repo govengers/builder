@@ -4,7 +4,7 @@
 // recipes untouched. The origin's settings (its default branch, the protected patterns and the
 // warm recipes) are edited one per line. A recipe with units (B119) or parts (B135) is shown and
 // kept as stored: its declaration is not edited here yet, and its command stays null.
-import type { CreateProjectRequest, ProjectItem, Recipe, RecipeKind, RecipePart, RecipeUnits, UpdateProjectRequest } from '@/api/types'
+import type { CreateProjectRequest, ProjectItem, Recipe, RecipeClosing, RecipeKind, RecipePart, RecipeUnits, UpdateProjectRequest } from '@/api/types'
 
 export interface RecipeDraft {
   name: string
@@ -13,6 +13,8 @@ export interface RecipeDraft {
   units?: RecipeUnits
   /** The recipe's parts declaration, kept exactly as stored; none for a command recipe. */
   parts?: RecipePart[]
+  /** The part that runs after the others (B140), kept like the parts. */
+  closing?: RecipeClosing
   timeoutSeconds: number | null
   kind: RecipeKind
 }
@@ -42,7 +44,7 @@ export function draftOf(project: ProjectItem | undefined): ProjectDraft {
     protectedBranches: (project.protectedBranches ?? []).join('\n'), warmRecipes: (project.warmRecipes ?? []).join('\n'),
     maximumRunning: project.maximumRunning,
     recipes: (project.recipes ?? []).map((recipe) => ({
-      name: recipe.name, arguments: [...(recipe.command ?? [])], ...(recipe.units ? { units: recipe.units } : {}), ...(recipe.parts ? { parts: recipe.parts } : {}),
+      name: recipe.name, arguments: [...(recipe.command ?? [])], ...(recipe.units ? { units: recipe.units } : {}), ...(recipe.parts ? { parts: recipe.parts } : {}), ...(recipe.closing ? { closing: recipe.closing } : {}),
       timeoutSeconds: recipe.timeoutSeconds, kind: recipe.kind,
     })),
   }
@@ -52,7 +54,7 @@ export function draftOf(project: ProjectItem | undefined): ProjectDraft {
 export function recipesOf(draft: ProjectDraft): Recipe[] {
   return draft.recipes.map((recipe) => recipe.units || recipe.parts
     ? {
-        name: recipe.name.trim(), command: null, ...(recipe.units ? { units: recipe.units } : {}), ...(recipe.parts ? { parts: recipe.parts } : {}),
+        name: recipe.name.trim(), command: null, ...(recipe.units ? { units: recipe.units } : {}), ...(recipe.parts ? { parts: recipe.parts } : {}), ...(recipe.closing ? { closing: recipe.closing } : {}),
         timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind,
       }
     : { name: recipe.name.trim(), command: [...recipe.arguments], timeoutSeconds: recipe.timeoutSeconds ?? 0, kind: recipe.kind })
@@ -79,9 +81,10 @@ export function unitsSummary(units: RecipeUnits): string {
   return `${units.kind} ${(units.packages ?? []).join(' ')}${details.length > 0 ? ` (${details.join('; ')})` : ''}`
 }
 
-/** A parts declaration in one line, in its declared order: "lint, unit (4 shards)". */
-export function partsSummary(parts: RecipePart[]): string {
-  return parts.map((part) => ((part.shards ?? 1) > 1 ? `${part.name} (${part.shards} shards)` : part.name)).join(', ')
+/** A parts declaration in one line, in its declared order: "lint, unit (4 shards), then closing". */
+export function partsSummary(parts: RecipePart[], closing?: RecipeClosing | null): string {
+  const listed = parts.map((part) => ((part.shards ?? 1) > 1 ? `${part.name} (${part.shards} shards)` : part.name)).join(', ')
+  return closing ? `${listed}, then closing` : listed
 }
 
 /** The entries of a one-per-line field: each line trimmed, the empty ones dropped. */
