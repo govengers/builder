@@ -19,7 +19,7 @@ import Icon from '@/ui/Icon/Icon.vue'
 import Input from '@/ui/Input/Input.vue'
 import Select from '@/ui/Select/Select.vue'
 import Textarea from '@/ui/Textarea/Textarea.vue'
-import { createRequest, draftOf, lineOfEntry, type ProjectDraft, unitTimeoutConflict, unitsSummary, updateRequest } from './draft'
+import { createRequest, draftOf, lineOfEntry, partsSummary, type ProjectDraft, unitTimeoutConflict, unitsSummary, updateRequest } from './draft'
 
 const props = defineProps<{ project?: ProjectItem | undefined }>()
 const open = defineModel<boolean>({ default: false })
@@ -111,6 +111,9 @@ async function save(): Promise<void> {
           <Button variant="ghost" size="sm" :label="`Remove recipe ${recipe.name}`" @click="draft.recipes.splice(index, 1)"><template #icon><Icon name="trash" /></template></Button>
           <p v-if="recipe.units" class="recipe__units" :data-units="recipe.name">
             Units: <span class="mono">{{ unitsSummary(recipe.units) }}</span>. Declared through the API; this form keeps them as they are.
+          </p>
+          <p v-else-if="recipe.parts" class="recipe__units" :data-parts="recipe.name">
+            Parts: <span class="mono">{{ partsSummary(recipe.parts) }}</span>. Declared through the API, each with its own command and timeout; this form keeps them as they are.
           </p>
           <fieldset v-else class="recipe__command">
             <legend>Command: one argument per field, exactly as passed</legend>

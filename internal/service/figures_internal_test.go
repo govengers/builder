@@ -179,6 +179,24 @@ func TestFiguresCountOnlyTheRunsThatEndedWithinToday(t *testing.T) {
 	require.Equal(t, 1, figures.scopes[""].toVerdict.len())
 }
 
+// A part's verdict is its split run's; what the record saved it is its own (B136).
+func TestFiguresCountWhatAPartSavedAndNotItsVerdict(t *testing.T) {
+	t.Parallel()
+	day := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	figures := newFiguresState(day, time.UTC)
+	requested, ended := day.Add(time.Hour), day.Add(2*time.Hour)
+	parent, source, saved := uuid.New(), uuid.New(), 40
+	part := model.Run{
+		ID: uuid.New(), Project: "builder", State: model.RunStateFinished, Verdict: model.VerdictGreen, CreatedAt: requested, FinishedAt: &ended,
+		ParentRun: &parent, AnsweredFrom: &source, SavedSeconds: &saved,
+	}
+	figures.apply([]model.Run{part}, day)
+	figures.apply([]model.Run{part}, day) // read again: counted once
+	require.Zero(t, figures.scopes[""].verdicts[model.VerdictGreen])
+	require.Zero(t, figures.scopes[""].toVerdict.len())
+	require.Equal(t, 40*time.Second, figures.scopes["builder"].saved)
+}
+
 func TestFiguresStayTruncatedWhileAnOmittedWaitIsWithinTheHour(t *testing.T) {
 	t.Parallel()
 	day := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)

@@ -545,7 +545,7 @@ func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, 
 	if err != nil {
 		return model.Termination{}, false, err
 	}
-	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
+	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace, Shard: run.Shard}
 	if err := s.sandboxes.Remove(ctx, run.ID); err != nil {
 		return model.Termination{}, false, err
 	}
@@ -645,7 +645,7 @@ func fence(ctx context.Context, leader Leadership) (context.Context, context.Can
 // startedAs says whether run is running as start moved it.
 func startedAs(run model.Run, start model.Start) bool {
 	return run.State == model.RunStateRunning && run.ImageDigest == start.ImageDigest && run.Tree == start.Tree &&
-		run.WorkspaceCommit == start.WorkspaceCommit && run.ExecutionPolicy == start.ExecutionPolicy
+		run.WorkspaceCommit == start.WorkspaceCommit && run.ExecutionPolicy == run.Shard.Policy(start.ExecutionPolicy)
 }
 
 // awaitLeader waits until the server leads; without a Leadership it always does.

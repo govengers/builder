@@ -273,7 +273,7 @@ func toRollupFact(row sqlc.ListRollupFactsRow) model.RollupFact {
 	return model.RollupFact{
 		RunID: row.RunID, FinishedAt: row.FinishedAt, ProjectID: row.ProjectID, Project: row.Project, Recipe: row.Recipe,
 		Verdict: model.Verdict(row.Verdict), Replayed: row.Replayed, SavedSeconds: saved, VerdictMilliseconds: row.VerdictMilliseconds,
-		Stages: stages,
+		Stages: stages, Part: row.ParentRun != nil,
 	}
 }
 

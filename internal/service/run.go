@@ -130,9 +130,44 @@ func (s *RunService) RunningOnAgents(context.Context) (query.Predicate, error) {
 	return repository.RunningOnAgents, nil
 }
 
-// List reads one page of runs.
+// List reads one page of runs; the parts of split runs are left out (B136), which Get and Parts
+// answer.
 func (s *RunService) List(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[model.Run], error) {
+	return s.runs.ListTopLevel(ctx, listQuery)
+}
+
+// ListOnAgents reads one page of the runs that agents hold, parts included.
+func (s *RunService) ListOnAgents(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[model.Run], error) {
 	return s.runs.List(ctx, listQuery)
+}
+
+// Parts answers a split run's parts in declared order, none for another run, and
+// model.ErrNotFound for an unknown one.
+func (s *RunService) Parts(ctx context.Context, parent uuid.UUID) ([]model.Run, error) {
+	if _, err := s.runs.ByID(ctx, parent); err != nil {
+		return nil, err
+	}
+	return s.runs.Parts(ctx, parent)
+}
+
+// partsOf is Parts for a run the caller has read already.
+func (s *RunService) partsOf(ctx context.Context, parent uuid.UUID) ([]model.Run, error) {
+	return s.runs.Parts(ctx, parent)
+}
+
+// MarkPartMerged records that an ended part is in its split run's log (B138).
+func (s *RunService) MarkPartMerged(ctx context.Context, part uuid.UUID) error {
+	return s.runs.MarkPartMerged(ctx, part)
+}
+
+// withParts reads a batch of split runs and their parts.
+func (s *RunService) withParts(ctx context.Context, ids []uuid.UUID) ([]model.Run, map[uuid.UUID][]model.Run, error) {
+	return s.runs.WithParts(ctx, ids)
+}
+
+// SplitRunsDue answers the split runs with work left (B138).
+func (s *RunService) SplitRunsDue(ctx context.Context) ([]uuid.UUID, error) {
+	return s.runs.SplitRunsDue(ctx)
 }
 
 // Get answers the run the query names.
@@ -180,6 +215,11 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 			// slice on; until then a run of it is refused, never run as a command it does not have
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{
 				"recipe": fmt.Sprintf("recipe %s declares units, which this server does not run yet", recipe.Name),
+			}}
+		}
+		if recipe.Parts != nil && len(recipe.Parts) == 0 {
+			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{
+				"recipe": fmt.Sprintf("recipe %s declares parts this server cannot read", recipe.Name),
 			}}
 		}
 		return repository.NewRunParameters{
@@ -559,9 +599,12 @@ func (s *RunService) unitsCancelled(ctx context.Context, run model.Run) error {
 }
 
 // Queue queues a waiting run whose snapshot arrived (B10, B11), or a run with ref with its
-// commit's tree, with the totals of its tree (B92) and the stages of its push (B8).
+// commit's tree, with the totals of its tree (B92) and the stages of its push (B8). A split run
+// begins at once and its parts are queued with it (B136).
 func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals, stages model.Stages) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "queueRun", queuedWith(snapshot, &totals, stages))
+	return s.runs.Queue(ctx, id, queuedWith(snapshot, &totals, stages), workspaceCommit, func(current model.Run) (model.Run, error) {
+		return s.finishedBy(current, model.Errored(model.SummaryUnreadableParts))
+	})
 }
 
 // QueueRefused queues a waiting run with its snapshot, the totals of its tree (nil for a count

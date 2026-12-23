@@ -33,6 +33,7 @@ func (a *fakeAgents) Withdraw(run model.Run) {
 }
 
 func (*fakeAgents) Held(uuid.UUID) bool        { return false }
+func (*fakeAgents) OwesLog(uuid.UUID) bool     { return false }
 func (a *fakeAgents) Executing() []uuid.UUID   { return []uuid.UUID{a.executing} }
 func (*fakeAgents) Unreadable() []uuid.UUID    { return nil }
 func (a *fakeAgents) Keeps(run model.Run) bool { return run.ID == a.keeps }

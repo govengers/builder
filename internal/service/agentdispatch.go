@@ -974,11 +974,15 @@ func (d *AgentDispatch) agentPolicy(agent uuid.UUID) string {
 // is the record's (the run's image digest, set at its assignment), which binds the execution to
 // it; none: the agent's current digest.
 func assignFrame(run model.Run, seq, logBytes int64) protocol.Assign {
-	return protocol.Assign{
+	frame := protocol.Assign{
 		Type: protocol.TypeAssign, Assignment: run.ID, Fence: run.Fence(), Seq: seq, Kind: protocol.KindCommand, Run: run.ID,
 		Project: run.ProjectID, Commit: run.Commit,
 		Tree: run.Tree, Image: run.Image, Command: run.Recipe.Command, Timeout: int64(run.Recipe.Timeout / time.Second),
 		Manifest: []protocol.ManifestImage{{Reference: run.Image, Digest: run.ImageDigest}},
 		Fixtures: []json.RawMessage{}, LogBytes: logBytes,
 	}
+	if run.Shard.Total != 0 {
+		frame.Shard = &run.Shard
+	}
+	return frame
 }

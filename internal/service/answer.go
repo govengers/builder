@@ -276,8 +276,9 @@ func (s *AnswerService) keysOf(ctx context.Context, run model.Run, timed func(st
 	keys := make([]model.AnswerKey, 0, len(executors))
 	for _, executor := range executors {
 		keys = append(keys, model.AnswerKey{
-			Project: run.ProjectID, Tree: tree, WorkspaceCommit: commit, ImageDigest: executor.ImageDigest, ExecutionPolicy: executor.ExecutionPolicy,
+			Project: run.ProjectID, Tree: tree, WorkspaceCommit: commit, ImageDigest: executor.ImageDigest, ExecutionPolicy: run.Shard.Policy(executor.ExecutionPolicy),
 			Command: run.Recipe.Command, Units: run.Recipe.UnitsCanonical(), Kind: run.Recipe.Kind, Timeout: run.Recipe.Timeout,
+			Shard: run.Shard,
 		})
 	}
 	return keys, nil

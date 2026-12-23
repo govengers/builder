@@ -30,6 +30,9 @@ type Agents interface {
 	Offer(run model.Run, queuedAt time.Time)
 	// Withdraw drops a run that ended in the record from the slots and stops it.
 	Withdraw(run model.Run)
+	// OwesLog says whether an agent may still send bytes of the ended run's log for which no
+	// writer is open yet: its log is not complete then, however it looks (B89).
+	OwesLog(run uuid.UUID) bool
 	// Held says whether something of an earlier execution of the run still holds it back.
 	Held(run uuid.UUID) bool
 	// Executing answers the runs that execute now; Unreadable the runs whose read to execute
@@ -121,6 +124,10 @@ func (a *localAgents) Withdraw(run model.Run) {
 	a.scheduler.Withdraw(run.ID)
 	a.executions.Cancel(run.ID, run.State) // drops a failed read of it too
 }
+
+// OwesLog implements Agents: no agent, and an execution of this server holds its log's writer
+// from before its command.
+func (a *localAgents) OwesLog(uuid.UUID) bool { return false }
 
 // Held implements Agents: a leftover sandbox of the run is still being removed.
 func (a *localAgents) Held(run uuid.UUID) bool { return a.leftBehind(run) }

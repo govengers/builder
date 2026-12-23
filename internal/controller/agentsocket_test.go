@@ -117,10 +117,12 @@ func TestADialIsRefusedWithItsCloseCode(t *testing.T) {
 		hello string // a first frame; none when empty
 		code  int
 	}{
-		"no key":                        {dial: testapplication.AgentDial{}, code: protocol.CloseUnauthorized},
-		"an unknown key":                {dial: testapplication.AgentDial{Key: "bld_unknown"}, code: protocol.CloseUnauthorized},
-		"a member's key":                {dial: testapplication.AgentDial{Key: memberKey}, code: protocol.CloseUnauthorized},
-		"another version":               {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.1"}}, code: protocol.CloseVersion},
+		"no key":          {dial: testapplication.AgentDial{}, code: protocol.CloseUnauthorized},
+		"an unknown key":  {dial: testapplication.AgentDial{Key: "bld_unknown"}, code: protocol.CloseUnauthorized},
+		"a member's key":  {dial: testapplication.AgentDial{Key: memberKey}, code: protocol.CloseUnauthorized},
+		"another version": {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.1"}}, code: protocol.CloseVersion},
+		// an agent of version 2 would drop a part's shard and run it as the whole part
+		"the version before shards":     {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.2"}}, code: protocol.CloseVersion},
 		"no hello in time":              {dial: testapplication.AgentDial{Key: agentKey}, code: protocol.CloseNoHello},
 		"a malformed first frame":       {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":`, code: websocket.CloseInvalidFramePayloadData},
 		"a first frame of another type": {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":"capacity"}`, code: websocket.CloseInvalidFramePayloadData},
