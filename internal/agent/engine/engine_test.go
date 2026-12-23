@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -132,23 +133,31 @@ const dropped = "dropped"
 // watched is an engine on fake whose stream runs, with what it was told.
 type watched struct {
 	engine     *Engine
-	opened     chan bool
-	containers chan events.Message
+	opened     chan bool // one per ActivityMissed: whether the stream had opened before
+	containers chan containers.Event
 }
 
 func watch(t *testing.T, fake *fakeEngine) *watched {
 	t.Helper()
-	result := &watched{opened: make(chan bool, 64), containers: make(chan events.Message, 8)}
+	result := &watched{opened: make(chan bool, 64), containers: make(chan containers.Event, 8)}
 	engine, err := New(&Options{
 		Socket: fake.socket, Instance: "instance-1", Registerer: prometheus.NewRegistry(), Namespace: "builder",
-		ContainerEvent: func(event events.Message) { result.containers <- event },
-		Opened:         func(reopened bool) { result.opened <- reopened },
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = engine.Close() })
 	ctx, cancel := context.WithCancel(t.Context())
 	ended := make(chan error, 1)
-	go func() { ended <- engine.Watch(ctx) }()
+	go func() {
+		reopened := false
+		ended <- engine.Watch(ctx, func(event containers.Event) {
+			if event.Kind != containers.ActivityMissed {
+				result.containers <- event
+				return
+			}
+			result.opened <- reopened
+			reopened = true
+		})
+	}()
 	t.Cleanup(func() {
 		cancel()
 		require.ErrorIs(t, <-ended, context.Canceled, "the stream ends with its context")
@@ -169,7 +178,6 @@ func TestADigestIsReadAtEachLookup(t *testing.T) {
 	fake := newFakeEngine(t)
 	engine, err := New(&Options{
 		Socket: fake.socket, Instance: "instance-1", Registerer: prometheus.NewRegistry(), Namespace: "builder",
-		ContainerEvent: func(events.Message) {}, Opened: func(bool) {},
 	})
 	require.NoError(t, err)
 	defer func() { _ = engine.Close() }()
@@ -209,7 +217,7 @@ func TestTheStreamCarriesTheAgentsOwnContainerEvents(t *testing.T) {
 	other := events.Message{Type: events.ContainerEventType, Action: events.ActionDie, Actor: events.Actor{ID: "c0", Attributes: map[string]string{"builder.agent": "instance-2"}}}
 	fake.events <- other
 	fake.events <- own("c1")
-	require.Equal(t, "c1", (<-watching.containers).Actor.ID)
+	require.Equal(t, "c1", (<-watching.containers).Container)
 	select {
 	case event := <-watching.containers:
 		t.Fatalf("another instance's event reached the agent: %v", event)
@@ -257,7 +265,7 @@ func TestADroppedEventIsGoneWithoutAReopening(t *testing.T) {
 	require.False(t, <-watching.opened)
 	fake.events <- own(dropped)
 	fake.events <- own("c2")
-	require.Equal(t, "c2", (<-watching.containers).Actor.ID, "the first event was dropped")
+	require.Equal(t, "c2", (<-watching.containers).Container, "the first event was dropped")
 	require.Empty(t, watching.opened, "and the stream did not reopen")
 }
 
@@ -266,17 +274,31 @@ func TestPingAnswersWhetherTheRuntimeAnswers(t *testing.T) {
 	t.Parallel()
 	fake := newFakeEngine(t)
 	engine, err := New(&Options{
-		Socket: fake.socket, Instance: "instance-1", Registerer: prometheus.NewRegistry(), ContainerEvent: func(events.Message) {}, Opened: func(bool) {},
+		Socket: fake.socket, Instance: "instance-1", Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
 	defer func() { _ = engine.Close() }()
 	require.NoError(t, engine.Ping(t.Context()))
 	gone, err := New(&Options{
 		Socket: filepath.Join(filepath.Dir(fake.socket), "none.sock"), Instance: "instance-1", Registerer: prometheus.NewRegistry(),
-		ContainerEvent: func(events.Message) {}, Opened: func(bool) {},
 	})
 	require.NoError(t, err)
 	defer func() { _ = gone.Close() }()
 	require.ErrorContains(t, gone.Ping(t.Context()), "the container runtime does not answer")
 	require.InDelta(t, 1, testutil.ToFloat64(gone.metrics.calls.WithLabelValues(callPing, outcomeError)), 0)
+}
+
+// A kill for memory and an exit reach the watcher as what they are: a killed child must not end
+// its container's run (B88).
+func TestAMemoryKillIsNotToldAsAnExit(t *testing.T) {
+	t.Parallel()
+	fake := newFakeEngine(t)
+	watching := watch(t, fake)
+	<-watching.opened
+	killed := own("c1")
+	killed.Action = events.ActionOOM
+	fake.events <- killed
+	fake.events <- own("c1")
+	require.Equal(t, containers.Event{Kind: containers.MemoryKill, Container: "c1"}, <-watching.containers)
+	require.Equal(t, containers.Event{Kind: containers.ContainerExited, Container: "c1"}, <-watching.containers)
 }
