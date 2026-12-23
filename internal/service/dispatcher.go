@@ -1615,3 +1615,10 @@ func (d *Dispatcher) redispatch(ctx context.Context, id uuid.UUID) {
 	}
 	d.dispatch(ctx, *current)
 }
+
+// Holds implements AgentHoldings by the agents' dispatch; with M1's executor no agent holds
+// anything.
+func (d *Dispatcher) Holds(agent, project uuid.UUID) bool {
+	holdings, onAgents := d.agents.(AgentHoldings)
+	return onAgents && holdings.Holds(agent, project)
+}

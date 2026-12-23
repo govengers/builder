@@ -3,7 +3,8 @@
 One Docker host runs the server, its PostgreSQL 18 and the agent, which starts the sandboxes (docs/design.md
 B80, B90). `docs/deployment.md` describes the configuration, the sandbox image and, in "Switching to agents", how
 an existing deployment moves from M1's executor (`EXECUTION=server`, `compose.server-execution.yaml`) to the
-agent. Every command below runs in this directory, `deploy/compose`.
+agent. Every command below runs in this directory, `deploy/compose`. An agent on a further host is
+`compose.agent.yaml` with `.env.agent.example` (docs/deployment.md, "An agent on another host").
 
 `.env` says which files and profiles every plain `docker compose -p builder ...` takes, so the commands below are
 the same on every host:

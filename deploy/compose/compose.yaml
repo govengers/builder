@@ -160,6 +160,8 @@ services:
       BUILDER_URL: http://server:8080
       BUILDER_AGENT_KEY: ${BUILDER_AGENT_KEY:-}
       DOCKER_SOCKET: /var/run/docker.sock
+      # This host's agent reads the server's repositories by path (B134); compose.agent.yaml is another host's.
+      OBJECTS_FROM: directory
       AGENT_IMAGE: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
       CGROUP_ROOT: /sys/fs/cgroup
       RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
