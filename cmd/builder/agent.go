@@ -257,10 +257,15 @@ func executionsOf(
 	values *agentSettings, limits protocol.Limits, logged *runLogs, workspaces execute.Checkout, observed observers,
 ) func(context.Context, agent.Identity, containers.Runtime) (agent.Executions, error) {
 	unpins := agent.NewUnpinner(observed.objects, observed.emitter)
-	checkout := agent.UnpinningCheckout(unpins, workspaces) // the checkout's unpin, in the background (B92)
+	// A store that lacks objects is repaired (B146), then the run's pin goes, in the background (B92).
+	checkout := agent.UnpinningCheckout(unpins, agent.RepairingCheckout(observed.objects, workspaces))
 	return func(shutdown context.Context, identity agent.Identity, sandboxes containers.Runtime) (agent.Executions, error) {
 		agentDirectory := filepath.Join(values.dataDirectory, "agent")
 		if err := workspace.RequireExactNames(agentDirectory); err != nil {
+			return nil, err
+		}
+		// Here, not at the store's making: the agent holds its data directory now (B82).
+		if err := observed.objects.Load(); err != nil {
 			return nil, err
 		}
 		runner, err := agent.InstallRunner(agentDirectory, version)
