@@ -91,25 +91,19 @@ func Take(ctx context.Context, directory string) (Snapshot, error) {
 // gitlink ErrSubmodule, one with objects not fetched yet ErrIncomplete. Replace
 // refs are ignored: the tree is the named commit's.
 func OfCommit(ctx context.Context, directory, commit string) (Snapshot, error) {
-	read := func(arguments ...string) ([]byte, error) {
-		return git.Run(ctx, committed(directory, arguments...))
-	}
-	output, err := read("rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{commit}^{tree}")
-	var exitError *git.ExitError
-	if errors.As(err, &exitError) && exitError.ExitCode == 1 {
-		return Snapshot{}, fmt.Errorf("snapshot: %s: %w", commit, ErrNoCommit)
-	}
+	tree, err := committedTree(ctx, directory, commit)
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("snapshot: the tree of %s: %w", commit, err)
+		return Snapshot{}, err
 	}
-	tree := strings.TrimSpace(string(output))
-	// --missing=print also keeps git from fetching what is missing.
-	objects, err := read("rev-list", "--objects", "--missing=print", tree)
-	if err != nil {
+	// --no-object-names and the stream: nothing of the listing, its paths least, is kept.
+	missing := &missingObjects{}
+	listing := committed(directory, "rev-list", "--objects", "--missing=print", "--no-object-names", tree)
+	listing.Output = missing
+	if _, err := git.Run(ctx, listing); err != nil {
 		return Snapshot{}, fmt.Errorf("snapshot: the objects of %s: %w", commit, err)
 	}
-	if missing := missingObjects(objects); missing > 0 {
-		return Snapshot{}, fmt.Errorf("snapshot: %d %w; fetch them with: git archive %s >/dev/null", missing, ErrIncomplete, commit)
+	if missing.count > 0 {
+		return Snapshot{}, fmt.Errorf("snapshot: %d %w; fetch them with: git archive %s >/dev/null", missing.count, ErrIncomplete, commit)
 	}
 	gitlinks, err := committedGitlinks(ctx, directory, tree)
 	if err != nil {
@@ -125,24 +119,49 @@ func OfCommit(ctx context.Context, directory, commit string) (Snapshot, error) {
 	return Snapshot{Commit: written, Tree: tree}, nil
 }
 
-// committed is git reading the repository's objects as they are named: replace refs ignored.
+// committedTree answers the tree the commit's object names, whether the repository holds that
+// tree or not.
+func committedTree(ctx context.Context, directory, commit string) (string, error) {
+	output, err := git.Run(ctx, committed(directory, "rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{commit}"))
+	var exitError *git.ExitError
+	if errors.As(err, &exitError) && exitError.ExitCode == 1 {
+		return "", fmt.Errorf("snapshot: %s: %w", commit, ErrNoCommit)
+	}
+	if err != nil {
+		return "", fmt.Errorf("snapshot: resolve %s: %w", commit, err)
+	}
+	object, err := git.Run(ctx, committed(directory, "cat-file", "commit", strings.TrimSpace(string(output))))
+	if err != nil {
+		return "", fmt.Errorf("snapshot: read the commit %s: %w", commit, err)
+	}
+	header, _, _ := strings.Cut(string(object), "\n")
+	tree, found := strings.CutPrefix(header, "tree ")
+	if !found {
+		return "", fmt.Errorf("snapshot: the commit %s names no tree", commit)
+	}
+	return tree, nil
+}
+
+// committed is git reading the repository's objects as they are: replace refs ignored, and
+// nothing fetched that a partial clone lacks (git 2.45 and later read GIT_NO_LAZY_FETCH).
 func committed(directory string, arguments ...string) git.Invocation {
 	return git.Invocation{
 		Directory:   directory,
 		Arguments:   append([]string{"--no-replace-objects"}, arguments...),
-		Environment: git.WithoutRepositoryOverrides(os.Environ()),
+		Environment: append(git.WithoutRepositoryOverrides(os.Environ()), "GIT_NO_LAZY_FETCH=1"),
 	}
 }
 
 // committedGitlinks answers the paths of tree's gitlinks. A recursive listing expands every
-// repeated subtree, so a small repository can name 10^12 entries: it is read as a stream and
-// ends beyond the server's default bound of files (B71). The exact judgement of such a tree,
+// repeated subtree, so a small repository can name 10^12 entries, empty directories among them:
+// it is read as a stream, directories counted (-t), and ends beyond the server's default bound
+// of files (B71). The exact judgement of such a tree,
 // its submodules included, is the server's.
 func committedGitlinks(ctx context.Context, directory, tree string) ([]string, error) {
 	listing, stop := context.WithCancel(ctx)
 	defer stop()
 	entries := &treeEntries{limit: model.DefaultWorkspaceMaximumFiles, full: stop}
-	invocation := committed(directory, "ls-tree", "-r", "-z", "--full-tree", tree)
+	invocation := committed(directory, "ls-tree", "-r", "-t", "-z", "--full-tree", tree)
 	invocation.Output = entries
 	if _, err := git.Run(listing, invocation); err != nil && (entries.count <= entries.limit || ctx.Err() != nil) {
 		return nil, err
@@ -150,7 +169,7 @@ func committedGitlinks(ctx context.Context, directory, tree string) ([]string, e
 	return entries.gitlinks, nil
 }
 
-// treeEntries reads `git ls-tree -r -z` output entry by entry, keeps the gitlinks' paths and
+// treeEntries reads `git ls-tree -r -t -z` output entry by entry, keeps the gitlinks' paths and
 // calls full once there are more than limit entries; what follows is dropped.
 type treeEntries struct {
 	pending  []byte
@@ -177,16 +196,21 @@ func (t *treeEntries) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-// missingObjects counts the entries of `git rev-list --missing=print` output that are absent,
-// each a line "?<object>".
-func missingObjects(listing []byte) int {
-	missing := 0
-	for line := range strings.Lines(string(listing)) {
-		if strings.HasPrefix(line, "?") {
-			missing++
+// missingObjects counts the absent objects of `git rev-list --missing=print` output, each a line
+// "?<object>", as it comes.
+type missingObjects struct {
+	count  int
+	inLine bool
+}
+
+func (m *missingObjects) Write(data []byte) (int, error) {
+	for _, character := range data {
+		if !m.inLine && character == '?' {
+			m.count++
 		}
+		m.inLine = character != '\n'
 	}
-	return missing
+	return len(data), nil
 }
 
 // repository is a work tree as git resolves it from a directory inside it.

@@ -121,13 +121,16 @@ func TestRunReadsAnErroredRefRunAgain(t *testing.T) {
 	require.Len(t, harness.pushes, 1)
 }
 
-func TestRunFailsWhenItCannotReadAnErroredRefRun(t *testing.T) {
+// The end frame decides the outcome (B72), so a run that cannot be read stays errored.
+func TestRunReportsTheEndFrameOfAnErroredRefRunItCannotRead(t *testing.T) {
 	harness := newHarness(t)
 	lack(harness)
 	harness.api.runErrors = 2
 
-	require.Equal(t, cli.ExitFailure, harness.run("run", "check", "--ref", refCommit))
-	require.Contains(t, harness.stderr.String(), "nothing was pushed")
+	require.Equal(t, cli.ExitErrored, harness.run("run", "check", "--json", "--ref", refCommit))
+	events := decodeEvents(t, harness.stdout.String())
+	require.Equal(t, "end", events[len(events)-1]["event"])
+	require.Contains(t, harness.stderr.String(), "could not be read, so nothing was pushed")
 	require.Empty(t, harness.pushes)
 }
 

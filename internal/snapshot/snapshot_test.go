@@ -508,23 +508,63 @@ func TestOfCommitStopsListingATreeBeyondTheBound(t *testing.T) {
 	repository := newRepository(t)
 	repository.write("file", "content")
 	repository.commitAll("first")
-	entry := "100644 blob " + repository.git("rev-parse", "HEAD:file")
+	tree := repository.wideTree("100644 blob " + repository.git("rev-parse", "HEAD:file"))
+
+	taken, err := snapshot.OfCommit(t.Context(), repository.root, repository.git("commit-tree", "-m", "wide", tree))
+
+	require.NoError(t, err, "the server judges it")
+	require.Equal(t, tree, taken.Tree)
+}
+
+// Empty directories count too: the listing of this tree names no file at all.
+func TestOfCommitStopsListingATreeOfEmptyDirectories(t *testing.T) {
+	repository := newRepository(t)
+	tree := repository.wideTree("040000 tree " + repository.mktree(""))
+
+	taken, err := snapshot.OfCommit(t.Context(), repository.root, repository.git("commit-tree", "-m", "empty", tree))
+
+	require.NoError(t, err, "the server judges it")
+	require.Equal(t, tree, taken.Tree)
+}
+
+// A treeless clone lacks the tree of an earlier commit: it is named, not fetched.
+func TestOfCommitNamesAMissingTreeWithoutFetchingIt(t *testing.T) {
+	origin := newRepository(t)
+	origin.git("config", "uploadpack.allowFilter", "true")
+	origin.write("directory/file", "first")
+	origin.commitAll("first")
+	first := origin.git("rev-parse", "HEAD")
+	origin.write("directory/file", "second")
+	origin.commitAll("second")
+	clone := filepath.Join(t.TempDir(), "clone")
+	origin.git("clone", "-q", "--filter=tree:0", "file://"+origin.root, clone)
+
+	for range 2 { // the second answer shows that the first fetched nothing
+		_, err := snapshot.OfCommit(t.Context(), clone, first)
+		require.ErrorIs(t, err, snapshot.ErrIncomplete)
+	}
+}
+
+// wideTree is a tree of ten times the entry, twelve levels deep: 10^12 of it, listed.
+func (r gitRepository) wideTree(entry string) string {
+	r.t.Helper()
 	var tree string
 	for range 12 {
 		var listing strings.Builder
 		for index := range 10 {
 			fmt.Fprintf(&listing, "%s\t%d\n", entry, index)
 		}
-		command := exec.CommandContext(t.Context(), "git", "-C", repository.root, "mktree")
-		command.Stdin = strings.NewReader(listing.String())
-		output, err := command.Output()
-		require.NoError(t, err)
-		tree = strings.TrimSpace(string(output))
+		tree = r.mktree(listing.String())
 		entry = "040000 tree " + tree
 	}
+	return tree
+}
 
-	taken, err := snapshot.OfCommit(t.Context(), repository.root, repository.git("commit-tree", "-m", "wide", tree))
-
-	require.NoError(t, err, "the server judges it")
-	require.Equal(t, tree, taken.Tree)
+func (r gitRepository) mktree(listing string) string {
+	r.t.Helper()
+	command := exec.CommandContext(r.t.Context(), "git", "-C", r.root, "mktree")
+	command.Stdin = strings.NewReader(listing)
+	output, err := command.Output()
+	require.NoError(r.t, err)
+	return strings.TrimSpace(string(output))
 }
