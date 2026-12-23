@@ -210,7 +210,10 @@ func (q *Queries) ListMirroredProjectIDs(ctx context.Context, arg ListMirroredPr
 
 const listProjectImages = `-- name: ListProjectImages :many
 SELECT id, image, ARRAY(
-    SELECT DISTINCT part->>'image' FROM recipes, jsonb_array_elements(recipes.parts) AS part
+    SELECT DISTINCT part->>'image' FROM recipes, jsonb_array_elements(
+        -- anything but a list reads as no parts: one damaged row must not end every project's read
+        CASE WHEN jsonb_typeof(recipes.parts) = 'array' THEN recipes.parts ELSE '[]'::jsonb END
+    ) AS part
     WHERE recipes.project_id = projects.id AND part->>'image' <> projects.image
     ORDER BY 1
 )::text[] AS part_images

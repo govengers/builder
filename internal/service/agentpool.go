@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 
@@ -73,7 +74,13 @@ func sameTarget(left, right protocol.PoolTarget) bool {
 // report keeps an agent's newest report, replacing the one before.
 func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
 	projects := make(map[uuid.UUID]map[string]string, len(pool.Projects))
+	// An agent that sends a project once per image is read as one that sends it once: a digest lost
+	// here would leave its key out of the record's lookup, and its red hidden (B74).
 	for _, project := range pool.Projects {
+		if known := projects[project.Project]; known != nil {
+			maps.Copy(known, project.Digests)
+			continue
+		}
 		projects[project.Project] = project.Digests
 	}
 	p.mutex.Lock()

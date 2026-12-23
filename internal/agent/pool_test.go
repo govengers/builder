@@ -244,7 +244,7 @@ func TestHangingLookupsDelayAReportByTheirBoundOnly(t *testing.T) {
 	pool.mutex.Unlock()
 	began := time.Now()
 	pool.report(t.Context(), true)
-	require.Less(t, time.Since(began), poolLookupBound+time.Second, "one bound for both hanging lookups")
+	require.Less(t, time.Since(began), poolPassBound+time.Second, "one bound for both hanging lookups")
 	require.Len(t, wire.sent(), 1)
 	require.Equal(t, []protocol.PoolProject{
 		{Project: first, Digests: map[string]string{"example.com/a:1": digestOf("a")}},
