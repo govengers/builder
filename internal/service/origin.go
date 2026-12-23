@@ -163,7 +163,7 @@ func orLadder(ladder []time.Duration) []time.Duration {
 
 // Run serves fetches while the server leads, until ctx ends. Each leading period starts by
 // removing every scratch leftover and requesting a fetch of every mirrored project (B112 (5));
-// a pause ends every fetch, which publishes nothing.
+// a pause ends every fetch, which publishes nothing, and starts none.
 func (s *OriginService) Run(ctx context.Context) error {
 	if !s.mirrors() {
 		return nil // the start check's degraded event said why
@@ -227,7 +227,7 @@ func (s *OriginService) end() {
 func (s *OriginService) Request(project uuid.UUID) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	if s.run == nil || !s.mirrors() {
+	if !s.isLeading() || !s.mirrors() {
 		return
 	}
 	state := s.state(project)
@@ -246,9 +246,18 @@ func (s *OriginService) state(project uuid.UUID) *originState {
 	return state
 }
 
+// isLeading says whether the leading period still runs: a pause cancels its context before end
+// drops it. The caller holds the mutex.
+func (s *OriginService) isLeading() bool {
+	return s.run != nil && s.run.Err() == nil
+}
+
 // schedule starts the pending fetches that admission allows, in the order their flags were set;
 // the caller holds the mutex.
 func (s *OriginService) schedule() {
+	if !s.isLeading() {
+		return
+	}
 	now := time.Now()
 	for _, project := range s.pendingInOrder() {
 		state := s.states[project]

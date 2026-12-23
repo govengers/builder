@@ -26,6 +26,7 @@ import (
 	"github.com/govengers/builder/internal/runner"
 	"github.com/govengers/builder/internal/runner/protocol"
 	"github.com/govengers/builder/internal/runner/runnertest"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // The runner under test is this test binary started again as a child process: a subreaper
@@ -342,7 +343,7 @@ func TestAScriptFoundThroughARelativePathRuns(t *testing.T) {
 		agent := startRunner(t, runnerSettings{})
 		bin := filepath.Join(agent.process.Dir, directory, "bin")
 		require.NoError(t, os.MkdirAll(bin, 0o750))
-		require.NoError(t, os.WriteFile(filepath.Join(bin, "script-tool"), []byte("#!/bin/sh\necho ran \"$0\"\n"), 0o755)) //nolint:gosec // G306: an executable script
+		testprocess.WriteExecutable(t, filepath.Join(bin, "script-tool"), "#!/bin/sh\necho ran \"$0\"\n")
 		job := protocol.Job{Command: []string{"script-tool"}, Environment: []string{"PATH=bin:/usr/bin:/bin"}, Directory: directory}
 		_, output, exited := agent.Run(job)
 		require.Equal(t, 0, exited.Status, "%q: %s", directory, output)
