@@ -263,7 +263,9 @@ server's upload-pack routes (`OBJECTS_FROM=server`, an agent on another host, de
 8192, `SANDBOX_PROCESSES` 4096, a tmpfs at `/tmp` of `SANDBOX_TMPFS_MEBIBYTES` 4096, at most half of the memory) and its architecture (its own `GOARCH` with `UNIT_GOAMD64`, default
 `v1`, or `UNIT_GOARM64`, default `v8.0`, the level unit runs' binaries are built for; it refuses to
 start on a level its processor lacks, naming both, B130), copies at most `UNIT_OUTPUTS_MAXIMUM_GIBIBYTES` (default 4) of a unit run's build's outputs (B123; past it the build ends errored), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
-(default `/var/run/docker.sock`). Before it offers a slot it removes what an earlier process left,
+(default `/var/run/docker.sock`). It pulls the projects' images its host lacks, from the registries their references
+name, with the login `REGISTRY`, `REGISTRY_USER` and `REGISTRY_PASSWORD` for that one registry (B145,
+docs/deployment.md, "Images the agents pull"), and `DOCKER_VOLUME_DIRECTORY`, optional, a directory on the volume of Docker's images whose free space bounds the pulls too. Before it offers a slot it removes what an earlier process left,
 bounds each project's image caches to `CACHE_PROJECT_MAXIMUM_GIBIBYTES` (default 10, B70) every 15 minutes, proves the runtime's cgroups with a probe of its own image (`AGENT_IMAGE`, required) read below
 `CGROUP_ROOT` (default `/sys/fs/cgroup`, the host's, read-only), and refuses to start when they
 are not the systemd driver on cgroup v2 (B88). `METRICS_ADDRESS` (default `:9091`) serves

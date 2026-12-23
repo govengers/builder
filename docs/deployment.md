@@ -325,6 +325,43 @@ Back to M1's executor: `docker compose -p builder stop agent`; in `.env` set `EX
 held end as at an agent's restart (B86). A server with `EXECUTION=server` refuses every agent's hello with 4410, so
 an agent left running says why it gets no run, once a minute.
 
+## Images the agents pull
+
+An agent pulls a project's sandbox image once the project names one its host lacks (design B145), so a new image
+reaches every host without anybody touching them: push it to a registry, then set it on the project. The reference
+names its registry (`registry.example.com/team/sandbox@sha256:...`); one that does not is never pulled and has to be
+built or loaded on each host. Prefer a reference by digest: a tag that moved in the registry is not pulled again.
+
+For a registry that wants a login, set all three on each agent, for an account that may only pull:
+
+- `REGISTRY`: the registry's host, with its port if any, exactly as the references name it. The login is sent to no
+  other.
+- `REGISTRY_USER`: the account.
+- `REGISTRY_PASSWORD`: its password or token.
+
+The agent's `DOCKER_CONFIG` plays no part: it speaks the Engine API. A registry that hands the login to a token
+service of its own is that registry's business, as with every Docker client.
+
+To switch a project to a new image, push it, set it on the project, and request runs only once every agent holds it,
+which each says by a successful `agent.image_pull`: the project's setting is what tells the agents to pull. A run waits
+only its grace (75 s, design B83) for an agent that reports the image, and a large image takes longer to pull, so a run
+requested right after the change ends `errored` "the image is missing".
+
+Nothing is pulled while the volume of the agent's data directory, or that of Docker's images, has less than 20 GiB
+free. `DOCKER_VOLUME_DIRECTORY` names a directory in the agent's container that lies on Docker's volume; the compose
+files mount an empty Docker volume there, read-only, and only its free space is read. With the containerd image
+store, images lie below containerd's directory: where that is another disk than Docker's volumes, mount a directory
+of that disk there instead. Without the setting only the data directory's volume is watched, and the agent says so
+once at its start (`agent.images`) when Docker's root directory is not below the data directory.
+
+A pull that fails, or that leaves no image behind, is tried again after 1, 5 and then every 15 minutes, and said on the
+wide event `agent.image_pull`.
+
+The agents remove no image yet. Remove the ones no project names any more by hand on each host, with
+`docker image ls` and `docker image rm <reference>`; Docker refuses one a container uses. An image a project still names
+is pulled again. `docker image prune --all` also removes the sandbox images built or loaded by hand, which no agent
+brings back.
+
 ## An agent on another host
 
 The server's host has one agent; every further host runs `deploy/compose/compose.agent.yaml` (copy
