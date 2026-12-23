@@ -235,6 +235,7 @@ func TestAnOutcomeKeepsATimeout(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &decoded))
 	require.Equal(t, model.TimedOut(time.Second), decoded.Model())
 
-	require.NoError(t, json.Unmarshal([]byte(`{"verdict":"red","exitCode":1,"summary":""}`), &decoded))
-	require.False(t, decoded.Model().TimedOut)
+	var older protocol.Outcome
+	require.NoError(t, json.Unmarshal([]byte(`{"verdict":"red","exitCode":1,"summary":""}`), &older))
+	require.False(t, older.Model().TimedOut)
 }
