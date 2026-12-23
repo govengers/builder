@@ -214,6 +214,7 @@ type auditedRecipe struct {
 	Name           string          `json:"name"`
 	Command        []string        `json:"command"`
 	Units          json.RawMessage `json:"units,omitempty"`
+	Parts          json.RawMessage `json:"parts,omitempty"`
 	TimeoutSeconds int             `json:"timeoutSeconds"`
 	Kind           string          `json:"kind"`
 }
@@ -234,7 +235,7 @@ func auditedValue(value any) any {
 	audited := make([]auditedRecipe, 0, len(recipes))
 	for _, recipe := range recipes {
 		audited = append(audited, auditedRecipe{
-			Name: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe), TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: string(recipe.Kind),
+			Name: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe), Parts: partsColumn(recipe), TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: string(recipe.Kind),
 		})
 	}
 	return audited
@@ -271,7 +272,7 @@ func insertRecipes(ctx context.Context, queries *sqlc.Queries, projectID uuid.UU
 	for position, recipe := range recipes {
 		rows = append(rows, sqlc.InsertRecipesParams{
 			ProjectID: projectID, Name: recipe.Name, Position: int32(position),
-			Command: recipe.Command, Units: unitsColumn(recipe),
+			Command: recipe.Command, Units: unitsColumn(recipe), Parts: partsColumn(recipe),
 			TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 			Kind:           string(recipe.Kind),
 		})
@@ -315,7 +316,7 @@ func recipesOf(ctx context.Context, queries *sqlc.Queries, projectIDs []uuid.UUI
 	recipesByProject := make(map[uuid.UUID][]model.Recipe, len(projectIDs))
 	for _, row := range rows {
 		recipesByProject[row.ProjectID] = append(recipesByProject[row.ProjectID], model.Recipe{
-			Name: row.Name, Command: row.Command, Units: unitsOf(row.Units), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
+			Name: row.Name, Command: row.Command, Units: unitsOf(row.Units), Parts: partsOf(row.Parts), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		})
 	}
 	return recipesByProject, nil

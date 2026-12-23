@@ -136,6 +136,13 @@ type Run struct {
 	// API's reads, which do not need it.
 	AgentID    *uuid.UUID
 	Assignment *Assignment
+	// ParentRun is the split run a part belongs to (B136), nil for any other run; Part is the
+	// part's name and Shard which of its shards the run is. PartMergedAt is when the parent took
+	// the part's end into its log and verdict (B138).
+	ParentRun    *uuid.UUID
+	Part         string
+	Shard        Shard
+	PartMergedAt *time.Time
 	// JudgedOrder is the run's place in the order of its key's judged runs (B74), read with the
 	// newest judged run of a key only: the newest of several keys' is the one that stands.
 	JudgedOrder *int64
@@ -337,7 +344,9 @@ type Outcome struct {
 // queued with the same snapshot answers it as it is (B66: the move is idempotent); another
 // snapshot is model.ErrConflict.
 func (r Run) Queued(snapshot Snapshot) (Run, error) {
-	if r.State == RunStateQueued && r.Commit == snapshot.Commit && r.Tree == snapshot.Tree {
+	// a split run leaves queued in the transaction that queues it (B136)
+	queued := r.State == RunStateQueued || r.Split() && r.State == RunStateRunning
+	if queued && r.Commit == snapshot.Commit && r.Tree == snapshot.Tree {
 		return r, nil
 	}
 	broken := violations{}
@@ -563,6 +572,7 @@ type AnswerKey struct {
 	Units           string // the recipe's canonical units declaration (B119, B130), "" for a command
 	Kind            RecipeKind
 	Timeout         time.Duration
+	Shard           Shard // the zero value for a run that is no shard (B137)
 }
 
 // LockID is the key's number for the database's advisory lock that orders an answer and the
@@ -574,6 +584,9 @@ func (k AnswerKey) LockID() int64 {
 	if k.Units != "" {
 		_, _ = fmt.Fprintf(hash, "\x00%s", k.Units) // a command recipe's number stays what it was
 	}
+	if k.Shard.Total != 0 {
+		_, _ = fmt.Fprintf(hash, "\x00%d/%d", k.Shard.Index, k.Shard.Total)
+	}
 	return int64(hash.Sum64()) //nolint:gosec // G115: the lock's number is the hash's bits
 }
 
@@ -581,7 +594,7 @@ func (k AnswerKey) LockID() int64 {
 func (r Run) AnswerKey() AnswerKey {
 	return AnswerKey{
 		Project: r.ProjectID, Tree: r.Tree, WorkspaceCommit: r.WorkspaceCommit, ImageDigest: r.ImageDigest, ExecutionPolicy: r.ExecutionPolicy,
-		Command: r.Recipe.Command, Units: r.Recipe.UnitsCanonical(), Kind: r.Recipe.Kind, Timeout: r.Recipe.Timeout,
+		Command: r.Recipe.Command, Units: r.Recipe.UnitsCanonical(), Kind: r.Recipe.Kind, Timeout: r.Recipe.Timeout, Shard: r.Shard,
 	}
 }
 

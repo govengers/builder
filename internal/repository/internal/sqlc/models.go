@@ -101,6 +101,7 @@ type Recipe struct {
 	TimeoutSeconds int32
 	Kind           string
 	Units          []byte
+	Parts          []byte
 }
 
 type Run struct {
@@ -163,6 +164,12 @@ type Run struct {
 	Units              []byte
 	AgentStages        []byte
 	RequestID          *uuid.UUID
+	Parts              []byte
+	ParentRun          *uuid.UUID
+	Part               *string
+	ShardIndex         *int32
+	ShardTotal         *int32
+	PartMergedAt       *time.Time
 }
 
 type RunFact struct {
@@ -205,6 +212,7 @@ type RunFact struct {
 	AssignMilliseconds    *int64
 	DeliverMilliseconds   *int64
 	ReportMilliseconds    *int64
+	ParentRun             *uuid.UUID
 }
 
 type RunFactsAll struct {

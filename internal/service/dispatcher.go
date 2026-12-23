@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -49,6 +50,10 @@ type Dispatcher struct {
 	// agents execute the runs the record did not answer (B80).
 	agents    Agents
 	observers []RunObserver
+	// parts merges the parts of split runs into them (B138); serving is the context its work runs
+	// on, the handling goroutine's, set before anything is dispatched.
+	parts   *PartsService
+	serving context.Context //nolint:containedctx // the server's, for work that outlives a change
 
 	mutex     sync.Mutex
 	deadlines map[uuid.UUID]armedDeadline
@@ -155,10 +160,14 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		options.WaitingDeadline <= 0 || options.Registerer == nil {
 		return nil, errors.New("dispatcher: the services, Sandboxes (without Agents), Logs, ChangeFeed, Emitter, Registerer and a positive WaitingDeadline are required")
 	}
+	parts, err := NewPartsService(&PartsServiceOptions{RunService: options.RunService, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership})
+	if err != nil {
+		return nil, err
+	}
 	dispatcher := &Dispatcher{
 		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, answers: options.AnswerService,
-		sandboxes: options.Sandboxes,
-		logs:      options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
+		sandboxes: options.Sandboxes, parts: parts, serving: context.Background(),
+		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
 		now: options.Now, afterFunc: options.AfterFunc, observers: slices.Clone(options.Observers),
 		deadlines: map[uuid.UUID]armedDeadline{}, pending: map[uuid.UUID]bool{}, lookups: map[uuid.UUID]*lookup{}, offered: map[uuid.UUID]bool{}, timedQueues: map[uuid.UUID]bool{}, wake: make(chan struct{}, 1),
 		resumes: make(chan resumption), reconciled: make(chan struct{}), ended: make(chan struct{}),
@@ -178,10 +187,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	dispatcher.createdAt = dispatcher.now()
 	dispatcher.leader, dispatcher.led = options.Leadership, options.Leadership != nil
 	dispatcher.paused = dispatcher.led
-	dispatcher.lookupDeadline = options.LookupDeadline
-	if dispatcher.lookupDeadline <= 0 {
-		dispatcher.lookupDeadline = defaultLookupDeadline
-	}
+	dispatcher.lookupDeadline = cmp.Or(max(options.LookupDeadline, 0), defaultLookupDeadline)
 	if dispatcher.afterFunc == nil {
 		dispatcher.afterFunc = hostAfterFunc
 	}
@@ -260,6 +266,9 @@ func (d *Dispatcher) Run(parent context.Context) error {
 	d.intake.OnCountWaiting(func(run uuid.UUID) { d.countLater(ctx, run) })
 	defer d.intake.OnCountWaiting(nil)
 	handling, stopHandling := context.WithCancel(ctx)
+	d.mutex.Lock()
+	d.serving = handling
+	d.mutex.Unlock()
 	handled, executed := make(chan struct{}), make(chan struct{})
 	var executionError error
 	d.goOwned(func() {
@@ -365,6 +374,7 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 	}
 	// A run the agents keep waits for its agent (B85, B86); the others are finished as B66 says.
 	running = slices.DeleteFunc(running, d.agents.Keeps)
+	running = slices.DeleteFunc(running, model.Run.Split) // nothing executes them: their parts do (B136)
 	failures = append(failures, d.reconcileRunning(ctx, server, running)...)
 	queued, err := d.runs.InStates(ctx, model.RunStateQueued)
 	if err != nil {
@@ -673,6 +683,7 @@ func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 	}
 	// A run the Agents keep waits for its agent (B85, B86), as at the start.
 	running = slices.DeleteFunc(elsewhere(running), d.agents.Keeps)
+	running = slices.DeleteFunc(running, model.Run.Split)
 	failures = append(failures, d.reconcileRunning(ctx, server, running)...)
 	queued, err := d.runs.InStates(ctx, model.RunStateQueued)
 	if err != nil {
@@ -832,10 +843,29 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 		}
 		d.dispatch(ctx, *run)
 	}
+	answered = d.resumeSplits(ctx, answered)
 	if answered {
 		d.readsAnswered()
 	}
 	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
+}
+
+// resumeSplits submits the split runs whose parts ended, or that were cancelled, while nobody
+// looked (B138), and answers whether every read of the resynchronisation so far, its own too,
+// was answered. A failure that is not transient is reported once per resynchronisation.
+func (d *Dispatcher) resumeSplits(ctx context.Context, answered bool) bool {
+	due, err := d.parts.Due(ctx)
+	if err != nil {
+		wideevent.FromContext(ctx).Err("resync.split_error", err)
+		if answered || transientFailure(err) {
+			d.readFailed(ctx, err, true)
+		}
+		return false
+	}
+	for _, parent := range due {
+		d.submitSplit(parent)
+	}
+	return answered
 }
 
 // watched are the runs a resynchronisation reads one by one besides the open ones: those this
@@ -970,6 +1000,25 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.settleStages(ctx)
 	case model.RunStateRunning:
 	}
+	d.mergeParts(run)
+}
+
+// mergeParts submits the split run a change concerns (B138): a split run that runs or was
+// cancelled, and the parent of a part that ended and is not merged.
+func (d *Dispatcher) mergeParts(run model.Run) {
+	switch {
+	case run.Split() && (run.State == model.RunStateRunning || run.State == model.RunStateCancelled):
+		d.submitSplit(run.ID)
+	case run.Unmerged():
+		d.submitSplit(*run.ParentRun)
+	}
+}
+
+func (d *Dispatcher) submitSplit(parent uuid.UUID) {
+	d.mutex.Lock()
+	serving := d.serving
+	d.mutex.Unlock()
+	d.parts.Submit(serving, parent, d.goOwned)
 }
 
 // answerer answers a queued run from the record (AnswerService); claim decides once whether the

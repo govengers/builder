@@ -348,7 +348,7 @@ func toFact(run model.Run) sqlc.InsertRunFactParams {
 	fact := sqlc.InsertRunFactParams{
 		RunID: run.ID, FinishedOn: pgtype.Date{Time: finishedAt.UTC(), Valid: true}, FinishedAt: finishedAt,
 		ProjectID: run.ProjectID, Project: run.Project, Recipe: run.Recipe.Name, Kind: string(run.Recipe.Kind),
-		RequestedBy: run.RequestedBy, Verdict: string(run.Verdict), Replayed: run.AnsweredFrom != nil, AnsweredFrom: run.AnsweredFrom,
+		ParentRun: run.ParentRun, RequestedBy: run.RequestedBy, Verdict: string(run.Verdict), Replayed: run.AnsweredFrom != nil, AnsweredFrom: run.AnsweredFrom,
 		ImageDigest: optionalText(run.ImageDigest), ServerVersion: optionalText(run.ServerVersion),
 		PackBytes: run.Stages.PackBytes, PackObjects: run.Stages.PackObjects,
 		CheckoutFiles: run.Stages.CheckoutFiles, CheckoutBytes: run.Stages.CheckoutBytes, LogBytes: run.Stages.LogBytes,

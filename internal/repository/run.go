@@ -204,7 +204,7 @@ func insertRun(ctx context.Context, queries *sqlc.Queries, projectID uuid.UUID, 
 		parameters.ID = id
 	}
 	stored, err := queries.InsertRun(ctx, sqlc.InsertRunParams{
-		ID: parameters.ID, ProjectID: projectID, Recipe: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe),
+		ID: parameters.ID, ProjectID: projectID, Recipe: recipe.Name, Command: recipe.Command, Units: unitsColumn(recipe), Parts: partsColumn(recipe),
 		TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 		Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 		CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
@@ -431,7 +431,8 @@ func (r *RunRepository) TreeTotals(ctx context.Context, project uuid.UUID, tree 
 // judgesItsKey says whether the move finishes an executed run with a verdict of the recipe, the
 // verdict an answer from the record of its key reads (B74).
 func judgesItsKey(current, next model.Run) bool {
-	return current.State == model.RunStateRunning && next.State == model.RunStateFinished &&
+	// a split run's verdict is its parts' (B137): it is never looked up
+	return current.State == model.RunStateRunning && !current.Split() && next.State == model.RunStateFinished &&
 		(next.Verdict == model.VerdictGreen || next.Verdict == model.VerdictRed)
 }
 
@@ -549,7 +550,9 @@ func (r *RunRepository) listPage(ctx context.Context, queries *sqlc.Queries, per
 // newest by its judged order (B74), or model.ErrNotFound when there is none or it finished more
 // than maximumAge ago by the database's clock: one indexed read.
 func (r *RunRepository) NewestJudgedRun(ctx context.Context, key model.AnswerKey, maximumAge time.Duration) (*model.Run, error) {
+	shardIndex, shardTotal := shardColumns(key.Shard)
 	row, err := sqlc.New(r.transactions.database(ctx)).NewestJudgedRun(ctx, sqlc.NewestJudgedRunParams{
+		ShardIndex: shardIndex, ShardTotal: shardTotal,
 		ProjectID: key.Project, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest,
 		WorkspaceCommit: &key.WorkspaceCommit, ExecutionPolicy: &key.ExecutionPolicy, Command: key.Command, Units: keyUnits(key), Kind: string(key.Kind),
 		TimeoutSeconds:    int32(key.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
@@ -596,7 +599,9 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 		if err := keepSourceFiles(ctx, queries, *next.AnsweredFrom); err != nil {
 			return err
 		}
+		shardIndex, shardTotal := shardColumns(key.Shard)
 		written, err := queries.AnswerRun(ctx, sqlc.AnswerRunParams{
+			ShardIndex: shardIndex, ShardTotal: shardTotal,
 			ID: id, Summary: next.Summary, TreeHash: &key.Tree, ImageDigest: &key.ImageDigest, WorkspaceCommit: &key.WorkspaceCommit,
 			ExecutionPolicy: &key.ExecutionPolicy, AnsweredFrom: next.AnsweredFrom, ServerVersion: optionalText(next.ServerVersion),
 			SavedSeconds: new(int32(*next.SavedSeconds)), //nolint:gosec // G115: model.Run.Answered bounds it to a day
@@ -718,7 +723,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	run := &model.Run{
 		ID: row.ID, ProjectID: row.ProjectID, Project: project, State: model.RunState(row.State), Image: row.Image,
 		Recipe: model.Recipe{
-			Name: row.Recipe, Command: row.Command, Units: unitsOf(row.Units), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
+			Name: row.Recipe, Command: row.Command, Units: unitsOf(row.Units), Parts: partsOf(row.Parts), Timeout: time.Duration(row.TimeoutSeconds) * time.Second, Kind: model.RecipeKind(row.Kind),
 		},
 		Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
@@ -756,6 +761,13 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 		run.ImageDigest = *row.ImageDigest
 	}
 	run.AgentID = row.AgentID
+	run.ParentRun, run.PartMergedAt = row.ParentRun, row.PartMergedAt
+	if row.Part != nil {
+		run.Part = *row.Part
+	}
+	if row.ShardIndex != nil && row.ShardTotal != nil {
+		run.Shard = model.Shard{Index: int(*row.ShardIndex), Total: int(*row.ShardTotal)}
+	}
 	if row.TreeHash != nil {
 		run.Tree = *row.TreeHash
 	}

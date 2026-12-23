@@ -1,0 +1,243 @@
+package model
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The bounds of a recipe's parts (B135); the database bounds their stored size.
+const (
+	maximumParts  = 32
+	maximumShards = 32
+	// MaximumPartRuns bounds the runs one recipe's parts make, every shard counted.
+	MaximumPartRuns = 64
+	// maximumPartsBytes bounds a declaration's canonical JSON, as the columns' CHECKs do.
+	maximumPartsBytes = 64 << 10
+)
+
+// Part is one named part of a recipe (B135): an ordinary run of its own with this command and
+// timeout, or Shards runs of it that learn which one they are from their environment.
+type Part struct {
+	Name    string
+	Command []string
+	Shards  int
+	Timeout time.Duration
+}
+
+// canonicalPart is a part's one encoding. Further fields go at the end, omitted when unset, so a
+// stored declaration keeps its bytes.
+type canonicalPart struct {
+	Name           string   `json:"name"`
+	Command        []string `json:"command"`
+	Shards         int      `json:"shards"`
+	TimeoutSeconds int64    `json:"timeoutSeconds"`
+}
+
+// CanonicalParts is the declaration's canonical JSON, in the declared order: it is the order the
+// parts are queued in (B136).
+func CanonicalParts(parts []Part) string {
+	stored := make([]canonicalPart, 0, len(parts))
+	for _, part := range parts {
+		stored = append(stored, canonicalPart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int64(part.Timeout / time.Second)})
+	}
+	encoded, err := json.Marshal(stored)
+	if err != nil {
+		panic("model: a parts declaration is always encodable: " + err.Error())
+	}
+	return string(encoded)
+}
+
+// ParseParts reads a declaration from its canonical JSON (a stored copy). A field this server
+// does not know is refused: a declaration it would execute only half of is none.
+func ParseParts(encoded []byte) ([]Part, error) {
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
+	decoder.DisallowUnknownFields()
+	var stored []canonicalPart
+	if err := decoder.Decode(&stored); err != nil {
+		return nil, fmt.Errorf("parse a parts declaration: %w", err)
+	}
+	parts := make([]Part, 0, len(stored))
+	for _, part := range stored {
+		parts = append(parts, Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second})
+	}
+	return parts, nil
+}
+
+// withPartDefaults answers recipes with every part's unset shards (1) and timeout (the recipe's)
+// filled in; the caller's recipes stay as they are.
+func withPartDefaults(recipe Recipe) Recipe {
+	if recipe.Parts == nil {
+		return recipe
+	}
+	filled := make([]Part, len(recipe.Parts))
+	for index, part := range recipe.Parts {
+		if part.Shards == 0 {
+			part.Shards = 1
+		}
+		if part.Timeout == 0 {
+			part.Timeout = recipe.Timeout
+		}
+		filled[index] = part
+	}
+	recipe.Parts = filled
+	return recipe
+}
+
+// validateParts names the broken rules of a recipe's parts under field (B135).
+func validateParts(broken violations, field string, parts []Part) {
+	if len(parts) == 0 || len(parts) > maximumParts {
+		broken.add(field, "1 to 32 parts")
+		return
+	}
+	seen := make(map[string]bool, len(parts))
+	runs := 0
+	for index, part := range parts {
+		entry := field + "[" + strconv.Itoa(index) + "]"
+		if !recipeNamePattern.MatchString(part.Name) || seen[part.Name] {
+			broken.add(entry+".name", "unique, lower-case letters, digits and '-', at most 63")
+		}
+		seen[part.Name] = true
+		if !validCommand(part.Command) {
+			broken.add(entry+".command", "1 to 100 arguments of valid UTF-8 without NUL, the first not empty, each at most 4096 bytes")
+		}
+		if part.Shards < 1 || part.Shards > maximumShards {
+			broken.add(entry+".shards", "1 to 32")
+		}
+		runs += max(part.Shards, 1)
+		if part.Timeout < time.Second || part.Timeout > maximumRecipeTimeout || part.Timeout%time.Second != 0 {
+			broken.add(entry+".timeoutSeconds", "1 to 86400")
+		}
+	}
+	if runs > MaximumPartRuns {
+		broken.add(field, "at most 64 runs, every shard counted")
+	}
+	if len(CanonicalParts(parts)) > maximumPartsBytes {
+		broken.add(field, "at most 64 KiB")
+	}
+}
+
+// Shard says which of a part's shards a run is (B135), from 1. The zero value is a run that is no
+// shard.
+type Shard struct {
+	Index int `json:"index"`
+	Total int `json:"total"`
+}
+
+// The variables a shard's command reads (B135).
+const (
+	shardIndexVariable = "BUILDER_SHARD_INDEX"
+	shardTotalVariable = "BUILDER_SHARD_TOTAL"
+)
+
+// Variables are what a shard adds to its command's environment, none for a run that is no shard.
+func (s Shard) Variables() []string {
+	if s.Total == 0 {
+		return nil
+	}
+	return []string{shardIndexVariable + "=" + strconv.Itoa(s.Index), shardTotalVariable + "=" + strconv.Itoa(s.Total)}
+}
+
+// PartLabel names a part run for a person: "lint", or "unit 2/4" for a shard.
+func (r Run) PartLabel() string {
+	if r.Shard.Total == 0 {
+		return r.Part
+	}
+	return fmt.Sprintf("%s %d/%d", r.Part, r.Shard.Index, r.Shard.Total)
+}
+
+// Split says whether the run's recipe is split into parts (B136): it never takes a slot, its
+// parts execute.
+func (r Run) Split() bool { return r.Recipe.Parts != nil }
+
+// IsPart says whether the run is a part of a split run.
+func (r Run) IsPart() bool { return r.ParentRun != nil }
+
+// Unmerged says whether the run is a part that ended and whose end its parent has not taken yet.
+func (r Run) Unmerged() bool { return r.IsPart() && r.State.Ended() && r.PartMergedAt == nil }
+
+// Begun answers the queued split run running (B136): no sandbox takes it.
+func (r Run) Begun() (Run, error) {
+	if !r.Split() {
+		return Run{}, fmt.Errorf("run %s is not split into parts: %w", r.ID, ErrInvalid)
+	}
+	if r.State != RunStateQueued {
+		return Run{}, fmt.Errorf("run %s is %s, only a queued run begins: %w", r.ID, r.State, ErrConflict)
+	}
+	return r.moved(RunStateRunning)
+}
+
+// PartRuns are the runs of the queued split run's parts, in declared order, without ids (B136):
+// each copies the parent's project, image, kind, freshness, requester and tree, and names commit,
+// the one its workspace sits at, as a run with that ref would (B69), so it is executed, keyed and
+// answered as such a run.
+func (r Run) PartRuns(commit string) []Run {
+	runs := make([]Run, 0, len(r.Recipe.Parts))
+	for _, part := range r.Recipe.Parts {
+		for index := 1; index <= part.Shards; index++ {
+			child := Run{
+				ProjectID: r.ProjectID, Project: r.Project,
+				Recipe: Recipe{Name: r.Recipe.Name, Command: part.Command, Timeout: part.Timeout, Kind: r.Recipe.Kind},
+				Image:  r.Image, State: RunStateQueued, Commit: commit, Tree: r.Tree, TreeTotals: r.TreeTotals,
+				RequestedBy: r.RequestedBy, Fresh: r.Fresh, ParentRun: &r.ID, Part: part.Name,
+			}
+			if part.Shards > 1 {
+				child.Shard = Shard{Index: index, Total: part.Shards}
+			}
+			runs = append(runs, child)
+		}
+	}
+	return runs
+}
+
+// SummaryCancelled is the summary of a part whose split run was cancelled (B138).
+func SummaryCancelled(parent Run) string { return "run " + parent.ID.String() + " was cancelled" }
+
+// MergeParts is the outcome of a split run whose every part ended (B138): red if any part is red,
+// else errored if any is errored or was cancelled, else green. parts are in the order they were
+// merged: the exit code is the first red one's.
+func MergeParts(parts []Run) Outcome {
+	var red, errored []Run
+	recorded := 0
+	for _, part := range parts {
+		switch {
+		case part.Verdict == VerdictRed:
+			red = append(red, part)
+		case part.Verdict != VerdictGreen:
+			errored = append(errored, part)
+		case part.AnsweredFrom != nil:
+			recorded++
+		}
+	}
+	switch {
+	case len(red) > 0:
+		return Outcome{Verdict: VerdictRed, ExitCode: red[0].ExitCode, Summary: partsSummary("red", red, len(parts))}
+	case len(errored) > 0:
+		return Outcome{Verdict: VerdictErrored, Summary: partsSummary("errored", errored, len(parts))}
+	}
+	summary := fmt.Sprintf("%d parts green", len(parts))
+	if recorded > 0 {
+		summary += fmt.Sprintf(", %d from the record", recorded)
+	}
+	return Outcome{Verdict: VerdictGreen, ExitCode: new(0), Summary: summary}
+}
+
+// partsSummary names the parts that failed, in the order of their declaration (their ids').
+func partsSummary(verb string, failed []Run, total int) string {
+	ordered := sortedByID(failed)
+	labels := make([]string, 0, len(ordered))
+	for _, part := range ordered {
+		labels = append(labels, part.PartLabel())
+	}
+	return SummaryLine(fmt.Sprintf("%d of %d parts %s: %s", len(failed), total, verb, strings.Join(labels, ", ")))
+}
+
+func sortedByID(runs []Run) []Run {
+	ordered := slices.Clone(runs)
+	slices.SortFunc(ordered, func(left, right Run) int { return bytes.Compare(left.ID[:], right.ID[:]) })
+	return ordered
+}

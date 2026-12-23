@@ -177,3 +177,22 @@ func TestTodayCountsAnAbandonmentOnlyOnceItsInstantPassed(t *testing.T) {
 	rollups, _ = model.RollUpDay(starts, ends, starts.Add(19*time.Hour), nil, before)
 	require.Equal(t, 1, scopeOf(t, rollups, shop).AbandonedLoops, "at 19:00 it is")
 }
+
+// A part of a split run adds its stages and nothing else (B138).
+func TestAPartCountsItsStagesOnly(t *testing.T) {
+	t.Parallel()
+	starts := time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)
+	project := uuid.New()
+	fact := func(verdict model.Verdict, part bool) model.RollupFact {
+		return model.RollupFact{
+			RunID: uuid.New(), FinishedAt: starts.Add(time.Hour), ProjectID: project, Project: "builder", Recipe: "check", Verdict: verdict,
+			Part: part, Stages: map[model.Stage]int64{model.StageCommand: 10},
+		}
+	}
+	rollups, states := model.RollUpDay(starts, starts.Add(24*time.Hour), starts.Add(24*time.Hour),
+		[]model.RollupFact{fact(model.VerdictGreen, false), fact(model.VerdictRed, true)}, nil)
+	require.Equal(t, 1, rollups[0].Runs)
+	require.Zero(t, rollups[0].Red)
+	require.Equal(t, model.StageTotal{Milliseconds: 20, Runs: 2}, rollups[0].Stages[model.StageCommand])
+	require.Nil(t, states[0].OpenSince, "a red part opens no fix loop")
+}

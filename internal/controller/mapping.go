@@ -10,7 +10,7 @@ import (
 func toRecipes(recipes []api.Recipe) []model.Recipe {
 	return mapItems(recipes, func(recipe api.Recipe) model.Recipe {
 		timeout := time.Duration(recipe.TimeoutSeconds) * time.Second
-		return model.Recipe{Name: recipe.Name, Command: recipe.Command, Units: toUnits(recipe.Units), Timeout: timeout, Kind: model.RecipeKind(recipe.Kind)}
+		return model.Recipe{Name: recipe.Name, Command: recipe.Command, Units: toUnits(recipe.Units), Parts: toParts(recipe.Parts), Timeout: timeout, Kind: model.RecipeKind(recipe.Kind)}
 	})
 }
 
@@ -26,8 +26,8 @@ func toUnits(units *api.RecipeUnits) *model.Units {
 
 func toAPIRecipe(recipe model.Recipe) api.Recipe {
 	return api.Recipe{
-		Name: recipe.Name, Command: recipe.Command, Units: toAPIUnits(recipe.Units), TimeoutSeconds: int(recipe.Timeout / time.Second),
-		Kind: api.RecipeKind(recipe.Kind),
+		Name: recipe.Name, Command: recipe.Command, Units: toAPIUnits(recipe.Units), Parts: toAPIParts(recipe.Parts),
+		TimeoutSeconds: int(recipe.Timeout / time.Second), Kind: api.RecipeKind(recipe.Kind),
 	}
 }
 
@@ -39,6 +39,24 @@ func toAPIUnits(units *model.Units) *api.RecipeUnits {
 		Kind: api.UnitKind(units.Kind), Packages: units.Packages, Tags: units.Tags, Flags: mapItems(units.Flags, func(flag string) api.UnitFlag { return api.UnitFlag(flag) }),
 		TimeoutSeconds: int(units.Timeout / time.Second), Inputs: units.Inputs, Uncached: units.Uncached,
 	}
+}
+
+func toParts(parts []api.RecipePart) []model.Part {
+	if parts == nil {
+		return nil
+	}
+	return mapItems(parts, func(part api.RecipePart) model.Part {
+		return model.Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second}
+	})
+}
+
+func toAPIParts(parts []model.Part) []api.RecipePart {
+	if parts == nil {
+		return nil
+	}
+	return mapItems(parts, func(part model.Part) api.RecipePart {
+		return api.RecipePart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int(part.Timeout / time.Second)}
+	})
 }
 
 func toProjectItem(project model.Project) api.ProjectItem {
@@ -57,7 +75,7 @@ func toProjectItem(project model.Project) api.ProjectItem {
 
 func toRunItem(run model.Run) api.RunItem {
 	item := api.RunItem{
-		ID: run.ID, Project: run.Project, Recipe: run.Recipe.Name, Command: run.Recipe.Command, Units: toAPIUnits(run.Recipe.Units),
+		ID: run.ID, Project: run.Project, Recipe: run.Recipe.Name, Command: run.Recipe.Command, Units: toAPIUnits(run.Recipe.Units), Parts: toAPIParts(run.Recipe.Parts),
 		TimeoutSeconds: int(run.Recipe.Timeout / time.Second), Kind: api.RecipeKind(run.Recipe.Kind), Image: run.Image,
 		State: api.RunState(run.State), ExitCode: run.ExitCode, ServerVersion: optionalText(run.ServerVersion),
 		Stages: toRunStages(run.Stages), StageDurations: toStageDurations(run.StageDurations()),
@@ -68,6 +86,12 @@ func toRunItem(run model.Run) api.RunItem {
 	}
 	if run.Verdict != "" {
 		item.Verdict = new(api.Verdict(run.Verdict))
+	}
+	if run.IsPart() {
+		item.ParentRun, item.Part = run.ParentRun, &run.Part
+	}
+	if run.Shard.Total != 0 {
+		item.ShardIndex, item.ShardTotal = &run.Shard.Index, &run.Shard.Total
 	}
 	if run.Commit != "" {
 		item.Commit = &run.Commit

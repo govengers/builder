@@ -545,7 +545,7 @@ func (s *ExecutionService) sandbox(ctx, server context.Context, run *model.Run, 
 	if err != nil {
 		return model.Termination{}, false, err
 	}
-	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace}
+	job := model.Job{Run: run.ID, Image: run.Image, Command: run.Recipe.Command, Timeout: run.Recipe.Timeout, Workspace: workspace, Shard: run.Shard}
 	if err := s.sandboxes.Remove(ctx, run.ID); err != nil {
 		return model.Termination{}, false, err
 	}

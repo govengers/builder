@@ -399,6 +399,7 @@ type figureRun struct {
 	queuedAt       *time.Time
 	slotGranted    *time.Time
 	saved          time.Duration // the execution an answer from the record saved (B74)
+	part           bool          // a part of a split run (B136): its verdict is not counted
 	verdictSampled bool          // its time to verdict is a sample of today's
 	waitCounted    bool          // its queue wait is a sample of the last hour's
 }
@@ -451,7 +452,8 @@ func (f *figuresState) apply(runs []model.Run, windowStart time.Time) {
 // takes them away (sign -1).
 func (f *figuresState) contribute(run *figureRun, sign int) {
 	// Today is [day, nextDay): a rebuild after the clock went back may read a run that ended after it.
-	finishedToday := run.state == model.RunStateFinished && run.endedAt != nil && !run.endedAt.Before(f.day) && run.endedAt.Before(f.nextDay)
+	// a part's verdict is in its split run's (B138)
+	finishedToday := !run.part && run.state == model.RunStateFinished && run.endedAt != nil && !run.endedAt.Before(f.day) && run.endedAt.Before(f.nextDay)
 	sample := sign > 0 && finishedToday
 	if sample && f.full(func(scope *aggregate) *sortedDurations { return &scope.toVerdict }) {
 		sample, f.verdictsTruncated = false, true
@@ -632,7 +634,7 @@ func toFigureRun(run model.Run) figureRun {
 	}
 	return figureRun{
 		id: run.ID, project: run.Project, state: run.State, verdict: run.Verdict, requestedAt: run.CreatedAt, endedAt: ended,
-		queuedAt: run.QueuedAt, slotGranted: run.Stages.SlotGranted, saved: saved,
+		queuedAt: run.QueuedAt, slotGranted: run.Stages.SlotGranted, saved: saved, part: run.IsPart(),
 	}
 }
 

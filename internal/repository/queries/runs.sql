@@ -5,8 +5,8 @@
 -- conflict). A repeat of a run that still waits for its push takes the new push token's hash: the
 -- first answer, and its token, may never have reached the client. The run's id and its token's
 -- hash say which happened.
-INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, queued_at)
-VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh, sqlc.narg(request_id),
+INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, parts, queued_at)
+VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh, sqlc.narg(request_id), @parts,
         CASE WHEN @state::text = 'queued' THEN now() END)
 ON CONFLICT (requested_by, project_id, request_id) WHERE request_id IS NOT NULL DO UPDATE SET
     push_token_hash = CASE WHEN runs.state = 'waiting' AND runs.push_token_hash IS NOT NULL THEN EXCLUDED.push_token_hash ELSE runs.push_token_hash END
@@ -186,6 +186,7 @@ WHERE runs.project_id = @project_id AND runs.tree_hash = @tree_hash AND runs.ima
   AND runs.workspace_commit = @workspace_commit AND runs.execution_policy = @execution_policy
   AND runs.state = 'finished' AND runs.verdict IN ('green', 'red') AND runs.answered_from IS NULL
   AND runs.command IS NOT DISTINCT FROM sqlc.narg(command)::text[] AND runs.units IS NOT DISTINCT FROM sqlc.narg(units)::jsonb
+  AND runs.shard_index IS NOT DISTINCT FROM sqlc.narg(shard_index)::integer AND runs.shard_total IS NOT DISTINCT FROM sqlc.narg(shard_total)::integer
   AND runs.kind = @kind AND runs.timeout_seconds = @timeout_seconds
   AND runs.judged_order IS NOT NULL
 ORDER BY runs.judged_order DESC
@@ -209,6 +210,7 @@ WHERE runs.id = @id AND runs.state = 'queued'
       AND judged.workspace_commit = @workspace_commit AND judged.execution_policy = @execution_policy
       AND judged.state = 'finished' AND judged.verdict IN ('green', 'red') AND judged.answered_from IS NULL
       AND judged.command IS NOT DISTINCT FROM sqlc.narg(command)::text[] AND judged.units IS NOT DISTINCT FROM sqlc.narg(units)::jsonb
+      AND judged.shard_index IS NOT DISTINCT FROM sqlc.narg(shard_index)::integer AND judged.shard_total IS NOT DISTINCT FROM sqlc.narg(shard_total)::integer
       AND judged.kind = @kind AND judged.timeout_seconds = @timeout_seconds
       AND judged.judged_order IS NOT NULL
     ORDER BY judged.judged_order DESC
@@ -261,3 +263,32 @@ FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON 
 WHERE runs.state = 'running' AND runs.agent_id = @agent_id
 ORDER BY runs.started_at, runs.id
 LIMIT 1000;
+
+-- name: InsertPartRun :exec
+-- One part of a split run, queued in the transaction that begins it (design B136), with a UUIDv7
+-- ascending in the declared order, so the queue keeps it.
+INSERT INTO runs (id, project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, tree_hash,
+    tree_files, tree_bytes, tree_submodules, requested_by, fresh, parent_run, part, shard_index, shard_total, queued_at)
+VALUES (@id, @project_id, @recipe, @command, @timeout_seconds, @kind, @image, 'queued', @commit_hash, @tree_hash,
+    @tree_files, @tree_bytes, @tree_submodules, @requested_by, @fresh, @parent_run, @part, @shard_index, @shard_total, clock_timestamp());
+
+-- name: ListPartRuns :many
+-- A split run's parts in declared order (design B136), on the index runs_parts.
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.parent_run = @parent_run::uuid
+ORDER BY runs.id;
+
+-- name: MarkPartMerged :execrows
+-- A part's end is in its split run's log (design B138): once, after the block is written.
+UPDATE runs SET part_merged_at = clock_timestamp()
+WHERE id = @id AND parent_run IS NOT NULL AND part_merged_at IS NULL AND state IN ('finished', 'cancelled');
+
+-- name: ListSplitRunsDue :many
+-- The split runs a start and a resynchronisation look at again (design B138): every running one,
+-- and every ended one that still has an open part.
+SELECT id FROM runs WHERE state = 'running' AND parts IS NOT NULL
+UNION
+SELECT parent.id FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
+WHERE part.state IN ('waiting', 'queued', 'running') AND parent.state IN ('finished', 'cancelled');

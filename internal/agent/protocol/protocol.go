@@ -433,6 +433,7 @@ type Assign struct {
 	Tree       string            `json:"tree"`
 	Image      string            `json:"image"`
 	Command    []string          `json:"command"`
+	Shard      *model.Shard      `json:"shard,omitempty"` // a shard of a split run's part (B135)
 	Build      *BuildAssignment  `json:"build,omitempty"`
 	Unit       *UnitAssignment   `json:"unit,omitempty"`
 	Timeout    int64             `json:"timeout"` // seconds
