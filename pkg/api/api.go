@@ -257,12 +257,11 @@ type RunItem struct {
 type RunLoad struct {
 	CPUSeconds *float64 `json:"cpuSeconds"`
 	CPULimit   *float64 `json:"cpuLimit"`
-	// ThrottledSeconds is the time the CPU limit held the command back, ThrottledPercent the
-	// share of the scheduler's periods it did so in.
-	ThrottledSeconds *float64 `json:"throttledSeconds"`
+	// ThrottledPercent is the share of the scheduler's periods in which the CPU limit held the
+	// command back: the figure for its own limit.
 	ThrottledPercent *float64 `json:"throttledPercent"`
-	// CPUWaitSeconds is the time it waited for a CPU other than for its limit; the memory and IO
-	// waits the time some of its tasks stalled on either.
+	// The waits are the time some of its tasks stalled: for a CPU (its own limit included, so
+	// read it beside ThrottledPercent and Neighbours), for memory, for IO.
 	CPUWaitSeconds    *float64 `json:"cpuWaitSeconds"`
 	MemoryWaitSeconds *float64 `json:"memoryWaitSeconds"`
 	IOWaitSeconds     *float64 `json:"ioWaitSeconds"`

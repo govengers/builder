@@ -3143,17 +3143,11 @@
             "format": "double",
             "nullable": true,
             "type": "number"
-          },
-          "throttledSeconds": {
-            "format": "double",
-            "nullable": true,
-            "type": "number"
           }
         },
         "required": [
           "cpuSeconds",
           "cpuLimit",
-          "throttledSeconds",
           "throttledPercent",
           "cpuWaitSeconds",
           "memoryWaitSeconds",

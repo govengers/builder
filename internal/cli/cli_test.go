@@ -25,6 +25,7 @@ import (
 	"github.com/govengers/builder/internal/follow"
 	"github.com/govengers/builder/internal/push"
 	"github.com/govengers/builder/internal/snapshot"
+	"github.com/govengers/builder/pkg/api"
 )
 
 const (
@@ -944,3 +945,27 @@ func commitInRepository(t *testing.T, directory string) string {
 type fullDisk struct{}
 
 func (fullDisk) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+// A followed run says its load under the verdict line, and --json carries it (B133).
+func TestRunSaysTheLoadOfARunThatIsNotGreen(t *testing.T) {
+	red := func(t *testing.T) *harness {
+		t.Helper()
+		harness := newHarness(t)
+		harness.api.run.Verdict, harness.api.run.ExitCode = cli.VerdictRed, new(1)
+		harness.api.run.Load = &api.RunLoad{ThrottledPercent: new(45.0), Neighbours: new(int64(2))}
+		harness.follower.end = follow.End{State: "finished", Verdict: "red", ExitCode: new(1), Offset: 13}
+		return harness
+	}
+
+	text := red(t)
+	require.Equal(t, cli.ExitRed, text.run("run", "check"))
+	require.Contains(t, text.stderr.String(), "\nload: throttled in 45% of periods  neighbours 2\n")
+
+	events := red(t)
+	require.Equal(t, cli.ExitRed, events.run("run", "check", "--json"))
+	decoded := decodeEvents(t, events.stdout.String())
+	load, is := decoded[len(decoded)-1]["load"].(map[string]any)
+	require.True(t, is, "the end event carries the load")
+	require.InDelta(t, 45, load["throttledPercent"], 0)
+	require.InDelta(t, 2, load["neighbours"], 0)
+}

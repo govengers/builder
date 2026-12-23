@@ -83,8 +83,8 @@ func toRunItem(run model.Run) api.RunItem {
 }
 
 // toRunLoad is the load on a run's command in the API's units (B133), null when unknown. The CPU
-// wait is the sandbox's own CPU pressure less the time it was throttled: what it waited for its
-// neighbours.
+// wait is the CPU pressure as measured, the command's own limit included: throttled_usec is
+// summed over the CPUs, so it cannot be taken from a wall time.
 func toRunLoad(load *model.Load) *api.RunLoad {
 	if load == nil {
 		return nil
@@ -96,7 +96,7 @@ func toRunLoad(load *model.Load) *api.RunLoad {
 		return new((time.Duration(*micros) * time.Microsecond).Seconds())
 	}
 	item := &api.RunLoad{
-		CPUSeconds: seconds(load.UsageMicros), CPULimit: load.CPULimit, ThrottledSeconds: seconds(load.ThrottledMicros),
+		CPUSeconds: seconds(load.UsageMicros), CPULimit: load.CPULimit, CPUWaitSeconds: seconds(load.CPUSomeMicros),
 		MemoryWaitSeconds: seconds(load.MemorySomeMicros), IOWaitSeconds: seconds(load.IOSomeMicros),
 		MemoryPeakBytes: load.MemoryPeakBytes, MemoryLimitBytes: load.MemoryLimitBytes, Neighbours: load.Neighbours,
 	}
@@ -106,9 +106,6 @@ func toRunLoad(load *model.Load) *api.RunLoad {
 			percent = min(100*float64(*load.ThrottledPeriods)/float64(*load.Periods), 100)
 		}
 		item.ThrottledPercent = &percent
-	}
-	if load.CPUSomeMicros != nil && load.ThrottledMicros != nil {
-		item.CPUWaitSeconds = seconds(new(max(*load.CPUSomeMicros-*load.ThrottledMicros, 0)))
 	}
 	return item
 }

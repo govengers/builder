@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/execute"
@@ -119,4 +122,39 @@ func TestAnExecutionWithoutExitedHasNoLoad(t *testing.T) {
 	})
 	require.Nil(t, result.Load)
 	require.Nil(t, result.LoadJSON())
+}
+
+// secondReading runs during at the second reading of a cgroup, the one after `exited`.
+type secondReading struct {
+	execute.CgroupReader
+	readings atomic.Int32
+	during   func()
+}
+
+func (r *secondReading) Load(containerID string) model.Load {
+	if r.readings.Add(1) == 2 {
+		r.during()
+	}
+	return r.CgroupReader.Load(containerID)
+}
+
+// An execution that comes while the last reading is taken, after the command ended, is no
+// neighbour of it.
+func TestAnExecutionAfterTheCommandsEndIsNoNeighbour(t *testing.T) {
+	t.Parallel()
+	result, _, _ := executesOn(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		runner.exited(0)
+		runner.echo()
+	}, func(runtime *fakeRuntime) {
+		runtime.options = func(options execute.Options) execute.Options {
+			options.Cgroups = &secondReading{CgroupReader: options.Cgroups, during: func() {
+				late := runtime.executor().Execute(t.Context(), execute.Assignment{ID: uuid.New(), Fence: 1, Project: uuid.New(), Sandbox: uuid.New(), Image: missingImage})
+				assert.NoError(t, late.Release(t.Context()))
+			}}
+			return options
+		}
+	})
+	require.NotNil(t, result.Load)
+	require.Equal(t, int64(0), *result.Load.Neighbours)
 }

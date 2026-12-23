@@ -234,7 +234,6 @@ export interface RunItem {
 export interface RunLoad {
   cpuSeconds: number | null
   cpuLimit: number | null
-  throttledSeconds: number | null
   throttledPercent: number | null
   cpuWaitSeconds: number | null
   memoryWaitSeconds: number | null

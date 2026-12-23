@@ -2,13 +2,18 @@ package cli
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
 
-// loadWorthSaying is the share of the command's time a green run has to be throttled or waiting
-// for one thing before its load is said (B133).
-const loadWorthSaying = 0.1
+// A green run says its load (B133) when it was throttled in more than throttledWorthSaying
+// percent of the scheduler's periods, or waited for one thing for more than a waitWorthSaying-th
+// of its command's time.
+const (
+	throttledWorthSaying = 10
+	waitWorthSaying      = 10
+)
 
 // loadLine is the line about the load on a run's command, after its verdict line (B133): always
 // for a run that is not green (red, timed out, errored), for a green one only when the load
@@ -26,12 +31,8 @@ func loadLine(run Run) string {
 		}
 		parts = append(parts, part)
 	}
-	if load.ThrottledSeconds != nil {
-		part := "throttled " + seconds(*load.ThrottledSeconds)
-		if load.ThrottledPercent != nil {
-			part += fmt.Sprintf(" (%.0f%% of periods)", *load.ThrottledPercent)
-		}
-		parts = append(parts, part)
+	if load.ThrottledPercent != nil {
+		parts = append(parts, fmt.Sprintf("throttled in %.0f%% of periods", *load.ThrottledPercent))
 	}
 	var waits []string
 	for _, wait := range []struct {
@@ -45,6 +46,9 @@ func loadLine(run Run) string {
 	if len(waits) > 0 {
 		parts = append(parts, "waited for "+strings.Join(waits, ", "))
 	}
+	if load.Neighbours != nil {
+		parts = append(parts, fmt.Sprintf("neighbours %d", *load.Neighbours))
+	}
 	if load.MemoryPeakBytes != nil {
 		part := "memory peak " + gibibytes(*load.MemoryPeakBytes)
 		if load.MemoryLimitBytes != nil {
@@ -52,30 +56,31 @@ func loadLine(run Run) string {
 		}
 		parts = append(parts, part)
 	}
-	if load.Neighbours != nil {
-		parts = append(parts, fmt.Sprintf("neighbours %d", *load.Neighbours))
-	}
 	if len(parts) == 0 {
 		return ""
 	}
 	return "load: " + strings.Join(parts, "  ")
 }
 
-// slowedByLoad says whether the command was throttled, or waited for a CPU, memory or IO, for
-// more than loadWorthSaying of its time; false when its time is unknown.
+// slowedByLoad says whether the CPU limit held the command back in enough of its periods, or it
+// waited for a CPU, memory or IO for long enough of its time (never, when its time is unknown).
 func slowedByLoad(run Run) bool {
-	var command float64
+	load := run.Load
+	if load.ThrottledPercent != nil && *load.ThrottledPercent > throttledWorthSaying {
+		return true
+	}
+	var command time.Duration
 	for _, stage := range run.StageDurations {
 		if stage.Stage == "command" {
-			command = (time.Duration(stage.Milliseconds) * time.Millisecond).Seconds()
+			command = time.Duration(stage.Milliseconds) * time.Millisecond
 		}
 	}
 	if command <= 0 {
 		return false
 	}
-	load := run.Load
-	for _, lost := range []*float64{load.ThrottledSeconds, load.CPUWaitSeconds, load.MemoryWaitSeconds, load.IOWaitSeconds} {
-		if lost != nil && *lost > loadWorthSaying*command {
+	for _, wait := range []*float64{load.CPUWaitSeconds, load.MemoryWaitSeconds, load.IOWaitSeconds} {
+		// the server's seconds are whole microseconds: compared as such, so a tenth is not over a tenth
+		if wait != nil && time.Duration(math.Round(*wait*1e6))*time.Microsecond*waitWorthSaying > command {
 			return true
 		}
 	}

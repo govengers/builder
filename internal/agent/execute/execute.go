@@ -1003,9 +1003,10 @@ type following struct {
 // the evidence of the command's end (B88, B133).
 func (f *following) exited(ctx context.Context, exited protocol.Exited) Evidence {
 	f.exitedAt, f.exitedSeen = exited.At, time.Now()
+	neighbours := int64(f.neighbours()) // the command ended: who comes during the reads is no neighbour of it
 	load := loadSince(f.baseline, f.executor.options.Cgroups.Load(f.box.container))
 	limits := f.assignment.Limits
-	load.CPULimit, load.MemoryLimitBytes, load.Neighbours = &limits.CPUs, &limits.Memory, new(int64(f.neighbours()))
+	load.CPULimit, load.MemoryLimitBytes, load.Neighbours = &limits.CPUs, &limits.Memory, &neighbours
 	f.load = &load
 	evidence := f.executor.collect(ctx, f.box, exited)
 	evidence.TimedOut, evidence.Timeout = f.timedOut, f.assignment.Timeout
