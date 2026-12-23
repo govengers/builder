@@ -4,7 +4,6 @@
 package execute
 
 import (
-	"fmt"
 	"time"
 
 	"github.com/govengers/builder/internal/model"
@@ -86,7 +85,7 @@ func Verdict(evidence Evidence) model.Outcome {
 		return errored(summary)
 	}
 	if evidence.TimedOut {
-		timedOut := model.Outcome{Verdict: model.VerdictRed, Summary: fmt.Sprintf("timed out after %d s", int(evidence.Timeout/time.Second))}
+		timedOut := model.TimedOut(evidence.Timeout)
 		if status := evidence.Exited.Status; status != 0 {
 			timedOut.ExitCode = &status // a red run's code is never 0 (B14)
 		}

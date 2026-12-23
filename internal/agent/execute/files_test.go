@@ -24,7 +24,7 @@ func TestTheOutcomeAndTheReleaseAreKept(t *testing.T) {
 
 	status := 0
 	outcome := protocol.Held{
-		Assignment: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "green", ExitCode: &status}, Digest: "sha256:abc",
+		Assignment: run, Fence: 2, Outcome: &protocol.Outcome{Verdict: "red", ExitCode: &status, TimedOut: true}, Digest: "sha256:abc",
 		LogBytes: 11, Stages: json.RawMessage(`{}`),
 	}
 	require.NoError(t, execute.WriteOutcome(directory, outcome))

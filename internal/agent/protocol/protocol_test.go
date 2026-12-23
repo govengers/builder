@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
 )
 
 // An accepted or started frame without its time is malformed (1007): it would record its
@@ -223,4 +224,17 @@ func TestASettledCarriesPromote(t *testing.T) {
 		"promote only with finished")
 	require.NoError(t, protocol.Decode([]byte(`{"type":"settled","assignment":"`+uuid.NewString()+`","fence":1,"promote":true}`), &protocol.Settled{}),
 		"a settled without its state is not judged")
+}
+
+// An outcome's frame form keeps a timeout, and a frame without the field reads false (B132).
+func TestAnOutcomeKeepsATimeout(t *testing.T) {
+	t.Parallel()
+	encoded, err := json.Marshal(protocol.OutcomeOf(model.TimedOut(time.Second)))
+	require.NoError(t, err)
+	var decoded protocol.Outcome
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.Equal(t, model.TimedOut(time.Second), decoded.Model())
+
+	require.NoError(t, json.Unmarshal([]byte(`{"verdict":"red","exitCode":1,"summary":""}`), &decoded))
+	require.False(t, decoded.Model().TimedOut)
 }

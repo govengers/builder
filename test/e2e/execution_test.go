@@ -135,6 +135,7 @@ func TestARunIsPushedExecutedFollowedAndJudged(t *testing.T) {
 	timedOut, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: slow.ID})
 	require.NoError(t, err)
 	require.Equal(t, "timed out after 1 s", timedOut.Summary)
+	require.True(t, timedOut.TimedOut)
 	require.Equal(t, testapplication.DigestOf("example.com/sandbox:1"), *timedOut.ImageDigest)
 }
 

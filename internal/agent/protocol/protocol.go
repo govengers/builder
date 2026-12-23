@@ -569,6 +569,18 @@ type Outcome struct {
 	Verdict  string `json:"verdict"`
 	ExitCode *int   `json:"exitCode"`
 	Summary  string `json:"summary"`
+	// TimedOut is a red verdict by the recipe's timeout (B132); absent reads false.
+	TimedOut bool `json:"timedOut,omitempty"`
+}
+
+// OutcomeOf is the frame's form of a verdict.
+func OutcomeOf(outcome model.Outcome) Outcome {
+	return Outcome{Verdict: string(outcome.Verdict), ExitCode: outcome.ExitCode, Summary: outcome.Summary, TimedOut: outcome.TimedOut}
+}
+
+// Model is the verdict the frame holds.
+func (o Outcome) Model() model.Outcome {
+	return model.Outcome{Verdict: model.Verdict(o.Verdict), ExitCode: o.ExitCode, Summary: o.Summary, TimedOut: o.TimedOut}
 }
 
 // Finished is an agent's verdict of its assignment (B86): the outcome, the digest of the image it

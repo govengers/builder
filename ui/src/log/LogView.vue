@@ -8,6 +8,7 @@
 // run's state changes; the verdict is the run's, never read from a closed socket.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type { RunState } from '@/api/types'
+import { verdictWord } from '@/runs/status'
 import { signedOut } from '@/session'
 import { formatBytes } from '@/ui/format'
 import Button from '@/ui/Button/Button.vue'
@@ -137,7 +138,7 @@ const statusText = computed(() => ({
     <div class="log__bar">
       <span class="log__status" :data-status="status" role="status">{{ statusText }}</span>
       <span class="log__size num">{{ formatBytes(size, 'en') }} · {{ count }} lines</span>
-      <span v-if="end" class="log__end">end of log at byte {{ end.offset }} · {{ end.state }}<template v-if="end.verdict">, verdict {{ end.verdict }}</template><template v-if="end.exitCode !== null">, exit code {{ end.exitCode }}</template></span>
+      <span v-if="end" class="log__end">end of log at byte {{ end.offset }} · {{ end.state }}<template v-if="end.verdict">, verdict {{ verdictWord(end) }}</template><template v-if="end.exitCode !== null">, exit code {{ end.exitCode }}</template></span>
       <span class="log__actions">
       <Button v-if="size > 0" size="sm" variant="ghost" data-action="downloadLog" @click="download">
         <template #icon><Icon name="download" /></template>Download

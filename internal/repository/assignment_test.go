@@ -113,6 +113,27 @@ func TestAVerdictFinishesTheAssignmentAndTheRunIsItsCopy(t *testing.T) {
 	require.Equal(t, assignment.LogBytes, ended.Stages.LogBytes)
 }
 
+// A red by timeout is kept with the run and with its assignment, and read back (B132).
+func TestATimeoutIsKeptWithTheRunAndItsAssignment(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	run := assigned(t, repositories, agentKey(t, repositories), uuid.New())
+	reported := time.Now()
+
+	_, err := repositories.Runs.Move(t.Context(), run.ID, "finish", func(current model.Run) (model.Run, error) {
+		return current.FinishedOn(model.AgentVerdict{
+			Agent: *run.AgentID, Fence: 1, Outcome: model.TimedOut(time.Minute), Digest: "sha256:" + strings.Repeat("a", 64),
+			Stages: model.Stages{Delivered: &reported, Reported: &reported},
+		})
+	})
+	require.NoError(t, err)
+
+	read, err := repositories.Runs.ByID(t.Context(), run.ID)
+	require.NoError(t, err)
+	require.True(t, read.TimedOut)
+	require.True(t, read.Assignment.Outcome.TimedOut)
+}
+
 // A verdict under another fence, or of another agent, finishes nothing (B83).
 func TestAVerdictOfAnotherFenceFinishesNothing(t *testing.T) {
 	t.Parallel()
