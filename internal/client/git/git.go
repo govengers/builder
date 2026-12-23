@@ -8,7 +8,8 @@
 //
 // receive-pack runs as `git receive-pack --stateless-rpc` rather than behind `git http-backend`:
 // the server answers exactly the two routes of B64 itself, no CGI environment maps a URL to a
-// service, and upload-pack cannot be reached by any configuration.
+// service, and no configuration reaches upload-pack through them. upload-pack runs for the agents'
+// two routes alone (uploadpack.go, B134), listing no ref.
 package git
 
 import (
@@ -95,7 +96,9 @@ type Repositories struct {
 	// base refs at once.
 	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
 	// windows are the ends of the collection windows this server runs, by project (B117).
-	windows     sync.Map // uuid.UUID -> time.Time
+	windows sync.Map // uuid.UUID -> time.Time
+	// uploadWait is UploadPack's bound of its hold's wait, a test's to shorten.
+	uploadWait  time.Duration
 	holdMetrics *HoldMetrics
 }
 
@@ -109,7 +112,7 @@ func New(options *Options) (*Repositories, error) {
 		maximumBases: cmp.Or(options.MaximumBaseRefs, defaultMaximumBaseRefs), holdMetrics: options.HoldMetrics,
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
 		staging: filepath.Join(options.DataDirectory, stagingDirectory), limitExecutable: options.LimitExecutable,
-		dataDirectory: options.DataDirectory, home: filepath.Join(options.DataDirectory, homeDirectory),
+		dataDirectory: options.DataDirectory, home: filepath.Join(options.DataDirectory, homeDirectory), uploadWait: uploadHoldWait,
 	}, nil
 }
 
