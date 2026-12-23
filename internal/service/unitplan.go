@@ -59,6 +59,25 @@ func plannedUnits(run model.Run, modulePath string, plan units.Plan, results uni
 	return planned, nil
 }
 
+// skippedPackages counts the candidates that are no unit (B120), as plannedUnits passes them by.
+func skippedPackages(modulePath string, plan units.Plan, results units.BuildResults) model.SkippedPackages {
+	binaries := map[int]bool{}
+	for _, binary := range results.Binaries {
+		binaries[binary.Index] = true
+	}
+	var skipped model.SkippedPackages
+	for _, checked := range units.Check(plan, modulePath, results.Report, binaries) {
+		switch entry := checked.Entry; {
+		case entry == nil || entry.State == units.StateFailed || entry.Tests:
+		case entry.State == units.StateExcluded:
+			skipped.Excluded++
+		default:
+			skipped.Untested++
+		}
+	}
+	return skipped
+}
+
 // unitBinary is the binary of a candidate, its hash as the agent sent it.
 func unitBinary(index int, hash string) (*model.UnitBinary, error) {
 	binary := &model.UnitBinary{Index: index}

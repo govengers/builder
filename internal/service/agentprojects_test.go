@@ -1,14 +1,17 @@
 package service_test
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 )
@@ -175,6 +178,81 @@ func TestAHelloThatNamesFewerProjectsEndsItsPinnedRun(t *testing.T) {
 	require.Empty(t, again.Hello(hello).Assignments)
 
 	endedWith(t, application, run, "the agent does not take project builder")
+}
+
+// plannerProxy is the planning on an application that has to exist before it can be made.
+type plannerProxy struct{ *service.UnitPlanner }
+
+// The units after a build ask the same before one is made: a connection that does not take the
+// project gets no unit (B158), and with no other agent the run ends errored at the second of its
+// waiting deadlines, its waiting units cancelled (B143).
+func TestNoUnitIsMadeForAConnectionThatDoesNotTakeItsProject(t *testing.T) {
+	t.Parallel()
+	for name, sameSession := range map[string]bool{"the same session": true, "a new session": false} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			proxy := &plannerProxy{}
+			afterFunc, armed := deadlines()
+			application := testapplication.NewWithExecution(t, postgres,
+				testapplication.ExecutionOptions{OnAgents: true, AgentUnits: proxy, AgentAfterFunc: afterFunc})
+			runs, stored, planner := treePlanner(t, application, moduleTree{})
+			proxy.UnitPlanner = planner // before any agent dials, so before anything asks
+			hello := testapplication.NewHello()
+			setup := queueUnitsRun(t, application, hello)
+			require.NoError(t, runs.InOneTransaction(t.Context(), "queueRun", func(ctx context.Context) error {
+				run, err := runs.ByID(ctx, setup.run)
+				if err != nil {
+					return err
+				}
+				return planner.RunQueued(ctx, *run)
+			}))
+			build := builds(t, setup.agent)
+			finishBuildWithUnits(t, setup.agent, build)
+			require.Eventually(t, func() bool {
+				waiting, err := stored.Queued(t.Context(), setup.run, nil, 10)
+				return err == nil && len(waiting) == 2
+			}, 20*time.Second, 20*time.Millisecond)
+			require.NoError(t, setup.agent.Connection.Close())
+			if !sameSession {
+				hello.Session = uuid.New()
+			}
+			hello.Projects = model.AgentProjects{"other"}
+			again := application.DialAgent(t, testapplication.AgentDial{Key: setup.key})
+			again.Hello(hello)
+			again.Capacity(2, 2, 0)
+			requireNoAssign(t, again)
+			require.Zero(t, unitRows(t, setup))
+
+			// the application under test waits for no image, so a unit's waiting deadlines are
+			// armed as already due
+			due := func(delay time.Duration) bool { return delay < 0 }
+			awaitTimer(t, armed, due).work() // the first waiting deadline
+			awaitTimer(t, armed, due).work() // the last one
+
+			endedWith(t, application, setup.run, "no connected agent takes project builder")
+			ended, err := application.Runs.ByID(t.Context(), setup.run)
+			require.NoError(t, err)
+			require.Equal(t, model.VerdictErrored, ended.Verdict)
+			waiting, err := stored.Queued(t.Context(), setup.run, nil, 10)
+			require.NoError(t, err)
+			require.Empty(t, waiting, "the waiting units are cancelled with the run")
+			require.Zero(t, unitRows(t, setup))
+		})
+	}
+}
+
+// finishBuildWithUnits ends the build green with two test binaries and no free slot for them.
+func finishBuildWithUnits(t *testing.T, agent *testapplication.FakeAgent, build protocol.Assign) {
+	t.Helper()
+	results, reference, err := protocol.NewUnitResults(build.Assignment, build.Fence, twoBinaries(t))
+	require.NoError(t, err)
+	agent.Send(results)
+	exit := 0
+	agent.Send(protocol.Finished{
+		Type: protocol.TypeFinished, Assignment: build.Assignment, Fence: build.Fence,
+		Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}, UnitResults: &reference,
+	})
+	agent.Capacity(2, 0, build.Seq)
 }
 
 // A unit is given up where its agent takes its run's project no longer, also one of a run another

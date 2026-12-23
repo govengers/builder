@@ -51,6 +51,7 @@ import (
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/units"
 	"github.com/govengers/builder/internal/web"
 )
 
@@ -129,6 +130,7 @@ type executionConfiguration struct {
 	workspaceMaximumMebibytes int
 	workspaceMaximumFiles     int
 	waitingDeadlineSeconds    int
+	blobDiskFloorGibibytes    int
 	answerMaximumAgeHours     int
 }
 
@@ -233,6 +235,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("PACK_MAXIMUM_MEBIBYTES").Default(500).Into(&values.execution.packMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
+		config.Int("BLOB_DISK_FLOOR_GIBIBYTES").Default(20).Into(&values.execution.blobDiskFloorGibibytes), // B144; model.BlobDiskFloor by test
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
 		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds),          // B85
 		config.String("TIME_ZONE").Default("UTC").Into(&values.figures.timeZoneName),           // the day of the live figures (B43)
@@ -420,6 +423,7 @@ type services struct {
 	projects            *service.ProjectService
 	runs                *service.RunService
 	keys                *service.KeyService
+	units               *service.UnitPlanner // the planning of units runs
 	runRecords          *repository.RunRepository
 	projectRecords      *repository.ProjectRepository
 	housekeepingRecords *repository.HousekeepingRepository
@@ -617,9 +621,12 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 		ProjectRepository: projectRepository, Mirror: created.publisher, Locks: locks, Leadership: options.Leader, Fetches: created.origins,
 		Secrets: created.secrets, Trust: created.trust,
 	})
+	if created.units, err = newUnitPlanner(pool, runRepository, remote); err != nil {
+		return nil, err
+	}
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
-		RunRepository: runRepository, Pins: remote, Trees: remote, TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version,
-		ServerExecutes: options.Execution.executionMode == executionServer,
+		Units: unitsCanceller(options.Execution, created.units), RunRepository: runRepository, Pins: remote, Trees: remote,
+		TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version, ServerExecutes: options.Execution.executionMode == executionServer,
 	})
 	created.facts, failures[3] = service.NewFactService(&service.FactServiceOptions{
 		FactRepository: factRepository, Emitter: options.Emitter, RetentionDays: options.Figures.factRetentionDays,
@@ -902,4 +909,27 @@ func recovering(work func() error) func() error {
 		}()
 		return work()
 	}
+}
+
+// unitsCanceller is the run service's planning of units runs: nil where the server executes itself,
+// which refuses a units run at its request (B80).
+func unitsCanceller(execution executionConfiguration, planner *service.UnitPlanner) service.UnitsCanceller {
+	if execution.executionMode == executionServer {
+		return nil
+	}
+	return planner
+}
+
+// plannedLayouts is how many trees' layouts the planner of units runs keeps.
+const plannedLayouts = 16
+
+// newUnitPlanner is the planning of units runs (B120): it reads a run's tree from remote.
+func newUnitPlanner(pool *pgxpool.Pool, runs *repository.RunRepository, remote *git.Repositories) (*service.UnitPlanner, error) {
+	stored, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: pool})
+	if err != nil {
+		return nil, err
+	}
+	return service.NewUnitPlanner(&service.UnitPlannerOptions{
+		RunRepository: runs, RunUnitRepository: stored, Trees: remote.Tree, Layouts: units.NewLayouts(plannedLayouts),
+	})
 }

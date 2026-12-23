@@ -58,7 +58,8 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is counted once at intake and `errored` before it is offered or becomes a base (B92): a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
-| `AGENT_GRACE_SECONDS` | `75` | How long after the end of an agent's connection (or the leader's own acquisition) the leader gives the agent's runs away, at least 75 (design B85); `welcome` tells it to the agents. |
+| `BLOB_DISK_FLOOR_GIBIBYTES` | `20` | Free space of the data volume an upload of a test binary leaves at least (B144): below it the upload is refused (507) and the build ends `errored`. `0` leaves no floor; a negative value stops the server at its start. |
+| `AGENT_GRACE_SECONDS` | `75` | How long after the end of an agent's connection (or the leader's own acquisition) the leader gives the agent's runs away, at least 75 (design B85); `welcome` tells it to the agents. A units run that no agent can take ends after twice this, 150 s by default (B143). |
 | `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43) and the Insights page's rollups count by (B118), e.g. `Europe/Berlin`. The image carries the zone database. A change computes the rollups of the whole retention again after the next start. |
 | `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that end before the oldest retained day of `TIME_ZONE` begins, and the Insights rollups of the days before it (B118). |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
@@ -526,8 +527,8 @@ Draining a node: `kubectl drain <node> --ignore-daemonsets --delete-emptydir-dat
 its sandboxes; their runs end as at an agent's restart. The claim stays bound to its node, so the agent is
 pending until `kubectl uncordon <node>`.
 
-To change an agent in a cluster without losing a run, drain it (design B153), wait until it says it is drained,
-and then change it:
+To change an agent in a cluster without losing what it runs, drain it (design B153), wait until it says it is
+drained, and then change it:
 
 ```
 kubectl exec builder-agent-<node>-0 -c agent -- kill -USR1 1
@@ -538,7 +539,9 @@ kubectl apply -k <overlay>
 A drained agent does not end, since its StatefulSet would start it again: it stays connected without a slot and
 ready, with the annotation `builder.drained` on its pod, until its pod goes. The change may be the upgrade above,
 `kubectl delete -k <overlay>`, a node's drain, or, to take runs again with nothing changed,
-`kubectl delete pod builder-agent-<node>-0`. Queued runs wait meanwhile.
+`kubectl delete pod builder-agent-<node>-0`. Queued runs wait meanwhile. A split run (one with units) is running,
+not queued: its waiting units go to other agents. With no other agent that could take them it waits for two
+deadlines, 150 s by default, and then ends `errored`, its summary saying that the project's agents drain (B143).
 
 Upgrade: set the server's release in the overlay (`images`) and apply it, with the server's own upgrade
 (below). The pod is replaced; its runs end as at an agent's restart, and the new pod removes the sandboxes
@@ -597,7 +600,11 @@ same protocol.
 What happens to runs:
 
 - A drained agent takes no new run, finishes what it runs and ends itself with exit code 0; the Fleet page shows it
-  `draining` until then. No run is lost. The wait is as long as its longest run.
+  `draining` until then. The wait is as long as its longest run or unit.
+- A split run's waiting units go to other agents. With no other agent that could take them the run waits for two
+  deadlines, 150 s by default, and then ends `errored`, unless an agent that could, this one started again included,
+  connects within that time (B143). The summary says that no connected agent takes the project; while the drained
+  agent is still connected, because it still runs something, it says that the project's agents drain.
 - A queued run stays queued and goes to another agent that has its image, or to this one once it is back (the image
   rule above).
 
