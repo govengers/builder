@@ -408,6 +408,7 @@ func (h *AgentHub) lockKey(ctx context.Context, key uuid.UUID) (func(), error) {
 
 // connect writes the agent's hello, fenced and bounded.
 func (h *AgentHub) connect(ctx context.Context, key uuid.UUID, hello model.AgentConnection) (int64, *time.Time, error) {
+	h.noteRuntime(key, hello.Runtime) // before the write, whose change has the list read again at once
 	writing, release := h.fence(ctx)
 	defer release()
 	bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
