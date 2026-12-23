@@ -1431,7 +1431,7 @@ func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
 		we := wideevent.Begin(d.emitter, "run.intake")
 		defer we.Emit()
 		we.UUID("run.id", run.ID)
-		attempts, err := d.takeRefWithin(wideevent.NewContext(server, we), run)
+		outcome, attempts, err := d.takeRefWithin(wideevent.NewContext(server, we), run)
 		if attempts > 1 {
 			we.Int("run.intake_attempts", attempts)
 		}
@@ -1444,16 +1444,21 @@ func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
 			we.String("run.intake", "the run moved on").Success()
 		case err != nil:
 			we.Failure(err)
+		case outcome.Run == nil:
+			// a landed push's intake without its snapshot: the run waits on, for its deadline
+			we.String("run.intake", "no push found").Success()
 		default:
 			we.String("run.intake", "decided").Success()
 		}
 	})
 }
 
-// takeRefWithin takes the intake of a run with ref until its waiting deadline. A collection's
+// takeRefWithin takes the intake of a run with ref until its waiting deadline and answers what the
+// last attempt decided. A collection's
 // window that moved the deadline (B117) takes it again until the moved one: its holds then wait
 // the window out.
-func (d *Dispatcher) takeRefWithin(server context.Context, run model.Run) (int, error) {
+func (d *Dispatcher) takeRefWithin(server context.Context, run model.Run) (IntakeOutcome, int, error) {
+	var outcome IntakeOutcome
 	total := 0
 	for {
 		ctx, cancel := context.WithDeadline(server, waitingDeadline(run, d.deadline))
@@ -1464,14 +1469,15 @@ func (d *Dispatcher) takeRefWithin(server context.Context, run model.Run) (int, 
 			}
 			fenced, release := fence(ctx, d.leader)
 			defer release()
-			_, err := d.intake.Reconcile(fenced, run)
+			var err error
+			outcome, err = d.intake.Reconcile(fenced, run)
 			return err
 		}, intakeAnswered)
 		cancel()
 		total += attempts
 		var maintenance *model.MaintenanceError
 		if !errors.As(err, &maintenance) {
-			return total, err
+			return outcome, total, err
 		}
 		run.MaintenanceUntil = &maintenance.Until
 	}

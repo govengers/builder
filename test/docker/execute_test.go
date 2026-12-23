@@ -280,9 +280,9 @@ func TestARunPastItsTimeoutIsRed(t *testing.T) {
 }
 
 // A command that wants twice its CPU limit reports that it was throttled, and one that ran alone
-// no neighbours (B133): the figures of this host's real cgroup.
-func TestTheLoadOfARunIsMeasuredOnTheRuntime(t *testing.T) {
-	t.Parallel()
+// no neighbours (B133): the figures of this host's real cgroup. Not parallel: the package's
+// parallel tests wait until it ended, so none takes the CPU its container is to be throttled at.
+func TestTheLoadOfARunIsMeasuredOnTheRuntime(t *testing.T) { //nolint:paralleltest // alone, as above
 	side := newAgentSide(t, false)
 	result, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", "timeout 5 yes >/dev/null & timeout 5 yes >/dev/null; wait")
 	load := result.Load
@@ -290,6 +290,7 @@ func TestTheLoadOfARunIsMeasuredOnTheRuntime(t *testing.T) {
 	require.NotNil(t, load.Periods)
 	require.NotNil(t, load.ThrottledPeriods)
 	require.Positive(t, *load.Periods)
+	require.Positive(t, *load.ThrottledPeriods)
 	require.Greater(t, float64(*load.ThrottledPeriods)/float64(*load.Periods), 0.4, "two busy processes on one CPU")
 	require.NotNil(t, load.UsageMicros)
 	require.Positive(t, *load.UsageMicros)
