@@ -368,6 +368,43 @@ func TestAnIncompleteExecutionIsNotStored(t *testing.T) {
 	assert.Equal(t, []string{"a"}, executed)
 }
 
+// A snapshot run reuses only while a run of its recipe executed every unit within a day; else it
+// executes all and is that run. A run that reused is none.
+func TestWithoutAFullRunOfTheDayARunExecutesEveryUnit(t *testing.T) {
+	fixture := newReuseRuns(t)
+	summaryOf := func(rows map[string]model.RunUnit) string {
+		ended, err := fixture.runs.ByID(t.Context(), rows["a"].Run)
+		require.NoError(t, err)
+		return ended.Summary
+	}
+	age := func(rows map[string]model.RunUnit) {
+		_, err := fixture.application.Pool.Exec(t.Context(), "UPDATE runs SET created_at = created_at - interval '25 hours' WHERE id = $1", rows["a"].Run)
+		require.NoError(t, err)
+	}
+	first, _ := fixture.run(shop(), reuseAll, nil)
+	assert.Equal(t, "2 units green (full run of the day)", summaryOf(first))
+	second, executed := fixture.run(shop(), reuseAll, nil)
+	require.Empty(t, executed)
+
+	age(first)
+	require.Contains(t, summaryOf(second), "reused")
+	third, executed := fixture.run(shop(), reuseAll, nil)
+	assert.Equal(t, []string{".", "a"}, executed)
+	assert.Equal(t, "2 units green (full run of the day)", summaryOf(third))
+	_, executed = fixture.run(shop(), reuseAll, nil)
+	assert.Empty(t, executed)
+
+	// a run with a unit that did not end its execution is none either
+	age(third)
+	_, err := fixture.application.Pool.Exec(t.Context(), "UPDATE runs SET created_at = created_at - interval '25 hours' WHERE full_of_day")
+	require.NoError(t, err)
+	broken, _ := fixture.run(shop(), reuseAll, nil)
+	_, err = fixture.application.Pool.Exec(t.Context(), "UPDATE run_units SET outcome = 'errored' WHERE run_id = $1 AND directory = 'a'", broken["a"].Run)
+	require.NoError(t, err)
+	_, executed = fixture.run(shop(), reuseAll, nil)
+	assert.Equal(t, []string{".", "a"}, executed)
+}
+
 // A run of clean trust executes every unit, whatever is stored; a snapshot run takes a clean
 // run's result.
 func TestACleanRunAndOneOfUnknownTrustExecuteEveryUnit(t *testing.T) {

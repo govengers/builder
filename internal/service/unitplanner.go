@@ -259,13 +259,25 @@ func (p *UnitPlanner) built(ctx context.Context, run model.Run, build model.Assi
 		return err
 	}
 	rankUnits(rows, histories)
-	if err := p.withReuse(ctx, run, func(reuse *runReuse) error { return reuse.replay(ctx, rows) }); err != nil {
+	if err := p.replay(ctx, run, rows); err != nil {
 		return err
 	}
 	if err := p.write(ctx, run.ID, rows); err != nil {
 		return err
 	}
 	return p.conclude(ctx, run)
+}
+
+// replay decides the units an earlier result answers, and records a run that executes all as its
+// recipe's full run of the day.
+func (p *UnitPlanner) replay(ctx context.Context, run model.Run, rows []model.RunUnit) error {
+	return p.withReuse(ctx, run, func(reuse *runReuse) error {
+		fullOfDay, err := reuse.replay(ctx, rows)
+		if err != nil || !fullOfDay {
+			return err
+		}
+		return p.runs.SetFullOfDay(ctx, run.ID)
+	})
 }
 
 // write inserts a run's unit attempts, its first failure with them if one is decided red.

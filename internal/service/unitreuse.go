@@ -212,33 +212,42 @@ func (r *runReuse) lookupKey(ctx context.Context, unit model.RunUnit) (model.Uni
 	return full, nil
 }
 
+// fullRunInterval is how long a run that executed every unit of a recipe lets others reuse.
+const fullRunInterval = 24 * time.Hour
+
 // replay decides each waiting unit that a stored green answers; the others stay as they are.
 // Only a snapshot run reuses: a run of clean trust, or of a trust nobody could read, executes
-// every unit, which is what finds an input the key misses (B160).
-func (r *runReuse) replay(ctx context.Context, rows []model.RunUnit) error {
-	if r.run.Fresh || r.trust != model.TrustSnapshot {
-		return nil
+// every unit, which is what finds an input the key misses (B160). So does a snapshot run while no
+// run of its recipe executed every unit within a day; it answers true then, being that run.
+func (r *runReuse) replay(ctx context.Context, rows []model.RunUnit) (bool, error) {
+	reusable := func(unit model.RunUnit) bool { return unit.State == model.UnitQueued && r.reusable[unit.Directory] }
+	if r.run.Fresh || r.trust != model.TrustSnapshot || !slices.ContainsFunc(rows, reusable) {
+		return false, nil
+	}
+	full, err := r.units.HasFullRun(ctx, r.run.ProjectID, r.run.Recipe.Name, fullRunInterval)
+	if err != nil || !full {
+		return err == nil, err
 	}
 	for index, unit := range rows {
-		if unit.State != model.UnitQueued || !r.reusable[unit.Directory] {
+		if !reusable(unit) {
 			continue
 		}
 		var stored *model.UnitResult
-		full, err := r.lookupKey(ctx, unit)
+		key, err := r.lookupKey(ctx, unit)
 		if err == nil {
-			stored, err = r.results.Replay(ctx, r.run.ProjectID, full, r.trust, r.maximumAge)
+			stored, err = r.results.Replay(ctx, r.run.ProjectID, key, r.trust, r.maximumAge)
 		}
 		if errors.Is(err, model.ErrNotFound) || (err == nil && stored.Outcome != model.VerdictGreen) {
 			continue
 		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if rows[index], err = unit.Decided(replayedDecision(stored)); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return false, nil
 }
 
 // replayedDecision is a unit's decision from a stored green.

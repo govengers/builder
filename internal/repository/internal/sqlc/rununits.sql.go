@@ -119,6 +119,36 @@ func (q *Queries) HasAssignedRunUnit(ctx context.Context, runID uuid.UUID) (bool
 	return exists, err
 }
 
+const hasFullUnitRun = `-- name: HasFullUnitRun :one
+SELECT EXISTS (
+    SELECT FROM runs AS earlier
+    WHERE earlier.project_id = $1 AND earlier.recipe = $2 AND earlier.state = 'finished'
+        AND earlier.created_at >= clock_timestamp() - make_interval(secs => $3::double precision)
+        AND EXISTS (SELECT FROM run_units AS done WHERE done.run_id = earlier.id AND done.source = 'executed')
+        AND NOT EXISTS (
+            SELECT FROM run_units AS other
+            WHERE other.run_id = earlier.id AND other.notice IS DISTINCT FROM 'invalid-name'
+                AND (other.state <> 'decided' OR other.source <> 'executed' OR other.outcome = 'errored')
+        )
+)
+`
+
+type HasFullUnitRunParams struct {
+	ProjectID     uuid.UUID
+	Recipe        string
+	WithinSeconds float64
+}
+
+// Whether a finished run of the project's recipe, requested within the last within_seconds,
+// executed every unit it could (B160): a unit that is no package name never executes, every other
+// attempt is an execution that ended green or red.
+func (q *Queries) HasFullUnitRun(ctx context.Context, arg HasFullUnitRunParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasFullUnitRun, arg.ProjectID, arg.Recipe, arg.WithinSeconds)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listQueuedRunUnits = `-- name: ListQueuedRunUnits :many
 SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary, contradicted_run FROM run_units
 WHERE run_id = $1 AND state = 'queued'
@@ -531,20 +561,22 @@ SELECT (SELECT coalesce(runs.untested_packages, 0) FROM runs WHERE runs.id = $1)
        count(*) FILTER (WHERE outcome = 'red') AS red,
        count(*) FILTER (WHERE outcome = 'errored') AS errored,
        count(*) FILTER (WHERE source = 'replayed') AS reused,
+       (SELECT runs.full_of_day FROM runs WHERE runs.id = $1)::boolean AS full_of_day,
        count(*) FILTER (WHERE outcome = 'red' AND assignment_id IN
            (SELECT assignments.id FROM assignments WHERE assignments.run_id = $1 AND assignments.timed_out)) AS timed_out
 FROM run_units WHERE run_units.run_id = $1
 `
 
 type TallyRunUnitsRow struct {
-	Untested int64
-	Excluded int64
-	Waiting  int64
-	Green    int64
-	Red      int64
-	Errored  int64
-	Reused   int64
-	TimedOut int64
+	Untested  int64
+	Excluded  int64
+	Waiting   int64
+	Green     int64
+	Red       int64
+	Errored   int64
+	Reused    int64
+	FullOfDay bool
+	TimedOut  int64
 }
 
 // What a run's unit attempts came to, in one row however many there are (B125), and the packages
@@ -560,6 +592,7 @@ func (q *Queries) TallyRunUnits(ctx context.Context, runID uuid.UUID) (TallyRunU
 		&i.Red,
 		&i.Errored,
 		&i.Reused,
+		&i.FullOfDay,
 		&i.TimedOut,
 	)
 	return i, err

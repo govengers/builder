@@ -185,6 +185,7 @@ type Run struct {
 	UntestedPackages   *int64
 	ExcludedPackages   *int64
 	Trust              *string
+	FullOfDay          bool
 }
 
 type RunBlob struct {

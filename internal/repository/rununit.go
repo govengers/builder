@@ -298,8 +298,24 @@ func (r *RunUnitRepository) Tally(ctx context.Context, run uuid.UUID) (model.Uni
 	}
 	return model.UnitTally{
 		Waiting: int(row.Waiting), Green: int(row.Green), Red: int(row.Red), Errored: int(row.Errored), TimedOut: int(row.TimedOut), Reused: int(row.Reused),
-		Skipped: model.SkippedPackages{Untested: int(row.Untested), Excluded: int(row.Excluded)},
+		FullOfDay: row.FullOfDay,
+		Skipped:   model.SkippedPackages{Untested: int(row.Untested), Excluded: int(row.Excluded)},
 	}, nil
+}
+
+// HasFullRun says whether a finished run of the project's recipe, requested within within,
+// executed every unit it could (B160).
+func (r *RunUnitRepository) HasFullRun(ctx context.Context, project uuid.UUID, recipe string, within time.Duration) (bool, error) {
+	var found bool
+	err := r.write(ctx, func(queries *sqlc.Queries) error {
+		var err error
+		found, err = queries.HasFullUnitRun(ctx, sqlc.HasFullUnitRunParams{ProjectID: project, Recipe: recipe, WithinSeconds: within.Seconds()})
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("the full run of recipe %s: %w", recipe, mapError(err))
+	}
+	return found, nil
 }
 
 // CancelQueued cancels every unit of run that still waits and returns their number.

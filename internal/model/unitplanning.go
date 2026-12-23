@@ -7,8 +7,10 @@ type UnitTally struct {
 	// TimedOut are the red ones a timeout ended (B132).
 	TimedOut int
 	// Reused are the green ones answered by an earlier result (B122).
-	Reused  int
-	Skipped SkippedPackages
+	Reused int
+	// FullOfDay says the run executed every unit because no run of its recipe had within a day (B160).
+	FullOfDay bool
+	Skipped   SkippedPackages
 }
 
 // SkippedPackages counts the packages of a units run that are no unit (B120): compiled without

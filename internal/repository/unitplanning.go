@@ -71,6 +71,14 @@ func (r *RunRepository) Trust(ctx context.Context, id uuid.UUID) (model.Trust, e
 	return "", nil
 }
 
+// SetFullOfDay records that the run executes every unit as its recipe's full run of the day (B160).
+func (r *RunRepository) SetFullOfDay(ctx context.Context, id uuid.UUID) error {
+	if err := sqlc.New(r.transactions.database(ctx)).SetRunFullOfDay(ctx, id); err != nil {
+		return fmt.Errorf("record the full run of the day %s: %w", id, mapError(err))
+	}
+	return nil
+}
+
 // SetSkippedPackages records how many packages the run's build left no unit of (B120).
 func (r *RunRepository) SetSkippedPackages(ctx context.Context, id uuid.UUID, skipped model.SkippedPackages) error {
 	parameters := sqlc.SetRunSkippedPackagesParams{ID: id, Untested: new(int64(skipped.Untested)), Excluded: new(int64(skipped.Excluded))}

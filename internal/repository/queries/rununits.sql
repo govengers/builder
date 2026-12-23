@@ -31,6 +31,22 @@ WHERE run_id = @run_id AND unit = @unit AND attempt = @attempt
 -- The run whose stored green a red attempt contradicts (B160).
 UPDATE run_units SET contradicted_run = @contradicted_run WHERE run_id = @run_id AND unit = @unit AND attempt = @attempt;
 
+-- name: HasFullUnitRun :one
+-- Whether a finished run of the project's recipe, requested within the last within_seconds,
+-- executed every unit it could (B160): a unit that is no package name never executes, every other
+-- attempt is an execution that ended green or red.
+SELECT EXISTS (
+    SELECT FROM runs AS earlier
+    WHERE earlier.project_id = @project_id AND earlier.recipe = @recipe AND earlier.state = 'finished'
+        AND earlier.created_at >= clock_timestamp() - make_interval(secs => @within_seconds::double precision)
+        AND EXISTS (SELECT FROM run_units AS done WHERE done.run_id = earlier.id AND done.source = 'executed')
+        AND NOT EXISTS (
+            SELECT FROM run_units AS other
+            WHERE other.run_id = earlier.id AND other.notice IS DISTINCT FROM 'invalid-name'
+                AND (other.state <> 'decided' OR other.source <> 'executed' OR other.outcome = 'errored')
+        )
+);
+
 -- name: GetRunUnit :one
 SELECT * FROM run_units WHERE run_id = @run_id AND unit = @unit AND attempt = @attempt;
 
@@ -102,6 +118,7 @@ SELECT (SELECT coalesce(runs.untested_packages, 0) FROM runs WHERE runs.id = @ru
        count(*) FILTER (WHERE outcome = 'red') AS red,
        count(*) FILTER (WHERE outcome = 'errored') AS errored,
        count(*) FILTER (WHERE source = 'replayed') AS reused,
+       (SELECT runs.full_of_day FROM runs WHERE runs.id = @run_id)::boolean AS full_of_day,
        count(*) FILTER (WHERE outcome = 'red' AND assignment_id IN
            (SELECT assignments.id FROM assignments WHERE assignments.run_id = @run_id AND assignments.timed_out)) AS timed_out
 FROM run_units WHERE run_units.run_id = @run_id;

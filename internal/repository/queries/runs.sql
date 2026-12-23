@@ -354,6 +354,10 @@ UPDATE runs SET untested_packages = @untested, excluded_packages = @excluded WHE
 -- name: GetRunPlan :one
 SELECT plan_sha256 FROM runs WHERE id = @id;
 
+-- name: SetRunFullOfDay :exec
+-- The run executes every unit because no run of its recipe did within a day (B160).
+UPDATE runs SET full_of_day = true WHERE id = @id;
+
 -- name: GetRunTrust :one
 -- The trust of a units run as it was queued (B114).
 SELECT COALESCE(trust, '')::text FROM runs WHERE id = @id;
