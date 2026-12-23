@@ -126,7 +126,7 @@ func (e *executions) ProveCgroups(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("look the agent's image %s up: %w", e.probeImage, err)
 	}
-	return e.executor.ProveCgroups(ctx, id)
+	return e.executor.ProveCgroups(ctx, e.probeImage, id)
 }
 
 // The budget before a run's command (B85, B92, B117 (6)): its fetch and its sandbox's preparation

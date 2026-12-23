@@ -18,7 +18,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/checkout"
-	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -51,21 +51,21 @@ func (runtimeBeforeTheContainer) CreateNetwork(context.Context, string, map[stri
 
 func (runtimeBeforeTheContainer) RemoveNetwork(context.Context, string) error { return nil }
 
-func (runtimeBeforeTheContainer) CreateContainer(context.Context, engine.ContainerSpec) (string, error) {
+func (runtimeBeforeTheContainer) CreateContainer(context.Context, containers.ContainerSpec) (string, error) {
 	panic("no container before a checkout")
 }
 func (runtimeBeforeTheContainer) StartContainer(context.Context, string) error  { return nil }
 func (runtimeBeforeTheContainer) KillContainer(context.Context, string) error   { return nil }
 func (runtimeBeforeTheContainer) RemoveContainer(context.Context, string) error { return nil }
-func (runtimeBeforeTheContainer) InspectContainer(context.Context, string) (engine.ContainerState, error) {
-	return engine.ContainerState{}, engine.ErrNotFound
+func (runtimeBeforeTheContainer) InspectContainer(context.Context, string) (containers.ContainerState, error) {
+	return containers.ContainerState{}, containers.ErrNotFound
 }
 
-func (runtimeBeforeTheContainer) ListOwnContainers(context.Context) ([]engine.ContainerSummary, error) {
+func (runtimeBeforeTheContainer) ListOwnContainers(context.Context) ([]containers.ContainerSummary, error) {
 	return nil, nil
 }
 
-func (runtimeBeforeTheContainer) ListOwnNetworks(context.Context) ([]engine.NetworkSummary, error) {
+func (runtimeBeforeTheContainer) ListOwnNetworks(context.Context) ([]containers.NetworkSummary, error) {
 	return nil, nil
 }
 

@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
-	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
@@ -35,21 +35,21 @@ func (runtimeNever) CreateNetwork(context.Context, string, map[string]string) er
 
 func (runtimeNever) RemoveNetwork(context.Context, string) error { return errNever }
 
-func (runtimeNever) CreateContainer(context.Context, engine.ContainerSpec) (string, error) {
+func (runtimeNever) CreateContainer(context.Context, containers.ContainerSpec) (string, error) {
 	return "", errNever
 }
 func (runtimeNever) StartContainer(context.Context, string) error  { return errNever }
 func (runtimeNever) KillContainer(context.Context, string) error   { return errNever }
 func (runtimeNever) RemoveContainer(context.Context, string) error { return errNever }
-func (runtimeNever) InspectContainer(context.Context, string) (engine.ContainerState, error) {
-	return engine.ContainerState{}, errNever
+func (runtimeNever) InspectContainer(context.Context, string) (containers.ContainerState, error) {
+	return containers.ContainerState{}, errNever
 }
 
-func (runtimeNever) ListOwnContainers(context.Context) ([]engine.ContainerSummary, error) {
+func (runtimeNever) ListOwnContainers(context.Context) ([]containers.ContainerSummary, error) {
 	return nil, errNever
 }
 
-func (runtimeNever) ListOwnNetworks(context.Context) ([]engine.NetworkSummary, error) {
+func (runtimeNever) ListOwnNetworks(context.Context) ([]containers.NetworkSummary, error) {
 	return nil, errNever
 }
 
