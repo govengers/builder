@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/pkg/api"
 )
 
@@ -40,17 +41,17 @@ func TestAFollowResumesALogStreamWhosePathWentSilent(t *testing.T) {
 	run := server.submit(t, admin, "green")
 	proxy := newSilencingProxy(t, server.serverURL[len("http://"):])
 	// A resume at the log's end brings no byte: room for as many as the gap before the end frame takes.
-	follower, err := follow.New(&follow.Options{ServerURL: proxy.url, APIKey: adminKey, IdleTimeout: 3 * time.Second, InitialBackoff: 10 * time.Millisecond, MaximumAttempts: 100})
+	follower, err := follow.New(&follow.Options{ServerURL: proxy.url, APIKey: adminKey, IdleTimeout: 3 * time.Second, Limits: patience.Limits{InitialBackoff: 10 * time.Millisecond, MaximumAttempts: 100}})
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	var log bytes.Buffer
 	var offsets, received []int64 // each connection's offset, and the bytes received when it connected
 
-	end, err := follower.Follow(ctx, run.ID.String(), 0, &log, func(offset int64, _ int) {
+	end, err := follower.Follow(ctx, run.ID.String(), 0, &log, follow.Events{Connected: func(offset int64, _ int) {
 		offsets = append(offsets, offset)
 		received = append(received, int64(log.Len()))
-	})
+	}})
 
 	require.NoError(t, err, "the log so far: %q", log.String())
 	require.Equal(t, "first line\nline 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\n", log.String())

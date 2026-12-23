@@ -9,6 +9,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/patience"
 )
 
 const (
@@ -45,7 +46,7 @@ func (c *CLI) logCommand() *cli.Command {
 			if err != nil {
 				return err
 			}
-			verb := logVerb{api: api, follower: follower, reporter: c.reporterFor(command)}
+			verb := logVerb{api: api, follower: follower, reporter: c.reporterFor(command), limits: c.options.Lookups, again: askedCommand(runID, command)}
 			if command.IsSet(flagPart) {
 				if runID, err = verb.part(ctx, runID, command.String(flagPart)); err != nil {
 					return err
@@ -61,18 +62,36 @@ func (c *CLI) logCommand() *cli.Command {
 	}
 }
 
+// askedCommand is `builder log` of runID with the selectors it was given.
+func askedCommand(runID string, command *cli.Command) string {
+	asked := reattachCommand(runID)
+	if command.IsSet(flagPart) {
+		asked += " --" + flagPart + " " + command.String(flagPart)
+	}
+	if command.Bool(flagSource) {
+		asked += " --" + flagSource
+	}
+	return asked
+}
+
 // logVerb is one `builder log`.
 type logVerb struct {
 	api      API
 	follower LogFollower
 	reporter reporter
+	limits   patience.Limits
+	again    string // the command as asked for, for a lookup that gives up
 }
 
 // source answers the run that answered runID from the record (design B74).
 func (l logVerb) source(ctx context.Context, runID string) (string, error) {
-	run, err := l.api.Run(ctx, runID)
+	var run Run
+	err := l.lookUp(ctx, runID, func(ctx context.Context) (err error) {
+		run, err = l.api.Run(ctx, runID)
+		return err
+	})
 	if err != nil {
-		return "", fmt.Errorf("read run %s: %w", runID, err)
+		return "", fmt.Errorf("read run %s: %w%s", runID, err, l.followAgain(err))
 	}
 	if run.SourceRun == "" {
 		return "", fmt.Errorf("run %s was not answered from the record; its own log is: %s", runID, reattachCommand(runID))
@@ -88,7 +107,7 @@ func (l logVerb) follow(ctx context.Context, runID string, offset int64) error {
 		return &verdictError{code: ExitFailure}
 	}
 	if err != nil {
-		return fmt.Errorf("follow run %s: %w", runID, err)
+		return fmt.Errorf("follow run %s: %w; follow it again with: %s", runID, err, reattachCommand(runID))
 	}
 	run, unread := runAfterEnd(ctx, l.api, runID, end) // the end frame says all the verdict needs
 	measured := durations{}
@@ -157,7 +176,11 @@ func (c *CLI) cancelCommand() *cli.Command {
 // followLog writes the run's log through the reporter and answers the end frame.
 func followLog(ctx context.Context, follower LogFollower, output reporter, runID string, offset int64) (follow.End, error) {
 	log := output.log(runID)
-	end, err := follower.Follow(ctx, runID, offset, log, func(offset int64, attempt int) { output.following(runID, offset, attempt) })
+	end, err := follower.Follow(ctx, runID, offset, log, follow.Events{
+		Connected: func(offset int64, attempt int) { output.following(runID, offset, attempt) },
+		Lost:      func(cause error, patience time.Duration) { output.serverLost(runID, cause, patience) },
+		Back:      func(offset int64, attempt int) { output.serverBack(runID, offset, attempt) },
+	})
 	if closeError := log.Close(); closeError != nil && err == nil {
 		err = closeError
 	}

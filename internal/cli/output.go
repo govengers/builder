@@ -37,6 +37,12 @@ type reporter interface {
 	// following is a connection to the log stream of run that opened: at offset, the attempt-th
 	// connection of this follow.
 	following(runID string, offset int64, attempt int)
+	// serverLost is a follow whose server gives no answer, tried again for patience; serverBack the
+	// connection that opened after it. Each is one line on standard error, in both forms.
+	serverLost(runID string, cause error, patience time.Duration)
+	serverBack(runID string, offset int64, attempt int)
+	// serverAnswers is the end of a loss before the follow: a read of `builder log` succeeded.
+	serverAnswers()
 	// awaiting is a run with --ref that waits for its commit, which the server fetches from the
 	// project's origin (B113).
 	awaiting(run Run)
@@ -512,4 +518,30 @@ func (l *logLines) Close() error {
 	err := l.emit(string(l.pending))
 	l.pending = nil
 	return err
+}
+
+func (h *humanReporter) serverLost(runID string, cause error, patience time.Duration) {
+	h.line("lost the server while following run %s, trying again for up to %s: %v", runID, patience, cause)
+}
+
+func (h *humanReporter) serverBack(runID string, offset int64, _ int) {
+	h.line("the server is back; following run %s again from byte %d", runID, offset)
+}
+
+func (h *humanReporter) serverAnswers() {
+	h.line("the server is back")
+}
+
+func (j *jsonReporter) serverAnswers() {
+	j.stderr.serverAnswers()
+}
+
+func (j *jsonReporter) serverLost(runID string, cause error, patience time.Duration) {
+	j.stderr.serverLost(runID, cause, patience)
+}
+
+// serverBack is a following event as any connection's, and the line on standard error.
+func (j *jsonReporter) serverBack(runID string, offset int64, attempt int) {
+	j.following(runID, offset, attempt)
+	j.stderr.serverBack(runID, offset, attempt)
 }

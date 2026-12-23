@@ -15,6 +15,7 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/internal/push"
 	"github.com/govengers/builder/internal/snapshot"
 )
@@ -27,7 +28,7 @@ type Connection struct {
 
 // LogFollower follows a run's log stream to its end frame (B72).
 type LogFollower interface {
-	Follow(ctx context.Context, runID string, offset int64, output io.Writer, connected follow.Connected) (follow.End, error)
+	Follow(ctx context.Context, runID string, offset int64, output io.Writer, events follow.Events) (follow.End, error)
 }
 
 // Options are the CLI's collaborators and the process it runs in. main fills them from the real
@@ -58,6 +59,9 @@ type Options struct {
 	// AwaitGrace is how long a followed run with --ref may wait for its commit before the CLI
 	// says so (B113), 5 s when zero: a commit the server has is taken at once.
 	AwaitGrace time.Duration
+	// Lookups bound how long `builder log` tries the reads it needs before it can follow (--part,
+	// --source) while the server is away; zero values are those of a follow.
+	Lookups patience.Limits
 }
 
 // CLI runs the verbs.

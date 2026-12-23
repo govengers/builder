@@ -2,20 +2,18 @@ package cli
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/client"
 
+	"github.com/govengers/builder/internal/netfail"
+	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -60,12 +58,16 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 	if timeout <= 0 {
 		timeout = defaultRequestTimeout
 	}
+	transport := options.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
 	generated, err := apiclient.New(&client.Options{
 		BaseURL: server.JoinPath("api", "v1").String(),
 		APIKey:  options.APIKey,
 		// The generated client's RequestTimeout bounds its socket only; the REST calls need a
 		// client of their own whose timeout covers the answer's body.
-		HTTP:           &http.Client{Timeout: timeout, Transport: options.Transport},
+		HTTP:           &http.Client{Timeout: timeout, Transport: netfail.Transport(transport)},
 		RequestTimeout: timeout,
 	})
 	if err != nil {
@@ -124,7 +126,7 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 		if request.Retrying != nil {
 			request.Retrying(attempt+1, wait, err)
 		}
-		if err := waitFor(ctx, wait); err != nil {
+		if err := patience.Pause(ctx, wait); err != nil {
 			return RequestedRun{}, errors.Join(err, fmt.Errorf("the request of a run: %w", ctx.Err()))
 		}
 	}
@@ -142,7 +144,7 @@ func unknownToServer(err error, field string) bool {
 // (not_replayable, in_progress), or
 // no answer came while ctx still lives and the failure may heal within the request's bound: a
 // refused connection or a timeout (a server that restarts), not a host that does not resolve or a
-// TLS handshake that failed (see unhealable).
+// TLS handshake that failed (see netfail.Unhealable).
 func retryable(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -162,41 +164,7 @@ func retryable(ctx context.Context, err error) bool {
 		}
 		return false
 	}
-	return !unhealable(err) // a transport failure: the request may or may not have reached the server
-}
-
-// unhealable says whether a failure without an answer proves a setting wrong rather than a
-// server away: a name that does not resolve, or a TLS handshake that failed (a certificate the
-// CLI does not trust or that names another host, a server that speaks no TLS, an alert). A retry
-// would only hide a mistyped server URL for the request's whole bound.
-func unhealable(err error) bool {
-	var (
-		dnsError           *net.DNSError
-		certificateError   *tls.CertificateVerificationError
-		unknownAuthority   x509.UnknownAuthorityError
-		hostnameError      x509.HostnameError
-		invalidCertificate x509.CertificateInvalidError
-		recordHeaderError  tls.RecordHeaderError
-		alertError         tls.AlertError
-	)
-	// net/http turns a TLS record that is plain HTTP into an error of its own, by its text only.
-	return (errors.As(err, &dnsError) && dnsError.IsNotFound) ||
-		strings.Contains(err.Error(), "server gave HTTP response to HTTPS client") ||
-		errors.As(err, &certificateError) || errors.As(err, &unknownAuthority) ||
-		errors.As(err, &hostnameError) || errors.As(err, &invalidCertificate) ||
-		errors.As(err, &recordHeaderError) || errors.As(err, &alertError)
-}
-
-// waitFor waits wait, or until ctx ends.
-func waitFor(ctx context.Context, wait time.Duration) error {
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return !netfail.Unhealable(err) // a transport failure: the request may or may not have reached the server
 }
 
 // Run reads one run.
