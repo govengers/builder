@@ -7,7 +7,7 @@ INSERT INTO run_facts (
     slot_milliseconds, checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds,
     container_milliseconds, events_milliseconds, start_milliseconds, launch_milliseconds, command_milliseconds,
     remove_milliseconds, record_milliseconds, verdict_milliseconds, pack_bytes, pack_objects,
-    checkout_files, checkout_bytes, log_bytes, assign_milliseconds, deliver_milliseconds, report_milliseconds
+    checkout_files, checkout_bytes, log_bytes, assign_milliseconds, deliver_milliseconds, report_milliseconds, parent_run
 ) VALUES (
     @run_id, @finished_on, @finished_at, @project_id, @project, @recipe, @kind,
     @requested_by, @verdict, @replayed, @answered_from, @saved_seconds, @image_digest, @server_version, @request_milliseconds, @push_milliseconds,
@@ -15,7 +15,7 @@ INSERT INTO run_facts (
     @image_milliseconds, @network_milliseconds, @container_milliseconds, @events_milliseconds, @start_milliseconds,
     @launch_milliseconds, @command_milliseconds, @remove_milliseconds, @record_milliseconds, @verdict_milliseconds,
     @pack_bytes, @pack_objects, @checkout_files, @checkout_bytes, @log_bytes, @assign_milliseconds, @deliver_milliseconds,
-    @report_milliseconds
+    @report_milliseconds, @parent_run
 )
 ON CONFLICT (finished_on, run_id) DO NOTHING;
 

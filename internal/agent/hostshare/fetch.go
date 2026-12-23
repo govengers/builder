@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -16,62 +15,140 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
-
-	"github.com/govengers/builder/internal/process"
 )
 
 // waitDelay bounds how long a fetch's end waits for its output once its process group was killed.
 const waitDelay = 5 * time.Second
 
-// Fetch implements Objects (B80 (1), B92, B117 (6)): it creates the store once, owns it (takeStore),
-// takes the server's hold, and starts one `git fetch` at depth 1 of the commits from the server's repository by path,
-// writing refs/pins/<pin>/<commit> in the same process, under a timeout process of its own that
-// kills it after Options.Timeout. The lock's descriptor goes to that process group and the agent
-// closes its own right after the start, so the hold ends with the fetch. A canceled ctx kills the
-// group and waits for it.
+// Fetch implements Objects (B80 (1), B92, B117 (6), B146): it creates the store once and takes its
+// turn. A commit some pin of the store already names is complete there: it is pinned again locally
+// and the source is not asked. For the others it owns the store (takeStore), replaces one that has
+// outgrown its bounds (bring), opens the source, and starts one `git fetch` at depth 1 of
+// them from it, writing refs/pins/<pin>/<commit> in the same process, under a timeout process of its own that kills it
+// after Options.Timeout. The descriptors of the store's lock and of what the source holds go to
+// that process group and the agent closes its own right after the start, so a hold ends with the
+// fetch. A canceled ctx kills the group and waits for it. A failure the source names itself
+// (Remote.Close) is the fetch's, over git's words for it. The last commit asked for stays pinned
+// as the project's base, so the next fetch brings only its difference to it.
 func (s *Store) Fetch(ctx context.Context, project uuid.UUID, pin string, commits ...string) (string, error) {
-	if err := checkPin(pin, commits); err != nil {
+	if err := checkCallersPin(pin, commits); err != nil {
 		return "", err
 	}
 	if len(commits) == 0 {
 		return "", errors.New("hostshare: a fetch needs a commit")
 	}
-	if err := s.ensureStore(ctx, project); err != nil {
-		return "", err
-	}
+	commits = lastOfEach(commits)
 	release, err := s.admit(ctx, project)
 	if err != nil {
 		return "", fmt.Errorf("hostshare: wait for another fetch of %s: %w", project, err)
 	}
 	defer release()
-	if err := s.requireServerRepository(project); err != nil {
+	// Inside the turn: a replacement before it may have left no store.
+	if err := s.ensureStore(ctx, project, commits[0]); err != nil {
 		return "", err
 	}
+	if err := s.bring(ctx, project, pin, commits); err != nil {
+		return "", fmt.Errorf("hostshare: fetch %d commits of %s for %s: %w", len(commits), project, pin, err)
+	}
+	return s.GitDirectory(project), nil
+}
+
+// lastOfEach answers the commits, each once, where it is asked for last: git refuses two updates of
+// one ref in a transaction, and the last commit becomes the base.
+func lastOfEach(commits []string) []string {
+	unique := make([]string, 0, len(commits))
+	for i, commit := range commits {
+		if !slices.Contains(commits[i+1:], commit) {
+			unique = append(unique, commit)
+		}
+	}
+	return unique
+}
+
+// bring makes the commits complete in the store and pins them under pin and as the base: fetched
+// are only those no pin names. A store marked broken, one that outgrew its bounds before a fetch,
+// and one that cannot pin, its objects or refs broken, is replaced, and only while no caller's pin
+// reads it. The caller holds the store's turn.
+func (s *Store) bring(ctx context.Context, project uuid.UUID, pin string, commits []string) error {
+	defer s.measure(ctx, project) // what a fetch installed counts, whatever follows
+	pins, err := s.pins(ctx, s.GitDirectory(project))
+	if err != nil {
+		return err
+	}
+	read := pins.anyOfACallerBut(basePin)
+	if !read && (s.broken(project) || len(pins.without(commits)) > 0 && s.outgrown(project)) {
+		if err := s.replace(ctx, project, commits[0]); err != nil {
+			return err
+		}
+		pins = pinSet{}
+	}
+	fetched := pins.without(commits)
+	if len(fetched) > 0 {
+		if err := s.fetchPack(ctx, project, pin, fetched); err != nil {
+			return err
+		}
+	}
+	err = s.pinLocally(ctx, project, pin, commits, fetched)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if read {
+		s.markBroken(ctx, project)
+		return fmt.Errorf("%w: %w", ErrStoreDamaged, err)
+	}
+	wideevent.FromContext(ctx).Err("store.broken", err)
+	return s.refetch(ctx, project, pin, commits)
+}
+
+// fetchPack fetches the commits. A fetch into a store without a pack is a whole one, whose size is
+// recorded.
+func (s *Store) fetchPack(ctx context.Context, project uuid.UUID, pin string, commits []string) error {
+	before, err := s.packFiles(project)
+	if err != nil {
+		return err
+	}
+	if err := s.fetchInto(ctx, project, pin, commits); err != nil {
+		return err
+	}
+	if len(before) == 0 {
+		if err := s.recordWhole(project); err != nil {
+			wideevent.FromContext(ctx).Err("store.size_error", err) // the store is replaced at its next idle fetch
+		}
+	}
+	return nil
+}
+
+// fetchInto owns the store, opens the source and runs the fetch; the caller holds the store's turn.
+func (s *Store) fetchInto(ctx context.Context, project uuid.UUID, pin string, commits []string) error {
 	store := s.GitDirectory(project)
-	owned, err := takeStore(ctx, store)
+	owned, err := s.ownStore(ctx, project)
 	if err != nil {
-		return "", err
+		return err
 	}
-	if err := s.removeStaleLocks(project); err != nil {
-		_ = owned.Close()
-		return "", err
-	}
-	repository := s.serverRepository(project)
-	lock, err := takeHold(ctx, repository)
+	remote, err := s.source.Open(ctx, project)
 	if err != nil {
 		_ = owned.Close()
-		return "", err
+		return err
 	}
-	arguments := append(baseArguments(), "-c", "protocol.file.allow=always", "-c", "uploadpack.allowAnySHA1InWant=true",
-		"--git-dir="+store, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--no-auto-gc", "--depth=1", repository)
+	arguments := baseArguments()
+	for _, entry := range remote.Configuration {
+		arguments = append(arguments, "-c", entry)
+	}
+	arguments = append(arguments, "--git-dir="+store, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--no-auto-gc", "--depth=1", remote.URL)
 	for _, commit := range commits {
 		arguments = append(arguments, "+"+commit+":refs/pins/"+pin+"/"+commit)
 	}
-	if err := s.runFetch(ctx, []*os.File{lock, owned}, arguments); err != nil {
-		return "", fmt.Errorf("hostshare: fetch %d commits of %s for %s: %w", len(commits), project, pin, err)
+	err = s.runFetch(ctx, append(remote.Held, owned), arguments)
+	failed := remote.Close()
+	// A commit the server lacks is git's word alone: the server ends that answer by cutting it,
+	// which the source names as unreachable.
+	if err != nil && failed != nil && ctx.Err() == nil && !errors.Is(err, ErrTimedOut) && !errors.Is(err, ErrCommitMissing) {
+		return fmt.Errorf("%w (git: %v)", failed, err) //nolint:errorlint // git's text must not classify what the source named
 	}
-	s.measure(ctx, project)
-	return store, nil
+	if remote.MissingIsFinal && errors.Is(err, ErrCommitMissing) {
+		return fmt.Errorf("%w: %w", ErrCommitFinal, err)
+	}
+	return err
 }
 
 // admit waits, until ctx ends, for the project's store to have no fetch running, and answers the
@@ -89,7 +166,7 @@ func (s *Store) admit(ctx context.Context, project uuid.UUID) (func(), error) {
 }
 
 // runFetch runs the fetch under its supervisor (Supervise, B117 (6)): a process of its own that
-// gets the held files (the server's lock and the store's, its descriptors 3 and 4) and the read
+// gets the held files (the source's and the store's lock, its descriptors 3 and up) and the read
 // end of a pipe as its standard input, starts git in a process group of its own with them and
 // kills that group at the deadline or when the agent goes. The agent closes its own copies right
 // after the start, so both are held exactly as long as the fetch's processes live; it ends a fetch
@@ -111,7 +188,7 @@ func (s *Store) runFetch(ctx context.Context, held []*os.File, arguments []strin
 		return err
 	}
 	seconds := strconv.Itoa(max(1, int(s.options.Timeout.Seconds())))
-	supervision := append(append(slices.Clone(s.options.Supervisor[1:]), "--deadline", seconds, "--", s.options.Git), arguments...)
+	supervision := append(append(slices.Clone(s.options.Supervisor[1:]), "--held", strconv.Itoa(len(held)), "--deadline", seconds, "--", s.options.Git), arguments...)
 	command := exec.CommandContext(ctx, s.options.Supervisor[0], supervision...) //nolint:gosec // G204: the agent's own executable and arguments
 	command.Env = s.environment()
 	command.Stdin = pipes.reader
@@ -191,95 +268,4 @@ func (s *Store) measure(ctx context.Context, project uuid.UUID) {
 		return
 	}
 	we.Int64("store.bytes", size.bytes).Int("store.packs", size.packs)
-}
-
-// Unpin implements Objects: one `update-ref --stdin` deletes every ref of the pin. It takes the
-// store's turn as a fetch does, so it never races a fetch writing refs of the same pin.
-func (s *Store) Unpin(ctx context.Context, project uuid.UUID, pin string) error {
-	if err := checkPin(pin, nil); err != nil {
-		return err
-	}
-	release, err := s.admit(ctx, project)
-	if err != nil {
-		return fmt.Errorf("hostshare: wait for a fetch of %s: %w", project, err)
-	}
-	defer release() // held across the listing and the deletion
-	store := s.GitDirectory(project)
-	if _, err := os.Stat(store); errors.Is(err, os.ErrNotExist) {
-		return nil // nothing was fetched, nothing is pinned
-	}
-	owned, err := takeStore(ctx, store)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = owned.Close() }() // its git processes are this call's and ended
-	if err := s.removeStaleLocks(project); err != nil {
-		return err
-	}
-	refs, err := s.git(ctx, store, "for-each-ref", "--format=%(refname)", "refs/pins/"+pin+"/")
-	if err != nil {
-		return fmt.Errorf("hostshare: list the pins of %s: %w", pin, err)
-	}
-	var deletions strings.Builder
-	for ref := range strings.SplitSeq(strings.TrimSpace(string(refs)), "\n") {
-		if ref != "" {
-			deletions.WriteString("delete " + ref + "\n")
-		}
-	}
-	if deletions.Len() == 0 {
-		return nil
-	}
-	// The deletion inherits the store's lock: should the agent die while it runs, a new owner
-	// waits until it ended, so it never deletes a pin a later fetch wrote.
-	command := exec.CommandContext(ctx, s.options.Git, append(baseArguments(), "--git-dir="+store, "update-ref", "--stdin")...) //nolint:gosec // G204: the store's own executable and arguments
-	command.Env = s.environment()
-	command.Stdin = strings.NewReader(deletions.String())
-	command.ExtraFiles = []*os.File{owned}
-	command.WaitDelay = waitDelay
-	var output bytes.Buffer
-	command.Stdout, command.Stderr = &output, &output
-	group := &process.Group{}
-	group.Starts(command) // ctx's end kills its whole group
-	if err := process.RunInGroup(command, group); err != nil {
-		if ctx.Err() != nil {
-			err = fmt.Errorf("%w: %w", ctx.Err(), err)
-		}
-		return fmt.Errorf("hostshare: delete the pins of %s: %w: %s", pin, err, strings.TrimSpace(output.String()))
-	}
-	return nil
-}
-
-// UnpinAllBut implements Objects: every store below `<data>/agent/git/`, every pin of it keep does
-// not keep, one Unpin each.
-func (s *Store) UnpinAllBut(ctx context.Context, keep func(pin string) bool) error {
-	root := filepath.Dir(s.GitDirectory(uuid.Nil))
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("hostshare: list the stores: %w", err)
-	}
-	var errs []error
-	for _, entry := range entries {
-		project, parseErr := uuid.Parse(strings.TrimSuffix(entry.Name(), ".git"))
-		if !entry.IsDir() || !strings.HasSuffix(entry.Name(), ".git") || parseErr != nil {
-			continue // a store being created, or none of the agent's
-		}
-		refs, err := s.git(ctx, s.GitDirectory(project), "for-each-ref", "--format=%(refname)", "refs/pins/")
-		if err != nil {
-			errs = append(errs, fmt.Errorf("hostshare: list the pins of %s: %w", project, err))
-			continue
-		}
-		seen := map[string]bool{}
-		for ref := range strings.SplitSeq(strings.TrimSpace(string(refs)), "\n") {
-			pin, _, found := strings.Cut(strings.TrimPrefix(ref, "refs/pins/"), "/")
-			if ref == "" || !found || seen[pin] || keep(pin) {
-				continue
-			}
-			seen[pin] = true
-			errs = append(errs, s.Unpin(ctx, project, pin))
-		}
-	}
-	return errors.Join(errs...)
 }

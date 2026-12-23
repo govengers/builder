@@ -49,6 +49,12 @@ func (o *objectsFailing) Fetch(_ context.Context, _ uuid.UUID, pin string, commi
 
 func (*objectsFailing) UnpinAllBut(context.Context, func(string) bool) error { return nil }
 
+func (*objectsFailing) Load() error { return nil }
+
+func (*objectsFailing) Repair(context.Context, uuid.UUID, string, string) (bool, error) {
+	return false, nil
+}
+
 func (o *objectsFailing) Unpin(_ context.Context, _ uuid.UUID, pin string) error {
 	o.mutex.Lock()
 	o.attempts++
@@ -123,6 +129,70 @@ func TestTheRunsObjectsAreFetchedFirst(t *testing.T) {
 	var stages map[string]int64
 	require.NoError(t, json.Unmarshal(execution.Stages, &stages))
 	require.Contains(t, stages, "fetch")
+}
+
+// A server under maintenance or out of reach is tried again, as a commit not there yet is (B134);
+// when the time runs out first, the summary says which.
+func TestAFetchFromAServerOutOfReachIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	underMaintenance := fmt.Errorf("%w: %w", hostshare.ErrHeld, hostshare.ErrUnavailable) // the server's 503
+	objects := &objectsFailing{failures: []error{hostshare.ErrUnavailable, underMaintenance, hostshare.ErrNoRepository}}
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
+	running(t, executions.Background)
+	assign := protocol.Assign{Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}
+
+	execution := executions.Execute(t.Context(), assign, func(time.Time) {})
+
+	require.Len(t, objects.fetches, 3, "tried again after each passing failure, not after the final one")
+	require.Contains(t, execution.Outcome.Summary, "no repository")
+
+	unreachable := &objectsFailing{failures: []error{hostshare.ErrUnavailable, hostshare.ErrUnavailable, hostshare.ErrUnavailable}}
+	bounded, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	executions = agent.ExecutionsOf(agent.ExecutionsOptions{Objects: unreachable, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
+	running(t, executions.Background)
+
+	execution = executions.Execute(bounded, assign, func(time.Time) {})
+
+	require.Equal(t, "the run's objects could not be fetched: the server could not be reached", execution.Outcome.Summary)
+
+	// a 503 is a standby's, a pause's, a proxy's or a collection's: the summary claims none
+	unserved := &objectsFailing{failures: []error{underMaintenance, underMaintenance, underMaintenance}}
+	bounded, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	executions = agent.ExecutionsOf(agent.ExecutionsOptions{Objects: unserved, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
+	running(t, executions.Background)
+
+	execution = executions.Execute(bounded, assign, func(time.Time) {})
+
+	require.Equal(t, "the run's objects could not be fetched: the server could not serve them (unavailable, or the repository under maintenance)", execution.Outcome.Summary)
+}
+
+// A commit the server said it lacks ends the run at once; one the agent does not find by path yet
+// is tried again (B117, B134).
+func TestAFetchOfACommitTheServerLacksIsNotTriedAgain(t *testing.T) {
+	t.Parallel()
+	final := fmt.Errorf("%w: %w", hostshare.ErrCommitFinal, hostshare.ErrCommitMissing)
+	objects := &objectsFailing{failures: []error{final, final}}
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
+	running(t, executions.Background)
+
+	execution := executions.Execute(t.Context(), protocol.Assign{Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}, func(time.Time) {})
+
+	require.Len(t, objects.fetches, 1)
+	require.Equal(t, "the run's objects could not be fetched: the project's repository lacks the commit", execution.Outcome.Summary)
+}
+
+// A fetch that found the store damaged and read by other runs says so.
+func TestAFetchFromADamagedStoreIsNamedSo(t *testing.T) {
+	t.Parallel()
+	objects := &objectsFailing{failures: []error{fmt.Errorf("%w: update-ref", hostshare.ErrStoreDamaged)}}
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Objects: objects})
+
+	execution := executions.Execute(t.Context(), protocol.Assign{Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}, func(time.Time) {})
+
+	require.Len(t, objects.fetches, 1)
+	require.Equal(t, "the run's objects could not be fetched: the agent's object store is damaged while other runs read it", execution.Outcome.Summary)
 }
 
 // UnpinningCheckout unpins the run's objects once the checkout succeeded, and leaves them pinned for

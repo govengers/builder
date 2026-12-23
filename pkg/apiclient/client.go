@@ -290,6 +290,41 @@ func (c *Client) SubscribeAgentRuns(ctx context.Context, parameters AgentRunsLis
 	return client.Subscribe[livewire.ListResponse[api.RunItem]](ctx, c.runtime, "agentRuns", wire)
 }
 
+// RunPartsParameters are the parameters of GetRunParts and SubscribeRunParts.
+type RunPartsParameters struct {
+	// ID: path parameter; required.
+	ID uuid.UUID
+}
+
+func (parameters RunPartsParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.SetPath("id", parameters.ID)
+	return wire, nil
+}
+
+// GetRunParts reads GET /api/v1/runs/{id}/parts, the socket target "runParts".
+func (c *Client) GetRunParts(ctx context.Context, parameters RunPartsParameters) (*livewire.ListResponse[api.RunItem], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response livewire.ListResponse[api.RunItem]
+	if err := c.runtime.Read(ctx, "/runs/{id}/parts", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeRunParts subscribes to the socket target "runParts" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeRunParts(ctx context.Context, parameters RunPartsParameters) (<-chan client.Push[livewire.ListResponse[api.RunItem]], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	return client.Subscribe[livewire.ListResponse[api.RunItem]](ctx, c.runtime, "runParts", wire)
+}
+
 // RunFiguresParameters are the parameters of GetRunFigures and SubscribeRunFigures.
 type RunFiguresParameters struct {
 	// Project: query parameter.

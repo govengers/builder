@@ -209,6 +209,19 @@ func (e *Engine) CgroupDriver(ctx context.Context) (driver, version string, err 
 	return driver, version, err
 }
 
+// RootDirectory answers the directory the runtime keeps its data in, as its host names it.
+func (e *Engine) RootDirectory(ctx context.Context) (root string, err error) {
+	err = e.call(ctx, callInfo, callTimeout, func(calling context.Context) error {
+		info, infoErr := e.client.Info(calling, client.InfoOptions{})
+		if infoErr != nil {
+			return infoErr
+		}
+		root = info.Info.DockerRootDir
+		return nil
+	})
+	return root, err
+}
+
 // gone answers nil for an error that says the object is in the state asked for already: an answer,
 // observed as ok like Digest's missing image, not a failed call.
 func gone(err error, answers ...func(error) bool) error {

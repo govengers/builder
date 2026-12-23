@@ -3,9 +3,12 @@ package service_test
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,13 +27,25 @@ import (
 type scriptedRecords struct {
 	mutex       sync.Mutex
 	generations []int64
+	listed      []model.Agent
+	// read runs between a List's read of the record and its answer.
+	read func()
+	// known are the agents the record expects; unknowable fails their read.
+	known      []uuid.UUID
+	unknowable error
 }
+
+// errRecordAway is the write of a generation scripted as 0.
+var errRecordAway = errors.New("the record is away")
 
 func (r *scriptedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, *time.Time, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	next := r.generations[0]
 	r.generations = r.generations[1:]
+	if next == 0 {
+		return 0, nil, errRecordAway
+	}
 	return next, nil, nil
 }
 
@@ -48,7 +63,18 @@ func (*scriptedRecords) Stale(context.Context, map[uuid.UUID]int64) ([]model.Age
 	return nil, false, nil
 }
 
-func (*scriptedRecords) List(context.Context) ([]model.Agent, error) { return nil, nil }
+func (r *scriptedRecords) List(context.Context) ([]model.Agent, error) {
+	listed := slices.Clone(r.listed)
+	if r.read != nil {
+		r.read()
+	}
+	return listed, nil
+}
+
+// Absent answers the known agents that are not among connected.
+func (r *scriptedRecords) Absent(_ context.Context, connected []uuid.UUID) ([]uuid.UUID, error) {
+	return slices.DeleteFunc(slices.Clone(r.known), func(key uuid.UUID) bool { return slices.Contains(connected, key) }), r.unknowable
+}
 
 // activeKeys answers every key as an active agent key.
 type activeKeys struct{}
@@ -110,6 +136,64 @@ func TestAnAgentsGenerationNeverGoesBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, protocol.CloseReplaced, older.closed(), "generation 1 after generation 2 is closed")
 	require.False(t, hub.Current(key, 1))
+}
+
+// The list of agents names each one's runtime from the hello of the session its record holds, also
+// once it is gone; a hello whose write failed changes nothing, and an agent that never said hello
+// to this server has none (B150).
+func TestTheListOfAgentsNamesTheirRuntimes(t *testing.T) {
+	t.Parallel()
+	docker, cluster, silent := uuid.New(), uuid.New(), uuid.New()
+	dockerSession, clusterSession := uuid.New(), uuid.New()
+	records := &scriptedRecords{generations: []int64{1, 1, 0}, listed: []model.Agent{
+		{KeyID: docker, Session: dockerSession}, {KeyID: cluster, Session: clusterSession}, {KeyID: silent, Session: uuid.New()},
+	}}
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
+		Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	runtimes := func() []string {
+		agents, err := hub.List(t.Context())
+		require.NoError(t, err)
+		return []string{agents[0].Runtime, agents[1].Runtime, agents[2].Runtime}
+	}
+
+	_, _, err = hub.Connect(t.Context(), docker, model.AgentConnection{Session: dockerSession}, &recordedConnection{})
+	require.NoError(t, err)
+	_, _, err = hub.Connect(t.Context(), cluster, model.AgentConnection{Session: clusterSession, Runtime: model.RuntimeKubernetes}, &recordedConnection{})
+	require.NoError(t, err)
+	hub.Disconnect(t.Context(), cluster, 1, service.DisconnectClosed)
+	require.Equal(t, []string{model.RuntimeDocker, model.RuntimeKubernetes, ""}, runtimes())
+
+	_, _, err = hub.Connect(t.Context(), docker, model.AgentConnection{Session: uuid.New(), Runtime: model.RuntimeKubernetes}, &recordedConnection{})
+	require.ErrorIs(t, err, errRecordAway)
+	require.Equal(t, []string{model.RuntimeDocker, model.RuntimeKubernetes, ""}, runtimes(), "the record still holds the Docker session")
+}
+
+// A replacement written while the list is read leaves the runtime of the session the list shows
+// (B150).
+func TestAListReadBeforeAReplacementKeepsItsRuntime(t *testing.T) {
+	t.Parallel()
+	key, session := uuid.New(), uuid.New()
+	records := &scriptedRecords{generations: []int64{1, 2}, listed: []model.Agent{{KeyID: key, Session: session}}}
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
+		Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: session}, &recordedConnection{})
+	require.NoError(t, err)
+	records.read = func() {
+		_, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New(), Runtime: model.RuntimeKubernetes}, &recordedConnection{})
+		require.NoError(t, err)
+	}
+
+	agents, err := hub.List(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, model.RuntimeDocker, agents[0].Runtime)
 }
 
 // unreadableKeys fails every read of a key.
@@ -217,6 +301,20 @@ func (pausingLeadership) FenceContext(ctx context.Context) (context.Context, con
 	fenced, cancel := context.WithCancelCause(ctx)
 	cancel(leadership.ErrNotLeading)
 	return fenced, func() { cancel(nil) }
+}
+
+// switchedLeadership leads unless paused.
+type switchedLeadership struct{ paused atomic.Bool }
+
+func (l *switchedLeadership) Available() error {
+	if l.paused.Load() {
+		return leadership.ErrNotLeading
+	}
+	return nil
+}
+func (*switchedLeadership) Epoch() int64 { return 1 }
+func (*switchedLeadership) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithCancel(ctx)
 }
 
 // cancelledRecords fail every connect with its context's end.
@@ -466,4 +564,68 @@ func TestAHubNeedsItsAgentsPolicy(t *testing.T) {
 	options.ExecutionPolicy = anyPolicy
 	_, err = service.NewAgentHub(&options)
 	require.NoError(t, err)
+}
+
+// The gauges of the absent agents count the known ones without a connection and say for how long
+// the longest of them has been without one, and give no sample, not a 0, when the record cannot
+// say which are known. A standby's are 0.
+func TestTheAbsentAgentsAreTheKnownOnesWithoutAConnection(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		first, second := uuid.New(), uuid.New()
+		records := &scriptedRecords{generations: []int64{1, 2, 3}, known: []uuid.UUID{first, second}}
+		registry, leadership := prometheus.NewRegistry(), &switchedLeadership{}
+		absence, err := service.NewAgentAbsence(registry, "builder")
+		require.NoError(t, err)
+		gauges := func() []float64 {
+			families, err := registry.Gather()
+			require.NoError(t, err)
+			values := []float64{}
+			for _, family := range families {
+				if strings.HasPrefix(family.GetName(), "builder_agents_absent") {
+					values = append(values, family.GetMetric()[0].GetGauge().GetValue())
+				}
+			}
+			return values
+		}
+		require.Equal(t, []float64{0, 0}, gauges(), "no hub yet: a standby")
+
+		hub, err := service.NewAgentHub(&service.AgentHubOptions{
+			PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy, Absence: absence, Leadership: leadership,
+			AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
+			Grace: time.Minute, Registerer: prometheus.NewRegistry(), Namespace: "builder",
+		})
+		require.NoError(t, err)
+		connect := func(key uuid.UUID) int64 {
+			generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+			require.NoError(t, err)
+			return generation
+		}
+		require.Equal(t, []float64{2, 0}, gauges(), "missed from now on")
+		time.Sleep(time.Minute)
+		require.Equal(t, []float64{2, 60}, gauges())
+		one := connect(first)
+		require.Equal(t, []float64{1, 60}, gauges())
+		connect(second)
+		require.Equal(t, []float64{0, 0}, gauges())
+
+		// one after the other: each counts from its own connection's end, never their sum
+		hub.Disconnect(t.Context(), first, one, service.DisconnectClosed)
+		time.Sleep(6 * time.Minute)
+		require.Equal(t, []float64{1, 360}, gauges())
+		hub.Disconnect(t.Context(), second, 2, service.DisconnectClosed)
+		connect(first)
+		time.Sleep(6 * time.Minute)
+		require.Equal(t, []float64{1, 360}, gauges())
+
+		// a pause of the leadership: 0 while it lasts, and its time counts once the leader is back
+		leadership.paused.Store(true)
+		require.Equal(t, []float64{0, 0}, gauges())
+		time.Sleep(time.Minute)
+		leadership.paused.Store(false)
+		require.Equal(t, []float64{1, 420}, gauges())
+
+		records.unknowable = errors.New("the database is away")
+		require.Empty(t, gauges())
+	})
 }

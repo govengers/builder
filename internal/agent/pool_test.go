@@ -136,6 +136,24 @@ func TestThePoolReportsTheDigestsOfItsTargets(t *testing.T) {
 	require.Error(t, pool.retarget([]byte(`{"type":"poolTargets","generation":0}`)), "a malformed frame closes the connection")
 }
 
+// A project whose parts name images of their own has a target for each (B135) and one entry of the
+// report, with every digest.
+func TestThePoolReportsAProjectsImagesTogether(t *testing.T) {
+	t.Parallel()
+	project := uuid.New()
+	runtime := &poolRuntime{digests: map[string]string{"example.com/a:1": digestOf("a"), "example.com/b:1": digestOf("b")}}
+	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}), time.Hour)
+
+	frame, read, failed := pool.read(t.Context(), 1, []protocol.PoolTarget{
+		{Project: project, Image: "example.com/a:1"}, {Project: project, Image: "example.com/b:1"},
+	})
+
+	both := map[string]string{"example.com/a:1": digestOf("a"), "example.com/b:1": digestOf("b")}
+	require.Empty(t, failed)
+	require.Equal(t, []protocol.PoolProject{{Project: project, Digests: both}}, frame.Projects)
+	require.Equal(t, map[uuid.UUID]map[string]string{project: both}, read)
+}
+
 // An execution tells the pool the digest it read, the moved one when its image moved (B83, B91).
 func TestAnExecutionTellsThePoolTheDigestItRead(t *testing.T) {
 	t.Parallel()
@@ -226,11 +244,33 @@ func TestHangingLookupsDelayAReportByTheirBoundOnly(t *testing.T) {
 	pool.mutex.Unlock()
 	began := time.Now()
 	pool.report(t.Context(), true)
-	require.Less(t, time.Since(began), poolLookupBound+time.Second, "one bound for both hanging lookups")
+	require.Less(t, time.Since(began), poolPassBound+time.Second, "one bound for both hanging lookups")
 	require.Len(t, wire.sent(), 1)
 	require.Equal(t, []protocol.PoolProject{
 		{Project: first, Digests: map[string]string{"example.com/a:1": digestOf("a")}},
 		{Project: second, Digests: map[string]string{}},
 		{Project: third, Digests: map[string]string{}},
 	}, wire.sent()[0].Projects, "a hanging image without a digest: no answer from it")
+}
+
+// What the runtime lacks is told for pulling; an image whose lookup failed is not.
+func TestThePoolTellsWhatTheRuntimeLacks(t *testing.T) {
+	t.Parallel()
+	runtime := &poolRuntime{digests: map[string]string{"example.com/there:1": digestOf("a"), "example.com/failing:1": "unreachable"}}
+	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}), time.Hour)
+	var looked []targetImage
+	pool.looked = func(read []targetImage) { looked = read }
+	images := []string{"example.com/there:1", "example.com/absent:1", "example.com/failing:1"}
+	targets := make([]protocol.PoolTarget, 0, len(images))
+	for _, image := range images {
+		targets = append(targets, protocol.PoolTarget{Project: uuid.New(), Image: image})
+	}
+
+	pool.read(t.Context(), 1, targets)
+
+	require.Equal(t, []targetImage{
+		{reference: "example.com/there:1", present: true},
+		{reference: "example.com/absent:1", lacking: true},
+		{reference: "example.com/failing:1"},
+	}, looked)
 }

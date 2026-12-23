@@ -27,104 +27,120 @@ import (
 
 func TestAFetchPinsItsCommitsWithEveryTreeAndBlob(t *testing.T) {
 	t.Parallel()
-	for _, format := range []string{"sha1", "sha256"} {
-		t.Run(format, func(t *testing.T) {
-			t.Parallel()
-			server := newServer(t, format)
-			root := server.commit(map[string]string{"a.txt": "a\n", "dir/b.txt": "b\n"}, "")
-			child := server.commit(map[string]string{"a.txt": "changed\n", "dir/b.txt": "b\n", "dir/c.txt": "c\n"}, root)
-			store := server.store(t)
+	eachSource(t, func(t *testing.T, source string) {
+		for _, format := range []string{"sha1", "sha256"} {
+			t.Run(format, func(t *testing.T) {
+				t.Parallel()
+				server := newServerOn(t, source, format)
+				root := server.commit(map[string]string{"a.txt": "a\n", "dir/b.txt": "b\n"}, "")
+				child := server.commit(map[string]string{"a.txt": "changed\n", "dir/b.txt": "b\n", "dir/c.txt": "c\n"}, root)
+				store := server.store(t)
 
-			gitDirectory, err := store.Fetch(t.Context(), server.project, "run-1", child)
+				gitDirectory, err := store.Fetch(t.Context(), server.project, "run-1", child)
 
-			require.NoError(t, err)
-			require.Equal(t, store.GitDirectory(server.project), gitDirectory)
-			require.Equal(t, child, gitIn(t, gitDirectory, "rev-parse", "refs/pins/run-1/"+child))
-			requirePrepares(t, server, gitDirectory, child)
-			require.Error(t, exec.CommandContext(t.Context(), "git", "--git-dir="+gitDirectory, "cat-file", "-e", root).Run(), "not its history: depth 1")
-		})
-	}
+				require.NoError(t, err)
+				require.Equal(t, store.GitDirectory(server.project), gitDirectory)
+				require.Equal(t, child, gitIn(t, gitDirectory, "rev-parse", "refs/pins/run-1/"+child))
+				requirePrepares(t, server, gitDirectory, child)
+				require.Error(t, exec.CommandContext(t.Context(), "git", "--git-dir="+gitDirectory, "cat-file", "-e", root).Run(), "not its history: depth 1")
+			})
+		}
+	})
 }
 
 // Shallow fetches build on each other: a later fetch of a fetched commit's child or parent, and
 // two at once, each leave their commits complete.
 func TestShallowFetchesOfRelatedCommitsStayComplete(t *testing.T) {
 	t.Parallel()
-	server := newServer(t, "sha1")
-	parent := server.commit(map[string]string{"a.txt": "0\n", "keep.txt": "keep\n"}, "")
-	middle := server.commit(map[string]string{"a.txt": "1\n", "keep.txt": "keep\n"}, parent)
-	child := server.commit(map[string]string{"a.txt": "2\n", "keep.txt": "keep\n", "new.txt": "new\n"}, middle)
-	store := server.store(t)
+	eachSource(t, func(t *testing.T, source string) {
+		server := newServerOn(t, source, "sha1")
+		parent := server.commit(map[string]string{"a.txt": "0\n", "keep.txt": "keep\n"}, "")
+		middle := server.commit(map[string]string{"a.txt": "1\n", "keep.txt": "keep\n"}, parent)
+		child := server.commit(map[string]string{"a.txt": "2\n", "keep.txt": "keep\n", "new.txt": "new\n"}, middle)
+		store := server.store(t)
 
-	_, err := store.Fetch(t.Context(), server.project, "first", middle)
-	require.NoError(t, err)
-	for name, commit := range map[string]string{"its child": child, "its parent": parent} {
-		gitDirectory, err := store.Fetch(t.Context(), server.project, "later", commit)
-		require.NoError(t, err, name)
-		requirePrepares(t, server, gitDirectory, commit)
-	}
+		_, err := store.Fetch(t.Context(), server.project, "first", middle)
+		require.NoError(t, err)
+		for name, commit := range map[string]string{"its child": child, "its parent": parent} {
+			gitDirectory, err := store.Fetch(t.Context(), server.project, "later", commit)
+			require.NoError(t, err, name)
+			requirePrepares(t, server, gitDirectory, commit)
+		}
 
-	other := newServer(t, "sha1")
-	former := other.commit(map[string]string{"shared.txt": "shared\n", "a.txt": "a\n"}, "")
-	latter := other.commit(map[string]string{"shared.txt": "shared\n", "b.txt": "b\n"}, former)
-	both := other.store(t)
-	var group sync.WaitGroup
-	failures := make([]error, 2)
-	for index, commit := range []string{former, latter} {
-		group.Go(func() {
-			_, failures[index] = both.Fetch(t.Context(), other.project, fmt.Sprintf("at-once-%d", index), commit)
-		})
-	}
-	group.Wait()
-	require.NoError(t, failures[0])
-	require.NoError(t, failures[1])
-	for _, commit := range []string{former, latter} {
-		requirePrepares(t, other, both.GitDirectory(other.project), commit)
-	}
+		other := newServerOn(t, source, "sha1")
+		former := other.commit(map[string]string{"shared.txt": "shared\n", "a.txt": "a\n"}, "")
+		latter := other.commit(map[string]string{"shared.txt": "shared\n", "b.txt": "b\n"}, former)
+		both := other.store(t)
+		var group sync.WaitGroup
+		failures := make([]error, 2)
+		for index, commit := range []string{former, latter} {
+			group.Go(func() {
+				_, failures[index] = both.Fetch(t.Context(), other.project, fmt.Sprintf("at-once-%d", index), commit)
+			})
+		}
+		group.Wait()
+		require.NoError(t, failures[0])
+		require.NoError(t, failures[1])
+		for _, commit := range []string{former, latter} {
+			requirePrepares(t, other, both.GitDirectory(other.project), commit)
+		}
+	})
 }
 
 // Unpin removes one pin's refs; another pin's objects stay whole, shared or not.
 func TestUnpinKeepsAnotherPinsObjects(t *testing.T) {
 	t.Parallel()
-	server := newServer(t, "sha1")
-	first := server.commit(map[string]string{"shared.txt": "shared\n", "a.txt": "a\n"}, "")
-	second := server.commit(map[string]string{"shared.txt": "shared\n", "b.txt": "b\n"}, "")
-	store := server.store(t)
-	gitDirectory, err := store.Fetch(t.Context(), server.project, "sandbox-a", first)
-	require.NoError(t, err)
-	_, err = store.Fetch(t.Context(), server.project, "sandbox-b", second)
-	require.NoError(t, err)
+	eachSource(t, func(t *testing.T, source string) {
+		server := newServerOn(t, source, "sha1")
+		first := server.commit(map[string]string{"shared.txt": "shared\n", "a.txt": "a\n"}, "")
+		second := server.commit(map[string]string{"shared.txt": "shared\n", "b.txt": "b\n"}, "")
+		store := server.store(t)
+		gitDirectory, err := store.Fetch(t.Context(), server.project, "sandbox-a", first)
+		require.NoError(t, err)
+		_, err = store.Fetch(t.Context(), server.project, "sandbox-b", second)
+		require.NoError(t, err)
 
-	require.NoError(t, store.Unpin(t.Context(), server.project, "sandbox-a"))
+		require.NoError(t, store.Unpin(t.Context(), server.project, "sandbox-a"))
 
-	require.Empty(t, gitIn(t, gitDirectory, "for-each-ref", "refs/pins/sandbox-a/"))
-	require.Equal(t, second, gitIn(t, gitDirectory, "rev-parse", "refs/pins/sandbox-b/"+second))
-	requirePrepares(t, server, gitDirectory, second)
-	require.NoError(t, store.Unpin(t.Context(), server.project, "sandbox-a"), "unpinning twice is harmless")
-	require.NoError(t, store.Unpin(t.Context(), uuid.New(), "never-fetched"))
+		require.Empty(t, gitIn(t, gitDirectory, "for-each-ref", "refs/pins/sandbox-a/"))
+		require.Equal(t, second, gitIn(t, gitDirectory, "rev-parse", "refs/pins/sandbox-b/"+second))
+		requirePrepares(t, server, gitDirectory, second)
+		require.NoError(t, store.Unpin(t.Context(), server.project, "sandbox-a"), "unpinning twice is harmless")
+		require.NoError(t, store.Unpin(t.Context(), uuid.New(), "never-fetched"))
+	})
 }
 
 func TestAFetchNamesWhatFailed(t *testing.T) {
 	t.Parallel()
+	eachSource(t, func(t *testing.T, source string) {
+		server := newServerOn(t, source, "sha1")
+		server.commit(map[string]string{"a.txt": "a\n"}, "")
+		store := server.store(t)
+
+		_, err := store.Fetch(t.Context(), uuid.New(), "run", strings.Repeat("a", 40))
+		require.ErrorIs(t, err, hostshare.ErrNoRepository)
+
+		_, err = store.Fetch(t.Context(), server.project, "run", strings.Repeat("b", 40))
+		require.ErrorIs(t, err, hostshare.ErrCommitMissing)
+		require.Equal(t, source == sourceServer, errors.Is(err, hostshare.ErrCommitFinal), "only the server's answer is final: %v", err)
+
+		_, err = store.Fetch(t.Context(), server.project, "../escape", strings.Repeat("b", 40))
+		require.ErrorContains(t, err, "is no pin")
+		_, err = store.Fetch(t.Context(), server.project, "run", "HEAD")
+		require.ErrorContains(t, err, "is no commit id")
+	})
+}
+
+// A repository without the server's lock files is no source of the directory's: the hold is the
+// server's own.
+func TestAFetchByPathNeedsTheServersLockFiles(t *testing.T) {
+	t.Parallel()
 	server := newServer(t, "sha1")
-	server.commit(map[string]string{"a.txt": "a\n"}, "")
-	store := server.store(t)
+	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	require.NoError(t, os.Remove(filepath.Join(server.repository, "builder-collection.lock")))
 
-	_, err := store.Fetch(t.Context(), uuid.New(), "run", strings.Repeat("a", 40))
-	require.ErrorIs(t, err, hostshare.ErrNoRepository)
+	_, err := server.store(t).Fetch(t.Context(), server.project, "run", commit)
 
-	_, err = store.Fetch(t.Context(), server.project, "run", strings.Repeat("b", 40))
-	require.ErrorIs(t, err, hostshare.ErrCommitMissing)
-
-	_, err = store.Fetch(t.Context(), server.project, "../escape", strings.Repeat("b", 40))
-	require.ErrorContains(t, err, "is no pin")
-	_, err = store.Fetch(t.Context(), server.project, "run", "HEAD")
-	require.ErrorContains(t, err, "is no commit id")
-
-	withoutLocks := newServer(t, "sha1")
-	commit := withoutLocks.commit(map[string]string{"a.txt": "a\n"}, "")
-	require.NoError(t, os.Remove(filepath.Join(withoutLocks.repository, "builder-collection.lock")))
-	_, err = withoutLocks.store(t).Fetch(t.Context(), withoutLocks.project, "run", commit)
 	require.ErrorContains(t, err, "builder-collection.lock")
 }
 
@@ -138,16 +154,17 @@ func TestAFetchWaitsForACollectionAndHoldsNothingAfterwards(t *testing.T) {
 	_, err := store.Fetch(t.Context(), server.project, "first", commit) // the store exists: the wait below is the lock's alone
 	require.NoError(t, err)
 	server.requireLockFree(t)
+	later := server.commit(map[string]string{"b.txt": "b\n"}, "") // one the store lacks
 	collection := server.lockExclusively(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	_, err = store.Fetch(ctx, server.project, "run", commit)
+	_, err = store.Fetch(ctx, server.project, "run", later)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorIs(t, err, hostshare.ErrHeld, "the wait ended while the collection held the lock")
 	require.NoError(t, collection.Close())
-	_, err = store.Fetch(t.Context(), server.project, "run", commit)
+	_, err = store.Fetch(t.Context(), server.project, "run", later)
 	require.NoError(t, err)
 	server.requireLockFree(t)
 }
@@ -157,51 +174,53 @@ func TestAFetchWaitsForACollectionAndHoldsNothingAfterwards(t *testing.T) {
 // a kill of the whole group frees them (review of #97).
 func TestAFetchThatDoesNotEndLeavesNoProcess(t *testing.T) {
 	t.Parallel()
-	t.Run("the deadline", func(t *testing.T) {
-		t.Parallel()
-		server := newServer(t, "sha1")
-		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-		hanging := hangingGit(t)
-		store := server.storeWith(t, func(options *hostshare.Options) { options.Git, options.Timeout = hanging.path, time.Second })
+	eachSource(t, func(t *testing.T, source string) {
+		t.Run("the deadline", func(t *testing.T) {
+			t.Parallel()
+			server := newServerOn(t, source, "sha1")
+			commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+			hanging := hangingGit(t)
+			store := server.storeWith(t, func(options *hostshare.Options) { options.Git, options.Timeout = hanging.path, time.Second })
 
-		_, err := store.Fetch(t.Context(), server.project, "run", commit)
+			_, err := store.Fetch(t.Context(), server.project, "run", commit)
 
-		require.ErrorIs(t, err, hostshare.ErrTimedOut)
-		hanging.requireStarted(t)
-		server.requireLocksFree(t, store)
-	})
-	t.Run("a cancellation", func(t *testing.T) {
-		t.Parallel()
-		server := newServer(t, "sha1")
-		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-		hanging := hangingGit(t)
-		store := server.storeWith(t, func(options *hostshare.Options) { options.Git = hanging.path })
-		ctx, cancel := context.WithCancel(t.Context())
-		go func() { hanging.awaitStarted(); cancel() }()
-		began := time.Now()
+			require.ErrorIs(t, err, hostshare.ErrTimedOut)
+			hanging.requireStarted(t)
+			server.requireLocksFree(t, store)
+		})
+		t.Run("a cancellation", func(t *testing.T) {
+			t.Parallel()
+			server := newServerOn(t, source, "sha1")
+			commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+			hanging := hangingGit(t)
+			store := server.storeWith(t, func(options *hostshare.Options) { options.Git = hanging.path })
+			ctx, cancel := context.WithCancel(t.Context())
+			go func() { hanging.awaitStarted(); cancel() }()
+			began := time.Now()
 
-		_, err := store.Fetch(ctx, server.project, "run", commit)
+			_, err := store.Fetch(ctx, server.project, "run", commit)
 
-		require.ErrorIs(t, err, context.Canceled)
-		require.Less(t, time.Since(began), 10*time.Second)
-		server.requireLocksFree(t, store)
-	})
-	t.Run("a panic", func(t *testing.T) {
-		t.Parallel()
-		server := newServer(t, "sha1")
-		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-		hanging := hangingGit(t)
-		store := server.storeWith(t, func(options *hostshare.Options) { options.Git = hanging.path })
-		hostshare.AnnounceStart(store, func(int) { hanging.awaitStarted(); panic("an injected panic after the fetch started") })
+			require.ErrorIs(t, err, context.Canceled)
+			require.Less(t, time.Since(began), 10*time.Second)
+			server.requireLocksFree(t, store)
+		})
+		t.Run("a panic", func(t *testing.T) {
+			t.Parallel()
+			server := newServerOn(t, source, "sha1")
+			commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+			hanging := hangingGit(t)
+			store := server.storeWith(t, func(options *hostshare.Options) { options.Git = hanging.path })
+			hostshare.AnnounceStart(store, func(int) { hanging.awaitStarted(); panic("an injected panic after the fetch started") })
 
-		panicked := func() (recovered any) {
-			defer func() { recovered = recover() }()
-			_, _ = store.Fetch(t.Context(), server.project, "run", commit)
-			return nil
-		}()
+			panicked := func() (recovered any) {
+				defer func() { recovered = recover() }()
+				_, _ = store.Fetch(t.Context(), server.project, "run", commit)
+				return nil
+			}()
 
-		require.NotNil(t, panicked)
-		server.requireLocksFree(t, store)
+			require.NotNil(t, panicked)
+			server.requireLocksFree(t, store)
+		})
 	})
 }
 
@@ -220,7 +239,7 @@ func TestTheSupervisorEndsTheFetchWhenTheAgentGoes(t *testing.T) {
 		require.NoError(t, err)
 		owned, err := os.Create(filepath.Join(t.TempDir(), "builder-store.lock"))
 		require.NoError(t, err)
-		supervisor := exec.CommandContext(t.Context(), os.Args[0], "agent", hostshare.SupervisorCommand, "--deadline", "60", "--", hanging.path, "fetch") //nolint:gosec // G204: this test binary
+		supervisor := exec.CommandContext(t.Context(), os.Args[0], "agent", hostshare.SupervisorCommand, "--held", "2", "--deadline", "60", "--", hanging.path, "fetch") //nolint:gosec // G204: this test binary
 		supervisor.Stdin, supervisor.ExtraFiles = reader, []*os.File{lock, owned}
 		require.NoError(t, supervisor.Start())
 		require.NoError(t, errors.Join(lock.Close(), owned.Close(), reader.Close()))
@@ -400,35 +419,37 @@ func requireLockHeld(t *testing.T, server *server) {
 // compacts the store).
 func TestTheStoresSizeAndPacksAreMeasured(t *testing.T) {
 	t.Parallel()
-	server := newServer(t, "sha1")
-	first := server.commit(map[string]string{"a.txt": strings.Repeat("a", 10000)}, "")
-	second := server.commit(map[string]string{"b.txt": strings.Repeat("b", 10000)}, "")
-	other := newServerIn(t, server.data, "sha1")
-	third := other.commit(map[string]string{"c.txt": strings.Repeat("c", 10000)}, "")
-	registry := prometheus.NewRegistry()
-	store := server.storeWith(t, func(options *hostshare.Options) { options.Registerer = registry })
+	eachSource(t, func(t *testing.T, source string) {
+		server := newServerOn(t, source, "sha1")
+		first := server.commit(map[string]string{"a.txt": strings.Repeat("a", 10000)}, "")
+		second := server.commit(map[string]string{"b.txt": strings.Repeat("b", 10000)}, "")
+		other := server.another(t, "sha1")
+		third := other.commit(map[string]string{"c.txt": strings.Repeat("c", 10000)}, "")
+		registry := prometheus.NewRegistry()
+		store := server.storeWith(t, func(options *hostshare.Options) { options.Registerer = registry })
 
-	for _, fetch := range []struct {
-		project uuid.UUID
-		commit  string
-	}{{server.project, first}, {server.project, second}, {other.project, third}} {
-		_, err := store.Fetch(t.Context(), fetch.project, "pin", fetch.commit)
-		require.NoError(t, err)
-	}
+		for _, fetch := range []struct {
+			project uuid.UUID
+			commit  string
+		}{{server.project, first}, {server.project, second}, {other.project, third}} {
+			_, err := store.Fetch(t.Context(), fetch.project, "pin", fetch.commit)
+			require.NoError(t, err)
+		}
 
-	gauges := gather(t, registry)
-	require.InDelta(t, 3, gauges["builder_agent_store_packs"], 0, "one pack per fetch, both stores together")
-	stores := directoryBytes(t, store.GitDirectory(server.project)) + directoryBytes(t, store.GitDirectory(other.project))
-	require.InDelta(t, float64(stores), gauges["builder_agent_store_bytes"], 0, "the running total equals the stores' objects")
+		gauges := gather(t, registry)
+		require.InDelta(t, 3, gauges["builder_agent_store_packs"], 0, "one pack per fetch, both stores together")
+		stores := directoryBytes(t, store.GitDirectory(server.project)) + directoryBytes(t, store.GitDirectory(other.project))
+		require.InDelta(t, float64(stores), gauges["builder_agent_store_bytes"], 0, "the running total equals the stores' objects")
 
-	require.NoError(t, store.Unpin(t.Context(), server.project, "pin"))
-	// An agent started again reads every store once: its totals equal the disk's before any fetch,
-	// the stores it does not fetch again included (the other project).
-	restartedRegistry := prometheus.NewRegistry()
-	server.storeWith(t, func(options *hostshare.Options) { options.Registerer = restartedRegistry })
-	restarted := gather(t, restartedRegistry)
-	require.InDelta(t, float64(stores), restarted["builder_agent_store_bytes"], 0, "every store, read at the start")
-	require.InDelta(t, 3, restarted["builder_agent_store_packs"], 0)
+		require.NoError(t, store.Unpin(t.Context(), server.project, "pin"))
+		// An agent started again reads every store once: its totals equal the disk's before any fetch,
+		// the stores it does not fetch again included (the other project).
+		restartedRegistry := prometheus.NewRegistry()
+		server.storeWith(t, func(options *hostshare.Options) { options.Registerer = restartedRegistry })
+		restarted := gather(t, restartedRegistry)
+		require.InDelta(t, float64(stores), restarted["builder_agent_store_bytes"], 0, "every store, read at the start")
+		require.InDelta(t, 3, restarted["builder_agent_store_packs"], 0)
+	})
 }
 
 // gather answers each unlabelled gauge's value by its name.
@@ -463,95 +484,105 @@ func directoryBytes(t *testing.T, store string) int64 {
 // fetch failed on it).
 func TestStaleLocksOfADeadFetchAreRemovedAtTheNextTurn(t *testing.T) {
 	t.Parallel()
-	hanging := hangingGit(t)
-	for name, change := range map[string]func(options *hostshare.Options){
-		"a cancellation": func(options *hostshare.Options) { options.Git = hanging.path },
-		"a timeout":      func(options *hostshare.Options) { options.Git, options.Timeout = hanging.path, time.Second },
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			server := newServer(t, "sha1")
-			commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-			_, err := server.store(t).Fetch(t.Context(), server.project, "first", commit) // the store exists
-			require.NoError(t, err)
-			dying := server.storeWith(t, change)
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
-			_, err = dying.Fetch(ctx, server.project, "run", commit)
-			require.Error(t, err)
-			store := dying.GitDirectory(server.project)
-			// what a git fetch killed mid-way leaves behind
-			require.NoError(t, os.WriteFile(filepath.Join(store, "shallow.lock"), nil, 0o600))
-			require.NoError(t, os.MkdirAll(filepath.Join(store, "refs", "pins", "run"), 0o750))
-			require.NoError(t, os.WriteFile(filepath.Join(store, "refs", "pins", "run", commit+".lock"), nil, 0o600))
-			temporary := filepath.Join(store, "objects", "pack", "tmp_pack_left")
-			require.NoError(t, os.WriteFile(temporary, make([]byte, 4096), 0o600))
+	eachSource(t, func(t *testing.T, source string) {
+		hanging := hangingGit(t)
+		for name, change := range map[string]func(options *hostshare.Options){
+			"a cancellation": func(options *hostshare.Options) { options.Git = hanging.path },
+			"a timeout":      func(options *hostshare.Options) { options.Git, options.Timeout = hanging.path, time.Second },
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				server := newServerOn(t, source, "sha1")
+				commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+				_, err := server.store(t).Fetch(t.Context(), server.project, "first", commit) // the store exists
+				require.NoError(t, err)
+				later := server.commit(map[string]string{"b.txt": "b\n"}, commit) // one the store lacks
+				dying := server.storeWith(t, change)
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				_, err = dying.Fetch(ctx, server.project, "run", later)
+				require.Error(t, err)
+				store := dying.GitDirectory(server.project)
+				// what a git fetch killed mid-way leaves behind
+				require.NoError(t, os.WriteFile(filepath.Join(store, "shallow.lock"), nil, 0o600))
+				require.NoError(t, os.MkdirAll(filepath.Join(store, "refs", "pins", "run"), 0o750))
+				require.NoError(t, os.WriteFile(filepath.Join(store, "refs", "pins", "run", later+".lock"), nil, 0o600))
+				temporary := filepath.Join(store, "objects", "pack", "tmp_pack_left")
+				require.NoError(t, os.WriteFile(temporary, make([]byte, 4096), 0o600))
 
-			for _, next := range []*hostshare.Store{server.store(t), server.store(t)} {
-				_, err = next.Fetch(t.Context(), server.project, "run", commit)
-				require.NoError(t, err, "the dead fetch's locks are gone")
-			}
-			require.NoFileExists(t, filepath.Join(store, "shallow.lock"))
-			require.NoFileExists(t, temporary, "a killed fetch's temporary pack goes too")
-		})
-	}
+				for _, next := range []*hostshare.Store{server.store(t), server.store(t)} {
+					_, err = next.Fetch(t.Context(), server.project, "run", later)
+					require.NoError(t, err, "the dead fetch's locks are gone")
+				}
+				require.NoFileExists(t, filepath.Join(store, "shallow.lock"))
+				require.NoFileExists(t, temporary, "a killed fetch's temporary pack goes too")
+			})
+		}
+	})
 }
 
 // Unpin holds the store's turn across its listing and its deletion: against a fetch of the same
 // pin the outcome is that of one order or the other, never a mix (review of #97).
 func TestUnpinAndAFetchOfTheSamePinEndAsInOneOrder(t *testing.T) {
 	t.Parallel()
-	server := newServer(t, "sha1")
-	first := server.commit(map[string]string{"a.txt": "a\n"}, "")
-	second := server.commit(map[string]string{"b.txt": "b\n"}, "")
-	store := server.store(t)
-	for round := range 4 {
-		pin := fmt.Sprintf("pin-%d", round)
-		_, err := store.Fetch(t.Context(), server.project, pin, first)
-		require.NoError(t, err)
-		var group sync.WaitGroup
-		var unpinned, fetched error
-		group.Go(func() { unpinned = store.Unpin(t.Context(), server.project, pin) })
-		group.Go(func() { _, fetched = store.Fetch(t.Context(), server.project, pin, first, second) })
-		group.Wait()
-		require.NoError(t, unpinned)
-		require.NoError(t, fetched)
+	eachSource(t, func(t *testing.T, source string) {
+		server := newServerOn(t, source, "sha1")
+		first := server.commit(map[string]string{"a.txt": "a\n"}, "")
+		second := server.commit(map[string]string{"b.txt": "b\n"}, "")
+		store := server.store(t)
+		for round := range 4 {
+			pin := fmt.Sprintf("pin-%d", round)
+			_, err := store.Fetch(t.Context(), server.project, pin, first)
+			require.NoError(t, err)
+			var group sync.WaitGroup
+			var unpinned, fetched error
+			group.Go(func() { unpinned = store.Unpin(t.Context(), server.project, pin) })
+			group.Go(func() { _, fetched = store.Fetch(t.Context(), server.project, pin, first, second) })
+			group.Wait()
+			require.NoError(t, unpinned)
+			require.NoError(t, fetched)
 
-		refs := gitIn(t, store.GitDirectory(server.project), "for-each-ref", "--format=%(refname)", "refs/pins/"+pin+"/")
-		require.Contains(t, []string{"", "refs/pins/" + pin + "/" + min(first, second) + "\nrefs/pins/" + pin + "/" + max(first, second)}, refs,
-			"unpin then fetch leaves both commits pinned, fetch then unpin none")
-	}
+			refs := gitIn(t, store.GitDirectory(server.project), "for-each-ref", "--format=%(refname)", "refs/pins/"+pin+"/")
+			require.Contains(t, []string{"", "refs/pins/" + pin + "/" + min(first, second) + "\nrefs/pins/" + pin + "/" + max(first, second)}, refs,
+				"unpin then fetch leaves both commits pinned, fetch then unpin none")
+		}
+	})
 }
 
 // A server repository that goes after the store was made is ErrNoRepository too.
 func TestARepositoryGoneSinceTheStoreWasMadeIsNoRepository(t *testing.T) {
 	t.Parallel()
-	server := newServer(t, "sha1")
-	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-	store := server.store(t)
-	_, err := store.Fetch(t.Context(), server.project, "run", commit)
-	require.NoError(t, err)
-	require.NoError(t, os.RemoveAll(server.repository))
+	eachSource(t, func(t *testing.T, source string) {
+		server := newServerOn(t, source, "sha1")
+		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+		store := server.store(t)
+		_, err := store.Fetch(t.Context(), server.project, "run", commit)
+		require.NoError(t, err)
+		later := server.commit(map[string]string{"b.txt": "b\n"}, commit) // one the store lacks
+		require.NoError(t, os.RemoveAll(server.repository))
 
-	_, err = store.Fetch(t.Context(), server.project, "run", commit)
+		_, err = store.Fetch(t.Context(), server.project, "run", later)
 
-	require.ErrorIs(t, err, hostshare.ErrNoRepository)
+		require.ErrorIs(t, err, hostshare.ErrNoRepository)
+	})
 }
 
 // A fetch killed before its timeout passed (the kernel's kill for memory) is no timeout.
 func TestAKillBeforeTheTimeoutIsNoTimeout(t *testing.T) {
 	t.Parallel()
-	killed := filepath.Join(t.TempDir(), "git")
-	script := "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) kill -KILL $$;; esac\nexec git \"$@\"\n"
-	testprocess.WriteExecutable(t, killed, script)
-	server := newServer(t, "sha1")
-	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-	store := server.storeWith(t, func(options *hostshare.Options) { options.Git = killed })
+	eachSource(t, func(t *testing.T, source string) {
+		killed := filepath.Join(t.TempDir(), "git")
+		script := "#!/bin/sh\ncase \" $* \" in *\" fetch \"*) kill -KILL $$;; esac\nexec git \"$@\"\n"
+		testprocess.WriteExecutable(t, killed, script)
+		server := newServerOn(t, source, "sha1")
+		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+		store := server.storeWith(t, func(options *hostshare.Options) { options.Git = killed })
 
-	_, err := store.Fetch(t.Context(), server.project, "run", commit)
+		_, err := store.Fetch(t.Context(), server.project, "run", commit)
 
-	require.Error(t, err)
-	require.NotErrorIs(t, err, hostshare.ErrTimedOut)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, hostshare.ErrTimedOut)
+	})
 }
 
 // hanging is a git whose fetch never ends: it starts two descendants that hold every file it
@@ -606,23 +637,62 @@ type server struct {
 	data       string
 	project    uuid.UUID
 	repository string
+	// remote, set for an agent on another host, serves the data directory's repositories over
+	// HTTP; agentData is then the agent's own data directory.
+	remote    *remoteServer
+	agentData string
+}
+
+// The two sources of a store's fetches.
+const (
+	sourceDirectory = "directory"
+	sourceServer    = "server"
+)
+
+// eachSource runs test once per source.
+func eachSource(t *testing.T, test func(t *testing.T, source string)) {
+	t.Helper()
+	for _, source := range []string{sourceDirectory, sourceServer} {
+		t.Run(source, func(t *testing.T) {
+			t.Parallel()
+			test(t, source)
+		})
+	}
 }
 
 func newServer(t *testing.T, format string) *server {
 	t.Helper()
-	return newServerIn(t, t.TempDir(), format)
+	return newServerOn(t, sourceDirectory, format)
 }
 
-// newServerIn is another project's repository in the data directory data.
-func newServerIn(t *testing.T, data, format string) *server {
+// newServerOn is a project's repository whose stores fetch from source.
+func newServerOn(t *testing.T, source, format string) *server {
 	t.Helper()
-	created := &server{data: data, project: uuid.New()}
-	created.repository = filepath.Join(created.data, "git", created.project.String()+".git")
-	runGit(t, "", "", "init", "--quiet", "--bare", "--object-format="+format, created.repository)
-	for _, name := range []string{"builder-collection.gate", "builder-collection.lock"} {
-		require.NoError(t, os.WriteFile(filepath.Join(created.repository, name), nil, 0o644)) //nolint:gosec // G306: readable by the agent, as the server makes them
+	data := t.TempDir()
+	created := &server{data: data, agentData: data}
+	if source == sourceServer {
+		created.agentData, created.remote = t.TempDir(), serveObjects(t, data)
 	}
+	created.create(t, format)
 	return created
+}
+
+// another is another project's repository on the same server.
+func (s *server) another(t *testing.T, format string) *server {
+	t.Helper()
+	created := &server{data: s.data, agentData: s.agentData, remote: s.remote}
+	created.create(t, format)
+	return created
+}
+
+func (s *server) create(t *testing.T, format string) {
+	t.Helper()
+	s.project = uuid.New()
+	s.repository = filepath.Join(s.data, "git", s.project.String()+".git")
+	runGit(t, "", "", "init", "--quiet", "--bare", "--object-format="+format, s.repository)
+	for _, name := range []string{"builder-collection.gate", "builder-collection.lock"} {
+		require.NoError(t, os.WriteFile(filepath.Join(s.repository, name), nil, 0o644)) //nolint:gosec // G306: readable by the agent, as the server makes them
+	}
 }
 
 func (s *server) store(t *testing.T) *hostshare.Store {
@@ -632,10 +702,14 @@ func (s *server) store(t *testing.T) *hostshare.Store {
 
 func (s *server) storeWith(t *testing.T, change func(options *hostshare.Options)) *hostshare.Store {
 	t.Helper()
-	options := &hostshare.Options{DataDirectory: s.data, Home: t.TempDir(), Registerer: prometheus.NewRegistry(), Namespace: "builder"}
+	options := &hostshare.Options{DataDirectory: s.agentData, Home: t.TempDir(), Registerer: prometheus.NewRegistry(), Namespace: "builder"}
+	if s.remote != nil {
+		options.Source = s.remote.source(t, objectsKey)
+	}
 	change(options)
 	created, err := hostshare.New(options)
 	require.NoError(t, err)
+	require.NoError(t, created.Load())
 	return created
 }
 
@@ -747,14 +821,16 @@ func commitInto(repository string, files map[string]string, parent string) strin
 // UnpinAllBut deletes every pin keep does not keep, in every store, and keeps the rest (B92).
 func TestUnpinAllButKeepsOnlyTheKeptPins(t *testing.T) {
 	t.Parallel()
-	server := newServer(t, "sha1")
-	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-	store := server.store(t)
-	for _, pin := range []string{"held", "left"} {
-		_, err := store.Fetch(t.Context(), server.project, pin, commit)
-		require.NoError(t, err)
-	}
-	require.NoError(t, store.UnpinAllBut(t.Context(), func(pin string) bool { return pin == "held" }))
-	pins := gitIn(t, store.GitDirectory(server.project), "for-each-ref", "--format=%(refname)", "refs/pins/")
-	require.Equal(t, "refs/pins/held/"+commit, pins)
+	eachSource(t, func(t *testing.T, source string) {
+		server := newServerOn(t, source, "sha1")
+		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+		store := server.store(t)
+		for _, pin := range []string{"held", "left"} {
+			_, err := store.Fetch(t.Context(), server.project, pin, commit)
+			require.NoError(t, err)
+		}
+		require.NoError(t, store.UnpinAllBut(t.Context(), func(pin string) bool { return pin == "held" }))
+		pins := gitIn(t, store.GitDirectory(server.project), "for-each-ref", "--format=%(refname)", "refs/pins/")
+		require.Equal(t, "refs/pins/base/"+commit+"\nrefs/pins/held/"+commit, pins, "the base stays")
+	})
 }

@@ -31,9 +31,9 @@ const storeConfiguration = `[core]
 %s`
 
 // ensureStore creates the project's store unless it exists, in the server repository's object
-// format: made in a directory of its own and renamed into place, so a store is whole or absent,
+// format, which commit is one of: made in a directory of its own and renamed into place, so a store is whole or absent,
 // once per project at a time.
-func (s *Store) ensureStore(ctx context.Context, project uuid.UUID) error {
+func (s *Store) ensureStore(ctx context.Context, project uuid.UUID, commit string) error {
 	lock, _ := s.creating.LoadOrStore(project, &sync.Mutex{})
 	creating := lock.(*sync.Mutex) //nolint:forcetypeassert // the map holds only mutexes
 	creating.Lock()
@@ -44,7 +44,7 @@ func (s *Store) ensureStore(ctx context.Context, project uuid.UUID) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("hostshare: read the store of %s: %w", project, err)
 	}
-	format, err := s.objectFormat(ctx, project)
+	format, err := s.source.Format(ctx, project, commit)
 	if err != nil {
 		return err
 	}
@@ -72,28 +72,17 @@ func (s *Store) ensureStore(ctx context.Context, project uuid.UUID) error {
 	return nil
 }
 
-// requireServerRepository answers ErrNoRepository for a project whose server repository is not
-// there (never made, or gone since the store was), at every fetch.
-func (s *Store) requireServerRepository(project uuid.UUID) error {
-	if _, err := os.Stat(filepath.Join(s.serverRepository(project), "HEAD")); errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("%w: %s", ErrNoRepository, project)
-	} else if err != nil {
-		return fmt.Errorf("hostshare: read the server's repository of %s: %w", project, err)
-	}
-	return nil
-}
-
-// objectFormat is the object format of the server's repository of the project.
-func (s *Store) objectFormat(ctx context.Context, project uuid.UUID) (string, error) {
-	if err := s.requireServerRepository(project); err != nil {
-		return "", err
-	}
-	repository := s.serverRepository(project)
-	output, err := s.git(ctx, repository, "rev-parse", "--show-object-format")
+// ownStore takes the store's ownership (takeStore) and clears what a killed process left.
+func (s *Store) ownStore(ctx context.Context, project uuid.UUID) (*os.File, error) {
+	owned, err := takeStore(ctx, s.GitDirectory(project))
 	if err != nil {
-		return "", fmt.Errorf("hostshare: read the object format of %s: %w", project, err)
+		return nil, err
 	}
-	return strings.TrimSpace(string(output)), nil
+	if err := s.removeStaleLocks(project); err != nil {
+		_ = owned.Close()
+		return nil, err
+	}
+	return owned, nil
 }
 
 // git runs one short git process on gitDirectory (none: no repository) with the isolated
@@ -127,7 +116,7 @@ func (s *Store) environment() []string {
 	}
 }
 
-// account answers the project's store's size after a fetch: read whole at New or at the store's
+// account answers the project's store's size after a fetch: read whole at Load or at the store's
 // first fetch, then by its packs directory's new files alone (each fetch writes one
 // pack, B92), stat'ing only those. The caller holds the store's turn. The stores' totals are the
 // gauges.
@@ -169,10 +158,10 @@ func (s *Store) account(project uuid.UUID) (account, error) {
 	return *current, nil
 }
 
-// readAll reads every store of the data directory once, at New: the gauges are every store's
+// readAll reads every store of the data directory once, at Load: the gauges are every store's
 // totals from the agent's start, not only those fetched since.
 func (s *Store) readAll() error {
-	stores, err := filepath.Glob(filepath.Join(s.options.DataDirectory, "agent", "git", "*.git"))
+	stores, err := entriesNamed(filepath.Join(s.options.DataDirectory, "agent", "git"), "", ".git")
 	if err != nil {
 		return err
 	}
@@ -237,7 +226,7 @@ func (s *Store) removeStaleLocks(project uuid.UUID) error {
 	for _, name := range staleLocks {
 		stale = append(stale, filepath.Join(store, name))
 	}
-	temporaries, err := filepath.Glob(filepath.Join(store, "objects", "pack", "tmp_*"))
+	temporaries, err := entriesNamed(filepath.Join(store, "objects", "pack"), "tmp_", "")
 	if err != nil {
 		return fmt.Errorf("hostshare: list the temporary packs of %s: %w", project, err)
 	}
@@ -246,6 +235,25 @@ func (s *Store) removeStaleLocks(project uuid.UUID) error {
 		return fmt.Errorf("hostshare: remove the stale locks of %s: %w", project, err)
 	}
 	return nil
+}
+
+// entriesNamed answers the paths of directory's entries named with the prefix and the suffix, none
+// without a directory. No glob: the directory's own path may hold a pattern's characters.
+func entriesNamed(directory, prefix, suffix string) ([]string, error) {
+	entries, err := os.ReadDir(directory)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), prefix) && strings.HasSuffix(entry.Name(), suffix) {
+			paths = append(paths, filepath.Join(directory, entry.Name()))
+		}
+	}
+	return paths, nil
 }
 
 // removeEach removes every path that exists.

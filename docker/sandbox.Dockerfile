@@ -17,6 +17,8 @@ FROM scratch AS postgres-cache
 
 FROM golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481 AS golangci-lint
 FROM oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d AS bun
+# promtool of the version hack/promtool.sh pins, for `just alerts-test`
+FROM prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c AS prometheus
 
 # The Go toolchain of go.mod: the Debian image of the same Go minor version as docker/server.Dockerfile's Alpine
 # build stage (`just sandbox-versions` checks the minor versions of both against go.mod; Dependabot moves the
@@ -52,6 +54,7 @@ RUN set -eux; \
     rm /tmp/just.tar.gz
 
 COPY --from=golangci-lint /usr/bin/golangci-lint /usr/local/bin/golangci-lint
+COPY --from=prometheus /bin/promtool /usr/local/bin/promtool
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN ln -s bun /usr/local/bin/bunx
 

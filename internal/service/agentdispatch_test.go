@@ -86,6 +86,7 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	item, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: run})
 	require.NoError(t, err)
 	require.Equal(t, &keyID, item.AgentID)
+	require.Equal(t, new("agent-1"), item.AgentName)
 	running, err := admin.GetRuns(t.Context(), apiclient.RunsListQuery{Filter: &apiclient.RunsFilter{Where: new(livewireclient.And(
 		apiclient.RunsAgentIDEqual(keyID), apiclient.RunsStateEqual(apiclient.RunsStateRunning),
 	))}})
@@ -118,6 +119,13 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 1, State: "finished"}, settled)
+	ended, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: run})
+	require.NoError(t, err)
+	require.Equal(t, new("agent-1"), ended.AgentName, "an ended run keeps its agent's name")
+	listed, err := admin.GetRuns(t.Context(), apiclient.RunsListQuery{})
+	require.NoError(t, err)
+	require.Len(t, listed.Items, 1)
+	require.Equal(t, new("agent-1"), listed.Items[0].AgentName, "the runs list")
 }
 
 // A capacity count that crosses an assignment counts nothing twice: the leader subtracts the
@@ -787,4 +795,41 @@ func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the owner's verdict")
+}
+
+// An agent replaced under its key answers nothing from its earlier images before it reported: a
+// Docker replacement never replays the green of the Docker agent before a Kubernetes red (B74,
+// B91, B150).
+func TestAReplacementReplaysNoGreenBeforeItsReport(t *testing.T) {
+	t.Parallel()
+	application := routed(t, time.Hour)
+	projectID, commit := project(t, application)
+	digest := "sha256:" + strings.Repeat("a", 64)
+	agent := connectAnswerAgent(t, application, "agent-1")
+	replace := func(runtime protocol.RuntimeName) {
+		hello := testapplication.NewHello()
+		hello.Limits.Tmpfs, hello.Runtime = agent.hello.Limits.Tmpfs, runtime
+		next := application.DialAgent(t, testapplication.AgentDial{Key: agent.keyOf})
+		agent.FakeAgent, agent.hello, agent.welcome = next, hello, next.Hello(hello)
+	}
+	judged := func(verdict string) {
+		agent.report(t, application, projectID, digest)
+		agent.Capacity(2, 1, 0)
+		run := requestRef(t, application, commit)
+		agent.finish(t, digest, verdict)
+		awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+		keepLog(t, application, run)
+	}
+
+	judged("green")
+	replace(model.RuntimeKubernetes)
+	judged("red")
+	replace(model.RuntimeDocker)
+	agent.Capacity(2, 1, 0)
+	third := requestRef(t, application, commit)
+	require.Equal(t, false, answerOf(t, application, third)["found"], "no earlier green answers it")
+	requireQueued(t, application, third)
+
+	agent.report(t, application, projectID, digest)
+	awaitRun(t, application, third, func(run model.Run) bool { return run.State != model.RunStateQueued })
 }

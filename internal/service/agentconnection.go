@@ -30,12 +30,21 @@ type dispatchedAgent struct {
 	seq       int64
 	assigned  []int64
 	pending   int
-	delivered map[uuid.UUID]bool
+	delivered deliveries
 	// sending orders the frames sent to the agent: assign in the order of the commits, nothing
 	// before the welcome (early waits until opened).
 	sending sync.Mutex
 	opened  bool
 	early   []any
+}
+
+// deliveries are the assignments a connection has, each at the fence it was sent or holds: a
+// raised fence is another assign, which the connection has yet to get.
+type deliveries map[uuid.UUID]int64
+
+func (d deliveries) has(id uuid.UUID, fence int64) bool {
+	given, found := d[id]
+	return found && given == fence
 }
 
 // agentWelcomeWait bounds a welcome's wait for the agent's assignments in flight: within the 2 s
@@ -83,6 +92,29 @@ func (a *dispatchedAgent) sendLocked(frame any) {
 	}
 }
 
+// lineUp orders the welcome's `settled` with those queued behind it since the record was read:
+// none is said twice, and behind a queued one the builds are queued too, so a build is never
+// settled before a unit it served (B120). It answers what the welcome says.
+func (a *dispatchedAgent) lineUp(others, builds []protocol.Settled) []protocol.Settled {
+	a.sending.Lock()
+	defer a.sending.Unlock()
+	queued := deliveries{}
+	for _, frame := range a.early {
+		if settled, ok := frame.(protocol.Settled); ok {
+			queued[settled.Assignment] = settled.Fence
+		}
+	}
+	said := func(settled protocol.Settled) bool { return queued.has(settled.Assignment, settled.Fence) }
+	others, builds = slices.DeleteFunc(others, said), slices.DeleteFunc(builds, said)
+	if len(queued) == 0 {
+		return append(others, builds...)
+	}
+	for _, build := range builds {
+		a.early = append(a.early, build)
+	}
+	return others
+}
+
 // open is called once the welcome went out: the frames kept meanwhile follow it.
 func (a *dispatchedAgent) open() {
 	a.sending.Lock()
@@ -113,7 +145,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	agent := &dispatchedAgent{
-		key: key, generation: generation, session: hello.Session, connection: connection, runs: hello.Capacity, delivered: map[uuid.UUID]bool{},
+		key: key, generation: generation, session: hello.Session, connection: connection, runs: hello.Capacity, delivered: deliveries{},
 	}
 	d.mutex.Lock()
 	d.agents[key] = agent
@@ -129,12 +161,13 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	held := heldBy(running, units)
-	settled, err := d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
+	actions := reconcileHello(hello, held)
+	assignments := d.redeliver(agent, hello, running, units, actions) // first: it says which builds wait
+	settled, builds, err := d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
 	if err != nil {
 		return AgentWelcome{}, err
 	}
-	actions := reconcileHello(hello, held)
-	welcome := AgentWelcome{Assignments: d.redeliver(agent, hello, running, units, actions), Settled: settled, Sent: agent.open}
+	welcome := AgentWelcome{Assignments: assignments, Settled: agent.lineUp(settled, builds), Sent: agent.open}
 	d.act(key, generation, actions)
 	return welcome, nil
 }
@@ -147,28 +180,22 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 	defer d.mutex.Unlock()
 	assignments := []protocol.Assign{}
 	for _, held := range hello.Holding {
-		agent.delivered[held.Run] = true
+		agent.delivered[held.Run] = held.Fence
 	}
-	runs := runsByID(running)
-	for _, unit := range units { // a build's or unit's: the agent's still; its delivery again is 3b-2's
-		if !d.endedMeanwhile[unit.ID] {
-			d.takeUnit(unit, runs)
-			agent.delivered[unit.ID] = true
-		}
-	}
+	assignments = append(assignments, d.redeliverUnits(agent, hello, running, units, actions)...)
 	for _, run := range running {
-		if d.endedMeanwhile[run.ID] {
-			continue // ended after the read: its settled, if any, follows the welcome
+		if d.endedMeanwhile[run.ID] || run.IsUnits() {
+			continue // ended after the read (its settled, if any, follows the welcome), or a units run's
 		}
 		d.running[run.ID] = dispatched{agent: agent.key, fence: run.Fence()}
 		d.track(run)
 		d.armBackstop(run)
 		if actions.excluded[run.ID] {
-			agent.delivered[run.ID] = true
+			agent.delivered[run.ID] = run.Fence()
 		}
-		if run.TakenBy(hello.Session) && !agent.delivered[run.ID] {
+		if run.TakenBy(hello.Session) && !agent.delivered.has(run.ID, run.Fence()) {
 			assignments = append(assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
-			agent.delivered[run.ID] = true
+			agent.delivered[run.ID] = run.Fence()
 		}
 	}
 	return assignments
@@ -184,6 +211,7 @@ func (d *AgentDispatch) beginRead() (end func()) {
 		d.mutex.Lock()
 		if d.reading--; d.reading == 0 {
 			clear(d.endedMeanwhile)
+			clear(d.takenMeanwhile)
 		}
 		d.mutex.Unlock()
 	}
@@ -226,31 +254,45 @@ func (d *AgentDispatch) awaitAssignments(ctx context.Context, key uuid.UUID) err
 // that ended (its `settled` was lost), runs under another agent or fence, went back to queued, or
 // is unknown. The last three are also reported (agent.unknown_run): a database that lost a commit
 // shows.
-func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holding []model.HeldRun, assigned []model.Assignment) ([]protocol.Settled, error) {
-	settled := []protocol.Settled{}
+func (d *AgentDispatch) settledOfHeld(
+	ctx context.Context, key uuid.UUID, holding []model.HeldRun, assigned []model.Assignment,
+) (others, builds []protocol.Settled, err error) {
+	others = []protocol.Settled{}
 	for _, held := range holding {
 		if slices.ContainsFunc(assigned, func(assignment model.Assignment) bool {
 			return assignment.ID == held.Run && assignment.Fence == held.Fence
 		}) {
 			continue
 		}
-		run, err := d.readEnd(ctx, held.Run)
+		d.mutex.Lock()
+		withheld := d.withholds(held.Run, held.Fence)
+		d.mutex.Unlock()
+		if withheld {
+			continue // a build its run still needs (releaseBuild)
+		}
+		run, assignment, err := d.readEnd(ctx, held.Run)
 		switch {
 		case errors.Is(err, model.ErrNotFound):
 			d.unknownRun(key, held, "the record has no such run")
-			settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Assignment: held.Run, Fence: held.Fence})
+			others = append(others, protocol.Settled{Type: protocol.TypeSettled, Assignment: held.Run, Fence: held.Fence})
 			continue
 		case err != nil:
-			return nil, err
+			return nil, nil, err
 		}
-		settled = append(settled, protocol.Settled{
+		frame := protocol.Settled{
 			Type: protocol.TypeSettled, Assignment: run.ID, Fence: held.Fence, State: string(run.State), Promote: d.promotes(ctx, *run, key, held.Fence),
-		})
+		}
+		switch {
+		case assignment == nil || assignment.Kind != model.AssignmentKindBuild:
+			others = append(others, frame)
+		case !d.withholdsForUnits(*assignment, key, held.Fence):
+			builds = append(builds, frame) // its binaries serve its units: said last (B120)
+		}
 		if !run.State.Ended() { // an ended one only lost its settled, or the grace gave it away
 			d.unknownRun(key, held, "the record shows it "+string(run.State)+", not as this agent's assignment of this fence")
 		}
 	}
-	return settled, nil
+	return others, builds, nil
 }
 
 // unknownRun reports a run an agent holds that the record does not show as its running assignment
