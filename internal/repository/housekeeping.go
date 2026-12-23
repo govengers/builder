@@ -58,7 +58,7 @@ func (r *HousekeepingRepository) MarkPruned(ctx context.Context, retention time.
 	var marked []model.PrunedRun
 	// The audit row is written after the work, so it names every field the work changed
 	// (INT-002).
-	audited := &prunedRuns{Runs: []prunedRun{}}
+	audited := &changedRuns{Runs: []changedRun{}}
 	err := r.transactions.write(ctx, Change{Operation: "pruneRunFiles", Parameters: audited}, func(ctx context.Context, queries *sqlc.Queries) error {
 		locked, err := queries.LockPrunableRuns(ctx, sqlc.LockPrunableRunsParams{
 			RetentionSeconds: retention.Seconds(), Maximum: int32(maximum), //nolint:gosec // G115: a batch is small
@@ -76,7 +76,7 @@ func (r *HousekeepingRepository) MarkPruned(ctx context.Context, retention time.
 		ids := make([]uuid.UUID, 0, len(rows))
 		for _, row := range rows {
 			marked = append(marked, model.PrunedRun{ID: row.RunID, PrunedAt: *row.PrunedAt})
-			audited.Runs = append(audited.Runs, prunedRun{ID: row.RunID, Fields: []auditedField{{Field: "filesPrunedAt", Before: nil, After: row.PrunedAt}}})
+			audited.Runs = append(audited.Runs, changedRun{ID: row.RunID, Fields: []auditedField{{Field: "filesPrunedAt", Before: nil, After: row.PrunedAt}}})
 			ids = append(ids, row.RunID)
 		}
 		// The files go with the run's: their bytes when no run names them any more (B144).
@@ -93,13 +93,13 @@ func (r *HousekeepingRepository) MarkPruned(ctx context.Context, retention time.
 	return marked, nil
 }
 
-// prunedRuns are the parameters of the audit row of a MarkPruned: every run with its changed
+// changedRuns are the parameters of the audit row of a MarkPruned: every run with its changed
 // field, before and after.
-type prunedRuns struct {
-	Runs []prunedRun `json:"runs"`
+type changedRuns struct {
+	Runs []changedRun `json:"runs"`
 }
 
-type prunedRun struct {
+type changedRun struct {
 	ID     uuid.UUID      `json:"id"`
 	Fields []auditedField `json:"fields"`
 }

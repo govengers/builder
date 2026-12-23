@@ -242,9 +242,10 @@ SELECT state FROM runs WHERE id = @id FOR NO KEY UPDATE;
 -- name: KeepSourceFiles :one
 -- Holds the files of an answer's source against housekeeping (design B74, B75) for the answer's
 -- transaction: the source's row of run_files FOR SHARE, which the mark's FOR UPDATE SKIP LOCKED
--- passes by; it answers whether the files are still kept. An answer waits for a mark that holds the
+-- passes by, as the removal over the files' total does (B144); it answers whether the files are
+-- still kept. An answer waits for a mark that holds the
 -- row, and then finds it marked.
-SELECT (pruned_at IS NULL)::boolean AS kept FROM run_files WHERE run_id = @id FOR SHARE;
+SELECT (pruned_at IS NULL AND blobs_removed_at IS NULL)::boolean AS kept FROM run_files WHERE run_id = @id FOR SHARE;
 
 -- name: RecordSourceEnd :exec
 -- Records the end of an answer's source in run_files when the backfill has not yet (B75), so the

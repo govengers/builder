@@ -33,6 +33,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestFollowWritesTheLogAndAnswersTheEndFrame(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, offset int64, attempt int) {
 		require.Equal(t, int64(0), offset)
 		sendBinary(t, connection, "building\n")
@@ -51,6 +52,7 @@ func TestFollowWritesTheLogAndAnswersTheEndFrame(t *testing.T) {
 }
 
 func TestFollowStartsAtTheGivenOffset(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, offset int64, attempt int) {
 		require.Equal(t, int64(100), offset)
 		sendBinary(t, connection, "tail\n")
@@ -66,6 +68,7 @@ func TestFollowStartsAtTheGivenOffset(t *testing.T) {
 }
 
 func TestFollowResumesAfterADroppedConnection(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, offset int64, attempt int) {
 		switch offset {
 		case 0:
@@ -103,6 +106,7 @@ func recordConnections(connections *[]connection) follow.Events {
 }
 
 func TestFollowNeverReadsAVerdictFromAClosedConnection(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, offset int64, attempt int) {
 		if offset == 0 {
 			sendBinary(t, connection, "partial\n")
@@ -121,6 +125,7 @@ func TestFollowNeverReadsAVerdictFromAClosedConnection(t *testing.T) {
 }
 
 func TestFollowResumesWhenTheEndFrameIsAheadOfTheBytes(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, offset int64, attempt int) {
 		if offset == 0 {
 			sendBinary(t, connection, "abc")
@@ -140,9 +145,10 @@ func TestFollowResumesWhenTheEndFrameIsAheadOfTheBytes(t *testing.T) {
 }
 
 func TestFollowGivesUpASilentConnectionAtTheIdleDeadline(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, offset int64, attempt int) {
 		if attempt == 0 {
-			waitForClient(connection) // falls silent: no data, no ping
+			deaf(connection) // falls silent: no data, no ping, no pong
 			return
 		}
 		sendBinary(t, connection, "late\n")
@@ -159,6 +165,7 @@ func TestFollowGivesUpASilentConnectionAtTheIdleDeadline(t *testing.T) {
 }
 
 func TestFollowKeepsAConnectionThatPings(t *testing.T) {
+	t.Parallel()
 	const idleTimeout = 250 * time.Millisecond
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
 		// A ping every 25 ms for three idle timeouts: each ping pushes the deadline out. The gap
@@ -183,8 +190,9 @@ func TestFollowKeepsAConnectionThatPings(t *testing.T) {
 }
 
 func TestFollowGivesUpAfterTheMaximumAttempts(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
-		waitForClient(connection)
+		deaf(connection)
 	})
 
 	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
@@ -194,6 +202,7 @@ func TestFollowGivesUpAfterTheMaximumAttempts(t *testing.T) {
 }
 
 func TestFollowStopsAtARefusedHandshake(t *testing.T) {
+	t.Parallel()
 	testCases := []struct {
 		name   string
 		status int
@@ -224,6 +233,7 @@ func TestFollowStopsAtARefusedHandshake(t *testing.T) {
 // A server that does not know a unit's or a build's log answers 404 without naming the kind of
 // log: the command says that the server is older instead of following something else (B128).
 func TestFollowNamesAServerWithoutTheUnitsLog(t *testing.T) {
+	t.Parallel()
 	testCases := []struct {
 		name  string
 		unit  follow.Unit
@@ -256,6 +266,7 @@ func TestFollowNamesAServerWithoutTheUnitsLog(t *testing.T) {
 // A reader that comes back names the attempt and the log's generation its stream opened with,
 // whatever came since; a log that began anew is said once and read from its beginning (B128).
 func TestFollowResumesTheLogItBeganWith(t *testing.T) {
+	t.Parallel()
 	var mutex sync.Mutex
 	var asked []string
 	upgrader := websocket.Upgrader{}
@@ -296,6 +307,7 @@ func TestFollowResumesTheLogItBeganWith(t *testing.T) {
 // The bytes of a log that began anew count as progress although the offset is below the one
 // before: the patience starts again with them (B128).
 func TestFollowStartsThePatienceAgainWithALogThatBeganAnew(t *testing.T) {
+	t.Parallel()
 	const bound, away = 6 * time.Second, 4 * time.Second // two absences together outlast the patience
 	var streams atomic.Int32
 	var mutex sync.Mutex
@@ -341,6 +353,7 @@ func TestFollowStartsThePatienceAgainWithALogThatBeganAnew(t *testing.T) {
 }
 
 func TestFollowRetriesAnUnavailableServer(t *testing.T) {
+	t.Parallel()
 	var attempts atomic.Int32
 	upgrader := websocket.Upgrader{}
 	testServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -369,6 +382,7 @@ func TestFollowRetriesAnUnavailableServer(t *testing.T) {
 }
 
 func TestFollowStopsWhenTheContextEnds(t *testing.T) {
+	t.Parallel()
 	started := make(chan struct{})
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
 		sendBinary(t, connection, "running\n")
@@ -387,6 +401,7 @@ func TestFollowStopsWhenTheContextEnds(t *testing.T) {
 }
 
 func TestFollowCopiesALogReplayedAsOneLargeFrame(t *testing.T) {
+	t.Parallel()
 	const logBytes = 16 << 20 // the largest log B71 keeps
 	// Built before the server runs: building 16 MiB inside the handler kept the connection silent
 	// past the idle deadline on a slow runner under -race, and the follower rightly gave it up.
@@ -411,6 +426,7 @@ func TestFollowCopiesALogReplayedAsOneLargeFrame(t *testing.T) {
 }
 
 func TestFollowStopsAtATextFrameThatIsNoJSON(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
 		sendText(t, connection, `{"type":"end",`)
 		waitForClient(connection)
@@ -423,6 +439,7 @@ func TestFollowStopsAtATextFrameThatIsNoJSON(t *testing.T) {
 }
 
 func TestFollowStopsWhenTheLogCannotBeWritten(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
 		sendBinary(t, connection, "line\n")
 		waitForClient(connection)
@@ -446,6 +463,7 @@ type failingWriter struct{}
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
 
 func TestFollowStopsAtAPolicyViolationClose(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
 		message := websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "offset beyond the log")
 		_ = connection.WriteControl(websocket.CloseMessage, message, time.Now().Add(time.Second)) // the follower reports what arrived
@@ -460,8 +478,14 @@ func TestFollowStopsAtAPolicyViolationClose(t *testing.T) {
 }
 
 func TestNewRefusesAnInvalidServer(t *testing.T) {
+	t.Parallel()
 	_, err := follow.New(&follow.Options{ServerURL: "ftp://example.com", APIKey: apiKey})
 	require.ErrorContains(t, err, "not http or https")
+	for _, unusable := range []string{"ftp://user:secret@example.com", "http://user:secret@example.com:abc"} {
+		_, err = follow.New(&follow.Options{ServerURL: unusable, APIKey: apiKey})
+		require.Error(t, err, unusable)
+		require.NotContains(t, err.Error(), "secret", unusable)
+	}
 	_, err = follow.New(&follow.Options{ServerURL: "https://example.com"})
 	require.ErrorContains(t, err, "APIKey is required")
 }
@@ -561,8 +585,112 @@ func waitForClient(connection *websocket.Conn) {
 	}
 }
 
+// deaf is a server gone silent: it reads on, to learn of the client's close, and answers nothing.
+func deaf(connection *websocket.Conn) {
+	connection.SetPingHandler(func(string) error { return nil })
+	waitForClient(connection)
+}
+
+// answer keeps reading, which answers the client's pings, for that long; it answers whether the
+// client is still there.
+func answer(connection *websocket.Conn, atLeast time.Duration) bool {
+	gone := make(chan struct{})
+	go func() { waitForClient(connection); close(gone) }()
+	select {
+	case <-gone:
+		return false
+	case <-time.After(atLeast):
+		return true
+	}
+}
+
+// A server that says nothing and answers the follower's pings is alive, however long its run is
+// quiet.
+func TestFollowKeepsAServerThatAnswersItsPings(t *testing.T) {
+	t.Parallel()
+	const idleTimeout = 600 * time.Millisecond
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		if answer(connection, 3*idleTimeout) {
+			sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 0})
+		}
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond}})
+	require.NoError(t, err)
+
+	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+	require.NoError(t, err)
+	require.Equal(t, []int64{0}, server.offsets(), "one connection")
+}
+
+// slowOutput takes long over its first write, as a stopped terminal or a full pipe does.
+type slowOutput struct {
+	bytes.Buffer
+	takes time.Duration
+}
+
+func (w *slowOutput) Write(data []byte) (int, error) {
+	time.Sleep(w.takes)
+	w.takes = 0
+	return w.Buffer.Write(data)
+}
+
+// The time the output takes is no silence of the server.
+func TestFollowKeepsItsConnectionWhileTheOutputBlocks(t *testing.T) {
+	t.Parallel()
+	const idleTimeout = 600 * time.Millisecond
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
+		if attempt > 0 {
+			return // a second connection: the assertions below say so
+		}
+		sendBinary(t, connection, "one\n")
+		if answer(connection, 4*idleTimeout) {
+			sendBinary(t, connection, "two\n")
+			sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 8})
+		}
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond}})
+	require.NoError(t, err)
+	output := &slowOutput{takes: 2 * idleTimeout}
+
+	_, err = follower.Follow(t.Context(), runID, 0, output, follow.Events{})
+
+	require.NoError(t, err)
+	require.Equal(t, "one\ntwo\n", output.String())
+	require.Equal(t, []int64{0}, server.offsets(), "one connection")
+}
+
+// A quiet run whose server dies again and again is followed to its end: a connection the server
+// answered on for longer than the idle timeout was progress.
+func TestFollowOutlivesAQuietRunsDeadConnections(t *testing.T) {
+	t.Parallel()
+	const idleTimeout = 600 * time.Millisecond
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
+		if attempt == 3 {
+			sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 0})
+			return
+		}
+		dies := time.Now().Add(2 * idleTimeout)
+		connection.SetPingHandler(func(data string) error {
+			if time.Now().After(dies) {
+				return nil // dead: nothing comes back
+			}
+			return connection.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+		})
+		waitForClient(connection)
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 2, InitialBackoff: time.Millisecond}})
+	require.NoError(t, err)
+
+	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+	require.NoError(t, err)
+	require.Len(t, server.offsets(), 4)
+}
+
 // The end frame's timedOut is read from the wire by its name (B132).
 func TestFollowReadsATimeoutFromTheEndFrame(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
 		sendText(t, connection, `{"type":"end","state":"finished","verdict":"red","timedOut":true,"offset":0}`)
 	})
@@ -623,6 +751,7 @@ func (h *heard) events() follow.Events {
 }
 
 func TestFollowOutlivesAServerThatIsAway(t *testing.T) {
+	t.Parallel()
 	follower, requests := swapped(t, 12, time.Minute) // more than MaximumAttempts
 	var log bytes.Buffer
 	said := &heard{}
@@ -637,6 +766,7 @@ func TestFollowOutlivesAServerThatIsAway(t *testing.T) {
 }
 
 func TestFollowGivesUpAServerThatNeverComesBack(t *testing.T) {
+	t.Parallel()
 	follower, _ := swapped(t, -1, 2*time.Second)
 	said := &heard{}
 	began := time.Now()
@@ -649,6 +779,7 @@ func TestFollowGivesUpAServerThatNeverComesBack(t *testing.T) {
 }
 
 func TestFollowStopsWhileTheServerIsAway(t *testing.T) {
+	t.Parallel()
 	follower, _ := swapped(t, -1, time.Minute)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -683,6 +814,7 @@ func flapping(t *testing.T, attempts int, bound time.Duration) *follow.Follower 
 }
 
 func TestFollowCountsDropsAcrossAnUnansweredAttempt(t *testing.T) {
+	t.Parallel()
 	follower := flapping(t, 6, time.Minute)
 
 	_, err := follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
@@ -691,6 +823,7 @@ func TestFollowCountsDropsAcrossAnUnansweredAttempt(t *testing.T) {
 }
 
 func TestFollowEndsAMixtureOfFailuresAtThePatience(t *testing.T) {
+	t.Parallel()
 	follower := flapping(t, 1000, 300*time.Millisecond)
 
 	_, err := follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
@@ -699,6 +832,7 @@ func TestFollowEndsAMixtureOfFailuresAtThePatience(t *testing.T) {
 }
 
 func TestFollowCountsAConnectionThatHeldAsProgress(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
 		if attempt < 4 {
 			<-time.After(500 * time.Millisecond) // how long the server holds the stream before it drops it
@@ -719,6 +853,7 @@ func TestFollowCountsAConnectionThatHeldAsProgress(t *testing.T) {
 }
 
 func TestFollowStopsAtOnceAtACertificateItDoesNotTrust(t *testing.T) {
+	t.Parallel()
 	testServer := httptest.NewTLSServer(http.NotFoundHandler())
 	t.Cleanup(testServer.Close)
 	follower, err := follow.New(&follow.Options{ServerURL: testServer.URL, APIKey: apiKey})
@@ -744,6 +879,7 @@ func stalled(t *testing.T) (*httptest.Server, chan struct{}) {
 }
 
 func TestFollowStopsAtOnceWhenCancelledInAHandshake(t *testing.T) {
+	t.Parallel()
 	testServer, asked := stalled(t)
 	follower, err := follow.New(&follow.Options{ServerURL: testServer.URL, APIKey: apiKey, HandshakeTimeout: time.Minute})
 	require.NoError(t, err)
@@ -767,6 +903,7 @@ func TestFollowStopsAtOnceWhenCancelledInAHandshake(t *testing.T) {
 }
 
 func TestFollowCountsTheFirstUnansweredHandshakeInThePatience(t *testing.T) {
+	t.Parallel()
 	testServer, asked := stalled(t)
 	follower, err := follow.New(&follow.Options{
 		ServerURL: testServer.URL, APIKey: apiKey, HandshakeTimeout: 2 * time.Second,
@@ -781,6 +918,7 @@ func TestFollowCountsTheFirstUnansweredHandshakeInThePatience(t *testing.T) {
 }
 
 func TestFollowDoesNotCountAConnectionThatDelivered(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
 		switch attempt {
 		case 0:
@@ -803,6 +941,7 @@ func TestFollowDoesNotCountAConnectionThatDelivered(t *testing.T) {
 }
 
 func TestFollowWaitsAsLongAsTheServerAsks(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int32
 	testServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		requests.Add(1)
@@ -824,6 +963,7 @@ func TestFollowWaitsAsLongAsTheServerAsks(t *testing.T) {
 }
 
 func TestFollowNamesTheLastFailureWhenTheTimeIsOver(t *testing.T) {
+	t.Parallel()
 	testServer := httptest.NewServer(http.NotFoundHandler())
 	testServer.Close() // nothing listens there any more
 	follower, err := follow.New(&follow.Options{
@@ -860,6 +1000,7 @@ func afterUnavailable(t *testing.T, serve func(connection *websocket.Conn)) stri
 }
 
 func TestFollowBoundsAStreamThatStaysSilentByThePatience(t *testing.T) {
+	t.Parallel()
 	serverURL := afterUnavailable(t, func(connection *websocket.Conn) {
 		connection.SetPingHandler(func(string) error { return nil }) // nothing comes back
 		waitForClient(connection)
@@ -876,6 +1017,7 @@ func TestFollowBoundsAStreamThatStaysSilentByThePatience(t *testing.T) {
 }
 
 func TestFollowKeepsAQuietStreamThatAnswers(t *testing.T) {
+	t.Parallel()
 	serverURL := afterUnavailable(t, func(connection *websocket.Conn) {
 		gone := make(chan struct{})
 		go func() { waitForClient(connection); close(gone) }() // reading answers the client's ping
@@ -899,10 +1041,11 @@ func TestFollowKeepsAQuietStreamThatAnswers(t *testing.T) {
 }
 
 func TestFollowDoesNotCountASilentEndAsProgressAfterAPing(t *testing.T) {
+	t.Parallel()
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
 		<-time.After(20 * time.Millisecond) // longer than MaximumBackoff
 		_ = connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second))
-		waitForClient(connection)
+		deaf(connection)
 	})
 	follower, err := follow.New(&follow.Options{
 		ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: 500 * time.Millisecond,
@@ -913,4 +1056,230 @@ func TestFollowDoesNotCountASilentEndAsProgressAfterAPing(t *testing.T) {
 	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
 
 	require.ErrorContains(t, err, "gave up after 3 attempts")
+}
+
+// The server gives up a client it has no pong from (B72: its read deadline is pushed out by pongs
+// alone). While the output blocks, the follower reads no ping and answers none, so it sends pongs
+// of its own.
+func TestFollowKeepsTheServerWhileTheOutputBlocks(t *testing.T) {
+	t.Parallel()
+	const idleTimeout, serversPatience = 600 * time.Millisecond, 900 * time.Millisecond
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
+		if attempt > 0 {
+			return // a second connection: the assertions below say so
+		}
+		extend := func() { _ = connection.SetReadDeadline(time.Now().Add(serversPatience)) }
+		extend()
+		connection.SetPongHandler(func(string) error { extend(); return nil })
+		gone := make(chan struct{})
+		go func() { waitForClient(connection); close(gone) }()
+		sendBinary(t, connection, "one\n")
+		ticker := time.NewTicker(serversPatience / 3) // the server's pings, answered while the follower reads
+		defer ticker.Stop()
+		for end := time.After(3 * serversPatience); ; {
+			select {
+			case <-gone:
+				return
+			case <-ticker.C:
+				_ = connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) // a failed one shows in gone
+			case <-end:
+				sendBinary(t, connection, "two\n")
+				sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 8})
+				return
+			}
+		}
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond}})
+	require.NoError(t, err)
+	output := &slowOutput{takes: 2 * serversPatience}
+
+	_, err = follower.Follow(t.Context(), runID, 0, output, follow.Events{})
+
+	require.NoError(t, err)
+	require.Equal(t, "one\ntwo\n", output.String())
+	require.Equal(t, []int64{0}, server.offsets(), "one connection")
+}
+
+// The line of a log that began anew is output as any other: the time it takes is no silence of
+// the server.
+func TestFollowKeepsItsConnectionWhileTheTakenBackLineBlocks(t *testing.T) {
+	t.Parallel()
+	const idleTimeout = 100 * time.Millisecond
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
+		if attempt > 0 {
+			return
+		}
+		sendText(t, connection, `{"type":"opened","attempt":1,"generation":2,"restarted":true}`)
+		if answer(connection, 8*idleTimeout) {
+			sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 0})
+		}
+	})
+	follower, err := follow.New(&follow.Options{
+		ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout,
+		Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond},
+	})
+	require.NoError(t, err)
+
+	_, err = follower.Follow(t.Context(), runID, 0, &slowOutput{takes: 6 * idleTimeout}, follow.Events{})
+
+	require.NoError(t, err)
+	require.Equal(t, []int64{0}, server.offsets(), "one connection")
+}
+
+// Until a pong was seen the way may not carry pings: a connection that answers none is not given
+// up at the idle timeout, only after unprovenFactor times as long, and the server's own pings
+// keep it.
+func TestFollowKeepsAWayThatPassesNoPongs(t *testing.T) {
+	t.Parallel()
+	const idleTimeout = 200 * time.Millisecond
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
+		if attempt > 0 {
+			return
+		}
+		go deaf(connection) // the follower's pings reach nobody
+		for range 4 {
+			time.Sleep(3 * idleTimeout) // beyond the idle timeout, within five of it
+			if connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
+				return
+			}
+		}
+		sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 0})
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond}})
+	require.NoError(t, err)
+
+	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+	require.NoError(t, err)
+	require.Equal(t, []int64{0}, server.offsets(), "one connection")
+}
+
+// A server that answered a ping and then falls silent after a part of the log: it is asked a third
+// of the idle timeout after its last sign of life, given up one idle timeout after it, and the
+// log goes on at the offset reached.
+func TestFollowResumesASilencedServerInTime(t *testing.T) {
+	t.Parallel()
+	const idleTimeout = 3 * time.Second
+	var ponged, asked atomic.Int64
+	redialed := make(chan time.Time, 1)
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
+		if attempt > 0 {
+			redialed <- time.Now()
+			sendBinary(t, connection, "def")
+			sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 6})
+			return
+		}
+		connection.SetPingHandler(func(data string) error {
+			if ponged.Load() != 0 {
+				asked.CompareAndSwap(0, time.Now().UnixNano())
+				return nil // silent from here on
+			}
+			ponged.Store(time.Now().UnixNano())
+			return connection.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+		})
+		sendBinary(t, connection, "abc")
+		waitForClient(connection)
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond}})
+	require.NoError(t, err)
+	var output bytes.Buffer
+
+	_, err = follower.Follow(t.Context(), runID, 0, &output, follow.Events{})
+
+	require.NoError(t, err)
+	require.Equal(t, "abcdef", output.String())
+	require.Equal(t, []int64{0, 3}, server.offsets())
+	lastSign := time.Unix(0, ponged.Load())
+	require.InDelta(t, idleTimeout/3, time.Unix(0, asked.Load()).Sub(lastSign), float64(idleTimeout/10), "the ping")
+	require.InDelta(t, idleTimeout, (<-redialed).Sub(lastSign), float64(idleTimeout/5), "the redial")
+}
+
+// firstWritesSlow takes long over each of its first writes, as a slow pipe does.
+type firstWritesSlow struct {
+	bytes.Buffer
+	writes int
+	takes  time.Duration
+	// through, where set, is closed when the last slow write returns.
+	through chan struct{}
+}
+
+func (w *firstWritesSlow) Write(data []byte) (int, error) {
+	if w.writes > 0 {
+		w.writes--
+		time.Sleep(w.takes)
+		if w.writes == 0 && w.through != nil {
+			close(w.through)
+		}
+	}
+	return w.Buffer.Write(data)
+}
+
+// Writes one after the other, each too short to count as a block of its own, hold the reading as
+// long as one long write does: the pongs go on across them.
+func TestFollowKeepsTheServerWhileManyShortWritesBlock(t *testing.T) {
+	t.Parallel()
+	const idleTimeout, serversPatience, writes = 900 * time.Millisecond, 1200 * time.Millisecond, 10
+	payload := bytes.Repeat([]byte("x"), 1<<20) // one frame, so many writes with no frame read between them
+	through := make(chan struct{})
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
+		if attempt > 0 {
+			return // a second connection: the assertions below say so
+		}
+		extend := func() { _ = connection.SetReadDeadline(time.Now().Add(serversPatience)) }
+		extend()
+		connection.SetPongHandler(func(string) error { extend(); return nil })
+		gone := make(chan struct{})
+		go func() { waitForClient(connection); close(gone) }()
+		sendBinary(t, connection, string(payload))
+		// The end waits for the slow writes: a payload the kernel already holds says nothing of
+		// whether the follower kept the connection while it could not read.
+		select {
+		case <-gone:
+		case <-through:
+		}
+		select {
+		case <-gone:
+			return
+		default:
+		}
+		sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: int64(len(payload))})
+		<-gone // read the follower's last pongs: a close with them unread resets the connection
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond}})
+	require.NoError(t, err)
+	output := &firstWritesSlow{writes: writes, takes: 200 * time.Millisecond, through: through} // shorter than a third of it, together longer than the server waits
+
+	_, err = follower.Follow(t.Context(), runID, 0, output, follow.Events{})
+
+	require.NoError(t, err)
+	require.Equal(t, len(payload), output.Len())
+	require.Equal(t, []int64{0}, server.offsets(), "one connection")
+}
+
+// That the way passes pings is remembered for the whole follow: a connection that is silent from
+// its start, after one that was answered, is given up at the idle timeout, not five times later.
+func TestFollowRemembersAPongAcrossConnections(t *testing.T) {
+	t.Parallel()
+	const idleTimeout = 500 * time.Millisecond
+	var silentSince atomic.Int64
+	redialed := make(chan time.Time, 1)
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
+		switch attempt {
+		case 0:
+			answer(connection, idleTimeout) // a ping of this one is answered, then it drops
+		case 1:
+			silentSince.Store(time.Now().UnixNano())
+			deaf(connection)
+		default:
+			redialed <- time.Now()
+			sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 0})
+		}
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 4, InitialBackoff: time.Millisecond}})
+	require.NoError(t, err)
+
+	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+	require.NoError(t, err)
+	require.Less(t, (<-redialed).Sub(time.Unix(0, silentSince.Load())), 3*idleTimeout, "not the 5 times of a way that passes no pongs")
 }

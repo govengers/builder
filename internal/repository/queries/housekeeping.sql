@@ -91,6 +91,10 @@ SELECT coalesce((SELECT id FROM batch ORDER BY id DESC LIMIT 1), '00000000-0000-
 -- Bounds the waits for locks of the rest of the transaction.
 SELECT set_config('lock_timeout', @timeout::text, true);
 
+-- name: SetLocalStatementTimeout :exec
+-- Bounds each statement of the rest of the transaction.
+SELECT set_config('statement_timeout', @timeout::text, true);
+
 -- name: LockRunFilesToSettle :many
 -- The marks of these runs as committed: FOR SHARE waits for a transaction that is still writing
 -- one, so an uncertain mark is read only once it committed or rolled back (B75).

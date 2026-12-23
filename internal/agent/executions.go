@@ -180,6 +180,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 		ID: assign.Assignment, Fence: assign.Fence, Project: assign.Project, Sandbox: sandbox, Commit: assign.Commit, Tree: assign.Tree,
 		Image: assign.Image, Digest: manifestDigest(assign), Inputs: job.inputs, Command: job.command, Timeout: job.timeout,
 		Environment: job.environment, Directory: job.directory, Limits: e.limits, Started: started, PrepareBy: budget, Output: job.output,
+		Again: job.again,
 	})
 	result.Stages.Fetch = &fetched
 	outcome := protocol.OutcomeOf(job.judged(result))
@@ -196,7 +197,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			}
 			job.done()
 			unpin() // unless the checkout's success queued it: a failed checkout's pin, once the sandbox is gone; the slot does not wait for it
-			return runs.Release{Sandbox: sandbox.String()}, nil
+			return runs.Release{Sandbox: result.Sandbox.String()}, nil
 		},
 	}
 }
@@ -353,13 +354,16 @@ func emptyWorkspace(directory string) error {
 }
 
 // UnpinningCheckout is checkout followed, once it succeeded, by the unpin of the run's objects,
-// through unpins: the workspace holds the tree then (B92), and the launch waits for no removal.
+// through unpins: the workspace holds the tree then (B92), and the launch waits for no removal. An
+// assignment that may run a second time keeps them: its release unpins.
 func UnpinningCheckout(unpins *Unpinner, checkout execute.Checkout) execute.Checkout {
 	return func(ctx context.Context, assignment execute.Assignment, workspace string) error {
 		if err := checkout(ctx, assignment, workspace); err != nil {
 			return err
 		}
-		unpins.Unpin(assignment.Project, assignment.Pin())
+		if assignment.Again == nil {
+			unpins.Unpin(assignment.Project, assignment.Pin())
+		}
 		return nil
 	}
 }

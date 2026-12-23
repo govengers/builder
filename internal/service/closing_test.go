@@ -574,3 +574,103 @@ func TestHousekeepingKeepsTheFilesOfAnOpenSplitRunsParts(t *testing.T) {
 	require.Equal(t, model.VerdictGreen, run.Verdict, logOf(t, application, id))
 	require.Equal(t, []model.PartInput{{Name: "unit/cover.out", SHA256: hash}}, partsOfRun(t, application, id)["closing"].Files.Inputs)
 }
+
+// Files removed over the total are gone for the record as for an answer: the run that had them
+// answers no part again, also for an answer that chose it before the removal (B144).
+func TestASourceWhoseFilesWentOverTheTotalAnswersNoPart(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	commit := closingProject(t, application, api.RecipePart{Name: "unit", Outputs: []string{"cover.out"}})
+	run := func() model.Run {
+		started, release := make(chan uuid.UUID, 1), make(chan struct{})
+		application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{"unit": held(started, release)}))
+		id := requestRef(t, application, commit)
+		keepFile(t, application, testapplication.Receive(t, started, testapplication.AwaitDeadline, "the part's start"), "cover.out")
+		close(release)
+		return awaitEnd(t, application, id)
+	}
+	first := run()
+	require.Equal(t, model.VerdictGreen, first.Verdict)
+	trim, err := application.Execution.BlobSweeper.RemoveOverTotal(t.Context(), 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, trim.Runs)
+
+	var marked int
+	require.NoError(t, application.Pool.QueryRow(t.Context(),
+		"SELECT count(*) FROM run_files WHERE run_id = ANY($1) AND blobs_removed_at IS NOT NULL", trim.Runs).Scan(&marked))
+	require.Equal(t, len(trim.Runs), marked, "what an answer's transaction reads before it takes a source's files")
+
+	again := run()
+
+	require.Equal(t, "2 parts green", again.Summary, "nothing from the record")
+}
+
+// A part that ended keeps its files over any total while its split run is open: the closing part
+// is still to be given them (B144, B140). Once the split run ended they go like any other.
+func TestAPartsFilesStayUntilItsSplitRunEnded(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	commit := closingProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "unit", Outputs: []string{"cover.out"}})
+	unit, lint := make(chan uuid.UUID, 1), make(chan uuid.UUID, 1)
+	releaseUnit, releaseLint := make(chan struct{}), make(chan struct{})
+	application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{"unit": held(unit, releaseUnit), "lint": held(lint, releaseLint)}))
+	id := requestRef(t, application, commit)
+	part := testapplication.Receive(t, unit, testapplication.AwaitDeadline, "the unit part's start")
+	keepFile(t, application, part, "cover.out")
+	close(releaseUnit)
+	awaitEnd(t, application, part)
+
+	trim, err := application.Execution.BlobSweeper.RemoveOverTotal(t.Context(), 0)
+	require.NoError(t, err)
+	require.Empty(t, trim.Runs)
+	named, open, err := application.Execution.BlobSweeper.NamedBytes(t.Context())
+	require.NoError(t, err)
+	require.EqualValues(t, len("profile"), named)
+	require.EqualValues(t, len("profile"), open, "held by a part whose split run has not ended")
+
+	close(releaseLint)
+	require.Equal(t, model.VerdictGreen, awaitEnd(t, application, id).Verdict)
+	trim, err = application.Execution.BlobSweeper.RemoveOverTotal(t.Context(), 0)
+	require.NoError(t, err)
+	// within its 24 hours too: it serves only a later answer from the record by now (B144)
+	require.Contains(t, trim.Runs, part)
+	named, open, err = application.Execution.BlobSweeper.NamedBytes(t.Context())
+	require.NoError(t, err)
+	require.Zero(t, named)
+	require.Zero(t, open)
+}
+
+// A part's files are kept a day after its split run ended, then they go, and a run of the same tree
+// executes the part again instead of answering it (B140).
+func TestAPartsFilesGoADayAfterItsSplitRunEnded(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	commit := closingProject(t, application, api.RecipePart{Name: "unit", Outputs: []string{"cover.out"}})
+	run := func() model.Run {
+		started, release := make(chan uuid.UUID, 1), make(chan struct{})
+		application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{"unit": held(started, release)}))
+		id := requestRef(t, application, commit)
+		keepFile(t, application, testapplication.Receive(t, started, testapplication.AwaitDeadline, "the part's start"), "cover.out")
+		close(release)
+		return awaitEnd(t, application, id)
+	}
+	first := run()
+	require.Equal(t, model.VerdictGreen, first.Verdict)
+	files := func() (rows int) {
+		require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT count(*) FROM run_blobs").Scan(&rows))
+		return rows
+	}
+
+	endedAgo(t, application, first.ID, 23*time.Hour)
+	require.NoError(t, application.Execution.Housekeeping.KeepBlobTotal(t.Context()))
+	kept := files()
+	require.Positive(t, kept)
+
+	endedAgo(t, application, first.ID, 25*time.Hour)
+	require.NoError(t, application.Execution.Housekeeping.KeepBlobTotal(t.Context()))
+	require.Zero(t, files())
+
+	again := run()
+
+	require.Equal(t, "2 parts green", again.Summary, "nothing from the record, and no error")
+}

@@ -77,6 +77,14 @@ func (s *agentSide) connectionEvents() []map[string]any {
 // run runs a socket to serverURL with key and rhythm until the test ends or stop.
 func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm, adjust ...func(options *socket.Options)) *agentSide {
 	t.Helper()
+	return runWithin(t, t.Context(), serverURL, key, rhythm, adjust...)
+}
+
+// runWithin is run with the socket's context made from parent, for its values.
+//
+//nolint:revive // run's arguments and the context
+func runWithin(t *testing.T, parent context.Context, serverURL, key string, rhythm socket.Rhythm, adjust ...func(options *socket.Options)) *agentSide {
+	t.Helper()
 	side := &agentSide{registry: prometheus.NewRegistry(), welcomes: make(chan protocol.Welcome, 32)}
 	hello := testapplication.NewHello()
 	var created *socket.Socket
@@ -108,7 +116,7 @@ func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm, adjust ...fu
 	created, err := socket.New(options)
 	require.NoError(t, err)
 	side.socket = created
-	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	ended := make(chan error, 1)
 	go func() { ended <- created.Run(ctx) }()
 	side.stop = sync.OnceFunc(func() {
@@ -488,13 +496,21 @@ func TestAServerThatExecutesItselfIsDialledAtTheBackoffAndSaidOnceAMinute(t *tes
 	t.Parallel()
 	rhythm := quick
 	rhythm.BackoffCap = time.Second
+	// Only the refusal is under test: a dial a loaded host does not welcome in time is another
+	// event, and one more line.
+	rhythm.WelcomeTimeout = testapplication.AwaitDeadline
 	executes := newFrameServer(t, closeWith(protocol.CloseServerExecutes))
-	side := run(t, executes.server.URL, "bld_key", rhythm)
-	side.holding.Store(true)
-	time.Sleep(2500 * time.Millisecond)
-	gap, dials := executes.largestGap()
-	require.GreaterOrEqual(t, dials, 2)
-	require.Greater(t, gap, 300*time.Millisecond, "past the holding cap")
+	waits, record := chosenWaits()
+	side := run(t, executes.server.URL, "bld_key", rhythm, record, func(options *socket.Options) {
+		options.Holding = func() bool { return true }
+	})
+
+	var wait time.Duration
+	for range 6 {
+		wait = testapplication.Receive(t, waits, testapplication.AwaitDeadline, "a wait between dials")
+	}
+
+	require.GreaterOrEqual(t, wait, rhythm.BackoffCap, "past the holding cap")
 	require.Len(t, side.connectionEvents(), 1, "said once a minute, not at every dial")
 }
 
@@ -864,7 +880,8 @@ func TestAWelcomeWithoutTheFieldRestoresTheAgentsOwnFence(t *testing.T) {
 }
 
 // Once a welcome named fenceSeconds an idle agent dials at least every StandbyCap, so it does not
-// sleep through a takeover; without the field its backoff grows to BackoffCap as before (B85).
+// sleep through a takeover; without the field its backoff grows to BackoffCap as before (B85). The
+// waits the socket chooses are read, not slept through.
 func TestAnIdleAgentOfAServerWithStandbysDialsAtTheStandbyCap(t *testing.T) {
 	t.Parallel()
 	for name, expected := range map[string]struct {
@@ -875,17 +892,38 @@ func TestAnIdleAgentOfAServerWithStandbysDialsAtTheStandbyCap(t *testing.T) {
 			t.Parallel()
 			fake := welcomedOnce(t, expected.fence, closeWith(protocol.CloseNotLeader))
 			rhythm := quick
-			rhythm.BackoffFirst, rhythm.BackoffCap, rhythm.StandbyCap = 100*time.Millisecond, 2*time.Second, 200*time.Millisecond
-			side := run(t, fake.server.URL, "bld_key", rhythm)
-			<-side.welcomes
-			time.Sleep(4 * time.Second)
-			gap, dials := fake.largestGap()
+			rhythm.WelcomeTimeout = testapplication.AwaitDeadline // a dial on a loaded host is no failed one
+			rhythm.BackoffFirst, rhythm.BackoffCap, rhythm.StandbyCap = 500*time.Millisecond, 3*time.Second, 200*time.Millisecond
+			waits, record := chosenWaits()
+			run(t, fake.server.URL, "bld_key", rhythm, record)
+
+			var longest time.Duration
+			for range 6 {
+				longest = max(longest, testapplication.Receive(t, waits, testapplication.AwaitDeadline, "a wait between dials"))
+			}
+
 			if expected.cappedLow {
-				require.Less(t, gap, time.Second, "%d dials", dials)
+				require.LessOrEqual(t, longest, rhythm.StandbyCap)
 			} else {
-				require.Greater(t, gap, time.Second, "%d dials", dials)
+				require.GreaterOrEqual(t, longest, rhythm.BackoffCap)
 			}
 		})
+	}
+}
+
+// chosenWaits hands a test each wait between two dials in place of waiting it: the socket stands
+// until the test took it.
+func chosenWaits() (<-chan time.Duration, func(*socket.Options)) {
+	waits := make(chan time.Duration)
+	return waits, func(options *socket.Options) {
+		options.Wait = func(ctx context.Context, wait time.Duration) error {
+			select {
+			case waits <- wait:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 	}
 }
 

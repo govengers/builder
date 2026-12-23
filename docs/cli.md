@@ -43,9 +43,30 @@ after 2 minutes without progress, whatever the server answered in them, and afte
 attempts without progress (the attempts without an answer are not counted). After a failure, a
 stream on which the server gives no sign of life is given up with those 2 minutes too. Progress is
 a byte of the log, its end, or a stream that stayed open for 5 seconds; one given up as silent
-counts only if the server was heard on it for longer than the 2 minutes. The CLI then exits 4 and
-prints the run's id with the command that follows it again; the run itself is not touched. Before
-the run exists, the request of a run is tried at most 6 times, as before.
+counts only if the server was heard on it for longer than 15 seconds. The CLI then exits 4 and
+prints the run's id with the command that follows it again; the run itself is not touched.
+
+**Before the run exists,** the request of `builder run` rides out a server that is away in the same
+way: it is sent again after growing waits of at most about 5 seconds, for 2 minutes, and however
+often it is sent, exactly one run is made (design B131): every attempt carries the same request id.
+It says one line on standard error at the first failure, with what failed, and one when an answer
+came, also with `--json`. It is tried again when the server gives no answer (no connection, an
+attempt without an answer for 30 seconds, a proxy's 502, 503 or 504), and up to 6 times when an
+answer came that is neither the run nor a refusal. Any other refusal ends at once (a refused key),
+and so does a wrong server URL (a name that does not resolve, a certificate the CLI does not
+trust or a TLS handshake it refuses, a redirect, of which only the target's scheme and host are
+said, a port that speaks another protocol than HTTP, a port beyond 65535, a proxy that refuses the
+tunnel with 401, 403 or 407). A wait the server asks for (`Retry-After`) is kept, as far as the
+2 minutes reach. Ctrl-C lets an attempt on its way finish, one without a
+connection for a second at most, and ends the wait before the next one. Where the server may have
+made the run already (its answer was lost), the CLI says so and goes on for up to 30 seconds to
+learn it; the same when the snapshot failed. The learned run is cancelled when it is one that is
+pushed to, or with `--cancel-on-interrupt`, also with `--no-follow`; a `--ref` run without that
+flag is named and goes on. A second Ctrl-C ends the CLI at once. A `--ref` run with `--no-follow` that
+was interrupted is named and ends with exit 4, not 0 (B63). Whenever the request ends while the
+server may have made the run (after the 2 minutes without an answer, or after an interrupt), the
+CLI exits 4, says why and says that a run may have been made: one that waits for its push ends by
+its push deadline, one of `--ref` runs.
 
 ## Configuration
 
@@ -77,7 +98,7 @@ Unknown keys in either file are an error. Prefer `BUILDER_API_KEY` or the user's
 
 | Flag | Meaning |
 |------|---------|
-| `--url <url>` | the server's base URL, `http` or `https` |
+| `--url <url>` | the server's base URL, `http` or `https`, without query or fragment; a user or password in it is dropped |
 | `--api-key <key>` | the API key |
 | `--project <name>` | the project (`run`, `runs`) |
 | `--json` | write JSON events to standard output instead of text (see below) |
@@ -482,8 +503,14 @@ message), is used; anything else is ignored, so no commit of the repository's hi
 uploaded.
 - Log: a WebSocket at `/api/v1/runs/{id}/log?offset=N` with the bearer key; binary frames are log
   bytes, a text frame `{"type":"end",...}` ends it. A close with code 1008 (an offset beyond the log, or a log housekeeping pruned, B75) is
-  final: the CLI reports its reason and exits 4. A connection silent for 75 s (no data, no
-  ping) or dropped is resumed at the offset reached, within the bounds of "Exit codes".
+  final: the CLI reports its reason and exits 4. A server that says nothing for 5 s is pinged; a
+  connection that gives no sign of life for 15 s (no data, no ping, no pong), as to a dead or
+  frozen server, or that dropped, is resumed at the offset reached, within the bounds of "Exit
+  codes". The 15 s count once a ping of the CLI was answered in this follow: the way to the server
+  has to pass pings and pongs end to end for the fast bound, and until one came a connection has
+  75 s. The time a stopped terminal or a full pipe holds the CLI's output is no silence. The CLI
+  sends pongs of its own every 5 s, so that the server keeps the connection while the output
+  blocks, in one long write or in many short ones.
 
 ## `builder api`: every route of the API
 

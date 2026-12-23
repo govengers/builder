@@ -587,12 +587,13 @@ func (q *Queries) InsertRun(ctx context.Context, arg InsertRunParams) (InsertRun
 }
 
 const keepSourceFiles = `-- name: KeepSourceFiles :one
-SELECT (pruned_at IS NULL)::boolean AS kept FROM run_files WHERE run_id = $1 FOR SHARE
+SELECT (pruned_at IS NULL AND blobs_removed_at IS NULL)::boolean AS kept FROM run_files WHERE run_id = $1 FOR SHARE
 `
 
 // Holds the files of an answer's source against housekeeping (design B74, B75) for the answer's
 // transaction: the source's row of run_files FOR SHARE, which the mark's FOR UPDATE SKIP LOCKED
-// passes by; it answers whether the files are still kept. An answer waits for a mark that holds the
+// passes by, as the removal over the files' total does (B144); it answers whether the files are
+// still kept. An answer waits for a mark that holds the
 // row, and then finds it marked.
 func (q *Queries) KeepSourceFiles(ctx context.Context, id uuid.UUID) (bool, error) {
 	row := q.db.QueryRow(ctx, keepSourceFiles, id)

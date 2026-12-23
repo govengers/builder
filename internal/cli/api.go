@@ -116,9 +116,17 @@ type RunRequest struct {
 	// RequestID names the request in all its attempts and repeats: the server answers every
 	// request with one id with the run the first one created (B131). It is required.
 	RequestID uuid.UUID
-	// Retrying, when set, is told of each attempt sent again: its number, the wait before it and
-	// the failure of the one before.
-	Retrying func(attempt int, wait time.Duration, failure error)
+	// FinishAttempts keeps an ended context from cutting an attempt on its way, so that the
+	// caller learns of the run it made. It ends the wait before the next attempt, unless the
+	// server may have made the run already: then the request is tried for a while longer.
+	FinishAttempts bool
+	// Lost, when set, hears once that an attempt failed and is sent again, and for how long.
+	Lost func(cause error, patience time.Duration)
+	// Searching, when set, hears once that the request goes on after its context ended, because
+	// the server may have made the run, and for how long at most.
+	Searching func(recovery time.Duration)
+	// Back, when set, hears of the answer that follows a Lost.
+	Back func()
 }
 
 // RequestedRun is a run just requested: the ref its snapshot goes to and the push token, which

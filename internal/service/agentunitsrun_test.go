@@ -28,6 +28,8 @@ import (
 // it has units units ready, handed out to the build's agent as slots come (B120, B123).
 type planOf struct {
 	units int
+	// requeues, when set, offers a unit again once it was given up, as the planning does (B143).
+	requeues bool
 	// end, when set, ends the run in BuildOf instead of building it, as the planning does with a
 	// plan that is no longer the one checked at the queue.
 	end func(ctx context.Context, run model.Run) error
@@ -53,6 +55,8 @@ type planOf struct {
 	handed    int
 	decided   []model.Assignment
 	cancelled []uuid.UUID
+	// retake is the given-up assignment the unit offered again keeps.
+	retake uuid.UUID
 }
 
 func environment() model.GoEnvironment { return model.GoEnvironment{GoArch: "amd64", GoAMD64: "v1"} }
@@ -90,6 +94,10 @@ func (p *planOf) Decided(_ context.Context, ended model.Assignment, _ json.RawMe
 	if ended.Kind == model.AssignmentKindBuild && ended.State == model.AssignmentStateFinished {
 		p.build, p.run, p.ready = ended.ID, ended.Run, p.units
 	}
+	if p.requeues && ended.Kind == model.AssignmentKindUnit && ended.State != model.AssignmentStateFinished {
+		p.handed--
+		p.retake = ended.ID
+	}
 	return nil
 }
 
@@ -108,7 +116,7 @@ func (p *planOf) Next(ctx context.Context, _ uuid.UUID, _ map[uuid.UUID]bool, qu
 	for free := quota[p.of.ProjectID]; free > 0 && p.handed < p.ready; free-- {
 		p.handed++
 		_, err := create(ctx, service.NewAssignment{
-			Of: asRead, Run: p.run, Unit: fmt.Sprintf("example.com/shop/u%d", p.handed), Attempt: 1,
+			Of: asRead, Run: p.run, Unit: fmt.Sprintf("example.com/shop/u%d", p.handed), Attempt: 1, Retake: p.retake,
 			Payload: protocol.UnitAssignment{
 				Build: p.build, Binary: protocol.UnitBinary{Index: p.handed, SHA256: strings.Repeat("a", 64)}, Directory: ".",
 				Flags: []string{}, TimeoutSeconds: 60, Environment: environment(),

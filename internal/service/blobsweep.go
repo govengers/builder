@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/model"
@@ -19,13 +20,81 @@ import (
 // blobGrace is how long a blob no row names is left alone: its row may still be on its way.
 const blobGrace = time.Hour
 
-// sweepBlobs drops the build files of ended runs, then removes the blobs no row names and the
-// unfinished uploads, neither used within blobGrace (B144): the rows of a pruned run go with its
-// files, their bytes here. It removes as every step of a pass does (B75): through the data
-// directory's handle, following no link, each file by its identity. A project that failed does
-// not stop the others.
+// blobTotalTimeout bounds one removal between the passes.
+const blobTotalTimeout = 5 * time.Minute
+
+// KeepBlobTotal is the removal between the passes (B144): what sweepBlobs does, every few
+// minutes, so ended unit runs' binaries and the files over the total do not wait for the daily
+// pass.
+func (s *HousekeepingService) KeepBlobTotal(ctx context.Context) error {
+	if err := s.reconciled(ctx); err != nil {
+		return fmt.Errorf("housekeeping waited for the reconciliation: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, blobTotalTimeout)
+	defer cancel()
+	data, err := os.OpenRoot(s.data)
+	if err != nil {
+		return fmt.Errorf("open the data directory: %w", err)
+	}
+	defer func() { _ = data.Close() }() // a directory handle
+	removing, err := s.remover.within(data)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = removing.close() }() // a directory handle
+	report := newPassReport()
+	err = s.sweepBlobs(ctx, removing, report)
+	s.metrics.observeRemovals(report)
+	return errors.Join(err, errors.Join(report.failures...))
+}
+
+// removeFiles takes the files of parts past their time and then, with overTotal and a total set,
+// the oldest ended runs' files, and says so on the event and in the metrics.
+func (s *HousekeepingService) removeFiles(ctx context.Context, overTotal bool) error {
+	we := wideevent.FromContext(ctx)
+	// A removal that fails part way answers what it took until then.
+	expired, err := s.blobs.RemoveExpiredPartFiles(ctx, model.PartFilesKept)
+	s.metrics.trimmedRuns.Add(float64(len(expired.Runs)))
+	if len(expired.Runs) > 0 {
+		we.Int("housekeeping.blobs.expired_runs", len(expired.Runs)).Int64("housekeeping.blobs.expired_bytes", expired.Freed)
+	}
+	if err != nil {
+		return err
+	}
+	if overTotal && s.blobsMaximum > 0 {
+		trim, err := s.blobs.RemoveOverTotal(ctx, s.blobsMaximum)
+		s.metrics.trimmedRuns.Add(float64(len(trim.Runs)))
+		if len(trim.Runs) > 0 {
+			we.Int("housekeeping.blobs.removed_runs", len(trim.Runs)).Int64("housekeeping.blobs.removed_files", trim.Files).
+				Int64("housekeeping.blobs.removed_bytes", trim.Freed).String("housekeeping.blobs.oldest_removed_run", trim.Runs[0].String())
+		}
+		if err != nil {
+			return err
+		}
+	}
+	named, open, err := s.blobs.NamedBytes(ctx)
+	if err != nil {
+		return err
+	}
+	s.metrics.observeNamed(named, open, s.blobsMaximum)
+	we.Int64("housekeeping.blobs.held_bytes", named)
+	return nil
+}
+
+// sweepBlobs drops the build files of ended runs, the files of parts past their time and what is
+// over the files' total, then removes the blobs no row names and the unfinished uploads, neither
+// used within blobGrace (B144): the rows of a pruned run go with its files, their bytes here. It
+// removes as every step of a pass does (B75): through the data directory's handle, following no
+// link, each file by its identity. A project that failed does not stop the others.
 func (s *HousekeepingService) sweepBlobs(ctx context.Context, removing remover, report *passReport) error {
-	if _, err := s.blobs.DropEndedTransient(ctx); err != nil {
+	_, dropped := s.blobs.DropEndedTransient(ctx)
+	if dropped != nil {
+		// What a build alone needed goes before any run's files do: while it stays, the total is not
+		// kept, and the next removal tries both again.
+		report.failures = append(report.failures, dropped)
+		wideevent.FromContext(ctx).Bool("housekeeping.blobs.total_skipped", true)
+	}
+	if err := s.removeFiles(ctx, dropped == nil); err != nil {
 		report.failures = append(report.failures, err)
 	}
 	root, _, err := removing.openDirectory(removing.data, blobs.DirectoryName, false)

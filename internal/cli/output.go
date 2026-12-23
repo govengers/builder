@@ -34,9 +34,9 @@ type reporter interface {
 	noLine(failure error)
 	// maintenance is a push the server's object collection refused, tried again at until.
 	maintenance(until time.Time)
-	// retrying is the request of a run sent again: its attempt-th attempt after wait, because of
-	// failure. It goes to standard error in both forms, so a server that is away is no silence.
-	retrying(attempt int, wait time.Duration, failure error)
+	// requestFailing is the request of a run that failed and is sent again, for up to patience;
+	// serverAnswers follows once an answer came.
+	requestFailing(failure error, patience time.Duration)
 	// following is a connection to the log stream of run that opened: at offset, the attempt-th
 	// connection of this follow.
 	following(runID string, offset int64, attempt int)
@@ -46,6 +46,9 @@ type reporter interface {
 	serverBack(runID string, offset int64, attempt int)
 	// serverAnswers is the end of a loss before the follow: a read of `builder log` succeeded.
 	serverAnswers()
+	// searching is a request of a run that goes on although the CLI was to end, for why, for at
+	// most recovery: the server may have made the run, which the CLI then cancels, or only names.
+	searching(why string, cancels bool, recovery time.Duration)
 	// awaiting is a run with --ref that waits for its commit, which the server fetches from the
 	// project's origin (B113).
 	awaiting(run Run)
@@ -131,8 +134,16 @@ func (h *humanReporter) maintenance(until time.Time) {
 	h.line("the project's repository is under maintenance until %s at the latest; pushing again then", until.Local().Format(time.RFC3339))
 }
 
-func (h *humanReporter) retrying(attempt int, wait time.Duration, failure error) {
-	h.line("the request of the run failed: %v; sending it again in %s (attempt %d of %d)", failure, wait, attempt, maximumRequestAttempts)
+func (h *humanReporter) requestFailing(failure error, patience time.Duration) {
+	h.line("the request of the run failed, trying again for up to %s: %v", patience, failure)
+}
+
+func (h *humanReporter) searching(why string, cancels bool, recovery time.Duration) {
+	then := "name it"
+	if cancels {
+		then = "cancel it"
+	}
+	h.line("%s; the server may have made the run, asking up to %s to %s; Ctrl-C again to stop", why, recovery, then)
 }
 
 func (h *humanReporter) following(runID string, offset int64, attempt int) {
@@ -359,8 +370,12 @@ func (j *jsonReporter) pushed(requested RequestedRun, commit string, duration ti
 	j.emit(map[string]any{"event": "pushed", "run": requested.Run.ID, "ref": requested.RefName, "commit": commit, "durationMs": duration.Milliseconds()})
 }
 
-func (j *jsonReporter) retrying(attempt int, wait time.Duration, failure error) {
-	j.stderr.retrying(attempt, wait, failure)
+func (j *jsonReporter) requestFailing(failure error, patience time.Duration) {
+	j.stderr.requestFailing(failure, patience)
+}
+
+func (j *jsonReporter) searching(why string, cancels bool, recovery time.Duration) {
+	j.stderr.searching(why, cancels, recovery)
 }
 
 func (j *jsonReporter) pushingRef(lacking Run) {

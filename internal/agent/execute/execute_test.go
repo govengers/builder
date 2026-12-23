@@ -66,15 +66,19 @@ type fakeRuntime struct {
 
 	failKills    int           // the next kills that fail
 	kills        int           // the kills asked for
+	starts       int           // the container starts asked for
 	runsUntil    bool          // the container runs until a kill succeeds, as inspected
 	killGate     chan struct{} // a successful kill waits for it, at most 5 s
 	failRemovals int           // the next container removals that fail
+	startErr     error         // what the container's start answers, nothing of it running
+	startTakes   time.Duration // how long the container's start takes
 	loseCreate   bool          // the container's create answers an error after it made the container
 	gone         bool          // an inspection finds no container
 	networks     []string
 	leftovers    []containers.ContainerSummary
 	leftNetworks []containers.NetworkSummary
 	removedNets  []string
+	removalTakes time.Duration // what each container removal takes
 }
 
 func (r *fakeRuntime) Digest(_ context.Context, image string) (string, error) {
@@ -143,8 +147,13 @@ func (r *fakeRuntime) CreateContainer(_ context.Context, spec containers.Contain
 
 func (r *fakeRuntime) StartContainer(_ context.Context, id string) error {
 	r.mutex.Lock()
-	spec := r.specs[len(r.specs)-1]
+	r.starts++
+	spec, startErr, takes := r.specs[len(r.specs)-1], r.startErr, r.startTakes
 	r.mutex.Unlock()
+	time.Sleep(takes)
+	if startErr != nil {
+		return startErr
+	}
 	runner := &fakeRunner{t: r.t, id: id, scope: r.cgroups.Path(id), runtime: r}
 	if !r.noScope {
 		require.NoError(r.t, os.MkdirAll(runner.scope, 0o750))
@@ -211,6 +220,7 @@ func (r *fakeRuntime) RemoveContainer(ctx context.Context, id string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	time.Sleep(r.removalTakes)
 	if r.failRemovals > 0 {
 		r.failRemovals--
 		return errors.New("the daemon is busy")
@@ -586,6 +596,54 @@ func TestALostCreateIsRemovedByName(t *testing.T) {
 	result, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) { runtime.loseCreate = true })
 	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
 	require.Equal(t, []string{runtime.specs[0].Name}, runtime.removed)
+}
+
+// A container start over the bound is said with its length and its run, whether it ended well or
+// not; a quick one is not. One that failed is not tried again, and its container is removed (B90).
+func TestASlowContainerStartIsSaid(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		slow    time.Duration
+		err     error
+		verdict model.Verdict
+		said    int
+	}{
+		"slow":            {time.Millisecond, nil, model.VerdictGreen, 1},
+		"slow and failed": {time.Millisecond, context.DeadlineExceeded, model.VerdictErrored, 1},
+		"quick":           {time.Hour, nil, model.VerdictGreen, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var mutex sync.Mutex
+			var said []map[string]any
+			run := unreleased(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
+				runtime.startErr, runtime.startTakes = test.err, 2*time.Millisecond
+				runtime.options = func(options execute.Options) execute.Options {
+					options.Emitter = wideevent.EmitterFunc(func(event *wideevent.Event) {
+						if fields := event.FieldsMap(); fields["name"] == "execute.slow_start" {
+							mutex.Lock()
+							defer mutex.Unlock()
+							said = append(said, fields)
+						}
+					})
+					return execute.WithSlowStart(options, test.slow)
+				}
+			})
+			require.NoError(t, run.result.Release(t.Context()))
+			require.Equal(t, test.verdict, run.result.Outcome.Verdict)
+			require.Equal(t, 1, run.runtime.starts)
+			require.Len(t, run.runtime.removed, 1)
+			mutex.Lock()
+			defer mutex.Unlock()
+			require.Len(t, said, test.said)
+			for _, fields := range said {
+				require.Equal(t, map[string]any{"id": run.run.String()}, fields["assignment"])
+				require.Equal(t, map[string]any{"id": run.sandbox.String()}, fields["sandbox"])
+				require.Greater(t, fields["container"].(map[string]any)["start_seconds"], 0.0)
+				require.Equal(t, map[bool]string{false: "success", true: "failure"}[test.err != nil], fields["outcome"])
+			}
+		})
+	}
 }
 
 // The runtime's oom event decides on the fast path too: a zero counter and an echo do not make
@@ -1199,6 +1257,24 @@ func TestAPreparationPastItsBudgetIsErrored(t *testing.T) {
 	require.NoError(t, result.Release(t.Context()))
 }
 
+// So is one whose container started in time and whose budget the line about its slow start used up:
+// the command never runs (B90).
+func TestAPreparationWhoseSlowStartUsedItsBudgetUpIsErrored(t *testing.T) {
+	t.Parallel()
+	budget := time.Now().Add(time.Second)
+	result, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
+		runtime.startTakes = 2 * time.Millisecond
+		runtime.options = func(options execute.Options) execute.Options {
+			options.Emitter = wideevent.EmitterFunc(func(*wideevent.Event) { time.Sleep(time.Until(budget) + 50*time.Millisecond) })
+			return execute.WithSlowStart(options, time.Millisecond)
+		}
+		runtime.shapeJob = func(assignment *execute.Assignment) { assignment.PrepareBy = budget }
+	})
+	require.Equal(t, model.VerdictErrored, result.Outcome.Verdict)
+	require.Contains(t, result.Outcome.Summary, "the sandbox could not be prepared")
+	require.Nil(t, runtime.started.Load(), "no command")
+}
+
 // logEvents records the executor's word of each pair's log.
 type logEvents struct {
 	mutex  sync.Mutex
@@ -1353,3 +1429,147 @@ func TestTheOutputIsToldPastTheLogsBound(t *testing.T) {
 
 // unread is the runner's word of a runner that could not read its cgroup.
 var unread = protocol.UnreadEvidence()
+
+// A job with a second way to run, whose sandbox the kernel killed for memory by its cgroup's own
+// counter, runs that way in a fresh sandbox, and only the second outcome counts (B88, B120).
+func TestAKillForMemoryRunsTheJobAgain(t *testing.T) {
+	t.Parallel()
+	for name, tried := range map[string]struct {
+		kills   []int // of each sandbox, its command exiting 0
+		verdict model.Verdict
+		summary string
+	}{
+		"the second passes":         {kills: []int{1, 0}, verdict: model.VerdictGreen},
+		"killed again, final":       {kills: []int{1, 1}, verdict: model.VerdictErrored, summary: execute.SummaryKilledForMemory},
+		"not killed, not run again": {kills: []int{0}, verdict: model.VerdictGreen},
+	} {
+		var sandboxes atomic.Int32
+		run := unreleased(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+			index := sandboxes.Add(1) - 1
+			runner.started()
+			runner.setKills(tried.kills[index])
+			runner.exited(0)
+			runner.echo()
+		}, func(runtime *fakeRuntime) {
+			runtime.shapeJob = func(assignment *execute.Assignment) {
+				assignment.Again = &execute.Again{Command: []string{"just", "check", "--alone"}, Note: "[builder] building again\n"}
+			}
+		})
+		require.EqualValues(t, len(tried.kills), sandboxes.Load(), name)
+		require.Equal(t, tried.verdict, run.result.Outcome.Verdict, name)
+		if tried.summary != "" {
+			require.Equal(t, tried.summary, run.result.Outcome.Summary, name)
+		}
+		require.NoError(t, run.result.Release(t.Context()), name)
+		require.Len(t, run.runtime.removed, len(tried.kills), "%s: every sandbox is removed", name)
+		log, err := os.ReadFile(filepath.Join(run.data, "agent", "runs", run.run.String(), "log"))
+		require.NoError(t, err, name)
+		require.Equal(t, len(tried.kills) > 1, strings.Contains(string(log), "[builder] building again\n"), name)
+	}
+}
+
+// killedRunner ends as a kill that takes the runner does: no `exited`, the runtime's word on memory.
+func killedRunner(runner *fakeRunner) {
+	runner.runtime.mutex.Lock()
+	runner.runtime.state = containers.ContainerState{OOMKilled: true}
+	runner.runtime.mutex.Unlock()
+	_ = runner.connection.Close()
+	runner.runtime.executor().ContainerDied(runner.id)
+}
+
+// twice executes a job that names a second execution, playing first and then second.
+func twice(t *testing.T, timeout time.Duration, shape func(*fakeRuntime), first, second script) execution {
+	t.Helper()
+	var sandboxes atomic.Int32
+	run := unreleased(t, timeout, func(t *testing.T, runner *fakeRunner) {
+		if sandboxes.Add(1) == 1 {
+			first(t, runner)
+			return
+		}
+		runner.runtime.mutex.Lock()
+		runner.runtime.state = containers.ContainerState{}
+		runner.runtime.mutex.Unlock()
+		second(t, runner)
+	}, func(runtime *fakeRuntime) {
+		runtime.shapeJob = func(assignment *execute.Assignment) {
+			assignment.Again = &execute.Again{Command: []string{"just", "check", "--alone"}, Note: "[builder] building again\n"}
+		}
+		shape(runtime)
+	})
+	require.NoError(t, run.result.Release(t.Context()))
+	return run
+}
+
+// The second sandbox is its own: neither the first's late events reach it nor a tag that moved.
+func TestASecondExecutionHasItsOwnSandboxAndTheFirstsImage(t *testing.T) {
+	t.Parallel()
+	var first atomic.Pointer[string]
+	run := twice(t, time.Minute, func(*fakeRuntime) {}, func(_ *testing.T, runner *fakeRunner) {
+		first.Store(&runner.id)
+		runner.started()
+		runner.runtime.mutex.Lock()
+		runner.runtime.digests = map[string]string{reference: "sha256:m0ved"}
+		runner.runtime.mutex.Unlock()
+		killedRunner(runner)
+	}, func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		runner.runtime.executor().ContainerOOM(*first.Load())
+		runner.runtime.executor().ContainerDied(*first.Load())
+		runner.exited(0)
+		runner.echo()
+	})
+
+	require.Equal(t, model.VerdictGreen, run.result.Outcome.Verdict, run.result.Outcome.Summary)
+	require.False(t, run.result.Stale)
+	require.Equal(t, imageID, run.result.Digest)
+	require.Len(t, run.runtime.lookups, 1, "the image is looked up once")
+	require.Len(t, run.runtime.specs, 2)
+	require.NotEqual(t, run.runtime.specs[0].Name, run.runtime.specs[1].Name)
+	require.Equal(t, imageID, run.runtime.specs[1].Image)
+	require.NotEqual(t, run.sandbox, run.result.Sandbox)
+	require.Equal(t, run.runtime.specs[1].Labels["builder.sandbox"], run.result.Sandbox.String())
+	require.Len(t, run.runtime.removed, 2)
+}
+
+// One time limit covers both executions, also when the first ended without saying when.
+func TestBothExecutionsShareOneTimeLimit(t *testing.T) {
+	t.Parallel()
+	dies := func(after time.Duration) script {
+		return func(_ *testing.T, runner *fakeRunner) {
+			runner.started()
+			time.Sleep(after)
+			killedRunner(runner)
+		}
+	}
+	needs := func(long time.Duration) script {
+		return func(_ *testing.T, runner *fakeRunner) {
+			runner.started()
+			time.Sleep(long)
+			runner.exited(0)
+			runner.echo()
+		}
+	}
+
+	stopped := twice(t, 3*time.Second, func(*fakeRuntime) {}, dies(2*time.Second), needs(2500*time.Millisecond))
+	require.Len(t, stopped.runtime.specs, 2, "a second execution, stopped by what is left")
+	require.True(t, stopped.result.Outcome.TimedOut)
+	require.Equal(t, "timed out after 3 s", stopped.result.Outcome.Summary, "the recipe's limit, not the remainder")
+
+	within := twice(t, 3*time.Second, func(*fakeRuntime) {}, dies(2*time.Second), needs(0))
+	require.Equal(t, model.VerdictGreen, within.result.Outcome.Verdict, "what is left, below a second too, is a second execution")
+
+	used := twice(t, time.Second, func(runtime *fakeRuntime) { runtime.removalTakes = 800 * time.Millisecond }, dies(400*time.Millisecond), needs(0))
+	require.Len(t, used.runtime.specs, 1, "nothing is left of the limit")
+	require.True(t, used.result.Outcome.TimedOut)
+	require.Equal(t, "timed out after 1 s", used.result.Outcome.Summary)
+
+	over := twice(t, time.Second, func(*fakeRuntime) {}, func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		runner.read(protocol.TypeStop)
+		runner.setKills(1)
+		runner.exited(137)
+		runner.echo()
+	}, needs(0))
+	require.Len(t, over.runtime.specs, 1, "a run that reached its limit is not run again")
+	require.Equal(t, execute.SummaryKilledForMemory, over.result.Outcome.Summary)
+}
