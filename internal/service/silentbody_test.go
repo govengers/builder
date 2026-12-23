@@ -16,6 +16,7 @@ import (
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testprocess"
 	"github.com/govengers/builder/pkg/api"
 )
 
@@ -80,7 +81,7 @@ done
 [ -n "$receiving" ] && touch ` + started + `
 exec git "$@"
 `
-	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test's own program, executed
+	testprocess.WriteExecutable(t, program, script)
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{GitProgram: program},
 	})

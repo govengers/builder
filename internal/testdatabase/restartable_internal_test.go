@@ -14,6 +14,8 @@ import (
 	embeddedpostgres "github.com/fergusstrange/embedded-postgres"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // A failed stop reports the server's own log, the first stop a test makes included: here a second
@@ -72,7 +74,7 @@ func stalled(t *testing.T, directory func(data string) string) (*Restartable, *s
 	t.Helper()
 	root := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "bin"), 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(root, "bin", "pg_ctl"), []byte("#!/bin/sh\nexec sleep 1000\n"), 0o700)) //nolint:gosec // G306: a program
+	testprocess.WriteExecutable(t, filepath.Join(root, "bin", "pg_ctl"), "#!/bin/sh\nexec sleep 1000\n")
 	data := filepath.Join(root, "data")
 	require.NoError(t, os.Mkdir(data, 0o700))
 	arguments := []string{"-c", "while :; do sleep 1; done", "postgres"}

@@ -115,7 +115,7 @@ func TestAPushThatLeansOnABaseRetiredAndConsolidatedMeanwhileLandsWhole(t *testi
 	require.NoError(t, os.Rename(hook, hook+".real"))
 	wrapper := "#!/bin/sh\n\"$0.real\" || exit $?\nif [ \"$BUILDER_PUSH_REF\" = refs/runs/" + leaning.String() + " ]; then\n" +
 		"    echo held > " + held + "\n    read -r _ < " + release + "\nfi\n"
-	writeExecutable(t, hook, wrapper)
+	testprocess.WriteExecutable(t, hook, wrapper)
 	caller.write("a.go", "package a\n// changed\n")
 	leaningTree := caller.tree()
 	leaningCommit := caller.commit(leaningTree, caller.commit(firstTree))
@@ -206,7 +206,7 @@ func hangingGit(t *testing.T, started string) string {
 	t.Helper()
 	program := filepath.Join(t.TempDir(), "git")
 	script := "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = repack ]; then\n        sleep 600 &\n        echo started > " + started + "\n        wait\n        exit 1\n    fi\ndone\nexec git \"$@\"\n"
-	writeExecutable(t, program, script)
+	testprocess.WriteExecutable(t, program, script)
 	return program
 }
 
@@ -340,7 +340,7 @@ func pidGit(t *testing.T, started string) string {
 	t.Helper()
 	program := filepath.Join(t.TempDir(), "git")
 	script := "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = repack ]; then\n        sleep 600 &\n        echo $$ > " + started + "\n        wait\n        exit 1\n    fi\ndone\nexec git \"$@\"\n"
-	writeExecutable(t, program, script)
+	testprocess.WriteExecutable(t, program, script)
 	return program
 }
 
@@ -575,7 +575,7 @@ func orphanGit(t *testing.T) (string, string) {
 	directory := t.TempDir()
 	program, pids := filepath.Join(directory, "git"), filepath.Join(directory, "pids")
 	script := "#!/bin/sh\nfor argument; do\n    case \"$argument\" in\n    update-ref|receive-pack)\n        sleep 600 </dev/null >/dev/null 2>&1 &\n        echo \"$! $*\" >> " + pids + "\n        break\n        ;;\n    esac\ndone\nexec git \"$@\"\n"
-	writeExecutable(t, program, script)
+	testprocess.WriteExecutable(t, program, script)
 	t.Cleanup(func() { killOrphans(pids) })
 	return program, pids
 }
@@ -996,7 +996,7 @@ func TestAnInterruptedTransactionRemovesItsOwnLocks(t *testing.T) {
 func stallingGit(t *testing.T) string {
 	t.Helper()
 	program := filepath.Join(t.TempDir(), "git")
-	writeExecutable(t, program, `#!/bin/sh
+	testprocess.WriteExecutable(t, program, `#!/bin/sh
 directory=""; previous=""; writer=""; last=""
 for argument in "$@"; do
 	[ "$previous" = "-C" ] && directory="$argument"
@@ -1065,7 +1065,7 @@ func TestEveryRefWriterIsInterruptedNotKilled(t *testing.T) {
 func stubbornGit(t *testing.T, pid string) string {
 	t.Helper()
 	program := filepath.Join(t.TempDir(), "git")
-	writeExecutable(t, program, `#!/bin/sh
+	testprocess.WriteExecutable(t, program, `#!/bin/sh
 directory=""; previous=""; writer=""
 for argument in "$@"; do
 	[ "$previous" = "-C" ] && directory="$argument"
