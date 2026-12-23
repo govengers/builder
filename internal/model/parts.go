@@ -217,12 +217,13 @@ func (r Run) PartRuns(commit string) []Run {
 }
 
 // Holds says whether parts, in id order, are the ones the split run's declaration makes: one run
-// for every declared part and shard, and at least one (B136). A declaration this server cannot
+// for every declared part and shard, with its command and timeout, and at least one (B136). A declaration this server cannot
 // read makes none.
 func (r Run) Holds(parts []Run) bool {
 	declared := r.PartRuns("")
 	return len(declared) > 0 && slices.EqualFunc(declared, parts, func(want, got Run) bool {
-		return want.Part == got.Part && want.Shard == got.Shard
+		return want.Part == got.Part && want.Shard == got.Shard &&
+			slices.Equal(want.Recipe.Command, got.Recipe.Command) && want.Recipe.Timeout == got.Recipe.Timeout
 	})
 }
 
