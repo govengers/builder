@@ -172,7 +172,7 @@ func (r *RunUnitRepository) Queued(ctx context.Context, after *model.RunUnit, ma
 	return toRunUnits(rows)
 }
 
-// CancelQueued cancels a run's waiting units and answers how many there were.
+// CancelQueued cancels every unit of run that still waits and returns their number.
 func (r *RunUnitRepository) CancelQueued(ctx context.Context, run uuid.UUID) (int, error) {
 	cancelled, err := sqlc.New(r.pool).CancelQueuedRunUnits(ctx, run)
 	if err != nil {
