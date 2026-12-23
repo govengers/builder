@@ -115,7 +115,7 @@ func TestAHeldUnitOfAnEndedRunIsGivenUpAtTheTake(t *testing.T) {
 func TestAUnitOfAnAbsentAgentArmsItsGrace(t *testing.T) {
 	t.Parallel()
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
-	dispatch.hub = &AgentHub{grace: time.Minute, pool: newAgentPool(nil)}
+	dispatch.hub = &AgentHub{grace: time.Minute, pool: newAgentPool(nil, time.Minute)}
 	run := model.Run{ID: uuid.New(), State: model.RunStateRunning, Recipe: model.Recipe{Timeout: time.Hour}}
 	absent := heldUnitOf(&dispatchedAgent{key: uuid.New()}, run.ID)
 	present := heldUnitOf(agent, run.ID)

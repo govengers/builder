@@ -32,6 +32,11 @@ const (
 	serverIdleTimeout      = 30 * time.Second
 )
 
+// serverPostBuffer keeps git's whole request in one piece up to more than the server admits
+// (8 MiB): above its postBuffer git sends a probe first, without the Git-Protocol header, which
+// the server refuses.
+const serverPostBuffer = "16777216"
+
 // ServerSourceOptions configure NewServerSource: ServerURL is BUILDER_URL, Key the agent's key.
 type ServerSourceOptions struct {
 	ServerURL string
@@ -98,8 +103,10 @@ func (s *serverSource) Open(ctx context.Context, project uuid.UUID) (Remote, err
 		Configuration: []string{
 			"protocol.version=2", "protocol.allow=never", "protocol.http.allow=always", "http.followRedirects=false",
 			"http.lowSpeedLimit=1", "http.lowSpeedTime=90", // the relay ends a silent answer first
+			"http.postBuffer=" + serverPostBuffer,
 		},
-		Close: func() error { return serverFailure(session.Close()) },
+		MissingIsFinal: true,
+		Close:          func() error { return serverFailure(session.Close()) },
 	}, nil
 }
 

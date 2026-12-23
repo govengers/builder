@@ -155,7 +155,7 @@ type AgentDispatchOptions struct {
 	Logs                 *runlog.Logs
 	Emitter              wideevent.Emitter
 	RecordAttemptTimeout time.Duration
-	// ImageWait is how long a run waits for an agent that reported its image: zero is the hub's
+	// ImageWait bounds a run's wait for an agent that reported its image: zero is the hub's
 	// grace, negative none (a test's).
 	ImageWait time.Duration
 	AfterFunc func(delay time.Duration, work func()) func() bool
@@ -684,19 +684,18 @@ func (d *AgentDispatch) serving() bool { return d.ctx != nil && !d.paused && d.c
 
 // assignWaiting gives the waiting runs the free slots; the caller holds the mutex.
 func (d *AgentDispatch) assignWaiting() {
-	if !d.serving() {
+	if !d.serving() || len(d.waiting) == 0 {
 		return
 	}
 	var earliest time.Time
 	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
 	for position := 0; position < len(d.waiting) && d.anyTakes(); {
-		next := d.waiting[position]
-		if time.Now().Before(next.notBefore) {
+		if time.Now().Before(d.waiting[position].notBefore) {
 			d.retryLater()
 			position++
 			continue
 		}
-		agent, until := d.route(next, routes)
+		agent, until := d.route(&d.waiting[position], routes)
 		if agent == nil {
 			d.waiting[position].waitedForImage = true
 			if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
@@ -705,6 +704,7 @@ func (d *AgentDispatch) assignWaiting() {
 			position++
 			continue
 		}
+		next := d.waiting[position]
 		d.waiting = slices.Delete(d.waiting, position, position+1)
 		agent.pending++
 		d.writing[next.run] = agent.key

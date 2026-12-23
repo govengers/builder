@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"io"
 
 	"github.com/gin-gonic/gin"
@@ -17,6 +18,24 @@ func (f flushingWriter) Write(data []byte) (int, error) {
 		f.writer.Flush()
 	}
 	return written, err
+}
+
+// atContextsEnd calls interrupt when ctx ends before the answered stop is called. stop waits for
+// a call that runs, so none touches the request's connection afterwards, and says whether there
+// was one.
+func atContextsEnd(ctx context.Context, interrupt func()) (stop func() (interrupted bool)) {
+	done := make(chan struct{})
+	cancel := context.AfterFunc(ctx, func() {
+		defer close(done)
+		interrupt()
+	})
+	return func() bool {
+		if cancel() {
+			return false
+		}
+		<-done
+		return true
+	}
 }
 
 // countingReader counts the bytes read through it, for the request's wide event.

@@ -26,6 +26,9 @@ import (
 const (
 	SocketPath         = "/run/builder/agent.sock"
 	WorkspaceDirectory = "/workspace"
+	// CgroupDirectory is the sandbox's own cgroup as the runner sees it, in a cgroup namespace
+	// of the container's own (B148).
+	CgroupDirectory = "/sys/fs/cgroup"
 )
 
 // defaultDrainBound is B87's bound on the kill, the reaping and the drain after the command's end;
@@ -47,6 +50,7 @@ type Options struct {
 	Directory   string        // the command's working directory
 	Environment []string      // the container's fixed environment (B90), the job's is added
 	Others      Others        // production: NamespaceKiller
+	Cgroup      string        // the runner's own cgroup, production: CgroupDirectory; empty: its evidence is unknown
 	DrainBound  time.Duration // default 5 s (B87)
 	WriteBound  time.Duration // default 5 s
 }

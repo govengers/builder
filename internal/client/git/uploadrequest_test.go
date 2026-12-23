@@ -33,7 +33,6 @@ func TestOnlyAnAgentsFetchIsAdmitted(t *testing.T) {
 		return packets(append(lines, "0000")...)
 	}
 	for name, request := range map[string][]byte{
-		"git's probe":   packets("0000"),
 		"a first fetch": fetch("thin-pack", "no-progress", "ofs-delta", "deepen 1", "want "+id, "done"),
 		"a negotiation": fetch("shallow "+id, "deepen 1", "want "+long, "have "+id),
 		"with newlines": packets("command=fetch\n", "object-format=sha256\n", "0001", "want "+long+"\n", "0000"),
@@ -43,6 +42,7 @@ func TestOnlyAnAgentsFetchIsAdmitted(t *testing.T) {
 	}
 	for name, request := range map[string][]byte{
 		"nothing":                nil,
+		"git's probe":            packets("0000"),
 		"deepen-not":             fetch("deepen-not refs/heads/main"),
 		"deepen-since":           fetch("deepen-since 1"),
 		"another depth":          fetch("deepen 2"),

@@ -3,23 +3,20 @@ package service
 import (
 	"bytes"
 	"time"
-
-	"github.com/google/uuid"
 )
 
-// imageWaitLimit bounds, in waits from a run's offer (an hour at the default grace), how long ends
-// of connections that had reported its image prolong its wait for one.
+// imageWaitLimit is how often the loss of an agent that held a run's image starts its wait for one
+// anew, so an agent that comes and goes cannot keep the run for ever.
 const imageWaitLimit = 48
 
 // route answers the agent an assignment of run goes to now (design B83): of the agents with a
 // free slot, those that hold the run's image by routes, the one with the most free slots, equal
 // ones by key. It answers none while the agents that hold the image are busy. While no connected
 // agent holds it, the run waits imageWait for one, counted from the later of its offer and the
-// last end of a connection that had reported the image, but never past imageWaitLimit waits from
-// its offer, so an agent that holds the image and comes and goes cannot keep it for ever. until is
-// when that wait ends; after it any free agent takes the run and ends it errored "the image is missing". The caller holds the
+// last loss of an agent that held the image, of which it counts imageWaitLimit on the run. until
+// is when that wait ends; after it any free agent takes the run and ends it errored "the image is missing". The caller holds the
 // mutex.
-func (d *AgentDispatch) route(run waitingRun, routes imageRoutes) (agent *dispatchedAgent, until time.Time) {
+func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispatchedAgent, until time.Time) {
 	image := projectImage{project: run.project, reference: run.image}
 	var holder, other *dispatchedAgent
 	reported := false
@@ -37,15 +34,16 @@ func (d *AgentDispatch) route(run waitingRun, routes imageRoutes) (agent *dispat
 	if reported {
 		return holder, time.Time{}
 	}
+	if departed := routes.departed[image]; departed.After(run.offered) && departed.After(run.departure) && run.departures < imageWaitLimit {
+		run.departure = departed
+		run.departures++
+	}
 	since := run.offered
-	if departed := routes.departed[image]; departed.After(since) {
-		since = departed
+	if run.departure.After(since) {
+		since = run.departure
 	}
 	end := since.Add(d.imageWait)
-	if limit := run.offered.Add(imageWaitLimit * d.imageWait); end.After(limit) {
-		end = limit
-	}
-	if time.Now().Before(end) {
+	if routes.now.Before(end) {
 		return nil, end
 	}
 	return other, time.Time{}
@@ -117,5 +115,6 @@ func (d *AgentDispatch) disarmImageWait() {
 	}
 }
 
-// PoolReported implements AgentObserver: an agent's report may name an image a run waits for.
-func (d *AgentDispatch) PoolReported(uuid.UUID) { d.assign() }
+// PoolChanged implements AgentObserver: a report may name an image a run waits for, and new
+// targets may take a hold away, after which the run's wait is to be armed.
+func (d *AgentDispatch) PoolChanged() { d.assign() }

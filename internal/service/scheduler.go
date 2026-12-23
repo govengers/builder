@@ -38,6 +38,10 @@ type waitingRun struct {
 	waitedForImage bool
 	// notBefore is when a run whose planning failed is tried again; meanwhile younger runs pass it.
 	notBefore time.Time
+	// departure is the last end of a holder of its image the run waited anew for, departures how
+	// many it did (imageWaitLimit).
+	departure  time.Time
+	departures int
 }
 
 // SchedulerOptions configures a Scheduler: Slots is the number of runs executing at once, Start

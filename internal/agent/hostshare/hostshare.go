@@ -44,6 +44,9 @@ var ErrNoRepository = errors.New("hostshare: the server has no repository of the
 // that fails so is tried again by its caller (B117).
 var ErrCommitMissing = errors.New("hostshare: the server's repository lacks the commit")
 
+// ErrCommitFinal marks an ErrCommitMissing no later fetch can heal (B134).
+var ErrCommitFinal = errors.New("hostshare: no later fetch brings the commit")
+
 // ErrTimedOut is a fetch its timeout process killed (B117: 10 minutes).
 var ErrTimedOut = errors.New("hostshare: the fetch ran into its timeout")
 

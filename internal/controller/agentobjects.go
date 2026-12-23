@@ -43,6 +43,8 @@ const (
 	// agentObjectsDuration bounds one request and its answer: the server's own read and write
 	// timeouts are for API requests, a pack on a slow network takes longer.
 	agentObjectsDuration = 10 * time.Minute
+	// agentObjectsErrorDuration bounds the answer of an error after an interrupted serve.
+	agentObjectsErrorDuration = 5 * time.Second
 	// agentObjectsRequestDuration bounds the reading of a request: it is small, and until it is
 	// read nothing else ends a stalled one.
 	agentObjectsRequestDuration = time.Minute
@@ -157,15 +159,11 @@ func (c *AgentObjectsController) receive(ginContext *gin.Context) ([]byte, bool)
 		}
 	}
 	setReadDeadline(time.Now().Add(c.requestDuration))
-	interrupted := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(interrupted)
+	stop := atContextsEnd(ctx, func() {
 		_ = connection.SetReadDeadline(time.Now()) // the read below fails and says why
 	})
 	body, err := readUploadRequest(ginContext)
-	if !stop() {
-		<-interrupted // the writer is used by no goroutine once this handler returns
-	}
+	stop()
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge) || err == nil && len(body) > agentObjectsRequestBytes:
@@ -200,7 +198,8 @@ func readUploadRequest(ginContext *gin.Context) ([]byte, error) {
 }
 
 // answer streams what serve writes. A failure after the first byte aborts the connection: an
-// answer that ended well would read as complete, and git's failure as final.
+// answer that ended well would read as complete, and git's failure as final. ctx's end (a
+// leadership's) also ends a write no reader takes: git waits on it, and holds the repository.
 func (c *AgentObjectsController) answer(ginContext *gin.Context, contentType string, serve func(ctx context.Context, output io.Writer) error) {
 	header := ginContext.Writer.Header()
 	header.Set("Content-Type", contentType)
@@ -209,7 +208,18 @@ func (c *AgentObjectsController) answer(ginContext *gin.Context, contentType str
 	ctx := ginContext.Request.Context()
 	we := wideevent.FromContext(ctx)
 	sent := &countingWriter{writer: flushingWriter{ginContext.Writer}}
+	connection := http.NewResponseController(ginContext.Writer)
+	stop := atContextsEnd(ctx, func() {
+		if err := connection.SetWriteDeadline(time.Now()); err != nil {
+			we.Err("objects.deadline_error", err)
+		}
+	})
 	err := serve(ctx, sent)
+	if stop() && sent.count == 0 { // nothing is out yet: the error's answer still goes
+		if deadlineError := connection.SetWriteDeadline(time.Now().Add(agentObjectsErrorDuration)); deadlineError != nil {
+			we.Err("objects.deadline_error", deadlineError)
+		}
+	}
 	we.Int64("objects.sent_bytes", sent.count)
 	switch {
 	case err == nil:

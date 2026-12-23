@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -191,6 +193,30 @@ func agentStore(t *testing.T, application *testapplication.Application, key stri
 	return store
 }
 
+// A store with so many shallow commits that git's request is over its default postBuffer fetches
+// like any other (B134).
+func TestAStoreOfManyShallowCommitsFetches(t *testing.T) {
+	t.Parallel()
+	held := assignedToAnAgent(t)
+	application, assign := held.application, held.assign
+	store := agentStore(t, application, held.key)
+	directory, err := store.Fetch(t.Context(), assign.Project, "run", assign.Commit)
+	require.NoError(t, err)
+	shallows, err := os.ReadFile(filepath.Join(directory, "shallow")) //nolint:gosec // G304: the test's store
+	require.NoError(t, err)
+	// 30 000 lines of 52 bytes each are well over git's default postBuffer of 1 MiB
+	for index := range 30_000 {
+		shallows = fmt.Appendf(shallows, "%040x\n", index+1)
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "shallow"), shallows, 0o600)) //nolint:gosec // G703: the test's store
+	next := testapplication.NewCheckout(t).Git("--git-dir="+application.Execution.Remote.Path(assign.Project),
+		"-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", assign.Tree, "-p", assign.Commit, "-m", "next")
+
+	_, err = store.Fetch(t.Context(), assign.Project, "next", next)
+
+	require.NoError(t, err)
+}
+
 // A commit the server's repository lacks is ErrCommitMissing at the agent, through the server's
 // own cut answer, and the store then negotiates its next fetch with what it has (B134).
 func TestAnAgentIsToldTheServerLacksACommit(t *testing.T) {
@@ -203,6 +229,7 @@ func TestAnAgentIsToldTheServerLacksACommit(t *testing.T) {
 
 	require.ErrorIs(t, err, hostshare.ErrCommitMissing)
 	require.NotErrorIs(t, err, hostshare.ErrUnavailable)
+	require.ErrorIs(t, err, hostshare.ErrCommitFinal)
 
 	_, err = store.Fetch(t.Context(), assign.Project, "run", assign.Commit)
 	require.NoError(t, err)
@@ -258,9 +285,10 @@ func TestAStalledUploadRequestIsAnswered503(t *testing.T) {
 	requireComeAgain(t, reader)
 }
 
-// The leadership's end ends the reading of a request at once.
-func TestTheLeadershipsEndInterruptsAStalledUploadRequest(t *testing.T) {
-	t.Parallel()
+// leadingWithAnAgent is assignedToAnAgent on a leading server, and lose, which ends its
+// leadership from the database's side; it does not lead again during the test.
+func leadingWithAnAgent(t *testing.T) (held heldRun, lose func()) {
+	t.Helper()
 	url := postgres.Database(t)
 	observer, err := pgx.Connect(t.Context(), url)
 	require.NoError(t, err)
@@ -277,18 +305,78 @@ func TestTheLeadershipsEndInterruptsAStalledUploadRequest(t *testing.T) {
 			}
 		},
 	})
-	held := assignedOn(t, application)
+	t.Cleanup(func() { close(resumes) })
+	return assignedOn(t, application), func() {
+		var ended bool
+		require.NoError(t, observer.QueryRow(t.Context(), `SELECT pg_terminate_backend(a.pid, 5000) FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
+			WHERE a.application_name = $1 AND l.locktype = 'advisory' AND l.granted
+			  AND l.classid = ($2::bigint >> 32)::oid AND l.objid = ($2::bigint & 4294967295)::oid`,
+			application.Leader.ApplicationName(), leadership.LockKey).Scan(&ended))
+		require.True(t, ended)
+	}
+}
+
+// The leadership's end ends the reading of a request at once.
+func TestTheLeadershipsEndInterruptsAStalledUploadRequest(t *testing.T) {
+	t.Parallel()
+	held, lose := leadingWithAnAgent(t)
 	_, reader := stalledUpload(t, held)
 
-	var ended bool
-	require.NoError(t, observer.QueryRow(t.Context(), `SELECT pg_terminate_backend(a.pid, 5000) FROM pg_stat_activity a JOIN pg_locks l ON l.pid = a.pid
-		WHERE a.application_name = $1 AND l.locktype = 'advisory' AND l.granted
-		  AND l.classid = ($2::bigint >> 32)::oid AND l.objid = ($2::bigint & 4294967295)::oid`,
-		application.Leader.ApplicationName(), leadership.LockKey).Scan(&ended))
-	require.True(t, ended)
+	lose()
 
 	requireComeAgain(t, reader) // within the connection's 20 s, well inside the request's minute
-	close(resumes)
+}
+
+// The leadership's end also ends an answer whose reader takes nothing: the repository's hold is
+// free soon after, not only when the reader goes.
+func TestTheLeadershipsEndFreesTheHoldOfAStalledAnswer(t *testing.T) {
+	t.Parallel()
+	held, lose := leadingWithAnAgent(t)
+	repository := held.application.Execution.Remote.Path(held.assign.Project)
+	// far more than the sockets buffer, and nothing a pack compresses
+	content := make([]byte, 64<<20)
+	_, err := rand.Read(content)
+	require.NoError(t, err)
+	checkout := testapplication.NewCheckout(t)
+	checkout.Write("big", string(content))
+	blob := checkout.Git("--git-dir="+repository, "hash-object", "-w", filepath.Join(checkout.Directory, "big"))
+	tree := checkout.GitInput("100644 blob "+blob+"\tbig\n", "--git-dir="+repository, "mktree")
+	commit := checkout.Git("--git-dir="+repository, "-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", tree, "-m", "big")
+	lock, err := os.OpenFile(filepath.Join(repository, "builder-collection.lock"), os.O_RDWR, 0) //nolint:gosec // G304: the test's repository
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = lock.Close() })
+	collects := func() bool {
+		if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+			return false
+		}
+		return syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) == nil
+	}
+
+	address := held.application.Server.Listener.Addr().String()
+	connection, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", address)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = connection.Close() })
+	require.NoError(t, connection.(*net.TCPConn).SetReadBuffer(4096)) //nolint:forcetypeassert // a tcp dial's
+	require.NoError(t, connection.SetDeadline(time.Now().Add(time.Minute)))
+	body := "0012command=fetch\n00010032want " + commit + "\n0009done\n0000"
+	_, err = fmt.Fprintf(connection, "POST /api/v1/agents/objects/%s.git/git-upload-pack HTTP/1.1\r\nHost: %s\r\n"+
+		"Authorization: Basic %s\r\nGit-Protocol: version=2\r\nContent-Type: application/x-git-upload-pack-request\r\n"+
+		"Content-Length: %d\r\n\r\n%s",
+		held.assign.Project, address, base64.StdEncoding.EncodeToString([]byte("agent:"+held.key)), len(body), body)
+	require.NoError(t, err)
+	response, err := http.ReadResponse(bufio.NewReader(connection), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = response.Body.Close() })
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	// the pack is under way, then taken no further: the server's write fills the sockets and waits
+	_, err = io.CopyN(io.Discard, response.Body, 1<<20)
+	require.NoError(t, err)
+	time.Sleep(2 * time.Second) //nolint:forbidigo // a blocked write shows nothing to await
+	require.False(t, collects(), "the answer holds the repository")
+
+	lose()
+
+	require.Eventually(t, collects, 20*time.Second, 20*time.Millisecond)
 }
 
 // An agent on another host fetches an assigned run's commit from the server into its real store,
@@ -318,7 +406,7 @@ func TestAnUploadDuringACollectionIsAnswered503(t *testing.T) {
 	t.Cleanup(func() { _ = file.Close() })
 	require.NoError(t, syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB))
 
-	status := requestObjects(t, application, objectsRequest{project: assign.Project.String(), key: key, upload: true, body: []byte("0000")})
+	status := requestObjects(t, application, objectsRequest{project: assign.Project.String(), key: key, upload: true, body: fetchRequestOf(64)})
 
 	require.Equal(t, http.StatusServiceUnavailable, status, "after the hold's wait")
 }

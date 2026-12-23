@@ -107,6 +107,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	delete(d.agents, key) // the replaced connection takes no assignment while this one waits
 	d.disarmGrace(key)
 	d.mutex.Unlock()
+	d.assign() // the waits for its images are bounded from now, whatever the new one sends
 	defer d.beginRead()()
 	if err := d.awaitAssignments(ctx, key); err != nil {
 		return AgentWelcome{}, err
