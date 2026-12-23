@@ -13,8 +13,8 @@ import (
 
 var errNeverSent = fmt.Errorf("%w: authentication failed", push.ErrNotSent)
 
-// A run of the working tree names its line; one with --ref or --no-supersede names none, and a
-// line that cannot be read is said and left out.
+// A run of the working tree names its line; one with --ref or --no-supersede names none. Where
+// git does not tell the line, the CLI says why and sends none.
 func TestTheLineARunIsRequestedWith(t *testing.T) {
 	for name, test := range map[string]struct {
 		arguments []string

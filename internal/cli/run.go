@@ -166,8 +166,8 @@ func (r *runVerb) submit(ctx context.Context) (RequestedRun, error) {
 	return requested, nil
 }
 
-// currentLine is where this verb works, empty with --no-supersede. A line that cannot be read
-// is said and left out: the run then replaces none.
+// currentLine is where this verb works, empty with --no-supersede. Where git does not tell, the
+// CLI says why and sends none, so the run replaces nothing.
 func (r *runVerb) currentLine(ctx context.Context) string {
 	if r.noSupersede {
 		return ""
