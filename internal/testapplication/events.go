@@ -48,6 +48,17 @@ func (e *Events) Matching(key string, value any) []map[string]any {
 	return e.matching(key, value)
 }
 
+// All answers every event's fields, in order.
+func (e *Events) All() []map[string]any {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	all := make([]map[string]any, len(e.events))
+	for i, event := range e.events {
+		all[i] = event.fields
+	}
+	return all
+}
+
 // Timed is an event's fields and when it was emitted.
 type Timed struct {
 	At     time.Time

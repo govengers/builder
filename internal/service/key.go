@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"strings"
@@ -75,6 +76,19 @@ func (s *KeyService) Authenticate(ctx context.Context, presented string) (*model
 // session signed in with a key re-checks (internal/authentication).
 func (s *KeyService) Active(ctx context.Context, id uuid.UUID) (*model.APIKey, error) {
 	return s.keys.ActiveByID(ctx, id)
+}
+
+// SignInPerson answers the row of a person the identity provider signed in, made at the first
+// sign-in (design B159); a revoked one is model.ErrKeyRevoked.
+func (s *KeyService) SignInPerson(ctx context.Context, person model.Person) (*model.APIKey, error) {
+	unkept := make([]byte, 32) // the hash of a key nobody ever holds: the row authenticates no key
+	_, _ = rand.Read(unkept)   // crypto/rand.Read never fails (Go 1.24)
+	signedIn, err := s.keys.SignInPerson(ctx, person, secret.Hash(string(unkept)))
+	if err != nil {
+		return nil, err
+	}
+	wideevent.FromContext(ctx).UUID("key.id", signedIn.ID).String("key.role", string(signedIn.Role))
+	return signedIn, nil
 }
 
 // Create issues a key; its secret is in the answer only.

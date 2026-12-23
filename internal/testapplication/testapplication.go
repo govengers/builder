@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/google/uuid"
+	authginadapter "github.com/govengers/auth/ginadapter"
 	"github.com/govengers/auth/seal"
 	"github.com/govengers/jobs"
 	jobsauth "github.com/govengers/jobs/authadapter"
@@ -190,8 +191,10 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	require.NoError(t, err)
 	application.newRecords(t, repositories, prepared.registerer(options), cmp.Or(options.TimeZone, time.UTC))
 	require.NoError(t, application.Keys.EnsureBootstrapAdmin(t.Context(), AdminKey))
+	served := httptest.NewUnstartedServer(nil) // its address is known before it serves: single sign-on's external URL
 	identities, err := authentication.New(&authentication.Options{
-		KeyService: application.Keys, InsecureCookie: true, RefreshInterval: options.SessionRefresh, MaximumSessionAge: options.SessionAge,
+		KeyService: application.Keys, Observer: authginadapter.Observe, InsecureCookie: true, RefreshInterval: options.SessionRefresh, MaximumSessionAge: options.SessionAge,
+		SingleSignOn: singleSignOnAt(options.SingleSignOn, "http://"+served.Listener.Addr().String()),
 	})
 	require.NoError(t, err)
 	application.Identities = identities
@@ -219,9 +222,21 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	router, err := server.NewRouter(routerOptions)
 	require.NoError(t, err)
 	application.Handler = router
-	application.Server = httptest.NewServer(router)
+	served.Config.Handler = router
+	served.Start()
+	application.Server = served
 	run(t, application, !options.Idle)
 	return application
+}
+
+// singleSignOnAt is options with the address the application is served at, nil for none.
+func singleSignOnAt(options *authentication.SingleSignOnOptions, externalURL string) *authentication.SingleSignOnOptions {
+	if options == nil {
+		return nil
+	}
+	served := *options
+	served.ExternalURL = externalURL
+	return &served
 }
 
 // newRecords builds the services of the fact records (B41), their rollups (B118) and the live

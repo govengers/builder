@@ -1,6 +1,7 @@
 package authentication
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -28,3 +29,15 @@ func (a *Authentication) BeforeHold(hook func()) { a.beforeHold = hook }
 
 // CookieName is the session cookie's name as the store sets it.
 func (a *Authentication) CookieName() string { return a.cookie }
+
+// Issuer is the provider single sign-on was configured with.
+func (a *Authentication) Issuer() string { return a.singleSignOn.options.Issuer }
+
+// SignInPerson is the provider's OnLogin.
+func (a *Authentication) SignInPerson(ctx context.Context, signedIn *auth.Identity) (*auth.Identity, error) {
+	return a.signInPerson(ctx, signedIn)
+}
+
+// BeforeNoteSignIn runs hook in every sign-in at the provider, between the row's write and the
+// noting of its role.
+func (a *Authentication) BeforeNoteSignIn(hook func()) { a.singleSignOn.beforeNote = hook }

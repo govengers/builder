@@ -4,22 +4,39 @@ INSERT INTO api_keys (id, name, role, key_hash, created_by)
 VALUES (coalesce(sqlc.narg(id)::uuid, uuidv7()), @name, @role, @key_hash, @created_by)
 RETURNING *;
 
+-- name: UpsertPersonAPIKey :one
+-- A signed-in person's row (B159), made at the first sign-in and brought up to date by every
+-- later one; a revoked row stays as it is and answers nothing. Nobody knows the key of key_hash.
+INSERT INTO api_keys (id, name, role, key_hash)
+VALUES (@id, @name, @role, @key_hash)
+ON CONFLICT (id) DO UPDATE SET name = excluded.name, role = excluded.role
+WHERE api_keys.revoked_at IS NULL
+RETURNING *;
+
 -- name: InsertBootstrapAPIKey :execrows
 -- The first admin key, only while no active admin key exists (AUTH-008); a key that exists
 -- already, revoked or not, is never inserted again.
 INSERT INTO api_keys (name, role, key_hash)
 SELECT @name, 'admin', @key_hash
-WHERE NOT EXISTS (SELECT 1 FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL)
+WHERE NOT EXISTS (
+    SELECT 1 FROM api_keys
+    WHERE role = 'admin' AND revoked_at IS NULL AND uuid_extract_version(id) IS DISTINCT FROM 5
+)
 ON CONFLICT (key_hash) DO NOTHING;
 
 -- name: CountActiveAdminKeys :one
-SELECT count(*) FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL;
+-- The keys that count as admin keys: never a person's row (version 5, B159), whose role the
+-- identity provider gives and takes.
+SELECT count(*) FROM api_keys
+WHERE role = 'admin' AND revoked_at IS NULL AND uuid_extract_version(id) IS DISTINCT FROM 5;
 
 -- name: LockActiveAdminKeys :one
 -- Locks every active admin key and counts them, so two revocations cannot both leave none.
 -- In id order, so two revocations lock them in the same order and never deadlock.
 SELECT count(*) FROM (
-    SELECT id FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL ORDER BY id FOR UPDATE
+    SELECT id FROM api_keys
+    WHERE role = 'admin' AND revoked_at IS NULL AND uuid_extract_version(id) IS DISTINCT FROM 5
+    ORDER BY id FOR UPDATE
 ) AS admins;
 
 -- name: GetActiveAPIKeyByHash :one
