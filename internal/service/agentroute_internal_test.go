@@ -99,7 +99,6 @@ func TestARunWithoutAReportingAgentWaitsBounded(t *testing.T) {
 	run.offered = time.Now().Add(-2 * time.Hour)
 	agent, _ = routes.pick(run)
 	require.Same(t, free, agent, "the wait is over")
-
 }
 
 // A connection's end prolongs the wait only of runs whose image it had reported, from the moment

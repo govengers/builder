@@ -54,8 +54,10 @@ type imageRoutes struct {
 }
 
 func newAgentPool(projects PoolProjects) *agentPool {
-	return &agentPool{projects: projects, targets: []protocol.PoolTarget{}, reports: map[uuid.UUID]map[uuid.UUID]map[string]string{},
-		holds: map[uuid.UUID]map[projectImage]bool{}, departed: map[projectImage]time.Time{}}
+	return &agentPool{
+		projects: projects, targets: []protocol.PoolTarget{}, reports: map[uuid.UUID]map[uuid.UUID]map[string]string{},
+		holds: map[uuid.UUID]map[projectImage]bool{}, departed: map[projectImage]time.Time{},
+	}
 }
 
 // Targets answers the current targets and their generation, a welcome's (B91).
