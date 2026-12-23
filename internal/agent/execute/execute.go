@@ -19,7 +19,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
@@ -154,6 +154,8 @@ type Executor struct {
 	boxes   map[string]*sandbox   // by container id: where the agent's one event stream routes
 	held    map[string]bool       // by sandbox id, from the start of prepare to a complete release
 
+	neighbours neighbourhood
+
 	cacheUses *imagecache.Uses // the image caches the sandboxes mount, which SweepCaches leaves alone
 	// cacheBound is each project's bound of its image caches, cacheSizes what BoundCaches measured
 	// last.
@@ -268,7 +270,7 @@ func (e *Executor) Resync(ctx context.Context) {
 	for _, box := range boxes {
 		state, err := e.options.Runtime.InspectContainer(ctx, box.container)
 		switch {
-		case errors.Is(err, engine.ErrNotFound): // removed behind the agent's back: ended
+		case errors.Is(err, containers.ErrNotFound): // removed behind the agent's back: ended
 			box.end()
 		case err != nil:
 		case !state.Running && !state.FinishedAt.IsZero(): // one created and not started yet has no end time
@@ -407,6 +409,9 @@ type Result struct {
 	Digest   string
 	LogBytes int64
 	Stages   Stages
+	// Load is the load on the command (B133), nil when its end was not measured: it did not start,
+	// or the runner ended without `exited`.
+	Load *model.Load
 	// Stale is set when the image's id the runtime read is not the one Assignment.Digest names
 	// (B83): the sandbox ran nothing, Digest is the id read, and Outcome says so.
 	Stale   bool
@@ -435,6 +440,7 @@ func (r Result) Release(ctx context.Context) error {
 func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 	e.metrics.executing.Inc()
 	defer e.metrics.executing.Dec()
+	defer e.neighbours.enter()()
 	writer, err := e.freshLog(assignment)
 	if err != nil {
 		if e.options.Logged != nil {
@@ -473,6 +479,7 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 			result.Stages.Command = between(follow.startedAt, follow.exitedAt)
 			result.Stages.Collect = between(follow.exitedSeen, collected)
 			logErr = follow.logErr
+			result.Load = follow.load
 		}
 	}
 	var closeErr error
@@ -677,7 +684,7 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 // startContainer creates the sandbox's container under its name, registers it for its events
 // before the start (a die right after it must find its sandbox) and starts it; the registration
 // is the stage `events`, the rest `container`.
-func (e *Executor) startContainer(ctx context.Context, box *sandbox, spec engine.ContainerSpec, stages *Stages) error {
+func (e *Executor) startContainer(ctx context.Context, box *sandbox, spec containers.ContainerSpec, stages *Stages) error {
 	box.containerName = spec.Name
 	stage := time.Now()
 	id, err := e.options.Runtime.CreateContainer(ctx, spec)
@@ -712,14 +719,14 @@ func (e *Executor) labels(assignment Assignment) map[string]string {
 	if labels == nil {
 		labels = map[string]string{}
 	}
-	labels["builder.sandbox"], labels["builder.agent"], labels["builder.project"] = assignment.Sandbox.String(), e.options.Instance, assignment.Project.String()
+	labels["builder.sandbox"], labels[containers.AgentLabel], labels["builder.project"] = assignment.Sandbox.String(), e.options.Instance, assignment.Project.String()
 	return labels
 }
 
 // spec is the sandbox's container (B90): the runner as PID 1, the fixed environment, the mounts
 // below the data directory, the limits, no capability, no new privileges, no health check.
-func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]string) engine.ContainerSpec {
-	mounts := []engine.Mount{
+func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]string) containers.ContainerSpec {
+	mounts := []containers.Mount{
 		{Source: filepath.Join(box.directory, "workspace"), Target: "/workspace"},
 		{Source: filepath.Join(box.directory, "socket"), Target: "/run/builder", ReadOnly: true},
 		{Source: e.options.RunnerBinary, Target: "/opt/builder/builder", ReadOnly: true},
@@ -727,11 +734,11 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 		{Source: filepath.Join(box.directory, outputsDirectory), Target: "/opt/builder/outputs"},
 	}
 	for _, cache := range model.SandboxCaches { // M1's directories, as M1 mounts them (B90, B70)
-		mounts = append(mounts, engine.Mount{Source: e.cacheDirectory(assignment.Project, box.image, cache), Target: "/cache/" + cache.Name})
+		mounts = append(mounts, containers.Mount{Source: e.cacheDirectory(assignment.Project, box.image, cache), Target: "/cache/" + cache.Name})
 	}
 	environment := model.SandboxEnvironment() // the agent's runs' policy names it (model.AgentSandboxPolicy, B74)
-	return engine.ContainerSpec{
-		Name: sandboxName(assignment.Sandbox), Image: box.image, Labels: labels, User: model.AgentSandboxUser,
+	return containers.ContainerSpec{
+		Name: sandboxName(assignment.Sandbox), Image: box.image, Reference: assignment.Image, Labels: labels, User: model.AgentSandboxUser,
 		Entrypoint: model.AgentSandboxEntrypoint(), Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
 		Tmpfs: assignment.Limits.Tmpfs,
@@ -953,10 +960,14 @@ func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assig
 	if _, err := box.session.Accept(ctx, time.Now().Add(connectTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
+	follow := &following{executor: e, box: box, assignment: assignment, writer: writer}
+	// the handoff: what the cgroup counted and who was there before the job (B133)
+	follow.baseline = e.options.Cgroups.Load(box.container)
+	follow.neighbours = e.neighbours.watch()
+	defer follow.neighbours() // a command without `exited` ends its watch here
 	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment, Directory: assignment.Directory}, time.Now().Add(sendTimeout)); err != nil {
 		return e.ended(ctx, box), nil
 	}
-	follow := &following{executor: e, box: box, assignment: assignment, writer: writer}
 	return follow.run(ctx), follow
 }
 
@@ -983,6 +994,23 @@ type following struct {
 	exitedSeen time.Time // when `exited` reached the agent
 	timedOut   bool
 	logErr     error // the first failed write of the log; nothing more is written then
+	baseline   model.Load
+	neighbours func() (most int) // ends the watch and answers it
+	load       *model.Load       // measured at `exited`
+}
+
+// exited takes the runner's `exited`: the load is read first, while the cgroup is there, then
+// the evidence of the command's end (B88, B133).
+func (f *following) exited(ctx context.Context, exited protocol.Exited) Evidence {
+	f.exitedAt, f.exitedSeen = exited.At, time.Now()
+	neighbours := int64(f.neighbours()) // the command ended: who comes during the reads is no neighbour of it
+	load := loadSince(f.baseline, f.executor.options.Cgroups.Load(f.box.container))
+	limits := f.assignment.Limits
+	load.CPULimit, load.MemoryLimitBytes, load.Neighbours = &limits.CPUs, &limits.Memory, &neighbours
+	f.load = &load
+	evidence := f.executor.collect(ctx, f.box, exited)
+	evidence.TimedOut, evidence.Timeout = f.timedOut, f.assignment.Timeout
+	return evidence
 }
 
 // started records the runner's acknowledgement of exec and tells the assignment's caller.
@@ -1031,10 +1059,7 @@ func (f *following) run(ctx context.Context) Evidence {
 			case protocol.Output:
 				f.output(typed)
 			case protocol.Exited:
-				f.exitedAt, f.exitedSeen = typed.At, time.Now()
-				evidence := f.executor.collect(ctx, f.box, typed)
-				evidence.TimedOut, evidence.Timeout = f.timedOut, f.assignment.Timeout
-				return evidence
+				return f.exited(ctx, typed)
 			}
 		case <-timeout:
 			timeout, f.timedOut = nil, true
@@ -1089,10 +1114,7 @@ func (e *Executor) untilEnded(ctx context.Context, follow *following) Evidence {
 func (e *Executor) take(ctx context.Context, follow *following, message protocol.Message) (Evidence, bool) {
 	switch typed := message.(type) {
 	case protocol.Exited:
-		follow.exitedAt, follow.exitedSeen = typed.At, time.Now()
-		evidence := e.collect(ctx, follow.box, typed)
-		evidence.TimedOut, evidence.Timeout = follow.timedOut, follow.assignment.Timeout
-		return evidence, true
+		return follow.exited(ctx, typed), true
 	case protocol.Started:
 		follow.started(typed.At)
 	case protocol.Failed:
@@ -1204,7 +1226,7 @@ func (e *Executor) killConfirmed(box *sandbox) error {
 	killErr := e.options.Runtime.KillContainer(killing, box.container)
 	state, err := e.options.Runtime.InspectContainer(killing, box.container)
 	switch {
-	case errors.Is(err, engine.ErrNotFound):
+	case errors.Is(err, containers.ErrNotFound):
 		return nil // gone: removed behind the agent's back
 	case err != nil:
 		return errors.Join(killErr, fmt.Errorf("inspect the killed container: %w", err))

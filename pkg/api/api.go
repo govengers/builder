@@ -249,6 +249,28 @@ type RunItem struct {
 	// AgentID is the key of the agent the run was assigned to (design B83), null for a run no
 	// agent took (it waits, was answered from the record, or the server executed it itself).
 	AgentID *uuid.UUID `json:"agentId"`
+	// Load is the load on the run's command (design B133), null when unknown: a run no agent
+	// executed to its command's end.
+	Load *RunLoad `json:"load"`
+}
+
+// RunLoad is the load an agent measured on a run's command (design B133); null fields are
+// unknown.
+type RunLoad struct {
+	CPUSeconds *float64 `json:"cpuSeconds"`
+	CPULimit   *float64 `json:"cpuLimit"`
+	// ThrottledPercent is the share of the scheduler's periods in which the CPU limit held the
+	// command back: the figure for its own limit.
+	ThrottledPercent *float64 `json:"throttledPercent"`
+	// The waits are the time some of its tasks stalled: for a CPU (its own limit included, so
+	// read it beside ThrottledPercent and Neighbours), for memory, for IO.
+	CPUWaitSeconds    *float64 `json:"cpuWaitSeconds"`
+	MemoryWaitSeconds *float64 `json:"memoryWaitSeconds"`
+	IOWaitSeconds     *float64 `json:"ioWaitSeconds"`
+	MemoryPeakBytes   *int64   `json:"memoryPeakBytes"`
+	MemoryLimitBytes  *int64   `json:"memoryLimitBytes"`
+	// Neighbours is the most other executions on the agent at any moment of the command.
+	Neighbours *int64 `json:"neighbours"`
 }
 
 // HousekeepingItem is a requested housekeeping pass (design B75): the job that runs it.

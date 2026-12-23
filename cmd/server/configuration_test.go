@@ -16,8 +16,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/govengers/builder/internal/model"
 	"go.yaml.in/yaml/v3"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // The files a deployment reads the server's settings from, relative to this package.
@@ -280,6 +281,12 @@ func TestComposePassesEverySettingWithItsDefault(t *testing.T) {
 		}
 		require.Equal(t, declared[name].defaultValue, match[3], "compose.yaml's default of %s", name)
 	}
+}
+
+// The CLI ends its listing of a tree at the server's default bound of files (B71).
+func TestTheWorkspaceFilesDefaultIsTheModels(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, strconv.Itoa(model.DefaultWorkspaceMaximumFiles), declaredSettings(t)["WORKSPACE_MAXIMUM_FILES"].defaultValue)
 }
 
 // compose.yaml chooses no EXECUTION: an .env without it (one from before the agents) fails every

@@ -12,11 +12,12 @@ import (
 
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
-	"github.com/moby/moby/api/types/events"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent/checkout"
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/agent/socket"
@@ -50,7 +51,7 @@ type HostOptions struct {
 	// its targets' digests again, zero for PoolRhythm (B83).
 	StopBound  time.Duration
 	PoolRhythm time.Duration
-	Executions func(shutdown context.Context, identity Identity, runtime *engine.Engine) (Executions, error)
+	Executions func(shutdown context.Context, identity Identity, sandboxes containers.Runtime) (Executions, error)
 	Store      runs.Store
 	Relay      func(sender *socket.Socket) Relay
 	// WorkspaceBounds takes the bounds of a workspace each welcome names (B82), the checkout's.
@@ -90,7 +91,7 @@ type Relay interface {
 type Host struct {
 	options HostOptions
 	socket  atomic.Pointer[socket.Socket]
-	engine  atomic.Pointer[engine.Engine]
+	runtime atomic.Pointer[runtimeSide]
 	machine atomic.Pointer[runs.Machine]
 	// cleaned is the start's removal of what an earlier process left, done (B86).
 	cleaned atomic.Bool
@@ -133,11 +134,11 @@ func (h *Host) Checks() map[string]health.Check {
 			return nil
 		},
 		"runtime": func(ctx context.Context) error {
-			runtime := h.engine.Load()
-			if runtime == nil {
+			started := h.runtime.Load()
+			if started == nil {
 				return errNotStarted
 			}
-			return runtime.Ping(ctx)
+			return started.runtime.Ping(ctx)
 		},
 		// B86, B101: no leftover held, neither of an earlier process nor of a run
 		"leftovers": func(context.Context) error {
@@ -169,11 +170,11 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	if err != nil {
 		return err
 	}
-	runtime, executions, opened := side.runtime, side.executions, side.opened
-	defer func() { _ = runtime.Close() }()
+	executions := side.executions
+	defer func() { _ = side.runtime.Close() }()
 	var connection *socket.Socket
 	relay := &relayed{} // its relay is built once the socket exists, before anything calls it
-	pool := newPool(runtime.Digest, h.options.Emitter, cmp.Or(h.options.PoolRhythm, PoolRhythm))
+	pool := newPool(side.runtime.Digest, h.options.Emitter, cmp.Or(h.options.PoolRhythm, PoolRhythm))
 	machine, err := runs.New(runs.Options{
 		Runs: h.options.Runs, Executor: observing{Executor: executions, pool: pool}, Store: h.options.Store, Emitter: h.options.Emitter, Cleaning: true,
 		LogBytes: executions.LogBytes, Follow: relay.follow,
@@ -219,54 +220,69 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	}
 	h.machine.Store(machine)
 	h.socket.Store(connection)
-	h.engine.Store(runtime)
+	h.runtime.Store(&side)
 	// The tasks run on a context detached from ctx: the socket outlives ctx by the stop, whose frames
 	// go out on it; the stop's task ends them all once it is done.
 	// The group's end, the stop done or a task failed, ends the shutdown context at once: removals
 	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
 	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)}, []task{
-		func(running context.Context) error { return h.prepare(running, executions, machine, opened) },
+		func(running context.Context) error { return h.prepare(running, executions, machine, side.opened) },
 		executions.Background,
-		runtime.Watch,
+		side.watch,
 		pool.run,
 	})
 }
 
-// executions builds the runtime's client, whose events of the agent's containers go to the
-// executions, and the executions on it.
-// runtimeSide is the agent's runtime client, the executions on it, and the first opening of its
-// event stream.
+// The engine also names the cgroup driver the start check asks for (B88).
+var _ execute.CgroupHost = (*engine.Engine)(nil)
+
+// runtimeSide is the agent's runtime, the executions on it, and the first opening of its watch.
 type runtimeSide struct {
-	runtime    *engine.Engine
+	runtime    containers.Runtime
 	executions Executions
-	opened     <-chan struct{}
+	opened     chan struct{}
 }
 
+// executions builds the runtime's client and the executions on it.
 func (h *Host) executions(shutdown context.Context, identity Identity) (runtimeSide, error) {
-	var executions Executions // set before the event stream opens, behind socket.Greeted
-	opened := make(chan struct{})
-	var once sync.Once
-	runtime, err := engine.New(&engine.Options{
+	client, err := engine.New(&engine.Options{
 		Socket: h.options.DockerSocket, Instance: identity.Instance.String(), Registerer: h.options.Registerer, Namespace: h.options.Namespace,
-		ContainerEvent: func(event events.Message) { routeEvent(executions, event) },
-		Opened: func(reopened bool) {
-			if reopened { // events of the gap may be lost: the runtime is asked again (B88)
-				resyncing, cancel := context.WithTimeout(context.Background(), resyncBound)
-				defer cancel()
-				executions.Resync(resyncing)
-			}
-			once.Do(func() { close(opened) })
-		},
 	})
 	if err != nil {
 		return runtimeSide{}, err
 	}
-	executions, err = h.options.Executions(shutdown, identity, runtime)
+	executions, err := h.options.Executions(shutdown, identity, client)
 	if err != nil {
-		_ = runtime.Close()
+		_ = client.Close()
 		return runtimeSide{}, err
 	}
-	return runtimeSide{runtime: runtime, executions: executions, opened: opened}, nil
+	return runtimeSide{runtime: client, executions: executions, opened: make(chan struct{})}, nil
+}
+
+// watch is the task of the runtime's events: those of the agent's containers go to the
+// executions. It begins behind socket.Greeted.
+func (s runtimeSide) watch(ctx context.Context) error {
+	var once sync.Once
+	return s.runtime.Watch(ctx, func(event containers.Event) { s.route(&once, event) })
+}
+
+// route hands one event to the executions (B88). The first ActivityMissed says that the watch
+// listens; at every later one reports may be lost, and the runtime is asked again.
+func (s runtimeSide) route(once *sync.Once, event containers.Event) {
+	switch event.Kind {
+	case containers.ContainerExited:
+		s.executions.ContainerDied(event.Container)
+	case containers.MemoryKill:
+		s.executions.ContainerOOM(event.Container)
+	case containers.ActivityMissed:
+		first := false
+		once.Do(func() { first = true; close(s.opened) })
+		if !first {
+			resyncing, cancel := context.WithTimeout(context.Background(), resyncBound)
+			defer cancel()
+			s.executions.Resync(resyncing)
+		}
+	}
 }
 
 // stop is the task of the agent's stop at ctx's end (B86); it ends the other tasks once done.
@@ -305,16 +321,6 @@ func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) 
 
 // resyncBound bounds the runtime's questions after its event stream opened again (B88).
 const resyncBound = 30 * time.Second
-
-// routeEvent hands a die or an oom event of the agent's containers to its executions (B88).
-func routeEvent(executions Executions, event events.Message) {
-	switch event.Action { //nolint:exhaustive // the stream's other actions are no evidence
-	case events.ActionDie:
-		executions.ContainerDied(event.Actor.ID)
-	case events.ActionOOM:
-		executions.ContainerOOM(event.Actor.ID)
-	}
-}
 
 // relayed hands the log relay what is its own, nothing while there is none (W8f-2b).
 type relayed struct{ relay Relay }

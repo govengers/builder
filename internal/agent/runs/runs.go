@@ -70,6 +70,8 @@ type Execution struct {
 	Digest   string
 	LogBytes int64
 	Stages   json.RawMessage
+	// Load is the load on the command (B133), nil when it was not measured.
+	Load json.RawMessage
 	// UnitResults are a unit run's assignment's results (B123), nil for any other: kept in
 	// units.json and sent just before the finished that names them. The producer keeps them JSON,
 	// UTF-8 and within protocol.MaximumUnitResultsBytes, cutting optional detail with a notice (W11
@@ -718,7 +720,7 @@ func (m *Machine) decide(kept *pair, execution Execution) bool {
 	key := Pair{Assignment: assign.Assignment, Fence: assign.Fence}
 	held := protocol.Held{
 		Assignment: assign.Assignment, Fence: assign.Fence, Outcome: &execution.Outcome, Digest: execution.Digest, LogBytes: execution.LogBytes,
-		Stages: execution.Stages,
+		Stages: execution.Stages, Load: execution.Load,
 	}
 	results, ok := m.keepResults(key, assign.Kind, &held, execution.UnitResults)
 	if !ok {
@@ -1137,7 +1139,7 @@ func finished(held protocol.Held) protocol.Finished {
 	}
 	return protocol.Finished{
 		Type: protocol.TypeFinished, Assignment: held.Assignment, Fence: held.Fence, Outcome: outcome, Digest: held.Digest, LogBytes: held.LogBytes,
-		Stages: held.Stages, UnitResults: held.UnitResults,
+		Stages: held.Stages, Load: held.Load, UnitResults: held.UnitResults,
 	}
 }
 
