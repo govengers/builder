@@ -964,9 +964,9 @@ func TestTheRecoveriesOfOneUnitOfWorkAddUpOnItsEvent(t *testing.T) {
 	plant("packed-refs.lock", "refs/pins/a.lock")
 	old := time.Now().Add(-time.Hour)
 	require.NoError(t, os.Chtimes(filepath.Join(path, "packed-refs.lock"), old, old))
-	require.NoError(t, git.RecoverRefLocks(ctx, path))
+	require.NoError(t, repositories.RecoverRefLocks(ctx, path))
 	plant("refs/runs/b.lock")
-	require.NoError(t, git.RecoverRefLocks(ctx, path))
+	require.NoError(t, repositories.RecoverRefLocks(ctx, path))
 
 	fields := map[string]any{}
 	for _, field := range we.Fields() {

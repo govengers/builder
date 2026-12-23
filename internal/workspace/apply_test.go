@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/workspace"
@@ -166,7 +167,8 @@ func TestGosTestCacheReplaysAcrossWorkspacesAndNotAfterAnEqualSizeChange(t *test
 		t.Skip("no go toolchain on PATH")
 	}
 	program := map[string]string{
-		"go.mod":       "module example.com/cached\n\ngo 1.22\n",
+		// a module of this run's own: the shared cache has compiled the standard library, never this test
+		"go.mod":       "module example.com/cached-" + uuid.NewString() + "\n\ngo 1.22\n",
 		"data.txt":     "AAAA\n",
 		"data_test.go": "package cached\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestData(t *testing.T) {\n\tif _, err := os.ReadFile(\"data.txt\"); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n",
 	}
@@ -175,12 +177,11 @@ func TestGosTestCacheReplaysAcrossWorkspacesAndNotAfterAnEqualSizeChange(t *test
 	program["data.txt"] = "BBBB\n" // the same size
 	changed := source.commit(program, first)
 	directory := filepath.Join(t.TempDir(), "workspace")
-	cache := t.TempDir()
 	goTest := func() string {
 		t.Helper()
-		command := exec.CommandContext(t.Context(), goBinary, "test", ".")
+		command := exec.CommandContext(t.Context(), goBinary, "test", "-vet=off", ".")
 		command.Dir = directory
-		command.Env = append(os.Environ(), "GOCACHE="+cache, "GOFLAGS=", "GOTOOLCHAIN=local", "GOWORK=off")
+		command.Env = append(os.Environ(), "GOFLAGS=", "GOTOOLCHAIN=local", "GOWORK=off")
 		output, err := command.CombinedOutput()
 		require.NoError(t, err, "%s", output)
 		return string(output)

@@ -96,6 +96,9 @@ type Options struct {
 	Registerer prometheus.Registerer
 	Namespace  string
 	Rhythm     Rhythm
+	// Wait, optional, waits between two dials, or until ctx ends: a timer when nil. A test reads
+	// the chosen waits here instead of timing the dials.
+	Wait func(ctx context.Context, wait time.Duration) error
 }
 
 // Socket is the agent's connection to the leading server, dialled again after every loss.
@@ -110,6 +113,7 @@ type Socket struct {
 	frame       func(frameType string, data []byte) error
 	delivering  func()
 	holding     func() bool
+	wait        func(ctx context.Context, wait time.Duration) error
 	emitter     wideevent.Emitter
 	rhythm      Rhythm
 	fence       *fenceClock
@@ -145,8 +149,12 @@ func New(options *Options) (*Socket, error) {
 	header := http.Header{}
 	header.Set("Authorization", "Bearer "+options.Key)
 	rhythm := options.Rhythm.withDefaults()
+	wait := options.Wait
+	if wait == nil {
+		wait = sleep
+	}
 	return &Socket{
-		url: url, header: header, hello: options.Hello, welcomed: options.Welcomed, frame: options.Frame, delivering: options.Delivering, holding: options.Holding,
+		url: url, header: header, hello: options.Hello, welcomed: options.Welcomed, frame: options.Frame, delivering: options.Delivering, holding: options.Holding, wait: wait,
 		emitter: options.Emitter, rhythm: rhythm, fence: newFenceClock(rhythm.FenceAfter, options.Fence), reconnects: reconnects,
 		greeted: make(chan struct{}),
 	}, nil
@@ -266,6 +274,11 @@ func healable(code int) bool {
 // pause waits before the next dial for nextWait's time (B82).
 func (s *Socket) pause(ctx context.Context, wait time.Duration, healable bool) error {
 	wait = s.rhythm.nextWait(wait, rand.N(wait/5+1), healable, s.holding != nil && s.holding()) //nolint:gosec // G404: jitter needs no cryptographic randomness
+	return s.wait(ctx, wait)
+}
+
+// sleep waits wait, or until ctx ends.
+func sleep(ctx context.Context, wait time.Duration) error {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {

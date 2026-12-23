@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -74,12 +75,12 @@ func (s *agentSide) connectionEvents() []map[string]any {
 }
 
 // run runs a socket to serverURL with key and rhythm until the test ends or stop.
-func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm) *agentSide {
+func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm, adjust ...func(options *socket.Options)) *agentSide {
 	t.Helper()
 	side := &agentSide{registry: prometheus.NewRegistry(), welcomes: make(chan protocol.Welcome, 32)}
 	hello := testapplication.NewHello()
 	var created *socket.Socket
-	created, err := socket.New(&socket.Options{
+	options := &socket.Options{
 		ServerURL: serverURL, Key: key, Hello: func() protocol.Hello { return hello },
 		Welcomed: func(welcome protocol.Welcome) {
 			if created.Connected() {
@@ -100,7 +101,11 @@ func run(t *testing.T, serverURL, key string, rhythm socket.Rhythm) *agentSide {
 			defer side.eventsMutex.Unlock()
 			side.events = append(side.events, we.FieldsMap())
 		}), Registerer: side.registry, Namespace: "builder", Rhythm: rhythm,
-	})
+	}
+	for _, change := range adjust {
+		change(options)
+	}
+	created, err := socket.New(options)
 	require.NoError(t, err)
 	side.socket = created
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
@@ -240,10 +245,12 @@ func TestAConnectedAgentNeverFences(t *testing.T) {
 	application := agentApplication(t)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	rhythm := quick
-	rhythm.FenceAfter = 800 * time.Millisecond
+	// A frame comes every 200 ms; the bound is far above what a loaded host delays one by, and the
+	// wait is past it, so a clock the frames did not reset would have fired.
+	rhythm.FenceAfter = 5 * time.Second
 	side := run(t, application.Server.URL, key, rhythm)
 	<-side.welcomes
-	time.Sleep(4 * rhythm.FenceAfter)
+	time.Sleep(rhythm.FenceAfter + time.Second)
 	require.Zero(t, side.fences.Load(), "the server's pings and pongs keep the clock")
 }
 
@@ -415,22 +422,36 @@ func TestRefusalsAfterTheUpgradeBackOffAsTheirCodeSays(t *testing.T) {
 	t.Parallel()
 	rhythm := quick
 	rhythm.BackoffCap = 2 * time.Second
-	standby := newFrameServer(t, closeWith(protocol.CloseNotLeader))
-	holding := run(t, standby.server.URL, "bld_key", rhythm)
-	holding.holding.Store(true)
-	revoked := newFrameServer(t, closeWith(protocol.CloseUnauthorized))
-	refused := run(t, revoked.server.URL, "bld_key", rhythm)
-	refused.holding.Store(true)
-	time.Sleep(3 * time.Second)
-	// The wiring only: the exact bound is nextWait's (TestTheWaitBeforeTheNextDialKeepsItsCaps).
-	// Measured between dials, a wait of the 0.1 s holding cap can run late on a loaded host by the
-	// timer's wake; without the cap the backoff grows to 0.8 s and past within these 3 s, so 0.5 s
-	// tells capped from uncapped with room on both sides.
-	gap, dials := standby.largestGap()
-	require.Less(t, gap, 500*time.Millisecond, "the holding cap between dials while holding, not the backoff: %d dials", dials)
-	gap, _ = revoked.largestGap()
-	require.Greater(t, gap, 500*time.Millisecond, "a refused key backs off past the holding cap")
-	require.LessOrEqual(t, gap, rhythm.BackoffCap+150*time.Millisecond, "never past the cap, jitter included")
+	// The waits the socket chose, in the dials' order, and no time measured: each is handed over
+	// before the next dial, so every wait but the first was chosen with the agent holding.
+	waits := func(code int) []time.Duration {
+		server := newFrameServer(t, closeWith(code))
+		chosen := make(chan time.Duration)
+		side := run(t, server.server.URL, "bld_key", rhythm, func(options *socket.Options) {
+			options.Wait = func(ctx context.Context, wait time.Duration) error {
+				select {
+				case chosen <- wait:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		})
+		side.holding.Store(true)
+		received := make([]time.Duration, 8)
+		for index := range received {
+			received[index] = <-chosen
+		}
+		side.stop()
+		return received[1:]
+	}
+
+	for _, wait := range waits(protocol.CloseNotLeader) {
+		require.LessOrEqual(t, wait, rhythm.HoldingCap, "the holding cap while holding, not the backoff")
+	}
+	revoked := waits(protocol.CloseUnauthorized)
+	require.Greater(t, slices.Max(revoked), 500*time.Millisecond, "a refused key backs off past the holding cap")
+	require.LessOrEqual(t, slices.Max(revoked), rhythm.BackoffCap, "never past the cap, jitter included")
 }
 
 // A leader of another protocol version is refused with 4409 before the hello, both ways, and dialled

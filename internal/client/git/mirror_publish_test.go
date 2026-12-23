@@ -334,6 +334,7 @@ func TestAMirrorTransactionLeavesALiveWritersLocks(t *testing.T) {
 	served := newOrigin(t)
 	served.commitFile("README", "first\n")
 	repositories, project := newMirror(t)
+	repositories.ShortenRecoveryWait(500 * time.Millisecond)
 	_, err := repositories.MarkMirror(t.Context(), project, 1)
 	require.NoError(t, err)
 	publish(t, repositories, project, served)

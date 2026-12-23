@@ -108,25 +108,28 @@ func TestAPodsMessageTellsNoSecretOfAnAddress(t *testing.T) {
 	const said = `failed to copy: Get "https://user:hidden@store.example.com/blob?X-Signature=hidden": `
 	for _, test := range []struct {
 		status corev1.PodStatus
-		bound  time.Duration
+		stays  bool // nothing but the start's deadline ends the wait
 	}{
 		{status: waiting("ErrImagePull", said+"403 Forbidden")},
 		{status: waiting("ErrImagePull", said+"not found")},
-		{status: waiting("ImagePullBackOff", said+"timeout"), bound: 500 * time.Millisecond},
+		{status: waiting("ImagePullBackOff", said+"timeout"), stays: true},
 		{status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted", Message: said}},
 		{status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{
 			Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", Message: said,
-		}}}, bound: 500 * time.Millisecond},
+		}}}, stays: true},
 	} {
 		fakes := newCluster(t)
-		if test.bound > 0 {
-			fakes.pods.startBound = test.bound
-		}
 		id := fakes.create(t)
-		started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
-		fakes.watched(t)
-		fakes.report(t, id, test.status)
-		err := answered(t, started)
+		var err error
+		if test.stays {
+			fakes.report(t, id, test.status)
+			err = fakes.startUntilHeard(t, id)
+		} else {
+			started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
+			fakes.watched(t)
+			fakes.report(t, id, test.status)
+			err = answered(t, started)
+		}
 		require.ErrorContains(t, err, "store.example.com/blob")
 		require.NotContains(t, err.Error(), "hidden")
 		require.NotContains(t, err.Error(), "X-Signature")
@@ -153,7 +156,7 @@ func TestARefusedWatchEndsAStartAtOnce(t *testing.T) {
 func TestTheServersSuggestedDelayIsHonoured(t *testing.T) {
 	t.Parallel()
 	fakes := newCluster(t)
-	fakes.pods.startBound = 1500 * time.Millisecond
+	fakes.pods.startBound = 5 * time.Second // under the server's 10 s, wide enough for a loaded machine to list once
 	id := fakes.create(t)
 	var lists atomic.Int32
 	fakes.client.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {

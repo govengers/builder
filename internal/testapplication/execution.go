@@ -362,6 +362,8 @@ type ExecutionOptions struct {
 	KeepReserve     time.Duration
 	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).
 	MaximumBaseRefs int
+	// UploadHoldWait bounds an upload-pack's wait for the repository, 20 s when zero.
+	UploadHoldWait time.Duration
 	// IntakeRemote replaces the git remote the intake works with, for a test that watches or
 	// steers it; nil for the real one.
 	IntakeRemote func(remote *git.Repositories) service.Remote
@@ -438,7 +440,7 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	require.NoError(t, err)
 	execution.Remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: cmp.Or(options.GitProgram, "git"), DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
-		HoldMetrics: holds,
+		HoldMetrics: holds, UploadHoldWait: options.UploadHoldWait,
 	})
 	require.NoError(t, err)
 	require.NoError(t, execution.Remote.Prepare())
