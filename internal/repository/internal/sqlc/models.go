@@ -62,6 +62,7 @@ type Assignment struct {
 	SandboxID    *string
 	TimedOut     bool
 	Load         []byte
+	Payload      []byte
 }
 
 type Leadership struct {

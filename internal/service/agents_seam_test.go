@@ -16,6 +16,7 @@ import (
 // fakeAgents are an implementation of service.Agents that executes one run, keeps one at the
 // start, tells which runs were withdrawn, and whose execution ends with failure when set.
 type fakeAgents struct {
+	unread    error
 	executing uuid.UUID
 	keeps     uuid.UUID
 	withdrawn chan uuid.UUID
@@ -31,17 +32,22 @@ func (a *fakeAgents) Withdraw(run model.Run) {
 	}
 }
 
-func (*fakeAgents) Held(uuid.UUID) bool                                { return false }
-func (*fakeAgents) OwesLog(uuid.UUID) bool                             { return false }
-func (a *fakeAgents) Executing() []uuid.UUID                           { return []uuid.UUID{a.executing} }
-func (*fakeAgents) Unreadable() []uuid.UUID                            { return nil }
-func (a *fakeAgents) Keeps(run model.Run) bool                         { return run.ID == a.keeps }
-func (*fakeAgents) Slots() (int, int)                                  { return 1, 1 }
-func (*fakeAgents) Counts() (int, int)                                 { return 1, 0 }
-func (*fakeAgents) Pause(bool)                                         {}
-func (*fakeAgents) Ready() error                                       { return nil }
-func (*fakeAgents) Reconcile(context.Context, context.Context) []error { return nil }
-func (*fakeAgents) Resumed(context.Context) []error                    { return nil }
+func (*fakeAgents) Held(uuid.UUID) bool        { return false }
+func (*fakeAgents) OwesLog(uuid.UUID) bool     { return false }
+func (a *fakeAgents) Executing() []uuid.UUID   { return []uuid.UUID{a.executing} }
+func (*fakeAgents) Unreadable() []uuid.UUID    { return nil }
+func (a *fakeAgents) Keeps(run model.Run) bool { return run.ID == a.keeps }
+func (*fakeAgents) Slots() (int, int)          { return 1, 1 }
+func (*fakeAgents) Counts() (int, int)         { return 1, 0 }
+func (*fakeAgents) Pause(bool)                 {}
+func (*fakeAgents) Ready() error               { return nil }
+func (a *fakeAgents) Reconcile(context.Context, context.Context) []error {
+	if a.unread != nil {
+		return []error{a.unread}
+	}
+	return nil
+}
+func (*fakeAgents) Resumed(context.Context) []error { return nil }
 func (a *fakeAgents) Run(ctx context.Context) error {
 	if a.failure != nil {
 		return a.failure

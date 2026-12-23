@@ -1892,3 +1892,17 @@ func (q *Queries) RepeatRun(ctx context.Context, arg RepeatRunParams) ([]byte, e
 	err := row.Scan(&push_token_hash)
 	return push_token_hash, err
 }
+
+const setRunImageDigest = `-- name: SetRunImageDigest :exec
+UPDATE runs SET image_digest = $1 WHERE id = $2 AND state = 'running'
+`
+
+type SetRunImageDigestParams struct {
+	ImageDigest *string
+	ID          uuid.UUID
+}
+
+func (q *Queries) SetRunImageDigest(ctx context.Context, arg SetRunImageDigestParams) error {
+	_, err := q.db.Exec(ctx, setRunImageDigest, arg.ImageDigest, arg.ID)
+	return err
+}
