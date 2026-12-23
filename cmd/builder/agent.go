@@ -85,6 +85,8 @@ type agentSettings struct {
 	unitGoARM64                  string
 	// unitOutputsGibibytes bounds a build's outputs the agent copies (B123).
 	unitOutputsGibibytes int
+	// objectsFrom is where the store's fetches read: objectsDirectory or objectsServer (B134).
+	objectsFrom string
 	// architecture is what the hello names, from the two levels and this host (B130).
 	architecture protocol.Architecture
 	// login is the account of the one registry the agent pulls from with it (B145), or empty.
@@ -104,6 +106,7 @@ func loadAgentSettings() (*agentSettings, error) {
 		metricsAddressSetting(&values.metricsAddress),
 		config.String("BUILDER_URL").NotEmpty().Into(&values.serverURL),
 		config.String("BUILDER_AGENT_KEY").NotEmpty().Sensitive().Into(&values.key),
+		config.String("OBJECTS_FROM").Default("directory").Into(&values.objectsFrom), // B134: server for an agent on another host
 		config.String("DOCKER_SOCKET").Default("/var/run/docker.sock").Into(&values.dockerSocket),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.runsAtOnce),
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
@@ -126,6 +129,9 @@ func loadAgentSettings() (*agentSettings, error) {
 	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 || values.unitOutputsGibibytes < 1 {
 		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES and " +
 			"UNIT_OUTPUTS_MAXIMUM_GIBIBYTES must be at least 1")
+	}
+	if values.objectsFrom != objectsDirectory && values.objectsFrom != objectsServer {
+		return nil, fmt.Errorf("the agent's settings: OBJECTS_FROM is %q, not %s or %s", values.objectsFrom, objectsDirectory, objectsServer)
 	}
 	if err := model.CheckSandboxTmpfs(int64(values.sandboxTmpfsMebibytes)*mebibyte, int64(values.sandboxMemoryMebibytes)*mebibyte); err != nil {
 		return nil, fmt.Errorf("the agent's settings: SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w",
@@ -168,6 +174,12 @@ func (s *agentSettings) limits() protocol.Limits {
 	}
 }
 
+// The values of OBJECTS_FROM.
+const (
+	objectsDirectory = "directory"
+	objectsServer    = "server"
+)
+
 // mebibyte is the bytes of a MiB.
 const mebibyte = 1 << 20
 
@@ -190,7 +202,7 @@ func serveAgent() error {
 	}
 	limits := values.limits()
 	home := filepath.Join(agentDirectory, "home") // every git process's, empty (B111)
-	objects, err := objectStore(home, values.dataDirectory, registry)
+	objects, err := objectStore(home, values, registry)
 	if err != nil {
 		return err
 	}
@@ -262,12 +274,19 @@ func executionsOf(
 }
 
 // objectStore is the agent's store of the runs' objects (B80, B92), its git processes in home, an
-// empty home of their own below the agent's directory.
-func objectStore(home, dataDirectory string, registry prometheus.Registerer) (*hostshare.Store, error) {
+// empty home of their own below the agent's directory, fed from OBJECTS_FROM (B134).
+func objectStore(home string, values *agentSettings, registry prometheus.Registerer) (*hostshare.Store, error) {
 	if err := os.MkdirAll(home, 0o750); err != nil {
 		return nil, fmt.Errorf("create the git processes' home: %w", err)
 	}
-	return hostshare.New(&hostshare.Options{DataDirectory: dataDirectory, Home: home, Registerer: registry, Namespace: "builder"})
+	var source hostshare.Source // nil: the server's repositories below the data directory
+	if values.objectsFrom == objectsServer {
+		var err error
+		if source, err = hostshare.NewServerSource(&hostshare.ServerSourceOptions{ServerURL: values.serverURL, Key: values.key}); err != nil {
+			return nil, err
+		}
+	}
+	return hostshare.New(&hostshare.Options{DataDirectory: values.dataDirectory, Home: home, Registerer: registry, Namespace: "builder", Source: source})
 }
 
 // observers are where the agent's parts say what they do, its wide events and its metrics, and

@@ -9,6 +9,6 @@ func RefusalsOf(metrics *Metrics) *prometheus.CounterVec {
 
 // AllowHTTP lets a test's relay reach origins on plain HTTP.
 func AllowHTTP(options *Options) *Options {
-	options.allowHTTP = true
+	options.AllowHTTP = true
 	return options
 }

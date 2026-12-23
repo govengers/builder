@@ -20,6 +20,8 @@ onAgentServer('a connected agent shows live with its limits and slots; gone, it 
     const section = page.locator(`[data-agent="${name}"]`)
     await expect(section).toHaveAttribute('data-state', 'connected')
     await expect(section).toContainText('fakeagent') // its version
+    const runtime = section.locator('dt:text-is("Runtime") + dd')
+    await expect(runtime).toHaveText('docker') // a hello that names none (B150)
     await expect(section).toContainText('2 CPUs · 1 GB · 512 processes')
     await expect(section).toContainText('0 of 2 slots running')
     await expect(section.getByRole('button', { name: 'Forget' })).toHaveCount(0) // the server refuses a connected agent
@@ -27,6 +29,7 @@ onAgentServer('a connected agent shows live with its limits and slots; gone, it 
     // its process ends: the record says it is gone, live (B1)
     await agent.stop()
     await expect(section).toHaveAttribute('data-state', 'gone')
+    await expect(runtime).toHaveText('docker') // kept once it is gone
     await section.getByRole('button', { name: 'Forget' }).click()
     await page.getByRole('dialog').getByRole('button', { name: 'Keep it' }).click()
     await expect(section).toHaveAttribute('data-state', 'gone')
