@@ -164,15 +164,6 @@ func TestTheServersSuggestedDelayIsHonoured(t *testing.T) {
 	require.Equal(t, int32(1), lists.Load())
 }
 
-// A volume at a well-known link is where the link leads.
-func TestAVolumeAtAKnownLinkIsWhereItLeads(t *testing.T) {
-	t.Parallel()
-	require.True(t, within("/run/builder", "/var/run"))
-	require.True(t, within("/var/run/builder", "/run/builder"))
-	require.True(t, within("/var/lock", "/run"))
-	require.False(t, within("/var/running", "/run"))
-}
-
 // A pod the scheduler bound between the kill's look and its deletion has a node: it is not
 // deleted, and gets the deadline.
 func TestAKillLooksAgainAtAPodBoundMeanwhile(t *testing.T) {

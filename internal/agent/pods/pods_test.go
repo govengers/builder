@@ -539,7 +539,7 @@ func TestAnImagesVolumeCoversNothingTheSandboxNeeds(t *testing.T) {
 		wanted.Image = fakes.images.put(`{"manifests":[{"digest":"` + of + `","platform":{"os":"linux","architecture":"` + goruntime.GOARCH + `"}}]}`)
 		_, err := fakes.pods.CreateContainer(t.Context(), wanted)
 		if refused {
-			require.ErrorIs(t, err, errVolumeInTheWay, volume)
+			require.ErrorIs(t, err, containers.ErrVolumeInTheWay, volume)
 			require.ErrorContains(t, err, volume)
 			require.Empty(t, fakes.client.Actions(), volume)
 			continue

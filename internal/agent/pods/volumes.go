@@ -9,23 +9,14 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"path"
 	"runtime"
 	"slices"
-	"strings"
 
 	"github.com/distribution/reference"
 
 	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/model"
 )
-
-// kernelPaths are the file systems of a container that no image may lay a volume over: the
-// runner reads what the kernel says about its sandbox there.
-var kernelPaths = []string{"/sys", "/proc", "/dev"}
-
-// errVolumeInTheWay is an image whose declared volume would cover what the sandbox needs.
-var errVolumeInTheWay = errors.New("the image declares a volume the sandbox cannot allow")
 
 // checked is what the lookup of an image's configuration found: the manifest of the agent's
 // platform, which the pod is pinned to so that the node runs what was looked at, and the paths
@@ -35,51 +26,18 @@ type checked struct {
 	volumes  []string
 }
 
-// checkImageVolumes refuses an image that declares a volume over the kernel's file systems or
-// over one of the sandbox's mounts. The node's runtime makes such a volume, writable and filled
-// from the image, over whatever the container has there by default. It answers the digest of the
-// manifest it judged.
+// checkImageVolumes refuses an image that declares a volume in the sandbox's way. The node's
+// runtime makes such a volume, writable and filled from the image, over whatever the container has
+// there by default. It answers the digest of the manifest it judged.
 func (p *Pods) checkImageVolumes(ctx context.Context, spec containers.ContainerSpec) (string, error) {
 	image, err := p.imageOf(ctx, spec)
 	if err != nil {
 		return "", fmt.Errorf("read the volumes of image %s: %w", spec.Reference, err)
 	}
-	protected := slices.Clone(kernelPaths)
-	for _, bind := range spec.Mounts {
-		protected = append(protected, bind.Target)
-	}
-	if spec.Tmpfs > 0 {
-		protected = append(protected, model.SandboxTmpfsPath)
-	}
-	for _, volume := range image.volumes {
-		for _, kept := range protected {
-			if within(volume, kept) || within(kept, volume) {
-				return "", fmt.Errorf("%w: %s (at %s)", errVolumeInTheWay, volume, kept)
-			}
-		}
+	if err := containers.CheckImageVolumes(image.volumes, spec); err != nil {
+		return "", err
 	}
 	return image.manifest, nil
-}
-
-// within says whether inner is outer or lies below it.
-func within(inner, outer string) bool {
-	inner, outer = unlinked(inner), unlinked(outer)
-	return inner == outer || strings.HasPrefix(inner, strings.TrimSuffix(outer, "/")+"/")
-}
-
-// linked are the symbolic links nearly every distribution's images carry, which the node follows
-// when it mounts. Another link in an image cannot be known before it runs.
-var linked = map[string]string{"/var/run": "/run", "/var/lock": "/run/lock"}
-
-// unlinked is the path, cleaned and absolute, with a well-known link in it followed.
-func unlinked(value string) string {
-	value = path.Clean("/" + value)
-	for link, target := range linked {
-		if rest, found := strings.CutPrefix(value, link); found && (rest == "" || rest[0] == '/') {
-			return target + rest
-		}
-	}
-	return value
 }
 
 // manifest is what of an image's manifest, or of an index of them, the lookup reads.

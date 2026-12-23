@@ -47,7 +47,8 @@ type Sandboxes interface {
 	CreateNetwork(ctx context.Context, name string, labels map[string]string) error
 	RemoveNetwork(ctx context.Context, name string) error
 	// CreateContainer prepares a sandbox without running anything of it. The id it returns is
-	// the one the methods below and the events use.
+	// the one the methods below and the events use. It refuses an image whose declared volumes
+	// are in the sandbox's way (CheckImageVolumes).
 	CreateContainer(ctx context.Context, spec ContainerSpec) (string, error)
 	// StartContainer sets the sandbox's first process going. It does not return before that
 	// process was started; it may have exited by then. It fails when that process could not be
