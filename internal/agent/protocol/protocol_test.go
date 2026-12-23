@@ -239,3 +239,33 @@ func TestAnOutcomeKeepsATimeout(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"verdict":"red","exitCode":1,"summary":""}`), &older))
 	require.False(t, older.Model().TimedOut)
 }
+
+// A timeout with another verdict than red is refused at the frame (B132), in a finished and in a
+// hello's holding.
+func TestATimeoutThatIsNotRedIsMalformed(t *testing.T) {
+	t.Parallel()
+	for verdict, valid := range map[string]bool{"red": true, "green": false, "errored": false} {
+		outcome := protocol.Outcome{Verdict: verdict, TimedOut: true}
+		finished, err := json.Marshal(protocol.Finished{Type: protocol.TypeFinished, Assignment: uuid.New(), Fence: 1, Outcome: outcome})
+		require.NoError(t, err)
+		held, err := json.Marshal(protocol.Held{Assignment: uuid.New(), Fence: 1, Outcome: &outcome})
+		require.NoError(t, err)
+		hello := protocol.Hello{
+			Type: protocol.TypeHello, Session: uuid.New(), Version: "1", Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
+			Limits: protocol.Limits{CPUs: 1, Memory: 1, Processes: 1}, Holding: []json.RawMessage{held},
+		}
+		encoded, err := json.Marshal(hello)
+		require.NoError(t, err)
+
+		finishedError := protocol.Decode(finished, &protocol.Finished{})
+		helloError := protocol.Decode(encoded, &protocol.Hello{})
+
+		if valid {
+			require.NoError(t, finishedError, verdict)
+			require.NoError(t, helloError, verdict)
+			continue
+		}
+		require.ErrorIs(t, finishedError, protocol.ErrMalformed, verdict)
+		require.ErrorIs(t, helloError, protocol.ErrMalformed, verdict)
+	}
+}

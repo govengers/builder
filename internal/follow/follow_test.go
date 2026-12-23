@@ -441,3 +441,15 @@ func waitForClient(connection *websocket.Conn) {
 		}
 	}
 }
+
+// The end frame's timedOut is read from the wire by its name (B132).
+func TestFollowReadsATimeoutFromTheEndFrame(t *testing.T) {
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		sendText(t, connection, `{"type":"end","state":"finished","verdict":"red","timedOut":true,"offset":0}`)
+	})
+
+	end, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{}, nil)
+
+	require.NoError(t, err)
+	require.True(t, end.TimedOut)
+}

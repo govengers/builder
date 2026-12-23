@@ -192,6 +192,7 @@ describe('log stream', () => {
   test('the backoff doubles to 10 s; only a well-formed end frame counts', () => {
     expect([1, 2, 3, 6, 9].map(backoff)).toEqual([500, 1000, 2000, 10_000, 10_000])
     expect(parseEnd('{"type":"end","state":"cancelled","offset":0}')).toEqual({ type: 'end', state: 'cancelled', verdict: null, exitCode: null, timedOut: false, offset: 0 })
+    expect(parseEnd('{"type":"end","state":"finished","verdict":"red","timedOut":true,"offset":0}')?.timedOut).toBe(true)
     expect(parseEnd('{"type":"ping"}')).toBeUndefined()
     expect(parseEnd('not json')).toBeUndefined()
   })

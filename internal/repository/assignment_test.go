@@ -134,6 +134,23 @@ func TestATimeoutIsKeptWithTheRunAndItsAssignment(t *testing.T) {
 	require.True(t, read.Assignment.Outcome.TimedOut)
 }
 
+// The database holds only a red run as one its timeout ended (B132).
+func TestOnlyARedVerdictIsStoredAsATimeout(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	run := assigned(t, repositories, agentKey(t, repositories), uuid.New())
+	_, err := finished(t, repositories, run, 1) // green
+	require.NoError(t, err)
+
+	for _, statement := range []string{
+		"UPDATE runs SET timed_out = true WHERE id = $1",
+		"UPDATE assignments SET timed_out = true WHERE id = $1",
+	} {
+		_, err := pool.Exec(t.Context(), statement, run.ID)
+		require.ErrorContains(t, err, "_timed_out_red", statement)
+	}
+}
+
 // A verdict under another fence, or of another agent, finishes nothing (B83).
 func TestAVerdictOfAnotherFenceFinishesNothing(t *testing.T) {
 	t.Parallel()

@@ -237,6 +237,9 @@ func (h *Hello) validate() error {
 		case held.LogBytes < 0 || held.LogBytes > MaximumLogBytes:
 			return fmt.Errorf("holding: assignment %s's logBytes outside 0 to %d", held.Assignment, MaximumLogBytes)
 		}
+		if err := held.Outcome.check(); err != nil {
+			return fmt.Errorf("holding: %w", err)
+		}
 		if err := held.UnitResults.check(); err != nil {
 			return fmt.Errorf("holding: %w", err)
 		}
@@ -583,6 +586,15 @@ func (o Outcome) Model() model.Outcome {
 	return model.Outcome{Verdict: model.Verdict(o.Verdict), ExitCode: o.ExitCode, Summary: o.Summary, TimedOut: o.TimedOut}
 }
 
+// check refuses a timeout with another verdict than red (B132): taken, the model would refuse it at
+// the run's end, and the run would wait for its backstop. No outcome is no error.
+func (o *Outcome) check() error {
+	if o != nil && o.TimedOut && o.Verdict != string(model.VerdictRed) {
+		return fmt.Errorf("outcome: timedOut with the verdict %q, only a red run times out", o.Verdict)
+	}
+	return nil
+}
+
 // Finished is an agent's verdict of its assignment (B86): the outcome, the digest of the image it
 // ran, its log's length and its stage times.
 type Finished struct {
@@ -599,6 +611,9 @@ type Finished struct {
 func (f *Finished) validate() error {
 	if f.Type != TypeFinished || f.Assignment == uuid.Nil || f.Fence <= 0 || f.LogBytes < 0 || f.LogBytes > MaximumLogBytes {
 		return fmt.Errorf("finished: an assignment, its fence and its log's length, 0 to %d", MaximumLogBytes)
+	}
+	if err := f.Outcome.check(); err != nil {
+		return fmt.Errorf("finished: %w", err)
 	}
 	return f.UnitResults.check()
 }
