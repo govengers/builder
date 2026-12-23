@@ -67,6 +67,9 @@ services:
       - type: bind
         source: /var/run/docker.sock
         target: /var/run/docker.sock
+    # /metrics for a Prometheus on another host; it has no authentication, so never on a public address.
+    ports:
+      - "${AGENT_METRICS_BIND:-127.0.0.1}:9091:9091"
     mem_limit: ${BUILDER_AGENT_MEMORY:-1g}
     healthcheck:
       test: ["CMD", "/builder", "agent", "probe"]
