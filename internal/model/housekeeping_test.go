@@ -58,6 +58,6 @@ func TestOnlyTheRefsOfPrunedAndLongUnknownRunsGo(t *testing.T) {
 		remove, _ = model.RefAction(young, &model.RunFiles{State: state}, now.Add(48*time.Hour))
 		require.False(t, remove, state)
 	}
-	require.Len(t, model.RemovedKinds(), 6)
-	require.Len(t, model.DataKinds(), 3)
+	require.Len(t, model.RemovedKinds(), 7)
+	require.Len(t, model.DataKinds(), 4)
 }

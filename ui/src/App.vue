@@ -12,15 +12,20 @@ const route = useRoute()
 
 <template>
   <RouterView v-if="route.meta.public" />
-  <template v-else>
+  <!-- the main part fills what the top bar leaves, however high the bar is -->
+  <div v-else class="app-shell">
     <AppHeader />
     <ConnectionBanner />
-    <main id="main" class="app-main"><RouterView /></main>
-  </template>
+    <!-- a page of other parameters is another page: no dialog or state of one run or project survives into the next -->
+    <main id="main" class="app-main">
+      <RouterView v-slot="{ Component, route: shown }"><component :is="Component" :key="JSON.stringify(shown.params)" /></RouterView>
+    </main>
+  </div>
   <ChartTip />
   <Toast />
 </template>
 
 <style scoped>
-.app-main { min-height: calc(100dvh - var(--ui-topbar-h)); }
+.app-shell { display: flex; flex-direction: column; min-height: 100dvh; }
+.app-main { flex: 1; }
 </style>

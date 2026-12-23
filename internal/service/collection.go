@@ -12,13 +12,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -61,19 +61,15 @@ type RoomLedger struct {
 	memory   func() (int64, bool)
 	mutex    sync.Mutex
 	reserved int64
+	// floors are the free bytes each reservation held asked to leave, counted by value.
+	floors map[int64]int
 }
 
 // NewRoomLedger is the ledger of the volume that holds directory, and of the memory the server may
 // use: its cgroup's limit when it has one, else the host's available memory.
 func NewRoomLedger(directory string) *RoomLedger {
 	return &RoomLedger{
-		free: func() (int64, error) {
-			var stat syscall.Statfs_t
-			if err := syscall.Statfs(directory, &stat); err != nil {
-				return 0, fmt.Errorf("the data volume's free space: %w", err)
-			}
-			return int64(stat.Bavail * uint64(stat.Bsize)), nil //nolint:gosec // G115: a volume's bytes fit int64
-		},
+		free:   func() (int64, error) { return datadir.FreeBytes(directory) },
 		memory: availableMemory,
 	}
 }
@@ -92,22 +88,42 @@ func (l *RoomLedger) AdmitWindow(_ context.Context, packBytes, objects int64) (f
 // Reserve takes size bytes of the volume: model.ErrNoRoom when the free space does not exceed
 // every reservation held plus size. The answer releases it.
 func (l *RoomLedger) Reserve(size int64) (func(), error) {
+	return l.ReserveAbove(size, 0)
+}
+
+// ReserveAbove reserves as Reserve does, and leaves floor bytes of the volume free besides. The
+// highest floor of the reservations held binds every one taken meanwhile: a later, lower one would
+// take the bytes an earlier one was to leave free.
+func (l *RoomLedger) ReserveAbove(size, floor int64) (func(), error) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	// Read under the mutex: a reservation let go since an earlier reading has its bytes on the
+	// volume by now.
 	free, err := l.free()
 	if err != nil {
 		return nil, err
 	}
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	if free <= l.reserved+size {
-		return nil, fmt.Errorf("%w: %d bytes free, %d reserved, %d asked", model.ErrNoRoom, free, l.reserved, size)
+	kept := floor
+	for held := range l.floors {
+		kept = max(kept, held)
+	}
+	if free-kept <= l.reserved+size {
+		return nil, fmt.Errorf("%w: %d bytes free, %d reserved, %d asked, %d kept free", model.ErrNoRoom, free, l.reserved, size, kept)
 	}
 	l.reserved += size
+	if l.floors == nil {
+		l.floors = map[int64]int{}
+	}
+	l.floors[floor]++
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			l.mutex.Lock()
 			defer l.mutex.Unlock()
 			l.reserved -= size
+			if l.floors[floor]--; l.floors[floor] == 0 {
+				delete(l.floors, floor)
+			}
 		})
 	}, nil
 }

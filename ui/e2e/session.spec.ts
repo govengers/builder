@@ -72,3 +72,25 @@ test('a sign-out the server did not confirm keeps the page, says so and tries ag
   await expect(page).toHaveURL(/\/login/)
   expect((await page.request.get('/api/v1/projects')).status()).toBe(401)
 })
+
+test('an admin reaches every page from the top bar of a phone, and no page scrolls sideways', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await signIn(page)
+  await page.goto('/')
+  const nav = page.getByRole('navigation', { name: 'Main' })
+  const sideways = () => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+  const pages = [['Insights', 'Insights'], ['Projects', 'Projects'], ['Keys', 'API keys'], ['Fleet', 'Fleet'], ['Live', 'Live runs']] as const
+  for (const [name, heading] of pages) {
+    const tab = nav.getByRole('link', { name, exact: true })
+    await expect(tab).toBeInViewport({ ratio: 1 })
+    await tab.click()
+    await expect(tab).toHaveAttribute('aria-current', 'page')
+    await expect(page.getByRole('heading', { name: heading, exact: true })).toBeVisible()
+    await expect.poll(sideways, { message: `the ${name} page` }).toBe(0)
+  }
+  await expect(page.getByRole('button', { name: 'Sign out' })).toBeInViewport({ ratio: 1 })
+  // a short page fills the screen under the bar's two rows and no more
+  await page.goto('/nowhere')
+  await expect(page.locator('[data-page="notFound"]')).toBeVisible()
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollHeight - document.documentElement.clientHeight)).toBe(0)
+})

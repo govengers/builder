@@ -164,7 +164,7 @@ INSERT INTO run_facts (
     slot_milliseconds, checkout_milliseconds, prepare_milliseconds, image_milliseconds, network_milliseconds,
     container_milliseconds, events_milliseconds, start_milliseconds, launch_milliseconds, command_milliseconds,
     remove_milliseconds, record_milliseconds, verdict_milliseconds, pack_bytes, pack_objects,
-    checkout_files, checkout_bytes, log_bytes, assign_milliseconds, deliver_milliseconds, report_milliseconds
+    checkout_files, checkout_bytes, log_bytes, assign_milliseconds, deliver_milliseconds, report_milliseconds, parent_run
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7,
     $8, $9, $10, $11, $12, $13, $14, $15, $16,
@@ -172,7 +172,7 @@ INSERT INTO run_facts (
     $22, $23, $24, $25, $26,
     $27, $28, $29, $30, $31,
     $32, $33, $34, $35, $36, $37, $38,
-    $39
+    $39, $40
 )
 ON CONFLICT (finished_on, run_id) DO NOTHING
 `
@@ -223,6 +223,7 @@ type InsertRunFactParams struct {
 	AssignMilliseconds    *int64
 	DeliverMilliseconds   *int64
 	ReportMilliseconds    *int64
+	ParentRun             *uuid.UUID
 }
 
 // One fact per finished run (design B41), written after its verdict was committed; a fact that
@@ -270,6 +271,7 @@ func (q *Queries) InsertRunFact(ctx context.Context, arg []InsertRunFactParams) 
 			a.AssignMilliseconds,
 			a.DeliverMilliseconds,
 			a.ReportMilliseconds,
+			a.ParentRun,
 		}
 		batch.Queue(insertRunFact, vals...)
 	}
@@ -294,6 +296,106 @@ func (b *InsertRunFactBatchResults) Exec(f func(int, error)) {
 }
 
 func (b *InsertRunFactBatchResults) Close() error {
+	b.closed = true
+	return b.br.Close()
+}
+
+const insertRunUnit = `-- name: InsertRunUnit :batchexec
+INSERT INTO run_units (
+    run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, queued_at,
+    outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary
+)
+VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+    CASE WHEN $10::text = 'queued' THEN clock_timestamp() END,
+    $11, $12, $13, $14, $15,
+    $16, $17, $18,
+    CASE WHEN $10::text = 'decided' THEN clock_timestamp() END,
+    $19, $20, $21
+)
+`
+
+type InsertRunUnitBatchResults struct {
+	br     pgx.BatchResults
+	tot    int
+	closed bool
+}
+
+type InsertRunUnitParams struct {
+	RunID           uuid.UUID
+	Unit            string
+	Attempt         int64
+	Directory       string
+	ProjectID       uuid.UUID
+	Recipe          string
+	BinaryIndex     *int64
+	BinarySha256    []byte
+	Rank            int64
+	State           string
+	Outcome         *string
+	Source          *string
+	Notice          *string
+	ReplayedRun     *uuid.UUID
+	ReplayedUnit    *string
+	ReplayedAttempt *int64
+	FullKey         []byte
+	DurationMs      *int64
+	Tests           []byte
+	Log             *string
+	Summary         string
+}
+
+// A unit attempt as the planner writes it, queued or decided at once; the database's clock says
+// when.
+func (q *Queries) InsertRunUnit(ctx context.Context, arg []InsertRunUnitParams) *InsertRunUnitBatchResults {
+	batch := &pgx.Batch{}
+	for _, a := range arg {
+		vals := []interface{}{
+			a.RunID,
+			a.Unit,
+			a.Attempt,
+			a.Directory,
+			a.ProjectID,
+			a.Recipe,
+			a.BinaryIndex,
+			a.BinarySha256,
+			a.Rank,
+			a.State,
+			a.Outcome,
+			a.Source,
+			a.Notice,
+			a.ReplayedRun,
+			a.ReplayedUnit,
+			a.ReplayedAttempt,
+			a.FullKey,
+			a.DurationMs,
+			a.Tests,
+			a.Log,
+			a.Summary,
+		}
+		batch.Queue(insertRunUnit, vals...)
+	}
+	br := q.db.SendBatch(ctx, batch)
+	return &InsertRunUnitBatchResults{br, len(arg), false}
+}
+
+func (b *InsertRunUnitBatchResults) Exec(f func(int, error)) {
+	defer b.br.Close()
+	for t := 0; t < b.tot; t++ {
+		if b.closed {
+			if f != nil {
+				f(t, ErrBatchAlreadyClosed)
+			}
+			continue
+		}
+		_, err := b.br.Exec()
+		if f != nil {
+			f(t, err)
+		}
+	}
+}
+
+func (b *InsertRunUnitBatchResults) Close() error {
 	b.closed = true
 	return b.br.Close()
 }

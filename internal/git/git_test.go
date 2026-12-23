@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/git"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // fakeGitVariable makes this test binary act as a git that floods its standard output, so the
@@ -43,7 +44,7 @@ func TestRunKillsAGitThatOverflowsItsBound(t *testing.T) {
 	}
 	binary, err := os.ReadFile(executable) //nolint:gosec // G304: this test binary itself
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(shims, name), binary, 0o700)) //nolint:gosec // G306: the fake git must be executable
+	testprocess.WriteExecutable(t, filepath.Join(shims, name), string(binary))
 	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
 	started := time.Now()
 

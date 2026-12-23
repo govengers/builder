@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -23,9 +24,10 @@ import (
 	"github.com/govengers/builder/internal/units"
 )
 
-// Subprotocol is the WebSocket subprotocol of version 2 (B130); another version is refused with
-// CloseVersion.
-const Subprotocol = "builder-agent.2"
+// Subprotocol is the WebSocket subprotocol of version 3 (B130, B136): version 3 is version 2 with
+// `shard` in `assign`, which an agent of version 2 would drop and run a shard without knowing it.
+// Another version is refused with CloseVersion; nothing is negotiated.
+const Subprotocol = "builder-agent.3"
 
 // Route is the path of the agents' socket on the server (B82), which the agent dials.
 const Route = "/api/v1/agents/socket"
@@ -169,8 +171,25 @@ func CheckArchitecture(architecture Architecture) error {
 	return nil
 }
 
+// RuntimeName is the runtime a hello names (B150). A hello that names none leaves the field out:
+// null and "" are malformed, not read as absent.
+type RuntimeName string
+
+// UnmarshalJSON implements json.Unmarshaler.
+func (r *RuntimeName) UnmarshalJSON(data []byte) error {
+	var name string
+	if err := json.Unmarshal(data, &name); err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
+	if name == "" {
+		return errors.New("runtime: a name, or the field left out")
+	}
+	*r = RuntimeName(name)
+	return nil
+}
+
 // Hello is the agent's first frame (B82, B130): its process's session and version, its
-// architecture, its limits and slots (none free yet), the runs whose slots it occupies, the
+// architecture, its sandboxes' runtime (B150; absent for Docker), its limits and slots (none free yet), the runs whose slots it occupies, the
 // assignments it holds an outcome or a running sandbox of and the ones it stopped for a lost
 // leader.
 type Hello struct {
@@ -178,6 +197,7 @@ type Hello struct {
 	Session uuid.UUID `json:"session"`
 	Version string    `json:"version"`
 	Architecture
+	Runtime   RuntimeName       `json:"runtime,omitempty"`
 	Limits    Limits            `json:"limits"`
 	Capacity  Capacity          `json:"capacity"`
 	Occupied  []uuid.UUID       `json:"occupied"`
@@ -218,6 +238,8 @@ func (h *Hello) validate() error {
 		return errors.New("no session")
 	case h.Version == "" || len(h.Version) > maximumVersionLength || !utf8.ValidString(h.Version) || strings.IndexFunc(h.Version, unicode.IsControl) >= 0:
 		return errors.New("version: 1 to 100 bytes of UTF-8 without control characters")
+	case h.Runtime != "" && !slices.Contains(model.AgentRuntimes, string(h.Runtime)):
+		return fmt.Errorf("runtime %q: one of %q", h.Runtime, model.AgentRuntimes)
 	case h.Limits.CPUs <= 0 || h.Limits.Memory <= 0 || h.Limits.Processes <= 0 || h.Limits.Tmpfs < 0:
 		return errors.New("limits: cpus, memory and processes above 0, tmpfs not below 0")
 	case h.Capacity.Runs < 0:
@@ -437,6 +459,7 @@ type Assign struct {
 	Tree       string            `json:"tree"`
 	Image      string            `json:"image"`
 	Command    []string          `json:"command"`
+	Shard      *model.Shard      `json:"shard,omitempty"` // a shard of a split run's part (B135)
 	Build      *BuildAssignment  `json:"build,omitempty"`
 	Unit       *UnitAssignment   `json:"unit,omitempty"`
 	Timeout    int64             `json:"timeout"` // seconds

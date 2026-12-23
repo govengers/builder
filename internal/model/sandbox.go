@@ -73,6 +73,7 @@ type Job struct {
 	Timeout     time.Duration
 	Workspace   string  // the directory mounted at /workspace
 	Caches      []Cache // each mounted at /cache/<name>
+	Shard       Shard   // adds its variables to the command's environment (B135)
 }
 
 // Cache is one cache directory of a project, mounted at /cache/<Name> (B21) and named to the

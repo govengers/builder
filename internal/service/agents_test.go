@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,13 +25,22 @@ import (
 type scriptedRecords struct {
 	mutex       sync.Mutex
 	generations []int64
+	listed      []model.Agent
+	// read runs between a List's read of the record and its answer.
+	read func()
 }
+
+// errRecordAway is the write of a generation scripted as 0.
+var errRecordAway = errors.New("the record is away")
 
 func (r *scriptedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, *time.Time, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	next := r.generations[0]
 	r.generations = r.generations[1:]
+	if next == 0 {
+		return 0, nil, errRecordAway
+	}
 	return next, nil, nil
 }
 
@@ -48,7 +58,13 @@ func (*scriptedRecords) Stale(context.Context, map[uuid.UUID]int64) ([]model.Age
 	return nil, false, nil
 }
 
-func (*scriptedRecords) List(context.Context) ([]model.Agent, error) { return nil, nil }
+func (r *scriptedRecords) List(context.Context) ([]model.Agent, error) {
+	listed := slices.Clone(r.listed)
+	if r.read != nil {
+		r.read()
+	}
+	return listed, nil
+}
 
 // activeKeys answers every key as an active agent key.
 type activeKeys struct{}
@@ -110,6 +126,64 @@ func TestAnAgentsGenerationNeverGoesBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, protocol.CloseReplaced, older.closed(), "generation 1 after generation 2 is closed")
 	require.False(t, hub.Current(key, 1))
+}
+
+// The list of agents names each one's runtime from the hello of the session its record holds, also
+// once it is gone; a hello whose write failed changes nothing, and an agent that never said hello
+// to this server has none (B150).
+func TestTheListOfAgentsNamesTheirRuntimes(t *testing.T) {
+	t.Parallel()
+	docker, cluster, silent := uuid.New(), uuid.New(), uuid.New()
+	dockerSession, clusterSession := uuid.New(), uuid.New()
+	records := &scriptedRecords{generations: []int64{1, 1, 0}, listed: []model.Agent{
+		{KeyID: docker, Session: dockerSession}, {KeyID: cluster, Session: clusterSession}, {KeyID: silent, Session: uuid.New()},
+	}}
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
+		Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	runtimes := func() []string {
+		agents, err := hub.List(t.Context())
+		require.NoError(t, err)
+		return []string{agents[0].Runtime, agents[1].Runtime, agents[2].Runtime}
+	}
+
+	_, _, err = hub.Connect(t.Context(), docker, model.AgentConnection{Session: dockerSession}, &recordedConnection{})
+	require.NoError(t, err)
+	_, _, err = hub.Connect(t.Context(), cluster, model.AgentConnection{Session: clusterSession, Runtime: model.RuntimeKubernetes}, &recordedConnection{})
+	require.NoError(t, err)
+	hub.Disconnect(t.Context(), cluster, 1, service.DisconnectClosed)
+	require.Equal(t, []string{model.RuntimeDocker, model.RuntimeKubernetes, ""}, runtimes())
+
+	_, _, err = hub.Connect(t.Context(), docker, model.AgentConnection{Session: uuid.New(), Runtime: model.RuntimeKubernetes}, &recordedConnection{})
+	require.ErrorIs(t, err, errRecordAway)
+	require.Equal(t, []string{model.RuntimeDocker, model.RuntimeKubernetes, ""}, runtimes(), "the record still holds the Docker session")
+}
+
+// A replacement written while the list is read leaves the runtime of the session the list shows
+// (B150).
+func TestAListReadBeforeAReplacementKeepsItsRuntime(t *testing.T) {
+	t.Parallel()
+	key, session := uuid.New(), uuid.New()
+	records := &scriptedRecords{generations: []int64{1, 2}, listed: []model.Agent{{KeyID: key, Session: session}}}
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
+		Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: session}, &recordedConnection{})
+	require.NoError(t, err)
+	records.read = func() {
+		_, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New(), Runtime: model.RuntimeKubernetes}, &recordedConnection{})
+		require.NoError(t, err)
+	}
+
+	agents, err := hub.List(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, model.RuntimeDocker, agents[0].Runtime)
 }
 
 // unreadableKeys fails every read of a key.

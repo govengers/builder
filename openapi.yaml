@@ -57,6 +57,9 @@
             "format": "int64",
             "type": "integer"
           },
+          "runtime": {
+            "type": "string"
+          },
           "session": {
             "format": "uuid",
             "type": "string"
@@ -70,6 +73,7 @@
           "name",
           "session",
           "version",
+          "runtime",
           "cpus",
           "memoryBytes",
           "processes",
@@ -2637,6 +2641,12 @@
           "name": {
             "type": "string"
           },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/RecipePart"
+            },
+            "type": "array"
+          },
           "timeoutSeconds": {
             "format": "int64",
             "type": "integer"
@@ -2659,6 +2669,36 @@
           "full"
         ],
         "type": "string"
+      },
+      "RecipePart": {
+        "properties": {
+          "command": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "image": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "shards": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "timeoutSeconds": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "command"
+        ],
+        "type": "object"
       },
       "RecipeUnits": {
         "properties": {
@@ -2950,6 +2990,21 @@
             "nullable": true,
             "type": "string"
           },
+          "parentRun": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "part": {
+            "nullable": true,
+            "type": "string"
+          },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/RecipePart"
+            },
+            "type": "array"
+          },
           "project": {
             "type": "string"
           },
@@ -2979,6 +3034,16 @@
           "serverVersion": {
             "nullable": true,
             "type": "string"
+          },
+          "shardIndex": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "shardTotal": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
           },
           "sourceRun": {
             "format": "uuid",
@@ -3035,6 +3100,10 @@
           "project",
           "recipe",
           "command",
+          "parentRun",
+          "part",
+          "shardIndex",
+          "shardTotal",
           "timeoutSeconds",
           "kind",
           "image",
@@ -6014,7 +6083,7 @@
     },
     "/api/v1/runs": {
       "get": {
-        "description": "The runs, newest first; filter by project and state.",
+        "description": "The runs, newest first, without the parts of split runs (design B136); filter by project and state.",
         "operationId": "getRuns",
         "parameters": [
           {
@@ -6182,7 +6251,7 @@
     },
     "/api/v1/runs/{id}": {
       "get": {
-        "description": "The runs, newest first; filter by project and state.",
+        "description": "The runs, newest first, without the parts of split runs (design B136); filter by project and state.",
         "operationId": "getRunsItem",
         "parameters": [
           {
@@ -6296,6 +6365,60 @@
             "call"
           ],
           "target": "cancelRun"
+        }
+      }
+    },
+    "/api/v1/runs/{id}/parts": {
+      "get": {
+        "description": "The parts of a split run (design B136), in declared order; empty for any other run.",
+        "operationId": "getRunParts",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunItemListResponse"
+                }
+              }
+            },
+            "description": "The list (D14)."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "runParts"
+        ],
+        "x-websocket": {
+          "ops": [
+            "query",
+            "subscribe"
+          ],
+          "target": "runParts"
         }
       }
     }
