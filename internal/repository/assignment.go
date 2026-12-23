@@ -134,11 +134,8 @@ func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operat
 			return err
 		}
 		moved = toAssignment(row)
-		if moved.Kind == model.AssignmentKindBuild && moved.ImageDigest != "" {
-			// The image its build ran in is the run's (B91): its units go out with it.
-			if err := queries.SetRunImageDigest(ctx, sqlc.SetRunImageDigestParams{ID: moved.Run, ImageDigest: optionalText(moved.ImageDigest)}); err != nil {
-				return err
-			}
+		if err := writeBuildImage(ctx, queries, *moved); err != nil {
+			return err
 		}
 		if decided == nil {
 			return nil
@@ -152,6 +149,15 @@ func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operat
 		return nil, fmt.Errorf("move assignment %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// writeBuildImage writes the image a build ran in to its run (B91): the run's units go out with
+// it. Nothing for any other assignment, or a build that named none.
+func writeBuildImage(ctx context.Context, queries *sqlc.Queries, ended model.Assignment) error {
+	if ended.Kind != model.AssignmentKindBuild || ended.ImageDigest == "" {
+		return nil
+	}
+	return queries.SetRunImageDigest(ctx, sqlc.SetRunImageDigestParams{ID: ended.Run, ImageDigest: optionalText(ended.ImageDigest)})
 }
 
 // GiveUpUnits gives up, with summary, every unit assignment of the run an agent holds, each decided
