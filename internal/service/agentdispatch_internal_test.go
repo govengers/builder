@@ -270,7 +270,7 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 	recent, old := uuid.New(), uuid.New()
 	endedRecently, endedLongAgo := time.Now().Add(-10*time.Second), time.Now().Add(-2*time.Minute)
 	reported := uuid.New() // its verdict reported an empty log, which its copy holds
-	lost, restarted, said := uuid.New(), uuid.New(), uuid.New()
+	lost, restarted, revoked, said := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) {
 		return []model.Run{
 			{ID: recent, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 3}, CancelledAt: &endedRecently},
@@ -278,6 +278,7 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 			{ID: reported, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}, FinishedAt: &endedRecently, Stages: model.Stages{LogBytes: new(int64(0))}},
 			givenUpRun(lost, agent.key, model.SummaryLostAgent, endedRecently),
 			givenUpRun(restarted, agent.key, model.SummaryAgentRestarted, endedRecently),
+			givenUpRun(revoked, agent.key, model.SummaryAgentRevoked, endedRecently),
 			{ID: said, AgentID: &agent.key, Summary: model.SummaryLostAgent, Assignment: &model.Assignment{Fence: 1, State: model.AssignmentStateFinished}, FinishedAt: &endedRecently},
 		}, nil
 	}
@@ -289,6 +290,7 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 	require.NotContains(t, dispatch.copies, reported, "its copy holds what its verdict reported")
 	require.NotContains(t, dispatch.copies, lost, "given up: no logEnd is owed")
 	require.NotContains(t, dispatch.copies, restarted, "given up: no logEnd is owed")
+	require.NotContains(t, dispatch.copies, revoked, "given up: no logEnd is owed")
 	require.Contains(t, dispatch.copies, said, "the agent's own verdict of those words: its tail is owed")
 	require.True(t, dispatch.copies[recent].ending)
 	require.Equal(t, int64(3), dispatch.copies[recent].fence)

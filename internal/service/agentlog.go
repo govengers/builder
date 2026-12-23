@@ -203,11 +203,11 @@ func (d *AgentDispatch) endCopyOf(ended model.Run, owner dispatched) {
 }
 
 // owesNoLogEnd says whether the server gave the run up because its agent lost it: the agent is
-// gone, abandoned the run or restarted without it, so no logEnd is waited for (B89). A verdict of
+// gone, revoked, abandoned the run or restarted without it, so no logEnd is waited for (B89). A verdict of
 // the agent's own with such a summary is no give-up: its log's tail is still owed.
 func owesNoLogEnd(ended model.Run) bool {
 	return ended.Assignment != nil && ended.Assignment.State == model.AssignmentStateGivenUp &&
-		(ended.Summary == model.SummaryLostAgent || ended.Summary == model.SummaryAgentRestarted)
+		(ended.Summary == model.SummaryLostAgent || ended.Summary == model.SummaryAgentRestarted || ended.Summary == model.SummaryAgentRevoked)
 }
 
 // endCopyIn is endCopy with the completion's bound after delay; the caller holds the mutex.
