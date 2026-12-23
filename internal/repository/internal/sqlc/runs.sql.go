@@ -733,12 +733,13 @@ func (q *Queries) ListAgentRunsEndedSince(ctx context.Context, arg ListAgentRuns
 const listPartBlobs = `-- name: ListPartBlobs :many
 SELECT run_blobs.run_id, run_blobs.name, run_blobs.sha256, run_blobs.bytes, run_blobs.executable
 FROM run_blobs JOIN runs ON runs.id = run_blobs.run_id
-WHERE runs.parent_run = $1::uuid AND NOT run_blobs.transient
-LIMIT $2
+WHERE runs.parent_run = $1::uuid AND runs.part = ANY ($2::text[]) AND NOT run_blobs.transient
+LIMIT $3
 `
 
 type ListPartBlobsParams struct {
 	Parent  uuid.UUID
+	Parts   []string
 	Maximum int32
 }
 
@@ -750,9 +751,10 @@ type ListPartBlobsRow struct {
 	Executable bool
 }
 
-// The files of a split run's parts, which its closing part is given (design B140).
+// The files of the named parts of a split run, which a follower (design B168) or the closing part
+// (B140) is given.
 func (q *Queries) ListPartBlobs(ctx context.Context, arg ListPartBlobsParams) ([]ListPartBlobsRow, error) {
-	rows, err := q.db.Query(ctx, listPartBlobs, arg.Parent, arg.Maximum)
+	rows, err := q.db.Query(ctx, listPartBlobs, arg.Parent, arg.Parts, arg.Maximum)
 	if err != nil {
 		return nil, err
 	}
@@ -2379,27 +2381,31 @@ func (q *Queries) OpenRunsAmong(ctx context.Context, arg OpenRunsAmongParams) ([
 	return items, nil
 }
 
-const putClosingFiles = `-- name: PutClosingFiles :exec
+const putPartInputs = `-- name: PutPartInputs :exec
 INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient)
-SELECT $1, unnest($2::text[]), unnest($3::text[]), unnest($4::bigint[]), unnest($5::boolean[]), false
+SELECT $1, unnest($2::text[]), unnest($3::text[]), unnest($4::bigint[]), unnest($5::boolean[]), $6::boolean
 `
 
-type PutClosingFilesParams struct {
+type PutPartInputsParams struct {
 	RunID       uuid.UUID
 	Names       []string
 	Hashes      []string
 	Sizes       []int64
 	Executables []bool
+	Transient   bool
 }
 
-// The closing part's files, in one statement under the split run's lock (design B140, DAT-013).
-func (q *Queries) PutClosingFiles(ctx context.Context, arg PutClosingFilesParams) error {
-	_, err := q.db.Exec(ctx, putClosingFiles,
+// The files a follower (design B168) or the closing part (B140) is given, in one statement under
+// the split run's lock (DAT-013). A follower's are transient: they go once it ended, and are no
+// files of its own for the closing part or for a run answered from it.
+func (q *Queries) PutPartInputs(ctx context.Context, arg PutPartInputsParams) error {
+	_, err := q.db.Exec(ctx, putPartInputs,
 		arg.RunID,
 		arg.Names,
 		arg.Hashes,
 		arg.Sizes,
 		arg.Executables,
+		arg.Transient,
 	)
 	return err
 }

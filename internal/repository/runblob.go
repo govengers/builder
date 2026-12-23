@@ -137,10 +137,11 @@ func (r *RunBlobRepository) NamedBytes(ctx context.Context) (named, open int64, 
 }
 
 // RemoveExpiredPartFiles takes the files of the parts whose split run ended longer than kept ago
-// by the database's clock (B140). With an error it answers what it took before.
-func (r *RunBlobRepository) RemoveExpiredPartFiles(ctx context.Context, kept time.Duration) (model.BlobTrim, error) {
+// by the database's clock, of a part others need longer than preparing ago (B140). With an error it
+// answers what it took before.
+func (r *RunBlobRepository) RemoveExpiredPartFiles(ctx context.Context, kept, preparing time.Duration) (model.BlobTrim, error) {
 	ids, err := sqlc.New(r.transactions.database(ctx)).ListPartsWithExpiredFiles(ctx,
-		sqlc.ListPartsWithExpiredFilesParams{KeptSeconds: kept.Seconds(), Maximum: maximumRemovedRuns})
+		sqlc.ListPartsWithExpiredFilesParams{KeptSeconds: kept.Seconds(), PreparingSeconds: preparing.Seconds(), Maximum: maximumRemovedRuns})
 	trim := model.BlobTrim{}
 	if err == nil {
 		trim, err = r.remove(ctx, "removeExpiredPartFiles", ids)

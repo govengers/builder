@@ -36,10 +36,13 @@ LIMIT 1;
 
 -- name: CopyRunBlobs :exec
 -- A run answered from the record has its source's files (B144), but what only its build needed.
+-- One of the same name as a file the run was only given (a follower's input, B168) replaces it.
 INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient)
 SELECT @run_id, name, sha256, bytes, executable, transient FROM run_blobs
 WHERE run_blobs.run_id = @source_run_id AND NOT transient
-ON CONFLICT (run_id, name) DO NOTHING;
+ON CONFLICT (run_id, name) DO UPDATE
+SET sha256 = excluded.sha256, bytes = excluded.bytes, executable = excluded.executable, transient = excluded.transient
+WHERE run_blobs.transient;
 
 -- name: DeleteRunBlobs :exec
 -- The files of runs whose files housekeeping takes (B75).
@@ -122,12 +125,14 @@ ORDER BY ranked.rank
 LIMIT @maximum;
 
 -- name: ListPartsWithExpiredFiles :many
--- The ended parts whose split run ended longer ago than @kept_seconds and that still have files
--- (B140): only a closing part reads a part's files, and it has ended with its split run.
+-- The ended parts that still have files and whose split run ended longer ago than they keep them
+-- (B140): @preparing_seconds for a part others need, which its run's record says, @kept_seconds for
+-- every other. A part's files are read within its split run alone, which has ended.
 SELECT own.run_id FROM run_files AS own
 JOIN runs ON runs.id = own.run_id
 JOIN run_files AS split ON split.run_id = runs.parent_run
-WHERE split.ended_at < now() - make_interval(secs => @kept_seconds::float8)
+WHERE split.ended_at < now() - make_interval(secs => CASE WHEN runs.part_files->>'prepares' = 'true'
+        THEN @preparing_seconds::float8 ELSE @kept_seconds::float8 END)
   AND EXISTS (SELECT FROM run_blobs WHERE run_blobs.run_id = own.run_id)
 ORDER BY split.ended_at, own.run_id
 LIMIT @maximum;

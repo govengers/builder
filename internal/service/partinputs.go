@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 
 	"github.com/google/uuid"
@@ -22,14 +21,10 @@ func (s *IntakeService) cutParts(ctx context.Context, id uuid.UUID, snapshot mod
 	if err != nil {
 		return nil, err
 	}
-	inputs := map[string][]string{}
-	for _, part := range run.Recipe.Parts {
-		if part.Inputs != nil {
-			inputs[part.Name] = part.Inputs
-		}
-	}
+	// a follower is cut at its insertion (B168)
+	declared := slices.DeleteFunc(slices.Clone(run.Recipe.Parts), func(part model.Part) bool { return part.Inputs == nil || len(part.Needs) > 0 })
 	// a repeated queue of a run that left waiting writes nothing: nothing is cut for it
-	if counted.Refusal != nil || len(inputs) == 0 || run.State != model.RunStateWaiting {
+	if counted.Refusal != nil || len(declared) == 0 || run.State != model.RunStateWaiting {
 		return nil, nil //nolint:nilerr // a refused tree is queued refused, without parts: no failure of this step
 	}
 	queued := *run
@@ -40,59 +35,64 @@ func (s *IntakeService) cutParts(ctx context.Context, id uuid.UUID, snapshot mod
 			return nil, err
 		}
 	}
-	cut, err := s.cutTrees(ctx, run.ProjectID, snapshot.Tree, inputs)
+	cut, trees, err := cutInputs(ctx, s.remote, run.ProjectID, snapshot.Tree, declared)
 	if err != nil {
 		return nil, fmt.Errorf("the inputs of the parts of run %s: %w", id, err)
 	}
 	// the shards are chosen here, by the tree each part is keyed by, so each is cut and held once
-	trees := make(map[string]string, len(cut))
-	for name, held := range cut {
-		trees[name] = held.Snapshot.Tree
-	}
 	counts, err := s.runs.ShardCounts(ctx, queued, trees)
 	if err != nil {
 		return nil, err
 	}
 	parts := queued.WithShards(counts).PartRuns(commit)
-	for index := range parts {
-		part := &parts[index]
-		if part.ID, err = uuid.NewV7(); err != nil {
-			return nil, fmt.Errorf("make a run id: %w", err)
+	return parts, holdRuns(ctx, s.remote, parts, cut)
+}
+
+// holdRuns gives each part run an id and, where its part was cut, the tree cut for it, pinned
+// under that id (B141).
+func holdRuns(ctx context.Context, remote Remote, runs []model.Run, cut map[string]model.CutTree) error {
+	for index := range runs {
+		run := &runs[index]
+		var err error
+		if run.ID, err = uuid.NewV7(); err != nil {
+			return fmt.Errorf("make a run id: %w", err)
 		}
-		if held, declared := cut[part.Part]; declared {
-			if err := s.holdCut(ctx, part, held); err != nil {
-				return nil, fmt.Errorf("the inputs of part %s: %w", part.Part, err)
+		if held, declared := cut[run.Part]; declared {
+			if err := holdCut(ctx, remote, run, held); err != nil {
+				return fmt.Errorf("the inputs of part %s: %w", run.Part, err)
 			}
 		}
 	}
-	return parts, nil
+	return nil
 }
 
-// cutTrees cuts tree by each part's inputs, all in one reading of it, and answers them by part.
-func (s *IntakeService) cutTrees(ctx context.Context, project uuid.UUID, tree string, inputs map[string][]string) (map[string]model.CutTree, error) {
-	names := slices.Sorted(maps.Keys(inputs))
-	keeps := make([]func(string) bool, 0, len(names))
-	for _, name := range names {
-		globs := inputs[name]
-		keeps = append(keeps, func(file string) bool { return model.ReadsInput(globs, file) })
+// cutInputs cuts tree by the inputs of parts, all of which declare some, in one reading of it,
+// and answers the cuts and their trees by part.
+func cutInputs(ctx context.Context, remote Remote, project uuid.UUID, tree string, parts []model.Part) (map[string]model.CutTree, map[string]string, error) {
+	cut, trees := map[string]model.CutTree{}, map[string]string{}
+	if len(parts) == 0 {
+		return cut, trees, nil
 	}
-	written, err := s.remote.Cut(ctx, project, tree, keeps)
+	keeps := make([]func(string) bool, 0, len(parts))
+	for _, part := range parts {
+		keeps = append(keeps, func(file string) bool { return model.ReadsInput(part.Inputs, file) })
+	}
+	written, err := remote.Cut(ctx, project, tree, keeps)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	cut := make(map[string]model.CutTree, len(names))
-	for index, name := range names {
-		cut[name] = written[index]
+	for index, part := range parts {
+		cut[part.Name], trees[part.Name] = written[index], written[index].Snapshot.Tree
 	}
-	return cut, nil
+	return cut, trees, nil
 }
 
 // holdCut gives the part run the tree cut for it, its commit pinned under the run's id.
-func (s *IntakeService) holdCut(ctx context.Context, part *model.Run, cut model.CutTree) error {
+func holdCut(ctx context.Context, remote Remote, part *model.Run, cut model.CutTree) error {
 	part.Commit, part.Tree, part.TreeTotals = cut.Snapshot.Commit, cut.Snapshot.Tree, &cut.Totals
 	if cut.Totals.Files == 0 {
 		part.Summary = model.SummaryNoInputs
 		return nil
 	}
-	return s.remote.Pin(ctx, part.ProjectID, part.ID, part.Commit)
+	return remote.Pin(ctx, part.ProjectID, part.ID, part.Commit)
 }

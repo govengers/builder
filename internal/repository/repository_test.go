@@ -518,6 +518,43 @@ func TestTheAnswerMoveRechecksItsSourceByTheDatabasesClock(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrConflict, "a red finished after the lookup: the source no longer answers")
 }
 
+// An answered run holds its source's files or is not answered (B140): a row of its own under one
+// of their names, with other bytes, is not replaced, so the answer is refused.
+func TestAnAnswerIsRefusedWhereTheRunHoldsOtherFilesThanItsSource(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	system := context.Background()
+	source := queuedRun(t, repositories)
+	_, err := repositories.Runs.Move(system, source.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
+	require.NoError(t, err)
+	held := func(run uuid.UUID, hash string) {
+		_, err := pool.Exec(system, "INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient) VALUES ($1, 'out', $2, 7, false, false)", run, strings.Repeat(hash, 64))
+		require.NoError(t, err)
+	}
+	// only a part's run has files: the source is made one of another run
+	_, err = pool.Exec(system, `UPDATE runs SET parent_run = $2, part = 'a', part_files = '{"outputs":["out"]}' WHERE id = $1`, source.ID, anotherQueuedRun(t, repositories))
+	require.NoError(t, err)
+	held(source.ID, "a")
+	green, err := repositories.Runs.Move(system, source.ID, "finishRun", func(current model.Run) (model.Run, error) {
+		return current.Finished(model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	})
+	require.NoError(t, err)
+	recipe := checkRecipe()
+	key := model.AnswerKey{
+		Project: source.ProjectID, Tree: commitHash, WorkspaceCommit: commitHash, ImageDigest: imageDigest, ExecutionPolicy: policy,
+		Command: recipe.Command, Kind: recipe.Kind, Timeout: recipe.Timeout,
+	}
+	queued := anotherQueuedRun(t, repositories)
+	held(queued, "b")
+
+	_, err = repositories.Runs.Answer(system, queued, key, time.Hour, func(current model.Run) (model.Run, error) {
+		return current.Answered(*green, key, time.Now())
+	})
+
+	require.ErrorIs(t, err, model.ErrConflict)
+	require.ErrorContains(t, err, "holds other files than its source")
+}
+
 // anotherQueuedRun requests one more run of queuedRun's project and commit.
 func anotherQueuedRun(t *testing.T, repositories *testapplication.Repositories) uuid.UUID {
 	t.Helper()

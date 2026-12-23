@@ -24,11 +24,13 @@ import (
 // PartsService merges the parts of split runs into their parents (design B138): each ended
 // part's line, and a failed one's log, go into the split run's log, and when every part is in it
 // the split run finishes with their one verdict. It cancels the open parts of a split run that
-// ended without them. Everything it does is decided from the record, so it may be asked any number
+// ended without them. A follower's runs (B168) it inserts once the parts they need are in the
+// log. Everything it does is decided from the record, so it may be asked any number
 // of times, after a restart or a pause too; a crash between a part's block and its mark writes
 // that block twice and changes nothing else.
 type PartsService struct {
 	runs        *RunService
+	remote      Remote
 	logs        *runlog.Logs
 	emitter     wideevent.Emitter
 	leader      Leadership
@@ -47,6 +49,7 @@ type PartsService struct {
 // for a server that always leads, and LogOwed (Agents.OwesLog), nil where no log is owed.
 type PartsServiceOptions struct {
 	RunService *RunService
+	Remote     Remote // cuts the trees of followers with inputs (B141, B168)
 	Logs       *runlog.Logs
 	Emitter    wideevent.Emitter
 	Leadership Leadership
@@ -59,8 +62,8 @@ const defaultPartLogWait = logCompletion + 30*time.Second
 
 // NewPartsService fails without a dependency.
 func NewPartsService(options *PartsServiceOptions) (*PartsService, error) {
-	if options == nil || options.RunService == nil || options.Logs == nil || options.Emitter == nil {
-		return nil, errors.New("parts service: RunService, Logs and Emitter are required")
+	if options == nil || options.RunService == nil || options.Remote == nil || options.Logs == nil || options.Emitter == nil {
+		return nil, errors.New("parts service: RunService, Remote, Logs and Emitter are required")
 	}
 	logOwed := options.LogOwed
 	if logOwed == nil {
@@ -68,7 +71,7 @@ func NewPartsService(options *PartsServiceOptions) (*PartsService, error) {
 	}
 	service := &PartsService{
 		logOwed: logOwed,
-		runs:    options.RunService, logs: options.Logs, emitter: options.Emitter, leader: options.Leadership,
+		runs:    options.RunService, remote: options.Remote, logs: options.Logs, emitter: options.Emitter, leader: options.Leadership,
 		partLogWait: defaultPartLogWait, late: map[uuid.UUID]time.Time{}, written: map[uuid.UUID]bool{},
 	}
 	service.workers = runWorkers{emitter: options.Emitter, leader: options.Leadership, event: "run.merge_parts", settle: service.Settle, final: finalError}
@@ -107,8 +110,12 @@ func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
 			case !parent.Split():
 			case parent.State.Ended():
 				failures = append(failures, s.abort(ctx, parent, parts[parent.ID]))
-			case parent.State == model.RunStateRunning && !parent.Holds(parts[parent.ID]):
-				failures = append(failures, s.refuse(ctx, parent, parts[parent.ID]))
+			case parent.State == model.RunStateRunning:
+				summary, err := s.unfit(ctx, parent, parts[parent.ID])
+				if err == nil && summary != "" {
+					err = s.refuse(ctx, parent, parts[parent.ID], summary)
+				}
+				failures = append(failures, err)
 			}
 		}
 	}
@@ -182,11 +189,22 @@ func (s *PartsService) Settle(ctx context.Context, id uuid.UUID) error {
 			return err
 		case parent.State.Ended():
 			return s.abort(ctx, *parent, parts)
-		// a split run is never judged by other parts than the ones it declares
-		case !parent.Holds(parts):
-			return s.refuse(ctx, *parent, parts)
 		}
-		late, err := s.merge(ctx, *parent, parts)
+		summary, err := s.unfit(ctx, *parent, parts)
+		if err != nil {
+			return err
+		}
+		if summary != "" {
+			return s.refuse(ctx, *parent, parts, summary)
+		}
+		late, inserted, err := s.merge(ctx, *parent, parts)
+		if err == nil && inserted {
+			// read again: a follower's run may have ended as it was queued
+			if err := late.close(); err != nil {
+				return err
+			}
+			continue
+		}
 		if err != nil || len(late) == 0 {
 			return errors.Join(err, late.close())
 		}
@@ -248,10 +266,24 @@ func (s *PartsService) forget(part uuid.UUID) {
 	delete(s.late, part)
 }
 
+// unfit is why the record's runs cannot be judged as the split run's parts, "" when they can: a
+// split run is never judged by other parts than the ones it declares (B136), nor by a follower
+// or a closing part that was not given all it is owed (B140, B168).
+func (s *PartsService) unfit(ctx context.Context, parent model.Run, parts []model.Run) (string, error) {
+	if !parent.Holds(parts) {
+		return model.SummaryUnreadableParts, nil
+	}
+	err := s.runs.GivenWhole(ctx, parent)
+	if broken, lacks := errors.AsType[model.PartInputsError](err); lacks {
+		return string(broken), nil
+	}
+	return "", err
+}
+
 // refuse ends a running split run errored whose parts it cannot read, or are not the ones it has,
 // and cancels what is open of them.
-func (s *PartsService) refuse(ctx context.Context, parent model.Run, parts []model.Run) error {
-	ended, err := s.runs.Finish(ctx, parent.ID, model.Errored(model.SummaryUnreadableParts), model.Stages{})
+func (s *PartsService) refuse(ctx context.Context, parent model.Run, parts []model.Run, summary string) error {
+	ended, err := s.runs.Finish(ctx, parent.ID, model.Errored(summary), model.Stages{})
 	if errors.Is(err, model.ErrConflict) {
 		return nil // cancelled meanwhile: its change settles it again
 	}
@@ -285,37 +317,43 @@ func (s *PartsService) abort(ctx context.Context, parent model.Run, parts []mode
 	return nil
 }
 
-// merge takes the ended parts into the split run's log and, once all are in, finishes the split
-// run. It answers the logs, still followed, of the ended parts it left out because theirs is not
+// merge takes the ended parts into the split run's log, inserts the followers that are due by
+// then, which it says with inserted, and, once all parts are in, finishes the split run. It answers the logs, still followed, of the ended parts it left out because theirs is not
 // complete yet; the caller closes them.
-func (s *PartsService) merge(ctx context.Context, parent model.Run, parts []model.Run) (failedLogs, error) {
+func (s *PartsService) merge(ctx context.Context, parent model.Run, parts []model.Run) (late failedLogs, inserted bool, err error) {
 	pending := slices.DeleteFunc(slices.Clone(parts), func(part model.Run) bool { return !part.Unmerged() })
 	slices.SortStableFunc(pending, func(left, right model.Run) int { return endedAt(left).Compare(endedAt(right)) })
 	size, err := s.open(parent, parts)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	late, err := s.takeAll(ctx, parent, parts, pending, size)
+	late, err = s.takeAll(ctx, parent, parts, pending, size)
 	if err != nil {
-		return late, err
+		return late, false, err
 	}
 	// read again: what was marked now, and what ended meanwhile (its change submits the run again)
 	declared := len(parts)
 	parts, err = s.runs.partsOf(ctx, parent.ID)
 	if err != nil {
-		return late, err
+		return late, false, err
+	}
+	// before the other parts are all in: a slow one never delays the followers
+	if due := parent.Followers(parts).Due; len(due) > 0 {
+		inserted, err = s.queueFollowers(ctx, parent, parts, due)
+		return late, inserted, err
 	}
 	if slices.ContainsFunc(parts, func(part model.Run) bool { return part.PartMergedAt == nil }) {
-		return late, nil
+		return late, false, nil
 	}
-	return late, s.finish(ctx, parent, declared, parts)
+	return late, false, s.finish(ctx, parent, declared, parts)
 }
 
 // finish gives the split run whose parts are all in its log their one verdict (B138). A declared
 // closing part that has not run is inserted instead while every part is green (B140).
 func (s *PartsService) finish(ctx context.Context, parent model.Run, declared int, parts []model.Run) error {
+	followers := parent.Followers(parts)
 	closing, unrun := pendingClosing(parent, parts)
-	if unrun && !slices.ContainsFunc(parts, func(part model.Run) bool { return part.Verdict != model.VerdictGreen }) {
+	if unrun && followers.Unrun() == 0 && !slices.ContainsFunc(parts, func(part model.Run) bool { return part.Verdict != model.VerdictGreen }) {
 		// on the whole tree: a part with inputs sits at the commit of its own cut tree (B141)
 		commit, err := workspaceCommit(parent)
 		if err != nil {
@@ -323,18 +361,18 @@ func (s *PartsService) finish(ctx context.Context, parent model.Run, declared in
 		}
 		closing.Commit = commit
 		err = s.runs.InsertClosing(ctx, closing) // its end brings the split run here again
-		refused, over := errors.AsType[model.ClosingInputsError](err)
+		refused, over := errors.AsType[model.PartInputsError](err)
 		if !over {
 			return err
 		}
 		return s.conclude(ctx, parent.ID, model.Errored(string(refused)), "[builder] "+string(refused)+"\n")
 	}
 	slices.SortStableFunc(parts, func(left, right model.Run) int { return left.PartMergedAt.Compare(*right.PartMergedAt) })
-	outcome, line := model.MergeParts(declared, parts), ""
-	if unrun {
-		outcome, line = model.ClosingNotRun(outcome, parts)
+	outcome, line := model.MergeParts(parent, declared, parts), ""
+	if reason := model.ClosingNotRun(parts); unrun && reason != "" {
+		line = "[builder] " + reason + "\n"
 	}
-	return s.conclude(ctx, parent.ID, outcome, line)
+	return s.conclude(ctx, parent.ID, outcome, followers.Lines()+line)
 }
 
 // conclude ends the split run with its outcome, line the last its log gets.
@@ -406,7 +444,7 @@ func (s *PartsService) takeAll(ctx context.Context, parent model.Run, parts, pen
 	if err != nil {
 		return late, err
 	}
-	limit := s.partLimit(parts, logs, late, size)
+	limit := s.partLimit(parts, parent.Followers(parts).Coming(), logs, late, size)
 	for _, part := range pending {
 		if _, left := late[part.ID]; left {
 			continue
@@ -504,10 +542,10 @@ const (
 // partLimit is how much of one failed part's log the split run's log takes: all of it, as long as
 // the logs to add fit what is left of the part of the split run's log that is written at once
 // (B71), beside the lines around them; else the longest are cut to one length, at which they do.
-func (s *PartsService) partLimit(parts []model.Run, logs, late failedLogs, size int64) int64 {
+func (s *PartsService) partLimit(parts []model.Run, coming int, logs, late failedLogs, size int64) int64 {
 	head, _ := s.logs.Bounds()
-	floor := min(int64(partLogFloor), int64(head)/int64(4*len(parts)))
-	room := int64(head) - size
+	floor := min(int64(partLogFloor), int64(head)/int64(4*(len(parts)+coming)))
+	room := int64(head) - size - int64(coming)*(min(int64(partLineRoom), floor)+floor)
 	for _, part := range parts {
 		_, left := late[part.ID]
 		switch {

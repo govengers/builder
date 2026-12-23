@@ -44,6 +44,9 @@ type Part struct {
 	Closing bool
 	// Inputs, when set, are all of the tree the part's run holds (B141).
 	Inputs []string
+	// Needs names the parts declared before this one whose outputs it is given (B168): it follows
+	// them.
+	Needs []string
 	// Target, when set, is how long the longest shard should take: the server then chooses the
 	// count of shards, at most Shards, from the part's recorded times (B135).
 	Target time.Duration
@@ -61,6 +64,7 @@ type canonicalPart struct {
 	Closing        bool     `json:"closing,omitempty"`
 	Inputs         []string `json:"inputs,omitempty"`
 	TargetSeconds  int64    `json:"targetSeconds,omitempty"`
+	Needs          []string `json:"needs,omitempty"`
 }
 
 // CanonicalParts is the declaration's canonical JSON, in the declared order: it is the order the
@@ -68,7 +72,7 @@ type canonicalPart struct {
 func CanonicalParts(parts []Part) string {
 	stored := make([]canonicalPart, 0, len(parts))
 	for _, part := range parts {
-		stored = append(stored, canonicalPart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int64(part.Timeout / time.Second), Image: part.Image, Outputs: part.Outputs, Closing: part.Closing, Inputs: part.Inputs, TargetSeconds: int64(part.Target / time.Second)})
+		stored = append(stored, canonicalPart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int64(part.Timeout / time.Second), Image: part.Image, Outputs: part.Outputs, Closing: part.Closing, Inputs: part.Inputs, TargetSeconds: int64(part.Target / time.Second), Needs: part.Needs})
 	}
 	encoded, err := json.Marshal(stored)
 	if err != nil {
@@ -89,7 +93,7 @@ func ParseParts(encoded []byte) ([]Part, error) {
 	}
 	parts := make([]Part, 0, len(stored))
 	for _, part := range stored {
-		parts = append(parts, Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second, Image: part.Image, Outputs: part.Outputs, Closing: part.Closing, Inputs: part.Inputs, Target: time.Duration(part.TargetSeconds) * time.Second})
+		parts = append(parts, Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second, Image: part.Image, Outputs: part.Outputs, Closing: part.Closing, Inputs: part.Inputs, Target: time.Duration(part.TargetSeconds) * time.Second, Needs: part.Needs})
 	}
 	broken := violations{}
 	validateParts(broken, "parts", parts)
@@ -136,6 +140,7 @@ func validateParts(broken violations, field string, parts []Part) {
 		validatePart(broken, entry, part)
 		validateOutputs(broken, entry, parts, index)
 		validatePartInputs(broken, entry, part.Inputs)
+		validateNeeds(broken, entry, parts, index)
 		runs += max(part.Shards, 1)
 	}
 	if runs > MaximumPartRuns {
@@ -240,7 +245,8 @@ func (r Run) Begun() (Run, error) {
 	return r.moved(RunStateRunning)
 }
 
-// PartRuns are the runs of the queued split run's parts, in declared order, without ids (B136):
+// PartRuns are the runs the queued split run begins with: those of its parts that follow none
+// (B168), the closing part's aside, in declared order, without ids (B136):
 // each copies the parent's project, kind, freshness, requester and tree, its image where the part
 // names none, and names commit, the one its workspace sits at, as a run with that ref would (B69), so it is executed, keyed and
 // answered as such a run. A declaration with a part that would make no run makes none at all, so
@@ -248,19 +254,26 @@ func (r Run) Begun() (Run, error) {
 func (r Run) PartRuns(commit string) []Run {
 	runs := make([]Run, 0, len(r.Recipe.Parts))
 	for _, part := range r.Recipe.Parts {
-		if part.Closing {
+		if part.Closing || len(part.Needs) > 0 {
 			continue
 		}
 		if part.Shards < 1 {
 			return nil
 		}
-		for index := 1; index <= part.Shards; index++ {
-			child := r.partRun(part, commit)
-			if part.Shards > 1 || part.Target != 0 { // with a target also 1 of 1 (B135)
-				child.Shard = Shard{Index: index, Total: part.Shards}
-			}
-			runs = append(runs, child)
+		runs = append(runs, r.shardRuns(part, commit)...)
+	}
+	return runs
+}
+
+// shardRuns are the runs of one part, without ids: one for each of its shards.
+func (r Run) shardRuns(part Part, commit string) []Run {
+	runs := make([]Run, 0, max(part.Shards, 0))
+	for index := 1; index <= part.Shards; index++ {
+		child := r.partRun(part, commit)
+		if part.Shards > 1 || part.Target != 0 { // with a target also 1 of 1 (B135)
+			child.Shard = Shard{Index: index, Total: part.Shards}
 		}
+		runs = append(runs, child)
 	}
 	return runs
 }
@@ -269,7 +282,7 @@ func (r Run) partRun(part Part, commit string) Run {
 	return Run{
 		ProjectID: r.ProjectID, Project: r.Project,
 		Recipe: Recipe{Name: r.Recipe.Name, Command: part.Command, Timeout: part.Timeout, Kind: r.Recipe.Kind},
-		Image:  cmp.Or(part.Image, r.Image), Files: PartFiles{Outputs: part.Outputs}, State: RunStateQueued, Commit: commit, Tree: r.Tree, TreeTotals: r.TreeTotals,
+		Image:  cmp.Or(part.Image, r.Image), Files: PartFiles{Outputs: part.Outputs, Prepares: r.prepares(part.Name), Needs: part.Needs}, State: RunStateQueued, Commit: commit, Tree: r.Tree, TreeTotals: r.TreeTotals,
 		RequestedBy: r.RequestedBy, Fresh: r.Fresh, ParentRun: &r.ID, Part: part.Name,
 	}
 }
@@ -286,29 +299,77 @@ func (r Run) WithShards(counts map[string]int) Run {
 	return r
 }
 
-// Holds says whether parts, in id order, are the ones the split run's declaration makes: one run
-// for every declared part and shard, with its command and timeout, and at least one (B136), and,
-// once it was inserted, one of the closing part (B140). A part with a target has as many shards
-// as its runs say, at most the declared ones. A declaration this server cannot read makes none.
+// Holds says whether parts are ones the split run's declaration makes, by name and shard and
+// never by the order of their ids, which a follower inserted by a later leader, its clock behind,
+// does not keep: one run for every part that follows none and each of its shards, with its command
+// and timeout, and at least one (B136); of a follower none or all of its shards, only with the
+// green and merged runs of the parts it needs and each given files of every one of them (B168);
+// and, once every follower is there and every other run is green and merged, at most one of the
+// closing part (B140). A part with a target has as many shards as its runs say, at most the
+// declared ones. A declaration this server cannot read makes none.
 func (r Run) Holds(parts []Run) bool {
+	runs := map[string][]Run{}
+	for _, run := range parts {
+		runs[run.Part] = append(runs[run.Part], run)
+	}
 	chosen := map[string]int{}
+	for name, got := range runs {
+		chosen[name] = max(got[0].Shard.Total, 1)
+	}
 	for _, part := range r.Recipe.Parts {
-		if part.Target != 0 {
-			index := slices.IndexFunc(parts, func(run Run) bool { return run.Part == part.Name })
-			if index < 0 {
-				return false
-			}
-			chosen[part.Name] = max(parts[index].Shard.Total, 1)
+		if part.Target == 0 {
+			delete(chosen, part.Name)
 		}
 	}
-	declared := r.WithShards(chosen).PartRuns("")
-	if closing, found := r.ClosingPart(); found && len(parts) == len(declared)+1 {
-		declared = append(declared, r.partRun(closing, ""))
+	split := r.WithShards(chosen)
+	began, unfollowed, closing := 0, false, []Run(nil)
+	for _, part := range split.Recipe.Parts {
+		got, there := runs[part.Name]
+		delete(runs, part.Name)
+		switch {
+		case part.Closing:
+			closing = got
+		case len(part.Needs) == 0:
+			if !split.madeOf(part, got) {
+				return false
+			}
+			began++
+		case !there:
+			unfollowed = true
+		case !split.madeOf(part, got) || !allGreen(part.Needs, parts) ||
+			slices.ContainsFunc(got, func(run Run) bool { _, missing := unfed(part.Needs, run.Files.Inputs); return missing }):
+			return false
+		}
 	}
-	return len(declared) > 0 && slices.EqualFunc(declared, parts, func(want, got Run) bool {
+	if began == 0 || len(runs) > 0 {
+		return false
+	}
+	if closing == nil {
+		return true
+	}
+	declared, _ := r.ClosingPart()
+	return !unfollowed && declaredAs([]Run{r.partRun(declared, "")}, closing) &&
+		!slices.ContainsFunc(parts, func(run Run) bool { return run.Part != declared.Name && !mergedGreen(run) })
+}
+
+// madeOf says whether got are the runs of the part, one for each of its shards, in any order.
+func (r Run) madeOf(part Part, got []Run) bool {
+	ordered := slices.Clone(got)
+	slices.SortFunc(ordered, func(left, right Run) int { return cmp.Compare(left.Shard.Index, right.Shard.Index) })
+	return len(got) > 0 && declaredAs(r.shardRuns(part, ""), ordered)
+}
+
+// declaredAs says whether the runs are the declared ones, one for one.
+func declaredAs(declared, runs []Run) bool {
+	return slices.EqualFunc(declared, runs, func(want, got Run) bool {
 		return want.Part == got.Part && want.Shard == got.Shard && want.Image == got.Image &&
 			slices.Equal(want.Recipe.Command, got.Recipe.Command) && want.Recipe.Timeout == got.Recipe.Timeout
 	})
+}
+
+// ofPart finds the runs of the part of that name.
+func ofPart(name string) func(Run) bool {
+	return func(run Run) bool { return run.Part == name }
 }
 
 // SummaryUnreadableParts ends a split run whose declaration makes no runs, or others than it has:
@@ -327,12 +388,45 @@ func SummaryParentEnded(parent Run) string {
 	return "run " + parent.ID.String() + " ended without its parts"
 }
 
-// MergeParts is the outcome of a split run of declared parts whose every part ended (B138):
+// mergedGreen says whether the part's run ended green and is in its split run's log.
+func mergedGreen(run Run) bool {
+	return run.State.Ended() && run.Verdict == VerdictGreen && run.PartMergedAt != nil
+}
+
+// lacking is how many parts of the declaration, the closing one included, do not have exactly
+// their runs among parts: each shard once, all of one total.
+func (r Run) lacking(parts []Run) int {
+	lacking := 0
+	for _, part := range r.Recipe.Parts {
+		var got []Shard
+		for _, run := range parts {
+			if run.Part == part.Name {
+				got = append(got, run.Shard)
+			}
+		}
+		if part.Target != 0 && len(got) > 0 {
+			part.Shards = max(got[0].Total, 1)
+		}
+		slices.SortFunc(got, func(left, right Shard) int { return cmp.Compare(left.Index, right.Index) })
+		var want []Shard
+		for _, run := range r.shardRuns(part, "") {
+			want = append(want, run.Shard)
+		}
+		if len(got) == 0 || !slices.Equal(got, want) {
+			lacking++
+		}
+	}
+	return lacking
+}
+
+// MergeParts is the outcome of the split run whose declared parts' runs all ended (B138):
 // errored unless parts are exactly that many, above none, and all ended; else red if any part is red,
 // else errored if any is errored or was cancelled, else green. parts are in the order they were
 // merged: the exit code is that of the first red one whose command has one, a command that failed
 // by itself before one that timed out. A split run timed out (B132) only when every red part did.
-func MergeParts(declared int, parts []Run) Outcome {
+// It is never green while a part of parent's declaration, a follower or the closing part too,
+// lacks a run (B168).
+func MergeParts(parent Run, declared int, parts []Run) Outcome {
 	ended := 0
 	for _, part := range parts {
 		if part.State.Ended() {
@@ -354,14 +448,17 @@ func MergeParts(declared int, parts []Run) Outcome {
 			recorded++
 		}
 	}
+	lacking := parent.lacking(parts)
 	switch {
 	case len(red) > 0:
 		return Outcome{
 			Verdict: VerdictRed, TimedOut: !slices.ContainsFunc(red, func(part Run) bool { return !part.TimedOut }), ExitCode: partsExitCode(red),
-			Summary: partsSummary("red", red, len(parts)),
+			Summary: parent.failedSummary("red", red, parts),
 		}
 	case len(errored) > 0:
-		return Outcome{Verdict: VerdictErrored, Summary: partsSummary("errored", errored, len(parts))}
+		return Outcome{Verdict: VerdictErrored, Summary: parent.failedSummary("errored", errored, parts)}
+	case lacking > 0:
+		return Errored(fmt.Sprintf("%d declared parts did not run", lacking))
 	}
 	summary := fmt.Sprintf("%d parts green", len(parts))
 	if recorded > 0 {
@@ -382,6 +479,40 @@ func partsExitCode(red []Run) *int {
 		return nil
 	}
 	return red[first].ExitCode
+}
+
+// failedSummary is the summary of a split run that is not green: what kept the rest from running
+// first, each needed part that did once (B168) and then the closing part (B140), and the failed
+// parts behind it, which the bound cuts. Where the bound does not hold all that kept followers from
+// running, some are counted only, so the closing part's reason stays.
+func (r Run) failedSummary(verb string, failed, parts []Run) string {
+	var reasons []string
+	named := map[string]bool{}
+	for _, never := range r.Followers(parts).Never {
+		if !named[never.Blocker.Part] {
+			named[never.Blocker.Part] = true
+			reasons = append(reasons, never.reason())
+		}
+	}
+	unrun := ""
+	if closing, declared := r.ClosingPart(); declared && !slices.ContainsFunc(parts, ofPart(closing.Name)) {
+		unrun = ClosingNotRun(parts)
+	}
+	if unrun == "" {
+		reasons = counted(reasons, maximumSummaryLength)
+	} else {
+		reasons = append(counted(reasons, maximumSummaryLength-len("; ")-len(unrun)), unrun)
+	}
+	return SummaryLine(strings.Join(append(reasons, partsSummary(verb, failed, len(parts))), "; "))
+}
+
+// counted is reasons as they fit into room bytes joined: as many as do, then how many more there are.
+func counted(reasons []string, room int) []string {
+	listed := reasons
+	for kept := len(reasons) - 1; kept >= 0 && len(strings.Join(listed, "; ")) > room; kept-- {
+		listed = append(slices.Clone(reasons[:kept]), fmt.Sprintf("and %d more", len(reasons)-kept))
+	}
+	return listed
 }
 
 // partsSummary names the parts that failed, in the order of their declaration (their ids').
