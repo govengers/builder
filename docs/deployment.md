@@ -687,6 +687,12 @@ docker build --platform linux/amd64 -f docker/sandbox.Dockerfile --target browse
 
 `just ui-e2e` refuses an image whose Chromium belongs to another version than the lock file's.
 
+An operator sets `hack/recipes.json` on a project with
+`go run ./hack/apply-recipes --registry <registry/path> <project>`. The file names images without a registry; the
+command puts the given one before them (`--image <name>=<whole name>` for an image the registry holds under another
+name) and writes nothing that would take the registry from an image the project names by one. It replaces the recipes
+whole, and the API takes no version: what somebody else writes between its read and its write is lost.
+
 It holds user `builder` (uid 1000, home `/home/builder`), git 2.50 or later with SHA1_DC (from trixie-backports,
 as the origin mirror's tests need; the build fails on an older one or one without SHA1_DC), Go (the toolchain of
 `go.mod`, with gcc for `-race`, `GOTOOLCHAIN=local`), just, Bun, golangci-lint, and PostgreSQL 18 for govengers/postgrestest,

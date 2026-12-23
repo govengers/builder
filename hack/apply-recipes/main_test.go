@@ -89,3 +89,25 @@ func TestAnotherImageOfARegistryNeedsTheWord(t *testing.T) {
 	require.NotNil(t, written)
 	require.Contains(t, said, "-> registry.example.com/other/browser:1")
 }
+
+func TestAnImageNamedWholeWinsOverTheRegistry(t *testing.T) {
+	t.Parallel()
+	chosen := options{
+		registry: "registry.example.com/other",
+		images:   map[string]string{"browser:1": "registry.example.com/team/browser:1"},
+	}
+	written, said, err := applied(t, byName, chosen)
+	require.NoError(t, err)
+	require.Contains(t, asJSON(t, written), `"registry.example.com/team/browser:1"`)
+	require.NotContains(t, said, "->")
+
+	chosen.registry = ""
+	written, _, err = applied(t, byName, chosen)
+	require.NoError(t, err)
+	require.NotNil(t, written)
+
+	chosen.images = map[string]string{"browser:2": "registry.example.com/team/browser:2"}
+	written, _, err = applied(t, byName, chosen)
+	require.ErrorContains(t, err, "--image names browser:2, which the file does not")
+	require.Nil(t, written)
+}

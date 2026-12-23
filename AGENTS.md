@@ -13,9 +13,7 @@ The project's `check` runs in parts (design B135, `hack/recipes.json`): a part t
 record, so the run after a `red` executes what failed. A change of what `check-sandbox` runs changes a part with it
 (`test/recipes` fails otherwise). The parts judge no coverage: `builder run coverage` runs the whole suite against the
 threshold, before a change that adds code without tests is merged.
-An operator sets the file on a project with `go run ./hack/apply-recipes --registry <registry/path> <project>`: the file
-names images without a registry, and the command writes nothing that would take the registry from a project's images.
-The part `ui` runs every browser journey on an image of its own, `builder-browser` (the sandbox image's
+The part `ui-e2e` runs every browser journey on an image of its own, `builder-browser` (the sandbox image's
 target `browser`), tagged with the Playwright version of `ui/bun.lock`: the host has to hold that tag.
 What builder's sandbox cannot run stays local or in CI: `just openapi-check` (it needs history), `builder run
 vulncheck` when `go.mod` or `go.sum` changed, `just test-docker` (the Docker workflow runs it on every pull request

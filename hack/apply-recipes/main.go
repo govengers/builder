@@ -6,8 +6,14 @@
 //
 //	go run ./hack/apply-recipes --registry registry.example.com/builder <project>
 //
+// --image <name in the file>=<whole name>, repeatable, names one image as the registry holds it and
+// wins over --registry.
+//
 // A recipe the project has and the file has not is kept. Nothing is written when an image the
 // project names by registry would lose its registry, or become another name without --change-images.
+//
+// The API takes no version and no condition: the recipes are replaced whole, so what another caller
+// writes between the read and the write of this command is lost.
 package main
 
 import (
@@ -19,6 +25,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -35,21 +42,31 @@ type project struct {
 
 type options struct {
 	project, file, registry string
-	changeImages            bool
+	// images are whole names by the name in the file
+	images       map[string]string
+	changeImages bool
 }
 
 // builder runs the builder CLI with the input and answers its output.
 type builder func(input []byte, arguments ...string) ([]byte, error)
 
 func main() {
-	var chosen options
+	chosen := options{images: map[string]string{}}
+	flag.Func("image", "<name in the file>=<whole name>, repeatable; wins over --registry", func(value string) error {
+		name, whole, found := strings.Cut(value, "=")
+		if !found || name == "" || whole == "" {
+			return errors.New("want <name in the file>=<whole name>")
+		}
+		chosen.images[name] = whole
+		return nil
+	})
 	flag.StringVar(&chosen.registry, "registry", os.Getenv("BUILDER_IMAGE_REGISTRY"),
 		"the registry, with its path, put before every image of the file that names none (BUILDER_IMAGE_REGISTRY)")
 	flag.StringVar(&chosen.file, "file", "hack/recipes.json", "the recipes")
 	flag.BoolVar(&chosen.changeImages, "change-images", false, "write even when an image named by registry becomes another one")
 	flag.Parse()
 	if flag.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "usage: apply-recipes [--registry <registry/path>] [--change-images] <project>")
+		fmt.Fprintln(os.Stderr, "usage: apply-recipes [--registry <registry/path>] [--image <name>=<whole name>] [--change-images] <project>")
 		os.Exit(2)
 	}
 	chosen.project = flag.Arg(0)
@@ -109,27 +126,33 @@ func plan(live project, declared []recipe, chosen options) (recipes []recipe, no
 		named = named || hasRegistry(image)
 	}
 	var short, changed []string
+	unused := maps.Clone(chosen.images)
 	for _, holder := range holders(declared) {
 		image, _ := holder.fields["image"].(string)
 		if image == "" {
 			continue
 		}
-		if !hasRegistry(image) {
-			if chosen.registry == "" {
-				short = append(short, image)
-				continue
-			}
+		if whole, given := chosen.images[image]; given {
+			delete(unused, image)
+			image = whole
+		} else if !hasRegistry(image) && chosen.registry != "" {
 			image = strings.TrimSuffix(chosen.registry, "/") + "/" + image
-			holder.fields["image"] = image
+		}
+		holder.fields["image"] = image
+		if !hasRegistry(image) {
+			short = append(short, image)
 		}
 		if old := before[holder.name]; hasRegistry(old) && old != image {
 			changed = append(changed, fmt.Sprintf("%s: %s -> %s", holder.name, old, image))
 		}
 	}
 	switch {
+	case len(unused) > 0:
+		return nil, nil, fmt.Errorf("nothing written: --image names %s, which the file does not",
+			strings.Join(slices.Sorted(maps.Keys(unused)), ", "))
 	case named && len(short) > 0:
 		return nil, nil, fmt.Errorf("nothing written: project %s names images by registry, and the file names %s without one: "+
-			"give --registry <registry/path> or set BUILDER_IMAGE_REGISTRY", chosen.project, strings.Join(short, ", "))
+			"give --registry <registry/path> (or set BUILDER_IMAGE_REGISTRY), or --image <name>=<whole name>", chosen.project, strings.Join(short, ", "))
 	case len(changed) > 0 && !chosen.changeImages:
 		return nil, nil, errors.New("nothing written: these images would change, check that the registry holds the new ones " +
 			"and give --change-images:\n  " + strings.Join(changed, "\n  "))
