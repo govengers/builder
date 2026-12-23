@@ -1,6 +1,7 @@
 package hostshare_test
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"errors"
@@ -54,7 +55,22 @@ func serveObjects(t *testing.T, data string) *remoteServer {
 	return remote
 }
 
-func serveUpload(repositories *git.Repositories, writer http.ResponseWriter, request *http.Request) {
+// sentWriter counts an answer's bytes: a failure after the first cuts the connection, as the
+// server's controller does.
+type sentWriter struct {
+	http.ResponseWriter
+	sent int
+}
+
+func (w *sentWriter) Write(data []byte) (int, error) {
+	written, err := w.ResponseWriter.Write(data)
+	w.sent += written
+	w.ResponseWriter.(http.Flusher).Flush() //nolint:forcetypeassert // httptest's writer flushes
+	return written, err
+}
+
+func serveUpload(repositories *git.Repositories, response http.ResponseWriter, request *http.Request) {
+	writer := &sentWriter{ResponseWriter: response}
 	rest, _ := strings.CutPrefix(request.URL.Path, "/api/v1/agents/objects/")
 	name, route, _ := strings.Cut(rest, ".git/")
 	project, err := uuid.Parse(name)
@@ -80,11 +96,20 @@ func serveUpload(repositories *git.Repositories, writer http.ResponseWriter, req
 				return
 			}
 		}
+		content, err := io.ReadAll(body)
+		if err != nil || git.CheckFetchRequest(content) != nil {
+			writer.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		writer.Header().Set("Content-Type", "application/x-git-upload-pack-result")
-		serve = func() error { return repositories.UploadPack(request.Context(), project, body, writer) }
+		serve = func() error {
+			return repositories.UploadPack(request.Context(), project, bytes.NewReader(content), writer)
+		}
 	}
 	err = serve()
 	switch {
+	case err != nil && writer.sent > 0:
+		panic(http.ErrAbortHandler)
 	case errors.Is(err, model.ErrNotFound):
 		writer.WriteHeader(http.StatusNotFound)
 	case errors.Is(err, model.ErrObjectsCollected):
@@ -161,6 +186,22 @@ func TestAFetchFromTheServerNamesWhatFailed(t *testing.T) {
 			require.NoError(t, err, "the next try on the same store")
 		})
 	}
+}
+
+// A server that stays silent is cut after the stall window and ErrUnavailable (B134).
+func TestASilentServerIsUnavailable(t *testing.T) {
+	t.Parallel()
+	server := newServerOn(t, sourceServer, "sha1")
+	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	ended := make(chan struct{})
+	server.remote.answerUploads(func(http.ResponseWriter) { <-ended })
+	t.Cleanup(func() { close(ended) }) // before the server's Close
+	source, err := hostshare.NewServerSource(&hostshare.ServerSourceOptions{ServerURL: server.remote.url, Key: objectsKey, StallTimeout: 200 * time.Millisecond})
+	require.NoError(t, err)
+
+	_, err = server.storeWith(t, func(options *hostshare.Options) { options.Source = source }).Fetch(t.Context(), server.project, "run", commit)
+
+	require.ErrorIs(t, err, hostshare.ErrUnavailable)
 }
 
 // A server that is not there, or that stops in the middle, is ErrUnavailable (B134).

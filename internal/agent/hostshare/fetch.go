@@ -78,7 +78,9 @@ func (s *Store) fetchInto(ctx context.Context, project uuid.UUID, pin string, co
 	}
 	err = s.runFetch(ctx, append(remote.Held, owned), arguments)
 	failed := remote.Close()
-	if err != nil && failed != nil && ctx.Err() == nil && !errors.Is(err, ErrTimedOut) {
+	// A commit the server lacks is git's word alone: the server ends that answer by cutting it,
+	// which the source names as unreachable.
+	if err != nil && failed != nil && ctx.Err() == nil && !errors.Is(err, ErrTimedOut) && !errors.Is(err, ErrCommitMissing) {
 		return fmt.Errorf("%w (git: %v)", failed, err) //nolint:errorlint // git's text must not classify what the source named
 	}
 	return err

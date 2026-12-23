@@ -36,6 +36,9 @@ const (
 type ServerSourceOptions struct {
 	ServerURL string
 	Key       string
+	// StallTimeout ends an answer during which no byte arrived for this long, the relay's
+	// default when zero.
+	StallTimeout time.Duration
 }
 
 // serverSource is the Source of an agent on another host: the server's upload-pack routes through
@@ -61,7 +64,7 @@ func NewServerSource(options *ServerSourceOptions) (Source, error) {
 		TLSHandshakeTimeout: serverHandshakeTimeout,
 		IdleConnTimeout:     serverIdleTimeout,
 	}
-	relay, err := origin.NewRelay(&origin.Options{Upstream: &http.Client{Transport: transport}, AllowHTTP: base.Scheme == "http"})
+	relay, err := origin.NewRelay(&origin.Options{Upstream: &http.Client{Transport: transport}, AllowHTTP: base.Scheme == "http", StallTimeout: options.StallTimeout})
 	if err != nil {
 		return nil, fmt.Errorf("hostshare: build the relay: %w", err)
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/govengers/livewire"
 	wideevent "github.com/govengers/wide-event-logger"
 
+	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 )
@@ -41,15 +43,20 @@ const (
 	// agentObjectsDuration bounds one request and its answer: the server's own read and write
 	// timeouts are for API requests, a pack on a slow network takes longer.
 	agentObjectsDuration = 10 * time.Minute
+	// agentObjectsRequestDuration bounds the reading of a request: it is small, and until it is
+	// read nothing else ends a stalled one.
+	agentObjectsRequestDuration = time.Minute
 	// agentObjectsRequestBytes bounds a request, decompressed. A fetch names the agent's store's
-	// shallow commits, one line of 48 bytes each, which grow until a prune: 8 MiB are 170 000.
+	// shallow commits, a pkt-line of at least 52 bytes each (SHA-1), which grow until a prune:
+	// 1 MiB would refuse a store for good after about 20 000 commits, 8 MiB after about 160 000.
 	agentObjectsRequestBytes = 8 << 20
 )
 
 // AgentObjectsController serves AgentObjects over the two routes, authenticated by HTTP basic
 // authentication of the user `agent` with the agent key, outside the API key's middleware.
 type AgentObjectsController struct {
-	objects *service.AgentObjects
+	objects         *service.AgentObjects
+	requestDuration time.Duration
 }
 
 // NewAgentObjectsController checks the objects.
@@ -57,7 +64,7 @@ func NewAgentObjectsController(objects *service.AgentObjects) (*AgentObjectsCont
 	if objects == nil {
 		return nil, errors.New("controller: the AgentObjects are required")
 	}
-	return &AgentObjectsController{objects: objects}, nil
+	return &AgentObjectsController{objects: objects, requestDuration: agentObjectsRequestDuration}, nil
 }
 
 // Register adds the two routes to the router, outside the API key's middleware.
@@ -89,8 +96,13 @@ func (c *AgentObjectsController) upload(ginContext *gin.Context) {
 	if !ok {
 		return
 	}
-	body, ok := readUploadRequest(ginContext)
+	body, ok := c.receive(ginContext)
 	if !ok {
+		return
+	}
+	if err := git.CheckFetchRequest(body); err != nil {
+		wideevent.FromContext(ginContext.Request.Context()).Err("objects.request_refused", err)
+		writeRouteError(ginContext, livewire.Invalid(map[string]string{"body": "no request of a fetch"}))
 		return
 	}
 	c.answer(ginContext, uploadPackResultType, func(ctx context.Context, output io.Writer) error {
@@ -134,29 +146,57 @@ func (c *AgentObjectsController) authorize(ginContext *gin.Context) (uuid.UUID, 
 	return project, true
 }
 
-// readUploadRequest reads the whole request, gzip or not, within agentObjectsRequestBytes, before
-// git starts: upload-pack reads its request to the end before it answers anyway.
-func readUploadRequest(ginContext *gin.Context) ([]byte, bool) {
-	source := io.Reader(http.MaxBytesReader(ginContext.Writer, ginContext.Request.Body, agentObjectsRequestBytes))
-	var err error
-	if ginContext.GetHeader("Content-Encoding") == "gzip" {
-		source, err = gzip.NewReader(source)
+// receive reads the request within requestDuration and only as long as its context lives (a
+// leadership's end): a stalled or interrupted one is answered 503, which the agent tries again.
+func (c *AgentObjectsController) receive(ginContext *gin.Context) ([]byte, bool) {
+	ctx := ginContext.Request.Context()
+	connection := http.NewResponseController(ginContext.Writer)
+	setReadDeadline := func(deadline time.Time) {
+		if err := connection.SetReadDeadline(deadline); err != nil {
+			wideevent.FromContext(ctx).Err("objects.deadline_error", err)
+		}
 	}
-	var body []byte
-	if err == nil {
-		body, err = io.ReadAll(io.LimitReader(source, agentObjectsRequestBytes+1))
+	setReadDeadline(time.Now().Add(c.requestDuration))
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(interrupted)
+		_ = connection.SetReadDeadline(time.Now()) // the read below fails and says why
+	})
+	body, err := readUploadRequest(ginContext)
+	if !stop() {
+		<-interrupted // the writer is used by no goroutine once this handler returns
 	}
 	var tooLarge *http.MaxBytesError
 	switch {
 	case errors.As(err, &tooLarge) || err == nil && len(body) > agentObjectsRequestBytes:
 		ginContext.AbortWithStatus(http.StatusRequestEntityTooLarge)
-		return nil, false
+	case ctx.Err() != nil || errors.Is(err, os.ErrDeadlineExceeded):
+		wideevent.FromContext(ctx).Err("objects.body_interrupted", errors.Join(err, context.Cause(ctx)))
+		ginContext.Header("Retry-After", agentObjectsRetryAfter)
+		ginContext.AbortWithStatus(http.StatusServiceUnavailable)
 	case err != nil:
-		wideevent.FromContext(ginContext.Request.Context()).Err("objects.body_error", err)
+		wideevent.FromContext(ctx).Err("objects.body_error", err)
 		writeRouteError(ginContext, livewire.Invalid(map[string]string{"body": "the request could not be read"}))
-		return nil, false
+	default:
+		setReadDeadline(time.Now().Add(agentObjectsDuration))
+		return body, true
 	}
-	return body, true
+	return nil, false
+}
+
+// readUploadRequest reads the whole request, gzip or not, to one byte past
+// agentObjectsRequestBytes, before git starts: upload-pack reads its request to the end before it
+// answers anyway.
+func readUploadRequest(ginContext *gin.Context) ([]byte, error) {
+	source := io.Reader(http.MaxBytesReader(ginContext.Writer, ginContext.Request.Body, agentObjectsRequestBytes))
+	var err error
+	if ginContext.GetHeader("Content-Encoding") == "gzip" {
+		source, err = gzip.NewReader(source)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(io.LimitReader(source, agentObjectsRequestBytes+1))
 }
 
 // answer streams what serve writes. A failure after the first byte aborts the connection: an

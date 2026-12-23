@@ -149,6 +149,17 @@ func TestAFetchFromAServerOutOfReachIsTriedAgain(t *testing.T) {
 	execution = executions.Execute(bounded, assign, func(time.Time) {})
 
 	require.Equal(t, "the run's objects could not be fetched: the server could not be reached", execution.Outcome.Summary)
+
+	// a 503 is a standby's, a pause's, a proxy's or a collection's: the summary claims none
+	unserved := &objectsFailing{failures: []error{underMaintenance, underMaintenance, underMaintenance}}
+	bounded, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	executions = agent.ExecutionsOf(agent.ExecutionsOptions{Objects: unserved, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
+	running(t, executions.Background)
+
+	execution = executions.Execute(bounded, assign, func(time.Time) {})
+
+	require.Equal(t, "the run's objects could not be fetched: the server could not serve them (unavailable, or the repository under maintenance)", execution.Outcome.Summary)
 }
 
 // UnpinningCheckout unpins the run's objects once the checkout succeeded, and leaves them pinned for

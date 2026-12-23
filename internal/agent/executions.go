@@ -248,6 +248,9 @@ func retriedFetch(err error) bool {
 // path of the agent's host.
 func fetchSummary(err error) string {
 	switch {
+	case errors.Is(err, hostshare.ErrHeld) && errors.Is(err, hostshare.ErrUnavailable):
+		// a 503: a standby, a pause, a proxy or a collection, the agent cannot tell which
+		return "the run's objects could not be fetched: the server could not serve them (unavailable, or the repository under maintenance)"
 	case errors.Is(err, hostshare.ErrHeld):
 		return "the run's objects could not be fetched: the project's repository was under maintenance"
 	case errors.Is(err, hostshare.ErrCommitMissing):

@@ -293,18 +293,28 @@ jobs:
           } > .env.agent
           # one Docker host here: the server's network stands for the way to another host
           printf 'services:\n  agent:\n    networks: [server]\nnetworks:\n  server:\n    name: builder_default\n    external: true\n' > "$RUNNER_TEMP/one-host.yaml"
-          remote=(docker compose -f compose.agent.yaml -f "$RUNNER_TEMP/one-host.yaml" --env-file .env.agent)
+          remote=(env -u BUILDER_URL docker compose -f compose.agent.yaml -f "$RUNNER_TEMP/one-host.yaml" --env-file .env.agent)
           trap '"${remote[@]}" logs --no-color --tail 100; "${remote[@]}" down' EXIT
           "${remote[@]}" up -d --wait --wait-timeout 180
           # it has no way to the server's repositories: the mounts are its own directories and the host's
-          ! docker inspect -f '{{range .Mounts}}{{.Source}} {{end}}' builder-agent-agent-1 | grep -q '/git'
+          mounts="$(docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' builder-agent-agent-1)"
+          echo "$mounts"
+          grep -q '^/var/lib/builder-agent/' <<< "$mounts"
+          if grep -vE '^(/var/lib/builder-agent/.*|/var/run/docker\.sock|/run/docker\.sock|/sys/fs/cgroup|)$' <<< "$mounts"; then
+            echo "the remote agent mounts more than its own directories and the host's" >&2
+            exit 1
+          fi
           tree="$RUNNER_TEMP/remote"
           git init --quiet "$tree"
           echo 'module example.com/remote' > "$tree/go.mod"
           (cd "$tree" && BUILDER_URL=http://127.0.0.1:8080 BUILDER_PROJECT=m1 BUILDER_API_KEY="$admin" "$RUNNER_TEMP/builder" run check --json > "$RUNNER_TEMP/remote.json")
           jq -e 'select(.event == "end") | .replayed == false and .exit == 0' "$RUNNER_TEMP/remote.json" > /dev/null
           run="$(jq -r 'select(.event == "requested") | .run' "$RUNNER_TEMP/remote.json")"
-          curl -sf -H "Authorization: Bearer $admin" "http://127.0.0.1:8080/api/v1/runs/$run" | jq -e --arg agent "$agent" '.agentId == $agent' > /dev/null
+          curl -sf -H "Authorization: Bearer $admin" "http://127.0.0.1:8080/api/v1/runs/$run" | tee "$RUNNER_TEMP/remote-run.json" | jq '{id, agentId, verdict}'
+          jq -e --arg agent "$agent" '.agentId == $agent' "$RUNNER_TEMP/remote-run.json" > /dev/null
+          # the run's command ran in the fetched tree: it tests for go.mod and names its run
+          BUILDER_URL=http://127.0.0.1:8080 BUILDER_API_KEY="$admin" "$RUNNER_TEMP/builder" log "$run" | tee "$RUNNER_TEMP/remote.log"
+          grep -q "green from $run" "$RUNNER_TEMP/remote.log"
           "${remote[@]}" down
           trap - EXIT
           docker compose -p builder up -d --wait --wait-timeout 180 agent
