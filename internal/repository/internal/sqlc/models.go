@@ -169,6 +169,15 @@ type Run struct {
 	Load               []byte
 }
 
+type RunBlob struct {
+	RunID      uuid.UUID
+	Name       string
+	Sha256     string
+	Bytes      int64
+	Executable bool
+	Transient  bool
+}
+
 type RunFact struct {
 	RunID                 uuid.UUID
 	FinishedOn            pgtype.Date

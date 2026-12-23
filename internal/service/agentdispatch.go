@@ -261,6 +261,23 @@ func (d *AgentDispatch) Holds(agent, project uuid.UUID) bool {
 	return false
 }
 
+// Assigned says which run the agent's running assignment is of (B144), from memory; false for an
+// assignment the agent does not hold.
+func (d *AgentDispatch) Assigned(agent, assignment uuid.UUID) (AssignedRun, bool) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	owner, running := d.running[assignment]
+	track := d.tracks[assignment]
+	if !running || owner.agent != agent || track == nil || track.project == uuid.Nil {
+		return AssignedRun{}, false
+	}
+	assigned := AssignedRun{Run: assignment, Project: track.project} // a command's assignment is its run's
+	if unit, found := d.units[assignment]; found {
+		assigned.Run, assigned.Build = unit.Run, unit.Kind == model.AssignmentKindBuild
+	}
+	return assigned, true
+}
+
 // Held implements Agents: nothing of an earlier execution holds a run back on the server.
 func (*AgentDispatch) Held(uuid.UUID) bool { return false }
 

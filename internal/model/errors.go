@@ -17,6 +17,8 @@ var (
 	ErrConflict         = errors.New("conflict")
 	ErrInvalid          = errors.New("invalid")
 	ErrPermissionDenied = errors.New("permission denied")
+	// ErrTooLarge is more bytes than a bound admits.
+	ErrTooLarge = errors.New("too large")
 	// ErrMixedBatch is a revocation and another write in one transaction (one batch): a revocation
 	// locks every active admin key, which another write's hold on its acting key would block.
 	ErrMixedBatch = errors.New("a batch that revokes a key may contain only revokeKey calls")

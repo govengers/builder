@@ -92,14 +92,19 @@ func (l *RoomLedger) AdmitWindow(_ context.Context, packBytes, objects int64) (f
 // Reserve takes size bytes of the volume: model.ErrNoRoom when the free space does not exceed
 // every reservation held plus size. The answer releases it.
 func (l *RoomLedger) Reserve(size int64) (func(), error) {
+	return l.ReserveAbove(size, 0)
+}
+
+// ReserveAbove reserves as Reserve does, and leaves floor bytes of the volume free besides.
+func (l *RoomLedger) ReserveAbove(size, floor int64) (func(), error) {
 	free, err := l.free()
 	if err != nil {
 		return nil, err
 	}
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
-	if free <= l.reserved+size {
-		return nil, fmt.Errorf("%w: %d bytes free, %d reserved, %d asked", model.ErrNoRoom, free, l.reserved, size)
+	if free-floor <= l.reserved+size {
+		return nil, fmt.Errorf("%w: %d bytes free, %d reserved, %d asked, %d kept free", model.ErrNoRoom, free, l.reserved, size, floor)
 	}
 	l.reserved += size
 	var once sync.Once

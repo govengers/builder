@@ -86,6 +86,7 @@ ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.
 | `/api/v1/runs/{id}/log?offset=N` (WebSocket, design B72) | `LISTEN_ADDRESS` | `Authorization: Bearer <API key>` |
 | `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
 | `POST /api/v1/hooks/projects/{project}/origin` (design B112) | `LISTEN_ADDRESS` | the delivery's signature under the project's webhook secret: GitHub's `X-Hub-Signature-256` or Standard Webhooks; 401 for every failure, 503 from a standby |
+| `HEAD`, `GET`, `PUT /api/v1/agents/blobs/<sha256>?assignment=<id>` (design B144; a `PUT` with `name` and `executable` besides) | `LISTEN_ADDRESS` | HTTP basic: the user `agent` and the agent key that holds that running assignment |
 | `GET /api/v1/agents/objects/<project id>.git/info/refs?service=git-upload-pack`, `POST /api/v1/agents/objects/<project id>.git/git-upload-pack` (design B134) | `LISTEN_ADDRESS` | HTTP basic: the user `agent` and an agent key that holds a running assignment of the project; git protocol version 2 |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
@@ -183,11 +184,14 @@ advertises `object-format=sha1`, and the push never reaches it.
 
 The bounds of M1 are the pack's size, the tree's size and its file count (design B71); there is no quota on the
 file system, so put the data directory on a volume of its own, where a full disk stops builder and nothing else.
+The files agents pass to each other (design B144) live in `blobs/` of the data directory, at most 4 GiB per run;
+the server refuses an upload that would leave the volume under 20 GiB free, so give it that much beside what the
+runs need.
 
 Housekeeping (design B75) keeps the data directory bounded: a pass daily at `HOUSEKEEPING_AT` and after every
 start removes the files of every run that ended more than `RUN_RETENTION_DAYS` ago (`runs/<run id>/` with its log)
 and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, the caches of
-projects that no longer exist, and of living projects the caches of images they left: an image's `go-build` and
+projects that no longer exist, the files between agents that no run names any more, and of living projects the caches of images they left: an image's `go-build` and
 `golangci-lint` go 2 days after their last use, never while a run uses them, and never the project's newest (the
 image a run used last); the project-level `go-build` and `golangci-lint` of a server before the split per image
 go at the first pass (design B70). With `EXECUTION=agent`, a living project's caches are the agents' (each agent lays them out below its own data directory as above: the downloads per project, `go-build` and `golangci-lint` per image, design B90) and the server's housekeeping leaves them alone; every image switch adds a set to an agent's `cache/<project id>/images/` (a cold `go-build` of this repository takes about 700 MB, with `-race` and the linter's cache about 1 to 2 GB per image, per project, per agent), and each agent sweeps its own every hour by the server's rule: an image's caches 2 days after their last use (the start of the newest sandbox that mounted them), never while one of its sandboxes mounts them, never the project's newest; it removes the per-project `go-build` and `golangci-lint` it kept before this layout at once, and the event `execute.cache_sweep` says how many directories a sweep removed. Every 15 minutes each agent also bounds a project's image caches to its own `CACHE_PROJECT_MAXIMUM_GIBIBYTES` (default 10, 1 to 10240) by the server's rule (oldest entries untouched for an hour first, down to 90 %, never an entry a sandbox executing now may have read), and the event `execute.cache_bound` names each project's eviction; plan an agent's disk like the server's, projects × (bound + one day's growth). The rule holds while every sandbox mounts its caches at its start: once agents pool ready sandboxes (W9b), a pooled sandbox mounts an image's caches long before its run, and the pool's claim must note the use. A deleted project's caches stay on the agents (the agent does not know the record) until an operator removes `cache/<project id>/`. After a switch from `EXECUTION=server` to `EXECUTION=agent`, the server's own `cache/<project id>/images/` stays until an operator removes it by hand. A base that left the newest 50 stays hidden for 2 hours, and a run with `--ref` holds

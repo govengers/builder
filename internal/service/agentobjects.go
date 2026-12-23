@@ -43,24 +43,34 @@ func NewAgentObjects(options *AgentObjectsOptions) (*AgentObjects, error) {
 	return &AgentObjects{keys: options.KeyService, holdings: options.Holdings, repositories: options.Repositories}, nil
 }
 
-// Authorize answers the agent key that secret is: auth.ErrUnauthenticated for anything but an
-// active key of the role agent, model.ErrNotFound for a project the agent holds no running
-// assignment of, an unknown one alike, so a caller learns nothing of the projects.
-func (a *AgentObjects) Authorize(ctx context.Context, secret string, project uuid.UUID) (uuid.UUID, error) {
-	key, err := a.keys.Authenticate(ctx, secret)
+// authenticateAgent answers the agent key that secret is: auth.ErrUnauthenticated for anything but
+// an active key of the role agent.
+func authenticateAgent(ctx context.Context, keys *KeyService, secret string) (uuid.UUID, error) {
+	key, err := keys.Authenticate(ctx, secret)
 	switch {
 	case errors.Is(err, model.ErrNotFound):
 		return uuid.Nil, auth.ErrUnauthenticated
 	case err != nil:
-		return uuid.Nil, fmt.Errorf("agent objects: read the key: %w", err)
+		return uuid.Nil, fmt.Errorf("read the key: %w", err)
 	case key.Role != model.RoleAgent:
 		return uuid.Nil, auth.ErrUnauthenticated
 	}
-	wideevent.FromContext(ctx).UUID("agent.key", key.ID).UUID("project.id", project)
-	if !a.holdings.Holds(key.ID, project) {
+	return key.ID, nil
+}
+
+// Authorize answers the agent key that secret is: auth.ErrUnauthenticated for anything but an
+// active key of the role agent, model.ErrNotFound for a project the agent holds no running
+// assignment of, an unknown one alike, so a caller learns nothing of the projects.
+func (a *AgentObjects) Authorize(ctx context.Context, secret string, project uuid.UUID) (uuid.UUID, error) {
+	key, err := authenticateAgent(ctx, a.keys, secret)
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("agent objects: %w", err)
+	}
+	wideevent.FromContext(ctx).UUID("agent.key", key).UUID("project.id", project)
+	if !a.holdings.Holds(key, project) {
 		return uuid.Nil, fmt.Errorf("agent objects: no running assignment of the project %s: %w", project, model.ErrNotFound)
 	}
-	return key.ID, nil
+	return key, nil
 }
 
 // Advertise writes upload-pack's advertisement of an authorized project.
