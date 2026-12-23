@@ -35,11 +35,17 @@ func NewRunBlobRepository(options *RunBlobRepositoryOptions) (*RunBlobRepository
 	return &RunBlobRepository{transactions: created}, nil
 }
 
-// Record gives the run the file, replacing one of its name; model.ErrTooLarge when the run's
-// files would pass maximum bytes together.
-func (r *RunBlobRepository) Record(ctx context.Context, blob model.RunBlob, maximum int64) error {
+// Record gives the writer's run the file, replacing one of its name, and calls publish, which puts
+// the bytes in place, once nothing refuses the file: model.ErrNotFound when the assignment or its
+// run runs no longer, model.ErrTooLarge when the run's files would pass maximum bytes together,
+// model.ErrKeyRevoked when the key ctx acts as was revoked.
+func (r *RunBlobRepository) Record(ctx context.Context, blob model.RunBlob, writer model.BlobWriter, maximum int64, publish func() error) error {
 	change := Change{Operation: "putRunBlob", Parameters: map[string]any{"run": blob.Run.String(), "name": blob.Name, "sha256": blob.SHA256}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		assignment := sqlc.ShareRunningAssignmentParams{ID: writer.Assignment, RunID: blob.Run, AgentID: writer.Agent, Fence: writer.Fence}
+		if _, err := queries.ShareRunningAssignment(ctx, assignment); err != nil {
+			return err
+		}
 		if _, err := queries.LockRunForBlobs(ctx, blob.Run); err != nil {
 			return err
 		}
@@ -49,6 +55,9 @@ func (r *RunBlobRepository) Record(ctx context.Context, blob model.RunBlob, maxi
 		}
 		if held+blob.Bytes > maximum {
 			return fmt.Errorf("the run's files would be %d bytes, over %d: %w", held+blob.Bytes, maximum, model.ErrTooLarge)
+		}
+		if err := publish(); err != nil {
+			return err
 		}
 		return queries.PutRunBlob(ctx, sqlc.PutRunBlobParams{
 			RunID: blob.Run, Name: blob.Name, Sha256: blob.SHA256, Bytes: blob.Bytes, Executable: blob.Executable, Transient: blob.Transient,
@@ -60,9 +69,21 @@ func (r *RunBlobRepository) Record(ctx context.Context, blob model.RunBlob, maxi
 	return nil
 }
 
-// Size answers the size of the run's file of the hash, model.ErrNotFound when it has none.
-func (r *RunBlobRepository) Size(ctx context.Context, run uuid.UUID, sha256 string) (int64, error) {
-	size, err := sqlc.New(r.transactions.database(ctx)).GetRunBlobSize(ctx, sqlc.GetRunBlobSizeParams{RunID: run, Sha256: sha256})
+// Held answers the bytes of the run's files, the one of the name left out.
+func (r *RunBlobRepository) Held(ctx context.Context, run uuid.UUID, name string) (int64, error) {
+	held, err := sqlc.New(r.transactions.database(ctx)).GetRunBlobBytes(ctx, sqlc.GetRunBlobBytesParams{RunID: run, Name: name})
+	if err != nil {
+		return 0, fmt.Errorf("sum the files of run %s: %w", run, mapError(err))
+	}
+	return held, nil
+}
+
+// Size answers the size of the run's file of the hash to the reader's assignment,
+// model.ErrNotFound when the run has none or the assignment or its run runs no longer.
+func (r *RunBlobRepository) Size(ctx context.Context, run uuid.UUID, sha256 string, reader model.BlobWriter) (int64, error) {
+	size, err := sqlc.New(r.transactions.database(ctx)).GetRunBlobSize(ctx, sqlc.GetRunBlobSizeParams{
+		RunID: run, Sha256: sha256, AssignmentID: reader.Assignment, AgentID: reader.Agent, Fence: reader.Fence,
+	})
 	if err != nil {
 		return 0, fmt.Errorf("read the file %s of run %s: %w", sha256, run, mapError(err))
 	}

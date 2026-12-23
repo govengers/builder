@@ -102,6 +102,12 @@ func answerUpload(ginContext *gin.Context, created bool, err error) {
 		we.Err("blob.body_interrupted", errors.Join(err, context.Cause(ctx)))
 		ginContext.Header("Retry-After", agentObjectsRetryAfter)
 		ginContext.AbortWithStatus(http.StatusServiceUnavailable)
+	case errors.Is(err, model.ErrNotFound):
+		we.Err("blob.refused", err)
+		writeRouteError(ginContext, livewire.NotFound())
+	case errors.Is(err, model.ErrKeyRevoked):
+		we.Err("blob.refused", err)
+		writeRouteError(ginContext, auth.ErrUnauthenticated)
 	case errors.Is(err, blobs.ErrMismatch):
 		we.Err("blob.mismatch", err)
 		ginContext.AbortWithStatus(http.StatusUnprocessableEntity)

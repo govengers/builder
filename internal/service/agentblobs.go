@@ -6,21 +6,32 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/auth"
 	wideevent "github.com/govengers/wide-event-logger"
 
+	"github.com/govengers/builder/internal/actor"
 	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/model"
 )
 
 // AssignedRun is what an agent's running assignment is of: the run, its project, and whether the
-// assignment is a unit run's build.
+// assignment is a unit run's build, with the fence it runs under. Authorize names the assignment
+// besides, and who the agent acts as.
 type AssignedRun struct {
 	Run     uuid.UUID
 	Project uuid.UUID
 	Build   bool
+	Fence   int64
+
+	Assignment uuid.UUID
+	Caller     *auth.Identity
+}
+
+// holder is the assignment as the record checks it, for an upload and a read alike.
+func (a AssignedRun) holder() model.BlobWriter {
+	return model.BlobWriter{Assignment: a.Assignment, Agent: a.Caller.UserID, Fence: a.Fence}
 }
 
 // AgentAssignments says what an agent's running assignment is of.
@@ -30,14 +41,12 @@ type AgentAssignments interface {
 
 // RunBlobs is the record of which files a run has (repository.RunBlobRepository).
 type RunBlobs interface {
-	Record(ctx context.Context, blob model.RunBlob, maximum int64) error
-	Size(ctx context.Context, run uuid.UUID, sha256 string) (int64, error)
+	Record(ctx context.Context, blob model.RunBlob, writer model.BlobWriter, maximum int64, publish func() error) error
+	Held(ctx context.Context, run uuid.UUID, name string) (int64, error)
+	Size(ctx context.Context, run uuid.UUID, sha256 string, reader model.BlobWriter) (int64, error)
 	Named(ctx context.Context, project uuid.UUID, hashes []string) (map[string]bool, error)
 	DropEndedTransient(ctx context.Context) (int64, error)
 }
-
-// blobGrace is how long a blob no row names is left alone: its row may still be on its way.
-const blobGrace = time.Hour
 
 // BlobRoom reserves room on the data volume for an upload (RoomLedger).
 type BlobRoom interface {
@@ -87,12 +96,13 @@ func (a *AgentBlobs) Authorize(ctx context.Context, secret string, assignment uu
 	if err != nil {
 		return AssignedRun{}, fmt.Errorf("agent blobs: %w", err)
 	}
-	wideevent.FromContext(ctx).UUID("agent.key", key).UUID("assignment.id", assignment)
-	assigned, held := a.assignments.Assigned(key, assignment)
+	wideevent.FromContext(ctx).UUID("agent.key", key.ID).UUID("assignment.id", assignment)
+	assigned, held := a.assignments.Assigned(key.ID, assignment)
 	if !held {
 		return AssignedRun{}, fmt.Errorf("agent blobs: the agent holds no assignment %s: %w", assignment, model.ErrNotFound)
 	}
 	wideevent.FromContext(ctx).UUID("run.id", assigned.Run).UUID("project.id", assigned.Project)
+	assigned.Assignment, assigned.Caller = assignment, actor.IdentityOf(*key)
 	return assigned, nil
 }
 
@@ -107,46 +117,65 @@ type Upload struct {
 }
 
 // Put records the file for the assignment's run and says whether its bytes were read and kept.
-// model.ErrTooLarge over a bound, model.ErrNoRoom when the data volume would fall under its floor,
+// model.ErrNotFound when the assignment ended while the bytes came, model.ErrTooLarge over a bound, model.ErrNoRoom when the data volume would fall under its floor,
 // blobs.ErrMismatch for other bytes than the hash's.
 func (a *AgentBlobs) Put(ctx context.Context, assigned AssignedRun, upload Upload) (bool, error) {
+	// The write is the agent's: its key, revoked meanwhile, ends it, and the audit names it.
+	ctx = auth.WithIdentity(ctx, assigned.Caller)
+	writer := assigned.holder()
+	blob := model.RunBlob{Run: assigned.Run, Name: upload.Name, SHA256: upload.SHA256, Executable: upload.Executable, Transient: assigned.Build}
 	size, known, err := a.store.Keep(assigned.Project, upload.SHA256)
 	if err != nil {
 		return false, err
 	}
-	blob := model.RunBlob{
-		Run: assigned.Run, Name: upload.Name, SHA256: upload.SHA256, Bytes: size, Executable: upload.Executable, Transient: assigned.Build,
-	}
 	if known {
-		return false, a.record.Record(ctx, blob, a.bounds.RunBytes)
+		blob.Bytes = size
+		return false, a.record.Record(ctx, blob, writer, a.bounds.RunBytes, func() error { return nil })
 	}
-	if upload.Bytes > a.bounds.FileBytes || upload.Bytes > a.bounds.RunBytes {
-		return false, fmt.Errorf("agent blobs: %d bytes: %w", upload.Bytes, model.ErrTooLarge)
+	// Refused before a byte is read; the record decides again under the run's lock.
+	held, err := a.record.Held(ctx, assigned.Run, upload.Name)
+	if err != nil {
+		return false, err
+	}
+	if upload.Bytes > a.bounds.FileBytes || held+upload.Bytes > a.bounds.RunBytes {
+		return false, fmt.Errorf("agent blobs: %d bytes beside the run's %d: %w", upload.Bytes, held, model.ErrTooLarge)
 	}
 	release, err := a.room.ReserveAbove(upload.Bytes, a.bounds.DiskFloor)
 	if err != nil {
 		return false, err
 	}
 	defer release()
-	blob.Bytes, err = a.store.Write(assigned.Project, upload.SHA256, upload.Content)
+	staged, err := a.store.Stage(assigned.Project, upload.SHA256, upload.Content)
 	if err != nil {
 		return false, err
 	}
-	return true, a.record.Record(ctx, blob, a.bounds.RunBytes)
+	blob.Bytes = staged.Size
+	err = a.record.Record(ctx, blob, writer, a.bounds.RunBytes, staged.Publish)
+	if err := errors.Join(err, staged.Discard()); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-// Sweep drops the build files of ended runs, then removes the blobs no row names that were not
-// used for an hour (B75): the rows of a pruned run go with its files, their bytes here.
-func (a *AgentBlobs) Sweep(ctx context.Context, now time.Time) ([]blobs.Swept, error) {
-	_, dropped := a.record.DropEndedTransient(ctx)
-	swept, err := a.store.Sweep(ctx, now.Add(-blobGrace), a.record.Named)
-	return swept, errors.Join(dropped, err)
+// DropEndedTransient, Named and Removing are housekeeping's sweep of the files (BlobSweeper).
+func (a *AgentBlobs) DropEndedTransient(ctx context.Context) (int64, error) {
+	return a.record.DropEndedTransient(ctx)
+}
+
+// Named answers which of the hashes a run of the project names.
+func (a *AgentBlobs) Named(ctx context.Context, project uuid.UUID, hashes []string) (map[string]bool, error) {
+	return a.record.Named(ctx, project, hashes)
+}
+
+// Removing runs remove with no blob being kept or published meanwhile.
+func (a *AgentBlobs) Removing(remove func()) {
+	a.store.Removing(remove)
 }
 
 // Open opens a file of the assignment's run by its hash, model.ErrNotFound when the run has none
 // of it.
 func (a *AgentBlobs) Open(ctx context.Context, assigned AssignedRun, sha256 string) (*os.File, int64, error) {
-	size, err := a.record.Size(ctx, assigned.Run, sha256)
+	size, err := a.record.Size(ctx, assigned.Run, sha256, assigned.holder())
 	if err != nil {
 		return nil, 0, err
 	}

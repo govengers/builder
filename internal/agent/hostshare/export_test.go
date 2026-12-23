@@ -10,3 +10,11 @@ func PanicAfterStart(store *Store) {
 func AnnounceStart(store *Store, announce func(supervisor int)) {
 	store.afterStart = announce
 }
+
+// Transfers counts the hashes files keeps a turn of.
+func Transfers(files Files) int {
+	server := files.(*serverFiles) //nolint:forcetypeassert // NewServerFiles' only kind
+	server.turnsMutex.Lock()
+	defer server.turnsMutex.Unlock()
+	return len(server.turns)
+}

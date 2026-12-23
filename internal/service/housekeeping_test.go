@@ -23,6 +23,7 @@ import (
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
@@ -638,6 +639,9 @@ func TestAPassReportsItsMeasures(t *testing.T) {
 	endedAgo(t, application, run, 10*24*time.Hour)
 	cache := filepath.Join(application.Execution.DataDirectory, "cache", projectID.String(), "go-mod")
 	require.NoError(t, os.WriteFile(filepath.Join(cache, "entry"), []byte("cached"), 0o600))
+	blob := filepath.Join(application.Execution.DataDirectory, blobs.DirectoryName, projectID.String())
+	require.NoError(t, os.MkdirAll(blob, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(blob, strings.Repeat("a", 64)), []byte("passed on"), 0o600))
 
 	fields := pass(t, application)
 

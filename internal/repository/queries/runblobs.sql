@@ -1,7 +1,15 @@
+-- name: ShareRunningAssignment :one
+-- The assignment an upload writes for, while it still runs as that agent's with that fence (B144):
+-- shared until the transaction ends, so it cannot settle under the row being written. Before the
+-- run's lock, the order of a move's writes.
+SELECT id FROM assignments
+WHERE id = @id AND run_id = @run_id AND agent_id = @agent_id AND fence = @fence AND state = 'assigned'
+FOR SHARE;
+
 -- name: LockRunForBlobs :one
--- Holds the run against another upload of its own, so two cannot both fit under its bound (B144);
--- a key lock only, so nothing that moves the run waits for more than this insert.
-SELECT id FROM runs WHERE id = @id FOR NO KEY UPDATE;
+-- Holds the running run against another upload of its own, so two cannot both fit under its bound
+-- (B144); no key lock, so nothing that only refers to the run waits.
+SELECT id FROM runs WHERE id = @id AND state = 'running' FOR NO KEY UPDATE;
 
 -- name: GetRunBlobBytes :one
 -- The bytes the run's files hold, the one of this name left out: it is being replaced.
@@ -14,8 +22,16 @@ ON CONFLICT (run_id, name) DO UPDATE
 SET sha256 = excluded.sha256, bytes = excluded.bytes, executable = excluded.executable, transient = excluded.transient;
 
 -- name: GetRunBlobSize :one
--- The size of a file of the run by its hash; no row when the run has none of it.
-SELECT bytes FROM run_blobs WHERE run_id = @run_id AND sha256 = @sha256 LIMIT 1;
+-- The size of a file of the run by its hash, for the assignment an agent reads it for: no row when
+-- the run has none of it, or the assignment or its run runs no longer as that agent's with that
+-- fence, as for an upload (B144).
+SELECT run_blobs.bytes FROM run_blobs
+JOIN assignments ON assignments.run_id = run_blobs.run_id
+JOIN runs ON runs.id = run_blobs.run_id
+WHERE run_blobs.run_id = @run_id AND run_blobs.sha256 = @sha256
+  AND assignments.id = @assignment_id AND assignments.agent_id = @agent_id AND assignments.fence = @fence
+  AND assignments.state = 'assigned' AND runs.state = 'running'
+LIMIT 1;
 
 -- name: CopyRunBlobs :exec
 -- A run answered from the record has its source's files (B144), but what only its build needed.

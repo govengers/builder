@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,7 +21,6 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/model"
-	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -33,7 +33,7 @@ func agentFiles(t *testing.T, application *testapplication.Application, key stri
 	return files
 }
 
-// writtenFile writes content to a file of the test and answers its path and sha256.
+// writtenFile is a new file with content: its path and its sha256.
 func writtenFile(t *testing.T, content string) (string, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "file")
@@ -175,6 +175,21 @@ func TestTheFilesAreServedToTheHolderOfTheAssignmentAlone(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, requestBlob(t, application, put), "its assignment ended")
 }
 
+// An upload whose assignment ends while its bytes come is refused and leaves nothing (B144).
+func TestAnUploadThatOutlivesItsAssignmentIsRefused(t *testing.T) {
+	t.Parallel()
+	held := assignedToAnAgent(t)
+	finish := halfUpload(t, held, "out")
+	exit := 0
+	held.agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: held.assign.Assignment, Fence: held.assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	var settled protocol.Settled
+	held.agent.Read(protocol.TypeSettled, &settled)
+
+	require.Equal(t, http.StatusNotFound, finish())
+
+	require.Empty(t, blobsOf(t, held.application, held.assign.Project))
+}
+
 // A file over the bound, a run's files over theirs and a volume under its floor are refused (B144).
 func TestTheFilesBoundsAreRefused(t *testing.T) {
 	t.Parallel()
@@ -194,6 +209,7 @@ func TestTheFilesBoundsAreRefused(t *testing.T) {
 	require.ErrorIs(t, put(t, files, held, "large", "eleven byte"), hostshare.ErrFileTooLarge)
 	require.NoError(t, put(t, files, held, "first", "8 bytes."))
 	require.ErrorIs(t, put(t, files, held, "second", "8 other."), hostshare.ErrFileTooLarge)
+	require.Len(t, blobsOf(t, held.application, held.assign.Project), 1, "a refused upload leaves no bytes")
 	require.ErrorIs(t, put(t, files, held, "second", "8 bytes."), hostshare.ErrFileTooLarge, "a hash the server has counts alike")
 	require.NoError(t, put(t, files, held, "first", "8 other."), "replacing a name frees its bytes")
 
@@ -241,12 +257,11 @@ func TestTheLeadershipsEndInterruptsAStalledBlobUpload(t *testing.T) {
 // needed, and go with the run's files; a blob goes once no run names it (B75, B144).
 func TestARunsFilesFollowItThroughTheRecord(t *testing.T) {
 	t.Parallel()
-	application := testapplication.New(t, postgres)
+	var offset atomic.Int64
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		HousekeepingNow: func() time.Time { return time.Now().Add(time.Duration(offset.Load())) },
+	})
 	newProject(t, application, "builder")
-	records, err := repository.NewRunBlobRepository(&repository.RunBlobRepositoryOptions{Pool: application.Pool, Auditor: application.Audit})
-	require.NoError(t, err)
-	store, err := blobs.NewStore(filepath.Join(application.Execution.DataDirectory, blobs.DirectoryName))
-	require.NoError(t, err)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
 	commit := caller.Snapshot()
@@ -260,18 +275,26 @@ func TestARunsFilesFollowItThroughTheRecord(t *testing.T) {
 	awaitVerdict(t, application, source, "green")
 	run, err := application.Runs.ByID(t.Context(), source)
 	require.NoError(t, err)
+	directory := filepath.Join(application.Execution.DataDirectory, blobs.DirectoryName, run.ProjectID.String())
+	require.NoError(t, os.MkdirAll(directory, 0o700))
 	kept := map[string]string{}
 	for name, transient := range map[string]bool{"report": false, "test-binary": true} {
 		_, hash := writtenFile(t, name)
-		_, err := store.Write(run.ProjectID, hash, strings.NewReader(name))
+		require.NoError(t, os.WriteFile(filepath.Join(directory, hash), []byte(name), 0o600))
+		_, err := application.Pool.Exec(t.Context(),
+			"INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient) VALUES ($1, $2, $3, $4, false, $5)",
+			source, name, hash, len(name), transient)
 		require.NoError(t, err)
-		blob := model.RunBlob{Run: source, Name: name, SHA256: hash, Bytes: int64(len(name)), Transient: transient}
-		require.NoError(t, records.Record(t.Context(), blob, 100))
 		kept[name] = hash
 	}
 	has := func(run uuid.UUID, name string) bool {
-		_, err := records.Size(t.Context(), run, kept[name])
-		return err == nil
+		var found bool
+		require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT EXISTS (SELECT FROM run_blobs WHERE run_id = $1 AND sha256 = $2)", run, kept[name]).Scan(&found))
+		return found
+	}
+	pass := func() []string {
+		require.NoError(t, application.Execution.Housekeeping.Pass(t.Context()))
+		return blobsOf(t, application, run.ProjectID)
 	}
 
 	answered := push()
@@ -279,30 +302,98 @@ func TestARunsFilesFollowItThroughTheRecord(t *testing.T) {
 
 	require.True(t, has(answered, "report"), "an answered run has its source's files")
 	require.False(t, has(answered, "test-binary"))
-	later := time.Now().Add(2 * time.Hour)
-	swept, err := application.Execution.BlobSweeper.Sweep(t.Context(), later)
-	require.NoError(t, err)
-	require.Len(t, swept, 1, "the ended run's build file")
-	require.Equal(t, kept["test-binary"], swept[0].Name)
-	require.False(t, has(source, "test-binary"))
+	require.Len(t, pass(), 2, "used within the hour")
+	require.False(t, has(source, "test-binary"), "the ended run's build file is dropped")
+	offset.Store(int64(2 * time.Hour))
+	require.Equal(t, []string{kept["report"]}, pass())
 
 	// A source is kept while an answer of it is within the retention: this one's is not.
 	_, err = application.Pool.Exec(t.Context(), "UPDATE runs SET finished_at = now() - interval '40 days' WHERE id = $1", answered)
 	require.NoError(t, err)
 	endedLongAgo(t, application, source)
-	require.NoError(t, application.Execution.Housekeeping.Pass(t.Context()))
+	require.Equal(t, []string{kept["report"]}, pass(), "the answered run names the blob still")
 	require.False(t, has(source, "report"))
-	swept, err = application.Execution.BlobSweeper.Sweep(t.Context(), later)
-	require.NoError(t, err)
-	require.Empty(t, swept, "the answered run names the blob still")
 
 	endedLongAgo(t, application, answered)
-	require.NoError(t, application.Execution.Housekeeping.Pass(t.Context()))
-	swept, err = application.Execution.BlobSweeper.Sweep(t.Context(), time.Now())
+	require.Empty(t, pass())
+}
+
+// halfUpload starts an upload of "content" for the held run and sends its first bytes; finish
+// sends the rest and answers the status.
+func halfUpload(t *testing.T, held heldRun, name string) (finish func() int) {
+	t.Helper()
+	_, hash := writtenFile(t, "content")
+	body, unsent := io.Pipe()
+	t.Cleanup(func() { _ = unsent.Close() })
+	url := held.application.Server.URL + "/api/v1/agents/blobs/" + hash + "?assignment=" + held.assign.Assignment.String() + "&name=" + name
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPut, url, body)
 	require.NoError(t, err)
-	require.Empty(t, swept, "used within the hour")
-	swept, err = application.Execution.BlobSweeper.Sweep(t.Context(), later)
+	request.ContentLength = 7
+	request.SetBasicAuth("agent", held.key)
+	status := make(chan int, 1)
+	before := len(blobsOf(t, held.application, held.assign.Project))
+	go func() {
+		response, err := held.application.Server.Client().Do(request)
+		if err != nil {
+			status <- 0
+			return
+		}
+		_ = response.Body.Close()
+		status <- response.StatusCode
+	}()
+	_, err = unsent.Write([]byte("cont"))
 	require.NoError(t, err)
-	require.Len(t, swept, 1)
-	require.Equal(t, kept["report"], swept[0].Name)
+	// the upload is being written, so it was authorized
+	require.Eventually(t, func() bool {
+		entries, err := os.ReadDir(filepath.Join(held.application.Execution.DataDirectory, blobs.DirectoryName, held.assign.Project.String()))
+		return err == nil && len(entries) > before
+	}, 20*time.Second, 10*time.Millisecond)
+	return func() int {
+		_, err := unsent.Write([]byte("ent"))
+		require.NoError(t, err)
+		return <-status
+	}
+}
+
+// A key revoked while its upload's bytes come writes nothing; a write names the agent it was.
+func TestAKeyRevokedDuringAnUploadWritesNothing(t *testing.T) {
+	t.Parallel()
+	held := assignedToAnAgent(t)
+	application := held.application
+	files := agentFiles(t, application, held.key)
+	path, _ := writtenFile(t, "first")
+	_, err := files.Put(t.Context(), held.assign.Assignment, "first", path, false)
+	require.NoError(t, err)
+	keys, err := application.Client(t, testapplication.AdminKey).GetKeys(t.Context())
+	require.NoError(t, err)
+	var agent uuid.UUID
+	for _, key := range keys.Items {
+		if key.Name == "agent-1" {
+			agent = key.ID
+		}
+	}
+	var writer string
+	require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT actor::text FROM livewire_audit WHERE mutation = 'putRunBlob'").Scan(&writer))
+	require.Contains(t, writer, agent.String())
+	finish := halfUpload(t, held, "out")
+	_, err = application.Client(t, testapplication.AdminKey).RevokeKey(t.Context(), apiclient.RevokeKeyParameters{ID: agent}, nil)
+	require.NoError(t, err)
+
+	require.Equal(t, http.StatusUnauthorized, finish())
+
+	require.Len(t, blobsOf(t, application, held.assign.Project), 1, "nothing of it is left")
+}
+
+// Two uploads that each fit under the run's bound alone: the one over it leaves nothing.
+func TestAnUploadRefusedAtItsRecordLeavesNothing(t *testing.T) {
+	t.Parallel()
+	held := assignedOn(t, testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		OnAgents: true, BlobBounds: model.BlobBounds{FileBytes: 10, RunBytes: 10},
+	}))
+	first := halfUpload(t, held, "first")
+	second := halfUpload(t, held, "second")
+
+	require.ElementsMatch(t, []int{http.StatusCreated, http.StatusRequestEntityTooLarge}, []int{first(), second()})
+
+	require.Len(t, blobsOf(t, held.application, held.assign.Project), 1)
 }

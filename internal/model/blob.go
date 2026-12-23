@@ -42,6 +42,14 @@ type RunBlob struct {
 	Transient  bool
 }
 
+// BlobWriter is the assignment a file is written for: its id, the agent that holds it and its
+// fence (B83).
+type BlobWriter struct {
+	Assignment uuid.UUID
+	Agent      uuid.UUID
+	Fence      int64
+}
+
 // IsBlobName says whether name is a clean relative path a run's file may have.
 func IsBlobName(name string) bool {
 	return len(name) <= MaximumBlobNameBytes && name != "." && fs.ValidPath(name) && utf8.ValidString(name) && !strings.ContainsRune(name, 0)

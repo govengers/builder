@@ -45,27 +45,28 @@ func NewAgentObjects(options *AgentObjectsOptions) (*AgentObjects, error) {
 
 // authenticateAgent answers the agent key that secret is: auth.ErrUnauthenticated for anything but
 // an active key of the role agent.
-func authenticateAgent(ctx context.Context, keys *KeyService, secret string) (uuid.UUID, error) {
+func authenticateAgent(ctx context.Context, keys *KeyService, secret string) (*model.APIKey, error) {
 	key, err := keys.Authenticate(ctx, secret)
 	switch {
 	case errors.Is(err, model.ErrNotFound):
-		return uuid.Nil, auth.ErrUnauthenticated
+		return nil, auth.ErrUnauthenticated
 	case err != nil:
-		return uuid.Nil, fmt.Errorf("read the key: %w", err)
+		return nil, fmt.Errorf("read the key: %w", err)
 	case key.Role != model.RoleAgent:
-		return uuid.Nil, auth.ErrUnauthenticated
+		return nil, auth.ErrUnauthenticated
 	}
-	return key.ID, nil
+	return key, nil
 }
 
 // Authorize answers the agent key that secret is: auth.ErrUnauthenticated for anything but an
 // active key of the role agent, model.ErrNotFound for a project the agent holds no running
 // assignment of, an unknown one alike, so a caller learns nothing of the projects.
 func (a *AgentObjects) Authorize(ctx context.Context, secret string, project uuid.UUID) (uuid.UUID, error) {
-	key, err := authenticateAgent(ctx, a.keys, secret)
+	agent, err := authenticateAgent(ctx, a.keys, secret)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("agent objects: %w", err)
 	}
+	key := agent.ID
 	wideevent.FromContext(ctx).UUID("agent.key", key).UUID("project.id", project)
 	if !a.holdings.Holds(key, project) {
 		return uuid.Nil, fmt.Errorf("agent objects: no running assignment of the project %s: %w", project, model.ErrNotFound)

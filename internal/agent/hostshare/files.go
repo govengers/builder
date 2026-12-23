@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,6 +23,9 @@ import (
 // Files are the files between agents (design B144): an assignment puts files of its run through
 // the server and reads them back on whatever host, by their sha256.
 type Files interface {
+	// Put reads a regular file only, never through a link at path; what the directories of path
+	// and destination are is the caller's to confine.
+	//
 	// Put gives the run the file at path under name, a clean relative path, and answers its sha256.
 	Put(ctx context.Context, assignment uuid.UUID, name, path string, executable bool) (string, error)
 	// Get writes the run's file of the hash to destination, replacing what is there; nothing is
@@ -70,7 +74,15 @@ type serverFiles struct {
 	client     *http.Client
 	stall      time.Duration
 	retryFirst time.Duration
-	turns      sync.Map // hash to chan struct{}
+	// turns are the hashes with a transfer running or waiting.
+	turnsMutex sync.Mutex
+	turns      map[string]*fileTurn
+}
+
+// fileTurn is one hash's turn: its slot, and how many hold or wait for it.
+type fileTurn struct {
+	slot  chan struct{}
+	users int
 }
 
 // NewServerFiles checks the options and builds the client: no proxy of the environment, no
@@ -87,7 +99,7 @@ func NewServerFiles(options *ServerFilesOptions) (Files, error) {
 	transport.ExpectContinueTimeout = fileContinueWait
 	transport.DisableCompression = true
 	files := &serverFiles{
-		base: base, key: options.Key, stall: options.Stall, retryFirst: options.RetryFirst,
+		turns: map[string]*fileTurn{}, base: base, key: options.Key, stall: options.Stall, retryFirst: options.RetryFirst,
 		client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 	if files.stall == 0 {
@@ -131,14 +143,11 @@ func (f *serverFiles) Get(ctx context.Context, assignment uuid.UUID, hash, desti
 // ErrUnavailable is tried again, with a growing wait. attempt's ctx ends when nothing moved for
 // the stall window; moved restarts it.
 func (f *serverFiles) transfer(ctx context.Context, hash string, attempt func(ctx context.Context, moved func()) error) error {
-	turn, _ := f.turns.LoadOrStore(hash, make(chan struct{}, 1))
-	slot := turn.(chan struct{}) //nolint:forcetypeassert // the map holds only these channels
-	select {
-	case slot <- struct{}{}:
-		defer func() { <-slot }()
-	case <-ctx.Done():
-		return ctx.Err()
+	release, err := f.admit(ctx, hash)
+	if err != nil {
+		return err
 	}
+	defer release()
 	wait := f.retryFirst
 	for {
 		bounded, cancel := context.WithCancel(ctx)
@@ -161,11 +170,38 @@ func (f *serverFiles) transfer(ctx context.Context, hash string, attempt func(ct
 	}
 }
 
+// admit waits, until ctx ends, for the hash's turn and answers its release; the last user's takes
+// the turn away.
+func (f *serverFiles) admit(ctx context.Context, hash string) (func(), error) {
+	f.turnsMutex.Lock()
+	turn := f.turns[hash]
+	if turn == nil {
+		turn = &fileTurn{slot: make(chan struct{}, 1)}
+		f.turns[hash] = turn
+	}
+	turn.users++
+	f.turnsMutex.Unlock()
+	leave := func() {
+		f.turnsMutex.Lock()
+		defer f.turnsMutex.Unlock()
+		if turn.users--; turn.users == 0 {
+			delete(f.turns, hash)
+		}
+	}
+	select {
+	case turn.slot <- struct{}{}:
+		return func() { <-turn.slot; leave() }, nil
+	case <-ctx.Done():
+		leave()
+		return nil, ctx.Err()
+	}
+}
+
 // upload sends the file once; the server reads none of it when it has the hash.
 func (f *serverFiles) upload(ctx context.Context, hash string, query url.Values, source localFile, moved func()) error {
 	body := io.ReadCloser(http.NoBody)
 	if source.size > 0 {
-		file, err := os.Open(source.path)
+		file, err := openRegular(source.path)
 		if err != nil {
 			return err
 		}
@@ -275,9 +311,26 @@ func (f *serverFiles) send(ctx context.Context, hash string, asked outgoing) (*h
 	}
 }
 
+// openRegular opens the regular file at path: a sandbox's job may have made it, so no link is
+// followed out of its directories and no pipe blocks the open.
+func openRegular(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0) //nolint:gosec // G304: the caller's file, a regular one alone
+	if err != nil {
+		return nil, err
+	}
+	information, err := file.Stat()
+	if err == nil && !information.Mode().IsRegular() {
+		err = fmt.Errorf("%s is no regular file", path)
+	}
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return file, nil
+}
+
 // hashFile answers the sha256 and size of the file at path.
 func hashFile(path string) (string, int64, error) {
-	file, err := os.Open(path) //nolint:gosec // G304: the caller's file
+	file, err := openRegular(path)
 	if err != nil {
 		return "", 0, err
 	}

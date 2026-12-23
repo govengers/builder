@@ -275,7 +275,7 @@ func (d *AgentDispatch) Assigned(agent, assignment uuid.UUID) (AssignedRun, bool
 	if !running || owner.agent != agent || track == nil || track.project == uuid.Nil {
 		return AssignedRun{}, false
 	}
-	assigned := AssignedRun{Run: assignment, Project: track.project} // a command's assignment is its run's
+	assigned := AssignedRun{Run: assignment, Project: track.project, Fence: owner.fence} // a command's assignment is its run's
 	if unit, found := d.units[assignment]; found {
 		assigned.Run, assigned.Build = unit.Run, unit.Kind == model.AssignmentKindBuild
 	}

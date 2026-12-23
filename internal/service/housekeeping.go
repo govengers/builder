@@ -37,9 +37,11 @@ type HousekeepingRecord interface {
 	RequestCollection(ctx context.Context, project uuid.UUID, eventual bool) error
 }
 
-// BlobSweeper removes the files between agents nobody needs any more (AgentBlobs, B144).
+// BlobSweeper is what housekeeping's sweep of the files between agents asks (AgentBlobs, B144).
 type BlobSweeper interface {
-	Sweep(ctx context.Context, now time.Time) ([]blobs.Swept, error)
+	DropEndedTransient(ctx context.Context) (int64, error)
+	Named(ctx context.Context, project uuid.UUID, hashes []string) (map[string]bool, error)
+	Removing(remove func())
 }
 
 // HousekeepingRemote is what housekeeping does to the projects' repositories (B75).
@@ -285,7 +287,9 @@ func (s *HousekeepingService) run(ctx context.Context, report *passReport, daily
 	if err := s.sweepCaches(ctx, removing, report); err != nil {
 		return err
 	}
-	s.sweepBlobs(ctx, report)
+	if err := s.sweepBlobs(ctx, removing, report); err != nil {
+		return err
+	}
 	// After the retention, which made the objects of pruned runs unreachable (B117).
 	return s.collectStep(ctx, report, daily)
 }
@@ -381,18 +385,6 @@ func (s *HousekeepingService) settleAnnounced(ctx context.Context, runs []uuid.U
 		}
 	}
 	return nil
-}
-
-// sweepBlobs removes the files between agents no run names (B144); what it removed before a
-// failure counts.
-func (s *HousekeepingService) sweepBlobs(ctx context.Context, report *passReport) {
-	swept, err := s.blobs.Sweep(ctx, s.now())
-	for _, blob := range swept {
-		report.count(model.RemovedBlob, blob.Bytes, nil, blob.Name)
-	}
-	if err != nil {
-		report.failures = append(report.failures, fmt.Errorf("sweep the files between agents: %w", err))
-	}
 }
 
 // The directories of the data directory housekeeping works in.

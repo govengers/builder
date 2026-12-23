@@ -72,17 +72,34 @@ func (q *Queries) GetRunBlobBytes(ctx context.Context, arg GetRunBlobBytesParams
 }
 
 const getRunBlobSize = `-- name: GetRunBlobSize :one
-SELECT bytes FROM run_blobs WHERE run_id = $1 AND sha256 = $2 LIMIT 1
+SELECT run_blobs.bytes FROM run_blobs
+JOIN assignments ON assignments.run_id = run_blobs.run_id
+JOIN runs ON runs.id = run_blobs.run_id
+WHERE run_blobs.run_id = $1 AND run_blobs.sha256 = $2
+  AND assignments.id = $3 AND assignments.agent_id = $4 AND assignments.fence = $5
+  AND assignments.state = 'assigned' AND runs.state = 'running'
+LIMIT 1
 `
 
 type GetRunBlobSizeParams struct {
-	RunID  uuid.UUID
-	Sha256 string
+	RunID        uuid.UUID
+	Sha256       string
+	AssignmentID uuid.UUID
+	AgentID      uuid.UUID
+	Fence        int64
 }
 
-// The size of a file of the run by its hash; no row when the run has none of it.
+// The size of a file of the run by its hash, for the assignment an agent reads it for: no row when
+// the run has none of it, or the assignment or its run runs no longer as that agent's with that
+// fence, as for an upload (B144).
 func (q *Queries) GetRunBlobSize(ctx context.Context, arg GetRunBlobSizeParams) (int64, error) {
-	row := q.db.QueryRow(ctx, getRunBlobSize, arg.RunID, arg.Sha256)
+	row := q.db.QueryRow(ctx, getRunBlobSize,
+		arg.RunID,
+		arg.Sha256,
+		arg.AssignmentID,
+		arg.AgentID,
+		arg.Fence,
+	)
 	var bytes int64
 	err := row.Scan(&bytes)
 	return bytes, err
@@ -120,11 +137,11 @@ func (q *Queries) ListNamedBlobs(ctx context.Context, arg ListNamedBlobsParams) 
 }
 
 const lockRunForBlobs = `-- name: LockRunForBlobs :one
-SELECT id FROM runs WHERE id = $1 FOR NO KEY UPDATE
+SELECT id FROM runs WHERE id = $1 AND state = 'running' FOR NO KEY UPDATE
 `
 
-// Holds the run against another upload of its own, so two cannot both fit under its bound (B144);
-// a key lock only, so nothing that moves the run waits for more than this insert.
+// Holds the running run against another upload of its own, so two cannot both fit under its bound
+// (B144); no key lock, so nothing that only refers to the run waits.
 func (q *Queries) LockRunForBlobs(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, lockRunForBlobs, id)
 	var id_2 uuid.UUID
@@ -158,4 +175,32 @@ func (q *Queries) PutRunBlob(ctx context.Context, arg PutRunBlobParams) error {
 		arg.Transient,
 	)
 	return err
+}
+
+const shareRunningAssignment = `-- name: ShareRunningAssignment :one
+SELECT id FROM assignments
+WHERE id = $1 AND run_id = $2 AND agent_id = $3 AND fence = $4 AND state = 'assigned'
+FOR SHARE
+`
+
+type ShareRunningAssignmentParams struct {
+	ID      uuid.UUID
+	RunID   uuid.UUID
+	AgentID uuid.UUID
+	Fence   int64
+}
+
+// The assignment an upload writes for, while it still runs as that agent's with that fence (B144):
+// shared until the transaction ends, so it cannot settle under the row being written. Before the
+// run's lock, the order of a move's writes.
+func (q *Queries) ShareRunningAssignment(ctx context.Context, arg ShareRunningAssignmentParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, shareRunningAssignment,
+		arg.ID,
+		arg.RunID,
+		arg.AgentID,
+		arg.Fence,
+	)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
 }

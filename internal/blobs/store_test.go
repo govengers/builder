@@ -1,17 +1,16 @@
 package blobs_test
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"testing/iotest"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -36,9 +35,11 @@ func hashOf(content string) string {
 func written(t *testing.T, store *blobs.Store, project uuid.UUID, content string) string {
 	t.Helper()
 	hash := hashOf(content)
-	size, err := store.Write(project, hash, strings.NewReader(content))
+	staged, err := store.Stage(project, hash, strings.NewReader(content))
 	require.NoError(t, err)
-	require.Equal(t, int64(len(content)), size)
+	require.Equal(t, int64(len(content)), staged.Size)
+	require.NoError(t, staged.Publish())
+	require.NoError(t, staged.Discard(), "nothing to discard once published")
 	return hash
 }
 
@@ -68,9 +69,9 @@ func TestABlobIsKeptOnlyUnderTheHashOfItsBytes(t *testing.T) {
 	store, directory := newStore(t)
 	project := uuid.New()
 
-	_, err := store.Write(project, hashOf("other"), strings.NewReader("content"))
+	_, err := store.Stage(project, hashOf("other"), strings.NewReader("content"))
 	require.ErrorIs(t, err, blobs.ErrMismatch)
-	_, err = store.Write(project, hashOf("content"), io.MultiReader(strings.NewReader("cont"), iotest.ErrReader(io.ErrUnexpectedEOF)))
+	_, err = store.Stage(project, hashOf("content"), io.MultiReader(strings.NewReader("cont"), iotest.ErrReader(io.ErrUnexpectedEOF)))
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	require.Empty(t, filesIn(t, filepath.Join(directory, project.String())))
 
@@ -97,7 +98,11 @@ func TestTwoUploadsOfOneHashAtOnceKeepItOnce(t *testing.T) {
 	failures := make([]error, 8)
 	for upload := range failures {
 		uploads.Go(func() {
-			_, failures[upload] = store.Write(project, hashOf(content), strings.NewReader(content))
+			staged, err := store.Stage(project, hashOf(content), strings.NewReader(content))
+			if err == nil {
+				err = staged.Publish()
+			}
+			failures[upload] = err
 		})
 	}
 	uploads.Wait()
@@ -109,31 +114,45 @@ func TestTwoUploadsOfOneHashAtOnceKeepItOnce(t *testing.T) {
 	requireContent(t, store, project, hashOf(content), content)
 }
 
-// A sweep takes what no row names and nobody used since the time, unfinished uploads alike.
-func TestASweepTakesWhatNobodyNamesAndNobodyUsedOfLate(t *testing.T) {
+// What was staged and not published leaves nothing.
+func TestADiscardedUploadLeavesNothing(t *testing.T) {
 	t.Parallel()
 	store, directory := newStore(t)
 	project := uuid.New()
-	named, unnamed := written(t, store, project, "named"), written(t, store, project, "unnamed")
-	used, young := written(t, store, project, "used again"), written(t, store, project, "young")
-	abandoned := filepath.Join(directory, project.String(), ".upload-1")
-	require.NoError(t, os.WriteFile(abandoned, []byte("cut"), 0o600))
-	long := time.Now().Add(-2 * time.Hour)
-	for _, name := range []string{named, unnamed, used, ".upload-1"} {
-		require.NoError(t, os.Chtimes(filepath.Join(directory, project.String(), name), long, long))
-	}
-	rows := func(_ context.Context, of uuid.UUID, hashes []string) (map[string]bool, error) {
-		require.Equal(t, project, of)
-		// an upload of this one arrives between the question and the removal
-		_, _, err := store.Keep(project, used)
-		require.NoError(t, err)
-		require.Subset(t, hashes, []string{named, unnamed})
-		return map[string]bool{named: true}, nil
-	}
-
-	swept, err := store.Sweep(t.Context(), time.Now().Add(-time.Hour), rows)
-
+	staged, err := store.Stage(project, hashOf("content"), strings.NewReader("content"))
 	require.NoError(t, err)
-	require.ElementsMatch(t, []blobs.Swept{{Project: project, Name: unnamed, Bytes: 7}, {Project: project, Name: ".upload-1", Bytes: 3}}, swept)
-	require.ElementsMatch(t, []string{named, used, young}, filesIn(t, filepath.Join(directory, project.String())))
+	_, kept, err := store.Keep(project, hashOf("content"))
+	require.NoError(t, err)
+	require.False(t, kept, "staged is not in place")
+
+	require.NoError(t, staged.Discard())
+
+	require.Empty(t, filesIn(t, filepath.Join(directory, project.String())))
+}
+
+// A blob whose entry could not be synced is synced again before it counts as there: no row may name
+// what a power loss can still take.
+func TestAKeptBlobIsSyncedAgain(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root opens every directory")
+	}
+	store, directory := newStore(t)
+	project := uuid.New()
+	beside := filepath.Join(directory, project.String())
+	staged, err := store.Stage(project, hashOf("content"), strings.NewReader("content"))
+	require.NoError(t, err)
+	// written and searched, never opened: the rename works and the directory's sync fails
+	require.NoError(t, os.Chmod(beside, 0o300))       //nolint:gosec // G302: the test's own directory
+	t.Cleanup(func() { _ = os.Chmod(beside, 0o700) }) //nolint:gosec // G302: the test's own directory
+	require.ErrorIs(t, staged.Publish(), fs.ErrPermission)
+
+	_, kept, err := store.Keep(project, hashOf("content"))
+
+	require.ErrorIs(t, err, fs.ErrPermission)
+	require.False(t, kept)
+	require.NoError(t, os.Chmod(beside, 0o700)) //nolint:gosec // G302: the test's own directory
+	_, kept, err = store.Keep(project, hashOf("content"))
+	require.NoError(t, err)
+	require.True(t, kept)
 }

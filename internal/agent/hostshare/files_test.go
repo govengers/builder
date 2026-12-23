@@ -1,6 +1,7 @@
 package hostshare_test
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -152,4 +154,50 @@ func TestADownloadWithOtherBytesIsNotWritten(t *testing.T) {
 	entries, err := os.ReadDir(directory)
 	require.NoError(t, err)
 	require.Empty(t, entries)
+}
+
+// A link or a pipe in the file's place sends nothing: a job cannot have the agent upload a file of
+// the host.
+func TestAPutReadsARegularFileAlone(t *testing.T) {
+	t.Parallel()
+	path, _ := sourceFile(t, "content")
+	link, pipe := filepath.Join(t.TempDir(), "link"), filepath.Join(t.TempDir(), "pipe")
+	require.NoError(t, os.Symlink(path, link))
+	require.NoError(t, syscall.Mkfifo(pipe, 0o600))
+	files := filesOf(t, func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusInternalServerError)
+	})
+
+	for _, refused := range []string{link, pipe, t.TempDir()} {
+		_, err := files.Put(t.Context(), uuid.New(), "out", refused, false)
+
+		require.Error(t, err, refused)
+		require.NotErrorIs(t, err, hostshare.ErrUnavailable, refused)
+	}
+}
+
+// Nothing is kept of a transfer that ended, or of a wait for one.
+func TestAnEndedTransferLeavesNoTurn(t *testing.T) {
+	t.Parallel()
+	_, hash := sourceFile(t, "content")
+	asked, answer := make(chan struct{}, 1), make(chan struct{})
+	files := filesOf(t, func(writer http.ResponseWriter, _ *http.Request) {
+		asked <- struct{}{}
+		<-answer
+		writer.WriteHeader(http.StatusNotFound)
+	})
+	running := make(chan error, 1)
+	go func() {
+		running <- files.Get(t.Context(), uuid.New(), hash, filepath.Join(t.TempDir(), "got"), false)
+	}()
+	<-asked
+	ended, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, files.Get(ended, uuid.New(), hash, filepath.Join(t.TempDir(), "other"), false), context.Canceled)
+	require.Equal(t, 1, hostshare.Transfers(files))
+
+	close(answer)
+
+	require.ErrorIs(t, <-running, hostshare.ErrNoFile)
+	require.Zero(t, hostshare.Transfers(files))
 }
