@@ -126,12 +126,16 @@ const agentWriteTimeout = 10 * time.Second
 // highest generation; a newer hello replaces an older connection with 4000, a revoked key closes
 // its agent's with 4401. It records each connect and disconnect (one write each, audited).
 type AgentHub struct {
-	records    AgentRecords
-	keys       AgentKeys
-	leader     AgentLeadership
-	feed       livewire.ChangeFeed
-	emitter    wideevent.Emitter
-	grace      time.Duration
+	records  AgentRecords
+	keys     AgentKeys
+	leader   AgentLeadership
+	feed     livewire.ChangeFeed
+	emitter  wideevent.Emitter
+	grace    time.Duration
+	standbys bool
+	// afterFunc arms dismissal, a pause's closing of the agents (B85).
+	afterFunc  func(delay time.Duration, work func()) func() bool
+	dismissal  dismissal
 	connected  prometheus.GaugeFunc
 	dials      *prometheus.CounterVec
 	disconnect *prometheus.CounterVec
@@ -202,6 +206,11 @@ type AgentHubOptions struct {
 	ChangeFeed   livewire.ChangeFeed
 	Emitter      wideevent.Emitter
 	Grace        time.Duration
+	// Standbys says that other servers wait to take over: welcome then tells the agents their
+	// fence, and the graces from an acquisition are longer (B85).
+	Standbys bool
+	// AfterFunc arms a pause's dismissal of the agents (B85), nil is time.AfterFunc.
+	AfterFunc func(delay time.Duration, work func()) func() bool
 	// PoolProjects reads the pool's targets, every project's image (B91).
 	PoolProjects PoolProjects
 	// ExecutionPolicy answers the execution policy of an agent's runs from its hello (B74, B83:
@@ -222,10 +231,13 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	}
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
-		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, absentSince: map[uuid.UUID]time.Time{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
+		grace: options.Grace, standbys: options.Standbys, afterFunc: options.AfterFunc, current: map[uuid.UUID]*agentLink{}, absentSince: map[uuid.UUID]time.Time{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
 		runtimes: map[uuid.UUID]map[uuid.UUID]helloNamed{}, held: map[uuid.UUID]uuid.UUID{},
 		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1), pulled: make(chan struct{}, 1), drains: make(chan struct{}, 1), undrained: map[uuid.UUID]int64{},
 		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
+	}
+	if hub.afterFunc == nil {
+		hub.afterFunc = hostAfterFunc
 	}
 	hub.connected = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Namespace: options.Namespace, Name: "agents_connected", Help: "Agents with a current connection.",
@@ -364,6 +376,97 @@ func (h *AgentHub) ReceiveLog(key uuid.UUID, generation int64, frame []byte) err
 
 // Grace is B85's grace, as welcome tells it.
 func (h *AgentHub) Grace() time.Duration { return h.grace }
+
+// The bounds beside the grace of a server with standbys (B85): an agent fences itself fenceMargin
+// before the grace, and a new leader waits formerLeaderReach longer, since a former leader may
+// have spoken to an agent until then.
+const (
+	fenceMargin       = protocol.FenceMarginSeconds * time.Second
+	formerLeaderReach = 45 * time.Second
+)
+
+// Standbys says whether other servers wait to take over; false without a hub (a test's dispatch).
+func (h *AgentHub) Standbys() bool { return h != nil && h.standbys }
+
+// Fence is the agents' self-fence's bound as welcome tells it, 0 without standbys: the agents keep
+// their own.
+func (h *AgentHub) Fence() time.Duration {
+	if !h.standbys {
+		return 0
+	}
+	return h.grace - fenceMargin
+}
+
+// pausedSocketBound is how long a paused leader with standbys keeps its agents' sockets (B85):
+// another may lead by now, and they must reach it.
+const pausedSocketBound = 20 * time.Second
+
+// Paused tells the hub that the leadership was withdrawn (leadership.Hooks.Withdrawn). With
+// standbys every agent's connection is closed with 4503 once pausedSocketBound passed without a
+// Restored: the agents dial for the leader anew. It does not block, and takes no lock the
+// dispatch or a file call may hold.
+func (h *AgentHub) Paused() {
+	if !h.standbys {
+		return
+	}
+	h.dismissal.arm(func(pause uint64) func() bool {
+		return h.afterFunc(pausedSocketBound, func() { h.dismiss(pause) })
+	})
+}
+
+// Restored tells the hub that the server leads (leadership.Hooks.Restored): it ends a pause's
+// dismissal of the agents.
+func (h *AgentHub) Restored() { h.dismissal.disarm() }
+
+// dismiss closes the agents for the pause of that number, unless it ended meanwhile: the number
+// is checked and the connections are taken under one lock, so a later connection is not closed.
+func (h *AgentHub) dismiss(pause uint64) {
+	defer func() { _ = recover() }() // CON-001: a panic here only leaves connections open
+	h.mutex.Lock()
+	var links []*agentLink
+	if h.dismissal.take(pause) {
+		links = slices.Collect(maps.Values(h.current))
+	}
+	h.mutex.Unlock()
+	closeLinks(links, protocol.CloseNotLeader, "not the leader")
+}
+
+// dismissal is the armed closing of a paused leader's agents, under a lock of its own.
+type dismissal struct {
+	mutex sync.Mutex
+	stop  func() bool // nil while none is armed
+	pause uint64      // the armed one's number
+}
+
+func (d *dismissal) arm(timer func(pause uint64) (stop func() bool)) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.stop == nil {
+		d.pause++
+		d.stop = timer(d.pause)
+	}
+}
+
+func (d *dismissal) disarm() {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.stop != nil {
+		d.stop()
+		d.stop = nil
+	}
+}
+
+// take ends the armed dismissal of that number and says whether there was one: one that fired as
+// it was disarmed closes nothing, also where a later pause armed another.
+func (d *dismissal) take(pause uint64) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.stop == nil || d.pause != pause {
+		return false
+	}
+	d.stop = nil
+	return true
+}
 
 // Leading tells the observer that the server has become the active leader
 // (leadership.Hooks.Led): not the change feed's resync, which waits for its connection.
@@ -1066,15 +1169,30 @@ func (h *AgentHub) List(ctx context.Context) ([]model.Agent, error) {
 func (h *AgentHub) Close(context.Context) error {
 	h.mutex.Lock()
 	h.closed = true
-	links := make([]*agentLink, 0, len(h.current))
-	for _, link := range h.current {
-		links = append(links, link)
-	}
 	h.mutex.Unlock()
-	for _, link := range links {
-		link.connection.Close(closeGoingAway, "the server stops")
-	}
+	h.dismissal.disarm()
+	h.closeAll(closeGoingAway, "the server stops")
 	return nil
+}
+
+// closeAll closes every agent's current connection with code, all at once: a connection whose
+// close blocks holds back no other's.
+func (h *AgentHub) closeAll(code int, reason string) {
+	h.mutex.Lock()
+	links := slices.Collect(maps.Values(h.current))
+	h.mutex.Unlock()
+	closeLinks(links, code, reason)
+}
+
+func closeLinks(links []*agentLink, code int, reason string) {
+	var closing sync.WaitGroup
+	for _, link := range links {
+		closing.Go(func() {
+			defer func() { _ = recover() }() // CON-001: a panic here only leaves this one open
+			link.connection.Close(code, reason)
+		})
+	}
+	closing.Wait()
 }
 
 // fence is the leadership's fence of a write, or ctx itself without one.

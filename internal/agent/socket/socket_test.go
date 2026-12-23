@@ -819,3 +819,188 @@ func requireConnectionEnd(t *testing.T, side *agentSide, outcome string) {
 		require.NotContains(t, agentFields, "close_timed_out", "ended by the leader, not by a deadline")
 	}
 }
+
+// welcomedOnce is a frame server that welcomes its first dial with fence as fenceSeconds, ends
+// that connection and does next with every later one.
+func welcomedOnce(t *testing.T, fence int, next func(conn *websocket.Conn)) *frameServer {
+	t.Helper()
+	var dials atomic.Int32
+	return newFrameServer(t, func(conn *websocket.Conn) {
+		if dials.Add(1) > 1 {
+			next(conn)
+			return
+		}
+		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 600, FenceSeconds: protocol.FenceBound(fence)})
+		closeWith(websocket.CloseGoingAway)(conn)
+	})
+}
+
+// The agent fences after the silence its welcome named, not its own (B85).
+func TestTheAgentFencesAtTheWelcomesBound(t *testing.T) {
+	t.Parallel()
+	fake := welcomedOnce(t, 2, closeWith(protocol.CloseNotLeader))
+	started := time.Now()
+	side := run(t, fake.server.URL, "bld_key", quick) // its own bound: an hour
+	<-side.welcomes
+	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(started), 2*time.Second, "not before the named second")
+}
+
+// A welcome without fenceSeconds, an older server's or one without standbys, restores the agent's
+// own bound (B85).
+func TestAWelcomeWithoutTheFieldRestoresTheAgentsOwnFence(t *testing.T) {
+	t.Parallel()
+	fake := welcomedOnce(t, 570, func(conn *websocket.Conn) {
+		welcome(conn)
+		closeWith(protocol.CloseReplaced)(conn) // dialled again at the backoff, not welcomed in time to matter
+	})
+	rhythm := quick
+	rhythm.BackoffFirst, rhythm.BackoffCap, rhythm.FenceAfter = 3*time.Second, 3*time.Second, time.Second
+	side := run(t, fake.server.URL, "bld_key", rhythm)
+	<-side.welcomes
+	<-side.welcomes
+	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, 2500*time.Millisecond, 10*time.Millisecond,
+		"a second after the older server's welcome, not an hour after")
+}
+
+// Once a welcome named fenceSeconds an idle agent dials at least every StandbyCap, so it does not
+// sleep through a takeover; without the field its backoff grows to BackoffCap as before (B85).
+func TestAnIdleAgentOfAServerWithStandbysDialsAtTheStandbyCap(t *testing.T) {
+	t.Parallel()
+	for name, expected := range map[string]struct {
+		fence     int
+		cappedLow bool
+	}{"with fenceSeconds": {570, true}, "without": {0, false}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fake := welcomedOnce(t, expected.fence, closeWith(protocol.CloseNotLeader))
+			rhythm := quick
+			rhythm.BackoffFirst, rhythm.BackoffCap, rhythm.StandbyCap = 100*time.Millisecond, 2*time.Second, 200*time.Millisecond
+			side := run(t, fake.server.URL, "bld_key", rhythm)
+			<-side.welcomes
+			time.Sleep(4 * time.Second)
+			gap, dials := fake.largestGap()
+			if expected.cappedLow {
+				require.Less(t, gap, time.Second, "%d dials", dials)
+			} else {
+				require.Greater(t, gap, time.Second, "%d dials", dials)
+			}
+		})
+	}
+}
+
+// The real server names the fence only with standbys, 30 s below its grace (B85).
+func TestTheServersWelcomeNamesTheFenceOnlyWithStandbys(t *testing.T) {
+	t.Parallel()
+	for name, expected := range map[string]struct {
+		standbys bool
+		fence    int
+	}{"with standbys": {true, 120}, "without": {false, 0}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, AgentStandbys: expected.standbys})
+			_, key := application.IssueAgentKey(t, "agent-1")
+			side := run(t, application.Server.URL, key, quick)
+			require.EqualValues(t, expected.fence, (<-side.welcomes).FenceSeconds)
+		})
+	}
+}
+
+// A welcome whose fence does not fit its grace is a protocol fault: the agent closes with 1007 and
+// keeps its own bound (B85).
+func TestAFenceThatDoesNotFitTheGraceClosesWith1007(t *testing.T) {
+	t.Parallel()
+	fake := newFrameServer(t, func(conn *websocket.Conn) {
+		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 150, FenceSeconds: 3600})
+	})
+	side := run(t, fake.server.URL, "bld_key", quick)
+	require.Equal(t, websocket.CloseInvalidFramePayloadData, <-fake.codes)
+	require.Empty(t, side.welcomes)
+}
+
+// The standby cap bounds the time from one dial's start to the next's: what a refused dial took
+// is off the wait that follows it (B85).
+func TestTheStandbyCapCountsFromTheDialsStart(t *testing.T) {
+	t.Parallel()
+	const slow, standbyCap = 300 * time.Millisecond, time.Second
+	fake := welcomedOnce(t, 570, func(conn *websocket.Conn) {
+		time.Sleep(slow)
+		closeWith(protocol.CloseNotLeader)(conn)
+	})
+	rhythm := quick
+	rhythm.BackoffFirst, rhythm.BackoffCap, rhythm.StandbyCap = 5*time.Second, 5*time.Second, standbyCap
+	waits := make(chan time.Duration, 16)
+	run(t, fake.server.URL, "bld_key", rhythm, func(options *socket.Options) {
+		options.Wait = func(ctx context.Context, wait time.Duration) error {
+			select {
+			case waits <- wait:
+			default:
+			}
+			select {
+			case <-time.After(10 * time.Millisecond):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+	require.LessOrEqual(t, <-waits, standbyCap, "after the welcomed connection")
+	require.LessOrEqual(t, <-waits, standbyCap-slow, "after a refusal that took %s", slow)
+}
+
+// The standby cap holds after every refusal of an installation with standbys, not only after those
+// the next dial may heal at once (B85).
+func TestTheStandbyCapHoldsAfterEveryRefusal(t *testing.T) {
+	t.Parallel()
+	for _, code := range []int{protocol.CloseUnauthorized, protocol.CloseVersion, protocol.CloseServerExecutes, protocol.CloseReplaced} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			t.Parallel()
+			fake := welcomedOnce(t, 570, closeWith(code))
+			rhythm := quick
+			rhythm.BackoffFirst, rhythm.BackoffCap, rhythm.StandbyCap = 5*time.Second, 5*time.Second, time.Second
+			waits := make(chan time.Duration, 16)
+			run(t, fake.server.URL, "bld_key", rhythm, func(options *socket.Options) {
+				options.Wait = func(ctx context.Context, wait time.Duration) error {
+					select {
+					case waits <- wait:
+					default:
+					}
+					select {
+					case <-time.After(10 * time.Millisecond):
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+			})
+			for range 3 {
+				require.LessOrEqual(t, <-waits, time.Second)
+			}
+		})
+	}
+}
+
+// A connection replaced at once counts its dial's time in the standby cap like a refused one (B85).
+func TestAReplacedConnectionsTimeCountsInTheStandbyCap(t *testing.T) {
+	t.Parallel()
+	const lasted, standbyCap = 300 * time.Millisecond, time.Second
+	fake := newFrameServer(t, func(conn *websocket.Conn) {
+		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 600, FenceSeconds: 570})
+		time.Sleep(lasted)
+		closeWith(protocol.CloseReplaced)(conn)
+	})
+	rhythm := quick
+	rhythm.BackoffFirst, rhythm.BackoffCap, rhythm.StandbyCap = 5*time.Second, 5*time.Second, standbyCap
+	waits := make(chan time.Duration, 16)
+	run(t, fake.server.URL, "bld_key", rhythm, func(options *socket.Options) {
+		options.Wait = func(ctx context.Context, wait time.Duration) error {
+			select {
+			case waits <- wait:
+			default:
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	})
+	require.LessOrEqual(t, <-waits, standbyCap-lasted)
+}

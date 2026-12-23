@@ -38,8 +38,12 @@ type Rhythm struct {
 	// agent holds a running run.
 	BackoffFirst, BackoffCap, HoldingCap time.Duration
 	// FenceAfter is the self-fence's bound: the age of the last frame from the leader at which the
-	// agent stops its running sandboxes.
+	// agent stops its running sandboxes. A welcome that names fenceSeconds replaces it until the
+	// next welcome.
 	FenceAfter time.Duration
+	// StandbyCap bounds the wait between dials once a welcome named fenceSeconds: its leader has
+	// standbys, whose takeover an idle agent must not sleep through.
+	StandbyCap time.Duration
 	// CloseTimeout bounds the stop's close handshake: how long the agent waits for the leader's
 	// close after its own before it ends the connection anyway (B86, B89).
 	CloseTimeout time.Duration
@@ -55,6 +59,7 @@ const (
 	defaultHoldingCap     = time.Second
 	defaultFenceAfter     = 45 * time.Second
 	defaultCloseTimeout   = 10 * time.Second
+	defaultStandbyCap     = 5 * time.Second
 	// writeTimeout bounds one write of a frame.
 	writeTimeout = 10 * time.Second
 )
@@ -65,6 +70,7 @@ func (r Rhythm) withDefaults() Rhythm {
 		WelcomeTimeout: or(r.WelcomeTimeout, defaultWelcomeTimeout), BackoffFirst: or(r.BackoffFirst, defaultBackoffFirst),
 		BackoffCap: or(r.BackoffCap, defaultBackoffCap), HoldingCap: or(r.HoldingCap, defaultHoldingCap),
 		FenceAfter: or(r.FenceAfter, defaultFenceAfter), CloseTimeout: or(r.CloseTimeout, defaultCloseTimeout),
+		StandbyCap: or(r.StandbyCap, defaultStandbyCap),
 	}
 }
 
@@ -117,6 +123,9 @@ type Socket struct {
 	emitter     wideevent.Emitter
 	rhythm      Rhythm
 	fence       *fenceClock
+	// standbys says that the last welcome named fenceSeconds; only Run's goroutine reads and
+	// writes it.
+	standbys bool
 
 	reconnects prometheus.Counter
 
@@ -240,6 +249,7 @@ func (s *Socket) Run(ctx context.Context) error {
 		if dials > 0 {
 			s.reconnects.Inc()
 		}
+		dialled := time.Now()
 		ended := s.connect(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -255,7 +265,11 @@ func (s *Socket) Run(ctx context.Context) error {
 		if ended.welcomed && ended.code != protocol.CloseReplaced {
 			wait = s.rhythm.BackoffFirst
 		}
-		if err := s.pause(ctx, wait, healable(ended.code)); err != nil {
+		var spent time.Duration // of the standby cap, by a dial that got no welcome or was replaced
+		if !ended.welcomed || ended.code == protocol.CloseReplaced {
+			spent = time.Since(dialled)
+		}
+		if err := s.pause(ctx, wait, healable(ended.code), spent); err != nil {
 			return err
 		}
 		wait = min(2*wait, s.rhythm.BackoffCap)
@@ -272,8 +286,12 @@ func healable(code int) bool {
 }
 
 // pause waits before the next dial for nextWait's time (B82).
-func (s *Socket) pause(ctx context.Context, wait time.Duration, healable bool) error {
+func (s *Socket) pause(ctx context.Context, wait time.Duration, healable bool, spent time.Duration) error {
 	wait = s.rhythm.nextWait(wait, rand.N(wait/5+1), healable, s.holding != nil && s.holding()) //nolint:gosec // G404: jitter needs no cryptographic randomness
+	// After every refusal too: a standby's "not the leader" must not keep the agent away.
+	if s.standbys {
+		wait = min(wait, max(s.rhythm.StandbyCap-spent, 0)) // from one dial's start to the next's
+	}
 	return s.wait(ctx, wait)
 }
 
@@ -493,8 +511,15 @@ func (s *Socket) greet(current *connection, deadline time.Time) (*protocol.Welco
 	if err := protocol.Decode(data, &welcome); err != nil {
 		return nil, current.closeMalformed(err)
 	}
+	s.follow(&welcome)
 	s.fence.frame() // a welcome shows a leader (B85); a rejected greeting shows none
 	return &welcome, nil
+}
+
+// follow takes the bounds of the welcome's leader (B85): its fenceSeconds, else the agent's own.
+func (s *Socket) follow(welcome *protocol.Welcome) {
+	s.standbys = welcome.FenceSeconds > 0
+	s.fence.bound(or(time.Duration(welcome.FenceSeconds)*time.Second, s.rhythm.FenceAfter))
 }
 
 // closeCause reads once more, by the dial's deadline, after a failed hello: a server that closed

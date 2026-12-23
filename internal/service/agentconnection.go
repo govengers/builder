@@ -135,6 +135,9 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	d.mutex.Unlock()
 	d.assign() // the waits for its images are bounded from now, whatever the new one sends
 	defer d.beginRead()()
+	if err := d.promiseGrace(ctx); err != nil { // before a welcome tells a fence of it
+		return AgentWelcome{}, err
+	}
 	if err := d.awaitAssignments(ctx, key); err != nil {
 		return AgentWelcome{}, err
 	}

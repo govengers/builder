@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { backoff, LogStream, parseEnd, type LogEnd, type LogStatus, type SocketLike } from './stream'
+import { LiveConnection, type WebSocketLike } from '@/api/runtime'
+import { live } from '@/api/api'
+import { livePingMilliseconds, pair } from '@/session'
+import { effectScope } from 'vue'
+import { useLogStream } from './follow'
+import { ManualClock } from '@/testing/clock'
+import { backoff, LogStream, onLiveOpened, parseEnd, type LogEnd, type LogStatus, type LogStreamOptions, type SocketLike } from './stream'
 
 /** A fake WebSocket the test drives: open, frames, close. */
 class FakeSocket implements SocketLike {
@@ -16,14 +22,14 @@ class FakeSocket implements SocketLike {
   close(code?: number): void { this.closed = code ?? 1005 }
 }
 
-function harness(probeStatus = 200) {
+function harness(probeStatus = 200, make: (options: LogStreamOptions) => LogStream = (options) => new LogStream(options)) {
   const sockets: FakeSocket[] = []
   const timers: { milliseconds: number; run: () => void }[] = []
   const bytes: number[] = []
   const ends: LogEnd[] = []
   const statuses: LogStatus[] = []
   const probes: string[] = []
-  const stream = new LogStream({
+  const stream = make({
     runID: 'run-1',
     origin: { protocol: 'https:', host: 'builder.example.com' },
     onBytes: (chunk, offset) => { bytes.push(...chunk); expect(offset).toBe(bytes.length) },
@@ -231,4 +237,166 @@ describe('log stream', () => {
     expect(parseEnd('{"type":"ping"}')).toBeUndefined()
     expect(parseEnd('not json')).toBeUndefined()
   })
+})
+
+/** A live socket the test drives: it opens, and answers each ping or says nothing. */
+class LiveSocket implements WebSocketLike {
+  readyState = 0
+  onopen: ((event: unknown) => void) | null = null
+  onmessage: ((event: { data: unknown }) => void) | null = null
+  onclose: ((event: { code: number; reason: string }) => void) | null = null
+  onerror: ((event: unknown) => void) | null = null
+  silent = false
+  answered = 0
+  open(): void {
+    this.readyState = 1
+    this.onopen?.({})
+  }
+  send(data: string): void {
+    const request = JSON.parse(data) as { id: string; op: string }
+    if (this.silent) return
+    this.answered++
+    const subscription = request.op === 'subscribe' ? { subscription: request.id } : {}
+    this.onmessage?.({ data: JSON.stringify({ id: request.id, ok: true, status: 200, ...subscription }) })
+  }
+  close(): void { this.readyState = 3 }
+  lose(code: number): void {
+    this.readyState = 3
+    this.onclose?.({ code, reason: '' })
+  }
+}
+
+/** A live connection on a manual clock, with a live read so it holds a socket. */
+function liveConnection() {
+  const clock = new ManualClock()
+  const sockets: LiveSocket[] = []
+  const connection = new LiveConnection({
+    url: 'wss://builder.example.com/api/v1/socket', pingInterval: livePingMilliseconds, random: () => 0.5, clock,
+    WebSocket: class extends LiveSocket {
+      constructor() {
+        super()
+        sockets.push(this)
+      }
+    },
+  })
+  connection.subscribe(live.runs, {}, { next: () => undefined, error: () => undefined })
+  // steps of 250 ms: whole seconds would round each ping up to the next one and hide a slower interval
+  const step = (): void => clock.advance(250)
+  const seconds = (count: number): void => { for (let quarter = 0; quarter < count * 4; quarter++) step() }
+  return { connection, sockets, step, seconds }
+}
+
+test('a server that goes silent has both sockets replaced within 16 s, no byte twice or missing', () => {
+  const { connection, sockets, step, seconds } = liveConnection()
+  sockets[0]!.open()
+  const scope = effectScope()
+  const log = harness(200, (options) => scope.run(() => useLogStream(connection)(options))!)
+  log.last().open()
+  log.last().send(frame(1, 2))
+  seconds(60)
+  expect(sockets).toHaveLength(1) // a server that answers: nothing is replaced
+  expect(log.sockets).toHaveLength(1)
+
+  const answered = sockets[0]!.answered
+  while (sockets[0]!.answered === answered) step()
+  sockets[0]!.silent = true // right after an answer, the latest the silence can be noticed; no close ever comes
+  let waited = 0
+  for (; sockets.length === 1 && waited < 60; waited += 0.25) step()
+  sockets[1]!.open()
+
+  expect(waited).toBeLessThanOrEqual(16)
+  expect(log.sockets).toHaveLength(2)
+  expect(log.sockets[0]!.closed).toBe(1000)
+  expect(log.last().url).toEndWith('/log?offset=2')
+  log.sockets[0]!.send(frame(3)) // the old socket is not heard any more
+  log.last().open()
+  log.last().send(frame(3, 4))
+  expect(log.bytes).toEqual([1, 2, 3, 4])
+  scope.stop()
+  expect(log.last().closed).toBe(1000)
+  connection.end()
+})
+
+// A view's stream, opened while the live socket is in the given state, then that socket opens.
+for (const [name, lose] of [
+  ['before the first socket opened', () => undefined],
+  ['while the client reconnects', (socket: LiveSocket) => socket.lose(1006)],
+  ['while the client connects again after a going-away close', (socket: LiveSocket) => socket.lose(1001)],
+] as const) {
+  test(`a view's log opened ${name} is opened anew once the live socket is open`, () => {
+    const { connection, sockets, seconds } = liveConnection()
+    if (name !== 'before the first socket opened') {
+      sockets[0]!.open()
+      lose(sockets[0]!)
+      seconds(name.includes('going-away') ? 1 : 0)
+      expect(connection.status).toBe(name.includes('going-away') ? 'connecting' : 'reconnecting')
+    }
+    const urls: string[] = []
+    const scope = effectScope()
+    scope.run(() => useLogStream(connection)({
+      runID: 'run-1', origin: { protocol: 'https:', host: 'builder.example.com' }, onBytes: () => undefined, onEnd: () => undefined,
+      connect: (url) => { urls.push(url); return new FakeSocket(url) },
+    }))
+    seconds(2)
+    expect(urls).toHaveLength(1)
+
+    sockets[sockets.length - 1]!.open()
+
+    expect(urls).toHaveLength(2)
+    scope.stop()
+    connection.end()
+  })
+}
+
+test('the live connection the app signs in with pings at that interval', () => {
+  expect(pair.value.connection['options'].pingInterval).toBe(livePingMilliseconds)
+})
+
+test('a reopen gives a hanging diagnosis up, dials at once at the offset and ignores its late answer', async () => {
+  const sockets: FakeSocket[] = []
+  const timers: (() => void)[] = []
+  const answers: ((status: number) => void)[] = []
+  const stream = new LogStream({
+    runID: 'run-1', origin: { protocol: 'https:', host: 'builder.example.com' }, onBytes: () => undefined, onEnd: () => undefined,
+    connect: (url) => { const socket = new FakeSocket(url); sockets.push(socket); return socket },
+    probe: () => new Promise((resolve) => answers.push(resolve)),
+    delay: (_, run) => { timers.push(run); return () => undefined },
+  })
+  sockets[0]!.open()
+  sockets[0]!.send(frame(1, 2))
+  sockets[0]!.drop()
+  timers.shift()!()
+  sockets[1]!.drop() // never opened: diagnosed, and the question hangs
+  stream.retry()
+  expect(sockets).toHaveLength(2) // a change of the run waits for the diagnosis
+
+  stream.reopen()
+
+  expect(sockets).toHaveLength(3)
+  expect(sockets[2]!.url).toEndWith('/log?offset=2')
+  answers[0]!(404)
+  await Promise.resolve()
+  expect(stream.status).not.toBe('missing')
+  sockets[2]!.open()
+  expect(stream.status).toBe('open')
+})
+
+test('the live status calls only when it becomes open after it was not, and a log that is over ignores it', () => {
+  let opened = 0
+  const listener = onLiveOpened(() => opened++)
+  listener('open')
+  listener('open')
+  expect(opened).toBe(0)
+  for (const status of ['reconnecting', 'connecting', 'open', 'open'] as const) listener(status)
+  expect(opened).toBe(1)
+
+  const over = harness()
+  over.last().open()
+  over.last().send(end)
+  over.stream.reopen()
+  expect(over.sockets).toHaveLength(1)
+  const connecting = harness()
+  connecting.stream.reopen() // a handshake with a server that went silent gets no close
+  expect(connecting.sockets).toHaveLength(2)
+  expect(connecting.sockets[0]!.closed).toBe(1000)
 })

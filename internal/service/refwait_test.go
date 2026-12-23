@@ -31,6 +31,7 @@ type originGate struct {
 	mutex  sync.Mutex
 	held   chan struct{} // non-nil: requests wait for it
 	status int           // non-zero: requests are answered with it
+	gone   bool          // requests get no answer: their connection closes
 }
 
 func (g *originGate) wrap(backend http.Handler) http.Handler {
@@ -46,14 +47,25 @@ func (g *originGate) wrap(backend http.Handler) http.Handler {
 			}
 		}
 		g.mutex.Lock()
-		status := g.status
+		status, gone := g.status, g.gone
 		g.mutex.Unlock()
+		if gone {
+			panic(http.ErrAbortHandler)
+		}
 		if status != 0 {
 			http.Error(writer, "the origin's own words, at https://code.example.com", status)
 			return
 		}
 		backend.ServeHTTP(writer, request)
 	})
+}
+
+// drop makes the origin unreachable and keeps its port: closed, a test running beside would get
+// the port for its own code host, which this one's client trusts and fetches from.
+func (g *originGate) drop() {
+	g.mutex.Lock()
+	defer g.mutex.Unlock()
+	g.gone = true
 }
 
 func (g *originGate) hold() {
@@ -897,7 +909,7 @@ func TestNothingIsRequestedForARunCancelledWhileItsCommitWasLookedFor(t *testing
 func TestAnUnreachableOriginIsNamedWithoutItsAddress(t *testing.T) {
 	t.Parallel()
 	fixture := newMirrored(t, testapplication.ExecutionOptions{})
-	fixture.host.server.Close()
+	fixture.gate.drop()
 	id := requestRefRun(t, fixture.application, unknownCommit())
 
 	require.Eventually(t, func() bool {

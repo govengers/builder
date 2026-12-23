@@ -9,6 +9,7 @@
 // 403 is a refusal, which a reconnect would not change; a 4401 close or a 401 means the session
 // ended, so the stream stops and the page sends the user to sign in.
 // The browser authenticates the socket with the session cookie of its upgrade; nothing else.
+import type { LiveStatus } from '@/api/runtime'
 import type { RunState, Verdict } from '@/api/types'
 
 /** The closing frame of a log. */
@@ -63,8 +64,27 @@ export interface LogStreamOptions {
   delay?: (milliseconds: number, run: () => void) => () => void
 }
 
+/** How long the plain HTTP question of a failed socket may take: a silent server never answers. */
+const probeMilliseconds = 10_000
+
 /** A final no of the server (B72, B75): 1008, with the reason "the log was pruned..." for a pruned log. */
 const closePolicy = 1008
+
+/**
+ * Takes the live connection's status, in order, and calls opened each time it becomes open after it
+ * was not. Any status before counts: after a going-away close the client says `connecting`, as at
+ * its first socket, and a log's socket to the same server is as dead as the one it lost.
+ */
+export function onLiveOpened(opened: () => void): (status: LiveStatus) => void {
+  let down = false
+  return (status) => {
+    if (status !== 'open') down = true
+    else if (down) {
+      down = false
+      opened()
+    }
+  }
+}
 
 /** The backoff before the n-th reconnect in a row: 0.5 s doubling up to 10 s. */
 export function backoff(attempt: number): number {
@@ -101,6 +121,8 @@ export class LogStream {
   private attempts = 0
   private cancelDelay: (() => void) | undefined
   private diagnosing = false
+  /** The number of the diagnosis whose answer counts: a forced reopen gives the running one up. */
+  private diagnosis = 0
   private retryPending = false
   private state: LogStatus = 'connecting'
   private readonly options: Required<Omit<LogStreamOptions, 'onStatus' | 'onSignedOut' | 'onRestart' | 'unit'>> & Pick<LogStreamOptions, 'onStatus' | 'onSignedOut' | 'onRestart' | 'unit'>
@@ -109,7 +131,7 @@ export class LogStream {
     this.options = {
       origin: globalThis.location,
       connect: (url) => new WebSocket(url) as unknown as SocketLike,
-      probe: async (url) => (await fetch(url, { credentials: 'same-origin', cache: 'no-store' })).status,
+      probe: async (url) => (await fetch(url, { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(probeMilliseconds) })).status,
       delay: (milliseconds, run) => {
         const timer = setTimeout(run, milliseconds)
         return () => clearTimeout(timer)
@@ -136,11 +158,20 @@ export class LogStream {
    * there is never more than one attempt at a time. An open, ended or closed stream ignores it.
    */
   retry(): void {
-    if (this.state === 'ended' || this.state === 'closed' || this.state === 'refused' || this.state === 'signedOut' || this.state === 'pruned' || this.state === 'stopped' || this.state === 'open') return
-    if (this.socket !== undefined || this.diagnosing) {
-      this.retryPending = true
-      return
-    }
+    if (this.state === 'open') return
+    if (this.socket !== undefined || this.diagnosing) this.retryPending = true
+    else this.reopen()
+  }
+
+  /**
+   * Opens the log anew at its offset, whatever its socket seems to do: the socket is given up and
+   * what it has not delivered yet comes again on the next one. A diagnosis of a failed attempt is
+   * given up too, its answer ignored; a stream that is over ignores the call.
+   */
+  reopen(): void {
+    if (this.state === 'ended' || this.state === 'closed' || this.state === 'refused' || this.state === 'signedOut' || this.state === 'pruned' || this.state === 'stopped') return
+    this.diagnosis++
+    this.diagnosing = false
     this.cancelDelay?.()
     this.cancelDelay = undefined
     this.attempts = 0
@@ -225,14 +256,15 @@ export class LogStream {
   /** A socket that never opened: a 404 is a run without a log; anything else is retried. */
   private async diagnose(): Promise<void> {
     this.diagnosing = true
+    const diagnosis = ++this.diagnosis
     let status = 0
     try {
       status = await this.options.probe(this.url('http'))
     } catch {
-      status = 0 // unreachable: retried like a drop
-    } finally {
-      this.diagnosing = false
+      status = 0 // unreachable or too slow: retried like a drop
     }
+    if (diagnosis !== this.diagnosis) return // given up for a new socket
+    this.diagnosing = false
     if (this.state === 'closed') return
     if (status === 401) {
       this.signedOut()

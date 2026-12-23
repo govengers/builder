@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -307,5 +308,50 @@ func TestATimeoutThatIsNotRedIsMalformed(t *testing.T) {
 		}
 		require.ErrorIs(t, finishedError, protocol.ErrMalformed, verdict)
 		require.ErrorIs(t, helloError, protocol.ErrMalformed, verdict)
+	}
+}
+
+// fenceSeconds is left out without standbys, so an older agent's welcome is unchanged and a newer
+// agent keeps its own fence; an older agent ignores it, as any field it does not know (B85).
+func TestAWelcomesFenceIsLeftOutWithoutStandbys(t *testing.T) {
+	t.Parallel()
+	welcome := protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1, Assignments: []protocol.Assign{}, PoolTargets: []protocol.PoolTarget{}}
+	data, err := json.Marshal(welcome)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "fenceSeconds")
+
+	older := []byte(`{"type":"welcome","epoch":1,"generation":1,"graceSeconds":150,"aFieldToCome":120,"assignments":[],"poolTargets":[]}`)
+	var decoded protocol.Welcome
+	require.NoError(t, protocol.Decode(older, &decoded), "an unknown field is ignored")
+	require.Zero(t, decoded.FenceSeconds, "a welcome without the field")
+
+	welcome.GraceSeconds, welcome.FenceSeconds = 150, 120
+	data, err = json.Marshal(welcome)
+	require.NoError(t, err)
+	decoded = protocol.Welcome{}
+	require.NoError(t, protocol.Decode(data, &decoded))
+	require.EqualValues(t, 120, decoded.FenceSeconds)
+	for _, explicit := range []string{`0`, `null`} {
+		frame := []byte(`{"type":"welcome","epoch":1,"generation":1,"graceSeconds":150,"fenceSeconds":` + explicit + `,"assignments":[],"poolTargets":[]}`)
+		require.ErrorIs(t, protocol.Decode(frame, &protocol.Welcome{}), protocol.ErrMalformed, "fenceSeconds %s", explicit)
+	}
+
+	for name, bounds := range map[string]struct {
+		grace int
+		fence protocol.FenceBound
+	}{
+		"a fence below 0":                {150, -1},
+		"a fence past the grace less 30": {150, 121},
+		"a fence past the grace":         {150, 3600},
+		"a grace past the longest":       {601, 571},
+		"an hour's grace":                {3600, 3570},
+		"a grace that would overflow":    {math.MinInt, 100000},
+		"a grace of the margin alone":    {30, 1},
+		"a fence without a grace":        {0, 120},
+	} {
+		welcome.GraceSeconds, welcome.FenceSeconds = bounds.grace, bounds.fence
+		data, err = json.Marshal(welcome)
+		require.NoError(t, err)
+		require.ErrorIs(t, protocol.Decode(data, &protocol.Welcome{}), protocol.ErrMalformed, name)
 	}
 }

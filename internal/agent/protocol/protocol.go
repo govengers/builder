@@ -280,14 +280,46 @@ func (h *Hello) validate() error {
 	return nil
 }
 
+// The bounds of a grace and a fence (B85): a fence the leader names is at least
+// FenceMarginSeconds shorter than its grace, and that grace is at most
+// MaximumStandbyGraceSeconds. The margin holds the largest fence of 570 s on an agent's clock
+// that is FenceDriftPerMille slow, 570/0.995 s and so 2.86 s late, the 21 s its kill takes and
+// FenceNetworkSeconds for the network.
+const (
+	MaximumStandbyGraceSeconds = 600
+	FenceMarginSeconds         = 30
+	FenceDriftPerMille         = 5
+	FenceNetworkSeconds        = 6
+)
+
+// FenceBound is welcome's fenceSeconds: left out for none, so one that is there is not 0.
+type FenceBound int
+
+// UnmarshalJSON refuses an explicit 0; validate judges every other value.
+func (f *FenceBound) UnmarshalJSON(data []byte) error {
+	var seconds int
+	if err := json.Unmarshal(data, &seconds); err != nil {
+		return err
+	}
+	if seconds == 0 {
+		return errors.New("a fence of 0 s: the field is left out for none")
+	}
+	*f = FenceBound(seconds)
+	return nil
+}
+
 // Welcome is the leader's answer to a hello (B82): its epoch, the connection's generation, the
 // grace of B85 and the agent's running runs to deliver again (B83, B86).
 type Welcome struct {
-	Type         string   `json:"type"`
-	Epoch        int64    `json:"epoch"`
-	Generation   int64    `json:"generation"`
-	GraceSeconds int      `json:"graceSeconds"`
-	Assignments  []Assign `json:"assignments"`
+	Type         string `json:"type"`
+	Epoch        int64  `json:"epoch"`
+	Generation   int64  `json:"generation"`
+	GraceSeconds int    `json:"graceSeconds"`
+	// FenceSeconds is the agent's self-fence's bound under this leader (B85), which also makes it
+	// dial at least every 5 s; 0, the field left out: the agent's own 45 s, as of a leader without
+	// standbys or one older than the field.
+	FenceSeconds FenceBound `json:"fenceSeconds,omitempty"`
+	Assignments  []Assign   `json:"assignments"`
 	// PoolTargets are the leader's targets of the pool at the connection's start, of the generation
 	// PoolGeneration (B91); a later change comes as a poolTargets frame.
 	PoolTargets    []PoolTarget `json:"poolTargets"`
@@ -420,6 +452,10 @@ func (w *Welcome) validate() error {
 		return fmt.Errorf("type %q, not %q", w.Type, TypeWelcome)
 	case w.Generation <= 0:
 		return errors.New("generation 0")
+	// The grace's own bounds come before the subtraction, which a grace far below 0 overflows.
+	case w.FenceSeconds < 0 || w.FenceSeconds > 0 &&
+		(w.GraceSeconds <= FenceMarginSeconds || w.GraceSeconds > MaximumStandbyGraceSeconds || int(w.FenceSeconds) > w.GraceSeconds-FenceMarginSeconds):
+		return fmt.Errorf("a fence of %d s under a grace of %d s", w.FenceSeconds, w.GraceSeconds)
 	case w.WorkspaceBounds != nil && (w.WorkspaceBounds.MaximumFiles <= 0 || w.WorkspaceBounds.MaximumBytes <= 0):
 		return errors.New("workspace bounds that are not positive")
 	case w.PoolGeneration < 0:

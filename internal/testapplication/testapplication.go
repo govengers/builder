@@ -318,6 +318,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 				application.Execution.Dispatcher.Pause()
 			}, Establish: application.Execution.Dispatcher.Resume, Led: application.Agents.Leading}
 		}
+		hooks.Withdrawn, hooks.Restored = application.Agents.Paused, application.Agents.Restored
 		go func() { led <- application.Leader.Run(ctx, hooks) }()
 	} else {
 		led <- nil
