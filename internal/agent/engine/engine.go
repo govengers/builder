@@ -1,4 +1,4 @@
-// Package engine is the agent's client of the container runtime's Engine API (design B80): the
+// Package engine is the agent's runtime (internal/agent/containers) on Docker's Engine API (design B80): the
 // official Go client with the API version negotiated, never a command-line process per call. An
 // image's digest is read fresh at each lookup (B91): the daemon drops the events of a slow
 // subscriber without ending its stream, so a digest kept current by image events could never be
@@ -22,12 +22,9 @@ import (
 	"github.com/moby/moby/client"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/model"
 )
-
-// AgentLabel names the agent instance that made a container (B90): the agent watches only its
-// own.
-const AgentLabel = "builder.agent"
 
 // The calls the metrics name.
 const (
@@ -49,33 +46,27 @@ const (
 )
 
 // Options are the client's dependencies; every field is required. Socket is the runtime's unix
-// socket (DOCKER_SOCKET); Instance the agent's instance, whose containers' events go to
-// ContainerEvent, which must return at once. Opened is told every time the event stream opened:
-// reopened when a stream that had run ended before, so events of the gap may be lost and the agent
-// lists its containers again (B88).
+// socket (DOCKER_SOCKET); Instance the agent's instance, whose containers it lists and watches.
 type Options struct {
-	Socket         string
-	Instance       string
-	Registerer     prometheus.Registerer
-	Namespace      string
-	ContainerEvent func(event events.Message)
-	Opened         func(reopened bool)
+	Socket     string
+	Instance   string
+	Registerer prometheus.Registerer
+	Namespace  string
 }
 
 // Engine is the agent's Engine API client.
 type Engine struct {
-	client         *client.Client
-	instance       string
-	containerEvent func(event events.Message)
-	opened         func(reopened bool)
-	metrics        *metrics
+	client   *client.Client
+	instance string
+	metrics  *metrics
 }
+
+var _ containers.Runtime = (*Engine)(nil)
 
 // New checks the options and builds the client; it dials nothing yet.
 func New(options *Options) (*Engine, error) {
-	if options == nil || options.Socket == "" || options.Instance == "" || options.Registerer == nil || options.ContainerEvent == nil ||
-		options.Opened == nil {
-		return nil, errors.New("engine: the Socket, the Instance, the Registerer, ContainerEvent and Opened are required")
+	if options == nil || options.Socket == "" || options.Instance == "" || options.Registerer == nil {
+		return nil, errors.New("engine: the Socket, the Instance and the Registerer are required")
 	}
 	metrics, err := newMetrics(options.Registerer, options.Namespace)
 	if err != nil {
@@ -87,9 +78,7 @@ func New(options *Options) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("engine: %w", err)
 	}
-	return &Engine{
-		client: engineClient, instance: options.Instance, containerEvent: options.ContainerEvent, opened: options.Opened, metrics: metrics,
-	}, nil
+	return &Engine{client: engineClient, instance: options.Instance, metrics: metrics}, nil
 }
 
 // Close releases the client's connections.
@@ -128,21 +117,19 @@ func (e *Engine) Digest(ctx context.Context, reference string) (string, error) {
 	return inspected.ID, nil
 }
 
-// Watch runs the one event stream until ctx ends, handing the events of the agent's own
-// containers to ContainerEvent. A stream is opened from a time taken before its opening, so the
+// Watch runs the one event stream until ctx ends, telling the die and oom events of the agent's
+// own containers, and EventGap each time it opened. A stream is opened from a time taken before its opening, so the
 // daemon replays what came between (a duplicate is harmless). One that ends is opened again after
 // a wait that doubles from reopenFirst to reopenCap, reset only by a stream that ran for
 // steadyAfter (RES-003), so a daemon or proxy that ends every stream at once is no hot loop.
-func (e *Engine) Watch(ctx context.Context) error {
+func (e *Engine) Watch(ctx context.Context, tell func(containers.Event)) error {
 	wait := reopenFirst
-	ran := false // a stream opened before: the next opening is a reopening
 	for {
-		opened, steady := e.stream(ctx, ran)
+		opened, steady := e.stream(ctx, tell)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if opened {
-			ran = true
 			e.metrics.restarts.Inc()
 		}
 		if steady {
@@ -164,7 +151,7 @@ func (e *Engine) Watch(ctx context.Context) error {
 // stream opens the event stream once, within callTimeout to its response's header, and reads it
 // until it ends; it answers whether it opened (its header came with 200, even if the stream ended
 // right after) and whether it ran for steadyAfter from its opening.
-func (e *Engine) stream(ctx context.Context, reopened bool) (bool, bool) {
+func (e *Engine) stream(ctx context.Context, tell func(containers.Event)) (bool, bool) {
 	streaming, cancel := context.WithCancel(ctx)
 	defer cancel()
 	header := make(chan struct{}, 1)
@@ -175,7 +162,7 @@ func (e *Engine) stream(ctx context.Context, reopened bool) (bool, bool) {
 		}
 	})
 	since := time.Now()
-	filters := client.Filters{}.Add("type", string(events.ContainerEventType)).Add("label", AgentLabel+"="+e.instance)
+	filters := client.Filters{}.Add("type", string(events.ContainerEventType)).Add("label", containers.AgentLabel+"="+e.instance)
 	opening := time.AfterFunc(callTimeout, cancel) // Events returns once the response's header came
 	result := e.client.Events(streaming, client.EventsListOptions{Since: timestamp(since), Filters: filters})
 	opening.Stop()
@@ -191,17 +178,32 @@ func (e *Engine) stream(ctx context.Context, reopened bool) (bool, bool) {
 	}
 	e.metrics.observe(callEvents, since, nil)
 	openedAt := time.Now()
-	e.opened(reopened)
+	tell(containers.Event{Kind: containers.EventGap})
 	for {
 		select {
 		case message := <-result.Messages:
-			if message.Type == events.ContainerEventType && message.Actor.Attributes[AgentLabel] == e.instance {
-				e.containerEvent(message)
+			if event, ok := e.event(message); ok {
+				tell(event)
 			}
 		case <-result.Err: //nolint:errcheck // any end (EOF, a daemon restart, a decode error) is a reopening, counted by restarts
 			return true, time.Since(openedAt) >= steadyAfter
 		}
 	}
+}
+
+// event is what a message of the stream says of one of the agent's containers: its end or a kill
+// for memory (B88); the stream's other actions are no evidence.
+func (e *Engine) event(message events.Message) (containers.Event, bool) {
+	if message.Type != events.ContainerEventType || message.Actor.Attributes[containers.AgentLabel] != e.instance {
+		return containers.Event{}, false
+	}
+	switch message.Action { //nolint:exhaustive // see above
+	case events.ActionDie:
+		return containers.Event{Kind: containers.EventEnded, Container: message.Actor.ID}, true
+	case events.ActionOOM:
+		return containers.Event{Kind: containers.EventOutOfMemory, Container: message.Actor.ID}, true
+	}
+	return containers.Event{}, false
 }
 
 // headerKey carries, in an event stream's request, what tells the stream its header came.

@@ -23,7 +23,7 @@ func proves(t *testing.T, shape func(*fakeRuntime)) (*fakeRuntime, string, error
 	})
 	require.NoError(t, err)
 	runtime.executor = func() *execute.Executor { return executor }
-	return runtime, data, executor.ProveCgroups(t.Context(), "sha256:agent")
+	return runtime, data, executor.ProveCgroups(t.Context(), "example.com/agent:1", "sha256:agent")
 }
 
 // A probe container of the agent's own image whose cgroup is where the agent reads proves the
