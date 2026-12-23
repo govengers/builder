@@ -58,8 +58,9 @@ type AgentObserver interface {
 	// ReceivedLog is a binary frame of a current connection: log bytes (B89).
 	ReceivedLog(key uuid.UUID, generation int64, frame []byte) error
 	Disconnected(key uuid.UUID, generation int64)
-	// PoolReported follows a pool report of a current connection that the hub took (B91).
-	PoolReported(key uuid.UUID)
+	// PoolChanged follows a change of what the pool says of the agents' images: a report the hub
+	// took, or new targets (B91).
+	PoolChanged()
 	// Revoked is an agent whose key was revoked or deleted, connected or not.
 	Revoked(key uuid.UUID)
 	// Owners are the agents that own running runs, connected or not: their keys are checked
@@ -194,7 +195,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	}
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
-		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects),
+		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
 		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
 		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
 	}

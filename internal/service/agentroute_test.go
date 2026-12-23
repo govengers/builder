@@ -241,7 +241,7 @@ func TestTheEndOfTheHoldersConnectionStartsTheWaitAnew(t *testing.T) {
 			holder.Capacity(1, 0, 0)
 			other := connectAnswerAgent(t, application, "agent-2")
 			other.holds(t, application, projectID)
-			other.Capacity(1, 0, 0)
+			other.Capacity(1, 1, 0) // free from the start: nothing but the holder's end brings a walk
 			run := requestRef(t, application, commit)
 			time.Sleep(wait + 500*time.Millisecond) //nolint:forbidigo // the run ages past the wait
 
@@ -254,7 +254,6 @@ func TestTheEndOfTheHoldersConnectionStartsTheWaitAnew(t *testing.T) {
 			}
 			require.Eventually(t, func() bool { return application.Agents.PoolDigest(holder.key, projectID, firstImage) == "" },
 				5*time.Second, 10*time.Millisecond)
-			other.Capacity(1, 1, 0)
 			other.assigned(t, run)
 			require.GreaterOrEqual(t, time.Since(left), wait)
 		})

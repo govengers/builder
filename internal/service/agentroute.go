@@ -3,8 +3,6 @@ package service
 import (
 	"bytes"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 // imageWaitLimit bounds, in waits from a run's offer (an hour at the default grace), how long ends
@@ -45,7 +43,7 @@ func (d *AgentDispatch) route(run waitingRun, routes imageRoutes) (agent *dispat
 	if limit := run.offered.Add(imageWaitLimit * d.imageWait); end.After(limit) {
 		end = limit
 	}
-	if time.Now().Before(end) {
+	if routes.now.Before(end) {
 		return nil, end
 	}
 	return other, time.Time{}
@@ -117,5 +115,6 @@ func (d *AgentDispatch) disarmImageWait() {
 	}
 }
 
-// PoolReported implements AgentObserver: an agent's report may name an image a run waits for.
-func (d *AgentDispatch) PoolReported(uuid.UUID) { d.assign() }
+// PoolChanged implements AgentObserver: a report may name an image a run waits for, and new
+// targets may take a hold away, after which the run's wait is to be armed.
+func (d *AgentDispatch) PoolChanged() { d.assign() }

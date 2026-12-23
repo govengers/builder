@@ -536,7 +536,7 @@ func (d *AgentDispatch) Stop() {
 func (d *AgentDispatch) assign() {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if d.ctx == nil || d.paused || d.ctx.Err() != nil {
+	if d.ctx == nil || d.paused || d.ctx.Err() != nil || len(d.waiting) == 0 {
 		return
 	}
 	var earliest time.Time

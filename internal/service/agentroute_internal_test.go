@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
 )
 
 const routedImage = "example.com/sandbox:1"
@@ -27,7 +29,7 @@ func (routes routing) pick(run waitingRun) (*dispatchedAgent, time.Time) {
 func newRouting(wait time.Duration) routing {
 	return routing{
 		AgentDispatch: &AgentDispatch{
-			hub: &AgentHub{pool: newAgentPool(nil)}, imageWait: wait,
+			hub: &AgentHub{pool: newAgentPool(nil, wait)}, imageWait: wait,
 			agents: map[uuid.UUID]*dispatchedAgent{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		},
 		project: uuid.New(),
@@ -168,7 +170,7 @@ func TestAWalkReadsOneStateOfTheReports(t *testing.T) {
 func TestAPoolFrameOfAReplacedConnectionPublishesNothing(t *testing.T) {
 	t.Parallel()
 	key, project := uuid.New(), uuid.New()
-	hub := &AgentHub{pool: newAgentPool(nil), current: map[uuid.UUID]*agentLink{key: {generation: 2}}}
+	hub := &AgentHub{pool: newAgentPool(nil, time.Minute), current: map[uuid.UUID]*agentLink{key: {generation: 2}}}
 	frame := []byte(`{"type":"pool","generation":1,"projects":[{"project":"` + project.String() + `","digests":{"` + routedImage + `":"sha256:` + strings.Repeat("a", 64) + `"}}]}`)
 
 	require.NoError(t, hub.receivePool(key, 1, frame))
@@ -184,7 +186,7 @@ func TestAPoolFrameOfAReplacedConnectionPublishesNothing(t *testing.T) {
 // newer report does not name is held no longer, and everything goes with the connection.
 func TestThePoolHoldsFormerTargetsForTheRoutingAlone(t *testing.T) {
 	t.Parallel()
-	pool := newAgentPool(nil)
+	pool := newAgentPool(nil, time.Minute)
 	agent, project := uuid.New(), uuid.New()
 	report := func(digests map[string]string) {
 		pool.report(agent, protocol.Pool{Projects: []protocol.PoolProject{{Project: project, Digests: digests}}})
@@ -206,4 +208,72 @@ func TestThePoolHoldsFormerTargetsForTheRoutingAlone(t *testing.T) {
 
 	pool.forget(agent)
 	require.False(t, holds("old"))
+}
+
+// poolImages are the projects' images a refresh of the pool's targets reads.
+type poolImages []model.ProjectImage
+
+func (images *poolImages) Images(context.Context) ([]model.ProjectImage, error) { return *images, nil }
+
+// A hold of an earlier report is dropped when its reference is the target again, so an agent that
+// lost the image meanwhile takes no run for it before it reported it anew.
+func TestAHoldIsDroppedWhenItsReferenceIsATargetAgain(t *testing.T) {
+	t.Parallel()
+	agent, project := uuid.New(), uuid.New()
+	images := &poolImages{}
+	pool := newAgentPool(images, time.Minute)
+	target := func(reference string) {
+		*images = poolImages{{Project: project, Image: reference}}
+		_, err := pool.refresh(t.Context())
+		require.NoError(t, err)
+	}
+	report := func(reference string) {
+		pool.report(agent, protocol.Pool{Projects: []protocol.PoolProject{{Project: project, Digests: map[string]string{reference: "sha256:a"}}}})
+	}
+	former := projectImage{project: project, reference: "a"}
+	target("a")
+	report("a")
+	target("b")
+	report("b")
+	require.True(t, pool.routes().holds[agent][former])
+
+	target("a")
+	routes := pool.routes()
+	require.False(t, routes.holds[agent][former])
+	require.True(t, routes.holds[agent][projectImage{project: project, reference: "b"}], "no target any more")
+	require.NotZero(t, routes.departed[former], "a run of it waits for a report anew")
+}
+
+// Two runs of one walk are measured against one moment, so the younger never passes the older at
+// the end of their wait.
+func TestAWalkMeasuresItsWaitsAgainstOneMoment(t *testing.T) {
+	t.Parallel()
+	const wait = 50 * time.Millisecond
+	routes := newRouting(wait)
+	routes.connect(1, 1)
+	run := routes.run()
+	snapshot := routes.imageRoutes()
+	time.Sleep(2 * wait) //nolint:forbidigo // the walk crosses the run's deadline
+	agent, _ := routes.route(run, snapshot)
+	require.Nil(t, agent)
+}
+
+// A departure is forgotten once no routing waits after it, and an empty queue takes no snapshot of
+// the pool.
+func TestDeparturesExpireAndAnEmptyQueueReadsNoPool(t *testing.T) {
+	t.Parallel()
+	const kept = 50 * time.Millisecond
+	routes := newRouting(kept)
+	leave := func(first byte, reference string) {
+		agent := routes.connect(first, 1)
+		routes.reports(agent, map[string]string{reference: "sha256:a"})
+		routes.hub.pool.forget(agent.key)
+	}
+	leave(1, "a")
+	time.Sleep(2 * kept) //nolint:forbidigo // the first departure ages
+	leave(2, "b")
+	require.Len(t, routes.hub.pool.departed, 1)
+
+	routes.ctx, routes.hub = t.Context(), &AgentHub{} // a snapshot of this one would panic
+	require.NotPanics(t, routes.assign)
 }
