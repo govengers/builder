@@ -327,9 +327,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	}
 	h.seen[key] = generation
 	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello)}
-	if replaced != nil {
-		h.pool.forget(key) // the report is the connection's: the new one sends its own
-	}
+	h.pool.forget(key) // a report is its connection's: the new one sends its own
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
