@@ -127,8 +127,19 @@ func (s *serverSource) Open(ctx context.Context, project uuid.UUID) (Remote, err
 	}, nil
 }
 
+// RetryAfter is the wait a rate limit (429) asked for with the answer err stands for, 0 where
+// err stands for none. The wait of a 503 is not taken: the server's own backoff is shorter, and a
+// fetch after a takeover would wait seconds for nothing (B164).
+func RetryAfter(err error) time.Duration {
+	var status *origin.StatusError
+	if errors.As(err, &status) && status.Status == http.StatusTooManyRequests {
+		return status.RetryAfter
+	}
+	return 0
+}
+
 // serverFailure names a session's failure (B134): 503 is the server's repository under
-// maintenance, 404 a project it has none of, the network and other server errors ErrUnavailable;
+// maintenance, and 429, a proxy's rate limit, passes as it does (B164), 404 a project it has none of, the network and other server errors ErrUnavailable;
 // a refused credential (401) and everything else are final.
 func serverFailure(err error) error {
 	if err == nil {
@@ -139,7 +150,7 @@ func serverFailure(err error) error {
 	var upstream *origin.UpstreamError
 	named := error(nil)
 	switch {
-	case errors.As(err, &status) && status.Status == http.StatusServiceUnavailable:
+	case errors.As(err, &status) && (status.Status == http.StatusServiceUnavailable || status.Status == http.StatusTooManyRequests):
 		named = fmt.Errorf("%w: %w", ErrHeld, ErrUnavailable)
 	case errors.As(err, &status) && status.Status == http.StatusNotFound:
 		named = ErrNoRepository

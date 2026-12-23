@@ -782,7 +782,7 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 		if err := listen(groupContext, front.api, apiListener); err != nil {
 			return err
 		}
-		api := drainer{health: front.health, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
+		api := drainer{health: front, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
 		return api.drain(context.WithoutCancel(groupContext), front.api, front)
 	}))
 	group.Go(recovering(func() error {
@@ -850,7 +850,7 @@ func (c socketClosers) Close(ctx context.Context) error {
 
 // drainer stops serving in order (LAY-003).
 type drainer struct {
-	health         *health.Health                                 // the readiness it withdraws; nil for none
+	health         interface{ SetDraining() }                     // the readiness it withdraws; nil for none
 	readinessDelay time.Duration                                  // how long the load balancer gets to notice
 	budget         time.Duration                                  // the drain's one budget
 	wait           func(ctx context.Context, delay time.Duration) // waits for delay or ctx

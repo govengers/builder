@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,6 +21,7 @@ import (
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
+	"github.com/govengers/builder/internal/client/origin"
 )
 
 // objectsFailing answers each Fetch with the next of failures, then nil, and records the calls.
@@ -136,6 +139,75 @@ func TestAFetchFromAServerOutOfReachIsTriedAgain(t *testing.T) {
 	execution = executions.Execute(bounded, assign, func(time.Time) {})
 
 	require.Equal(t, "the run's objects could not be fetched: the server could not serve them (unavailable, or the repository under maintenance)", execution.Outcome.Summary)
+}
+
+// A server that asks for a wait is not asked inside it (B164).
+func TestAFetchWaitsAsLongAsTheServerAsks(t *testing.T) {
+	t.Parallel()
+	limited := fmt.Errorf("%w: %w", hostshare.ErrUnavailable, &origin.StatusError{Status: http.StatusTooManyRequests, RetryAfter: 2 * time.Second})
+	objects := &objectsFailing{failures: []error{limited, hostshare.ErrNoRepository}}
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
+	running(t, executions.Background)
+	began := time.Now()
+
+	execution := executions.Execute(t.Context(), protocol.Assign{Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}, func(time.Time) {})
+
+	require.GreaterOrEqual(t, time.Since(began), 2*time.Second)
+	require.Len(t, objects.fetches, 2)
+	require.Contains(t, execution.Outcome.Summary, "no repository")
+}
+
+// The wait a rate limit asks for is not cut to the backoff's cap (B164).
+func TestAFetchWaitsLongerThanItsBackoffsCapWhereAsked(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		limited := fmt.Errorf("%w: %w", hostshare.ErrUnavailable, &origin.StatusError{Status: http.StatusTooManyRequests, RetryAfter: time.Minute})
+		began, tries := time.Now(), 0
+
+		require.NoError(t, agent.UntilPassed(t.Context(), func() error {
+			tries++
+			if tries == 1 {
+				return limited
+			}
+			return nil
+		}))
+
+		require.Equal(t, time.Minute, time.Since(began))
+	})
+}
+
+// repairing are objects whose repair answers each of failures first.
+type repairing struct {
+	objectsFailing
+	repairs []error
+	tried   int
+}
+
+func (r *repairing) Repair(context.Context, uuid.UUID, string, string) error {
+	r.tried++
+	if len(r.repairs) == 0 {
+		return nil
+	}
+	failed := r.repairs[0]
+	r.repairs = r.repairs[1:]
+	return failed
+}
+
+// The repair's fetch is tried again as the first one is (B146, B164).
+func TestARepairIsTriedAgainWhileTheServerCannotServeIt(t *testing.T) {
+	t.Parallel()
+	objects := &repairing{repairs: []error{hostshare.ErrUnavailable}}
+	checkouts := 0
+	checkout := agent.RepairingCheckout(objects, func(context.Context, execute.Assignment, string) error {
+		checkouts++
+		if checkouts == 1 {
+			return errors.New("an object is missing")
+		}
+		return nil
+	})
+
+	require.NoError(t, checkout(t.Context(), execute.Assignment{Project: uuid.New()}, t.TempDir()))
+	require.Equal(t, 2, objects.tried)
 }
 
 // A commit the server said it lacks ends the run at once; one the agent does not find by path yet

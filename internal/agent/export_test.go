@@ -83,3 +83,17 @@ func PartFiles(ctx context.Context, e Executions, assign protocol.Assign, result
 	_, outcome := made.results(ctx, result)
 	return view, outcome
 }
+
+// ResultsOf takes the results of assign's job, begun at began, from result, as Execute does.
+func ResultsOf(ctx context.Context, e Executions, began time.Time, assign protocol.Assign, result execute.Result) *protocol.Outcome {
+	made, refused := e.(*executions).jobOf(ctx, assign)
+	if refused != nil {
+		return refused
+	}
+	defer made.done()
+	_, failed := resultsOf(ctx, began, made, result)
+	return failed
+}
+
+// UntilPassed is the fetch's retry.
+var UntilPassed = untilPassed

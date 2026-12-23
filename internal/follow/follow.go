@@ -21,6 +21,7 @@ import (
 
 	"github.com/govengers/builder/internal/netfail"
 	"github.com/govengers/builder/internal/patience"
+	"github.com/govengers/builder/internal/retryafter"
 )
 
 // ErrRefused is a log stream the server refused: at the handshake (an unknown run, a wrong API
@@ -447,8 +448,8 @@ func (f *Follower) dial(ctx context.Context, followed *target, offset int64) (*w
 	if noServerStatus(response.StatusCode) {
 		failure = &unansweredError{cause: failure}
 	}
-	if seconds, err := strconv.Atoi(response.Header.Get("Retry-After")); err == nil && seconds > 0 {
-		failure = &retryAfterError{cause: failure, after: time.Duration(seconds) * time.Second}
+	if after, _ := retryafter.Of(response.Header); after > 0 {
+		failure = &retryAfterError{cause: failure, after: after}
 	}
 	return nil, &resumableError{cause: failure}
 }

@@ -156,14 +156,22 @@ func TestAFetchFromTheServerNamesWhatFailed(t *testing.T) {
 		name   string
 		answer func(http.ResponseWriter)
 		is     []error // none: a final failure
+		after  time.Duration
 	}{
-		{"under maintenance", status(http.StatusServiceUnavailable), []error{hostshare.ErrHeld, hostshare.ErrUnavailable}},
-		{"a server error", status(http.StatusInternalServerError), []error{hostshare.ErrUnavailable}},
-		{"a gateway error", status(http.StatusBadGateway), []error{hostshare.ErrUnavailable}},
-		{"no such project", status(http.StatusNotFound), []error{hostshare.ErrNoRepository}},
-		{"a cut connection", cut, []error{hostshare.ErrUnavailable}},
-		{"a refused key", status(http.StatusUnauthorized), nil},
-		{"a refused request", status(http.StatusRequestEntityTooLarge), nil},
+		{name: "under maintenance", answer: func(writer http.ResponseWriter) {
+			writer.Header().Set("Retry-After", "5") // not taken: a 503's (B164)
+			writer.WriteHeader(http.StatusServiceUnavailable)
+		}, is: []error{hostshare.ErrHeld, hostshare.ErrUnavailable}},
+		{name: "a rate limit", answer: func(writer http.ResponseWriter) {
+			writer.Header().Set("Retry-After", "7")
+			writer.WriteHeader(http.StatusTooManyRequests)
+		}, is: []error{hostshare.ErrHeld, hostshare.ErrUnavailable}, after: 7 * time.Second},
+		{name: "a server error", answer: status(http.StatusInternalServerError), is: []error{hostshare.ErrUnavailable}},
+		{name: "a gateway error", answer: status(http.StatusBadGateway), is: []error{hostshare.ErrUnavailable}},
+		{name: "no such project", answer: status(http.StatusNotFound), is: []error{hostshare.ErrNoRepository}},
+		{name: "a cut connection", answer: cut, is: []error{hostshare.ErrUnavailable}},
+		{name: "a refused key", answer: status(http.StatusUnauthorized)},
+		{name: "a refused request", answer: status(http.StatusRequestEntityTooLarge)},
 	}
 	for _, tried := range cases {
 		t.Run(tried.name, func(t *testing.T) {
@@ -181,6 +189,7 @@ func TestAFetchFromTheServerNamesWhatFailed(t *testing.T) {
 				require.Equal(t, slices.Contains(tried.is, sentinel), errors.Is(err, sentinel), "%v: %v", sentinel, err)
 			}
 			require.NotContains(t, err.Error(), objectsKey)
+			require.Equal(t, tried.after, hostshare.RetryAfter(err), "%v", err)
 
 			server.remote.intercept.Store(nil)
 			_, err = store.Fetch(t.Context(), server.project, "run", commit)

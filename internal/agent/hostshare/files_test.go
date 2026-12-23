@@ -52,6 +52,7 @@ func TestAFailedTransferIsTriedAgainAndARefusalIsNot(t *testing.T) {
 	}{
 		{"under maintenance", http.StatusServiceUnavailable, nil, 2},
 		{"a gateway error", http.StatusBadGateway, nil, 2},
+		{"a rate limit", http.StatusTooManyRequests, nil, 2},
 		{"no assignment", http.StatusNotFound, hostshare.ErrNoFile, 1},
 		{"other bytes", http.StatusUnprocessableEntity, hostshare.ErrFileMismatch, 1},
 		{"over the bound", http.StatusRequestEntityTooLarge, hostshare.ErrFileTooLarge, 1},
@@ -81,6 +82,74 @@ func TestAFailedTransferIsTriedAgainAndARefusalIsNot(t *testing.T) {
 		}
 		require.Equal(t, tried.requests, requests.Load(), tried.name)
 	}
+}
+
+// The server's Retry-After bounds the next try from below (B164).
+func TestATransferWaitsAsLongAsTheServerAsks(t *testing.T) {
+	t.Parallel()
+	path, _ := sourceFile(t, "content")
+	var first atomic.Pointer[time.Time]
+	var waited atomic.Int64
+	files := filesOf(t, func(writer http.ResponseWriter, _ *http.Request) {
+		now := time.Now()
+		if first.CompareAndSwap(nil, &now) {
+			writer.Header().Set("Retry-After", "2")
+			writer.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		waited.Store(int64(now.Sub(*first.Load())))
+		writer.WriteHeader(http.StatusOK)
+	})
+
+	_, err := files.Put(t.Context(), uuid.New(), "out", path, false)
+
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, time.Duration(waited.Load()), 2*time.Second)
+}
+
+// The wait a rate limit asks for is not cut to the backoff's cap (B164).
+func TestATransferWaitsLongerThanItsBackoffsCapWhereAsked(t *testing.T) {
+	t.Parallel()
+	path, _ := sourceFile(t, "content")
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			writer.Header().Set("Retry-After", "1")
+			writer.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		writer.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	files, err := hostshare.NewServerFiles(&hostshare.ServerFilesOptions{ServerURL: server.URL, Key: "bld_key", RetryFirst: time.Millisecond, RetryCap: time.Millisecond})
+	require.NoError(t, err)
+	began := time.Now()
+
+	_, err = files.Put(t.Context(), uuid.New(), "out", path, false)
+
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, time.Since(began), time.Second)
+}
+
+// A 503's Retry-After is not taken: the agent's own backoff is shorter (B164).
+func TestATransferKeepsItsOwnBackoffAtA503(t *testing.T) {
+	t.Parallel()
+	path, _ := sourceFile(t, "content")
+	var requests atomic.Int32
+	files := filesOf(t, func(writer http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			writer.Header().Set("Retry-After", "20")
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		writer.WriteHeader(http.StatusOK)
+	})
+	bounded, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	_, err := files.Put(bounded, uuid.New(), "out", path, false)
+
+	require.NoError(t, err)
 }
 
 // Nothing of a file is sent to a server that answers without asking for it.
