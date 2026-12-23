@@ -267,7 +267,14 @@ LIMIT 1000;
 -- requester, project, recipe and line that have not started. Run ids are UUIDv7s of the request's
 -- time, so older is smaller; a run only ever locks older ones, so two cannot deadlock.
 UPDATE runs SET state = 'cancelled', summary = @summary, cancelled_at = clock_timestamp()
-WHERE state IN ('waiting', 'queued')
-    AND requested_by = @requested_by AND project_id = @project_id AND recipe = @recipe
-    AND line = @line::text AND id < @newer
+WHERE id IN (
+    SELECT older.id FROM runs AS older
+    WHERE older.state IN ('waiting', 'queued')
+        AND older.requested_by = @requested_by AND older.project_id = @project_id AND older.recipe = @recipe
+        AND older.line = @line::text AND older.id < @newer
+    ORDER BY older.id
+    -- the runs of one line that wait at once: a later queue takes any beyond
+    LIMIT 1000
+    FOR UPDATE
+)
 RETURNING id;

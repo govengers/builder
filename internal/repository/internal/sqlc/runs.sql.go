@@ -1408,9 +1408,16 @@ func (q *Queries) RepeatRun(ctx context.Context, arg RepeatRunParams) ([]byte, e
 
 const supersedeRuns = `-- name: SupersedeRuns :many
 UPDATE runs SET state = 'cancelled', summary = $1, cancelled_at = clock_timestamp()
-WHERE state IN ('waiting', 'queued')
-    AND requested_by = $2 AND project_id = $3 AND recipe = $4
-    AND line = $5::text AND id < $6
+WHERE id IN (
+    SELECT older.id FROM runs AS older
+    WHERE older.state IN ('waiting', 'queued')
+        AND older.requested_by = $2 AND older.project_id = $3 AND older.recipe = $4
+        AND older.line = $5::text AND older.id < $6
+    ORDER BY older.id
+    -- the runs of one line that wait at once: a later queue takes any beyond
+    LIMIT 1000
+    FOR UPDATE
+)
 RETURNING id
 `
 
