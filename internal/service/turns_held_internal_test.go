@@ -73,7 +73,7 @@ func TestAPartOfARedSplitRunGoesBehindTheOthersForABoundedTime(t *testing.T) {
 }
 
 // A red report counts until it is written only from the run's own agent, connection and fence, and
-// the earliest red end, written or reported, starts the bound (B139).
+// once an end is recorded red, the record alone starts and ends the bound (B139).
 func TestAPendingRedReportCountsOnlyWhileItCanBeWritten(t *testing.T) {
 	t.Parallel()
 	key, part, split := uuid.New(), uuid.New(), uuid.New()
@@ -85,14 +85,24 @@ func TestAPendingRedReportCountsOnlyWhileItCanBeWritten(t *testing.T) {
 		"reported":      {held: true},
 		"green":         {change: func(_ *AgentDispatch, v *pendingVerdict) { v.finished.Outcome.Verdict = "green" }},
 		"another fence": {change: func(_ *AgentDispatch, v *pendingVerdict) { v.finished.Fence++ }},
-		"another agent": {change: func(d *AgentDispatch, _ *pendingVerdict) {
-			d.running[part] = dispatched{agent: uuid.New(), fence: 2, split: split}
+		"another agent": {change: func(dispatch *AgentDispatch, _ *pendingVerdict) {
+			dispatch.running[part] = dispatched{agent: uuid.New(), fence: 2, split: split}
 		}},
-		"replaced":        {change: func(d *AgentDispatch, _ *pendingVerdict) { d.agents[key].generation++ }},
-		"disconnected":    {change: func(d *AgentDispatch, _ *pendingVerdict) { delete(d.agents, key) }},
-		"no longer runs":  {change: func(d *AgentDispatch, _ *pendingVerdict) { delete(d.running, part) }},
-		"given up":        {change: func(d *AgentDispatch, _ *pendingVerdict) { delete(d.verdicts, registered) }},
-		"after the first": {change: func(d *AgentDispatch, _ *pendingVerdict) { d.queue.reddened(split, time.Now().Add(-redPartHold)) }},
+		"replaced":       {change: func(dispatch *AgentDispatch, _ *pendingVerdict) { dispatch.agents[key].generation++ }},
+		"disconnected":   {change: func(dispatch *AgentDispatch, _ *pendingVerdict) { delete(dispatch.agents, key) }},
+		"no longer runs": {change: func(dispatch *AgentDispatch, _ *pendingVerdict) { delete(dispatch.running, part) }},
+		"given up":       {change: func(dispatch *AgentDispatch, _ *pendingVerdict) { delete(dispatch.verdicts, registered) }},
+		"being written": {change: func(dispatch *AgentDispatch, _ *pendingVerdict) {
+			delete(dispatch.running, part)
+			dispatch.writing = map[uuid.UUID]dispatched{part: {agent: key}}
+		}},
+		"a second red after the bound": {change: func(dispatch *AgentDispatch, _ *pendingVerdict) {
+			dispatch.queue.reddened(split, time.Now().Add(-redPartHold))
+		}},
+		"recorded red within the bound": {held: true, change: func(dispatch *AgentDispatch, _ *pendingVerdict) {
+			dispatch.queue.reddened(split, time.Now())
+			delete(dispatch.verdicts, registered)
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
