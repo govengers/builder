@@ -523,6 +523,9 @@ type KeyItem struct {
 	RevokedAt *time.Time `json:"revokedAt"`
 	// CacheWriter says the key's green runs write the overlay caches' next generation (design B94).
 	CacheWriter bool `json:"cacheWriter"`
+	// SingleSignOn says the key is the row of a person who signs in at the identity provider and
+	// holds no API key (design B159).
+	SingleSignOn bool `json:"singleSignOn"`
 }
 
 // SetKeyCacheWriterRequest sets whether a key's green runs write the overlay caches (design B94).

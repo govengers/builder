@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/authentication"
 	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
@@ -323,8 +324,11 @@ type ExecutionOptions struct {
 	BlobBounds model.BlobBounds
 	// SessionRefresh is how often a browser session re-checks its key and a held log stream its
 	// identity, a minute when zero; SessionAge a session's lifetime, 12 hours when zero.
-	SessionRefresh   time.Duration
-	SessionAge       time.Duration
+	SessionRefresh time.Duration
+	SessionAge     time.Duration
+	// SingleSignOn lets the application sign people in at a provider; its ExternalURL is the
+	// test server's own.
+	SingleSignOn     *authentication.SingleSignOnOptions
 	Idle             bool
 	WaitingDeadline  time.Duration
 	AfterFunc        func(delay time.Duration, work func()) func() bool

@@ -12,9 +12,12 @@ import (
 )
 
 const countActiveAdminKeys = `-- name: CountActiveAdminKeys :one
-SELECT count(*) FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL
+SELECT count(*) FROM api_keys
+WHERE role = 'admin' AND revoked_at IS NULL AND uuid_extract_version(id) IS DISTINCT FROM 5
 `
 
+// The keys that count as admin keys: never a person's row (version 5, B159), whose role the
+// identity provider gives and takes.
 func (q *Queries) CountActiveAdminKeys(ctx context.Context) (int64, error) {
 	row := q.db.QueryRow(ctx, countActiveAdminKeys)
 	var count int64
@@ -141,7 +144,10 @@ func (q *Queries) InsertAPIKey(ctx context.Context, arg InsertAPIKeyParams) (Api
 const insertBootstrapAPIKey = `-- name: InsertBootstrapAPIKey :execrows
 INSERT INTO api_keys (name, role, key_hash)
 SELECT $1, 'admin', $2
-WHERE NOT EXISTS (SELECT 1 FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL)
+WHERE NOT EXISTS (
+    SELECT 1 FROM api_keys
+    WHERE role = 'admin' AND revoked_at IS NULL AND uuid_extract_version(id) IS DISTINCT FROM 5
+)
 ON CONFLICT (key_hash) DO NOTHING
 `
 
@@ -219,7 +225,9 @@ func (q *Queries) LockAPIKey(ctx context.Context, id uuid.UUID) (ApiKey, error) 
 
 const lockActiveAdminKeys = `-- name: LockActiveAdminKeys :one
 SELECT count(*) FROM (
-    SELECT id FROM api_keys WHERE role = 'admin' AND revoked_at IS NULL ORDER BY id FOR UPDATE
+    SELECT id FROM api_keys
+    WHERE role = 'admin' AND revoked_at IS NULL AND uuid_extract_version(id) IS DISTINCT FROM 5
+    ORDER BY id FOR UPDATE
 ) AS admins
 `
 
@@ -318,5 +326,44 @@ func (q *Queries) SwapWriteKind(ctx context.Context, kind string) (SwapWriteKind
 	row := q.db.QueryRow(ctx, swapWriteKind, kind)
 	var i SwapWriteKindRow
 	err := row.Scan(&i.Previous, &i.Current)
+	return i, err
+}
+
+const upsertPersonAPIKey = `-- name: UpsertPersonAPIKey :one
+INSERT INTO api_keys (id, name, role, key_hash)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (id) DO UPDATE SET name = excluded.name, role = excluded.role
+WHERE api_keys.revoked_at IS NULL
+RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer
+`
+
+type UpsertPersonAPIKeyParams struct {
+	ID      uuid.UUID
+	Name    string
+	Role    string
+	KeyHash []byte
+}
+
+// A signed-in person's row (B159), made at the first sign-in and brought up to date by every
+// later one; a revoked row stays as it is and answers nothing. Nobody knows the key of key_hash.
+func (q *Queries) UpsertPersonAPIKey(ctx context.Context, arg UpsertPersonAPIKeyParams) (ApiKey, error) {
+	row := q.db.QueryRow(ctx, upsertPersonAPIKey,
+		arg.ID,
+		arg.Name,
+		arg.Role,
+		arg.KeyHash,
+	)
+	var i ApiKey
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Role,
+		&i.KeyHash,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.RevokedBy,
+		&i.RevokedAt,
+		&i.CacheWriter,
+	)
 	return i, err
 }

@@ -84,6 +84,7 @@ type configuration struct {
 	developmentLogs       bool
 	readinessDelaySeconds int
 	insecureSessionCookie bool
+	singleSignOn          singleSignOnConfiguration
 	// agentGraceSeconds is B85's grace, at least minimumAgentGraceSeconds.
 	agentGraceSeconds int
 	execution         executionConfiguration
@@ -208,7 +209,7 @@ func run() error {
 // working directory as well (config.LoadConfig).
 func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error) {
 	values := &configuration{}
-	err := config.LoadConfigWithOptions([]config.Value{
+	err := config.LoadConfigWithOptions(append([]config.Value{
 		config.String("DATABASE_URL").NotEmpty().Sensitive().Into(&values.databaseURL),
 		config.Int("DATABASE_MAXIMUM_CONNECTIONS").Default(20).Into(&values.maximumConnections),
 		config.String("LISTEN_ADDRESS").Default(":8080").Into(&values.listenAddress),
@@ -249,7 +250,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("TRUST_MAXIMUM_COMMITS_PER_BRANCH").Default(50000).Into(&values.origin.trustPerBranch),
 		config.Int("TRUST_MAXIMUM_COMMITS").Default(200000).Into(&values.origin.trustPerProject),
 		config.Int("ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES").Default(8192).Into(&values.origin.repositoryMaximumMebibytes),
-	}, options)
+	}, values.singleSignOn.values()...), options)
 	if err != nil {
 		return nil, err
 	}
@@ -271,13 +272,16 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	if values.figures.timeZone, err = time.LoadLocation(values.figures.timeZoneName); err != nil {
 		return nil, fmt.Errorf("TIME_ZONE %q: %w", values.figures.timeZoneName, err)
 	}
-	if err := values.housekeeping.validate(); err != nil {
-		return nil, err
-	}
-	if err := values.origin.validate(); err != nil {
+	if err := values.validateSections(); err != nil {
 		return nil, err
 	}
 	return values, values.execution.validate()
+}
+
+// validateSections checks the settings that come in groups.
+func (c *configuration) validateSections() error {
+	_, singleSignOnError := c.singleSignOn.options()
+	return errors.Join(c.housekeeping.validate(), c.origin.validate(), singleSignOnError)
 }
 
 // newEmitter writes the wide events as JSON lines, or for a terminal in development (LOG-013).
@@ -365,8 +369,10 @@ type applicationOptions struct {
 	Execution      executionConfiguration
 	// InsecureSessionCookie drops the Secure attribute of the browser's session cookie.
 	InsecureSessionCookie bool
-	Figures               figuresConfiguration
-	Housekeeping          housekeepingConfiguration
+	// SingleSignOn lets people sign in at an identity provider; nil: keys only.
+	SingleSignOn *authentication.SingleSignOnOptions
+	Figures      figuresConfiguration
+	Housekeeping housekeepingConfiguration
 	// AgentGrace is B85's grace, which welcome tells the agents.
 	AgentGrace time.Duration
 	// AgentAbsence are the absent agents' series the standby registered; nil: the hub's own.
@@ -476,11 +482,11 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 	}
 	identities, err := authentication.New(&authentication.Options{
 		KeyService: businessServices.keys, Observer: authginadapter.Observe, InsecureCookie: options.InsecureSessionCookie,
+		SingleSignOn: options.SingleSignOn,
 	})
 	if err != nil {
 		return nil, err
 	}
-
 	agents, err := newAgents(options, businessServices, feedErrors) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	if err != nil {
 		return nil, err

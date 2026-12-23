@@ -36,6 +36,12 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `METRICS_ADDRESS` | `:9090` | Internal listener of `/metrics` (Prometheus). Never expose it. |
 | `BOOTSTRAP_ADMIN_KEY` | empty, sensitive | The first admin API key, at least 32 bytes without surrounding spaces, e.g. `openssl rand -base64 32`. Stored as its SHA-256 only while no active admin key exists; never logged. A start without an active admin key and without this variable fails. |
 | `ALLOWED_ORIGINS` | empty | Comma-separated origins besides the server's own that a browser may call it from: its WebSockets and its writes, which carry the UI's session cookie. Every origin listed here is trusted to act as whoever is signed in to the UI, with that key's rights; list only origins you control. Empty allows only the server's own origin. |
+| `OIDC_ISSUER` | empty | The identity provider's issuer URL, https (http on a loopback host only). With the three below it turns single sign-on on; only some of the four set stop the start. See "Single sign-on". |
+| `OIDC_CLIENT_ID` | empty | The client's id at the provider. |
+| `OIDC_CLIENT_SECRET` | empty, sensitive | The client's secret; the client is confidential. |
+| `EXTERNAL_URL` | empty | The origin browsers reach the UI at, e.g. `https://builder.example.com`; no path. |
+| `OIDC_ADMIN_ROLE` | `builder-admin` | The client role that signs a person in as admin. |
+| `OIDC_MEMBER_ROLE` | `builder-user` | The client role that signs a person in as member. |
 | `DEVELOPMENT_LOGS` | `false` | Wide events for a terminal instead of JSON lines (LOG-013); never in a deployment. |
 | `READINESS_DELAY_SECONDS` | `5` | Seconds `/api/ready` answers 503 before the drain starts, so a load balancer stops sending; 0 to 10. Delay and drain together end within 25 s. |
 | `DATA_DIRECTORY` | `/var/lib/builder` | Absolute path of the host's data (layout below). Mount it at the same path on the host and in the server's container: the server hands its paths to the Docker daemon as bind mounts. |
@@ -77,6 +83,29 @@ among them stay refused by the relay), then the internal network:
 ```sh
 ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.0.0.0/3,64.0.0.0/3,96.0.0.0/6,100.0.0.0/10,100.128.0.0/9,101.0.0.0/8,102.0.0.0/7,104.0.0.0/5,112.0.0.0/4,128.0.0.0/3,160.0.0.0/5,168.0.0.0/6,172.0.0.0/12,172.32.0.0/11,172.64.0.0/10,172.128.0.0/9,173.0.0.0/8,174.0.0.0/7,176.0.0.0/4,192.0.0.0/9,192.128.0.0/11,192.160.0.0/13,192.169.0.0/16,192.170.0.0/15,192.172.0.0/14,192.176.0.0/12,192.192.0.0/10,193.0.0.0/8,194.0.0.0/7,196.0.0.0/7,198.0.0.0/12,198.16.0.0/15,198.20.0.0/14,198.24.0.0/13,198.32.0.0/11,198.64.0.0/10,198.128.0.0/9,199.0.0.0/8,200.0.0.0/5,208.0.0.0/4,224.0.0.0/3,::/1,8000::/2,c000::/3,e000::/4,f000::/5,f800::/6,fe00::/7,10.20.0.0/16
 ```
+
+## Single sign-on
+
+People sign in to the UI at an OpenID Connect provider (authorization code flow with PKCE) and need no API key
+(design B159). Scripts, the CLI and agents keep their keys.
+
+At the provider, create a confidential client with the redirect URI `EXTERNAL_URL/auth/oidc/callback` and two
+roles of the client, `builder-admin` and `builder-user` (or the names in `OIDC_ADMIN_ROLE` and
+`OIDC_MEMBER_ROLE`), in the access or the ID token as Keycloak puts them (`resource_access.<client>.roles`).
+A person with neither role is refused.
+
+- A person's first sign-in makes a row on the Keys page, badge "single sign-on". Revoking it ends that person's
+  sessions at once and for good: the same person cannot sign in again. A row never counts as an admin key, so
+  keep one real admin key.
+- A role taken away or added at the provider counts from the person's next sign-in, at most 12 hours later (a
+  session's lifetime); from that sign-in on it counts at once: a session of the former role is refused and its browser
+  signs in again. A sign-in that finds no role
+  at all ends the person's sessions, sockets and log streams at once, until a sign-in finds one again. To end a
+  session without a sign-in, revoke the person, which is permanent.
+- Signing out ends builder's session, not the provider's.
+- The provider is reached at the first sign-in, so the server starts and serves keys while it is down.
+- The session cookie is `SameSite=Lax` with single sign-on, `Strict` without.
+- The row is bound to the issuer URL and the subject: another spelling of `OIDC_ISSUER` makes new rows.
 
 ## Endpoints
 

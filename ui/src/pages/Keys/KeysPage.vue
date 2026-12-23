@@ -3,7 +3,8 @@
 // answers at most 1000); create one with its role and see its secret once (KeyForm), revoke one
 // behind a confirmation. One revocation at a time: a batch with revokeKey may only revoke, and a
 // key rotation is two requests, create, then revoke (docs/ui.md). Revoking the key this browser
-// signed in with ends this session too (4401), and the page goes to sign-in.
+// signed in with ends this session too (4401), and the page goes to sign-in. A person who signs
+// in at the identity provider has a row too (B159): revoking it keeps them out for good.
 import { computed, ref, watch } from 'vue'
 import { calls, live } from '@/api/api'
 import { ApiError } from '@/api/runtime'
@@ -23,7 +24,7 @@ import PageHeader from '@/ui/PageHeader/PageHeader.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
 import { toast } from '@/ui/Toast/toast'
 import KeyForm from './KeyForm.vue'
-import { revokeFailure } from './keys'
+import { revokeDescription, revokeFailure } from './keys'
 
 const pair = useLivePair()
 const keys = useLiveList(live.keys, {})
@@ -54,7 +55,7 @@ async function revoke(): Promise<void> {
 
 <template>
   <Page data-page="keys">
-    <PageHeader title="API keys" subtitle="Who may call builder: scripts and the CLI by key, browsers by a session signed in with one, agents by theirs.">
+    <PageHeader title="API keys" subtitle="Who may call builder: scripts and the CLI by key, people by single sign-on or a session signed in with a key, agents by theirs.">
       <template v-if="isAdmin()" #actions>
         <Button variant="primary" data-action="createKey" :disabled="keys.loading.value || keys.error.value !== undefined" @click="creating = true"><template #icon><Icon name="plus" /></template>New key</Button>
       </template>
@@ -74,6 +75,7 @@ async function revoke(): Promise<void> {
             <td>{{ key.name }} <Badge v-if="own(key)" size="sm">this session</Badge></td>
             <td>
               <Badge size="sm" :data-role="key.role">{{ key.role }}</Badge>
+              <Badge v-if="key.singleSignOn" size="sm" data-single-sign-on title="A person who signs in at the identity provider, without an API key">single sign-on</Badge>
               <Badge v-if="key.cacheWriter" size="sm" data-cache-writer title="Its green runs write the overlay caches (B94)">cache writer</Badge>
             </td>
             <td class="num">{{ formatDateTime(key.createdAt) }}</td>
@@ -89,9 +91,7 @@ async function revoke(): Promise<void> {
     </div>
     <KeyForm v-model="creating" />
     <Dialog :model-value="revoking !== undefined" :title="`Revoke the ${confirming?.role} key ${confirming?.name}?`" variant="danger"
-      :description="confirming && own(confirming)
-        ? 'This browser is signed in with it: this session ends too, with every socket and log stream of the key.'
-        : 'Its sessions, sockets and log streams end at once; it never works again.'"
+      :description="confirming && revokeDescription(confirming.singleSignOn, own(confirming))"
       @update:model-value="(open) => { if (!open) revoking = undefined }">
       <template #actions>
         <Button @click="revoking = undefined">Keep it</Button>

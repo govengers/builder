@@ -54,17 +54,25 @@ has a glyph and a label besides its colour.
 
 ## Sign-in
 
-A browser signs in with an API key of the role `admin` or `member` (an `agent` key signs no browser in, B82): `POST /auth/login` with `{"key": "..."}` (JSON from a page of
+With single sign-on (design B159, docs/deployment.md) `GET /auth/methods` names its address and the sign-in page goes
+there at once: the provider signs the person in and sends the browser back to the page asked for. The page stays,
+with a "Sign in" button, a sentence and the key form behind "Use an API key", after a failed sign-in
+(`/login?code=...`), after a sign-out (`?signedOut=1`, and in the browser's other tabs until somebody signs in),
+when a forward did not keep the browser signed in within 15 seconds and when the browser cannot record it. The
+button after a failure leads back to the page the forward was made for; after `state_mismatch` or `login_expired`
+the page first asks whether another tab has signed in, and goes on then.
+
+Without single sign-on, and behind "Use an API key", a browser signs in with an API key of the role `admin` or `member` (an `agent` key signs no browser in, B82): `POST /auth/login` with `{"key": "..."}` (JSON from a page of
 the same origin only) exchanges it for a server-side session (govengers/auth `session.Store`). The
-cookie `__Host-builder_session` is HttpOnly, Secure and SameSite=Strict and carries 32 random
+cookie `__Host-builder_session` is HttpOnly, Secure and SameSite=Strict (Lax with single sign-on, whose callback
+comes from the provider's site) and carries 32 random
 bytes. The key passes through the page once, in that request body: it is not stored, never in a
 URL, and the field is emptied whatever the answer. Every API route and the live socket accept the
 key in a header (scripts, the CLI) or the session (the browser); a browser cannot set a header on
 a WebSocket, so the cookie of the upgrade authenticates it. A browser's write (every method but
 GET, HEAD and OPTIONS) and every WebSocket upgrade under `/api/` and `/auth/` must come from the
 server's own origin or one of `ALLOWED_ORIGINS` (Sec-Fetch-Site, else Origin against Host): the
-cookie is SameSite=Strict, which keeps other sites out but not a sibling subdomain or another
-port. A script or the CLI sends neither header and passes; the git routes never take the cookie.
+cookie's SameSite keeps out neither a sibling subdomain nor another port, so this check is the defence. A script or the CLI sends neither header and passes; the git routes never take the cookie.
 
 Every write holds its acting key until it commits, so a key revoked meanwhile writes nothing (401);
 a revocation locks the active admin keys first. A batch that contains `revokeKey` may therefore
@@ -153,6 +161,9 @@ for the list's first snapshot. Revoking is one key at a time behind a confirmati
 active admin key cannot be revoked (409, said as such). Revoking the key this browser signed in
 with ends this session too, which the confirmation says; the key's other sessions, sockets and log
 streams end at once (B1).
+
+A person who signs in at the identity provider has a row with the badge "single sign-on". Revoking it says that the
+person can no longer sign in, and that this cannot be undone.
 
 ## Fleet (W15a)
 

@@ -1862,6 +1862,9 @@
           },
           "role": {
             "$ref": "#/components/schemas/Role"
+          },
+          "singleSignOn": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -1871,7 +1874,8 @@
           "createdBy",
           "createdAt",
           "revokedAt",
-          "cacheWriter"
+          "cacheWriter",
+          "singleSignOn"
         ],
         "type": "object"
       },

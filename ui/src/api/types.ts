@@ -91,6 +91,7 @@ export interface KeyItem {
   createdAt: string
   revokedAt: string | null
   cacheWriter: boolean
+  singleSignOn: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.OriginCredential */

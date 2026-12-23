@@ -68,6 +68,9 @@ type NewAPIKey struct {
 // Validate names the fields of the key that break a rule.
 func (k NewAPIKey) Validate() error {
 	broken := violations{}
+	if k.ID != nil && k.ID.Version() == personKeyVersion {
+		broken.add("id", "not a version 5 UUID, which names a person (B159)")
+	}
 	if k.Name == "" || !storableText(k.Name) || utf8.RuneCountInString(k.Name) > maximumKeyNameLength {
 		broken.add("name", "1 to 100 characters of valid UTF-8 without NUL")
 	}
@@ -84,9 +87,10 @@ type IssuedAPIKey struct {
 }
 
 // CheckRevocation refuses to revoke the last active admin key (INT-006): nobody could manage
-// keys and projects afterwards. activeAdmins counts the active admin keys, target included.
+// keys and projects afterwards. activeAdmins counts the active admin keys, target included; a
+// person's row is none of them (B159) and may always be revoked.
 func CheckRevocation(target APIKey, activeAdmins int) error {
-	if target.Active() && target.Role == RoleAdmin && activeAdmins <= 1 {
+	if target.Active() && target.Role == RoleAdmin && !target.SingleSignOn() && activeAdmins <= 1 {
 		return ErrConflict
 	}
 	return nil

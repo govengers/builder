@@ -70,6 +70,13 @@ services:
       # Needed only until another admin key exists (README.md, "The bootstrap admin key").
       BOOTSTRAP_ADMIN_KEY: ${BOOTSTRAP_ADMIN_KEY:-}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+      # Single sign-on at an identity provider (docs/deployment.md): all four or none.
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      EXTERNAL_URL: ${EXTERNAL_URL:-}
+      OIDC_ADMIN_ROLE: ${OIDC_ADMIN_ROLE:-builder-admin}
+      OIDC_MEMBER_ROLE: ${OIDC_MEMBER_ROLE:-builder-user}
       DEVELOPMENT_LOGS: "false"
       READINESS_DELAY_SECONDS: ${READINESS_DELAY_SECONDS:-5}
       DATA_DIRECTORY: ${DATA_DIRECTORY:-/var/lib/builder}

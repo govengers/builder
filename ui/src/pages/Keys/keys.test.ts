@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { ApiError, NetworkError, notReplayable } from '@/api/runtime'
 import { pausedSentence } from '@/errors'
-import { createFailure, revokeFailure } from './keys'
+import { createFailure, revokeDescription, revokeFailure } from './keys'
 
 describe('a create that failed', () => {
   test('whose secret is gone asks to revoke that key and create another', () => {
@@ -25,4 +25,10 @@ test('a refused revoke names the last admin key, a gone key and a pause', () => 
   expect(revokeFailure(new ApiError(409, { code: 'conflict', message: 'conflict' }))).toContain('last active admin key')
   expect(revokeFailure(new ApiError(404, { code: 'not_found', message: 'not found' }))).toBe('That key no longer exists.')
   expect(revokeFailure(new ApiError(503, { code: 'internal', message: 'internal error' }))).toBe(`The key was not revoked: ${pausedSentence}.`)
+})
+
+test('revoking a person says that they cannot sign in again', () => {
+  expect(revokeDescription(true, false)).toBe('This person can no longer sign in, and this cannot be undone.')
+  expect(revokeDescription(true, true)).toStartWith('This is you')
+  expect(revokeDescription(false, false)).not.toContain('sign in')
 })
