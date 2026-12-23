@@ -122,7 +122,7 @@ func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 // Offer implements Agents.
 func (a *localAgents) Offer(run model.Run, queuedAt time.Time) {
 	a.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
-	a.scheduler.Offer(run.ID, run.ProjectID, queuedAt)
+	a.scheduler.Offer(run.ID, run.ProjectID, run.TurnAt(queuedAt))
 }
 
 // Withdraw implements Agents: the run leaves the Scheduler and its execution stops.

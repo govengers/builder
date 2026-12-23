@@ -11,13 +11,16 @@ import (
 	"github.com/govengers/builder/internal/model"
 )
 
-// waitingRun is a queued run without a slot, ordered by when it was queued.
+// waitingRun is a queued run without a slot, ordered by when it was queued, a part by when its
+// split run was.
 type waitingRun struct {
 	run     uuid.UUID
 	project uuid.UUID
 	// projectName is what a restricted agent is matched by (B158), the agents' dispatch alone.
 	projectName string
 	queuedAt    time.Time
+	// splitQueuedAt is when a part's split run was queued, zero for a run that is no part.
+	splitQueuedAt time.Time
 	// The agents' dispatch routes by the run's image (agentroute.go): when it took the run, and
 	// whether a free slot was passed over for the image. The Scheduler leaves them zero.
 	image          string
@@ -30,8 +33,11 @@ type waitingRun struct {
 	departureCount
 }
 
+// turnAt is what the run takes its turn by (model.Run.TurnAt).
+func (w waitingRun) turnAt() time.Time { return cmp.Or(w.splitQueuedAt, w.queuedAt) }
+
 func compareWaiting(left, right waitingRun) int {
-	if order := left.queuedAt.Compare(right.queuedAt); order != 0 {
+	if order := left.turnAt().Compare(right.turnAt()); order != 0 {
 		return order
 	}
 	return slices.Compare(left.run[:], right.run[:])
@@ -127,7 +133,7 @@ func (t *turns) share(
 		position, found := runs.turn(running, eligible)
 		if found && (best < 0 || cmp.Or(
 			cmp.Compare(running[runs.waiting[position].project], running[left[best].Project]),
-			runs.waiting[position].queuedAt.Compare(left[best].Since),
+			runs.waiting[position].turnAt().Compare(left[best].Since),
 		) < 0) {
 			runs.next(running, eligible)
 			granted++

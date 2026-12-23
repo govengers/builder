@@ -42,17 +42,19 @@ FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester
 WHERE runs.id = ANY(@ids::uuid[]);
 
 -- name: GetRun :one
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at, split.queued_at AS split_queued_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN runs AS split ON split.id = runs.parent_run
     LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.id = @id;
 
 -- name: GetRunAt :one
 -- A run as GetRun reads it, with the database's clock at the read: the time since its queue on
 -- one clock (design B99).
-SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at, clock_timestamp()::timestamptz AS read_at
+SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at, split.queued_at AS split_queued_at, clock_timestamp()::timestamptz AS read_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN runs AS split ON split.id = runs.parent_run
 WHERE runs.id = @id;
 
 -- name: MoveRun :execrows
@@ -99,9 +101,10 @@ SELECT push_token_hash FROM runs WHERE id = @id;
 -- name: ListRunsInStates :many
 -- The open runs the dispatcher reconciles at startup and reads again on a resync (design B66),
 -- oldest first, one page after the run (after_created_at, after_id).
-SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, agent.name AS agent_name, run_files.pruned_at AS files_pruned_at, split.queued_at AS split_queued_at
 FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
     LEFT JOIN run_files ON run_files.run_id = runs.id
+    LEFT JOIN runs AS split ON split.id = runs.parent_run
     LEFT JOIN api_keys agent ON agent.id = runs.agent_id
 WHERE runs.state = ANY(@states::text[]) AND (runs.created_at, runs.id) > (@after_created_at::timestamptz, @after_id::uuid)
 ORDER BY runs.created_at, runs.id
