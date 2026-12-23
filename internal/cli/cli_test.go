@@ -65,6 +65,7 @@ func TestRunExitsWithTheVerdict(t *testing.T) {
 	}{
 		{name: "green", end: follow.End{State: "finished", Verdict: "green", ExitCode: new(0)}, want: cli.ExitGreen},
 		{name: "red", end: follow.End{State: "finished", Verdict: "red", ExitCode: new(1)}, want: cli.ExitRed},
+		{name: "timed out", end: follow.End{State: "finished", Verdict: "red", TimedOut: true}, want: cli.ExitTimedOut},
 		{name: "errored", end: follow.End{State: "finished", Verdict: "errored"}, want: cli.ExitErrored},
 		{name: "cancelled", end: follow.End{State: "cancelled"}, want: cli.ExitCancelled},
 		{name: "a verdict this CLI does not know", end: follow.End{State: "finished", Verdict: "purple"}, want: cli.ExitFailure},
@@ -477,6 +478,26 @@ func TestLogFollowsFromTheOffsetAndExitsWithTheVerdict(t *testing.T) {
 	require.Contains(t, harness.stderr.String(), "total 1m2s", "the run's own total, request to finish")
 }
 
+// A red by timeout reads "timed out" and exits 6, in text and as JSON (B132).
+func TestARunThatTimedOutSaysSo(t *testing.T) {
+	end := follow.End{State: "finished", Verdict: "red", TimedOut: true}
+	text := newHarness(t)
+	text.follower.end = end
+
+	require.Equal(t, cli.ExitTimedOut, text.run("log", runID))
+	require.Contains(t, text.stderr.String(), "timed out  run "+runID)
+
+	encoded := newHarness(t)
+	encoded.follower.end = end
+
+	require.Equal(t, cli.ExitTimedOut, encoded.run("log", runID, "--json"))
+	events := decodeEvents(t, encoded.stdout.String())
+	last := events[len(events)-1]
+	require.Equal(t, "red", last["verdict"])
+	require.Equal(t, true, last["timedOut"])
+	require.InDelta(t, 6, last["exit"], 0)
+}
+
 // answered makes the harness's run one answered from the record by sourceRunID (design B74).
 func (h *harness) answered() {
 	h.api.run.StartedAt, h.api.run.Replayed, h.api.run.SourceRun, h.api.run.SavedSeconds = nil, true, sourceRunID, new(83)
@@ -608,7 +629,7 @@ func TestRunsPrintsOneLinePerRun(t *testing.T) {
 	harness := newHarness(t)
 
 	require.Equal(t, cli.ExitGreen, harness.run("runs"))
-	require.Equal(t, runID+"  finished   green    project  check  2026-12-01T10:00:00Z\n", harness.stdout.String())
+	require.Equal(t, runID+"  finished   green      project  check  2026-12-01T10:00:00Z\n", harness.stdout.String())
 }
 
 func TestRunsRefusesAnUnknownState(t *testing.T) {

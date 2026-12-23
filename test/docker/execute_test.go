@@ -274,6 +274,7 @@ func TestARunPastItsTimeoutIsRed(t *testing.T) {
 	result, _ := side.execute(t, side.imageID, time.Second, 256<<20, "sleep", "300")
 	require.Equal(t, model.VerdictRed, result.Outcome.Verdict)
 	require.Equal(t, "timed out after 1 s", result.Outcome.Summary)
+	require.True(t, result.Outcome.TimedOut)
 }
 
 // A command that wants twice its CPU limit reports that it was throttled, and one that ran alone

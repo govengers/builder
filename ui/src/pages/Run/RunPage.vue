@@ -16,7 +16,7 @@ import LogView from '@/log/LogView.vue'
 import { agentLabel } from '@/runs/agent'
 import { loadFacts } from '@/runs/load'
 import { measuredSizes, measuredStages } from '@/runs/stages'
-import { isOpen, shortID, statusOf } from '@/runs/status'
+import { isOpen, shortID, statusOf, verdictWord } from '@/runs/status'
 import { elapsed, formatClock, timeline } from '@/runs/time'
 import { identity, isAdmin } from '@/session'
 import Banner from '@/ui/Banner/Banner.vue'
@@ -110,7 +110,7 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
       <section class="summary">
         <StatusBadge :status="statusOf(run)" />
         <span class="summary__clock num">{{ formatClock(elapsed(run, now)) }} <small>{{ isOpen(run) ? 'elapsed' : 'total' }}</small></span>
-        <span v-if="run.verdict" class="summary__verdict">verdict <b>{{ run.verdict }}</b></span>
+        <span v-if="run.verdict" class="summary__verdict">verdict <b>{{ verdictWord(run) }}</b></span>
         <span v-if="run.exitCode !== null" class="summary__verdict">exit code <b class="num">{{ run.exitCode }}</b></span>
         <p v-if="run.replayed" class="summary__text">
           Answered from the record without a sandbox:

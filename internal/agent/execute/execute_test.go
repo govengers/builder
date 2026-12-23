@@ -451,6 +451,7 @@ func TestAnExecutionPastItsTimeoutIsStoppedAndRed(t *testing.T) {
 	})
 	require.Equal(t, model.VerdictRed, result.Outcome.Verdict)
 	require.Equal(t, "timed out after 0 s", result.Outcome.Summary)
+	require.True(t, result.Outcome.TimedOut)
 }
 
 // A command that did not start, and a runner that ended before `exited`, are errored; a runner

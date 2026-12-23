@@ -5,7 +5,7 @@ import { describeError, pausedSentence } from '@/errors'
 import { retryAfterMilliseconds } from '@/session'
 import { daySeries } from './figures'
 import { measuredSizes, measuredStages } from './stages'
-import { isOpen, shortID, statusLooks, statusOf } from './status'
+import { isOpen, shortID, statusLooks, statusOf, verdictWord } from './status'
 import { between, elapsed, formatClock, median, stageSpans, startOfDay, startOfNextDay, timeline, timeToVerdict } from './time'
 
 const at = (seconds: number): string => new Date(Date.UTC(2026, 11, 3, 10, 0, seconds)).toISOString()
@@ -14,7 +14,7 @@ const t0 = Date.parse(at(0))
 function run(change: Partial<RunItem>): RunItem {
   return {
     id: '0192f0aa-0000-7000-8000-00000000abcd', project: 'shop', recipe: 'check', command: ['just', 'check'], timeoutSeconds: 600, kind: 'check',
-    image: 'example.com/go:1', imageDigest: null, state: 'waiting', verdict: null, commit: null, tree: null, exitCode: null, summary: '',
+    image: 'example.com/go:1', imageDigest: null, state: 'waiting', verdict: null, commit: null, tree: null, exitCode: null, timedOut: false, summary: '',
     requestedBy: 'k', requestedByName: 'ci', cancelledBy: null, fresh: false, replayed: false, sourceRun: null, savedSeconds: null, filesPrunedAt: null, createdAt: at(0), queuedAt: null, startedAt: null, finishedAt: null, cancelledAt: null,
     serverVersion: null, stageDurations: null, maintenanceUntil: null, agentId: null, load: null,
     stages: {
@@ -121,9 +121,12 @@ describe('time', () => {
 
 describe('status', () => {
   test('a finished run shows its verdict, an open one its state, every one a label and a glyph', () => {
-    expect(statusOf({ state: 'finished', verdict: 'red' })).toBe('red')
-    expect(statusOf({ state: 'finished', verdict: null })).toBe('errored')
-    expect(statusOf({ state: 'queued', verdict: null })).toBe('queued')
+    expect(statusOf({ state: 'finished', verdict: 'red', timedOut: false })).toBe('red')
+    expect(statusOf({ state: 'finished', verdict: 'red', timedOut: true })).toBe('timedOut')
+    expect(statusOf({ state: 'finished', verdict: null, timedOut: false })).toBe('errored')
+    expect(statusOf({ state: 'queued', verdict: null, timedOut: false })).toBe('queued')
+    expect(verdictWord({ verdict: 'red', timedOut: true })).toBe('timed out')
+    expect(verdictWord({ verdict: 'red', timedOut: false })).toBe('red')
     expect(new Set(Object.values(statusLooks).map((look) => look.glyph)).size).toBe(Object.keys(statusLooks).length)
     expect(isOpen({ state: 'running' })).toBe(true)
     expect(isOpen({ state: 'cancelled' })).toBe(false)

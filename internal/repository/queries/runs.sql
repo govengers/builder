@@ -63,7 +63,7 @@ WHERE runs.id = @id;
 -- deadline it expired for: a collection's window that moved it meanwhile wins (B66, B117).
 UPDATE runs SET
     state = @state, verdict = @verdict, commit_hash = @commit_hash, tree_hash = @tree_hash,
-    exit_code = @exit_code, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
+    exit_code = @exit_code, timed_out = @timed_out, summary = @summary, cancelled_by = @cancelled_by, image_digest = @image_digest,
     tree_files = sqlc.narg(tree_files), tree_bytes = sqlc.narg(tree_bytes), tree_submodules = sqlc.narg(tree_submodules),
     push_began_at = @push_began_at, push_received_at = @push_received_at, pack_bytes = @pack_bytes, pack_objects = @pack_objects,
     slot_granted_at = @slot_granted_at, checkout_began_at = @checkout_began_at, checkout_ended_at = @checkout_ended_at,

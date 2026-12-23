@@ -91,6 +91,8 @@ type Run struct {
 	Commit      string
 	Tree        string
 	ExitCode    *int
+	// TimedOut is a red run its recipe's timeout ended (B132).
+	TimedOut    bool
 	Summary     string
 	RequestedBy uuid.UUID
 	// RequestedByName is the name of the key that requested the run; a key's name never changes.
@@ -331,11 +333,12 @@ type Snapshot struct {
 }
 
 // Outcome is what a finished run reports: its verdict, the recipe's exit code when it exited,
-// and one summary line.
+// one summary line, and whether the recipe's timeout made it red (B132).
 type Outcome struct {
 	Verdict  Verdict
 	ExitCode *int
 	Summary  string
+	TimedOut bool
 }
 
 // Queued answers the run queued with its snapshot: its push arrived. Queueing a run that is
@@ -412,6 +415,7 @@ func (r Run) Finished(outcome Outcome) (Run, error) {
 	}
 	moved, err := r.moved(RunStateFinished)
 	moved.Verdict, moved.ExitCode, moved.Summary = outcome.Verdict, outcome.ExitCode, outcome.Summary
+	moved.TimedOut = outcome.TimedOut
 	if err == nil && moved.Assignment != nil && moved.Assignment != r.Assignment {
 		moved.Assignment.Outcome = outcome // the assignment this move ended
 	}
@@ -485,16 +489,19 @@ func (o Outcome) validate() error {
 	default:
 		broken.add("verdict", "green, red or errored")
 	}
+	if o.TimedOut && o.Verdict != VerdictRed {
+		broken.add("timedOut", "only a red run")
+	}
 	if o.Summary != SummaryLine(o.Summary) {
 		broken.add("summary", "one line of valid UTF-8, at most 500 bytes")
 	}
 	return broken.err()
 }
 
-// TimedOut is the outcome of a recipe that ran into its timeout: red, without an exit code
-// (B63).
+// TimedOut is the outcome of a recipe that ran into its timeout: red (B63), marked so that it
+// is told from a red by exit status (B132).
 func TimedOut(timeout time.Duration) Outcome {
-	return Outcome{Verdict: VerdictRed, Summary: fmt.Sprintf("timed out after %d s", int(timeout/time.Second))}
+	return Outcome{Verdict: VerdictRed, TimedOut: true, Summary: fmt.Sprintf("timed out after %d s", int(timeout/time.Second))}
 }
 
 // SummaryLine cuts text to what a run's summary holds: its first line, at most 500 bytes of
