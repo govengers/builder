@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { arrive, bestEffort, failureSentence, forgetSignOut, forwardPauseMilliseconds, keepReturnTarget, markSignedOut, mayBeSignedIn, returnTarget, signInAddress } from './login'
+import { arrive, bestEffort, failureSentence, endSignOut, forwardPauseMilliseconds, keepReturnTarget, markSignedOut, mayBeSignedIn, returnTarget, seenSignOut, signInAddress } from './login'
 
 function storage() {
   const items = new Map<string, string>()
@@ -34,11 +34,20 @@ describe('an arrival at the sign-in page with single sign-on', () => {
 
   test('stays in the other tabs of a browser that just signed out, until the person signs in', () => {
     const browser = storage()
-    markSignedOut(browser, storage(), now)
+    const mark = markSignedOut(browser, storage(), now)
     expect(arrive({ redirect: '/' }, now + 1, storage(), browser)).toBe('offer')
     expect(arrive({}, now + 86_400_000, storage(), browser)).toBe('offer')
-    forgetSignOut(browser)
+    endSignOut(browser, mark)
     expect(arrive({}, now + 1, storage(), browser)).toBe('forward')
+  })
+
+  test('stays for a sign-out made after the one a sign-in ended', () => {
+    const browser = storage()
+    const earlier = markSignedOut(browser, storage(), now)
+    markSignedOut(browser, storage(), now + 1) // another tab's, while this one ends the earlier
+    endSignOut(browser, earlier)
+    expect(seenSignOut(browser)).toBe(String(now + 1))
+    expect(arrive({}, now + 2, storage(), browser)).toBe('offer')
   })
 })
 
@@ -58,7 +67,7 @@ test('every code has a sentence', () => {
 test('a storage that fails fails nothing, and a forward it cannot record is not made', () => {
   for (const broken of [full, blocked]) {
     expect(() => markSignedOut(broken, broken, 1)).not.toThrow()
-    expect(() => forgetSignOut(broken)).not.toThrow()
+    expect(() => endSignOut(broken, '1')).not.toThrow()
     expect(() => keepReturnTarget(broken, '/runs/1')).not.toThrow()
     expect(arrive({}, 1, broken, storage())).toBe('offer')
   }

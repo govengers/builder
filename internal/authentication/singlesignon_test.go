@@ -250,6 +250,8 @@ func TestOfTwoSignInsAtOnceTheLaterRoleStands(t *testing.T) {
 	t.Parallel()
 	signIn := newPersonSignIn(t)
 	paused, resume := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(resume) })
+	defer release() // a failure below never leaves the first sign-in waiting
 	var first atomic.Bool
 	signIn.auth.BeforeNoteSignIn(func() {
 		if first.CompareAndSwap(false, true) {
@@ -266,8 +268,22 @@ func TestOfTwoSignInsAtOnceTheLaterRoleStands(t *testing.T) {
 		}()
 		return done
 	}
+	ended := func(done <-chan error) {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the sign-in did not end within 10 s")
+		}
+	}
 	earlierDone := signInAt(signIn)
-	<-paused
+	select {
+	case <-paused:
+	case err := <-earlierDone:
+		t.Fatalf("the first sign-in ended before it wrote its row: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first sign-in wrote no row within 10 s")
+	}
 	signIn.issuer.SetUser(testissuer.User{Subject: "alex-id", Username: "alex", Roles: []string{"users"}})
 	laterDone := signInAt(later)
 	select { // the later one waits for the earlier; without that it would be through by now
@@ -276,10 +292,10 @@ func TestOfTwoSignInsAtOnceTheLaterRoleStands(t *testing.T) {
 		laterDone = nil
 	case <-time.After(time.Second):
 	}
-	close(resume)
-	require.NoError(t, <-earlierDone)
+	release()
+	ended(earlierDone)
 	if laterDone != nil {
-		require.NoError(t, <-laterDone)
+		ended(laterDone)
 	}
 	require.Equal(t, http.StatusOK, later.status(t, authentication.IdentityPath))
 	require.Equal(t, http.StatusUnauthorized, signIn.status(t, authentication.IdentityPath))
