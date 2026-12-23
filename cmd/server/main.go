@@ -497,7 +497,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 		return nil, err
 	}
 	router, err := server.NewRouter(&server.Options{
-		Engine: engine, Public: func(router gin.IRouter) { executing.git.Register(router); webhooks.Register(router) }, Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
+		Engine: engine, Public: publicRoutes(executing.git.Register, executing.objects.Register, webhooks.Register), Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
 		Health: options.Health, Version: options.Version, Available: options.Leader.Available, Fence: options.Leader.FenceContext,
 		UI: ui, TrustedOrigins: options.AllowedOrigins,
 	})
@@ -511,6 +511,15 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 		figures: businessServices.figures, facts: businessServices.facts,
 		housekeeping: executing.housekeeping, origins: origins, trust: businessServices.trust, agents: businessServices.agents, agentSockets: agents.sockets,
 	}, nil
+}
+
+// publicRoutes mounts the routes outside the API key's middleware, each authenticated its own way.
+func publicRoutes(register ...func(router gin.IRouter)) func(router gin.IRouter) {
+	return func(router gin.IRouter) {
+		for _, mount := range register {
+			mount(router)
+		}
+	}
 }
 
 func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(err error)) (*stores, error) {

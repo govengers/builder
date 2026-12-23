@@ -253,6 +253,18 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	}
 }
 
+// Holds says whether the agent holds a running assignment of the project (B134), from memory.
+func (d *AgentDispatch) Holds(agent, project uuid.UUID) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	for id, owner := range d.running {
+		if track := d.tracks[id]; owner.agent == agent && track != nil && track.project == project {
+			return true
+		}
+	}
+	return false
+}
+
 // Held implements Agents: nothing of an earlier execution holds a run back on the server.
 func (*AgentDispatch) Held(uuid.UUID) bool { return false }
 

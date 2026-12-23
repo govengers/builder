@@ -76,6 +76,8 @@ type runTrack struct {
 	delivered  *time.Time
 	sandbox    string
 	launched   bool
+	// project is the run's, whose objects its agent may fetch (B134).
+	project uuid.UUID
 }
 
 // track keeps what the run says of its launch; the caller holds the mutex.
@@ -87,7 +89,7 @@ func (d *AgentDispatch) track(run model.Run) {
 	if from == nil {
 		from = run.QueuedAt
 	}
-	d.tracks[run.ID] = &runTrack{launchFrom: from, delivered: run.Stages.Delivered}
+	d.tracks[run.ID] = &runTrack{launchFrom: from, delivered: run.Stages.Delivered, project: run.ProjectID}
 }
 
 // event takes the agent's accepted and started of its assignment (B83, B87): the receipt of the

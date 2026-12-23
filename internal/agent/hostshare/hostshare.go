@@ -1,9 +1,9 @@
-// Package hostshare is the agent's one seam to the server's data besides its socket (design B80):
-// version 1 over the shared data directory. This file's use is (1), the objects: the agent copies
-// the objects a run needs into its own store `<data>/agent/git/<project id>.git` by a fetch from
-// the server's bare repository by path (`<data>/git`, mounted read-only), never by borrowing them
-// (B92), under the server's hold for an agent's fetch (B117 (6)). Version 2 (W16) keeps the
-// interface and fetches over an upload-pack route instead.
+// Package hostshare is the agent's one seam to the server's data besides its socket (design B80).
+// This file's use is (1), the objects: the agent copies the objects a run needs into its own store
+// `<data>/agent/git/<project id>.git` by a fetch from its Source, never by borrowing them (B92).
+// Two sources: the server's bare repository by path on the shared data directory (`<data>/git`,
+// mounted read-only), under the server's hold for an agent's fetch (B117 (6)); and, for an agent
+// on another host, the server's upload-pack routes (B134).
 package hostshare
 
 import (
@@ -44,10 +44,14 @@ var ErrNoRepository = errors.New("hostshare: the server has no repository of the
 // that fails so is tried again by its caller (B117).
 var ErrCommitMissing = errors.New("hostshare: the server's repository lacks the commit")
 
+// ErrCommitFinal marks an ErrCommitMissing no later fetch can heal (B134).
+var ErrCommitFinal = errors.New("hostshare: no later fetch brings the commit")
+
 // ErrTimedOut is a fetch its timeout process killed (B117: 10 minutes).
 var ErrTimedOut = errors.New("hostshare: the fetch ran into its timeout")
 
-// Options configure the Store. DataDirectory (the shared root of B80) and Home (the empty home of
+// Options configure the Store. Source is where its fetches read, the server's repositories below
+// DataDirectory when nil. DataDirectory (the shared root of B80) and Home (the empty home of
 // every git process) are required and absolute, Registerer and Namespace take the store's gauge.
 // Git is git's executable (default "git"). Supervisor is the command that supervises a fetch
 // (default this executable's `agent fetch-supervisor`, Supervise), which kills it after Timeout
@@ -61,13 +65,15 @@ type Options struct {
 	Git           string
 	Supervisor    []string
 	Timeout       time.Duration
+	Source        Source
 }
 
 const defaultTimeout = 10 * time.Minute
 
-// Store is version 1 of Objects: fetches by path from the server's repositories.
+// Store is Objects: a store per project, filled by fetches from its Source.
 type Store struct {
 	options Options
+	source  Source
 	bytes   prometheus.Gauge
 	packs   prometheus.Gauge
 	// creating guards each project's store while it is created, once.
@@ -127,6 +133,10 @@ func New(options *Options) (*Store, error) {
 			return nil, fmt.Errorf("hostshare: register metrics: %w", err)
 		}
 	}
+	store.source = resolved.Source
+	if store.source == nil {
+		store.source = &directorySource{store: store}
+	}
 	if err := store.readAll(); err != nil {
 		return nil, err
 	}
@@ -136,12 +146,6 @@ func New(options *Options) (*Store, error) {
 // GitDirectory is the agent's store of the project.
 func (s *Store) GitDirectory(project uuid.UUID) string {
 	return filepath.Join(s.options.DataDirectory, "agent", "git", project.String()+".git")
-}
-
-// serverRepository is the server's bare repository of the project, read through the read-only
-// mount.
-func (s *Store) serverRepository(project uuid.UUID) string {
-	return filepath.Join(s.options.DataDirectory, "git", project.String()+".git")
 }
 
 // pinPattern is a pin: one ref component, as a sandbox's or a run's id is.
