@@ -490,7 +490,7 @@ func (*revocations) Connected(context.Context, uuid.UUID, int64, model.AgentConn
 func (*revocations) Received(uuid.UUID, int64, string, []byte) error { return nil }
 func (*revocations) ReceivedLog(uuid.UUID, int64, []byte) error      { return nil }
 func (*revocations) Disconnected(uuid.UUID, int64)                   {}
-func (*revocations) PoolReported(uuid.UUID)                          {}
+func (*revocations) PoolChanged()                                    {}
 func (r *revocations) Revoked(key uuid.UUID)                         { r.revoked <- key }
 func (r *revocations) Owners() []uuid.UUID                           { return []uuid.UUID{r.owner} }
 
