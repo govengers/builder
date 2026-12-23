@@ -24,6 +24,7 @@ import (
 
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testprocess"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -182,7 +183,7 @@ func TestReceivePacksKeepalivesReachTheClientWhileTheServerWorks(t *testing.T) {
 	require.NoError(t, syscall.Mkfifo(release, 0o600))
 	require.NoError(t, syscall.Mkfifo(holding, 0o600))
 	held := "#!/bin/sh\necho > '" + holding + "'\nread -r _ < '" + release + "'\nexec \"$(dirname \"$0\")/pre-receive-original\"\n"
-	require.NoError(t, os.WriteFile(filepath.Join(hooks, "pre-receive"), []byte(held), 0o700)) //nolint:gosec // G306: a hook runs
+	testprocess.WriteExecutable(t, filepath.Join(hooks, "pre-receive"), held)
 	// Opened for reading and writing, so neither open waits for the hook: the release line waits in
 	// its pipe until the hook reads it, the hook's line in its pipe until the test does.
 	fifo, err := os.OpenFile(release, os.O_RDWR, 0) //nolint:gosec // G304: the test's own pipe

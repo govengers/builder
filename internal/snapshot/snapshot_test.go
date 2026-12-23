@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/snapshot"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 func TestTakeRecordsTheWorkingTree(t *testing.T) {
@@ -319,7 +320,7 @@ func TestTakeWritesNothingIntoTheCallersGitDirectory(t *testing.T) {
 	repository.commitAll("first")
 	marker := filepath.Join(t.TempDir(), "hook-ran")
 	hook := filepath.Join(repository.root, ".git", "hooks", "post-index-change")
-	require.NoError(t, os.WriteFile(hook, []byte("#!/bin/sh\ntouch '"+marker+"'\n"), 0o700)) //nolint:gosec // G306: a hook must be executable
+	testprocess.WriteExecutable(t, hook, "#!/bin/sh\ntouch '"+marker+"'\n")
 	repository.write("file.txt", "changed\n")
 	entriesBefore := gitDirectoryEntries(t, repository.root)
 

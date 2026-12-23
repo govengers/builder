@@ -18,6 +18,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // lockedBy takes flock how on path without waiting and answers whether it got it; it gives it
@@ -101,7 +102,7 @@ func TestAGitProcessThatOutlivesItsCallKeepsTheHold(t *testing.T) {
 	program := filepath.Join(t.TempDir(), "git")
 	// a git whose cat-file leaves a child behind that inherits every descriptor and lives 2 s
 	script := "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = cat-file ]; then\n        (sleep 2) </dev/null >/dev/null 2>&1 &\n        touch " + started + "\n    fi\ndone\nexec git \"$@\"\n"
-	require.NoError(t, os.WriteFile(program, []byte(script), 0o700)) //nolint:gosec // G306: the test executes it
+	testprocess.WriteExecutable(t, program, script)
 	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())

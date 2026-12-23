@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/git"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // Here git's exit cannot be watched without reaping it, so only git itself is killed and a
@@ -43,6 +44,6 @@ func TestRunIsBoundedByWaitDelayWhenAHelperOutlivesGit(t *testing.T) {
 func installShim(t *testing.T, script string) {
 	t.Helper()
 	shims := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(shims, "git"), []byte(script), 0o700)) //nolint:gosec // G306: the shim must be executable
+	testprocess.WriteExecutable(t, filepath.Join(shims, "git"), script)
 	t.Setenv("PATH", shims+string(os.PathListSeparator)+os.Getenv("PATH"))
 }

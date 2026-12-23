@@ -572,7 +572,7 @@ func TestACountEndsWithItsContextAndLeavesNothing(t *testing.T) { //nolint:paral
 		"while IFS= read -r request; do\n    asked=$((asked + 1))\n" +
 		"    [ \"$asked\" -le 100 ] || { echo waiting >> " + waiting + "; read -r _ < " + never + "; }\n" +
 		"    printf '%s\\n' \"$request\"\ndone | git \"$@\"\n"
-	writeExecutable(t, program, script)
+	testprocess.WriteExecutable(t, program, script)
 	groups := map[int]int{} // each recorded cat-file's pid and its process group
 	t.Cleanup(func() {
 		if t.Failed() { // a failed check leaves nothing of this test's git behind, and nothing else is touched
@@ -709,7 +709,7 @@ func TestAnOversizedTreeObjectIsNeverInflated(t *testing.T) {
 	// process group. (A tee may forward a line first and be killed before it writes its file.)
 	script := "#!/bin/sh\nwhile IFS= read -r request; do\n    printf '%s\\n' \"$request\" >> " + requests + "\n" +
 		"    printf '%s\\n' \"$request\"\ndone | git \"$@\"\n"
-	writeExecutable(t, program, script)
+	testprocess.WriteExecutable(t, program, script)
 	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: program, DataDirectory: t.TempDir(), MaximumPackBytes: 1 << 20})
 	require.NoError(t, err)
 	require.NoError(t, repositories.Prepare())
@@ -755,7 +755,7 @@ func TestACancelledReadEndsWithTheCancel(t *testing.T) {
 		"    [ -e " + malformed + " ] && { head -c 9000 /dev/zero | tr '\\0' x; read -r _ < " + never + "; exit; }\n    ;;\nesac\n" +
 		"case \" $* \" in\n*\" cat-file \"*|*\" ls-tree \"*)\n" +
 		"    git \"$@\" | { dd bs=1 count=\"$(cat " + answered + ")\" 2>/dev/null; : > " + asked + "; read -r _ < " + never + "; }\n    exit\n    ;;\nesac\nexec git \"$@\"\n"
-	writeExecutable(t, program, script)
+	testprocess.WriteExecutable(t, program, script)
 	t.Cleanup(func() { // a reader the kill missed (a failed check) ends with the test
 		for range 100 {
 			writer, err := os.OpenFile(never, os.O_WRONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // G304: the test's own pipe

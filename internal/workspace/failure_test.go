@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/testprocess"
 	"github.com/govengers/builder/internal/workspace"
 )
 
@@ -55,7 +56,7 @@ func TestACatFileCutOffInABlobFailsThePreparation(t *testing.T) {
 	commit := source.commit(map[string]string{"big.bin": strings.Repeat("0123456789abcdef", 1<<20)}, "") // 16 MiB
 	wrapper := filepath.Join(t.TempDir(), "git")
 	script := "#!/bin/sh\ncase \" $* \" in *\" cat-file \"*) git \"$@\" | head -c 200000; exit 0;; esac\nexec git \"$@\"\n"
-	require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
+	testprocess.WriteExecutable(t, wrapper, script)
 	workspaces, err := workspace.New(&workspace.Options{Home: t.TempDir(), Git: wrapper, Bounds: testBounds()})
 	require.NoError(t, err)
 
