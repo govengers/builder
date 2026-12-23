@@ -279,7 +279,7 @@ func (d *Dispatcher) Run(parent context.Context) error {
 			return err
 		}
 	}
-	d.intake.OnCountWaiting(func(run uuid.UUID) { d.countLater(ctx, run) })
+	d.intake.OnCountWaiting(func(run uuid.UUID) { d.takeLater(ctx, run) })
 	defer d.intake.OnCountWaiting(nil)
 	handling, stopHandling := context.WithCancel(ctx)
 	d.mutex.Lock()
@@ -993,7 +993,8 @@ func (d *Dispatcher) readLimits(ctx context.Context) (map[uuid.UUID]int, bool) {
 }
 
 // watched are the runs a resynchronisation reads one by one besides the open ones: those this
-// server executes, those whose log someone follows, and those whose read failed for good (the
+// server executes, those whose log someone follows, those that wait for their origin's fetch, so
+// one that ended unseen drops its wait, and those whose read failed for good (the
 // dispatcher's or an execution's), so a run that ended while the feed reconnected ends its report.
 // Each once, none of open.
 func (d *Dispatcher) watched(open []model.Run) []uuid.UUID {
@@ -1005,7 +1006,7 @@ func (d *Dispatcher) watched(open []model.Run) []uuid.UUID {
 	failed := slices.Collect(maps.Keys(d.unreadable))
 	d.mutex.Unlock()
 	var watched []uuid.UUID
-	for _, ids := range [][]uuid.UUID{d.agents.Executing(), d.logs.Followed(), failed, d.agents.Unreadable()} {
+	for _, ids := range [][]uuid.UUID{d.agents.Executing(), d.logs.Followed(), d.intake.AwaitingCommit(), failed, d.agents.Unreadable()} {
 		for _, id := range ids {
 			if !seen[id] {
 				seen[id] = true
@@ -1385,9 +1386,21 @@ func (d *Dispatcher) forget(run uuid.UUID) {
 	}
 }
 
-// countLater takes the intake of a landed push whose count found no free count (B92) once its push
-// let go of the run: as a run with ref's, until the run's deadline.
-func (d *Dispatcher) countLater(ctx context.Context, id uuid.UUID) {
+// Woken takes the intakes of the runs that wait for a commit again: a fetch of their origin ended
+// (B113).
+func (d *Dispatcher) Woken(runs []uuid.UUID) {
+	d.mutex.Lock()
+	server := d.serving
+	d.mutex.Unlock()
+	for _, id := range runs {
+		d.takeLater(server, id)
+	}
+}
+
+// takeLater takes the intake of a waiting run once nobody holds it: of a landed push whose count
+// found no free count (B92), or of a run whose origin was fetched (B113), which an intake under
+// way may not have seen. As a run with ref's, until the run's deadline.
+func (d *Dispatcher) takeLater(ctx context.Context, id uuid.UUID) {
 	d.intake.AfterPush(id, func() {
 		d.goOwned(func() {
 			var current *model.Run
@@ -1425,6 +1438,8 @@ func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
 		switch {
 		case errors.Is(err, ErrPushInFlight):
 			we.String("run.intake", "under way").Success()
+		case errors.Is(err, ErrAwaitsOrigin):
+			we.String("run.intake", "waits for the origin").Success()
 		case errors.Is(err, model.ErrConflict):
 			we.String("run.intake", "the run moved on").Success()
 		case err != nil:
@@ -1451,7 +1466,7 @@ func (d *Dispatcher) takeRefWithin(server context.Context, run model.Run) (int, 
 			defer release()
 			_, err := d.intake.Reconcile(fenced, run)
 			return err
-		}, func(err error) bool { return errors.Is(err, ErrPushInFlight) || isMaintenance(err) || finalError(err) })
+		}, intakeAnswered)
 		cancel()
 		total += attempts
 		var maintenance *model.MaintenanceError
@@ -1460,6 +1475,11 @@ func (d *Dispatcher) takeRefWithin(server context.Context, run model.Run) (int, 
 		}
 		run.MaintenanceUntil = &maintenance.Until
 	}
+}
+
+// intakeAnswered is an intake's error that another try right away would not change.
+func intakeAnswered(err error) bool {
+	return errors.Is(err, ErrPushInFlight) || errors.Is(err, ErrAwaitsOrigin) || isMaintenance(err) || finalError(err)
 }
 
 // isMaintenance is an intake that a collection's window put off (B117).
@@ -1666,10 +1686,11 @@ var errTakeoverExhausted = errors.New("the takeover kept failing past its bound"
 
 // takenAgain says whether a run's takeover at its deadline that failed with err is tried again
 // rather than the run ended: every failure but a decided one, a push that could not be accepted or
-// counted within the recovery's bound (ErrNotAccepted, ErrNoCount), a run that moved on
+// counted within the recovery's bound (ErrNotAccepted, ErrNoCount), a commit no fetch has brought
+// (ErrAwaitsOrigin), a run that moved on
 // (model.ErrConflict) or is not there (model.ErrNotFound).
 func takenAgain(err error) bool {
-	return err != nil && !errors.Is(err, ErrNotAccepted) && !errors.Is(err, ErrNoCount) &&
+	return err != nil && !errors.Is(err, ErrNotAccepted) && !errors.Is(err, ErrNoCount) && !errors.Is(err, ErrAwaitsOrigin) &&
 		!errors.Is(err, model.ErrConflict) && !errors.Is(err, model.ErrNotFound)
 }
 
@@ -1684,6 +1705,9 @@ func (d *Dispatcher) endExpired(ctx context.Context, run model.Run, err error) {
 	case landed:
 		// its push landed: never "no push received" (B92)
 		d.cancelExpired(ctx, run, model.SummaryNotAccepted)
+	case errors.Is(err, ErrAwaitsOrigin):
+		// whatever window moved its deadline: its commit is what it missed (B113)
+		d.endAwaitingCommit(ctx, run)
 	case exhausted || errors.Is(err, ErrNoCount):
 		// a run with ref whose intake kept failing, or found no free count: not taken, whatever
 		// window once moved its deadline (B66, B92)
@@ -1698,6 +1722,19 @@ func (d *Dispatcher) endExpired(ctx context.Context, run model.Run, err error) {
 	default:
 		d.cancelExpired(ctx, run, model.SummaryNoPush)
 	}
+}
+
+// endAwaitingCommit finishes errored a run whose deadline passed while it waited for its commit,
+// with why it never came (B113).
+func (d *Dispatcher) endAwaitingCommit(ctx context.Context, run model.Run) {
+	cause := d.intake.awaited(run.ID)
+	d.endWaiting(ctx, run, cause.Error(), func(attempt context.Context) error {
+		_, err := d.runs.ExpireAwaitingCommit(attempt, run.ID, cause, run.MaintenanceUntil)
+		if err == nil {
+			d.intake.failures.CountFailure(cause)
+		}
+		return err
+	})
 }
 
 // cancelExpired cancels a run whose deadline passed without its push taken, with summary (B66).

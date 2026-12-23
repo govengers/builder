@@ -720,3 +720,24 @@ func roughAge(age time.Duration) string {
 		return fmt.Sprintf("%d d", int(age/(24*time.Hour)))
 	}
 }
+
+// WaitingFor is what a waiting run waits for (B113).
+type WaitingFor string
+
+// The things a run waits for: the push of its snapshot, or the commit of its ref, which a fetch
+// of the origin brings.
+const (
+	WaitingForPush   WaitingFor = "push"
+	WaitingForCommit WaitingFor = "commit"
+)
+
+// WaitingFor answers what a waiting run waits for, "" for a run that does not wait.
+func (r Run) WaitingFor() WaitingFor {
+	switch {
+	case r.State != RunStateWaiting:
+		return ""
+	case r.Pushed:
+		return WaitingForPush
+	}
+	return WaitingForCommit
+}

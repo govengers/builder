@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/google/uuid"
 	"github.com/govengers/auth"
 	"github.com/govengers/auth/authorization"
 	"github.com/govengers/livewire"
@@ -57,6 +58,13 @@ type RegistryOptions struct {
 	AgentHub  *service.AgentHub
 	Observer  livewire.Observer
 	StartUnit livewire.UnitStarter
+	// CommitWaits, when set, says why a waiting run's commit is not there yet (B113).
+	CommitWaits CommitWaits
+}
+
+// CommitWaits answer the waits of the runs for their commits (service.OriginService).
+type CommitWaits interface {
+	Waits(run uuid.UUID) (model.CommitWait, bool)
 }
 
 // NewRegistry declares the API of M1 (docs/design.md): projects, runs and API keys.
@@ -67,7 +75,7 @@ func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 	}
 	return newRegistry(&controllers{
 		projects: options.ProjectService, runs: options.RunService, keys: options.KeyService, housekeeping: options.HousekeepingService,
-		figures: options.FiguresService, insightsService: options.InsightsService, agents: options.AgentHub,
+		figures: options.FiguresService, insightsService: options.InsightsService, agents: options.AgentHub, commitWaits: options.CommitWaits,
 	}, options.Observer, options.StartUnit)
 }
 
@@ -90,6 +98,7 @@ type controllers struct {
 	// insightsService is named apart from the read it answers (insights).
 	insightsService *service.InsightsService
 	agents          *service.AgentHub
+	commitWaits     CommitWaits // nil: the server fetches no origin
 }
 
 func newRegistry(declarations *controllers, observer livewire.Observer, startUnit livewire.UnitStarter) (*livewire.Registry, error) {
@@ -224,9 +233,21 @@ func (c *controllers) runResource() *livewire.Resource {
 			if err != nil {
 				return nil, responseError(err)
 			}
-			return new(toRunItem(*run)), nil
+			return new(c.runItem(*run)), nil
 		},
 	})
+}
+
+// runItem is one run as its read answers it: with why its commit is not there yet, which only the
+// server that fetches knows.
+func (c *controllers) runItem(run model.Run) api.RunItem {
+	item := toRunItem(run)
+	if c.commitWaits != nil && run.WaitingFor() == model.WaitingForCommit {
+		if wait, _ := c.commitWaits.Waits(run.ID); wait.Failure != "" {
+			item.WaitingFailure = &wait.Failure
+		}
+	}
+	return item
 }
 
 // agentRunResource is the running runs that agents hold, oldest first (the Fleet page): the runs

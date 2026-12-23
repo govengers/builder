@@ -495,7 +495,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 	if err != nil {
 		return nil, err
 	}
-	origins, webhooks, err := newOrigins(options, businessServices, reached, feedErrors)
+	origins, webhooks, err := newOrigins(options, businessServices, reached, feedErrors, executing.dispatcher.Woken)
 	if err != nil {
 		return nil, err
 	}
@@ -647,6 +647,7 @@ func newEngine(
 		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys, HousekeepingService: housekeeping,
 		FiguresService: businessServices.figures, InsightsService: businessServices.insights, AgentHub: businessServices.agents,
 		Observer: server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
+		CommitWaits: businessServices.origins,
 	})
 	if err != nil {
 		return nil, err

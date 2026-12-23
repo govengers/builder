@@ -13,6 +13,9 @@ import (
 type API interface {
 	RequestRun(ctx context.Context, request RunRequest) (RequestedRun, error)
 	Run(ctx context.Context, id string) (Run, error)
+	// WatchRun answers the run as it is and again after each change, until ctx ends or the watch
+	// fails, which closes the channel.
+	WatchRun(ctx context.Context, id string) (<-chan Run, error)
 	CancelRun(ctx context.Context, id string) (Run, error)
 	Runs(ctx context.Context, filter RunFilter) ([]Run, error)
 	// RunParts are the parts of a split run in declared order, none of any other run.
@@ -83,6 +86,10 @@ type Run struct {
 	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
 	// a push of the run while it waited (design B117).
 	MaintenanceUntil *time.Time `json:"maintenanceUntil,omitempty"`
+	// WaitingFor is what a waiting run waits for, "push" or "commit" (design B113), empty for a run
+	// that does not wait; WaitingFailure why the last fetch of the origin failed meanwhile.
+	WaitingFor     string `json:"waitingFor,omitempty"`
+	WaitingFailure string `json:"waitingFailure,omitempty"`
 }
 
 // StageDuration is how long a run spent in one stage on the server (design B8).

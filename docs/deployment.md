@@ -121,6 +121,14 @@ A person with neither role is refused.
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
 
+A missed delivery costs little: a run with `--ref` of a commit the mirror lacks makes the server
+fetch the origin and waits for it (design B113). A run of a commit that exists nowhere ends
+`errored` after one successful fetch. While the origin cannot be reached such runs wait, the fetch
+tried again every minute, until `WAITING_DEADLINE_SECONDS` ends them with the reason.
+
+Upgrade the CLIs with the server. A CLI from before does not know the reason behind the colon, so while the
+origin cannot be reached it does not push the commit of a `--ref` run itself; the run ends `errored`.
+
 ## Metrics
 
 `/metrics` serves Prometheus' text format; `deploy/prometheus/` holds a scrape configuration and alert rules to

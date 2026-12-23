@@ -51,6 +51,19 @@ func RunStates() []RunState {
 	return []RunState{RunStateWaiting, RunStateQueued, RunStateRunning, RunStateFinished, RunStateCancelled}
 }
 
+// WaitingFor is what a waiting run waits for (design B113).
+type WaitingFor string
+
+// The things a run waits for: the push of its snapshot, or the commit of its ref, which a fetch
+// of the project's origin brings.
+const (
+	WaitingForPush   WaitingFor = "push"
+	WaitingForCommit WaitingFor = "commit"
+)
+
+// WaitingFors are both, in the order the generated clients list them.
+func WaitingFors() []WaitingFor { return []WaitingFor{WaitingForPush, WaitingForCommit} }
+
 // Verdict is the answer of a finished run (design B14).
 type Verdict string
 
@@ -292,6 +305,12 @@ type RunItem struct {
 	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
 	// a push of the run while it waited (design B117): its waiting deadline lies past it.
 	MaintenanceUntil *time.Time `json:"maintenanceUntil"`
+	// WaitingFor is what a waiting run waits for (design B113), null for a run that does not
+	// wait. WaitingFailure is why the last fetch of the origin failed while the run waits for its
+	// commit, a short class without the origin's own text; null when none failed. Only the read
+	// of one run answers it.
+	WaitingFor     *WaitingFor `json:"waitingFor"`
+	WaitingFailure *string     `json:"waitingFailure"`
 	// AgentID is the key of the agent the run was assigned to (design B83), null for a run no
 	// agent took (it waits, was answered from the record, or the server executed it itself).
 	AgentID *uuid.UUID `json:"agentId"`

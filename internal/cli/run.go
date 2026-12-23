@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -395,7 +396,9 @@ func (r *runVerb) cancel(ctx context.Context, runID string) (Run, error) {
 // commit the server lacks is followed by a run that pushes it. An interrupt detaches, or with
 // --cancel-on-interrupt cancels the run.
 func (r *runVerb) followToEnd(ctx context.Context, runID string) error {
+	stopTelling := r.tellAwaited(ctx, runID)
 	end, err := followLog(ctx, r.follower, r.reporter, runID, 0)
+	stopTelling()
 	if err != nil && ctx.Err() != nil {
 		return r.interrupted(ctx, runID)
 	}
@@ -412,6 +415,60 @@ func (r *runVerb) followToEnd(ctx context.Context, runID string) error {
 		}
 	}
 	return report(r.reporter, run, partsOfEnded(ctx, r.api, r.reporter, run, unread), r.measured)
+}
+
+// awaitGrace is how long a followed run with --ref may wait for its commit unsaid.
+const awaitGrace = 5 * time.Second
+
+// tellAwaited watches a followed run with --ref beside its following and says once that it waits
+// for its commit, and since when, and once why a fetch of the origin failed, so a wait is not
+// silent (B113). It ends once the run waits no more; the returned function ends it and waits.
+func (r *runVerb) tellAwaited(ctx context.Context, runID string) (stop func()) {
+	if r.ref == "" {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer cancel()                   // the watch's subscription ends with the watching
+		defer func() { _ = recover() }() // what is said here is never the run's outcome
+		r.sayAwaited(ctx, runID)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// sayAwaited is tellAwaited's watching: the server pushes the run whenever it changes (B1). A
+// watch that fails says nothing.
+func (r *runVerb) sayAwaited(ctx context.Context, runID string) {
+	watched, err := r.api.WatchRun(ctx, runID)
+	if err != nil {
+		return
+	}
+	grace := time.NewTimer(cmp.Or(r.cli.options.AwaitGrace, awaitGrace))
+	defer grace.Stop()
+	var latest *Run
+	due, told, toldFailure := false, false, false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-grace.C:
+			due = true
+		case run, open := <-watched:
+			if !open || run.WaitingFor != string(model.WaitingForCommit) {
+				return
+			}
+			latest = &run
+		}
+		if due && latest != nil && (!told || (!toldFailure && latest.WaitingFailure != "")) {
+			r.reporter.awaiting(*latest)
+			told, toldFailure = true, latest.WaitingFailure != ""
+		}
+	}
 }
 
 func (r *runVerb) interrupted(ctx context.Context, runID string) error {
@@ -445,7 +502,7 @@ func (r *runVerb) endedRun(ctx context.Context, runID string, end follow.End) (R
 // lacksCommit says whether the run with --ref ended because the server does not have the
 // commit (B69).
 func (r *runVerb) lacksCommit(run Run) bool {
-	return r.ref != "" && run.Verdict == VerdictErrored && run.Tree == "" && run.Summary == model.ErrCommitNotFound.Error()
+	return r.ref != "" && run.Verdict == VerdictErrored && run.Tree == "" && model.LacksCommit(run.Summary)
 }
 
 // pushCommit is the verb once more, as another run the snapshot of --ref's commit is pushed to,

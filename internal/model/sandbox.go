@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +15,40 @@ import (
 // ErrCommitNotFound is a commit a run names that the project's repository does not have (B69);
 // the run is errored.
 var ErrCommitNotFound = errors.New("the commit is not in the project's repository")
+
+// CommitWait is why the commit a waiting run waits for is not there yet (B113).
+type CommitWait struct {
+	// Failure is why the last fetch of the origin failed, a short class without the origin's own
+	// text; "" when none failed.
+	Failure string
+	// Fetching says that a fetch of the project runs.
+	Fetching bool
+}
+
+// CommitAwaitedError is a run with ref whose commit did not come by its waiting deadline: it is
+// not known to be absent, since no fetch begun after the request succeeded. It is an
+// ErrCommitNotFound.
+type CommitAwaitedError struct{ Wait CommitWait }
+
+func (e *CommitAwaitedError) Error() string {
+	reason := "the fetch of the origin has not started"
+	switch {
+	case e.Wait.Failure != "": // wins over a fetch under way
+		reason = "the origin could not be fetched: " + e.Wait.Failure
+	case e.Wait.Fetching:
+		reason = "the fetch of the origin is still running"
+	}
+	return ErrCommitNotFound.Error() + ": " + reason
+}
+
+// Is makes errors.Is(err, ErrCommitNotFound) true.
+func (e *CommitAwaitedError) Is(target error) bool { return target == ErrCommitNotFound }
+
+// LacksCommit says whether a run's summary ends it for a commit the repository lacks, waited for
+// or not: the CLI then pushes the commit of --ref itself (B69).
+func LacksCommit(summary string) bool {
+	return summary == ErrCommitNotFound.Error() || strings.HasPrefix(summary, ErrCommitNotFound.Error()+": ")
+}
 
 // HoldKind is the git work a hold of a repository's objects covers (B117), a closed set for its
 // metrics: a count is an intake's (B92), a mirror's publication a fetch's (B117's hold 3). The

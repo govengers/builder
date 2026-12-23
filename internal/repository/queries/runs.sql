@@ -490,3 +490,8 @@ LIMIT 32;
 -- name: GetProjectMaximumRunning :one
 -- The project's limit of runs at once (design B139), which bounds a part's shards too (B135).
 SELECT maximum_running FROM projects WHERE id = @id;
+
+-- name: AnnounceWaitingRun :exec
+-- A write that changes nothing but notifies the live reads of a waiting run (B113): what they
+-- answer of it besides its row changed.
+UPDATE runs SET id = id WHERE id = @id AND state = 'waiting';

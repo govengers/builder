@@ -73,6 +73,8 @@ func outcomeOf(err error) FetchOutcome {
 
 // OriginFetch is one fetch's end: its steps, or the failure before them.
 type OriginFetch struct {
+	// Generation is the project's origin generation the fetch read.
+	Generation  int64
 	ID          uuid.UUID
 	Steps       map[MirrorStep]StepOutcome
 	Before      error // a failure before the steps: the project, the mark, the relay

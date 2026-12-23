@@ -81,6 +81,15 @@ func NewRunRepository(options *RunRepositoryOptions) (*RunRepository, error) {
 	return &RunRepository{transactions: created}, nil
 }
 
+// Announce writes a waiting run's row unchanged, so its live reads are taken again: not a change
+// of the record, so not audited.
+func (r *RunRepository) Announce(ctx context.Context, id uuid.UUID) error {
+	if err := sqlc.New(r.transactions.pool).AnnounceWaitingRun(ctx, id); err != nil {
+		return fmt.Errorf("announce run %s: %w", id, err)
+	}
+	return nil
+}
+
 // List reads one page of runs under the query's filter, sort and page.
 func (r *RunRepository) List(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[model.Run], error) {
 	page, err := postgresadapter.ListPage(ctx, r.transactions.pool, runSQL, listQuery, hydrateRuns)

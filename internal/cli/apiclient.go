@@ -212,6 +212,34 @@ func (c *APIClient) Run(ctx context.Context, id string) (Run, error) {
 	return toRun(*run), nil
 }
 
+// WatchRun subscribes to the run on the client's live connection.
+func (c *APIClient) WatchRun(ctx context.Context, id string) (<-chan Run, error) {
+	runID, err := parseRunID(id)
+	if err != nil {
+		return nil, err
+	}
+	pushes, err := c.client.SubscribeRunsItem(ctx, apiclient.RunsItemParameters{ID: runID})
+	if err != nil {
+		return nil, fmt.Errorf("watch run %s: %w", id, err)
+	}
+	runs := make(chan Run)
+	go func() {
+		defer close(runs)
+		defer func() { _ = recover() }() // the watch ends; its caller reads the run by itself
+		for push := range pushes {
+			if push.Kind == livewire.PushError {
+				return
+			}
+			select {
+			case runs <- toRun(push.Data):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return runs, nil
+}
+
 // RunParts reads a split run's parts.
 func (c *APIClient) RunParts(ctx context.Context, id string) ([]Run, error) {
 	runID, err := parseRunID(id)
@@ -292,6 +320,7 @@ func toRun(item api.RunItem) Run {
 		Load:           item.Load,
 		Agent:          valueOf(item.AgentName),
 		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds, MaintenanceUntil: item.MaintenanceUntil,
+		WaitingFor: string(valueOf(item.WaitingFor)), WaitingFailure: valueOf(item.WaitingFailure),
 	}
 	if item.SourceRun != nil {
 		run.SourceRun = item.SourceRun.String()

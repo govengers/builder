@@ -118,9 +118,14 @@ sandbox, and the summary names the run that answered it and the time it saved. A
 `full` and a run with `--fresh` always execute; a recipe whose result depends on anything but the
 tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
 
-**A commit the server does not have.** A run with `--ref` of a commit the server does not have
-(not pushed to the origin yet, or a project without an origin) ends `errored`, "the commit is not
-in the project's repository". When the repository in the working directory holds that commit, the
+**A commit the server does not have.** For a run with `--ref` of a commit the server does not
+have, in a project with an origin, the server first fetches the origin and the run waits for it
+(design B113). The CLI follows the run
+on its live connection: a run that still waits after 5 seconds is said once, with the time since it waits,
+and once why the fetch failed, should it fail. A commit that is on no branch of the origin, or a
+project without an origin, ends the run `errored`, "the commit is not in the project's
+repository"; a run whose origin could not be fetched within the waiting deadline (10 minutes)
+ends with that and the reason behind a colon. When the repository in the working directory holds that commit, the
 CLI says so and requests another run, pushes the commit's tree to it as a snapshot and follows
 that: its verdict and exit code are the CLI's. The working tree plays no part. The checkout in the
 sandbox is then the snapshot's commit, not `<commit>`, so a recipe that reads the history
@@ -240,7 +245,8 @@ that part. Following a split run that has ended prints the table of its parts to
 Lists the newest runs (at most 50), of `--project` when given or configured. `--state <state>`
 keeps one state: `waiting`, `queued`, `running`, `finished`, `cancelled`. One line per run:
 id, state, verdict (`-` while there is none), project, recipe, request time and, for a run an agent took, the
-agent's name (the name of its key).
+agent's name (the name of its key). A waiting run's line ends with what it waits for: "for its
+push", or "for commit <id>".
 
 ### `builder cancel <run id>`
 
@@ -322,7 +328,8 @@ an `event` or a field it does not know.
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `timedOut` (a `red` by the recipe's timeout, design B132), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none), `load` (the load on the command, design B133: {`cpuSeconds`, `cpuLimit`, `throttledPercent`, `cpuWaitSeconds`, `memoryWaitSeconds`, `ioWaitSeconds`, `memoryPeakBytes`, `memoryLimitBytes`, `neighbours`}, each null when unknown; `load` itself null when unknown) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state`, `summary` | the run was cancelled: by the CLI, or under it, as when a newer run of its line replaced it |
-| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `agent` (the name of the agent that took the run; absent when none did), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown) | one per run of `runs` |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `agent` (the name of the agent that took the run; absent when none did), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown), `waitingFor` (`push` or `commit`; absent unless the run waits) | one per run of `runs` |
+| `waiting` | `run`, `waitingFor`, `commit`, `since`, `failure` (null when no fetch failed) | a followed run with `--ref` waits for its commit; a second one says a failure that came later |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4, or 5 for a push refused past its budget) | the CLI could not do its work |
 

@@ -269,6 +269,11 @@ func (s *RunService) Pin(ctx context.Context, project, run uuid.UUID, commit str
 	return s.pins.Pin(ctx, project, run, commit)
 }
 
+// Announce has the live reads of a waiting run read it again, its row unchanged (B113).
+func (s *RunService) Announce(ctx context.Context, run uuid.UUID) error {
+	return s.runs.Announce(ctx, run)
+}
+
 // TreeCount is a tree counted at intake (B92): its totals, nil when the count stopped at a bound
 // it passed (then they are unknown and nothing is stored); and Refusal, the reason a tree over the
 // bounds or with a submodule is errored, nil for a tree within them.
@@ -994,6 +999,21 @@ func (s *RunService) ExpireUnderMaintenance(ctx context.Context, id uuid.UUID, m
 		}
 		expired.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return expired, nil
+	})
+}
+
+// ExpireAwaitingCommit finishes errored a waiting run with ref whose commit did not come by its
+// deadline, the one armed for maintenanceUntil (B113), cause saying why. A window that moved the
+// deadline since answers ErrDeadlineMoved, a run that moved on model.ErrConflict.
+func (s *RunService) ExpireAwaitingCommit(ctx context.Context, id uuid.UUID, cause *model.CommitAwaitedError, maintenanceUntil *time.Time) (*model.Run, error) {
+	return s.runs.MoveAtDeadline(ctx, id, "expireRunAwaitingCommit", maintenanceUntil, func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateWaiting {
+			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run misses its deadline: %w", id, current.State, model.ErrConflict)
+		}
+		if err := deadlineStands(current, maintenanceUntil); err != nil {
+			return model.Run{}, err
+		}
+		return s.finishedBy(current, failureOutcome(cause))
 	})
 }
 

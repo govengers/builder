@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/urfave/cli/v3"
 
@@ -54,6 +55,9 @@ type Options struct {
 	// route (pkg/command). It gets the arguments after `api`, the program's name first, and
 	// answers its own exit code; the CLI exits 4 for any that is not 0 (B63).
 	APICommands func(ctx context.Context, arguments []string) int
+	// AwaitGrace is how long a followed run with --ref may wait for its commit before the CLI
+	// says so (B113), 5 s when zero: a commit the server has is taken at once.
+	AwaitGrace time.Duration
 }
 
 // CLI runs the verbs.

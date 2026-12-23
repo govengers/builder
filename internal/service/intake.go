@@ -101,6 +101,7 @@ type IntakeService struct {
 	pushes          *prometheus.CounterVec
 	packs           prometheus.Histogram
 	failures        FailureCounter
+	origins         CommitOrigins // nil: no run waits for a commit
 	// admissions serialises the pushes of one run, receive through take, so of two concurrent
 	// pushes only the first can create the run's ref and be taken (B10, B65); one server holds
 	// every push in M1 (B50). An entry lives while someone holds or waits for it.
@@ -135,6 +136,23 @@ type admission struct {
 	after []func() // called once nobody holds or waits for the admission any more
 }
 
+// ErrAwaitsOrigin answers the intake of a run with ref whose commit a fetch of the origin may
+// still bring (B113): the fetch's end takes the intake again, the run's deadline ends the wait.
+var ErrAwaitsOrigin = errors.New("the run waits for a fetch of its project's origin")
+
+// CommitOrigins are the fetches of the projects' origins as the intake of a run with ref waits for
+// them (OriginService, B113).
+type CommitOrigins interface {
+	Mirrors() error
+	Register(project, run uuid.UUID) OriginTicket
+	Await(run uuid.UUID, generation int64, ticket OriginTicket) OriginAnswer
+	News(run uuid.UUID) (failure string, news bool)
+	Told(run uuid.UUID, failure string)
+	Waiting() []uuid.UUID
+	Waits(run uuid.UUID) (model.CommitWait, bool)
+	Forget(run uuid.UUID)
+}
+
 // ErrPushInFlight answers Reconcile while a push of the run is being taken: that push decides.
 var ErrPushInFlight = errors.New("a push of the run is in flight")
 
@@ -167,6 +185,9 @@ type IntakeServiceOptions struct {
 	// Leadership, when set, fences the taking's writes and makes a client's push wait for the
 	// leader before it writes (B81).
 	Leadership Leadership
+	// Origins, when set, brings commits a run with ref names before its project's mirror has them
+	// (B113); without it such a run is errored at once.
+	Origins CommitOrigins
 }
 
 // NewIntakeService fails without a dependency or when its metric is registered already.
@@ -196,7 +217,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	return &IntakeService{
 		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
 		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, defaultKeepReserve(recoveryTimeout)), pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
-		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership,
+		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership, origins: options.Origins,
 	}, nil
 }
 
@@ -547,9 +568,21 @@ func (s *IntakeService) keepForCount(keeping context.Context, push Push) error {
 	return nil
 }
 
-// LeftWaiting forgets the landed push of a run that waited for a free count: the run left
+// AwaitingCommit are the runs that wait for a fetch of their origin.
+func (s *IntakeService) AwaitingCommit() []uuid.UUID {
+	if s.origins == nil {
+		return nil
+	}
+	return s.origins.Waiting()
+}
+
+// LeftWaiting forgets what a waiting run waited for, a commit or the landed push for a free count:
+// the run left
 // `waiting`, whichever way (queued by its intake or a retried push, finished, cancelled).
 func (s *IntakeService) LeftWaiting(run uuid.UUID) {
+	if s.origins != nil {
+		s.origins.Forget(run)
+	}
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.waitingCounts, run)
@@ -870,15 +903,12 @@ func (s *IntakeService) queuePushed(ctx context.Context, push Push, snapshot mod
 // within the bounds of counts, and queues the run with its tree and totals, or finishes it
 // errored: a commit the repository lacks or an object that is no commit, a tree over the bounds or
 // with a submodule, a count that ran into its timeout. A run that no longer waits is
-// model.ErrConflict.
+// model.ErrConflict. A commit a fetch of the origin may still bring is waited for, ErrAwaitsOrigin
+// (B113).
 func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run, error) {
-	current, err := s.runs.ByID(ctx, run.ID)
+	current, err := s.stillWaiting(ctx, run.ID)
 	if err != nil {
 		return nil, err
-	}
-	if current.State != model.RunStateWaiting {
-		return nil, errors.Join(fmt.Errorf("the intake of run %s, which is %s: %w", run.ID, current.State, model.ErrConflict),
-			s.unpinCancelled(ctx, *current))
 	}
 	// A window that runs moves the run's deadline past its end first, so the intake's holds may
 	// wait it out (B117): its caller takes the intake again with the deadline moved.
@@ -887,11 +917,142 @@ func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run,
 	} else if moved {
 		return nil, &model.MaintenanceError{Until: *current.MaintenanceUntil}
 	}
-	// The pin first (B75, B117): a commit gone since the request is not in the repository.
-	if err := s.runs.Pin(ctx, run.ProjectID, run.ID, run.Commit); err != nil && !errors.Is(err, model.ErrCommitNotFound) {
+	for changed := false; ; {
+		decided, again, err := s.lookForCommit(ctx, run)
+		if errors.Is(err, errMirrorChanged) && !changed {
+			changed = true // looked for again at once; another change waits for the caller's backoff
+			continue
+		}
+		if !again {
+			return decided, err
+		}
+	}
+}
+
+// errMirrorChanged answers a look during which the project gained or lost its mirror (B113).
+var errMirrorChanged = errors.New("the project's origin changed while the commit was looked for")
+
+// lookForCommit is one look for the commit of a run with ref. In a project whose origin may still
+// bring it, the run's wait is registered before the look, and a miss is put to Await, after the
+// run is read again: nothing is requested for a run that waits no more (B113). again asks for
+// another look.
+func (s *IntakeService) lookForCommit(ctx context.Context, run model.Run) (decided *model.Run, again bool, err error) {
+	_, fetchable, err := s.fetchable(ctx, run.ProjectID)
+	if err != nil {
+		return nil, false, err
+	}
+	var ticket OriginTicket
+	if fetchable {
+		ticket = s.origins.Register(run.ProjectID, run.ID)
+	}
+	decided, err = s.takeCommit(ctx, run)
+	if !errors.Is(err, model.ErrCommitNotFound) {
+		// decided, or left waiting by another's doing: the run has no wait anymore
+		if (err == nil || errors.Is(err, model.ErrConflict)) && s.origins != nil {
+			if err == nil && ticket.Waited() {
+				s.recordOriginWait(ctx, run)
+			}
+			s.origins.Forget(run.ID)
+		}
+		return decided, false, err
+	}
+	if _, left := s.stillWaiting(ctx, run.ID); left != nil {
+		return nil, false, left
+	}
+	// whether the origin may bring it, and its generation, as they are after the look: a project
+	// that gained or lost a mirror meanwhile is looked into again (a last publication may have
+	// brought the commit), and a fetch of a former origin answers nothing
+	generation, mirrored, readError := s.fetchable(ctx, run.ProjectID)
+	if readError != nil {
+		return nil, false, readError
+	}
+	if mirrored != fetchable {
+		return nil, false, errMirrorChanged
+	}
+	if !mirrored {
+		decided, err = s.refuseRef(ctx, run, err)
+		return decided, false, err
+	}
+	switch s.origins.Await(run.ID, generation, ticket) {
+	case OriginAbsent:
+		s.recordOriginWait(ctx, run)
+		decided, err = s.refuseRef(ctx, run, err)
+		return decided, false, err
+	case OriginWaits:
+		s.announceWait(ctx, run.ID)
+		return nil, false, ErrAwaitsOrigin
+	case OriginLookAgain:
+	}
+	return nil, true, nil
+}
+
+// stillWaiting reads the run of an intake of a run with ref: one that waits no more keeps no wait
+// and no pin it never used, and is model.ErrConflict.
+func (s *IntakeService) stillWaiting(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+	current, err := s.runs.ByID(ctx, id)
+	if err != nil {
 		return nil, err
-	} else if err != nil {
-		return s.refuseRef(ctx, run, err)
+	}
+	if current.State != model.RunStateWaiting {
+		if s.origins != nil {
+			s.origins.Forget(id)
+		}
+		return nil, errors.Join(fmt.Errorf("the intake of run %s, which is %s: %w", id, current.State, model.ErrConflict),
+			s.unpinCancelled(ctx, *current))
+	}
+	return current, nil
+}
+
+// announceWait tells the followers of a waiting run that why its commit is not there changed: the
+// reason is the server's memory, so the run's row is written for its live reads to be taken again
+// (B113). A failed write is made again by the next intake of the run.
+func (s *IntakeService) announceWait(ctx context.Context, run uuid.UUID) {
+	failure, news := s.origins.News(run)
+	if !news {
+		return
+	}
+	if err := s.runs.Announce(ctx, run); err != nil {
+		wideevent.FromContext(ctx).Err("run.announce_error", err).Bool("degraded", true)
+		return // told at the next intake that finds the run waiting
+	}
+	s.origins.Told(run, failure)
+}
+
+// recordOriginWait puts on the intake's event how long a run that waited for its commit took to
+// be decided (B116).
+func (s *IntakeService) recordOriginWait(ctx context.Context, run model.Run) {
+	wideevent.FromContext(ctx).Float64("run.origin_wait_seconds", s.clock().Sub(run.CreatedAt).Seconds())
+}
+
+// fetchable says whether a fetch may bring a commit the project's repository lacks: the server
+// mirrors, and the project has an origin with a default branch. generation is that origin's.
+func (s *IntakeService) fetchable(ctx context.Context, id uuid.UUID) (generation int64, fetchable bool, err error) {
+	mirrors := s.origins != nil && s.origins.Mirrors() == nil
+	if !mirrors {
+		return 0, false, nil
+	}
+	project, err := s.projects.ByID(ctx, id)
+	if err != nil {
+		return 0, false, err
+	}
+	return project.OriginGeneration, project.Mirrored() && project.DefaultBranch != nil, nil
+}
+
+// awaited is why the commit a run waits for is not there, as its wait has it.
+func (s *IntakeService) awaited(run uuid.UUID) *model.CommitAwaitedError {
+	cause := &model.CommitAwaitedError{}
+	if s.origins != nil {
+		cause.Wait, _ = s.origins.Waits(run)
+	}
+	return cause
+}
+
+// takeCommit is one look for the commit of a run with ref: pinned, its tree taken and the run
+// decided, or model.ErrCommitNotFound and the run as it was.
+func (s *IntakeService) takeCommit(ctx context.Context, run model.Run) (*model.Run, error) {
+	// The pin first (B75, B117): a commit gone since the request is not in the repository.
+	if err := s.runs.Pin(ctx, run.ProjectID, run.ID, run.Commit); err != nil {
+		return nil, err
 	}
 	decided, err := s.takePinned(ctx, run)
 	if err == nil {
@@ -908,9 +1069,6 @@ func (s *IntakeService) takeRef(ctx context.Context, run model.Run) (*model.Run,
 // takePinned is the intake of a run with ref after its pin: its tree, its count, its queue.
 func (s *IntakeService) takePinned(ctx context.Context, run model.Run) (*model.Run, error) {
 	tree, err := s.remote.TreeOf(ctx, run.ProjectID, run.Commit)
-	if errors.Is(err, model.ErrCommitNotFound) {
-		return s.refuseRef(ctx, run, err)
-	}
 	if err != nil {
 		return nil, err
 	}
