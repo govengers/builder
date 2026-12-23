@@ -480,7 +480,7 @@ func (l leftoverRemover) readBatch(path string) ([]os.DirEntry, error) {
 // writtenByReceivePack says whether the `.keep` at path is receive-pack's: a regular file whose
 // content begins with "receive-pack ", read without blocking.
 func writtenByReceivePack(path string) bool {
-	info, err := os.Lstat(path)
+	info, err := os.Lstat(path) //nolint:gosec // G703: a .keep of the pack directory
 	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}

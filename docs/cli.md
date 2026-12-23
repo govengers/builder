@@ -106,6 +106,12 @@ them exits 3. A run that is executing is never touched. With `--no-follow` the r
 after its push: when that read fails, the command says that the run's state is unknown and exits 4. A server of an earlier release does not
 know the line: the run is requested without it and replaces nothing.
 
+A recipe split into parts may give a part `inputs`, for example `["go.mod", "go.sum", "internal/..."]`.
+That part then sees only the files they name, so a change elsewhere answers it from the record. A
+file the list forgets is missing in its sandbox: a command that names it fails, but one that finds
+its files itself (`go test ./...`, `vitest`) does not see it and can be green without it. Give
+`inputs` only to a part whose whole input the patterns cover.
+
 A run whose tree, recipe and image were green in an earlier run of the project, at most seven
 days ago by default and with no red run of them since, is answered from the record (design B74): it finishes green at once, without a
 sandbox, and the summary names the run that answered it and the time it saved. A recipe of kind

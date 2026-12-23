@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -98,6 +99,10 @@ type Repositories struct {
 	// bases serialises the moves of accepted pushes per project, so two pushes never prune the
 	// base refs at once.
 	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
+	// cutting is held by the one cut that runs (B141).
+	cutting chan struct{}
+	// cutWaits counts the cuts that wait for a collection's window, without the place.
+	cutWaits atomic.Int32
 	// windows are the ends of the collection windows this server runs, by project (B117).
 	windows sync.Map // uuid.UUID -> time.Time
 	// uploadWait is UploadPack's bound of its hold's wait; checkWait bounds each command of the
@@ -118,7 +123,7 @@ func New(options *Options) (*Repositories, error) {
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
 		staging: filepath.Join(options.DataDirectory, stagingDirectory), limitExecutable: options.LimitExecutable,
 		dataDirectory: options.DataDirectory, home: filepath.Join(options.DataDirectory, homeDirectory), uploadWait: cmp.Or(options.UploadHoldWait, uploadHoldWait),
-		checkWait: checkTimeout, recoveryWait: recoveryWait,
+		checkWait: checkTimeout, recoveryWait: recoveryWait, cutting: make(chan struct{}, 1),
 	}, nil
 }
 

@@ -161,6 +161,7 @@ export interface RecipePart {
   timeoutSeconds?: number
   image?: string
   outputs?: string[]
+  inputs?: string[]
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeUnits */

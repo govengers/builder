@@ -33,12 +33,12 @@ func (r *RunRepository) ListTopLevel(ctx context.Context, listQuery *query.ListQ
 }
 
 // Queue moves a run to queued as move says, and, in the same transaction, begins a split run
-// (design B136): it runs at once, and its parts are inserted queued, in declared order, at the
-// commit commitOf names. A split run whose declaration makes no runs is ended as unreadable says
+// (design B136): it runs at once, and its parts are inserted queued, in declared order, as
+// partsOfRun answers them. A split run whose declaration makes no runs is ended as unreadable says
 // instead. Queueing a run of a line replaces the older ones that have not started, or finds this
 // one replaced already (B142). A repeat of the queue writes nothing and answers the run, also one that lost its
 // guarded statement to the first (B66).
-func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(current model.Run) (model.Run, error), commitOf func(run model.Run) (string, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
+func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(current model.Run) (model.Run, error), partsOfRun func(run model.Run) ([]model.Run, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var queued *model.Run
 	audited := map[string]string{"id": id.String()}
 	change := Change{Operation: "queueRun", Parameters: audited}
@@ -67,7 +67,7 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 		if queued, err = getRun(ctx, queries, id); err != nil {
 			return err
 		}
-		if queued, err = beginSplit(ctx, queries, *queued, commitOf, unreadable); err != nil {
+		if queued, err = beginSplit(ctx, queries, *queued, partsOfRun, unreadable); err != nil {
 			return err
 		}
 		return supersede(ctx, queries, next, audited)
@@ -80,14 +80,14 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 
 // beginSplit sets the queued split run running and inserts its parts, or ends it as unreadable
 // says when its declaration makes none. Any other run is answered as it is.
-func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, commitOf func(run model.Run) (string, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
+func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, partsOfRun func(run model.Run) ([]model.Run, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	if !queued.Split() || queued.State != model.RunStateQueued {
 		return &queued, nil
 	}
 	if len(queued.PartRuns("")) == 0 {
 		return moveWithin(ctx, queries, queued.ID, unreadable)
 	}
-	commit, err := commitOf(queued)
+	parts, err := partsOfRun(queued)
 	if err != nil {
 		return nil, err
 	}
@@ -95,22 +95,32 @@ func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, co
 	if err != nil {
 		return nil, err
 	}
-	return begun, insertPartRuns(ctx, queries, begun.PartRuns(commit))
+	return begun, insertPartRuns(ctx, queries, parts)
 }
 
 func insertPartRuns(ctx context.Context, queries *sqlc.Queries, parts []model.Run) error {
 	for _, part := range parts {
-		if _, err := insertPartRun(ctx, queries, part); err != nil {
+		id, err := insertPartRun(ctx, queries, part)
+		if err != nil {
 			return err
+		}
+		if part.Summary == model.SummaryNoInputs {
+			// nothing to execute: red as it is queued (B141)
+			if _, err := moveWithin(ctx, queries, id, model.Run.MatchedNothing); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
 func insertPartRun(ctx context.Context, queries *sqlc.Queries, part model.Run) (uuid.UUID, error) {
-	id, err := uuid.NewV7() // ascending within the process: the declared order
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("make a run id: %w", err)
+	id := part.ID // set where the intake pinned the part's tree under it (B141)
+	if id == uuid.Nil {
+		var err error
+		if id, err = uuid.NewV7(); err != nil { // ascending within the process: the declared order
+			return uuid.Nil, fmt.Errorf("make a run id: %w", err)
+		}
 	}
 	parameters := sqlc.InsertPartRunParams{
 		ID: id, ProjectID: part.ProjectID, Recipe: part.Recipe.Name, Command: part.Recipe.Command,

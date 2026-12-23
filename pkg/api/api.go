@@ -92,6 +92,9 @@ type RecipePart struct {
 	Image string `json:"image,omitempty" validate:"omitempty,max=255"`
 	// Outputs are the files the closing part reads: path.Match patterns relative to /workspace.
 	Outputs []string `json:"outputs,omitempty" validate:"omitempty,max=20"`
+	// Inputs, when set, are all the part's run holds of the tree (design B141): 1 to 50 paths,
+	// each a path.Match pattern relative to /workspace, ending in "/..." for a subtree.
+	Inputs []string `json:"inputs,omitempty"`
 }
 
 // RecipeClosing is the part of a split recipe that runs after the others (design B140).

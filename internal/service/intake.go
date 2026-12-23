@@ -37,6 +37,10 @@ type Remote interface {
 	Discard(ctx context.Context, project, run uuid.UUID) error
 	Checkout(ctx context.Context, project uuid.UUID, commit, workspace string) (string, error)
 	TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error)
+	// Cut writes, for each of keeps, the tree of what it accepts of tree, and its commit P (B141).
+	Cut(ctx context.Context, project uuid.UUID, tree string, keeps []func(name string) bool) ([]model.CutTree, error)
+	// Pin holds a commit under a run's id until the run's files go (B75).
+	Pin(ctx context.Context, project, run uuid.UUID, commit string) error
 	SnapshotCommit(ctx context.Context, project uuid.UUID, tree string) (string, error)
 	// SnapshotCommitID is the id SnapshotCommit answers, computed without writing anything.
 	SnapshotCommitID(tree string) (string, error)
@@ -831,17 +835,33 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 	if s.overdue(push) {
 		return nil, s.refuse(ctx, push)
 	}
-	writes, release := fence(ctx, s.leader) // a pause ends the write; the queue is idempotent (B66)
-	defer release()
-	decided, err := s.decide(writes, push.Run, snapshot, counted, push.stages)
-	if errors.Is(err, model.ErrConflict) {
-		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
-	}
+	decided, err := s.queuePushed(ctx, push, snapshot, counted)
 	if err != nil {
 		return nil, err
 	}
 	s.consolidateIfNeeded(ctx, push.Project)
 	return decided, nil
+}
+
+// queuePushed cuts the inputs of the parts of the counted push's run and queues it, or refuses it
+// when the cut ran past the push's duration. A run that no longer waits drops its ref.
+func (s *IntakeService) queuePushed(ctx context.Context, push Push, snapshot model.Snapshot, counted TreeCount) (*model.Run, error) {
+	writes, release := fence(ctx, s.leader) // a pause ends the write; the queue is idempotent (B66)
+	defer release()
+	parts, err := s.cutParts(writes, push.Run, snapshot, counted)
+	if err != nil {
+		return nil, err // the run waits on: its next try takes the pushed ref (B141)
+	}
+	// The cuts take from the push's duration too (B141): its budget is checked once more directly
+	// before the run is queued.
+	if s.overdue(push) {
+		return nil, s.refuse(ctx, push)
+	}
+	decided, err := s.decide(writes, push.Run, snapshot, counted, Arrival{Stages: push.stages, Parts: parts})
+	if errors.Is(err, model.ErrConflict) {
+		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
+	}
+	return decided, err
 }
 
 // takeRef is the intake of a run with ref (B69, B92), the same step a push takes, started by the
@@ -901,7 +921,12 @@ func (s *IntakeService) takePinned(ctx context.Context, run model.Run) (*model.R
 	if err != nil {
 		return nil, err
 	}
-	return s.decide(ctx, run.ID, model.Snapshot{Commit: run.Commit, Tree: tree}, counted, model.Stages{})
+	snapshot := model.Snapshot{Commit: run.Commit, Tree: tree}
+	parts, err := s.cutParts(ctx, run.ID, snapshot, counted)
+	if err != nil {
+		return nil, err
+	}
+	return s.decide(ctx, run.ID, snapshot, counted, Arrival{Parts: parts})
 }
 
 // refuseRef ends a run with ref whose commit the repository lacks errored (B69).
@@ -924,11 +949,13 @@ func (s *IntakeService) unpinCancelled(ctx context.Context, run model.Run) error
 	return s.remote.Unpin(ctx, run.ProjectID, run.ID)
 }
 
-// decide queues a run with its snapshot, its tree's totals and the stages of its push (B8), or,
-// for a refused tree, queues and finishes it errored in one transaction.
-func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot model.Snapshot, counted TreeCount, stages model.Stages) (*model.Run, error) {
+// decide queues a run with its snapshot, its tree's totals, and the parts cut for it and the stages
+// of its push (B8) that arrival brings, or, for a refused tree, queues and finishes it errored in
+// one transaction.
+func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot model.Snapshot, counted TreeCount, arrival Arrival) (*model.Run, error) {
 	if counted.Refusal == nil {
-		queued, err := s.runs.Queue(ctx, run, snapshot, *counted.Totals, stages)
+		arrival.Totals = *counted.Totals
+		queued, err := s.runs.QueueArrived(ctx, run, snapshot, arrival)
 		if err == nil && queued.State == model.RunStateCancelled {
 			// a newer run of its line was queued first (B142): the push is late
 			return nil, fmt.Errorf("run %s is %s: %w", run, queued.Summary, model.ErrConflict)
@@ -936,7 +963,7 @@ func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot mode
 		return queued, err
 	}
 	wideevent.FromContext(ctx).String("tree.refused", counted.Refusal.Error())
-	refused, err := s.runs.QueueRefused(ctx, run, snapshot, counted, stages)
+	refused, err := s.runs.QueueRefused(ctx, run, snapshot, counted, arrival.Stages)
 	if err == nil {
 		s.failures.CountFailure(counted.Refusal)
 	}
