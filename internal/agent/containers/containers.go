@@ -48,13 +48,13 @@ type Sandboxes interface {
 	// StartContainer sets the sandbox's first process going. It does not return before that
 	// process was started; it may have exited by then.
 	StartContainer(ctx context.Context, id string) error
-	// KillContainer stops every process of the sandbox without a grace for the job. The container
-	// stays inspectable, with how it ended, until RemoveContainer: B88 reads the memory kill
-	// after its kill. One that no longer runs counts as killed.
+	// KillContainer stops every process of the sandbox without a grace for the job; one that no
+	// longer runs counts as killed. InspectContainer still answers for it afterwards: B88 reads
+	// there whether memory ran out.
 	KillContainer(ctx context.Context, id string) error
 	// RemoveContainer deletes the sandbox, running or not, by the id or the name it was created
-	// under; an absent one counts as deleted. It returns only when no process of it is left,
-	// since the agent deletes the sandbox's directories next.
+	// under; an absent one counts as deleted. The agent deletes the sandbox's directories as soon
+	// as this returns, so nothing may still be using them by then.
 	RemoveContainer(ctx context.Context, id string) error
 	// InspectContainer says how the container stands now, ErrNotFound if it does not exist.
 	InspectContainer(ctx context.Context, id string) (ContainerState, error)
@@ -69,8 +69,8 @@ type Sandboxes interface {
 type ContainerSpec struct {
 	Name string
 	// Image is what Digest returned, so that what runs is what the run's key names (B74).
-	// Reference is what Digest was asked for, for an implementation that has to say where the
-	// image is fetched from.
+	// Reference is the name behind Image, with its repository: an implementation that gets its
+	// images from a registry needs it.
 	Image      string
 	Reference  string
 	Labels     map[string]string
