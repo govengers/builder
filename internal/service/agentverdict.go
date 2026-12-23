@@ -254,7 +254,7 @@ func (d *AgentDispatch) forget(registered verdictKey, verdict *pendingVerdict) {
 func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, generation int64, finished protocol.Finished) bool {
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
-	run, err := d.readEnd(reading, finished.Assignment)
+	run, _, err := d.readEnd(reading, finished.Assignment)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("run.settle_error", err)
 		return false

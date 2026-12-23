@@ -59,6 +59,18 @@ func (d *AgentDispatch) withholds(id uuid.UUID, fence int64) bool {
 	return false
 }
 
+// withholdsForUnits withholds the settled of an ended build whose run still has a unit on an agent
+// or to settle, and says so: releaseBuild sends it after the last. The caller holds no mutex.
+func (d *AgentDispatch) withholdsForUnits(build model.Assignment, key uuid.UUID, fence int64) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if !d.holdsUnitOf(build.Run) {
+		return false
+	}
+	d.buildEnded(build, key, fence)
+	return true
+}
+
 // releaseBuild settles the run's withheld build once nothing may need its binaries: the run ended
 // and no unit of it is left on an agent. The caller holds no mutex.
 func (d *AgentDispatch) releaseBuild(run uuid.UUID) {
@@ -77,11 +89,16 @@ func (d *AgentDispatch) releaseBuild(run uuid.UUID) {
 	}
 }
 
-// holdsUnitOf says whether the dispatch has an assignment of the run on an agent; the caller holds
-// the mutex.
+// holdsUnitOf says whether the dispatch has an assignment of the run on an agent, or a unit of it
+// whose end it has yet to settle; the caller holds the mutex.
 func (d *AgentDispatch) holdsUnitOf(run uuid.UUID) bool {
 	for _, unit := range d.units {
 		if unit.Run == run {
+			return true
+		}
+	}
+	for _, unitRun := range d.settlingUnits {
+		if unitRun == run {
 			return true
 		}
 	}

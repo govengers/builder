@@ -27,25 +27,40 @@ func (d *AgentDispatch) stale(key uuid.UUID, generation int64, stale protocol.St
 	}
 	run := stale.Assignment
 	if unit, found := d.units[stale.Assignment]; found {
-		if unit.Kind == model.AssignmentKindUnit {
-			// Its binary was built in the run's image, which its key names (B120, B121): it runs
-			// in that image or not at all.
-			go d.giveUp(d.ctx, runEnd{run: unit.ID, agent: key, fence: stale.Fence, summary: model.SummaryImageMovedSinceBuild})
+		// A unit's binary was built in the run's image, which its key names (B120, B121): it runs
+		// in that image or not at all. A build assigned again too often ends as a command does
+		// (B83), decided as any build given up.
+		summary := ""
+		switch {
+		case unit.Kind == model.AssignmentKindUnit:
+			summary = model.SummaryImageMovedSinceBuild
+		case stale.Fence > model.MaximumReassignments:
+			summary = model.SummaryImagesMoved
+		}
+		if summary != "" {
+			go d.giveUp(d.ctx, runEnd{run: unit.ID, agent: key, fence: stale.Fence, summary: summary})
 			return
 		}
 		run = unit.Run // a build ran nothing: the run moves to the new image with it
 	}
 	d.inflight[key]++
-	go d.imageMoved(d.ctx, key, generation, run, stale)
+	go d.imageMoved(d.ctx, staleRun{agent: key, generation: generation, run: run}, stale)
+}
+
+// staleRun is the run a stale moves, and on which connection of its agent it came.
+type staleRun struct {
+	agent, run uuid.UUID
+	generation int64
 }
 
 // imageMoved writes a stale's move, attempt after attempt with backoff while the agent's connection
 // is current; then it sends the assign of the run's next fence.
-func (d *AgentDispatch) imageMoved(ctx context.Context, key uuid.UUID, generation int64, run uuid.UUID, stale protocol.Stale) {
+func (d *AgentDispatch) imageMoved(ctx context.Context, of staleRun, stale protocol.Stale) {
+	key, generation, run := of.agent, of.generation, of.run
 	we := wideevent.Begin(d.emitter, "run.image_moved")
 	defer we.Emit()
 	we.UUID("run.id", run).UUID("agent.key", key).Int64("run.fence", stale.Fence)
-	moved, err := d.writeImageMoved(ctx, key, generation, run, stale)
+	moved, period, err := d.writeImageMoved(ctx, key, generation, run, stale)
 	d.mutex.Lock()
 	d.drain(key)
 	if err != nil {
@@ -60,6 +75,11 @@ func (d *AgentDispatch) imageMoved(ctx context.Context, key uuid.UUID, generatio
 		return
 	}
 	if moved.IsUnits() {
+		if !d.owns(period) {
+			d.mutex.Unlock() // the resume takes and delivers it
+			we.Success()
+			return
+		}
 		d.buildMoved(*moved, key, stale, we)
 		return
 	}
@@ -107,24 +127,31 @@ func (d *AgentDispatch) buildMoved(run model.Run, key uuid.UUID, stale protocol.
 // connection is current; a stale the record moved past is model.ErrConflict. A write whose commit
 // landed but whose answer was lost shows as a conflict on the next try: the record then holds the
 // run at the next fence with the digest the stale read, which is answered as written, so its assign
-// still goes (as assignedBefore does for an assignment).
-func (d *AgentDispatch) writeImageMoved(ctx context.Context, key uuid.UUID, generation int64, run uuid.UUID, stale protocol.Stale) (*model.Run, error) {
+// still goes (as assignedBefore does for an assignment). period is the leader's when the attempt
+// that answered began: one that wrote after a resume is the dispatch's to send, the resume having
+// read the record before it.
+func (d *AgentDispatch) writeImageMoved(
+	ctx context.Context, key uuid.UUID, generation int64, run uuid.UUID, stale protocol.Stale,
+) (moved *model.Run, period uint64, err error) {
 	for attempt := 1; ; attempt++ {
 		if !d.hub.Current(key, generation) {
-			return nil, errAgentGone // the agent sends its stale again once a connection delivers
+			return nil, 0, errAgentGone // the agent sends its stale again once a connection delivers
 		}
+		d.mutex.Lock()
+		period = d.period
+		d.mutex.Unlock()
 		moved, err := d.writeImageMovedOnce(ctx, key, run, stale)
 		if errors.Is(err, model.ErrConflict) && attempt > 1 {
 			moved, err = d.movedBefore(ctx, key, run, stale)
 		}
 		if err == nil || errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrInvalid) {
-			return moved, err
+			return moved, period, err
 		}
 		timer := time.NewTimer(d.verdictBackoff(attempt))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return nil, 0, ctx.Err()
 		case <-timer.C:
 		}
 	}
@@ -152,7 +179,7 @@ func (d *AgentDispatch) writeImageMovedOnce(ctx context.Context, key, run uuid.U
 	defer release()
 	attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
-	return d.runs.ImageMovedOnAgent(attempt, run, key, stale.Fence, stale.Digests)
+	return d.moveImage(attempt, run, key, stale.Fence, stale.Digests)
 }
 
 // drain ends a write that counted as the agent's assignment in flight; the caller holds the mutex.

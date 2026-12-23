@@ -134,19 +134,20 @@ func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
 }
 
 // readEnd reads how an assignment the dispatch had stands in the record, as a run: an M3 run's is
-// its run; a build's or unit's reads as `finished` once it ended, else as `running` (B83).
-func (d *AgentDispatch) readEnd(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+// its run, with no assignment beside it; a build's or unit's reads as `finished` once it ended,
+// else as `running`, with the assignment (B83).
+func (d *AgentDispatch) readEnd(ctx context.Context, id uuid.UUID) (*model.Run, *model.Assignment, error) {
 	run, err := d.readRun(ctx, id)
 	if !errors.Is(err, model.ErrNotFound) || d.readAssignment == nil {
-		return run, err
+		return run, nil, err
 	}
 	assignment, err := d.readAssignment(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	state := model.RunStateRunning
 	if !assignment.Held() {
 		state = model.RunStateFinished
 	}
-	return &model.Run{ID: id, State: state, FinishedAt: assignment.EndedAt}, nil
+	return &model.Run{ID: id, State: state, FinishedAt: assignment.EndedAt}, assignment, nil
 }

@@ -43,7 +43,7 @@ func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
 	d.offering[agent.key] = &unitOffer{}
 	agent.pending += free
 	d.inflight[agent.key]++
-	go d.nextUnits(d.ctx, agent, free)
+	go d.nextUnits(d.ctx, agent, free, d.period)
 }
 
 // runsUnits says whether a running units run is pinned to the agent; the caller holds the mutex.
@@ -61,7 +61,7 @@ func (d *AgentDispatch) runsUnits(key uuid.UUID) bool {
 // the agent's connection if it is still the current one (else its welcome delivers it). The slots
 // the source left go to the queued runs; the source is asked again only if something happened for
 // it meanwhile, never because it left slots.
-func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, free int) {
+func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, free int, period uint64) {
 	we := wideevent.Begin(d.emitter, "units.assign")
 	defer we.Emit()
 	we.UUID("agent.key", agent.key).Int("agent.free", free)
@@ -92,7 +92,7 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, f
 	d.drain(agent.key)
 	for _, assignment := range created {
 		agent.pending-- // counted by its assign below, under this same hold of the mutex
-		if !d.serving() {
+		if !d.owns(period) {
 			continue // paused meanwhile: the resume takes and delivers it from the record (B81)
 		}
 		d.takeUnit(assignment, d.unitRuns) // a run that ended meanwhile gives its unit up

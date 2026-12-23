@@ -92,6 +92,29 @@ func (a *dispatchedAgent) sendLocked(frame any) {
 	}
 }
 
+// lineUp orders the welcome's `settled` with those queued behind it since the record was read:
+// none is said twice, and behind a queued one the builds are queued too, so a build is never
+// settled before a unit it served (B120). It answers what the welcome says.
+func (a *dispatchedAgent) lineUp(others, builds []protocol.Settled) []protocol.Settled {
+	a.sending.Lock()
+	defer a.sending.Unlock()
+	queued := deliveries{}
+	for _, frame := range a.early {
+		if settled, ok := frame.(protocol.Settled); ok {
+			queued[settled.Assignment] = settled.Fence
+		}
+	}
+	said := func(settled protocol.Settled) bool { return queued.has(settled.Assignment, settled.Fence) }
+	others, builds = slices.DeleteFunc(others, said), slices.DeleteFunc(builds, said)
+	if len(queued) == 0 {
+		return append(others, builds...)
+	}
+	for _, build := range builds {
+		a.early = append(a.early, build)
+	}
+	return others
+}
+
 // open is called once the welcome went out: the frames kept meanwhile follow it.
 func (a *dispatchedAgent) open() {
 	a.sending.Lock()
@@ -140,11 +163,11 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	held := heldBy(running, units)
 	actions := reconcileHello(hello, held)
 	assignments := d.redeliver(agent, hello, running, units, actions) // first: it says which builds wait
-	settled, err := d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
+	settled, builds, err := d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
 	if err != nil {
 		return AgentWelcome{}, err
 	}
-	welcome := AgentWelcome{Assignments: assignments, Settled: settled, Sent: agent.open}
+	welcome := AgentWelcome{Assignments: assignments, Settled: agent.lineUp(settled, builds), Sent: agent.open}
 	d.act(key, generation, actions)
 	return welcome, nil
 }
@@ -231,8 +254,10 @@ func (d *AgentDispatch) awaitAssignments(ctx context.Context, key uuid.UUID) err
 // that ended (its `settled` was lost), runs under another agent or fence, went back to queued, or
 // is unknown. The last three are also reported (agent.unknown_run): a database that lost a commit
 // shows.
-func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holding []model.HeldRun, assigned []model.Assignment) ([]protocol.Settled, error) {
-	settled := []protocol.Settled{}
+func (d *AgentDispatch) settledOfHeld(
+	ctx context.Context, key uuid.UUID, holding []model.HeldRun, assigned []model.Assignment,
+) (others, builds []protocol.Settled, err error) {
+	others = []protocol.Settled{}
 	for _, held := range holding {
 		if slices.ContainsFunc(assigned, func(assignment model.Assignment) bool {
 			return assignment.ID == held.Run && assignment.Fence == held.Fence
@@ -245,23 +270,29 @@ func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holdin
 		if withheld {
 			continue // a build its run still needs (releaseBuild)
 		}
-		run, err := d.readEnd(ctx, held.Run)
+		run, assignment, err := d.readEnd(ctx, held.Run)
 		switch {
 		case errors.Is(err, model.ErrNotFound):
 			d.unknownRun(key, held, "the record has no such run")
-			settled = append(settled, protocol.Settled{Type: protocol.TypeSettled, Assignment: held.Run, Fence: held.Fence})
+			others = append(others, protocol.Settled{Type: protocol.TypeSettled, Assignment: held.Run, Fence: held.Fence})
 			continue
 		case err != nil:
-			return nil, err
+			return nil, nil, err
 		}
-		settled = append(settled, protocol.Settled{
+		frame := protocol.Settled{
 			Type: protocol.TypeSettled, Assignment: run.ID, Fence: held.Fence, State: string(run.State), Promote: d.promotes(ctx, *run, key, held.Fence),
-		})
+		}
+		switch {
+		case assignment == nil || assignment.Kind != model.AssignmentKindBuild:
+			others = append(others, frame)
+		case !d.withholdsForUnits(*assignment, key, held.Fence):
+			builds = append(builds, frame) // its binaries serve its units: said last (B120)
+		}
 		if !run.State.Ended() { // an ended one only lost its settled, or the grace gave it away
 			d.unknownRun(key, held, "the record shows it "+string(run.State)+", not as this agent's assignment of this fence")
 		}
 	}
-	return settled, nil
+	return others, builds, nil
 }
 
 // unknownRun reports a run an agent holds that the record does not show as its running assignment

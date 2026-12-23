@@ -93,6 +93,8 @@ type AgentDispatch struct {
 	// reconciled ends a forget's treatment (the hub's Reconciled; a test's to time).
 	reconciled func(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error
 	giveUpOn   func(ctx context.Context, id uuid.UUID, end model.GiveUp) (*model.Run, error)
+	// moveImage writes a stale's move (RunService.ImageMovedOnAgent).
+	moveImage func(ctx context.Context, id, agent uuid.UUID, fence int64, digests map[string]string) (*model.Run, error)
 	// finishUnit and giveUpUnit end a build's or unit's assignment, heldUnits reads the ones
 	// agents hold, heldUnitsOf an agent's (the RunService's; a test's to drive); source decides
 	// what their ends mean (PR 4), nil for none.
@@ -110,6 +112,8 @@ type AgentDispatch struct {
 	unitRuns map[uuid.UUID]model.Run
 	offering map[uuid.UUID]*unitOffer
 	withheld map[uuid.UUID]withheldBuild
+	// settlingUnits are the runs of the units among settling: a build is not settled before them.
+	settlingUnits map[uuid.UUID]uuid.UUID
 	// recordSandbox writes the sandbox an assignment's released names (RunService.RecordSandbox).
 	recordSandbox func(ctx context.Context, assignment, agent uuid.UUID, fence int64, sandbox string) (bool, error)
 	// releases are the agents' released frames whose sandbox is not written yet, written in order by
@@ -132,6 +136,9 @@ type AgentDispatch struct {
 	stages  StageObserver
 	paused  bool
 	retry   bool // a retry of the assignment is armed
+	// period counts the resumes: a resume takes over what a build's write or a source's call
+	// that began before it was making the dispatch's (owns).
+	period uint64
 }
 
 // dispatched is an assignment an agent owns: its agent and fence.
@@ -196,11 +203,11 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		releases: make(chan agentReleased, releasesQueued),
 		ended:    map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, takenMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]dispatched{}, readRun: options.RunService.ByID,
-		runningOf: options.RunService.RunningOfAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
+		runningOf: options.RunService.RunningOfAgent, moveImage: options.RunService.ImageMovedOnAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
 		finishUnit: options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
 		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
 		createAssignment: options.RunService.CreateAssignment, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
-		withheld:       map[uuid.UUID]withheldBuild{},
+		withheld: map[uuid.UUID]withheldBuild{}, settlingUnits: map[uuid.UUID]uuid.UUID{},
 		readAssignment: options.RunService.AssignmentByID,
 		endedSince:     options.RunService.EndedOnAgentsSince,
 		reconciled:     options.AgentHub.Reconciled,
@@ -254,7 +261,11 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	delete(d.settling, run)
 	held, found := d.running[run]
 	if found {
-		d.endCopy(run, held)
+		if owesNoLogEnd(ended) {
+			d.closeCopy(run)
+		} else {
+			d.endCopy(run, held)
+		}
 	}
 	delete(d.tracks, run)
 	delete(d.running, run)
@@ -336,7 +347,14 @@ func (d *AgentDispatch) Counts() (executing, waiting int) {
 func (d *AgentDispatch) Pause(paused bool) {
 	d.mutex.Lock()
 	d.paused = paused
+	var overdue []func()
+	if !paused {
+		overdue = d.takeOverdue()
+	}
 	d.mutex.Unlock()
+	for _, expired := range overdue {
+		go expired()
+	}
 	if !paused {
 		d.assign()
 	}
@@ -428,7 +446,7 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 		if endedAt == nil {
 			endedAt = run.CancelledAt
 		}
-		if endedAt == nil || run.AgentID == nil {
+		if endedAt == nil || run.AgentID == nil || owesNoLogEnd(run) {
 			continue
 		}
 		if run.Stages.LogBytes != nil && d.copySizeLocked(run.ID) >= *run.Stages.LogBytes {
@@ -449,6 +467,12 @@ func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 // its write is still in flight, which delivers it itself; the verdicts not written yet are tried
 // at once.
 func (d *AgentDispatch) Resumed(ctx context.Context) []error {
+	d.mutex.Lock()
+	d.period++
+	for _, offer := range d.offering {
+		offer.again = true // the call takes nothing now: its agent is asked again after it
+	}
+	d.mutex.Unlock()
 	defer d.beginRead()()
 	record, err := d.readRecord(ctx)
 	if err != nil {
@@ -458,11 +482,15 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	d.mutex.Lock()
 	for run, held := range d.running {
 		d.settling[run] = held // until the record says it still runs or how it ended
+		if unit, found := d.units[run]; found && unit.Kind == model.AssignmentKindUnit {
+			d.settlingUnits[run] = unit.Run
+		}
 	}
 	units = d.withTakenMeanwhile(units)
 	d.running, d.units = map[uuid.UUID]dispatched{}, map[uuid.UUID]model.Assignment{}
 	for _, unit := range units {
 		delete(d.settling, unit.ID)
+		delete(d.settlingUnits, unit.ID)
 	}
 	d.takeUnitAssignments(units, running)
 	d.pinned(pinned)
@@ -508,6 +536,7 @@ func (d *AgentDispatch) resumeRuns(running []model.Run) []runDelivery {
 	for _, run := range running {
 		if run.IsUnits() {
 			d.takeUnitRun(run)
+			d.unqueue(run.ID) // a write whose answer was lost left it waiting
 			continue
 		}
 		if run.AgentID == nil {
@@ -516,7 +545,7 @@ func (d *AgentDispatch) resumeRuns(running []model.Run) []runDelivery {
 		delete(d.settling, run.ID)
 		d.running[run.ID] = dispatched{agent: *run.AgentID, fence: run.Fence()}
 		d.track(run)
-		d.waiting = slices.DeleteFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run.ID })
+		d.unqueue(run.ID)
 		agent := d.agents[*run.AgentID]
 		_, written := d.writing[run.ID]
 		if !written && agent != nil && !agent.delivered.has(run.ID, run.Fence()) && run.TakenBy(agent.session) {
@@ -524,6 +553,11 @@ func (d *AgentDispatch) resumeRuns(running []model.Run) []runDelivery {
 		}
 	}
 	return deliveries
+}
+
+// unqueue takes the run out of the waiting ones; the caller holds the mutex.
+func (d *AgentDispatch) unqueue(run uuid.UUID) {
+	d.waiting = slices.DeleteFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run })
 }
 
 // unitDelivery is a held build's or unit's assignment a connected agent's connection lacks.
@@ -573,7 +607,7 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 	var failures []error
 	for run, held := range pending {
 		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
-		current, err := d.readEnd(reading, run)
+		current, _, err := d.readEnd(reading, run)
 		cancel()
 		if err != nil && !errors.Is(err, model.ErrNotFound) {
 			failures = append(failures, err)
@@ -614,6 +648,11 @@ func (d *AgentDispatch) settle(ctx context.Context, run uuid.UUID, held dispatch
 		return // settled meanwhile (Withdraw), or running again
 	}
 	delete(d.settling, run)
+	unitOf, unit := d.settlingUnits[run]
+	delete(d.settlingUnits, run)
+	if unit {
+		defer d.releaseBuild(unitOf) // once its own settled went
+	}
 	if d.withholds(run, held.fence) { // a build whose run still needs it (releaseBuild)
 		d.mutex.Unlock()
 		return
@@ -621,8 +660,8 @@ func (d *AgentDispatch) settle(ctx context.Context, run uuid.UUID, held dispatch
 	agent := d.agents[held.agent]
 	ended := err == nil && current.State.Ended()
 	if ended {
-		d.endCopyFrom(run, held, cmp.Or(current.FinishedAt, current.CancelledAt)) // as Withdraw's would (B89)
-		d.logs.End(run)                                                           // no change of it comes: B72's followers end with the copy
+		d.endCopyOf(*current, held) // as Withdraw's would (B89)
+		d.logs.End(run)             // no change of it comes: B72's followers end with the copy
 	}
 	d.mutex.Unlock()
 	if ended && agent != nil {
@@ -691,6 +730,10 @@ func (d *AgentDispatch) assign() {
 // serving says whether the dispatch assigns now; the caller holds the mutex.
 func (d *AgentDispatch) serving() bool { return d.ctx != nil && !d.paused && d.ctx.Err() == nil }
 
+// owns says whether what began in period is still the dispatch's to take and send: it serves, and
+// no resume took over since (B81). The caller holds the mutex.
+func (d *AgentDispatch) owns(period uint64) bool { return d.serving() && d.period == period }
+
 // assignWaiting gives the waiting runs the free slots; the caller holds the mutex.
 func (d *AgentDispatch) assignWaiting() {
 	if !d.serving() || len(d.waiting) == 0 {
@@ -742,6 +785,9 @@ func (d *AgentDispatch) written(agent *dispatchedAgent, run uuid.UUID) (ended bo
 func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiting waitingRun) {
 	we := wideevent.Begin(d.emitter, "run.assign")
 	defer we.Emit()
+	d.mutex.Lock()
+	period := d.period
+	d.mutex.Unlock()
 	we.UUID("run.id", waiting.run).UUID("agent.key", agent.key).Int64("agent.generation", agent.generation).
 		Bool("assign.waited_for_image", waiting.waitedForImage)
 	ctx = wideevent.NewContext(ctx, we)
@@ -759,7 +805,7 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 		// next try: the record says whether the run is this agent's.
 		assigned, err = d.assignedBefore(ctx, waiting.run, agent)
 	}
-	outcome, seq := d.afterWrite(agent, waiting, assigned, err)
+	outcome, seq := d.afterWrite(agent, waiting, period, assigned, err)
 	counted := outcome
 	if outcome == assignFailed && movedMeanwhile(err) {
 		counted = assignMoved
@@ -791,12 +837,13 @@ const (
 	assignEnded   = "ended_meanwhile" // B83: no assign for a run that ended
 	assignWelcome = "in_welcome"      // the connection went: its successor's welcome delivers it
 	assignSent    = "sent"
+	assignResumed = "left_to_resume" // the leadership paused: the resume takes and delivers the build
 )
 
 // afterWrite ends an assignment's write with its result: a failure waits again unless the run
 // moved; a run the record ended meanwhile is never sent; else the run is the agent's, and its
 // connection gets assign unless the connection went or has it already.
-func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, assigned *model.Run, err error) (string, int64) {
+func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, period uint64, assigned *model.Run, err error) (string, int64) {
 	d.mutex.Lock()
 	ended := d.written(agent, waiting.run)
 	switch {
@@ -816,6 +863,10 @@ func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, a
 		return assignEnded, 0
 	}
 	if assigned.IsUnits() { // its build: the run's agent is the one of all its units (B123)
+		if !d.owns(period) {
+			d.mutex.Unlock()
+			return assignResumed, 0
+		}
 		d.takeBuild(*assigned)
 		seq, sent, err := d.deliverUnit(agent, *assigned, *assigned.Assignment)
 		if !sent {
@@ -848,12 +899,12 @@ func movedMeanwhile(err error) bool {
 func (d *AgentDispatch) assignedBefore(ctx context.Context, id uuid.UUID, agent *dispatchedAgent) (*model.Run, error) {
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
-	run, err := d.runs.ByID(reading, id)
+	run, err := d.readRun(reading, id)
 	switch {
 	case err != nil:
 		return nil, err
 	case run.State == model.RunStateRunning && run.AgentID != nil && *run.AgentID == agent.key &&
-		run.TakenBy(agent.session):
+		run.TakenBy(agent.session) && (!run.IsUnits() || run.Assignment.Held()): // an ended build is not to be taken again
 		return run, nil
 	}
 	return nil, model.ErrConflict
