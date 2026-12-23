@@ -506,26 +506,47 @@ image. While no connected agent has it, the run waits 75 s (`AGENT_GRACE_SECONDS
 and ends it `errored` "the image is missing". So an image only one host has stops being served when that host is
 upgraded, unless the host is back within that time.
 
+**A version with another agent protocol** (the subprotocol below; the release notes name it) is not upgraded one host
+at a time: the new server refuses every old agent, whose runs would be lost. Wait until no host runs anything, or
+drain every host, then upgrade the server and all agents together. The steps below are for versions that speak the
+same protocol.
+
 1. The server's host, the server only. Set the new `BUILDER_TAG` in `.env`, then `docker compose -p builder pull`
    (the old containers keep running) and `docker compose -p builder up -d --wait server`. Keep the gap short: an
    agent that has heard nothing from a leader for 45 s stops its sandboxes (B85). Running runs are sure to survive
    a restart after which the server is ready again at most 35 s after it ended; a longer one can end them
    `errored` "lost the agent".
 2. Then that host's agent, and each further host in turn:
-   - stop: `docker compose -p builder stop agent` (another host: `docker compose -f compose.agent.yaml stop`);
-   - new tag: `BUILDER_TAG` in that host's `.env`, and `pull` with the same files;
-   - start: `docker compose -p builder up -d --wait agent` (another host:
-     `docker compose -f compose.agent.yaml up -d --wait`).
+   - new tag: `BUILDER_TAG` in that host's `.env`, and `docker compose -p builder pull agent` (another host:
+     `docker compose -f compose.agent.yaml pull`), so that the host is away no longer than its restart;
+   - drain: `docker compose -p builder kill -s SIGUSR1 agent` (another host:
+     `docker compose -f compose.agent.yaml kill -s SIGUSR1 agent`);
+   - wait for its end: `ps -a agent` with the same files shows it `Exited (0)`;
+   - start: `docker compose -p builder up -d --wait agent` (another host: `up -d --wait`).
 
    Wait until the Fleet page shows the agent connected before the next host.
 
 What happens to runs:
 
-- A run that executes on the stopped agent ends `errored` "the agent stopped" within seconds. No other agent runs it
-  again: request it again. There is no drain yet, so pick a moment when the Fleet page shows no run on that host; a
-  run can still be assigned between that look and the stop.
+- A drained agent takes no new run, finishes what it runs and ends itself with exit code 0; the Fleet page shows it
+  `draining` until then. No run is lost. The wait is as long as its longest run.
 - A queued run stays queued and goes to another agent that has its image, or to this one once it is back (the image
   rule above).
+
+**Draining** (design B153). `SIGUSR1` to the agent's process drains it; the signal reaches it through tini. The
+agent reports the drain, the leader takes its slots away and answers once no further assignment is on its way; a
+server that does not lead for the moment answers when it leads again. The
+agent ends when it has that answer and holds nothing, with exit code 0. A second `SIGUSR1`, or a stop (`SIGTERM`),
+ends it at once: what still runs ends `errored` "the agent stopped", and the exit code is 143. Under `on-failure`
+Docker starts an agent again that a second `SIGUSR1` ended; `docker compose stop` ends it for now, and a restart of
+Docker or of its host brings it back. A drained agent stays down until `up`.
+
+- Update the server first. A server of an older release never answers a drain: the agent waits until it is stopped.
+- Take the compose files of the new release before the first drain. A drained agent stays down only under their
+  `restart: on-failure`: under `unless-stopped` or `always` Docker starts it again at once.
+- An agent of a release without the drain ignores the signal: upgrade it with `docker compose -p builder stop agent`
+  at a moment when the Fleet page shows no run on that host. Its runs end `errored` "the agent stopped" and are
+  requested again.
 
 Lost connections, as measured on two hosts: a killed agent is noticed after about 76 s and its runs end `errored`
 "lost the agent"; a network cut of 30 s is survived and the run finishes; a cut of more than 90 s ends the run

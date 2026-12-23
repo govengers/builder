@@ -120,6 +120,23 @@ func (r *AgentRepository) SetPulling(ctx context.Context, key uuid.UUID, generat
 	return nil
 }
 
+// Drain records that the agent of the connection of generation takes no runs any more: its
+// capacity is none until its next hello. A replaced connection's changes nothing.
+func (r *AgentRepository) Drain(ctx context.Context, key uuid.UUID, generation int64) error {
+	change := Change{Operation: "drainAgent", Parameters: map[string]any{"agent": key, "generation": generation}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		drained, err := queries.DrainAgent(ctx, sqlc.DrainAgentParams{KeyID: key, Generation: generation})
+		if err == nil && drained == 0 {
+			return errNoChange
+		}
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("drain agent %s: %w", key, mapError(err))
+	}
+	return nil
+}
+
 // Stale answers the agents marked connected but the connections of kept (key and generation), at
 // most staleAgentsAPass, and whether more may be left: the disconnects a pause or a stop lost, and
 // the rows of a process that died (B82).

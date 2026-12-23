@@ -881,8 +881,13 @@ SELECT runs.id, runs.project_id, runs.recipe, runs.command, runs.timeout_seconds
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.state = 'running' AND runs.agent_id = $1
 ORDER BY runs.started_at, runs.id
-LIMIT 1000
+LIMIT $2
 `
+
+type ListRunningOfAgentParams struct {
+	AgentID *uuid.UUID
+	Maximum int32
+}
 
 type ListRunningOfAgentRow struct {
 	Run           Run
@@ -890,9 +895,9 @@ type ListRunningOfAgentRow struct {
 	FilesPrunedAt *time.Time
 }
 
-// The running runs of an agent, oldest first (B83, B86): what its welcome delivers again.
-func (q *Queries) ListRunningOfAgent(ctx context.Context, agentID *uuid.UUID) ([]ListRunningOfAgentRow, error) {
-	rows, err := q.db.Query(ctx, listRunningOfAgent, agentID)
+// The running runs of an agent, oldest first (B83, B86): what its welcome delivers again, at most maximum.
+func (q *Queries) ListRunningOfAgent(ctx context.Context, arg ListRunningOfAgentParams) ([]ListRunningOfAgentRow, error) {
+	rows, err := q.db.Query(ctx, listRunningOfAgent, arg.AgentID, arg.Maximum)
 	if err != nil {
 		return nil, err
 	}

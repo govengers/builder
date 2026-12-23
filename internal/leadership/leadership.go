@@ -83,6 +83,9 @@ var (
 type Hooks struct {
 	Pause     func()
 	Establish func(ctx context.Context) error
+	// Led, if set, is called each time the server has become the leader: Establish succeeded and
+	// Available answers nil, which it does not yet while Establish runs.
+	Led func()
 }
 
 // Options configure a Leader. DatabaseURL, a non-nil Installation, Migrate, Repository, Emitter
@@ -443,6 +446,9 @@ func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error 
 	if err != nil {
 		we.Err("leadership.error", err).Bool("degraded", true).Success() // the server pauses and tries again
 		return err
+	}
+	if hooks.Led != nil {
+		hooks.Led()
 	}
 	we.Success()
 	return nil

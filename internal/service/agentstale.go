@@ -57,6 +57,7 @@ type staleRun struct {
 // is current; then it sends the assign of the run's next fence.
 func (d *AgentDispatch) imageMoved(ctx context.Context, of staleRun, stale protocol.Stale) {
 	key, generation, run := of.agent, of.generation, of.run
+	defer d.confirmDrained(key) // after the assign's turn to be sent
 	we := wideevent.Begin(d.emitter, "run.image_moved")
 	defer we.Emit()
 	we.UUID("run.id", run).UUID("agent.key", key).Int64("run.fence", stale.Fence)
@@ -84,8 +85,7 @@ func (d *AgentDispatch) imageMoved(ctx context.Context, of staleRun, stale proto
 		return
 	}
 	if owner, owned := d.running[moved.ID]; owned && owner.agent == key && owner.fence == stale.Fence {
-		d.running[moved.ID] = dispatched{agent: key, fence: moved.Fence(), project: moved.ProjectID}
-		d.rebindCopy(moved.ID, key, stale.Fence, moved.Fence())
+		d.adopt(moved.ID, key, moved.Fence(), moved.ProjectID)
 		d.armBackstop(*moved)
 	}
 	agent := d.agents[key]
@@ -184,6 +184,9 @@ func (d *AgentDispatch) writeImageMovedOnce(ctx context.Context, key, run uuid.U
 
 // drain ends a write that counted as the agent's assignment in flight; the caller holds the mutex.
 func (d *AgentDispatch) drain(key uuid.UUID) {
+	if agent := d.agents[key]; agent != nil {
+		agent.writes++
+	}
 	if d.inflight[key]--; d.inflight[key] <= 0 {
 		delete(d.inflight, key)
 	}
@@ -191,9 +194,9 @@ func (d *AgentDispatch) drain(key uuid.UUID) {
 	d.drained = make(chan struct{})
 }
 
-// rebindCopy hands the run's log copy from the fence whose image moved to the next one (B89): the
-// refused assignment wrote nothing, and its successor's log starts at the same path. The caller
-// holds the mutex.
+// rebindCopy hands the run's log copy from the fence whose image moved to the next one (B89): a
+// build's refused assignment wrote nothing, and its successor's log starts at the same path. The
+// caller holds the mutex.
 func (d *AgentDispatch) rebindCopy(run, key uuid.UUID, refused, next int64) {
 	if current := d.copies[run]; current != nil && current.agent == key && current.fence == refused && !current.ending {
 		current.fence, current.end, current.asked = next, -1, -1

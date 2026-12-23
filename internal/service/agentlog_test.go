@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -260,4 +261,60 @@ func TestTheServersStopReadsAnAgentsFramesUntilItAnswersTheClose(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, data, frames*size, "every frame before the answer is in the leader's copy")
 	application.Events.AwaitFields(t, map[string]string{"agent.disconnect": service.DisconnectShutdown, "agent.close_answered": "true"})
+}
+
+// An assignment whose commit's answer was lost is adopted from the record, at a higher fence than
+// the one the copy was opened for by an earlier logEnd: the copy follows it, so its log is taken
+// once and the run ends green (B86, B89).
+func TestTheLogOfAnAssignmentAdoptedAtAHigherFenceIsTaken(t *testing.T) {
+	t.Parallel()
+	for name, adopt := range map[string]func(t *testing.T, application *testapplication.Application, key string, again protocol.Hello, agent *testapplication.FakeAgent) *testapplication.FakeAgent{
+		"by the welcome of a reconnect": func(t *testing.T, application *testapplication.Application, key string, again protocol.Hello, _ *testapplication.FakeAgent) *testapplication.FakeAgent {
+			connection := application.DialAgent(t, testapplication.AgentDial{Key: key})
+			welcome := connection.Hello(again)
+			require.Len(t, welcome.Assignments, 1)
+			return connection
+		},
+		"by a resume": func(t *testing.T, application *testapplication.Application, _ string, _ protocol.Hello, agent *testapplication.FakeAgent) *testapplication.FakeAgent {
+			application.Execution.Dispatcher.Pause()
+			require.NoError(t, application.Execution.Dispatcher.Resume(t.Context()))
+			var assign protocol.Assign
+			agent.Read(protocol.TypeAssign, &assign)
+			return agent
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			application := onAgents(t)
+			agentKey, key := application.IssueAgentKey(t, "agent-1")
+			hello := testapplication.NewHello()
+			agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+			agent.Hello(hello)
+			_, commit := project(t, application)
+			run := requestRef(t, application, commit)
+			agent.Capacity(2, 2, 0)
+			var assign protocol.Assign
+			agent.Read(protocol.TypeAssign, &assign)
+			agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: run, Fence: assign.Fence, Bytes: 0})
+			// a round trip on the socket: the logEnd was taken
+			agent.SendLog(protocol.LogBytes{Assignment: run, Fence: assign.Fence, Offset: 1, Data: []byte("x")})
+			var resend protocol.Resend
+			agent.Read(protocol.TypeResend, &resend)
+			stored, err := application.Runs.ByID(t.Context(), run)
+			require.NoError(t, err)
+			moved, err := application.Runs.ImageMovedOnAgent(t.Context(), run, agentKey, assign.Fence,
+				map[string]string{stored.Image: "sha256:" + strings.Repeat("b", 64)})
+			require.NoError(t, err)
+
+			current := adopt(t, application, key, hello, agent)
+
+			current.SendLog(protocol.LogBytes{Assignment: run, Fence: moved.Fence(), Data: []byte("once\n")})
+			current.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: moved.Fence(), LogBytes: 5, Outcome: protocol.Outcome{Verdict: "green", ExitCode: new(int)}})
+			ended := awaitRun(t, application, run, func(run model.Run) bool { return run.State.Ended() })
+			require.Equal(t, model.VerdictGreen, ended.Verdict, ended.Summary)
+			content, err := os.ReadFile(application.Execution.Logs.Path(run))
+			require.NoError(t, err)
+			require.Equal(t, "once\n", string(content))
+		})
+	}
 }

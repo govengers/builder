@@ -289,7 +289,7 @@ func run(t *testing.T, application *Application, dispatching bool) {
 			hooks = leadership.Hooks{Pause: func() {
 				application.Pool.Reset()
 				application.Execution.Dispatcher.Pause()
-			}, Establish: application.Execution.Dispatcher.Resume}
+			}, Establish: application.Execution.Dispatcher.Resume, Led: application.Agents.Leading}
 		}
 		go func() { led <- application.Leader.Run(ctx, hooks) }()
 	} else {

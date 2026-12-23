@@ -219,7 +219,7 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 	wideevent.FromContext(ctx).String("agent.goarch", hello.GoArch).String("agent.go_level", hello.GoAMD64+hello.GoARM64).
 		String("agent.runtime", model.AgentRuntime(string(hello.Runtime)))
 	generation, admitted, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
-		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, GoArch: hello.GoArch, GoLevel: hello.GoAMD64 + hello.GoARM64, Runtime: string(hello.Runtime),
+		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Draining: hello.Capacity.Draining, GoArch: hello.GoArch, GoLevel: hello.GoAMD64 + hello.GoARM64, Runtime: string(hello.Runtime),
 		Holding: heldRuns(key.ID, hello), Abandoned: abandonedRuns(hello),
 		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes, TmpfsBytes: hello.Limits.Tmpfs},
 	}, socket)

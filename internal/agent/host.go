@@ -54,6 +54,9 @@ type HostOptions struct {
 	// its targets' digests again, zero for PoolRhythm (B83).
 	StopBound  time.Duration
 	PoolRhythm time.Duration
+	// Drain, nil for an agent that is never drained, takes the agent out of service once it is
+	// closed: no new run, what it holds finished, then its stop.
+	Drain      <-chan struct{}
 	Executions func(shutdown context.Context, identity Identity, sandboxes containers.Runtime) (Executions, error)
 	Store      runs.Store
 	Relay      func(sender *socket.Socket) Relay
@@ -103,6 +106,8 @@ type Host struct {
 	socket  atomic.Pointer[socket.Socket]
 	runtime atomic.Pointer[runtimeSide]
 	machine atomic.Pointer[runs.Machine]
+	// drained is a drain that reached its end (B153).
+	drained atomic.Bool
 	// cleaned is the start's removal of what an earlier process left, done (B86).
 	cleaned atomic.Bool
 	// sending, nil but in tests, is called before each frame is written: a slow sender.
@@ -174,7 +179,8 @@ func (h *Host) Checks() map[string]health.Check {
 // agent follows and cleans up its containers (W8f), begin only behind socket.Greeted. At ctx's end
 // the agent stops as B86 says while its socket still delivers: no free slot, its runs finished
 // errored "the agent stopped", their sandboxes removed and released, and those frames written;
-// then the socket closes. Start returns once every task it started ended.
+// then the socket closes. A closed Drain ends it too, ending no run: Start then answers errDrained.
+// Start returns once every task it started ended.
 func (h *Host) Start(ctx context.Context, identity Identity) error {
 	shutdown, shut := context.WithCancel(context.Background()) // ends once the stop is done, or at any failed start
 	defer shut()
@@ -240,8 +246,11 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	// go out on it; the stop's task ends them all once it is done.
 	// The group's end, the stop done or a task failed, ends the shutdown context at once: removals
 	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
-	return runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)},
-		h.greeted(side, machine, pool))
+	err = runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)}, h.greeted(side, machine, pool))
+	if err == nil && h.Drained() {
+		return errDrained
+	}
+	return err
 }
 
 // greeted are the tasks that begin once the hello went out; with an AgentDirectory, one of them
@@ -325,13 +334,22 @@ func (s runtimeSide) route(once *sync.Once, event containers.Event) {
 	}
 }
 
-// stop is the task of the agent's stop at ctx's end (B86); it ends the other tasks once done.
+// Drained says whether the agent ended its work by a drain that was completed, not cut short.
+func (h *Host) Drained() bool { return h.drained.Load() }
+
+// stop is the task of the agent's stop at ctx's end (B86), or once a drained agent holds nothing;
+// it ends the other tasks once done.
 func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) task {
 	return func(running context.Context) error {
 		select {
 		case <-ctx.Done():
 		case <-running.Done():
 			return nil // another task ended the agent
+		case <-h.options.Drain:
+			h.drain(ctx, running, machine)
+			if running.Err() != nil {
+				return nil
+			}
 		}
 		// One deadline for both, and Flush is best effort: the sender writes the stop's frames while
 		// Stop waits, and whatever is not written by the deadline (a late removal's released, a
@@ -357,6 +375,24 @@ func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) 
 		we.Success()
 		return errStopDone
 	}
+}
+
+// drain takes the agent out of service and waits until it may end (runs.Machine.Drained), or ctx
+// or running ends: ctx's end is the usual stop, which ends what still runs.
+func (h *Host) drain(ctx, running context.Context, machine *runs.Machine) {
+	we := wideevent.Begin(h.options.Emitter, "agent.drain")
+	defer we.Emit()
+	waiting, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(running, cancel)() // a bare cancel: it cannot fail
+	machine.Drain()
+	connection := h.socket.Load() // stored before the tasks start
+	if err := machine.Drained(waiting, connection.Connected); err != nil {
+		we.Bool("agent.drain.cut_short", true)
+		return
+	}
+	h.drained.Store(true)
+	we.Success()
 }
 
 // resyncBound bounds the runtime's questions after its event stream opened again (B88).
@@ -450,6 +486,9 @@ var errStopDone = errors.New("the agent stopped")
 type accessChecked interface {
 	CheckAccess(ctx context.Context) error
 }
+
+// errDrained is Start's end after a drain: the one end of its work that no stop asked for.
+var errDrained = errors.New("agent: drained")
 
 // prepare readies the agent for its first assignment once its hello went out, while it reports no
 // free slot and is not ready: the runtime's rights checked where it can say, what an earlier

@@ -24,10 +24,11 @@ import (
 	"github.com/govengers/builder/internal/units"
 )
 
-// Subprotocol is the WebSocket subprotocol of version 4 (B130, B136, B145): version 3 added `shard`
-// to `assign`, which an agent of version 2 would drop and run a shard without knowing it; version 4
-// adds `pulls` to `pool` (B145), and is the one the outputs of parts and the drain come in with.
-// Another version is refused with CloseVersion; nothing is negotiated.
+// Subprotocol is the WebSocket subprotocol of version 4 (B130, B136, B145, B153): version 3 added
+// `shard` to `assign`, which an agent of version 2 would drop and run a shard without knowing it;
+// version 4 adds `pulls` to `pool` (B145) and the drain's `draining` and `drained` (B153), and is
+// the one the outputs of parts come in with. Another version is refused with CloseVersion; nothing
+// is negotiated.
 const Subprotocol = "builder-agent.4"
 
 // Route is the path of the agents' socket on the server (B82), which the agent dials.
@@ -58,8 +59,10 @@ const (
 	TypeFinished = "finished"
 	TypeReleased = "released"
 	TypeSettled  = "settled"
-	TypeResend   = "resend"
-	TypeLogEnd   = "logEnd"
+	// TypeDrained is the leader's answer to a draining agent: no assignment comes any more (B153).
+	TypeDrained = "drained"
+	TypeResend  = "resend"
+	TypeLogEnd  = "logEnd"
 	// TypeUnitResults carries a unit run's assignment's results (B123), just before its finished.
 	TypeUnitResults = "unitResults"
 	// TypePoolTargets, TypePool and TypeStale are the pool's (B83, B91): the leader's targets, the
@@ -131,6 +134,8 @@ type Limits struct {
 type Capacity struct {
 	Runs int `json:"runs"`
 	Free int `json:"free"`
+	// Draining says that the agent drains (B153): it asks for `drained`.
+	Draining bool `json:"draining,omitempty"`
 }
 
 // AssignmentFence names one assignment of a run: the run and its fence (B83).
@@ -432,6 +437,8 @@ type CapacityReport struct {
 	Free     int         `json:"free"`
 	SeenSeq  int64       `json:"seenSeq"`
 	Occupied []uuid.UUID `json:"occupied"`
+	// Draining says that the agent drains (B153): it asks for `drained`.
+	Draining bool `json:"draining,omitempty"`
 }
 
 func (c *CapacityReport) validate() error {
@@ -837,4 +844,17 @@ func EncodeLog(log LogBytes) []byte {
 	binary.BigEndian.PutUint64(frame[16:24], uint64(log.Fence))  //nolint:gosec // G115: a fence is positive
 	binary.BigEndian.PutUint64(frame[24:32], uint64(log.Offset)) //nolint:gosec // G115: an offset is not negative
 	return append(frame, log.Data...)
+}
+
+// Drained says to a draining agent that no assignment comes any more on this connection: none is
+// being written, and those sent came before it (B153).
+type Drained struct {
+	Type string `json:"type"`
+}
+
+func (d *Drained) validate() error {
+	if d.Type != TypeDrained {
+		return fmt.Errorf("type %q, not %q", d.Type, TypeDrained)
+	}
+	return nil
 }

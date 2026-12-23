@@ -764,7 +764,7 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 			}
 			return application.leader.WhileLeading(groupContext, application.worker.Run)
 		}))
-		return application.leader.Run(groupContext, leadership.Hooks{Pause: application.pause, Establish: application.dispatcher.Resume})
+		return application.leader.Run(groupContext, leadership.Hooks{Pause: application.pause, Establish: application.dispatcher.Resume, Led: application.agents.Leading})
 	}))
 	err := group.Wait()
 	// Every writer drained: only now the pool closes and the leader's lock goes (LAY-003, B81).

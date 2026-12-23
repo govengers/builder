@@ -137,7 +137,11 @@ services:
     profiles: [agent]
     image: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
     entrypoint: ["/sbin/tini", "--", "/builder", "agent"]
-    restart: unless-stopped
+    # on-failure, not unless-stopped: a drained agent exits 0 and stays down (B153); a stop by SIGTERM exits 143,
+    # so a reboot of the host starts the agent again.
+    restart: on-failure
+    # named, so that a SIGUSR1 sent with docker is not taken for a stop, which would end the restarts
+    stop_signal: SIGTERM
     depends_on:
       server:
         condition: service_healthy

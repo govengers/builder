@@ -260,12 +260,12 @@ ORDER BY coalesce(runs.finished_at, runs.cancelled_at), runs.id
 LIMIT @maximum;
 
 -- name: ListRunningOfAgent :many
--- The running runs of an agent, oldest first (B83, B86): what its welcome delivers again.
+-- The running runs of an agent, oldest first (B83, B86): what its welcome delivers again, at most maximum.
 SELECT sqlc.embed(runs), projects.name AS project, run_files.pruned_at AS files_pruned_at
 FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.state = 'running' AND runs.agent_id = @agent_id
 ORDER BY runs.started_at, runs.id
-LIMIT 1000;
+LIMIT @maximum;
 
 -- name: SetRunImageDigest :exec
 UPDATE runs SET image_digest = @image_digest WHERE id = @id AND state = 'running';

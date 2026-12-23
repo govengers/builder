@@ -22,6 +22,11 @@ type dispatchedAgent struct {
 	session    uuid.UUID
 	connection AgentConnection
 	runs       int
+	// draining is an agent that takes no assignment any more (B153); confirmed that `drained` went
+	// to this connection, confirming that the record is being read for it; writes counts the ended
+	// writes of the agent's assignments.
+	draining, confirmed, confirming bool
+	writes                          int
 	// free and seenSeq are the agent's last count; assigned the sequences sent since, pending the
 	// assignments being written: its free slots are free less the assigned above seenSeq, less the
 	// pending. delivered are the runs this connection has: assigned on it, in its welcome, or held.
@@ -36,6 +41,9 @@ type dispatchedAgent struct {
 	sending sync.Mutex
 	opened  bool
 	early   []any
+	// welcomed is opened as the dispatch's mutex guards it: before it nothing says `drained`, which
+	// would wait among the early frames and go out whatever became of the leadership meanwhile.
+	welcomed bool
 }
 
 // deliveries are the assignments a connection has, each at the fence it was sent or holds: a
@@ -148,7 +156,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	agent := &dispatchedAgent{
-		key: key, generation: generation, session: hello.Session, connection: connection, runs: hello.Capacity, delivered: deliveries{},
+		key: key, generation: generation, session: hello.Session, connection: connection, runs: hello.Capacity, draining: hello.Draining, delivered: deliveries{},
 	}
 	d.mutex.Lock()
 	d.agents[key] = agent
@@ -170,9 +178,18 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	if err != nil {
 		return AgentWelcome{}, err
 	}
-	welcome := AgentWelcome{Assignments: assignments, Settled: agent.lineUp(settled, builds), Sent: agent.open}
+	welcome := AgentWelcome{Assignments: assignments, Settled: agent.lineUp(settled, builds), Sent: func() { d.welcomeSent(agent) }}
 	d.act(key, generation, actions)
 	return welcome, nil
+}
+
+// welcomeSent sends the frames kept for the welcome, and from then on a draining agent can be told.
+func (d *AgentDispatch) welcomeSent(agent *dispatchedAgent) {
+	agent.open()
+	d.mutex.Lock()
+	agent.welcomed = true
+	d.mutex.Unlock()
+	d.confirmDrained(agent.key)
 }
 
 // redeliver takes the agent's running runs as its own and answers the assignments its welcome
@@ -190,7 +207,7 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 		if d.endedMeanwhile[run.ID] || run.IsUnits() {
 			continue // ended after the read (its settled, if any, follows the welcome), or a units run's
 		}
-		d.running[run.ID] = dispatched{agent: agent.key, fence: run.Fence(), project: run.ProjectID}
+		d.adopt(run.ID, agent.key, run.Fence(), run.ProjectID)
 		d.track(run)
 		d.armBackstop(run)
 		if actions.excluded[run.ID] {
@@ -455,8 +472,12 @@ func (d *AgentDispatch) counted(key uuid.UUID, generation int64, capacity protoc
 	agent, found := d.agents[key]
 	if found && agent.generation == generation {
 		agent.runs, agent.free, agent.seenSeq = capacity.Runs, capacity.Free, max(agent.seenSeq, capacity.SeenSeq)
+		if agent.draining = agent.draining || capacity.Draining; agent.draining {
+			agent.runs, agent.free = 0, 0 // whatever a report says, before the record says so
+		}
 		agent.assigned = slices.DeleteFunc(agent.assigned, func(seq int64) bool { return seq <= agent.seenSeq })
 	}
 	d.mutex.Unlock()
 	d.assign()
+	d.confirmDrained(key)
 }

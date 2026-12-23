@@ -39,19 +39,35 @@ import (
 // agentUsage is the agent's command line: no argument runs the agent, `probe` checks a running one.
 const agentUsage = "usage: builder agent [probe]"
 
+// exitStopped is the exit code of an agent stopped by SIGTERM or an interrupt, 128 plus SIGTERM:
+// not 0, so that `restart: on-failure` starts the agent again after a reboot of its host.
+const exitStopped = 128 + int(syscall.SIGTERM)
+
+// agentExitCode is the exit code of an agent that ran: 0 only after a drain, which `restart:
+// on-failure` does not start again.
+func agentExitCode(drained bool, err error) int {
+	switch {
+	case err != nil:
+		return 1
+	case drained:
+		return 0
+	}
+	return exitStopped
+}
+
 // agentProbeTimeout bounds one health check of a container runtime (compose healthcheck).
 const agentProbeTimeout = 3 * time.Second
 
-// runAgent is `builder agent` (design B80): the agent of this host, until SIGTERM; `builder agent
+// runAgent is `builder agent` (design B80): the agent of this host, until SIGTERM or drained; `builder agent
 // probe` asks a running agent's /api/ready (B101).
 func runAgent(arguments []string, stderr io.Writer) int {
 	switch {
 	case len(arguments) == 0:
-		if err := serveAgent(); err != nil {
+		drained, err := serveAgent()
+		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "builder agent: %v\n", err) // nowhere else to report it
-			return 1
 		}
-		return 0
+		return agentExitCode(drained, err)
 	case len(arguments) == 1 && arguments[0] == "probe":
 		return probeAgent(stderr, agentProbeTimeout)
 	case len(arguments) > 0 && arguments[0] == hostshare.SupervisorCommand:
@@ -215,13 +231,16 @@ const (
 // mebibyte is the bytes of a MiB.
 const mebibyte = 1 << 20
 
-// serveAgent wires the agent and runs it until SIGTERM or an interrupt.
-func serveAgent() error {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
+// serveAgent wires the agent and runs it until SIGTERM or an interrupt, or until it is drained
+// (SIGUSR1); drained says that a drain was completed, not cut short.
+func serveAgent() (drained bool, err error) {
+	signalled, release := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer release()
+	ctx, drain, ended := drainOnSignal(signalled)
+	defer ended()
 	values, err := loadAgentSettings()
 	if err != nil {
-		return err
+		return false, err
 	}
 	config.Print()
 	emitter := wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr})
@@ -230,38 +249,38 @@ func serveAgent() error {
 	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory}) // <data>/agent/runs/<assignment>/log (B89)
 	logged := &runLogs{logs: logs}
 	if err != nil {
-		return err
+		return false, err
 	}
 	limits := values.limits()
 	home := filepath.Join(agentDirectory, "home") // every git process's, empty (B111)
 	objects, err := objectStore(home, values, registry)
 	if err != nil {
-		return err
+		return false, err
 	}
 	bounds := &checkout.Bounds{} // each welcome's (B82), read by every checkout
 	workspaces, err := checkout.New(&checkout.Options{Store: objects, Home: home, Bounds: bounds})
 	if err != nil {
-		return err
+		return false, err
 	}
 	sandboxes, err := sandboxRuntimeOf(values, registry)
 	if err != nil {
-		return err
+		return false, err
 	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, Runtime: sandboxes.client, RuntimeName: values.runtime, Runs: values.runsAtOnce, Limits: limits,
 		Architecture:   values.architecture,
 		AgentDirectory: agentDirectory, DockerVolumeDirectory: values.dockerVolumeDirectory,
-		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
+		Version: version, Drain: drain, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
 		Executions: executionsOf(values, sandboxes, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),
 		Relay:      relayOf(logged, registry, emitter),
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", values.metricsAddress)
 	if err != nil {
-		return fmt.Errorf("listen on METRICS_ADDRESS %s: %w", values.metricsAddress, err)
+		return false, fmt.Errorf("listen on METRICS_ADDRESS %s: %w", values.metricsAddress, err)
 	}
 	running, err := agent.New(&agent.Options{
 		DataDirectory: values.dataDirectory, MetricsListener: listener, Registry: registry, Emitter: emitter, Version: version,
@@ -269,9 +288,39 @@ func serveAgent() error {
 	})
 	if err != nil {
 		_ = listener.Close() // the wiring is the error to report
-		return err
+		return false, err
 	}
-	return running.Run(ctx)
+	err = running.Run(ctx)
+	return host.Drained(), err
+}
+
+// drainOnSignal answers the agent's context and its drain: the first SIGUSR1 closes drain, the
+// second ends the context as a stop signal does. ended releases the signal.
+func drainOnSignal(parent context.Context) (ctx context.Context, drain <-chan struct{}, ended func()) {
+	ctx, cancel := context.WithCancel(parent)
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGUSR1)
+	asked, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }() // CON-001: a panic here only loses the drain
+		select {
+		case <-signals:
+			close(asked)
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-signals:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, asked, func() {
+		signal.Stop(signals)
+		cancel()
+		<-done
+	}
 }
 
 // executionsOf builds the agent's executions once it holds its directory and knows its instance:

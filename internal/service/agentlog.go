@@ -37,6 +37,18 @@ const resendAgain = 2 * time.Second
 // logCompletion bounds how long the copy of an ended run waits for the agent's logEnd (B89).
 const logCompletion = 60 * time.Second
 
+// adopt takes the run as the agent's assignment of fence, as the record shows it, and binds its
+// log copy to that fence (B89): an assignment whose commit's answer was lost, or one whose image
+// moved, has a higher fence than the copy an earlier one's logEnd or bytes opened, which would
+// drop every frame of the current one. The copy of an ended run stays with its last fence. The
+// caller holds the mutex.
+func (d *AgentDispatch) adopt(run, key uuid.UUID, fence int64, project uuid.UUID) {
+	d.running[run] = dispatched{agent: key, fence: fence, project: project}
+	if current := d.copies[run]; current != nil && current.agent == key && current.fence < fence && !current.ending {
+		current.fence, current.end, current.asked = fence, -1, -1
+	}
+}
+
 // ReceivedLog implements AgentObserver: a binary frame of a run's log. A frame of the agent's own
 // assignment of the run lands at the copy's end; one after the end asks for the bytes before it
 // (`resend`); a frame of another agent or fence is dropped. A frame that does not decode is an
