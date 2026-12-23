@@ -208,7 +208,7 @@ func TestAStoreOfManyShallowCommitsFetches(t *testing.T) {
 	for index := range 23_000 {
 		shallows = fmt.Appendf(shallows, "%040x\n", index+1)
 	}
-	require.NoError(t, os.WriteFile(filepath.Join(directory, "shallow"), shallows, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "shallow"), shallows, 0o600)) //nolint:gosec // G703: the test's store
 	next := testapplication.NewCheckout(t).Git("--git-dir="+application.Execution.Remote.Path(assign.Project),
 		"-c", "user.name=test", "-c", "user.email=test@example.com", "commit-tree", assign.Tree, "-p", assign.Commit, "-m", "next")
 
