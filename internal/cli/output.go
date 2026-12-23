@@ -26,6 +26,7 @@ type reporter interface {
 	// refNotPushed is a commit of --ref the server lacks that cannot be pushed; the run's verdict
 	// stands. It goes to standard error in both forms.
 	refNotPushed(ref string, failure error)
+	noLine(failure error)
 	// maintenance is a push the server's object collection refused, tried again at until.
 	maintenance(until time.Time)
 	// retrying is the request of a run sent again: its attempt-th attempt after wait, because of
@@ -94,6 +95,10 @@ func (h *humanReporter) pushingRef(lacking Run) {
 	h.line("run %s: %s; %s is judged as a snapshot: its tree is pushed from this repository", lacking.ID, lacking.Summary, short(lacking.Commit))
 }
 
+func (h *humanReporter) noLine(failure error) {
+	h.line("this run replaces no earlier one: %s", failure)
+}
+
 func (h *humanReporter) refNotPushed(ref string, failure error) {
 	h.line("--ref %s cannot be pushed instead: %v", ref, failure)
 }
@@ -144,6 +149,10 @@ func (h *humanReporter) detached(runID string) {
 }
 
 func (h *humanReporter) cancelled(run Run) {
+	if run.Summary != "" {
+		h.line("run %s %s: %s", run.ID, run.State, run.Summary)
+		return
+	}
 	h.line("run %s %s", run.ID, run.State)
 }
 
@@ -297,6 +306,10 @@ func (j *jsonReporter) pushingRef(lacking Run) {
 	j.emit(map[string]any{"event": "pushingRef", "run": lacking.ID, "commit": lacking.Commit, "summary": lacking.Summary})
 }
 
+func (j *jsonReporter) noLine(failure error) {
+	j.stderr.noLine(failure)
+}
+
 func (j *jsonReporter) refNotPushed(ref string, failure error) {
 	j.stderr.refNotPushed(ref, failure)
 }
@@ -348,7 +361,7 @@ func (j *jsonReporter) detached(runID string) {
 }
 
 func (j *jsonReporter) cancelled(run Run) {
-	j.emit(map[string]any{"event": "cancelled", "run": run.ID, "state": run.State})
+	j.emit(map[string]any{"event": "cancelled", "run": run.ID, "state": run.State, "summary": run.Summary})
 }
 
 func (j *jsonReporter) listed(run Run) {

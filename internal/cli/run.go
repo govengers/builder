@@ -25,6 +25,7 @@ const (
 	flagNoFollow          = "no-follow"
 	flagCancelOnInterrupt = "cancel-on-interrupt"
 	flagFresh             = "fresh"
+	flagNoSupersede       = "no-supersede"
 )
 
 // cleanupTimeout bounds the cancel the CLI sends after an interrupt or a failed push, on a
@@ -46,6 +47,7 @@ func (c *CLI) runCommand() *cli.Command {
 			&cli.StringFlag{Name: flagRef, Usage: "judge this commit instead of the working tree; pushed only when the server lacks it"},
 			&cli.BoolFlag{Name: flagNoFollow, Usage: "return once the run is requested and pushed"},
 			&cli.BoolFlag{Name: flagCancelOnInterrupt, Usage: "cancel the run on Ctrl-C instead of leaving it running"},
+			&cli.BoolFlag{Name: flagNoSupersede, Usage: "keep the runs of this worktree and branch that have not started"},
 			&cli.BoolFlag{Name: flagFresh, Usage: "execute the recipe even when an earlier green run of the same tree, recipe and image could answer it"},
 		},
 		Action: func(ctx context.Context, command *cli.Command) error {
@@ -72,6 +74,9 @@ type runVerb struct {
 	noFollow          bool
 	cancelOnInterrupt bool
 	fresh             bool
+	noSupersede       bool
+	// line is where this verb works (B127), empty for a run that replaces none.
+	line string
 	// requestID names this verb's request of its run in every attempt and repeat (B131).
 	requestID uuid.UUID
 	// takeSnapshot answers what a run without --ref pushes: the working tree, or the commit of
@@ -110,7 +115,7 @@ func (c *CLI) newRunVerb(command *cli.Command) (*runVerb, error) {
 	return &runVerb{
 		cli: c, api: api, follower: follower, reporter: c.reporterFor(command), settings: resolved,
 		recipe: recipe, ref: command.String(flagRef), noFollow: command.Bool(flagNoFollow),
-		cancelOnInterrupt: command.Bool(flagCancelOnInterrupt), fresh: command.Bool(flagFresh), requestID: requestID, takeSnapshot: takeWorkingTree, started: started,
+		cancelOnInterrupt: command.Bool(flagCancelOnInterrupt), fresh: command.Bool(flagFresh), noSupersede: command.Bool(flagNoSupersede), requestID: requestID, takeSnapshot: takeWorkingTree, started: started,
 	}, nil
 }
 
@@ -128,10 +133,27 @@ func (r *runVerb) execute(ctx context.Context) error {
 		return err
 	}
 	if r.noFollow {
-		r.reporter.detached(requested.Run.ID)
-		return nil
+		return r.leave(ctx, requested.Run.ID)
 	}
 	return r.followToEnd(ctx, requested.Run.ID)
+}
+
+// leave ends the command without following the run. git was told a push landed also when a newer
+// run replaced its run meanwhile, so a pushed run is read once: cancelled is said, and one that
+// cannot be read is of unknown state, never said to go on (B142).
+func (r *runVerb) leave(ctx context.Context, runID string) error {
+	if r.ref == "" {
+		run, read := r.readRun(ctx, runID)
+		if !read {
+			return fmt.Errorf("run %s was pushed, but its state is unknown, the server cannot be read; follow it with: %s", runID, reattachCommand(runID))
+		}
+		if run.State == RunStateCancelled {
+			r.reporter.cancelled(run)
+			return &verdictError{code: ExitCancelled}
+		}
+	}
+	r.reporter.detached(runID)
+	return nil
 }
 
 // submit requests the run and, without --ref, takes its snapshot and pushes it. The
@@ -141,6 +163,7 @@ func (r *runVerb) submit(ctx context.Context) (RequestedRun, error) {
 	if r.ref != "" {
 		return r.submitRef(ctx)
 	}
+	r.line = r.currentLine(ctx)
 	taken, requested, err := r.snapshotWhileRequesting(ctx)
 	if err == nil {
 		err = ctx.Err() // an interrupt while the request was on its way
@@ -158,6 +181,20 @@ func (r *runVerb) submit(ctx context.Context) (RequestedRun, error) {
 	r.measured.Push = new(time.Since(pushStarted))
 	r.reporter.pushed(requested, pushed, *r.measured.Push)
 	return requested, nil
+}
+
+// currentLine is where this verb works, empty with --no-supersede. Where git does not tell, the
+// CLI says why and sends none, so the run replaces nothing.
+func (r *runVerb) currentLine(ctx context.Context) string {
+	if r.noSupersede {
+		return ""
+	}
+	line, err := r.cli.options.Line(ctx, r.cli.options.WorkingDirectory)
+	if err != nil {
+		r.reporter.noLine(err)
+		return ""
+	}
+	return line
 }
 
 func (r *runVerb) submitRef(ctx context.Context) (RequestedRun, error) {
@@ -210,7 +247,7 @@ const pushBudget = 30 * time.Minute
 
 // pushRunRequest is the request of a run the working tree is pushed to.
 func (r *runVerb) pushRunRequest() RunRequest {
-	return RunRequest{Project: r.settings.Project, Recipe: r.recipe, Fresh: r.fresh}
+	return RunRequest{Project: r.settings.Project, Recipe: r.recipe, Fresh: r.fresh, Line: r.line}
 }
 
 // push pushes the snapshot and decides what a failed push means. A push refused for its token
@@ -278,6 +315,9 @@ func (r *runVerb) recoverPush(ctx context.Context, requested RequestedRun, tree 
 	}
 	run, read := r.readRun(ctx, requested.Run.ID)
 	switch {
+	case read && run.State == RunStateCancelled: // a newer run replaced it, or someone cancelled it
+		r.reporter.cancelled(run)
+		return time.Time{}, &verdictError{code: ExitCancelled}
 	case read && run.State != RunStateWaiting && run.Tree == tree:
 		return time.Time{}, nil
 	case read && refusedSince(run, attempt):
@@ -328,6 +368,11 @@ func (r *runVerb) requestRun(ctx context.Context, request RunRequest) (Requested
 func (r *runVerb) abandon(ctx context.Context, requested RequestedRun, failure error) error {
 	if requested.Run.ID == "" {
 		return failure
+	}
+	// a run that is cancelled already (a newer one replaced it) is the answer, not a failure
+	if run, read := r.readRun(context.WithoutCancel(ctx), requested.Run.ID); read && run.State == RunStateCancelled {
+		r.reporter.cancelled(run)
+		return &verdictError{code: ExitCancelled}
 	}
 	cancelled, err := r.cancel(ctx, requested.Run.ID)
 	if err != nil {
@@ -420,7 +465,8 @@ func (r *runVerb) pushCommit(ctx context.Context, lacking Run) (bool, error) {
 		return false, err
 	}
 	r.reporter.pushingRef(lacking)
-	r.requestID, r.ref, r.measured = requestID, "", durations{}
+	// what is pushed now is the ref's commit, not this worktree's work: it replaces nothing
+	r.requestID, r.ref, r.measured, r.noSupersede = requestID, "", durations{}, true
 	r.takeSnapshot = func(context.Context) (snapshot.Snapshot, time.Duration, error) { return taken, took, nil }
 	return true, r.execute(ctx)
 }

@@ -725,6 +725,8 @@ type harness struct {
 	connections    []string
 	snapshots      int
 	snapshotError  error
+	line           string
+	lineError      error
 	snapshotted    []string // the commits SnapshotCommit was asked for
 	commitError    error
 	commitTakes    time.Duration
@@ -774,6 +776,7 @@ func newHarness(t *testing.T) *harness {
 			built.snapshots++
 			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.snapshotError
 		},
+		Line: func(context.Context, string) (string, error) { return built.line, built.lineError },
 		SnapshotCommit: func(_ context.Context, _ string, of string) (snapshot.Snapshot, error) {
 			built.snapshotted = append(built.snapshotted, of)
 			time.Sleep(built.commitTakes)

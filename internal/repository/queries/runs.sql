@@ -5,9 +5,9 @@
 -- conflict). A repeat of a run that still waits for its push takes the new push token's hash: the
 -- first answer, and its token, may never have reached the client. The run's id and its token's
 -- hash say which happened.
-INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, parts, queued_at)
+INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, parts, queued_at, line)
 VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh, sqlc.narg(request_id), @parts,
-        CASE WHEN @state::text = 'queued' THEN now() END)
+        CASE WHEN @state::text = 'queued' THEN now() END, sqlc.narg(line))
 ON CONFLICT (requested_by, project_id, request_id) WHERE request_id IS NOT NULL DO UPDATE SET
     push_token_hash = CASE WHEN runs.state = 'waiting' AND runs.push_token_hash IS NOT NULL THEN EXCLUDED.push_token_hash ELSE runs.push_token_hash END
 WHERE runs.recipe = EXCLUDED.recipe AND runs.fresh = EXCLUDED.fresh
@@ -325,3 +325,68 @@ SELECT due.id FROM (
 WHERE due.id > @after::uuid
 ORDER BY due.id
 LIMIT @maximum;
+
+-- name: LockRunLine :exec
+-- Orders, until the transaction ends, the queueing of the runs of one line (B142): it is taken
+-- before any run's row is locked, so two of them never wait for each other, and what one reads of
+-- the line after it includes every queue that held it before.
+SELECT pg_advisory_xact_lock(hashtextextended(@line_key::text, 0));
+
+-- name: GetNewerQueuedRun :one
+-- A newer run of the line that was ever queued (B142), so the older one that is queued now is the
+-- one replaced, however the newer one has fared since. A run refused at its intake keeps no line
+-- (ForgetRunLine). Run ids are UUIDv7s of the request's time, so newer is greater.
+SELECT id FROM runs
+WHERE id > @older AND requested_by = @requested_by AND project_id = @project_id AND recipe = @recipe
+    AND line = @line::text AND queued_at IS NOT NULL
+ORDER BY id DESC
+LIMIT 1;
+
+-- name: LockSplitRunsOfLine :exec
+-- Holds the older split runs of a line until the transaction ends (B142), before any of their
+-- parts is locked: whoever locks both takes the split run's row first.
+SELECT id FROM runs AS older
+WHERE older.state = 'running' AND older.parts IS NOT NULL
+    AND older.requested_by = @requested_by AND older.project_id = @project_id AND older.recipe = @recipe
+    AND older.line = @line::text AND older.id < @newer
+ORDER BY older.id
+FOR UPDATE;
+
+-- name: LockPartsOfLine :exec
+-- Holds the parts of the older split runs of a line until the transaction ends (B142), so none of
+-- them starts between SupersedeRuns seeing none started and their end.
+SELECT part.id FROM runs AS older JOIN runs AS part ON part.parent_run = older.id
+WHERE older.state = 'running' AND older.parts IS NOT NULL
+    AND older.requested_by = @requested_by AND older.project_id = @project_id AND older.recipe = @recipe
+    AND older.line = @line::text AND older.id < @newer
+ORDER BY part.id
+FOR UPDATE OF part;
+
+-- name: ForgetRunLine :exec
+-- A run refused at its intake replaces no other run and is taken for none that did (B142).
+UPDATE runs SET line = NULL WHERE id = @id;
+
+-- name: SupersedeRuns :many
+-- The runs a newer one of their line replaces as it is queued (B142): a page of the older runs of
+-- its requester, project, recipe and line that have not started. A split run runs from its queue
+-- on, and has started once one of its parts has.
+UPDATE runs SET state = 'cancelled', summary = @summary, cancelled_at = clock_timestamp()
+WHERE id IN (
+    SELECT older.id FROM runs AS older
+    WHERE (older.state IN ('waiting', 'queued') OR older.state = 'running' AND older.parts IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM runs AS part
+                WHERE part.parent_run = older.id AND (part.state = 'running' OR part.started_at IS NOT NULL)
+            ))
+        AND older.requested_by = @requested_by AND older.project_id = @project_id AND older.recipe = @recipe
+        AND older.line = @line::text AND older.id < @newer
+    ORDER BY older.id
+    LIMIT @maximum
+    FOR UPDATE
+)
+RETURNING id, (parts IS NOT NULL)::boolean AS split;
+
+-- name: CancelOpenParts :exec
+-- The open parts of a split run that was replaced before any of them started (B138, B142).
+UPDATE runs SET state = 'cancelled', summary = @summary, cancelled_at = clock_timestamp()
+WHERE parent_run = @parent_run::uuid AND state IN ('waiting', 'queued');

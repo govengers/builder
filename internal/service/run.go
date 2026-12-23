@@ -224,7 +224,7 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		}
 		return repository.NewRunParameters{
 			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
-			RequestedBy: caller.KeyID, RequestID: run.RequestID,
+			RequestedBy: caller.KeyID, RequestID: run.RequestID, Line: run.Line,
 		}, nil
 	})
 	if errors.Is(err, model.ErrNotFound) {
@@ -612,7 +612,7 @@ func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Sna
 // refusal's outcome: a tree over B71's bounds or with a submodule is errored before it is offered
 // (B92). A run that no longer waits is model.ErrConflict.
 func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, counted TreeCount, stages model.Stages) (*model.Run, error) {
-	return s.runs.MoveThrough(ctx, id, "refuseRun", queuedWith(snapshot, counted.Totals, stages), func(current model.Run) (model.Run, error) {
+	return s.runs.MoveRefused(ctx, id, queuedWith(snapshot, counted.Totals, stages), func(current model.Run) (model.Run, error) {
 		return s.finishedBy(current, failureOutcome(counted.Refusal))
 	})
 }
@@ -622,7 +622,7 @@ func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot mo
 // the run was taken for, the pushed snapshot's or its ref: a finished run names its commit, with
 // the stages of its push (B8). A run that no longer waits is model.ErrConflict.
 func (s *RunService) Refuse(ctx context.Context, id uuid.UUID, commit string, cause error, stages model.Stages) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "refuseRun", func(current model.Run) (model.Run, error) {
+	return s.runs.MoveRefused(ctx, id, func(current model.Run) (model.Run, error) {
 		if current.State != model.RunStateWaiting {
 			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run is refused at its intake: %w", id, current.State, model.ErrConflict)
 		}

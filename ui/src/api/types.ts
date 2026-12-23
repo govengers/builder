@@ -170,6 +170,7 @@ export interface RequestRunRequest {
   ref?: string
   fresh?: boolean
   requestId?: string
+  line?: string
 }
 
 /** github.com/govengers/builder/pkg/api.RequestedRunItem */
