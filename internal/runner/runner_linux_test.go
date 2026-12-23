@@ -26,6 +26,7 @@ import (
 	"github.com/govengers/builder/internal/runner"
 	"github.com/govengers/builder/internal/runner/protocol"
 	"github.com/govengers/builder/internal/runner/runnertest"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // The runner under test is this test binary started again as a child process: a subreaper
@@ -254,7 +255,7 @@ func TestTheRunnerReportsTheCommandsOutputAndStatusThenWaitsForRelease(t *testin
 	require.Positive(t, started.PID)
 	require.False(t, started.At.IsZero())
 	require.Equal(t, "out\nerr\n", output, "standard output and error share one pipe, in order")
-	require.Equal(t, protocol.Exited{Status: 3, At: exited.At}, exited)
+	require.Equal(t, protocol.Exited{Status: 3, At: exited.At, Evidence: unread}, exited, "it was told of no cgroup")
 	require.False(t, exited.At.Before(started.At))
 
 	agent.Send(protocol.Probe{Nonce: 7})
@@ -295,7 +296,7 @@ func TestTheFaultSignalsTheRunnerIgnoresKeepTheirDefaultInTheJob(t *testing.T) {
 
 	segfault := startRunner(t, runnerSettings{})
 	_, _, exited = segfault.Run(runnertest.Shell(`kill -SEGV $$`))
-	require.Equal(t, protocol.Exited{Status: 139, Signal: 11, At: exited.At}, exited)
+	require.Equal(t, protocol.Exited{Status: 139, Signal: 11, At: exited.At, Evidence: unread}, exited)
 }
 
 func TestACommandThatCannotStartIsFailedAndNothingRuns(t *testing.T) {
@@ -342,7 +343,7 @@ func TestAScriptFoundThroughARelativePathRuns(t *testing.T) {
 		agent := startRunner(t, runnerSettings{})
 		bin := filepath.Join(agent.process.Dir, directory, "bin")
 		require.NoError(t, os.MkdirAll(bin, 0o750))
-		require.NoError(t, os.WriteFile(filepath.Join(bin, "script-tool"), []byte("#!/bin/sh\necho ran \"$0\"\n"), 0o755)) //nolint:gosec // G306: an executable script
+		testprocess.WriteExecutable(t, filepath.Join(bin, "script-tool"), "#!/bin/sh\necho ran \"$0\"\n")
 		job := protocol.Job{Command: []string{"script-tool"}, Environment: []string{"PATH=bin:/usr/bin:/bin"}, Directory: directory}
 		_, output, exited := agent.Run(job)
 		require.Equal(t, 0, exited.Status, "%q: %s", directory, output)
@@ -674,3 +675,6 @@ func TestAStalledAgentAfterExitedEndsTheRunnersWork(t *testing.T) {
 	go func() { _ = agent.TryToSendBytes(flood) }()
 	require.Equal(t, 0, agent.waitForExit())
 }
+
+// unread is the evidence of a runner that was told of no cgroup.
+var unread = protocol.Evidence{Processes: protocol.Unknown, OOMKills: protocol.Unknown}

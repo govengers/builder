@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // A checkout's local push runs receive-pack with receive.autogc=false, as the server's does: a hook
@@ -18,7 +20,7 @@ func TestACheckoutsPushRunsReceivePackWithoutAutoMaintenance(t *testing.T) {
 	output, err := exec.CommandContext(t.Context(), "git", "init", "--quiet", "--bare", remote).CombinedOutput()
 	require.NoError(t, err, string(output))
 	hook := filepath.Join(remote, "hooks", "post-receive")
-	require.NoError(t, os.WriteFile(hook, []byte("#!/bin/sh\ngit config --get receive.autogc > "+seen+"\n"), 0o700)) //nolint:gosec // G306: a hook must be executable
+	testprocess.WriteExecutable(t, hook, "#!/bin/sh\ngit config --get receive.autogc > "+seen+"\n")
 
 	caller := NewCheckout(t)
 	caller.Write("main.go", "package main\n")

@@ -46,12 +46,36 @@ const MaximumOutput = 64 << 10
 
 // Exited ends the command: Status is its exit code, or 128 plus the signal that ended it; At is
 // when the runner reaped it; Cut says the drain ended at its bound with a writer still holding
-// the pipe, and the log says so in a line of its own.
+// the pipe, and the log says so in a line of its own; Evidence is what the runner read of its
+// own cgroup after its last kill.
 type Exited struct {
-	Status int       `json:"status"`
-	Signal int       `json:"signal"`
-	At     time.Time `json:"at"`
-	Cut    bool      `json:"cut"`
+	Status   int       `json:"status"`
+	Signal   int       `json:"signal"`
+	At       time.Time `json:"at"`
+	Cut      bool      `json:"cut"`
+	Evidence Evidence  `json:"evidence"`
+}
+
+// Unknown is a figure of Evidence the runner could not read. It is never 0: a kill that cannot
+// be counted is not a kill that did not happen.
+const Unknown = -1
+
+// Evidence is what a sandbox's cgroup says of the command's end (B148): the entries of its
+// cgroup.procs, the runner among them, and the oom_kill of its memory.events, each Unknown when
+// it could not be read. The zero value says no runner is in the cgroup, which no encoder sends.
+type Evidence struct {
+	Processes int   `json:"processes"`
+	OOMKills  int64 `json:"oomKills"`
+}
+
+// UnmarshalJSON holds the object inside `exited` to the frames' own strictness: a field that is
+// missing would otherwise read as 0.
+func (e *Evidence) UnmarshalJSON(data []byte) error {
+	if err := checkStrictly(data, fieldNames(reflect.TypeFor[Evidence]())); err != nil {
+		return fmt.Errorf("evidence: %w", err)
+	}
+	type fields Evidence // without this method
+	return json.Unmarshal(data, (*fields)(e))
 }
 
 // Echo answers a Probe with its nonce.
@@ -132,6 +156,14 @@ func (o Output) validate() error {
 func (e Exited) validate() error {
 	if e.Status < 0 || e.Status > 255 || e.Signal < 0 || e.Signal > maximumSignal || e.At.IsZero() {
 		return errors.New("exited needs a status of 0 to 255, a signal of 0 to 64 and a time")
+	}
+	return e.Evidence.validate()
+}
+
+// validate refuses a count the runner cannot have read: its own cgroup holds it.
+func (e Evidence) validate() error {
+	if (e.Processes < 1 && e.Processes != Unknown) || e.OOMKills < Unknown {
+		return fmt.Errorf("evidence needs processes of at least 1 and oomKills of at least 0, or %d for unknown", Unknown)
 	}
 	return nil
 }

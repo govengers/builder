@@ -45,9 +45,10 @@ type fakeRuntime struct {
 	specs   []containers.ContainerSpec
 	removed []string
 	killed  bool
-	lost    bool   // a kill's die event is dropped, as a daemon with a slow subscriber does
-	driver  string // the cgroup driver, systemd if empty
-	noScope bool   // a started container gets no cgroup where the agent looks
+	lost    bool              // a kill's die event is dropped, as a daemon with a slow subscriber does
+	driver  string            // the cgroup driver, systemd if empty
+	noScope bool              // a started container gets no cgroup where the agent looks
+	atStart map[string]string // files of the started container's cgroup
 	state   containers.ContainerState
 
 	image    string                                // the assignment's image reference, reference if empty
@@ -149,6 +150,7 @@ func (r *fakeRuntime) StartContainer(_ context.Context, id string) error {
 		require.NoError(r.t, os.MkdirAll(runner.scope, 0o750))
 		runner.setProcesses(1)
 		runner.setKills(0)
+		writeCgroup(r.t, runner.scope, r.atStart)
 	}
 	var socket string
 	for _, mount := range spec.Mounts {
@@ -279,7 +281,9 @@ func (f *fakeRunner) setKills(kills int) {
 	require.NoError(f.t, os.WriteFile(filepath.Join(f.scope, "memory.events"), []byte("oom 0\noom_kill "+strconv.Itoa(kills)+"\n"), 0o600))
 }
 
-func (f *fakeRunner) exited(status int) { f.send(protocol.Exited{Status: status, At: time.Now()}) }
+func (f *fakeRunner) exited(status int) {
+	f.send(protocol.Exited{Status: status, At: time.Now(), Evidence: unread})
+}
 
 func (f *fakeRunner) started() { f.send(protocol.Started{PID: 2, At: time.Now()}) }
 
@@ -1326,3 +1330,6 @@ func TestTheOutputIsToldPastTheLogsBound(t *testing.T) {
 	require.Less(t, len(run.output()), told.Len(), "while the log is cut")
 	require.True(t, strings.HasSuffix(string(run.output()), strings.ToUpper(expected.String()[expected.Len()-100:])), "the log takes what Output answers")
 }
+
+// unread is the runner's word of a runner that could not read its cgroup.
+var unread = protocol.Evidence{Processes: protocol.Unknown, OOMKills: protocol.Unknown}
