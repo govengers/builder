@@ -122,7 +122,7 @@ func TestASandboxIsCreatedAsB90Says(t *testing.T) {
 	require.Equal(t, map[string]string{"/tmp": "rw,exec,nosuid,nodev,size=268435456,mode=1777"}, host.Tmpfs, "/tmp in memory, within it")
 	require.Len(t, host.Mounts, 1)
 	require.True(t, host.Mounts[0].ReadOnly)
-	require.InDelta(t, 1, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerCreate, outcomeOK)), 0)
+	require.InDelta(t, 1, testutil.ToFloat64(engine.metrics.Calls.WithLabelValues(callContainerCreate, containers.OutcomeOK)), 0)
 }
 
 // Killing or removing a container that is gone, or a network that is gone, is done: the agent's
@@ -138,12 +138,12 @@ func TestKillingAndRemovingWhatIsGoneIsDone(t *testing.T) {
 	require.NoError(t, engine.KillContainer(t.Context(), "y"))
 	require.NoError(t, engine.RemoveContainer(t.Context(), "x"))
 	require.NoError(t, engine.RemoveNetwork(t.Context(), "x"))
-	require.InDelta(t, 0, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerKill, outcomeError)), 0, "an answer, not a failure")
-	require.InDelta(t, 2, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerKill, outcomeOK)), 0)
+	require.InDelta(t, 0, testutil.ToFloat64(engine.metrics.Calls.WithLabelValues(callContainerKill, containers.OutcomeError)), 0, "an answer, not a failure")
+	require.InDelta(t, 2, testutil.ToFloat64(engine.metrics.Calls.WithLabelValues(callContainerKill, containers.OutcomeOK)), 0)
 	runtime.status["/containers/z/start"] = http.StatusInternalServerError
 	err := engine.StartContainer(t.Context(), "z")
 	require.ErrorContains(t, err, "container start")
-	require.InDelta(t, 1, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerStart, outcomeError)), 0)
+	require.InDelta(t, 1, testutil.ToFloat64(engine.metrics.Calls.WithLabelValues(callContainerStart, containers.OutcomeError)), 0)
 	runtime.mutex.Lock()
 	defer runtime.mutex.Unlock()
 	require.Contains(t, runtime.queries["/containers/x/kill"], "signal=KILL")
@@ -209,7 +209,7 @@ func TestAMissingContainerAndTheOwnNetworks(t *testing.T) {
 	runtime.status["/containers/gone/json"] = http.StatusNotFound
 	_, err := engine.InspectContainer(t.Context(), "gone")
 	require.ErrorIs(t, err, containers.ErrNotFound)
-	require.InDelta(t, 0, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerInspect, outcomeError)), 0)
+	require.InDelta(t, 0, testutil.ToFloat64(engine.metrics.Calls.WithLabelValues(callContainerInspect, containers.OutcomeError)), 0)
 	runtime.networks = []map[string]any{{"Id": "n1", "Name": "builder-sandbox-1", "Labels": map[string]string{containers.AgentLabel: "instance-1"}}}
 	networks, err := engine.ListOwnNetworks(t.Context())
 	require.NoError(t, err)

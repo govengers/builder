@@ -226,7 +226,7 @@ func (e *Engine) call(ctx context.Context, name string, bound time.Duration, wor
 	defer cancel()
 	began := time.Now()
 	err := work(calling)
-	e.metrics.observe(name, began, err)
+	e.metrics.Observe(name, began, err)
 	if err != nil {
 		return fmt.Errorf("%s: %w", strings.ReplaceAll(name, "_", " "), err)
 	}
