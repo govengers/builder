@@ -271,6 +271,7 @@ func (c *clients) sandboxPolicy() []string {
 // execution is the git remote, the executor, the log stream and housekeeping, wired.
 type execution struct {
 	git          *controller.GitController
+	objects      *controller.AgentObjectsController
 	logs         *controller.LogController
 	dispatcher   *service.Dispatcher
 	housekeeping *service.HousekeepingService
@@ -403,6 +404,10 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
+	agentObjects, err := newAgentObjects(businessServices.keys, dispatcher, remote)
+	if err != nil {
+		return nil, err
+	}
 	logController, err := controller.NewLogController(&controller.LogControllerOptions{LogService: logService, AllowedOrigins: options.AllowedOrigins, Holder: streams})
 	if err != nil {
 		return nil, err
@@ -415,7 +420,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	return &execution{git: gitController, logs: logController, dispatcher: dispatcher, housekeeping: housekeeping}, nil
+	return &execution{git: gitController, objects: agentObjects, logs: logController, dispatcher: dispatcher, housekeeping: housekeeping}, nil
 }
 
 // housekeepingSettings are the housekeeping options the settings decide: the data directory, the
@@ -426,4 +431,14 @@ func housekeepingSettings(values executionConfiguration, housekeeping housekeepi
 		DataDirectory: values.dataDirectory, Retention: housekeeping.retention(), ServerExecutes: values.executionMode == executionServer,
 		CacheProjectMaximumBytes: housekeeping.cacheProjectMaximumBytes(),
 	}
+}
+
+// newAgentObjects wires the routes an agent on another host fetches its objects from (B134), on
+// what the dispatcher's agents hold.
+func newAgentObjects(keys *service.KeyService, holdings service.AgentHoldings, repositories *git.Repositories) (*controller.AgentObjectsController, error) {
+	objects, err := service.NewAgentObjects(&service.AgentObjectsOptions{KeyService: keys, Holdings: holdings, Repositories: repositories})
+	if err != nil {
+		return nil, err
+	}
+	return controller.NewAgentObjectsController(objects)
 }
