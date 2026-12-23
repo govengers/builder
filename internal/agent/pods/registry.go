@@ -30,7 +30,7 @@ const (
 	defaultHost   = "registry-1.docker.io"
 )
 
-// bodyLimit bounds what is read of a registry's answer (RES-005).
+// bodyLimit caps how much of an answer the registry client takes in (RES-005).
 const bodyLimit = 4 << 20
 
 // Digest asks the registry, not the node, for the manifest's digest, anew at every call (B91); the
