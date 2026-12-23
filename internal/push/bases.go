@@ -3,6 +3,7 @@ package push
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -19,8 +20,13 @@ import (
 // at P(T), the parentless snapshot commit of an accepted tree T (B67).
 const baseRefPrefix = "refs/bases/"
 
-// advertisementTimeout bounds one read of the advertisement, the push's pre-flight.
-const advertisementTimeout = 30 * time.Second
+// defaultAdvertisementTimeout bounds one read of the advertisement, the push's pre-flight: the
+// answer is small, so a server silent for this long is taken for one that is away.
+const defaultAdvertisementTimeout = 10 * time.Second
+
+// errSilent is a read of the advertisement that ran out of its own time, its caller's not over:
+// git is killed and has written nothing to tell it by.
+var errSilent = errors.New("the server said nothing")
 
 // baseSelectionTimeout bounds the local checks of the named objects. A base only makes the pack
 // smaller, so a slow check is skipped.
@@ -68,21 +74,24 @@ func newestLocalBase(ctx context.Context, scratch string, bases []base) string {
 // advertisedBases reads the refs/bases/* of the server's receive-pack advertisement through
 // git's own remote helper (`list for-push` of gitremote-helpers), so it travels exactly as the
 // push does: the same configuration, credentials, proxies and certificate authorities.
-func advertisedBases(ctx context.Context, remote, scratch string, target Target) (advertisement, error) {
+func advertisedBases(ctx context.Context, remote, scratch string, environment []string, bound time.Duration) (advertisement, error) {
 	address, err := url.Parse(remote)
 	if err != nil {
 		return advertisement{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, advertisementTimeout)
+	bounded, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
-	output, err := git.Run(ctx, git.Invocation{
+	output, err := git.Run(bounded, git.Invocation{
 		Directory:          scratch,
 		Arguments:          []string{"remote-" + address.Scheme, remote, remote},
-		Environment:        pushEnvironment(scratch, target),
+		Environment:        environment,
 		Stdin:              strings.NewReader("option object-format true\nlist for-push\n\n"),
 		MaximumOutputBytes: maximumAdvertisementBytes,
 	})
 	if err != nil {
+		if bounded.Err() != nil && ctx.Err() == nil {
+			err = fmt.Errorf("%w for %s: %w", errSilent, bound, err)
+		}
 		return advertisement{}, fmt.Errorf("read the advertisement: %w", err)
 	}
 	return parseAdvertisement(string(output)), nil

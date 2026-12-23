@@ -861,9 +861,10 @@ func (s *ExecutionService) removeWorkspace(ctx context.Context, workspace string
 const recordAttemptTimeout = 10 * time.Second
 
 // finalError says whether a write of the record failed for good: the run moved on, the write
-// broke a rule or names nothing. Anything else (the database, the network) is tried again.
+// broke a rule or names nothing, or its writer lost the claim to make it. Anything else (the database, the network) is tried again.
 func finalError(err error) bool {
-	return errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrInvalid) || errors.Is(err, model.ErrNotFound)
+	return errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrInvalid) || errors.Is(err, model.ErrNotFound) ||
+		errors.Is(err, errDeadlineLost)
 }
 
 // outcomeFile holds a verdict between its decision and its write to the record.
