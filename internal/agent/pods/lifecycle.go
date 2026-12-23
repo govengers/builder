@@ -22,10 +22,11 @@ import (
 	"github.com/govengers/builder/internal/model"
 )
 
-// Opening the gate lets the scheduler take the pod. A deadline of one second, long passed for a
+// Opening the gate lets the scheduler take the pod; only this package's gate is lifted, another
+// controller's keeps holding it. A deadline of one second, long passed for a
 // running pod, has the kubelet end its processes and keep the object with its status.
 const (
-	openGate    = `{"spec":{"schedulingGates":null}}`
+	openGate    = `{"spec":{"schedulingGates":[{"$patch":"delete","name":"` + startGate + `"}]}}`
 	endDeadline = `{"spec":{"activeDeadlineSeconds":1}}`
 )
 
@@ -56,7 +57,7 @@ func (p *Pods) CreateContainer(ctx context.Context, spec containers.ContainerSpe
 // Otherwise the error at the bound quotes what the cluster last said about the pod.
 func (p *Pods) StartContainer(ctx context.Context, id string) error {
 	return p.call(ctx, callStart, p.startBound, func(starting context.Context) error {
-		if err := p.patch(starting, id, openGate); err != nil {
+		if err := p.patch(starting, id, types.StrategicMergePatchType, openGate); err != nil {
 			return err
 		}
 		held := "nothing was heard of the pod"
@@ -107,7 +108,7 @@ func (p *Pods) end(ctx context.Context, id string) (asked bool, err error) {
 		case !stateOf(pod).FinishedAt.IsZero():
 			return false, nil
 		case pod.Spec.NodeName != "":
-			err := p.patch(ctx, id, endDeadline)
+			err := p.patch(ctx, id, types.MergePatchType, endDeadline)
 			return err == nil, ignoreNotFound(err)
 		}
 		err = p.delete(ctx, id, &metav1.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion})
@@ -156,8 +157,8 @@ func (p *Pods) get(ctx context.Context, name string) (*corev1.Pod, error) {
 	return pod, nil
 }
 
-func (p *Pods) patch(ctx context.Context, name, patch string) error {
-	_, err := p.pods.Patch(ctx, name, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+func (p *Pods) patch(ctx context.Context, name string, kind types.PatchType, patch string) error {
+	_, err := p.pods.Patch(ctx, name, kind, []byte(patch), metav1.PatchOptions{})
 	return err
 }
 

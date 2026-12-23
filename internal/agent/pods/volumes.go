@@ -76,9 +76,15 @@ func (p *Pods) imageOf(ctx context.Context, spec containers.ContainerSpec) (chec
 		Config struct {
 			Volumes map[string]struct{} `json:"Volumes"`
 		} `json:"config"`
+		OS           string `json:"os"`
+		Architecture string `json:"architecture"`
 	}
 	if err := p.document(ctx, named, "blobs/", read.Config.Digest, &configured); err != nil {
 		return checked{}, err
+	}
+	// an index was chosen from by platform; a single image says it only in its configuration
+	if (configured.OS != "" && configured.OS != "linux") || (configured.Architecture != "" && configured.Architecture != runtime.GOARCH) {
+		return checked{}, fmt.Errorf("the image is of %s/%s, not linux/%s: %w", configured.OS, configured.Architecture, runtime.GOARCH, model.ErrImageMissing)
 	}
 	image.volumes = slices.Sorted(maps.Keys(configured.Config.Volumes))
 	p.images.Store(spec.Image, image)
