@@ -50,10 +50,14 @@ func (p pinSet) without(commits []string) []string {
 	return missing
 }
 
-// anyOfACaller says whether something besides the base reads the store.
-func (p pinSet) anyOfACaller() bool {
-	_, base := p[basePin]
-	return len(p) > 1 || len(p) == 1 && !base
+// anyOfACallerBut says whether a caller's pin besides own reads the store; the base is none.
+func (p pinSet) anyOfACallerBut(own string) bool {
+	for pin := range p {
+		if pin != basePin && pin != own {
+			return true
+		}
+	}
+	return false
 }
 
 // pins reads the store's refs below refs/pins/.
@@ -127,12 +131,18 @@ func (s *Store) updateRefs(ctx context.Context, store string, owned *os.File, ch
 	return nil
 }
 
-// Unpin implements Objects: one `update-ref --stdin` deletes every ref of the pin. It takes the
-// store's turn as a fetch does, so it never races a fetch writing refs of the same pin.
+// Unpin implements Objects: one `update-ref --stdin` deletes every ref of the pin.
 func (s *Store) Unpin(ctx context.Context, project uuid.UUID, pin string) error {
 	if err := checkCallersPin(pin, nil); err != nil {
 		return err
 	}
+	return s.unpin(ctx, project, func(name string) bool { return name == pin })
+}
+
+// unpin deletes the refs of the project's pins that takes names. It takes the store's turn as a
+// fetch does, so it never races a fetch writing refs of the same pin, and its ownership before it
+// lists, so a pin a git of a killed agent still writes is listed too.
+func (s *Store) unpin(ctx context.Context, project uuid.UUID, takes func(pin string) bool) error {
 	release, err := s.admit(ctx, project)
 	if err != nil {
 		return fmt.Errorf("hostshare: wait for a fetch of %s: %w", project, err)
@@ -152,14 +162,19 @@ func (s *Store) Unpin(ctx context.Context, project uuid.UUID, pin string) error 
 		return err
 	}
 	var deletions strings.Builder
-	for _, commit := range pins[pin] {
-		deletions.WriteString("delete refs/pins/" + pin + "/" + commit + "\n")
+	for pin, commits := range pins {
+		if !takes(pin) {
+			continue
+		}
+		for _, commit := range commits {
+			deletions.WriteString("delete refs/pins/" + pin + "/" + commit + "\n")
+		}
 	}
 	return s.updateRefs(ctx, store, owned, deletions.String())
 }
 
 // UnpinAllBut implements Objects: every store below `<data>/agent/git/`, every pin of it but the
-// base that keep does not keep, one Unpin each.
+// base that keep does not keep.
 func (s *Store) UnpinAllBut(ctx context.Context, keep func(pin string) bool) error {
 	root := filepath.Dir(s.GitDirectory(uuid.Nil))
 	entries, err := os.ReadDir(root)
@@ -175,16 +190,7 @@ func (s *Store) UnpinAllBut(ctx context.Context, keep func(pin string) bool) err
 		if !entry.IsDir() || !strings.HasSuffix(entry.Name(), ".git") || parseErr != nil {
 			continue // a store being created or replaced, or none of the agent's
 		}
-		pins, err := s.pins(ctx, s.GitDirectory(project))
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		for pin := range pins {
-			if pin != basePin && !keep(pin) {
-				errs = append(errs, s.Unpin(ctx, project, pin))
-			}
-		}
+		errs = append(errs, s.unpin(ctx, project, func(pin string) bool { return pin != basePin && !keep(pin) }))
 	}
 	return errors.Join(errs...)
 }

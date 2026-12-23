@@ -709,6 +709,7 @@ func (s *server) storeWith(t *testing.T, change func(options *hostshare.Options)
 	change(options)
 	created, err := hostshare.New(options)
 	require.NoError(t, err)
+	require.NoError(t, created.Load())
 	return created
 }
 

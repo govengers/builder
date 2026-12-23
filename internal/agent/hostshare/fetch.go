@@ -23,7 +23,7 @@ const waitDelay = 5 * time.Second
 // Fetch implements Objects (B80 (1), B92, B117 (6), B146): it creates the store once and takes its
 // turn. A commit some pin of the store already names is complete there: it is pinned again locally
 // and the source is not asked. For the others it owns the store (takeStore), replaces one that has
-// outgrown its bounds (replaceOutgrown), opens the source, and starts one `git fetch` at depth 1 of
+// outgrown its bounds (bring), opens the source, and starts one `git fetch` at depth 1 of
 // them from it, writing refs/pins/<pin>/<commit> in the same process, under a timeout process of its own that kills it
 // after Options.Timeout. The descriptors of the store's lock and of what the source holds go to
 // that process group and the agent closes its own right after the start, so a hold ends with the
@@ -37,38 +37,85 @@ func (s *Store) Fetch(ctx context.Context, project uuid.UUID, pin string, commit
 	if len(commits) == 0 {
 		return "", errors.New("hostshare: a fetch needs a commit")
 	}
-	if err := s.ensureStore(ctx, project, commits[0]); err != nil {
-		return "", err
-	}
+	commits = lastOfEach(commits)
 	release, err := s.admit(ctx, project)
 	if err != nil {
 		return "", fmt.Errorf("hostshare: wait for another fetch of %s: %w", project, err)
 	}
 	defer release()
+	// Inside the turn: a replacement before it may have left no store.
+	if err := s.ensureStore(ctx, project, commits[0]); err != nil {
+		return "", err
+	}
 	if err := s.bring(ctx, project, pin, commits); err != nil {
 		return "", fmt.Errorf("hostshare: fetch %d commits of %s for %s: %w", len(commits), project, pin, err)
 	}
-	s.measure(ctx, project)
 	return s.GitDirectory(project), nil
 }
 
+// lastOfEach answers the commits, each once, where it is asked for last: git refuses two updates of
+// one ref in a transaction, and the last commit becomes the base.
+func lastOfEach(commits []string) []string {
+	unique := make([]string, 0, len(commits))
+	for i, commit := range commits {
+		if !slices.Contains(commits[i+1:], commit) {
+			unique = append(unique, commit)
+		}
+	}
+	return unique
+}
+
 // bring makes the commits complete in the store and pins them under pin and as the base: fetched
-// are only those no pin names. The caller holds the store's turn.
+// are only those no pin names. A store marked broken, one that outgrew its bounds before a fetch,
+// and one that cannot pin, its objects or refs broken, is replaced, and only while no caller's pin
+// reads it. The caller holds the store's turn.
 func (s *Store) bring(ctx context.Context, project uuid.UUID, pin string, commits []string) error {
+	defer s.measure(ctx, project) // what a fetch installed counts, whatever follows
 	pins, err := s.pins(ctx, s.GitDirectory(project))
 	if err != nil {
 		return err
 	}
-	fetched := pins.without(commits)
-	if len(fetched) > 0 {
-		if fetched, err = s.makeRoom(ctx, project, pins, commits, fetched); err != nil {
+	read := pins.anyOfACallerBut(basePin)
+	if !read && (s.broken(project) || len(pins.without(commits)) > 0 && s.outgrown(project)) {
+		if err := s.replace(ctx, project, commits[0]); err != nil {
 			return err
 		}
-		if err := s.fetchInto(ctx, project, pin, fetched); err != nil {
+		pins = pinSet{}
+	}
+	fetched := pins.without(commits)
+	if len(fetched) > 0 {
+		if err := s.fetchPack(ctx, project, pin, fetched); err != nil {
 			return err
 		}
 	}
-	return s.pinLocally(ctx, project, pin, commits, fetched)
+	err = s.pinLocally(ctx, project, pin, commits, fetched)
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if read {
+		s.markBroken(ctx, project)
+		return fmt.Errorf("%w: %w", ErrStoreDamaged, err)
+	}
+	wideevent.FromContext(ctx).Err("store.broken", err)
+	return s.refetch(ctx, project, pin, commits)
+}
+
+// fetchPack fetches the commits. A fetch into a store without a pack is a whole one, whose size is
+// recorded.
+func (s *Store) fetchPack(ctx context.Context, project uuid.UUID, pin string, commits []string) error {
+	before, err := s.packFiles(project)
+	if err != nil {
+		return err
+	}
+	if err := s.fetchInto(ctx, project, pin, commits); err != nil {
+		return err
+	}
+	if len(before) == 0 {
+		if err := s.recordWhole(project); err != nil {
+			wideevent.FromContext(ctx).Err("store.size_error", err) // the store is replaced at its next idle fetch
+		}
+	}
+	return nil
 }
 
 // fetchInto owns the store, opens the source and runs the fetch; the caller holds the store's turn.

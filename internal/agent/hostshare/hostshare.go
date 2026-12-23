@@ -32,6 +32,12 @@ type Objects interface {
 	// Unpin deletes every ref of the pin; the objects stay until the store is replaced (B146). A pin is a
 	// directory of refs, refs/pins/<pin>/: nothing writes a ref refs/pins/<pin> itself.
 	Unpin(ctx context.Context, project uuid.UUID, pin string) error
+	// Load reads the stores an earlier agent left; the agent calls it once, holding its data
+	// directory, before it takes work.
+	Load() error
+	// Repair makes the commit, pinned under pin, complete again in a store that lacks one of its
+	// objects, and says whether it did; ErrStoreDamaged while another caller reads the store.
+	Repair(ctx context.Context, project uuid.UUID, pin, commit string) (bool, error)
 	// UnpinAllBut deletes every pin of every project's store that keep does not keep: the pins an
 	// agent that ended between a fetch and its unpin left behind (B92). The agent calls it at its
 	// start, before it offers a slot.
@@ -83,7 +89,7 @@ type Store struct {
 	// writes a shallow store's `shallow` file under a lock of its own, which a second fetch at once
 	// fails on, and every lock file found at the start of a turn is stale.
 	fetching sync.Map // uuid.UUID -> chan struct{} of capacity 1
-	// accounts are the stores' sizes, kept as running totals: every store is read whole once, at New
+	// accounts are the stores' sizes, kept as running totals: every store is read whole once, at Load
 	// (a new one at its first fetch), and every later fetch adds the files of its new pack.
 	accountsMutex sync.Mutex
 	accounts      map[uuid.UUID]*account
@@ -94,13 +100,11 @@ type Store struct {
 	afterStart func(supervisor int)
 }
 
-// account is one store's size: its bytes, its packs and the largest of them, which is a whole
-// fetch's, and the files of its packs directory known.
+// account is one store's size: its bytes, its packs and the files of its packs directory known.
 type account struct {
-	bytes       int64
-	packs       int
-	largestPack int64
-	known       map[string]bool
+	bytes int64
+	packs int
+	known map[string]bool
 }
 
 var _ Objects = (*Store)(nil)
@@ -142,13 +146,17 @@ func New(options *Options) (*Store, error) {
 	if store.source == nil {
 		store.source = &directorySource{store: store}
 	}
-	if err := store.removeReplaced(); err != nil {
-		return nil, err
-	}
-	if err := store.readAll(); err != nil {
-		return nil, err
-	}
 	return store, nil
+}
+
+// Load implements Objects: it removes the replaced stores an earlier agent left and reads the size
+// of every store. Only the agent that holds the data directory's lock may call it (B82): another
+// one's stores change under it.
+func (s *Store) Load() error {
+	if err := s.removeReplaced(); err != nil {
+		return err
+	}
+	return s.readAll()
 }
 
 // GitDirectory is the agent's store of the project.
