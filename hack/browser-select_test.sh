@@ -7,6 +7,9 @@
 # Run by `just script-test` from the repository's root.
 set -euo pipefail
 
+# the nightly sets FULL=true for the whole job, which would select every journey for every path below
+unset FULL
+
 failures=0
 expect() {
     local path="$1" want="$2" got
@@ -31,6 +34,7 @@ expect test/runnerjob/main.go @smoke # a program of its own, compiled into no jo
 expect docs/design.md @smoke
 expect test/e2e/main_test.go @smoke
 expect ui/e2e/fleet.spec.ts '@smoke|fleet\.spec\.ts'
+FULL=true expect docs/design.md all
 
 # a go list that fails selects every journey (fail closed), even for paths that alone select @smoke
 expect_failing() {
