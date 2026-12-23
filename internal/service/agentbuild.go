@@ -33,6 +33,9 @@ func (d *AgentDispatch) takeUnitRun(run model.Run) bool {
 	if d.endedMeanwhile[run.ID] {
 		return false
 	}
+	if known, found := d.unitRuns[run.ID]; found && run.ImageDigest == "" {
+		run.ImageDigest = known.ImageDigest // a read from before the build's end
+	}
 	d.unitRuns[run.ID] = run
 	if build := run.Assignment; build != nil && build.State == model.AssignmentStateFinished {
 		d.buildEnded(*build, build.Agent, build.Fence)

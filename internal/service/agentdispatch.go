@@ -286,7 +286,9 @@ func (d *AgentDispatch) Holds(agent, project uuid.UUID) bool {
 // Held implements Agents: nothing of an earlier execution holds a run back on the server.
 func (*AgentDispatch) Held(uuid.UUID) bool { return false }
 
-// Executing implements Agents: the runs the agents own, a build's or unit's by its run, once.
+// Executing implements Agents: the runs the agents own, a build's or unit's by its run, once, and
+// the units runs still open or whose build still waits: a resynchronisation reads them, so an end
+// the feed missed withdraws them.
 func (d *AgentDispatch) Executing() []uuid.UUID {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -296,6 +298,12 @@ func (d *AgentDispatch) Executing() []uuid.UUID {
 			id = unit.Run
 		}
 		runs[id] = true
+	}
+	for run := range d.unitRuns {
+		runs[run] = true
+	}
+	for run := range d.withheld {
+		runs[run] = true
 	}
 	return slices.Collect(maps.Keys(runs))
 }
@@ -375,19 +383,20 @@ type dispatchRecord struct {
 
 // readRecord reads the dispatch's record: the held builds and units before the running runs, so
 // the run of every unit read is among them unless it ended meanwhile (a run assigned between the
-// two reads would otherwise leave its units without their run, given up "its run ended").
+// two reads would otherwise leave its units without their run, given up "its run ended"). A read
+// that fails is ErrRecordUnread: nothing is taken from half a record.
 func (d *AgentDispatch) readRecord(ctx context.Context) (dispatchRecord, error) {
 	units, err := d.heldUnits(ctx)
 	if err != nil {
-		return dispatchRecord{}, err
+		return dispatchRecord{}, fmt.Errorf("%w: the held units: %w", ErrRecordUnread, err)
 	}
 	running, err := d.runningRuns(ctx)
 	if err != nil {
-		return dispatchRecord{}, err
+		return dispatchRecord{}, fmt.Errorf("%w: the running runs: %w", ErrRecordUnread, err)
 	}
 	pinned, err := d.pinnedAgents(ctx)
 	if err != nil {
-		return dispatchRecord{}, err
+		return dispatchRecord{}, fmt.Errorf("%w: the pinned agents: %w", ErrRecordUnread, err)
 	}
 	return dispatchRecord{running: running, units: units, pinned: pinned}, nil
 }
@@ -510,7 +519,7 @@ func (d *AgentDispatch) resumeRuns(running []model.Run) []runDelivery {
 		d.waiting = slices.DeleteFunc(d.waiting, func(waiting waitingRun) bool { return waiting.run == run.ID })
 		agent := d.agents[*run.AgentID]
 		_, written := d.writing[run.ID]
-		if !written && agent != nil && !agent.delivered[run.ID] && run.TakenBy(agent.session) {
+		if !written && agent != nil && !agent.delivered.has(run.ID, run.Fence()) && run.TakenBy(agent.session) {
 			deliveries = append(deliveries, runDelivery{agent: agent, run: run})
 		}
 	}
@@ -821,7 +830,7 @@ func (d *AgentDispatch) afterWrite(agent *dispatchedAgent, waiting waitingRun, a
 	d.running[assigned.ID] = dispatched{agent: agent.key, fence: assigned.Fence()}
 	d.track(*assigned)
 	d.armBackstop(*assigned)
-	if d.agents[agent.key] != agent || agent.delivered[assigned.ID] {
+	if d.agents[agent.key] != agent || agent.delivered.has(assigned.ID, assigned.Fence()) {
 		d.mutex.Unlock()
 		return assignWelcome, 0
 	}
@@ -857,7 +866,7 @@ func (d *AgentDispatch) sendAssign(agent *dispatchedAgent, run model.Run) int64 
 	agent.seq++
 	frame := assignFrame(run, agent.seq, d.copySizeLocked(run.ID))
 	agent.assigned = append(agent.assigned, agent.seq)
-	agent.delivered[run.ID] = true
+	agent.delivered[run.ID] = run.Fence()
 	agent.sending.Lock()
 	d.mutex.Unlock()
 	defer agent.sending.Unlock()
@@ -869,7 +878,7 @@ func (d *AgentDispatch) sendAssign(agent *dispatchedAgent, run model.Run) int64 
 // connection is still current and does not have it yet.
 func (d *AgentDispatch) deliver(agent *dispatchedAgent, run model.Run) {
 	d.mutex.Lock()
-	if d.agents[agent.key] != agent || agent.delivered[run.ID] {
+	if d.agents[agent.key] != agent || agent.delivered.has(run.ID, run.Fence()) {
 		d.mutex.Unlock()
 		return
 	}

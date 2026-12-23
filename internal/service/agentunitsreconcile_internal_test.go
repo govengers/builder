@@ -132,6 +132,7 @@ func TestACountBetweenTwoSendsOffersNoSlotTwice(t *testing.T) {
 		free <- agent.freeSlots()
 	}})
 	run := unitsRunOn(agent)
+	run.ImageDigest = "sha256:known"
 	source := twoUnits{run: run.ID, calls: make(chan struct{}, 8)}
 	dispatch.ctx, dispatch.hub, dispatch.attemptTimeout = t.Context(), &AgentHub{pool: newAgentPool(nil, 0)}, time.Second
 	dispatch.emitter = wideevent.EmitterFunc(func(*wideevent.Event) {})

@@ -89,7 +89,7 @@ func TestAWelcomeTakesTheAgentsUnits(t *testing.T) {
 	require.Equal(t, dispatched{agent: agent.key, fence: 1}, dispatch.running[unit.ID])
 	require.Len(t, frames, 1)
 	require.Equal(t, unit.ID, frames[0].Assignment)
-	require.True(t, agent.delivered[unit.ID])
+	require.True(t, agent.delivered.has(unit.ID, unit.Fence))
 	require.Len(t, *delays, 1, "its backstop")
 	require.Positive(t, (*delays)[0])
 }

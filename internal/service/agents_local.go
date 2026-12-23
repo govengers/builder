@@ -15,6 +15,10 @@ import (
 	"github.com/govengers/builder/internal/runlog"
 )
 
+// ErrRecordUnread is a Reconcile's or Resumed's failure to read the record it starts from: the
+// dispatcher's establishment fails with it and is tried again, rather than serve from half of it.
+var ErrRecordUnread = errors.New("the record of the agents' work could not be read")
+
 // Agents is where the dispatcher's queued runs execute (design B80): the dispatcher keeps the
 // record's side (lookups, deadlines, the reconciliation of the rows) and hands a run that the
 // record did not answer to Agents, which owns the slots. Version 1 has two implementations,

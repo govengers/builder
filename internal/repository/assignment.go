@@ -134,6 +134,12 @@ func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operat
 			return err
 		}
 		moved = toAssignment(row)
+		if moved.Kind == model.AssignmentKindBuild && moved.ImageDigest != "" {
+			// The image its build ran in is the run's (B91): its units go out with it.
+			if err := queries.SetRunImageDigest(ctx, sqlc.SetRunImageDigestParams{ID: moved.Run, ImageDigest: optionalText(moved.ImageDigest)}); err != nil {
+				return err
+			}
+		}
 		if decided == nil {
 			return nil
 		}

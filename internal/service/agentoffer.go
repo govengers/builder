@@ -85,12 +85,16 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, f
 	if err == nil {
 		we.Success()
 	}
+	d.readImages(ctx, created)
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	agent.pending -= free - len(created)
 	d.drain(agent.key)
 	for _, assignment := range created {
-		agent.pending--                    // counted by its assign below, under this same hold of the mutex
+		agent.pending-- // counted by its assign below, under this same hold of the mutex
+		if !d.serving() {
+			continue // paused meanwhile: the resume takes and delivers it from the record (B81)
+		}
 		d.takeUnit(assignment, d.unitRuns) // a run that ended meanwhile gives its unit up
 		run, known := d.unitRuns[assignment.Run]
 		if !known {
@@ -113,6 +117,37 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, f
 		d.offerTo(current)
 	}
 	d.assignWaiting()
+}
+
+// readImages reads again the runs of the created units whose image the dispatch does not know: a
+// build's end writes the digest the build reported to the run (B91), with which its units go out.
+// The caller holds no mutex.
+func (d *AgentDispatch) readImages(ctx context.Context, created []model.Assignment) {
+	for _, assignment := range created {
+		d.mutex.Lock()
+		run, known := d.unitRuns[assignment.Run]
+		d.mutex.Unlock()
+		if !known || run.ImageDigest != "" {
+			continue
+		}
+		var read *model.Run
+		_, err := retry(ctx, func() error {
+			reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+			defer cancel()
+			var err error
+			read, err = d.readRun(reading, assignment.Run)
+			return err
+		}, finalError)
+		if err != nil {
+			continue // gone, or the server stops
+		}
+		d.mutex.Lock()
+		if run, known = d.unitRuns[assignment.Run]; known {
+			run.ImageDigest = read.ImageDigest
+			d.unitRuns[assignment.Run] = run
+		}
+		d.mutex.Unlock()
+	}
 }
 
 // committed reads back the assignments of a call that failed: its commit may have landed and only
@@ -140,7 +175,7 @@ func (d *AgentDispatch) committed(ctx context.Context, created []model.Assignmen
 // lacks says whether the connection has yet to get the assignment: one of its session it was not
 // sent, and does not hold.
 func (a *dispatchedAgent) lacks(assignment model.Assignment) bool {
-	return assignment.Session == a.session && !a.delivered[assignment.ID]
+	return assignment.Session == a.session && !a.delivered.has(assignment.ID, assignment.Fence)
 }
 
 // deliverUnit sends a build's or unit's assign if the agent's connection is the current one, lacks

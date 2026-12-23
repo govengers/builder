@@ -534,12 +534,17 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 	}
 	wideevent.FromContext(ctx).UUID("run.id", id)
 	return s.runs.MoveEndingUnits(ctx, id, "cancelRun", func(current model.Run) (model.Run, error) {
-		return current.Cancelled(caller)
+		cancelled, err := current.Cancelled(caller)
+		if err == nil && s.units != nil && current.IsUnits() {
+			// its build is given up and decided with its units (unitsCancelled), not by the move
+			cancelled.Assignment = current.Assignment
+		}
+		return cancelled, err
 	}, s.unitsCancelled)
 }
 
 // unitsCancelled takes a units run's cancel in its transaction (B120, B123): the planning cancels
-// its queued units, and each unit on an agent is given up and decided as given up. Nothing for an
+// its queued units, and its build and each unit on an agent is given up and decided as given up. Nothing for an
 // M3 run.
 func (s *RunService) unitsCancelled(ctx context.Context, run model.Run) error {
 	if s.units == nil || !run.IsUnits() {

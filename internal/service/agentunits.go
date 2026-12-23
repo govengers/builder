@@ -89,7 +89,7 @@ func (d *AgentDispatch) sendUnit(agent *dispatchedAgent, run model.Run, assignme
 	}
 	agent.seq++
 	agent.assigned = append(agent.assigned, agent.seq)
-	agent.delivered[assignment.ID] = true
+	agent.delivered[assignment.ID] = assignment.Fence
 	agent.sending.Lock()
 	d.mutex.Unlock()
 	defer agent.sending.Unlock()
@@ -178,9 +178,7 @@ func (d *AgentDispatch) whileLost(ctx context.Context, end runEnd, errStopped er
 func (d *AgentDispatch) pinned(agents []uuid.UUID) {
 	for _, key := range agents {
 		if _, connected := d.agents[key]; !connected {
-			if _, armed := d.graces[key]; !armed {
-				d.armGrace(key)
-			}
+			d.armGrace(key) // anew: one armed before a pause ran out in it
 		}
 	}
 }
@@ -212,7 +210,7 @@ func (d *AgentDispatch) redeliverUnits(agent *dispatchedAgent, hello model.Agent
 		}
 		d.takeUnit(unit, runs)
 		if actions.excluded[unit.ID] {
-			agent.delivered[unit.ID] = true
+			agent.delivered[unit.ID] = unit.Fence
 		}
 		run, known := runs[unit.Run]
 		if !known || !agent.lacks(unit) {
@@ -221,7 +219,7 @@ func (d *AgentDispatch) redeliverUnits(agent *dispatchedAgent, hello model.Agent
 		if frame, err := unitFrame(run, unit, 0, d.copySizeLocked(unit.ID)); err == nil {
 			assignments = append(assignments, frame)
 		}
-		agent.delivered[unit.ID] = true
+		agent.delivered[unit.ID] = unit.Fence
 	}
 	return assignments
 }

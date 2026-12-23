@@ -89,7 +89,6 @@ func (d *AgentDispatch) buildMoved(run model.Run, key uuid.UUID, stale protocol.
 	}
 	agent := d.agents[key]
 	if agent != nil {
-		delete(agent.delivered, build.ID) // the new fence is to be sent
 		seq, sent, err := d.deliverUnit(agent, run, build)
 		if sent {
 			if err != nil {

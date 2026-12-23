@@ -30,12 +30,21 @@ type dispatchedAgent struct {
 	seq       int64
 	assigned  []int64
 	pending   int
-	delivered map[uuid.UUID]bool
+	delivered deliveries
 	// sending orders the frames sent to the agent: assign in the order of the commits, nothing
 	// before the welcome (early waits until opened).
 	sending sync.Mutex
 	opened  bool
 	early   []any
+}
+
+// deliveries are the assignments a connection has, each at the fence it was sent or holds: a
+// raised fence is another assign, which the connection has yet to get.
+type deliveries map[uuid.UUID]int64
+
+func (d deliveries) has(id uuid.UUID, fence int64) bool {
+	given, found := d[id]
+	return found && given == fence
 }
 
 // agentWelcomeWait bounds a welcome's wait for the agent's assignments in flight: within the 2 s
@@ -113,7 +122,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	agent := &dispatchedAgent{
-		key: key, generation: generation, session: hello.Session, connection: connection, runs: hello.Capacity, delivered: map[uuid.UUID]bool{},
+		key: key, generation: generation, session: hello.Session, connection: connection, runs: hello.Capacity, delivered: deliveries{},
 	}
 	d.mutex.Lock()
 	d.agents[key] = agent
@@ -148,7 +157,7 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 	defer d.mutex.Unlock()
 	assignments := []protocol.Assign{}
 	for _, held := range hello.Holding {
-		agent.delivered[held.Run] = true
+		agent.delivered[held.Run] = held.Fence
 	}
 	assignments = append(assignments, d.redeliverUnits(agent, hello, running, units, actions)...)
 	for _, run := range running {
@@ -159,11 +168,11 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 		d.track(run)
 		d.armBackstop(run)
 		if actions.excluded[run.ID] {
-			agent.delivered[run.ID] = true
+			agent.delivered[run.ID] = run.Fence()
 		}
-		if run.TakenBy(hello.Session) && !agent.delivered[run.ID] {
+		if run.TakenBy(hello.Session) && !agent.delivered.has(run.ID, run.Fence()) {
 			assignments = append(assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
-			agent.delivered[run.ID] = true
+			agent.delivered[run.ID] = run.Fence()
 		}
 	}
 	return assignments

@@ -56,7 +56,7 @@ func (c *brokenConnection) Close(code int, _ string) { c.code = code }
 func TestAnAssignThatCannotBeSentClosesTheConnection(t *testing.T) {
 	t.Parallel()
 	connection := &brokenConnection{}
-	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
+	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}, opened: true}
 	dispatch := &AgentDispatch{agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, logs: newLogs(t)}
 
 	dispatch.mutex.Lock()
@@ -75,7 +75,7 @@ func (*recordingConnection) Close(int, string)      {}
 // newDispatchOf is a dispatch with one connected agent whose welcome went out.
 func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *dispatchedAgent) {
 	t.Helper()
-	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
+	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}, opened: true}
 	return &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]uuid.UUID{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, takenMeanwhile: map[uuid.UUID]bool{},
@@ -107,7 +107,7 @@ func TestAnAssignmentAResumeFoundInFlightIsStillSentByItsWrite(t *testing.T) {
 func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
 	t.Parallel()
 	connection := &recordingConnection{}
-	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}}
+	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}}
 	first, second := uuid.New(), uuid.New()
 
 	agent.settle(first, 1, model.RunStateCancelled, false)

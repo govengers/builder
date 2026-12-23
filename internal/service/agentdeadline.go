@@ -166,7 +166,8 @@ func (d *AgentDispatch) armFromRecord(running []model.Run) {
 	}
 }
 
-// Owners implements AgentObserver: the agents that own running runs.
+// Owners implements AgentObserver: the agents that own running runs, or have units runs pinned
+// to them.
 func (d *AgentDispatch) Owners() []uuid.UUID {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -179,6 +180,11 @@ func (d *AgentDispatch) ownersLocked() []uuid.UUID {
 	for _, owner := range d.running {
 		if !slices.Contains(owners, owner.agent) {
 			owners = append(owners, owner.agent)
+		}
+	}
+	for _, run := range d.unitRuns {
+		if run.AgentID != nil && !slices.Contains(owners, *run.AgentID) {
+			owners = append(owners, *run.AgentID)
 		}
 	}
 	return owners
