@@ -55,6 +55,11 @@ type cluster struct {
 	beforeReplace func()
 	// beforeList does the same before the next list.
 	beforeList func()
+	// slow holds every answer back this long.
+	slow time.Duration
+	// drop breaks off the next write with no answer; reads counts the reads of Service and slice.
+	drop  atomic.Bool
+	reads atomic.Int32
 	// refuseWrites answers every write 403; limit answers the next request 429.
 	refuseWrites, limit atomic.Bool
 }
@@ -82,6 +87,19 @@ func (c *cluster) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		_ = json.NewEncoder(writer).Encode(body)
 	}
 	failed := func(status int, why string) { answer(status, metav1.Status{Message: why}) }
+	if c.slow > 0 {
+		select {
+		case <-time.After(c.slow):
+		case <-request.Context().Done():
+			return
+		}
+	}
+	if request.Method == http.MethodGet && request.URL.Path != slicesURL {
+		c.reads.Add(1)
+	}
+	if request.Method != http.MethodGet && c.drop.CompareAndSwap(true, false) {
+		panic(http.ErrAbortHandler)
+	}
 	switch {
 	case c.away.Load():
 		failed(http.StatusInternalServerError, "the cluster's API is away")
@@ -823,4 +841,57 @@ func (s *silencer) silence() {
 	for _, silent := range s.silent {
 		silent.Store(true)
 	}
+}
+
+// Each request has its own bound, so an API that takes seconds for every one still gets the Service
+// read, the slice read and the write (B164).
+func TestASlowAPIStillGetsTheAddressWritten(t *testing.T) {
+	t.Parallel()
+	for _, slow := range []time.Duration{4 * time.Second, 9 * time.Second} {
+		t.Run(slow.String(), func(t *testing.T) {
+			t.Parallel()
+			api := newCluster(t, ownService())
+			api.slow = slow
+
+			_, written, err := address(t, api, "10.0.0.1").publish(t.Context(), 7)
+
+			require.NoError(t, err)
+			assert.True(t, written)
+			assert.Equal(t, "10.0.0.1", api.named())
+		})
+	}
+}
+
+// A write the API did not answer is tried again with what was read; an answer, a conflict too, has
+// the next look read anew.
+func TestAnUnansweredWriteIsTriedWithWhatWasRead(t *testing.T) {
+	t.Parallel()
+	api := newCluster(t, ownService())
+	_, _, err := address(t, api, "10.0.0.1").publish(t.Context(), 1)
+	require.NoError(t, err)
+	next := address(t, api, "10.0.0.2")
+	api.drop.Store(true)
+	_, _, err = next.publish(t.Context(), 2)
+	require.Error(t, err)
+	read := api.reads.Load()
+
+	_, written, err := next.publish(t.Context(), 2)
+
+	require.NoError(t, err)
+	assert.True(t, written)
+	assert.Equal(t, read, api.reads.Load(), "written with no read before it")
+	assert.Equal(t, "10.0.0.2", api.named())
+
+	third := address(t, api, "10.0.0.3")
+	api.drop.Store(true)
+	_, _, err = third.publish(t.Context(), 3)
+	require.Error(t, err)
+	api.add(api.slice(t)) // another resource version than the one third holds
+	_, _, err = third.publish(t.Context(), 3)
+	require.ErrorContains(t, err, "409")
+	read = api.reads.Load()
+	_, written, err = third.publish(t.Context(), 3)
+	require.NoError(t, err)
+	assert.True(t, written)
+	assert.Greater(t, api.reads.Load(), read, "a conflict has it read anew")
 }

@@ -82,7 +82,22 @@ type addressRunner interface {
 
 // keepPublished names this server as the leader for exactly as long as it leads: a pause, a deposal
 // and the server's stop end the writing, a resume begins it again. A slice of a higher epoch ends it
-// with leaderaddress.ErrSuperseded, and with it the leadership and the server.
+// with leaderaddress.ErrSuperseded, and with it the leadership and the server, also where a pause
+// came at the same time: the server does not resume.
 func keepPublished(ctx context.Context, leader *leadership.Leader, address addressRunner) error {
-	return leader.WhileLeading(ctx, func(leading context.Context) error { return address.Run(leading, leader.Epoch()) })
+	publishing, end := context.WithCancel(ctx)
+	defer end()
+	var superseded error
+	err := leader.WhileLeading(publishing, func(leading context.Context) error {
+		err := address.Run(leading, leader.Epoch())
+		if errors.Is(err, leaderaddress.ErrSuperseded) {
+			superseded = err
+			end() // WhileLeading drops the error of work whose leadership paused
+		}
+		return err
+	})
+	if superseded != nil {
+		return superseded
+	}
+	return err
 }

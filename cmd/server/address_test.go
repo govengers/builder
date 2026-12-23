@@ -172,12 +172,7 @@ func TestTheAddressIsPublishedForAsLongAsTheServerLeads(t *testing.T) {
 	go func() { published <- keepPublished(t.Context(), leader, publisher) }()
 	require.Eventually(t, func() bool { return cluster.epoch() == "1" }, time.Minute, 10*time.Millisecond)
 
-	administration, err := pgx.Connect(t.Context(), url)
-	require.NoError(t, err)
-	defer func() { _ = administration.Close(context.WithoutCancel(t.Context())) }()
-	var ended bool
-	require.NoError(t, administration.QueryRow(t.Context(),
-		"SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = $1", leader.ApplicationName()).Scan(&ended))
+	terminateSessions(t, url, leader.ApplicationName())
 	require.Eventually(t, func() bool {
 		state, _ := leader.State()
 		return state == leadership.StatePaused
@@ -320,4 +315,47 @@ func TestThePeersAddress(t *testing.T) {
 	require.Equal(t, "[2001:db8::1]:41234", peerAddress("2001:db8::1", bound))
 	require.Empty(t, peerAddress("", bound))
 	require.Empty(t, peerAddress("192.0.2.1", nil))
+}
+
+// supersededInAPause pauses the leader and only then answers that the slice holds a higher epoch.
+type supersededInAPause struct {
+	t      *testing.T
+	url    string
+	leader *leadership.Leader
+}
+
+func (s supersededInAPause) Run(ctx context.Context, _ int64) error {
+	terminateSessions(s.t, s.url, s.leader.ApplicationName())
+	<-ctx.Done()
+	return fmt.Errorf("%w: it has epoch 7", leaderaddress.ErrSuperseded)
+}
+
+// A pause that comes with the answer of a higher epoch does not swallow it: the writing ends with
+// it, and no later leading period starts.
+func TestAPauseSwallowsNoHigherEpoch(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	leader := testLeader(t, url, uuid.New(), nil)
+	ctx, stop := context.WithCancel(t.Context())
+	ran := make(chan error, 1)
+	go func() { ran <- leader.Run(ctx, leadership.Hooks{}) }()
+	defer func() {
+		stop()
+		require.NoError(t, testapplication.Receive(t, ran, time.Minute, "the leader's end"))
+	}()
+
+	published := make(chan error, 1)
+	go func() { published <- keepPublished(ctx, leader, supersededInAPause{t: t, url: url, leader: leader}) }()
+
+	require.ErrorIs(t, testapplication.Receive(t, published, time.Minute, "the publisher's end"), leaderaddress.ErrSuperseded)
+}
+
+// terminateSessions ends the database's sessions of name.
+func terminateSessions(t *testing.T, url, name string) {
+	t.Helper()
+	administration, err := pgx.Connect(t.Context(), url)
+	require.NoError(t, err)
+	defer func() { _ = administration.Close(context.WithoutCancel(t.Context())) }()
+	_, err = administration.Exec(t.Context(), "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = $1", name)
+	require.NoError(t, err)
 }
