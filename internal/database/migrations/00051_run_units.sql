@@ -13,7 +13,7 @@ CREATE TABLE run_units (
     attempt          bigint NOT NULL CHECK (attempt > 0),
     -- the package's directory below the workspace
     directory        text NOT NULL CHECK (octet_length(directory) <= 4096),
-    -- copied from the run, so the order and estimate reads need no join
+    -- the run's project and recipe, copied so that a unit's record reads on its own
     project_id       uuid NOT NULL REFERENCES projects (id) ON DELETE NO ACTION,
     recipe           text NOT NULL,
     binary_index     bigint CHECK (binary_index >= 0),
@@ -49,8 +49,5 @@ CREATE TABLE run_units (
 
 -- the queue, read again at a start or resume
 CREATE INDEX run_units_queued ON run_units (run_id, rank, unit, attempt) WHERE state = 'queued';
--- a unit's earlier executions, newest first: its estimate and whether it was red last
-CREATE INDEX run_units_history ON run_units (project_id, recipe, unit, decided_at DESC)
-    WHERE state = 'decided' AND source = 'executed';
 -- one unit attempt per assignment; also the foreign key's checks
 CREATE UNIQUE INDEX run_units_assignment ON run_units (assignment_id);
