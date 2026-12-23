@@ -8,7 +8,8 @@
 // few random ones too, printed when they fail (BUILDER_MODEL_SEEDS=1,2,3 replays them).
 import { expect, test } from 'bun:test'
 import { effectScope, nextTick } from 'vue'
-import { LiveConnection, type Clock, type WebSocketLike } from '@/api/runtime'
+import { LiveConnection, type WebSocketLike } from '@/api/runtime'
+import { ManualClock } from '@/testing/clock'
 import { useOpenRuns } from './openRuns'
 
 /** A small, seeded random source (mulberry32). */
@@ -23,34 +24,6 @@ function randomSource(seed: number): () => number {
 }
 
 interface Frame { id: string; op: string; target: string; params?: Record<string, string> }
-
-/** A clock the model moves: the client's deadlines, reconnect delays and pings run on it. */
-class ManualClock implements Clock {
-  private time = 0
-  private timers: { at: number; callback: () => void; handle: number }[] = []
-  private next = 0
-  now(): number {
-    return this.time
-  }
-  setTimeout(callback: () => void, milliseconds: number): unknown {
-    const handle = ++this.next
-    this.timers.push({ at: this.time + milliseconds, callback, handle })
-    return handle
-  }
-  clearTimeout(handle: unknown): void {
-    this.timers = this.timers.filter((timer) => timer.handle !== handle)
-  }
-  /** Moves the time on and runs every timer due, in order. */
-  advance(milliseconds: number): void {
-    this.time += milliseconds
-    for (;;) {
-      const due = this.timers.filter((timer) => timer.at <= this.time).sort((a, b) => a.at - b.at)[0]
-      if (due === undefined) return
-      this.timers = this.timers.filter((timer) => timer !== due)
-      due.callback()
-    }
-  }
-}
 
 /** The server: subscriptions per socket, subscribes held until the model answers them. */
 class Server {
