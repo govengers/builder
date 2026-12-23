@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -208,6 +209,17 @@ func (d *AgentDispatch) reportedAgain(verdict *pendingVerdict, reports int) bool
 	return verdict.reports != reports
 }
 
+// withPullFailure names, for a run that ended without its image, why the agent's pull of it failed,
+// as its newest report says it (B145).
+func (d *AgentDispatch) withPullFailure(agent uuid.UUID, outcome model.Outcome) model.Outcome {
+	if image, missing := strings.CutPrefix(outcome.Summary, model.SummaryImageMissing); missing {
+		if reason := d.hub.pool.PullFailure(agent, image); reason != "" {
+			outcome.Summary = model.SummaryLine(model.SummaryImageNotPulled + reason)
+		}
+	}
+	return outcome
+}
+
 // writeVerdict is one attempt of a verdict's write, fenced and bounded.
 func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdict, finished protocol.Finished) error {
 	writing, release := d.hub.fence(ctx)
@@ -224,7 +236,7 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdic
 	}
 	reported := model.AgentVerdict{
 		Agent: verdict.key, Fence: finished.Fence, Digest: finished.Digest, LogBytes: finished.LogBytes,
-		Outcome:     finished.Outcome.Model(),
+		Outcome:     d.withPullFailure(verdict.key, finished.Outcome.Model()),
 		Stages:      model.Stages{Delivered: d.delivered(finished.Assignment), Reported: new(verdict.reported), Agent: agentStages},
 		SandboxKind: d.sandboxKind(finished.Assignment), Load: load,
 	}

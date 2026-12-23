@@ -56,14 +56,14 @@ type puller struct {
 	host    *imageHost
 	clock   time.Time
 	free    int64
-	arrived int
+	changes int
 }
 
 func newPuller(t *testing.T) *puller {
 	t.Helper()
 	driven := &puller{host: &imageHost{ids: map[string]string{}}, clock: time.Unix(1_000_000, 0), free: 100 << 30}
 	driven.images = newImages(driven.host, func() (int64, error) { return driven.free, nil },
-		wideevent.EmitterFunc(func(*wideevent.Event) {}), func() { driven.arrived++ })
+		wideevent.EmitterFunc(func(*wideevent.Event) {}), func() { driven.changes++ })
 	driven.now = func() time.Time { return driven.clock }
 	return driven
 }
@@ -89,7 +89,7 @@ func TestAnImageTheRuntimeLacksIsPulledOneAtATime(t *testing.T) {
 
 	driven.read(both, both)
 	require.Equal(t, []string{sandbox}, driven.host.pulls, "one a pass")
-	require.Equal(t, 1, driven.arrived, "the pool reports it at once")
+	require.Equal(t, 2, driven.changes, "the pool reports the pull's begin and end at once")
 	driven.read(both, both) // a look older than the pull names it lacking still
 	driven.read(both, []string{second})
 
@@ -208,7 +208,6 @@ func TestAPullThatLeavesNoImageWaitsAndTheNextGetsItsTurn(t *testing.T) {
 	}
 
 	require.Equal(t, both, driven.host.pulls, "each once, then both wait")
-	require.Zero(t, driven.arrived)
 }
 
 func TestOneImageUnderTwoSpellingsIsPulledAndWaitedForOnce(t *testing.T) {

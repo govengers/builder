@@ -362,10 +362,12 @@ For a registry that wants a login, set all three on each agent, for an account t
 The agent's `DOCKER_CONFIG` plays no part: it speaks the Engine API. A registry that hands the login to a token
 service of its own is that registry's business, as with every Docker client.
 
-To switch a project to a new image, push it, set it on the project, and request runs only once every agent holds it,
-which each says by a successful `agent.image_pull`: the project's setting is what tells the agents to pull. A run waits
-only its grace (75 s, design B83) for an agent that reports the image, and a large image takes longer to pull, so a run
-requested right after the change ends `errored` "the image is missing".
+To switch a project to a new image, push it and set it on the project: the setting is what tells the agents to pull.
+A run requested meanwhile stays queued while a connected agent pulls the image, has it in its queue or waits for its
+first or second retry, at the longest `WAITING_DEADLINE_SECONDS` from its queueing; an admin's run page says so.
+Once no agent brings the image, the run waits the grace (75 s, design B83) and ends `errored` "the image cannot be
+pulled", with the pull's reason; where the agent that failed disconnected meanwhile, it says that the image is
+missing. The Fleet page names the images each agent brings, the one being pulled first.
 
 Nothing is pulled while the volume of the agent's data directory, or that of Docker's images, has less than 20 GiB
 free. `DOCKER_VOLUME_DIRECTORY` names a directory in the agent's container that lies on Docker's volume; the compose
@@ -377,7 +379,7 @@ once at its start (`agent.images`) when Docker's root directory is not below the
 A pull that fails, or that leaves no image behind, is tried again after 1, 5 and then every 15 minutes, and said on the
 wide event `agent.image_pull`.
 
-The agents remove no image yet. Remove the ones no project names any more by hand on each host, with
+Agents never remove images, so an operator does it by hand: remove the ones no project names any more by hand on each host, with
 `docker image ls` and `docker image rm <reference>`; Docker refuses one a container uses. An image a project still names
 is pulled again. `docker image prune --all` also removes the sandbox images built or loaded by hand, which no agent
 brings back.
@@ -401,12 +403,13 @@ design B134). It needs:
 ## Upgrading the server and the agents
 
 The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's
-subprotocol (`builder-agent.3`). A server and an agent of different versions refuse each other with 4409; the agent
+subprotocol (`builder-agent.4`). A server and an agent of different versions refuse each other with 4409; the agent
 keeps dialing at its backoff's cap (30 s) and says the refusal once a minute, so an upgrade that changes the version
 upgrades both, in either order: an agent connects once both speak one version. Runs in flight end as at
 an agent's restart (B86). An agent of version 2 reads the outcomes and releases a version-1 agent kept in its data
 directory unchanged. Version 3 (design B136) is version 2 with `shard` in `assign`: its kept files are version 2's, so
-what follows about version 2 holds for version 3 too.
+what follows about version 2 holds for version 3 too. Version 4 (design B145) adds the pulls to
+an agent's pool report and keeps the same files.
 
 A downgrade to version 1 works while every assignment is a run's (M3): version 2 writes the kept files with the
 run's id in the field version 1 reads. Once an agent ran unit runs (W11), remove its kept files

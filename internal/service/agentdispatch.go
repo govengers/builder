@@ -47,7 +47,9 @@ type AgentDispatch struct {
 	imageWait time.Duration
 	// warm remembers from the start of the process which agent last executed each affinity key,
 	// for route to prefer; nil where the affinity is off (B155).
-	warm          *affinityMemory
+	warm *affinityMemory
+	// pullWait bounds the wait of a run whose image is being pulled.
+	pullWait      time.Duration
 	imageTimer    *deadline
 	imageTimerEnd time.Time
 	// running are the assignments the agents own, by the record, by assignment id (an M3 run's is
@@ -179,7 +181,10 @@ type AgentDispatchOptions struct {
 	// NoAffinity routes without preferring the agent that last executed a run's key (B155); the
 	// events still say where each run went.
 	NoAffinity bool
-	AfterFunc  func(delay time.Duration, work func()) func() bool
+	// PullWait bounds the wait of a run whose image an agent pulls, the server's waiting deadline;
+	// zero, such a run waits ImageWait as any other.
+	PullWait  time.Duration
+	AfterFunc func(delay time.Duration, work func()) func() bool
 	// Stages observes a verdict's stage durations (the execution's, B8); Registerer and Namespace
 	// take the dispatch's metrics. CacheWriters decide `settled`'s promote (B94).
 	VerdictBackoff func(attempt int) time.Duration
@@ -211,8 +216,8 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		hub: options.AgentHub, runs: options.RunService, cacheWriters: options.CacheWriters, logs: options.Logs, emitter: options.Emitter, copies: map[uuid.UUID]*runCopy{},
 		tracks: map[uuid.UUID]*runTrack{}, metrics: metrics, stages: options.Stages,
 		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), verdictBackoff: retryBackoff,
-		imageWait: cmp.Or(options.ImageWait, options.AgentHub.Grace()),
-		agents:    map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, units: map[uuid.UUID]model.Assignment{},
+		imageWait: cmp.Or(options.ImageWait, options.AgentHub.Grace()), pullWait: options.PullWait,
+		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, units: map[uuid.UUID]model.Assignment{},
 		writing: map[uuid.UUID]dispatched{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
 		releases: make(chan agentReleased, releasesQueued),
 		ended:    map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, takenMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, forgetting: map[uuid.UUID]*forgottenHello{},

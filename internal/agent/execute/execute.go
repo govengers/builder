@@ -610,7 +610,7 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 	imageID, err := e.options.Runtime.Digest(ctx, assignment.Image)
 	stages.Image = timed(began)
 	if errors.Is(err, model.ErrImageMissing) {
-		return box, &SummaryError{Summary: "the image is missing: " + assignment.Image, Err: err} // as M1 names it
+		return box, &SummaryError{Summary: model.SummaryImageMissing + assignment.Image, Err: err} // as M1 names it
 	}
 	if err != nil {
 		return box, fmt.Errorf("look the image up: %w", err)

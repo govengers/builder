@@ -123,6 +123,7 @@ function retry(): void {
           <dt>Connection</dt><dd class="num">generation {{ agent.generation }} · since {{ formatDateTime(agent.connectedAt) }}</dd>
           <template v-if="agent.disconnectedAt"><dt>Gone</dt><dd class="num">{{ formatDateTime(agent.disconnectedAt) }}</dd></template>
           <template v-if="agent.forgottenAt"><dt>Forgotten</dt><dd class="num">{{ formatDateTime(agent.forgottenAt) }}</dd></template>
+          <template v-if="agent.pulling?.length"><dt>Pulling</dt><dd class="mono">{{ agent.pulling.join(', ') }}</dd></template>
           <dt>Session</dt><dd class="mono">{{ agent.session }}</dd>
         </dl>
         <div v-if="(grouped.get(agent.id) ?? []).length > 0" class="runs" :aria-label="`Running on ${agent.name}`">

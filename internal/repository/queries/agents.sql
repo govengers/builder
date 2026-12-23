@@ -10,17 +10,17 @@ FOR SHARE
 ON CONFLICT (key_id) DO UPDATE SET
     session = EXCLUDED.session, version = EXCLUDED.version, cpus = EXCLUDED.cpus, memory_bytes = EXCLUDED.memory_bytes,
     processes = EXCLUDED.processes, capacity = EXCLUDED.capacity, generation = agents.generation + 1,
-    connected_at = EXCLUDED.connected_at, disconnected_at = NULL
+    connected_at = EXCLUDED.connected_at, disconnected_at = NULL, pulling = '{}'
 RETURNING generation, forgotten_session, forgotten_at;
 
 -- name: DisconnectAgent :execrows
 -- The end of the connection of a generation; a newer one's row stays as it is.
-UPDATE agents SET disconnected_at = now()
+UPDATE agents SET disconnected_at = now(), pulling = '{}'
 WHERE key_id = @key_id AND generation = @generation AND disconnected_at IS NULL;
 
 -- name: ListAgents :many
 SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
-    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at
+    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at, a.pulling
 FROM agents a JOIN api_keys k ON k.id = a.key_id
 ORDER BY a.connected_at DESC, a.key_id DESC LIMIT 1000;
 
@@ -35,7 +35,7 @@ ORDER BY a.key_id LIMIT @page_size;
 
 -- name: GetAgent :one
 SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
-    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at
+    a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at, a.pulling
 FROM agents a JOIN api_keys k ON k.id = a.key_id
 WHERE a.key_id = @key_id;
 
@@ -62,3 +62,9 @@ SELECT key_id, generation FROM agents
 WHERE disconnected_at IS NULL
   AND coalesce((@kept_generations::bigint[])[array_position(@kept_keys::uuid[], key_id)], 0) <> generation
 ORDER BY key_id LIMIT 1000;
+
+-- name: SetAgentPulling :execrows
+-- What the connection of generation says it pulls (B145); an older connection's word, and one that
+-- changes nothing, writes nothing.
+UPDATE agents SET pulling = @pulling
+WHERE key_id = @key_id AND generation = @generation AND disconnected_at IS NULL AND pulling <> @pulling;

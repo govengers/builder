@@ -13,6 +13,7 @@ import { useNow } from '@/clock'
 import StatusBadge from '@/charts/StatusBadge.vue'
 import StageBar from '@/charts/StageBar.vue'
 import LogView from '@/log/LogView.vue'
+import ImagePull from '@/pages/Run/ImagePull.vue'
 import PartsCard from '@/pages/Run/PartsCard.vue'
 import { agentLabel } from '@/runs/agent'
 import type { RunItem } from '@/api/types'
@@ -130,6 +131,8 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
           Part {{ partLabel(run) }} of the split run
           <RouterLink :to="{ name: 'run', params: { id: run.parentRun } }">{{ shortID(run.parentRun) }}</RouterLink>
         </p>
+        <!-- only an admin reads the agents -->
+        <ImagePull v-if="run.state === 'queued' && isAdmin()" :image="run.image" />
       </section>
       <StageBar :run="run" :now="now" />
       <PartsCard v-if="run.parts" :key="run.id" :id="run.id" :now="now" :open="isOpen(run)" />

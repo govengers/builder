@@ -248,6 +248,8 @@ func TestARevocationAfterTheConnectsWriteLeavesNoConnection(t *testing.T) {
 	require.False(t, hub.Current(key, 1))
 }
 
+func (r *scriptedRecords) SetPulling(context.Context, uuid.UUID, int64, []string) error { return nil }
+
 // blockedRecords hold the reconciliation's read until released and answer every connect.
 type blockedRecords struct {
 	scriptedRecords
