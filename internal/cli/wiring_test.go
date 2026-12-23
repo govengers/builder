@@ -76,8 +76,9 @@ func runAgainst(t *testing.T, server *wireServer) (cli.ExitCode, string, string)
 		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
 			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
 		},
-		TakeSnapshot: snapshot.Take,
-		PushSnapshot: pusher.Push,
+		TakeSnapshot:   snapshot.Take,
+		SnapshotCommit: snapshot.OfCommit,
+		PushSnapshot:   pusher.Push,
 	})
 	require.NoError(t, err)
 	exit := application.Run(t.Context(), []string{"builder", "run", "check"})

@@ -102,9 +102,16 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	agent.Send(protocol.Finished{
 		Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
 		Digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+		Load:   json.RawMessage(`{"usageUsec":1500000,"periods":10,"throttledPeriods":4,"throttledUsec":9000000,"cpuSomeUsec":800000,"neighbours":1}`),
 	})
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the report of its own fence, not the other")
+	require.Equal(t, finished.Load, finished.Assignment.Load, "the run's load is its assignment's (B133)")
+	item, err = admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: run})
+	require.NoError(t, err)
+	require.Equal(t, &api.RunLoad{
+		CPUSeconds: new(1.5), ThrottledPercent: new(40.0), CPUWaitSeconds: new(0.8), Neighbours: new(int64(1)),
+	}, item.Load)
 	held, err = admin.GetAgentRuns(t.Context(), apiclient.AgentRunsListQuery{})
 	require.NoError(t, err)
 	require.Empty(t, held.Items, "a finished run leaves the agents' running runs")

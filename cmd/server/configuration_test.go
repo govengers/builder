@@ -292,6 +292,12 @@ func TestComposePassesEverySettingWithItsDefault(t *testing.T) {
 	}
 }
 
+// The CLI ends its listing of a tree at the server's default bound of files (B71).
+func TestTheWorkspaceFilesDefaultIsTheModels(t *testing.T) {
+	t.Parallel()
+	require.Equal(t, strconv.Itoa(model.DefaultWorkspaceMaximumFiles), declaredSettings(t)["WORKSPACE_MAXIMUM_FILES"].defaultValue)
+}
+
 // compose.yaml chooses no EXECUTION: an .env without it (one from before the agents) fails every
 // command, so an upgrade never switches a host by accident (W8g-1).
 func TestComposeRequiresExecution(t *testing.T) {

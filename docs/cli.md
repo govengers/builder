@@ -92,7 +92,7 @@ the process list, the configuration files and every output.
 
 | Flag | Meaning |
 |------|---------|
-| `--ref <commit>` | judge this commit instead of the working tree: a revision of the repository in the working directory (`HEAD`, a branch, a short id) or a full commit id. It must be on the project's origin; nothing is snapshot or pushed. |
+| `--ref <commit>` | judge this commit instead of the working tree: a revision of the repository in the working directory (`HEAD`, a branch, a short id) or a full commit id. Nothing is snapshot or pushed when the server has it; see below otherwise. |
 | `--no-follow` | stop after the push (exit 0) and print how to follow the run |
 | `--cancel-on-interrupt` | on Ctrl-C, cancel the run (exit 3) instead of leaving it running |
 | `--fresh` | execute the recipe even when the record could answer the run |
@@ -102,6 +102,18 @@ days ago by default and with no red run of them since, is answered from the reco
 sandbox, and the summary names the run that answered it and the time it saved. A recipe of kind
 `full` and a run with `--fresh` always execute; a recipe whose result depends on anything but the
 tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
+
+**A commit the server does not have.** A run with `--ref` of a commit the server does not have
+(not pushed to the origin yet, or a project without an origin) ends `errored`, "the commit is not
+in the project's repository". When the repository in the working directory holds that commit, the
+CLI says so and requests another run, pushes the commit's tree to it as a snapshot and follows
+that: its verdict and exit code are the CLI's. The working tree plays no part. The checkout in the
+sandbox is then the snapshot's commit, not `<commit>`, so a recipe that reads the history
+(`git describe`) sees the difference. A commit whose tree
+holds a submodule, or lacks objects here (a partial clone), is not pushed: the CLI says why and the
+first run's verdict stands. The CLI looks for submodules up to the server's default bound of files
+and directories; a larger tree is pushed, and the server judges it, submodules included. With `--no-follow` the CLI returns before the server looked
+for the commit, so nothing is pushed.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
 up to three times with backoff, unless the run names a window of the server's object collection
@@ -133,7 +145,22 @@ already taken the push, that cancels a run that is queued or running.
 Text output: progress lines and the summary go to standard error, the log to standard output, so
 `builder run check > log.txt` keeps the log alone. Among the progress lines, `following run <id>`
 says the log stream connected, and `following run <id> again from byte N (attempt K)` each resume
-after a dropped or silent connection. The summary line, with the CLI's own times, and under
+after a dropped or silent connection.
+
+A run an agent executed as one command also has its load (design B133), one line under the
+summary line: the CPU used, the share of the scheduler's periods in which the CPU limit throttled
+the command, how long it waited for a CPU (its own limit included), for memory and for IO, the
+most other executions on the agent meanwhile and the memory peak. Throttled often with no
+neighbours is the command's own limit; rarely throttled with a long wait beside neighbours is a
+shared host. A run that is not green (red, timed out, errored) always says it; a green one only
+when it was throttled in more than 10 % of its periods or one of the waits took more than 10 % of
+the command's time. `--json` always carries it. A run split into units has no load line.
+
+```
+load: cpu 18.5s (limit 2 cpus)  throttled in 45% of periods  waited for cpu 300ms, memory 0s, io 400ms  neighbours 2  memory peak 1.5 GiB of 4.0 GiB
+```
+
+The summary line, with the CLI's own times, and under
 it the server's stage table (design B8: where the time between the request and the verdict went):
 
 ```
@@ -240,13 +267,14 @@ an `event` or a field it does not know.
 | `snapshot` | `commit` (parentless; `pushed` names the commit that went), `tree`, `durationMs` | the snapshot exists |
 | `requested` | `run`, `project`, `recipe`, `state` | the server accepted the run |
 | `pushed` | `run`, `ref`, `commit` (the commit pushed: the snapshot itself, or its tree on a base), `durationMs` | the snapshot reached the server |
+| `pushingRef` | `run`, `commit`, `summary` | the server does not have the commit of `--ref`; its tree is pushed to another run now |
 | `maintenance` | `until` (RFC 3339, UTC) | the server's object collection refused the push (design B117); the CLI pushes again at `until` |
 | `following` | `run`, `offset` (the log byte the stream reads from; a line begun before it may still come as a `log` event after it), `attempt` (the connection's number in this follow, from 1; a failed connection or a retried unavailable answer counts too, while a refused one ends the follow) | the log stream connected: once at the start, then at each resume after a dropped or silent connection |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
-| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `timedOut` (a `red` by the recipe's timeout, design B132), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none) | the run ended |
+| `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `timedOut` (a `red` by the recipe's timeout, design B132), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none), `load` (the load on the command, design B133: {`cpuSeconds`, `cpuLimit`, `throttledPercent`, `cpuWaitSeconds`, `memoryWaitSeconds`, `ioWaitSeconds`, `memoryPeakBytes`, `memoryLimitBytes`, `neighbours`}, each null when unknown; `load` itself null when unknown) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state` | the CLI cancelled the run |
-| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds` | one per run of `runs` |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown) | one per run of `runs` |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4, or 5 for a push refused past its budget) | the CLI could not do its work |
 
@@ -258,7 +286,7 @@ A run, as an agent reads it:
 {"event":"pushed","run":"0195f2a4-...","ref":"refs/runs/0195f2a4-...","durationMs":170}
 {"event":"following","run":"0195f2a4-...","offset":0,"attempt":1}
 {"event":"log","run":"0195f2a4-...","text":"ok  github.com/govengers/builder/internal/cli  1.5s"}
-{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"timedOut":false,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500},"replayed":false,"sourceRun":null,"savedSeconds":null,"stages":[{"stage":"request","milliseconds":1210},{"stage":"push","milliseconds":160},{"stage":"record","milliseconds":6},{"stage":"verdict","milliseconds":72220}]}
+{"event":"end","run":"0195f2a4-...","state":"finished","verdict":"green","exitCode":0,"timedOut":false,"summary":"","exit":0,"durationsMs":{"snapshot":38,"push":170,"queue":210,"run":64000,"total":64500},"replayed":false,"sourceRun":null,"savedSeconds":null,"load":null,"stages":[{"stage":"request","milliseconds":1210},{"stage":"push","milliseconds":160},{"stage":"record","milliseconds":6},{"stage":"verdict","milliseconds":72220}]}
 ```
 
 Decide on the exit code or on the `end` event's `verdict`: `red` means the change broke
