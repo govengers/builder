@@ -24,11 +24,12 @@ import (
 type Objects interface {
 	// Fetch copies every tree and blob of each commit into the agent's store of the project, not
 	// their history, and pins them by refs/pins/<pin>/<commit> in the same git process, so nothing
-	// lands unpinned. When it returns nil, each pinned commit's trees and blobs are complete in the
+	// lands unpinned; a commit a pin of the store already names is pinned without asking the source
+	// (B146). When it returns nil, each pinned commit's trees and blobs are complete in the
 	// store (a fetch of the commits themselves at depth 1, no filter): a pack of a pinned tree
 	// needs no walk. It answers the store's git directory.
 	Fetch(ctx context.Context, project uuid.UUID, pin string, commits ...string) (string, error)
-	// Unpin deletes every ref of the pin; the objects stay until a prune (W9b). A pin is a
+	// Unpin deletes every ref of the pin; the objects stay until the store is replaced (B146). A pin is a
 	// directory of refs, refs/pins/<pin>/: nothing writes a ref refs/pins/<pin> itself.
 	Unpin(ctx context.Context, project uuid.UUID, pin string) error
 	// UnpinAllBut deletes every pin of every project's store that keep does not keep: the pins an
@@ -86,16 +87,20 @@ type Store struct {
 	// (a new one at its first fetch), and every later fetch adds the files of its new pack.
 	accountsMutex sync.Mutex
 	accounts      map[uuid.UUID]*account
+	// bounds are what a store may grow to before it is replaced (B146).
+	bounds storeBounds
 	// afterStart is a test's seam (export_test.go): it runs once a fetch's supervisor started, with
 	// its pid.
 	afterStart func(supervisor int)
 }
 
-// account is one store's size: its bytes, its packs, and the files of its packs directory known.
+// account is one store's size: its bytes, its packs and the largest of them, which is a whole
+// fetch's, and the files of its packs directory known.
 type account struct {
-	bytes int64
-	packs int
-	known map[string]bool
+	bytes       int64
+	packs       int
+	largestPack int64
+	known       map[string]bool
 }
 
 var _ Objects = (*Store)(nil)
@@ -119,14 +124,14 @@ func New(options *Options) (*Store, error) {
 	if resolved.Timeout <= 0 {
 		resolved.Timeout = defaultTimeout
 	}
-	store := &Store{options: resolved, afterStart: func(int) {}, accounts: map[uuid.UUID]*account{}}
+	store := &Store{options: resolved, afterStart: func(int) {}, accounts: map[uuid.UUID]*account{}, bounds: defaultStoreBounds}
 	store.bytes = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_bytes",
-		Help: "Bytes of the agent's object stores, all projects together; each fetch's own store is on its wide event. It only grows until W9b prunes and compacts the stores (design B92).",
+		Help: "Bytes of the agent's object stores, all projects together; each fetch's own store is on its wide event. A store over its bounds is replaced by a new one (design B146).",
 	})
 	store.packs = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_packs",
-		Help: "Packs of the agent's object stores, all projects together: one more per fetch until W9b compacts them, and each slows a preparation's lookups (design B92).",
+		Help: "Packs of the agent's object stores, all projects together: one more per fetch of a commit the store lacked, until the store is replaced; each slows a preparation's lookups (design B146).",
 	})
 	for _, collector := range []prometheus.Collector{store.bytes, store.packs} {
 		if err := resolved.Registerer.Register(collector); err != nil {
@@ -136,6 +141,9 @@ func New(options *Options) (*Store, error) {
 	store.source = resolved.Source
 	if store.source == nil {
 		store.source = &directorySource{store: store}
+	}
+	if err := store.removeReplaced(); err != nil {
+		return nil, err
 	}
 	if err := store.readAll(); err != nil {
 		return nil, err

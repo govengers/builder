@@ -154,16 +154,17 @@ func TestAFetchWaitsForACollectionAndHoldsNothingAfterwards(t *testing.T) {
 	_, err := store.Fetch(t.Context(), server.project, "first", commit) // the store exists: the wait below is the lock's alone
 	require.NoError(t, err)
 	server.requireLockFree(t)
+	later := server.commit(map[string]string{"b.txt": "b\n"}, "") // one the store lacks
 	collection := server.lockExclusively(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 
-	_, err = store.Fetch(ctx, server.project, "run", commit)
+	_, err = store.Fetch(ctx, server.project, "run", later)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorIs(t, err, hostshare.ErrHeld, "the wait ended while the collection held the lock")
 	require.NoError(t, collection.Close())
-	_, err = store.Fetch(t.Context(), server.project, "run", commit)
+	_, err = store.Fetch(t.Context(), server.project, "run", later)
 	require.NoError(t, err)
 	server.requireLockFree(t)
 }
@@ -495,21 +496,22 @@ func TestStaleLocksOfADeadFetchAreRemovedAtTheNextTurn(t *testing.T) {
 				commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
 				_, err := server.store(t).Fetch(t.Context(), server.project, "first", commit) // the store exists
 				require.NoError(t, err)
+				later := server.commit(map[string]string{"b.txt": "b\n"}, commit) // one the store lacks
 				dying := server.storeWith(t, change)
 				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 				defer cancel()
-				_, err = dying.Fetch(ctx, server.project, "run", commit)
+				_, err = dying.Fetch(ctx, server.project, "run", later)
 				require.Error(t, err)
 				store := dying.GitDirectory(server.project)
 				// what a git fetch killed mid-way leaves behind
 				require.NoError(t, os.WriteFile(filepath.Join(store, "shallow.lock"), nil, 0o600))
 				require.NoError(t, os.MkdirAll(filepath.Join(store, "refs", "pins", "run"), 0o750))
-				require.NoError(t, os.WriteFile(filepath.Join(store, "refs", "pins", "run", commit+".lock"), nil, 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(store, "refs", "pins", "run", later+".lock"), nil, 0o600))
 				temporary := filepath.Join(store, "objects", "pack", "tmp_pack_left")
 				require.NoError(t, os.WriteFile(temporary, make([]byte, 4096), 0o600))
 
 				for _, next := range []*hostshare.Store{server.store(t), server.store(t)} {
-					_, err = next.Fetch(t.Context(), server.project, "run", commit)
+					_, err = next.Fetch(t.Context(), server.project, "run", later)
 					require.NoError(t, err, "the dead fetch's locks are gone")
 				}
 				require.NoFileExists(t, filepath.Join(store, "shallow.lock"))
@@ -556,9 +558,10 @@ func TestARepositoryGoneSinceTheStoreWasMadeIsNoRepository(t *testing.T) {
 		store := server.store(t)
 		_, err := store.Fetch(t.Context(), server.project, "run", commit)
 		require.NoError(t, err)
+		later := server.commit(map[string]string{"b.txt": "b\n"}, commit) // one the store lacks
 		require.NoError(t, os.RemoveAll(server.repository))
 
-		_, err = store.Fetch(t.Context(), server.project, "run", commit)
+		_, err = store.Fetch(t.Context(), server.project, "run", later)
 
 		require.ErrorIs(t, err, hostshare.ErrNoRepository)
 	})
@@ -827,6 +830,6 @@ func TestUnpinAllButKeepsOnlyTheKeptPins(t *testing.T) {
 		}
 		require.NoError(t, store.UnpinAllBut(t.Context(), func(pin string) bool { return pin == "held" }))
 		pins := gitIn(t, store.GitDirectory(server.project), "for-each-ref", "--format=%(refname)", "refs/pins/")
-		require.Equal(t, "refs/pins/held/"+commit, pins)
+		require.Equal(t, "refs/pins/base/"+commit+"\nrefs/pins/held/"+commit, pins, "the base stays")
 	})
 }

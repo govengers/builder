@@ -10,3 +10,8 @@ func PanicAfterStart(store *Store) {
 func AnnounceStart(store *Store, announce func(supervisor int)) {
 	store.afterStart = announce
 }
+
+// BoundStore replaces store's bounds: bytes, the largest pack's multiple and packs.
+func BoundStore(store *Store, bytes, wholes int64, packs int) {
+	store.bounds = storeBounds{bytes: bytes, wholes: wholes, packs: packs}
+}

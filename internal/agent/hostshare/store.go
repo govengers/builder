@@ -72,6 +72,19 @@ func (s *Store) ensureStore(ctx context.Context, project uuid.UUID, commit strin
 	return nil
 }
 
+// ownStore takes the store's ownership (takeStore) and clears what a killed process left.
+func (s *Store) ownStore(ctx context.Context, project uuid.UUID) (*os.File, error) {
+	owned, err := takeStore(ctx, s.GitDirectory(project))
+	if err != nil {
+		return nil, err
+	}
+	if err := s.removeStaleLocks(project); err != nil {
+		_ = owned.Close()
+		return nil, err
+	}
+	return owned, nil
+}
+
 // git runs one short git process on gitDirectory (none: no repository) with the isolated
 // environment.
 func (s *Store) git(ctx context.Context, gitDirectory string, arguments ...string) ([]byte, error) {
@@ -138,11 +151,17 @@ func (s *Store) account(project uuid.UUID) (account, error) {
 		current.bytes += information.Size()
 		s.bytes.Add(float64(information.Size()))
 		if strings.HasSuffix(entry.Name(), ".pack") {
-			current.packs++
+			current.addPack(information.Size())
 			s.packs.Inc()
 		}
 	}
 	return *current, nil
+}
+
+// addPack counts a pack of size.
+func (a *account) addPack(size int64) {
+	a.packs++
+	a.largestPack = max(a.largestPack, size)
 }
 
 // readAll reads every store of the data directory once, at New: the gauges are every store's
@@ -186,7 +205,7 @@ func (s *Store) readWhole(project uuid.UUID) (*account, error) {
 		if filepath.Dir(path) == packs {
 			read.known[entry.Name()] = true
 			if strings.HasSuffix(path, ".pack") {
-				read.packs++
+				read.addPack(information.Size())
 			}
 		}
 		return nil
