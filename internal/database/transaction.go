@@ -39,7 +39,7 @@ var (
 )
 
 // InTransaction runs work in a transaction of database and commits it on CommitContext; work that
-// fails, or panics, rolls it back.
+// fails, or panics, rolls it back. A commit answered with a warning is ErrCommitUnconfirmed.
 func InTransaction(ctx context.Context, database Beginner, work func(transaction pgx.Tx) error) error {
 	transaction, err := database.Begin(ctx)
 	if err != nil {
@@ -51,7 +51,7 @@ func InTransaction(ctx context.Context, database Beginner, work func(transaction
 	}
 	committing, cancel := CommitContext(ctx)
 	defer cancel()
-	return transaction.Commit(committing)
+	return confirmed(committing, transaction.Commit)
 }
 
 // NewTransactor makes livewire's transactions commit on CommitContext: livewire runs a read on
@@ -111,7 +111,7 @@ type committingTransaction struct {
 func (t committingTransaction) Commit(ctx context.Context) error {
 	committing, cancel := CommitContext(ctx)
 	defer cancel()
-	return t.Transaction.Commit(committing)
+	return confirmed(committing, t.Transaction.Commit)
 }
 
 // describingTransaction is a committingTransaction whose inner transaction describes each call of
@@ -141,5 +141,13 @@ type committingFilterStore struct {
 func (s committingFilterStore) Save(ctx context.Context, filter *livewire.StoredFilter) (*livewire.StoredFilter, error) {
 	saving, cancel := CommitContext(ctx)
 	defer cancel()
-	return s.FilterStore.Save(saving, filter)
+	var saved *livewire.StoredFilter
+	err := confirmed(saving, func(saving context.Context) (err error) {
+		saved, err = s.FilterStore.Save(saving, filter)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return saved, nil
 }

@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"net"
 	"sync/atomic"
+	"time"
 
 	"github.com/govengers/livewire"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/repository"
 )
 
 // ErrNotLeading is what a session, a statement or a request gets while this server does not
@@ -28,7 +32,7 @@ var ErrNotLeading = errors.New("the server does not lead its installation now: i
 // Every connection made from a copy of the configuration's ConnConfig, the change feeds' among
 // them, carries the name, the admission and the fence.
 func (l *Leader) ConfigurePool(configuration *pgxpool.Config) {
-	configuration.ConnConfig.RuntimeParams["application_name"] = l.name
+	database.SetParameter(configuration.ConnConfig, "application_name", l.name)
 	dial := configuration.ConnConfig.DialFunc
 	configuration.ConnConfig.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
 		generation := l.live.Load()
@@ -77,8 +81,28 @@ func (l *Leader) isAdmitted() bool {
 	return l.admitted
 }
 
-// register notes the generation a pool's session opened in.
-func (l *Leader) register(_ context.Context, connection *pgx.Conn) error {
+// admissionTimeout bounds the read a new session is admitted by.
+const admissionTimeout = 2 * time.Second
+
+// register admits a pool's new session only if the database's epoch is still this process's
+// (B161) and the session is as the leadership needs it (admits), and notes the generation it opened in. A process that stood still while another one
+// led has noticed no loss yet; its session, already named, is either listed by the other's drain
+// or reads the raised epoch here, since the raise is committed before the drain.
+func (l *Leader) register(ctx context.Context, connection *pgx.Conn) error {
+	// pgx connects on a context no caller ends: without a bound of its own a read that waits
+	// would hold the pool's slot for ever. pgx closes the connection when it expires.
+	bounded, cancel := context.WithTimeout(ctx, admissionTimeout)
+	defer cancel()
+	epoch, settings, err := l.options.Repository.Admission(bounded, connection)
+	if err != nil {
+		return err
+	}
+	if err := l.admits(settings); err != nil {
+		return err
+	}
+	if own := l.Epoch(); epoch != own {
+		return fmt.Errorf("another process led since this one, the epoch is %d and this one's %d: %w", epoch, own, ErrNotLeading)
+	}
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
 	if !l.admitted {
@@ -270,4 +294,23 @@ func (f leadingFeed) Run(ctx context.Context, onChange func(livewire.Change), on
 		return err
 	}
 	return ctx.Err()
+}
+
+// ErrSessionSettings is a session whose settings would let a commit escape the leadership.
+var ErrSessionSettings = errors.New("the database session is not set as the leadership needs it")
+
+// admits judges what is effective in a session, whatever was configured: a role, a database or a
+// login trigger may set it otherwise. The drain finds a session by its name alone, and a commit
+// that waits for no second instance is lost by a failover without a warning.
+func (l *Leader) admits(settings repository.SessionSettings) error {
+	if err := database.RefuseQuiet(settings.ClientMinMessages); err != nil {
+		return err
+	}
+	if settings.ApplicationName != l.name {
+		return fmt.Errorf("application_name is %s, not %s: %w", settings.ApplicationName, l.name, ErrSessionSettings)
+	}
+	if level := settings.SynchronousCommit; l.options.Standbys && level != "on" && level != "remote_apply" {
+		return fmt.Errorf("synchronous_commit is %s, with standbys it must be on or remote_apply: %w", level, ErrSessionSettings)
+	}
+	return nil
 }
