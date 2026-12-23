@@ -77,6 +77,7 @@ func runAgainst(t *testing.T, server *wireServer) (cli.ExitCode, string, string)
 			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
 		},
 		TakeSnapshot:   snapshot.Take,
+		Line:           snapshot.Line,
 		SnapshotCommit: snapshot.OfCommit,
 		PushSnapshot:   pusher.Push,
 	})
@@ -140,6 +141,8 @@ func (w *wireServer) requestRun(writer http.ResponseWriter, request *http.Reques
 	require.NoError(w.t, json.NewDecoder(request.Body).Decode(&body))
 	require.NotEmpty(w.t, body["requestId"], "a request id per request (B131)")
 	delete(body, "requestId")
+	require.Regexp(w.t, "^[0-9a-f]{64}$", body["line"], "a run of the working tree names its line")
+	delete(body, "line")
 	require.Equal(w.t, map[string]any{"project": "project", "recipe": "check"}, body)
 	writer.WriteHeader(http.StatusCreated)
 	_, _ = io.WriteString(writer, `{"id":"`+runID+`","run":{"id":"`+runID+`","project":"project","recipe":"check","state":"waiting","verdict":null,"createdAt":"2026-12-01T10:00:00Z"},"refName":"refs/runs/`+runID+`","pushToken":"`+pushToken+`"}`)

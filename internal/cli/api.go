@@ -85,6 +85,8 @@ type RunRequest struct {
 	Recipe  string
 	Ref     string
 	Fresh   bool
+	// Line is where the caller works (B127), empty to replace no run.
+	Line string
 	// RequestID names the request in all its attempts and repeats: the server answers every
 	// request with one id with the run the first one created (B131). It is required.
 	RequestID uuid.UUID

@@ -174,6 +174,7 @@ type Run struct {
 	ShardIndex         *int32
 	ShardTotal         *int32
 	PartMergedAt       *time.Time
+	Line               *string
 }
 
 type RunFact struct {

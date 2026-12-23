@@ -33,11 +33,13 @@ func (r *RunRepository) ListTopLevel(ctx context.Context, listQuery *query.ListQ
 // Queue moves a run to queued as move says, and, in the same transaction, begins a split run
 // (design B136): it runs at once, and its parts are inserted queued, in declared order, at the
 // commit commitOf names. A split run whose declaration makes no runs is ended as unreadable says
-// instead. A repeat of the queue writes nothing and answers the run, also one that lost its
+// instead. Queueing a run of a line replaces the older ones that have not started, or finds this
+// one replaced already (B142). A repeat of the queue writes nothing and answers the run, also one that lost its
 // guarded statement to the first (B66).
 func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(current model.Run) (model.Run, error), commitOf func(run model.Run) (string, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var queued *model.Run
-	change := Change{Operation: "queueRun", Parameters: map[string]string{"id": id.String()}}
+	audited := map[string]string{"id": id.String()}
+	change := Change{Operation: "queueRun", Parameters: audited}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		current, next, err := decideMove(ctx, queries, id, move)
 		if err != nil {
@@ -46,6 +48,9 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 		if next.State == current.State {
 			queued = current
 			return errNoChange
+		}
+		if next, err = lineMove(ctx, queries, *current, next); err != nil {
+			return err
 		}
 		written, err := writeMove(ctx, queries, next, *current, toMoveRunParameters(next, *current))
 		if err != nil {
@@ -57,11 +62,13 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 			}
 			return errNoChange
 		}
-		if queued, err = getRun(ctx, queries, id); err != nil || !queued.Split() {
+		if queued, err = getRun(ctx, queries, id); err != nil {
 			return err
 		}
-		queued, err = beginSplit(ctx, queries, *queued, commitOf, unreadable)
-		return err
+		if queued, err = beginSplit(ctx, queries, *queued, commitOf, unreadable); err != nil {
+			return err
+		}
+		return supersede(ctx, queries, next, audited)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("queue run %s: %w", id, mapError(err))
@@ -70,8 +77,11 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 }
 
 // beginSplit sets the queued split run running and inserts its parts, or ends it as unreadable
-// says when its declaration makes none.
+// says when its declaration makes none. Any other run is answered as it is.
 func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, commitOf func(run model.Run) (string, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	if !queued.Split() || queued.State != model.RunStateQueued {
+		return &queued, nil
+	}
 	if len(queued.PartRuns("")) == 0 {
 		return moveWithin(ctx, queries, queued.ID, unreadable)
 	}

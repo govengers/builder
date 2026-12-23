@@ -103,10 +103,19 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 	if request.Fresh {
 		body.Fresh = &request.Fresh
 	}
+	if request.Line != "" {
+		body.Line = &request.Line
+	}
 	for attempt := 1; ; attempt++ {
 		requested, err := c.client.RequestRun(ctx, body, nil)
 		if err == nil {
 			return RequestedRun{Run: toRun(requested.Run), RefName: requested.RefName, PushToken: valueOf(requested.PushToken)}, nil
+		}
+		if body.Line != nil && unknownToServer(err, "line") {
+			// a server of an earlier release, which supersedes nothing: the same request without it
+			body.Line = nil
+			attempt--
+			continue
 		}
 		if attempt == maximumRequestAttempts || !retryable(ctx, err) {
 			return RequestedRun{}, err
@@ -119,6 +128,13 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 			return RequestedRun{}, errors.Join(err, fmt.Errorf("the request of a run: %w", ctx.Err()))
 		}
 	}
+}
+
+// unknownToServer says whether the server refused a request for the member field alone, which it
+// does not know.
+func unknownToServer(err error, field string) bool {
+	var refusal *client.Error
+	return errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest && len(refusal.Fields) == 1 && refusal.Fields[field] == "unknown field"
 }
 
 // retryable says whether a run's request may be sent again: the server answered that it cannot

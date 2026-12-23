@@ -471,3 +471,45 @@ func newAPIClient(t *testing.T, handler http.HandlerFunc) *cli.APIClient {
 	require.NoError(t, err)
 	return apiClient
 }
+
+// A server of an earlier release refuses the member line as unknown: the request is sent once
+// more without it, under the same request id. Any other refusal of it stands (B142).
+func TestARunsRequestDropsTheLineAnEarlierServerDoesNotKnow(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		fields string
+		sent   int
+	}{
+		"unknown":       {fields: `{"line":"unknown field"}`, sent: 2},
+		"another field": {fields: `{"newer":"unknown field"}`, sent: 1},
+		"a bad line":    {fields: `{"line":"must be 64 hex digits"}`, sent: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var mutex sync.Mutex
+			var bodies []map[string]any
+			apiClient := newAPIClient(t, func(writer http.ResponseWriter, request *http.Request) {
+				var received map[string]any
+				require.NoError(t, json.NewDecoder(request.Body).Decode(&received))
+				mutex.Lock()
+				defer mutex.Unlock()
+				bodies = append(bodies, received)
+				if received["line"] != nil {
+					writer.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(writer, `{"code":"invalid_request","message":"invalid","fields":`+test.fields+`}`)
+					return
+				}
+				writer.WriteHeader(http.StatusCreated)
+				_, _ = io.WriteString(writer, requestedRunJSON)
+			})
+			request := checkRequest()
+			request.Line = strings.Repeat("a", 64)
+
+			_, err := apiClient.RequestRun(t.Context(), request)
+
+			require.Equal(t, test.sent == 2, err == nil, "%v", err)
+			require.Len(t, bodies, test.sent)
+			require.Equal(t, bodies[0]["requestId"], bodies[len(bodies)-1]["requestId"])
+		})
+	}
+}

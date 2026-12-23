@@ -96,6 +96,15 @@ the process list, the configuration files and every output.
 | `--no-follow` | stop after the push (exit 0) and print how to follow the run |
 | `--cancel-on-interrupt` | on Ctrl-C, cancel the run (exit 3) instead of leaving it running |
 | `--fresh` | execute the recipe even when the record could answer the run |
+| `--no-supersede` | keep the runs of this worktree and branch that have not started |
+
+A run without `--ref` names where you work: a hash over an id that `builder` writes once into the
+worktree's git directory (`builder-line`) and the current branch. Once such a run is queued, the
+earlier runs of the same API key, project, recipe and line that have not started are cancelled,
+their summary naming the run that replaced them, and a command still following or pushing one of
+them exits 3. A run that is executing is never touched. With `--no-follow` the run is read once
+after its push: when that read fails, the command says that the run's state is unknown and exits 4. A server of an earlier release does not
+know the line: the run is requested without it and replaces nothing.
 
 A run whose tree, recipe and image were green in an earlier run of the project, at most seven
 days ago by default and with no red run of them since, is answered from the record (design B74): it finishes green at once, without a
@@ -273,7 +282,7 @@ an `event` or a field it does not know.
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `timedOut` (a `red` by the recipe's timeout, design B132), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none), `load` (the load on the command, design B133: {`cpuSeconds`, `cpuLimit`, `throttledPercent`, `cpuWaitSeconds`, `memoryWaitSeconds`, `ioWaitSeconds`, `memoryPeakBytes`, `memoryLimitBytes`, `neighbours`}, each null when unknown; `load` itself null when unknown) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
-| `cancelled` | `run`, `state` | the CLI cancelled the run |
+| `cancelled` | `run`, `state`, `summary` | the run was cancelled: by the CLI, or under it, as when a newer run of its line replaced it |
 | `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown) | one per run of `runs` |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4, or 5 for a push refused past its budget) | the CLI could not do its work |

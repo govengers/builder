@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -106,10 +107,12 @@ func (r *RunRepository) Get(ctx context.Context, listQuery *query.ListQuery) (*m
 type NewRunParameters struct {
 	// ID is the run's id, a UUIDv7 the caller made: a run with ref pins its commit under it before
 	// the row exists (B75).
-	ID            uuid.UUID
-	Recipe        model.Recipe
-	Image         string
-	Fresh         bool
+	ID     uuid.UUID
+	Recipe model.Recipe
+	Image  string
+	Fresh  bool
+	// Line is the run's line (B142), empty for none.
+	Line          string
 	State         model.RunState
 	Commit        *string
 	PushTokenHash []byte
@@ -208,7 +211,7 @@ func insertRun(ctx context.Context, queries *sqlc.Queries, projectID uuid.UUID, 
 		TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 		Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 		CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
-		RequestID: parameters.RequestID,
+		RequestID: parameters.RequestID, Line: optionalText(parameters.Line),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CreatedRun{}, ErrOtherRequest // the request id's run exists and asks something else
@@ -287,23 +290,30 @@ func (r *RunRepository) MoveAtDeadline(ctx context.Context, id uuid.UUID, operat
 	return r.move(ctx, id, operation, &maintenanceGuard{until: maintenanceUntil}, move)
 }
 
+// lockAnswerKey orders a move that judges its run's key against an answer of the same key (B74):
+// one lock call on the finish.
+func lockAnswerKey(ctx context.Context, queries *sqlc.Queries, current, next model.Run) error {
+	if !judgesItsKey(current, next) {
+		return nil
+	}
+	return queries.LockAnswerKey(ctx, next.AnswerKey().LockID())
+}
+
 // maintenanceGuard is the end of a collection's window a move expects the run to hold.
 type maintenanceGuard struct{ until *time.Time }
 
 // move is Move, guarded besides on the run's maintenance end when guard is set.
 func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string, guard *maintenanceGuard, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var moved *model.Run
-	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
+	audited := map[string]string{"id": id.String()}
+	change := Change{Operation: operation, Parameters: audited}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		current, next, err := decideMove(ctx, queries, id, move)
 		if err != nil {
 			return err
 		}
-		if judgesItsKey(*current, next) {
-			// Ordered against an answer of the same key (B74): one lock call on the finish.
-			if err := queries.LockAnswerKey(ctx, next.AnswerKey().LockID()); err != nil {
-				return err
-			}
+		if err := lockAnswerKey(ctx, queries, *current, next); err != nil {
+			return err
 		}
 		if next.State == current.State && next.Fence() == current.Fence() {
 			moved = current // a repeated move, idempotent where the model allows it (B66); a raised fence is a move (B83)
@@ -334,26 +344,109 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 	return moved, nil
 }
 
-// MoveThrough moves a run through several states in one transaction, each step one guarded
-// statement (B62): a waiting run whose tree is over B71's bounds is queued, so its intake has its
-// time, and finished errored before anyone can offer it (B92). A step that finds the run in
-// another state than it decided on is model.ErrConflict and nothing is written.
-func (r *RunRepository) MoveThrough(ctx context.Context, id uuid.UUID, operation string, moves ...func(current model.Run) (model.Run, error)) (*model.Run, error) {
-	var moved *model.Run
-	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
+// MoveRefused moves a run through the states of a refused intake in one transaction, each step
+// one guarded statement (B62): a waiting run is finished errored, one whose tree is over B71's
+// bounds after it was queued, so its intake has its time, and before anyone can offer it (B92).
+// Such a run was never queued to execute, so it keeps no line and replaces no other run (B142). A step that finds the
+// run in another state than it decided on is model.ErrConflict and nothing is written.
+func (r *RunRepository) MoveRefused(ctx context.Context, id uuid.UUID, moves ...func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	var refused *model.Run
+	change := Change{Operation: "refuseRun", Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		for _, move := range moves {
-			var err error
-			if moved, err = moveWithin(ctx, queries, id, move); err != nil {
+			if _, err := moveWithin(ctx, queries, id, move); err != nil {
 				return err
 			}
 		}
-		return nil
+		if err := queries.ForgetRunLine(ctx, id); err != nil {
+			return err
+		}
+		var err error
+		refused, err = getRun(ctx, queries, id)
+		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
+		return nil, fmt.Errorf("refuse run %s: %w", id, mapError(err))
 	}
-	return moved, nil
+	return refused, nil
+}
+
+// queues says whether the move puts a run of a line into the queue (B142).
+func queues(current, next model.Run) bool {
+	return current.State == model.RunStateWaiting && next.State == model.RunStateQueued && next.Line != ""
+}
+
+// lineMove answers what the run that next queues is to become, under its line's lock: next
+// itself, or cancelled when a newer run of the line was queued before it (B142).
+func lineMove(ctx context.Context, queries *sqlc.Queries, current, next model.Run) (model.Run, error) {
+	if !queues(current, next) {
+		return next, nil
+	}
+	key := fmt.Sprintf("%s %s %s %s", next.RequestedBy, next.ProjectID, next.Line, next.Recipe.Name)
+	if err := queries.LockRunLine(ctx, key); err != nil {
+		return next, err
+	}
+	newer, err := queries.GetNewerQueuedRun(ctx, sqlc.GetNewerQueuedRunParams{
+		Older: next.ID, RequestedBy: next.RequestedBy, ProjectID: next.ProjectID, Recipe: next.Recipe.Name, Line: next.Line,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return next, nil
+	}
+	if err != nil {
+		return next, err
+	}
+	return current.Aborted(model.SummarySuperseded(newer))
+}
+
+// supersededPage is one statement's share of the runs a queue replaces.
+const supersededPage = 1000
+
+// supersede cancels, as next is queued, the older runs of its line that have not started (B142),
+// every one of them, and names them in the queue's audit row. It runs under the line's lock. A
+// run that was replaced itself replaces none.
+func supersede(ctx context.Context, queries *sqlc.Queries, next model.Run, audited map[string]string) error {
+	if next.State != model.RunStateQueued || next.Line == "" {
+		return nil
+	}
+	// the split runs, then their parts: the one order of a transaction that locks both, so a
+	// cancel of a split run and of its parts never waits for this one while this one waits for it
+	if err := queries.LockSplitRunsOfLine(ctx, sqlc.LockSplitRunsOfLineParams{
+		RequestedBy: next.RequestedBy, ProjectID: next.ProjectID, Recipe: next.Recipe.Name, Line: next.Line, Newer: next.ID,
+	}); err != nil {
+		return err
+	}
+	if err := queries.LockPartsOfLine(ctx, sqlc.LockPartsOfLineParams{
+		RequestedBy: next.RequestedBy, ProjectID: next.ProjectID, Recipe: next.Recipe.Name, Line: next.Line, Newer: next.ID,
+	}); err != nil {
+		return err
+	}
+	var names []string
+	for {
+		replaced, err := queries.SupersedeRuns(ctx, sqlc.SupersedeRunsParams{
+			Summary: model.SummarySuperseded(next.ID), RequestedBy: next.RequestedBy, ProjectID: next.ProjectID,
+			Recipe: next.Recipe.Name, Line: next.Line, Newer: next.ID, Maximum: supersededPage,
+		})
+		if err != nil {
+			return err
+		}
+		for _, run := range replaced {
+			names = append(names, run.ID.String())
+			if !run.Split {
+				continue
+			}
+			cancelled := model.Run{ID: run.ID, State: model.RunStateCancelled}
+			if err := queries.CancelOpenParts(ctx, sqlc.CancelOpenPartsParams{Summary: model.SummaryParentEnded(cancelled), ParentRun: run.ID}); err != nil {
+				return err
+			}
+		}
+		if len(replaced) < supersededPage {
+			break
+		}
+	}
+	if len(names) > 0 {
+		audited["superseded"] = strings.Join(names, ",")
+	}
+	return nil
 }
 
 // writeMove writes a decided move: its assignment first (B83), then the run with one guarded
@@ -740,6 +833,13 @@ func withRequester(run *model.Run, requestedByName string) *model.Run {
 	return run
 }
 
+func textOf(column *string) string {
+	if column == nil {
+		return ""
+	}
+	return *column
+}
+
 func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 	run := &model.Run{
 		ID: row.ID, ProjectID: row.ProjectID, Project: project, State: model.RunState(row.State), Image: row.Image,
@@ -760,7 +860,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 			LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt, Agent: agentStagesFrom(row.AgentStages),
 		},
 	}
-	run.Load = loadFrom(row.Load)
+	run.Load, run.Line = loadFrom(row.Load), textOf(row.Line)
 	if row.WorkspaceCommit != nil {
 		run.WorkspaceCommit = *row.WorkspaceCommit
 	}

@@ -917,7 +917,12 @@ func (s *IntakeService) unpinCancelled(ctx context.Context, run model.Run) error
 // for a refused tree, queues and finishes it errored in one transaction.
 func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot model.Snapshot, counted TreeCount, stages model.Stages) (*model.Run, error) {
 	if counted.Refusal == nil {
-		return s.runs.Queue(ctx, run, snapshot, *counted.Totals, stages)
+		queued, err := s.runs.Queue(ctx, run, snapshot, *counted.Totals, stages)
+		if err == nil && queued.State == model.RunStateCancelled {
+			// a newer run of its line was queued first (B142): the push is late
+			return nil, fmt.Errorf("run %s is %s: %w", run, queued.Summary, model.ErrConflict)
+		}
+		return queued, err
 	}
 	wideevent.FromContext(ctx).String("tree.refused", counted.Refusal.Error())
 	refused, err := s.runs.QueueRefused(ctx, run, snapshot, counted, stages)
