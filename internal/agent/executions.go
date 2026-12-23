@@ -237,11 +237,14 @@ func (e *executions) fetch(ctx context.Context, budget time.Time, project uuid.U
 	}
 }
 
-// retriedFetch says whether a later try may succeed: the commit not there yet (B117), or a server
-// that could not serve the fetch now (B134). A hold of the server's repositories by path that ran
+// retriedFetch says whether a later try may succeed: the commit not there yet (B117, unless the
+// source says it never will be), or a server that could not serve the fetch now (B134). A hold of the server's repositories by path that ran
 // out (ErrHeld alone) has used the budget up.
 func retriedFetch(err error) bool {
-	return errors.Is(err, hostshare.ErrCommitMissing) || errors.Is(err, hostshare.ErrUnavailable)
+	if errors.Is(err, hostshare.ErrCommitMissing) {
+		return !errors.Is(err, hostshare.ErrCommitFinal)
+	}
+	return errors.Is(err, hostshare.ErrUnavailable)
 }
 
 // fetchSummary is the verdict of a run whose objects could not be fetched: its cause named, never a

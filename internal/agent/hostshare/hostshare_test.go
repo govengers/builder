@@ -121,6 +121,7 @@ func TestAFetchNamesWhatFailed(t *testing.T) {
 
 		_, err = store.Fetch(t.Context(), server.project, "run", strings.Repeat("b", 40))
 		require.ErrorIs(t, err, hostshare.ErrCommitMissing)
+		require.Equal(t, source == sourceServer, errors.Is(err, hostshare.ErrCommitFinal), "only the server's answer is final: %v", err)
 
 		_, err = store.Fetch(t.Context(), server.project, "../escape", strings.Repeat("b", 40))
 		require.ErrorContains(t, err, "is no pin")

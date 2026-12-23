@@ -162,6 +162,21 @@ func TestAFetchFromAServerOutOfReachIsTriedAgain(t *testing.T) {
 	require.Equal(t, "the run's objects could not be fetched: the server could not serve them (unavailable, or the repository under maintenance)", execution.Outcome.Summary)
 }
 
+// A commit the server said it lacks ends the run at once; one the agent does not find by path yet
+// is tried again (B117, B134).
+func TestAFetchOfACommitTheServerLacksIsNotTriedAgain(t *testing.T) {
+	t.Parallel()
+	final := fmt.Errorf("%w: %w", hostshare.ErrCommitFinal, hostshare.ErrCommitMissing)
+	objects := &objectsFailing{failures: []error{final, final}}
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Objects: objects, Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1"})
+	running(t, executions.Background)
+
+	execution := executions.Execute(t.Context(), protocol.Assign{Assignment: uuid.New(), Fence: 1, Project: uuid.New(), Commit: "0123456789abcdef0123456789abcdef01234567"}, func(time.Time) {})
+
+	require.Len(t, objects.fetches, 1)
+	require.Equal(t, "the run's objects could not be fetched: the project's repository lacks the commit", execution.Outcome.Summary)
+}
+
 // UnpinningCheckout unpins the run's objects once the checkout succeeded, and leaves them pinned for
 // the release when it failed (B92).
 func TestTheCheckoutUnpinsOnceItSucceeded(t *testing.T) {

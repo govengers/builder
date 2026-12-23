@@ -23,6 +23,9 @@ type Remote struct {
 	Configuration []string
 	// Held are files handed to the fetch's process group and closed by the store.
 	Held []*os.File
+	// MissingIsFinal says a commit this source lacks will not come: the server answered for a
+	// run whose objects it had published. By path the commit may not be there yet (B117).
+	MissingIsFinal bool
 	// Close ends what Open prepared and answers the source's own failure of the fetch, nil when
 	// it names none.
 	Close func() error
