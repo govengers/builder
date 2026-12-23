@@ -110,6 +110,32 @@ func TestAnEndedRunsLogClosesWithoutLogEndAfterItsBound(t *testing.T) {
 	}
 }
 
+// A run the server gives up as lost owes no logEnd: its followers get their end with the run's,
+// not logCompletion later (B89).
+func TestTheLogOfARunGivenUpAsLostEndsWithoutItsBound(t *testing.T) {
+	t.Parallel()
+	afterFunc, armed := deadlines()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentAfterFunc: afterFunc})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent, assign := assigned(t, application, key, testapplication.NewHello())
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("partial")})
+	follower, err := application.Execution.Logs.Follow(assign.Assignment)
+	require.NoError(t, err)
+	defer func() { _ = follower.Close() }()
+
+	require.NoError(t, agent.Connection.Close())
+	awaitTimer(t, armed, isGrace).work()
+	waiting, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for {
+		_, complete, err := follower.Wait(waiting, 1<<20) // the bound's timer is never worked
+		require.NoError(t, err)
+		if complete {
+			break
+		}
+	}
+}
+
 // A held outcome's verdict waits for its log like a finished's: the restarted agent is asked for
 // the rest, and the verdict is written once the copy has it (B86, B89).
 func TestAHeldOutcomeWaitsForItsLog(t *testing.T) {

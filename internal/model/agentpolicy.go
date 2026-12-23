@@ -1,8 +1,21 @@
 package model
 
 import (
+	"cmp"
 	"strconv"
 )
+
+// The runtimes an agent makes its sandboxes with (B150).
+const (
+	RuntimeDocker     = "docker"
+	RuntimeKubernetes = "kubernetes"
+)
+
+// AgentRuntimes are the runtimes a hello may name.
+var AgentRuntimes = []string{RuntimeDocker, RuntimeKubernetes}
+
+// AgentRuntime is the runtime of a hello that named declared: one that named none runs Docker.
+func AgentRuntime(declared string) string { return cmp.Or(declared, RuntimeDocker) }
 
 // The fixed settings of an agent's sandbox (B70, B87, B90): the user the sandboxes run as, the
 // runner as the container's entrypoint, the capabilities dropped and the security options. The
@@ -20,7 +33,7 @@ func AgentSandboxSecurityOptions() []string { return []string{"no-new-privileges
 
 // AgentSandboxPolicy is everything of an agent's sandbox that is the same for every run on that
 // agent and can change a verdict (B70, B74, B90, B130): the agent's version and architecture with
-// its level, its limits as its hello names them, and the agent executor's fixed settings, the very
+// its level, its runtime when it is not Docker (B150), its limits as its hello names them, and the agent executor's fixed settings, the very
 // values its engine creates every sandbox from (SandboxEnvironment among them). It is an agent
 // run's ExecutionPolicy.Sandbox (B83); M1's sandbox has its own (the server's docker flags), so the
 // two never answer each other.
@@ -46,6 +59,10 @@ func AgentSandboxPolicy(agent AgentConnection) []string {
 	}
 	for _, variable := range SandboxEnvironment() {
 		policy = append(policy, "env="+variable)
+	}
+	// Docker is not named: a fingerprint of before runtimes keeps answering.
+	if runtime := AgentRuntime(agent.Runtime); runtime != RuntimeDocker {
+		policy = append(policy, "runtime="+runtime)
 	}
 	return policy
 }
