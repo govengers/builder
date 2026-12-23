@@ -10,6 +10,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/engine"
+
 	"github.com/govengers/builder/internal/agent/protocol"
 )
 
@@ -139,4 +141,31 @@ func TestTheHelloNamesTheSandboxesLimits(t *testing.T) { //nolint:paralleltest /
 	values, err := loadAgentSettings()
 	require.NoError(t, err)
 	require.Equal(t, protocol.Limits{CPUs: 3, Memory: 2048 << 20, Processes: 700, Tmpfs: 512 << 20}, values.limits())
+}
+
+// The registry login is all three settings or none, its registry a bare host.
+func TestTheAgentsRegistryLoginIsWholeOrNone(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("BUILDER_URL", "https://builder.example.com")
+	t.Setenv("BUILDER_AGENT_KEY", "bld_key")
+	t.Setenv("AGENT_IMAGE", "example.com/agent:1")
+	values, err := loadAgentSettings()
+	require.NoError(t, err)
+	require.Zero(t, values.login)
+
+	t.Setenv("REGISTRY_PASSWORD", "s3cret-password")
+	_, err = loadAgentSettings()
+	require.ErrorContains(t, err, "set together or not at all")
+	require.NotContains(t, err.Error(), "s3cret")
+
+	t.Setenv("REGISTRY_USER", "puller")
+	for _, refused := range []string{"https://registry.example.com", "registry.example.com/", "registry", "registry.example.com/team"} {
+		t.Setenv("REGISTRY", refused)
+		_, err = loadAgentSettings()
+		require.ErrorContains(t, err, "REGISTRY is a host", refused)
+	}
+
+	t.Setenv("REGISTRY", "registry.example.com:5000")
+	values, err = loadAgentSettings()
+	require.NoError(t, err)
+	require.Equal(t, engine.Login{Registry: "registry.example.com:5000", User: "puller", Password: "s3cret-password"}, values.login)
 }

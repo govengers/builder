@@ -41,7 +41,7 @@ var ErrBinaryMissing = errors.New("the agent keeps no such test binary of the bu
 // inputs take (B120), readable by everyone, and answers its path.
 func (e *Executor) WritePlan(build uuid.UUID, plan units.Plan) (string, error) {
 	directory := RunDirectory(e.agentDirectory(), build)
-	if err := writeDurably(directory, planFile, plan); err != nil {
+	if err := WriteDurably(directory, planFile, plan); err != nil {
 		return "", err
 	}
 	path := filepath.Join(directory, planFile)

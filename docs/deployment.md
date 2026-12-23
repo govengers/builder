@@ -324,6 +324,29 @@ Back to M1's executor: `docker compose -p builder stop agent`; in `.env` set `EX
 held end as at an agent's restart (B86). A server with `EXECUTION=server` refuses every agent's hello with 4410, so
 an agent left running says why it gets no run, once a minute.
 
+## Images the agents pull
+
+An agent pulls a project's sandbox image once the project names one its host lacks (design B145), so a new image
+reaches every host without anybody touching them: push it to a registry, then set it on the project. The reference
+names its registry (`registry.example.com/team/sandbox@sha256:...`); one that does not is never pulled and has to be
+built or loaded on each host. Prefer a reference by digest: a tag that moved in the registry is not pulled again.
+
+For a registry that wants a login, set all three on each agent, for an account that may only pull:
+
+| Variable | Meaning |
+|---|---|
+| `REGISTRY` | The registry's host, with its port if any, exactly as the references name it. The login is sent to no other. |
+| `REGISTRY_USER` | The account. |
+| `REGISTRY_PASSWORD` | Its password or token. |
+
+The agent's `DOCKER_CONFIG` plays no part: it speaks the Engine API. A registry that hands the login to a token
+service of its own is that registry's business, as with every Docker client.
+
+Nothing is pulled while the volume of the agent's data directory has less than 20 GiB free; that volume is taken to
+hold Docker's images. An image the agent pulled itself and no project has named for 2 days is removed; images built
+or loaded by hand stay. A pull that fails is tried again after 1, 5 and then every 15 minutes, and said on the wide
+event `agent.image_pull`.
+
 ## Upgrading the server and the agents
 
 The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's

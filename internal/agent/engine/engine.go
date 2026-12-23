@@ -45,19 +45,21 @@ const (
 	steadyAfter = 30 * time.Second
 )
 
-// Options are the client's dependencies; every field is required. Socket is the runtime's unix
+// Options are the client's dependencies; every field but Login is required. Socket is the runtime's unix
 // socket (DOCKER_SOCKET); Instance the agent's instance, whose containers it lists and watches.
 type Options struct {
 	Socket     string
 	Instance   string
 	Registerer prometheus.Registerer
 	Namespace  string
+	Login      Login
 }
 
 // Engine is the agent's Engine API client.
 type Engine struct {
 	client   *client.Client
 	instance string
+	login    Login
 	metrics  *metrics
 }
 
@@ -78,7 +80,7 @@ func New(options *Options) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("engine: %w", err)
 	}
-	return &Engine{client: engineClient, instance: options.Instance, metrics: metrics}, nil
+	return &Engine{client: engineClient, instance: options.Instance, login: options.Login, metrics: metrics}, nil
 }
 
 // Close releases the client's connections.

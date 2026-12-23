@@ -23,6 +23,7 @@ import (
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/containers"
+	"github.com/govengers/builder/internal/agent/engine"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -86,6 +87,8 @@ type agentSettings struct {
 	unitOutputsGibibytes int
 	// architecture is what the hello names, from the two levels and this host (B130).
 	architecture protocol.Architecture
+	// login is the account of the one registry the agent pulls from with it (B145), or empty.
+	login engine.Login
 }
 
 // metricsAddressSetting is the agent's internal listener (MET-001), which the probe reads alone.
@@ -113,6 +116,9 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.String("UNIT_GOAMD64").Default("v1").Into(&values.unitGoAMD64),                                // the unit binaries' level on amd64, B130
 		config.String("UNIT_GOARM64").Default("v8.0").Into(&values.unitGoARM64),                              // and on arm64
 		config.Int("UNIT_OUTPUTS_MAXIMUM_GIBIBYTES").Default(4).Into(&values.unitOutputsGibibytes),           // a build's outputs, B123
+		config.String("REGISTRY").Default("").Into(&values.login.Registry),                                   // the registry the login is for, B145
+		config.String("REGISTRY_USER").Default("").Into(&values.login.User),
+		config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&values.login.Password),
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
@@ -128,11 +134,29 @@ func loadAgentSettings() (*agentSettings, error) {
 	if values.cacheProjectMaximumBytes, err = imagecache.ProjectMaximumBytes(values.cacheProjectMaximumGibibytes); err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
+	if err := checkLogin(values.login); err != nil {
+		return nil, fmt.Errorf("the agent's settings: %w", err)
+	}
 	// before the lock: a level the host cannot run, or Go does not read, takes no directory
 	if values.architecture, err = agent.HostArchitecture(values.unitGoAMD64, values.unitGoARM64); err != nil {
 		return nil, err
 	}
 	return &values, nil
+}
+
+// checkLogin refuses half a registry login, and a REGISTRY that is no bare host as image
+// references name it: such a login would never be sent.
+func checkLogin(login engine.Login) error {
+	if login == (engine.Login{}) {
+		return nil
+	}
+	if login.Registry == "" || login.User == "" || login.Password == "" {
+		return errors.New("REGISTRY, REGISTRY_USER and REGISTRY_PASSWORD are set together or not at all")
+	}
+	if host, named := engine.RegistryOf(login.Registry + "/image"); !named || host != login.Registry {
+		return errors.New("REGISTRY is a host, with its port if any, as image references name it: registry.example.com")
+	}
+	return nil
 }
 
 // limits are the sandboxes' limits as the hello names them, the tmpfs among them (B83, B90): the
@@ -177,8 +201,9 @@ func serveAgent() error {
 	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
-		Architecture: values.architecture,
-		Version:      version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
+		Architecture:    values.architecture,
+		ImagesDirectory: agentDirectory, Login: values.login,
+		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
 		Executions: executionsOf(values, limits, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),
 		Relay:      relayOf(logged, registry, emitter),

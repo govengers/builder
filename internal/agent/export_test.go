@@ -15,6 +15,11 @@ import (
 // SlowSender makes host call sending before it writes each frame, as a slow connection would.
 func SlowSender(host *Host, sending func()) { host.sending = sending }
 
+// RoomForImages makes the host's volume read as having room for every pull.
+func RoomForImages(host *Host) {
+	host.freeBytes = func(string) (int64, error) { return 1 << 40, nil }
+}
+
 // FailUnlocks makes the agent's release of its data directory's lock answer err, after the real
 // release: the tests of a release that failed.
 func FailUnlocks(a *Agent, err error) {
