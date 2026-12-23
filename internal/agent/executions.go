@@ -174,7 +174,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	}
 	return runs.Execution{
 		Stale:   staleOf(assign, result),
-		Outcome: outcome, Digest: result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(), UnitResults: results,
+		Outcome: outcome, Digest: result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(), Load: result.LoadJSON(), UnitResults: results,
 		Release: func(ctx context.Context) (runs.Release, error) {
 			if err := result.Release(ctx); err != nil {
 				return runs.Release{}, err

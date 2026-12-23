@@ -1,7 +1,7 @@
 // The parts of a split run (design B135, B136) as its page lists them: each is a run of its own.
 // Pure functions of the parts and `now` (milliseconds).
 import type { RunItem } from '@/api/types'
-import { between, endedAt } from './time'
+import { between, endedAt, formatClock } from './time'
 
 /** The part's name, with its shard when the part has several: "unit 2/4". */
 export function partLabel(run: Pick<RunItem, 'part' | 'shardIndex' | 'shardTotal'>): string {
@@ -15,14 +15,30 @@ export function partWait(run: RunItem, now: number): number | undefined {
   return between(run.queuedAt, run.startedAt ?? endedAt(run) ?? now)
 }
 
+/** The time of an ended part's command as its stages measured it; undefined when it did not run. */
+export function partCommandTime(run: RunItem): number | undefined {
+  return run.stageDurations?.find((each) => each.stage === 'command')?.milliseconds
+}
+
 /**
- * The time of the part's command: as its sandbox measured it, else from its start to its end or
- * to now; undefined for a part that did not start (a queued one, or one answered from the record).
+ * The facts of a part's row. A part answered from the record ran and waited nothing. A running
+ * part counts from its start, preparation included, so that time is not called its command's.
  */
-export function partCommandTime(run: RunItem, now: number): number | undefined {
-  const began = run.stages.commandStartedAt ?? run.startedAt
-  if (began === null || run.replayed) return undefined
-  return between(began, run.stages.commandEndedAt ?? endedAt(run) ?? now)
+export function partFacts(run: RunItem, now: number, agentName: (id: string) => string): string[] {
+  const agent = run.agentId === null ? [] : [agentName(run.agentId)]
+  if (run.replayed) return ['from the record', ...agent]
+  const facts: string[] = []
+  const command = partCommandTime(run)
+  if (run.state === 'running' && run.startedAt !== null) facts.push(`elapsed ${formatClock(between(run.startedAt, now))}`)
+  else if (command !== undefined) facts.push(`ran ${formatClock(command)}`)
+  const wait = partWait(run, now)
+  if (wait !== undefined) facts.push(`waited ${formatClock(wait)}`)
+  return [...facts, ...agent]
+}
+
+/** What stands for the parts of a split run that has none: before it is queued, or for good. */
+export function noParts(open: boolean): string {
+  return open ? 'The parts start when the run is queued.' : 'No part of this run was started.'
 }
 
 /** A part's place on the one time axis of its split run, each value a share from 0 to 1. */

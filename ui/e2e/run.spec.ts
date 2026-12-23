@@ -142,7 +142,9 @@ test('a split run lists its parts, and a red part\'s log opens while another par
   test.setTimeout(60_000)
   const admin = await api()
   const project = unique('split')
+  const long = 'l'.repeat(63) // the longest name, with nothing to break it at
   const parts = [
+    { name: long, command: ['true'] },
     { name: 'broken', command: ['sh', '-c', 'echo boom; exit 1'] },
     { name: 'slow', command: ['sh', '-c', 'sleep 20'] },
   ]
@@ -156,6 +158,10 @@ test('a split run lists its parts, and a red part\'s log opens while another par
   const broken = page.locator('[data-part="broken"]')
   await expect(broken.getByText('Red', { exact: true })).toBeVisible({ timeout: 30_000 })
   await expect(page.locator('[data-part="slow"]').getByText('Running', { exact: true })).toBeVisible()
+  await expect(broken.getByText(/^ran /)).toBeVisible()
+  await expect(page.locator(`[data-part="${long}"]`)).toBeVisible()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0)
+  await expect(page.getByText('Image digest')).toHaveCount(0) // a split run has no sandbox
   await broken.getByRole('link', { name: 'broken' }).click()
   await expect(page.getByRole('region', { name: 'Log' }).getByText('boom')).toBeVisible()
   await expect(page.locator('[data-part-of]')).toContainText('Part broken of the split run')

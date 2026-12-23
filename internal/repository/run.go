@@ -661,7 +661,7 @@ func toMoveRunParameters(run model.Run, current model.Run) sqlc.MoveRunParams {
 		CheckoutFiles: stages.CheckoutFiles, CheckoutBytes: stages.CheckoutBytes, SandboxPreparedAt: stages.SandboxPrepared,
 		ImageReadyAt: stages.ImageReady, NetworkCreatedAt: stages.NetworkCreated, ContainerCreatedAt: stages.ContainerCreated,
 		SandboxCreatedAt: stages.SandboxCreated, CommandStartedAt: stages.CommandStarted, CommandEndedAt: stages.CommandEnded, SandboxRemovedAt: stages.SandboxRemoved,
-		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported, AgentStages: agentStagesOf(stages.Agent),
+		LogBytes: stages.LogBytes, DeliveredAt: stages.Delivered, ReportedAt: stages.Reported, AgentStages: agentStagesOf(stages.Agent), Load: loadColumnOf(run.Load),
 		AnsweredFrom:    run.AnsweredFrom,
 		WorkspaceCommit: optionalText(run.WorkspaceCommit), ExecutionPolicy: optionalText(run.ExecutionPolicy),
 		AgentID: run.AgentID,
@@ -697,6 +697,27 @@ func agentStagesFrom(column []byte) model.AgentStages {
 		return nil // written by agentStagesOf only: never
 	}
 	return stages
+}
+
+// loadColumnOf is the column of an agent's load (B133), none without it.
+func loadColumnOf(load *model.Load) []byte {
+	if load == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(load)
+	if err != nil {
+		panic(fmt.Sprintf("repository: an agent's load does not encode: %v", err)) // parsed numbers only
+	}
+	return encoded
+}
+
+// loadFrom reads the column of an agent's load; what does not parse reads as none.
+func loadFrom(column []byte) *model.Load {
+	load, err := model.ParseLoad(column)
+	if err != nil {
+		return nil // written by loadColumnOf only: never
+	}
+	return load
 }
 
 // hydrateRuns reads a page's runs by id (postgresadapter.Hydrate).
@@ -739,6 +760,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 			LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt, Agent: agentStagesFrom(row.AgentStages),
 		},
 	}
+	run.Load = loadFrom(row.Load)
 	if row.WorkspaceCommit != nil {
 		run.WorkspaceCommit = *row.WorkspaceCommit
 	}
