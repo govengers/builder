@@ -283,7 +283,7 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
 }

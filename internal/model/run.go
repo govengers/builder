@@ -103,9 +103,12 @@ type Run struct {
 	CancelledBy     *uuid.UUID
 	CreatedAt       time.Time
 	QueuedAt        *time.Time
-	StartedAt       *time.Time
-	FinishedAt      *time.Time
-	CancelledAt     *time.Time
+	// SplitQueuedAt is when a part's split run was queued, zero for a run that is no part. Only
+	// the reads that queue a run fill it (ByID, ByIDAt, InStates).
+	SplitQueuedAt time.Time
+	StartedAt     *time.Time
+	FinishedAt    *time.Time
+	CancelledAt   *time.Time
 	// Stages are the boundaries the run passed between its states (B8); ServerVersion is the
 	// version of the server that executed it or recorded its end.
 	Stages Stages
@@ -746,6 +749,11 @@ func roughAge(age time.Duration) string {
 		return fmt.Sprintf("%d d", int(age/(24*time.Hour)))
 	}
 }
+
+// TurnAt is the time a run that is queued since queued takes its turn at a free slot by (B139):
+// a part's split run's, so what the split run still has to run goes before every run queued after
+// it, its closing part too.
+func (r Run) TurnAt(queued time.Time) time.Time { return cmp.Or(r.SplitQueuedAt, queued) }
 
 // WaitingFor is what a waiting run waits for (B113).
 type WaitingFor string

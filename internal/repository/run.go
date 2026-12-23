@@ -643,6 +643,7 @@ func (r *RunRepository) ByIDAt(ctx context.Context, id uuid.UUID) (*model.Run, t
 		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, mapError(err))
 	}
 	run := toRun(row.Run, row.Project, row.FilesPrunedAt)
+	run.SplitQueuedAt = timeOf(row.SplitQueuedAt)
 	if err := withAssignments(ctx, queries, []*model.Run{run}); err != nil {
 		return nil, time.Time{}, fmt.Errorf("run %s: %w", id, err)
 	}
@@ -697,7 +698,9 @@ func (r *RunRepository) inStates(ctx context.Context, perPage time.Duration, sta
 		}
 		page := make([]*model.Run, 0, len(rows))
 		for _, row := range rows {
-			page = append(page, withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName))
+			run := withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
+			run.SplitQueuedAt = timeOf(row.SplitQueuedAt)
+			page = append(page, run)
 		}
 		if err := withAssignments(ctx, queries, page); err != nil {
 			return nil, fmt.Errorf("list the runs in %v: %w", states, err)
@@ -826,6 +829,7 @@ func getRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (*model.Ru
 		return nil, err
 	}
 	run := withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
+	run.SplitQueuedAt = timeOf(row.SplitQueuedAt)
 	return run, withAssignments(ctx, queries, []*model.Run{run})
 }
 
@@ -921,6 +925,13 @@ func withNames(run *model.Run, requestedByName string, agentName *string) *model
 		run.AgentName = *agentName
 	}
 	return run
+}
+
+func timeOf(column *time.Time) time.Time {
+	if column == nil {
+		return time.Time{}
+	}
+	return *column
 }
 
 func textOf(column *string) string {
