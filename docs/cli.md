@@ -92,7 +92,7 @@ the process list, the configuration files and every output.
 
 | Flag | Meaning |
 |------|---------|
-| `--ref <commit>` | judge this commit instead of the working tree: a revision of the repository in the working directory (`HEAD`, a branch, a short id) or a full commit id. It must be on the project's origin; nothing is snapshot or pushed. |
+| `--ref <commit>` | judge this commit instead of the working tree: a revision of the repository in the working directory (`HEAD`, a branch, a short id) or a full commit id. Nothing is snapshot or pushed when the server has it; see below otherwise. |
 | `--no-follow` | stop after the push (exit 0) and print how to follow the run |
 | `--cancel-on-interrupt` | on Ctrl-C, cancel the run (exit 3) instead of leaving it running |
 | `--fresh` | execute the recipe even when the record could answer the run |
@@ -102,6 +102,18 @@ days ago by default and with no red run of them since, is answered from the reco
 sandbox, and the summary names the run that answered it and the time it saved. A recipe of kind
 `full` and a run with `--fresh` always execute; a recipe whose result depends on anything but the
 tree, the image and the server's limits (the run's id, the clock, the network) must be `full`.
+
+**A commit the server does not have.** A run with `--ref` of a commit the server does not have
+(not pushed to the origin yet, or a project without an origin) ends `errored`, "the commit is not
+in the project's repository". When the repository in the working directory holds that commit, the
+CLI says so and requests another run, pushes the commit's tree to it as a snapshot and follows
+that: its verdict and exit code are the CLI's. The working tree plays no part. The checkout in the
+sandbox is then the snapshot's commit, not `<commit>`, so a recipe that reads the history
+(`git describe`) sees the difference. A commit whose tree
+holds a submodule, or lacks objects here (a partial clone), is not pushed: the CLI says why and the
+first run's verdict stands. The CLI looks for submodules up to the server's default bound of files
+and directories; a larger tree is pushed, and the server judges it, submodules included. With `--no-follow` the CLI returns before the server looked
+for the commit, so nothing is pushed.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried
 up to three times with backoff, unless the run names a window of the server's object collection
@@ -253,6 +265,7 @@ an `event` or a field it does not know.
 | `snapshot` | `commit` (parentless; `pushed` names the commit that went), `tree`, `durationMs` | the snapshot exists |
 | `requested` | `run`, `project`, `recipe`, `state` | the server accepted the run |
 | `pushed` | `run`, `ref`, `commit` (the commit pushed: the snapshot itself, or its tree on a base), `durationMs` | the snapshot reached the server |
+| `pushingRef` | `run`, `commit`, `summary` | the server does not have the commit of `--ref`; its tree is pushed to another run now |
 | `maintenance` | `until` (RFC 3339, UTC) | the server's object collection refused the push (design B117); the CLI pushes again at `until` |
 | `following` | `run`, `offset` (the log byte the stream reads from; a line begun before it may still come as a `log` event after it), `attempt` (the connection's number in this follow, from 1; a failed connection or a retried unavailable answer counts too, while a refused one ends the follow) | the log stream connected: once at the start, then at each resume after a dropped or silent connection |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
