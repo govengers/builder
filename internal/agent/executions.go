@@ -3,6 +3,7 @@ package agent
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -182,7 +183,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	})
 	result.Stages.Fetch = &fetched
 	outcome := protocol.OutcomeOf(job.judged(result))
-	results, failed := job.results(ctx, result) // after `exited`, before the release (B123)
+	results, failed := resultsOf(ctx, began, job, &result) // after `exited`, before the release (B123)
 	if failed != nil {
 		outcome, results = *failed, nil
 	}
@@ -198,6 +199,18 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 			return runs.Release{Sandbox: sandbox.String()}, nil
 		},
 	}
+}
+
+// resultsGrace is B85's backstop after the command: what a job's results have past its budget and
+// its timeout.
+const resultsGrace = 5 * time.Minute
+
+// resultsOf takes the job's results by the time the leader would end the run: an upload the server
+// goes on refusing for now ends then, while a paused leader ends nothing.
+func resultsOf(ctx context.Context, began time.Time, made job, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
+	bounded, cancel := context.WithDeadline(ctx, began.Add(preparationBudget+made.timeout+resultsGrace))
+	defer cancel()
+	return made.results(bounded, result)
 }
 
 // staleOf is the digests an executor's refusal read for the assignment's images (B83), nil when it
@@ -232,23 +245,31 @@ func jobEnvironment(assign protocol.Assign) []string {
 	return variables
 }
 
-// fetch copies the commit's objects into the store under pin by budget, again with backoff while
-// the failure is one that passes (retriedFetch); any other ends it.
+// fetch copies the commit's objects into the store under pin by budget.
 func (e *executions) fetch(ctx context.Context, budget time.Time, project uuid.UUID, pin, commit string) error {
 	bounded, cancel := context.WithDeadline(ctx, budget)
 	defer cancel()
+	return untilPassed(bounded, func() error {
+		_, err := e.objects.Fetch(bounded, project, pin, commit)
+		return err
+	})
+}
+
+// untilPassed runs try, again with backoff while its failure is one that passes (retriedFetch), no
+// sooner than the server asked for, however long, until ctx ends; any other ends it.
+func untilPassed(ctx context.Context, try func() error) error {
 	wait := fetchBackoffFirst
 	for {
-		_, err := e.objects.Fetch(bounded, project, pin, commit)
+		err := try()
 		if !retriedFetch(err) {
 			return err
 		}
-		timer := time.NewTimer(wait)
+		timer := time.NewTimer(max(wait, hostshare.RetryAfter(err)))
 		select {
 		case <-timer.C:
-		case <-bounded.Done():
+		case <-ctx.Done():
 			timer.Stop()
-			return errors.Join(err, bounded.Err())
+			return errors.Join(err, ctx.Err())
 		}
 		wait = min(2*wait, fetchBackoffCap)
 	}
@@ -298,7 +319,7 @@ func RepairingCheckout(objects hostshare.Objects, checkout execute.Checkout) exe
 		if failed == nil || ctx.Err() != nil || errors.Is(failed, workspace.ErrTree) || errors.As(failed, &refused) && refused.Unread {
 			return failed
 		}
-		if err := objects.Repair(ctx, assignment.Project, assignment.Pin(), assignment.Commit); err != nil {
+		if err := untilPassed(ctx, func() error { return objects.Repair(ctx, assignment.Project, assignment.Pin(), assignment.Commit) }); err != nil {
 			wideevent.FromContext(ctx).Err("store.repair_error", err)
 			return failed
 		}

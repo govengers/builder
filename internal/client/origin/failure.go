@@ -3,6 +3,7 @@ package origin
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Reason is why the relay refused a request or ended an answer (B116's
@@ -52,6 +53,8 @@ func (r *RefusalError) Unwrap() error { return ErrRefused }
 // missing or refused credential, 404 for an unknown repository.
 type StatusError struct {
 	Status int
+	// RetryAfter is the wait the answer's Retry-After header named, 0 where it named none.
+	RetryAfter time.Duration
 }
 
 func (e *StatusError) Error() string {

@@ -240,7 +240,8 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		relay.relay = h.options.Relay(connection) // a factory that answers nil leaves the agent without one
 	}
 	pool.send = connection.Send
-	if err := machine.Restore(); err != nil { // the socket starts only below: still before the hello (B86)
+	drain, err := h.restore(ctx, side.sayer, machine) // the socket starts only below: before the hello
+	if err != nil {
 		return err
 	}
 	h.machine.Store(machine)
@@ -250,7 +251,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 	// go out on it; the stop's task ends them all once it is done.
 	// The group's end, the stop done or a task failed, ends the shutdown context at once: removals
 	// still waiting on it (the start check's probe, a release) end before the tasks are joined (B86).
-	err = runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, machine, relay)}, h.greeted(side, machine, pool))
+	err = runTasks(context.WithoutCancel(ctx), shut, connection.Greeted(), []task{connection.Run, h.stop(ctx, drain, machine, relay)}, h.greeted(side, machine, pool))
 	if err == nil && h.Drained() {
 		return errDrained
 	}
@@ -344,28 +345,18 @@ func (s runtimeSide) route(once *sync.Once, event containers.Event) {
 func (h *Host) Drained() bool { return h.drained.Load() }
 
 // stop is the task of the agent's stop at ctx's end (B86), or once a drained agent holds nothing;
-// it ends the other tasks once done. Under a runtime that would start it again (drainSayer) a
-// drained agent says so and stays until ctx ends.
-func (h *Host) stop(ctx context.Context, machine *runs.Machine, relay *relayed) task {
+// it ends the other tasks once done. A closed drain drains it. Under a runtime that would start it
+// again (drainSayer) the agent says that it drains and then that it is drained, and stays until
+// ctx ends.
+func (h *Host) stop(ctx context.Context, drain <-chan struct{}, machine *runs.Machine, relay *relayed) task {
 	return func(running context.Context) error {
 		sayer := h.runtime.Load().sayer // stored before the tasks start
-		if sayer != nil {
-			h.say(ctx, running, sayer, false, h.options.Drain) // a container started again begins undrained
-		}
 		select {
 		case <-ctx.Done():
 		case <-running.Done():
 			return nil // another task ended the agent
-		case <-h.options.Drain:
-			h.drain(ctx, running, machine)
-			if sayer != nil && h.drained.Load() {
-				h.say(ctx, running, sayer, true, nil)
-				select {
-				case <-ctx.Done():
-				case <-running.Done():
-				}
-			}
-			if running.Err() != nil {
+		case <-drain:
+			if h.drainAndStay(ctx, running, sayer, machine); running.Err() != nil {
 				return nil
 			}
 		}

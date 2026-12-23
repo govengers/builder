@@ -34,6 +34,9 @@ func TestMain(m *testing.M) {
 	if status, handled := process.LimitExecMain(os.Args, os.Stderr); handled {
 		os.Exit(status)
 	}
+	if os.Getenv(ensureData) != "" {
+		os.Exit(ensureAsAProcess())
+	}
 	goleak.VerifyTestMain(m)
 }
 

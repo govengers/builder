@@ -155,7 +155,6 @@ func PlaceInputs(directory string, inputs []Input) error {
 }
 
 // LoadSince is the difference of two readings of a cgroup.
-var LoadSince = loadSince
 
 // Neighbourhood is the executor's count of the executions under way.
 type Neighbourhood struct{ neighbourhood }

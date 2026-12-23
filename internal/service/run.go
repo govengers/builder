@@ -45,6 +45,8 @@ type RunService struct {
 	// the first and takes its answer (B92).
 	mutex   sync.Mutex
 	flights map[flightKey]*flight
+	// redPart is told of each part this server ends red (B139).
+	redPart func(split uuid.UUID)
 	// windowWaits counts the counts waiting, without a slot, for a collection's window to end
 	// (B117).
 	windowWaits atomic.Int32
@@ -839,11 +841,11 @@ func (s *RunService) ImageMovedOnAgent(ctx context.Context, id, agent uuid.UUID,
 // FinishOnAgent records the verdict an agent reported for its assignment (B83, B86): the
 // run's own agent and fence only, the digest of the image the agent ran.
 func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
+	return s.ended(s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
 		finished, err := current.FinishedOn(verdict)
 		finished.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return finished, err
-	})
+	}))
 }
 
 // FinishAssignmentOnAgent writes a build's or unit's end as its agent reported it (B83, B123):
@@ -1007,16 +1009,27 @@ func (s *RunService) Answer(ctx context.Context, id uuid.UUID, answer Answer) (*
 // model.SummaryLine; model.TimedOut is the outcome of a timeout. A queued run finishes only as
 // errored. stages are the boundaries the run passed since its start (B8).
 func (s *RunService) Finish(ctx context.Context, id uuid.UUID, outcome model.Outcome, stages model.Stages) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
+	return s.ended(s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
 		current.Stages = current.Stages.With(stages)
 		return s.finishedBy(current, outcome)
-	})
+	}))
+}
+
+// OnRedPart sets who is told of each part this server ends red, before the call that ended it
+// returns, so before its slot is free for another run (B139). Set before runs end.
+func (s *RunService) OnRedPart(told func(split uuid.UUID)) { s.redPart = told }
+
+func (s *RunService) ended(run *model.Run, err error) (*model.Run, error) {
+	if err == nil && s.redPart != nil && run.ParentRun != nil && run.Verdict == model.VerdictRed {
+		s.redPart(*run.ParentRun)
+	}
+	return run, err
 }
 
 // FinishRecovered is Finish of a run a stopped server left: a units run ends with its units and
 // its build, so none is left waiting for an agent no server may serve it to any more (B128).
 func (s *RunService) FinishRecovered(ctx context.Context, id uuid.UUID, outcome model.Outcome, stages model.Stages) (*model.Run, error) {
-	return s.runs.MoveEndingUnits(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
+	return s.ended(s.runs.MoveEndingUnits(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
 		current.Stages = current.Stages.With(stages)
 		finished, err := s.finishedBy(current, outcome)
 		if err == nil && s.units != nil && current.IsUnits() {
@@ -1025,7 +1038,7 @@ func (s *RunService) FinishRecovered(ctx context.Context, id uuid.UUID, outcome 
 		return finished, err
 	}, func(ctx context.Context, finished model.Run) error {
 		return s.endUnits(ctx, finished, cmp.Or(outcome.Summary, model.SummaryServerRestarted))
-	})
+	}))
 }
 
 // UnitJournal is what the record says of a units run's own log (B128).

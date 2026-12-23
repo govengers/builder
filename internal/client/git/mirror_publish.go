@@ -76,6 +76,8 @@ func (r *Repositories) MarkMirror(ctx context.Context, project uuid.UUID, urlGen
 // hideMirror keeps refs/origin/ out of every advertisement of the project's repository (B111):
 // receive-pack's to a pusher and upload-pack's to a fetch by path. It is the repository's own
 // configuration, so every git that serves it reads it; written once, before the first mirror ref.
+// The write runs as a ref writer does: a killed git leaves config.lock, and without its removal
+// (RemoveStaleRefLocks) every later fetch of the project would fail on it.
 func (r *Repositories) hideMirror(ctx context.Context, project uuid.UUID) error {
 	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"config", "--get-all", "transfer.hideRefs"}})
 	if err != nil && process.ExitCode(err) != 1 { // 1: the key is not set
@@ -86,7 +88,7 @@ func (r *Repositories) hideMirror(ctx context.Context, project uuid.UUID) error 
 			return nil
 		}
 	}
-	_, err = r.git(ctx, r.Path(project), gitCall{arguments: []string{"config", "--add", "transfer.hideRefs", mirrorNamespace}})
+	_, err = r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"config", "--add", "transfer.hideRefs", mirrorNamespace}})
 	return err
 }
 

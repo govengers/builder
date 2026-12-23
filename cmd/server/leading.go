@@ -37,6 +37,10 @@ type front struct {
 	metricsRegistry *prometheus.Registry
 	handler         atomic.Pointer[http.Handler]
 	current         atomic.Pointer[application]
+	// warm says that a server that waits has done all it can before it may lead (B164).
+	warm atomic.Bool
+	// draining says that the server stops: it is no standby to count on (B164).
+	draining atomic.Bool
 
 	// leadership is the leadership's metrics, registered before the wait for the data
 	// directory's lock, so a standby reports itself.
@@ -76,14 +80,38 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 	created.health = probes
 	standby := standbyHandler(probes)
 	created.handler.Store(&standby)
-	created.api = newServer(values.listenAddress, http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		(*created.handler.Load()).ServeHTTP(writer, request)
-	}))
+	created.api = newServer(values.listenAddress, created)
 	created.metrics, err = telemetry.NewMetricsServer(&telemetry.MetricsServerOptions{Registry: metrics, Address: values.metricsAddress})
 	if err != nil {
 		return nil, err
 	}
 	return created, nil
+}
+
+// standbyRoute is the readiness of a server among standbys in a cluster (B164): it leads,
+// paused or not, or it is warm. /api/ready keeps meaning that it leads.
+const standbyRoute = "/api/standby"
+
+// SetDraining withdraws both readinesses, at the start of the drain (LAY-003).
+func (f *front) SetDraining() {
+	f.draining.Store(true)
+	f.health.SetDraining()
+}
+
+// ServeHTTP answers standbyRoute itself, before the leadership and after it, and hands every
+// other request to the standby's handler or the router.
+func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	if request.URL.Path == standbyRoute && (request.Method == http.MethodGet || request.Method == http.MethodHead) {
+		// the application is there from the first leadership on, through every pause
+		if !f.draining.Load() && (f.current.Load() != nil || f.warm.Load()) {
+			f.health.LivenessHandler().ServeHTTP(writer, request)
+			return
+		}
+		_, body := livewire.ResponseFor(errStandby)
+		writeJSON(writer, http.StatusServiceUnavailable, body)
+		return
+	}
+	(*f.handler.Load()).ServeHTTP(writer, request)
 }
 
 // check is a readiness check of the application, which fails while the server is a standby.

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/govengers/builder/internal/retryafter"
 	wideevent "github.com/govengers/wide-event-logger"
 )
 
@@ -42,7 +43,7 @@ func (p *Pods) do(request *http.Request) (answer, error) {
 		}
 		reason = again
 		wait := pause
-		if named, known := retryAfter(got.header); known {
+		if named, known := retryafter.Of(got.header); known {
 			wait = max(named, p.pause)
 		}
 		if !waited(ctx, wait) {
@@ -81,21 +82,9 @@ func unanswered(got answer, err error) string {
 	return ""
 }
 
-// retryAfter is the wait a Retry-After header names, in seconds or until a time.
-func retryAfter(header http.Header) (time.Duration, bool) {
-	value := header.Get("Retry-After")
-	if seconds, err := strconv.Atoi(value); err == nil && seconds >= 0 && seconds < 1<<31 {
-		return time.Duration(seconds) * time.Second, true
-	}
-	if at, err := http.ParseTime(value); err == nil {
-		return max(time.Until(at), 0), true
-	}
-	return 0, false
-}
-
 // leftAlone is what an error says of the time a registry asked for, "" where it asked for none.
 func leftAlone(header http.Header) string {
-	if named, known := retryAfter(header); known {
+	if named, known := retryafter.Of(header); known {
 		return " and asks to be left alone for " + named.Round(time.Second).String()
 	}
 	return ""

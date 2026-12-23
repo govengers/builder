@@ -68,7 +68,8 @@ const (
 // readOnlyKey marks, in a connection's CustomData, an open transaction begun READ ONLY.
 const readOnlyKey = "builder.read_only"
 
-func (queryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+func (queryTracer) TraceQueryStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	forgetWarning(connection)
 	ctx = context.WithValue(ctx, queryStartKey{}, time.Now())
 	return context.WithValue(ctx, statementKey{}, kindOf(data.SQL))
 }
@@ -83,6 +84,10 @@ func (t queryTracer) TraceQueryEnd(ctx context.Context, connection *pgx.Conn, da
 	case beginStatement, commitStatement, rollbackStatement:
 		delete(marks, readOnlyKey) // a transaction begins or ends
 	case otherStatement:
+	}
+	refusedCommit := kind == commitStatement && refused(data.Err)
+	if !readOnly && kind != rollbackStatement && !refusedCommit {
+		t.judgeWarning(ctx, connection)
 	}
 	if data.Err != nil && t.watcher != nil {
 		// Every write of a transaction is decided by its commit: a commit that was sent and got
@@ -139,6 +144,13 @@ func kindOf(sql string) statement {
 func unanswered(err error) bool {
 	var postgresError *pgconn.PgError
 	return !errors.As(err, &postgresError) && !pgconn.SafeToRetry(err)
+}
+
+// refused says whether err, a commit's, is the database's word that it did not commit. A session's
+// end (FATAL) is none: PostgreSQL ends one that waits for a standby after its commit.
+func refused(err error) bool {
+	var postgresError *pgconn.PgError
+	return errors.As(err, &postgresError) && postgresError.SeverityUnlocalized == "ERROR"
 }
 
 // RegisterPoolMetrics exports the pool's connections as gauges, read at scrape time.

@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 
 	"github.com/govengers/builder/internal/cgroup"
-	"github.com/govengers/builder/internal/model"
 )
 
 // CgroupReader reads a sandbox's cgroup: Cgroups in production.
@@ -15,7 +14,7 @@ type CgroupReader interface {
 	Path(containerID string) string
 	Processes(containerID string) (int, error)
 	OOMKills(containerID string) (int64, error)
-	Load(containerID string) model.Load
+	Load(containerID string) cgroup.Counters
 }
 
 // Cgroups reads a sandbox's cgroup through the host's /sys/fs/cgroup mounted read-only into the

@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/cgroup"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runner/protocol"
 )
@@ -53,7 +54,7 @@ func TestTheRunnersWordDecidesWhereTheHostReadsNoCgroup(t *testing.T) {
 			require.Equal(t, test.verdict, result.Outcome.Verdict, result.Outcome.Summary)
 			assert.Equal(t, test.summary, result.Outcome.Summary)
 			assert.Equal(t, test.word.Processes != 1, runtime.killed, "the slow path")
-			assert.Nil(t, result.Load, "the runner reports no load")
+			require.NotNil(t, result.Load)
 		})
 	}
 }
@@ -70,4 +71,28 @@ func TestTheHostsReadingIsNotTheRunnersToChange(t *testing.T) {
 
 	clean, _, _ := executes(t, time.Minute, reports(0, protocol.Evidence{Processes: 7, OOMKills: 3}))
 	assert.Equal(t, model.VerdictGreen, clean.Outcome.Verdict, clean.Outcome.Summary)
+}
+
+// Without a cgroup of the sandbox on its host the load is what the runner counted (B133): a
+// counter it could not read is left out.
+func TestTheLoadOfAPodIsTheRunnersCount(t *testing.T) {
+	t.Parallel()
+	counted := cgroup.Uncounted()
+	counted.UsageMicros, counted.ThrottledMicros, counted.MemoryPeakBytes = 2_500_000, 0, 1<<20
+	word := protocol.Evidence{Processes: 1, Load: protocol.Load(counted)}
+
+	result, _, _ := executesOn(t, time.Minute, reports(0, word), func(f *fakeRuntime) {
+		f.options = func(options execute.Options) execute.Options {
+			options.Cgroups, options.Evidence = nil, execute.RunnersWord{}
+			return options
+		}
+	})
+
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
+	require.NotNil(t, result.Load)
+	require.Equal(t, int64(2_500_000), *result.Load.UsageMicros)
+	require.Equal(t, int64(0), *result.Load.ThrottledMicros)
+	require.Equal(t, int64(1<<20), *result.Load.MemoryPeakBytes)
+	require.Nil(t, result.Load.Periods)
+	require.NotNil(t, result.Load.CPULimit)
 }

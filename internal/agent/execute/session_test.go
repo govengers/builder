@@ -176,11 +176,11 @@ func TestACloseDuringAcceptClosesTheConnection(t *testing.T) {
 	require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the runner sees its connection end")
 }
 
-// A runner of another protocol version is refused at its hello, an older one (2, before `exited`
-// carried its evidence, B148) as a newer one.
+// A runner of another protocol version is refused at its hello, an older one (3, before its
+// evidence carried the load, B133) as a newer one.
 func TestASessionRefusesAnotherProtocolVersion(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, 3, protocol.Version)
+	require.Equal(t, 4, protocol.Version)
 	for _, version := range []int{protocol.Version - 1, protocol.Version + 1} {
 		path := filepath.Join(shortDirectory(t), "agent.sock")
 		session, err := execute.Listen(path)

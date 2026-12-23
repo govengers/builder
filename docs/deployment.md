@@ -13,6 +13,11 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 
 ## Changes an upgrade needs
 
+- **The server removes the stale locks of its repositories and completes half-made ones (B75). No step for a
+  compose or Kubernetes deployment:** an update replaces the container or the pod, so every git of the old server
+  has ended before the new one starts. **A binary run without a container:** before the first start of this
+  version, end every git process the old server started. An older server's git holds none of the locks the new one
+  asks for, so the new one would remove the lock of one that still writes.
 - **W8g: `EXECUTION` defaults to `agent`, and `compose.yaml` requires it. An existing compose deployment upgrades,
   in `deploy/compose`, in this order:**
   1. **Add two lines to its `.env`: `EXECUTION=server` and
@@ -341,6 +346,17 @@ may hold an older epoch. In this order:
 A restored or copied data directory keeps the original's `installation-id` (see "What the server's container
 needs").
 
+### The leader's address (design B164)
+
+In a cluster the leader names itself in the EndpointSlice `<service>-leader`, its epoch in an annotation. It
+never replaces a slice of a higher epoch, nor one whose epoch it cannot read (the event
+`leader_address.publish` says which, `builder_leader_address_published` stays 0). The two are mended differently:
+
+- **The epoch cannot be read.** Delete the slice: the leader makes it anew.
+- **A higher epoch**, as after a database restored to an earlier state. Stop all servers, delete the slice, then
+  start them. Never delete it while one runs: a superseded leader stays out, and an older one could write itself
+  in.
+
 ## Shutdown
 
 On SIGTERM the server answers readiness with 503, waits `READINESS_DELAY_SECONDS`, drains HTTP requests
@@ -541,7 +557,10 @@ kubectl apply -k <overlay>
 ```
 
 A drained agent does not end, since its StatefulSet would start it again: it stays connected without a slot and
-ready, with the annotation `builder.drained` on its pod, until its pod goes. The change may be the upgrade above,
+ready, with the annotation `builder.drained` on its pod, until its pod goes. A further `kill -USR1` does
+nothing. The drain outlives the container: one the kubelet starts again in the same pod (a crash, a restart of
+its node) finds the annotation and takes no run. An account without `patch` on its pod drains all the same and says so
+once (`agent.drain_mark_failing`); one without `get` does not start. The change may be the upgrade above,
 `kubectl delete -k <overlay>`, a node's drain, or, to take runs again with nothing changed,
 `kubectl delete pod builder-agent-<node>-0`. Queued runs wait meanwhile. A split run (one with units) is running,
 not queued: its waiting units go to other agents. With no other agent that could take them it waits for two
@@ -615,10 +634,9 @@ What happens to runs:
 **Draining** (design B153). `SIGUSR1` to the agent's process drains it; the signal reaches it through tini. The
 agent reports the drain, the leader takes its slots away and answers once no further assignment is on its way; a
 server that does not lead for the moment answers when it leads again. The
-agent ends when it has that answer and holds nothing, with exit code 0. A second `SIGUSR1`, or a stop (`SIGTERM`),
-ends it at once: what still runs ends `errored` "the agent stopped", and the exit code is 143. Under `on-failure`
-Docker starts an agent again that a second `SIGUSR1` ended; `docker compose stop` ends it for now, and a restart of
-Docker or of its host brings it back. A drained agent stays down until `up`.
+agent ends when it has that answer and holds nothing, with exit code 0. A further `SIGUSR1` does nothing. A stop
+(`SIGTERM`, `docker compose stop`) ends it at once: what still runs ends `errored` "the agent stopped", and the
+exit code is 143; a restart of Docker or of its host brings it back. A drained agent stays down until `up`.
 
 - Update the server first. A server of an older release never answers a drain: the agent waits until it is stopped.
 - Take the compose files of the new release before the first drain. A drained agent stays down only under their

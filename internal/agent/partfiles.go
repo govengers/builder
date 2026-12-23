@@ -45,8 +45,8 @@ func (e *executions) withPartFiles(ctx context.Context, assign protocol.Assign, 
 		command.inputs = append(command.inputs, execute.Input{Name: input.Name, Path: staged})
 	}
 	if len(assign.Outputs) > 0 {
-		command.results = func(ctx context.Context, result execute.Result) (json.RawMessage, *protocol.Outcome) {
-			return nil, e.putOutputs(ctx, assign, result, filepath.Join(directory, "outputs"))
+		command.results = func(ctx context.Context, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
+			return nil, e.putOutputs(ctx, assign, *result, filepath.Join(directory, "outputs"))
 		}
 	}
 	command.done = func() { _ = e.executor.RemoveFiles(assign.Assignment) }

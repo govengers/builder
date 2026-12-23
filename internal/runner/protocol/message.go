@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/govengers/builder/internal/cgroup"
 )
 
 // Message is the decoded payload of one frame.
@@ -58,14 +60,33 @@ type Exited struct {
 
 // Unknown is a figure of Evidence the runner could not read. It is never 0: a kill that cannot
 // be counted is not a kill that did not happen.
-const Unknown = -1
+const Unknown = cgroup.Unknown
 
 // Evidence is what a sandbox's cgroup says of the command's end (B148): the entries of its
-// cgroup.procs, the runner among them, and the oom_kill of its memory.events, each Unknown when
-// it could not be read. The zero value says no runner is in the cgroup, which no encoder sends.
+// cgroup.procs, the runner among them, the oom_kill of its memory.events and what it counted from
+// the job to the command's end (B133), each Unknown when it could not be read. The zero value says
+// no runner is in the cgroup, which no encoder sends.
 type Evidence struct {
 	Processes int   `json:"processes"`
 	OOMKills  int64 `json:"oomKills"`
+	Load      Load  `json:"load"`
+}
+
+// Load is the counters inside Evidence, held to the frames' own strictness.
+type Load cgroup.Counters
+
+// UnmarshalJSON refuses a counter that is missing: it would otherwise read as 0.
+func (l *Load) UnmarshalJSON(data []byte) error {
+	if err := checkStrictly(data, fieldNames(reflect.TypeFor[Load]())); err != nil {
+		return fmt.Errorf("load: %w", err)
+	}
+	type fields Load // without this method
+	return json.Unmarshal(data, (*fields)(l))
+}
+
+// UnreadEvidence is the evidence of a runner that could read nothing of its cgroup.
+func UnreadEvidence() Evidence {
+	return Evidence{Processes: Unknown, OOMKills: Unknown, Load: Load(cgroup.Uncounted())}
 }
 
 // UnmarshalJSON holds the object inside `exited` to the frames' own strictness: a field that is
@@ -164,6 +185,12 @@ func (e Exited) validate() error {
 func (e Evidence) validate() error {
 	if (e.Processes < 1 && e.Processes != Unknown) || e.OOMKills < Unknown {
 		return fmt.Errorf("evidence needs processes of at least 1 and oomKills of at least 0, or %d for unknown", Unknown)
+	}
+	load := reflect.ValueOf(e.Load)
+	for index := range load.NumField() {
+		if load.Field(index).Int() < Unknown {
+			return fmt.Errorf("evidence needs counters of at least 0, or %d for unknown", Unknown)
+		}
 	}
 	return nil
 }

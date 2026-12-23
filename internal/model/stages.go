@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -114,6 +115,11 @@ const (
 	StageCollect  Stage = "collect"  // to the outcome decided
 	StageReport   Stage = "report"   // to the leader's receipt of its verdict
 	StageRecord   Stage = "record"   // the verdict recorded
+	// A build's own steps (B120), which only its assignment keeps: they are no stretch of its run.
+	StageList    Stage = "list"    // the plan's packages listed, inside command
+	StageCompile Stage = "compile" // every package compiled, inside command
+	StageKeep    Stage = "keep"    // the outputs copied out and hashed
+	StageUpload  Stage = "upload"  // the test binaries given to the server
 	// StageTimeToVerdict spans them all: the request to the verdict.
 	StageTimeToVerdict Stage = "verdict"
 )
@@ -138,6 +144,9 @@ type StageDuration struct {
 // inside claim (AgentInnerStages) are not among them.
 var agentStages = []Stage{StageFetch, StageClaim, StageFixtures, StageApply, StageHandoff, StageCommand, StageCollect}
 
+// buildStages are a build's own, in the order it passes them.
+var buildStages = []Stage{StageList, StageCompile, StageKeep, StageUpload}
+
 // agentInnerStages are the stages inside an agent's claim (B99).
 var agentInnerStages = []Stage{StageImage, StageNetwork, StageCheckout, StageContainer, StageEvents}
 
@@ -160,7 +169,7 @@ func ParseAgentStages(raw []byte) (AgentStages, error) {
 		return nil, fmt.Errorf("an agent's stages: %w", err)
 	}
 	known := map[Stage]bool{}
-	for _, stage := range append(slices.Clone(agentStages), agentInnerStages...) {
+	for _, stage := range slices.Concat(agentStages, agentInnerStages, buildStages) {
 		known[stage] = true
 	}
 	stages := AgentStages{}
@@ -182,6 +191,21 @@ func (a AgentStages) MarshalJSON() ([]byte, error) {
 		milliseconds[string(stage)] = took.Milliseconds()
 	}
 	return json.Marshal(milliseconds)
+}
+
+// BuildSummary names what a build's steps and the agent's stages around them took, "" without a
+// build step.
+func (a AgentStages) BuildSummary() string {
+	if !slices.ContainsFunc(buildStages, func(stage Stage) bool { _, found := a[stage]; return found }) {
+		return ""
+	}
+	var said []string
+	for _, stage := range []Stage{StageFetch, StageClaim, StageCheckout, StageCommand, StageList, StageCompile, StageKeep, StageUpload} {
+		if took, found := a[stage]; found {
+			said = append(said, fmt.Sprintf("%s %s", stage, took.Round(100*time.Millisecond)))
+		}
+	}
+	return strings.Join(said, ", ")
 }
 
 // UnmarshalJSON reads the stages as MarshalJSON writes them.
