@@ -86,6 +86,7 @@ ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.
 | `/api/v1/runs/{id}/log?offset=N` (WebSocket, design B72) | `LISTEN_ADDRESS` | `Authorization: Bearer <API key>` |
 | `GET /git/<project>.git/info/refs?service=git-receive-pack`, `POST /git/<project>.git/git-receive-pack` (design B64) | `LISTEN_ADDRESS` | HTTP basic: the run id and its push token |
 | `POST /api/v1/hooks/projects/{project}/origin` (design B112) | `LISTEN_ADDRESS` | the delivery's signature under the project's webhook secret: GitHub's `X-Hub-Signature-256` or Standard Webhooks; 401 for every failure, 503 from a standby |
+| `GET /api/v1/agents/objects/<project id>.git/info/refs?service=git-upload-pack`, `POST /api/v1/agents/objects/<project id>.git/git-upload-pack` (design B134) | `LISTEN_ADDRESS` | HTTP basic: the user `agent` and an agent key that holds a running assignment of the project; git protocol version 2 |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
 
@@ -324,14 +325,31 @@ Back to M1's executor: `docker compose -p builder stop agent`; in `.env` set `EX
 held end as at an agent's restart (B86). A server with `EXECUTION=server` refuses every agent's hello with 4410, so
 an agent left running says why it gets no run, once a minute.
 
+## An agent on another host
+
+The server's host has one agent; every further host runs `deploy/compose/compose.agent.yaml` (copy
+`.env.agent.example` to `.env` beside it). Such an agent dials the server at `BUILDER_URL`, the server never dials
+it, and it fetches a run's objects over the server's two upload-pack routes ("Endpoints", `OBJECTS_FROM=server`,
+design B134). It needs:
+
+- A Docker host with cgroup v2 and the systemd driver (B88), `<data>/agent` and `<data>/cache` owned by 1000:1000.
+- A key of its own: an API key of the role `agent` per agent, never shared. Two agents with one key replace each
+  other's connection for ever.
+- The same `BUILDER_TAG` as the server, and the same `SANDBOX_*` as the other agents: a run's result must not depend
+  on the host that ran it. `RUNS_AT_ONCE` is per host.
+- The images of the runs it shall take: a run goes to an agent that has its image.
+- A synchronised clock, and a network where the server is near: the bounds of a lost connection (B85) allow the way
+  1 s. A proxy in between must pass a connection's reset on, not limit request bodies and not buffer answers.
+
 ## Upgrading the server and the agents
 
 The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's
-subprotocol (`builder-agent.2`). A server and an agent of different versions refuse each other with 4409; the agent
+subprotocol (`builder-agent.3`). A server and an agent of different versions refuse each other with 4409; the agent
 keeps dialing at its backoff's cap (30 s) and says the refusal once a minute, so an upgrade that changes the version
 upgrades both, in either order: an agent connects once both speak one version. Runs in flight end as at
 an agent's restart (B86). An agent of version 2 reads the outcomes and releases a version-1 agent kept in its data
-directory unchanged.
+directory unchanged. Version 3 (design B136) is version 2 with `shard` in `assign`: its kept files are version 2's, so
+what follows about version 2 holds for version 3 too.
 
 A downgrade to version 1 works while every assignment is a run's (M3): version 2 writes the kept files with the
 run's id in the field version 1 reads. Once an agent ran unit runs (W11), remove its kept files

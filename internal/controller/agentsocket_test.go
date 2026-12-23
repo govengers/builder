@@ -3,6 +3,7 @@ package controller_test
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -116,10 +117,12 @@ func TestADialIsRefusedWithItsCloseCode(t *testing.T) {
 		hello string // a first frame; none when empty
 		code  int
 	}{
-		"no key":                        {dial: testapplication.AgentDial{}, code: protocol.CloseUnauthorized},
-		"an unknown key":                {dial: testapplication.AgentDial{Key: "bld_unknown"}, code: protocol.CloseUnauthorized},
-		"a member's key":                {dial: testapplication.AgentDial{Key: memberKey}, code: protocol.CloseUnauthorized},
-		"another version":               {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.1"}}, code: protocol.CloseVersion},
+		"no key":          {dial: testapplication.AgentDial{}, code: protocol.CloseUnauthorized},
+		"an unknown key":  {dial: testapplication.AgentDial{Key: "bld_unknown"}, code: protocol.CloseUnauthorized},
+		"a member's key":  {dial: testapplication.AgentDial{Key: memberKey}, code: protocol.CloseUnauthorized},
+		"another version": {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.1"}}, code: protocol.CloseVersion},
+		// an agent of version 2 would drop a part's shard and run it as the whole part
+		"the version before shards":     {dial: testapplication.AgentDial{Key: agentKey, Subprotocols: []string{"builder-agent.2"}}, code: protocol.CloseVersion},
 		"no hello in time":              {dial: testapplication.AgentDial{Key: agentKey}, code: protocol.CloseNoHello},
 		"a malformed first frame":       {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":`, code: websocket.CloseInvalidFramePayloadData},
 		"a first frame of another type": {dial: testapplication.AgentDial{Key: agentKey}, hello: `{"type":"capacity"}`, code: websocket.CloseInvalidFramePayloadData},
@@ -333,6 +336,36 @@ func TestAHelloOverTheReadLimitCloses(t *testing.T) {
 }
 
 // An admin forgets an agent only while it has no connection; the record then shows when (B85).
+// The runtime a hello names reaches the policy of the agent's runs and what the API says of the
+// agent (B150).
+func TestTheRuntimeOfAHelloReachesThePolicyAndTheAPI(t *testing.T) {
+	t.Parallel()
+	application := agentApplication(t)
+	dockerID, dockerKey := application.IssueAgentKey(t, "agent-docker")
+	clusterID, clusterKey := application.IssueAgentKey(t, "agent-cluster")
+	application.DialAgent(t, testapplication.AgentDial{Key: dockerKey}).Hello(testapplication.NewHello())
+	cluster := application.DialAgent(t, testapplication.AgentDial{Key: clusterKey})
+	hello := testapplication.NewHello()
+	hello.Runtime = model.RuntimeKubernetes
+	cluster.Hello(hello)
+
+	named := map[uuid.UUID]string{}
+	for _, agent := range agents(t, application) {
+		named[agent.ID] = agent.Runtime
+	}
+	require.Equal(t, map[uuid.UUID]string{dockerID: model.RuntimeDocker, clusterID: model.RuntimeKubernetes}, named)
+	require.NotEmpty(t, application.Agents.AgentPolicy(dockerID))
+	require.NotEqual(t, application.Agents.AgentPolicy(dockerID), application.Agents.AgentPolicy(clusterID))
+
+	require.NoError(t, cluster.Connection.Close())
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(agents(t, application), func(agent api.AgentItem) bool { return agent.ID == clusterID && agent.DisconnectedAt != nil })
+	}, 5*time.Second, 10*time.Millisecond)
+	forgotten, err := application.Client(t, testapplication.AdminKey).ForgetAgent(t.Context(), apiclient.ForgetAgentParameters{ID: clusterID}, nil)
+	require.NoError(t, err)
+	require.Equal(t, model.RuntimeKubernetes, forgotten.Runtime)
+}
+
 func TestAnAgentIsForgottenOnlyWithoutAConnection(t *testing.T) {
 	t.Parallel()
 	application := agentApplication(t)

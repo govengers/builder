@@ -63,6 +63,15 @@ export function getAgentRuns(client: runtime.Client, parameters: AgentRunsListQu
   return client.read(reads.agentRuns, parameters, options)
 }
 
+export interface RunPartsParameters {
+  id: string
+}
+
+/** GET /api/v1/runs/{id}/parts (socket target 'runParts'). */
+export function getRunParts(client: runtime.Client, parameters: RunPartsParameters, options?: runtime.RequestOptions): Promise<runtime.ListResponse<types.RunItem>> {
+  return client.read(reads.runParts, parameters, options)
+}
+
 export interface RunFiguresParameters {
   project?: string
 }
@@ -103,6 +112,7 @@ export const reads = {
   runs: runtime.liveRead<RunsListQuery, runtime.ListResponse<types.RunItem>>({ target: 'runs', path: '/runs', pathParameters: [], list: true }),
   "runs.item": runtime.liveRead<RunsItemParameters, types.RunItem>({ target: 'runs.item', path: '/runs/{id}', pathParameters: ['id'], list: false }),
   agentRuns: runtime.liveRead<AgentRunsListQuery, runtime.ListResponse<types.RunItem>>({ target: 'agentRuns', path: '/agent-runs', pathParameters: [], list: true }),
+  runParts: runtime.liveRead<RunPartsParameters, runtime.ListResponse<types.RunItem>>({ target: 'runParts', path: '/runs/{id}/parts', pathParameters: ['id'], list: true }),
   runFigures: runtime.liveRead<RunFiguresParameters, types.RunFiguresItem>({ target: 'runFigures', path: '/run-figures', pathParameters: [], list: false }),
   insights: runtime.liveRead<InsightsParameters, types.InsightsItem>({ target: 'insights', path: '/insights', pathParameters: [], list: false }),
   agents: runtime.liveRead<AgentsParameters, runtime.ListResponse<types.AgentItem>>({ target: 'agents', path: '/agents', pathParameters: [], list: true }),
@@ -116,6 +126,7 @@ export const live = {
   runs: reads.runs,
   "runs.item": reads['runs.item'],
   agentRuns: reads.agentRuns,
+  runParts: reads.runParts,
   runFigures: reads.runFigures,
   insights: reads.insights,
   agents: reads.agents,

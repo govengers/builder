@@ -266,7 +266,7 @@ func TestAReadThatFailedForGoodIsReportedAndWaitsForTheNextResync(t *testing.T) 
 	require.Error(t, dispatcher.Ready(t.Context()), "readiness reports it")
 	require.InDelta(t, 1, counted(t, registry, "runs_dispatch_read_failures_total"), 0)
 	require.Empty(t, armed, "nothing is tried again")
-	require.EqualValues(t, 1, refusing.Failures.Load())
+	require.EqualValues(t, 2, refusing.Failures.Load(), "the reads of the split runs due and of the open runs, reported once")
 	queued, err := application.Runs.ByID(t.Context(), run)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, queued.State, "the run stays queued")
@@ -447,7 +447,7 @@ func TestAWatchedRunWhoseReadFailedForGoodInAResyncIsReported(t *testing.T) {
 	refusing := application.NewRefusingRuns(t)
 	dispatcher, registry := newDispatcher(t, application, dispatching{
 		runs: refusing.Service, feed: scriptedFeed{listening: func() {
-			refusing.Pass.Store(1) // the read of the open runs; the watched run's read fails
+			refusing.Pass.Store(2) // the reads of the split runs due and of the open runs; the watched run's read fails
 			refusing.Break.Store(true)
 		}},
 	})

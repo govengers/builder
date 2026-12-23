@@ -15,6 +15,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 )
 
@@ -39,6 +40,18 @@ func (d *decisions) Decided(_ context.Context, ended model.Assignment, results j
 	d.ended, d.results = append(d.ended, ended), append(d.results, results)
 	return nil
 }
+
+// The rest of a units source: a units run's build, units, cancel and lost agent are 3b-2's tests'.
+func (*decisions) BuildOf(context.Context, model.Run) (protocol.BuildAssignment, error) {
+	return protocol.BuildAssignment{}, nil
+}
+
+func (*decisions) Next(context.Context, uuid.UUID, int, func(context.Context, service.NewAssignment) (model.Assignment, error)) error {
+	return nil
+}
+func (*decisions) RunCancelled(context.Context, model.Run) error     { return nil }
+func (*decisions) AgentLost(context.Context, uuid.UUID) error        { return nil }
+func (*decisions) PinnedAgents(context.Context) ([]uuid.UUID, error) { return nil, nil }
 
 func (d *decisions) seen() ([]model.Assignment, []json.RawMessage) {
 	d.mutex.Lock()
@@ -65,7 +78,7 @@ func newUnitsSetup(t *testing.T, afterFunc func(time.Duration, func()) func() bo
 	decided := &decisions{}
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait,
-		Execution: testapplication.ExecutionOptions{OnAgents: true, AgentDecider: decided, AgentAfterFunc: afterFunc},
+		Execution: testapplication.ExecutionOptions{OnAgents: true, AgentUnits: decided, AgentAfterFunc: afterFunc},
 	})
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	hello := testapplication.NewHello()
@@ -93,9 +106,9 @@ func writeUnitAssignment(t *testing.T, observer *pgx.Conn, held heldUnit) {
 	t.Helper()
 	run, unit, agent, session := held.run, held.unit, held.agent, held.session
 	_, err := observer.Exec(t.Context(), `
-		WITH running AS (UPDATE runs SET state = 'running', started_at = now(), agent_id = $2 WHERE id = $1 RETURNING id)
+		WITH running AS (UPDATE runs SET state = 'running', started_at = now(), agent_id = $2, command = NULL, units = $5 WHERE id = $1 RETURNING id)
 		INSERT INTO assignments (id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at)
-		SELECT $3, id, 'unit', 'example.com/shop/cart', 1, $2, $4, 1, 'assigned', now() FROM running`, run, agent, unit, session)
+		SELECT $3, id, 'unit', 'example.com/shop/cart', 1, $2, $4, 1, 'assigned', now() FROM running`, run, agent, unit, session, unitsDeclaration)
 	require.NoError(t, err)
 }
 
@@ -251,4 +264,23 @@ func TestARestartedAgentsUnitIsGivenUpAlone(t *testing.T) {
 	require.Len(t, ended, 1)
 	require.Equal(t, model.Errored(model.SummaryAgentRestarted), ended[0].Outcome)
 	require.Equal(t, model.RunStateRunning, awaitRun(t, setup.application, setup.run, func(model.Run) bool { return true }).State)
+}
+
+// A report of another fence than the held unit's is refused and answered nothing: the unit is
+// settled only where the record shows it ended, so its own report's settled is the first (B83).
+func TestAReportOfAnotherFenceSettlesNoHeldUnit(t *testing.T) {
+	t.Parallel()
+	setup := newUnitsSetup(t, nil)
+	exit := 0
+	finished := protocol.Finished{Type: protocol.TypeFinished, Assignment: setup.unit, Fence: 2, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}}
+
+	setup.agent.Send(finished)
+	setup.application.Events.AwaitFields(t, map[string]string{"name": "run.agent_finish", "run.id": setup.unit.String(), "run.finish_refused": "true"})
+	require.True(t, setup.application.Execution.Dispatcher.HoldsUnit(setup.unit))
+	finished.Fence = 1
+	setup.agent.Send(finished)
+
+	var settled protocol.Settled
+	setup.agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, int64(1), settled.Fence)
 }

@@ -62,6 +62,7 @@ type Assignment struct {
 	SandboxID    *string
 	TimedOut     bool
 	Load         []byte
+	Payload      []byte
 }
 
 type Leadership struct {
@@ -103,6 +104,7 @@ type Recipe struct {
 	TimeoutSeconds int32
 	Kind           string
 	Units          []byte
+	Parts          []byte
 }
 
 type Run struct {
@@ -167,6 +169,12 @@ type Run struct {
 	RequestID          *uuid.UUID
 	TimedOut           bool
 	Load               []byte
+	Parts              []byte
+	ParentRun          *uuid.UUID
+	Part               *string
+	ShardIndex         *int32
+	ShardTotal         *int32
+	PartMergedAt       *time.Time
 }
 
 type RunFact struct {
@@ -209,6 +217,7 @@ type RunFact struct {
 	AssignMilliseconds    *int64
 	DeliverMilliseconds   *int64
 	ReportMilliseconds    *int64
+	ParentRun             *uuid.UUID
 }
 
 type RunFactsAll struct {
@@ -251,6 +260,7 @@ type RunFactsAll struct {
 	AssignMilliseconds    *int64
 	DeliverMilliseconds   *int64
 	ReportMilliseconds    *int64
+	ParentRun             *uuid.UUID
 }
 
 type RunFactsDefault struct {

@@ -302,6 +302,7 @@ type Execution struct {
 	LogService    *service.LogService
 	Dispatcher    *service.Dispatcher
 	Git           *controller.GitController
+	AgentObjects  *controller.AgentObjectsController
 	LogStream     *controller.LogController
 	// Housekeeping runs a pass when a test calls its Pass; nothing schedules it.
 	Housekeeping        *service.HousekeepingService
@@ -371,8 +372,8 @@ type ExecutionOptions struct {
 	// AgentRhythm is the agents' socket's timing; its zero fields take B82's.
 	AgentRhythm controller.AgentRhythm
 	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor;
-	// AgentDecider decides the ends of builds' and units' assignments (W11), nil for none.
-	AgentDecider service.AssignmentDecider
+	// AgentUnits is the planning of units runs on the agents (W11), nil for none.
+	AgentUnits service.UnitsSource
 	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
 	OnAgents       bool
 	AgentAfterFunc func(delay time.Duration, work func()) func() bool
@@ -532,8 +533,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		LookupDeadline: options.LookupDeadline, Leadership: application.leadership(),
 	})
 	require.NoError(t, err)
-	execution.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: execution.Intake, MaximumPackBytes: MaximumPackBytes})
-	require.NoError(t, err)
+	execution.newRemoteControllers(t, application.Keys)
 	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout, Holder: application.Identities})
 	require.NoError(t, err)
 	retention := options.Retention
@@ -572,4 +572,17 @@ func (a *Application) AwaitIntake(t *testing.T, run uuid.UUID) *model.Run {
 	require.NoError(t, err)
 	require.NotEqual(t, model.RunStateWaiting, decided.State, "its intake decided it")
 	return decided
+}
+
+// newRemoteControllers wires the routes of git's protocol: the push of a run, and what an agent
+// on another host fetches its objects from (B134).
+func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService) {
+	t.Helper()
+	var err error
+	e.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: e.Intake, MaximumPackBytes: MaximumPackBytes})
+	require.NoError(t, err)
+	objects, err := service.NewAgentObjects(&service.AgentObjectsOptions{KeyService: keys, Holdings: e.Dispatcher, Repositories: e.Remote})
+	require.NoError(t, err)
+	e.AgentObjects, err = controller.NewAgentObjectsController(objects)
+	require.NoError(t, err)
 }

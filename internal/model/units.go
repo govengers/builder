@@ -148,11 +148,13 @@ func (u Units) WithDefaults(recipeTimeout time.Duration) Units {
 	return u
 }
 
-// withUnitDefaults answers recipes with every units declaration's unset timeout filled in
-// (Units.WithDefaults); the caller's recipes stay as they are.
-func withUnitDefaults(recipes []Recipe) []Recipe {
+// withRecipeDefaults answers recipes with every units declaration's unset timeout filled in
+// (Units.WithDefaults) and every part's defaults (withPartDefaults); the caller's recipes stay as
+// they are.
+func withRecipeDefaults(recipes []Recipe) []Recipe {
 	filled := slices.Clone(recipes)
 	for index, recipe := range filled {
+		filled[index] = withPartDefaults(recipe)
 		if recipe.Units != nil {
 			units := recipe.Units.WithDefaults(recipe.Timeout)
 			filled[index].Units = &units

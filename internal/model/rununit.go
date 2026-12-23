@@ -30,7 +30,7 @@ const (
 // decides it errored.
 const MaximumUnitRequeues = 2
 
-// The bounds of a unit's import path and directory in bytes (00051): the import path is part of
+// The bounds of a unit's import path and directory in bytes (00056): the import path is part of
 // the index entries, which hold at most a third of a page.
 const (
 	maximumUnitName      = 2048
