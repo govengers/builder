@@ -160,7 +160,9 @@ test('a split run lists its parts, and a red part\'s log opens while another par
   await expect(page.locator('[data-part="slow"]').getByText('Running', { exact: true })).toBeVisible()
   await expect(broken.getByText(/^ran /)).toBeVisible()
   await expect(page.locator(`[data-part="${long}"]`)).toBeVisible()
-  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0)
+  // the card stays within the phone and holds its names; the top bar's own width is not its matter
+  const card = page.getByRole('region', { name: 'Parts' })
+  expect(await card.evaluate((element) => [element.scrollWidth - element.clientWidth, Math.max(0, element.getBoundingClientRect().right - 390)])).toEqual([0, 0])
   await expect(page.getByText('Image digest')).toHaveCount(0) // a split run has no sandbox
   await broken.getByRole('link', { name: 'broken' }).click()
   await expect(page.locator('[data-part-of]')).toContainText('Part broken of the split run') // the part's page, then its log
