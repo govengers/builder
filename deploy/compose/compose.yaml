@@ -159,6 +159,7 @@ services:
       METRICS_ADDRESS: ":9091"
       BUILDER_URL: http://server:8080
       BUILDER_AGENT_KEY: ${BUILDER_AGENT_KEY:-}
+      RUNTIME: docker # this host's engine; a cluster's agent is deploy/kubernetes (B152)
       DOCKER_SOCKET: /var/run/docker.sock
       # This host's agent reads the server's repositories by path (B134); compose.agent.yaml is another host's.
       OBJECTS_FROM: directory
