@@ -24,6 +24,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // objectsKey is the agent key the test server admits.
@@ -229,7 +230,7 @@ func TestTheKeyNeverReachesGit(t *testing.T) {
 	recorded := filepath.Join(directory, "recorded")
 	wrapper := filepath.Join(directory, "git")
 	script := "#!/bin/sh\n{ echo \"$*\"; env; } >> '" + recorded + "'\nexec git \"$@\"\n"
-	require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700)) //nolint:gosec // G306: a test's executable
+	testprocess.WriteExecutable(t, wrapper, script)
 	store := server.storeWith(t, func(options *hostshare.Options) { options.Git = wrapper })
 
 	_, err := store.Fetch(t.Context(), server.project, "run", commit)

@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/origin"
+	"github.com/govengers/builder/internal/testprocess"
 )
 
 // silentBeforeHead accepts every request and never sends its head.
@@ -248,7 +249,7 @@ func flushingBackend(t *testing.T, served *bareOrigin, keepAlive int, preparatio
 	t.Helper()
 	directory := t.TempDir()
 	hook := filepath.Join(directory, "slow-pack-objects")
-	require.NoError(t, os.WriteFile(hook, fmt.Appendf(nil, "#!/bin/sh\nsleep %g\nexec \"$@\"\n", preparation.Seconds()), 0o700)) //nolint:gosec // G306: the hook runs
+	testprocess.WriteExecutable(t, hook, fmt.Sprintf("#!/bin/sh\nsleep %g\nexec \"$@\"\n", preparation.Seconds()))
 	configuration := filepath.Join(directory, "gitconfig")
 	require.NoError(t, os.WriteFile(configuration, fmt.Appendf(nil, "[uploadpack]\n\tpackObjectsHook = %s\n\tkeepAlive = %d\n", hook, keepAlive), 0o600))
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
