@@ -326,6 +326,36 @@ WHERE due.id > @after::uuid
 ORDER BY due.id
 LIMIT @maximum;
 
+-- name: LockRun :one
+-- A run's row locked until the transaction ends. It comes before the rows of its assignments
+-- and units (B143): their ends, their handing out and a cancel take turns, so none deadlocks
+-- another and the last end sees that it is the last. No key lock: what only refers to the run
+-- does not wait.
+SELECT id FROM runs WHERE id = @id FOR NO KEY UPDATE;
+
+-- name: LockRuns :many
+-- LockRun of several runs, in the order of their ids.
+SELECT id FROM runs WHERE id = ANY(@ids::uuid[]) ORDER BY id FOR NO KEY UPDATE;
+
+-- name: SetRunPlan :exec
+-- The hash of a units run's plan as it was checked at its queue (B120).
+UPDATE runs SET plan_sha256 = @plan_sha256 WHERE id = @id;
+
+-- name: SetRunSkippedPackages :exec
+-- How many packages of a units run its build left no unit of: without tests, and excluded by
+-- their constraints (B120).
+UPDATE runs SET untested_packages = @untested, excluded_packages = @excluded WHERE id = @id;
+
+-- name: GetRunPlan :one
+SELECT plan_sha256 FROM runs WHERE id = @id;
+
+-- name: SetRunFirstFailure :exec
+-- A run's first red unit, written by the decision that makes it (B124): never twice.
+UPDATE runs SET first_failure = @first_failure WHERE id = @id AND first_failure IS NULL;
+
+-- name: GetRunFirstFailure :one
+SELECT first_failure FROM runs WHERE id = @id;
+
 -- name: LockRunLine :exec
 -- Orders, until the transaction ends, the queueing of the runs of one line (B142): it is taken
 -- before any run's row is locked, so two of them never wait for each other, and what one reads of

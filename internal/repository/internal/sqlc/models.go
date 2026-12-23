@@ -180,6 +180,10 @@ type Run struct {
 	Line               *string
 	PartFiles          []byte
 	FilesManifest      *string
+	PlanSha256         []byte
+	FirstFailure       []byte
+	UntestedPackages   *int64
+	ExcludedPackages   *int64
 }
 
 type RunBlob struct {

@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -160,24 +159,22 @@ func TestTheQueueOfUnitsIsReadByRunAndRankAndCancelled(t *testing.T) {
 	var queued []string
 	var after *model.RunUnit
 	for {
-		page, err := stored.Queued(t.Context(), after, 1)
+		page, err := stored.Queued(t.Context(), first.ID, after, 1)
 		require.NoError(t, err)
 		if len(page) == 0 {
 			break
 		}
-		queued = append(queued, page[0].Run.String()+" "+page[0].Unit)
+		queued = append(queued, page[0].Unit)
 		after = &page[0]
 	}
-	require.Len(t, queued, 3)
-	require.Less(t, slices.Index(queued, first.ID.String()+" example.com/a"), slices.Index(queued, first.ID.String()+" example.com/b"))
+	require.Equal(t, []string{"example.com/a", "example.com/b"}, queued, "in the order of their ranks, the decided one not")
 
 	cancelled, err := stored.CancelQueued(t.Context(), first.ID)
 	require.NoError(t, err)
 	require.Equal(t, 2, cancelled, "the decided unit stays")
-	page, err := stored.Queued(t.Context(), nil, 10)
+	page, err := stored.Queued(t.Context(), second.ID, nil, 10)
 	require.NoError(t, err)
-	require.Len(t, page, 1)
-	require.Equal(t, second.ID, page[0].Run)
+	require.Len(t, page, 1, "another run's unit stays")
 }
 
 // A move that saw a holding does not write over a later one: the agent lost and the unit held

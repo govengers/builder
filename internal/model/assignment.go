@@ -122,6 +122,19 @@ func (a Assignment) GivenUpOn(end GiveUp) (Assignment, error) {
 	return ended, nil
 }
 
+// TakenAgain answers a unit's given-up assignment held again, by agent on session with payload,
+// under the next fence (B143): a run has one assignment per unit attempt. Everything the agent
+// before it reported goes; one that was not given up, or no unit's, is ErrConflict.
+func (a Assignment) TakenAgain(agent, session uuid.UUID, payload json.RawMessage) (Assignment, error) {
+	if a.Kind != AssignmentKindUnit || a.State != AssignmentStateGivenUp {
+		return Assignment{}, fmt.Errorf("take assignment %s again: it is a %s, %s: %w", a.ID, a.Kind, a.State, ErrConflict)
+	}
+	return Assignment{
+		ID: a.ID, Run: a.Run, Kind: a.Kind, Unit: a.Unit, Attempt: a.Attempt,
+		Agent: agent, Session: session, Fence: a.Fence + 1, State: AssignmentStateAssigned, Payload: payload,
+	}, nil
+}
+
 // Held says whether the assignment still holds its agent's slot.
 func (a Assignment) Held() bool { return a.State == AssignmentStateAssigned }
 
@@ -135,12 +148,19 @@ func (a Assignment) IsOf(agent uuid.UUID, fence int64) bool {
 // ends the sandbox at timeoutSeconds plus it, so the binary's own timeout reports first (B123).
 const UnitSandboxGrace = 30 * time.Second
 
+// BuildUploadBound is what a build's agent has after the build to store its test binaries on
+// the server (B143, B144).
+const BuildUploadBound = 15 * time.Minute
+
 // AssignmentBound is how long an assignment of the run may run on its agent (B85's backstop
-// counts it): a command and a build the recipe's timeout, a unit its timeout plus its sandbox's
-// grace.
+// counts it): a command the recipe's timeout, a build that and the upload of its binaries, a unit
+// its timeout plus its sandbox's grace.
 func (r Run) AssignmentBound(kind AssignmentKind) time.Duration {
 	if kind == AssignmentKindUnit && r.Recipe.Units != nil {
 		return r.Recipe.Units.WithDefaults(r.Recipe.Timeout).Timeout + UnitSandboxGrace
+	}
+	if kind == AssignmentKindBuild {
+		return r.Recipe.Timeout + BuildUploadBound
 	}
 	return r.Recipe.Timeout
 }

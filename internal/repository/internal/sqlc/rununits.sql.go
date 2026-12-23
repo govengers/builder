@@ -7,6 +7,7 @@ package sqlc
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -103,27 +104,40 @@ func (q *Queries) GetRunUnitByAssignment(ctx context.Context, assignmentID *uuid
 	return i, err
 }
 
+const hasAssignedRunUnit = `-- name: HasAssignedRunUnit :one
+SELECT EXISTS (SELECT FROM run_units WHERE run_id = $1 AND state = 'assigned')
+`
+
+// Whether the record holds a unit of the run assigned: its agent's grace and backstops see to the
+// run then (B143).
+func (q *Queries) HasAssignedRunUnit(ctx context.Context, runID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, hasAssignedRunUnit, runID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const listQueuedRunUnits = `-- name: ListQueuedRunUnits :many
 SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary FROM run_units
-WHERE state = 'queued'
-    AND (run_id, rank, unit, attempt) > ($1::uuid, $2::bigint, $3::text, $4::bigint)
-ORDER BY run_id, rank, unit, attempt
+WHERE run_id = $1 AND state = 'queued'
+    AND (rank, unit, attempt) > ($2::bigint, $3::text, $4::bigint)
+ORDER BY rank, unit, attempt
 LIMIT $5
 `
 
 type ListQueuedRunUnitsParams struct {
-	AfterRun     uuid.UUID
+	RunID        uuid.UUID
 	AfterRank    int64
 	AfterUnit    string
 	AfterAttempt int64
 	Maximum      int32
 }
 
-// A page of every run's waiting units in the order of their runs and ranks, after the unit the
-// page before ended with; unit and attempt tell units of one rank apart.
+// A page of a run's waiting units in the order of their ranks, after the unit the page before
+// ended with; unit and attempt tell units of one rank apart.
 func (q *Queries) ListQueuedRunUnits(ctx context.Context, arg ListQueuedRunUnitsParams) ([]RunUnit, error) {
 	rows, err := q.db.Query(ctx, listQueuedRunUnits,
-		arg.AfterRun,
+		arg.RunID,
 		arg.AfterRank,
 		arg.AfterUnit,
 		arg.AfterAttempt,
@@ -240,6 +254,77 @@ func (q *Queries) ListRunUnits(ctx context.Context, arg ListRunUnitsParams) ([]R
 	return items, nil
 }
 
+const listRunsWithQueuedUnits = `-- name: ListRunsWithQueuedUnits :many
+SELECT run.id, run.project_id FROM runs AS run
+WHERE run.state = 'running' AND run.project_id = ANY($1::uuid[])
+    AND EXISTS (SELECT FROM run_units AS unit WHERE unit.run_id = run.id AND unit.state = 'queued')
+ORDER BY run.id
+`
+
+type ListRunsWithQueuedUnitsRow struct {
+	ID        uuid.UUID
+	ProjectID uuid.UUID
+}
+
+// The running runs of the projects that have units waiting, the oldest first, each with its project.
+func (q *Queries) ListRunsWithQueuedUnits(ctx context.Context, projects []uuid.UUID) ([]ListRunsWithQueuedUnitsRow, error) {
+	rows, err := q.db.Query(ctx, listRunsWithQueuedUnits, projects)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRunsWithQueuedUnitsRow{}
+	for rows.Next() {
+		var i ListRunsWithQueuedUnitsRow
+		if err := rows.Scan(&i.ID, &i.ProjectID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWaitingUnits = `-- name: ListWaitingUnits :many
+SELECT run.project_id, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
+FROM run_units AS unit
+JOIN runs AS run ON run.id = unit.run_id
+WHERE unit.state = 'queued' AND run.state = 'running' AND run.project_id = ANY($1::uuid[])
+GROUP BY run.project_id
+ORDER BY since, run.project_id
+LIMIT 1000
+`
+
+type ListWaitingUnitsRow struct {
+	ProjectID uuid.UUID
+	Units     int64
+	Since     time.Time
+}
+
+// What each of the projects' running units runs have waiting for a slot, the longest waiting first.
+// Bounded at 1000 projects (fewer than ten exist): one past them is offered only once others drain.
+func (q *Queries) ListWaitingUnits(ctx context.Context, projects []uuid.UUID) ([]ListWaitingUnitsRow, error) {
+	rows, err := q.db.Query(ctx, listWaitingUnits, projects)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWaitingUnitsRow{}
+	for rows.Next() {
+		var i ListWaitingUnitsRow
+		if err := rows.Scan(&i.ProjectID, &i.Units, &i.Since); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const moveRunUnit = `-- name: MoveRunUnit :execrows
 UPDATE run_units SET
     state = $1, requeues = $2, assignment_id = $3,
@@ -302,4 +387,43 @@ func (q *Queries) MoveRunUnit(ctx context.Context, arg MoveRunUnitParams) (int64
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const tallyRunUnits = `-- name: TallyRunUnits :one
+SELECT (SELECT coalesce(runs.untested_packages, 0) FROM runs WHERE runs.id = $1)::bigint AS untested,
+       (SELECT coalesce(runs.excluded_packages, 0) FROM runs WHERE runs.id = $1)::bigint AS excluded,
+       count(*) FILTER (WHERE state IN ('queued', 'assigned')) AS waiting,
+       count(*) FILTER (WHERE outcome = 'green') AS green,
+       count(*) FILTER (WHERE outcome = 'red') AS red,
+       count(*) FILTER (WHERE outcome = 'errored') AS errored,
+       count(*) FILTER (WHERE outcome = 'red' AND assignment_id IN
+           (SELECT assignments.id FROM assignments WHERE assignments.run_id = $1 AND assignments.timed_out)) AS timed_out
+FROM run_units WHERE run_units.run_id = $1
+`
+
+type TallyRunUnitsRow struct {
+	Untested int64
+	Excluded int64
+	Waiting  int64
+	Green    int64
+	Red      int64
+	Errored  int64
+	TimedOut int64
+}
+
+// What a run's unit attempts came to, in one row however many there are (B125), and the packages
+// the run has none of.
+func (q *Queries) TallyRunUnits(ctx context.Context, runID uuid.UUID) (TallyRunUnitsRow, error) {
+	row := q.db.QueryRow(ctx, tallyRunUnits, runID)
+	var i TallyRunUnitsRow
+	err := row.Scan(
+		&i.Untested,
+		&i.Excluded,
+		&i.Waiting,
+		&i.Green,
+		&i.Red,
+		&i.Errored,
+		&i.TimedOut,
+	)
+	return i, err
 }

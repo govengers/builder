@@ -32,8 +32,15 @@ func TestNoAssignmentIsWrittenForARevokedAgent(t *testing.T) {
 	require.Equal(t, model.RunStateQueued, stored.State)
 	require.Nil(t, stored.AgentID)
 
+	// a unit's assignment is written only for a running run (B143)
+	running := queuedOf(t, repositories)
+	_, err = repositories.Runs.Move(t.Context(), running.ID, "assign", func(current model.Run) (model.Run, error) {
+		return current.Assigned(model.Take{Agent: agentKey(t, repositories), Session: uuid.New(), Taken: time.Now()})
+	})
+	require.NoError(t, err)
+
 	_, err = repositories.Runs.CreateAssignment(t.Context(), model.Assignment{
-		ID: uuid.New(), Run: run.ID, Kind: model.AssignmentKindUnit, Agent: agent, Session: uuid.New(), Fence: 1, State: model.AssignmentStateAssigned,
+		ID: uuid.New(), Run: running.ID, Kind: model.AssignmentKindUnit, Agent: agent, Session: uuid.New(), Fence: 1, State: model.AssignmentStateAssigned,
 	})
 	require.ErrorIs(t, err, model.ErrKeyRevoked)
 }

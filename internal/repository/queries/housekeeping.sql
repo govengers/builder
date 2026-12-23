@@ -40,10 +40,15 @@ WHERE run_id = ANY(@ids::uuid[]) AND pruned_at IS NULL
 RETURNING run_id, pruned_at;
 
 -- name: ListRunFiles :many
--- What housekeeping needs to know of the runs its listing of runs/ and of the refs found.
+-- What housekeeping needs to know of the runs its listing of runs/ and of the refs found. A
+-- build's or a unit's directory is named by its assignment's id, and is its run's (B143).
 SELECT runs.id, runs.project_id, runs.state, run_files.pruned_at AS files_pruned_at
 FROM runs LEFT JOIN run_files ON run_files.run_id = runs.id
-WHERE runs.id = ANY(@ids::uuid[]);
+WHERE runs.id = ANY(@ids::uuid[])
+UNION ALL
+SELECT assignments.id, runs.project_id, runs.state, run_files.pruned_at AS files_pruned_at
+FROM assignments JOIN runs ON runs.id = assignments.run_id LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE assignments.id = ANY(@ids::uuid[]) AND assignments.id <> assignments.run_id;
 
 -- name: ListProjectIDs :many
 -- The projects of these ids that exist.

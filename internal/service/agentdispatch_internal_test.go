@@ -403,7 +403,8 @@ func TestAFinishedTakesItsPendingResults(t *testing.T) {
 }
 
 // A unit's backstop counts its timeout and its sandbox's grace (timeoutSeconds plus 30 s, B123),
-// a build's its recipe's timeout, each from its own assignment, beside B85's margins.
+// a build's its recipe's timeout and the 15 minutes to store its binaries (B143), each from its
+// own assignment, beside B85's margins.
 func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 	t.Parallel()
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
@@ -423,7 +424,7 @@ func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 
 	require.Len(t, delays, 2)
 	require.InDelta(t, (15*time.Minute + 10*time.Minute + 30*time.Second + 5*time.Minute - 10*time.Minute).Seconds(), delays[0].Seconds(), 2)
-	require.InDelta(t, (15*time.Minute + time.Hour + 5*time.Minute - 10*time.Minute).Seconds(), delays[1].Seconds(), 2)
+	require.InDelta(t, (15*time.Minute + time.Hour + 15*time.Minute + 5*time.Minute - 10*time.Minute).Seconds(), delays[1].Seconds(), 2)
 	require.Equal(t, dispatched{agent: agent.key, fence: 1}, dispatch.running[unit.ID])
 	require.Equal(t, unit, dispatch.units[unit.ID])
 }

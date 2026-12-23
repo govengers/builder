@@ -13,12 +13,16 @@ import (
 )
 
 // writeAssignment writes the assignment a run's move decided (B83, B123), in the move's
-// transaction: a new one, a new fence of the same id, or its end. It answers false when the
-// assignment is no longer the one the move saw (another move of it won), so the caller decides
-// again; nothing when the move left it as it was.
+// transaction: a new one, a new fence of the same id, or its end. It takes the run's row lock
+// first (the lock order at MoveAssignment). It answers false when the assignment is no longer the
+// one the move saw (another move of it won), so the caller decides again; nothing when the move
+// left it as it was.
 func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *model.Assignment) (bool, error) {
 	if next == nil || (current != nil && sameAssignment(*next, *current)) {
 		return true, nil
+	}
+	if _, err := queries.LockRun(ctx, next.Run); err != nil {
+		return false, err
 	}
 	if next.Held() && (current == nil || next.Fence != current.Fence) {
 		if err := holdAgent(ctx, queries, next.Agent); err != nil {
@@ -124,13 +128,21 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 // the move back as a *model.DecisionError, which matches no condition of the model whatever its
 // cause. A move that lost its guard is model.ErrConflict and writes nothing. The run of a
 // build or unit assignment does not move: its verdict is its planning's (W11).
+//
+// The one lock order (B143): the planning's handing mutex, then the run's row (several in the order
+// of their ids), then the rows of its assignments and units. It holds for every transaction: one
+// that locks or writes an assignment or a unit takes the run's row first, also when the run itself
+// is written last or not at all (writeAssignment does it for every write of an assignment, an
+// upload before it shares the assignment's row). A statement of its own that locks one row and
+// nothing else (the record of a sandbox) needs no run lock. Inside that, the dispatch's mutex is
+// taken only briefly, to fit a unit to its agent.
 func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operation string, move func(current model.Assignment) (model.Assignment, error),
 	decided func(ctx context.Context, ended model.Assignment) error,
 ) (*model.Assignment, error) {
 	var moved *model.Assignment
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		row, err := queries.GetAssignment(ctx, id)
+		row, err := assignmentUnderItsRun(ctx, queries, id)
 		if err != nil {
 			return err
 		}
@@ -168,6 +180,19 @@ func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operat
 	return moved, nil
 }
 
+// assignmentUnderItsRun reads an assignment with its run's row locked first (B143): read before
+// the lock only to learn the run.
+func assignmentUnderItsRun(ctx context.Context, queries *sqlc.Queries, id uuid.UUID) (sqlc.Assignment, error) {
+	row, err := queries.GetAssignment(ctx, id)
+	if err != nil {
+		return row, err
+	}
+	if _, err := queries.LockRun(ctx, row.RunID); err != nil {
+		return row, err
+	}
+	return queries.GetAssignment(ctx, id)
+}
+
 // writeBuildImage writes the image a build ran in to its run (B91): the run's units go out with
 // it. Nothing for any other assignment, or a build that named none.
 func writeBuildImage(ctx context.Context, queries *sqlc.Queries, ended model.Assignment) error {
@@ -185,8 +210,8 @@ func (r *RunRepository) GiveUpUnits(ctx context.Context, run uuid.UUID, summary 
 	if err != nil {
 		return fmt.Errorf("list the held units of run %s: %w", run, mapError(err))
 	}
-	if len(held) > heldUnitAssignmentsOfAgentBound {
-		return fmt.Errorf("list the held units of run %s: more than %d", run, heldUnitAssignmentsOfAgentBound)
+	if len(held) > heldUnitAssignmentsOfRunBound {
+		return fmt.Errorf("list the held units of run %s: more than %d", run, heldUnitAssignmentsOfRunBound)
 	}
 	for _, id := range held {
 		_, err := r.MoveAssignment(ctx, id, "giveUpAssignment", func(current model.Assignment) (model.Assignment, error) {
@@ -213,6 +238,8 @@ func (r *RunRepository) AssignmentByID(ctx context.Context, id uuid.UUID) (*mode
 const (
 	heldUnitAssignmentsBound        = 10000
 	heldUnitAssignmentsOfAgentBound = 1000
+	// a run's: every unit of it (B120) and its build, spread over the agents
+	heldUnitAssignmentsOfRunBound = 2501
 )
 
 // HeldUnitAssignments answers the builds' and units' assignments agents hold, oldest first (B83,
@@ -249,10 +276,16 @@ func toAssignments(rows []sqlc.Assignment) []model.Assignment {
 }
 
 // CreateAssignment writes a new assignment, a unit's the planning hands out (B123), in the
-// transaction ctx carries; model.ErrConflict when its id, or its run's kind, unit and attempt,
-// exist already (00045).
+// transaction ctx carries; model.ErrConflict when its run is not running, or when its id, or its
+// run's kind, unit and attempt, exist already (00045).
 func (r *RunRepository) CreateAssignment(ctx context.Context, assignment model.Assignment) (*model.Assignment, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
+	if _, err := queries.LockRunForBlobs(ctx, assignment.Run); err != nil { // running, and locked (B143)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = model.ErrConflict
+		}
+		return nil, fmt.Errorf("create assignment %s of run %s: %w", assignment.ID, assignment.Run, mapError(err))
+	}
 	kept, err := writeAssignment(ctx, queries, &assignment, nil)
 	switch {
 	case err != nil:
