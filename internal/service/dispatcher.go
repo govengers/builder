@@ -229,6 +229,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	}
 	dispatcher.agents.Pause(dispatcher.led)
 	dispatcher.agents.Hold(true) // until a resynchronisation releases them (B139)
+	options.RunService.OnRedPart(func(split uuid.UUID) { dispatcher.agents.Reddened(split, time.Now()) })
 	for _, collector := range []prometheus.Collector{dispatcher.readFailures, dispatcher.expiryRetries} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("dispatcher: register metrics: %w", err)
@@ -1129,6 +1130,10 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.intake.LeftWaiting(run.ID)
 	}
 	d.writeUnitLog(run) // before the switch ends the log's followers
+	if run.ParentRun != nil && !run.SplitRedAt.IsZero() {
+		// Before the offer, whose answer lookup may take long, and before a withdrawal frees a slot.
+		d.agents.Reddened(*run.ParentRun, run.SplitRedAt)
+	}
 	switch run.State {
 	case model.RunStateWaiting:
 		d.arm(ctx, run)

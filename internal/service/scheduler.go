@@ -52,13 +52,24 @@ func NewScheduler(options *SchedulerOptions) (*Scheduler, error) {
 // Offer takes a queued run of a project: it starts at once when a slot is free and it has a turn,
 // else it waits. A run offered again while it waits or runs is taken once.
 func (s *Scheduler) Offer(run, project uuid.UUID, queuedAt time.Time) {
+	s.offer(waitingRun{run: run, project: project, queuedAt: queuedAt})
+}
+
+func (s *Scheduler) offer(offered waitingRun) {
 	s.mutex.Lock()
-	if _, running := s.running[run]; running || s.queue.has(run) {
+	if _, running := s.running[offered.run]; running || s.queue.has(offered.run) {
 		s.mutex.Unlock()
 		return
 	}
-	s.queue.add(waitingRun{run: run, project: project, queuedAt: queuedAt})
+	s.queue.add(offered)
 	s.startWaiting(true)
+}
+
+// reddened puts the waiting parts of the split run behind all other waiting runs (B139).
+func (s *Scheduler) reddened(split uuid.UUID, redAt time.Time) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.queue.reddened(split, redAt)
 }
 
 // Limit sets the most runs of each project executing at once, none for a project without an

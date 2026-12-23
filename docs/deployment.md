@@ -557,7 +557,10 @@ kubectl apply -k <overlay>
 ```
 
 A drained agent does not end, since its StatefulSet would start it again: it stays connected without a slot and
-ready, with the annotation `builder.drained` on its pod, until its pod goes. The change may be the upgrade above,
+ready, with the annotation `builder.drained` on its pod, until its pod goes. A further `kill -USR1` does
+nothing. The drain outlives the container: one the kubelet starts again in the same pod (a crash, a restart of
+its node) finds the annotation and takes no run. An account without `patch` on its pod drains all the same and says so
+once (`agent.drain_mark_failing`); one without `get` does not start. The change may be the upgrade above,
 `kubectl delete -k <overlay>`, a node's drain, or, to take runs again with nothing changed,
 `kubectl delete pod builder-agent-<node>-0`. Queued runs wait meanwhile. A split run (one with units) is running,
 not queued: its waiting units go to other agents. With no other agent that could take them it waits for two
@@ -631,10 +634,9 @@ What happens to runs:
 **Draining** (design B153). `SIGUSR1` to the agent's process drains it; the signal reaches it through tini. The
 agent reports the drain, the leader takes its slots away and answers once no further assignment is on its way; a
 server that does not lead for the moment answers when it leads again. The
-agent ends when it has that answer and holds nothing, with exit code 0. A second `SIGUSR1`, or a stop (`SIGTERM`),
-ends it at once: what still runs ends `errored` "the agent stopped", and the exit code is 143. Under `on-failure`
-Docker starts an agent again that a second `SIGUSR1` ended; `docker compose stop` ends it for now, and a restart of
-Docker or of its host brings it back. A drained agent stays down until `up`.
+agent ends when it has that answer and holds nothing, with exit code 0. A further `SIGUSR1` does nothing. A stop
+(`SIGTERM`, `docker compose stop`) ends it at once: what still runs ends `errored` "the agent stopped", and the
+exit code is 143; a restart of Docker or of its host brings it back. A drained agent stays down until `up`.
 
 - Update the server first. A server of an older release never answers a drain: the agent waits until it is stopped.
 - Take the compose files of the new release before the first drain. A drained agent stays down only under their

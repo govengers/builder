@@ -296,9 +296,16 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
+}
+
+// Reddened implements Agents.
+func (d *AgentDispatch) Reddened(split uuid.UUID, redAt time.Time) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.queue.reddened(split, redAt)
 }
 
 // Withdraw implements Agents: a run that ended in the record leaves the queue, and its agent gets

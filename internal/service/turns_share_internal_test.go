@@ -14,6 +14,7 @@ import (
 func TestTheFreeSlotsAreSharedByWaitingUnitsAndRuns(t *testing.T) {
 	t.Parallel()
 	first, second, other := uuid.New(), uuid.New(), uuid.New()
+	splitRed := uuid.New() // a split run with a red part
 	start := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC)
 	after := func(seconds int) time.Time { return start.Add(time.Duration(seconds) * time.Second) }
 	units := func(project uuid.UUID, count, since int) model.WaitingUnits {
@@ -60,6 +61,11 @@ func TestTheFreeSlotsAreSharedByWaitingUnitsAndRuns(t *testing.T) {
 		"units before a run as old": {
 			free: 1, units: []model.WaitingUnits{units(first, 10, 0)}, runs: []waitingRun{run(second, 0)}, shares: map[uuid.UUID]int{first: 1},
 		},
+		"units before an older part of a split run with a red part": {
+			free: 1, units: []model.WaitingUnits{units(first, 10, 1)},
+			runs:   []waitingRun{{run: uuid.New(), project: second, split: splitRed, queuedAt: after(0)}},
+			shares: map[uuid.UUID]int{first: 1},
+		},
 		"a run of the units' project counts in their limit": {
 			free: 4, limits: map[uuid.UUID]int{first: 2}, units: []model.WaitingUnits{units(first, 10, 1)}, runs: []waitingRun{run(first, 0)},
 			shares: map[uuid.UUID]int{first: 1},
@@ -76,6 +82,7 @@ func TestTheFreeSlotsAreSharedByWaitingUnitsAndRuns(t *testing.T) {
 			for _, waiting := range table.runs {
 				queue.add(waiting)
 			}
+			queue.reddened(splitRed, time.Now())
 			executing := map[uuid.UUID]int{}
 			for project, count := range table.executing {
 				executing[project] = count

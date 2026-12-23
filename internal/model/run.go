@@ -106,9 +106,13 @@ type Run struct {
 	// SplitQueuedAt is when a part's split run was queued, zero for a run that is no part. Only
 	// the reads that queue a run fill it (ByID, ByIDAt, InStates).
 	SplitQueuedAt time.Time
-	StartedAt     *time.Time
-	FinishedAt    *time.Time
-	CancelledAt   *time.Time
+	// SplitRedAt is when the first part of a part's split run ended red, zero while none did; the
+	// same reads fill it. It is on this process's monotonic clock: the age the database's clock
+	// gives (B99), counted back from before the read.
+	SplitRedAt  time.Time
+	StartedAt   *time.Time
+	FinishedAt  *time.Time
+	CancelledAt *time.Time
 	// Stages are the boundaries the run passed between its states (B8); ServerVersion is the
 	// version of the server that executed it or recorded its end.
 	Stages Stages

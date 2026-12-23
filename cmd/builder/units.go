@@ -24,6 +24,7 @@ func runUnits(arguments []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	err := build.Run(ctx, build.Options{
+		Log:         os.Stdout,
 		Workspace:   units.WorkspaceDirectory,
 		Plan:        filepath.Join(units.InputsDirectory, units.PlanName),
 		Outputs:     units.OutputsDirectory,

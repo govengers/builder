@@ -144,6 +144,9 @@ const (
 type OutputBounds struct {
 	Bytes   int64
 	Entries int
+	// Aside names a file at the top of the outputs that the copy passes by, uncounted and not
+	// copied; "" for none.
+	Aside string
 }
 
 // Output is one file CopyOutputs copied: its size and the sha256 of its bytes as copied, and its
@@ -249,12 +252,13 @@ type outputCopy struct {
 	fault       func(step string) error                       // a test's seam for the target's faults: nil, or a step's error instead of its call
 	bytesLeft   int64
 	entriesLeft int
+	aside       string
 	buffer      []byte
 	copied      []Output
 }
 
 func newOutputCopy(ctx context.Context, from, into string, bounds OutputBounds, fault func(step string) error) (*outputCopy, error) {
-	copying := &outputCopy{ctx: ctx, fault: fault, bytesLeft: bounds.Bytes, entriesLeft: bounds.Entries}
+	copying := &outputCopy{ctx: ctx, fault: fault, bytesLeft: bounds.Bytes, entriesLeft: bounds.Entries, aside: bounds.Aside}
 	source, err := os.OpenRoot(from)
 	if err != nil {
 		return nil, err
@@ -335,6 +339,9 @@ func (c *outputCopy) directory(directory *outputDirectory) ([]*outputDirectory, 
 // directory made in the target and added to subdirectories, anything else skipped unopened.
 func (c *outputCopy) entry(directory *outputDirectory, entry os.DirEntry, subdirectories *[]*outputDirectory) error {
 	node := directory.child(entry.Name())
+	if node.depth == 1 && entry.Name() == c.aside && !entry.IsDir() {
+		return nil
+	}
 	switch {
 	case c.entriesLeft == 0:
 		return fmt.Errorf("%w: past %s", ErrOutputsTooMany, directory.self())

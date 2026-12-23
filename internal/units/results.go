@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"time"
 )
 
 // The bounds of a build's compile logs in its results (B120): each log is cut to its first and
@@ -37,6 +38,17 @@ type BuildResults struct {
 	Report   json.RawMessage `json:"report"`
 	Binaries []BuiltBinary   `json:"binaries"`
 	Logs     []CompileLog    `json:"logs"`
+}
+
+// StepsName is the file of its outputs a build writes its steps' times to. It is a figure: it
+// counts against no bound of the outputs, and nothing about it can change the build's end.
+const StepsName = "steps.json"
+
+// BuildSteps are the times of a build's own steps (B120): the listing and the compiles. Each is
+// nil where it was not measured, never a zero for it. The job's word, for measuring only.
+type BuildSteps struct {
+	List    *time.Duration `json:"list,omitempty"`
+	Compile *time.Duration `json:"compile,omitempty"`
 }
 
 // BuiltBinary is one test binary a build left: its index (BinaryName), sha256 and bytes.
