@@ -31,6 +31,22 @@ type PartFiles struct {
 	Outputs  []string    `json:"outputs,omitempty"`
 	Inputs   []PartInput `json:"inputs,omitempty"`
 	Prepares bool        `json:"prepares,omitempty"`
+	// Needs marks a follower's run (B168): the parts whose files it must be given. Without them
+	// it is not the run its command says, so it is never one without them.
+	Needs []string `json:"needs,omitempty"`
+}
+
+// Unfed is the first needed part of whose files the run is given none, false when it has some of
+// each.
+func (f PartFiles) Unfed() (string, bool) { return unfed(f.Needs, f.Inputs) }
+
+func unfed(needs []string, inputs []PartInput) (string, bool) {
+	for _, need := range needs {
+		if !slices.ContainsFunc(inputs, func(input PartInput) bool { return strings.HasPrefix(input.Name, need+"/") }) {
+			return need, true
+		}
+	}
+	return "", false
 }
 
 // PartInput is one file a follower or a closing part is given: its name below the inputs directory
@@ -52,7 +68,7 @@ func (f PartFiles) Unwritten(files []RunBlob) (string, bool) {
 }
 
 // None says whether there are no files at all.
-func (f PartFiles) None() bool { return len(f.Outputs) == 0 && len(f.Inputs) == 0 }
+func (f PartFiles) None() bool { return len(f.Outputs) == 0 && len(f.Inputs) == 0 && len(f.Needs) == 0 }
 
 // Policy is the execution policy a run with these files is recorded and looked up under (B74,
 // B140): the policy and what the run declares or is given, hashed. A run that stores other files,
@@ -61,7 +77,7 @@ func (f PartFiles) Policy(policy string) string {
 	if f.None() || policy == "" {
 		return policy
 	}
-	sorted := PartFiles{Outputs: slices.Sorted(slices.Values(f.Outputs)), Inputs: slices.Clone(f.Inputs)}
+	sorted := PartFiles{Outputs: slices.Sorted(slices.Values(f.Outputs)), Inputs: slices.Clone(f.Inputs), Needs: slices.Sorted(slices.Values(f.Needs))}
 	slices.SortFunc(sorted.Inputs, func(left, right PartInput) int { return strings.Compare(left.Name, right.Name) })
 	encoded, err := json.Marshal(sorted)
 	if err != nil {
@@ -98,8 +114,9 @@ func ClosingInputs(parts []Run, files map[uuid.UUID][]RunBlob) ([]PartInput, []R
 
 // FollowerInputs are the files a follower of that name is given of the parts it needs (B168), as
 // ClosingInputs answers them. wanted are the runs the split run gives those parts, each at its
-// commit and tree; files are taken only from the green run among parts that is one of them, else
-// none are given. files are those of the needed parts.
+// commit and tree; files are taken only from the green run among parts that is one of them, and
+// only when they are all its record names (FilesManifest; an answered run's is its source's),
+// else none are given. files are those of the needed parts.
 func FollowerInputs(follower string, wanted, parts []Run, files map[uuid.UUID][]RunBlob) ([]PartInput, []RunBlob, error) {
 	needed := make([]Run, 0, len(wanted))
 	for _, want := range wanted {
@@ -111,7 +128,16 @@ func FollowerInputs(follower string, wanted, parts []Run, files map[uuid.UUID][]
 		part.Files.Outputs = want.Files.Outputs // each declared one is owed
 		needed = append(needed, part)
 	}
-	return partInputs(follower, needed, files)
+	inputs, rows, err := partInputs(follower, needed, files)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, part := range needed {
+		if FilesManifest(files[part.ID]) != part.FilesManifest {
+			return nil, nil, PartInputsError(SummaryLine(follower + " not run: the record holds other files of " + part.PartLabel() + " than it ended with"))
+		}
+	}
+	return inputs, rows, nil
 }
 
 // preparedFor says whether got is the green run of want: of the same split run, with its command,
@@ -131,8 +157,8 @@ func partInputs(taker string, parts []Run, files map[uuid.UUID][]RunBlob) ([]Par
 	var bytes int64
 	refused := func(why string) error { return PartInputsError(SummaryLine(taker + " not run: " + why)) }
 	count := 0
-	for _, held := range files {
-		count += len(held)
+	for _, part := range parts {
+		count += len(files[part.ID])
 	}
 	// before any output is looked for: files over the bound are read cut off
 	if count > MaximumClosingInputs {

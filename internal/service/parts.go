@@ -346,7 +346,7 @@ func (s *PartsService) finish(ctx context.Context, parent model.Run, declared in
 		return s.conclude(ctx, parent.ID, model.Errored(string(refused)), "[builder] "+string(refused)+"\n")
 	}
 	slices.SortStableFunc(parts, func(left, right model.Run) int { return left.PartMergedAt.Compare(*right.PartMergedAt) })
-	outcome, line := model.MergeParts(declared, parts, followers), ""
+	outcome, line := model.MergeParts(parent, declared, parts), ""
 	if unrun {
 		outcome, line = model.ClosingNotRun(outcome, parts)
 	}

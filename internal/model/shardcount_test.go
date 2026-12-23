@@ -119,7 +119,11 @@ func TestAPartWithATargetHoldsAsManyShardsAsItRan(t *testing.T) {
 	closed.Recipe.Parts = append(slices.Clone(parent.Recipe.Parts), Part{Name: ClosingPartName, Command: []string{"cover"}, Shards: 1, Timeout: time.Minute, Closing: true})
 	queuedClosing := closed.partRun(closed.Recipe.Parts[2], "")
 	assert.True(t, closed.Holds(chosen), "before the closing part is queued")
-	assert.True(t, closed.Holds(append(slices.Clone(chosen), queuedClosing)), "and after")
+	done := slices.Clone(chosen)
+	for index := range done {
+		done[index].State, done[index].Verdict, done[index].PartMergedAt = RunStateFinished, VerdictGreen, new(time.Now())
+	}
+	assert.True(t, closed.Holds(append(done, queuedClosing)), "and after")
 	assert.False(t, parent.Holds(chosen[1:]), "a shard is missing")
 	assert.False(t, parent.Holds(chosen[2:]), "the part is missing")
 	assert.False(t, parent.Holds(parent.WithShards(map[string]int{"cli": 1}).PartRuns("")[1:]))

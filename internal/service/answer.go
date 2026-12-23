@@ -153,6 +153,9 @@ func (s *AnswerService) answer(ctx context.Context, run model.Run, claim func() 
 	if !run.Answerable() {
 		return nil, fmt.Errorf("%w: a full recipe or a fresh run", errNoAnswer)
 	}
+	if need, unfed := run.Files.Unfed(); unfed {
+		return nil, fmt.Errorf("%w: the run is not given the files of %s", errNoAnswer, need)
+	}
 	// Every step's time is recorded before its result is judged: a lookup that ends at a step
 	// still says what it spent there.
 	timed := stepTimer(ctx)

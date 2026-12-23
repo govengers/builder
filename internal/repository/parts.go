@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -400,7 +401,11 @@ func queueFollower(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID,
 	if err != nil {
 		return err
 	}
-	inputs, held, err := model.FollowerInputs(follower.Runs[0].Part, follower.Needs, parts, files)
+	recorded, err := recordedFiles(ctx, queries, parts, names)
+	if err != nil {
+		return err
+	}
+	inputs, held, err := model.FollowerInputs(follower.Runs[0].Part, follower.Needs, recorded, files)
 	if err != nil {
 		return err
 	}
@@ -415,6 +420,27 @@ func queueFollower(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID,
 		}
 	}
 	return nil
+}
+
+// recordedFiles are parts with what each needed one that was answered from the record must hold:
+// its source's files (B168). A source that is gone records none.
+func recordedFiles(ctx context.Context, queries *sqlc.Queries, parts []model.Run, needed []string) ([]model.Run, error) {
+	recorded := slices.Clone(parts)
+	for index, part := range recorded {
+		if part.AnsweredFrom == nil || !slices.Contains(needed, part.Part) {
+			continue
+		}
+		source, err := getRun(ctx, queries, *part.AnsweredFrom)
+		switch {
+		case errors.Is(mapError(err), model.ErrNotFound):
+			recorded[index].FilesManifest = ""
+		case err != nil:
+			return nil, err
+		default:
+			recorded[index].FilesManifest = source.FilesManifest
+		}
+	}
+	return recorded, nil
 }
 
 // splitParts are the runs of a split run's parts, in id order, as a transaction reads them.

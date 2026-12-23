@@ -76,6 +76,10 @@ func TestTheClosingPartRunsAfterTheDeclaredParts(t *testing.T) {
 	require.True(t, found)
 	require.Equal(t, model.ClosingPartName, last.Part)
 	require.Equal(t, &split.ID, last.ParentRun)
+	require.False(t, split.Holds(append(parts, last)), "the parts have not ended")
+	for index := range parts {
+		parts[index] = ended(parts[index], model.VerdictGreen)
+	}
 	require.True(t, split.Holds(append(parts, last)))
 	require.False(t, split.Holds(append(parts[:1], last)), "a part is missing")
 

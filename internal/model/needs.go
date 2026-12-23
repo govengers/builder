@@ -73,8 +73,7 @@ func (r Run) Followers(parts []Run) Followers {
 			followers.Never = append(followers.Never, NotRun{Part: part, Blocker: blocker})
 			continue
 		}
-		merged := !slices.ContainsFunc(parts, func(run Run) bool { return slices.Contains(part.Needs, run.Part) && run.PartMergedAt == nil })
-		if merged && allGreen(part.Needs, parts) {
+		if allGreen(part.Needs, parts) {
 			followers.Due = append(followers.Due, part)
 		} else {
 			followers.Held = append(followers.Held, part)
@@ -97,11 +96,11 @@ func blockerOf(needs []string, parts []Run) (Run, bool) {
 	return Run{}, false
 }
 
-// allGreen says whether each of the needed parts has its run, ended green.
+// allGreen says whether each of the needed parts has its run, ended green and merged.
 func allGreen(needs []string, parts []Run) bool {
 	return !slices.ContainsFunc(needs, func(name string) bool {
 		index := slices.IndexFunc(parts, ofPart(name))
-		return index < 0 || !parts[index].State.Ended() || parts[index].Verdict != VerdictGreen
+		return index < 0 || !mergedGreen(parts[index])
 	})
 }
 

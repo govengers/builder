@@ -282,7 +282,7 @@ func (r Run) partRun(part Part, commit string) Run {
 	return Run{
 		ProjectID: r.ProjectID, Project: r.Project,
 		Recipe: Recipe{Name: r.Recipe.Name, Command: part.Command, Timeout: part.Timeout, Kind: r.Recipe.Kind},
-		Image:  cmp.Or(part.Image, r.Image), Files: PartFiles{Outputs: part.Outputs, Prepares: r.prepares(part.Name)}, State: RunStateQueued, Commit: commit, Tree: r.Tree, TreeTotals: r.TreeTotals,
+		Image:  cmp.Or(part.Image, r.Image), Files: PartFiles{Outputs: part.Outputs, Prepares: r.prepares(part.Name), Needs: part.Needs}, State: RunStateQueued, Commit: commit, Tree: r.Tree, TreeTotals: r.TreeTotals,
 		RequestedBy: r.RequestedBy, Fresh: r.Fresh, ParentRun: &r.ID, Part: part.Name,
 	}
 }
@@ -301,9 +301,10 @@ func (r Run) WithShards(counts map[string]int) Run {
 
 // Holds says whether parts, in id order, are ones the split run's declaration makes: first one
 // run for every part that follows none and each of its shards, with its command and timeout, and
-// at least one (B136); then those of followers, a follower's shards together and only behind the
-// green runs of the parts it needs (B168); and, once every follower is there, at most one of the
-// closing part (B140). A part with a target has as many shards as its runs say, at most the
+// at least one (B136); then those of followers, a follower's shards together, only behind the
+// green and merged runs of the parts it needs and each given files of every one of them (B168);
+// and, once every follower is there and every run is green and merged, at most one of the closing
+// part (B140). A part with a target has as many shards as its runs say, at most the
 // declared ones. A declaration this server cannot read makes none.
 func (r Run) Holds(parts []Run) bool {
 	chosen := map[string]int{}
@@ -340,7 +341,8 @@ func (r Run) holdsLater(parts, rest []Run) bool {
 			break
 		}
 		runs := r.shardRuns(part, "")
-		if len(rest) < len(runs) || !declaredAs(runs, rest[:len(runs)]) || !allGreen(part.Needs, parts) {
+		if len(rest) < len(runs) || !declaredAs(runs, rest[:len(runs)]) || !allGreen(part.Needs, parts) ||
+			slices.ContainsFunc(rest[:len(runs)], func(run Run) bool { _, missing := unfed(part.Needs, run.Files.Inputs); return missing }) {
 			return false
 		}
 		delete(waiting, part.Name)
@@ -350,7 +352,9 @@ func (r Run) holdsLater(parts, rest []Run) bool {
 		return true
 	}
 	closing, found := r.ClosingPart()
-	return found && len(waiting) == 0 && declaredAs([]Run{r.partRun(closing, "")}, rest)
+	before := parts[:len(parts)-len(rest)]
+	return found && len(waiting) == 0 && declaredAs([]Run{r.partRun(closing, "")}, rest) &&
+		!slices.ContainsFunc(before, func(run Run) bool { return !mergedGreen(run) })
 }
 
 // declaredAs says whether the runs are the declared ones, one for one.
@@ -382,13 +386,44 @@ func SummaryParentEnded(parent Run) string {
 	return "run " + parent.ID.String() + " ended without its parts"
 }
 
-// MergeParts is the outcome of a split run of declared parts whose every part ended (B138):
+// mergedGreen says whether the part's run ended green and is in its split run's log.
+func mergedGreen(run Run) bool {
+	return run.State.Ended() && run.Verdict == VerdictGreen && run.PartMergedAt != nil
+}
+
+// lacking is how many parts of the declaration, the closing one included, have not all their
+// runs among parts.
+func (r Run) lacking(parts []Run) int {
+	lacking := 0
+	for _, part := range r.Recipe.Parts {
+		runs, want := 0, part.Shards
+		for _, run := range parts {
+			if run.Part != part.Name {
+				continue
+			}
+			runs++
+			if part.Target != 0 {
+				want = max(run.Shard.Total, 1)
+			}
+		}
+		if part.Closing {
+			want = 1
+		}
+		if runs != want {
+			lacking++
+		}
+	}
+	return lacking
+}
+
+// MergeParts is the outcome of the split run whose declared parts' runs all ended (B138):
 // errored unless parts are exactly that many, above none, and all ended; else red if any part is red,
 // else errored if any is errored or was cancelled, else green. parts are in the order they were
 // merged: the exit code is that of the first red one whose command has one, a command that failed
 // by itself before one that timed out. A split run timed out (B132) only when every red part did.
-// It is never green while a follower of its declaration has no run (B168).
-func MergeParts(declared int, parts []Run, followers Followers) Outcome {
+// It is never green while a part of parent's declaration, a follower or the closing part too,
+// lacks a run (B168).
+func MergeParts(parent Run, declared int, parts []Run) Outcome {
 	ended := 0
 	for _, part := range parts {
 		if part.State.Ended() {
@@ -410,16 +445,17 @@ func MergeParts(declared int, parts []Run, followers Followers) Outcome {
 			recorded++
 		}
 	}
+	lacking := parent.lacking(parts)
 	switch {
 	case len(red) > 0:
 		return Outcome{
 			Verdict: VerdictRed, TimedOut: !slices.ContainsFunc(red, func(part Run) bool { return !part.TimedOut }), ExitCode: partsExitCode(red),
-			Summary: partsSummary("red", red, len(parts)),
+			Summary: SummaryLine(partsSummary("red", red, len(parts)) + blocking(parent.Followers(parts).Never, errored)),
 		}
 	case len(errored) > 0:
 		return Outcome{Verdict: VerdictErrored, Summary: partsSummary("errored", errored, len(parts))}
-	case followers.Unrun() > 0:
-		return Errored(fmt.Sprintf("%d declared parts did not run", followers.Unrun()))
+	case lacking > 0:
+		return Errored(fmt.Sprintf("%d declared parts did not run", lacking))
 	}
 	summary := fmt.Sprintf("%d parts green", len(parts))
 	if recorded > 0 {
@@ -440,6 +476,21 @@ func partsExitCode(red []Run) *int {
 		return nil
 	}
 	return red[first].ExitCode
+}
+
+// blocking names, for a red summary, the errored parts that kept a follower from running: they
+// would else go unnamed behind the red ones (B168).
+func blocking(never []NotRun, errored []Run) string {
+	var labels []string
+	for _, part := range sortedByID(errored) {
+		if slices.ContainsFunc(never, func(not NotRun) bool { return slices.Contains(not.Part.Needs, part.Part) }) {
+			labels = append(labels, part.PartLabel())
+		}
+	}
+	if len(labels) == 0 {
+		return ""
+	}
+	return "; errored: " + strings.Join(labels, ", ")
 }
 
 // partsSummary names the parts that failed, in the order of their declaration (their ids').

@@ -214,6 +214,21 @@ func TestFilesOfAnotherTreeAreGivenToNoFollower(t *testing.T) {
 	require.Len(t, partsOfRun(t, application, id), 2)
 }
 
+// A follower is given what the preparing part ended with, or nothing.
+func TestFilesOtherThanThePartEndedWithAreGivenToNoFollower(t *testing.T) {
+	t.Parallel()
+	application, id := prepared(t)
+	_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET files_manifest = $1 WHERE parent_run = $2 AND part = 'build'", "2:00", id)
+	require.NoError(t, err)
+
+	require.NoError(t, newMerger(t, application).Settle(t.Context(), id))
+
+	run, err := application.Runs.ByID(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, "service not run: the record holds other files of build than it ended with", run.Summary)
+	require.Len(t, partsOfRun(t, application, id), 2)
+}
+
 // A follower's verdict is found again for the same tree and the same files (B74, B168).
 func TestAGreenFollowerAnswersFromTheRecord(t *testing.T) {
 	t.Parallel()

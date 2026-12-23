@@ -1,6 +1,8 @@
 package model_test
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -40,6 +42,18 @@ func inserted(runs []model.Run) []model.Run {
 	return runs
 }
 
+// fed are a follower's runs as they are inserted, given files of those names.
+func fed(runs []model.Run, names ...string) []model.Run {
+	var inputs []model.PartInput
+	for _, name := range names {
+		inputs = append(inputs, model.PartInput{Name: name, SHA256: "aa"})
+	}
+	for index := range runs {
+		runs[index].Files.Inputs = inputs
+	}
+	return inserted(runs)
+}
+
 // ended is the part ended with that verdict and merged; no verdict is a cancelled part.
 func ended(part model.Run, verdict model.Verdict) model.Run {
 	part.State, part.Verdict, part.PartMergedAt = model.RunStateFinished, verdict, new(time.Now())
@@ -73,7 +87,6 @@ func TestAFollowerNeedsAPartWithAFileDeclaredBeforeIt(t *testing.T) {
 		"a name twice":             func(parts []model.Part) { parts[1].Needs = []string{"build", "build"} },
 		"a part without outputs":   func(parts []model.Part) { parts[0].Outputs = nil },
 		"a sharded part":           func(parts []model.Part) { parts[0].Shards = 2 },
-		"a chain":                  func(parts []model.Part) { parts[2].Needs = []string{"service"} },
 		"the closing part needing": func(parts []model.Part) { parts[3].Needs = []string{"build"} },
 	} {
 		require.ErrorIs(t, validate(change), model.ErrInvalid, name)
@@ -121,7 +134,7 @@ func TestNoEndingIsGreenWithoutItsFollowers(t *testing.T) {
 				require.Len(t, followers.Never, 1, "%s, %s", build, lint)
 				require.Contains(t, followers.Lines(), "[builder] service not run: build is ")
 			}
-			outcome := model.MergeParts(len(parts), parts, followers)
+			outcome := model.MergeParts(split, len(parts), parts)
 			require.NotEqual(t, model.VerdictGreen, outcome.Verdict, "%s, %s", build, lint)
 			if build == model.VerdictRed || lint == model.VerdictRed {
 				require.Equal(t, model.VerdictRed, outcome.Verdict)
@@ -152,12 +165,24 @@ func TestASplitRunHoldsFollowersOnlyBehindTheirGreenPart(t *testing.T) {
 	require.True(t, split.Holds(first))
 
 	green := []model.Run{ended(first[0], model.VerdictGreen), first[1]}
-	followers := inserted(split.FollowerRuns(split.Recipe.Parts[1], "c0"))
+	followers := fed(split.FollowerRuns(split.Recipe.Parts[1], "c0"), "build/sandbox/test")
 	closing, _ := split.ClosingRun("c0")
 	whole := append(append([]model.Run{}, green...), followers...)
 	require.True(t, split.Holds(green))
 	require.True(t, split.Holds(whole))
-	require.True(t, split.Holds(append(whole, closing)))
+	done := []model.Run{ended(whole[0], model.VerdictGreen), ended(whole[1], model.VerdictGreen), ended(whole[2], model.VerdictGreen), ended(whole[3], model.VerdictGreen)}
+	require.True(t, split.Holds(append(done, closing)))
+	for index := range done {
+		for name, change := range map[string]func(run *model.Run){
+			"queued":     func(run *model.Run) { run.State, run.Verdict, run.PartMergedAt = model.RunStateQueued, "", nil },
+			"not merged": func(run *model.Run) { run.PartMergedAt = nil },
+			"red":        func(run *model.Run) { run.Verdict = model.VerdictRed },
+		} {
+			changed := slices.Clone(done)
+			change(&changed[index])
+			require.False(t, split.Holds(append(changed, closing)), "closing behind %d %s", index, name)
+		}
+	}
 	require.Zero(t, split.Followers(whole).Unrun())
 
 	require.False(t, split.Holds(append(append([]model.Run{}, first...), followers...)), "the needed part has not ended")
@@ -167,6 +192,13 @@ func TestASplitRunHoldsFollowersOnlyBehindTheirGreenPart(t *testing.T) {
 	require.False(t, split.Holds(append(append([]model.Run{}, green...), followers[0])), "a shard is missing")
 	require.False(t, split.Holds(append(append([]model.Run{}, green...), closing)), "closing without the followers")
 	require.False(t, split.Holds(append(append([]model.Run{}, whole...), followers...)), "followers twice")
+	unmerged := []model.Run{ended(first[0], model.VerdictGreen), first[1]}
+	unmerged[0].PartMergedAt = nil
+	require.False(t, split.Holds(append(unmerged, followers...)), "the needed part is not merged")
+	for name, inputs := range map[string][]string{"no files": nil, "another part's files": {"lint/lint.txt"}} {
+		starved := fed(split.FollowerRuns(split.Recipe.Parts[1], "c0"), inputs...)
+		require.False(t, split.Holds(append(slices.Clone(green), starved...)), name)
+	}
 }
 
 // readySplit is a split run whose preparing part ended green with its file.
@@ -183,6 +215,7 @@ func prepared() readySplit {
 	parts := inserted(split.PartRuns("c0"))
 	parts[0] = ended(parts[0], model.VerdictGreen)
 	files := map[uuid.UUID][]model.RunBlob{parts[0].ID: {{Run: parts[0].ID, Name: "sandbox/test", SHA256: "aa", Bytes: 3, Executable: true}}}
+	parts[0].FilesManifest = model.FilesManifest(files[parts[0].ID])
 	return readySplit{split: split, wanted: wanted, parts: parts, files: files}
 }
 
@@ -236,4 +269,172 @@ func TestTheClosingPartIsNotGivenAPreparingPartsFiles(t *testing.T) {
 		given = append(given, input.Name)
 	}
 	require.Equal(t, []string{"lint/lint.txt", "service/1/cover.out", "service/2/cover.out"}, given)
+}
+
+// Four preparing parts are the most one part needs; a single shard of its own, the follower
+// needed here is refused only for its needs.
+func TestAPartNeedsAtMostFourAndNoPartThatNeeds(t *testing.T) {
+	t.Parallel()
+	validate := func(preparing int, chained bool) error {
+		var parts []model.Part
+		var needs []string
+		for index := range preparing {
+			one := part(fmt.Sprintf("build%d", index), 1)
+			one.Outputs = []string{"out"}
+			parts, needs = append(parts, one), append(needs, one.Name)
+		}
+		follower := part("service", 1)
+		follower.Needs, follower.Outputs = needs, []string{"out"}
+		parts = append(parts, follower)
+		if chained {
+			last := part("last", 1)
+			last.Needs = []string{"service"}
+			parts = append(parts, last)
+		}
+		return model.NewProject{Name: "builder", Image: "example.com/sandbox:1", Recipes: []model.Recipe{splitRecipe(parts...)}}.WithDefaults().Validate()
+	}
+	require.NoError(t, validate(4, false))
+	require.ErrorIs(t, validate(5, false), model.ErrInvalid)
+	require.ErrorIs(t, validate(1, true), model.ErrInvalid)
+}
+
+func TestAFollowerIsNotGivenFilesShortOfWhatItsPartEndedWith(t *testing.T) {
+	t.Parallel()
+	ready := prepared()
+	build := ready.parts[0].ID
+	whole := append(slices.Clone(ready.files[build]), model.RunBlob{Name: "sandbox/more", SHA256: "bb"})
+	ready.wanted[0].Files.Outputs = []string{"sandbox/*"}
+	ready.parts[0].FilesManifest = model.FilesManifest(whole)
+	ready.files[build] = whole
+	_, _, err := model.FollowerInputs("service", ready.wanted, ready.parts, ready.files)
+	require.NoError(t, err)
+
+	for name, held := range map[string][]model.RunBlob{
+		"a row lost":  whole[:1],
+		"a row added": append(slices.Clone(whole), model.RunBlob{Name: "sandbox/new", SHA256: "cc"}),
+		"other bytes": {whole[0], {Name: "sandbox/more", SHA256: "dd"}},
+	} {
+		ready.files[build] = held
+		inputs, _, err := model.FollowerInputs("service", ready.wanted, ready.parts, ready.files)
+		require.ErrorIs(t, err, model.PartInputsError("service not run: the record holds other files of build than it ended with"), name)
+		require.Empty(t, inputs, name)
+	}
+}
+
+func TestAPreparingPartsFilesDoNotCountForTheClosingPart(t *testing.T) {
+	t.Parallel()
+	ready := prepared()
+	ready.files[ready.parts[0].ID] = make([]model.RunBlob, model.MaximumClosingInputs)
+	ready.files[ready.parts[1].ID] = []model.RunBlob{{Name: "lint.txt", SHA256: "bb"}}
+	inputs, _, err := model.ClosingInputs(ready.parts, ready.files)
+	require.NoError(t, err)
+	require.Len(t, inputs, 1)
+}
+
+func TestAFollowersRunIsKeyedByWhatItNeedsAndIsGiven(t *testing.T) {
+	t.Parallel()
+	split := preparedRun()
+	starved := split.FollowerRuns(split.Recipe.Parts[1], "c0")[0]
+	plain := starved
+	plain.Files.Needs = nil
+	require.NotEqual(t, plain.Policy("p"), starved.Policy("p"), "a follower is never answered as its command alone")
+	need, unfed := starved.Files.Unfed()
+	require.True(t, unfed)
+	require.Equal(t, "build", need)
+	given := fed([]model.Run{starved}, "build/sandbox/test")[0]
+	_, unfed = given.Files.Unfed()
+	require.False(t, unfed)
+	require.NotEqual(t, starved.Policy("p"), given.Policy("p"))
+}
+
+func TestARedSplitRunAlsoNamesTheErroredPartThatKeptAFollower(t *testing.T) {
+	t.Parallel()
+	split := preparedRun()
+	parts := begun(split)
+	parts[0], parts[1] = ended(parts[0], model.VerdictErrored), ended(parts[1], model.VerdictRed)
+	outcome := model.MergeParts(split, len(parts), parts)
+	require.Equal(t, model.VerdictRed, outcome.Verdict)
+	require.Equal(t, "1 of 2 parts red: lint; errored: build", outcome.Summary)
+}
+
+// declaredRuns are the runs a split run of parts has once every part has run.
+func declaredRuns(parts []model.Part) []model.Run {
+	var declared []model.Run
+	for _, one := range parts {
+		for index := 1; index <= one.Shards; index++ {
+			run := model.Run{ID: uuid.Must(uuid.NewV7()), Part: one.Name}
+			if one.Shards > 1 {
+				run.Shard = model.Shard{Index: index, Total: one.Shards}
+			}
+			declared = append(declared, run)
+		}
+	}
+	return declared
+}
+
+// gone is the combination-th way the declared runs can have gone, each missing, green, red or
+// errored: those there, and whether every one is there and green.
+func gone(declared []model.Run, combination int) (present []model.Run, every bool) {
+	endings := []model.Verdict{"", model.VerdictGreen, model.VerdictRed, model.VerdictErrored}
+	every = true
+	for _, run := range declared {
+		verdict := endings[combination%len(endings)]
+		combination /= len(endings)
+		every = every && verdict == model.VerdictGreen
+		if verdict != "" {
+			present = append(present, ended(run, verdict))
+		}
+	}
+	return present, every
+}
+
+// shapes are the declarations of up to four parts beginning with parts.
+func shapes(parts []model.Part, preparing []string) [][]model.Part {
+	var all [][]model.Part
+	if len(parts) > 0 {
+		all = append(all, parts)
+	}
+	if len(parts) == 4 || len(parts) > 0 && parts[len(parts)-1].Closing {
+		return all
+	}
+	for _, kind := range []string{"plain", "sharded", "preparing", "follower", "closing"} {
+		next := part(fmt.Sprintf("part%d", len(parts)), 1)
+		named := preparing
+		switch kind {
+		case "sharded":
+			next.Shards = 2
+		case "preparing":
+			next.Outputs = []string{"out"}
+			named = append(slices.Clone(preparing), next.Name)
+		case "follower":
+			if len(preparing) == 0 {
+				continue
+			}
+			next.Needs = preparing
+		case "closing":
+			next.Name, next.Closing = model.ClosingPartName, true
+		}
+		all = append(all, shapes(append(slices.Clone(parts), next), named)...)
+	}
+	return all
+}
+
+// Every recipe of up to four parts and every way its runs can have gone: green only when every
+// declared run is there and green.
+func TestASplitRunIsGreenOnlyWhenEveryDeclaredRunIs(t *testing.T) {
+	t.Parallel()
+	checked := 0
+	for _, parts := range shapes(nil, nil) {
+		split := model.Run{ID: uuid.Must(uuid.NewV7()), Recipe: splitRecipe(parts...)}
+		declared := declaredRuns(parts)
+		for combination := range 1 << (2 * len(declared)) {
+			present, every := gone(declared, combination)
+			outcome := model.MergeParts(split, len(present), present)
+			if (outcome.Verdict == model.VerdictGreen) != every {
+				require.Failf(t, "wrong verdict", "%+v, combination %d: %s %s", parts, combination, outcome.Verdict, outcome.Summary)
+			}
+			checked++
+		}
+	}
+	require.Greater(t, checked, 10_000)
 }

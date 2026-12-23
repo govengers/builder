@@ -277,6 +277,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 		commitWaits = application.Execution.Origins
 	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
+		PartNeeds:      true,
 		CommitWaits:    commitWaits,
 		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures, InsightsService: application.Insights, AgentHub: application.Agents,
 		RunUnitViewService:  application.UnitViews,
