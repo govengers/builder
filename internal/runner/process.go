@@ -25,20 +25,22 @@ func faultSignals() []syscall.Signal {
 // default a handler that does nothing (B87). A real fault of the runner then
 // kills it instead of panicking, which B88 already reads as `errored`. The command does not
 // inherit the ignored dispositions: Go's runtime resets every signal it handled to the default in
-// the child before execve.
-func Harden() error {
+// the child before execve. It returns the runner's `oom_score_adj`, which only a process that is
+// still dumpable can open.
+func Harden() (*OOMScore, error) {
 	if err := closeInheritedOnExec(); err != nil {
-		return fmt.Errorf("keep inherited descriptors from the command: %w", err)
+		return nil, fmt.Errorf("keep inherited descriptors from the command: %w", err)
 	}
+	score := openOOMScore()
 	if err := prctl(syscall.PR_SET_DUMPABLE, 0); err != nil {
-		return fmt.Errorf("make the runner non-dumpable: %w", err)
+		return nil, fmt.Errorf("make the runner non-dumpable: %w", err)
 	}
 	for _, faultSignal := range faultSignals() {
 		if err := ignoreInKernel(faultSignal); err != nil {
-			return fmt.Errorf("ignore %s: %w", faultSignal, err)
+			return nil, fmt.Errorf("ignore %s: %w", faultSignal, err)
 		}
 	}
-	return catchTheDefaults()
+	return score, catchTheDefaults()
 }
 
 // highestSignal is the kernel's last signal, SIGRTMAX.

@@ -27,7 +27,8 @@ func startRunner(arguments []string) error {
 	if len(arguments) != 0 {
 		return fmt.Errorf("takes no arguments, got %q", arguments)
 	}
-	if err := runner.Harden(); err != nil {
+	score, err := runner.Harden()
+	if err != nil {
 		return err
 	}
 	others, err := runner.NewNamespaceKiller()
@@ -44,6 +45,7 @@ func startRunner(arguments []string) error {
 		Environment: os.Environ(),
 		Others:      others,
 		Cgroup:      runner.CgroupDirectory,
+		OOMScore:    score,
 	})
 	if err != nil {
 		_ = connection.Close() // the runner never took it

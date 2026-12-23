@@ -55,6 +55,12 @@ func (l *eventLoop) run(ctx context.Context) error {
 		l.endEverything(command)
 		return err
 	}
+	if command.unraised != nil {
+		if err := l.runner.send(protocol.Output(fmt.Sprintf("builder runner: %v\n", command.unraised))); err != nil {
+			l.endEverything(command)
+			return err
+		}
+	}
 	pumped := l.runner.pumpOutput(command.output)
 	exited, err := l.awaitCommand(ctx, command, pumped)
 	if err != nil {
@@ -293,5 +299,5 @@ func (l *eventLoop) start(job protocol.Job) (*command, error) {
 // startIn starts the job's command in the opened directory, through its descriptor: never by the
 // job's path, which a component swapped since the open would move (B130).
 func (l *eventLoop) startIn(directory *os.File, job protocol.Job) (*command, error) {
-	return start(job, dirPath(directory), l.runner.options.Environment)
+	return start(l.runner.options.OOMScore, job, dirPath(directory), l.runner.options.Environment)
 }

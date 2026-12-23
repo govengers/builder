@@ -299,7 +299,7 @@ func TestTheLoadOfARunIsMeasuredOnTheRuntime(t *testing.T) {
 }
 
 // A job killed for memory is errored "killed for memory", with the runtime's oom event and without
-// it: the cgroup's counter, or the runtime's OOMKilled when the kernel took the runner too (B88).
+// it: the kernel takes the job and leaves the runner (B87), which reads the cgroup's counter (B88).
 func TestARunKilledForMemoryIsErrored(t *testing.T) {
 	t.Parallel()
 	for _, dropOOM := range []bool{false, true} {
@@ -308,6 +308,14 @@ func TestARunKilledForMemoryIsErrored(t *testing.T) {
 		require.Equal(t, model.VerdictErrored, result.Outcome.Verdict, "oom events dropped: %v", dropOOM)
 		require.Equal(t, agentexecute.SummaryKilledForMemory, result.Outcome.Summary, "oom events dropped: %v", dropOOM)
 	}
+}
+
+// A process the job kills itself is no kill for memory: its own exit status decides.
+func TestAJobThatKillsItsOwnChildIsNotKilledForMemory(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	result, _ := side.execute(t, side.imageID, time.Minute, 64<<20, "sh", "-c", "sleep 30 & kill -9 $!; wait $!; test $? = 137")
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
 }
 
 // An image's HEALTHCHECK never runs in a sandbox (B90): it would write the workspace.
