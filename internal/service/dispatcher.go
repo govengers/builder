@@ -1697,3 +1697,12 @@ func (d *Dispatcher) Holds(agent, project uuid.UUID) bool {
 	holdings, onAgents := d.agents.(AgentHoldings)
 	return onAgents && holdings.Holds(agent, project)
 }
+
+// Assigned implements AgentAssignments as Holds does AgentHoldings.
+func (d *Dispatcher) Assigned(agent, assignment uuid.UUID) (AssignedRun, bool) {
+	assignments, onAgents := d.agents.(AgentAssignments)
+	if !onAgents {
+		return AssignedRun{}, false
+	}
+	return assignments.Assigned(agent, assignment)
+}

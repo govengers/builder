@@ -656,6 +656,9 @@ func (r *RunRepository) Answer(ctx context.Context, id uuid.UUID, key model.Answ
 		if written == 0 {
 			return fmt.Errorf("run %s is no longer queued, or its source no longer answers it: %w", id, model.ErrConflict)
 		}
+		if err := queries.CopyRunBlobs(ctx, sqlc.CopyRunBlobsParams{RunID: id, SourceRunID: *next.AnsweredFrom}); err != nil {
+			return err
+		}
 		answered, err = getRun(ctx, queries, id)
 		return err
 	})

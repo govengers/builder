@@ -79,6 +79,10 @@ func (r *HousekeepingRepository) MarkPruned(ctx context.Context, retention time.
 			audited.Runs = append(audited.Runs, prunedRun{ID: row.RunID, Fields: []auditedField{{Field: "filesPrunedAt", Before: nil, After: row.PrunedAt}}})
 			ids = append(ids, row.RunID)
 		}
+		// The files go with the run's: their bytes when no run names them any more (B144).
+		if err := queries.DeleteRunBlobs(ctx, ids); err != nil {
+			return err
+		}
 		// Before the commit: from it on, nothing in memory may still serve these logs (B75).
 		announce(ids)
 		return nil

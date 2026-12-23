@@ -90,6 +90,7 @@ func (a *Application) Stop() {
 
 // Repositories are the repositories of a test that tests them on their own.
 type Repositories struct {
+	RunBlobs     *repository.RunBlobRepository
 	Keys         *repository.KeyRepository
 	Projects     *repository.ProjectRepository
 	Runs         *repository.RunRepository
@@ -128,7 +129,9 @@ func newRepositories(t *testing.T, pool *pgxpool.Pool) *Repositories {
 	require.NoError(t, err)
 	agents, err := repository.NewAgentRepository(&repository.AgentRepositoryOptions{Pool: pool, Auditor: audit})
 	require.NoError(t, err)
-	return &Repositories{Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Facts: facts, Rollups: rollups, Agents: agents, Audit: audit}
+	runBlobs, err := repository.NewRunBlobRepository(&repository.RunBlobRepositoryOptions{Pool: pool, Auditor: audit})
+	require.NoError(t, err)
+	return &Repositories{RunBlobs: runBlobs, Keys: keys, Projects: projects, Runs: runs, Housekeeping: housekeeping, Jobs: jobStore, Facts: facts, Rollups: rollups, Agents: agents, Audit: audit}
 }
 
 // Option changes the router of a test application.
@@ -204,6 +207,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 		Public: func(router gin.IRouter) {
 			application.Execution.Git.Register(router)
 			application.Execution.AgentObjects.Register(router)
+			application.Execution.AgentBlobs.Register(router)
 		}, Agents: application.AgentSockets.Register, Authenticated: application.Execution.LogStream.Register,
 	}
 	if leader != nil {

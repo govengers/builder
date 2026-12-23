@@ -77,7 +77,7 @@ type runTrack struct {
 	delivered  *time.Time
 	sandbox    string
 	launched   bool
-	// project is the run's, whose objects its agent may fetch (B134).
+	// project is the run's, whose objects and files its agent may fetch (B134, B144).
 	project uuid.UUID
 }
 
