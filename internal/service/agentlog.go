@@ -189,14 +189,14 @@ func (d *AgentDispatch) endCopy(run uuid.UUID, owner dispatched) {
 // copy whose bound passed, or which no agent owes a logEnd, closes at once. The caller holds the
 // mutex.
 func (d *AgentDispatch) endCopyOf(ended model.Run, owner dispatched) {
-	at := cmp.Or(ended.FinishedAt, ended.CancelledAt)
+	endedAt := cmp.Or(ended.FinishedAt, ended.CancelledAt)
 	switch {
 	case owesNoLogEnd(ended):
 		d.closeCopy(ended.ID)
-	case at == nil:
+	case endedAt == nil:
 		d.endCopy(ended.ID, owner)
-	case time.Until(at.Add(logCompletion)) > 0:
-		d.endCopyIn(ended.ID, owner, time.Until(at.Add(logCompletion)))
+	case time.Until(endedAt.Add(logCompletion)) > 0:
+		d.endCopyIn(ended.ID, owner, time.Until(endedAt.Add(logCompletion)))
 	default:
 		d.closeCopy(ended.ID)
 	}
