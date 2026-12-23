@@ -24,7 +24,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/checkout"
-	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/containers"
 	agentexecute "github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/socket"
@@ -151,9 +151,9 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: dockerSocket, Runs: 1, Limits: limits, Version: "test",
 		Emitter: emitter, Registerer: telemetry.NewRegistry(), Namespace: "builder", StopBound: 5 * time.Second,
 		Store: agent.NewFileStore(filepath.Join(data, "agent"), emitter),
-		Executions: func(shutdown context.Context, identity agent.Identity, runtime *engine.Engine) (agent.Executions, error) {
+		Executions: func(shutdown context.Context, identity agent.Identity, sandboxes containers.Runtime) (agent.Executions, error) {
 			executor, err := agentexecute.New(agentexecute.Options{
-				DataDirectory: data, Instance: identity.Instance.String(), RunnerBinary: binaries.builder, Runtime: runtime,
+				DataDirectory: data, Instance: identity.Instance.String(), RunnerBinary: binaries.builder, Runtime: sandboxes,
 				Cgroups: agentexecute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs, Labels: map[string]string{"builder.test": "1"}, Shutdown: shutdown,
 				Checkout: func(_ context.Context, _ agentexecute.Assignment, workspace string) error {
 					return os.Chmod(workspace, 0o777) //nolint:gosec // G302: the sandbox's user writes it
@@ -162,7 +162,7 @@ func hostedRun(t *testing.T, limits protocol.Limits, command string, during func
 			if err != nil {
 				return nil, err
 			}
-			seen.Executions = agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: runtime, Objects: objectsAtHand{}, Limits: limits, ProbeImage: image}) // the probe of B88 on this daemon
+			seen.Executions = agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executor, Runtime: sandboxes, Objects: objectsAtHand{}, Limits: limits, ProbeImage: image}) // the probe of B88 on this daemon
 			return seen, nil
 		},
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: 2 * time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},

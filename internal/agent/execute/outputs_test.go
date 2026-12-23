@@ -18,7 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
-	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/model"
 )
@@ -456,7 +456,7 @@ func TestASandboxHasItsInputsAndOutputs(t *testing.T) {
 	})
 	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
 
-	mounts := map[string]engine.Mount{}
+	mounts := map[string]containers.Mount{}
 	for _, mount := range runtime.specs[0].Mounts {
 		mounts[mount.Target] = mount
 	}

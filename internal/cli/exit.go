@@ -21,21 +21,27 @@ const (
 	// ExitMaintenance is a push the server refused because its object collection holds the
 	// project's repository past the push's budget (design B117): try again later.
 	ExitMaintenance ExitCode = 5
+	// ExitTimedOut is a red run its recipe's timeout ended (B132).
+	ExitTimedOut ExitCode = 6
 )
 
-// exitCodeOf answers the exit code of a run that ended: its verdict, or ExitCancelled. A run in
+// exitCodeOf answers the exit code of a run that ended: its verdict, ExitTimedOut for a red by
+// timeout, or ExitCancelled. A run in
 // any other state, or finished without a known verdict, is ExitFailure: the CLI cannot say.
-func exitCodeOf(state RunState, verdict Verdict) ExitCode {
-	switch state {
+func exitCodeOf(run Run) ExitCode {
+	switch run.State {
 	case RunStateWaiting, RunStateQueued, RunStateRunning:
 		return ExitFailure
 	case RunStateCancelled:
 		return ExitCancelled
 	case RunStateFinished:
-		switch verdict {
+		switch run.Verdict {
 		case VerdictGreen:
 			return ExitGreen
 		case VerdictRed:
+			if run.TimedOut {
+				return ExitTimedOut
+			}
 			return ExitRed
 		case VerdictErrored:
 			return ExitErrored

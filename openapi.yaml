@@ -3001,6 +3001,9 @@
           "summary": {
             "type": "string"
           },
+          "timedOut": {
+            "type": "boolean"
+          },
           "timeoutSeconds": {
             "format": "int64",
             "type": "integer"
@@ -3036,6 +3039,7 @@
           "commit",
           "tree",
           "exitCode",
+          "timedOut",
           "summary",
           "requestedBy",
           "requestedByName",

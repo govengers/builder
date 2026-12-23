@@ -22,7 +22,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
-	"github.com/govengers/builder/internal/agent/engine"
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/execute"
 	agentprotocol "github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
@@ -42,13 +42,13 @@ type fakeRuntime struct {
 	executor func() *execute.Executor
 
 	mutex   sync.Mutex
-	specs   []engine.ContainerSpec
+	specs   []containers.ContainerSpec
 	removed []string
 	killed  bool
 	lost    bool   // a kill's die event is dropped, as a daemon with a slow subscriber does
 	driver  string // the cgroup driver, systemd if empty
 	noScope bool   // a started container gets no cgroup where the agent looks
-	state   engine.ContainerState
+	state   containers.ContainerState
 
 	image    string                                // the assignment's image reference, reference if empty
 	digests  map[string]string                     // an image reference's id, imageID for any other
@@ -71,8 +71,8 @@ type fakeRuntime struct {
 	loseCreate   bool          // the container's create answers an error after it made the container
 	gone         bool          // an inspection finds no container
 	networks     []string
-	leftovers    []engine.ContainerSummary
-	leftNetworks []engine.NetworkSummary
+	leftovers    []containers.ContainerSummary
+	leftNetworks []containers.NetworkSummary
 	removedNets  []string
 }
 
@@ -109,13 +109,13 @@ func (r *fakeRuntime) RemoveNetwork(_ context.Context, name string) error {
 	return nil
 }
 
-func (r *fakeRuntime) ListOwnContainers(context.Context) ([]engine.ContainerSummary, error) {
+func (r *fakeRuntime) ListOwnContainers(context.Context) ([]containers.ContainerSummary, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	return r.leftovers, nil
 }
 
-func (r *fakeRuntime) ListOwnNetworks(context.Context) ([]engine.NetworkSummary, error) {
+func (r *fakeRuntime) ListOwnNetworks(context.Context) ([]containers.NetworkSummary, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	return r.leftNetworks, nil
@@ -130,7 +130,7 @@ func (r *fakeRuntime) CgroupDriver(context.Context) (driver, version string, err
 	return r.driver, "2", nil
 }
 
-func (r *fakeRuntime) CreateContainer(_ context.Context, spec engine.ContainerSpec) (string, error) {
+func (r *fakeRuntime) CreateContainer(_ context.Context, spec containers.ContainerSpec) (string, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.specs = append(r.specs, spec)
@@ -217,11 +217,11 @@ func (r *fakeRuntime) RemoveContainer(ctx context.Context, id string) error {
 	return nil
 }
 
-func (r *fakeRuntime) InspectContainer(context.Context, string) (engine.ContainerState, error) {
+func (r *fakeRuntime) InspectContainer(context.Context, string) (containers.ContainerState, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	if r.gone {
-		return engine.ContainerState{}, engine.ErrNotFound
+		return containers.ContainerState{}, containers.ErrNotFound
 	}
 	state := r.state
 	if r.runsUntil {
@@ -449,6 +449,7 @@ func TestAnExecutionPastItsTimeoutIsStoppedAndRed(t *testing.T) {
 	})
 	require.Equal(t, model.VerdictRed, result.Outcome.Verdict)
 	require.Equal(t, "timed out after 0 s", result.Outcome.Summary)
+	require.True(t, result.Outcome.TimedOut)
 }
 
 // A command that did not start, and a runner that ended before `exited`, are errored; a runner
@@ -469,7 +470,7 @@ func TestAnExecutionWhoseRunnerFailedOrEndedIsErrored(t *testing.T) {
 	oom, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
 		runner.started()
 		runner.runtime.mutex.Lock()
-		runner.runtime.state = engine.ContainerState{OOMKilled: true}
+		runner.runtime.state = containers.ContainerState{OOMKilled: true}
 		runner.runtime.mutex.Unlock()
 		_ = runner.connection.Close()
 	})
@@ -634,8 +635,8 @@ func TestLeftoversAreRemoved(t *testing.T) {
 	data := shortDirectory(t)
 	runtime := &fakeRuntime{
 		t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")},
-		leftovers:    []engine.ContainerSummary{{ID: "old", Labels: map[string]string{"builder.sandbox": "s1"}}},
-		leftNetworks: []engine.NetworkSummary{{ID: "n", Name: "builder-sandbox-s1", Labels: map[string]string{"builder.sandbox": "s1"}}},
+		leftovers:    []containers.ContainerSummary{{ID: "old", Labels: map[string]string{"builder.sandbox": "s1"}}},
+		leftNetworks: []containers.NetworkSummary{{ID: "n", Name: "builder-sandbox-s1", Labels: map[string]string{"builder.sandbox": "s1"}}},
 	}
 	left := filepath.Join(data, "agent", "sandboxes", "s1", "workspace")
 	require.NoError(t, os.MkdirAll(left, 0o750))
@@ -729,6 +730,7 @@ func TestAnImageThatMovedIsRefusedBeforeAnythingIsCreated(t *testing.T) {
 	require.Equal(t, model.VerdictGreen, bound.Outcome.Verdict)
 	require.Len(t, runtime.specs, 1)
 	require.Equal(t, imageID, runtime.specs[0].Image, "the container comes from the id, never from the reference")
+	require.Equal(t, reference, runtime.specs[0].Reference, "and says what the id was asked for")
 }
 
 // A checkout's error that names its summary errors the run with exactly that summary; any other
@@ -1019,7 +1021,7 @@ func TestAShutdownEndsARemovalAndTheNextStartTakesTheLeftover(t *testing.T) {
 
 	container := "id-builder-sandbox-" + run.sandbox.String()
 	run.runtime.mutex.Lock()
-	run.runtime.leftovers = []engine.ContainerSummary{{ID: container, Labels: map[string]string{"builder.sandbox": run.sandbox.String()}}}
+	run.runtime.leftovers = []containers.ContainerSummary{{ID: container, Labels: map[string]string{"builder.sandbox": run.sandbox.String()}}}
 	run.runtime.mutex.Unlock()
 	next, err := execute.New(execute.Options{
 		DataDirectory: run.data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: "builder", Runtime: run.runtime, Cgroups: run.runtime.cgroups,

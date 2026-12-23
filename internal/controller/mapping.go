@@ -59,7 +59,7 @@ func toRunItem(run model.Run) api.RunItem {
 	item := api.RunItem{
 		ID: run.ID, Project: run.Project, Recipe: run.Recipe.Name, Command: run.Recipe.Command, Units: toAPIUnits(run.Recipe.Units),
 		TimeoutSeconds: int(run.Recipe.Timeout / time.Second), Kind: api.RecipeKind(run.Recipe.Kind), Image: run.Image,
-		State: api.RunState(run.State), ExitCode: run.ExitCode, ServerVersion: optionalText(run.ServerVersion),
+		State: api.RunState(run.State), ExitCode: run.ExitCode, TimedOut: run.TimedOut, ServerVersion: optionalText(run.ServerVersion),
 		Stages: toRunStages(run.Stages), StageDurations: toStageDurations(run.StageDurations()),
 		Summary: run.Summary, RequestedBy: run.RequestedBy, RequestedByName: run.RequestedByName, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
