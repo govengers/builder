@@ -1,6 +1,7 @@
 package execute_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -43,7 +44,7 @@ func TestTheRunnersWordDecidesWhereTheHostReadsNoCgroup(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			result, _, _ := executesOn(t, time.Minute, reports(test.status, test.word), func(f *fakeRuntime) {
+			result, runtime, _ := executesOn(t, time.Minute, reports(test.status, test.word), func(f *fakeRuntime) {
 				f.options = func(options execute.Options) execute.Options {
 					options.Cgroups, options.Evidence = nil, execute.RunnersWord{}
 					return options
@@ -52,6 +53,8 @@ func TestTheRunnersWordDecidesWhereTheHostReadsNoCgroup(t *testing.T) {
 
 			require.Equal(t, test.verdict, result.Outcome.Verdict, result.Outcome.Summary)
 			assert.Equal(t, test.summary, result.Outcome.Summary)
+			assert.Equal(t, test.word.Processes != 1, runtime.killed, "the slow path")
+			assert.Nil(t, result.Load, "the runner reports no load")
 		})
 	}
 }
@@ -68,4 +71,19 @@ func TestTheHostsReadingIsNotTheRunnersToChange(t *testing.T) {
 
 	clean, _, _ := executes(t, time.Minute, reports(0, protocol.Evidence{Processes: 7, OOMKills: 3}))
 	assert.Equal(t, model.VerdictGreen, clean.Outcome.Verdict, clean.Outcome.Summary)
+}
+
+// Where the evidence is the runner's there are no cgroups of this host to prove at the agent's start, and no runtime
+// that would have to name a driver.
+func TestTheStartNeedsNoHostCgroupsForTheRunnersWord(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	runtime := &fakeRuntime{t: t}
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: "builder", Runtime: runtime,
+		Evidence: execute.RunnersWord{}, Logs: logsOf(t, data), Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, executor.ProveCgroups(t.Context(), "example.com/agent:1", "sha256:agent"))
 }

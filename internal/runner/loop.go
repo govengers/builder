@@ -93,7 +93,7 @@ func (l *eventLoop) finish(command *command, exited protocol.Exited, pumped <-ch
 			return err
 		}
 	}
-	exited.Evidence = readEvidence(l.runner.options.Cgroup) // after the last kill (B148)
+	exited.Evidence = readEvidence(cgroupOnly(l.runner.options.Cgroup)) // after the last kill (B148)
 	return l.runner.send(exited)
 }
 

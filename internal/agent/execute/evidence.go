@@ -12,7 +12,8 @@ import (
 type EvidenceSource interface {
 	Processes(containerID string, reported protocol.Evidence) (int, error)
 	OOMKills(containerID string, reported protocol.Evidence) (int64, error)
-	Load(containerID string) model.Load
+	// Load is what the cgroup has counted so far (B133); false: this source measures none.
+	Load(containerID string) (model.Load, bool)
 }
 
 // hostEvidence reads the cgroup on the agent's host, out of the sandbox's reach: the runner's
@@ -27,7 +28,9 @@ func (h hostEvidence) OOMKills(containerID string, _ protocol.Evidence) (int64, 
 	return h.cgroups.OOMKills(containerID)
 }
 
-func (h hostEvidence) Load(containerID string) model.Load { return h.cgroups.Load(containerID) }
+func (h hostEvidence) Load(containerID string) (model.Load, bool) {
+	return h.cgroups.Load(containerID), true
+}
 
 // ErrNotReported is a figure the runner could not read of its cgroup.
 var ErrNotReported = errors.New("the runner could not read this of its cgroup")
@@ -52,5 +55,5 @@ func (RunnersWord) OOMKills(_ string, reported protocol.Evidence) (int64, error)
 	return reported.OOMKills, nil
 }
 
-// Load of EvidenceSource: nothing is known.
-func (RunnersWord) Load(string) model.Load { return model.Load{} }
+// Load of EvidenceSource: the runner reports none.
+func (RunnersWord) Load(string) (model.Load, bool) { return model.Load{}, false }
