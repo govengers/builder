@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -30,6 +31,12 @@ type planOf struct {
 	end func(ctx context.Context, run model.Run) error
 	// meanwhile, when set, moves the run after its build was answered, before the build is written.
 	meanwhile func(ctx context.Context, run model.Run) error
+	// The failures the planning answers next, each once per count: of BuildOf, of AgentLost, and
+	// of Next after its units were created (a commit whose answer is lost).
+	buildFailures []error
+	lostFailures  int
+	nextFailures  int
+	nexts         int
 
 	mutex     sync.Mutex
 	builds    int
@@ -49,6 +56,12 @@ func (p *planOf) BuildOf(ctx context.Context, run model.Run) (protocol.BuildAssi
 	p.mutex.Lock()
 	p.builds++
 	end, meanwhile := p.end, p.meanwhile
+	if len(p.buildFailures) > 0 {
+		failure := p.buildFailures[0]
+		p.buildFailures = p.buildFailures[1:]
+		p.mutex.Unlock()
+		return protocol.BuildAssignment{}, failure
+	}
 	p.mutex.Unlock()
 	if end != nil {
 		if err := end(ctx, run); err != nil {
@@ -77,6 +90,7 @@ func (p *planOf) Decided(_ context.Context, ended model.Assignment, _ json.RawMe
 func (p *planOf) Next(ctx context.Context, _ uuid.UUID, free int, create func(context.Context, service.NewAssignment) (model.Assignment, error)) error {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	p.nexts++
 	for ; free > 0 && p.handed < p.ready; free-- {
 		p.handed++
 		_, err := create(ctx, service.NewAssignment{
@@ -89,6 +103,10 @@ func (p *planOf) Next(ctx context.Context, _ uuid.UUID, free int, create func(co
 		if err != nil {
 			return err
 		}
+	}
+	if p.nextFailures > 0 && p.handed > 0 {
+		p.nextFailures--
+		return errors.New("the answer of the commit was lost")
 	}
 	return nil
 }
@@ -103,6 +121,10 @@ func (p *planOf) RunCancelled(_ context.Context, run model.Run) error {
 func (p *planOf) AgentLost(_ context.Context, agent uuid.UUID) error {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	if p.lostFailures > 0 {
+		p.lostFailures--
+		return errors.New("the planning is away")
+	}
 	p.lost = append(p.lost, agent)
 	return nil
 }

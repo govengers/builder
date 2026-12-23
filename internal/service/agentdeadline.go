@@ -244,7 +244,7 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 		d.giveUp(ctx, end)
 	}
 	if d.stillValid(valid) {
-		d.agentLost(ctx, key) // the agent's units runs that still wait end (B85, PR 4)
+		d.agentLost(ctx, end) // the agent's units runs that still wait end (B85, PR 4)
 	}
 }
 

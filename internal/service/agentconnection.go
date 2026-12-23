@@ -128,12 +128,13 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	held := heldBy(running, units)
+	actions := reconcileHello(hello, held)
+	assignments := d.redeliver(agent, hello, running, units, actions) // first: it says which builds wait
 	settled, err := d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
 	if err != nil {
 		return AgentWelcome{}, err
 	}
-	actions := reconcileHello(hello, held)
-	welcome := AgentWelcome{Assignments: d.redeliver(agent, hello, running, units, actions), Settled: settled, Sent: agent.open}
+	welcome := AgentWelcome{Assignments: assignments, Settled: settled, Sent: agent.open}
 	d.act(key, generation, actions)
 	return welcome, nil
 }
@@ -177,6 +178,7 @@ func (d *AgentDispatch) beginRead() (end func()) {
 		d.mutex.Lock()
 		if d.reading--; d.reading == 0 {
 			clear(d.endedMeanwhile)
+			clear(d.takenMeanwhile)
 		}
 		d.mutex.Unlock()
 	}
@@ -227,11 +229,11 @@ func (d *AgentDispatch) settledOfHeld(ctx context.Context, key uuid.UUID, holdin
 		}) {
 			continue
 		}
-		if withheld, err := d.keepsBuild(ctx, key, held); err != nil || withheld {
-			if err != nil {
-				return nil, err
-			}
-			continue // a build of a running units run: settled once its run ended (ruling 1)
+		d.mutex.Lock()
+		withheld := d.withholds(held.Run, held.Fence)
+		d.mutex.Unlock()
+		if withheld {
+			continue // a build its run still needs (releaseBuild)
 		}
 		run, err := d.readEnd(ctx, held.Run)
 		switch {

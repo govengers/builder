@@ -279,10 +279,13 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 	return r.move(ctx, id, operation, move, moveOptions{})
 }
 
-// MoveThen is Move with after, which runs in the move's transaction once it wrote, with the run as
-// it is then; its error rolls the move back. A move that wrote nothing runs no after.
-func (r *RunRepository) MoveThen(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error), after func(ctx context.Context, moved model.Run) error) (*model.Run, error) {
-	return r.move(ctx, id, operation, move, moveOptions{after: after})
+// MoveEndingUnits is Move of a run whose build and units end with it: after runs in the move's
+// transaction once it wrote, with the run as it is then; its error rolls the move back, and a move
+// that wrote nothing runs no after. Their assignments are locked before the run is read, the order
+// of their own ends (MoveAssignment, then its decision): the two cannot deadlock, and the move is
+// decided on an end that committed meanwhile rather than lose to it.
+func (r *RunRepository) MoveEndingUnits(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error), after func(ctx context.Context, moved model.Run) error) (*model.Run, error) {
+	return r.move(ctx, id, operation, move, moveOptions{lockUnits: true, after: after})
 }
 
 // MoveAtDeadline is Move of a waiting run whose deadline passed, guarded besides on the end of the
@@ -296,11 +299,12 @@ func (r *RunRepository) MoveAtDeadline(ctx context.Context, id uuid.UUID, operat
 // maintenanceGuard is the end of a collection's window a move expects the run to hold.
 type maintenanceGuard struct{ until *time.Time }
 
-// moveOptions are a move's additions: guard, the run's maintenance end it expects (nil: none), and
-// after, run in its transaction once it wrote (nil: none).
+// moveOptions are a move's additions: guard, the run's maintenance end it expects (nil: none),
+// lockUnits, its held build and unit assignments locked first, and after, run in its transaction once it wrote (nil: none).
 type moveOptions struct {
-	guard *maintenanceGuard
-	after func(ctx context.Context, moved model.Run) error
+	guard     *maintenanceGuard
+	lockUnits bool
+	after     func(ctx context.Context, moved model.Run) error
 }
 
 // move is Move with options.
@@ -308,6 +312,11 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 	var moved *model.Run
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		if options.lockUnits {
+			if _, err := queries.LockHeldAssignmentsOfRun(ctx, id); err != nil {
+				return err
+			}
+		}
 		current, next, err := decideMove(ctx, queries, id, move)
 		if err != nil {
 			return err

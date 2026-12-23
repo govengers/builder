@@ -63,6 +63,9 @@ func (d *AgentDispatch) takeUnitAssignments(held []model.Assignment, running []m
 // (runs are the running runs by id). One whose run is not running any more is given up at once:
 // nothing else would end it. The caller holds the mutex.
 func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID]model.Run) {
+	if _, held := d.units[assignment.ID]; !held && d.reading > 0 {
+		d.takenMeanwhile[assignment.ID] = true
+	}
 	d.units[assignment.ID] = assignment
 	d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence}
 	run, found := runs[assignment.Run]
@@ -107,6 +110,9 @@ func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
 		d.endCopy(id, held)
 		delete(d.tracks, id)
 		delete(d.running, id)
+		if offer := d.offering[key]; offer != nil {
+			offer.again = true // the source's answer may be older than this end
+		}
 	}
 	agent := d.agents[key]
 	_, running := d.unitRuns[unit.Run]
@@ -114,10 +120,12 @@ func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
 	if build { // its binaries serve the run's units: settled once the run ended (the lead's ruling 1)
 		d.buildEnded(unit, key, fence)
 	}
+	withheld := d.withholds(id, fence)
 	d.mutex.Unlock()
-	if agent != nil && !build {
+	if agent != nil && !withheld {
 		agent.settle(id, fence, model.RunStateFinished, false) // a build's or unit's promotes no cache of its run
 	}
+	d.releaseBuild(unit.Run)
 	d.assign() // the units the end made ready, or the slot it freed, go out (B123)
 }
 

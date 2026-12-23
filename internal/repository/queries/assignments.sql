@@ -48,6 +48,11 @@ WHERE id = @id AND agent_id = @agent_id AND fence = @fence AND sandbox_id IS NUL
 -- name: GetAssignment :one
 SELECT * FROM assignments WHERE id = @id;
 
+-- name: LockHeldAssignmentsOfRun :many
+-- The build's and units' assignments of a run that agents hold, locked until the transaction ends:
+-- a cancel's (B123). Through assignments_run.
+SELECT id FROM assignments WHERE run_id = @run_id AND state = 'assigned' AND kind <> 'command' ORDER BY id FOR UPDATE;
+
 -- name: ListHeldUnitAssignments :many
 -- The builds' and units' assignments agents hold (B83, B85): what a leading period learns from the
 -- record at its start, beside the M3 runs. Through assignments_agent_assigned's predicate; bounded

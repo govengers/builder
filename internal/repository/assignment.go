@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -145,6 +146,25 @@ func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operat
 		return nil, fmt.Errorf("move assignment %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// GiveUpUnits gives up, with summary, every unit assignment of the run an agent holds, each decided
+// as MoveAssignment's is, in the transaction ctx carries (B123: a cancel's). One that ended
+// meanwhile stays as it ended.
+func (r *RunRepository) GiveUpUnits(ctx context.Context, run uuid.UUID, summary string, decided func(ctx context.Context, ended model.Assignment) error) error {
+	held, err := sqlc.New(r.transactions.database(ctx)).LockHeldAssignmentsOfRun(ctx, run)
+	if err != nil {
+		return fmt.Errorf("list the held units of run %s: %w", run, mapError(err))
+	}
+	for _, id := range held {
+		_, err := r.MoveAssignment(ctx, id, "giveUpAssignment", func(current model.Assignment) (model.Assignment, error) {
+			return current.GivenUpOn(model.GiveUp{Agent: current.Agent, Fence: current.Fence, Summary: summary})
+		}, decided)
+		if err != nil && !errors.Is(err, model.ErrConflict) {
+			return err
+		}
+	}
+	return nil
 }
 
 // AssignmentByID reads an assignment, or model.ErrNotFound.

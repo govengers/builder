@@ -262,8 +262,9 @@ func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, gener
 	frame.Promote = d.promotes(ctx, *run, key, finished.Fence)
 	d.mutex.Lock()
 	agent, found := d.agents[key]
+	withheld := d.withholds(frame.Assignment, frame.Fence)
 	d.mutex.Unlock()
-	if found && agent.generation == generation {
+	if found && agent.generation == generation && !withheld {
 		agent.send(frame)
 	}
 	return true

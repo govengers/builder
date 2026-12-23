@@ -25,17 +25,27 @@ func (d *AgentDispatch) stale(key uuid.UUID, generation int64, stale protocol.St
 	if d.ctx == nil || !owned || owner.agent != key || owner.fence != stale.Fence {
 		return // not dispatching yet: the agent sends it again after its reconnect
 	}
+	run := stale.Assignment
+	if unit, found := d.units[stale.Assignment]; found {
+		if unit.Kind == model.AssignmentKindUnit {
+			// Its binary was built in the run's image, which its key names (B120, B121): it runs
+			// in that image or not at all.
+			go d.giveUp(d.ctx, runEnd{run: unit.ID, agent: key, fence: stale.Fence, summary: model.SummaryImageMovedSinceBuild})
+			return
+		}
+		run = unit.Run // a build ran nothing: the run moves to the new image with it
+	}
 	d.inflight[key]++
-	go d.imageMoved(d.ctx, key, generation, stale)
+	go d.imageMoved(d.ctx, key, generation, run, stale)
 }
 
 // imageMoved writes a stale's move, attempt after attempt with backoff while the agent's connection
 // is current; then it sends the assign of the run's next fence.
-func (d *AgentDispatch) imageMoved(ctx context.Context, key uuid.UUID, generation int64, stale protocol.Stale) {
+func (d *AgentDispatch) imageMoved(ctx context.Context, key uuid.UUID, generation int64, run uuid.UUID, stale protocol.Stale) {
 	we := wideevent.Begin(d.emitter, "run.image_moved")
 	defer we.Emit()
-	we.UUID("run.id", stale.Assignment).UUID("agent.key", key).Int64("run.fence", stale.Fence)
-	moved, err := d.writeImageMoved(ctx, key, generation, stale)
+	we.UUID("run.id", run).UUID("agent.key", key).Int64("run.fence", stale.Fence)
+	moved, err := d.writeImageMoved(ctx, key, generation, run, stale)
 	d.mutex.Lock()
 	d.drain(key)
 	if err != nil {
@@ -47,6 +57,10 @@ func (d *AgentDispatch) imageMoved(ctx context.Context, key uuid.UUID, generatio
 	if moved.State.Ended() { // "the images kept moving": the feed's withdraw settles it
 		d.mutex.Unlock()
 		we.Success()
+		return
+	}
+	if moved.IsUnits() {
+		d.buildMoved(*moved, key, stale, we)
 		return
 	}
 	if owner, owned := d.running[moved.ID]; owned && owner.agent == key && owner.fence == stale.Fence {
@@ -64,19 +78,45 @@ func (d *AgentDispatch) imageMoved(ctx context.Context, key uuid.UUID, generatio
 	we.Int64("assign.seq", seq).Success()
 }
 
+// buildMoved takes a units run's build at its next fence and sends its assign, as imageMoved does
+// a command's run; the caller holds the mutex, which buildMoved releases.
+func (d *AgentDispatch) buildMoved(run model.Run, key uuid.UUID, stale protocol.Stale, we *wideevent.Event) {
+	build := *run.Assignment
+	if owner, owned := d.running[build.ID]; owned && owner.agent == key && owner.fence == stale.Fence {
+		d.unitRuns[run.ID] = run
+		d.takeUnit(build, d.unitRuns)
+		d.rebindCopy(build.ID, key, stale.Fence, build.Fence)
+	}
+	agent := d.agents[key]
+	if agent != nil {
+		delete(agent.delivered, build.ID) // the new fence is to be sent
+		seq, sent, err := d.deliverUnit(agent, run, build)
+		if sent {
+			if err != nil {
+				we.Failure(err)
+				return
+			}
+			we.Int64("assign.seq", seq).Success()
+			return
+		}
+	}
+	d.mutex.Unlock() // the session's next welcome delivers it from the record
+	we.Success()
+}
+
 // writeImageMoved is the stale's guarded write, tried again with backoff while the agent's
 // connection is current; a stale the record moved past is model.ErrConflict. A write whose commit
 // landed but whose answer was lost shows as a conflict on the next try: the record then holds the
 // run at the next fence with the digest the stale read, which is answered as written, so its assign
 // still goes (as assignedBefore does for an assignment).
-func (d *AgentDispatch) writeImageMoved(ctx context.Context, key uuid.UUID, generation int64, stale protocol.Stale) (*model.Run, error) {
+func (d *AgentDispatch) writeImageMoved(ctx context.Context, key uuid.UUID, generation int64, run uuid.UUID, stale protocol.Stale) (*model.Run, error) {
 	for attempt := 1; ; attempt++ {
 		if !d.hub.Current(key, generation) {
 			return nil, errAgentGone // the agent sends its stale again once a connection delivers
 		}
-		moved, err := d.writeImageMovedOnce(ctx, key, stale)
+		moved, err := d.writeImageMovedOnce(ctx, key, run, stale)
 		if errors.Is(err, model.ErrConflict) && attempt > 1 {
-			moved, err = d.movedBefore(ctx, key, stale)
+			moved, err = d.movedBefore(ctx, key, run, stale)
 		}
 		if err == nil || errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrInvalid) {
 			return moved, err
@@ -93,10 +133,10 @@ func (d *AgentDispatch) writeImageMoved(ctx context.Context, key uuid.UUID, gene
 
 // movedBefore answers the run if the record holds it on the agent at the fence after the stale's,
 // with the digest the stale read: an earlier attempt's write committed. model.ErrConflict otherwise.
-func (d *AgentDispatch) movedBefore(ctx context.Context, key uuid.UUID, stale protocol.Stale) (*model.Run, error) {
+func (d *AgentDispatch) movedBefore(ctx context.Context, key, id uuid.UUID, stale protocol.Stale) (*model.Run, error) {
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
-	run, err := d.runs.ByID(reading, stale.Assignment)
+	run, err := d.runs.ByID(reading, id)
 	switch {
 	case err != nil:
 		return nil, err
@@ -108,12 +148,12 @@ func (d *AgentDispatch) movedBefore(ctx context.Context, key uuid.UUID, stale pr
 }
 
 // writeImageMovedOnce is one attempt of the stale's write, fenced and bounded.
-func (d *AgentDispatch) writeImageMovedOnce(ctx context.Context, key uuid.UUID, stale protocol.Stale) (*model.Run, error) {
+func (d *AgentDispatch) writeImageMovedOnce(ctx context.Context, key, run uuid.UUID, stale protocol.Stale) (*model.Run, error) {
 	writing, release := d.hub.fence(ctx)
 	defer release()
 	attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
-	return d.runs.ImageMovedOnAgent(attempt, stale.Assignment, key, stale.Fence, stale.Digests)
+	return d.runs.ImageMovedOnAgent(attempt, run, key, stale.Fence, stale.Digests)
 }
 
 // drain ends a write that counted as the agent's assignment in flight; the caller holds the mutex.

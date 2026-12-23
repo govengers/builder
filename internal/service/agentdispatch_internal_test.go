@@ -24,7 +24,7 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 	key, run := uuid.New(), uuid.New()
 	dispatch := &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]uuid.UUID{run: key},
-		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, endedMeanwhile: map[uuid.UUID]bool{},
+		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, endedMeanwhile: map[uuid.UUID]bool{}, takenMeanwhile: map[uuid.UUID]bool{},
 	}
 	agent := &dispatchedAgent{key: key, pending: 1}
 	drained := dispatch.drained
@@ -78,10 +78,10 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: map[uuid.UUID]bool{}, opened: true}
 	return &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]uuid.UUID{},
-		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{},
+		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, takenMeanwhile: map[uuid.UUID]bool{},
 		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
 		tracks: map[uuid.UUID]*runTrack{}, units: map[uuid.UUID]model.Assignment{}, backstops: map[uuid.UUID]*deadline{},
-		graces: map[uuid.UUID]*deadline{}, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]bool{}, withheld: map[uuid.UUID]withheldBuild{},
+		graces: map[uuid.UUID]*deadline{}, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{}, withheld: map[uuid.UUID]withheldBuild{},
 		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
 }

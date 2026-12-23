@@ -334,6 +334,8 @@ const (
 	SummaryAgentDidNotReport = "the agent did not report"
 	// SummaryRunEnded is a build's or unit's assignment still held when its run had ended (W11).
 	SummaryRunEnded = "its run ended"
+	// SummaryImageMovedSinceBuild is a unit whose image moved after its run's build (B121).
+	SummaryImageMovedSinceBuild = "the image moved after the build"
 )
 
 // SummaryMaintenance is the summary of a run whose waiting deadline a collection's window moved

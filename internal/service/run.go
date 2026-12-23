@@ -27,11 +27,11 @@ import (
 // run's tree once at its intake and judges it by B71's bounds (B92).
 type RunService struct {
 	runs *repository.RunRepository
-	// runCancelled tells the planning of units runs of a cancel (RunServiceOptions.RunCancelled).
-	runCancelled func(ctx context.Context, run model.Run) error
-	pins         Pins
-	trees        Trees
-	bounds       model.TreeBounds
+	// units takes a units run's cancel (RunServiceOptions.Units).
+	units  UnitsCanceller
+	pins   Pins
+	trees  Trees
+	bounds model.TreeBounds
 	// version is what the runs this server executes or ends record as its version (B41).
 	version string
 	// counts bounds the counts of trees at once (B92), countTimeout each from its start.
@@ -104,9 +104,8 @@ type RunServiceOptions struct {
 	// ServerVersion is what the runs this server executes or ends record as its version (B41),
 	// "dev" by default.
 	ServerVersion string
-	// RunCancelled is called in a units run's cancel transaction (UnitsSource.RunCancelled), nil
-	// where no units run is executed.
-	RunCancelled func(ctx context.Context, run model.Run) error
+	// Units takes a units run's cancel in its transaction, nil where no units run is executed.
+	Units UnitsCanceller
 }
 
 // NewRunService fails without a dependency or with a bound below 1.
@@ -119,7 +118,7 @@ func NewRunService(options *RunServiceOptions) (*RunService, error) {
 		runs: options.RunRepository, pins: options.Pins, trees: options.Trees, bounds: options.TreeBounds,
 		version: cmp.Or(options.ServerVersion, "dev"),
 		counts:  make(chan struct{}, countsAtOnce), countTimeout: cmp.Or(options.CountTimeout, defaultCountTimeout),
-		flights: map[flightKey]*flight{}, runCancelled: options.RunCancelled,
+		flights: map[flightKey]*flight{}, units: options.Units,
 	}, nil
 }
 
@@ -534,18 +533,24 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 		return nil, err
 	}
 	wideevent.FromContext(ctx).UUID("run.id", id)
-	return s.runs.MoveThen(ctx, id, "cancelRun", func(current model.Run) (model.Run, error) {
+	return s.runs.MoveEndingUnits(ctx, id, "cancelRun", func(current model.Run) (model.Run, error) {
 		return current.Cancelled(caller)
 	}, s.unitsCancelled)
 }
 
-// unitsCancelled tells the planning of units runs that a units run was cancelled, in the cancel's
-// transaction: its queued units go with it (B123, PR 4). Nothing for an M3 run.
+// unitsCancelled takes a units run's cancel in its transaction (B120, B123): the planning cancels
+// its queued units, and each unit on an agent is given up and decided as given up. Nothing for an
+// M3 run.
 func (s *RunService) unitsCancelled(ctx context.Context, run model.Run) error {
-	if s.runCancelled == nil || !run.IsUnits() {
+	if s.units == nil || !run.IsUnits() {
 		return nil
 	}
-	return s.runCancelled(ctx, run)
+	if err := s.units.RunCancelled(ctx, run); err != nil {
+		return err
+	}
+	return s.runs.GiveUpUnits(ctx, run.ID, summaryRunCancelled, func(ctx context.Context, ended model.Assignment) error {
+		return s.units.Decided(ctx, ended, nil)
+	})
 }
 
 // Queue queues a waiting run whose snapshot arrived (B10, B11), or a run with ref with its

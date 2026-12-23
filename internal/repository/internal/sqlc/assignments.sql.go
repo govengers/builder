@@ -216,6 +216,32 @@ func (q *Queries) ListHeldUnitAssignmentsOfAgent(ctx context.Context, agentID uu
 	return items, nil
 }
 
+const lockHeldAssignmentsOfRun = `-- name: LockHeldAssignmentsOfRun :many
+SELECT id FROM assignments WHERE run_id = $1 AND state = 'assigned' AND kind <> 'command' ORDER BY id FOR UPDATE
+`
+
+// The build's and units' assignments of a run that agents hold, locked until the transaction ends:
+// a cancel's (B123). Through assignments_run.
+func (q *Queries) LockHeldAssignmentsOfRun(ctx context.Context, runID uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, lockHeldAssignmentsOfRun, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const recordAssignmentSandbox = `-- name: RecordAssignmentSandbox :execrows
 UPDATE assignments SET sandbox_id = $1
 WHERE id = $2 AND agent_id = $3 AND fence = $4 AND sandbox_id IS NULL
