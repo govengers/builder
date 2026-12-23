@@ -111,3 +111,53 @@ func TestAnImageNamedWholeWinsOverTheRegistry(t *testing.T) {
 	require.ErrorContains(t, err, "--image names browser:2, which the file does not")
 	require.Nil(t, written)
 }
+
+func TestAnImageWhoseHolderNamesNoneIsNotDroppedSilently(t *testing.T) {
+	t.Parallel()
+	const image = "registry.example.com/team/browser:1"
+	for name, test := range map[string]struct{ live, gone string }{
+		"the file's part names no image": {
+			`{"recipes":[{"name":"check","parts":[{"name":"unit","image":"` + image + `"}]}]}`, "recipe check part unit",
+		},
+		"the file has the part no more": {
+			`{"recipes":[{"name":"check","parts":[{"name":"journeys","image":"` + image + `"}]}]}`, "recipe check part journeys",
+		},
+		"the file's recipe names no image": {
+			`{"recipes":[{"name":"check","image":"` + image + `"}]}`, "recipe check",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			chosen := options{registry: "registry.example.com/team"}
+			written, _, err := applied(t, test.live, chosen)
+			require.ErrorContains(t, err, test.gone+": "+image+" -> (none)")
+			require.Nil(t, written)
+
+			chosen.changeImages = true
+			written, said, err := applied(t, test.live, chosen)
+			require.NoError(t, err)
+			require.NotNil(t, written)
+			require.Contains(t, said, "-> (none)")
+		})
+	}
+}
+
+func TestWhatNamesNoRegistryIsRefused(t *testing.T) {
+	t.Parallel()
+	for name, chosen := range map[string]options{
+		"a bare host":         {registry: "builder-host"},
+		"a URL":               {registry: "https://registry.example.com/team"},
+		"a whole short name":  {images: map[string]string{"browser:1": "browser:2"}},
+		"a whole name as URL": {images: map[string]string{"browser:1": "https://registry.example.com/browser:1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			written, _, err := applied(t, `{"recipes":[]}`, chosen)
+			require.ErrorContains(t, err, "names no registry")
+			require.Nil(t, written)
+		})
+	}
+	written, _, err := applied(t, `{"recipes":[]}`, options{registry: "localhost:5000"})
+	require.NoError(t, err)
+	require.NotNil(t, written)
+}

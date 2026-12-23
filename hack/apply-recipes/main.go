@@ -83,6 +83,9 @@ func runBuilder(input []byte, arguments ...string) ([]byte, error) {
 }
 
 func apply(chosen options, run builder, out io.Writer) error {
+	if err := checkRegistries(chosen); err != nil {
+		return err
+	}
 	content, err := os.ReadFile(chosen.file)
 	if err != nil {
 		return err
@@ -146,6 +149,9 @@ func plan(live project, declared []recipe, chosen options) (recipes []recipe, no
 			changed = append(changed, fmt.Sprintf("%s: %s -> %s", holder.name, old, image))
 		}
 	}
+	recipes, keptNotes := withKept(live.Recipes, declared)
+	changed = append(changed, dropped(before, images(recipes))...)
+	slices.Sort(changed)
 	switch {
 	case len(unused) > 0:
 		return nil, nil, fmt.Errorf("nothing written: --image names %s, which the file does not",
@@ -157,15 +163,46 @@ func plan(live project, declared []recipe, chosen options) (recipes []recipe, no
 		return nil, nil, errors.New("nothing written: these images would change, check that the registry holds the new ones " +
 			"and give --change-images:\n  " + strings.Join(changed, "\n  "))
 	}
-	notes = changed
+	return recipes, append(changed, keptNotes...), nil
+}
+
+// withKept answers the declared recipes and after them every live one the file has not, with a note
+// of each.
+func withKept(live, declared []recipe) (recipes []recipe, notes []string) {
 	recipes = slices.Clone(declared)
-	for _, kept := range live.Recipes {
+	for _, kept := range live {
 		if !slices.ContainsFunc(declared, func(one recipe) bool { return one["name"] == kept["name"] }) {
 			recipes = append(recipes, kept)
 			notes = append(notes, fmt.Sprintf("kept recipe %v, which the file has not", kept["name"]))
 		}
 	}
-	return recipes, notes, nil
+	return recipes, notes
+}
+
+// dropped are the images of a registry whose holder names none any more: a part without one,
+// removed or renamed.
+func dropped(before, after map[string]string) (gone []string) {
+	for name, old := range before {
+		if hasRegistry(old) && after[name] == "" {
+			gone = append(gone, fmt.Sprintf("%s: %s -> (none)", name, old))
+		}
+	}
+	return gone
+}
+
+// checkRegistries refuses a registry or a whole name the engines would not read as one of a registry:
+// a URL, or a first component with neither a dot nor a port that is not localhost.
+func checkRegistries(chosen options) error {
+	if registry := strings.TrimSuffix(chosen.registry, "/"); chosen.registry != "" &&
+		(strings.Contains(registry, "://") || !hasRegistry(registry+"/image")) {
+		return fmt.Errorf("nothing written: --registry %s names no registry: want <host.domain or host:port>[/path]", chosen.registry)
+	}
+	for _, name := range slices.Sorted(maps.Keys(chosen.images)) {
+		if whole := chosen.images[name]; strings.Contains(whole, "://") || !hasRegistry(whole) {
+			return fmt.Errorf("nothing written: --image %s=%s names no registry", name, whole)
+		}
+	}
+	return nil
 }
 
 // holder is a recipe or a part of one: what may name an image.
