@@ -62,6 +62,7 @@ type Assignment struct {
 	SandboxID    *string
 	TimedOut     bool
 	Load         []byte
+	Payload      []byte
 }
 
 type Leadership struct {
@@ -347,6 +348,34 @@ type RunRollupsThrough struct {
 	ID       bool
 	Day      pgtype.Date
 	TimeZone string
+}
+
+type RunUnit struct {
+	RunID           uuid.UUID
+	Unit            string
+	Attempt         int64
+	Directory       string
+	ProjectID       uuid.UUID
+	Recipe          string
+	BinaryIndex     *int64
+	BinarySha256    []byte
+	Rank            int64
+	State           string
+	Requeues        int64
+	QueuedAt        *time.Time
+	AssignmentID    *uuid.UUID
+	Outcome         *string
+	Source          *string
+	Notice          *string
+	ReplayedRun     *uuid.UUID
+	ReplayedUnit    *string
+	ReplayedAttempt *int64
+	FullKey         []byte
+	DurationMs      *int64
+	DecidedAt       *time.Time
+	Tests           []byte
+	Log             *string
+	Summary         string
 }
 
 type TestFact struct {

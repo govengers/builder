@@ -264,6 +264,9 @@ WHERE runs.state = 'running' AND runs.agent_id = @agent_id
 ORDER BY runs.started_at, runs.id
 LIMIT 1000;
 
+-- name: SetRunImageDigest :exec
+UPDATE runs SET image_digest = @image_digest WHERE id = @id AND state = 'running';
+
 -- name: InsertPartRun :exec
 -- One part of a split run, queued in the transaction that begins it (design B136), with a UUIDv7
 -- ascending in the declared order, so the queue keeps it.

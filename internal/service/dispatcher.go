@@ -153,6 +153,14 @@ func hostAfterFunc(delay time.Duration, work func()) (stop func() bool) {
 	return time.AfterFunc(delay, work).Stop
 }
 
+// dispatcherParts is the PartsService of a dispatcher of options, whose agents say which logs are
+// still owed.
+func dispatcherParts(options *DispatcherOptions, logOwed func(run uuid.UUID) bool) (*PartsService, error) {
+	return NewPartsService(&PartsServiceOptions{
+		RunService: options.RunService, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership, LogOwed: logOwed,
+	})
+}
+
 // NewDispatcher checks the options and builds its Scheduler.
 func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 	if options == nil || options.RunService == nil || options.IntakeService == nil || options.ExecutionService == nil || options.AnswerService == nil ||
@@ -160,11 +168,13 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		options.WaitingDeadline <= 0 || options.Registerer == nil {
 		return nil, errors.New("dispatcher: the services, Sandboxes (without Agents), Logs, ChangeFeed, Emitter, Registerer and a positive WaitingDeadline are required")
 	}
-	parts, err := NewPartsService(&PartsServiceOptions{RunService: options.RunService, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership})
+	var dispatcher *Dispatcher
+	// the agents are set below, before any run is merged
+	parts, err := dispatcherParts(options, func(run uuid.UUID) bool { return dispatcher.agents.OwesLog(run) })
 	if err != nil {
 		return nil, err
 	}
-	dispatcher := &Dispatcher{
+	dispatcher = &Dispatcher{
 		runs: options.RunService, intake: options.IntakeService, executions: options.ExecutionService, answers: options.AnswerService,
 		sandboxes: options.Sandboxes, parts: parts, serving: context.Background(),
 		logs: options.Logs, feed: options.ChangeFeed, emitter: options.Emitter, deadline: options.WaitingDeadline,
@@ -367,11 +377,17 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
 	// Before any part is recovered: the parts of a split run that ended are cancelled (B138).
-	if err := d.recoverSplits(ctx); err != nil {
+	due, err := d.parts.Recover(ctx)
+	if err != nil {
 		we.Failure(err)
 		return err
 	}
 	failures := d.agents.Reconcile(ctx, server)
+	if err := unread(failures); err != nil {
+		we.Failure(err)
+		return err
+	}
+	d.submitSplits(due) // the agents know now which logs they owe
 	running, err := d.runs.InStates(ctx, model.RunStateRunning)
 	if err != nil {
 		we.Failure(err)
@@ -399,6 +415,15 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 		we.Err("reconcile.error", err).Bool("degraded", true)
 	}
 	we.Success()
+	return nil
+}
+
+// unread is the failure among the Agents' that leaves them without their record
+// (ErrRecordUnread), nil if none does: the others are reported and passed.
+func unread(failures []error) error {
+	if err := errors.Join(failures...); errors.Is(err, ErrRecordUnread) {
+		return err
+	}
 	return nil
 }
 
@@ -677,10 +702,15 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 // server executes: they ran on through the pause.
 func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 	we := wideevent.FromContext(ctx)
-	if err := d.recoverSplits(ctx); err != nil {
+	due, err := d.parts.Recover(ctx)
+	if err != nil {
 		return err
 	}
 	failures := d.agents.Resumed(ctx)
+	if err := unread(failures); err != nil {
+		return err
+	}
+	d.submitSplits(due)
 	executing := d.agents.Executing()
 	elsewhere := func(runs []model.Run) []model.Run {
 		return slices.DeleteFunc(runs, func(run model.Run) bool { return slices.Contains(executing, run.ID) })
@@ -894,10 +924,14 @@ func (d *Dispatcher) recoverSplits(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, parent := range due {
+	d.submitSplits(due)
+	return nil
+}
+
+func (d *Dispatcher) submitSplits(parents []uuid.UUID) {
+	for _, parent := range parents {
 		d.submitSplit(parent)
 	}
-	return nil
 }
 
 // watched are the runs a resynchronisation reads one by one besides the open ones: those this

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -27,7 +28,7 @@ func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *
 		ID: next.ID, RunID: next.Run, Kind: string(next.Kind), Unit: optionalText(next.Unit), AgentID: next.Agent, AgentSession: next.Session, Fence: next.Fence,
 		State: string(next.State), Verdict: optionalText(string(next.Outcome.Verdict)), Summary: next.Outcome.Summary, TimedOut: next.Outcome.TimedOut,
 		ImageDigest: optionalText(next.ImageDigest), LogBytes: next.LogBytes, DeliveredAt: next.Delivered, ReportedAt: next.Reported,
-		AgentStages: agentStagesOf(next.AgentStages), Load: loadColumnOf(next.Load), SandboxKind: optionalText(next.SandboxKind),
+		AgentStages: agentStagesOf(next.AgentStages), Load: loadColumnOf(next.Load), SandboxKind: optionalText(next.SandboxKind), Payload: next.Payload,
 		ExpectedFence: expectedFence, ExpectedState: expectedState,
 	}
 	if next.Attempt > 0 {
@@ -45,8 +46,8 @@ func sameAssignment(next, current model.Assignment) bool {
 	return next.ID == current.ID && next.Fence == current.Fence && next.State == current.State
 }
 
-// withAssignments sets each agent run's one assignment, an M3 run's whose id is the run's (B130);
-// runs no agent took have none.
+// withAssignments sets each agent run's first assignment: an M3 run's command, whose id is the
+// run's (B130), or a units run's build (B120); runs no agent took have none.
 func withAssignments(ctx context.Context, queries *sqlc.Queries, runs []*model.Run) error {
 	ids := make([]uuid.UUID, 0, len(runs))
 	for _, run := range runs {
@@ -57,13 +58,13 @@ func withAssignments(ctx context.Context, queries *sqlc.Queries, runs []*model.R
 	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := queries.ListAssignmentsByIDs(ctx, ids)
+	rows, err := queries.ListHeadAssignmentsOfRuns(ctx, ids)
 	if err != nil {
 		return fmt.Errorf("read the runs' assignments: %w", err)
 	}
 	assignments := make(map[uuid.UUID]*model.Assignment, len(rows))
 	for _, row := range rows {
-		assignments[row.ID] = toAssignment(row)
+		assignments[row.RunID] = toAssignment(row)
 	}
 	for _, run := range runs {
 		run.Assignment = assignments[run.ID]
@@ -96,6 +97,7 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 	if row.SandboxID != nil {
 		assignment.SandboxID = *row.SandboxID
 	}
+	assignment.Payload = row.Payload
 	return assignment
 }
 
@@ -132,6 +134,9 @@ func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operat
 			return err
 		}
 		moved = toAssignment(row)
+		if err := writeBuildImage(ctx, queries, *moved); err != nil {
+			return err
+		}
 		if decided == nil {
 			return nil
 		}
@@ -144,6 +149,37 @@ func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operat
 		return nil, fmt.Errorf("move assignment %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// writeBuildImage writes the image a build ran in to its run (B91): the run's units go out with
+// it. Nothing for any other assignment, or a build that named none.
+func writeBuildImage(ctx context.Context, queries *sqlc.Queries, ended model.Assignment) error {
+	if ended.Kind != model.AssignmentKindBuild || ended.ImageDigest == "" {
+		return nil
+	}
+	return queries.SetRunImageDigest(ctx, sqlc.SetRunImageDigestParams{ID: ended.Run, ImageDigest: optionalText(ended.ImageDigest)})
+}
+
+// GiveUpUnits gives up, with summary, every unit assignment of the run an agent holds, each decided
+// as MoveAssignment's is, in the transaction ctx carries (B123: a cancel's). One that ended
+// meanwhile stays as it ended.
+func (r *RunRepository) GiveUpUnits(ctx context.Context, run uuid.UUID, summary string, decided func(ctx context.Context, ended model.Assignment) error) error {
+	held, err := sqlc.New(r.transactions.database(ctx)).LockHeldAssignmentsOfRun(ctx, run)
+	if err != nil {
+		return fmt.Errorf("list the held units of run %s: %w", run, mapError(err))
+	}
+	if len(held) > heldUnitAssignmentsOfAgentBound {
+		return fmt.Errorf("list the held units of run %s: more than %d", run, heldUnitAssignmentsOfAgentBound)
+	}
+	for _, id := range held {
+		_, err := r.MoveAssignment(ctx, id, "giveUpAssignment", func(current model.Assignment) (model.Assignment, error) {
+			return current.GivenUpOn(model.GiveUp{Agent: current.Agent, Fence: current.Fence, Summary: summary})
+		}, decided)
+		if err != nil && !errors.Is(err, model.ErrConflict) {
+			return err
+		}
+	}
+	return nil
 }
 
 // AssignmentByID reads an assignment, or model.ErrNotFound.
@@ -193,4 +229,23 @@ func toAssignments(rows []sqlc.Assignment) []model.Assignment {
 		held = append(held, *toAssignment(row))
 	}
 	return held
+}
+
+// CreateAssignment writes a new assignment, a unit's the planning hands out (B123), in the
+// transaction ctx carries; model.ErrConflict when its id, or its run's kind, unit and attempt,
+// exist already (00045).
+func (r *RunRepository) CreateAssignment(ctx context.Context, assignment model.Assignment) (*model.Assignment, error) {
+	queries := sqlc.New(r.transactions.database(ctx))
+	kept, err := writeAssignment(ctx, queries, &assignment, nil)
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("create assignment %s: %w", assignment.ID, mapError(err))
+	case !kept:
+		return nil, fmt.Errorf("create assignment %s: %w", assignment.ID, model.ErrConflict)
+	}
+	row, err := queries.GetAssignment(ctx, assignment.ID)
+	if err != nil {
+		return nil, fmt.Errorf("read assignment %s: %w", assignment.ID, mapError(err))
+	}
+	return toAssignment(row), nil
 }

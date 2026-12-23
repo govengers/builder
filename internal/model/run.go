@@ -2,6 +2,7 @@ package model
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"regexp"
@@ -135,9 +136,9 @@ type Run struct {
 	// refused.
 	MaintenanceUntil *time.Time
 	// AgentID is the key of the agent the run is assigned to, nil for a run no agent took (B83):
-	// every assignment of a run goes to one agent. Assignment is an M3 run's one assignment (its
-	// id the run's), whose copy the run is (B123, B130); nil for a run no agent took, and in the
-	// API's reads, which do not need it.
+	// every assignment of a run goes to one agent. Assignment is the run's first: an M3 run's one
+	// (its id the run's), whose copy the run is (B123, B130), or a units run's build, whose end is
+	// its own (B120); nil for a run no agent took, and in the API's reads, which do not need it.
 	AgentID    *uuid.UUID
 	Assignment *Assignment
 	// ParentRun is the split run a part belongs to (B136), nil for any other run; Part is the
@@ -150,6 +151,31 @@ type Run struct {
 	// JudgedOrder is the run's place in the order of its key's judged runs (B74), read with the
 	// newest judged run of a key only: the newest of several keys' is the one that stands.
 	JudgedOrder *int64
+}
+
+// IsUnits says whether the run is cut into units (B119): its assignments are its build and its
+// units, never a command of its own.
+func (r Run) IsUnits() bool { return r.Recipe.Units != nil }
+
+// BuildAssigned answers the queued units run running on the agent take names with its
+// build's assignment (B120, B123): one guarded move, the build a fresh assignment of the run with
+// its payload. The run's agent is the one every unit of it runs on.
+func (r Run) BuildAssigned(take Take, payload json.RawMessage) (Run, error) {
+	if !r.IsUnits() {
+		return Run{}, fmt.Errorf("run %s has no units to build: %w", r.ID, ErrInvalid)
+	}
+	moved, err := r.Assigned(take)
+	if err != nil {
+		return Run{}, err
+	}
+	build, err := uuid.NewV7()
+	if err != nil {
+		return Run{}, fmt.Errorf("an id for the build of run %s: %w", r.ID, err)
+	}
+	moved.Assignment = &Assignment{
+		ID: build, Run: r.ID, Kind: AssignmentKindBuild, Agent: take.Agent, Session: take.Session, Fence: 1, State: AssignmentStateAssigned, Payload: payload,
+	}
+	return moved, nil
 }
 
 // Fence is the fence of the run's assignment, 0 for a run no agent took (B83).
@@ -322,6 +348,8 @@ const (
 	SummaryAgentDidNotReport = "the agent did not report"
 	// SummaryRunEnded is a build's or unit's assignment still held when its run had ended (W11).
 	SummaryRunEnded = "its run ended"
+	// SummaryImageMovedSinceBuild is a unit whose image moved after its run's build (B121).
+	SummaryImageMovedSinceBuild = "the image moved after the build"
 )
 
 // SummaryMaintenance is the summary of a run whose waiting deadline a collection's window moved
@@ -516,7 +544,7 @@ func TimedOut(timeout time.Duration) Outcome {
 // SummaryLine cuts text to what a run's summary holds: its first line, at most 500 bytes of
 // valid UTF-8 without NUL, never splitting a character.
 func SummaryLine(text string) string {
-	line, _, _ := strings.Cut(strings.ReplaceAll(strings.ToValidUTF8(text, "�"), "\x00", ""), "\n")
+	line, _, _ := strings.Cut(cleanText(text), "\n")
 	line = strings.TrimSuffix(line, "\r")
 	if len(line) <= maximumSummaryLength {
 		return line
