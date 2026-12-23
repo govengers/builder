@@ -1,6 +1,7 @@
 package service
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +17,11 @@ const routedImage = "example.com/sandbox:1"
 type routing struct {
 	*AgentDispatch
 	project uuid.UUID
+}
+
+// pick routes the run by the pool as it is now.
+func (routes routing) pick(run waitingRun) (*dispatchedAgent, time.Time) {
+	return routes.route(run, routes.imageRoutes())
 }
 
 func newRouting(wait time.Duration) routing {
@@ -57,23 +63,23 @@ func TestTheRouteGoesByImageThenFreeSlotsThenKey(t *testing.T) {
 	routes.reports(first, held)
 
 	for range 20 { // the agents' map has no order of its own
-		agent, _ := routes.route(routes.run())
+		agent, _ := routes.pick(routes.run())
 		require.Same(t, first, agent, "equal slots: the lower key")
 	}
 	second.free = 3
-	agent, _ := routes.route(routes.run())
+	agent, _ := routes.pick(routes.run())
 	require.Same(t, second, agent, "more slots")
 
 	first.free, second.free = 0, 0
 	run := routes.run()
 	run.offered = time.Now().Add(-2 * time.Hour)
-	agent, until := routes.route(run)
+	agent, until := routes.pick(run)
 	require.Nil(t, agent, "its agents are busy, however long it waited")
 	require.True(t, until.IsZero())
 
 	second.free = 1
 	routes.forgetting[second.key] = &forgottenHello{}
-	agent, until = routes.route(run)
+	agent, until = routes.pick(run)
 	require.Nil(t, agent, "a forgotten session takes nothing, and still has the image")
 	require.True(t, until.IsZero())
 }
@@ -86,43 +92,97 @@ func TestARunWithoutAReportingAgentWaitsBounded(t *testing.T) {
 	free := routes.connect(1, 1)
 	run := routes.run()
 
-	agent, until := routes.route(run)
+	agent, until := routes.pick(run)
 	require.Nil(t, agent)
 	require.Equal(t, run.offered.Add(time.Hour), until)
 
 	run.offered = time.Now().Add(-2 * time.Hour)
-	agent, _ = routes.route(run)
+	agent, _ = routes.pick(run)
 	require.Same(t, free, agent, "the wait is over")
 
-	routes.agentLeft = time.Now()
-	agent, until = routes.route(run)
-	require.Nil(t, agent, "the agent that had it may be reconnecting")
-	require.Equal(t, routes.agentLeft.Add(time.Hour), until)
 }
 
-// A digest of a reference that is no target any more stays while the connection lasts; one of the
-// target that a newer report does not name goes, and everything goes with the connection.
-func TestThePoolKeepsTheDigestsOfFormerTargets(t *testing.T) {
+// A connection's end prolongs the wait only of runs whose image it had reported, from the moment
+// its report goes: an agent that comes and goes postpones no other run.
+func TestOnlyTheImagesOfADepartedAgentAreWaitedForAnew(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Hour)
+	free := routes.connect(1, 1)
+	holder, other := routes.connect(2, 0), routes.connect(3, 0)
+	routes.reports(holder, map[string]string{routedImage: "sha256:a"})
+	routes.reports(other, map[string]string{"example.com/other:1": "sha256:b"})
+	run := routes.run()
+	run.offered = time.Now().Add(-2 * time.Hour)
+
+	routes.hub.pool.forget(other.key)
+	delete(routes.agents, other.key)
+	routes.hub.pool.forget(holder.key) // the report went, the dispatch has not heard of it yet
+	before := time.Now()
+	agent, until := routes.pick(run)
+	require.Nil(t, agent, "it had the image a moment ago")
+	require.False(t, until.After(before.Add(time.Hour)))
+
+	unrelated := routes.run()
+	unrelated.image, unrelated.offered = "example.com/third:1", run.offered
+	agent, _ = routes.pick(unrelated)
+	require.Same(t, free, agent, "no departed agent had reported its image")
+}
+
+// The runs of one walk are routed by one snapshot: a report that comes between two of them gives
+// the younger one nothing the older one was not offered.
+func TestAWalkReadsOneStateOfTheReports(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Hour)
+	holder := routes.connect(1, 1)
+	snapshot := routes.imageRoutes()
+	older, younger := routes.run(), routes.run()
+	agent, _ := routes.route(older, snapshot)
+	require.Nil(t, agent)
+	routes.reports(holder, map[string]string{routedImage: "sha256:a"})
+	agent, _ = routes.route(younger, snapshot)
+	require.Nil(t, agent, "the next walk takes the older one first")
+}
+
+// A pool frame is published only while its connection is the current one.
+func TestAPoolFrameOfAReplacedConnectionPublishesNothing(t *testing.T) {
+	t.Parallel()
+	key, project := uuid.New(), uuid.New()
+	hub := &AgentHub{pool: newAgentPool(nil), current: map[uuid.UUID]*agentLink{key: {generation: 2}}}
+	frame := []byte(`{"type":"pool","generation":1,"projects":[{"project":"` + project.String() + `","digests":{"` + routedImage + `":"sha256:` + strings.Repeat("a", 64) + `"}}]}`)
+
+	require.NoError(t, hub.receivePool(key, 1, frame))
+	require.Empty(t, hub.pool.Digest(key, project, routedImage))
+	require.Empty(t, hub.pool.routes().holds[key])
+
+	require.NoError(t, hub.receivePool(key, 2, frame))
+	require.Equal(t, "sha256:"+strings.Repeat("a", 64), hub.pool.Digest(key, project, routedImage))
+}
+
+// A former target's image stays held for the routing while the connection lasts, and in no other
+// reading: the newest report alone names digests, for manifests and answers. A target's image a
+// newer report does not name is held no longer, and everything goes with the connection.
+func TestThePoolHoldsFormerTargetsForTheRoutingAlone(t *testing.T) {
 	t.Parallel()
 	pool := newAgentPool(nil)
 	agent, project := uuid.New(), uuid.New()
 	report := func(digests map[string]string) {
 		pool.report(agent, protocol.Pool{Projects: []protocol.PoolProject{{Project: project, Digests: digests}}})
 	}
+	holds := func(reference string) bool {
+		return pool.routes().holds[agent][projectImage{project: project, reference: reference}]
+	}
 	pool.targets = []protocol.PoolTarget{{Project: project, Image: "old"}}
 	report(map[string]string{"old": "sha256:a"})
 	pool.targets = []protocol.PoolTarget{{Project: project, Image: "new"}}
 	report(map[string]string{"new": "sha256:b"})
-	require.Equal(t, "sha256:a", pool.Digest(agent, project, "old"))
-	require.Equal(t, "sha256:b", pool.Digest(agent, project, "new"))
+	require.True(t, holds("old"))
+	require.True(t, holds("new"))
+	require.Empty(t, pool.Digest(agent, project, "old"), "the newest report does not name it")
 
 	report(map[string]string{})
-	require.Empty(t, pool.Digest(agent, project, "new"), "the target's image went")
-	require.Equal(t, "sha256:a", pool.Digest(agent, project, "old"))
-
-	pool.report(agent, protocol.Pool{})
-	require.Equal(t, "sha256:a", pool.Digest(agent, project, "old"), "a report that names no project")
+	require.False(t, holds("new"), "the target's image went")
+	require.True(t, holds("old"))
 
 	pool.forget(agent)
-	require.Empty(t, pool.Digest(agent, project, "old"))
+	require.False(t, holds("old"))
 }

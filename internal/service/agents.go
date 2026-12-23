@@ -242,7 +242,7 @@ func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, fr
 		return nil
 	}
 	if frameType == protocol.TypePool { // the hub's own: the pool's reports (B91)
-		return h.receivePool(key, frame)
+		return h.receivePool(key, generation, frame)
 	}
 	if h.observer == nil {
 		return nil
@@ -327,10 +327,13 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	}
 	h.seen[key] = generation
 	h.current[key] = &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello)}
+	if replaced != nil {
+		h.pool.forget(key) // the report is the connection's: the new one sends its own
+	}
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
-		h.closeReplaced(key, replaced)
+		h.closeReplaced(replaced)
 	}
 	// A revocation that committed after the write found no connection of the key yet: the key
 	// is read once more, under the key's lock. A connection it closed is no connection at all.
@@ -345,10 +348,8 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	return generation, welcome, nil
 }
 
-// closeReplaced ends the connection a newer one of the agent took over from, and drops its pool
-// report: the new one sends its own.
-func (h *AgentHub) closeReplaced(key uuid.UUID, replaced *agentLink) {
-	h.pool.forget(key)
+// closeReplaced ends the connection a newer one of the agent took over from.
+func (h *AgentHub) closeReplaced(replaced *agentLink) {
 	h.disconnect.WithLabelValues(DisconnectReplaced).Inc()
 	replaced.connection.Close(protocol.CloseReplaced, "replaced")
 }
@@ -452,12 +453,12 @@ func (h *AgentHub) Disconnect(ctx context.Context, key uuid.UUID, generation int
 	current := found && link.generation == generation
 	if current {
 		delete(h.current, key)
+		h.pool.forget(key) // its runtime may change before it says hello again
 	}
 	h.mutex.Unlock()
 	if !current {
 		return
 	}
-	h.pool.forget(key) // its runtime may change before it says hello again
 	h.disconnect.WithLabelValues(reason).Inc()
 	if h.observer != nil {
 		h.observer.Disconnected(key, generation)

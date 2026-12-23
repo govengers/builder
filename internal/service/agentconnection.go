@@ -104,9 +104,6 @@ func (a *dispatchedAgent) open() {
 // connection wait until AgentWelcome.Sent.
 func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation int64, hello model.AgentConnection, connection AgentConnection) (AgentWelcome, error) {
 	d.mutex.Lock()
-	if _, replaced := d.agents[key]; replaced {
-		d.agentLeft = time.Now()
-	}
 	delete(d.agents, key) // the replaced connection takes no assignment while this one waits
 	d.disarmGrace(key)
 	d.mutex.Unlock()
@@ -283,7 +280,6 @@ func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
 	// failed has no entry, and nothing newer replaced it.
 	if agent, found := d.agents[key]; !found || agent.generation == generation {
 		delete(d.agents, key)
-		d.agentLeft = time.Now()
 		d.armGrace(key)
 	}
 	for registered, verdict := range d.verdicts {

@@ -8,17 +8,18 @@ import (
 )
 
 // route answers the agent an assignment of run goes to now (design B83): of the agents with a
-// free slot, those whose newest pool report names a digest for the run's image, the one with the
-// most free slots, equal ones by key. It answers none while the agents that report the image are
-// busy. While no connected agent reports it, the run waits imageWait for one, counted from the
-// later of its offer and the last agent's leave, and until is when that wait ends; after it any
-// free agent takes the run and ends it errored "the image is missing". The caller holds the mutex,
-// under which the pool's is a leaf.
-func (d *AgentDispatch) route(run waitingRun) (agent *dispatchedAgent, until time.Time) {
+// free slot, those that hold the run's image by routes, the one with the most free slots, equal
+// ones by key. It answers none while the agents that hold the image are busy. While no connected
+// agent holds it, the run waits imageWait for one, counted from the later of its offer and the
+// last end of a connection that had reported the image, and until is when that wait ends; after it
+// any free agent takes the run and ends it errored "the image is missing". The caller holds the
+// mutex.
+func (d *AgentDispatch) route(run waitingRun, routes imageRoutes) (agent *dispatchedAgent, until time.Time) {
+	image := projectImage{project: run.project, reference: run.image}
 	var holder, other *dispatchedAgent
 	reported := false
 	for _, candidate := range d.agents {
-		holds := d.reportedDigest(candidate.key)(run.project, run.image) != ""
+		holds := routes.holds[candidate.key][image]
 		reported = reported || holds
 		if !d.takes(candidate) {
 			continue
@@ -32,13 +33,22 @@ func (d *AgentDispatch) route(run waitingRun) (agent *dispatchedAgent, until tim
 		return holder, time.Time{}
 	}
 	since := run.offered
-	if d.agentLeft.After(since) {
-		since = d.agentLeft
+	if departed := routes.departed[image]; departed.After(since) {
+		since = departed
 	}
 	if end := since.Add(d.imageWait); time.Now().Before(end) {
 		return nil, end
 	}
 	return other, time.Time{}
+}
+
+// imageRoutes is the walk's snapshot of the pool, empty without a hub (a test's). The pool's
+// mutex is a leaf under the dispatch's.
+func (d *AgentDispatch) imageRoutes() imageRoutes {
+	if d.hub == nil {
+		return imageRoutes{}
+	}
+	return d.hub.pool.routes()
 }
 
 // takes says whether the agent takes an assignment: it has a free slot and no forgotten session

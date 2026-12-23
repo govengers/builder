@@ -197,3 +197,31 @@ func TestAChangedProjectImageLeavesAQueuedRunItsAgent(t *testing.T) {
 	holder.Capacity(1, 1, 0)
 	require.Equal(t, firstImage, holder.assigned(t, run).Image)
 }
+
+// A digest the pool holds for the routing answers no run (B74): the project's image changed from A
+// to B, A moved, and before the agent's report of A again the run of A executes.
+func TestAFormerImagesDigestAnswersNoRun(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	projectID, commit := project(t, application)
+	agent := connectAnswerAgent(t, application, "agent-1")
+	digest := "sha256:" + strings.Repeat("d", 64)
+	agent.holds(t, application, projectID, firstImage)
+	agent.Capacity(2, 1, 0)
+	green := requestRef(t, application, commit)
+	agent.finish(t, digest, "green")
+	awaitRun(t, application, green, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	keepLog(t, application, green)
+
+	setImage := func(image string) {
+		_, err := application.Client(t, testapplication.AdminKey).UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Image: &image}, nil)
+		require.NoError(t, err)
+	}
+	setImage(secondImage)
+	agent.holds(t, application, projectID, secondImage)
+	setImage(firstImage)
+	require.Empty(t, mustKeys(t, application, projectID), "the newest report does not name the image")
+
+	again := requestRef(t, application, commit)
+	require.Contains(t, answerOf(t, application, again)["reason"], "no executor holds the image")
+}

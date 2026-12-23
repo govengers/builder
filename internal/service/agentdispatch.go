@@ -42,11 +42,9 @@ type AgentDispatch struct {
 	ctx     context.Context //nolint:containedctx // Run's, which the writes it starts outlive their callers on
 	agents  map[uuid.UUID]*dispatchedAgent
 	waiting []waitingRun
-	// imageWait is how long a run whose image no connected agent reports waits for one, agentLeft
-	// when an agent's connection last went, and imageTimer the one timer of the waits' ends, armed
+	// imageWait is how long a run whose image no connected agent reports waits for one, and imageTimer the one timer of the waits' ends, armed
 	// at imageTimerEnd (agentroute.go).
 	imageWait     time.Duration
-	agentLeft     time.Time
 	imageTimer    *deadline
 	imageTimerEnd time.Time
 	// running are the assignments the agents own, by the record, by assignment id (an M3 run's is
@@ -542,9 +540,10 @@ func (d *AgentDispatch) assign() {
 		return
 	}
 	var earliest time.Time
+	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
 	for position := 0; position < len(d.waiting) && d.anyTakes(); {
 		next := d.waiting[position]
-		agent, until := d.route(next)
+		agent, until := d.route(next, routes)
 		if agent == nil {
 			d.waiting[position].waitedForImage = true
 			if !until.IsZero() && (earliest.IsZero() || until.Before(earliest)) {
