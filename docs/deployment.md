@@ -342,9 +342,10 @@ For a registry that wants a login, set all three on each agent, for an account t
 The agent's `DOCKER_CONFIG` plays no part: it speaks the Engine API. A registry that hands the login to a token
 service of its own is that registry's business, as with every Docker client.
 
-Push a new image and let the agents pull it before a project's setting names it, or before anybody waits for its runs:
-a run waits only its grace (75 s, design B83) for an agent that reports the image, and a large image takes longer to
-pull, so a run requested right after the change ends `errored` "the image is missing".
+To switch a project to a new image, push it, set it on the project, and request runs only once every agent holds it,
+which each says by a successful `agent.image_pull`: the project's setting is what tells the agents to pull. A run waits
+only its grace (75 s, design B83) for an agent that reports the image, and a large image takes longer to pull, so a run
+requested right after the change ends `errored` "the image is missing".
 
 Nothing is pulled while the volume of the agent's data directory, or that of Docker's images, has less than 20 GiB
 free. `DOCKER_VOLUME_DIRECTORY` names a directory in the agent's container that lies on Docker's volume; the compose
@@ -353,11 +354,13 @@ store, images lie below containerd's directory: where that is another disk than 
 of that disk there instead. Without the setting only the data directory's volume is watched, and the agent says so
 once at its start (`agent.images`) when Docker's root directory is not below the data directory.
 
-An image the agent pulled itself and that no project has named for 2 days is removed, by its id and never with
-force; images built or loaded by hand stay. An image stays while any reference a project names resolves to it, and
-nothing is removed while one cannot be resolved. An image the agent pulled under two tags stays too: Docker removes
-neither by id without force. A pull that fails is tried again after 1, 5 and then every 15 minutes, and said on the
+A pull that fails, or that leaves no image behind, is tried again after 1, 5 and then every 15 minutes, and said on the
 wide event `agent.image_pull`.
+
+The agents remove no image yet. Remove the ones no project names any more by hand on each host, with
+`docker image ls` and `docker image rm <reference>`; Docker refuses one a container uses. An image a project still names
+is pulled again. `docker image prune --all` also removes the sandbox images built or loaded by hand, which no agent
+brings back.
 
 ## An agent on another host
 

@@ -9,12 +9,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/davecgh/go-spew/spew"
+
 	"github.com/moby/moby/api/pkg/authconfig"
 	"github.com/moby/moby/api/types/registry"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
-
-	"github.com/govengers/builder/internal/model"
 )
 
 // imageCalls are the image requests a fake engine took, and how it answers them.
@@ -102,7 +102,7 @@ func hex64(character byte) string { return strings.Repeat(string(character), 64)
 // The login goes with a pull from exactly its registry and with no other, however alike its name.
 func TestTheLoginGoesToItsOwnRegistryOnly(t *testing.T) {
 	t.Parallel()
-	login := Login{Registry: "registry.example.com", User: "puller", Password: "s3cret-password"}
+	login := Login{Registry: "registry.example.com", User: "puller", Password: NewSecret("s3cret-password")}
 	engine, calls, _ := pulling(t, login)
 
 	require.NoError(t, engine.Pull(t.Context(), "registry.example.com/sandbox:1"))
@@ -117,7 +117,7 @@ func TestTheLoginGoesToItsOwnRegistryOnly(t *testing.T) {
 
 	sent, err := authconfig.Decode(calls.headers[0])
 	require.NoError(t, err)
-	require.Equal(t, []string{login.User, login.Password, login.Registry}, []string{sent.Username, sent.Password, sent.ServerAddress})
+	require.Equal(t, []string{login.User, login.Password.Value(), login.Registry}, []string{sent.Username, sent.Password, sent.ServerAddress})
 	require.Equal(t, "registry.example.com/sandbox 1", calls.pulls[0])
 	require.Len(t, calls.headers, 1+len(others))
 	for index, header := range calls.headers[1:] {
@@ -137,51 +137,38 @@ func TestAReferenceWithoutARegistryIsNeverAsked(t *testing.T) {
 // A daemon or a registry that echoes what it was sent gets no login into an error text.
 func TestAPullsErrorNeverHoldsTheLogin(t *testing.T) {
 	t.Parallel()
-	login := Login{Registry: "registry.example.com", User: "puller", Password: "s3cret-password"}
-	basic := base64.StdEncoding.EncodeToString([]byte(login.User + ":" + login.Password))
+	login := Login{Registry: "registry.example.com", User: "puller", Password: NewSecret("s3cret-password")}
+	basic := base64.StdEncoding.EncodeToString([]byte(login.User + ":" + login.Password.Value()))
 	for name, status := range map[string]int{"in the stream": 0, "before it": http.StatusUnauthorized} {
 		engine, calls, _ := pulling(t, login)
-		header, err := authconfig.Encode(registry.AuthConfig{Username: login.User, Password: login.Password, ServerAddress: login.Registry})
+		header, err := authconfig.Encode(registry.AuthConfig{Username: login.User, Password: login.Password.Value(), ServerAddress: login.Registry})
 		require.NoError(t, err)
-		calls.pullStatus, calls.pullError = status, "denied: password "+login.Password+" header "+header+" basic "+basic
+		calls.pullStatus, calls.pullError = status, "denied: password "+login.Password.Value()+" header "+header+" basic "+basic
 
 		err = engine.Pull(t.Context(), "registry.example.com/sandbox:1")
 
 		require.ErrorContains(t, err, "denied", name)
-		for _, secret := range []string{login.Password, header, basic} {
+		for _, secret := range []string{login.Password.Value(), header, basic} {
 			require.NotContains(t, err.Error(), secret, name)
 		}
 	}
 }
 
-func TestAnImageIsNamedAndRemovedWithoutForce(t *testing.T) {
-	t.Parallel()
-	engine, calls, fake := pulling(t, Login{})
-	fake.setImage("registry.example.com/sandbox:1", "sha256:aaa")
-
-	id, _, err := engine.ImageNames(t.Context(), "registry.example.com/sandbox:1")
-	require.NoError(t, err)
-	require.Equal(t, "sha256:aaa", id)
-	_, _, err = engine.ImageNames(t.Context(), "registry.example.com/other:1")
-	require.ErrorIs(t, err, model.ErrImageMissing)
-
-	require.NoError(t, engine.RemoveImage(t.Context(), "registry.example.com/sandbox:1"))
-	require.Equal(t, []string{"/images/registry.example.com/sandbox:1?"}, calls.removes, "no force")
-	calls.removing = http.StatusNotFound
-	require.NoError(t, engine.RemoveImage(t.Context(), "registry.example.com/sandbox:1"), "an absent image counts as removed")
-	calls.removing = http.StatusConflict
-	require.Error(t, engine.RemoveImage(t.Context(), "registry.example.com/sandbox:1"), "one in use stays")
-}
-
-// Whatever prints or encodes a login, its password stays out.
+// Whatever prints or encodes a login, its password stays out, also out of a struct that holds the
+// login in an unexported field, where fmt calls no method of it.
 func TestALoginNeverShowsItsPassword(t *testing.T) {
 	t.Parallel()
-	login := Login{Registry: "registry.example.com", User: "puller", Password: "s3cret-password"}
+	login := Login{Registry: "registry.example.com", User: "puller", Password: NewSecret("s3cret-password")}
 	encoded, err := json.Marshal(login)
 	require.NoError(t, err)
+	holding := struct{ login Login }{login}
 
-	for _, shown := range []string{fmt.Sprintf("%v %+v %#v %s %q", login, login, &login, login, login), fmt.Sprint(struct{ Login Login }{login}), string(encoded)} {
-		require.NotContains(t, shown, "s3cret")
-		require.Contains(t, shown, "registry.example.com")
+	shown := []string{string(encoded), spew.Sdump(login, holding)}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
+		shown = append(shown, fmt.Sprintf(verb, login), fmt.Sprintf(verb, &login), fmt.Sprintf(verb, holding), fmt.Sprintf(verb, &holding))
+	}
+
+	for _, text := range shown {
+		require.NotContains(t, text, "s3cret")
 	}
 }

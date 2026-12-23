@@ -8,41 +8,51 @@ import (
 	"strings"
 	"time"
 
-	cerrdefs "github.com/containerd/errdefs"
 	"github.com/distribution/reference"
 	"github.com/moby/moby/api/pkg/authconfig"
 	"github.com/moby/moby/api/types/registry"
 	"github.com/moby/moby/client"
-
-	"github.com/govengers/builder/internal/model"
 )
 
 // Pulling images is Docker's alone (B145), so none of this is part of containers.Runtime.
 
 const (
-	callImagePull   = "image_pull"
-	callImageRemove = "image_remove"
+	callImagePull = "image_pull"
 	// pullTimeout bounds one attempt to pull an image, its layers included.
 	pullTimeout = 5 * time.Minute
 )
 
-// Login is the one registry's account the agent pulls with (B145), empty for none. Printed or
-// encoded, it never shows its password.
+// Login is the one registry's account the agent pulls with (B145), empty for none.
 type Login struct {
 	// Registry is the host, with its port if any, as the references name it.
 	Registry string
 	User     string
-	Password string `json:"-"`
+	Password Secret
 }
 
-// Format prints the login without its password, under every verb.
-func (l Login) Format(state fmt.State, _ rune) {
-	password := ""
-	if l.Password != "" {
-		password = "[hidden]"
+// Secret holds a password where no print of a value that holds it reaches: a func, of which fmt and
+// a dump show an address, also where they read the unexported fields of a struct and call no method.
+// Empty, it is the zero Secret.
+type Secret struct{ read func() string }
+
+// NewSecret holds value.
+func NewSecret(value string) Secret {
+	if value == "" {
+		return Secret{}
 	}
-	_, _ = fmt.Fprintf(state, "{Registry:%s User:%s Password:%s}", l.Registry, l.User, password)
+	return Secret{read: func() string { return value }}
 }
+
+// Value answers the password, empty without one.
+func (s Secret) Value() string {
+	if s.read == nil {
+		return ""
+	}
+	return s.read()
+}
+
+// Empty says that the login names nothing.
+func (l Login) Empty() bool { return l.Registry == "" && l.User == "" && l.Password.read == nil }
 
 // RegistryOf answers the registry a reference names, as it is written there. A reference that names
 // none has no answer: Docker would ask the public default registry for it, where anybody may own
@@ -68,12 +78,13 @@ func (e *Engine) Pull(ctx context.Context, image string) error {
 	}
 	options, secrets := client.ImagePullOptions{}, []string(nil)
 	if e.login.Registry == host {
-		header, err := authconfig.Encode(registry.AuthConfig{Username: e.login.User, Password: e.login.Password, ServerAddress: host})
+		header, err := authconfig.Encode(registry.AuthConfig{Username: e.login.User, Password: e.login.Password.Value(), ServerAddress: host})
 		if err != nil {
 			return errors.New("encode the registry login") // the cause could quote it
 		}
 		options.RegistryAuth = header
-		secrets = []string{header, e.login.Password, base64.StdEncoding.EncodeToString([]byte(e.login.User + ":" + e.login.Password))}
+		password := e.login.Password.Value()
+		secrets = []string{header, password, base64.StdEncoding.EncodeToString([]byte(e.login.User + ":" + password))}
 	}
 	calling, cancel := context.WithTimeout(ctx, pullTimeout)
 	defer cancel()
@@ -99,39 +110,4 @@ func redacted(err error, secrets []string) error {
 		return err
 	}
 	return errors.New(text)
-}
-
-// ImageNames answers the id of the image the runtime holds under reference and every tag that
-// image has; model.ErrImageMissing when it holds none.
-func (e *Engine) ImageNames(ctx context.Context, image string) (string, []string, error) {
-	calling, cancel := context.WithTimeout(ctx, callTimeout)
-	defer cancel()
-	began := time.Now()
-	inspected, err := e.client.ImageInspect(calling, image)
-	if err != nil && cerrdefs.IsNotFound(err) {
-		e.metrics.observe(callImageInspect, began, nil)
-		return "", nil, fmt.Errorf("image %s: %w", image, model.ErrImageMissing)
-	}
-	e.metrics.observe(callImageInspect, began, err)
-	if err != nil {
-		return "", nil, fmt.Errorf("inspect image %s: %w", image, err)
-	}
-	return inspected.ID, inspected.RepoTags, nil
-}
-
-// RemoveImage removes reference, and the image with it once nothing else names it; never by force,
-// so an image a container uses stays. An absent one counts as removed.
-func (e *Engine) RemoveImage(ctx context.Context, image string) error {
-	calling, cancel := context.WithTimeout(ctx, callTimeout)
-	defer cancel()
-	began := time.Now()
-	_, err := e.client.ImageRemove(calling, image, client.ImageRemoveOptions{PruneChildren: true})
-	if err != nil && cerrdefs.IsNotFound(err) {
-		err = nil
-	}
-	e.metrics.observe(callImageRemove, began, err)
-	if err != nil {
-		return fmt.Errorf("remove image %s: %w", image, err)
-	}
-	return nil
 }

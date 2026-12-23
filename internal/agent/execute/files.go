@@ -31,7 +31,7 @@ func RunDirectory(agentDirectory string, assignment uuid.UUID) string {
 // it after a restart: written to a temporary file, synced, renamed over outcome.json and the path
 // synced, so a crash leaves either none or the whole of it.
 func WriteOutcome(directory string, outcome protocol.Held) error {
-	return WriteDurably(directory, outcomeFile, struct {
+	return writeDurably(directory, outcomeFile, struct {
 		protocol.Held
 		Run uuid.UUID `json:"run"`
 	}{outcome, outcome.Assignment})
@@ -46,7 +46,7 @@ func ReadOutcome(directory string) (protocol.Held, error) {
 // WriteUnitResults keeps an assignment's results durably before its outcome names them (B123), as
 // WriteOutcome does.
 func WriteUnitResults(directory string, results protocol.UnitResults) error {
-	return WriteDurably(directory, resultsFile, results)
+	return writeDurably(directory, resultsFile, results)
 }
 
 // ReadUnitResults reads the assignment's kept results; os.ErrNotExist when there are none.
@@ -59,7 +59,7 @@ func ReadUnitResults(directory string) (protocol.UnitResults, error) {
 // WriteReleased keeps the sandbox's removal durably until the leader acknowledges it (B84), as
 // WriteOutcome does.
 func WriteReleased(directory string, released protocol.Released) error {
-	return WriteDurably(directory, releasedFile, struct {
+	return writeDurably(directory, releasedFile, struct {
 		protocol.Released
 		Run uuid.UUID `json:"run"`
 	}{released, released.Assignment})
@@ -71,9 +71,7 @@ func ReadReleased(directory string) (protocol.Released, error) {
 	return released, readKept(filepath.Join(directory, releasedFile), &released, &released.Assignment)
 }
 
-// WriteDurably keeps value as JSON in the file name of directory, which it makes if missing: a
-// reader sees the file as it was or as it is now, and it survives a crash.
-func WriteDurably(directory, name string, value any) error {
+func writeDurably(directory, name string, value any) error {
 	data, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", name, err)

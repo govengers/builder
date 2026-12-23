@@ -296,11 +296,12 @@ jobs:
           remote=(env -u BUILDER_URL docker compose -f compose.agent.yaml -f "$RUNNER_TEMP/one-host.yaml" --env-file .env.agent)
           trap '"${remote[@]}" logs --no-color --tail 100; "${remote[@]}" down' EXIT
           "${remote[@]}" up -d --wait --wait-timeout 180
-          # it has no way to the server's repositories: the mounts are its own directories and the host's
+          # it has no way to the server's repositories: the mounts are its own directories, the host's and the
+          # empty Docker volume whose free space the pulls read (B145)
           mounts="$(docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' builder-agent-agent-1)"
           echo "$mounts"
           grep -q '^/var/lib/builder-agent/' <<< "$mounts"
-          if grep -vE '^(/var/lib/builder-agent/.*|/var/run/docker\.sock|/run/docker\.sock|/sys/fs/cgroup|)$' <<< "$mounts"; then
+          if grep -vE '^(/var/lib/builder-agent/.*|/var/run/docker\.sock|/run/docker\.sock|/sys/fs/cgroup|/var/lib/docker/volumes/builder-agent_docker-volume/_data|)$' <<< "$mounts"; then
             echo "the remote agent mounts more than its own directories and the host's" >&2
             exit 1
           fi

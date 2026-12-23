@@ -13,8 +13,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/govengers/builder/internal/agent/engine"
-
 	"github.com/govengers/builder/internal/agent/protocol"
 )
 
@@ -174,7 +172,9 @@ func TestTheAgentsRegistryLoginIsWholeOrNone(t *testing.T) { //nolint:parallelte
 	t.Setenv("REGISTRY", "registry.example.com:5000")
 	values, err = loadAgentSettings()
 	require.NoError(t, err)
-	require.Equal(t, engine.Login{Registry: "registry.example.com:5000", User: "puller", Password: "s3cret-password"}, values.login)
+	require.Equal(t, "registry.example.com:5000", values.login.Registry)
+	require.Equal(t, "puller", values.login.User)
+	require.Equal(t, "s3cret-password", values.login.Password.Value())
 }
 
 // OBJECTS_FROM is `directory` (the default) or `server` (B134); any other value refuses the start,

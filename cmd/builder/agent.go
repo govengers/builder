@@ -102,7 +102,10 @@ func metricsAddressSetting(into *string) config.Value {
 
 // loadAgentSettings reads the agent's settings from the environment (CFG-006).
 func loadAgentSettings() (*agentSettings, error) {
-	var values agentSettings
+	var (
+		values   agentSettings
+		password string // held as a Secret from here on
+	)
 	err := config.LoadConfigWithOptions([]config.Value{
 		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.dataDirectory), // the shared root of B80
 		metricsAddressSetting(&values.metricsAddress),
@@ -123,12 +126,13 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.Int("UNIT_OUTPUTS_MAXIMUM_GIBIBYTES").Default(4).Into(&values.unitOutputsGibibytes),           // a build's outputs, B123
 		config.String("REGISTRY").Default("").Into(&values.login.Registry),                                   // the registry the login is for, B145
 		config.String("REGISTRY_USER").Default("").Into(&values.login.User),
-		config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&values.login.Password),
+		config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&password),
 		config.String("DOCKER_VOLUME_DIRECTORY").Default("").Into(&values.dockerVolumeDirectory), // on the volume of Docker's images, B145
 	}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
+	values.login.Password = engine.NewSecret(password)
 	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 || values.unitOutputsGibibytes < 1 {
 		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES and " +
 			"UNIT_OUTPUTS_MAXIMUM_GIBIBYTES must be at least 1")
@@ -159,10 +163,10 @@ func loadAgentSettings() (*agentSettings, error) {
 // checkLogin refuses half a registry login, and a REGISTRY that is no bare host as image
 // references name it: such a login would never be sent.
 func checkLogin(login engine.Login) error {
-	if login == (engine.Login{}) {
+	if login.Empty() {
 		return nil
 	}
-	if login.Registry == "" || login.User == "" || login.Password == "" {
+	if login.Registry == "" || login.User == "" || login.Password.Value() == "" {
 		return errors.New("REGISTRY, REGISTRY_USER and REGISTRY_PASSWORD are set together or not at all")
 	}
 	if host, named := engine.RegistryOf(login.Registry + "/image"); !named || host != login.Registry {
@@ -219,8 +223,8 @@ func serveAgent() error {
 	}
 	host, err := agent.NewHost(&agent.HostOptions{
 		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
-		Architecture:    values.architecture,
-		ImagesDirectory: agentDirectory, Login: values.login, DockerVolumeDirectory: values.dockerVolumeDirectory,
+		Architecture:   values.architecture,
+		AgentDirectory: agentDirectory, Login: values.login, DockerVolumeDirectory: values.dockerVolumeDirectory,
 		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
 		Executions: executionsOf(values, limits, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),

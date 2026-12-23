@@ -294,7 +294,7 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, hosts.removeLeftovers), Store: hosts.store,
-		PoolRhythm: hosts.poolRhythm, ImagesDirectory: hosts.images,
+		PoolRhythm: hosts.poolRhythm, AgentDirectory: hosts.images,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)

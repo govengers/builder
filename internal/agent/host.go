@@ -28,7 +28,7 @@ import (
 
 // HostOptions are what the agent runs as who it is: its connection to the server and to the
 // container runtime (B80, B82) and its assignments (B83 to B86); every field is required but
-// Rhythm, StopBound, Relay, ImagesDirectory and Login. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
+// Rhythm, StopBound, Relay, AgentDirectory and Login. ServerURL is BUILDER_URL, Key BUILDER_AGENT_KEY, DockerSocket
 // DOCKER_SOCKET; Runs and Limits are what the hello offers (RUNS_AT_ONCE, SANDBOX_*), Architecture
 // what it names (HostArchitecture, B130). Executions
 // builds what executes the assignments once the agent knows who it is and has its runtime's
@@ -58,10 +58,11 @@ type HostOptions struct {
 	Relay      func(sender *socket.Socket) Relay
 	// WorkspaceBounds takes the bounds of a workspace each welcome names (B82), the checkout's.
 	WorkspaceBounds *checkout.Bounds
-	// ImagesDirectory is the agent's directory, where the images it pulled are listed (B145);
-	// empty, the agent pulls nothing. Login is the registry account it pulls with.
-	ImagesDirectory string
-	Login           engine.Login
+	// AgentDirectory is the agent's directory, on the data directory's volume, whose free space
+	// bounds the pulls (B145); empty, the agent pulls nothing. Login is the registry account it
+	// pulls with.
+	AgentDirectory string
+	Login          engine.Login
 	// DockerVolumeDirectory is a directory on the volume of Docker's images, whose free space
 	// bounds the pulls beside the data directory's; empty, that volume is not watched.
 	DockerVolumeDirectory string
@@ -240,7 +241,7 @@ func (h *Host) Start(ctx context.Context, identity Identity) error {
 		h.greeted(side, machine, pool))
 }
 
-// greeted are the tasks that begin once the hello went out; with an ImagesDirectory, one of them
+// greeted are the tasks that begin once the hello went out; with an AgentDirectory, one of them
 // pulls what the pool finds lacking (B145).
 func (h *Host) greeted(side runtimeSide, machine *runs.Machine, pool *pool) []task {
 	tasks := []task{
@@ -249,8 +250,8 @@ func (h *Host) greeted(side runtimeSide, machine *runs.Machine, pool *pool) []ta
 		side.watch,
 		pool.run,
 	}
-	if directory := h.options.ImagesDirectory; directory != "" {
-		pulling := newImages(side.images, directory, h.freeForImages, h.options.Emitter, pool.signal)
+	if directory := h.options.AgentDirectory; directory != "" {
+		pulling := newImages(side.images, h.freeForImages, h.options.Emitter, pool.signal)
 		pool.looked = pulling.look
 		tasks = append(tasks, func(running context.Context) error {
 			if h.options.DockerVolumeDirectory == "" {
@@ -264,7 +265,7 @@ func (h *Host) greeted(side runtimeSide, machine *runs.Machine, pool *pool) []ta
 
 // freeForImages is the least free space of the volumes a pull may fill.
 func (h *Host) freeForImages() (int64, error) {
-	free, err := h.freeBytes(h.options.ImagesDirectory)
+	free, err := h.freeBytes(h.options.AgentDirectory)
 	if err != nil || h.options.DockerVolumeDirectory == "" {
 		return free, err
 	}

@@ -191,8 +191,8 @@ func (p *pool) read(ctx context.Context, generation int64, targets []protocol.Po
 		if errs[index] != nil {
 			failed = append(failed, errs[index])
 		}
-		id := digests[index][target.Image]
-		looked = append(looked, targetImage{reference: target.Image, id: id, lacking: errs[index] == nil && id == ""})
+		present := digests[index][target.Image] != ""
+		looked = append(looked, targetImage{reference: target.Image, present: present, lacking: errs[index] == nil && !present})
 		read[target.Project] = digests[index]
 		frame.Projects = append(frame.Projects, protocol.PoolProject{Project: target.Project, Digests: digests[index]})
 	}

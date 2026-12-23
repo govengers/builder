@@ -251,7 +251,7 @@ func TestThePoolTellsWhatTheRuntimeLacks(t *testing.T) {
 	pool.read(t.Context(), 1, targets)
 
 	require.Equal(t, []targetImage{
-		{reference: "example.com/there:1", id: digestOf("a")},
+		{reference: "example.com/there:1", present: true},
 		{reference: "example.com/absent:1", lacking: true},
 		{reference: "example.com/failing:1"},
 	}, looked)
