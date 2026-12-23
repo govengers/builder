@@ -1,0 +1,20 @@
+# The servers of the suite with standbys (../standbys_test.go): deploy/kubernetes' base, sized for a kind node,
+# with a plain PostgreSQL that trusts every connection. The test makes the namespace and the secret
+# builder-server.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: builder-server
+
+resources:
+  - ../../../deploy/kubernetes/server
+  - postgres.yaml
+
+images:
+  - name: ghcr.io/govengers/builder
+    newName: kind-registry:5000/builder
+    newTag: ci
+
+patches:
+  - path: server.yaml
+  - path: service.yaml

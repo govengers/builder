@@ -346,6 +346,24 @@ may hold an older epoch. In this order:
 A restored or copied data directory keeps the original's `installation-id` (see "What the server's container
 needs").
 
+### Restoring the database of a server with standbys
+
+A restored or new database holds a lower epoch than the slice `builder-leader`. A leader that finds it gives
+the leadership up and never writes again; the next does the same, each raising the epoch by one, until the
+epoch passes the slice's. No client reaches a server meanwhile, and the alert `BuilderTakeovers` fires. So, in
+this order:
+
+1. Stop the agents.
+2. Where a GitOps controller restores the number of replicas, suspend it first. Scale the servers to 0
+   (`kubectl scale statefulset builder --replicas=0`) and wait until no pod is left
+   (`kubectl wait --for=delete pod -l app.kubernetes.io/name=builder --timeout=5m`): the scaling returns at once.
+   `error: no matching resources found` says the same, that no pod is left.
+3. Delete the slice (`kubectl delete endpointslice builder-leader`). Never while a server runs: a former
+   leader could write itself in.
+4. Restore the database. Keep the `leadership` row of the backup.
+5. Scale the servers back to 3.
+6. Start the agents.
+
 ### The leader's address (design B164)
 
 In a cluster the leader names itself in the EndpointSlice `<service>-leader`, its epoch in an annotation. It
@@ -353,9 +371,34 @@ never replaces a slice of a higher epoch, nor one whose epoch it cannot read (th
 `leader_address.publish` says which, `builder_leader_address_published` stays 0). The two are mended differently:
 
 - **The epoch cannot be read.** Delete the slice: the leader makes it anew.
-- **A higher epoch**, as after a database restored to an earlier state. Stop all servers, delete the slice, then
-  start them. Never delete it while one runs: a superseded leader stays out, and an older one could write itself
+- **A higher epoch**, as after a database restored to an earlier state. Suspend a GitOps controller that
+  restores the scale, scale the servers to 0, wait until no pod is left, delete the slice, then scale up ("Restoring the database of a server with standbys"). Never delete it while one runs: a superseded leader stays out, and an older one could write itself
   in.
+
+## The server in a cluster
+
+`deploy/kubernetes/server` is three servers with standbys (`STANDBYS=true`, design B160 to B164): one per node,
+each with a disk of its own, one leading. `deploy/kubernetes/overlays/example-server` names what an
+installation decides: copy `deploy/kubernetes` as a whole out of the repository (the overlay refers to the base
+beside it), or replace that reference by the repository's address with a release as its `ref`, and replace every
+placeholder. Sign-in is off in the example: its four settings belong together.
+
+- **The database** is a CloudNativePG cluster of three instances that acknowledges no commit without a second
+  one. The server connects to the primary's service, never through a pooler.
+- **The way in.** The Service `builder` has no selector: the leader writes its one EndpointSlice. Two
+  Ingresses, the agents' paths with a rate limit of their own, and a `ServersTransport` whose dial timeout ends
+  the proxy's tries of a dead leader after 2 s. The Service's annotation names it as
+  `<namespace>-<name>@kubernetescrd`, with Traefik's `safeNaming` as `<namespace>_<name>@kubernetescrd`.
+- **Secrets**, made outside of the manifests: `builder-server` with `database-url` (the example takes the
+  database operator's secret instead), `seal-keys` and `bootstrap-admin-key`.
+- **NetworkPolicies** limit only what connects to the servers and the database. Their namespaces and labels of
+  the proxy, Prometheus, the database's operator and the backup are placeholders.
+- **Backups** are the database's. The data directories have three copies and no backup: after the loss of all
+  three the record comes back from the dump and the mirrors from their origins, and the logs and the files of
+  open runs are gone.
+- **Metrics** from all three pods, every 15 s: a standby says that it is one. The example's job is the
+  namespace, `builder`, and `deploy/prometheus/alerts.yml` names it in `absent(...{job="builder"})`: another
+  namespace needs its name there, and every installation beside the first a line of its own.
 
 ## Shutdown
 

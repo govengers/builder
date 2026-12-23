@@ -1,0 +1,79 @@
+# Who may connect to the servers and to the database; nothing is limited outward, since the server needs every
+# project's origin and webhook. A cluster that does not enforce NetworkPolicies ignores this. The namespaces
+# and labels of the proxy, of Prometheus, of the database's operator and of the backup are placeholders.
+# Foreign pods are selected with matchExpressions: an overlay's labels are added to every matchLabels of a
+# podSelector. No policy here selects every pod: the certificate issuer's solver pod must stay reachable.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: builder
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: app.kubernetes.io/name, operator: In, values: ["builder"] }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from: # the ingress's proxy
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress
+          podSelector:
+            matchExpressions:
+              - { key: app.kubernetes.io/name, operator: In, values: ["traefik"] }
+      ports:
+        - { protocol: TCP, port: 8080 }
+    - from: # standbys copy from the leader, and any of them may lead
+        - podSelector:
+            matchExpressions:
+              - { key: app.kubernetes.io/name, operator: In, values: ["builder"] }
+      ports:
+        - { protocol: TCP, port: 8080 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchExpressions:
+              - { key: app.kubernetes.io/name, operator: In, values: ["prometheus"] }
+      ports:
+        - { protocol: TCP, port: 9090 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: builder-db
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: cnpg.io/cluster, operator: In, values: ["builder-db"] }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from: # replication, and the operator's jobs that build a new instance
+        - podSelector:
+            matchExpressions:
+              - { key: cnpg.io/cluster, operator: In, values: ["builder-db"] }
+      ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 8000 }
+    - from:
+        - podSelector:
+            matchExpressions:
+              - { key: app.kubernetes.io/name, operator: In, values: ["builder"] }
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - from: # the database's operator, and a backup that dumps from the same namespace
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+      ports:
+        - { protocol: TCP, port: 5432 }
+        - { protocol: TCP, port: 8000 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchExpressions:
+              - { key: app.kubernetes.io/name, operator: In, values: ["prometheus"] }
+      ports:
+        - { protocol: TCP, port: 9187 }

@@ -193,6 +193,12 @@ test-kubernetes *flags:
     @test -n "${BUILDER_KIND_KUBECONFIG:-}" || { echo "BUILDER_KIND_KUBECONFIG names no kind cluster's kubeconfig: no test would run" >&2; exit 1; }
     go test -tags kubernetes -count=1 -timeout 30m {{flags}} ./test/kubernetes/...
 
+# The server with standbys on the three nodes of hack/kind-cluster-standbys.yaml (design B160 to B164): what
+# needs more than one node. BUILDER_KIND_KUBECONFIG names that cluster's kubeconfig.
+test-kubernetes-standbys *flags:
+    @test -n "${BUILDER_KIND_KUBECONFIG:-}" || { echo "BUILDER_KIND_KUBECONFIG names no kind cluster's kubeconfig: no test would run" >&2; exit 1; }
+    BUILDER_KIND_STANDBYS=1 go test -tags kubernetes -count=1 -timeout 30m -run Standbys {{flags}} ./test/kubernetes/...
+
 # Coverage-instrumented server and compiled suite, equal bytes for equal code in the same directory: their hash says whether
 # the suite has anything new to test (TST-015). Without -trimpath, so they share the build cache with vet, lint and the tests
 e2e-build:

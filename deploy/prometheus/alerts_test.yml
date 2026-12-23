@@ -2,7 +2,8 @@
 rule_files:
   - alerts.yml
 
-evaluation_interval: 1m
+# the group's own interval, which promtool does not take from alerts.yml
+evaluation_interval: 15s
 
 tests:
   # one of the expected agents is gone from minute 2 to minute 20
@@ -50,3 +51,130 @@ tests:
       - eval_time: 20m
         alertname: BuilderAgentGone
         exp_alerts: []
+
+  # the alerts of a server with standbys: a paused leader is none, two leaders are one too many
+  - name: no leader, then two
+    interval: 15s
+    input_series:
+      - series: 'builder_leadership_state{job="builder",instance="a",state="leading"}'
+        values: "1x3 0x7 1x8"
+      - series: 'builder_leadership_state{job="builder",instance="b",state="leading"}'
+        values: "0x10 1x8"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: BuilderNoLeader
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: BuilderNoLeader
+        exp_alerts:
+          - exp_labels: {severity: critical, job: builder}
+            exp_annotations: {summary: "no server leads"}
+      - eval_time: 4m
+        alertname: BuilderNoLeader
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: BuilderTwoLeaders
+        exp_alerts:
+          - exp_labels: {severity: critical, job: builder}
+            exp_annotations: {summary: "2 servers say they lead"}
+
+  # epochs that climb one after the other, as after a restored database; a standby's 0 counts for nothing
+  - name: takeovers
+    interval: 1m
+    input_series:
+      - series: 'builder_leadership_epoch{job="builder",instance="a"}'
+        values: "7x10 8 9 10 11 12x20"
+      - series: 'builder_leadership_epoch{job="builder",instance="b"}'
+        values: "0x35"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: BuilderTakeovers
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: BuilderTakeovers
+        exp_alerts:
+          - exp_labels: {severity: critical, job: builder}
+            exp_annotations:
+              summary: "4 takeovers in 10 minutes; after a restore of the database: suspend a GitOps controller that restores the scale, scale the servers to 0, wait until no pod is left, delete the EndpointSlice <service>-leader, then scale up"
+      - eval_time: 30m
+        alertname: BuilderTakeovers
+        exp_alerts: []
+
+  # a database restored after the slice was deleted starts lower: 20, three minutes without a server, 11
+  - name: a restore is no takeover
+    interval: 1m
+    input_series:
+      - series: 'builder_leadership_epoch{job="builder",instance="a"}'
+        values: "20x10 _x2 11x20"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: BuilderTakeovers
+        exp_alerts: []
+      - eval_time: 19m
+        alertname: BuilderTakeovers
+        exp_alerts: []
+
+  # only the leader's address counts: a standby's 0 says nothing
+  - name: the leader's address is not published
+    interval: 1m
+    input_series:
+      - series: 'builder_leader_address_published{job="builder",instance="a"}'
+        values: "0x10"
+      - series: 'builder_leadership_state{job="builder",instance="a",state="leading"}'
+        values: "1x10"
+      - series: 'builder_leader_address_published{job="builder",instance="b"}'
+        values: "0x10"
+      - series: 'builder_leadership_state{job="builder",instance="b",state="leading"}'
+        values: "0x10"
+      - series: 'builder_leader_address_failures_total{job="builder",instance="a"}'
+        values: "0+1x10"
+      - series: 'builder_leader_address_other_slices{job="builder",instance="a"}'
+        values: "1x10"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BuilderLeaderUnpublished
+        exp_alerts:
+          - exp_labels: {severity: critical, job: builder, instance: a}
+            exp_annotations:
+              summary: "the leader's address is not published: read the event leader_address.publish; if the slice's epoch cannot be read, delete the EndpointSlice <service>-leader, the leader makes it anew"
+      - eval_time: 8m
+        alertname: BuilderLeaderAddressFailing
+        exp_alerts:
+          - exp_labels: {severity: warning, job: builder, instance: a}
+            exp_annotations: {summary: "the leader's address has failed to be looked at or written for 5 minutes"}
+      - eval_time: 7m
+        alertname: BuilderOtherSlices
+        exp_alerts:
+          - exp_labels: {severity: warning, job: builder, instance: a}
+            exp_annotations: {summary: "1 other EndpointSlices of the Service get requests; delete them"}
+
+  # two leaders for half a minute between two full minutes: seen, since the group is evaluated every 15 s
+  - name: two leaders for a short while
+    interval: 15s
+    input_series:
+      - series: 'builder_leadership_state{job="builder",instance="a",state="leading"}'
+        values: "1x12"
+      - series: 'builder_leadership_state{job="builder",instance="b",state="leading"}'
+        values: "0x4 1x1 0x6"
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: BuilderTwoLeaders
+        exp_alerts:
+          - exp_labels: {severity: critical, job: builder}
+            exp_annotations: {summary: "2 servers say they lead"}
+      - eval_time: 2m
+        alertname: BuilderTwoLeaders
+        exp_alerts: []
+
+  # another installation that is healthy hides no missing one
+  - name: the expected installation is gone beside a healthy one
+    interval: 15s
+    input_series:
+      - series: 'builder_leadership_state{job="builder-rehearsal",instance="a",state="leading"}'
+        values: "1x12"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: BuilderNoLeader
+        exp_alerts:
+          - exp_labels: {severity: critical, job: builder}
+            exp_annotations: {summary: "no server leads"}

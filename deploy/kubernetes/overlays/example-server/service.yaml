@@ -1,0 +1,8 @@
+# The proxy's own connections to a dead leader end after the ServersTransport's dial timeout (ingress.yaml).
+apiVersion: v1
+kind: Service
+metadata:
+  name: builder
+  annotations:
+    # <namespace>-<name>@kubernetescrd; with Traefik's safeNaming it is <namespace>_<name>@kubernetescrd.
+    traefik.ingress.kubernetes.io/service.serverstransport: builder-builder@kubernetescrd

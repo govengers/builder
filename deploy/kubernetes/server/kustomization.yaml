@@ -1,0 +1,13 @@
+# The server in a cluster with standbys (design B160 to B164): three replicas on three nodes, one of them leads.
+# Not applied by itself: an overlay names the image, the storage, the database, the way in and the secrets
+# (../overlays/example-server). docs/deployment.md, "The server in a cluster".
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - serviceaccount.yaml
+  - role.yaml
+  - rolebinding.yaml
+  - statefulset.yaml
+  - services.yaml
+  - poddisruptionbudget.yaml

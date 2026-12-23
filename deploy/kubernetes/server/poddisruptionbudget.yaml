@@ -1,0 +1,10 @@
+# A drain takes one server at a time; standbys are ready, so it is never refused for the leader alone.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: builder
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: builder

@@ -143,6 +143,21 @@ func (i *installation) run(ctx context.Context, directory, script string) (int, 
 	return 0, string(output), err
 }
 
+// started waits for the one sandbox that runs and is not among earlier.
+func (i *installation) started(t *testing.T, earlier []types.UID) types.UID {
+	t.Helper()
+	var found types.UID
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		running, err := i.sandboxes(t.Context(), true)
+		assert.NoError(collect, err)
+		fresh := slices.DeleteFunc(running, func(uid types.UID) bool { return slices.Contains(earlier, uid) })
+		if assert.Len(collect, fresh, 1) {
+			found = fresh[0]
+		}
+	}, 3*time.Minute, time.Second)
+	return found
+}
+
 // sandboxes are the UIDs of the agent's sandboxes, of those that run when running is set.
 func (i *installation) sandboxes(ctx context.Context, running bool) ([]types.UID, error) {
 	options := metav1.ListOptions{LabelSelector: sandboxPods}
@@ -166,47 +181,60 @@ func (i *installation) ready(t *testing.T) {
 	i.kubectl(t, "--namespace", agentNamespace, "rollout", "status", "statefulset/builder-agent", "--timeout=8m")
 }
 
-// install brings up the server, PostgreSQL and the agent from deploy/kubernetes, and the project.
-func install(t *testing.T) *installation {
+// clusterInstallation is the kind cluster of this run with a fresh key, nothing installed yet, and the
+// address its pods reach the cluster's registry at.
+func clusterInstallation(t *testing.T) (installed *installation, registry string) {
 	t.Helper()
-	address := os.Getenv("BUILDER_KIND_REGISTRY_ADDRESS")
-	if address == "" {
+	registry = os.Getenv("BUILDER_KIND_REGISTRY_ADDRESS")
+	if registry == "" {
 		t.Skip("BUILDER_KIND_REGISTRY_ADDRESS names no registry of a kind cluster with this build's images")
 	}
-	config := kindCluster(t)
-	client, err := kubernetes.NewForConfig(config)
+	client, err := kubernetes.NewForConfig(kindCluster(t))
 	require.NoError(t, err)
 	random := make([]byte, 32)
 	_, _ = rand.Read(random)
-	installed := &installation{
+	return &installation{
 		client: client, kubeconfig: os.Getenv("BUILDER_KIND_KUBECONFIG"), cli: os.Getenv("BUILDER_KIND_CLI"), project: "demo", key: fmt.Sprintf("%x", random),
-	}
+	}, registry
+}
+
+// install brings up the server, PostgreSQL and the agent from deploy/kubernetes, and the project.
+func install(t *testing.T) *installation {
+	t.Helper()
+	installed, registry := clusterInstallation(t)
 	installed.kubectl(t, "create", "namespace", serverNamespace)
 	installed.secret(t, serverNamespace, "builder-server", installed.key)
 	installed.kubectl(t, "apply", "-f", "server.yaml")
 	installed.kubectl(t, "--namespace", serverNamespace, "rollout", "status", "deployment/server", "--timeout=5m")
 	installed.forward(t)
+	installed.judges(t, "http://server."+serverNamespace+".svc:8080", registry)
+	return installed
+}
 
+// judges makes the project demo and an agent that reaches the server at inside, from deploy/kubernetes'
+// base, and waits for it; registry is the address its pods reach the cluster's registry at.
+func (i *installation) judges(t *testing.T, inside, registry string) {
+	t.Helper()
 	var issued struct {
 		Key string `json:"key"`
 	}
-	installed.post(t, "keys", map[string]any{"name": "agent-1", "role": "agent"}, &issued)
-	installed.post(t, "projects", map[string]any{
+	i.post(t, "keys", map[string]any{"name": "agent-1", "role": "agent"}, &issued)
+	i.post(t, "projects", map[string]any{
 		"name": "demo", "image": "kind-registry:5000/sandbox:ci",
 		"recipes": []map[string]any{{"name": "check", "command": []string{"sh", "check.sh"}, "timeoutSeconds": 600, "kind": "check"}},
 	}, nil)
 
-	installed.kubectl(t, "create", "namespace", agentNamespace)
-	installed.kubectl(t, "label", "namespace", agentNamespace, "pod-security.kubernetes.io/enforce=restricted")
-	installed.kubectl(t, "--namespace", agentNamespace, "create", "configmap", "registry-ca", "--from-file=ca.crt="+os.Getenv("BUILDER_KIND_REGISTRY_CA"))
-	installed.secret(t, agentNamespace, "builder-agent-key", issued.Key)
-	installed.kubectl(t, "apply", "-k", "agent")
-	patch := fmt.Sprintf(`{"spec":{"replicas":1,"template":{"spec":{"hostAliases":[{"ip":%q,"hostnames":["kind-registry"]}]}}}}`, address)
-	_, err = client.AppsV1().StatefulSets(agentNamespace).Patch(t.Context(), "builder-agent", types.StrategicMergePatchType,
+	i.kubectl(t, "create", "namespace", agentNamespace)
+	i.kubectl(t, "label", "namespace", agentNamespace, "pod-security.kubernetes.io/enforce=restricted")
+	i.kubectl(t, "--namespace", agentNamespace, "create", "configmap", "registry-ca", "--from-file=ca.crt="+os.Getenv("BUILDER_KIND_REGISTRY_CA"))
+	i.secret(t, agentNamespace, "builder-agent-key", issued.Key)
+	i.kubectl(t, "apply", "-k", "agent")
+	patch := fmt.Sprintf(`{"spec":{"replicas":1,"template":{"spec":{"hostAliases":[{"ip":%q,"hostnames":["kind-registry"]}],`+
+		`"containers":[{"name":"agent","env":[{"name":"BUILDER_URL","value":%q}]}]}}}}`, registry, inside)
+	_, err := i.client.AppsV1().StatefulSets(agentNamespace).Patch(t.Context(), "builder-agent", types.StrategicMergePatchType,
 		[]byte(patch), metav1.PatchOptions{})
 	require.NoError(t, err)
-	installed.ready(t)
-	return installed
+	i.ready(t)
 }
 
 // The agent of the manifests in a cluster (B156): its start check passes under the restricted
@@ -263,15 +291,7 @@ func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 		code, said, err := installed.run(t.Context(), directory, "sleep 500")
 		interrupted <- ended{code, said, err}
 	}()
-	var interruptedSandbox types.UID
-	require.EventuallyWithT(t, func(collect *assert.CollectT) {
-		running, err := installed.sandboxes(t.Context(), true)
-		assert.NoError(collect, err)
-		started := slices.DeleteFunc(running, func(uid types.UID) bool { return slices.Contains(earlier, uid) })
-		if assert.Len(collect, started, 1) {
-			interruptedSandbox = started[0]
-		}
-	}, 3*time.Minute, time.Second)
+	interruptedSandbox := installed.started(t, earlier)
 	installed.kubectl(t, "--namespace", agentNamespace, "delete", "pod", agentPod)
 	// the two minutes count from the deletion, so the sandbox is looked for before the verdict
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {

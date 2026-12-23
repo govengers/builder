@@ -1,0 +1,92 @@
+name: Kubernetes standbys
+
+# The server with standbys on a cluster of three nodes (`just test-kubernetes-standbys`, designs B160 to B164):
+# deploy/kubernetes/server with plain PostgreSQL and one agent. On pull requests that touch what it applies or
+# what the servers do among themselves, on v* tags and nightly; a red scheduled run opens an issue (TST-021).
+on:
+  pull_request:
+    paths:
+      - cmd/server/**
+      - internal/leaderaddress/**
+      - internal/leadership/**
+      - deploy/kubernetes/**
+      - docker/server.Dockerfile
+      - test/kubernetes/**
+      - hack/kind-cluster-standbys.yaml
+      - hack/kind-registry.sh
+      - justfile
+      - go.mod
+      - go.sum
+      - .github/workflows/kubernetes-standbys.yml
+  push:
+    tags: ["v*"]
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kubernetes-standbys-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Where the official images come from. GitHub documents that Docker Hub's pull limit is not applied to its hosted
+  # runners pulling public images; Amazon's mirror, which the files name, refuses their shared addresses past a monthly
+  # data limit. The same digests in both: public.ecr.aws/docker/library here is the way back.
+  IMAGE_LIBRARY: docker.io/library
+
+jobs:
+  test-kubernetes-standbys:
+    name: just test-kubernetes-standbys
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Go minor version from go.mod
+        id: go
+        run: echo "version=$(awk '/^go / { split($2, parts, "."); print parts[1] "." parts[2] ".x" }' go.mod)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          check-latest: true
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - name: Images from IMAGE_LIBRARY
+        run: sed -i "s#public\.ecr\.aws/docker/library/#$IMAGE_LIBRARY/#g" docker/server.Dockerfile test/kubernetes/standbys/postgres.yaml
+      - name: Cluster
+        run: |
+          kind create cluster --name standbys --config hack/kind-cluster-standbys.yaml --wait 3m --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
+          echo "BUILDER_KIND_KUBECONFIG=$RUNNER_TEMP/kind.kubeconfig" >> "$GITHUB_ENV"
+          kubectl --kubeconfig "$RUNNER_TEMP/kind.kubeconfig" taint nodes --all node-role.kubernetes.io/control-plane-
+      - name: Registry with this build's images
+        run: hack/kind-registry.sh standbys >> "$GITHUB_ENV"
+      - name: just test-kubernetes-standbys
+        run: just test-kubernetes-standbys -v
+      - name: What the cluster saw
+        if: failure()
+        run: |
+          export KUBECONFIG="$BUILDER_KIND_KUBECONFIG"
+          kubectl get nodes -o wide
+          for namespace in builder-server builder-agents; do
+            kubectl --namespace "$namespace" get pods -o yaml
+            kubectl --namespace "$namespace" get events
+          done
+          kubectl --namespace builder-server get endpointslices -o yaml
+          for pod in builder-0 builder-1 builder-2; do
+            kubectl --namespace builder-server logs "$pod" --tail=300 || true
+          done
+          kubectl --namespace builder-agents logs statefulset/builder-agent --tail=300
+
+  # A red scheduled run or one dispatched on main opens an issue, every further red run comments, the next green one
+  # closes it; a run dispatched on a branch alerts nobody (TST-021)
+  alert:
+    needs: test-kubernetes-standbys
+    if: ${{ always() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    uses: govengers/.github/.github/workflows/nightly-alert.yml@v1
+    with:
+      result: ${{ needs.test-kubernetes-standbys.result }}
+      assignees: ${{ vars.CI_ALERT_ASSIGNEES }}
+    permissions:
+      issues: write # the issue of a red scheduled or dispatched run
+      actions: read # its failed jobs

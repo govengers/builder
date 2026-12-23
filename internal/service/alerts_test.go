@@ -1,15 +1,19 @@
 package service_test
 
 import (
+	"net/http"
+	"net/netip"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
 
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"go.yaml.in/yaml/v3"
 
+	"github.com/govengers/builder/internal/leaderaddress"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
@@ -80,6 +84,7 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 		require.NoError(t, server.RegisterExecution(modes, "agent")) // main registers it at the start
 		_, err = leadership.NewMetrics(modes, server.Namespace)      // main registers them with the leadership
 		require.NoError(t, err)
+		require.NoError(t, registerLeaderAddress(modes)) // main registers them where it has standbys
 		// the agents' hub registers on a registry of its own in the test application, as main's does
 		families, err := application.AgentMetrics.Gather()
 		require.NoError(t, err)
@@ -98,7 +103,8 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 	require.NoError(t, err)
 	var rules struct {
 		Groups []struct {
-			Rules []struct {
+			Interval string `yaml:"interval"`
+			Rules    []struct {
 				Alert string `yaml:"alert"`
 				Expr  string `yaml:"expr"`
 			} `yaml:"rules"`
@@ -107,19 +113,33 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 	require.NoError(t, yaml.Unmarshal(content, &rules))
 	alerts := 0
 	for _, group := range rules.Groups {
+		require.Equal(t, "15s", group.Interval, "two leaders can last less than a minute; promtool's tests assume it")
 		for _, rule := range group.Rules {
 			alerts++
 			requireRegistered(t, registered.labels, rule.Alert, rule.Expr)
 		}
 	}
-	require.Equal(t, 11, alerts, "every rule read")
+	require.Equal(t, 17, alerts, "every rule read")
+}
+
+// registerLeaderAddress registers the metrics of the leader's address, which no request is made for.
+func registerLeaderAddress(registerer prometheus.Registerer) error {
+	api, err := leaderaddress.NewAPI("https://cluster.example.com", http.DefaultClient, "token")
+	if err != nil {
+		return err
+	}
+	_, err = leaderaddress.New(&leaderaddress.Options{
+		API: api, Namespace: "builder", Service: "builder", Address: netip.MustParseAddr("192.0.2.1"), Port: 8080,
+		Emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}), Registerer: registerer, MetricsNamespace: server.Namespace,
+	})
+	return err
 }
 
 // requireRegistered fails the test when the expression of the alert uses a metric or a label the
 // server does not register.
 func requireRegistered(t *testing.T, registered map[string][]string, alert, expression string) {
 	t.Helper()
-	usable := map[string]bool{}
+	usable := map[string]bool{"job": true, "instance": true} // the scrape's own, on every series
 	for _, series := range alertSeries.FindAllStringSubmatch(expression, -1) {
 		name, labels, found := registeredSeries(registered, series[1])
 		require.True(t, found, "%s uses %s, which the server does not register", alert, series[1])
@@ -127,7 +147,7 @@ func requireRegistered(t *testing.T, registered map[string][]string, alert, expr
 			usable[label] = true
 		}
 		for _, matcher := range alertMatcher.FindAllStringSubmatch(series[3], -1) {
-			require.Contains(t, labels, matcher[1], "%s matches %s on the label %s, which it lacks", alert, name, matcher[1])
+			require.Contains(t, append([]string{"job", "instance"}, labels...), matcher[1], "%s matches %s on the label %s, which it lacks", alert, name, matcher[1])
 		}
 	}
 	for _, grouping := range alertGrouping.FindAllStringSubmatch(expression, -1) {
