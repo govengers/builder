@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,6 +69,24 @@ func environmentSettings(environment map[string]string) settings {
 		APIKey:    environment[environmentAPIKey],
 		Project:   environment[environmentProject],
 	}
+}
+
+// PlainServerURL is the server's URL as it is used and may be said. A user and password are
+// dropped, which the API key replaces; a query or a fragment is refused, since no path can follow
+// one. A URL that does not parse is handed on for its user to refuse. No error names the URL.
+func PlainServerURL(raw string) (string, error) {
+	server, err := url.Parse(raw)
+	if err != nil {
+		return raw, nil //nolint:nilerr // its user refuses it, without naming it
+	}
+	if server.RawQuery != "" || server.ForceQuery || strings.Contains(raw, "#") {
+		return "", errors.New("the server URL takes no query and no fragment")
+	}
+	if server.User == nil {
+		return raw, nil
+	}
+	server.User = nil
+	return server.String(), nil
 }
 
 // userConfigurationPath is `$XDG_CONFIG_HOME/builder/config.toml`, by default

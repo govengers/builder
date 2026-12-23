@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/govengers/builder/internal/model"
@@ -36,6 +37,8 @@ type Options struct {
 	Environment []string
 	// Log takes a line for each of the build's steps with its time, the job's log.
 	Log io.Writer
+	// Workers is how many candidates are compiled at once, one after the other below 2.
+	Workers int
 }
 
 // waitDelay bounds how long a stopped toolchain's output may stay open after its process ended.
@@ -60,7 +63,7 @@ func Run(ctx context.Context, options Options) error {
 	build.say("list: %d candidates in %s", len(plan.Candidates), seconds(*steps.List))
 	build.keep(steps)
 	began = time.Now()
-	report, err := build.compileEach(ctx, plan.Candidates, listed, func() {
+	report, err := build.compileAll(ctx, plan.Candidates, listed, max(1, options.Workers), func() {
 		steps.Compile = since(began)
 		build.keep(steps)
 	})
@@ -220,19 +223,64 @@ func since(began time.Time) *time.Duration {
 	return &took
 }
 
-// compileEach compiles the candidates one after the other, telling done after each, and answers
-// their entries. A stopped build answers ctx's error, the compile it cut unsaid.
-func (j *job) compileEach(ctx context.Context, candidates []string, listed map[string]*listedPackage, done func()) ([]units.ReportEntry, error) {
-	report := make([]units.ReportEntry, len(candidates))
-	for index, candidate := range candidates {
+// compileAll compiles every candidate, atOnce side by side, and answers their entries. Each is said
+// and told to done in the candidates' order, as soon as all before it are done, so the log reads the
+// same however they finish. With more than one at once a failed compile may be its neighbours'
+// doing (memory, the room on /tmp, processes), whatever it says: it is done again alone at the end,
+// and the second result and log count. A stopped build answers ctx's error, the compiles it cut
+// unsaid; the go command of each is killed, what go started goes with the sandbox.
+func (j *job) compileAll(ctx context.Context, candidates []string, listed map[string]*listedPackage, atOnce int, done func()) ([]units.ReportEntry, error) {
+	report, took := make([]units.ReportEntry, len(candidates)), make([]time.Duration, len(candidates))
+	one := func(index int) {
 		began := time.Now()
-		entry := j.compile(ctx, index, candidate, listed[candidate])
+		report[index] = j.compile(ctx, index, candidates[index], listed[candidates[index]])
+		took[index] = time.Since(began)
+	}
+	ready := make([]chan struct{}, len(candidates))
+	next := make(chan int, len(candidates))
+	for index := range candidates {
+		ready[index] = make(chan struct{})
+		next <- index
+	}
+	close(next)
+	var working sync.WaitGroup
+	defer working.Wait()
+	atOnce = min(atOnce, len(candidates)) // one candidate alone has no neighbour to blame
+	for range atOnce {
+		working.Go(func() {
+			for index := range next {
+				one(index)
+				close(ready[index])
+			}
+		})
+	}
+	tell := func(index int, note string) {
+		j.say("%s %s: %s%s", report[index].State, candidates[index], seconds(took[index]), note)
+		done()
+	}
+	failedBeside := func(index int) bool { return atOnce > 1 && report[index].State == units.StateFailed }
+	told := 0 // the candidates before it are said: none of them is to be done again
+	for ; told < len(candidates); told++ {
+		<-ready[told]
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		report[index] = entry
-		j.say("%s %s: %s", entry.State, candidate, seconds(time.Since(began)))
-		done()
+		if failedBeside(told) {
+			break
+		}
+		tell(told, "")
+	}
+	working.Wait()
+	for index := told; index < len(candidates); index++ {
+		note := ""
+		if failedBeside(index) {
+			one(index)
+			note = ", compiled again alone"
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		tell(index, note)
 	}
 	return report, nil
 }

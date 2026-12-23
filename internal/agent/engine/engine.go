@@ -55,6 +55,8 @@ type Engine struct {
 	instance string
 	login    Login
 	metrics  *containers.Metrics
+	// startTimeout is startTimeout's value; the tests shorten it.
+	startTimeout time.Duration
 	// volumes holds, by an image's id, the paths it declares volumes at, as its lookup read them.
 	volumes sync.Map
 }
@@ -76,7 +78,7 @@ func New(options *Options) (*Engine, error) {
 	if err != nil {
 		return nil, fmt.Errorf("engine: %w", err)
 	}
-	return &Engine{client: engineClient, instance: options.Instance, login: options.Login, metrics: metrics}, nil
+	return &Engine{client: engineClient, instance: options.Instance, login: options.Login, metrics: metrics, startTimeout: startTimeout}, nil
 }
 
 // Close releases the client's connections.

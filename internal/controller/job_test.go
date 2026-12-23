@@ -1,15 +1,20 @@
 package controller_test
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/govengers/jobs"
 	"github.com/govengers/jobs/jobstest"
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
@@ -94,6 +99,54 @@ func TestAWaitingPassDoesNotAbsorbTheDailyPass(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, enqueued, 1)
 	require.NotEqual(t, requested, enqueued[0], "two passes wait, the daily one apart")
+}
+
+// The files' total is kept every BlobTotalInterval, between the daily passes (B144).
+func TestTheFilesTotalIsKeptEveryFewMinutes(t *testing.T) {
+	t.Parallel()
+	var total jobs.Schedule
+	for _, schedule := range schedules() {
+		if schedule.Name == model.BlobTotalKind.Name() {
+			total = schedule
+		}
+	}
+	require.NotNil(t, total.Next, "the files' total has a schedule")
+	now := time.Date(2026, 12, 3, 3, 30, 0, 0, time.UTC)
+	require.Equal(t, now.Add(model.BlobTotalInterval), total.Next(now))
+}
+
+// The job of the files' total does what it is scheduled for: a file no run names goes (B144).
+func TestTheFilesTotalsJobRemovesAFileNobodyNames(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	directory := filepath.Join(application.Execution.DataDirectory, blobs.DirectoryName, uuid.NewString())
+	require.NoError(t, os.MkdirAll(directory, 0o700))
+	path := filepath.Join(directory, strings.Repeat("a", 64))
+	require.NoError(t, os.WriteFile(path, []byte("x"), 0o600))
+	before := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(path, before, before))
+	filters, err := postgresadapter.NewFilterStore(&postgresadapter.FilterStoreOptions{Pool: application.Pool})
+	require.NoError(t, err)
+	idempotency, err := postgresadapter.NewIdempotencyStore(&postgresadapter.IdempotencyStoreOptions{Pool: application.Pool})
+	require.NoError(t, err)
+	jobController, err := controller.NewJobController(&controller.JobControllerOptions{
+		FilterStore: filters, IdempotencyStore: idempotency, AuditStore: application.Audit, HousekeepingService: application.Execution.Housekeeping,
+		FactService: application.Facts,
+	})
+	require.NoError(t, err)
+	store, err := jobspostgres.New(&jobspostgres.Options{Pool: application.Pool})
+	require.NoError(t, err)
+	worker, err := jobs.NewWorker(&jobs.WorkerOptions{
+		Store: store, Queues: map[string]jobs.QueueOptions{controller.QueueMaintenance: {Concurrency: 1}, model.QueueHousekeeping: {Concurrency: 1}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, jobController.Register(worker))
+	_, err = store.Enqueue(t.Context(), application.Pool, model.BlobTotalKind.New(struct{}{}, nil))
+	require.NoError(t, err)
+
+	jobstest.Drain(t, worker)
+
+	require.NoFileExists(t, path)
 }
 
 // The image caches are bounded every CacheBoundInterval, between the daily passes (B70).

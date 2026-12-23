@@ -89,8 +89,8 @@ func TestOnlyARequestThePauseCutAnswers503(t *testing.T) {
 		body       string
 	}{
 		"/plain":       {status: http.StatusInternalServerError, body: `{"code":"internal"}`},
-		"/cut":         {status: http.StatusServiceUnavailable, retryAfter: "5", body: pauseBody},
-		"/cut-sized":   {status: http.StatusServiceUnavailable, retryAfter: "5", body: pauseBody}, // the 503's body whole, under its own length
+		"/cut":         {status: http.StatusServiceUnavailable, retryAfter: "1", body: pauseBody},
+		"/cut-sized":   {status: http.StatusServiceUnavailable, retryAfter: "1", body: pauseBody}, // the 503's body whole, under its own length
 		"/cancelled":   {status: http.StatusInternalServerError, body: `{"code":"internal"}`},
 		"/deadline":    {status: http.StatusInternalServerError, body: `{"code":"internal"}`},
 		"/cut-refused": {status: http.StatusConflict, body: `{"code":"conflict"}`},

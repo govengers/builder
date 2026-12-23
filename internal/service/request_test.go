@@ -22,6 +22,7 @@ import (
 
 	"github.com/govengers/builder/internal/cli"
 	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
@@ -137,7 +138,7 @@ func TestAMutationWhoseCommitsOutcomeIsUnknownAnswers503WithRetryAfter(t *testin
 
 	answer := <-answered
 	require.Equal(t, http.StatusServiceUnavailable, answer[0], "%v", answer)
-	require.Equal(t, "5", answer[1], "Retry-After")
+	require.Equal(t, "1", answer[1], "Retry-After")
 	_, pausedBody := livewire.ResponseFor(leadership.ErrNotLeading)
 	expected, err := json.Marshal(pausedBody)
 	require.NoError(t, err)
@@ -177,6 +178,33 @@ func TestARunRequestRepeatedAfterAnUnknownCommitGetsTheRunItCreated(t *testing.T
 	output, err := caller.Push(held.application.Server.URL+"/git/builder.git", repeated.ID.String(), *repeated.PushToken, caller.Snapshot()+":"+repeated.RefName)
 	require.NoError(t, err, "the new token pushes: %s", output)
 	_ = projectID
+}
+
+// End to end: an interrupt of `builder run --ref --cancel-on-interrupt` after the run's commit
+// landed and its answer was lost. A run with a ref has no push that would end it: the CLI asks
+// again under its request id, learns the run and cancels it (B131).
+func TestAnInterruptedCLICancelsTheRunItsLostAnswerLeft(t *testing.T) {
+	t.Parallel()
+	held := newHeldCommits(t)
+	project(t, held.application)
+	checkout := testapplication.NewCheckout(t)
+	checkout.Write("main.go", "package main\n")
+	commit := checkout.Snapshot()
+	held.arm("INSERT INTO runs")
+	ctx, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+
+	running := startCLIIn(ctx, t, checkout.Directory, held.application.Server.URL,
+		"run", "check", "--project", "builder", "--ref", commit, "--cancel-on-interrupt", "--json")
+	held.landAndLose(t, "SELECT count(*) FROM runs")
+	interrupt()
+	held.resumes <- struct{}{}
+
+	code, _ := running.events(t)
+	require.Equal(t, cli.ExitCancelled, code, running.stderr.String())
+	var runs, cancelled int
+	require.NoError(t, held.observer.QueryRow(t.Context(), "SELECT count(*), count(*) FILTER (WHERE state = 'cancelled') FROM runs").Scan(&runs, &cancelled))
+	require.Equal(t, []int{1, 1}, []int{runs, cancelled}, "one run, cancelled")
 }
 
 // A request repeated with the same request id answers the run the first created; one that asks
@@ -238,20 +266,22 @@ func TestTheCLIGetsTheRunItsUnknownCommitCreated(t *testing.T) {
 	var resumed sync.Once
 	apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{
 		ServerURL: held.application.Server.URL, APIKey: testapplication.AdminKey,
-		RetryWait: func(int) time.Duration {
-			resumed.Do(func() {
-				held.resumes <- struct{}{}
-				awaitLeaderState(t, held.application.Leader, leadership.StateLeading)
-			})
-			return time.Millisecond
-		},
+		Patience: patience.Limits{InitialBackoff: time.Millisecond},
 	})
 	require.NoError(t, err)
 	held.arm("INSERT INTO runs")
 	answered := make(chan cli.RequestedRun, 1)
 	failed := make(chan error, 1)
 	go func() {
-		requested, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "builder", Recipe: "check", RequestID: uuid.New()})
+		requested, err := apiClient.RequestRun(t.Context(), cli.RunRequest{
+			Project: "builder", Recipe: "check", RequestID: uuid.New(),
+			Lost: func(error, time.Duration) { // the server paused: it leads again before the next attempt
+				resumed.Do(func() {
+					held.resumes <- struct{}{}
+					awaitLeaderState(t, held.application.Leader, leadership.StateLeading)
+				})
+			},
+		})
 		if err != nil {
 			failed <- err
 			return
@@ -381,7 +411,7 @@ func TestTheCLIGetsItsRunThoughTheTransportResentItWhileItRan(t *testing.T) {
 // push is refused for its token.
 func requestThrough(ctx context.Context, proxy *losingProxy) (cli.RequestedRun, func() (cli.RequestedRun, error), error) {
 	apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{
-		ServerURL: proxy.server.URL, APIKey: testapplication.AdminKey, RetryWait: func(int) time.Duration { return time.Millisecond },
+		ServerURL: proxy.server.URL, APIKey: testapplication.AdminKey, Patience: patience.Limits{InitialBackoff: time.Millisecond},
 		Transport: &http.Transport{MaxConnsPerHost: 1},
 	})
 	if err != nil {

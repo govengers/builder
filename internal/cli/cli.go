@@ -258,6 +258,9 @@ func (c *CLI) settings(command *cli.Command) (settings, error) {
 	if resolved.APIKey == "" {
 		return settings{}, fmt.Errorf("no API key: set %s or put api_key into the user's configuration file", environmentAPIKey)
 	}
+	if resolved.ServerURL, err = PlainServerURL(resolved.ServerURL); err != nil {
+		return settings{}, err
+	}
 	return resolved, nil
 }
 

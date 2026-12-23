@@ -127,6 +127,12 @@ type runningCLI struct {
 
 func startCLI(ctx context.Context, t *testing.T, server string, arguments ...string) *runningCLI {
 	t.Helper()
+	return startCLIIn(ctx, t, t.TempDir(), server, arguments...)
+}
+
+// startCLIIn is startCLI from that working directory.
+func startCLIIn(ctx context.Context, t *testing.T, directory, server string, arguments ...string) *runningCLI {
+	t.Helper()
 	running := &runningCLI{done: make(chan struct{})}
 	pushing, err := pusher.New(&pusher.Options{})
 	require.NoError(t, err)
@@ -134,7 +140,7 @@ func startCLI(ctx context.Context, t *testing.T, server string, arguments ...str
 		Version:          "test",
 		Environment:      map[string]string{"BUILDER_URL": server, "BUILDER_API_KEY": testapplication.AdminKey},
 		HomeDirectory:    t.TempDir(),
-		WorkingDirectory: t.TempDir(),
+		WorkingDirectory: directory,
 		Stdout:           &running.stdout,
 		Stderr:           &running.stderr,
 		NewAPI: func(connection cli.Connection) (cli.API, error) {

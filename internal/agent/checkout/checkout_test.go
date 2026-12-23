@@ -152,6 +152,37 @@ func TestACheckoutRepairsAStoreThatLacksObjects(t *testing.T) {
 	}
 }
 
+// A run that may run a second time keeps its objects pinned through both checkouts: a store handed
+// over between them still holds them.
+func TestASecondCheckoutFindsItsObjectsInAStoreHandedOver(t *testing.T) {
+	t.Parallel()
+	for _, again := range []bool{true, false} {
+		fixture := newFixture(t)
+		first, other := fixture.commit(map[string]string{"a.txt": "a\n"}), fixture.commit(map[string]string{"b.txt": "b\n"})
+		assignment := fixture.fetched(t, first)
+		if again {
+			assignment.Again = &execute.Again{}
+		}
+		unpinning := agent.UnpinningCheckout(agent.NewUnpinner(fixture.store, nil), fixture.checkout(t, model.TreeBounds{MaximumFiles: 100, MaximumBytes: 1 << 20}))
+		require.NoError(t, unpinning(t.Context(), assignment, filepath.Join(t.TempDir(), "workspace")))
+
+		// another run's repair hands the project over to an empty store
+		_, err := fixture.store.Fetch(t.Context(), fixture.project, "other-1", other)
+		require.NoError(t, err)
+		require.NoError(t, fixture.store.Repair(t.Context(), fixture.project, "other-1", other))
+		fixture.store.Unpin(fixture.project, "other-1")
+		require.NoError(t, fixture.store.RemoveUnread(t.Context()))
+
+		err = unpinning(t.Context(), assignment, filepath.Join(t.TempDir(), "workspace"))
+
+		if again {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err, "without the pin the objects are gone")
+		}
+	}
+}
+
 // Any other failure is summarized without a path of the host (the store's directory, the
 // workspace's), its cause kept for the wide event.
 func TestAFailedCheckoutNamesNoPathOfTheHost(t *testing.T) {

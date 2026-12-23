@@ -95,15 +95,29 @@ func newCLI() (*cli.CLI, error) {
 // apiCommands runs the generated commands (pkg/command). They read BUILDER_BASE_URL, the API's
 // base with its path; it defaults to BUILDER_URL's, so one variable configures both.
 func apiCommands(ctx context.Context, arguments []string) int {
-	serverURL := os.Getenv("BUILDER_URL")
-	if os.Getenv("BUILDER_BASE_URL") == "" && serverURL != "" {
-		if err := os.Setenv("BUILDER_BASE_URL", strings.TrimSuffix(serverURL, "/")+"/api/v1"); err != nil {
-			_, _ = fmt.Fprintf(os.Stderr, "builder: %v\n", err) // nowhere else to report it
-			return int(cli.ExitFailure)
-		}
+	if err := setBaseURL(); err != nil {
+		_, _ = fmt.Fprintf(os.Stderr, "builder: %v\n", err) // nowhere else to report it
+		return int(cli.ExitFailure)
 	}
 	cli.ProbeDefaultRequests()
 	return command.Run(ctx, arguments, os.Stdin, os.Stdout, os.Stderr)
+}
+
+// setBaseURL sets what the generated commands read, without anything their errors must not say.
+func setBaseURL() error {
+	base := os.Getenv("BUILDER_BASE_URL")
+	if base == "" {
+		serverURL, err := cli.PlainServerURL(os.Getenv("BUILDER_URL"))
+		if err != nil || serverURL == "" {
+			return err
+		}
+		base = strings.TrimSuffix(serverURL, "/") + "/api/v1"
+	}
+	base, err := cli.PlainServerURL(base)
+	if err != nil {
+		return err
+	}
+	return os.Setenv("BUILDER_BASE_URL", base)
 }
 
 // environment is the process environment as a map, the one place the CLI reads it (CFG-006).

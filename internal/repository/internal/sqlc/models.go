@@ -330,9 +330,10 @@ type RunFactsStaged struct {
 }
 
 type RunFile struct {
-	RunID    uuid.UUID
-	EndedAt  time.Time
-	PrunedAt *time.Time
+	RunID          uuid.UUID
+	EndedAt        time.Time
+	PrunedAt       *time.Time
+	BlobsRemovedAt *time.Time
 }
 
 type RunRollup struct {

@@ -42,6 +42,8 @@ const (
 	sendTimeout = 5 * time.Second
 	// startTimeout bounds the wait between the job and the runner's `started` or `failed`.
 	startTimeout = 30 * time.Second
+	// slowStart is the container start that is said on an event of its own.
+	slowStart = 10 * time.Second
 	// releaseAttempts and releaseBackoff bound a release's removals, each bounded by the engine;
 	// a release still failing then is the caller's to retry, its slot occupied (B86, B90).
 	releaseAttempts = 3
@@ -79,6 +81,10 @@ type Assignment struct {
 	Inputs  []Input
 	Command []string
 	Timeout time.Duration
+	// budget is what is left of Timeout for a second execution, 0 for the whole; resolved the
+	// image's id the first one ran, which the second runs without looking it up again.
+	budget   time.Duration
+	resolved string
 	// Environment is added to the sandbox's fixed one for the job alone, in its job frame (B87): a
 	// unit run's frozen Go environment (B120) never reaches the container's.
 	Environment []string
@@ -95,6 +101,16 @@ type Assignment struct {
 	// what the log takes of it (a unit's plain test text); it runs in the execution's supervision and
 	// must not hold it up.
 	Output func(data []byte) []byte
+	// Again, optional, is how the job is run once more when its sandbox ended killed for memory.
+	Again *Again
+}
+
+// Again is a job's second execution after a kill for memory (B120): Command in a fresh sandbox,
+// within what the first left of the timeout, Note a line of the log between the two. Only the
+// second one's outcome is the run's.
+type Again struct {
+	Command []string
+	Note    string
 }
 
 // Pin names the objects of this assignment's fence in the agent's object store (B92): a pair's
@@ -135,7 +151,8 @@ type Options struct {
 	// caller's cancel (B86). Required, so production cannot forget the bound; a test that wants no
 	// bound passes context.Background() explicitly.
 	Shutdown context.Context //nolint:containedctx // the host's lifetime, the one bound of every removal
-	// Emitter, optional, says each failed kill of a stopped execution on a wide event.
+	// Emitter, optional, says each failed kill of a stopped execution and each container start
+	// longer than slowStart on a wide event.
 	Emitter wideevent.Emitter
 	// CacheProjectMaximumBytes bounds each project's image caches (BoundCaches, B70);
 	// imagecache.DefaultProjectMaximumBytes when 0.
@@ -144,10 +161,11 @@ type Options struct {
 	// with the length its outcome names; the log relay copies a pair's log by it (B89).
 	Logged LogEvents
 
-	// startTimeout and releaseBackoff are startTimeout's and releaseBackoff's values; the tests
-	// shorten them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
+	// startTimeout, releaseBackoff and slowStart are the constants' values; the tests shorten
+	// them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
 	startTimeout   time.Duration
 	releaseBackoff time.Duration
+	slowStart      time.Duration
 	openLog        func(run uuid.UUID) (logFile, error)
 	diedTaken      func() // told when the supervision takes a die event before `exited`; a test's handshake
 }
@@ -186,6 +204,7 @@ func New(options Options) (*Executor, error) {
 	}
 	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
 	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)
+	options.slowStart = cmp.Or(options.slowStart, slowStart)
 	metrics, err := newMetrics(options.Registerer, options.Namespace)
 	if err != nil {
 		return nil, err
@@ -432,8 +451,14 @@ type Result struct {
 	Load *model.Load
 	// Stale is set when the image's id the runtime read is not the one Assignment.Digest names
 	// (B83): the sandbox ran nothing, Digest is the id read, and Outcome says so.
-	Stale   bool
+	Stale bool
+	// Sandbox is the id of the sandbox the result is of: a second execution has its own.
+	Sandbox uuid.UUID
 	release func(ctx context.Context) error
+	// startedSeen is when the command's start reached the agent, zero for none; timedOut says
+	// that the time limit stopped it.
+	startedSeen time.Time
+	timedOut    bool
 }
 
 // Release lets the runner go and removes the sandbox (B88): after the verdict was saved and
@@ -466,7 +491,24 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 		}
 		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
 	}
-	result := Result{}
+	result, logErr := e.inSandbox(ctx, assignment, writer)
+	if runsAgain(ctx, assignment, result) {
+		var again error
+		result, again = e.again(ctx, assignment, result, writer)
+		logErr = errors.Join(logErr, again)
+	}
+	var closeErr error
+	result.LogBytes, closeErr = e.closeLog(assignment, writer)
+	if logErr = errors.Join(logErr, closeErr); logErr != nil && result.Outcome.Verdict != model.VerdictErrored {
+		result.Outcome = errored("the run's log could not be written: " + logErr.Error())
+	}
+	return result
+}
+
+// inSandbox runs the assignment in one cold sandbox, its output into writer, and answers the
+// result with the failures of the log's writes.
+func (e *Executor) inSandbox(ctx context.Context, assignment Assignment, writer logFile) (Result, error) {
+	result := Result{Sandbox: assignment.Sandbox}
 	preparing, endPreparation := ctx, context.CancelFunc(func() {})
 	if !assignment.PrepareBy.IsZero() {
 		preparing, endPreparation = context.WithDeadline(ctx, assignment.PrepareBy)
@@ -481,32 +523,74 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 		}
 		result.release = func(ctx context.Context) error { return e.release(ctx, box) }
 	}
-	var logErr error
 	if err != nil {
 		result.Outcome = prepareFailed(err)
 		result.Stale = errors.Is(err, errStale)
-	} else {
-		evidence, follow := e.supervise(ctx, box, assignment, writer)
-		if evidence.Stopped {
-			e.terminate(box) // the self-fence and the stop: the sandbox ends before any log I/O (B85, B86)
-		}
-		collected := time.Now()
-		result.Outcome, result.Exited = Verdict(evidence), evidence.Exited != nil
-		e.metrics.observe(evidence)
-		if follow != nil {
-			result.Stages.Handoff = between(box.claimed, follow.startedAt)
-			result.Stages.Command = between(follow.startedAt, follow.exitedAt)
-			result.Stages.Collect = between(follow.exitedSeen, collected)
-			logErr = follow.logErr
-			result.Load = follow.load
-		}
+		return result, nil
 	}
-	var closeErr error
-	result.LogBytes, closeErr = e.closeLog(assignment, writer)
-	if logErr = errors.Join(logErr, closeErr); logErr != nil && result.Outcome.Verdict != model.VerdictErrored {
-		result.Outcome = errored("the run's log could not be written: " + logErr.Error())
+	var logErr error
+	evidence, follow := e.supervise(ctx, box, assignment, writer)
+	if evidence.Stopped {
+		e.terminate(box) // the self-fence and the stop: the sandbox ends before any log I/O (B85, B86)
 	}
-	return result
+	collected := time.Now()
+	result.Outcome, result.Exited = Verdict(evidence), evidence.Exited != nil
+	e.metrics.observe(evidence)
+	if follow != nil {
+		result.startedSeen, result.timedOut = follow.startedSeen, follow.timedOut
+		result.Stages.Handoff = between(box.claimed, follow.startedAt)
+		result.Stages.Command = between(follow.startedAt, follow.exitedAt)
+		result.Stages.Collect = between(follow.exitedSeen, collected)
+		logErr = follow.logErr
+		result.Load = follow.load
+	}
+	return result, logErr
+}
+
+// secondPreparation is what a second sandbox's preparation may take at least, however little the
+// first one left of the preparation's budget.
+const secondPreparation = time.Minute
+
+// runsAgain says whether the assignment's first result asks for its second execution: it was
+// killed for memory before its time limit, the job names one and the run is not being stopped.
+func runsAgain(ctx context.Context, assignment Assignment, first Result) bool {
+	return assignment.Again != nil && ctx.Err() == nil && !first.timedOut && first.Outcome.Summary == SummaryKilledForMemory
+}
+
+// again runs the assignment's second execution in a sandbox of its own, within what the first left
+// of the time limit, and answers its result with the failures of the log's writes. The first
+// sandbox goes before the second is made; one that stays keeps the first result. With nothing
+// left of the limit the run ends timed out.
+func (e *Executor) again(ctx context.Context, assignment Assignment, first Result, writer logFile) (Result, error) {
+	if err := first.Release(ctx); err != nil {
+		return first, nil //nolint:nilerr // the caller releases it again; the first outcome stands
+	}
+	second, left := secondTry(assignment, first)
+	if !left {
+		first.Outcome, first.Outputs, first.Workspace, first.Exited = model.TimedOut(assignment.Timeout), "", "", false
+		return first, nil
+	}
+	_, noted := writer.Write([]byte(assignment.Again.Note))
+	result, logErr := e.inSandbox(ctx, second, writer)
+	return result, errors.Join(noted, logErr)
+}
+
+// secondTry is the assignment as its second execution runs it, false where the first one's
+// command and what followed it used the whole time limit: from its start to now, its sandbox
+// released, whether or not it reported its end.
+func secondTry(assignment Assignment, first Result) (Assignment, bool) {
+	assignment.budget = assignment.Timeout
+	if !first.startedSeen.IsZero() {
+		assignment.budget -= time.Since(first.startedSeen)
+	}
+	if earliest := time.Now().Add(secondPreparation); !assignment.PrepareBy.IsZero() && assignment.PrepareBy.Before(earliest) {
+		assignment.PrepareBy = earliest
+	}
+	// a sandbox of its own (B90): no event of the first reaches it; the image the first ran, so a
+	// tag that moved since changes nothing; and the run started once
+	assignment.Sandbox, assignment.resolved = uuid.New(), first.Digest
+	assignment.Command, assignment.Started = assignment.Again.Command, nil
+	return assignment, assignment.budget > 0
 }
 
 // freshLog opens the pair's log fresh at the run's path and tells Logged. Each execution's log
@@ -620,7 +704,7 @@ func sandboxName(id uuid.UUID) string { return "builder-sandbox-" + id.String() 
 func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *Stages) (*sandbox, error) {
 	began := time.Now()
 	box := e.newSandbox(assignment.Sandbox)
-	imageID, err := e.options.Runtime.Digest(ctx, assignment.Image)
+	imageID, err := e.imageOf(ctx, assignment)
 	stages.Image = timed(began)
 	if errors.Is(err, model.ErrImageMissing) {
 		return box, &SummaryError{Summary: model.SummaryImageMissing + assignment.Image, Err: err} // as M1 names it
@@ -667,12 +751,21 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 	if err != nil {
 		return box, fmt.Errorf("place the job's inputs: %w", err)
 	}
-	if err := e.startContainer(ctx, box, e.spec(assignment, box, labels), stages); err != nil {
+	if err := e.startContainer(ctx, box, assignment.ID, e.spec(assignment, box, labels), stages); err != nil {
 		return box, err
 	}
 	box.claimed = time.Now()
 	stages.Claim = between(began, box.claimed)
 	return box, nil
+}
+
+// imageOf is the id of the image the assignment runs: the runtime's for its reference, or the one
+// a first execution ran.
+func (e *Executor) imageOf(ctx context.Context, assignment Assignment) (string, error) {
+	if assignment.resolved != "" {
+		return assignment.resolved, nil
+	}
+	return e.options.Runtime.Digest(ctx, assignment.Image)
 }
 
 // layOut makes the sandbox's directories and M1's cache directories and listens for its runner.
@@ -703,7 +796,7 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 // startContainer creates the sandbox's container under its name, registers it for its events
 // before the start (a die right after it must find its sandbox) and starts it; the registration
 // is the stage `events`, the rest `container`.
-func (e *Executor) startContainer(ctx context.Context, box *sandbox, spec containers.ContainerSpec, stages *Stages) error {
+func (e *Executor) startContainer(ctx context.Context, box *sandbox, assignment uuid.UUID, spec containers.ContainerSpec, stages *Stages) error {
 	box.containerName = spec.Name
 	stage := time.Now()
 	id, err := e.options.Runtime.CreateContainer(ctx, spec)
@@ -716,12 +809,29 @@ func (e *Executor) startContainer(ctx context.Context, box *sandbox, spec contai
 	e.track(box)
 	stages.Events = timed(stage)
 	stage = time.Now()
-	if err := e.options.Runtime.StartContainer(ctx, id); err != nil {
+	err = e.options.Runtime.StartContainer(ctx, id)
+	started := time.Since(stage)
+	e.saySlowStart(box, assignment, started, err)
+	if err = cmp.Or(err, ctx.Err()); err != nil { // a start that came too late is a failed preparation too
 		return err
 	}
-	container := created + time.Since(stage)
-	stages.Container = &container
+	stages.Container = new(created + started)
 	return nil
+}
+
+// saySlowStart says a container start that took longer than slowStart, however it ended.
+func (e *Executor) saySlowStart(box *sandbox, assignment uuid.UUID, took time.Duration, err error) {
+	if e.options.Emitter == nil || took <= e.options.slowStart {
+		return
+	}
+	we := wideevent.Begin(e.options.Emitter, "execute.slow_start")
+	defer we.Emit()
+	we.UUID("assignment.id", assignment).String("sandbox.id", box.id).Float64("container.start_seconds", took.Seconds())
+	if err != nil {
+		we.Failure(err)
+		return
+	}
+	we.Success()
 }
 
 // track routes the container's die and oom events to its sandbox.
@@ -1011,11 +1121,13 @@ type following struct {
 	startedAt  time.Time // the runner's `started.at`
 	exitedAt   time.Time // the runner's `exited.at`
 	exitedSeen time.Time // when `exited` reached the agent
-	timedOut   bool
-	logErr     error // the first failed write of the log; nothing more is written then
-	baseline   cgroup.Counters
-	neighbours func() (most int) // ends the watch and answers it
-	load       *model.Load       // measured at `exited`
+	// startedSeen is when `started` reached the agent: the time limit counts from there
+	startedSeen time.Time
+	timedOut    bool
+	logErr      error // the first failed write of the log; nothing more is written then
+	baseline    cgroup.Counters
+	neighbours  func() (most int) // ends the watch and answers it
+	load        *model.Load       // measured at `exited`
 }
 
 // exited takes the runner's `exited`: the load is read first, while the cgroup is there, then
@@ -1033,7 +1145,7 @@ func (f *following) exited(ctx context.Context, exited protocol.Exited) Evidence
 
 // started records the runner's acknowledgement of exec and tells the assignment's caller.
 func (f *following) started(acknowledged time.Time) {
-	f.startedAt = acknowledged
+	f.startedAt, f.startedSeen = acknowledged, time.Now()
 	if f.assignment.Started != nil {
 		f.assignment.Started(acknowledged)
 	}
@@ -1069,7 +1181,7 @@ func (f *following) run(ctx context.Context) Evidence {
 			case protocol.Started:
 				starting = nil
 				f.started(typed.At)
-				timer := time.NewTimer(f.assignment.Timeout)
+				timer := time.NewTimer(cmp.Or(f.assignment.budget, f.assignment.Timeout))
 				defer timer.Stop()
 				timeout = timer.C
 			case protocol.Failed:

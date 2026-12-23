@@ -4,11 +4,13 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
@@ -56,6 +58,51 @@ func TestAPassSweepsTheFilesNobodyNames(t *testing.T) {
 		require.NoFileExists(t, path)
 	}
 	require.EqualValues(t, 2, fields["housekeeping"].(map[string]any)["removed"].(map[string]any)["blob"])
+}
+
+// Over their total (BLOBS_MAXIMUM_GIBIBYTES) the files of ended runs go, oldest end first and no
+// more than it takes; a file a run that stays also names stays, and an ended unit run's binaries
+// go whatever the total (B144).
+func TestTheOldestEndedRunsFilesGoOverTheTotal(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{BlobsMaximumBytes: 2})
+	oldest, _ := pushedRun(t, application, "package first\n")
+	older, _ := pushedRun(t, application, "package second\n")
+	newest, _ := pushedRun(t, application, "package third\n")
+	endedAgo(t, application, oldest, 3*time.Hour)
+	endedAgo(t, application, older, 2*time.Hour)
+	directory := blobsDirectory(application, projectID)
+	alone, shared, second, third, binary := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64), strings.Repeat("d", 64), strings.Repeat("e", 64)
+	put := func(run uuid.UUID, name, hash string, transient bool) {
+		_, err := application.Pool.Exec(t.Context(),
+			"INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient) VALUES ($1, $2, $3, 1, false, $4)", run, name, hash, transient)
+		require.NoError(t, err)
+		blobFile(t, directory, hash, 2*time.Hour)
+	}
+	put(oldest, "alone", alone, false)
+	put(oldest, "shared", shared, false)
+	put(older, "second", second, false)
+	put(newest, "third", third, false)
+	put(newest, "shared", shared, false)
+	put(newest, "binary", binary, true)
+
+	// four bytes are named once the binary is gone, two may be
+	name := "test.blobs." + uuid.NewString()
+	we := wideevent.Begin(application.Events, name)
+	require.NoError(t, application.Execution.Housekeeping.KeepBlobTotal(wideevent.NewContext(t.Context(), we)))
+	we.Emit()
+
+	for _, hash := range []string{shared, third} {
+		require.FileExists(t, filepath.Join(directory, hash))
+	}
+	for _, hash := range []string{alone, second, binary} {
+		require.NoFileExists(t, filepath.Join(directory, hash))
+	}
+	fields := application.Events.Await(t, "name", name)["housekeeping"].(map[string]any)["blobs"].(map[string]any)
+	require.EqualValues(t, 2, fields["removed_runs"])
+	require.EqualValues(t, 2, fields["held_bytes"])
+	require.Equal(t, oldest.String(), fields["oldest_removed_run"])
 }
 
 // A link where the files are is followed nowhere: nothing outside the data directory goes (B75).
@@ -147,4 +194,73 @@ func TestAFileClaimedWhileThePassAsksSurvives(t *testing.T) {
 
 	require.FileExists(t, kept)
 	require.NoFileExists(t, gone)
+}
+
+// A removal that cannot drop what a build alone needed takes no run's files for the total: they
+// would go for bytes that leave anyway (B144).
+func TestTheTotalIsNotKeptWhileBuildFilesStay(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, projectID := newHousekeeping(t, clock, testapplication.ExecutionOptions{BlobsMaximumBytes: 1})
+	older, _ := pushedRun(t, application, "package first\n")
+	newer, _ := pushedRun(t, application, "package second\n")
+	endedAgo(t, application, older, 2*time.Hour)
+	endedAgo(t, application, newer, time.Hour)
+	directory := blobsDirectory(application, projectID)
+	output, binary := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, file := range []struct {
+		run       uuid.UUID
+		hash      string
+		transient bool
+	}{{older, output, false}, {newer, binary, true}} {
+		_, err := application.Pool.Exec(t.Context(),
+			"INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient) VALUES ($1, 'file', $2, 1, false, $3)", file.run, file.hash, file.transient)
+		require.NoError(t, err)
+		blobFile(t, directory, file.hash, 2*time.Hour)
+	}
+	_, err := application.Pool.Exec(t.Context(), `
+		CREATE FUNCTION keep_builds() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$;
+		CREATE TRIGGER keep_builds BEFORE DELETE ON run_blobs FOR EACH ROW WHEN (OLD.transient) EXECUTE FUNCTION keep_builds();`)
+	require.NoError(t, err)
+
+	require.Error(t, application.Execution.Housekeeping.KeepBlobTotal(t.Context()))
+
+	require.FileExists(t, filepath.Join(directory, output))
+}
+
+// What stays above the total in an ended run a removal could not take is not counted as held by
+// runs that have not ended.
+func TestAHeldEndedRunIsNotCountedAsOpenAboveTheTotal(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{BlobsMaximumBytes: 1})
+	older, _ := pushedRun(t, application, "package first\n")
+	newer, _ := pushedRun(t, application, "package second\n")
+	endedAgo(t, application, older, 2*time.Hour)
+	endedAgo(t, application, newer, time.Hour)
+	for index, run := range []uuid.UUID{older, newer} {
+		_, err := application.Pool.Exec(t.Context(),
+			"INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient) VALUES ($1, 'file', $2, 1, false, false)", run, strings.Repeat(strconv.Itoa(index), 64))
+		require.NoError(t, err)
+	}
+	// an answer that holds the oldest run as its source
+	transaction, err := application.Pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = transaction.Rollback(context.WithoutCancel(t.Context())) }() // only holds the row
+	_, err = transaction.Exec(t.Context(), "SELECT FROM run_files WHERE run_id = $1 FOR SHARE", older)
+	require.NoError(t, err)
+
+	require.NoError(t, application.Execution.Housekeeping.KeepBlobTotal(t.Context()))
+
+	families, err := application.Execution.Metrics.Gather()
+	require.NoError(t, err)
+	gauges := map[string]float64{}
+	for _, family := range families {
+		if strings.HasPrefix(family.GetName(), "builder_housekeeping_run_files") && len(family.GetMetric()) == 1 {
+			gauges[family.GetName()] = family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+	require.EqualValues(t, 2, gauges["builder_housekeeping_run_files_bytes"])
+	require.Contains(t, gauges, "builder_housekeeping_run_files_over_total_bytes")
+	require.Zero(t, gauges["builder_housekeeping_run_files_over_total_bytes"])
 }

@@ -208,8 +208,9 @@ func available(check func() error, fence func(ctx context.Context) (context.Cont
 	}
 }
 
-// retryAfterSeconds is what a 503 of a server that does not lead tells a client to wait.
-const retryAfterSeconds = "5"
+// retryAfterSeconds is what a 503 of a server that does not lead tells a client to wait: short,
+// since another server leads within seconds.
+const retryAfterSeconds = "1"
 
 // pauseWriter answers a server error of a request that ran into a pause with the 503 and
 // Retry-After every request of a paused server gets, never as final (B81): a mutation whose

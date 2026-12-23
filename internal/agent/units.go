@@ -49,6 +49,8 @@ type job struct {
 	// when the agent could not take them; done ends what the job needs on the host.
 	results func(ctx context.Context, result *execute.Result) (json.RawMessage, *protocol.Outcome)
 	done    func()
+	// again, nil for most jobs, is the second execution after a kill for memory.
+	again *execute.Again
 }
 
 // timeoutPanic watches a log for the panic of Go's own test timer, anywhere in it: a test that
@@ -118,6 +120,33 @@ func (e *executions) architectureOf(kind string, environment model.GoEnvironment
 	}
 }
 
+// The compiles of a build that run side by side (B120): at most maximumCompileWorkers, a go command
+// linking one test binary on one processor, and buildCompileMemory of the sandbox's memory for
+// each, twice the peak of linking builder's largest test binary with the race detector.
+const (
+	maximumCompileWorkers = 4
+	buildCompileMemory    = 1536 << 20
+)
+
+// compileWorkers is how many compiles a build in a sandbox of limits runs at once: one for every
+// two processors, no more than the memory beside its tmpfs holds, which counts into it.
+func compileWorkers(limits execute.Limits) int {
+	workers := min(maximumCompileWorkers, int(limits.CPUs/2))
+	if limits.Memory > 0 {
+		workers = int(min(int64(workers), (limits.Memory-limits.Tmpfs)/buildCompileMemory))
+	}
+	return max(1, workers)
+}
+
+// buildCommand is the job of a build that runs workers compiles at once.
+func buildCommand(workers int) []string {
+	command := []string{"/opt/builder/builder", "units", "build"}
+	if workers > 1 {
+		command = append(command, units.WorkersFlag+strconv.Itoa(workers))
+	}
+	return command
+}
+
 // buildJob is a build's job (B120): the agent's own binary's `units build`, the plan as its input,
 // the run's Go environment; after it, the agent gives its binaries to the server and answers its
 // results.
@@ -130,8 +159,16 @@ func (e *executions) buildJob(assign protocol.Assign) (job, *protocol.Outcome) {
 	if err != nil {
 		return job{}, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's plan could not be written"}
 	}
+	// no more than there is to compile: one candidate is never compiled beside another
+	workers := min(compileWorkers(e.limits), max(1, len(build.Plan.Candidates)))
+	var again *execute.Again
+	if workers > 1 { // side by side they may take more memory than one after the other
+		again = &execute.Again{
+			Command: buildCommand(1), Note: fmt.Sprintf("[builder] killed for memory with %d compiles side by side, building again one at a time\n", workers),
+		}
+	}
 	return job{
-		command: []string{"/opt/builder/builder", "units", "build"}, environment: model.UnitJobVariables(assign.Run, assign.Assignment, build.Environment),
+		again: again, command: buildCommand(workers), environment: model.UnitJobVariables(assign.Run, assign.Assignment, build.Environment),
 		timeout: time.Duration(assign.Timeout) * time.Second, inputs: []execute.Input{{Name: units.PlanName, Path: plan}},
 		results: func(ctx context.Context, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
 			return e.buildResults(ctx, assign.Assignment, result)

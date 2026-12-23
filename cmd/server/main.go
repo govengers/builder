@@ -157,6 +157,7 @@ type executionConfiguration struct {
 	workspaceMaximumFiles     int
 	waitingDeadlineSeconds    int
 	blobDiskFloorGibibytes    int
+	blobsMaximumGibibytes     int
 	answerMaximumAgeHours     int
 }
 
@@ -262,6 +263,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("WORKSPACE_MAXIMUM_MEBIBYTES").Default(2048).Into(&values.execution.workspaceMaximumMebibytes),
 		config.Int("WORKSPACE_MAXIMUM_FILES").Default(200000).Into(&values.execution.workspaceMaximumFiles),
 		config.Int("BLOB_DISK_FLOOR_GIBIBYTES").Default(20).Into(&values.execution.blobDiskFloorGibibytes), // B144; model.BlobDiskFloor by test
+		config.Int("BLOBS_MAXIMUM_GIBIBYTES").Default(20).Into(&values.execution.blobsMaximumGibibytes),    // B144
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
 		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds), // B85
 		config.Bool("STANDBYS").Default(false).Into(&values.standbys),                 // B85

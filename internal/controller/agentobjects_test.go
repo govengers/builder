@@ -266,13 +266,13 @@ func stalledUpload(t *testing.T, held heldRun) (net.Conn, *bufio.Reader) {
 	return connection, reader
 }
 
-func requireComeAgain(t *testing.T, reader *bufio.Reader) {
+func requireComeAgain(t *testing.T, reader *bufio.Reader, after string) {
 	t.Helper()
 	response, err := http.ReadResponse(reader, nil)
 	require.NoError(t, err)
 	defer func() { _ = response.Body.Close() }()
 	require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
-	require.Equal(t, "5", response.Header.Get("Retry-After"))
+	require.Equal(t, after, response.Header.Get("Retry-After"))
 }
 
 // A request whose body stalls is answered to come again after its own, short bound.
@@ -283,7 +283,7 @@ func TestAStalledUploadRequestIsAnswered503(t *testing.T) {
 
 	_, reader := stalledUpload(t, held)
 
-	requireComeAgain(t, reader)
+	requireComeAgain(t, reader, "5")
 }
 
 // leadingWithAnAgent is assignedToAnAgent on a leading server, and lose, which ends its
@@ -325,7 +325,7 @@ func TestTheLeadershipsEndInterruptsAStalledUploadRequest(t *testing.T) {
 
 	lose()
 
-	requireComeAgain(t, reader) // within the connection's 20 s, well inside the request's minute
+	requireComeAgain(t, reader, "1") // a server that no longer leads; well inside the request's minute
 }
 
 // The leadership's end also ends an answer whose reader takes nothing: the repository's hold is

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -33,6 +34,18 @@ type BlobBounds struct {
 // DefaultBlobBounds are the server's bounds.
 func DefaultBlobBounds() BlobBounds {
 	return BlobBounds{FileBytes: MaximumBlobBytes, RunBytes: MaximumRunBlobBytes, DiskFloor: BlobDiskFloor}
+}
+
+// PartFilesKept is how long after its split run ended a part keeps its files (B140): only a closing
+// part reads them; until then a run of the same tree is answered with them.
+const PartFilesKept = 24 * time.Hour
+
+// BlobTrim is what a removal of files took (B144): the runs, oldest first, their rows and the
+// bytes no run names any more.
+type BlobTrim struct {
+	Runs  []uuid.UUID
+	Files int64
+	Freed int64
 }
 
 // RunBlob is one file of a run: a name of its own, the sha256 of its bytes and their count, and

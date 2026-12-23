@@ -188,6 +188,7 @@ func newTransactions(pool *pgxpool.Pool, auditor Auditor) (transactions, error) 
 const (
 	uniqueViolation     = "23505"
 	lockNotAvailable    = "55P03" // a lock_timeout passed
+	queryCanceled       = "57014" // a statement_timeout passed
 	deadlockDetected    = "40P01"
 	foreignKeyViolation = "23503"
 	checkViolation      = "23514"

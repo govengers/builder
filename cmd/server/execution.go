@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -46,6 +47,9 @@ func (c executionConfiguration) validate() error {
 	}
 	if c.blobDiskFloorGibibytes < 0 {
 		return errors.New("BLOB_DISK_FLOOR_GIBIBYTES must be at least 0")
+	}
+	if c.blobsMaximumGibibytes < 0 || int64(c.blobsMaximumGibibytes) > math.MaxInt64>>30 {
+		return fmt.Errorf("BLOBS_MAXIMUM_GIBIBYTES must be 0 to %d", int64(math.MaxInt64>>30))
 	}
 	if err := model.CheckSandboxTmpfs(int64(c.sandboxTmpfsMebibytes)*mebibyte, int64(c.sandboxMemoryMebibytes)*mebibyte); err != nil {
 		return fmt.Errorf("SANDBOX_TMPFS_MEBIBYTES is %d, SANDBOX_MEMORY_MEBIBYTES %d: %w", c.sandboxTmpfsMebibytes, c.sandboxMemoryMebibytes, err)
@@ -476,12 +480,13 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 }
 
 // housekeepingSettings are the housekeeping options the settings decide: the data directory, the
-// retention, the bound of a project's image caches, and whether the server's own executor uses the living projects' caches
+// retention, the bound of a project's image caches, the total of the files between agents, and whether the server's own executor uses the living projects' caches
 // (EXECUTION=server); with agents they are the agents' (B70, B90).
 func housekeepingSettings(values executionConfiguration, housekeeping housekeepingConfiguration) service.HousekeepingServiceOptions {
 	return service.HousekeepingServiceOptions{
 		DataDirectory: values.dataDirectory, Retention: housekeeping.retention(), ServerExecutes: values.executionMode == executionServer,
 		CacheProjectMaximumBytes: housekeeping.cacheProjectMaximumBytes(),
+		BlobsMaximumBytes:        int64(values.blobsMaximumGibibytes) << 30,
 	}
 }
 

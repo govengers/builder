@@ -40,6 +40,9 @@ type HousekeepingRecord interface {
 // BlobSweeper is what housekeeping's sweep of the files between agents asks (AgentBlobs, B144).
 type BlobSweeper interface {
 	DropEndedTransient(ctx context.Context) (int64, error)
+	RemoveOverTotal(ctx context.Context, maximum int64) (model.BlobTrim, error)
+	RemoveExpiredPartFiles(ctx context.Context, kept time.Duration) (model.BlobTrim, error)
+	NamedBytes(ctx context.Context) (named, open int64, err error)
 	Named(ctx context.Context, project uuid.UUID, hashes []string) (map[string]bool, error)
 	Removing(remove func())
 }
@@ -96,15 +99,17 @@ const (
 // expires retired base refs, consolidates a repository's packs when an accept asks, and collects
 // the repositories' unreachable objects in exclusive windows (B117). The record's rows stay.
 type HousekeepingService struct {
-	blobs      BlobSweeper
-	record     HousekeepingRecord
-	remote     HousekeepingRemote
-	sandboxes  Sandboxes
-	executions *ExecutionService
-	logs       *runlog.Logs
-	reconciled func(ctx context.Context) error
-	data       string
-	retention  time.Duration
+	blobs BlobSweeper
+	// blobsMaximum bounds the files between agents together, 0 for no bound (B144).
+	blobsMaximum int64
+	record       HousekeepingRecord
+	remote       HousekeepingRemote
+	sandboxes    Sandboxes
+	executions   *ExecutionService
+	logs         *runlog.Logs
+	reconciled   func(ctx context.Context) error
+	data         string
+	retention    time.Duration
 	// cacheBound bounds a project's image caches (boundImageCaches); beforeEviction is a test's
 	// seam before an entry is looked at again under its claim.
 	cacheBound     int64
@@ -155,6 +160,9 @@ type HousekeepingServiceOptions struct {
 	Room *RoomLedger
 	// Blobs sweeps the files between agents (B144).
 	Blobs BlobSweeper
+	// BlobsMaximumBytes bounds the files between agents together: above it ended runs' files go
+	// (B144). Zero is no bound.
+	BlobsMaximumBytes int64
 }
 
 // NewHousekeepingService fails without a dependency or when its metrics are registered already.
@@ -168,7 +176,7 @@ func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingS
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
 		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, now: options.Now, serverExecutes: options.ServerExecutes,
 		cacheBound: cmp.Or(options.CacheProjectMaximumBytes, imagecache.DefaultProjectMaximumBytes),
-		remover:    remover{beforeOpen: options.BeforeOpen}, blobs: options.Blobs, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
+		remover:    remover{beforeOpen: options.BeforeOpen}, blobs: options.Blobs, blobsMaximum: options.BlobsMaximumBytes, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
 	}
 	if service.now == nil {
 		service.now = time.Now
@@ -944,13 +952,28 @@ type housekeepingMetrics struct {
 	lastSuccess prometheus.Gauge
 	dataSize    *prometheus.GaugeVec
 	quarantined prometheus.Gauge
-	mutex       sync.Mutex
+	// namedBlobs and trimmedRuns are of the files' total (B144).
+	namedBlobs     prometheus.Gauge
+	blobsOverTotal prometheus.Gauge
+	trimmedRuns    prometheus.Counter
+	mutex          sync.Mutex
 	// oldestAge is the database's age of the oldest retained run when it was read, read at
 	// oldestRead by the monotonic clock: the gauge adds the time since (B75: the database's
 	// clock decides, the server's only measures how long ago it answered).
 	oldestAge   time.Duration
 	oldestRead  time.Time
 	oldestFound bool
+}
+
+// observeNamed records what the record names after a removal of files, and how far what runs hold
+// that have not ended is above maximum, 0 for none (B144).
+func (m *housekeepingMetrics) observeNamed(named, open, maximum int64) {
+	m.namedBlobs.Set(float64(named))
+	over := int64(0)
+	if maximum > 0 {
+		over = max(open-maximum, 0)
+	}
+	m.blobsOverTotal.Set(float64(over))
 }
 
 func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) (*housekeepingMetrics, error) {
@@ -976,6 +999,18 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 			Namespace: namespace, Subsystem: "housekeeping", Name: "quarantined_entries",
 			Help: "Entries of the trash that were not the ones a removal decided on, kept for an operator (B75).",
 		}),
+		namedBlobs: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "housekeeping", Name: "run_files_bytes",
+			Help: "Bytes of the files between agents the record names, a file once per project, at the last removal.",
+		}),
+		blobsOverTotal: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "housekeeping", Name: "run_files_over_total_bytes",
+			Help: "Bytes by which the files between agents that runs hold which have not ended, their parts included, are over the total, at the last removal; 0 within it or without one.",
+		}),
+		trimmedRuns: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Subsystem: "housekeeping", Name: "run_files_removed_runs_total",
+			Help: "Ended runs whose files between agents were removed: parts past their time, and the oldest over the total.",
+		}),
 		dataSize: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "data_directory", Name: "bytes",
 			Help: "Bytes of the files of the data directory after the last housekeeping pass, by part: git, runs, cache, blobs.",
@@ -992,7 +1027,7 @@ func newHousekeepingMetrics(registerer prometheus.Registerer, namespace string) 
 		Namespace: namespace, Subsystem: "housekeeping", Name: "oldest_retained_run_age_seconds",
 		Help: "Age of the end of the oldest run whose files are kept, by the database's clock at the last pass plus the time since; 0 without one.",
 	}, metrics.oldestRetainedAge)
-	for _, collector := range []prometheus.Collector{metrics.removed, metrics.removedSize, metrics.duration, metrics.lastSuccess, metrics.dataSize, metrics.quarantined, oldest} {
+	for _, collector := range []prometheus.Collector{metrics.namedBlobs, metrics.blobsOverTotal, metrics.trimmedRuns, metrics.removed, metrics.removedSize, metrics.duration, metrics.lastSuccess, metrics.dataSize, metrics.quarantined, oldest} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("housekeeping service: register metrics: %w", err)
 		}
