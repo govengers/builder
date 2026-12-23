@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/google/uuid"
@@ -22,7 +23,8 @@ func (s *LogService) FollowUnit(ctx context.Context, run uuid.UUID, name string,
 	if s.units == nil {
 		return nil, fmt.Errorf("the units of run %s: %w", run, model.ErrNotFound)
 	}
-	found, err := s.units.Find(ctx, run, name, attempt)
+	// a directory is named as a shell names it too (`./b`, `b/`); an import path is clean as it is
+	found, err := s.units.Find(ctx, run, path.Clean(name), attempt)
 	if err != nil {
 		return nil, err
 	}

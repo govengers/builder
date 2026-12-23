@@ -90,6 +90,9 @@ func TestAUnitsLogIsFollowedToItsEnd(t *testing.T) {
 	require.Equal(t, service.LogEnding{State: model.RunStateFinished, Verdict: model.VerdictRed, ExitCode: new(1)}, ending)
 	require.Equal(t, "=== RUN TestA\n", wholeLog(t, follow("example.com/shop/u1")), "and again once it is over")
 	require.Equal(t, "red.go:1: undefined: x\n", wholeLog(t, follow("red")))
+	for _, directory := range []string{"./red", "red/", "./red/"} {
+		require.Equal(t, "red.go:1: undefined: x\n", wholeLog(t, follow(directory)), directory)
+	}
 	for _, name := range []string{"waits", "nothing"} {
 		_, err = logs.FollowUnit(t.Context(), setup.run, name, 0)
 		require.ErrorIs(t, err, model.ErrNotFound, name)
@@ -139,15 +142,18 @@ func TestAReaderOfAnEarlierGenerationStartsOver(t *testing.T) {
 	fence = 2
 	write("the second agent's lines, longer than before\n")
 
-	for _, stale := range []string{"&attempt=1&generation=1&offset=4", "&attempt=1&offset=4", "&attempt=1&generation=x&offset=4"} {
+	for _, stale := range []string{"&attempt=1&generation=1&offset=4", "&attempt=1&generation=x&offset=4"} {
 		opened, data = read(stale) // an offset counts only with its generation
 		require.JSONEq(t, `{"type":"opened","attempt":1,"generation":2,"restarted":true}`, opened, stale)
 		require.Equal(t, "the second agent's lines, longer than before\n", data, stale)
 	}
 	require.Equal(t, "the second agent's lines, longer than before\n", data)
-	opened, data = read("&attempt=1&generation=2&offset=4")
-	require.JSONEq(t, `{"type":"opened","attempt":1,"generation":2}`, opened)
-	require.Equal(t, "second agent's lines, longer than before\n", data)
+	// without a generation the offset is one into the present log (`log --unit --offset`)
+	for _, present := range []string{"&attempt=1&generation=2&offset=4", "&attempt=1&offset=4"} {
+		opened, data = read(present)
+		require.JSONEq(t, `{"type":"opened","attempt":1,"generation":2}`, opened, present)
+		require.Equal(t, "second agent's lines, longer than before\n", data, present)
+	}
 }
 
 // An attempt and a build that timed out end as timed out (B132).

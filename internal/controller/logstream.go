@@ -260,8 +260,8 @@ type openFrame struct {
 	Attempt int    `json:"attempt,omitempty"`
 	// Generation is the fence of the assignment whose log is read, 0 for one made from the record.
 	Generation int64 `json:"generation"`
-	// Restarted says the reader named another generation, or an offset without one: what follows
-	// is the log from its beginning.
+	// Restarted says the reader named another generation: what follows is the log from its
+	// beginning.
 	Restarted bool `json:"restarted,omitempty"`
 }
 
@@ -272,8 +272,9 @@ func (c *LogController) open(connection *websocket.Conn, reader *service.LogRead
 		return offset, nil
 	}
 	opened := openFrame{Type: "opened", Attempt: reader.Attempt, Generation: reader.Generation()}
-	// an offset counts only with the generation it was read from
-	if named != strconv.FormatInt(opened.Generation, 10) && (offset > 0 || named != "") {
+	// an offset counts only in the generation it was read from; a reader that names none read
+	// none before, and its offset is one into the present log
+	if named != "" && named != strconv.FormatInt(opened.Generation, 10) {
 		opened.Restarted, offset = true, 0
 	}
 	message, err := json.Marshal(opened)

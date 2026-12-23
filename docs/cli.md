@@ -257,14 +257,15 @@ A name the run does not have exits 4 and lists the names it has. The parts exist
 run is queued, not while it waits for its push. With `--source` it follows the run that answered
 that part. Following a split run that has ended prints the table of its parts too.
 
-`--unit <import path or directory>` follows the log of one unit of a units run (design B128), the
-newest attempt or the one `--attempt` names, and exits with that attempt's verdict. A unit that
-waits for an agent has no log yet; a compile red answers its compiler output. `--build` follows the
-whole log of the run's build, which the run's own log holds the first mebibyte and the last 256 KiB
-of; it ends with the build's verdict. Both exit 4 against a server that has no such log. Both end as timed out,
-exit 6, for an execution its timeout ended. Without `--attempt` the newest attempt is resolved once: a
-reconnect asks for the same one. When that attempt was taken again by another agent meanwhile, its
-log began anew: one line says so and it follows from its beginning.
+`--unit <import path or directory>` (a directory as `b`, `./b` or `b/`) follows the log of one unit
+of a units run (design B128), the newest attempt or the one `--attempt` names, and exits with that
+attempt's verdict. A unit that waits for an agent has no log yet; a compile red answers its
+compiler output. `--build` follows the whole log of the run's build, which the run's own log holds
+the first mebibyte and the last 256 KiB of; it ends with the build's verdict. Both exit 4 against a
+server that has no such log. Both end as timed out, exit 6, for an execution its timeout ended.
+Without `--attempt` the newest attempt is resolved once: a reconnect asks for the same one. When
+that attempt was taken again by another agent meanwhile, its log began anew: one line says so and
+it follows from its beginning.
 
 The log of a units run itself, what `builder log <run id>` and `builder check` follow, is the
 server's own (B128): the build's log, then one line per unit in the order they end, and after
