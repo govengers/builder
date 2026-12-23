@@ -1,9 +1,12 @@
 package repository_test
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -51,4 +54,36 @@ func TestAFileIsReadOnlyForARunningAssignment(t *testing.T) {
 		_, err = pool.Exec(t.Context(), ended.back, run.ID)
 		require.NoError(t, err, ended.name)
 	}
+}
+
+// An answer chose its source before the removal over the files' total took the source's files: its
+// transaction finds the mark and copies nothing (B144, B74).
+func TestAnAnswerNamesNoSourceWhoseFilesWentOverTheTotal(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	system := context.Background()
+	source := queuedRun(t, repositories)
+	_, err := repositories.Runs.Move(system, source.ID, "startRun", func(current model.Run) (model.Run, error) { return current.Started(startOf(current)) })
+	require.NoError(t, err)
+	green, err := repositories.Runs.Move(system, source.ID, "finishRun", func(current model.Run) (model.Run, error) {
+		return current.Finished(model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	})
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), "INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient) VALUES ($1, 'out', $2, 7, false, false)", green.ID, strings.Repeat("a", 64))
+	require.NoError(t, err)
+	trim, err := repositories.RunBlobs.RemoveOverTotal(t.Context(), 0)
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{green.ID}, trim.Runs)
+	require.EqualValues(t, 7, trim.Freed)
+	recipe := checkRecipe()
+	key := model.AnswerKey{
+		Project: source.ProjectID, Tree: commitHash, WorkspaceCommit: commitHash, ImageDigest: imageDigest, ExecutionPolicy: policy,
+		Command: recipe.Command, Kind: recipe.Kind, Timeout: recipe.Timeout,
+	}
+
+	_, err = repositories.Runs.Answer(system, anotherQueuedRun(t, repositories), key, time.Hour, func(current model.Run) (model.Run, error) {
+		return current.Answered(*green, key, time.Now())
+	})
+
+	require.ErrorIs(t, err, model.ErrConflict)
 }

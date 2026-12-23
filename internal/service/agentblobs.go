@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
@@ -46,6 +47,9 @@ type RunBlobs interface {
 	Size(ctx context.Context, run uuid.UUID, sha256 string, reader model.BlobWriter) (int64, error)
 	Named(ctx context.Context, project uuid.UUID, hashes []string) (map[string]bool, error)
 	DropEndedTransient(ctx context.Context) (int64, error)
+	RemoveOverTotal(ctx context.Context, maximum int64) (model.BlobTrim, error)
+	RemoveExpiredPartFiles(ctx context.Context, kept time.Duration) (model.BlobTrim, error)
+	NamedBytes(ctx context.Context) (named, open int64, err error)
 }
 
 // BlobRoom reserves room on the data volume for an upload (RoomLedger).
@@ -158,9 +162,26 @@ func (a *AgentBlobs) Put(ctx context.Context, assigned AssignedRun, upload Uploa
 	return true, nil
 }
 
-// DropEndedTransient, Named and Removing are housekeeping's sweep of the files (BlobSweeper).
+// DropEndedTransient, RemoveExpiredPartFiles, RemoveOverTotal, NamedBytes, Named and Removing are housekeeping's sweep of the files
+// (BlobSweeper).
 func (a *AgentBlobs) DropEndedTransient(ctx context.Context) (int64, error) {
 	return a.record.DropEndedTransient(ctx)
+}
+
+// RemoveExpiredPartFiles takes the files of parts whose split run ended longer than kept ago
+// (B140).
+func (a *AgentBlobs) RemoveExpiredPartFiles(ctx context.Context, kept time.Duration) (model.BlobTrim, error) {
+	return a.record.RemoveExpiredPartFiles(ctx, kept)
+}
+
+// NamedBytes is what the record names, and how much of it runs that have not ended hold (B144).
+func (a *AgentBlobs) NamedBytes(ctx context.Context) (named, open int64, err error) {
+	return a.record.NamedBytes(ctx)
+}
+
+// RemoveOverTotal takes ended runs' files until the record names at most maximum bytes (B144).
+func (a *AgentBlobs) RemoveOverTotal(ctx context.Context, maximum int64) (model.BlobTrim, error) {
+	return a.record.RemoveOverTotal(ctx, maximum)
 }
 
 // Named answers which of the hashes a run of the project names.

@@ -340,3 +340,22 @@ func TestTheDispatchReadsTheLeadersAcquisition(t *testing.T) {
 	require.NotNil(t, options.Acquired)
 	require.Contains(t, runtime.FuncForPC(reflect.ValueOf(options.Acquired).Pointer()).Name(), "(*Leader).AcquiredAt")
 }
+
+// BLOBS_MAXIMUM_GIBIBYTES is refused at the start outside what its bytes can be counted in, and
+// the refusal names the range (CFG-003).
+func TestTheFilesTotalMustBeInItsRange(t *testing.T) {
+	t.Parallel()
+	valid := executionConfiguration{
+		executionMode: executionServer, dataDirectory: "/data", dockerProgram: "docker", runsAtOnce: 1, sandboxCPUs: 1,
+		sandboxMemoryMebibytes: 8192, sandboxProcesses: 1, packMaximumMebibytes: 1,
+		workspaceMaximumMebibytes: 1, workspaceMaximumFiles: 1, waitingDeadlineSeconds: 1, answerMaximumAgeHours: 1,
+	}
+	for _, total := range []int{0, 8589934591} {
+		valid.blobsMaximumGibibytes = total
+		require.NoError(t, valid.validate(), total)
+	}
+	for _, total := range []int{-1, 8589934592} {
+		valid.blobsMaximumGibibytes = total
+		require.ErrorContains(t, valid.validate(), "BLOBS_MAXIMUM_GIBIBYTES must be 0 to 8589934591", total)
+	}
+}
