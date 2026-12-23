@@ -71,7 +71,7 @@ func (l *eventLoop) run(ctx context.Context) error {
 }
 
 // finish kills and reaps every other process and drains the output, both within the bound
-// counted from the command's end, then sends `exited`.
+// counted from the command's end, then reads the cgroup's evidence and sends `exited`.
 func (l *eventLoop) finish(command *command, exited protocol.Exited, pumped <-chan pumpResult) error {
 	deadline := time.Now().Add(l.runner.options.DrainBound)
 	if err := command.output.SetReadDeadline(deadline); err != nil {
@@ -93,6 +93,7 @@ func (l *eventLoop) finish(command *command, exited protocol.Exited, pumped <-ch
 			return err
 		}
 	}
+	exited.Evidence = readEvidence(l.runner.options.Cgroup) // after the last kill (B148)
 	return l.runner.send(exited)
 }
 

@@ -254,7 +254,7 @@ func TestTheRunnerReportsTheCommandsOutputAndStatusThenWaitsForRelease(t *testin
 	require.Positive(t, started.PID)
 	require.False(t, started.At.IsZero())
 	require.Equal(t, "out\nerr\n", output, "standard output and error share one pipe, in order")
-	require.Equal(t, protocol.Exited{Status: 3, At: exited.At}, exited)
+	require.Equal(t, protocol.Exited{Status: 3, At: exited.At, Evidence: unread}, exited, "it was told of no cgroup")
 	require.False(t, exited.At.Before(started.At))
 
 	agent.Send(protocol.Probe{Nonce: 7})
@@ -295,7 +295,7 @@ func TestTheFaultSignalsTheRunnerIgnoresKeepTheirDefaultInTheJob(t *testing.T) {
 
 	segfault := startRunner(t, runnerSettings{})
 	_, _, exited = segfault.Run(runnertest.Shell(`kill -SEGV $$`))
-	require.Equal(t, protocol.Exited{Status: 139, Signal: 11, At: exited.At}, exited)
+	require.Equal(t, protocol.Exited{Status: 139, Signal: 11, At: exited.At, Evidence: unread}, exited)
 }
 
 func TestACommandThatCannotStartIsFailedAndNothingRuns(t *testing.T) {
@@ -674,3 +674,6 @@ func TestAStalledAgentAfterExitedEndsTheRunnersWork(t *testing.T) {
 	go func() { _ = agent.TryToSendBytes(flood) }()
 	require.Equal(t, 0, agent.waitForExit())
 }
+
+// unread is the evidence of a runner that was told of no cgroup.
+var unread = protocol.Evidence{Processes: protocol.Unknown, OOMKills: protocol.Unknown}

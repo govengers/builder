@@ -281,7 +281,9 @@ func (f *fakeRunner) setKills(kills int) {
 	require.NoError(f.t, os.WriteFile(filepath.Join(f.scope, "memory.events"), []byte("oom 0\noom_kill "+strconv.Itoa(kills)+"\n"), 0o600))
 }
 
-func (f *fakeRunner) exited(status int) { f.send(protocol.Exited{Status: status, At: time.Now()}) }
+func (f *fakeRunner) exited(status int) {
+	f.send(protocol.Exited{Status: status, At: time.Now(), Evidence: unread})
+}
 
 func (f *fakeRunner) started() { f.send(protocol.Started{PID: 2, At: time.Now()}) }
 
@@ -1327,3 +1329,6 @@ func TestTheOutputIsToldPastTheLogsBound(t *testing.T) {
 	require.Less(t, len(run.output()), told.Len(), "while the log is cut")
 	require.True(t, strings.HasSuffix(string(run.output()), strings.ToUpper(expected.String()[expected.Len()-100:])), "the log takes what Output answers")
 }
+
+// unread is the runner's word of a runner that could not read its cgroup.
+var unread = protocol.Evidence{Processes: protocol.Unknown, OOMKills: protocol.Unknown}

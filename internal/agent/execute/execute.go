@@ -117,9 +117,12 @@ type Options struct {
 	RunnerBinary  string
 	Runtime       Runtime
 	Cgroups       CgroupReader
-	Logs          *runlog.Logs
-	Checkout      Checkout
-	Labels        map[string]string
+	// Evidence, optional, replaces the host's reading of a sandbox's cgroup (B148): RunnersWord
+	// where the agent's host has no cgroup of it. Cgroups is then not required.
+	Evidence EvidenceSource
+	Logs     *runlog.Logs
+	Checkout Checkout
+	Labels   map[string]string
 	// Registerer and Namespace, optional together, take the executor's metrics.
 	Registerer prometheus.Registerer
 	Namespace  string
@@ -166,8 +169,11 @@ type Executor struct {
 // New checks the options.
 func New(options Options) (*Executor, error) {
 	if options.DataDirectory == "" || options.Instance == "" || options.RunnerBinary == "" || options.Runtime == nil ||
-		options.Cgroups == nil || options.Logs == nil || options.Checkout == nil || options.Shutdown == nil {
+		(options.Cgroups == nil && options.Evidence == nil) || options.Logs == nil || options.Checkout == nil || options.Shutdown == nil {
 		return nil, errors.New("execute: DataDirectory, Instance, RunnerBinary, Runtime, Cgroups, Logs, Checkout and Shutdown are required")
+	}
+	if options.Evidence == nil {
+		options.Evidence = hostEvidence{options.Cgroups}
 	}
 	if options.openLog == nil {
 		logs := options.Logs
@@ -962,7 +968,7 @@ func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assig
 	}
 	follow := &following{executor: e, box: box, assignment: assignment, writer: writer}
 	// the handoff: what the cgroup counted and who was there before the job (B133)
-	follow.baseline = e.options.Cgroups.Load(box.container)
+	follow.baseline = e.options.Evidence.Load(box.container)
 	follow.neighbours = e.neighbours.watch()
 	defer follow.neighbours() // a command without `exited` ends its watch here
 	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment, Directory: assignment.Directory}, time.Now().Add(sendTimeout)); err != nil {
@@ -1004,7 +1010,7 @@ type following struct {
 func (f *following) exited(ctx context.Context, exited protocol.Exited) Evidence {
 	f.exitedAt, f.exitedSeen = exited.At, time.Now()
 	neighbours := int64(f.neighbours()) // the command ended: who comes during the reads is no neighbour of it
-	load := loadSince(f.baseline, f.executor.options.Cgroups.Load(f.box.container))
+	load := loadSince(f.baseline, f.executor.options.Evidence.Load(f.box.container))
 	limits := f.assignment.Limits
 	load.CPULimit, load.MemoryLimitBytes, load.Neighbours = &limits.CPUs, &limits.Memory, &neighbours
 	f.load = &load
@@ -1140,13 +1146,13 @@ func (e *Executor) drained(ctx context.Context, follow *following) Evidence {
 	}
 }
 
-// collect reads the evidence after `exited` in B88's order: the cgroup's processes and its
-// oom_kill counter, then the probe; one entry and an echo within echoTimeout is the fast path,
+// collect takes the evidence after `exited` in B88's order: the cgroup's processes and its
+// oom_kill counter, read now or as the runner reported them (B148), then the probe; one entry and an echo within echoTimeout is the fast path,
 // anything else the slow one.
 func (e *Executor) collect(ctx context.Context, box *sandbox, exited protocol.Exited) Evidence {
 	evidence := Evidence{Exited: &Exited{Status: exited.Status}}
-	processes, processesErr := e.options.Cgroups.Processes(box.container)
-	kills, killsErr := e.options.Cgroups.OOMKills(box.container)
+	processes, processesErr := e.options.Evidence.Processes(box.container, exited.Evidence)
+	kills, killsErr := e.options.Evidence.OOMKills(box.container, exited.Evidence)
 	switch {
 	case killsErr == nil:
 		evidence.Memory = MemoryRead{Read: true, OOMKills: kills}
