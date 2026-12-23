@@ -6,6 +6,9 @@
 # The pushed object is a snapshot commit (B67, B68): no parent, or exactly one that is one of the
 # advertised base refs. The hook reads the commit alone, never its tree: the intake counts the
 # tree once (B92) and refuses a submodule or a tree over the bounds with the run errored.
+# A push it takes gets the .keep of its pack rewritten to one line, the same for every push:
+# pushes of the same objects make packs of one name, and git, moving the second out of its
+# quarantine while the first one's .keep stands, refuses it unless the two files are equal.
 set -u
 expected="${BUILDER_PUSH_REF:-}"
 if [ -z "$expected" ]; then
@@ -56,5 +59,20 @@ fi
 if [ "$#" -eq 1 ] && ! git for-each-ref --format='%(objectname)' refs/bases/ | grep -qx "$1"; then
     echo "builder: the parent of a snapshot must be one of the advertised base refs" >&2
     exit 1
+fi
+# A .keep that takes no write stays as it was and refuses nothing by itself: the push is
+# refused only if another one's .keep of the same name stands in its way. The line is written
+# aside and renamed: a write that fails half way must leave no empty .keep, which no collection
+# would know as a leftover, keeping its pack for good.
+if [ -n "${GIT_QUARANTINE_PATH:-}" ]; then
+    for keep in "$GIT_QUARANTINE_PATH"/pack/*.keep; do
+        if [ -f "$keep" ]; then
+            # It begins as receive-pack's own line does, by which a collection knows a leftover.
+            # Nothing is said on a failure: the client would read the quarantine's path.
+            if ! { echo "receive-pack of builder" > "$keep.new" && mv -f "$keep.new" "$keep"; } 2> /dev/null; then
+                rm -f "$keep.new" 2> /dev/null
+            fi
+        fi
+    done
 fi
 exit 0
