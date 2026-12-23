@@ -275,6 +275,7 @@ func settledOf(run model.Run, key uuid.UUID, fence int64) (protocol.Settled, boo
 // Disconnected implements AgentObserver: the agent's slots go with its connection; its runs stay
 // its own (B85); its verdicts not written yet come again after its reconnect (B86).
 func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
+	defer d.assign() // once unlocked: a run that waited for this agent's image now waits bounded
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	// B85: the grace runs from the end of the current connection; a connection whose welcome

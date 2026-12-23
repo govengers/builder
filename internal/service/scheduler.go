@@ -30,6 +30,12 @@ type Scheduler struct {
 type waitingRun struct {
 	run      uuid.UUID
 	queuedAt time.Time
+	// The agents' dispatch routes by the run's project and image (agentroute.go): when it took the
+	// run, and whether a free slot was passed over for the image. The Scheduler leaves them zero.
+	project        uuid.UUID
+	image          string
+	offered        time.Time
+	waitedForImage bool
 }
 
 // SchedulerOptions configures a Scheduler: Slots is the number of runs executing at once, Start

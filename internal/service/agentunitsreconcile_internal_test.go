@@ -114,7 +114,7 @@ func TestACountBetweenTwoSendsOffersNoSlotTwice(t *testing.T) {
 	}})
 	run := unitsRunOn(agent)
 	source := twoUnits{run: run.ID, calls: make(chan struct{}, 8)}
-	dispatch.ctx, dispatch.hub, dispatch.attemptTimeout = t.Context(), &AgentHub{}, time.Second
+	dispatch.ctx, dispatch.hub, dispatch.attemptTimeout = t.Context(), &AgentHub{pool: newAgentPool(nil)}, time.Second
 	dispatch.emitter = wideevent.EmitterFunc(func(*wideevent.Event) {})
 	dispatch.source, dispatch.unitRuns[run.ID] = source, run
 	dispatch.createAssignment = func(_ context.Context, assignment model.Assignment) (*model.Assignment, error) {

@@ -36,7 +36,7 @@ func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
 		offer.again = offer.again || free > 0
 		return
 	}
-	if _, forgetting := d.forgetting[agent.key]; forgetting || free <= 0 {
+	if !d.takes(agent) { // units go to their build's agent, whose image is there: no route
 		return
 	}
 	d.offering[agent.key] = &unitOffer{}
