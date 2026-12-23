@@ -32,6 +32,12 @@ func (d *Dispatcher) ResumeSplits(ctx context.Context) error {
 // OnCopying calls hook as the build's log is about to be followed.
 func (s *UnitLogService) OnCopying(hook func()) { s.copying = hook }
 
+// ErrDeadlineLost is what an intake answers whose caller lost its claim on the run.
+var ErrDeadlineLost = errDeadlineLost
+
+// ListsUnitLogs says whether a listing of the owed logs runs or was asked for.
+func (d *Dispatcher) ListsUnitLogs() bool { return d.unitLogs.listing.again(uuid.Nil) != nil }
+
 // OnFound calls hook once FollowUnit read the attempt, before it follows the attempt's log.
 func (s *LogService) OnFound(hook func()) { s.found = hook }
 

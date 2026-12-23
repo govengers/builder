@@ -780,11 +780,35 @@ func (o IntakeOutcome) Ended() bool { return o.Run != nil && o.Run.State.Ended()
 // dispatcher's intake of a run) run on a context the leadership admitted and fenced, and the
 // establishment runs before the server leads (B81); a pause ends it.
 func (s *IntakeService) Reconcile(ctx context.Context, run model.Run) (IntakeOutcome, error) {
+	return s.ReconcileWhile(ctx, run, func() bool { return true })
+}
+
+// claimKey is the context key of ReconcileWhile's owns.
+type claimKey struct{}
+
+// claimed answers errDeadlineLost once the caller of the intake ctx belongs to lost its claim on
+// the run; an intake without a claim to lose is never refused.
+func claimed(ctx context.Context) error {
+	if owns, found := ctx.Value(claimKey{}).(func() bool); found && !owns() {
+		return errDeadlineLost
+	}
+	return nil
+}
+
+// ReconcileWhile is Reconcile for a caller that has a claim on the run and may lose it: owns is
+// asked once the run is admitted, and again before each write that outlasts ctx (abandon); the
+// loss of the leadership, which takes the claim, ends every other one with ctx. An intake without the claim touches nothing and
+// answers errDeadlineLost.
+func (s *IntakeService) ReconcileWhile(ctx context.Context, run model.Run, owns func() bool) (IntakeOutcome, error) {
 	unlock, err := s.admit(ctx, run.ID, false)
 	if err != nil {
 		return IntakeOutcome{}, err
 	}
 	defer unlock()
+	ctx = context.WithValue(ctx, claimKey{}, owns)
+	if err := claimed(ctx); err != nil {
+		return IntakeOutcome{}, err
+	}
 	if !run.Pushed {
 		decided, err := s.takeRef(ctx, run)
 		if err != nil {
@@ -1177,7 +1201,7 @@ func (s *IntakeService) planningOverdue(run uuid.UUID) bool {
 // writes are not left to its caller's deadline, which the count may have spent: every attempt
 // has a fresh bounded context, tried again with backoff for at most abandonBudget, until the
 // record holds the end, or its caller is cancelled (a pause of the establishment, a push's
-// client that went), the server stops (Stop) or pauses (B81). Then the run is still waiting,
+// client that went) or lost its claim (ReconcileWhile), the server stops (Stop) or pauses (B81). Then the run is still waiting,
 // and its deadline or the next reconciliation takes it again; a retry beyond those would hold up
 // the establishment and the server's stop. Once the record holds the end the run is decided: a
 // drop of its refs that fails is logged, degraded, never an error of the intake (its callers
@@ -1189,6 +1213,9 @@ func (s *IntakeService) abandon(ctx context.Context, push Push, commit string, c
 	defer release()
 	var refused *model.Run
 	attempts, err := retry(lasting, func() error {
+		if err := claimed(lasting); err != nil {
+			return err
+		}
 		attempt, cancel := context.WithTimeout(lasting, recordAttemptTimeout)
 		defer cancel()
 		var err error
