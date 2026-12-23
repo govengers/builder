@@ -134,7 +134,7 @@ func (i *installation) run(ctx context.Context, directory, script string) (int, 
 	if err := os.WriteFile(filepath.Join(directory, "check.sh"), []byte(script+"\n"), 0o600); err != nil {
 		return 0, "", err
 	}
-	command := exec.CommandContext(ctx, i.cli, "run", "check")
+	command := exec.CommandContext(ctx, i.cli, "run", "--fresh", "check") // the same tree again must execute, not be answered
 	command.Dir = directory
 	command.Env = append(os.Environ(), "BUILDER_URL="+i.url, "BUILDER_API_KEY="+i.key, "BUILDER_PROJECT="+i.project)
 	output, err := command.CombinedOutput()

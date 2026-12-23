@@ -318,6 +318,15 @@ func (i *installation) drainLeader(t *testing.T) {
 		assert.NoError(t, err, string(output))
 	})
 	i.kubectl(t, "drain", node, "--ignore-daemonsets", "--delete-emptydir-data", "--timeout=3m")
+	// The drained server's disk is that node's: it comes back only once the node takes pods again, which
+	// is once another server leads.
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		leader, err := i.leader(t.Context())
+		if assert.NoError(collect, err) {
+			assert.NotEqual(collect, node, leader.Spec.NodeName)
+		}
+	}, takeover, 2*time.Second)
+	i.kubectl(t, "uncordon", node)
 }
 
 // restored stands for a database restored to an earlier state by a slice far ahead of it: no server writes
