@@ -271,6 +271,7 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 	endedRecently, endedLongAgo := time.Now().Add(-10*time.Second), time.Now().Add(-2*time.Minute)
 	reported := uuid.New() // its verdict reported an empty log, which its copy holds
 	lost, restarted, revoked, said := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	dispatch.endedUnitsSince = func(context.Context, time.Time) ([]model.Assignment, error) { return nil, nil }
 	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) {
 		return []model.Run{
 			{ID: recent, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 3}, CancelledAt: &endedRecently},
@@ -518,9 +519,30 @@ func TestAStartWithoutTheEndedRunsIsTriedAgain(t *testing.T) {
 	t.Parallel()
 	dispatch, _ := newDispatchOf(t, &recordingConnection{})
 	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) { return nil, context.DeadlineExceeded }
+	dispatch.endedUnitsSince = func(context.Context, time.Time) ([]model.Assignment, error) { return nil, nil }
 
 	err := errors.Join(dispatch.recoverCopies(context.Background())...)
 
 	require.ErrorIs(t, err, ErrRecordUnread)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+// Each list of what just ended is taken up on its own, and one that cannot be read fails the
+// start, which is tried again: the returning frames of its logs would be refused.
+func TestAListOfEndedLogsThatCannotBeReadFailsTheStart(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	dispatch.afterFunc = func(time.Duration, func()) func() bool { return func() bool { return true } }
+	run, ended := uuid.New(), time.Now()
+	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) {
+		return []model.Run{{ID: run, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}, CancelledAt: &ended}}, nil
+	}
+	dispatch.endedUnitsSince = func(context.Context, time.Time) ([]model.Assignment, error) {
+		return nil, context.DeadlineExceeded
+	}
+
+	failures := dispatch.recoverCopies(t.Context())
+
+	require.ErrorIs(t, unread(failures), ErrRecordUnread)
+	require.Contains(t, dispatch.copies, run)
 }

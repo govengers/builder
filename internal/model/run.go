@@ -93,9 +93,11 @@ type Run struct {
 	Tree        string
 	ExitCode    *int
 	// TimedOut is a red run its recipe's timeout ended (B132).
-	TimedOut    bool
-	Summary     string
-	RequestedBy uuid.UUID
+	TimedOut bool
+	Summary  string
+	// FirstFailure is a units run's first red unit (B124), nil while it has none.
+	FirstFailure *FirstFailure
+	RequestedBy  uuid.UUID
 	// RequestedByName is the name of the key that requested the run; a key's name never changes.
 	RequestedByName string
 	CancelledBy     *uuid.UUID

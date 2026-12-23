@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -48,6 +49,10 @@ func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *
 		parameters.ExitCode = new(int32(*next.Outcome.ExitCode)) //nolint:gosec // G115: an exit code fits 32 bits
 	}
 	written, err := queries.WriteAssignment(ctx, parameters)
+	// a units run's log is owed from its build on, before the build may end (B128)
+	if err == nil && written > 0 && current == nil && next.Kind == model.AssignmentKindBuild {
+		err = queries.OweRunUnitLog(ctx, next.Run)
+	}
 	return written > 0, err
 }
 
@@ -231,6 +236,36 @@ func (r *RunRepository) AssignmentByID(ctx context.Context, id uuid.UUID) (*mode
 		return nil, fmt.Errorf("assignment %s: %w", id, mapError(err))
 	}
 	return toAssignment(row), nil
+}
+
+// BuildAssignment reads a units run's build, model.ErrNotFound while it has none.
+func (r *RunRepository) BuildAssignment(ctx context.Context, run uuid.UUID) (*model.Assignment, error) {
+	row, err := sqlc.New(r.transactions.database(ctx)).GetBuildAssignment(ctx, run)
+	if err != nil {
+		return nil, fmt.Errorf("the build of run %s: %w", run, mapError(err))
+	}
+	return toAssignment(row), nil
+}
+
+// UnitAssignmentsEndedSince answers every build's and unit's assignment that ended since a time
+// (B89), in pages.
+func (r *RunRepository) UnitAssignmentsEndedSince(ctx context.Context, since time.Time, page int) ([]model.Assignment, error) {
+	var ended []model.Assignment
+	after, afterID := since, uuid.Nil
+	for {
+		rows, err := sqlc.New(r.transactions.database(ctx)).ListUnitAssignmentsEndedSince(ctx, sqlc.ListUnitAssignmentsEndedSinceParams{
+			Since: since, AfterEndedAt: after, AfterID: afterID, Maximum: int32(page), //nolint:gosec // G115: a page's bound
+		})
+		if err != nil {
+			return nil, fmt.Errorf("list the unit assignments ended since %s: %w", since, mapError(err))
+		}
+		ended = append(ended, toAssignments(rows)...)
+		if len(rows) < page {
+			return ended, nil
+		}
+		last := rows[len(rows)-1]
+		after, afterID = *last.EndedAt, last.ID
+	}
 }
 
 // The bounds of the held builds' and units' assignments read at once: all agents' and one agent's,

@@ -30,7 +30,7 @@ func servingDispatch(t *testing.T, connection AgentConnection) (*AgentDispatch, 
 	summaries := make(chan string, 4)
 	dispatch.giveUpUnit = func(_ context.Context, id uuid.UUID, end model.GiveUp, _ func(context.Context, model.Assignment) error) (*model.Assignment, error) {
 		summaries <- end.Summary
-		return &model.Assignment{ID: id, Agent: end.Agent, Fence: end.Fence, State: model.AssignmentStateGivenUp}, nil
+		return &model.Assignment{ID: id, Agent: end.Agent, Fence: end.Fence, State: model.AssignmentStateGivenUp, Outcome: model.Errored(end.Summary)}, nil
 	}
 	return dispatch, agent, summaries
 }

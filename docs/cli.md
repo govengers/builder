@@ -257,6 +257,23 @@ A name the run does not have exits 4 and lists the names it has. The parts exist
 run is queued, not while it waits for its push. With `--source` it follows the run that answered
 that part. Following a split run that has ended prints the table of its parts too.
 
+`--unit <import path or directory>` follows the log of one unit of a units run (design B128), the
+newest attempt or the one `--attempt` names, and exits with that attempt's verdict. A unit that
+waits for an agent has no log yet; a compile red answers its compiler output. `--build` follows the
+whole log of the run's build, which the run's own log holds the first mebibyte and the last 256 KiB
+of; it ends with the build's verdict. Both exit 4 against a server that has no such log. Both end as timed out,
+exit 6, for an execution its timeout ended. Without `--attempt` the newest attempt is resolved once: a
+reconnect asks for the same one. When that attempt was taken again by another agent meanwhile, its
+log began anew: one line says so and it follows from its beginning.
+
+The log of a units run itself, what `builder log <run id>` and `builder check` follow, is the
+server's own (B128): the build's log, then one line per unit in the order they end, and after
+a red or flaky unit's line its log, so the first failure shows as soon as it is decided. It holds
+fifteen mebibytes: a log that does not fit is cut to its end or left out, the line saying so, and
+`--unit` has it whole. While `builder log <run id>` or
+`builder check` follows, the first red unit and its failed tests are also said once, on standard error,
+as soon as the run names them (B124).
+
 ### `builder runs`
 
 Lists the newest runs (at most 50), of `--project` when given or configured. `--state <state>`
@@ -341,6 +358,9 @@ an `event` or a field it does not know.
 | `maintenance` | `until` (RFC 3339, UTC) | the server's object collection refused the push (design B117); the CLI pushes again at `until` |
 | `following` | `run`, `offset` (the log byte the stream reads from; a line begun before it may still come as a `log` event after it), `attempt` (the connection's number in this follow, from 1; a failed connection or a retried unavailable answer counts too, while a refused one ends the follow) | the log stream connected: once at the start, then at each resume after a dropped or silent connection, or once the server is back |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
+| `unitEnd` | `run`, `unit`, `state` (as in `end`), `verdict` (null for an attempt without one), `timedOut`, `exit`, `attempt`, `generation` (which log was read: the attempt, and how often its log had begun anew) | the last event of `builder log --unit` |
+| `buildEnd` | `run`, `state`, `verdict`, `timedOut`, `exit`, `generation` | the last event of `builder log --build` |
+| `firstFailure` | `run`, `firstFailure` (`unit`, `attempt`, `tests`) | once, while the log of a units run is followed and it names its first red unit |
 | `part` | `run` (the part's own run, which `builder log <run id>` follows), `parentRun`, `part`, `shardIndex` and `shardTotal` (null for a part of one shard without `targetSeconds`), `state`, `verdict` (as in `end`), `exitCode`, `timedOut`, `summary`, `commandMs` and `queueMs` (the command's time and the wait for a slot; null when the part did not get there), `agent` (the agent that ran it, or null), `replayed`, `sourceRun`, `stages` (as in `end`) | a split run ended: one per part, in declared order, before its `end` |
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `timedOut` (a `red` by the recipe's timeout, design B132), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none), `load` (the load on the command, design B133: {`cpuSeconds`, `cpuLimit`, `throttledPercent`, `cpuWaitSeconds`, `memoryWaitSeconds`, `ioWaitSeconds`, `memoryPeakBytes`, `memoryLimitBytes`, `neighbours`}, each null when unknown; `load` itself null when unknown) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |

@@ -48,8 +48,10 @@ var (
 type RegistryOptions struct {
 	ProjectService *service.ProjectService
 	RunService     *service.RunService
-	KeyService     *service.KeyService
-	FiguresService *service.FiguresService
+	// RunUnitViewService answers a run's units (B122 to B128).
+	RunUnitViewService *service.RunUnitViewService
+	KeyService         *service.KeyService
+	FiguresService     *service.FiguresService
 	// InsightsService answers the Insights read (B118).
 	InsightsService *service.InsightsService
 	// HousekeepingService takes the requests of a housekeeping pass (B75).
@@ -70,12 +72,12 @@ type CommitWaits interface {
 // NewRegistry declares the API of M1 (docs/design.md): projects, runs and API keys.
 func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 	if options == nil || options.ProjectService == nil || options.RunService == nil || options.KeyService == nil || options.HousekeepingService == nil ||
-		options.FiguresService == nil || options.InsightsService == nil || options.AgentHub == nil {
-		return nil, errors.New("controller: RegistryOptions needs the ProjectService, the RunService, the KeyService, the HousekeepingService, the FiguresService, the InsightsService and the AgentHub")
+		options.FiguresService == nil || options.InsightsService == nil || options.AgentHub == nil || options.RunUnitViewService == nil {
+		return nil, errors.New("controller: RegistryOptions needs the ProjectService, the RunService, the KeyService, the HousekeepingService, the FiguresService, the InsightsService, the AgentHub and the RunUnitViewService")
 	}
 	return newRegistry(&controllers{
 		projects: options.ProjectService, runs: options.RunService, keys: options.KeyService, housekeeping: options.HousekeepingService,
-		figures: options.FiguresService, insightsService: options.InsightsService, agents: options.AgentHub, commitWaits: options.CommitWaits,
+		figures: options.FiguresService, insightsService: options.InsightsService, agents: options.AgentHub, commitWaits: options.CommitWaits, unitViews: options.RunUnitViewService,
 	}, options.Observer, options.StartUnit)
 }
 
@@ -84,7 +86,7 @@ func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 func Contract() (*livewire.Registry, error) {
 	return newRegistry(&controllers{
 		projects: &service.ProjectService{}, runs: &service.RunService{}, keys: &service.KeyService{}, housekeeping: &service.HousekeepingService{},
-		figures: &service.FiguresService{}, insightsService: &service.InsightsService{}, agents: &service.AgentHub{},
+		figures: &service.FiguresService{}, insightsService: &service.InsightsService{}, agents: &service.AgentHub{}, unitViews: &service.RunUnitViewService{},
 	}, nil, nil)
 }
 
@@ -99,6 +101,7 @@ type controllers struct {
 	insightsService *service.InsightsService
 	agents          *service.AgentHub
 	commitWaits     CommitWaits // nil: the server fetches no origin
+	unitViews       *service.RunUnitViewService
 }
 
 func newRegistry(declarations *controllers, observer livewire.Observer, startUnit livewire.UnitStarter) (*livewire.Registry, error) {
@@ -106,7 +109,7 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 	if err != nil {
 		return nil, err
 	}
-	return registry, registry.Add(append(declarations.projectDeclarations(),
+	return registry, registry.Add(append(append(declarations.projectDeclarations(), declarations.unitDeclarations()...),
 		declarations.runResource(),
 		declarations.agentRunResource(),
 		livewire.NewList("runParts", "/runs/{id}/parts", &livewire.ListOptions[api.RunItem, api.RunParameters]{

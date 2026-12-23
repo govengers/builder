@@ -34,10 +34,8 @@ type PartsService struct {
 	leader      Leadership
 	logOwed     func(run uuid.UUID) bool
 	partLogWait time.Duration
+	workers     runWorkers
 	mutex       sync.Mutex
-	// working are the split runs a worker settles now; a value in one's channel: it was asked
-	// again meanwhile.
-	working map[uuid.UUID]chan struct{}
 	// late are the ended parts whose log is not complete yet, since when the merge found it so.
 	late map[uuid.UUID]time.Time
 	// written are the parts whose block is in the log and whose mark is not in the record yet: a
@@ -68,28 +66,19 @@ func NewPartsService(options *PartsServiceOptions) (*PartsService, error) {
 	if logOwed == nil {
 		logOwed = func(uuid.UUID) bool { return false }
 	}
-	return &PartsService{
+	service := &PartsService{
 		logOwed: logOwed,
 		runs:    options.RunService, logs: options.Logs, emitter: options.Emitter, leader: options.Leadership,
-		partLogWait: defaultPartLogWait, working: map[uuid.UUID]chan struct{}{}, late: map[uuid.UUID]time.Time{}, written: map[uuid.UUID]bool{},
-	}, nil
+		partLogWait: defaultPartLogWait, late: map[uuid.UUID]time.Time{}, written: map[uuid.UUID]bool{},
+	}
+	service.workers = runWorkers{emitter: options.Emitter, leader: options.Leadership, event: "run.merge_parts", settle: service.Settle, final: finalError}
+	return service, nil
 }
 
 // Submit asks for the split run to be settled, on a goroutine spawn starts: one worker per split
 // run, and a request while it works makes it look once more. ctx is the server's.
 func (s *PartsService) Submit(ctx context.Context, parent uuid.UUID, spawn func(work func())) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	if again, working := s.working[parent]; working {
-		select {
-		case again <- struct{}{}:
-		default: // asked again already
-		}
-		return
-	}
-	s.working[parent] = make(chan struct{}, 1)
-	// spawn does not call back into the service, so it may run under the lock
-	spawn(func() { s.work(ctx, parent) })
+	s.workers.submit(ctx, parent, spawn)
 }
 
 // Recover does at once what no part may run before (B138): it cancels the open parts of every
@@ -181,53 +170,6 @@ func (s *PartsService) read(ctx context.Context, id uuid.UUID) (*model.Run, []mo
 	return parent, parts, nil
 }
 
-func (s *PartsService) work(ctx context.Context, parent uuid.UUID) {
-	idle := false
-	defer func() {
-		if !idle { // a panic: the next Submit starts another worker
-			s.mutex.Lock()
-			delete(s.working, parent)
-			s.mutex.Unlock()
-		}
-	}()
-	for !idle {
-		s.settleWithRetry(ctx, parent)
-		s.mutex.Lock()
-		select {
-		case <-s.working[parent]:
-			idle = ctx.Err() != nil
-		default:
-			idle = true
-		}
-		if idle {
-			delete(s.working, parent)
-		}
-		s.mutex.Unlock()
-	}
-}
-
-// settleWithRetry settles the split run, a unit of work of its own, again with backoff while the
-// server lives; a paused server waits for its lead (B81).
-func (s *PartsService) settleWithRetry(ctx context.Context, parent uuid.UUID) {
-	we := wideevent.Begin(s.emitter, "run.merge_parts")
-	defer we.Emit()
-	we.UUID("run.id", parent)
-	attempts, err := retry(ctx, func() error {
-		if err := awaitLeader(ctx, s.leader); err != nil {
-			return err
-		}
-		fenced, release := fence(wideevent.NewContext(ctx, we), s.leader)
-		defer release()
-		return s.Settle(fenced, parent)
-	}, finalError)
-	we.Int("run.merge_attempts", attempts)
-	if err != nil {
-		we.Failure(err)
-		return
-	}
-	we.Success()
-}
-
 // Settle does what the record says is left to do for the split run: a running one takes its ended
 // parts, and finishes once it has all of them; an ended one's open parts are cancelled. While the
 // log of an ended part is not complete it waits for it, and looks again at once when the split run
@@ -258,8 +200,8 @@ func (s *PartsService) Settle(ctx context.Context, id uuid.UUID) error {
 // complete, pruned or has been waited for long enough, or the split run is asked for again. It
 // waits on the logs' changes.
 func (s *PartsService) awaitLogs(ctx context.Context, parent uuid.UUID, late failedLogs) error {
+	again := s.workers.again(parent)
 	s.mutex.Lock()
-	again := s.working[parent] // nil without a worker
 	wait := s.partLogWait
 	for part := range late {
 		wait = min(wait, s.partLogWait-time.Since(s.late[part]))

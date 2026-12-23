@@ -18,7 +18,7 @@ func TestSizeAnswersWhileAWriteIsStalled(t *testing.T) {
 	reader, writer, err := os.Pipe()
 	require.NoError(t, err)
 	run := uuid.New()
-	logWriter := &Writer{logs: logs, run: run, file: writer, head: HeadBytes, tail: newWindow(TailBytes)}
+	logWriter := &Writer{logs: logs, log: keyOf(run, 1), file: writer, head: HeadBytes, tail: newWindow(TailBytes)}
 	logWriter.written.Store(5)
 	writing := make(chan struct{})
 	go func() {

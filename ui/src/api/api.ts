@@ -26,6 +26,24 @@ export function getProjectsItem(client: runtime.Client, parameters: ProjectsItem
   return client.read(reads['projects.item'], parameters, options)
 }
 
+export interface RunUnitsParameters {
+  id: string
+}
+
+/** GET /api/v1/runs/{id}/units (socket target 'runUnits'). */
+export function getRunUnits(client: runtime.Client, parameters: RunUnitsParameters, options?: runtime.RequestOptions): Promise<runtime.ListResponse<types.RunUnitItem>> {
+  return client.read(reads.runUnits, parameters, options)
+}
+
+export interface RunUnitCountsParameters {
+  id: string
+}
+
+/** GET /api/v1/runs/{id}/unit-counts (socket target 'runUnitCounts'). */
+export function getRunUnitCounts(client: runtime.Client, parameters: RunUnitCountsParameters, options?: runtime.RequestOptions): Promise<types.RunUnitCountsItem> {
+  return client.read(reads.runUnitCounts, parameters, options)
+}
+
 export interface RunsListQuery {
   filter?: filters.RunsFilter
   filterId?: string
@@ -109,6 +127,8 @@ export function getKeys(client: runtime.Client, options?: runtime.RequestOptions
 export const reads = {
   projects: runtime.liveRead<ProjectsListQuery, runtime.ListResponse<types.ProjectItem>>({ target: 'projects', path: '/projects', pathParameters: [], list: true }),
   "projects.item": runtime.liveRead<ProjectsItemParameters, types.ProjectItem>({ target: 'projects.item', path: '/projects/{name}', pathParameters: ['name'], list: false }),
+  runUnits: runtime.liveRead<RunUnitsParameters, runtime.ListResponse<types.RunUnitItem>>({ target: 'runUnits', path: '/runs/{id}/units', pathParameters: ['id'], list: true }),
+  runUnitCounts: runtime.liveRead<RunUnitCountsParameters, types.RunUnitCountsItem>({ target: 'runUnitCounts', path: '/runs/{id}/unit-counts', pathParameters: ['id'], list: false }),
   runs: runtime.liveRead<RunsListQuery, runtime.ListResponse<types.RunItem>>({ target: 'runs', path: '/runs', pathParameters: [], list: true }),
   "runs.item": runtime.liveRead<RunsItemParameters, types.RunItem>({ target: 'runs.item', path: '/runs/{id}', pathParameters: ['id'], list: false }),
   agentRuns: runtime.liveRead<AgentRunsListQuery, runtime.ListResponse<types.RunItem>>({ target: 'agentRuns', path: '/agent-runs', pathParameters: [], list: true }),
@@ -123,6 +143,8 @@ export const reads = {
 export const live = {
   projects: reads.projects,
   "projects.item": reads['projects.item'],
+  runUnits: reads.runUnits,
+  runUnitCounts: reads.runUnitCounts,
   runs: reads.runs,
   "runs.item": reads['runs.item'],
   agentRuns: reads.agentRuns,

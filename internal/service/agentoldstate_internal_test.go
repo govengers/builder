@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -421,16 +420,6 @@ func TestAnAgentThatFitsNoRunAsksNothing(t *testing.T) {
 
 	require.Empty(t, dispatch.offering)
 	require.Zero(t, agent.pending)
-}
-
-// A log that cannot be reset stops the unit's hand-over.
-func TestALogThatCannotBeResetStopsTheHandOver(t *testing.T) {
-	t.Parallel()
-	dispatch, _, _ := servingDispatch(t, &recordingConnection{})
-	id := uuid.New()
-	require.NoError(t, os.MkdirAll(filepath.Join(dispatch.logs.Path(id), "kept"), 0o750))
-
-	require.Error(t, dispatch.resetLog(id))
 }
 
 // poolSignal tells the test of each report as receivePool publishes it.

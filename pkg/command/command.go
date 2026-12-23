@@ -96,6 +96,12 @@ func Command() *cli.Command {
 				readCommand("list", "GET /api/v1/projects, the socket target projects", "/projects", projectsListQuery()),
 				readCommand("item", "GET /api/v1/projects/{name}, the socket target projects.item", "/projects/{name}", projectsItemParameters()),
 			}},
+			{Name: "run-units", Usage: "the reads of runUnits", Commands: []*cli.Command{
+				readCommand("list", "GET /api/v1/runs/{id}/units, the socket target runUnits", "/runs/{id}/units", runUnitsParameters()),
+			}},
+			{Name: "run-unit-counts", Usage: "the reads of runUnitCounts", Commands: []*cli.Command{
+				readCommand("get", "GET /api/v1/runs/{id}/unit-counts, the socket target runUnitCounts", "/runs/{id}/unit-counts", runUnitCountsParameters()),
+			}},
 			{Name: "runs", Usage: "the reads of runs", Commands: []*cli.Command{
 				readCommand("list", "GET /api/v1/runs, the socket target runs", "/runs", runsListQuery()),
 				readCommand("item", "GET /api/v1/runs/{id}, the socket target runs.item", "/runs/{id}", runsItemParameters()),
@@ -135,6 +141,12 @@ func Command() *cli.Command {
 				{Name: "projects", Usage: "the live reads of projects", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to projects (GET /api/v1/projects)", "projects", projectsListQuery()),
 					subscribeCommand("item", "subscribes to projects.item (GET /api/v1/projects/{name})", "projects.item", projectsItemParameters()),
+				}},
+				{Name: "run-units", Usage: "the live reads of runUnits", Commands: []*cli.Command{
+					subscribeCommand("list", "subscribes to runUnits (GET /api/v1/runs/{id}/units)", "runUnits", runUnitsParameters()),
+				}},
+				{Name: "run-unit-counts", Usage: "the live reads of runUnitCounts", Commands: []*cli.Command{
+					subscribeCommand("get", "subscribes to runUnitCounts (GET /api/v1/runs/{id}/unit-counts)", "runUnitCounts", runUnitCountsParameters()),
 				}},
 				{Name: "runs", Usage: "the live reads of runs", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to runs (GET /api/v1/runs)", "runs", runsListQuery()),
@@ -667,6 +679,18 @@ func projectsListQuery() []parameter {
 func projectsItemParameters() []parameter {
 	return []parameter{
 		{flag: "name", wire: "name", kind: kindString, required: true, usage: "path parameter; required"},
+	}
+}
+
+func runUnitsParameters() []parameter {
+	return []parameter{
+		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
+	}
+}
+
+func runUnitCountsParameters() []parameter {
+	return []parameter{
+		{flag: "id", wire: "id", kind: kindUUID, required: true, usage: "path parameter; required"},
 	}
 }
 

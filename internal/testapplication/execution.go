@@ -390,6 +390,9 @@ type ExecutionOptions struct {
 	// OnAgents dispatches the runs to agents (EXECUTION=agent, B83) instead of M1's executor;
 	// AgentUnits is the planning of units runs on the agents (W11), nil for none.
 	AgentUnits service.UnitsSource
+	// UnitLogsLeft keeps the dispatcher from writing any units run's log: a test settles them
+	// itself, as a server whose recovery has not come to them yet.
+	UnitLogsLeft bool
 	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
 	OnAgents       bool
 	AgentAfterFunc func(delay time.Duration, work func()) func() bool
@@ -529,7 +532,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	})
 	require.NoError(t, err)
 	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{
-		RunService: application.Runs, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace, LogOwed: execution.owesLog,
+		RunService: application.Runs, Units: application.UnitViews, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace, LogOwed: execution.owesLog,
 	})
 	require.NoError(t, err)
 	pool := application.Pool
@@ -541,6 +544,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	deadline, slots := cmp.Or(options.WaitingDeadline, 10*time.Minute), cmp.Or(options.Slots, 4)
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
+		UnitLogs:   execution.newUnitLogs(t, application, repositories, options),
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.serverSandboxes(options),
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
 		Registerer: metrics, Namespace: server.Namespace, Now: options.DispatcherNow, AfterFunc: options.AfterFunc, Agents: application.agentDispatch(t, options, execution, metrics),
@@ -630,4 +634,19 @@ func (e *Execution) blobStore(t *testing.T) *blobs.Store {
 	store, err := blobs.NewStore(filepath.Join(e.DataDirectory, blobs.DirectoryName))
 	require.NoError(t, err)
 	return store
+}
+
+// newUnitLogs writes the logs of units runs (B128), whatever executes, as cmd/server wires it.
+func (e *Execution) newUnitLogs(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions) *service.UnitLogService {
+	t.Helper()
+	if options.UnitLogsLeft {
+		return nil
+	}
+	units, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: application.Pool})
+	require.NoError(t, err)
+	written, err := service.NewUnitLogService(&service.UnitLogServiceOptions{
+		RunRepository: repositories.Runs, RunUnitRepository: units, Logs: e.Logs, Emitter: application.Events, Leadership: application.leadership(),
+	})
+	require.NoError(t, err)
+	return written
 }

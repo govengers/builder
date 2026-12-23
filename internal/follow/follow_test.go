@@ -221,6 +221,78 @@ func TestFollowStopsAtARefusedHandshake(t *testing.T) {
 	}
 }
 
+// A server that does not know a unit's or a build's log answers 404 without naming the kind of
+// log: the command says that the server is older instead of following something else (B128).
+func TestFollowNamesAServerWithoutTheUnitsLog(t *testing.T) {
+	testCases := []struct {
+		name  string
+		unit  follow.Unit
+		known bool
+	}{
+		{name: "older server, unit", unit: follow.Unit{Name: "a"}},
+		{name: "older server, build", unit: follow.Unit{Build: true}},
+		{name: "unknown unit", unit: follow.Unit{Name: "a"}, known: true},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			testServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+				if testCase.known {
+					writer.Header().Set("Builder-Log", "unit")
+				}
+				writer.WriteHeader(http.StatusNotFound)
+			}))
+			t.Cleanup(testServer.Close)
+			follower, err := follow.New(&follow.Options{ServerURL: testServer.URL, APIKey: apiKey, Limits: patience.Limits{InitialBackoff: time.Millisecond}, Unit: testCase.unit})
+			require.NoError(t, err)
+
+			_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+			require.ErrorIs(t, err, follow.ErrRefused)
+			require.Equal(t, !testCase.known, errors.Is(err, follow.ErrOlderServer))
+		})
+	}
+}
+
+// A reader that comes back names the attempt and the log's generation its stream opened with,
+// whatever came since; a log that began anew is said once and read from its beginning (B128).
+func TestFollowResumesTheLogItBeganWith(t *testing.T) {
+	var mutex sync.Mutex
+	var asked []string
+	upgrader := websocket.Upgrader{}
+	testServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		query := request.URL.Query()
+		mutex.Lock()
+		asked = append(asked, query.Get("attempt")+" "+query.Get("generation")+" "+query.Get("offset"))
+		connections := len(asked)
+		mutex.Unlock()
+		connection, err := upgrader.Upgrade(writer, request, nil)
+		require.NoError(t, err)
+		defer func() { _ = connection.Close() }()
+		switch connections {
+		case 1:
+			sendText(t, connection, `{"type":"opened","attempt":2,"generation":0}`)
+			sendBinary(t, connection, "hello ")
+			_ = connection.UnderlyingConn().Close()
+		case 2:
+			sendText(t, connection, `{"type":"opened","attempt":2,"generation":1,"restarted":true}`)
+			sendBinary(t, connection, "again\n")
+			sendEnd(t, connection, follow.End{Kind: "unit", State: "finished", Verdict: "green", Offset: 6})
+		}
+	}))
+	t.Cleanup(testServer.Close)
+	follower, err := follow.New(&follow.Options{ServerURL: testServer.URL, APIKey: apiKey, Limits: patience.Limits{InitialBackoff: time.Millisecond}, Unit: follow.Unit{Name: "a"}})
+	require.NoError(t, err)
+	var output bytes.Buffer
+
+	_, err = follower.Follow(t.Context(), runID, 0, &output, follow.Events{})
+	require.NoError(t, err)
+
+	mutex.Lock()
+	defer mutex.Unlock()
+	require.Equal(t, []string{"  0", "2 0 6"}, asked)
+	require.Equal(t, "hello \n[builder] the unit was taken back from its agent: the log above is not whole. The next agent's follows from its beginning\nagain\n", output.String())
+}
+
 func TestFollowRetriesAnUnavailableServer(t *testing.T) {
 	var attempts atomic.Int32
 	upgrader := websocket.Upgrader{}

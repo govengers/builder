@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -69,6 +70,7 @@ func (a unitAgent) finish(assign protocol.Assign, verdict string, exit int, resu
 		Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence,
 		Outcome: protocol.Outcome{Verdict: verdict, ExitCode: &exit, TimedOut: slices.Contains(timedOut, true)}, UnitResults: &reference,
 	})
+	a.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence})
 }
 
 // transfer moves a test binary between the agent and the server for an assignment, which query
@@ -224,11 +226,15 @@ func unitsRunLosingAnAgent(t *testing.T, outcome units.Outcome, timedOut bool, e
 		assign = builds.assigned(t)
 	}
 	require.ElementsMatch(t, []string{".", "a", "b"}, ran, "the lost agent's unit %s among them", held.Unit.Directory)
-	_, frame := server.follow(t, requested.ID.String())
+	log, frame := server.follow(t, requested.ID.String())
 	require.Equal(t, "finished", frame.State)
 	require.Equal(t, string(outcome), *frame.Verdict)
 	code, _, _ := server.cli(t, t.TempDir(), "log", requested.ID.String())
 	require.Equal(t, exit, code)
+	// the run's log is the leader's index (B128): a line for every unit
+	for _, unit := range []string{"", "/a", "/b"} {
+		require.Regexp(t, `\[builder\] (ok|FAIL) `+regexp.QuoteMeta(unitsModule+unit)+" ", log)
+	}
 }
 
 // With the server executing itself a units run is refused at its request (B80).

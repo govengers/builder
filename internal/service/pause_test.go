@@ -882,7 +882,7 @@ func TestTheEndOfALogWhoseVerdictCommittedBeforeAPauseWaitsForTheResume(t *testi
 	_, err = reader.Ended(bounded)
 	require.ErrorIs(t, err, context.DeadlineExceeded, "the end frame waits for the resume; its socket stays (B72, B81)")
 
-	ended := make(chan *model.Run, 1)
+	ended := make(chan service.LogEnding, 1)
 	go func() {
 		current, err := reader.Ended(context.WithoutCancel(t.Context()))
 		assert.NoError(t, err)

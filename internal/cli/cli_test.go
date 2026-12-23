@@ -808,6 +808,7 @@ func TestNewRefusesMissingCollaborators(t *testing.T) {
 
 // harness runs the CLI against fakes of the API, the snapshot, the push and the log stream.
 type harness struct {
+	unit     follow.Unit // the unit the follower was made for
 	t        *testing.T
 	options  cli.Options
 	api      *fakeAPI
@@ -861,6 +862,7 @@ func newHarness(t *testing.T) *harness {
 			return built.api, nil
 		},
 		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
+			built.unit, connection.Unit = connection.Unit, follow.Unit{}
 			if connection != built.connection {
 				return nil, errors.New("the follower got another connection than the API")
 			}
@@ -923,7 +925,10 @@ type fakeAPI struct {
 	parts      []cli.Run
 	partsError error
 	partReads  []string
-	runErrors  int // reads of the run that fail before it answers
+	// failure is the first failure the run names while it is followed.
+	failure     *api.FirstFailure
+	toldFailure chan struct{}
+	runErrors   int // reads of the run that fail before it answers
 	// lookupErrors are the failures of the first reads of a run or its parts, one each.
 	lookupErrors []error
 	waitingReads int // reads of the run that answer waiting before it answers run
@@ -1008,6 +1013,19 @@ func (f *fakeAPI) Run(context.Context, string) (cli.Run, error) {
 		return cli.Run{ID: f.run.ID, State: cli.RunStateWaiting, MaintenanceUntil: f.maintenanceUntil}, nil
 	}
 	return f.run, nil
+}
+
+// FirstFailure answers failure at once, else waits for the follow's end.
+func (f *fakeAPI) FirstFailure(ctx context.Context, _ string) (*api.FirstFailure, error) {
+	f.mutex.Lock()
+	failure := f.failure
+	f.mutex.Unlock()
+	if failure != nil {
+		defer close(f.toldFailure)
+		return failure, nil
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
 }
 
 func (f *fakeAPI) RunParts(_ context.Context, id string) ([]cli.Run, error) {

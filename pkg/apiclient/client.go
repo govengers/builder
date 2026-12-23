@@ -147,6 +147,76 @@ func (c *Client) SubscribeProjectsItem(ctx context.Context, parameters ProjectsI
 	return client.Subscribe[api.ProjectItem](ctx, c.runtime, "projects.item", wire)
 }
 
+// RunUnitsParameters are the parameters of GetRunUnits and SubscribeRunUnits.
+type RunUnitsParameters struct {
+	// ID: path parameter; required.
+	ID uuid.UUID
+}
+
+func (parameters RunUnitsParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.SetPath("id", parameters.ID)
+	return wire, nil
+}
+
+// GetRunUnits reads GET /api/v1/runs/{id}/units, the socket target "runUnits".
+func (c *Client) GetRunUnits(ctx context.Context, parameters RunUnitsParameters) (*livewire.ListResponse[api.RunUnitItem], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response livewire.ListResponse[api.RunUnitItem]
+	if err := c.runtime.Read(ctx, "/runs/{id}/units", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeRunUnits subscribes to the socket target "runUnits" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeRunUnits(ctx context.Context, parameters RunUnitsParameters) (<-chan client.Push[livewire.ListResponse[api.RunUnitItem]], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	return client.Subscribe[livewire.ListResponse[api.RunUnitItem]](ctx, c.runtime, "runUnits", wire)
+}
+
+// RunUnitCountsParameters are the parameters of GetRunUnitCounts and SubscribeRunUnitCounts.
+type RunUnitCountsParameters struct {
+	// ID: path parameter; required.
+	ID uuid.UUID
+}
+
+func (parameters RunUnitCountsParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.SetPath("id", parameters.ID)
+	return wire, nil
+}
+
+// GetRunUnitCounts reads GET /api/v1/runs/{id}/unit-counts, the socket target "runUnitCounts".
+func (c *Client) GetRunUnitCounts(ctx context.Context, parameters RunUnitCountsParameters) (*api.RunUnitCountsItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.RunUnitCountsItem
+	if err := c.runtime.Read(ctx, "/runs/{id}/unit-counts", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeRunUnitCounts subscribes to the socket target "runUnitCounts" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeRunUnitCounts(ctx context.Context, parameters RunUnitCountsParameters) (<-chan client.Push[api.RunUnitCountsItem], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	return client.Subscribe[api.RunUnitCountsItem](ctx, c.runtime, "runUnitCounts", wire)
+}
+
 // RunsListQuery are the parameters of GetRuns and SubscribeRuns.
 type RunsListQuery struct {
 	// Filter: an inline filter document (JSON, D12).

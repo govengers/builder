@@ -15,6 +15,7 @@ import StageBar from '@/charts/StageBar.vue'
 import LogView from '@/log/LogView.vue'
 import ImagePull from '@/pages/Run/ImagePull.vue'
 import PartsCard from '@/pages/Run/PartsCard.vue'
+import UnitsCard from '@/pages/Run/UnitsCard.vue'
 import { agentLabel } from '@/runs/agent'
 import type { RunItem } from '@/api/types'
 import { loadFacts } from '@/runs/load'
@@ -137,6 +138,7 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
       </section>
       <StageBar :run="run" :now="now" />
       <PartsCard v-if="run.parts" :key="run.id" :id="run.id" :now="now" :open="isOpen(run)" />
+      <UnitsCard v-if="run.units" :key="run.id" :id="run.id" :now="now" :open="isOpen(run)" :first-failure="run.firstFailure" />
 
       <div class="grid">
         <section class="card" aria-labelledby="facts">

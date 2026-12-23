@@ -71,11 +71,6 @@ func (d *AgentDispatch) createUnit(ctx context.Context, agent *dispatchedAgent, 
 		Agent: agent.key, Session: agent.session, Fence: 1, State: model.AssignmentStateAssigned, Payload: payload,
 	}
 	write := d.takeAgain
-	if next.Retake != uuid.Nil {
-		if err := d.resetLog(next.Retake); err != nil {
-			return model.Assignment{}, err
-		}
-	}
 	if next.Retake == uuid.Nil {
 		write = d.createAssignment
 		if assignment.ID, err = uuid.NewV7(); err != nil {
@@ -155,6 +150,7 @@ func (d *AgentDispatch) setAside() {
 		if d.takenMeanwhile[id] {
 			continue
 		}
+		held.generation = d.generationOf(id, held.fence)
 		d.settling[id] = held
 		delete(d.running, id)
 		delete(d.units, id)
@@ -198,7 +194,9 @@ func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID
 		run, found = d.unitRuns[assignment.Run]
 	}
 	// A build and each unit occupy a slot: each counts for its run's project (B139).
-	d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence, project: run.ProjectID}
+	owner := dispatched{agent: assignment.Agent, fence: assignment.Fence, project: run.ProjectID}
+	d.running[assignment.ID] = owner
+	d.claimLog(assignment.ID, owner, assignment.Fence) // before its assign goes out (B128)
 	found = found && !d.over(assignment.Run)
 	if _, tracked := d.tracks[assignment.ID]; !tracked {
 		d.tracks[assignment.ID] = &runTrack{launchFrom: run.QueuedAt, delivered: assignment.Delivered, sandbox: assignment.SandboxKind}

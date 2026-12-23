@@ -319,16 +319,23 @@ type runEnd struct {
 func (d *AgentDispatch) takeGiveUp(ctx context.Context, end runEnd, written writtenEnd, unit bool) {
 	switch {
 	case written.assignment != nil:
-		d.unitEnded(*written.assignment, end.agent, end.fence)
+		d.takeEndedUnit(*written.assignment, end)
 	case written.run != nil:
 		d.learntEnd(end.run, endOfRun(*written.run))
 	case unit:
 		if assignment := d.recordedAssignment(ctx, end.run); assignment != nil {
-			d.unitEnded(*assignment, end.agent, end.fence)
+			d.takeEndedUnit(*assignment, end)
 		}
 	default:
 		d.markAsRecorded(ctx, end.run)
 	}
+}
+
+// takeEndedUnit takes a build's or unit's row as the record has it after a give-up, written or
+// read back.
+func (d *AgentDispatch) takeEndedUnit(ended model.Assignment, end runEnd) {
+	d.unitEnded(ended, end.agent, end.fence)
+	d.releaseLost(ended) // after the end, which would claim it anew
 }
 
 // recordedAssignment reads the assignment id, a failed read tried again; nil where the record has

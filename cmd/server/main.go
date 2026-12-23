@@ -424,6 +424,8 @@ type services struct {
 	runs                *service.RunService
 	keys                *service.KeyService
 	units               *service.UnitPlanner // the planning of units runs
+	unitViews           *service.RunUnitViewService
+	unitRecords         *repository.RunUnitRepository
 	runRecords          *repository.RunRepository
 	projectRecords      *repository.ProjectRepository
 	housekeepingRecords *repository.HousekeepingRepository
@@ -621,11 +623,11 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 		ProjectRepository: projectRepository, Mirror: created.publisher, Locks: locks, Leadership: options.Leader, Fetches: created.origins,
 		Secrets: created.secrets, Trust: created.trust,
 	})
-	if created.units, err = newUnitPlanner(pool, runRepository, remote); err != nil {
+	if err := created.addUnits(pool, runRepository, remote); err != nil {
 		return nil, err
 	}
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
-		Units: unitsCanceller(options.Execution, created.units), RunRepository: runRepository, Pins: remote, Trees: remote,
+		Units: created.units, RunRepository: runRepository, Pins: remote, Trees: remote,
 		TreeBounds: options.Execution.treeBounds(), ServerVersion: options.Version, ServerExecutes: options.Execution.executionMode == executionServer,
 	})
 	created.facts, failures[3] = service.NewFactService(&service.FactServiceOptions{
@@ -653,7 +655,8 @@ func newEngine(
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
 		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys, HousekeepingService: housekeeping,
 		FiguresService: businessServices.figures, InsightsService: businessServices.insights, AgentHub: businessServices.agents,
-		Observer: server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
+		RunUnitViewService: businessServices.unitViews,
+		Observer:           server.NewObserver(metrics, identities.KeyRevoked), StartUnit: server.NewUnitStarter(options.Emitter, options.Leader.FenceContext),
 		CommitWaits: businessServices.origins,
 	})
 	if err != nil {
@@ -911,25 +914,22 @@ func recovering(work func() error) func() error {
 	}
 }
 
-// unitsCanceller is the run service's planning of units runs: nil where the server executes itself,
-// which refuses a units run at its request (B80).
-func unitsCanceller(execution executionConfiguration, planner *service.UnitPlanner) service.UnitsCanceller {
-	if execution.executionMode == executionServer {
-		return nil
-	}
-	return planner
-}
-
 // plannedLayouts is how many trees' layouts the planner of units runs keeps.
 const plannedLayouts = 16
 
-// newUnitPlanner is the planning of units runs (B120): it reads a run's tree from remote.
-func newUnitPlanner(pool *pgxpool.Pool, runs *repository.RunRepository, remote *git.Repositories) (*service.UnitPlanner, error) {
+// addUnits adds the services of units runs: their planning (B120), which reads a run's tree from
+// remote, and the reads of their units, both on one repository of the units.
+func (s *services) addUnits(pool *pgxpool.Pool, runs *repository.RunRepository, remote *git.Repositories) error {
 	stored, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: pool})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	return service.NewUnitPlanner(&service.UnitPlannerOptions{
+	s.unitRecords = stored
+	if s.units, err = service.NewUnitPlanner(&service.UnitPlannerOptions{
 		RunRepository: runs, RunUnitRepository: stored, Trees: remote.Tree, Layouts: units.NewLayouts(plannedLayouts),
-	})
+	}); err != nil {
+		return err
+	}
+	s.unitViews, err = service.NewRunUnitViewService(&service.RunUnitViewServiceOptions{RunRepository: runs, RunUnitRepository: stored})
+	return err
 }

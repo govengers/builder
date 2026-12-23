@@ -81,7 +81,7 @@ func unitFrame(run model.Run, assignment model.Assignment, seq, logBytes int64) 
 // sendUnit numbers a build's or unit's assign with the agent's next sequence, marks it delivered
 // and sends it, as sendAssign does a run's; the caller holds the mutex, which it releases.
 func (d *AgentDispatch) sendUnit(agent *dispatchedAgent, run model.Run, assignment model.Assignment) (int64, error) {
-	frame, err := unitFrame(run, assignment, agent.seq+1, d.copySizeLocked(assignment.ID))
+	frame, err := unitFrame(run, assignment, agent.seq+1, d.logSizeLocked(assignment.ID, assignment.Fence))
 	if err != nil {
 		d.mutex.Unlock()
 		return 0, err
@@ -142,7 +142,7 @@ func (d *AgentDispatch) redeliverUnits(agent *dispatchedAgent, hello model.Agent
 		if !known || d.over(unit.Run) || !agent.lacks(unit) {
 			continue
 		}
-		if frame, err := unitFrame(run, unit, 0, d.copySizeLocked(unit.ID)); err == nil {
+		if frame, err := unitFrame(run, unit, 0, d.logSizeLocked(unit.ID, unit.Fence)); err == nil {
 			assignments = append(assignments, frame)
 		}
 		agent.delivered[unit.ID] = unit.Fence

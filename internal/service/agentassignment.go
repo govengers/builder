@@ -106,10 +106,10 @@ func (d *AgentDispatch) armUnitBackstop(assignment model.Assignment, run model.R
 // forgetUnit drops what the dispatch holds of a build's or unit's assignment held by held; the
 // caller holds the mutex.
 func (d *AgentDispatch) forgetUnit(id uuid.UUID, held dispatched) {
-	delete(d.units, id)
 	d.dropVerdicts(id)
 	d.disarmBackstop(id)
 	d.endCopy(id, held)
+	delete(d.units, id)
 	delete(d.tracks, id)
 	delete(d.running, id)
 }
@@ -150,7 +150,8 @@ func (d *AgentDispatch) unitEnded(ended model.Assignment, key uuid.UUID, fence i
 
 // readEnd reads how an assignment the dispatch had stands in the record, as a run, and what the
 // row shows ended: an M3 run's is its run, with no assignment beside it; a build's or unit's reads
-// as `finished` once it ended, else as `running`, (B83).
+// as `finished` once it ended, with the assignment and its summary, which say whether its agent
+// lost it (B89), else as `running`, (B83).
 func (d *AgentDispatch) readEnd(ctx context.Context, id uuid.UUID) (current *model.Run, end endMark, err error) {
 	run, err := d.readRun(ctx, id)
 	if err == nil {
@@ -163,9 +164,9 @@ func (d *AgentDispatch) readEnd(ctx context.Context, id uuid.UUID) (current *mod
 	if err != nil {
 		return nil, noEnd, err
 	}
-	state := model.RunStateRunning
-	if !assignment.Held() {
-		state = model.RunStateFinished
+	if assignment.Held() {
+		return &model.Run{ID: id, State: model.RunStateRunning}, endOfAssignment(*assignment), nil
 	}
-	return &model.Run{ID: id, State: state, FinishedAt: assignment.EndedAt}, endOfAssignment(*assignment), nil // given up, it may be taken again
+	ended := &model.Run{ID: id, State: model.RunStateFinished, FinishedAt: assignment.EndedAt, Assignment: assignment, Summary: assignment.Outcome.Summary}
+	return ended, endOfAssignment(*assignment), nil // given up, it may be taken again
 }

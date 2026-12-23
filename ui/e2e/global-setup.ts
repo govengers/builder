@@ -80,7 +80,8 @@ export async function startServer(execution: 'server' | 'agent', port = '0', set
   const adminKey = `e2e-admin-${randomBytes(24).toString('hex')}`
   const data = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-data-'))
   const directories = [data]
-  let runtime = {}
+  // the agents' server keeps the binaries of units runs: no floor under the free disk of the host
+  let runtime: Record<string, string> = { BLOB_DISK_FLOOR_GIBIBYTES: '0' }
   if (execution === 'server') {
     const state = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-docker-'))
     directories.push(state)
