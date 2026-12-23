@@ -68,7 +68,7 @@ async function revoke(): Promise<void> {
     <EmptyState v-else-if="keys.items.value.length === 0" icon="key" title="No key" />
     <div v-else class="table-wrap">
       <table class="table">
-        <thead><tr><th>Name</th><th>Role</th><th>Created</th><th>Revoked</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
+        <thead><tr><th>Name</th><th>Role</th><th>Created</th><th>Revoked</th><th><span class="ui-visually-hidden">Actions</span></th></tr></thead>
         <tbody>
           <tr v-for="key in keys.items.value" :key="key.id" :data-key="key.name" :data-revoked="key.revokedAt !== null || undefined">
             <td>{{ key.name }} <Badge v-if="own(key)" size="sm">this session</Badge></td>
@@ -102,11 +102,11 @@ async function revoke(): Promise<void> {
 </template>
 
 <style scoped>
-.table-wrap { overflow-x: auto; border: var(--ui-border-width) solid var(--ui-border); border-radius: var(--ui-radius-card); background: var(--ui-surface); }
+/* positioned: the hidden header of the actions column is absolute and would else widen the page, not this box */
+.table-wrap { position: relative; overflow-x: auto; border: var(--ui-border-width) solid var(--ui-border); border-radius: var(--ui-radius-card); background: var(--ui-surface); }
 .table { width: 100%; border-collapse: collapse; font-size: var(--ui-text-sm); }
 .table th { padding: var(--ui-space-3) var(--ui-space-4); color: var(--ui-muted); font-weight: var(--ui-weight-medium); text-align: left; }
 .table td { padding: var(--ui-space-3) var(--ui-space-4); border-top: var(--ui-border-width) solid var(--ui-border); overflow-wrap: anywhere; }
 .table tr[data-revoked] td { color: var(--ui-muted); }
 .actions { text-align: right; }
-.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 </style>

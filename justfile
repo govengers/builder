@@ -166,8 +166,14 @@ part-unit:
     {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/unit.json -- -race $(go list ./... | grep -v -x "$(go list ./internal/service)")
     "{{just_executable()}}" test-budget sandbox/unit.json
 
-# The end-to-end suite, then lint and the short checks
-part-rest: test-e2e lint generate-check db-check script-test alerts-test
+# The recipes of part-rest that run side by side (hack/side-by-side.sh): none writes a file another one reads. The
+# shortest first, since their output comes in this order.
+side_by_side := "alerts-test lint script-test test-e2e"
+
+# generate-check and db-check first and alone, since they write the generated files again, which every compiler
+# reads; then the end-to-end suite beside lint and the short checks
+part-rest: generate-check db-check
+    JUST="{{just_executable()}}" hack/side-by-side.sh {{side_by_side}}
 
 # The database away for 60 s of wall time under a running run (build tag outage, design B81, plan W8b): a minute
 # long, so not in `test`; run it before a change of internal/leadership or the pause is merged
@@ -400,7 +406,18 @@ ui-e2e *flags: ui-build
         echo "ui-e2e skipped: binaries, files, Bun, selection $selection and shard ${SHARD:-none} equal the green run $key"
         exit 0
     fi
-    if [ -n "${CI:-}" ]; then (cd ui && bunx playwright install --with-deps --only-shell chromium); fi
+    # an image that holds the browser already (docker/sandbox.Dockerfile, target browser; a run there is uid 1000 and
+    # cannot install packages) must hold the lock file's; anywhere else CI installs it
+    baked="${PLAYWRIGHT_BROWSERS_PATH:-}/playwright-version"
+    if [ -f "$baked" ]; then
+        locked=$(hack/playwright-version.sh)
+        if [ "$(cat "$baked")" != "$locked" ]; then
+            echo "ui-e2e: this image holds Playwright $(cat "$baked")'s Chromium, ui/bun.lock installs $locked: build the browser image again" >&2
+            exit 1
+        fi
+    elif [ -n "${CI:-}" ]; then
+        (cd ui && bunx playwright install --with-deps --only-shell chromium)
+    fi
     timeout={{browser_budget_ms}}
     if [ "${FULL:-false}" = true ]; then timeout=600000; fi
     playwright=(--fully-parallel --workers={{browser_workers}} --global-timeout="$timeout")
@@ -430,14 +447,15 @@ script-test:
     hack/postgrestest_test.sh
     hack/browser-select_test.sh
     hack/shard-tests_test.sh
+    hack/side-by-side_test.sh
 
 # Everything CI runs on a change, in one go
 check: lint generate-check db-check openapi-check script-test alerts-test test test-e2e test-typescript ui-e2e vulncheck
 
 # What a builder sandbox judges (design B73): check without openapi-check, which compares with the base
 # branch, while a run's workspace is a shallow repository of a snapshot without history (B67, B69), and without
-# ui-e2e: the sandbox image has no browser, and browser-select needs that history. test-typescript runs: Bun is in
-# the image and its packages come through the mounted /cache/bun.
+# ui-e2e: the sandbox image has no browser, so the project's own check runs it as a part on the browser image
+# (hack/recipes.json). test-typescript runs: Bun is in the image and its packages come through the mounted /cache/bun.
 check-sandbox: lint generate-check db-check script-test alerts-test test test-e2e test-typescript vulncheck
 
 # Proof 5 of B99 with W9a's apply: a test binary for the deployed host (GOARCH its architecture),

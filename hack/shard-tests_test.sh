@@ -70,12 +70,13 @@ sorted() {
     LC_ALL=C sort | paste -sd ' ' -
 }
 
+# the shards of one number at once, as a recipe's parts run them: one after the other they take most of this test
 for total in 1 2 3 9; do
-    : > "$scratch/ran"
     for index in $(seq 1 "$total"); do
-        ran "$index" "$total" >> "$scratch/ran"
+        ran "$index" "$total" > "$scratch/ran-$total-$index" &
     done
-    expect "$total shards run each test once" "$all" "$(sorted < "$scratch/ran")"
+    wait # a shard that failed leaves tests out, which the line below says
+    expect "$total shards run each test once" "$all" "$(cat "$scratch/ran-$total-"* | sorted)"
 done
 
 expect "without the variables everything runs" "$all" \
