@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/repository/internal/sqlc"
 )
 
@@ -69,12 +70,43 @@ func (r *LeadershipRepository) Owner(ctx context.Context, connection *pgx.Conn) 
 	return row.InstallationID, row.Epoch, nil
 }
 
+// SessionSettings are the effective settings of a session that the leadership stands on.
+type SessionSettings struct {
+	ApplicationName   string
+	ClientMinMessages string
+	SynchronousCommit string
+}
+
+// Admission answers, on a session of the pool, the row's epoch, which proves that no other
+// process led since its own began to (B161), and the session's settings, in one query. The session
+// keeps its synchronous_commit from here on, whatever the server's configuration becomes.
+func (r *LeadershipRepository) Admission(ctx context.Context, connection *pgx.Conn) (int64, SessionSettings, error) {
+	row, err := sqlc.New(connection).GetAdmission(ctx)
+	if err != nil {
+		return 0, SessionSettings{}, fmt.Errorf("read the epoch: %w", mapError(err))
+	}
+	return row.Epoch, SessionSettings{
+		ApplicationName: row.ApplicationName, ClientMinMessages: row.ClientMinMessages, SynchronousCommit: row.SynchronousCommit,
+	}, nil
+}
+
+// Settings answers the settings of connection's session, which keeps its synchronous_commit as
+// after Admission.
+func (r *LeadershipRepository) Settings(ctx context.Context, connection *pgx.Conn) (SessionSettings, error) {
+	row, err := sqlc.New(connection).GetSessionSettings(ctx)
+	if err != nil {
+		return SessionSettings{}, fmt.Errorf("read the session's settings: %w", mapError(err))
+	}
+	return SessionSettings(row), nil
+}
+
 // Raise writes the row of installation if there is none and raises its epoch, in one
 // transaction, and answers the new epoch; a row of another installation stays as it is and
-// answers ErrForeignLeadership.
+// answers ErrForeignLeadership. A raise answered with a warning is no raise: the drain, and so
+// the leadership, stands on a committed one (B161).
 func (r *LeadershipRepository) Raise(ctx context.Context, connection *pgx.Conn, installation uuid.UUID) (int64, error) {
 	var epoch int64
-	err := pgx.BeginFunc(ctx, connection, func(transaction pgx.Tx) error {
+	err := database.InTransaction(ctx, connection, func(transaction pgx.Tx) error {
 		queries := sqlc.New(transaction)
 		if _, err := queries.InsertLeadership(ctx, installation); err != nil {
 			return err

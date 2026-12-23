@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/execute"
+	"github.com/govengers/builder/internal/cgroup"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -33,35 +34,14 @@ func writeCgroup(t *testing.T, scope string, files map[string]string) {
 	}
 }
 
-// The load is read from the sandbox's cgroup files (B133); a missing file, an old kernel's
-// missing memory.peak or full line, or a field that is no number leaves its figure unknown.
-func TestTheLoadIsReadFromTheCgroup(t *testing.T) {
+// The load is read from the files of the sandbox's scope (B133), nothing of one that is gone.
+func TestTheLoadIsReadFromTheSandboxsScope(t *testing.T) {
 	t.Parallel()
 	cgroups := execute.Cgroups{Root: t.TempDir()}
 	writeCgroup(t, cgroups.Path("abc"), recordedCgroup)
-	require.Equal(t, model.Load{
-		UsageMicros: new(int64(2500000)), ThrottledMicros: new(int64(300000)), Periods: new(int64(40)), ThrottledPeriods: new(int64(4)),
-		CPUSomeMicros: new(int64(900000)), CPUFullMicros: new(int64(100000)), MemorySomeMicros: new(int64(7000)),
-		MemoryFullMicros: new(int64(5000)), IOSomeMicros: new(int64(30000)), IOFullMicros: new(int64(20000)),
-		MemoryPeakBytes: new(int64(104857600)),
-	}, cgroups.Load("abc"))
-
-	writeCgroup(t, cgroups.Path("old"), map[string]string{
-		"cpu.stat":     "usage_usec 10\nthrottled_usec many\n",
-		"cpu.pressure": "some avg10=0.00 avg60=0.00 avg300=0.00 total=3\n\n",
-	})
-	require.Equal(t, model.Load{UsageMicros: new(int64(10)), CPUSomeMicros: new(int64(3))}, cgroups.Load("old"))
-	require.Equal(t, model.Load{}, cgroups.Load("gone"))
-}
-
-// The load of a command is the difference of two readings, never below 0, unknown when either
-// lacks a figure; the memory peak is the later one's.
-func TestTheLoadOfACommandIsADifference(t *testing.T) {
-	t.Parallel()
-	baseline := model.Load{UsageMicros: new(int64(100)), ThrottledMicros: new(int64(50)), Periods: new(int64(3)), MemoryPeakBytes: new(int64(9))}
-	end := model.Load{UsageMicros: new(int64(400)), ThrottledMicros: new(int64(20)), CPUSomeMicros: new(int64(8)), MemoryPeakBytes: new(int64(5))}
-	require.Equal(t, model.Load{UsageMicros: new(int64(300)), ThrottledMicros: new(int64(0)), MemoryPeakBytes: new(int64(5))},
-		execute.LoadSince(baseline, end))
+	require.Equal(t, int64(2500000), cgroups.Load("abc").UsageMicros)
+	require.Equal(t, int64(104857600), cgroups.Load("abc").MemoryPeakBytes)
+	require.Equal(t, cgroup.Uncounted(), cgroups.Load("gone"))
 }
 
 // A command's neighbours are the most other executions present at any moment of its watch.
@@ -131,7 +111,7 @@ type secondReading struct {
 	during   func()
 }
 
-func (r *secondReading) Load(containerID string) model.Load {
+func (r *secondReading) Load(containerID string) cgroup.Counters {
 	if r.readings.Add(1) == 2 {
 		r.during()
 	}

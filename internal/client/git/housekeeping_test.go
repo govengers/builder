@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
@@ -576,7 +577,7 @@ func orphanGit(t *testing.T) (string, string) {
 	t.Helper()
 	directory := t.TempDir()
 	program, pids := filepath.Join(directory, "git"), filepath.Join(directory, "pids")
-	script := "#!/bin/sh\nfor argument; do\n    case \"$argument\" in\n    update-ref|receive-pack)\n        sleep 600 </dev/null >/dev/null 2>&1 &\n        echo \"$! $*\" >> " + pids + "\n        break\n        ;;\n    esac\ndone\nexec git \"$@\"\n"
+	script := "#!/bin/sh\nfor argument; do\n    case \"$argument\" in\n    update-ref|receive-pack|--add)\n        sleep 600 </dev/null >/dev/null 2>&1 &\n        echo \"$! $*\" >> " + pids + "\n        break\n        ;;\n    esac\ndone\nexec git \"$@\"\n"
 	testprocess.WriteExecutable(t, program, script)
 	t.Cleanup(func() { killOrphans(pids) })
 	return program, pids
@@ -697,10 +698,31 @@ func TestEveryRefWriterHandsTheRefsLockToItsGit(t *testing.T) {
 	}, "update-ref -d")
 	inherits("Discard", func() error { return repositories.Discard(t.Context(), project, second) })
 	inherits("DeleteRunRefs", func() error { return repositories.DeleteRunRefs(t.Context(), project, []uuid.UUID{first}) })
+	inherits("MarkMirror, its configuration", func() error {
+		_, err := repositories.MarkMirror(t.Context(), project, 1)
+		return err
+	}, "config --add")
 	inherits("ResetMirror", func() error { return repositories.ResetMirror(t.Context(), project, 1) })
 	inherits("PublishMirror", func() error {
 		return repositories.PublishMirror(t.Context(), project, 1, []git.MirrorRefUpdate{{Branch: "main", New: snapshots[first].Commit}})
 	})
+}
+
+// A git killed while it wrote the repository's configuration leaves config.lock: the mirror's
+// marking removes it and writes (B75).
+func TestAMirrorIsMarkedPastTheConfigLockOfAKilledGit(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	project := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), project))
+	lock := filepath.Join(repositories.Path(project), "config.lock")
+	require.NoError(t, os.WriteFile(lock, nil, 0o600))
+
+	_, err := repositories.MarkMirror(t.Context(), project, 1)
+
+	require.NoError(t, err)
+	require.NoFileExists(t, lock)
+	require.Equal(t, "refs/origin/", gitOutput(t, repositories.Path(project), "config", "--get-all", "transfer.hideRefs"))
 }
 
 // orphans counts the children orphanGit left so far.
@@ -986,14 +1008,57 @@ func TestTheRecoveriesOfOneUnitOfWorkAddUpOnItsEvent(t *testing.T) {
 	plant("refs/runs/b.lock")
 	require.NoError(t, repositories.RecoverRefLocks(ctx, path))
 
+	other := uuid.Must(uuid.NewV7())
+	require.NoError(t, repositories.Ensure(t.Context(), other))
+	require.NoError(t, os.WriteFile(filepath.Join(repositories.Path(other), "packed-refs.lock"), nil, 0o600))
+	require.NoError(t, repositories.RecoverRefLocks(ctx, repositories.Path(other)))
+
 	fields := map[string]any{}
 	for _, field := range we.Fields() {
 		fields[field.Key] = field.Value
 	}
-	require.Equal(t, 2, fields["git.ref_lock_recovery.attempts"])
-	require.Equal(t, 3, fields["git.ref_lock_recovery.files"])
-	require.GreaterOrEqual(t, fields["git.ref_lock_recovery.oldest_seconds"], 3599, "the older of the two recoveries' oldest")
-	require.Equal(t, filepath.Base(path), fields["git.ref_lock_recovery.repository"])
+	recoveries, _ := fields["git.ref_lock_recovery"].([]map[string]any)
+	require.Len(t, recoveries, 2, "one entry a repository")
+	require.Equal(t, filepath.Base(path), recoveries[0]["repository"])
+	require.Equal(t, 2, recoveries[0]["attempts"])
+	require.Equal(t, 3, recoveries[0]["files"])
+	require.GreaterOrEqual(t, recoveries[0]["oldest_seconds"], 3599, "the older of the two recoveries' oldest")
+	require.Equal(t, map[string]any{"repository": filepath.Base(repositories.Path(other)), "attempts": 1, "files": 1, "oldest_seconds": 0}, recoveries[1])
+}
+
+// Recoveries of two repositories that run beside each other on one unit of work, while its event
+// is read as at its writing, lose nothing and share nothing that changes.
+func TestRecoveriesBesideEachOtherAreCountedOnOneEvent(t *testing.T) {
+	t.Parallel()
+	repositories := newRepositories(t)
+	we := wideevent.Begin(wideevent.EmitterFunc(func(*wideevent.Event) {}), "test.work")
+	ctx := wideevent.NewContext(t.Context(), we)
+	const recoveries = 20
+	var both sync.WaitGroup
+	for range 2 {
+		project := uuid.Must(uuid.NewV7())
+		require.NoError(t, repositories.Ensure(t.Context(), project))
+		both.Go(func() {
+			for range recoveries {
+				assert.NoError(t, repositories.RecoverRefLocks(ctx, repositories.Path(project)))
+				_, err := json.Marshal(we.FieldsMap())
+				assert.NoError(t, err)
+			}
+		})
+	}
+	both.Wait()
+
+	for _, field := range we.Fields() {
+		if field.Key == "git.ref_lock_recovery" {
+			entries, _ := field.Value.([]map[string]any)
+			require.Len(t, entries, 2)
+			for _, entry := range entries {
+				require.Equal(t, recoveries, entry["attempts"])
+			}
+			return
+		}
+	}
+	require.Fail(t, "no recovery on the event")
 }
 
 // git ended with SIGTERM in the middle of a ref transaction removes its own lock files, where a

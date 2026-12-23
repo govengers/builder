@@ -102,11 +102,14 @@ type Options struct {
 	DatabaseURL  string
 	Installation uuid.UUID
 	Process      string
-	Migrate      func(ctx context.Context, database *sql.DB) error
-	Repository   *repository.LeadershipRepository
-	Emitter      wideevent.Emitter
-	Metrics      *Metrics
-	Wait         func(ctx context.Context, attempt int) error
+	// Standbys says other servers wait to take over: every session must then commit to a second
+	// instance (synchronous_commit on or remote_apply).
+	Standbys   bool
+	Migrate    func(ctx context.Context, database *sql.DB) error
+	Repository *repository.LeadershipRepository
+	Emitter    wideevent.Emitter
+	Metrics    *Metrics
+	Wait       func(ctx context.Context, attempt int) error
 }
 
 // Leader is a server's side of the leadership of its installation: Acquire takes it, Run
@@ -240,6 +243,13 @@ func (l *Leader) lock(ctx context.Context) (*lockSession, error) {
 		return nil, err
 	}
 	err = session.run(ctx, func(connection *pgx.Conn) error {
+		settings, err := l.options.Repository.Settings(ctx, connection)
+		if err != nil {
+			return err
+		}
+		if err := l.admits(settings); err != nil {
+			return err
+		}
 		if err := l.options.Repository.Lock(ctx, connection, LockKey); err != nil {
 			return err
 		}

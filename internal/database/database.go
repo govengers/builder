@@ -69,7 +69,7 @@ func PoolConfig(url string, maximumConnections int32, watcher Watcher) (*pgxpool
 		return nil, fmt.Errorf("parse the database URL: %w", err)
 	}
 	configuration.MaxConns = maximumConnections
-	configuration.ConnConfig.Tracer = queryTracer{watcher: watcher}
+	WatchStatements(configuration.ConnConfig, watcher)
 	return configuration, nil
 }
 
@@ -98,7 +98,8 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 // leader's one lock session (design B81): the leader's lock serialises the migrations, and goose's
 // own lock would take a second session.
 func MigrateSession(ctx context.Context, database *sql.DB) error {
-	return migrate(ctx, database)
+	// a warned commit of a migration leaves a schema that a failover may lose (B81)
+	return confirmed(ctx, func(ctx context.Context) error { return migrate(ctx, database) })
 }
 
 func migrate(ctx context.Context, database *sql.DB, options ...goose.ProviderOption) error {

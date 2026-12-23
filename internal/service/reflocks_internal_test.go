@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -12,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/process"
 )
 
 // busyRefsRemote is a housekeeping remote whose repository's refs lock a live writer holds: the
@@ -74,4 +78,36 @@ type failingRefsRemote struct{ busyRefsRemote }
 
 func (r *failingRefsRemote) RemoveStaleRefLocks(context.Context, uuid.UUID, time.Duration) (git.StaleRefLocks, error) {
 	return git.StaleRefLocks{}, errors.New("permission denied")
+}
+
+// A repair that stands still holds its repository's lock of the making and its refs lock. A pass
+// waits for that repository once, names it, leaves it to the next pass and goes on to the others
+// (B75).
+func TestAPassLeavesAHeldRepairToTheNextPassAndSweepsTheOtherRepositories(t *testing.T) {
+	t.Parallel()
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	held, next := uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7()) // listed in this order
+	require.NoError(t, os.MkdirAll(repositories.Path(held), 0o750))
+	for _, path := range []string{repositories.Path(held) + ".making", filepath.Join(repositories.Path(held), "builder-refs.lock")} {
+		lock, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600) //nolint:gosec // G304: the test's own directory
+		require.NoError(t, err)
+		defer func() { _ = lock.Close() }()
+		require.NoError(t, syscall.Flock(int(lock.Fd()), syscall.LOCK_EX))
+	}
+	require.NoError(t, repositories.Ensure(t.Context(), next))
+	stale := filepath.Join(repositories.Path(next), "refs", "stale.lock")
+	require.NoError(t, os.WriteFile(stale, nil, 0o600))
+	housekeeping := &HousekeepingService{remote: repositories, now: time.Now}
+	report := newPassReport()
+	// Less than two waits for the held repository.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*refsLockWait-time.Second)
+	defer cancel()
+
+	require.NoError(t, housekeeping.deleteRefs(ctx, report))
+
+	require.Empty(t, report.failures)
+	require.Equal(t, []string{held.String()}, report.refLocksBusy)
+	require.NoFileExists(t, stale, "the next repository is swept")
 }

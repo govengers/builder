@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/repository"
 )
 
@@ -57,12 +58,13 @@ func lockConfiguration(databaseURL, applicationName string) (*pgx.ConnConfig, er
 	if err != nil {
 		return nil, fmt.Errorf("parse the database URL: %w", err)
 	}
-	configuration.RuntimeParams["application_name"] = applicationName
+	database.SetParameter(configuration, "application_name", applicationName)
 	for name, value := range lockSettings {
-		configuration.RuntimeParams[name] = value
+		database.SetParameter(configuration, name, value)
 	}
 	dialer := lockDialer()
 	configuration.DialFunc = dialer.DialContext
+	database.WatchStatements(configuration, nil) // its raise must know a warned commit (B81)
 	return configuration, nil
 }
 
@@ -149,6 +151,13 @@ func MigrateAlone(ctx context.Context, databaseURL string, leadership *repositor
 	}
 	defer func() { _ = session.close() }() // releases the lock with the session
 	err = session.run(ctx, func(connection *pgx.Conn) error {
+		settings, err := leadership.Settings(ctx, connection)
+		if err == nil {
+			err = database.RefuseQuiet(settings.ClientMinMessages)
+		}
+		if err != nil {
+			return err
+		}
 		taken, err := leadership.TryLock(ctx, connection)
 		if err == nil && !taken {
 			err = ErrLeaderRunning

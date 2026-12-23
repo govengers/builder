@@ -62,13 +62,21 @@ type candidate struct {
 
 func newCandidate(t *testing.T, url string, installation uuid.UUID, process string) *candidate {
 	t.Helper()
+	return newCandidateWith(t, url, installation, func(options *leadership.Options) { options.Process = process })
+}
+
+// newCandidateWith is newCandidate whose options adjust changes.
+func newCandidateWith(t *testing.T, url string, installation uuid.UUID, adjust func(options *leadership.Options)) *candidate {
+	t.Helper()
 	created := &candidate{url: url, resumes: make(resumes), registry: prometheus.NewRegistry(), events: &testapplication.Events{}}
 	metrics, err := leadership.NewMetrics(created.registry, "builder")
 	require.NoError(t, err)
-	created.Leader, err = leadership.New(&leadership.Options{
-		DatabaseURL: url, Installation: installation, Process: process, Migrate: database.MigrateSession,
+	options := &leadership.Options{
+		DatabaseURL: url, Installation: installation, Migrate: database.MigrateSession,
 		Repository: repository.NewLeadershipRepository(), Emitter: created.events, Metrics: metrics, Wait: created.resumes.wait,
-	})
+	}
+	adjust(options)
+	created.Leader, err = leadership.New(options)
 	require.NoError(t, err)
 	return created
 }

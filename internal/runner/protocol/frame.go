@@ -3,7 +3,7 @@
 // big-endian length, then the payload. The payload of `output` is the command's raw bytes, that of
 // `release` is empty, every other payload is one JSON object. Version 1 is described in
 // docs/design.md B87, version 2 adds the job's `directory` (B130), version 3 the `evidence` of
-// `exited` (B148); a change of a frame's meaning raises Version. The runner is the agent's own
+// `exited` (B148), version 4 its `load` (B133); a change of a frame's meaning raises Version. The runner is the agent's own
 // binary, mounted into the sandbox, so both sides always speak the same version; an agent refuses
 // a `hello` of any other.
 package protocol
@@ -16,7 +16,7 @@ import (
 )
 
 // Version is the protocol's version; the runner sends it in `hello`.
-const Version = 3
+const Version = 4
 
 // MaximumPayload bounds every frame's payload (B87: at most 1 MiB), so a reader never holds more
 // than one such buffer per frame, whatever its peer announces.
