@@ -169,7 +169,7 @@ func (e *Engine) ListOwnContainers(ctx context.Context) ([]containers.ContainerS
 			if len(item.Names) > 0 {
 				name = strings.TrimPrefix(item.Names[0], "/")
 			}
-			summaries = append(summaries, containers.ContainerSummary{ID: item.ID, Name: name, Labels: item.Labels, State: string(item.State)})
+			summaries = append(summaries, containers.ContainerSummary{ID: item.ID, Name: name, Labels: item.Labels})
 		}
 		return nil
 	})
@@ -188,7 +188,7 @@ func (e *Engine) ListOwnNetworks(ctx context.Context) ([]containers.NetworkSumma
 			return err
 		}
 		for _, item := range listed.Items {
-			summaries = append(summaries, containers.NetworkSummary{ID: item.ID, Name: item.Name, Labels: item.Labels})
+			summaries = append(summaries, containers.NetworkSummary{Name: item.Name, Labels: item.Labels})
 		}
 		return nil
 	})
@@ -239,7 +239,7 @@ func (e *Engine) call(ctx context.Context, name string, bound time.Duration, wor
 	defer cancel()
 	began := time.Now()
 	err := work(calling)
-	e.metrics.observe(name, began, err)
+	e.metrics.Observe(name, began, err)
 	if err != nil {
 		return fmt.Errorf("%s: %w", strings.ReplaceAll(name, "_", " "), err)
 	}

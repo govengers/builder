@@ -93,7 +93,7 @@ func (e *Engine) Pull(ctx context.Context, image string) error {
 	if err == nil {
 		err = response.Wait(calling) // the pull's own failures come in the stream
 	}
-	e.metrics.observe(callImagePull, began, err)
+	e.metrics.Observe(callImagePull, began, err)
 	if err != nil {
 		return fmt.Errorf("pull image %s: %w", image, redacted(err, secrets))
 	}

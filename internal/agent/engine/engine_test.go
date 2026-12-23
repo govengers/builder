@@ -192,7 +192,7 @@ func TestADigestIsReadAtEachLookup(t *testing.T) {
 	_, err = engine.Digest(t.Context(), "example.com/missing:1")
 	require.ErrorIs(t, err, model.ErrImageMissing)
 	require.Equal(t, int32(3), fake.inspects.Load(), "an inspection per lookup")
-	require.InDelta(t, 3, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callImageInspect, outcomeOK)), 0)
+	require.InDelta(t, 3, testutil.ToFloat64(engine.metrics.Calls.WithLabelValues(callImageInspect, containers.OutcomeOK)), 0)
 }
 
 // The stream asks for the events of containers labelled with the agent's instance under B90's
@@ -234,8 +234,8 @@ func TestFailedOpeningsBackOff(t *testing.T) {
 	watching := watch(t, fake)
 	require.False(t, <-watching.opened, "the first stream that opened is no reopening")
 	require.Equal(t, int32(4), fake.opens.Load())
-	require.InDelta(t, 3, testutil.ToFloat64(watching.engine.metrics.calls.WithLabelValues(callEvents, outcomeError)), 0)
-	require.Zero(t, testutil.ToFloat64(watching.engine.metrics.restarts), "no stream had ended")
+	require.InDelta(t, 3, testutil.ToFloat64(watching.engine.metrics.Calls.WithLabelValues(callEvents, containers.OutcomeError)), 0)
+	require.Zero(t, testutil.ToFloat64(watching.engine.metrics.Restarts), "no stream had ended")
 }
 
 // Streams that end at once are opened again with a growing wait, never in a hot loop; each later
@@ -251,7 +251,7 @@ func TestStreamsThatEndAtOnceBackOff(t *testing.T) {
 	require.LessOrEqual(t, opens, int32(6), "waits of 0.1, 0.2, 0.4 and 0.8 s: no hot loop")
 	require.False(t, <-watching.opened)
 	require.True(t, <-watching.opened, "a reopening")
-	require.Positive(t, testutil.ToFloat64(watching.engine.metrics.restarts))
+	require.Positive(t, testutil.ToFloat64(watching.engine.metrics.Restarts))
 }
 
 // The daemon drops the events of a slow subscriber without ending its stream: a dropped event is
@@ -285,7 +285,7 @@ func TestPingAnswersWhetherTheRuntimeAnswers(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = gone.Close() }()
 	require.ErrorContains(t, gone.Ping(t.Context()), "the container runtime does not answer")
-	require.InDelta(t, 1, testutil.ToFloat64(gone.metrics.calls.WithLabelValues(callPing, outcomeError)), 0)
+	require.InDelta(t, 1, testutil.ToFloat64(gone.metrics.Calls.WithLabelValues(callPing, containers.OutcomeError)), 0)
 }
 
 // A kill for memory and an exit reach the watcher as what they are: a killed child must not end
