@@ -16,8 +16,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
@@ -55,7 +57,14 @@ func newRepositories(t *testing.T) *git.Repositories {
 
 func newRemote(t *testing.T) *remote {
 	t.Helper()
-	served := &remote{repositories: newRepositories(t), project: uuid.Must(uuid.NewV7())}
+	return serveRemote(t, newRepositories(t), uuid.Must(uuid.NewV7()))
+}
+
+// serveRemote serves a project's repository once more: a second remote takes a push for another
+// run while the first one's push is under way.
+func serveRemote(t *testing.T, repositories *git.Repositories, project uuid.UUID) *remote {
+	t.Helper()
+	served := &remote{repositories: repositories, project: project}
 	served.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch {
 		case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/info/refs"):
@@ -199,6 +208,49 @@ func (c *checkout) commit(tree string, parents ...string) string {
 
 func (c *checkout) push(url, refspec string) (string, error) {
 	return c.run("push", "--porcelain", url, refspec)
+}
+
+// Agents of one project start at the same moment, from the same tree: each push brings the same
+// new objects, and one comes while the other's pack and its .keep stand in the repository.
+func TestAPushOfTheSameObjectsAsOneUnderWayIsTaken(t *testing.T) {
+	t.Parallel()
+	first := newRemote(t)
+	second := serveRemote(t, first.repositories, first.project)
+	first.run, second.run = uuid.Must(uuid.NewV7()), uuid.Must(uuid.NewV7())
+	caller := newCheckout(t)
+	caller.write("main.go", "package main\n")
+	commit := caller.snapshot()
+	// The first push to update a ref waits there, its pack moved in and its .keep not yet removed.
+	signals := t.TempDir()
+	held, release := filepath.Join(signals, "held"), filepath.Join(signals, "release")
+	testprocess.WriteExecutable(t, filepath.Join(first.repositories.Hooks(), "reference-transaction"),
+		"#!/bin/sh\nif [ \"$1\" = prepared ] && mkdir '"+held+"' 2>/dev/null; then\n    while [ ! -e '"+release+"' ]; do sleep 0.05; done\nfi\nexit 0\n")
+	open := sync.OnceFunc(func() { assert.NoError(t, os.WriteFile(release, nil, 0o600)) })
+	t.Cleanup(open) // before the servers' close, which waits for the held push
+	pushed := make(chan error, 1)
+	go func() {
+		output, err := caller.push(first.url(), commit+":refs/runs/"+first.run.String())
+		if err != nil {
+			err = fmt.Errorf("%w: %s", err, output)
+		}
+		pushed <- err
+	}()
+	require.Eventually(t, func() bool { _, err := os.Stat(held); return err == nil }, 30*time.Second, 10*time.Millisecond, "the first push is held")
+	keeps, err := filepath.Glob(filepath.Join(first.repositories.Path(first.project), "objects", "pack", "*.keep"))
+	require.NoError(t, err)
+	require.Len(t, keeps, 1, "the first push's pack is kept while its ref is not written")
+	content, err := os.ReadFile(keeps[0])
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(content), "receive-pack "), "a collection still knows it as receive-pack's: %q", content)
+
+	output, err := caller.push(second.url(), commit+":refs/runs/"+second.run.String())
+
+	require.NoError(t, err, output)
+	open()
+	require.NoError(t, <-pushed)
+	keeps, err = filepath.Glob(filepath.Join(first.repositories.Path(first.project), "objects", "pack", "*.keep"))
+	require.NoError(t, err)
+	require.Empty(t, keeps, "a .keep left over would keep its pack for good")
 }
 
 func TestAPushOfARunIsTakenReadAndAccepted(t *testing.T) {
@@ -390,6 +442,42 @@ func TestTheHookDecidesOnTheCommandsAlone(t *testing.T) {
 			require.Error(t, err, testCase.name)
 			require.Contains(t, string(output), "builder:", testCase.name)
 		}
+	}
+
+	// The .keep of an accepted push is made the same for every push. One that cannot be written
+	// stays whole, refuses nothing and says nothing, which would name the quarantine to the client.
+	taken := func(prepare func(pack, keep string)) (pack, content string) {
+		quarantine := t.TempDir()
+		pack = filepath.Join(quarantine, "pack")
+		keep := filepath.Join(pack, "pack-a.keep")
+		require.NoError(t, os.Mkdir(pack, 0o750))
+		require.NoError(t, os.WriteFile(keep, []byte("receive-pack 1 on a\n"), 0o600))
+		prepare(pack, keep)
+		command := exec.CommandContext(t.Context(), hook)
+		command.Dir = repositories.Path(project)
+		command.Env = append(os.Environ(), "BUILDER_PUSH_REF="+run, "GIT_DIR="+repositories.Path(project), "GIT_QUARANTINE_PATH="+quarantine)
+		command.Stdin = strings.NewReader(zero + " " + commit + " " + run + "\n")
+		output, err := command.CombinedOutput()
+		require.NoError(t, err, string(output))
+		require.Empty(t, string(output))
+		written, err := os.ReadFile(keep) //nolint:gosec // G304: the test's own temporary file
+		require.NoError(t, err)
+		require.NoFileExists(t, keep+".new")
+		return pack, string(written)
+	}
+	_, content := taken(func(string, string) {})
+	require.Equal(t, "receive-pack of builder\n", content)
+
+	if os.Geteuid() != 0 { // root writes into any directory
+		sealed, content := taken(func(pack, _ string) {
+			require.NoError(t, os.Chmod(pack, 0o500)) //nolint:gosec // G302: a directory that takes no new file
+		})
+		require.NoError(t, os.Chmod(sealed, 0o750)) //nolint:gosec // G302: for the temporary directory's removal
+		require.Equal(t, "receive-pack 1 on a\n", content)
+	}
+	if _, err := os.Stat("/dev/full"); err == nil { // a write that fails only once the file is open
+		_, content := taken(func(_, keep string) { require.NoError(t, os.Symlink("/dev/full", keep+".new")) })
+		require.Equal(t, "receive-pack 1 on a\n", content)
 	}
 }
 

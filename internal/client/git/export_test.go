@@ -22,6 +22,11 @@ func (r *Repositories) HoldProject(project uuid.UUID) func() {
 	return func() { <-held }
 }
 
+// Hooks is where receive-pack looks for hooks: a test puts a second one beside pre-receive there.
+func (r *Repositories) Hooks() string {
+	return r.hooks
+}
+
 // WalkUncut is Walk without a bound: every entry counted, submodules included.
 func (r *Repositories) WalkUncut(ctx context.Context, project uuid.UUID, revision string) (model.TreeTotals, error) {
 	return r.walk(ctx, project, revision, countLimit{})
