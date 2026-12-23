@@ -85,7 +85,7 @@ LIMIT @row_limit; -- one row per key ID: a ring holds a handful of keys
 -- name: ListProjectLimits :many
 -- One page of the projects that bound their runs executing at once (B139), after the id the former
 -- page ended at.
-SELECT id, maximum_running::integer AS maximum_running FROM projects
+SELECT id, maximum_running::bigint AS maximum_running FROM projects
 WHERE maximum_running IS NOT NULL AND id > @after
 ORDER BY id
 LIMIT @page_size;

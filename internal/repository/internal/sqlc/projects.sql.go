@@ -250,7 +250,7 @@ func (q *Queries) ListProjectImages(ctx context.Context, arg ListProjectImagesPa
 
 const listProjectLimits = `-- name: ListProjectLimits :many
 
-SELECT id, maximum_running::integer AS maximum_running FROM projects
+SELECT id, maximum_running::bigint AS maximum_running FROM projects
 WHERE maximum_running IS NOT NULL AND id > $1
 ORDER BY id
 LIMIT $2
@@ -263,7 +263,7 @@ type ListProjectLimitsParams struct {
 
 type ListProjectLimitsRow struct {
 	ID             uuid.UUID
-	MaximumRunning int32
+	MaximumRunning int64
 }
 
 // one row per key ID: a ring holds a handful of keys
@@ -512,7 +512,7 @@ type UpdateProjectParams struct {
 	DefaultBranch                  *string
 	ProtectedBranches              []string
 	WarmRecipes                    []string
-	MaximumRunning                 *int32
+	MaximumRunning                 *int64
 	OriginGeneration               int64
 	OriginUrlGeneration            int64
 	OriginCredential               *string

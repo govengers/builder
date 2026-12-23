@@ -461,14 +461,14 @@ func unitsOf(column []byte) *model.Units {
 	return units
 }
 
-func maximumRunningColumn(maximum *int) *int32 {
+func maximumRunningColumn(maximum *int) *int64 {
 	if maximum == nil {
 		return nil
 	}
-	return new(int32(*maximum)) //nolint:gosec // G115: model.ProjectChange bounds it to 1000
+	return new(int64(*maximum))
 }
 
-func maximumRunningOf(column *int32) *int {
+func maximumRunningOf(column *int64) *int {
 	if column == nil {
 		return nil
 	}
