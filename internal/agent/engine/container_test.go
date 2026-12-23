@@ -9,11 +9,11 @@ import (
 	"testing"
 
 	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/api/types/events"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -77,7 +77,6 @@ func sandboxEngine(t *testing.T) (*Engine, *sandboxRuntime) {
 	fake.sandboxes = runtime.serve
 	engine, err := New(&Options{
 		Socket: fake.socket, Instance: "instance-1", Registerer: prometheus.NewRegistry(), Namespace: "builder",
-		ContainerEvent: func(events.Message) {}, Opened: func(bool) {},
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = engine.Close() })
@@ -89,10 +88,10 @@ func sandboxEngine(t *testing.T) (*Engine, *sandboxRuntime) {
 func TestASandboxIsCreatedAsB90Says(t *testing.T) {
 	t.Parallel()
 	engine, runtime := sandboxEngine(t)
-	id, err := engine.CreateContainer(t.Context(), ContainerSpec{
-		Name: "builder-sandbox-1", Image: image, Labels: map[string]string{AgentLabel: "instance-1"}, User: "1000:1000",
+	id, err := engine.CreateContainer(t.Context(), containers.ContainerSpec{
+		Name: "builder-sandbox-1", Image: image, Labels: map[string]string{containers.AgentLabel: "instance-1"}, User: "1000:1000",
 		Entrypoint: []string{"/opt/builder/builder", "runner"}, Env: []string{"HOME=/workspace"},
-		Mounts:  []Mount{{Source: "/data/agent/bin/builder-1", Target: "/opt/builder/builder", ReadOnly: true}},
+		Mounts:  []containers.Mount{{Source: "/data/agent/bin/builder-1", Target: "/opt/builder/builder", ReadOnly: true}},
 		Network: "builder-sandbox-1", CPUs: 1.5, Memory: 1 << 30, Processes: 512, Tmpfs: 256 << 20,
 	})
 	require.NoError(t, err)
@@ -172,11 +171,11 @@ func TestAnInspectionAnswersTheContainersEnd(t *testing.T) {
 func TestAListingNamesTheAgentsOwnContainers(t *testing.T) {
 	t.Parallel()
 	engine, runtime := sandboxEngine(t)
-	runtime.listed = []map[string]any{{"Id": "c0ffee", "Names": []string{"/builder-sandbox-1"}, "Labels": map[string]string{AgentLabel: "instance-1"}, "State": "exited"}}
+	runtime.listed = []map[string]any{{"Id": "c0ffee", "Names": []string{"/builder-sandbox-1"}, "Labels": map[string]string{containers.AgentLabel: "instance-1"}, "State": "exited"}}
 	runtime.info = map[string]any{"CgroupDriver": "systemd", "CgroupVersion": "2"}
 	listed, err := engine.ListOwnContainers(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, []ContainerSummary{{ID: "c0ffee", Name: "builder-sandbox-1", Labels: map[string]string{AgentLabel: "instance-1"}, State: "exited"}}, listed)
+	require.Equal(t, []containers.ContainerSummary{{ID: "c0ffee", Name: "builder-sandbox-1", Labels: map[string]string{containers.AgentLabel: "instance-1"}, State: "exited"}}, listed)
 	runtime.mutex.Lock()
 	query := runtime.queries["/containers/json"]
 	runtime.mutex.Unlock()
@@ -194,7 +193,7 @@ func TestAContainerIsCreatedOnlyFromAnImagesID(t *testing.T) {
 	t.Parallel()
 	engine, runtime := sandboxEngine(t)
 	for _, reference := range []string{"example.com/sandbox:1", "sha256:abc", "sha256:" + strings.Repeat("AB", 32)} {
-		_, err := engine.CreateContainer(t.Context(), ContainerSpec{Name: "x", Image: reference})
+		_, err := engine.CreateContainer(t.Context(), containers.ContainerSpec{Name: "x", Image: reference})
 		require.ErrorContains(t, err, "is not an image's id", reference)
 	}
 	runtime.mutex.Lock()
@@ -202,19 +201,19 @@ func TestAContainerIsCreatedOnlyFromAnImagesID(t *testing.T) {
 	require.Empty(t, runtime.requests)
 }
 
-// A container the runtime does not have is ErrNotFound, an answer counted ok; the agent's own
+// A container the runtime does not have is containers.ErrNotFound, an answer counted ok; the agent's own
 // networks are listed by its label (B86).
 func TestAMissingContainerAndTheOwnNetworks(t *testing.T) {
 	t.Parallel()
 	engine, runtime := sandboxEngine(t)
 	runtime.status["/containers/gone/json"] = http.StatusNotFound
 	_, err := engine.InspectContainer(t.Context(), "gone")
-	require.ErrorIs(t, err, ErrNotFound)
+	require.ErrorIs(t, err, containers.ErrNotFound)
 	require.InDelta(t, 0, testutil.ToFloat64(engine.metrics.calls.WithLabelValues(callContainerInspect, outcomeError)), 0)
-	runtime.networks = []map[string]any{{"Id": "n1", "Name": "builder-sandbox-1", "Labels": map[string]string{AgentLabel: "instance-1"}}}
+	runtime.networks = []map[string]any{{"Id": "n1", "Name": "builder-sandbox-1", "Labels": map[string]string{containers.AgentLabel: "instance-1"}}}
 	networks, err := engine.ListOwnNetworks(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, []NetworkSummary{{ID: "n1", Name: "builder-sandbox-1", Labels: map[string]string{AgentLabel: "instance-1"}}}, networks)
+	require.Equal(t, []containers.NetworkSummary{{ID: "n1", Name: "builder-sandbox-1", Labels: map[string]string{containers.AgentLabel: "instance-1"}}}, networks)
 	runtime.mutex.Lock()
 	defer runtime.mutex.Unlock()
 	require.Contains(t, runtime.queries["/networks"], "builder.agent%3Dinstance-1")
