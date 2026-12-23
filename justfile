@@ -151,6 +151,24 @@ test-budget report:
 # Every unit test, uncached and shuffled: the nightly run and before a release (TST-014, TST-005)
 test-all: (test "-count=1" "-shuffle=on")
 
+# The parts of the project's own `check` recipe (hack/recipes.json, design B135), each a run of its own. Together
+# with test-typescript they are what check-sandbox runs, `test` divided between the first two; vulncheck is a recipe of
+# its own, and the coverage threshold stays with `test`, which sees the whole suite. test/recipes holds the division.
+# internal/service, the longest package, divided among the part's shards by test name
+part-service:
+    mkdir -p sandbox
+    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/service.json --raw-command -- hack/shard-tests.sh ./internal/service -json -race
+    "{{just_executable()}}" test-budget sandbox/service.json
+
+# Every other package's unit tests
+part-unit:
+    mkdir -p sandbox
+    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/unit.json -- -race $(go list ./... | grep -v -x "$(go list ./internal/service)")
+    "{{just_executable()}}" test-budget sandbox/unit.json
+
+# The end-to-end suite, then lint and the short checks
+part-rest: test-e2e lint generate-check db-check script-test alerts-test
+
 # The database away for 60 s of wall time under a running run (build tag outage, design B81, plan W8b): a minute
 # long, so not in `test`; run it before a change of internal/leadership or the pause is merged
 test-outage *flags:

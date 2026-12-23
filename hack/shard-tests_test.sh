@@ -105,8 +105,8 @@ done
 
 mkdir "$scratch/none"
 printf 'package none\n' > "$scratch/none/a.go"
-for index in 1 2; do
-    expect "a package without tests fails shard $index" 1 "$(cd "$scratch" && BUILDER_SHARD_INDEX="$index" BUILDER_SHARD_TOTAL=2 GOWORK=off GOFLAGS= \
+for shard in 1/1 1/2 2/2; do
+    expect "a package without tests fails shard $shard" 1 "$(cd "$scratch" && BUILDER_SHARD_INDEX="${shard%/*}" BUILDER_SHARD_TOTAL="${shard#*/}" GOWORK=off GOFLAGS= \
         "$here/shard-tests.sh" ./none > /dev/null 2>&1 && echo 0 || echo $?)"
 done
 
