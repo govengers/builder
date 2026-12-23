@@ -24,6 +24,34 @@ func (q *Queries) CountInstallationSessions(ctx context.Context, sessionPrefix s
 	return count, err
 }
 
+const getAdmission = `-- name: GetAdmission :one
+SELECT epoch, current_setting('application_name')::text AS application_name,
+    current_setting('client_min_messages')::text AS client_min_messages,
+    set_config('synchronous_commit', current_setting('synchronous_commit'), false)::text AS synchronous_commit
+FROM leadership WHERE singleton
+`
+
+type GetAdmissionRow struct {
+	Epoch             int64
+	ApplicationName   string
+	ClientMinMessages string
+	SynchronousCommit string
+}
+
+// What a new session of the pool is admitted by (B161). What synchronous_commit is now is set for
+// the session, or a reload of the server's configuration could loosen an admitted one.
+func (q *Queries) GetAdmission(ctx context.Context) (GetAdmissionRow, error) {
+	row := q.db.QueryRow(ctx, getAdmission)
+	var i GetAdmissionRow
+	err := row.Scan(
+		&i.Epoch,
+		&i.ApplicationName,
+		&i.ClientMinMessages,
+		&i.SynchronousCommit,
+	)
+	return i, err
+}
+
 const getLeadership = `-- name: GetLeadership :one
 SELECT installation_id, epoch FROM leadership WHERE singleton
 `
@@ -37,6 +65,27 @@ func (q *Queries) GetLeadership(ctx context.Context) (GetLeadershipRow, error) {
 	row := q.db.QueryRow(ctx, getLeadership)
 	var i GetLeadershipRow
 	err := row.Scan(&i.InstallationID, &i.Epoch)
+	return i, err
+}
+
+const getSessionSettings = `-- name: GetSessionSettings :one
+SELECT current_setting('application_name')::text AS application_name,
+    current_setting('client_min_messages')::text AS client_min_messages,
+    set_config('synchronous_commit', current_setting('synchronous_commit'), false)::text AS synchronous_commit
+`
+
+type GetSessionSettingsRow struct {
+	ApplicationName   string
+	ClientMinMessages string
+	SynchronousCommit string
+}
+
+// What is effective in the session, before the tables exist too; synchronous_commit stays, as in
+// GetAdmission.
+func (q *Queries) GetSessionSettings(ctx context.Context) (GetSessionSettingsRow, error) {
+	row := q.db.QueryRow(ctx, getSessionSettings)
+	var i GetSessionSettingsRow
+	err := row.Scan(&i.ApplicationName, &i.ClientMinMessages, &i.SynchronousCommit)
 	return i, err
 }
 
