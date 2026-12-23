@@ -9,6 +9,7 @@
 package pods
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -54,6 +55,9 @@ const (
 	removeBound = 2 * time.Minute
 )
 
+// defaultCPURequest is a tenth of a processor.
+const defaultCPURequest = 0.1
+
 // AgentVolume is a volume claim the agent's own pod mounts, at the path MountedAt.
 type AgentVolume struct {
 	MountedAt string
@@ -77,6 +81,10 @@ type Options struct {
 	// Owner, the agent's pod, makes the cluster clear the sandboxes away once the agent's pod is
 	// deleted. Without one they stay until the agent removes them.
 	Owner *metav1.OwnerReference
+	// CPURequest is how many processors every pod requests, 0 for defaultCPURequest; its limit
+	// is the sandbox's. It stays small so that sandboxes give way to the cluster's services when
+	// processors run short; how many run at once is bounded elsewhere.
+	CPURequest float64
 	// PullSecret is the secret the node pulls images with, PriorityClass the class of the pods;
 	// both exist already, and "" leaves the field out.
 	PullSecret    string
@@ -107,6 +115,7 @@ func New(options *Options) (*Pods, error) {
 	}
 	own := *options
 	own.Volumes = append([]AgentVolume(nil), options.Volumes...)
+	own.CPURequest = cmp.Or(own.CPURequest, defaultCPURequest)
 	if own.HTTP == nil {
 		own.HTTP = &http.Client{Timeout: callTimeout}
 	}
@@ -154,7 +163,7 @@ func (p *Pods) ListOwnContainers(ctx context.Context) ([]containers.ContainerSum
 	}
 	summaries := make([]containers.ContainerSummary, 0, len(listed.Items))
 	for _, pod := range listed.Items {
-		summaries = append(summaries, containers.ContainerSummary{ID: pod.Name, Name: pod.Name, Labels: pod.Labels, State: string(pod.Status.Phase)})
+		summaries = append(summaries, containers.ContainerSummary{ID: pod.Name, Name: pod.Name, Labels: pod.Labels})
 	}
 	return summaries, nil
 }

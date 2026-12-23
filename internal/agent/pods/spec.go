@@ -24,9 +24,6 @@ const (
 	networkLabel = "builder.network"
 	// startGate holds a created pod back until its start.
 	startGate = "builder.govengers.github.io/start"
-	// processorShare is how much of a sandbox's processors its pod requests: processors short,
-	// the cluster shares them by the requests, so sandboxes give way to what else runs there.
-	processorShare = 4
 )
 
 // The disk of the node a pod may use outside its claim: its writable layer and its log.
@@ -65,7 +62,7 @@ func (p *Pods) pod(spec containers.ContainerSpec) (*corev1.Pod, error) {
 		Spec:       p.podSpec(user, group),
 	}
 	pod.Spec.Volumes = volumes
-	pod.Spec.Containers = []corev1.Container{sandboxOf(spec, named.Name()+"@"+spec.Image, mounts)}
+	pod.Spec.Containers = []corev1.Container{sandboxOf(spec, named.Name()+"@"+spec.Image, mounts, p.options.CPURequest)}
 	if p.options.Owner != nil {
 		pod.OwnerReferences = []metav1.OwnerReference{*p.options.Owner}
 	}
@@ -102,7 +99,7 @@ func (p *Pods) podSpec(user, group int64) corev1.PodSpec {
 }
 
 // sandboxOf is the pod's one container.
-func sandboxOf(spec containers.ContainerSpec, image string, mounts []corev1.VolumeMount) corev1.Container {
+func sandboxOf(spec containers.ContainerSpec, image string, mounts []corev1.VolumeMount, cpuRequest float64) corev1.Container {
 	environment := make([]corev1.EnvVar, 0, len(spec.Env))
 	for _, variable := range spec.Env {
 		name, value, _ := strings.Cut(variable, "=")
@@ -122,22 +119,24 @@ func sandboxOf(spec containers.ContainerSpec, image string, mounts []corev1.Volu
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: new(false), Capabilities: &corev1.Capabilities{Drop: dropped},
 		},
-		Resources: resourcesOf(spec),
+		Resources: resourcesOf(spec, cpuRequest),
 	}
 }
 
-// resourcesOf are the sandbox's limits (B90): its memory requested in full, so a sandbox never
-// makes the node evict anybody, and a share of its processors.
-func resourcesOf(spec containers.ContainerSpec) corev1.ResourceRequirements {
+// resourcesOf are the sandbox's limits (B90). Memory is requested in full, since a node cannot
+// take memory back as it can processor time: a sandbox never makes it evict anybody.
+func resourcesOf(spec containers.ContainerSpec, cpuRequest float64) corev1.ResourceRequirements {
 	memory := *resource.NewQuantity(spec.Memory, resource.BinarySI)
-	processors := int64(spec.CPUs * 1000)
+	processors := func(count float64) resource.Quantity {
+		return *resource.NewMilliQuantity(int64(count*1000), resource.DecimalSI)
+	}
 	return corev1.ResourceRequirements{
 		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    *resource.NewMilliQuantity(processors/processorShare, resource.DecimalSI),
+			corev1.ResourceCPU:    processors(min(cpuRequest, spec.CPUs)),
 			corev1.ResourceMemory: memory, corev1.ResourceEphemeralStorage: diskRequest,
 		},
 		Limits: corev1.ResourceList{
-			corev1.ResourceCPU:    *resource.NewMilliQuantity(processors, resource.DecimalSI),
+			corev1.ResourceCPU:    processors(spec.CPUs),
 			corev1.ResourceMemory: memory, corev1.ResourceEphemeralStorage: diskLimit,
 		},
 	}

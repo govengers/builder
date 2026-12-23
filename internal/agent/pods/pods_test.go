@@ -156,7 +156,7 @@ func TestASandboxIsAPodOnTheAgentsNode(t *testing.T) {
 	require.Equal(t, "$$(HOME)", container.Env[1].Value, "a value is not expanded")
 	require.False(t, *container.SecurityContext.AllowPrivilegeEscalation)
 	require.Equal(t, []corev1.Capability{"ALL"}, container.SecurityContext.Capabilities.Drop)
-	require.Equal(t, "2", container.Resources.Requests.Cpu().String())
+	require.Equal(t, "100m", container.Resources.Requests.Cpu().String())
 	require.Equal(t, "8", container.Resources.Limits.Cpu().String())
 	require.Equal(t, "16Gi", container.Resources.Requests.Memory().String())
 	require.Equal(t, "16Gi", container.Resources.Limits.Memory().String())
@@ -318,4 +318,31 @@ func TestTheWatchTellsEndsAndKillsForMemory(t *testing.T) {
 	require.Equal(t, containers.Event{Kind: containers.ContainerExited, Container: id}, <-events)
 	cancel()
 	require.ErrorIs(t, answered(t, watched), context.Canceled)
+}
+
+// A first process that cannot be executed is a refused start, never a sandbox that ran and ended.
+func TestAStartWhoseProcessCannotBeExecutedIsRefused(t *testing.T) {
+	t.Parallel()
+	fakes := newCluster(t)
+	id := fakes.create(t)
+	started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
+	<-fakes.watching
+	fakes.report(t, id, ended("StartError"))
+	require.ErrorIs(t, answered(t, started), errNotExecuted)
+}
+
+// A pod that was evicted, or passed its deadline before its container ran, has no state of that
+// container: it has ended, and nothing says that anything ran.
+func TestAPodThatEndedWithoutAContainerStateHasEnded(t *testing.T) {
+	t.Parallel()
+	for _, reason := range []string{"Evicted", "DeadlineExceeded"} {
+		fakes := newCluster(t)
+		id := fakes.create(t)
+		fakes.report(t, id, corev1.PodStatus{Phase: corev1.PodFailed, Reason: reason})
+		state, err := fakes.pods.InspectContainer(t.Context(), id)
+		require.NoError(t, err, reason)
+		require.False(t, state.Running, reason)
+		require.False(t, state.FinishedAt.IsZero(), reason)
+		require.False(t, state.OOMKilled, reason)
+	}
 }

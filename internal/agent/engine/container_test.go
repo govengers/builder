@@ -175,7 +175,7 @@ func TestAListingNamesTheAgentsOwnContainers(t *testing.T) {
 	runtime.info = map[string]any{"CgroupDriver": "systemd", "CgroupVersion": "2"}
 	listed, err := engine.ListOwnContainers(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, []containers.ContainerSummary{{ID: "c0ffee", Name: "builder-sandbox-1", Labels: map[string]string{containers.AgentLabel: "instance-1"}, State: "exited"}}, listed)
+	require.Equal(t, []containers.ContainerSummary{{ID: "c0ffee", Name: "builder-sandbox-1", Labels: map[string]string{containers.AgentLabel: "instance-1"}}}, listed)
 	runtime.mutex.Lock()
 	query := runtime.queries["/containers/json"]
 	runtime.mutex.Unlock()
@@ -213,7 +213,7 @@ func TestAMissingContainerAndTheOwnNetworks(t *testing.T) {
 	runtime.networks = []map[string]any{{"Id": "n1", "Name": "builder-sandbox-1", "Labels": map[string]string{containers.AgentLabel: "instance-1"}}}
 	networks, err := engine.ListOwnNetworks(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, []containers.NetworkSummary{{ID: "n1", Name: "builder-sandbox-1", Labels: map[string]string{containers.AgentLabel: "instance-1"}}}, networks)
+	require.Equal(t, []containers.NetworkSummary{{Name: "builder-sandbox-1", Labels: map[string]string{containers.AgentLabel: "instance-1"}}}, networks)
 	runtime.mutex.Lock()
 	defer runtime.mutex.Unlock()
 	require.Contains(t, runtime.queries["/networks"], "builder.agent%3Dinstance-1")

@@ -636,7 +636,7 @@ func TestLeftoversAreRemoved(t *testing.T) {
 	runtime := &fakeRuntime{
 		t: t, cgroups: execute.Cgroups{Root: filepath.Join(data, "cgroup")},
 		leftovers:    []containers.ContainerSummary{{ID: "old", Labels: map[string]string{"builder.sandbox": "s1"}}},
-		leftNetworks: []containers.NetworkSummary{{ID: "n", Name: "builder-sandbox-s1", Labels: map[string]string{"builder.sandbox": "s1"}}},
+		leftNetworks: []containers.NetworkSummary{{Name: "builder-sandbox-s1", Labels: map[string]string{"builder.sandbox": "s1"}}},
 	}
 	left := filepath.Join(data, "agent", "sandboxes", "s1", "workspace")
 	require.NoError(t, os.MkdirAll(left, 0o750))

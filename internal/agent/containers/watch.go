@@ -15,11 +15,11 @@ const (
 	steadyAfter = 30 * time.Second
 )
 
-// KeepOpen runs a runtime's event stream again and again until ctx ends, whose error it answers.
-// stream opens it once and reads until it ends; it answers when it opened, zero when it did not.
-// A stream that ends is opened again after a wait that doubles from reopenFirst to reopenCap,
-// reset only by a stream that ran for steadyAfter (RES-003), so a daemon or proxy that ends every
-// stream at once is no hot loop.
+// KeepOpen keeps a runtime's event stream alive and returns ctx's error when ctx is done. One
+// call of stream is one life of the stream, and its result the time it was established, the zero
+// time if it never was. Between two lives KeepOpen pauses, and the pause doubles up to reopenCap
+// until a life lasts steadyAfter, which brings it back to reopenFirst (RES-003): a proxy that
+// drops every stream at once cannot make the agent spin.
 func KeepOpen(ctx context.Context, metrics *Metrics, stream func(ctx context.Context) (openedAt time.Time)) error {
 	wait := reopenFirst
 	for {

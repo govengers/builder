@@ -54,6 +54,9 @@ func (p *Pods) StartContainer(ctx context.Context, id string) error {
 			if pod == nil {
 				return false, containers.ErrNotFound
 			}
+			if err := notExecuted(pod); err != nil {
+				return false, err
+			}
 			if state := stateOf(pod); state.Running || !state.FinishedAt.IsZero() {
 				return true, nil
 			}
@@ -251,6 +254,20 @@ func heldBy(pod *corev1.Pod) string {
 		}
 	}
 	return "phase " + string(pod.Status.Phase)
+}
+
+// errNotExecuted is a first process the node could not execute.
+var errNotExecuted = errors.New("the container's first process could not be executed")
+
+// notExecuted recognizes such a pod. The kubelet counts it as a container that ended, with a
+// status of its own making; Docker refuses the start, and so does this runtime.
+func notExecuted(pod *corev1.Pod) error {
+	for _, status := range pod.Status.ContainerStatuses {
+		if ended := status.State.Terminated; ended != nil && ended.Reason == "StartError" {
+			return fmt.Errorf("%s: %w", ended.Message, errNotExecuted)
+		}
+	}
+	return nil
 }
 
 // errPullForbidden is a pull the node has no right to.
