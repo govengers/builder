@@ -11,10 +11,13 @@ import (
 // connection and when that connected and, once it ended, disconnected. Written on connect and
 // disconnect only; the free slots and the pool live in the agent's metrics.
 type Agent struct {
-	KeyID          uuid.UUID
-	Name           string // the key's
-	Session        uuid.UUID
-	Version        string
+	KeyID   uuid.UUID
+	Name    string // the key's
+	Session uuid.UUID
+	Version string
+	// Runtime is what the agent's sandboxes are made with (B150), of the newest hello this
+	// server took; empty for an agent that has not said hello to it. The record does not hold it.
+	Runtime        string
 	Limits         AgentLimits
 	Capacity       int
 	Generation     int64
@@ -43,8 +46,10 @@ type AgentConnection struct {
 	Version string
 	// GoArch is the agent's architecture and GoLevel its level (GOAMD64 or GOARM64) as its hello
 	// names them (B130): part of its runs' execution policy (B74, B83).
-	GoArch   string
-	GoLevel  string
+	GoArch  string
+	GoLevel string
+	// Runtime is the runtime the hello names, empty for Docker (B150, AgentRuntime).
+	Runtime  string
 	Limits   AgentLimits
 	Capacity int
 	// Holding are the runs the agent holds an outcome or a running sandbox of (B86): welcome does

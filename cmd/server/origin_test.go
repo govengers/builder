@@ -122,6 +122,22 @@ func TestTheRelayFetchesThroughTheRelaysClient(t *testing.T) {
 	require.ErrorIs(t, err, safehttp.ErrBlockedAddress, "the relay's requests go through the client that refuses loopback")
 }
 
+// The mirror's relay never takes an origin on plain HTTP (B110): origin.Options.AllowHTTP is the
+// agent's (B134) alone.
+func TestTheMirrorsRelayRefusesAnOriginOnPlainHTTP(t *testing.T) {
+	t.Parallel()
+	values := validOrigin()
+	require.NoError(t, values.validate())
+	relay, err := newOriginRelay(&values, prometheus.NewRegistry())
+	require.NoError(t, err)
+	address, err := url.Parse("http://origin.example.com/repository.git")
+	require.NoError(t, err)
+
+	_, err = relay.Open(t.Context(), origin.Target{URL: address, MaximumAnswerBytes: 1 << 20})
+
+	require.ErrorContains(t, err, "is not https")
+}
+
 func TestTheRelaysClientRefusesLoopbackAndAllowsNoRedirect(t *testing.T) {
 	t.Parallel()
 	values := validOrigin()

@@ -31,9 +31,9 @@ const storeConfiguration = `[core]
 %s`
 
 // ensureStore creates the project's store unless it exists, in the server repository's object
-// format: made in a directory of its own and renamed into place, so a store is whole or absent,
+// format, which commit is one of: made in a directory of its own and renamed into place, so a store is whole or absent,
 // once per project at a time.
-func (s *Store) ensureStore(ctx context.Context, project uuid.UUID) error {
+func (s *Store) ensureStore(ctx context.Context, project uuid.UUID, commit string) error {
 	lock, _ := s.creating.LoadOrStore(project, &sync.Mutex{})
 	creating := lock.(*sync.Mutex) //nolint:forcetypeassert // the map holds only mutexes
 	creating.Lock()
@@ -44,7 +44,7 @@ func (s *Store) ensureStore(ctx context.Context, project uuid.UUID) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("hostshare: read the store of %s: %w", project, err)
 	}
-	format, err := s.objectFormat(ctx, project)
+	format, err := s.source.Format(ctx, project, commit)
 	if err != nil {
 		return err
 	}
@@ -70,30 +70,6 @@ func (s *Store) ensureStore(ctx context.Context, project uuid.UUID) error {
 		return fmt.Errorf("hostshare: publish the store of %s: %w", project, err)
 	}
 	return nil
-}
-
-// requireServerRepository answers ErrNoRepository for a project whose server repository is not
-// there (never made, or gone since the store was), at every fetch.
-func (s *Store) requireServerRepository(project uuid.UUID) error {
-	if _, err := os.Stat(filepath.Join(s.serverRepository(project), "HEAD")); errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("%w: %s", ErrNoRepository, project)
-	} else if err != nil {
-		return fmt.Errorf("hostshare: read the server's repository of %s: %w", project, err)
-	}
-	return nil
-}
-
-// objectFormat is the object format of the server's repository of the project.
-func (s *Store) objectFormat(ctx context.Context, project uuid.UUID) (string, error) {
-	if err := s.requireServerRepository(project); err != nil {
-		return "", err
-	}
-	repository := s.serverRepository(project)
-	output, err := s.git(ctx, repository, "rev-parse", "--show-object-format")
-	if err != nil {
-		return "", fmt.Errorf("hostshare: read the object format of %s: %w", project, err)
-	}
-	return strings.TrimSpace(string(output)), nil
 }
 
 // git runs one short git process on gitDirectory (none: no repository) with the isolated
