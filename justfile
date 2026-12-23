@@ -159,6 +159,7 @@ test-docker *flags:
 # its kubeconfig named by BUILDER_KIND_KUBECONFIG (skipped without) and /tmp/builder-kind, which the node mounts; CI's
 # Kubernetes workflow runs it
 test-kubernetes *flags:
+    @test -n "${BUILDER_KIND_KUBECONFIG:-}" || { echo "BUILDER_KIND_KUBECONFIG names no kind cluster's kubeconfig: no test would run" >&2; exit 1; }
     go test -tags kubernetes -count=1 -timeout 20m {{flags}} ./test/kubernetes/...
 
 # Reproducible, coverage-instrumented server and compiled suite: their hash says whether the suite has anything new to test (TST-015)

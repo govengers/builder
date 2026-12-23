@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path"
 	"runtime"
@@ -26,13 +27,22 @@ var kernelPaths = []string{"/sys", "/proc", "/dev"}
 // errVolumeInTheWay is an image whose declared volume would cover what the sandbox needs.
 var errVolumeInTheWay = errors.New("the image declares a volume the sandbox cannot allow")
 
+// checked is what the lookup of an image's configuration found: the manifest of the agent's
+// platform, which the pod is pinned to so that the node runs what was looked at, and the paths
+// that image declares volumes at.
+type checked struct {
+	manifest string
+	volumes  []string
+}
+
 // checkImageVolumes refuses an image that declares a volume over the kernel's file systems or
 // over one of the sandbox's mounts. The node's runtime makes such a volume, writable and filled
-// from the image, over whatever the container has there by default.
-func (p *Pods) checkImageVolumes(ctx context.Context, spec containers.ContainerSpec) error {
-	declared, err := p.imageVolumes(ctx, spec)
+// from the image, over whatever the container has there by default. It answers the digest of the
+// manifest it judged.
+func (p *Pods) checkImageVolumes(ctx context.Context, spec containers.ContainerSpec) (string, error) {
+	image, err := p.imageOf(ctx, spec)
 	if err != nil {
-		return fmt.Errorf("read the volumes of image %s: %w", spec.Reference, err)
+		return "", fmt.Errorf("read the volumes of image %s: %w", spec.Reference, err)
 	}
 	protected := slices.Clone(kernelPaths)
 	for _, bind := range spec.Mounts {
@@ -41,20 +51,35 @@ func (p *Pods) checkImageVolumes(ctx context.Context, spec containers.ContainerS
 	if spec.Tmpfs > 0 {
 		protected = append(protected, model.SandboxTmpfsPath)
 	}
-	for _, volume := range declared {
+	for _, volume := range image.volumes {
 		for _, kept := range protected {
 			if within(volume, kept) || within(kept, volume) {
-				return fmt.Errorf("%w: %s (at %s)", errVolumeInTheWay, volume, kept)
+				return "", fmt.Errorf("%w: %s (at %s)", errVolumeInTheWay, volume, kept)
 			}
 		}
 	}
-	return nil
+	return image.manifest, nil
 }
 
 // within says whether inner is outer or lies below it.
 func within(inner, outer string) bool {
-	inner, outer = path.Clean("/"+inner), path.Clean("/"+outer)
+	inner, outer = unlinked(inner), unlinked(outer)
 	return inner == outer || strings.HasPrefix(inner, strings.TrimSuffix(outer, "/")+"/")
+}
+
+// linked are the symbolic links nearly every distribution's images carry, which the node follows
+// when it mounts. Another link in an image cannot be known before it runs.
+var linked = map[string]string{"/var/run": "/run", "/var/lock": "/run/lock"}
+
+// unlinked is the path, cleaned and absolute, with a well-known link in it followed.
+func unlinked(value string) string {
+	value = path.Clean("/" + value)
+	for link, target := range linked {
+		if rest, found := strings.CutPrefix(value, link); found && (rest == "" || rest[0] == '/') {
+			return target + rest
+		}
+	}
+	return value
 }
 
 // manifest is what of an image's manifest, or of an index of them, the lookup reads.
@@ -71,35 +96,23 @@ type descriptor struct {
 	} `json:"platform"`
 }
 
-// imageVolumes are the paths the image's configuration declares volumes at, read from the
-// registry once per digest.
-func (p *Pods) imageVolumes(ctx context.Context, spec containers.ContainerSpec) ([]string, error) {
-	if known, found := p.volumes.Load(spec.Image); found {
-		return known.([]string), nil //nolint:forcetypeassert // the map holds nothing else
+// imageOf reads the image of the agent's platform and its configuration from the registry, once
+// per digest.
+func (p *Pods) imageOf(ctx context.Context, spec containers.ContainerSpec) (checked, error) {
+	if known, found := p.images.Load(spec.Image); found {
+		return known.(checked), nil //nolint:forcetypeassert // the map holds nothing else
 	}
 	named, err := registryReference(spec.Reference)
 	if err != nil {
-		return nil, err
+		return checked{}, err
 	}
-	var read manifest
-	if err := p.document(ctx, named, "manifests/", spec.Image, &read); err != nil {
-		return nil, err
+	read, digest, err := p.platformManifest(ctx, named, spec.Image)
+	if err != nil {
+		return checked{}, err
 	}
-	if read.Config == nil { // an index: the node takes the manifest of its own platform, the agent's
-		found := slices.IndexFunc(read.Manifests, func(one descriptor) bool {
-			return one.Platform.OS == "linux" && one.Platform.Architecture == runtime.GOARCH
-		})
-		if found < 0 {
-			return nil, fmt.Errorf("no image for linux/%s: %w", runtime.GOARCH, model.ErrImageMissing)
-		}
-		platform := read.Manifests[found].Digest
-		read = manifest{}
-		if err := p.document(ctx, named, "manifests/", platform, &read); err != nil {
-			return nil, err
-		}
-	}
+	image := checked{manifest: digest}
 	if read.Config == nil {
-		return nil, errors.New("the manifest names no configuration")
+		return checked{}, errors.New("the manifest names no configuration")
 	}
 	var configured struct {
 		Config struct {
@@ -107,15 +120,54 @@ func (p *Pods) imageVolumes(ctx context.Context, spec containers.ContainerSpec) 
 		} `json:"config"`
 	}
 	if err := p.document(ctx, named, "blobs/", read.Config.Digest, &configured); err != nil {
-		return nil, err
+		return checked{}, err
 	}
-	declared := []string{}
-	for volume := range configured.Config.Volumes {
-		declared = append(declared, volume)
+	image.volumes = slices.Sorted(maps.Keys(configured.Config.Volumes))
+	p.images.Store(spec.Image, image)
+	return image, nil
+}
+
+// platformManifest reads the manifest of the one image the node runs for digest, which names that
+// image or an index with it, and answers its own digest.
+func (p *Pods) platformManifest(ctx context.Context, named reference.Named, digest string) (manifest, string, error) {
+	var read manifest
+	if err := p.document(ctx, named, "manifests/", digest, &read); err != nil || len(read.Manifests) == 0 {
+		return read, digest, err
 	}
-	slices.Sort(declared)
-	p.volumes.Store(spec.Image, declared)
-	return declared, nil
+	if read.Config != nil {
+		return manifest{}, "", errors.New("the manifest reads both as one image and as an index of several")
+	}
+	own, err := ownPlatform(read.Manifests)
+	if err != nil {
+		return manifest{}, "", err
+	}
+	var child manifest
+	if err := p.document(ctx, named, "manifests/", own, &child); err != nil {
+		return manifest{}, "", err
+	}
+	if len(child.Manifests) > 0 {
+		return manifest{}, "", errors.New("the index names an index, of which the node would choose for itself")
+	}
+	return child, own, nil
+}
+
+// ownPlatform is the digest of the index's one image for the agent's platform, the node's. Of
+// several, as variants of one architecture, the node's runtime would choose for itself.
+func ownPlatform(index []descriptor) (string, error) {
+	found := ""
+	for _, one := range index {
+		if one.Platform.OS != "linux" || one.Platform.Architecture != runtime.GOARCH || one.Digest == found {
+			continue
+		}
+		if found != "" {
+			return "", fmt.Errorf("the index names several images for linux/%s, and which the node would run cannot be told", runtime.GOARCH)
+		}
+		found = one.Digest
+	}
+	if found == "" {
+		return "", fmt.Errorf("no image for linux/%s: %w", runtime.GOARCH, model.ErrImageMissing)
+	}
+	return found, nil
 }
 
 // document reads the JSON of one digest of named's repository, refused unless it has that digest.
