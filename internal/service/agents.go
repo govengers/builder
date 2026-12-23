@@ -305,7 +305,6 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return 0, AgentWelcome{}, err
 	}
 	defer unlockKey()
-	h.noteRuntime(key, hello.Runtime) // before the write, whose change has the list read again at once
 	generation, forgotten, err := h.connect(ctx, key, hello)
 	hello.Forgotten = forgotten
 	if err != nil {
@@ -347,6 +346,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	return generation, welcome, nil
 }
 
+// noteRuntime keeps the runtime a hello names (B150).
 func (h *AgentHub) noteRuntime(key uuid.UUID, declared string) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
