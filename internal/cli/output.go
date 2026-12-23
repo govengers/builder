@@ -131,7 +131,11 @@ func (h *humanReporter) listed(run Run) {
 	if verdict == "" {
 		verdict = "-"
 	}
-	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-9s  %s  %s  %s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339)) // a failed write is recorded by CLI.Run, which then exits 4
+	agent := ""
+	if run.Agent != "" {
+		agent = "  " + run.Agent
+	}
+	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-9s  %s  %s  %s%s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339), agent) // a failed write is recorded by CLI.Run, which then exits 4
 }
 
 func (h *humanReporter) version(version string) {

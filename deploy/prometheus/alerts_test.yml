@@ -1,0 +1,46 @@
+# promtool's tests of alerts.yml (`just alerts-test`): each tested rule fires and recovers.
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # one of the known agents is gone from minute 2 to minute 20
+  - name: a known agent that is gone for 10 minutes
+    interval: 1m
+    input_series:
+      - series: 'builder_agents_absent{job="builder"}'
+        values: "0x1 1x17 0x5"
+      - series: 'builder_execution{job="builder",mode="agent"}'
+        values: "1x25"
+      - series: 'builder_leadership_state{job="builder",state="leading"}'
+        values: "1x25"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: BuilderAgentGone
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: BuilderAgentGone
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: builder
+            exp_annotations:
+              summary: "1 known agents have been gone for 10 minutes"
+      - eval_time: 21m
+        alertname: BuilderAgentGone
+        exp_alerts: []
+
+  - name: no agent is expected while the server executes itself
+    interval: 1m
+    input_series:
+      - series: 'builder_agents_absent{job="builder"}'
+        values: "1x25"
+      - series: 'builder_execution{job="builder",mode="agent"}'
+        values: "0x25"
+      - series: 'builder_leadership_state{job="builder",state="leading"}'
+        values: "1x25"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: BuilderAgentGone
+        exp_alerts: []

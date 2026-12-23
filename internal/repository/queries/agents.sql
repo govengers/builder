@@ -24,6 +24,13 @@ SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.process
 FROM agents a JOIN api_keys k ON k.id = a.key_id
 ORDER BY a.connected_at DESC, a.key_id DESC LIMIT 1000;
 
+-- name: ListKnownAgents :many
+-- The agents the fleet expects to be connected: those with a key that is not revoked and not
+-- forgotten since their last connection (builder_agents_absent).
+SELECT a.key_id FROM agents a JOIN api_keys k ON k.id = a.key_id
+WHERE k.revoked_at IS NULL AND (a.forgotten_at IS NULL OR a.connected_at > a.forgotten_at)
+ORDER BY a.key_id LIMIT 1000;
+
 -- name: GetAgent :one
 SELECT a.key_id, k.name, a.session, a.version, a.cpus, a.memory_bytes, a.processes, a.capacity, a.generation,
     a.connected_at, a.disconnected_at, a.forgotten_session, a.forgotten_at

@@ -134,6 +134,16 @@ func (r *AgentRepository) List(ctx context.Context) ([]model.Agent, error) {
 	return agents, nil
 }
 
+// Known answers the keys of the agents that should be connected: not revoked, and not forgotten
+// since their last connection, at most 1000.
+func (r *AgentRepository) Known(ctx context.Context) ([]uuid.UUID, error) {
+	keys, err := sqlc.New(r.transactions.database(ctx)).ListKnownAgents(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("list the known agents: %w", mapError(err))
+	}
+	return keys, nil
+}
+
 // Reconciled ends the forgotten treatment of the agent's session (B85) for the forget of
 // forgottenAt: its forgotten hello's runs were given up, and its later hellos are ordinary ones. A
 // newer forget stays.

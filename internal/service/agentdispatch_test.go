@@ -86,6 +86,7 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	item, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: run})
 	require.NoError(t, err)
 	require.Equal(t, &keyID, item.AgentID)
+	require.Equal(t, new("agent-1"), item.AgentName)
 	running, err := admin.GetRuns(t.Context(), apiclient.RunsListQuery{Filter: &apiclient.RunsFilter{Where: new(livewireclient.And(
 		apiclient.RunsAgentIDEqual(keyID), apiclient.RunsStateEqual(apiclient.RunsStateRunning),
 	))}})
@@ -118,6 +119,13 @@ func TestARunGoesToAnAgentWithAFreeSlotWhichFinishesIt(t *testing.T) {
 	var settled protocol.Settled
 	agent.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: 1, State: "finished"}, settled)
+	ended, err := admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: run})
+	require.NoError(t, err)
+	require.Equal(t, new("agent-1"), ended.AgentName, "an ended run keeps its agent's name")
+	listed, err := admin.GetRuns(t.Context(), apiclient.RunsListQuery{})
+	require.NoError(t, err)
+	require.Len(t, listed.Items, 1)
+	require.Equal(t, new("agent-1"), listed.Items[0].AgentName, "the runs list")
 }
 
 // A capacity count that crosses an assignment counts nothing twice: the leader subtracts the

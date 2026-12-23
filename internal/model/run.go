@@ -138,7 +138,9 @@ type Run struct {
 	// every assignment of a run goes to one agent. Assignment is an M3 run's one assignment (its
 	// id the run's), whose copy the run is (B123, B130); nil for a run no agent took, and in the
 	// API's reads, which do not need it.
-	AgentID    *uuid.UUID
+	AgentID *uuid.UUID
+	// AgentName is the name of that agent's key, set by the API's reads only, as RequestedByName.
+	AgentName  string
 	Assignment *Assignment
 	// JudgedOrder is the run's place in the order of its key's judged runs (B74), read with the
 	// newest judged run of a key only: the newest of several keys' is the one that stands.

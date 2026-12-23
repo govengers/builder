@@ -76,6 +76,16 @@ groups:
           severity: critical
         annotations:
           summary: "no agent has been connected to the leading server for 5 minutes"
+      - alert: BuilderAgentGone
+        # An agent with a valid key that is not forgotten has no connection to the leading server: its host's
+        # slots and images are missing. An agent that is gone for good is forgotten or its key revoked
+        # (design B85, B82). A rolling upgrade takes one agent away for less than this.
+        expr: builder_agents_absent > 0 and on() builder_execution{mode="agent"} == 1 and on() builder_leadership_state{state="leading"} == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} known agents have been gone for 10 minutes"
       - alert: BuilderRunsLost
         # Runs the leader ended errored without their agent's verdict: a lost agent, a restart, a revoked key
         # (design B85, B86); the reason label names which.

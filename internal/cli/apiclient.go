@@ -257,6 +257,7 @@ func toRun(item api.RunItem) Run {
 		StartedAt: item.StartedAt, FinishedAt: item.FinishedAt, CancelledAt: item.CancelledAt,
 		StageDurations: toStageDurations(item.StageDurations),
 		Load:           item.Load,
+		Agent:          valueOf(item.AgentName),
 		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds, MaintenanceUntil: item.MaintenanceUntil,
 	}
 	if item.SourceRun != nil {

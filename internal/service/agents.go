@@ -27,6 +27,7 @@ type AgentRecords interface {
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
 	Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
+	Known(ctx context.Context) ([]uuid.UUID, error)
 }
 
 // AgentKeys reads the agents' keys (repository.KeyRepository).
@@ -127,6 +128,7 @@ type AgentHub struct {
 	emitter    wideevent.Emitter
 	grace      time.Duration
 	connected  prometheus.GaugeFunc
+	absent     *absentAgents
 	dials      *prometheus.CounterVec
 	disconnect *prometheus.CounterVec
 
@@ -206,6 +208,9 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 		defer hub.mutex.Unlock()
 		return float64(len(hub.current))
 	})
+	hub.absent = &absentAgents{hub: hub, description: prometheus.NewDesc(
+		prometheus.BuildFQName(options.Namespace, "", "agents_absent"),
+		"Agents that are known, their key not revoked and they not forgotten, but have no current connection to the leader.", nil, nil)}
 	hub.dials = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: options.Namespace, Name: "agent_connections_total", Help: "Agent dials by outcome.",
 	}, []string{"outcome"})
@@ -218,12 +223,47 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	for _, reason := range disconnectReasons {
 		hub.disconnect.WithLabelValues(reason)
 	}
-	for _, collector := range []prometheus.Collector{hub.connected, hub.dials, hub.disconnect} {
+	for _, collector := range []prometheus.Collector{hub.connected, hub.absent, hub.dials, hub.disconnect} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("agent hub: register metrics: %w", err)
 		}
 	}
 	return hub, nil
+}
+
+// absentReadTimeout bounds the read of the known agents at a scrape.
+const absentReadTimeout = 5 * time.Second
+
+// absentAgents is builder_agents_absent, read at each scrape: an agent is absent by the record's
+// knowledge of it, which outlives the hub. A server that does not lead has no connections and
+// counts none; a read that fails gives no sample, never a false 0.
+type absentAgents struct {
+	hub         *AgentHub
+	description *prometheus.Desc
+}
+
+// Describe implements prometheus.Collector.
+func (a *absentAgents) Describe(descriptions chan<- *prometheus.Desc) { descriptions <- a.description }
+
+// Collect implements prometheus.Collector.
+func (a *absentAgents) Collect(metrics chan<- prometheus.Metric) {
+	absent := 0
+	if a.hub.Admit() == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), absentReadTimeout)
+		defer cancel()
+		known, err := a.hub.records.Known(ctx)
+		if err != nil {
+			return
+		}
+		a.hub.mutex.Lock()
+		for _, key := range known {
+			if _, connected := a.hub.current[key]; !connected {
+				absent++
+			}
+		}
+		a.hub.mutex.Unlock()
+	}
+	metrics <- prometheus.MustNewConstMetric(a.description, prometheus.GaugeValue, float64(absent))
 }
 
 // Dials are the dials by outcome (builder_agent_connections_total), for the tests.

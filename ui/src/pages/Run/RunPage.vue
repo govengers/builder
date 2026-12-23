@@ -74,7 +74,7 @@ const facts = computed(() => {
     ...(current.maintenanceUntil === null || current.state !== 'waiting'
       ? []
       : [['Push refused', `the repository's maintenance window refused its push; it ends by ${formatDateTime(current.maintenanceUntil)}, and the run waits past it`] as const]),
-    ...(current.agentId === null ? [] : [['Agent', agentName(current.agentId)] as const]),
+    ...(current.agentId === null ? [] : [['Agent', current.agentName ?? agentName(current.agentId)] as const]),
     ...loadFacts(current),
     ...measuredSizes(current),
     ...(current.serverVersion === null ? [] : [['Server version', current.serverVersion] as const]),

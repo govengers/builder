@@ -24,6 +24,9 @@ import (
 type scriptedRecords struct {
 	mutex       sync.Mutex
 	generations []int64
+	// known are the agents the record expects; unknowable fails their read.
+	known      []uuid.UUID
+	unknowable error
 }
 
 func (r *scriptedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, *time.Time, error) {
@@ -49,6 +52,8 @@ func (*scriptedRecords) Stale(context.Context, map[uuid.UUID]int64) ([]model.Age
 }
 
 func (*scriptedRecords) List(context.Context) ([]model.Agent, error) { return nil, nil }
+
+func (r *scriptedRecords) Known(context.Context) ([]uuid.UUID, error) { return r.known, r.unknowable }
 
 // activeKeys answers every key as an active agent key.
 type activeKeys struct{}
@@ -466,4 +471,39 @@ func TestAHubNeedsItsAgentsPolicy(t *testing.T) {
 	options.ExecutionPolicy = anyPolicy
 	_, err = service.NewAgentHub(&options)
 	require.NoError(t, err)
+}
+
+// The gauge of the absent agents counts the known ones without a connection, and gives no sample,
+// not a 0, when the record cannot say which are known.
+func TestTheAbsentAgentsAreTheKnownOnesWithoutAConnection(t *testing.T) {
+	t.Parallel()
+	here, gone := uuid.New(), uuid.New()
+	records := &scriptedRecords{generations: []int64{1}, known: []uuid.UUID{here, gone}}
+	registry := prometheus.NewRegistry()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
+		Grace: time.Minute, Registerer: registry, Namespace: "builder",
+	})
+	require.NoError(t, err)
+	absent := func() []float64 {
+		families, err := registry.Gather()
+		require.NoError(t, err)
+		values := []float64{}
+		for _, family := range families {
+			if family.GetName() == "builder_agents_absent" {
+				values = append(values, family.GetMetric()[0].GetGauge().GetValue())
+			}
+		}
+		return values
+	}
+
+	require.Equal(t, []float64{2}, absent())
+	_, _, err = hub.Connect(t.Context(), here, model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+	require.NoError(t, err)
+	require.Equal(t, []float64{1}, absent())
+	hub.Disconnect(t.Context(), here, 1, service.DisconnectClosed)
+	require.Equal(t, []float64{2}, absent())
+	records.unknowable = errors.New("the database is away")
+	require.Empty(t, absent())
 }

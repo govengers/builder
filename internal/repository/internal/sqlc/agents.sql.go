@@ -217,6 +217,34 @@ func (q *Queries) ListAgents(ctx context.Context) ([]ListAgentsRow, error) {
 	return items, nil
 }
 
+const listKnownAgents = `-- name: ListKnownAgents :many
+SELECT a.key_id FROM agents a JOIN api_keys k ON k.id = a.key_id
+WHERE k.revoked_at IS NULL AND (a.forgotten_at IS NULL OR a.connected_at > a.forgotten_at)
+ORDER BY a.key_id LIMIT 1000
+`
+
+// The agents the fleet expects to be connected: those with a key that is not revoked and not
+// forgotten since their last connection (builder_agents_absent).
+func (q *Queries) ListKnownAgents(ctx context.Context) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listKnownAgents)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var key_id uuid.UUID
+		if err := rows.Scan(&key_id); err != nil {
+			return nil, err
+		}
+		items = append(items, key_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listStaleAgents = `-- name: ListStaleAgents :many
 SELECT key_id, generation FROM agents
 WHERE disconnected_at IS NULL

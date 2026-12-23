@@ -386,7 +386,11 @@ ui-e2e-all *flags:
 
 # Each check is short, runs queue for the self-hosted runner pool, and every job takes a runner and a cache restore
 # generate-check, db-check, openapi-check and script-test in one job, CI's recipe job (ci.yml `recipes`)
-ci-checks: generate-check db-check openapi-check script-test
+ci-checks: generate-check db-check openapi-check script-test alerts-test
+
+# The alert rules fire and recover as deploy/prometheus/alerts_test.yml says
+alerts-test:
+    hack/promtool.sh test rules deploy/prometheus/alerts_test.yml
 
 # The decisions of the CI scripts that need no network: hack/fetch-postgres.sh's Retry-After, try budget, modes
 script-test:
@@ -395,13 +399,13 @@ script-test:
     hack/browser-select_test.sh
 
 # Everything CI runs on a change, in one go
-check: lint generate-check db-check openapi-check script-test test test-e2e test-typescript ui-e2e vulncheck
+check: lint generate-check db-check openapi-check script-test alerts-test test test-e2e test-typescript ui-e2e vulncheck
 
 # What a builder sandbox judges (design B73): check without openapi-check, which compares with the base
 # branch, while a run's workspace is a shallow repository of a snapshot without history (B67, B69), and without
 # ui-e2e: the sandbox image has no browser, and browser-select needs that history. test-typescript runs: Bun is in
 # the image and its packages come through the mounted /cache/bun.
-check-sandbox: lint generate-check db-check script-test test test-e2e test-typescript vulncheck
+check-sandbox: lint generate-check db-check script-test alerts-test test test-e2e test-typescript vulncheck
 
 # Proof 5 of B99 with W9a's apply: a test binary for the deployed host (GOARCH its architecture),
 # run there as internal/workspace/proof_test.go says
