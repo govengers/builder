@@ -1247,7 +1247,7 @@ func (d *Dispatcher) drainOffers() {
 		next := d.toOffer[0]
 		d.toOffer = d.toOffer[1:]
 		d.mutex.Unlock()
-		d.agents.Offer(next.ID, queuedAt(next))
+		d.agents.Offer(next, queuedAt(next))
 	}
 }
 
