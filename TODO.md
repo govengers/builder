@@ -22,6 +22,7 @@ it came from.
 - Locks (U2c, round 5): `os.Stat` of a log runs under the dispatch's lock where it has no copy yet (`logSizeLocked`) and in `runlog.Logs.Copy`; on a data directory that hangs it stalls every delivery. Metadata only, and on main for command runs.
 - Split runs (B136, B139): a split run none of whose parts is running reads `running` with `waitingFor` null while its parts, or its closing part, wait for a slot; its record, the CLI and the UI should say which part waits and for what. `waitingFor` is read off a `waiting` run alone (`push`, `commit`, B113): a queued run has no such answer to reuse, so this takes a read of the parts, a new value of the API and both clients (seen on a run whose closing part waited behind another run's parts).
 - Parts (B135): a shard answered from Go's test cache counts as an executed time, so runs answered wholly from it lower the estimate and the next real run may take fewer shards than `targetSeconds` needs (once, then it corrects itself). Cure if it hurts: count each time as the longest of itself and the four before it of the same shard count (`internal/model/shardcount.go`).
+- Projects (B135): `updateProject` takes a condition (`expectedUpdatedAt`), so two writers of a project's recipes cannot overwrite each other; until then `hack/apply-recipes` loses a write made between its read and its write.
 
 ## For the shared workflow (govengers/.github go-service.yml), to its owner
 
