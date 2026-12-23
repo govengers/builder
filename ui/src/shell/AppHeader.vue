@@ -43,7 +43,7 @@ async function leave(): Promise<void> {
   } finally {
     leaving.value = false
   }
-  await router.replace({ name: 'login' })
+  await router.replace({ name: 'login', query: { signedOut: '1' } })
 }
 
 function signOutFailure(failure: unknown): string {

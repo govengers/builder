@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
@@ -19,18 +20,27 @@ import (
 // run ended and every byte was read. Any API key reads any run's log, as it reads the run.
 type LogService struct {
 	runs    *RunService
+	units   *RunUnitViewService
 	logs    *runlog.Logs
 	leader  Leadership
 	readers prometheus.Gauge
 	dropped prometheus.Counter
+	logOwed func(run uuid.UUID) bool
+	// found, nil outside tests, is called once a unit's attempt is read, before its log is
+	// followed.
+	found func()
 }
 
 // LogServiceOptions are the dependencies of a LogService; all are required but Leadership, nil for
-// a server that always leads.
+// a server that always leads, and Units, nil for one that serves no unit's log.
 type LogServiceOptions struct {
 	RunService *RunService
+	Units      *RunUnitViewService
 	Logs       *runlog.Logs
 	Leadership Leadership
+	// LogOwed says whether an agent may still send bytes of an ended run's log (Agents.OwesLog);
+	// nil where no log is owed.
+	LogOwed    func(run uuid.UUID) bool
 	Registerer prometheus.Registerer
 	Namespace  string
 }
@@ -41,7 +51,7 @@ func NewLogService(options *LogServiceOptions) (*LogService, error) {
 		return nil, errors.New("log service: RunService, Logs and Registerer are required")
 	}
 	service := &LogService{
-		runs: options.RunService, logs: options.Logs, leader: options.Leadership,
+		runs: options.RunService, units: options.Units, logs: options.Logs, leader: options.Leadership, logOwed: options.LogOwed,
 		readers: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: options.Namespace, Subsystem: "log", Name: "readers", Help: "Readers following a run's log now.",
 		}),
@@ -58,57 +68,125 @@ func NewLogService(options *LogServiceOptions) (*LogService, error) {
 	return service, nil
 }
 
-// LogReader follows one run's log; Close it when done. The log of a run answered from the record
-// is no file: it is its one line, made from the record (model.Run.AnswerLine, B74), the same
-// bytes every time, so offsets hold as in any log (B72).
+// LogEnding is how what a log belongs to stands once the log is complete, for its end frame.
+type LogEnding struct {
+	State    model.RunState
+	Verdict  model.Verdict
+	ExitCode *int
+	TimedOut bool
+	// Pruned says housekeeping took the run's files: no end is told then (B75).
+	Pruned bool
+}
+
+// LogReader follows one log, a run's or one unit attempt's; Close it when done. The log of a run
+// answered from the record is no file: it is its one line, made from the record
+// (model.Run.AnswerLine, B74), the same bytes every time, so offsets hold as in any log (B72).
 type LogReader struct {
 	*runlog.Follower
 	run     uuid.UUID
 	service *LogService
-	answer  []byte // the answered run's log, once the reader knows the run was answered
+	answer  []byte // the bytes of a log made from the record, instead of a file's
+	ending  func(ctx context.Context) (LogEnding, error)
 	closing sync.Once
+	// Kind is what the log belongs to, "unit" or "build", empty for a run's log; Attempt is the
+	// unit's attempt, 0 for the others.
+	Kind    string
+	Attempt int
+	// generation is the fence of the assignment whose log is read, 0 for a log made from the
+	// record.
+	generation int64
+	// wait, nil for the log of a run that is not a units run, waits by the record (B128).
+	wait func(ctx context.Context, offset int64) (int64, bool, error)
+}
+
+// readerLook bounds how long a waiting reader of a units run's logs goes without asking the
+// record again.
+const readerLook = 5 * time.Second
+
+// ErrTakenBack is a unit's log that will not be whole: its unit was taken back from the agent that
+// wrote it, and another takes it again (B143). The reader comes back and reads that one's.
+var ErrTakenBack = errors.New("the unit was taken back from its agent")
+
+// ErrUnitWaits is a unit no agent has taken yet: its log comes (AwaitLog).
+var ErrUnitWaits = fmt.Errorf("the unit waits for an agent: %w", model.ErrNotFound)
+
+// AwaitLog asks follow again, on the backoff ladder, while it answers ErrUnitWaits.
+func AwaitLog(ctx context.Context, follow func(ctx context.Context) (*LogReader, error)) (*LogReader, error) {
+	for rung := 1; ; rung++ {
+		reader, err := follow(ctx)
+		if !errors.Is(err, ErrUnitWaits) {
+			return reader, err
+		}
+		if err := sleep(ctx, min(retryBackoff(rung), readerLook)); err != nil {
+			return nil, err
+		}
+	}
 }
 
 // Follow starts reading a run's log; model.ErrNotFound for an unknown run, model.ErrFilesPruned
-// for a run whose log housekeeping took (B75). The reader follows before the run is read, so an
-// end between the two is not missed, and so is a prune: housekeeping marks the run before it
-// removes the log, so a log found missing here belongs to a run this read sees marked.
+// for a run whose log housekeeping took (B75). A units run's log is read as far as the record
+// counts it (B128).
 func (s *LogService) Follow(ctx context.Context, run uuid.UUID) (*LogReader, error) {
 	wideevent.FromContext(ctx).UUID("run.id", run)
-	follower, err := s.logs.Follow(run)
-	if errors.Is(err, runlog.ErrPruned) {
-		return nil, fmt.Errorf("the log of run %s: %w", run, model.ErrFilesPruning)
-	}
+	reader, current, err := s.follow(ctx, run, run, 1)
 	if err != nil {
 		return nil, err
 	}
-	current, err := s.runs.ByID(ctx, run)
-	if err != nil {
-		return nil, errors.Join(err, follower.Close())
-	}
-	if current.FilesPrunedAt != nil {
-		return nil, errors.Join(fmt.Errorf("the log of run %s: %w", run, model.ErrFilesPruned), follower.Close())
-	}
-	if current.State == model.RunStateFinished || current.State == model.RunStateCancelled {
-		s.logs.End(run)
-	}
-	s.readers.Inc()
-	reader := &LogReader{Follower: follower, run: run, service: s}
-	if current.AnsweredFrom != nil {
+	reader.ending = reader.runEnding
+	switch {
+	case current.AnsweredFrom != nil:
 		reader.answer = []byte(current.AnswerLine())
+	case current.IsUnits():
+		reader.wait = reader.waitJournal
+	case current.State.Ended() && (s.logOwed == nil || !s.logOwed(run)):
+		// A log an agent still owes is not ended here: the dispatcher ends it (B89). Ending it would
+		// complete it, for this reader and for a split run's merge, before its first byte.
+		s.logs.End(run)
 	}
 	return reader, nil
 }
 
+// follow starts reading one generation of the log stored under log, the run's own id or an
+// assignment's, and answers the run. The reader follows before the run is read, so an end between
+// the two is not missed, and so is a prune: housekeeping marks the run before it removes the log,
+// so a log found missing here belongs to a run this read sees marked.
+func (s *LogService) follow(ctx context.Context, run, log uuid.UUID, generation int64) (*LogReader, *model.Run, error) {
+	var parent uuid.UUID
+	if log != run { // an assignment's log goes with its run's files (B75)
+		parent = run
+	}
+	follower, err := s.logs.FollowUnder(log, generation, parent)
+	if errors.Is(err, runlog.ErrPruned) {
+		return nil, nil, fmt.Errorf("the log of run %s: %w", run, model.ErrFilesPruning)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	current, err := s.runs.ByID(ctx, run)
+	if err != nil {
+		return nil, nil, errors.Join(err, follower.Close())
+	}
+	if current.FilesPrunedAt != nil {
+		return nil, nil, errors.Join(fmt.Errorf("the log of run %s: %w", run, model.ErrFilesPruned), follower.Close())
+	}
+	s.readers.Inc()
+	return &LogReader{Follower: follower, run: run, service: s}, current, nil
+}
+
 // Wait blocks until the log holds more than offset bytes, or is complete, and answers its size
-// (runlog.Follower.Wait). A run that ends without a log of its own is read once more: answered
-// from the record, its log is the answer's line.
+// (runlog.Follower.Wait). ErrTakenBack for a unit's log that will not be whole. A run that ends
+// without a log of its own is read once more: answered from the record, its log is the answer's
+// line.
 func (r *LogReader) Wait(ctx context.Context, offset int64) (int64, bool, error) {
 	if r.answer != nil {
 		return int64(len(r.answer)), true, nil
 	}
-	size, complete, err := r.Follower.Wait(ctx, offset)
-	if err != nil || !complete || size > 0 {
+	wait := r.wait
+	if wait == nil {
+		wait = r.Follower.Wait
+	}
+	size, complete, err := wait(ctx, offset)
+	if err != nil || !complete || size > 0 || r.Kind != "" {
 		return size, complete, err
 	}
 	current, err := r.service.read(ctx, r.run)
@@ -122,6 +200,128 @@ func (r *LogReader) Wait(ctx context.Context, offset int64) (int64, bool, error)
 	return size, complete, nil
 }
 
+// waitJournal is Wait of a units run's log: the record counts what there is to read, and the log
+// is complete once the run ended and nothing more comes into it.
+func (r *LogReader) waitJournal(ctx context.Context, offset int64) (int64, bool, error) {
+	for {
+		// looked at first, so what the record counts after its read wakes the wait
+		look, err := r.service.logs.Look(r.run, 1, uuid.Nil)
+		if err != nil {
+			return 0, false, err
+		}
+		journal, err := awaitRead(ctx, r.service, func(ctx context.Context) (*model.UnitJournal, error) {
+			return r.service.runs.UnitJournal(ctx, r.run)
+		})
+		if err != nil {
+			return 0, false, err
+		}
+		complete := journal.FilesPruned || journal.RunState.Ended() && !journal.Owed
+		if journal.Length > offset || complete {
+			return journal.Length, complete, nil
+		}
+		if err := awaitChange(ctx, look.Changed, nil); err != nil {
+			return journal.Length, false, err
+		}
+	}
+}
+
+// waitAttempt is Wait of a build's or unit's log, the file of one fence of its assignment: more
+// comes while the record says the attempt is under way or somebody claims to write it.
+func (r *LogReader) waitAttempt(ctx context.Context, assignment uuid.UUID, offset int64) (int64, bool, error) {
+	for {
+		look, err := r.service.logs.Look(assignment, r.generation, r.run)
+		if err != nil || look.Size > offset {
+			return look.Size, false, err
+		}
+		standing, err := awaitRead(ctx, r.service, func(ctx context.Context) (*model.AttemptStanding, error) {
+			return r.service.runs.AttemptStanding(ctx, r.run, assignment)
+		})
+		if err != nil {
+			return 0, false, err
+		}
+		// after the record: a log nobody claims now, of an attempt the record ended, is final
+		look, err = r.service.logs.Look(assignment, r.generation, r.run)
+		if err != nil || look.Size > offset {
+			return look.Size, false, err
+		}
+		switch judgeAttempt(*standing, r.generation, look.Claimed) {
+		case logTakenBack:
+			return look.Size, false, ErrTakenBack
+		case logPruned, logComplete:
+			ending := attemptEnding(*standing)
+			r.ending = func(context.Context) (LogEnding, error) { return ending, nil }
+			return look.Size, true, nil
+		case logComing, logClaimed:
+		}
+		if err := awaitChange(ctx, look.Changed, look.Released); err != nil {
+			return look.Size, false, err
+		}
+	}
+}
+
+// awaitChange waits for one of the channels, or until the record is to be asked again.
+func awaitChange(ctx context.Context, changed, released <-chan struct{}) error {
+	timer := time.NewTimer(readerLook)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-changed:
+	case <-released:
+	case <-timer.C:
+	}
+	return nil
+}
+
+// attemptLog is where an attempt's log stands, judged in the order of its values.
+type attemptLog int
+
+const (
+	logPruned    attemptLog = iota // the run's files are gone
+	logTakenBack                   // another execution's log is, or will be, the attempt's
+	logComing                      // the attempt is under way
+	logClaimed                     // it ended, and somebody may still write
+	logComplete
+)
+
+// judgeAttempt says where the log of fence stands, by what the record says and then whether it is
+// claimed (B128).
+func judgeAttempt(standing model.AttemptStanding, fence int64, claimed bool) attemptLog {
+	ended := standing.RunState.Ended()
+	switch {
+	case standing.FilesPruned:
+		return logPruned
+	case standing.Fence > fence, standing.Unit == model.UnitQueued && !ended,
+		standing.Unit == model.UnitDecided && standing.Source != model.UnitExecuted:
+		return logTakenBack
+	case standing.State == model.AssignmentStateAssigned && !ended:
+		return logComing
+	case claimed:
+		return logClaimed
+	}
+	return logComplete
+}
+
+// attemptEnding is how an attempt whose log is complete stands, in the words of a run's states.
+func attemptEnding(standing model.AttemptStanding) LogEnding {
+	ending := LogEnding{Pruned: standing.FilesPruned, TimedOut: standing.Outcome.TimedOut, ExitCode: standing.Outcome.ExitCode}
+	switch {
+	case standing.Unit != "":
+		ending.State, ending.Verdict = unitRunState(standing.Unit), standing.UnitVerdict
+		if standing.RunState.Ended() && standing.Unit != model.UnitDecided {
+			ending.State = model.RunStateCancelled
+		}
+	case standing.State == model.AssignmentStateAssigned: // still held in an ended run
+		ending.State, ending.Verdict = standing.RunState, standing.RunVerdict
+	default:
+		ending.State, ending.Verdict = model.RunStateFinished, standing.Outcome.Verdict
+	}
+	return ending
+}
+
+// Generation is the fence whose log is read, 0 for one made from the record.
+func (r *LogReader) Generation() int64 { return r.generation }
+
 // ReadAt reads the log's bytes at offset (io.ReaderAt).
 func (r *LogReader) ReadAt(data []byte, offset int64) (int, error) {
 	if r.answer == nil {
@@ -133,27 +333,42 @@ func (r *LogReader) ReadAt(data []byte, offset int64) (int, error) {
 	return copy(data, r.answer[offset:]), nil
 }
 
-// Ended answers the run of a complete log, for its end frame.
-func (r *LogReader) Ended(ctx context.Context) (*model.Run, error) {
-	return r.service.read(ctx, r.run)
+// Ended answers how the run or unit attempt stands of a log Wait reported complete, for its end
+// frame.
+func (r *LogReader) Ended(ctx context.Context) (LogEnding, error) {
+	return r.ending(ctx)
 }
 
-// read reads the run of a complete log for its reader, whose socket stays meanwhile: a paused
-// server has the run's end only once it leads again (B72, B81), so the read awaits the leader and
-// is tried again with backoff until it succeeds, the run is unknown or the reader goes (ctx).
+// runEnding is Ended of a run's log.
+func (r *LogReader) runEnding(ctx context.Context) (LogEnding, error) {
+	run, err := r.service.read(ctx, r.run)
+	if err != nil {
+		return LogEnding{}, err
+	}
+	return LogEnding{State: run.State, Verdict: run.Verdict, ExitCode: run.ExitCode, TimedOut: run.TimedOut, Pruned: run.FilesPrunedAt != nil}, nil
+}
+
+// read reads the run of a complete log for its reader.
 func (s *LogService) read(ctx context.Context, run uuid.UUID) (*model.Run, error) {
-	var current *model.Run
+	return awaitRead(ctx, s, func(ctx context.Context) (*model.Run, error) { return s.runs.ByID(ctx, run) })
+}
+
+// awaitRead reads the record for a reader whose socket stays meanwhile: a paused server has a
+// run's end only once it leads again (B72, B81), so the read awaits the leader and is tried again
+// with backoff until it succeeds, what is read is unknown or the reader goes (ctx).
+func awaitRead[T any](ctx context.Context, logs *LogService, read func(ctx context.Context) (T, error)) (T, error) {
+	var value T
 	_, err := retry(ctx, func() error {
-		if err := awaitLeader(ctx, s.leader); err != nil {
+		if err := awaitLeader(ctx, logs.leader); err != nil {
 			return err
 		}
 		attempt, cancel := context.WithTimeout(ctx, recordAttemptTimeout)
 		defer cancel()
 		var err error
-		current, err = s.runs.ByID(attempt, run)
+		value, err = read(attempt)
 		return err
 	}, finalError)
-	return current, err
+	return value, err
 }
 
 // Dropped records that the reader fell behind and was dropped.

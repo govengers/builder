@@ -39,19 +39,35 @@ import (
 // agentUsage is the agent's command line: no argument runs the agent, `probe` checks a running one.
 const agentUsage = "usage: builder agent [probe]"
 
+// exitStopped is the exit code of an agent stopped by SIGTERM or an interrupt, 128 plus SIGTERM:
+// not 0, so that `restart: on-failure` starts the agent again after a reboot of its host.
+const exitStopped = 128 + int(syscall.SIGTERM)
+
+// agentExitCode is the exit code of an agent that ran: 0 only after a drain, which `restart:
+// on-failure` does not start again.
+func agentExitCode(drained bool, err error) int {
+	switch {
+	case err != nil:
+		return 1
+	case drained:
+		return 0
+	}
+	return exitStopped
+}
+
 // agentProbeTimeout bounds one health check of a container runtime (compose healthcheck).
 const agentProbeTimeout = 3 * time.Second
 
-// runAgent is `builder agent` (design B80): the agent of this host, until SIGTERM; `builder agent
+// runAgent is `builder agent` (design B80): the agent of this host, until SIGTERM or drained; `builder agent
 // probe` asks a running agent's /api/ready (B101).
 func runAgent(arguments []string, stderr io.Writer) int {
 	switch {
 	case len(arguments) == 0:
-		if err := serveAgent(); err != nil {
+		drained, err := serveAgent()
+		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "builder agent: %v\n", err) // nowhere else to report it
-			return 1
 		}
-		return 0
+		return agentExitCode(drained, err)
 	case len(arguments) == 1 && arguments[0] == "probe":
 		return probeAgent(stderr, agentProbeTimeout)
 	case len(arguments) > 0 && arguments[0] == hostshare.SupervisorCommand:
@@ -65,12 +81,16 @@ func runAgent(arguments []string, stderr io.Writer) int {
 
 // agentSettings are the agent's settings of W8e so far (B101).
 type agentSettings struct {
-	dataDirectory          string
-	metricsAddress         string
-	serverURL              string
-	key                    string
+	dataDirectory  string
+	metricsAddress string
+	serverURL      string
+	key            string
+	// runtime is what runs the sandboxes: model.RuntimeDocker or -Kubernetes (B156).
+	runtime                string
 	dockerSocket           string
+	cluster                clusterSettings
 	runsAtOnce             int
+	projects               model.AgentProjects // PROJECTS, B158
 	sandboxCPUs            int
 	sandboxMemoryMebibytes int
 	sandboxProcesses       int
@@ -100,20 +120,32 @@ func metricsAddressSetting(into *string) config.Value {
 	return config.String("METRICS_ADDRESS").Default(":9091").Into(into)
 }
 
+// runtimeSetting is what runs the sandboxes, read first and alone: it says which settings the agent has.
+func runtimeSetting(into *string) config.Value {
+	return config.String("RUNTIME").Default("docker").Into(into)
+}
+
 // loadAgentSettings reads the agent's settings from the environment (CFG-006).
 func loadAgentSettings() (*agentSettings, error) {
 	var (
 		values   agentSettings
 		password string // held as a Secret from here on
+		projects string // parsed below
 	)
-	err := config.LoadConfigWithOptions([]config.Value{
+	if err := config.LoadConfigWithOptions([]config.Value{runtimeSetting(&values.runtime)}, nil); err != nil {
+		return nil, fmt.Errorf("the agent's settings: %w", err)
+	}
+	// one load of all of them: config.Print shows the last one's
+	declared := []config.Value{
 		config.String("DATA_DIRECTORY").Default("/var/lib/builder").Into(&values.dataDirectory), // the shared root of B80
 		metricsAddressSetting(&values.metricsAddress),
 		config.String("BUILDER_URL").NotEmpty().Into(&values.serverURL),
 		config.String("BUILDER_AGENT_KEY").NotEmpty().Sensitive().Into(&values.key),
 		config.String("OBJECTS_FROM").Default("directory").Into(&values.objectsFrom), // B134: server for an agent on another host
+		runtimeSetting(&values.runtime),
 		config.String("DOCKER_SOCKET").Default("/var/run/docker.sock").Into(&values.dockerSocket),
 		config.Int("RUNS_AT_ONCE").Default(4).Into(&values.runsAtOnce),
+		config.String("PROJECTS").Default("").Into(&projects), // the only projects the agent takes, B158
 		config.Int("SANDBOX_CPUS").Default(4).Into(&values.sandboxCPUs),
 		config.Int("SANDBOX_MEMORY_MEBIBYTES").Default(8192).Into(&values.sandboxMemoryMebibytes),
 		config.Int("SANDBOX_PROCESSES").Default(4096).Into(&values.sandboxProcesses),
@@ -124,15 +156,27 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.String("UNIT_GOAMD64").Default("v1").Into(&values.unitGoAMD64),                                // the unit binaries' level on amd64, B130
 		config.String("UNIT_GOARM64").Default("v8.0").Into(&values.unitGoARM64),                              // and on arm64
 		config.Int("UNIT_OUTPUTS_MAXIMUM_GIBIBYTES").Default(4).Into(&values.unitOutputsGibibytes),           // a build's outputs, B123
-		config.String("REGISTRY").Default("").Into(&values.login.Registry),                                   // the registry the login is for, B145
-		config.String("REGISTRY_USER").Default("").Into(&values.login.User),
-		config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&password),
-		config.String("DOCKER_VOLUME_DIRECTORY").Default("").Into(&values.dockerVolumeDirectory), // on the volume of Docker's images, B145
-	}, nil)
+	}
+	if values.runtime == model.RuntimeKubernetes {
+		declared = append(declared, values.cluster.settings()...)
+	} else { // the agent pulls with Docker alone; a cluster's kubelet pulls (B145)
+		declared = append(declared,
+			config.String("REGISTRY").Default("").Into(&values.login.Registry), // the registry the login is for, B145
+			config.String("REGISTRY_USER").Default("").Into(&values.login.User),
+			config.String("REGISTRY_PASSWORD").Default("").Sensitive().Into(&password),
+			config.String("DOCKER_VOLUME_DIRECTORY").Default("").Into(&values.dockerVolumeDirectory)) // on the volume of Docker's images, B145
+	}
+	err := config.LoadConfigWithOptions(declared, nil)
 	if err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
 	values.login.Password = engine.NewSecret(password)
+	if values.projects, err = model.ParseAgentProjects(projects); err != nil {
+		return nil, fmt.Errorf("the agent's settings: PROJECTS: %w", err)
+	}
+	if err := values.checkRuntimeSettings(); err != nil {
+		return nil, fmt.Errorf("the agent's settings: %w", err)
+	}
 	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 || values.unitOutputsGibibytes < 1 {
 		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES and " +
 			"UNIT_OUTPUTS_MAXIMUM_GIBIBYTES must be at least 1")
@@ -184,6 +228,14 @@ func (s *agentSettings) limits() protocol.Limits {
 	}
 }
 
+// host puts what the settings say of the agent into its host's options.
+func (s *agentSettings) host(options *agent.HostOptions) *agent.HostOptions {
+	options.ServerURL, options.Key, options.Runs = s.serverURL, s.key, s.runsAtOnce
+	options.Limits, options.Projects, options.Architecture = s.limits(), s.projects, s.architecture
+	options.RuntimeName = s.runtime
+	return options
+}
+
 // The values of OBJECTS_FROM.
 const (
 	objectsDirectory = "directory"
@@ -193,13 +245,17 @@ const (
 // mebibyte is the bytes of a MiB.
 const mebibyte = 1 << 20
 
-// serveAgent wires the agent and runs it until SIGTERM or an interrupt.
-func serveAgent() error {
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
-	defer stop()
+// serveAgent wires the agent and runs it until SIGTERM or an interrupt, or until it is drained
+// (SIGUSR1); drained says that a drain was completed, not cut short. With RUNTIME=kubernetes a
+// drained agent stays until SIGTERM (B153).
+func serveAgent() (drained bool, err error) {
+	signalled, release := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer release()
+	ctx, drain, ended := drainOnSignal(signalled)
+	defer ended()
 	values, err := loadAgentSettings()
 	if err != nil {
-		return err
+		return false, err
 	}
 	config.Print()
 	emitter := wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr})
@@ -208,34 +264,36 @@ func serveAgent() error {
 	logs, err := runlog.New(&runlog.Options{DataDirectory: agentDirectory}) // <data>/agent/runs/<assignment>/log (B89)
 	logged := &runLogs{logs: logs}
 	if err != nil {
-		return err
+		return false, err
 	}
-	limits := values.limits()
 	home := filepath.Join(agentDirectory, "home") // every git process's, empty (B111)
 	objects, err := objectStore(home, values, registry)
 	if err != nil {
-		return err
+		return false, err
 	}
 	bounds := &checkout.Bounds{} // each welcome's (B82), read by every checkout
 	workspaces, err := checkout.New(&checkout.Options{Store: objects, Home: home, Bounds: bounds})
 	if err != nil {
-		return err
+		return false, err
 	}
-	host, err := agent.NewHost(&agent.HostOptions{
-		ServerURL: values.serverURL, Key: values.key, DockerSocket: values.dockerSocket, Runs: values.runsAtOnce, Limits: limits,
-		Architecture:   values.architecture,
-		AgentDirectory: agentDirectory, Login: values.login, DockerVolumeDirectory: values.dockerVolumeDirectory,
-		Version: version, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
-		Executions: executionsOf(values, limits, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
+	sandboxes, err := sandboxRuntimeOf(values, registry, emitter)
+	if err != nil {
+		return false, err
+	}
+	host, err := agent.NewHost(values.host(&agent.HostOptions{
+		Runtime:        sandboxes.client,
+		AgentDirectory: agentDirectory, DockerVolumeDirectory: values.dockerVolumeDirectory,
+		Version: version, Drain: drain, Emitter: emitter, Registerer: registry, Namespace: "builder", WorkspaceBounds: bounds,
+		Executions: executionsOf(values, sandboxes, logged, workspaces, observers{emitter: emitter, registerer: registry, objects: objects}),
 		Store:      agent.NewFileStore(agentDirectory, emitter),
 		Relay:      relayOf(logged, registry, emitter),
-	})
+	}))
 	if err != nil {
-		return err
+		return false, err
 	}
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", values.metricsAddress)
 	if err != nil {
-		return fmt.Errorf("listen on METRICS_ADDRESS %s: %w", values.metricsAddress, err)
+		return false, fmt.Errorf("listen on METRICS_ADDRESS %s: %w", values.metricsAddress, err)
 	}
 	running, err := agent.New(&agent.Options{
 		DataDirectory: values.dataDirectory, MetricsListener: listener, Registry: registry, Emitter: emitter, Version: version,
@@ -243,22 +301,53 @@ func serveAgent() error {
 	})
 	if err != nil {
 		_ = listener.Close() // the wiring is the error to report
-		return err
+		return false, err
 	}
-	return running.Run(ctx)
+	err = running.Run(ctx)
+	return host.Drained(), err
+}
+
+// drainOnSignal answers the agent's context and its drain: the first SIGUSR1 closes drain, the
+// second ends the context as a stop signal does. ended releases the signal.
+func drainOnSignal(parent context.Context) (ctx context.Context, drain <-chan struct{}, ended func()) {
+	ctx, cancel := context.WithCancel(parent)
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGUSR1)
+	asked, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		defer func() { _ = recover() }() // CON-001: a panic here only loses the drain
+		select {
+		case <-signals:
+			close(asked)
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-signals:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, asked, func() {
+		signal.Stop(signals)
+		cancel()
+		<-done
+	}
 }
 
 // executionsOf builds the agent's executions once it holds its directory and knows its instance:
 // its file system refused when it takes two names for one (the workspace writer's package
-// comment), its runner installed (B87), W8f's executor on the runtime's client with the host's
-// cgroups (B88) and W9a's workspaces, each sandbox under limits, each run's objects fetched first,
+// comment), its runner installed (B87), W8f's executor on the runtime's client with the evidence
+// that runtime has (B88, B148) and W9a's workspaces, each sandbox under limits, each run's objects fetched first,
 // their pins removed in the background (B92).
 func executionsOf(
-	values *agentSettings, limits protocol.Limits, logged *runLogs, workspaces execute.Checkout, observed observers,
+	values *agentSettings, runtime sandboxRuntime, logged *runLogs, workspaces execute.Checkout, observed observers,
 ) func(context.Context, agent.Identity, containers.Runtime) (agent.Executions, error) {
 	unpins := agent.NewUnpinner(observed.objects, observed.emitter)
 	// A store that lacks objects is repaired (B146), then the run's pin goes, in the background (B92).
 	checkout := agent.UnpinningCheckout(unpins, agent.RepairingCheckout(observed.objects, workspaces))
+	limits := values.limits()
 	return func(shutdown context.Context, identity agent.Identity, sandboxes containers.Runtime) (agent.Executions, error) {
 		agentDirectory := filepath.Join(values.dataDirectory, "agent")
 		if err := workspace.RequireExactNames(agentDirectory); err != nil {
@@ -268,24 +357,47 @@ func executionsOf(
 		if err := observed.objects.Load(); err != nil {
 			return nil, err
 		}
+		binaries, err := unitBinaries(values, agentDirectory)
+		if err != nil {
+			return nil, err
+		}
 		runner, err := agent.InstallRunner(agentDirectory, version)
 		if err != nil {
 			return nil, err
 		}
 		executor, err := execute.New(execute.Options{
 			DataDirectory: values.dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: sandboxes,
-			Cgroups: execute.Cgroups{Root: values.cgroupRoot}, Logs: logged.logs, Logged: logged, Checkout: checkout, Shutdown: shutdown, Emitter: observed.emitter,
+			Cgroups: runtime.cgroups, Evidence: runtime.evidence, Logs: logged.logs, Logged: logged, Checkout: checkout, Shutdown: shutdown, Emitter: observed.emitter,
 			Registerer: observed.registerer, Namespace: "builder", CacheProjectMaximumBytes: values.cacheProjectMaximumBytes,
 		})
 		if err != nil {
 			return nil, err
 		}
+		files, err := hostshare.NewServerFiles(&hostshare.ServerFilesOptions{ServerURL: values.serverURL, Key: values.key})
+		if err != nil {
+			return nil, err
+		}
 		return agent.ExecutionsOf(agent.ExecutionsOptions{
-			Executor: executor, Runtime: sandboxes, Objects: observed.objects, Unpins: unpins, Limits: limits,
+			Files:    files,
+			Executor: executor, Runtime: sandboxes, Objects: observed.objects, Unpins: unpins, Binaries: binaries, Limits: limits,
 			TmpfsBytes: limits.Tmpfs, ProbeImage: values.agentImage,
 			Architecture: values.architecture, BuildOutputsBytes: int64(values.unitOutputsGibibytes) << 30,
 		}), nil
 	}
+}
+
+// unitBinaries are the units' test binaries on the agent's host (B143), moved through the server's
+// files; read while the agent holds its directory.
+func unitBinaries(values *agentSettings, agentDirectory string) (*hostshare.Binaries, error) {
+	files, err := hostshare.NewServerFiles(&hostshare.ServerFilesOptions{ServerURL: values.serverURL, Key: values.key})
+	if err != nil {
+		return nil, err
+	}
+	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(agentDirectory, "binaries"), Files: files})
+	if err != nil {
+		return nil, err
+	}
+	return binaries, binaries.Load()
 }
 
 // objectStore is the agent's store of the runs' objects (B80, B92), its git processes in home, an

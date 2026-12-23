@@ -1,0 +1,134 @@
+# One replica, always: each agent has a key, a node and a number of runs of its own, and its claim holds its identity.
+# Another node is another overlay, never another replica.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: builder-agent
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: builder-agent
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: builder-agent
+    spec:
+      serviceAccountName: builder-agent
+      enableServiceLinks: false
+      # A name with a dot is asked as it is first: by the cluster's default the server's and the registry's
+      # names would be asked with the node's search domains behind them, where a wildcard answers for them.
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      terminationGracePeriodSeconds: 30 # the agent's stop ends within 25 s (B86)
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000 # the sandboxes' user (B90): they share the claim's files
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: agent
+          image: ghcr.io/govengers/builder:latest # the overlay pins the release, the server's own
+          command: ["/sbin/tini", "--", "/builder", "agent"] # never PID 1 (B117 (6))
+          env:
+            - name: RUNTIME
+              value: kubernetes
+            - name: BUILDER_URL
+              value: https://builder.example.com # the overlay's
+            - name: BUILDER_AGENT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: builder-agent-key # this agent's own, made outside of these manifests
+                  key: key
+            - name: AGENT_IMAGE
+              value: "" # written from the container's image by the overlay
+            - name: AGENT_NODE
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: AGENT_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: AGENT_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: AGENT_CLAIM
+              value: data-$(AGENT_POD_NAME) # the volumeClaimTemplate's claim of this pod
+            - name: DATA_DIRECTORY
+              value: /var/lib/builder
+            - name: OBJECTS_FROM
+              value: server
+            - name: METRICS_ADDRESS
+              value: ":9091"
+            # The secret the node pulls the projects' images with and the sandboxes' priority, "" for none.
+            - name: SANDBOX_PULL_SECRET
+              value: ""
+            - name: SANDBOX_PRIORITY_CLASS
+              value: ""
+            # The agent's own login to ask a registry for an image's digest; a public image needs none.
+            - name: REGISTRY
+              valueFrom:
+                secretKeyRef: {name: builder-agent-registry, key: registry, optional: true}
+            - name: REGISTRY_USER
+              valueFrom:
+                secretKeyRef: {name: builder-agent-registry, key: username, optional: true}
+            - name: REGISTRY_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: builder-agent-registry, key: password, optional: true}
+            # The sandboxes; a run's result must not depend on its agent, so the same on every one.
+            - name: RUNS_AT_ONCE
+              value: "2"
+            - name: SANDBOX_CPUS
+              value: "8"
+            - name: SANDBOX_MEMORY_MEBIBYTES
+              value: "16384"
+            - name: SANDBOX_TMPFS_MEBIBYTES
+              value: "4096"
+            - name: GOMEMLIMIT
+              value: 2GiB
+          ports:
+            - name: metrics
+              containerPort: 9091
+          readinessProbe:
+            exec:
+              command: ["/builder", "agent", "probe"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 4Gi
+              ephemeral-storage: 1Gi
+            limits:
+              cpu: "4"
+              memory: 4Gi
+              ephemeral-storage: 10Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/builder
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 100Gi

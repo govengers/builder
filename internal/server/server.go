@@ -103,7 +103,7 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	// which livewire's prometheusadapter and the log's reader gauge measure. A request that
 	// panics counts as 500.
 	requestMetrics, err := telemetryginadapter.NewMetricsMiddleware(&telemetryginadapter.MetricsOptions{
-		Registerer: options.Metrics, Namespace: Namespace, SkipRoutes: append([]string{SocketPath, controller.LogRoute}, probes...),
+		Registerer: options.Metrics, Namespace: Namespace, SkipRoutes: append([]string{SocketPath, controller.LogRoute, controller.UnitLogRoute, controller.BuildLogRoute}, probes...),
 	})
 	if err != nil {
 		return nil, err

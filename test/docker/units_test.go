@@ -3,6 +3,7 @@
 package docker
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/model"
@@ -21,8 +23,9 @@ import (
 )
 
 // goImage is the sandbox image of the units' tests: Go's own, without a C compiler, the version and
-// digest the server's image builds with (docker/server.Dockerfile, go.mod's go 1.26).
-const goImage = "public.ecr.aws/docker/library/golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab"
+// digest the server's image builds with (docker/server.Dockerfile, go.mod's go 1.26). CI names another registry of
+// the same images in IMAGE_LIBRARY.
+var goImage = cmp.Or(os.Getenv("IMAGE_LIBRARY"), "public.ecr.aws/docker/library") + "/golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab"
 
 // unitsModule is a tree with a package whose test reads a file of its testdata, and one that does
 // not compile.
@@ -51,7 +54,11 @@ func TestAUnitRunOnTheRuntime(t *testing.T) {
 	} else {
 		architecture.GoARM64, environment.GoARM64 = "v8.0", "v8.0"
 	}
+	stored, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(side.data, "agent", "binaries"), Files: filesAtHand{directory: t.TempDir()}})
+	require.NoError(t, err)
+	require.NoError(t, stored.Load())
 	executions := agent.ExecutionsOf(agent.ExecutionsOptions{
+		Binaries: stored,
 		Executor: side.executor, Runtime: side.engine, Objects: objectsAtHand{}, Architecture: architecture,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, TmpfsBytes: 256 << 20, // go's work directories in /tmp (B90)
 	})

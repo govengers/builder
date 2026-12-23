@@ -48,8 +48,8 @@ func (d *AgentDispatch) unitAssignment(id uuid.UUID) (model.Assignment, bool) {
 func (d *AgentDispatch) takeUnitAssignments(held []model.Assignment, running []model.Run) {
 	runs := runsByID(running)
 	for _, assignment := range held {
-		if d.endedMeanwhile[assignment.ID] {
-			continue
+		if d.superseded(assignment.ID, assignment.Fence) {
+			continue // ended since the read
 		}
 		d.takeUnit(assignment, runs)
 		if _, connected := d.agents[assignment.Agent]; !connected {
@@ -58,29 +58,31 @@ func (d *AgentDispatch) takeUnitAssignments(held []model.Assignment, running []m
 	}
 }
 
-// takeUnit makes a held build's or unit's assignment the dispatch's: its owner, its track (its
-// delivery so far, and its accepted's sandbox to come, B99) and its backstop, from its run's bound
-// (runs are the running runs by id). One whose run is not running any more is given up at once:
-// nothing else would end it. The caller holds the mutex.
-func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID]model.Run) {
-	if _, held := d.units[assignment.ID]; !held && d.reading > 0 {
-		d.takenMeanwhile[assignment.ID] = true
+// readImage reads the run whose build ended: the build's end wrote the digest it ran in to the
+// run (B91), with which its units go out and no other. The caller holds no mutex.
+func (d *AgentDispatch) readImage(id uuid.UUID) {
+	d.mutex.Lock()
+	ctx := d.ctx
+	d.mutex.Unlock()
+	if ctx == nil {
+		return
 	}
-	d.units[assignment.ID] = assignment
-	run, found := runs[assignment.Run]
-	if !found { // assigned after the runs were read, and known since its build was written
-		run, found = d.unitRuns[assignment.Run]
+	var read *model.Run
+	_, err := retry(ctx, func() error {
+		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+		defer cancel()
+		var err error
+		read, err = d.readRun(reading, id)
+		return err
+	}, finalError)
+	if err != nil {
+		return // gone, or the server stops
 	}
-	// A build and each unit occupy a slot: each counts for its run's project (B139).
-	d.running[assignment.ID] = dispatched{agent: assignment.Agent, fence: assignment.Fence, project: run.ProjectID}
-	if _, tracked := d.tracks[assignment.ID]; !tracked {
-		d.tracks[assignment.ID] = &runTrack{launchFrom: run.QueuedAt, delivered: assignment.Delivered, sandbox: assignment.SandboxKind}
-	}
-	if found {
-		d.tracks[assignment.ID].project = run.ProjectID
-		d.unitBackstop(assignment, run)
-	} else {
-		d.armEndIn(assignment.ID, assignment.Agent, assignment.Fence, 0, model.SummaryRunEnded)
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if run, known := d.unitRuns[id]; known {
+		run.ImageDigest = read.ImageDigest
+		d.unitRuns[id] = run
 	}
 }
 
@@ -101,54 +103,70 @@ func (d *AgentDispatch) armUnitBackstop(assignment model.Assignment, run model.R
 	d.armBackstopIn(assignment.ID, assignment.Agent, assignment.Fence, time.Until(assignment.AssignedAt.Add(bound)))
 }
 
+// forgetUnit drops what the dispatch holds of a build's or unit's assignment held by held; the
+// caller holds the mutex.
+func (d *AgentDispatch) forgetUnit(id uuid.UUID, held dispatched) {
+	d.dropVerdicts(id)
+	d.disarmBackstop(id)
+	d.endCopy(id, held)
+	delete(d.units, id)
+	delete(d.tracks, id)
+	delete(d.running, id)
+}
+
 // unitEnded settles a build's or unit's assignment of agent key and fence whose end the record
-// holds (written now, or before), and forgets it while the dispatch still has that fence of it
-// (B83): its run runs on.
-func (d *AgentDispatch) unitEnded(id, key uuid.UUID, fence int64) {
+// holds (written now, or before), and forgets it while the dispatch still has a fence of it that
+// the row ended shows ended (B83): its run runs on. The settled names the fence the agent knows.
+func (d *AgentDispatch) unitEnded(ended model.Assignment, key uuid.UUID, fence int64) {
+	id, end := ended.ID, endOfAssignment(ended)
 	d.mutex.Lock()
-	unit := d.units[id]
-	if held, found := d.running[id]; found && held.agent == key && held.fence == fence {
-		d.markEndedMeanwhile(id) // a welcome or a resume that read it held does not take it back
-		delete(d.units, id)
-		d.dropVerdicts(id)
-		d.disarmBackstop(id)
-		d.endCopy(id, held)
-		delete(d.tracks, id)
-		delete(d.running, id)
-		if offer := d.offering[key]; offer != nil {
-			offer.again = true // the source's answer may be older than this end
+	d.markEndedMeanwhile(id, end) // a welcome or a resume that read it held does not take it back
+	var built uuid.UUID           // the run whose build ended, its image not known here
+	// An end of a later fence ends an earlier one the dispatch still has, too.
+	var other int64 // a registered fence that goes and is not the one the agent knows
+	if held, found := d.running[id]; found && held.agent == key && endMark(held.fence) <= end {
+		unit := d.units[id]
+		if run, known := d.unitRuns[unit.Run]; known && unit.Kind == model.AssignmentKindBuild && run.ImageDigest == "" {
+			built = unit.Run
+		}
+		d.forgetUnit(id, held)
+		if held.fence != fence {
+			other = held.fence // nothing is left to settle it later: with this one
 		}
 	}
 	agent := d.agents[key]
-	_, running := d.unitRuns[unit.Run]
-	build := unit.Kind == model.AssignmentKindBuild && running
-	if build { // its binaries serve the run's units: settled once the run ended (the lead's ruling 1)
-		d.buildEnded(unit, key, fence)
-	}
-	withheld := d.withholds(id, fence)
 	d.mutex.Unlock()
-	if agent != nil && !withheld {
-		agent.settle(id, fence, model.RunStateFinished, false) // a build's or unit's promotes no cache of its run
+	if built != uuid.Nil {
+		d.readImage(built) // before the first unit is offered
 	}
-	d.releaseBuild(unit.Run)
+	if agent != nil {
+		agent.settle(id, fence, model.RunStateFinished, false) // a build's or unit's promotes no cache of its run
+		if other != 0 {
+			agent.settle(id, other, model.RunStateFinished, false)
+		}
+	}
 	d.assign() // the units the end made ready, or the slot it freed, go out (B123)
 }
 
-// readEnd reads how an assignment the dispatch had stands in the record, as a run: an M3 run's is
-// its run, with no assignment beside it; a build's or unit's reads as `finished` once it ended,
-// else as `running`, with the assignment (B83).
-func (d *AgentDispatch) readEnd(ctx context.Context, id uuid.UUID) (*model.Run, *model.Assignment, error) {
+// readEnd reads how an assignment the dispatch had stands in the record, as a run, and what the
+// row shows ended: an M3 run's is its run, with no assignment beside it; a build's or unit's reads
+// as `finished` once it ended, with the assignment and its summary, which say whether its agent
+// lost it (B89), else as `running`, (B83).
+func (d *AgentDispatch) readEnd(ctx context.Context, id uuid.UUID) (current *model.Run, end endMark, err error) {
 	run, err := d.readRun(ctx, id)
+	if err == nil {
+		return run, endOfRun(*run), nil
+	}
 	if !errors.Is(err, model.ErrNotFound) || d.readAssignment == nil {
-		return run, nil, err
+		return nil, noEnd, err
 	}
 	assignment, err := d.readAssignment(ctx, id)
 	if err != nil {
-		return nil, nil, err
+		return nil, noEnd, err
 	}
-	state := model.RunStateRunning
-	if !assignment.Held() {
-		state = model.RunStateFinished
+	if assignment.Held() {
+		return &model.Run{ID: id, State: model.RunStateRunning}, endOfAssignment(*assignment), nil
 	}
-	return &model.Run{ID: id, State: state, FinishedAt: assignment.EndedAt}, assignment, nil
+	ended := &model.Run{ID: id, State: model.RunStateFinished, FinishedAt: assignment.EndedAt, Assignment: assignment, Summary: assignment.Outcome.Summary}
+	return ended, endOfAssignment(*assignment), nil // given up, it may be taken again
 }

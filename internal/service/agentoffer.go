@@ -14,8 +14,9 @@ import (
 // each slot it was offered reserved until the assignment that takes it is counted, or the source
 // left it.
 
-// unitOffer is a call of the source that runs for an agent; again: something happened meanwhile
-// that may give the agent more units, so it is asked once more.
+// unitOffer is a call of the source that runs for an agent; again: the agent was offered units
+// while it ran, so it is asked once more. Every event that may give it some offers it, and the call
+// may have read before that event.
 type unitOffer struct{ again bool }
 
 // offerUnits offers every agent's free slots; the caller holds the mutex.
@@ -25,35 +26,30 @@ func (d *AgentDispatch) offerUnits() {
 	}
 }
 
-// offerTo asks the source for the next units of an agent that runs units runs and has free slots;
-// the caller holds the mutex. Their slots are held while the call runs, so the queued runs take
-// only what it leaves.
+// offerTo asks the source for the next units of an agent with free slots while a units run runs
+// that it may take one of; the caller holds the mutex. Its free slots are held until the call has
+// read what waits and shared them with the queued runs (B139).
 func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
-	if d.source == nil || d.holding || !d.runsUnits(agent.key) { // held: no slot is allocated, the units' neither (B139)
+	// held: no slot is allocated, the units' neither (B139).
+	if d.source == nil || d.holding || len(d.unitRuns) == 0 {
+		return
+	}
+	if offer := d.offering[agent.key]; offer != nil {
+		offer.again = true // though its slots are all held by the call
+		return
+	}
+	if !d.takes(agent) { // any agent that takes work: no route by image
+		return
+	}
+	runs := d.takeableRuns(agent.key)
+	if len(runs) == 0 {
 		return
 	}
 	free := agent.freeSlots()
-	if offer := d.offering[agent.key]; offer != nil {
-		offer.again = offer.again || free > 0
-		return
-	}
-	if !d.takes(agent) { // units go to their build's agent, whose image is there: no route
-		return
-	}
 	d.offering[agent.key] = &unitOffer{}
 	agent.pending += free
 	d.inflight[agent.key]++
-	go d.nextUnits(d.ctx, agent, free, d.period)
-}
-
-// runsUnits says whether a running units run is pinned to the agent; the caller holds the mutex.
-func (d *AgentDispatch) runsUnits(key uuid.UUID) bool {
-	for _, run := range d.unitRuns {
-		if run.AgentID != nil && *run.AgentID == key {
-			return true
-		}
-	}
-	return false
+	go d.nextUnits(d.ctx, agent, unitSlots{free: free, runs: runs, period: d.period})
 }
 
 // nextUnits takes the source's next units of the agent: each assignment is created in the source's
@@ -61,53 +57,38 @@ func (d *AgentDispatch) runsUnits(key uuid.UUID) bool {
 // the agent's connection if it is still the current one (else its welcome delivers it). The slots
 // the source left go to the queued runs; the source is asked again only if something happened for
 // it meanwhile, never because it left slots.
-func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, free int, period uint64) {
+func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, slots unitSlots) {
+	free, period := slots.free, slots.period
+	slots.agent, slots.reserved, slots.offered = agent, free, map[uuid.UUID]int{}
 	we := wideevent.Begin(d.emitter, "units.assign")
 	defer we.Emit()
 	we.UUID("agent.key", agent.key).Int("agent.free", free)
-	var created []model.Assignment
+	defer d.confirmDrained(agent.key) // after the assigns' turns to be sent
+	defer d.beginRead()()             // an end meanwhile is marked: the registration does not take it back
+	taken := 0
+	take := func(batch []model.Assignment) {
+		taken += len(batch)
+		slots.reserved -= len(batch) // takeBatch gives each one's pending back
+		d.takeBatch(ctx, &slots, batch)
+	}
 	writing, release := d.hub.fence(ctx)
-	bounded, cancel := context.WithTimeout(writing, d.attemptTimeout)
-	err := d.source.Next(bounded, agent.key, free, func(ctx context.Context, next NewAssignment) (model.Assignment, error) {
-		assignment, err := d.createUnit(ctx, agent, next)
-		if err == nil {
-			created = append(created, assignment)
-		}
-		return assignment, err
-	})
-	cancel()
+	failed, err := d.handOut(writing, &slots, take)
 	release()
 	if err != nil {
 		we.Failure(err)
-		created = d.committed(ctx, created)
+		take(d.committed(ctx, failed))
 	}
-	we.Int("units.assigned", len(created))
+	we.Int("units.assigned", taken)
 	if err == nil {
 		we.Success()
 	}
-	d.readImages(ctx, created)
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	agent.pending -= free - len(created)
-	d.drain(agent.key)
-	for _, assignment := range created {
-		agent.pending-- // counted by its assign below, under this same hold of the mutex
-		if !d.owns(period) {
-			continue // paused meanwhile: the resume takes and delivers it from the record (B81)
-		}
-		d.takeUnit(assignment, d.unitRuns) // a run that ended meanwhile gives its unit up
-		run, known := d.unitRuns[assignment.Run]
-		if !known {
-			continue
-		}
-		_, sent, err := d.deliverUnit(agent, run, assignment)
-		if err != nil {
-			wideevent.FromContext(ctx).Err("units.assign_error", err)
-		}
-		if sent {
-			d.mutex.Lock()
-		}
+	if !d.owns(period) {
+		d.offering[agent.key].again = true // nothing of it was taken: asked again by the period that serves
 	}
+	d.release(&slots)
+	d.drain(agent.key)
 	if err != nil {
 		d.retryLater()
 	}
@@ -116,38 +97,73 @@ func (d *AgentDispatch) nextUnits(ctx context.Context, agent *dispatchedAgent, f
 	if current := d.agents[agent.key]; offer.again && current != nil && d.serving() {
 		d.offerTo(current)
 	}
+	if err == nil { // a failed call's next try is retryLater's, which offers every agent
+		d.offerAnew(&slots) // before the runs: units hold their slots first
+	}
 	d.assignWaiting()
 }
 
-// readImages reads again the runs of the created units whose image the dispatch does not know: a
-// build's end writes the digest the build reported to the run (B91), with which its units go out.
-// The caller holds no mutex.
-func (d *AgentDispatch) readImages(ctx context.Context, created []model.Assignment) {
-	for _, assignment := range created {
-		d.mutex.Lock()
-		run, known := d.unitRuns[assignment.Run]
-		d.mutex.Unlock()
-		if !known || run.ImageDigest != "" {
+// takeBatch makes the units one call of the source committed the agent's and sends them, before
+// the next call: whatever ends or requeues one meanwhile finds it registered. While paused they
+// are only taken: the pause's end delivers them. Once another leading period began than period,
+// before the first or while one was sent, the rest is read again and only those the record still
+// shows held are taken: what ended in the pause told the dispatch nothing (as lockStanding does
+// for a run's write). The caller holds no mutex.
+func (d *AgentDispatch) takeBatch(ctx context.Context, slots *unitSlots, batch []model.Assignment) {
+	agent, period := slots.agent, slots.period
+	d.mutex.Lock()
+	for len(batch) > 0 {
+		if period != d.period {
+			period = d.period
+			count := len(batch)
+			d.mutex.Unlock()
+			batch = d.committed(ctx, batch)
+			d.mutex.Lock()
+			agent.pending -= count - len(batch)
 			continue
 		}
-		var read *model.Run
-		_, err := retry(ctx, func() error {
-			reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
-			defer cancel()
-			var err error
-			read, err = d.readRun(reading, assignment.Run)
-			return err
-		}, finalError)
+		assignment := batch[0]
+		batch = batch[1:]
+		agent.pending--                    // counted by its assign below, under this same hold of the mutex
+		d.takeUnit(assignment, d.unitRuns) // a run that ended meanwhile gives its unit up
+		if project := d.running[assignment.ID].project; slots.offered[project] > 0 {
+			d.countOffered(slots, project, -1) // it counts as running now
+		}
+		_, sent, err := d.sendHeld(agent, assignment.ID)
 		if err != nil {
-			continue // gone, or the server stops
+			wideevent.FromContext(ctx).Err("units.assign_error", err)
 		}
-		d.mutex.Lock()
-		if run, known = d.unitRuns[assignment.Run]; known {
-			run.ImageDigest = read.ImageDigest
-			d.unitRuns[assignment.Run] = run
+		if sent {
+			d.mutex.Lock()
 		}
-		d.mutex.Unlock()
 	}
+	d.mutex.Unlock()
+}
+
+// owned says whether what began in period still writes: asked once its fence is taken (B81).
+func (d *AgentDispatch) owned(period uint64) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return d.owns(period)
+}
+
+// next is one call of the source within quota; it appends the assignments it created to created and
+// answers how many each project got.
+func (d *AgentDispatch) next(
+	ctx context.Context, agent *dispatchedAgent, runs map[uuid.UUID]bool, quota map[uuid.UUID]int, created *[]model.Assignment,
+) (map[uuid.UUID]int, error) {
+	handed := map[uuid.UUID]int{}
+	bounded, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+	defer cancel()
+	err := d.source.Next(bounded, agent.key, runs, quota, func(ctx context.Context, next NewAssignment) (model.Assignment, error) {
+		assignment, err := d.createUnit(ctx, agent, next)
+		if err == nil {
+			*created = append(*created, assignment)
+			handed[next.Of.ProjectID]++
+		}
+		return assignment, err
+	})
+	return handed, err
 }
 
 // committed reads back the assignments of a call that failed: its commit may have landed and only
@@ -176,16 +192,4 @@ func (d *AgentDispatch) committed(ctx context.Context, created []model.Assignmen
 // sent, and does not hold.
 func (a *dispatchedAgent) lacks(assignment model.Assignment) bool {
 	return assignment.Session == a.session && !a.delivered.has(assignment.ID, assignment.Fence)
-}
-
-// deliverUnit sends a build's or unit's assign if the agent's connection is the current one, lacks
-// it, and the dispatch still has it under this fence. The caller holds the mutex, which is released
-// if, and only if, sent is true.
-func (d *AgentDispatch) deliverUnit(agent *dispatchedAgent, run model.Run, assignment model.Assignment) (seq int64, sent bool, err error) {
-	held, found := d.running[assignment.ID]
-	if d.agents[agent.key] != agent || !agent.lacks(assignment) || !found || held.agent != assignment.Agent || held.fence != assignment.Fence {
-		return 0, false, nil
-	}
-	seq, err = d.sendUnit(agent, run, assignment)
-	return seq, true, err
 }

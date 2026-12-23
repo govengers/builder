@@ -14,10 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,18 +31,20 @@ import (
 
 // The calls the metrics name, those of a runtime whatever runs behind it.
 const (
-	callPing    = "ping"
-	callImage   = "image_inspect"
-	callEvents  = "events"
-	callCreate  = "container_create"
-	callStart   = "container_start"
-	callKill    = "container_kill"
-	callRemove  = "container_remove"
-	callInspect = "container_inspect"
-	callList    = "container_list"
+	callPing       = "ping"
+	callImage      = "image_inspect"
+	callEvents     = "events"
+	callCreate     = "container_create"
+	callStart      = "container_start"
+	callKill       = "container_kill"
+	callRemove     = "container_remove"
+	callInspect    = "container_inspect"
+	callList       = "container_list"
+	callAccess     = "access_review"
+	callSayDrained = "drain_mark"
 )
 
-var calls = []string{callPing, callImage, callEvents, callCreate, callStart, callKill, callRemove, callInspect, callList}
+var calls = []string{callPing, callImage, callEvents, callCreate, callStart, callKill, callRemove, callInspect, callList, callAccess, callSayDrained}
 
 // The bounds of the runtime's calls (RES-001).
 const (
@@ -49,6 +53,9 @@ const (
 	// startBound bounds a start: the pod's scheduling, its node's pull of the image, its first
 	// process.
 	startBound = 5 * time.Minute
+	// lookupBound bounds a question to a registry with its further tries: longer than one request,
+	// short beside the 15 minutes a run's preparation has (B85).
+	lookupBound = 30 * time.Second
 	// killBound bounds the wait for a killed pod's end; the kubelet ends one about 6 s after its
 	// deadline was set.
 	killBound = 30 * time.Second
@@ -71,7 +78,8 @@ type Login struct {
 	Password string
 }
 
-// Options configure New. Client, Namespace, Node, Instance, Volumes and Registerer are required.
+// Options configure New. Client, Namespace, Node, Instance, Volumes, Nameservers and Registerer are
+// required.
 type Options struct {
 	Client    kubernetes.Interface
 	Namespace string // where the sandboxes' pods are created
@@ -79,6 +87,9 @@ type Options struct {
 	Instance  string
 	// Volumes hold everything a sandbox may mount; a path outside of them cannot be shown to a pod.
 	Volumes []AgentVolume
+	// Nameservers are the cluster's DNS, the only thing a sandbox takes of the cluster's DNS
+	// settings: no search domain, neither the cluster's nor the node's.
+	Nameservers []string
 	// Owner, the agent's pod, makes the cluster clear the sandboxes away once the agent's pod is
 	// deleted. Without one they stay until the agent removes them.
 	Owner *metav1.OwnerReference
@@ -96,6 +107,8 @@ type Options struct {
 	HTTP             *http.Client
 	Registerer       prometheus.Registerer
 	MetricsNamespace string
+	// Emitter, if set, takes an event for each request a registry did not answer at once.
+	Emitter wideevent.Emitter
 }
 
 // Pods is the agent's runtime on Kubernetes.
@@ -105,7 +118,11 @@ type Pods struct {
 	metrics *containers.Metrics
 	// images is what was found in each image (checked), by its digest: content, which never
 	// changes.
-	images     sync.Map
+	images sync.Map
+	// digests are the registries' last answers by reference (freshDigest).
+	digests    sync.Map
+	fresh      time.Duration
+	pause      time.Duration
 	startBound time.Duration
 }
 
@@ -114,21 +131,22 @@ var _ containers.Runtime = (*Pods)(nil)
 // New validates the options without talking to the cluster.
 func New(options *Options) (*Pods, error) {
 	if options == nil || options.Client == nil || options.Namespace == "" || options.Node == "" || options.Instance == "" ||
-		len(options.Volumes) == 0 || options.Registerer == nil {
-		return nil, errors.New("pods: the Client, the Namespace, the Node, the Instance, the Volumes and the Registerer are required")
+		len(options.Volumes) == 0 || len(options.Nameservers) == 0 || options.Registerer == nil {
+		return nil, errors.New("pods: the Client, the Namespace, the Node, the Instance, the Volumes, the Nameservers and the Registerer are required")
 	}
 	if !admitted(containers.AgentLabel, options.Instance) { // the one label every selection goes by
 		return nil, fmt.Errorf("pods: the Instance %q is no label value of Kubernetes", options.Instance)
 	}
 	own := *options
 	own.Volumes = append([]AgentVolume(nil), options.Volumes...)
+	own.Nameservers = slices.Clone(options.Nameservers)
 	own.CPURequest = cmp.Or(own.CPURequest, defaultCPURequest)
 	own.HTTP = keptSafe(own.HTTP)
 	metrics, err := containers.NewMetrics(own.Registerer, own.MetricsNamespace, calls)
 	if err != nil {
 		return nil, fmt.Errorf("pods: %w", err)
 	}
-	return &Pods{options: own, pods: own.Client.CoreV1().Pods(own.Namespace), metrics: metrics, startBound: startBound}, nil
+	return &Pods{options: own, pods: own.Client.CoreV1().Pods(own.Namespace), metrics: metrics, startBound: startBound, fresh: digestFresh, pause: firstPause}, nil
 }
 
 // Close has nothing to do: the client belongs to whoever made it.

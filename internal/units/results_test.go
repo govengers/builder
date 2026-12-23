@@ -157,17 +157,18 @@ func TestMalformedUnitResultsAreRefused(t *testing.T) {
 
 // A unit's results fit their frame however its tests are named: past the bound its tests' detail is
 // summarised, the failed ones kept first, while the exit status, the counts and the whole input
-// log stay (B123). The worst case: 30 000 tests whose names are 256 `<`, each six bytes in JSON.
+// log stay (B123). The worst case is names of 256 `<`, each six bytes in JSON: 4 000 of them are
+// twice the frame's bound before the input log.
 func TestAUnitsResultsFitTheirFrame(t *testing.T) {
 	t.Parallel()
-	tests := make([]units.TestResult, 30_000)
+	tests := make([]units.TestResult, 4_000)
 	for index := range tests {
-		tests[index] = units.TestResult{Name: strings.Repeat("<", 250) + strconv.Itoa(index%100_000), Result: "PASS", Elapsed: time.Millisecond}
+		tests[index] = units.TestResult{Name: strings.Repeat("<", 250) + strconv.Itoa(index), Result: "PASS", Elapsed: time.Millisecond}
 	}
-	tests[29_999].Result = "FAIL"
+	tests[3_999].Result = "FAIL"
 	results := units.UnitRunResults{
 		ExitStatus: 1,
-		Evidence:   units.Evidence{Outcome: units.OutcomeRed, Complete: true, Passed: 29_999, Failed: 1, Tests: tests},
+		Evidence:   units.Evidence{Outcome: units.OutcomeRed, Complete: true, Passed: 3_999, Failed: 1, Tests: tests},
 		InputLog:   bytes.Repeat([]byte("\xff"), units.MaximumInputLogBytes),
 	}
 	encoded, err := units.EncodeUnitRunResults(results)
@@ -176,7 +177,7 @@ func TestAUnitsResultsFitTheirFrame(t *testing.T) {
 	decoded, err := units.DecodeUnitRunResults(encoded)
 	require.NoError(t, err)
 	require.True(t, decoded.Evidence.Summarised)
-	require.Equal(t, 29_999, decoded.Evidence.Passed, "the counts stay whole")
+	require.Equal(t, 3_999, decoded.Evidence.Passed, "the counts stay whole")
 	require.Equal(t, "FAIL", decoded.Evidence.Tests[0].Result, "the failed test kept first")
 	require.Greater(t, len(decoded.Evidence.Tests), 100)
 	require.Len(t, decoded.InputLog, units.MaximumInputLogBytes, "the input log is mandatory")
@@ -293,4 +294,23 @@ func TestAUnitsResultsAtTheBudgetsEdge(t *testing.T) {
 	decoded, err = units.DecodeUnitRunResults(encoded)
 	require.NoError(t, err)
 	require.True(t, decoded.Evidence.Summarised, "one byte past: summarised")
+}
+
+// An exit status that is missing or null decodes as 0, a green unit: results without one are
+// refused (B123).
+func TestUnitResultsWithoutAnExitStatusAreRefused(t *testing.T) {
+	t.Parallel()
+	passed := unitResults()
+	passed.ExitStatus, passed.Evidence.Outcome = 0, units.OutcomeGreen
+	encoded, err := json.Marshal(passed)
+	require.NoError(t, err)
+	_, err = units.DecodeUnitRunResults(encoded)
+	require.NoError(t, err)
+
+	for name, replacement := range map[string]string{"missing": ``, "null": `"exitStatus":null,`} {
+		without := strings.Replace(string(encoded), `"exitStatus":0,`, replacement, 1)
+		require.NotEqual(t, string(encoded), without, name)
+		_, err = units.DecodeUnitRunResults([]byte(without))
+		require.ErrorIs(t, err, units.ErrResults, name)
+	}
 }

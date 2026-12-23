@@ -68,19 +68,20 @@ export interface Server { base: string; adminKey: string; stop: () => Promise<vo
  * hello a `server` server refuses with 4410, so a journey that connects an agent needs one. Its
  * stop removes its temporary directories after the server ended.
  */
-export async function startServer(execution: 'server' | 'agent'): Promise<Server> {
+export async function startServer(execution: 'server' | 'agent', port = '0', settings: Record<string, string> = {}): Promise<Server> {
   const binary = process.env['E2E_SERVER']
   const scratch = process.env['E2E_SCRATCHDB']
   const fakeDocker = process.env['E2E_FAKEDOCKER']
-  if (binary === undefined || scratch === undefined || fakeDocker === undefined || process.env['E2E_BUILDER'] === undefined || process.env['E2E_FAKEAGENT'] === undefined) {
-    throw new Error('E2E_SERVER, E2E_SCRATCHDB, E2E_FAKEDOCKER, E2E_FAKEAGENT and E2E_BUILDER are not set: run just ui-e2e')
+  if (binary === undefined || scratch === undefined || fakeDocker === undefined || process.env['E2E_BUILDER'] === undefined || process.env['E2E_FAKEAGENT'] === undefined || process.env['E2E_FAKEISSUER'] === undefined) {
+    throw new Error('E2E_SERVER, E2E_SCRATCHDB, E2E_FAKEDOCKER, E2E_FAKEAGENT, E2E_FAKEISSUER and E2E_BUILDER are not set: run just ui-e2e')
   }
   const database = spawnSync(resolve(import.meta.dirname, '..', scratch), [], { encoding: 'utf8' })
   if (database.status !== 0) throw new Error(`no scratch database: ${database.stderr}`)
   const adminKey = `e2e-admin-${randomBytes(24).toString('hex')}`
   const data = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-data-'))
   const directories = [data]
-  let runtime = {}
+  // the agents' server keeps the binaries of units runs: no floor under the free disk of the host
+  let runtime: Record<string, string> = { BLOB_DISK_FLOOR_GIBIBYTES: '0' }
   if (execution === 'server') {
     const state = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-docker-'))
     directories.push(state)
@@ -90,11 +91,12 @@ export async function startServer(execution: 'server' | 'agent'): Promise<Server
     env: {
       ...process.env,
       DATABASE_URL: database.stdout.trim(), BOOTSTRAP_ADMIN_KEY: adminKey,
-      LISTEN_ADDRESS: '127.0.0.1:0', METRICS_ADDRESS: '127.0.0.1:0', READINESS_DELAY_SECONDS: '0',
+      LISTEN_ADDRESS: `127.0.0.1:${port}`, METRICS_ADDRESS: '127.0.0.1:0', READINESS_DELAY_SECONDS: '0',
       DATA_DIRECTORY: data,
       ...runtime,
       // explicit either way: the server's default is agent (W8g), the journeys' runs need M1's executor
       EXECUTION: execution,
+      ...settings,
     },
     stdio: ['ignore', 'ignore', 'pipe'],
   })

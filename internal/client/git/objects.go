@@ -39,9 +39,21 @@ type objectTree struct {
 // Root answers the tree's id.
 func (t *objectTree) Root() string { return t.tree }
 
-// Entries streams the tree's listing (`ls-tree -r -t -z`) to visit, record by record; a record that
-// is cut or longer than the bound, or a git that fails, is an error.
+// Entries streams the tree's listing (`ls-tree -r -t -z`) to visit, record by record.
 func (t *objectTree) Entries(ctx context.Context, visit func(units.Entry) error) error {
+	arguments := []string{"ls-tree", "-r", "-t", "-z", "--full-tree", t.tree}
+	return t.repositories.streamListing(ctx, t.project, arguments, 3, func(fields [][]byte, entryPath []byte) error {
+		return visit(units.Entry{Path: string(entryPath), Mode: string(fields[0]), ID: string(fields[2])})
+	})
+}
+
+// recordVisitor takes one record of a listing: the fields before the tab, and the path. Both are
+// the reader's buffer, valid only during the call.
+type recordVisitor func(fields [][]byte, entryPath []byte) error
+
+// streamListing streams git's `ls-tree -z` answer to visit, record by record: a record that is
+// cut, longer than the bound or not of fields fields, or a git that fails, is an error.
+func (r *Repositories) streamListing(ctx context.Context, project uuid.UUID, arguments []string, fields int, visit recordVisitor) error {
 	answered, gitOutput, err := os.Pipe()
 	if err != nil {
 		return err
@@ -55,12 +67,10 @@ func (t *objectTree) Entries(ctx context.Context, visit func(units.Entry) error)
 				done <- errors.Join(fmt.Errorf("the listing panicked: %v", recovered), gitOutput.Close())
 			}
 		}()
-		_, err := t.repositories.git(listing, t.repositories.Path(t.project), gitCall{
-			arguments: []string{"ls-tree", "-r", "-t", "-z", "--full-tree", t.tree}, stdout: gitOutput, ownGroup: true,
-		})
+		_, err := r.git(listing, r.Path(project), gitCall{arguments: arguments, stdout: gitOutput, ownGroup: true})
 		done <- errors.Join(err, gitOutput.Close())
 	}()
-	readErr := readListing(bufio.NewReaderSize(answered, listingRecord), visit)
+	readErr := readListing(bufio.NewReaderSize(answered, listingRecord), fields, visit)
 	cancelled := ctx.Err() != nil // read before the stop, as the object reader's close does
 	if readErr != nil {
 		stop() // git is killed; its end is waited for below
@@ -72,8 +82,8 @@ func (t *objectTree) Entries(ctx context.Context, visit func(units.Entry) error)
 	return errors.Join(readErr, err, answered.Close())
 }
 
-// readListing parses `ls-tree -z` records, "<mode> <type> <id>\t<path>\x00", until the end.
-func readListing(answers *bufio.Reader, visit func(units.Entry) error) error {
+// readListing parses `ls-tree -z` records, "<field> ... <field>\t<path>\x00", until the end.
+func readListing(answers *bufio.Reader, count int, visit recordVisitor) error {
 	for {
 		record, err := answers.ReadSlice(0)
 		switch {
@@ -86,10 +96,10 @@ func readListing(answers *bufio.Reader, visit func(units.Entry) error) error {
 		}
 		header, entryPath, found := bytes.Cut(record[:len(record)-1], []byte{'\t'})
 		fields := bytes.Fields(header)
-		if !found || len(fields) != 3 || len(entryPath) == 0 {
+		if !found || len(fields) != count || len(entryPath) == 0 {
 			return fmt.Errorf("%w: %q", errMalformedObjects, record)
 		}
-		if err := visit(units.Entry{Path: string(entryPath), Mode: string(fields[0]), ID: string(fields[2])}); err != nil {
+		if err := visit(fields, entryPath); err != nil {
 			return err
 		}
 	}

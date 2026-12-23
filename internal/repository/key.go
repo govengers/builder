@@ -2,10 +2,12 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/govengers/builder/internal/actor"
@@ -53,6 +55,27 @@ func (r *KeyRepository) EnsureBootstrapAdmin(ctx context.Context, keyHash []byte
 		return false, fmt.Errorf("ensure the bootstrap admin key: %w", mapError(err))
 	}
 	return inserted > 0, nil
+}
+
+// SignInPerson makes or updates the row of a person the identity provider signed in (B159), with
+// an audit row and, by the table's trigger, the change feed of the Keys page. A revoked row stays
+// revoked: model.ErrKeyRevoked. keyHash is stored at the first sign-in only.
+func (r *KeyRepository) SignInPerson(ctx context.Context, person model.Person, keyHash []byte) (*model.APIKey, error) {
+	var signedIn *model.APIKey
+	id, name := person.ID(), person.DisplayName()
+	change := Change{Operation: "signInPerson", Parameters: map[string]string{"id": id.String(), "name": name, "role": string(person.Role)}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		row, err := queries.UpsertPersonAPIKey(ctx, sqlc.UpsertPersonAPIKeyParams{ID: id, Name: name, Role: string(person.Role), KeyHash: keyHash})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return model.ErrKeyRevoked
+		}
+		signedIn = toAPIKey(row)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("sign in person %s: %w", id, mapError(err))
+	}
+	return signedIn, nil
 }
 
 // CountActiveAdmins counts the keys that still authenticate as admin.
@@ -129,7 +152,8 @@ func (r *KeyRepository) Revoke(ctx context.Context, id uuid.UUID, guard func(tar
 	var revoked *model.APIKey
 	change := Change{Operation: "revokeKey", Parameters: map[string]string{"id": id.String()}}
 	// one lock order for every revocation (the active admins, then the acting key, then the
-	// target): the acting admin's key is among the locked admins, so holding it adds no wait
+	// target): an acting admin key is among the locked admins, so holding it adds no wait; a
+	// person's row is none of them, and the admins' lock orders the revocations all the same
 	err := r.transactions.writeHoldingCallerItself(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		if err := writeKind(ctx, queries, kindRevoke); err != nil {
 			return err

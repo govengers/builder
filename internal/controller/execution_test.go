@@ -337,6 +337,7 @@ func TestOnlyTheTwoGitRoutesExist(t *testing.T) {
 type logStream struct {
 	connection *websocket.Conn
 	messages   chan message
+	pongs      chan string // the application data of each pong
 }
 
 // message is one read of the stream: a frame, or the error that ended the reads.
@@ -356,7 +357,11 @@ func dialLog(t *testing.T, application *testapplication.Application, run uuid.UU
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	t.Cleanup(func() { _ = connection.Close() })
-	stream := &logStream{connection: connection, messages: make(chan message, 1<<12)}
+	stream := &logStream{connection: connection, messages: make(chan message, 1<<12), pongs: make(chan string, 1)}
+	connection.SetPongHandler(func(data string) error {
+		stream.pongs <- data
+		return nil
+	})
 	go stream.read()
 	return stream
 }
@@ -449,6 +454,27 @@ func TestTheLogStreamsBeforeDuringAndAfterTheRun(t *testing.T) {
 	require.Equal(t, "line one\nline two\n", log, "a reader after the run gets the stored log")
 	require.Equal(t, "cancelled", frame.State)
 	require.Contains(t, application.Execution.Sandboxes.Removed(), requested.ID, "a cancel removes the sandbox")
+}
+
+// The CLI asks a silent stream for a sign of life (design B72): the server reads its side while
+// it has nothing to send, so it answers at once, not only with its own ping every 30 s.
+func TestAQuietLogStreamAnswersAPing(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	newProject(t, application, "builder")
+	requested := requestRun(t, application, "builder") // never pushed: its log stays empty
+	stream := dialLog(t, application, requested.ID, 0)
+
+	require.NoError(t, stream.connection.WriteControl(websocket.PingMessage, []byte("alive"), time.Now().Add(patience)))
+
+	select {
+	case data := <-stream.pongs:
+		require.Equal(t, "alive", data)
+	case read := <-stream.messages:
+		t.Fatalf("the quiet stream sent a frame or ended: %q %v", read.data, read.err)
+	case <-time.After(patience):
+		t.Fatalf("no pong within %s", patience)
+	}
 }
 
 func TestTheEndFrameCarriesTheVerdict(t *testing.T) {

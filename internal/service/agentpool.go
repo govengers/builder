@@ -32,13 +32,18 @@ type agentPool struct {
 	generation int64
 	targets    []protocol.PoolTarget
 	// reports are the newest report of each agent's current connection: per project, the digest it
-	// read per reference. Manifests and the record's answers (B74) read nothing else.
+	// read per reference. They alone say what an agent holds: manifests, the record's answers (B74)
+	// and the routing (B143) read nothing else.
 	reports map[uuid.UUID]map[uuid.UUID]map[string]string
-	// holds are, for the routing alone, the images each current connection reported: those of its
-	// newest report, and former targets' of earlier ones. departed is when a connection that had
-	// reported an image last went, or a hold of it was dropped; it is kept for departuresKept, the
-	// longest a routing waits after it.
-	holds          map[uuid.UUID]map[projectImage]bool
+	// pulls are the pulls of each agent's newest report, by reference; pulling the images coming
+	// by it, as the record shall keep them, and recorded as it does. ceased is when a reference
+	// stopped coming at an agent, kept as long as departed.
+	pulls    map[uuid.UUID]map[string]protocol.PoolPull
+	pulling  map[uuid.UUID][]string
+	recorded map[uuid.UUID][]string
+	ceased   map[string]time.Time
+	// departed is when an image an agent held was last taken away, by a report or by the
+	// connection's end; it is kept for departuresKept, the longest a routing waits after it.
 	departed       map[projectImage]time.Time
 	departuresKept time.Duration
 }
@@ -54,12 +59,18 @@ type imageRoutes struct {
 	now      time.Time
 	holds    map[uuid.UUID]map[projectImage]bool
 	departed map[projectImage]time.Time
+	// coming are the references some connected agent pulls or is to pull, ceased when one stopped
+	// being that at an agent.
+	coming map[string]bool
+	ceased map[string]time.Time
 }
 
 func newAgentPool(projects PoolProjects, departuresKept time.Duration) *agentPool {
 	return &agentPool{
 		projects: projects, departuresKept: departuresKept, targets: []protocol.PoolTarget{}, reports: map[uuid.UUID]map[uuid.UUID]map[string]string{},
-		holds: map[uuid.UUID]map[projectImage]bool{}, departed: map[projectImage]time.Time{},
+		pulls: map[uuid.UUID]map[string]protocol.PoolPull{}, pulling: map[uuid.UUID][]string{},
+		recorded: map[uuid.UUID][]string{}, ceased: map[string]time.Time{},
+		departed: map[projectImage]time.Time{},
 	}
 }
 
@@ -79,7 +90,7 @@ func (p *agentPool) refresh(ctx context.Context) (*protocol.PoolTargets, error) 
 	}
 	targets := make([]protocol.PoolTarget, 0, len(images))
 	for _, image := range images {
-		targets = append(targets, protocol.PoolTarget{Project: image.Project, Image: image.Image, Fixtures: []json.RawMessage{}})
+		targets = append(targets, protocol.PoolTarget{Project: image.Project, ProjectName: image.Name, Image: image.Image, Fixtures: []json.RawMessage{}})
 	}
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
@@ -88,42 +99,24 @@ func (p *agentPool) refresh(ctx context.Context) (*protocol.PoolTargets, error) 
 	}
 	p.generation++
 	p.targets = targets
-	for agent := range p.holds {
-		p.dropUnnamedTargets(agent)
-	}
 	return &protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: p.generation, Targets: slices.Clone(targets)}, nil
-}
-
-// dropUnnamedTargets drops the agent's holds of targets its newest report does not name: the hold
-// is from before the reference was a target again, or the agent lost the image, or its lookup
-// failed this time. A run of the image waits for a report anew, as after a departure. The caller
-// holds the mutex.
-func (p *agentPool) dropUnnamedTargets(agent uuid.UUID) {
-	now := time.Now()
-	p.expireDepartures(now)
-	for image := range p.holds[agent] {
-		if p.targeted(image) && p.reports[agent][image.project][image.reference] == "" {
-			delete(p.holds[agent], image)
-			p.departed[image] = now
-		}
-	}
 }
 
 // expireDepartures forgets the departures no routing waits after any more; the caller holds the
 // mutex.
 func (p *agentPool) expireDepartures(now time.Time) {
 	maps.DeleteFunc(p.departed, func(_ projectImage, departed time.Time) bool { return now.Sub(departed) >= p.departuresKept })
+	maps.DeleteFunc(p.ceased, func(_ string, ceased time.Time) bool { return now.Sub(ceased) >= p.departuresKept })
 }
 
 // sameTarget says whether two targets ask the same of an agent.
 func sameTarget(left, right protocol.PoolTarget) bool {
-	return left.Project == right.Project && left.Image == right.Image && left.ReadySandboxes == right.ReadySandboxes && left.Base == nil && right.Base == nil
+	return left.Project == right.Project && left.ProjectName == right.ProjectName && left.Image == right.Image && left.ReadySandboxes == right.ReadySandboxes && left.Base == nil && right.Base == nil
 }
 
-// report keeps an agent's newest report, replacing the one before. For the routing, an image that
-// is no target any more stays held while the connection lasts: a run queued before its project
-// changed its image still finds its agent.
-func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
+// report keeps an agent's newest report, replacing the one before, and says whether the images
+// coming by it differ from what the record holds.
+func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) (changed bool) {
 	projects := make(map[uuid.UUID]map[string]string, len(pool.Projects))
 	// An agent that sends a project once per image is read as one that sends it once: a digest lost
 	// here would leave its key out of the record's lookup, and its red hidden (B74).
@@ -136,27 +129,52 @@ func (p *agentPool) report(agent uuid.UUID, pool protocol.Pool) {
 	}
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
+	p.depart(agent, projects)
 	p.reports[agent] = projects
-	held := p.holds[agent]
-	if held == nil {
-		held = map[projectImage]bool{}
-		p.holds[agent] = held
+	pulls := make(map[string]protocol.PoolPull, len(pool.Pulls))
+	for _, pull := range pool.Pulls {
+		pulls[pull.Image] = pull
 	}
-	for project, digests := range projects {
+	p.cease(agent, pulls)
+	p.pulls[agent] = pulls
+	p.pulling[agent] = comingImages(pool.Pulls)
+	return !slices.Equal(p.pulling[agent], p.recorded[agent])
+}
+
+// cease notes which references the agent's pulls no longer bring, with next its new ones; the
+// caller holds the mutex.
+func (p *agentPool) cease(agent uuid.UUID, next map[string]protocol.PoolPull) {
+	now := time.Now()
+	for reference, pull := range p.pulls[agent] {
+		if after, named := next[reference]; isComing(pull) && (!named || !isComing(after)) {
+			p.ceased[reference] = now
+		}
+	}
+}
+
+// depart notes the images of the agent's report that next no longer holds; the caller holds the
+// mutex.
+func (p *agentPool) depart(agent uuid.UUID, next map[uuid.UUID]map[string]string) {
+	now := time.Now()
+	p.expireDepartures(now)
+	for image := range held(p.reports[agent]) {
+		if next[image.project][image.reference] == "" {
+			p.departed[image] = now
+		}
+	}
+}
+
+// held are the images a report names a digest of.
+func held(report map[uuid.UUID]map[string]string) map[projectImage]bool {
+	images := map[projectImage]bool{}
+	for project, digests := range report {
 		for reference, digest := range digests {
 			if digest != "" {
-				held[projectImage{project: project, reference: reference}] = true
+				images[projectImage{project: project, reference: reference}] = true
 			}
 		}
 	}
-	p.dropUnnamedTargets(agent)
-}
-
-// targeted says whether image is its project's target; the caller holds the mutex.
-func (p *agentPool) targeted(image projectImage) bool {
-	return slices.ContainsFunc(p.targets, func(target protocol.PoolTarget) bool {
-		return target.Project == image.project && target.Image == image.reference
-	})
+	return images
 }
 
 // forget drops an agent's report: its connection ended, its runtime may change meanwhile. In the
@@ -165,13 +183,12 @@ func (p *agentPool) targeted(image projectImage) bool {
 func (p *agentPool) forget(agent uuid.UUID) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	now := time.Now()
-	p.expireDepartures(now)
-	for image := range p.holds[agent] {
-		p.departed[image] = now
-	}
-	delete(p.holds, agent)
+	p.depart(agent, nil)
+	p.cease(agent, nil)
 	delete(p.reports, agent)
+	delete(p.pulls, agent)
+	delete(p.pulling, agent)
+	delete(p.recorded, agent) // a new connection's record holds none
 }
 
 // routes is one consistent copy of what the routing reads.
@@ -180,11 +197,44 @@ func (p *agentPool) routes() imageRoutes {
 	defer p.mutex.Unlock()
 	now := time.Now()
 	p.expireDepartures(now)
-	holds := make(map[uuid.UUID]map[projectImage]bool, len(p.holds))
-	for agent, held := range p.holds {
-		holds[agent] = maps.Clone(held)
+	holds := make(map[uuid.UUID]map[projectImage]bool, len(p.reports))
+	for agent, report := range p.reports {
+		holds[agent] = held(report)
 	}
-	return imageRoutes{now: now, holds: holds, departed: maps.Clone(p.departed)}
+	coming := map[string]bool{}
+	for _, pulls := range p.pulls {
+		for reference, pull := range pulls {
+			if isComing(pull) {
+				coming[reference] = true
+			}
+		}
+	}
+	return imageRoutes{now: now, holds: holds, departed: maps.Clone(p.departed), coming: coming, ceased: maps.Clone(p.ceased)}
+}
+
+// Coming says whether the agent's newest report has a pull of reference that still brings it.
+func (p *agentPool) Coming(agent uuid.UUID, reference string) bool {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	pull, pulling := p.pulls[agent][reference]
+	return pulling && isComing(pull)
+}
+
+// PullFailure answers why the agent's last pull of reference failed or, where its newest report
+// names none, the first other agent's by key: the run may have gone to one that never tried. Empty
+// when no report names a failure.
+func (p *agentPool) PullFailure(agent uuid.UUID, reference string) string {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if reason := p.pulls[agent][reference].Reason; reason != "" {
+		return reason
+	}
+	for _, other := range slices.SortedFunc(maps.Keys(p.pulls), func(left, right uuid.UUID) int { return slices.Compare(left[:], right[:]) }) {
+		if reason := p.pulls[other][reference].Reason; reason != "" {
+			return reason
+		}
+	}
+	return ""
 }
 
 // Digest answers the digest of reference in the agent's newest report of project (B83), empty when
@@ -217,10 +267,12 @@ func (h *AgentHub) refreshPool(ctx context.Context) {
 	}
 	h.mutex.Unlock()
 	for _, link := range links {
-		_ = link.connection.Send(*frame) // a failed send ends the connection; the next welcome names the targets
+		own := *frame
+		own.Targets = targetsFor(link.projects, frame.Targets)
+		_ = link.connection.Send(own) // a failed send ends the connection; the next welcome names the targets
 	}
 	if h.observer != nil {
-		h.observer.PoolChanged() // a hold may have been dropped: the runs' waits are armed anew
+		h.observer.PoolChanged()
 	}
 }
 
@@ -243,8 +295,9 @@ func (h *AgentHub) PoolWelcomed(key uuid.UUID, generation, sent int64) {
 	h.mutex.Lock()
 	link, found := h.current[key]
 	current := found && link.generation == generation
+	var projects model.AgentProjects
 	if current {
-		link.welcomed = true
+		link.welcomed, projects = true, link.projects
 	}
 	h.mutex.Unlock()
 	if !current {
@@ -252,19 +305,118 @@ func (h *AgentHub) PoolWelcomed(key uuid.UUID, generation, sent int64) {
 	}
 	targets, now := h.pool.Targets()
 	if now > sent {
-		_ = link.connection.Send(protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: now, Targets: targets})
+		_ = link.connection.Send(protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: now, Targets: targetsFor(projects, targets)})
 	}
 }
 
-// PoolTargets answers the pool's targets and their generation for a welcome (B91).
-func (h *AgentHub) PoolTargets() ([]protocol.PoolTarget, int64) {
-	return h.pool.Targets()
+// PoolTargets answers the pool's targets for an agent that takes projects, and their generation,
+// for a welcome (B91).
+func (h *AgentHub) PoolTargets(projects model.AgentProjects) ([]protocol.PoolTarget, int64) {
+	targets, generation := h.pool.Targets()
+	return targetsFor(projects, targets), generation
 }
 
 // PoolDigest answers the digest of reference the agent last reported for project, empty without one
 // (B83: the manifest's entry is then the agent's current digest).
 func (h *AgentHub) PoolDigest(agent, project uuid.UUID, reference string) string {
 	return h.pool.Digest(agent, project, reference)
+}
+
+// pullingShown bounds the images the record keeps of an agent's pulls.
+const pullingShown = 32
+
+// pullFailuresWaited is the failure of a pull from which on its image no longer counts as coming
+// (B145): a run waits through the first two retries.
+const pullFailuresWaited = 3
+
+// isComing says whether the pull still brings its image: it runs, is queued, or waits for an early
+// retry. One that is never tried says retrying without a failure.
+func isComing(pull protocol.PoolPull) bool {
+	return pull.Failures < pullFailuresWaited && (pull.State != protocol.PullRetrying || pull.Failures > 0)
+}
+
+// comingImages are the images pulls brings, the one being pulled first, then in its order.
+func comingImages(pulls []protocol.PoolPull) []string {
+	active, images := []string{}, []string{}
+	for _, pull := range pulls {
+		switch {
+		case !isComing(pull):
+		case pull.State == protocol.PullPulling:
+			active = append(active, pull.Image)
+		default:
+			images = append(images, pull.Image)
+		}
+	}
+	images = append(active, images...)
+	return images[:min(len(images), pullingShown)]
+}
+
+// unrecorded are the agents whose images coming the record does not hold, each with the
+// generation of its connection.
+func (h *AgentHub) unrecorded() map[uuid.UUID]pullingWrite {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	h.pool.mutex.Lock()
+	defer h.pool.mutex.Unlock()
+	writes := map[uuid.UUID]pullingWrite{}
+	for key, images := range h.pool.pulling {
+		if link, found := h.current[key]; found && !slices.Equal(images, h.pool.recorded[key]) {
+			writes[key] = pullingWrite{generation: link.generation, images: images}
+		}
+	}
+	return writes
+}
+
+type pullingWrite struct {
+	generation int64
+	images     []string
+}
+
+// recordPullingUntil writes what the agents pull whenever it changed, until ctx ends.
+func (h *AgentHub) recordPullingUntil(ctx context.Context) {
+	defer func() { _ = recover() }() // CON-001: a panic here only ends the writes
+	retry := newAgentRetry(func() { signal(h.pulled) })
+	defer retry.stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-h.pulled:
+			retry.after(h.recordPulling(ctx))
+		}
+	}
+}
+
+// recordPulling keeps the images coming at each agent in the record, for the Fleet page and the
+// run's. It is the one writer, so writes are in order; a failed one is tried again.
+func (h *AgentHub) recordPulling(ctx context.Context) reconcileOutcome {
+	outcome := reconciled
+	for key, write := range h.unrecorded() {
+		writing, release := h.fence(ctx)
+		bounded, cancel := context.WithTimeout(writing, agentWriteTimeout)
+		err := h.records.SetPulling(bounded, key, write.generation, write.images)
+		cancel()
+		release()
+		if err != nil {
+			we := wideevent.Begin(h.emitter, "agent.pulling")
+			we.UUID("agent.key", key).Bool("degraded", true).Failure(err)
+			we.Emit()
+			outcome = reconcileFailed
+			continue
+		}
+		h.mutex.Lock()
+		if link, found := h.current[key]; found && link.generation == write.generation {
+			h.pool.mutex.Lock()
+			h.pool.recorded[key] = write.images
+			// a report during the write was compared with what the record held before it
+			if !slices.Equal(h.pool.pulling[key], write.images) {
+				signal(h.pulled)
+			}
+			h.pool.mutex.Unlock()
+		}
+		h.mutex.Unlock()
+	}
+	return outcome
 }
 
 // receivePool takes a pool report of an agent's current connection (B91). It is published under
@@ -274,13 +426,17 @@ func (h *AgentHub) receivePool(key uuid.UUID, generation int64, frame []byte) er
 	if err := protocol.Decode(frame, &pool); err != nil {
 		return err
 	}
+	changed := false
 	h.mutex.Lock()
 	link, found := h.current[key]
 	current := found && link.generation == generation
 	if current {
-		h.pool.report(key, pool)
+		changed = h.pool.report(key, pool)
 	}
 	h.mutex.Unlock()
+	if changed {
+		signal(h.pulled)
+	}
 	if current && h.observer != nil {
 		h.observer.PoolChanged()
 	}

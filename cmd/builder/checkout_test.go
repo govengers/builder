@@ -33,15 +33,15 @@ func (objectsAtHand) Fetch(context.Context, uuid.UUID, string, ...string) (strin
 	return "/nowhere", nil
 }
 
-func (objectsAtHand) Unpin(context.Context, uuid.UUID, string) error { return nil }
+func (objectsAtHand) Unpin(uuid.UUID, string) {}
+
+func (objectsAtHand) RemoveUnread(context.Context) error { return nil }
 
 func (objectsAtHand) UnpinAllBut(context.Context, func(string) bool) error { return nil }
 
 func (objectsAtHand) Load() error { return nil }
 
-func (objectsAtHand) Repair(context.Context, uuid.UUID, string, string) (bool, error) {
-	return false, nil
-}
+func (objectsAtHand) Repair(context.Context, uuid.UUID, string, string) error { return nil }
 
 // runtimeBeforeTheContainer is a runtime whose image and network exist: a run gets as far as its
 // workspace's checkout and no further.
@@ -133,6 +133,27 @@ func git(t *testing.T, gitDirectory, input string, arguments ...string) string {
 	return strings.TrimSpace(string(output))
 }
 
+// stored is the store that takes the project's fetches: where a pin nobody holds reads.
+func stored(t *testing.T, objects hostshare.Objects, project uuid.UUID) string {
+	t.Helper()
+	store, ok := objects.(*hostshare.Store)
+	require.True(t, ok)
+	directory, err := store.Source(t.Context(), project, "none")
+	require.NoError(t, err)
+	return directory
+}
+
+// unpinsSeen says each pin that was unpinned.
+type unpinsSeen struct {
+	hostshare.Objects
+	seen chan string
+}
+
+func (u *unpinsSeen) Unpin(project uuid.UUID, pin string) {
+	u.Objects.Unpin(project, pin)
+	u.seen <- pin
+}
+
 // A run's commit is fetched from the server's repository into the agent's real store before its
 // checkout starts, which finds the commit's tree there; the pin is gone once the run ended and the
 // objects stay (B80, B92, B99).
@@ -160,13 +181,14 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: filepath.Join(data, "builder"),
 		Runtime: runtimeBeforeTheContainer{}, Cgroups: execute.Cgroups{Root: "/sys/fs/cgroup"}, Logs: logs,
 		Checkout: func(ctx context.Context, assignment execute.Assignment, _ string) error {
-			foundTree = git(t, objects.GitDirectory(assignment.Project), "", "rev-parse", assignment.Commit+"^{tree}")
+			foundTree = git(t, stored(t, objects, assignment.Project), "", "rev-parse", assignment.Commit+"^{tree}")
 			return &execute.SummaryError{Summary: "the test's checkout ends here", Err: errors.New("enough")}
 		},
 	})
 	require.NoError(t, err)
 	run := uuid.New()
-	unpins := agent.NewUnpinner(objects, nil)
+	unpinned := &unpinsSeen{Objects: objects, seen: make(chan string, 1)}
+	unpins := agent.NewUnpinner(unpinned, nil)
 	unpinning, stop := context.WithCancel(t.Context())
 	defer stop()
 	go func() { _ = unpins.Run(unpinning) }()
@@ -184,13 +206,16 @@ func TestARunsCommitIsInTheStoreBeforeItsCheckout(t *testing.T) {
 	require.NoError(t, json.Unmarshal(execution.Stages, &stages))
 	require.Contains(t, stages, "fetch")
 	pins := "refs/pins/" + run.String() + "-1/" // the pair's pin (B92)
-	require.NotEmpty(t, git(t, objects.GitDirectory(project), "", "for-each-ref", pins), "the fetch pinned the pair")
+	require.NotEmpty(t, git(t, stored(t, objects, project), "", "for-each-ref", pins), "the fetch pinned the pair")
 	_, err = execution.Release(t.Context())
 	require.NoError(t, err)
-	require.Eventually(t, func() bool {
-		return git(t, objects.GitDirectory(project), "", "for-each-ref", pins) == ""
-	}, 10*time.Second, 20*time.Millisecond, "the release had the background unpin a run whose checkout failed")
-	require.Equal(t, "the tree's file", git(t, objects.GitDirectory(project), "", "cat-file", "blob", blob), "the objects stay until a prune")
+	select {
+	case pin := <-unpinned.seen:
+		require.Equal(t, run.String()+"-1", pin)
+	case <-time.After(10 * time.Second):
+		require.Fail(t, "the release had no background unpin of a run whose checkout failed")
+	}
+	require.Equal(t, "the tree's file", git(t, stored(t, objects, project), "", "cat-file", "blob", blob), "the objects stay until a prune")
 }
 
 // removalsThatWait is a runtime whose network removals wait for their context, and record the
@@ -267,21 +292,24 @@ func TestARemovalEndsWithTheShutdownAlone(t *testing.T) {
 	})
 }
 
-// objectsWithASlowUnpin fetch at once and unpin only when their context ends, as an unpin behind
-// another fetch of the project waiting out a collection does; asked says each unpin begun.
-type objectsWithASlowUnpin struct {
+// objectsWithASlowRemoval fetch at once and remove only when their context ends, as the removal of
+// a large store takes its time; asked says each removal begun, unpinned each pin let go.
+type objectsWithASlowRemoval struct {
 	objectsAtHand
-	asked chan string
+	asked    chan struct{}
+	unpinned chan string
 }
 
-func (o objectsWithASlowUnpin) Unpin(ctx context.Context, _ uuid.UUID, pin string) error {
-	o.asked <- pin
+func (o objectsWithASlowRemoval) Unpin(_ uuid.UUID, pin string) { o.unpinned <- pin }
+
+func (o objectsWithASlowRemoval) RemoveUnread(ctx context.Context) error {
+	o.asked <- struct{}{}
 	<-ctx.Done()
 	return ctx.Err()
 }
 
-// No run waits for its unpin, neither its verdict nor its release, which frees the slot at once:
-// the background unpins once the sandbox is gone (B92).
+// No run waits for a removal, neither its verdict nor its release, which lets the pin go and frees
+// the slot at once (B92, B146).
 func TestAVerdictDoesNotWaitForItsUnpin(t *testing.T) {
 	t.Parallel()
 	data, err := os.MkdirTemp("/tmp", "builder-")
@@ -289,7 +317,7 @@ func TestAVerdictDoesNotWaitForItsUnpin(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(data) })
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
 	require.NoError(t, err)
-	objects := objectsWithASlowUnpin{asked: make(chan string, 4)}
+	objects := objectsWithASlowRemoval{asked: make(chan struct{}, 4), unpinned: make(chan string, 4)}
 	unpins := agent.NewUnpinner(objects, nil)
 	unpinning, stop := context.WithCancel(t.Context())
 	defer stop()
@@ -307,17 +335,17 @@ func TestAVerdictDoesNotWaitForItsUnpin(t *testing.T) {
 		Limits: protocol.Limits{CPUs: 1, Memory: 1 << 30, Processes: 64}, ProbeImage: "example.com/agent:1",
 	}).Execute(t.Context(), protocol.Assign{Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: run, Fence: 1, Project: uuid.New(), Image: "example.com/sandbox:1", Timeout: 60},
 		func(time.Time) {})
-	require.Less(t, time.Since(began), time.Minute, "the verdict came without the unpin, which never ends by itself")
+	require.Less(t, time.Since(began), time.Minute, "the verdict came without the removal, which never ends by itself")
 	require.Equal(t, summaryRefused, execution.Outcome.Summary)
 	began = time.Now()
 	_, err = execution.Release(t.Context())
 	require.NoError(t, err)
-	require.Less(t, time.Since(began), time.Minute, "the release frees the slot without the unpin, which never ends by itself")
+	require.Less(t, time.Since(began), time.Minute, "the release frees the slot without the removal, which never ends by itself")
+	require.Equal(t, run.String()+"-1", <-objects.unpinned, "the release let the pair's pin go")
 	select {
-	case pin := <-objects.asked:
-		require.Equal(t, run.String()+"-1", pin, "the release had the background unpin the pair")
+	case <-objects.asked:
 	case <-time.After(5 * time.Second):
-		t.Fatal("no unpin came after the release")
+		require.Fail(t, "the release had no removal in the background")
 	}
 }
 

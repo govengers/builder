@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/urfave/cli/v3"
 
 	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/internal/push"
 	"github.com/govengers/builder/internal/snapshot"
 )
@@ -22,11 +24,13 @@ import (
 type Connection struct {
 	ServerURL string
 	APIKey    string
+	// Unit is the unit whose log the follower reads, none for a run's.
+	Unit follow.Unit
 }
 
 // LogFollower follows a run's log stream to its end frame (B72).
 type LogFollower interface {
-	Follow(ctx context.Context, runID string, offset int64, output io.Writer, connected follow.Connected) (follow.End, error)
+	Follow(ctx context.Context, runID string, offset int64, output io.Writer, events follow.Events) (follow.End, error)
 }
 
 // Options are the CLI's collaborators and the process it runs in. main fills them from the real
@@ -45,13 +49,21 @@ type Options struct {
 	NewFollower func(connection Connection) (LogFollower, error)
 	// TakeSnapshot is snapshot.Take (B67), SnapshotCommit snapshot.OfCommit (B11), PushSnapshot a push.Pusher's Push (B64, B68), which
 	// answers the commit it pushed.
-	TakeSnapshot   func(ctx context.Context, directory string) (snapshot.Snapshot, error)
+	TakeSnapshot func(ctx context.Context, directory string) (snapshot.Snapshot, error)
+	// Line is snapshot.Line: where the working directory stands (B127).
+	Line           func(ctx context.Context, directory string) (string, error)
 	SnapshotCommit func(ctx context.Context, directory, commit string) (snapshot.Snapshot, error)
 	PushSnapshot   func(ctx context.Context, directory string, taken snapshot.Snapshot, target push.Target) (string, error)
 	// APICommands, when set, is mounted as `builder api`: the generated command of every API
 	// route (pkg/command). It gets the arguments after `api`, the program's name first, and
 	// answers its own exit code; the CLI exits 4 for any that is not 0 (B63).
 	APICommands func(ctx context.Context, arguments []string) int
+	// AwaitGrace is how long a followed run with --ref may wait for its commit before the CLI
+	// says so (B113), 5 s when zero: a commit the server has is taken at once.
+	AwaitGrace time.Duration
+	// Lookups bound how long `builder log` tries the reads it needs before it can follow (--part,
+	// --source) while the server is away; zero values are those of a follow.
+	Lookups patience.Limits
 }
 
 // CLI runs the verbs.
@@ -64,8 +76,8 @@ type CLI struct {
 // New answers a CLI, or an error naming a missing collaborator.
 func New(options *Options) (*CLI, error) {
 	if options == nil || options.Stdout == nil || options.Stderr == nil || options.NewAPI == nil ||
-		options.NewFollower == nil || options.TakeSnapshot == nil || options.SnapshotCommit == nil || options.PushSnapshot == nil {
-		return nil, errors.New("cli: Stdout, Stderr, NewAPI, NewFollower, TakeSnapshot, SnapshotCommit and PushSnapshot are required")
+		options.NewFollower == nil || options.TakeSnapshot == nil || options.Line == nil || options.SnapshotCommit == nil || options.PushSnapshot == nil {
+		return nil, errors.New("cli: Stdout, Stderr, NewAPI, NewFollower, TakeSnapshot, Line, SnapshotCommit and PushSnapshot are required")
 	}
 	if options.WorkingDirectory == "" {
 		return nil, errors.New("cli: WorkingDirectory is required")
@@ -262,7 +274,12 @@ func (c *CLI) connect(command *cli.Command) (settings, API, error) {
 }
 
 func (c *CLI) follower(resolved settings) (LogFollower, error) {
-	return c.options.NewFollower(Connection{ServerURL: resolved.ServerURL, APIKey: resolved.APIKey})
+	return c.unitFollower(resolved, follow.Unit{})
+}
+
+// unitFollower is a follower of a unit's log, of a run's for the zero unit.
+func (c *CLI) unitFollower(resolved settings, unit follow.Unit) (LogFollower, error) {
+	return c.options.NewFollower(Connection{ServerURL: resolved.ServerURL, APIKey: resolved.APIKey, Unit: unit})
 }
 
 // requireArgument answers the single positional argument of a verb.

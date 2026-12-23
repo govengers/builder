@@ -186,8 +186,8 @@ func requireSealKeys(ctx context.Context, secrets *service.OriginSecrets, projec
 	return nil
 }
 
-// originRequests hands the projects' fetch requests to the origin service, which is built after
-// the project service: main sets it before anything runs.
+// originRequests hands the projects' fetch requests and the intake's waits to the origin service,
+// which is built after both: main sets it before anything runs.
 type originRequests struct {
 	origins atomic.Pointer[service.OriginService]
 }
@@ -195,6 +195,55 @@ type originRequests struct {
 func (r *originRequests) Request(project uuid.UUID) {
 	if origins := r.origins.Load(); origins != nil {
 		origins.Request(project)
+	}
+}
+
+// Register, Await, News, Told, Waiting, Waits and Forget are the intake's waits for a commit (B113), asked only after
+// Mirrors answered nil.
+func (r *originRequests) Register(project, run uuid.UUID) service.OriginTicket {
+	if origins := r.origins.Load(); origins != nil {
+		return origins.Register(project, run)
+	}
+	return service.OriginTicket{}
+}
+
+func (r *originRequests) Await(run uuid.UUID, generation int64, ticket service.OriginTicket) service.OriginAnswer {
+	if origins := r.origins.Load(); origins != nil {
+		return origins.Await(run, generation, ticket)
+	}
+	return service.OriginAbsent
+}
+
+func (r *originRequests) News(run uuid.UUID) (string, bool) {
+	if origins := r.origins.Load(); origins != nil {
+		return origins.News(run)
+	}
+	return "", false
+}
+
+func (r *originRequests) Told(run uuid.UUID, failure string) {
+	if origins := r.origins.Load(); origins != nil {
+		origins.Told(run, failure)
+	}
+}
+
+func (r *originRequests) Waiting() []uuid.UUID {
+	if origins := r.origins.Load(); origins != nil {
+		return origins.Waiting()
+	}
+	return nil
+}
+
+func (r *originRequests) Waits(run uuid.UUID) (model.CommitWait, bool) {
+	if origins := r.origins.Load(); origins != nil {
+		return origins.Waits(run)
+	}
+	return model.CommitWait{}, false
+}
+
+func (r *originRequests) Forget(run uuid.UUID) {
+	if origins := r.origins.Load(); origins != nil {
+		origins.Forget(run)
 	}
 }
 
@@ -231,7 +280,7 @@ func newMirror(values *originConfiguration, parts mirrorParts) (*service.MirrorF
 }
 
 // newOrigins builds the origin service on the relay (B111, B112) and the webhook's controller.
-func newOrigins(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error)) (*service.OriginService, *controller.WebhookController, error) {
+func newOrigins(options *applicationOptions, businessServices *services, reached *clients, feedErrors func(err error), woken func(runs []uuid.UUID)) (*service.OriginService, *controller.WebhookController, error) {
 	relay, err := newOriginRelay(&options.Origin, options.Metrics)
 	if err != nil {
 		return nil, nil, err
@@ -261,6 +310,7 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 		Room: reached.room, Unavailable: reached.mirror,
 		Metrics: originMetrics, Emitter: options.Emitter, ChangeFeed: options.Leader.Feed(feed), Secrets: businessServices.secrets,
 		Ended: businessServices.trust.Ended, // the trust index follows every fetch's publication (B114)
+		Woken: woken,                        // the intakes of the runs that wait for a commit (B113)
 	})
 	if err != nil {
 		return nil, nil, err

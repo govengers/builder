@@ -16,7 +16,7 @@ func TestACopyTakesTheOriginalAtItsEnd(t *testing.T) {
 	t.Parallel()
 	logs := newLogs(t, 8, 4)
 	run := uuid.New()
-	copier, err := logs.Copy(run)
+	copier, err := logs.Copy(run, 1)
 	require.NoError(t, err)
 	_, err = logs.Create(run)
 	require.ErrorIs(t, err, runlog.ErrWriting, "one writer")

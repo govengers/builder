@@ -2,16 +2,21 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/snapshot"
+	"github.com/govengers/builder/pkg/api"
 )
 
 // reporter writes what a verb has to say: for a person (the log on standard output, progress
@@ -26,6 +31,7 @@ type reporter interface {
 	// refNotPushed is a commit of --ref the server lacks that cannot be pushed; the run's verdict
 	// stands. It goes to standard error in both forms.
 	refNotPushed(ref string, failure error)
+	noLine(failure error)
 	// maintenance is a push the server's object collection refused, tried again at until.
 	maintenance(until time.Time)
 	// retrying is the request of a run sent again: its attempt-th attempt after wait, because of
@@ -34,9 +40,23 @@ type reporter interface {
 	// following is a connection to the log stream of run that opened: at offset, the attempt-th
 	// connection of this follow.
 	following(runID string, offset int64, attempt int)
+	// serverLost is a follow whose server gives no answer, tried again for patience; serverBack the
+	// connection that opened after it. Each is one line on standard error, in both forms.
+	serverLost(runID string, cause error, patience time.Duration)
+	serverBack(runID string, offset int64, attempt int)
+	// serverAnswers is the end of a loss before the follow: a read of `builder log` succeeded.
+	serverAnswers()
+	// awaiting is a run with --ref that waits for its commit, which the server fetches from the
+	// project's origin (B113).
+	awaiting(run Run)
 	// log is the writer the log of run goes to; its Close flushes what it holds.
 	log(runID string) io.WriteCloser
 	ended(outcome runOutcome)
+	// firstFailure is a followed units run's first red unit, told once while its log is followed
+	// (B124); ended does not say it again.
+	firstFailure(runID string, failure api.FirstFailure)
+	// unitEnded is the end of a followed unit's or build's log (end.Kind): how it stands.
+	unitEnded(runID, unit string, end follow.End, exit ExitCode)
 	// partsUnread is a split run whose parts could not be read for its table; it goes to standard
 	// error in both forms.
 	partsUnread(runID string, failure error)
@@ -76,6 +96,11 @@ func reattachCommand(runID string) string {
 type humanReporter struct {
 	stdout io.Writer
 	stderr io.Writer
+	// mutex orders the lines: what a waiting run waits for is said beside the following, and so is
+	// the first failure.
+	mutex sync.Mutex
+	// toldFailure says the first failure was said while the log was followed.
+	toldFailure bool
 }
 
 func (h *humanReporter) snapshotTaken(taken snapshot.Snapshot, duration time.Duration) {
@@ -92,6 +117,10 @@ func (h *humanReporter) pushed(requested RequestedRun, commit string, duration t
 
 func (h *humanReporter) pushingRef(lacking Run) {
 	h.line("run %s: %s; %s is judged as a snapshot: its tree is pushed from this repository", lacking.ID, lacking.Summary, short(lacking.Commit))
+}
+
+func (h *humanReporter) noLine(failure error) {
+	h.line("this run replaces no earlier one: %s", failure)
 }
 
 func (h *humanReporter) refNotPushed(ref string, failure error) {
@@ -114,12 +143,24 @@ func (h *humanReporter) following(runID string, offset int64, attempt int) {
 	h.line("following run %s again from byte %d (attempt %d)", runID, offset, attempt)
 }
 
+func (h *humanReporter) awaiting(run Run) {
+	why := ""
+	if run.WaitingFailure != "" {
+		why = "; the origin could not be fetched: " + run.WaitingFailure
+	}
+	h.line("run %s waits since %s for commit %s, which the server fetches from the project's origin%s",
+		run.ID, run.CreatedAt.Local().Format(time.RFC3339), short(run.Commit), why)
+}
+
 func (h *humanReporter) log(string) io.WriteCloser {
 	return nopCloser{Writer: h.stdout}
 }
 
 func (h *humanReporter) ended(outcome runOutcome) {
 	h.line("%s", humanSummary(outcome))
+	if failure := outcome.Run.FirstFailure; failure != nil && !h.toldFailure {
+		h.line("%s", firstFailureLine(outcome.Run.ID, *failure))
+	}
 	if line := loadLine(outcome.Run); line != "" {
 		h.line("%s", line)
 	}
@@ -129,6 +170,20 @@ func (h *humanReporter) ended(outcome runOutcome) {
 	for _, line := range partTable(outcome.Parts) {
 		h.line("%s", line)
 	}
+}
+
+func (h *humanReporter) firstFailure(runID string, failure api.FirstFailure) {
+	h.toldFailure = true
+	h.line("%s", firstFailureLine(runID, failure))
+}
+
+func (h *humanReporter) unitEnded(runID, unit string, end follow.End, _ ExitCode) {
+	what := "unit " + unit
+	if end.Kind == buildKind {
+		what = "build"
+	}
+	verdict := verdictWord(Run{Verdict: Verdict(end.Verdict), TimedOut: end.TimedOut})
+	h.line("%s of run %s: %s", what, runID, cmp.Or(verdict, end.State))
 }
 
 func (h *humanReporter) runUnread(runID string, failure error) {
@@ -144,6 +199,10 @@ func (h *humanReporter) detached(runID string) {
 }
 
 func (h *humanReporter) cancelled(run Run) {
+	if run.Summary != "" {
+		h.line("run %s %s: %s", run.ID, run.State, run.Summary)
+		return
+	}
 	h.line("run %s %s", run.ID, run.State)
 }
 
@@ -155,6 +214,12 @@ func (h *humanReporter) listed(run Run) {
 	agent := ""
 	if run.Agent != "" {
 		agent = "  " + oneLine(run.Agent)
+	}
+	switch run.WaitingFor {
+	case string(model.WaitingForPush):
+		agent += "  for its push"
+	case string(model.WaitingForCommit):
+		agent += "  for commit " + short(run.Commit)
 	}
 	_, _ = fmt.Fprintf(h.stdout, "%s  %-9s  %-9s  %s  %s  %s%s\n", run.ID, run.State, verdict, run.Project, run.Recipe, run.CreatedAt.Format(time.RFC3339), agent) // a failed write is recorded by CLI.Run, which then exits 4
 }
@@ -177,6 +242,8 @@ func (h *humanReporter) failed(err error) {
 }
 
 func (h *humanReporter) line(format string, arguments ...any) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
 	_, _ = fmt.Fprintf(h.stderr, format+"\n", arguments...) // a failed write is recorded by CLI.Run, which then exits 4
 }
 
@@ -269,6 +336,9 @@ type jsonReporter struct {
 	encoder  *json.Encoder
 	failures *outputFailures
 	stderr   *humanReporter
+	mutex    sync.Mutex // orders the events, as humanReporter's does the lines
+	// toldFailure says the first failure's event was emitted.
+	toldFailure bool
 }
 
 func newJSONReporter(stdout, stderr io.Writer, failures *outputFailures) *jsonReporter {
@@ -297,6 +367,10 @@ func (j *jsonReporter) pushingRef(lacking Run) {
 	j.emit(map[string]any{"event": "pushingRef", "run": lacking.ID, "commit": lacking.Commit, "summary": lacking.Summary})
 }
 
+func (j *jsonReporter) noLine(failure error) {
+	j.stderr.noLine(failure)
+}
+
 func (j *jsonReporter) refNotPushed(ref string, failure error) {
 	j.stderr.refNotPushed(ref, failure)
 }
@@ -307,6 +381,13 @@ func (j *jsonReporter) maintenance(until time.Time) {
 
 func (j *jsonReporter) following(runID string, offset int64, attempt int) {
 	j.emit(map[string]any{"event": "following", "run": runID, "offset": offset, "attempt": attempt})
+}
+
+func (j *jsonReporter) awaiting(run Run) {
+	j.emit(map[string]any{
+		"event": "waiting", "run": run.ID, "waitingFor": run.WaitingFor, "commit": run.Commit,
+		"since": run.CreatedAt.UTC().Format(time.RFC3339), "failure": nullable(run.WaitingFailure),
+	})
 }
 
 func (j *jsonReporter) log(runID string) io.WriteCloser {
@@ -320,18 +401,42 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 	event := map[string]any{
 		"event": "end", "run": run.ID, "state": run.State, "verdict": nullable(string(run.Verdict)),
 		"exitCode": run.ExitCode, "timedOut": run.TimedOut, "summary": run.Summary, "exit": outcome.Exit,
-		"durationsMs": durationsInMilliseconds(outcome.Durations),
-		"stages":      stagesOrEmpty(run.StageDurations),
-		"load":        run.Load,
-		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
+		"durationsMs":  durationsInMilliseconds(outcome.Durations),
+		"stages":       stagesOrEmpty(run.StageDurations),
+		"load":         run.Load,
+		"firstFailure": run.FirstFailure,
+		"replayed":     run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
 	}
 	for _, part := range outcome.Parts {
 		j.emit(partEvent(run.ID, part))
+	}
+	if run.FirstFailure != nil && !j.toldFailure { // the log ended before the run's change arrived
+		j.firstFailure(run.ID, *run.FirstFailure)
 	}
 	j.emit(event) // the last event of a followed run
 	if outcome.Exit == ExitFailure {
 		j.stderr.ended(outcome)
 	}
+}
+
+func (j *jsonReporter) firstFailure(runID string, failure api.FirstFailure) {
+	j.toldFailure = true
+	j.emit(map[string]any{"event": "firstFailure", "run": runID, "firstFailure": failure})
+}
+
+func (j *jsonReporter) unitEnded(runID, unit string, end follow.End, exit ExitCode) {
+	event := map[string]any{"event": "unitEnd", "run": runID, "unit": unit, "state": end.State, "verdict": nullable(end.Verdict), "timedOut": end.TimedOut, "exit": exit}
+	if end.Attempt > 0 {
+		event["attempt"] = end.Attempt
+	}
+	if end.Generation != nil {
+		event["generation"] = *end.Generation
+	}
+	if end.Kind == buildKind {
+		event["event"] = "buildEnd"
+		delete(event, "unit")
+	}
+	j.emit(event)
 }
 
 func (j *jsonReporter) runUnread(runID string, failure error) {
@@ -348,7 +453,7 @@ func (j *jsonReporter) detached(runID string) {
 }
 
 func (j *jsonReporter) cancelled(run Run) {
-	j.emit(map[string]any{"event": "cancelled", "run": run.ID, "state": run.State})
+	j.emit(map[string]any{"event": "cancelled", "run": run.ID, "state": run.State, "summary": run.Summary})
 }
 
 func (j *jsonReporter) listed(run Run) {
@@ -374,6 +479,8 @@ func (j *jsonReporter) emit(event any) {
 }
 
 func (j *jsonReporter) encode(event any) error {
+	j.mutex.Lock()
+	defer j.mutex.Unlock()
 	err := j.encoder.Encode(event)
 	if err != nil {
 		j.failures.record(fmt.Errorf("encode an event: %w", err))
@@ -466,3 +573,41 @@ func (l *logLines) Close() error {
 	l.pending = nil
 	return err
 }
+
+func (h *humanReporter) serverLost(runID string, cause error, patience time.Duration) {
+	h.line("lost the server while following run %s, trying again for up to %s: %v", runID, patience, cause)
+}
+
+func (h *humanReporter) serverBack(runID string, offset int64, _ int) {
+	h.line("the server is back; following run %s again from byte %d", runID, offset)
+}
+
+func (h *humanReporter) serverAnswers() {
+	h.line("the server is back")
+}
+
+func (j *jsonReporter) serverAnswers() {
+	j.stderr.serverAnswers()
+}
+
+func (j *jsonReporter) serverLost(runID string, cause error, patience time.Duration) {
+	j.stderr.serverLost(runID, cause, patience)
+}
+
+// serverBack is a following event as any connection's, and the line on standard error.
+func (j *jsonReporter) serverBack(runID string, offset int64, attempt int) {
+	j.following(runID, offset, attempt)
+	j.stderr.serverBack(runID, offset, attempt)
+}
+
+// firstFailureLine names a units run's first red unit and how to read its log.
+func firstFailureLine(runID string, failure api.FirstFailure) string {
+	line := "first failure: " + failure.Unit
+	if len(failure.Tests) > 0 {
+		line += " (" + strings.Join(failure.Tests, ", ") + ")"
+	}
+	return line + "; its log: " + reattachCommand(runID) + " --unit " + failure.Unit
+}
+
+// buildKind is the kind the end frame of a build's log names.
+const buildKind = "build"

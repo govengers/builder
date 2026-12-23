@@ -1,0 +1,17 @@
+{
+  "recipes": [
+    {
+      "name": "check",
+      "kind": "check",
+      "timeoutSeconds": 900,
+      "parts": [
+        { "name": "service", "command": ["just", "part-service"], "shards": 3 },
+        { "name": "rest", "command": ["just", "part-rest"] },
+        { "name": "unit", "command": ["just", "part-unit"] },
+        { "name": "ui", "command": ["just", "part-ui"], "image": "builder-browser:playwright-1.65.1" }
+      ]
+    },
+    { "name": "coverage", "kind": "full", "timeoutSeconds": 1800, "command": ["just", "test"] },
+    { "name": "vulncheck", "kind": "full", "timeoutSeconds": 600, "command": ["just", "vulncheck"] }
+  ]
+}

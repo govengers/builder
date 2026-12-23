@@ -392,7 +392,8 @@ func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error
 	}
 }
 
-// Images answers every project's id and image, the pool's targets (B91), page by page.
+// Images answers the pool's targets (B91), page by page: each project's images and those of its
+// open runs.
 func (r *ProjectRepository) Images(ctx context.Context) ([]model.ProjectImage, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var images []model.ProjectImage
@@ -403,9 +404,8 @@ func (r *ProjectRepository) Images(ctx context.Context) ([]model.ProjectImage, e
 			return nil, fmt.Errorf("projects' images: %w", mapError(err))
 		}
 		for _, row := range page {
-			images = append(images, model.ProjectImage{Project: row.ID, Image: row.Image})
-			for _, image := range row.PartImages {
-				images = append(images, model.ProjectImage{Project: row.ID, Image: image})
+			for _, image := range row.Images {
+				images = append(images, model.ProjectImage{Project: row.ID, Name: row.Name, Image: image})
 			}
 		}
 		if len(page) < int(r.mirroredPage) {

@@ -13,7 +13,11 @@ services:
   agent:
     image: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
     entrypoint: ["/sbin/tini", "--", "/builder", "agent"]
-    restart: unless-stopped
+    # on-failure, not unless-stopped: a drained agent exits 0 and stays down (B153); a stop by SIGTERM exits 143,
+    # so a reboot of the host starts the agent again.
+    restart: on-failure
+    # named, so that a SIGUSR1 sent with docker is not taken for a stop, which would end the restarts
+    stop_signal: SIGTERM
     # The sandboxes' user (B90), in the socket's group; no capability: an overlay's leftovers are emptied by a
     # one-shot container of this image (B101).
     user: "1000:1000"
@@ -33,12 +37,15 @@ services:
       METRICS_ADDRESS: ":9091"
       BUILDER_URL: ${BUILDER_URL:?set BUILDER_URL in .env to the server's URL as this host reaches it}
       BUILDER_AGENT_KEY: ${BUILDER_AGENT_KEY:?set BUILDER_AGENT_KEY in .env to this host's own agent key}
+      RUNTIME: docker # this host's engine; a cluster's agent is deploy/kubernetes (B156)
       DOCKER_SOCKET: /var/run/docker.sock
       # The server's repositories are on another host: fetched over its upload-pack routes (B134).
       OBJECTS_FROM: server
       AGENT_IMAGE: ${BUILDER_IMAGE:-ghcr.io/govengers/builder}:${BUILDER_TAG:?set BUILDER_TAG in .env}
       CGROUP_ROOT: /sys/fs/cgroup
       RUNS_AT_ONCE: ${RUNS_AT_ONCE:-4}
+      # The only projects this agent takes work of, names separated by commas (B158); empty for every one.
+      PROJECTS: ${PROJECTS:-}
       SANDBOX_CPUS: ${SANDBOX_CPUS:-4}
       SANDBOX_MEMORY_MEBIBYTES: ${SANDBOX_MEMORY_MEBIBYTES:-8192}
       SANDBOX_PROCESSES: ${SANDBOX_PROCESSES:-4096}

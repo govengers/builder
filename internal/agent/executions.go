@@ -34,7 +34,7 @@ type Executions interface {
 	RemoveOrphanLogs(held func(run uuid.UUID) bool) error
 	Background(ctx context.Context) error
 	UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) (malformed []string, err error)
-	ProveCgroups(ctx context.Context) error
+	Prove(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
 	Resync(ctx context.Context)
@@ -47,8 +47,8 @@ type Executions interface {
 // agent's store first (stage `fetch`, B80, B92, B99), pinned by the pair (pairPin) until the execution
 // ended; then it runs in a sandbox of its own id (never reused, B90) under the agent's limits, with
 // the job's environment of B87. The workspace's checkout reads the store itself: the execution,
-// and with it the checkout, starts only once the run's fetch succeeded. The start check of B88
-// probes the runtime's cgroups with probeImage, the agent's own image, by the id the runtime
+// and with it the checkout, starts only once the run's fetch succeeded. The start check (B88, B156)
+// proves a sandbox of the runtime with probeImage, the agent's own image, by the id the runtime
 // answers for it (B74).
 func ExecutionsOf(options ExecutionsOptions) Executions {
 	unpins := options.Unpins
@@ -61,7 +61,8 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
 		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
 		boundInterval: cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
-		architecture:  options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
+		binaries:      options.Binaries, files: options.Files,
+		architecture: options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
 	}
 }
 
@@ -74,7 +75,12 @@ type ExecutionsOptions struct {
 	Runtime  execute.Runtime
 	Objects  hostshare.Objects
 	Unpins   *Unpinner
-	Limits   protocol.Limits
+	// Binaries are the units' test binaries, which a unit run's build and units need (B143).
+	Binaries *hostshare.Binaries
+	// Files moves a split run's files between agents (B140, B144); without it an assignment that
+	// has such files is errored.
+	Files  hostshare.Files
+	Limits protocol.Limits
 	// TmpfsBytes is every sandbox's tmpfs at /tmp, 0 for none (B90); it fits Limits.Memory.
 	TmpfsBytes int64
 	ProbeImage string
@@ -103,6 +109,8 @@ type executions struct {
 	sweepInterval time.Duration
 	boundInterval time.Duration
 	architecture  protocol.Architecture
+	binaries      *hostshare.Binaries
+	files         hostshare.Files
 	// buildOutputsBytes bounds a build's outputs (B123).
 	buildOutputsBytes int64
 }
@@ -123,12 +131,12 @@ func (e *executions) Background(ctx context.Context) error {
 	return errors.Join(unpinned, swept, bounded)
 }
 
-func (e *executions) ProveCgroups(ctx context.Context) error {
+func (e *executions) Prove(ctx context.Context) error {
 	id, err := e.runtime.Digest(ctx, e.probeImage)
 	if err != nil {
 		return fmt.Errorf("look the agent's image %s up: %w", e.probeImage, err)
 	}
-	return e.executor.ProveCgroups(ctx, e.probeImage, id)
+	return e.executor.Prove(ctx, e.probeImage, id, e.limits)
 }
 
 // The budget before a run's command (B85, B92, B117 (6)): its fetch and its sandbox's preparation
@@ -144,19 +152,22 @@ const (
 
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
 	pin := pairPin(runs.Pair{Assignment: assign.Assignment, Fence: assign.Fence})
-	unpin := func() { e.unpins.QueueReleased(assign.Project, pin) } // in the background: no run waits for it
+	unpin := func() { e.unpins.Unpin(assign.Project, pin) } // at once: only removals wait in the background
 	began := time.Now()
 	budget := began.Add(preparationBudget)
 	err := e.fetch(ctx, budget, assign.Project, pin, assign.Commit)
-	fetched := time.Since(began)
 	if err != nil {
+		fetched := time.Since(began)
 		return runs.Execution{
 			Outcome: protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: fetchSummary(err)},
 			Stages:  execute.Stages{Fetch: &fetched}.JSON(),
 			Release: func(context.Context) (runs.Release, error) { unpin(); return runs.Release{}, nil }, // a partial fetch's pin
 		}
 	}
-	job, refused := e.jobOf(assign)
+	bounded, cancel := context.WithDeadline(ctx, budget) // a unit's binary comes within it too
+	job, refused := e.jobOf(bounded, assign)
+	cancel()
+	fetched := time.Since(began)
 	if refused != nil {
 		return runs.Execution{
 			Outcome: *refused, Stages: execute.Stages{Fetch: &fetched}.JSON(),
@@ -170,7 +181,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 		Environment: job.environment, Directory: job.directory, Limits: e.limits, Started: started, PrepareBy: budget, Output: job.output,
 	})
 	result.Stages.Fetch = &fetched
-	outcome := protocol.OutcomeOf(result.Outcome)
+	outcome := protocol.OutcomeOf(job.judged(result))
 	results, failed := job.results(ctx, result) // after `exited`, before the release (B123)
 	if failed != nil {
 		outcome, results = *failed, nil
@@ -264,8 +275,6 @@ func fetchSummary(err error) string {
 		return "the run's objects could not be fetched: the project's repository was under maintenance"
 	case errors.Is(err, hostshare.ErrCommitMissing):
 		return "the run's objects could not be fetched: the project's repository lacks the commit"
-	case errors.Is(err, hostshare.ErrStoreDamaged):
-		return "the run's objects could not be fetched: the agent's object store is damaged while other runs read it"
 	case errors.Is(err, hostshare.ErrNoRepository):
 		return "the run's objects could not be fetched: the server has no repository of the project"
 	case errors.Is(err, hostshare.ErrUnavailable) && !errors.Is(err, context.Canceled):
@@ -279,25 +288,18 @@ func fetchSummary(err error) string {
 	}
 }
 
-// summaryDamaged is the verdict of a run whose checkout missed objects of a store other runs read.
-const summaryDamaged = "the sandbox could not be prepared: the agent's object store lacks objects of the run's tree while other runs read it"
-
-// RepairingCheckout is checkout, and once more into the emptied workspace when it failed for objects
-// the store lacks and the store was repaired (B146). The tree's own fault is not the store's.
+// RepairingCheckout is checkout, and once more into the emptied workspace when it failed: the
+// objects are then fetched into a new store (B146). The tree's own fault is not the store's, nor is
+// a checkout refused before it read any.
 func RepairingCheckout(objects hostshare.Objects, checkout execute.Checkout) execute.Checkout {
 	return func(ctx context.Context, assignment execute.Assignment, directory string) error {
 		failed := checkout(ctx, assignment, directory)
-		if failed == nil || ctx.Err() != nil || errors.Is(failed, workspace.ErrTree) {
+		var refused *execute.SummaryError
+		if failed == nil || ctx.Err() != nil || errors.Is(failed, workspace.ErrTree) || errors.As(failed, &refused) && refused.Unread {
 			return failed
 		}
-		repaired, err := objects.Repair(ctx, assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}), assignment.Commit)
-		switch {
-		case errors.Is(err, hostshare.ErrStoreDamaged):
-			return &execute.SummaryError{Summary: summaryDamaged, Err: errors.Join(failed, err)}
-		case err != nil:
+		if err := objects.Repair(ctx, assignment.Project, assignment.Pin(), assignment.Commit); err != nil {
 			wideevent.FromContext(ctx).Err("store.repair_error", err)
-			return failed
-		case !repaired:
 			return failed
 		}
 		if err := emptyWorkspace(directory); err != nil {
@@ -330,13 +332,13 @@ func emptyWorkspace(directory string) error {
 }
 
 // UnpinningCheckout is checkout followed, once it succeeded, by the unpin of the run's objects,
-// queued on unpins: the workspace holds the tree then (B92), and the launch never waits for it.
+// through unpins: the workspace holds the tree then (B92), and the launch waits for no removal.
 func UnpinningCheckout(unpins *Unpinner, checkout execute.Checkout) execute.Checkout {
 	return func(ctx context.Context, assignment execute.Assignment, workspace string) error {
 		if err := checkout(ctx, assignment, workspace); err != nil {
 			return err
 		}
-		unpins.QueueCheckedOut(assignment.Project, pairPin(runs.Pair{Assignment: assignment.ID, Fence: assignment.Fence}))
+		unpins.Unpin(assignment.Project, assignment.Pin())
 		return nil
 	}
 }
@@ -347,7 +349,7 @@ func (e *executions) LogBytes(pair runs.Pair) int64 { return e.executor.LogBytes
 // still queued never takes the pin of the assignment's next fence (an M3 assignment's id is its
 // run's, which a reassignment keeps).
 func pairPin(pair runs.Pair) string {
-	return pair.Assignment.String() + "-" + strconv.FormatInt(pair.Fence, 10)
+	return execute.Assignment{ID: pair.Assignment, Fence: pair.Fence}.Pin()
 }
 
 // pinKind is what a pin in the agent's object store names.

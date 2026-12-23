@@ -3,9 +3,9 @@
 import { expect, request as playwrightRequest, test, type APIRequestContext, type Page, type WebSocketRoute } from '@playwright/test'
 import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { startServer, type Server } from './global-setup'
 
 export const adminKey = (): string => process.env['E2E_ADMIN_KEY']!
@@ -45,19 +45,41 @@ export async function createProject(client: APIRequestContext, name: string, com
   expect(response.status(), await response.text()).toBe(201)
 }
 
+/** What a checkout of builderRun holds and where its run goes; the journeys' server's `check` by default. */
+export interface BuilderRunOptions {
+  recipe?: string
+  /** The checkout's files by path. */
+  files?: Record<string, string>
+  server?: { base: string; adminKey: string }
+}
+
 /**
- * Runs `builder run check --no-follow` (the built CLI, E2E_BUILDER) in a fresh git repository
- * against the journeys' server: the CLI snapshots the tree, requests the run and pushes it
+ * A step of a recipe that waits until the journey opens it: `wait` is the shell command for the
+ * recipe (bounded to a minute), `open` lets it through. The recipe runs on this host (fakedocker).
+ */
+export function gate(): { wait: string; open: () => void } {
+  const file = join(tmpdir(), `builder-ui-e2e-gate-${randomBytes(8).toString('hex')}`)
+  return {
+    wait: `n=0; until [ -e '${file}' ]; do n=$((n+1)); [ $n -lt 600 ] || exit 9; sleep 0.1; done`,
+    open: () => writeFileSync(file, ''),
+  }
+}
+
+/**
+ * Runs `builder run <recipe> --no-follow` (the built CLI, E2E_BUILDER) in a fresh git repository
+ * against the server: the CLI snapshots the tree, requests the run and pushes it
  * (B10, B11). Answers the run's id from the CLI's JSON events; removes the repository and the CLI's
  * home afterwards.
  */
-export function builderRun(project: string, key = adminKey()): string {
+export function builderRun(project: string, options: BuilderRunOptions = {}): string {
+  const { recipe = 'check', files = { README: 'a checkout of the journeys\n' } } = options
+  const { base, adminKey: key } = options.server ?? { base: process.env['E2E_BASE_URL']!, adminKey: adminKey() }
   const work = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-checkout-'))
   const home = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-home-'))
   const environment = {
     ...process.env, HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
     GIT_AUTHOR_NAME: 'e2e', GIT_AUTHOR_EMAIL: 'e2e@example.com', GIT_COMMITTER_NAME: 'e2e', GIT_COMMITTER_EMAIL: 'e2e@example.com',
-    BUILDER_URL: process.env['E2E_BASE_URL']!, BUILDER_API_KEY: key, BUILDER_PROJECT: project,
+    BUILDER_URL: base, BUILDER_API_KEY: key, BUILDER_PROJECT: project,
   }
   const run = (command: string, ...arguments_: string[]): string => {
     const result = spawnSync(command, arguments_, { cwd: work, env: environment, encoding: 'utf8' })
@@ -65,11 +87,14 @@ export function builderRun(project: string, key = adminKey()): string {
     return result.stdout
   }
   try {
-    writeFileSync(join(work, 'README'), 'a checkout of the journeys\n')
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(work, path)), { recursive: true })
+      writeFileSync(join(work, path), content)
+    }
     run('git', 'init', '--quiet')
-    run('git', 'add', 'README')
+    run('git', 'add', '.')
     run('git', 'commit', '--quiet', '-m', 'start')
-    const events = run(resolve(import.meta.dirname, '..', process.env['E2E_BUILDER']!), 'run', 'check', '--no-follow', '--json')
+    const events = run(resolve(import.meta.dirname, '..', process.env['E2E_BUILDER']!), 'run', recipe, '--no-follow', '--json')
       .split('\n').filter((line) => line.trim() !== '').map((line) => JSON.parse(line) as { event?: string; run?: string })
     const requested = events.find((event) => event.event === 'requested')
     expect(requested?.run, events.map((event) => JSON.stringify(event)).join('\n')).toBeDefined()
@@ -114,11 +139,12 @@ export async function awaitState(client: APIRequestContext, id: string, state: s
 
 /**
  * Connects an agent with the key (test/fakeagent, E2E_FAKEAGENT): it says hello with two slots and
- * holds the connection until stopped, which ends it, so the server records the agent as gone.
+ * holds the connection until stopped, which ends it, so the server records the agent as gone. env
+ * is what else the agent reads, such as the units it takes (test/fakeagent/units.go).
  */
-export async function connectAgent(key: string, base = process.env['E2E_BASE_URL']!): Promise<{ stop: () => Promise<void> }> {
+export async function connectAgent(key: string, base = process.env['E2E_BASE_URL']!, env: Record<string, string> = {}): Promise<{ drain: () => void; stop: () => Promise<void> }> {
   const agent = spawn(resolve(import.meta.dirname, '..', process.env['E2E_FAKEAGENT']!), [], {
-    env: { ...process.env, FAKEAGENT_URL: base, FAKEAGENT_KEY: key }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, ...env, FAKEAGENT_URL: base, FAKEAGENT_KEY: key }, stdio: ['ignore', 'pipe', 'pipe'],
   })
   await new Promise<void>((connected, fail) => {
     let output = ''
@@ -130,6 +156,7 @@ export async function connectAgent(key: string, base = process.env['E2E_BASE_URL
     agent.on('exit', (code) => fail(new Error(`the agent ended (${code}) before its welcome: ${output}`)))
   })
   return {
+    drain: () => void agent.kill('SIGUSR1'),
     stop: async () => {
       if (agent.exitCode !== null || agent.signalCode !== null) return
       agent.kill('SIGTERM')

@@ -9,21 +9,24 @@ import (
 	"io"
 	"math"
 	"os"
+	"path"
 	"path/filepath"
-	"strings"
 	"syscall"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // The sandbox's directories of the agent's (B123), beside its workspace: inputs is mounted
 // read-only at /opt/builder/inputs, outputs read-write at /opt/builder/outputs; both go with the
 // sandbox's release.
 const (
-	inputsDirectory  = "inputs"
-	outputsDirectory = "outputs"
+	inputsDirectory    = "inputs"
+	outputsDirectory   = "outputs"
+	workspaceDirectory = "workspace"
 )
 
 // Input is one file the agent places into a sandbox's inputs before the job (B123): Name its name
-// there, one clean path component; Path the file on the host, the agent's own (a unit's binary in
+// there, a clean relative path, one component for all but a closing part's inputs (B140); Path the file on the host, the agent's own (a unit's binary in
 // the build's bin/, the build's plan).
 type Input struct {
 	Name string
@@ -50,8 +53,11 @@ func placeInputs(directory string, inputs []Input) (int, error) {
 	defer func() { _ = root.Close() }()
 	copied := 0
 	for _, input := range inputs {
-		if !cleanInputName(input.Name) {
-			return copied, fmt.Errorf("the input name %q is not one clean path component", input.Name)
+		if !model.IsBlobName(input.Name) {
+			return copied, fmt.Errorf("the input name %q is not a clean relative path", input.Name)
+		}
+		if err := root.MkdirAll(path.Dir(input.Name), 0o755); err != nil { // the sandbox's user reads it
+			return copied, fmt.Errorf("the input %q: %w", input.Name, err)
 		}
 		if os.Link(input.Path, filepath.Join(directory, input.Name)) != nil {
 			if err := copyInput(root, input); err != nil { // another file system, or no right to link
@@ -85,20 +91,6 @@ func checkPlaced(root *os.Root, input Input) error {
 		return fmt.Errorf("%w: %s", ErrInputChanged, input.Name)
 	}
 	return nil
-}
-
-// cleanInputName says whether name is one clean path component without control bytes: not empty,
-// not `.` or `..`, no `/`.
-func cleanInputName(name string) bool {
-	if name == "" || name == "." || strings.ContainsRune(name, '/') || !filepath.IsLocal(name) {
-		return false
-	}
-	for _, character := range name {
-		if character < 0x20 || character == 0x7f {
-			return false
-		}
-	}
-	return true
 }
 
 func copyInput(root *os.Root, input Input) error {

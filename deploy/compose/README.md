@@ -106,8 +106,9 @@ its own `/api/ready` from inside the container (the image has no shell), the age
 (its socket to the server, its runtime, its leftovers). The server starts only after PostgreSQL is healthy, the
 agent only after the server is.
 
-`restart: unless-stopped` covers a process that exits (a crash, an out-of-memory kill) and a reboot of the
-host. It does not act on a failing health check: Docker Compose marks a container that keeps running but
+`restart: unless-stopped` covers a process of the server or PostgreSQL that exits (a crash, an out-of-memory
+kill) and a reboot of the host. The agent has `restart: on-failure`, which covers the same for it and leaves it
+down once it was drained ([deployment.md](../../docs/deployment.md), "One host after the other"). Neither acts on a failing health check: Docker Compose marks a container that keeps running but
 fails its check `unhealthy` and leaves it running. Watch for that state and recover by hand:
 
 ```sh

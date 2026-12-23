@@ -1,21 +1,20 @@
 package cli
 
 import (
+	"cmp"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
 	"github.com/govengers/livewire/client"
 
+	"github.com/govengers/builder/internal/netfail"
+	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -60,12 +59,16 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 	if timeout <= 0 {
 		timeout = defaultRequestTimeout
 	}
+	transport := options.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
 	generated, err := apiclient.New(&client.Options{
 		BaseURL: server.JoinPath("api", "v1").String(),
 		APIKey:  options.APIKey,
 		// The generated client's RequestTimeout bounds its socket only; the REST calls need a
 		// client of their own whose timeout covers the answer's body.
-		HTTP:           &http.Client{Timeout: timeout, Transport: options.Transport},
+		HTTP:           &http.Client{Timeout: timeout, Transport: netfail.Transport(transport)},
 		RequestTimeout: timeout,
 	})
 	if err != nil {
@@ -103,10 +106,19 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 	if request.Fresh {
 		body.Fresh = &request.Fresh
 	}
+	if request.Line != "" {
+		body.Line = &request.Line
+	}
 	for attempt := 1; ; attempt++ {
 		requested, err := c.client.RequestRun(ctx, body, nil)
 		if err == nil {
 			return RequestedRun{Run: toRun(requested.Run), RefName: requested.RefName, PushToken: valueOf(requested.PushToken)}, nil
+		}
+		if body.Line != nil && unknownToServer(err, "line") {
+			// a server of an earlier release, which supersedes nothing: the same request without it
+			body.Line = nil
+			attempt--
+			continue
 		}
 		if attempt == maximumRequestAttempts || !retryable(ctx, err) {
 			return RequestedRun{}, err
@@ -115,10 +127,17 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 		if request.Retrying != nil {
 			request.Retrying(attempt+1, wait, err)
 		}
-		if err := waitFor(ctx, wait); err != nil {
+		if err := patience.Pause(ctx, wait); err != nil {
 			return RequestedRun{}, errors.Join(err, fmt.Errorf("the request of a run: %w", ctx.Err()))
 		}
 	}
+}
+
+// unknownToServer says whether the server refused a request for the member field alone, which it
+// does not know.
+func unknownToServer(err error, field string) bool {
+	var refusal *client.Error
+	return errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest && len(refusal.Fields) == 1 && refusal.Fields[field] == "unknown field"
 }
 
 // retryable says whether a run's request may be sent again: the server answered that it cannot
@@ -126,7 +145,7 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 // (not_replayable, in_progress), or
 // no answer came while ctx still lives and the failure may heal within the request's bound: a
 // refused connection or a timeout (a server that restarts), not a host that does not resolve or a
-// TLS handshake that failed (see unhealable).
+// TLS handshake that failed (see netfail.Unhealable).
 func retryable(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
 		return false
@@ -146,41 +165,7 @@ func retryable(ctx context.Context, err error) bool {
 		}
 		return false
 	}
-	return !unhealable(err) // a transport failure: the request may or may not have reached the server
-}
-
-// unhealable says whether a failure without an answer proves a setting wrong rather than a
-// server away: a name that does not resolve, or a TLS handshake that failed (a certificate the
-// CLI does not trust or that names another host, a server that speaks no TLS, an alert). A retry
-// would only hide a mistyped server URL for the request's whole bound.
-func unhealable(err error) bool {
-	var (
-		dnsError           *net.DNSError
-		certificateError   *tls.CertificateVerificationError
-		unknownAuthority   x509.UnknownAuthorityError
-		hostnameError      x509.HostnameError
-		invalidCertificate x509.CertificateInvalidError
-		recordHeaderError  tls.RecordHeaderError
-		alertError         tls.AlertError
-	)
-	// net/http turns a TLS record that is plain HTTP into an error of its own, by its text only.
-	return (errors.As(err, &dnsError) && dnsError.IsNotFound) ||
-		strings.Contains(err.Error(), "server gave HTTP response to HTTPS client") ||
-		errors.As(err, &certificateError) || errors.As(err, &unknownAuthority) ||
-		errors.As(err, &hostnameError) || errors.As(err, &invalidCertificate) ||
-		errors.As(err, &recordHeaderError) || errors.As(err, &alertError)
-}
-
-// waitFor waits wait, or until ctx ends.
-func waitFor(ctx context.Context, wait time.Duration) error {
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return !netfail.Unhealable(err) // a transport failure: the request may or may not have reached the server
 }
 
 // Run reads one run.
@@ -194,6 +179,57 @@ func (c *APIClient) Run(ctx context.Context, id string) (Run, error) {
 		return Run{}, err
 	}
 	return toRun(*run), nil
+}
+
+// WatchRun subscribes to the run on the client's live connection.
+func (c *APIClient) WatchRun(ctx context.Context, id string) (<-chan Run, error) {
+	runID, err := parseRunID(id)
+	if err != nil {
+		return nil, err
+	}
+	pushes, err := c.client.SubscribeRunsItem(ctx, apiclient.RunsItemParameters{ID: runID})
+	if err != nil {
+		return nil, fmt.Errorf("watch run %s: %w", id, err)
+	}
+	runs := make(chan Run)
+	go func() {
+		defer close(runs)
+		defer func() { _ = recover() }() // the watch ends; its caller reads the run by itself
+		for push := range pushes {
+			if push.Kind == livewire.PushError {
+				return
+			}
+			select {
+			case runs <- toRun(push.Data):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return runs, nil
+}
+
+// FirstFailure subscribes to the run and answers its first red unit once it has one (B124).
+func (c *APIClient) FirstFailure(ctx context.Context, id string) (*api.FirstFailure, error) {
+	runID, err := parseRunID(id)
+	if err != nil {
+		return nil, err
+	}
+	subscription, cancel := context.WithCancel(ctx)
+	defer cancel()
+	pushes, err := c.client.SubscribeRunsItem(subscription, apiclient.RunsItemParameters{ID: runID})
+	if err != nil {
+		return nil, err
+	}
+	for push := range pushes {
+		if push.Kind == livewire.PushError {
+			return nil, push.Err
+		}
+		if push.Data.FirstFailure != nil {
+			return push.Data.FirstFailure, nil
+		}
+	}
+	return nil, cmp.Or(ctx.Err(), errors.New("the subscription of the run ended"))
 }
 
 // RunParts reads a split run's parts.
@@ -274,8 +310,10 @@ func toRun(item api.RunItem) Run {
 		StartedAt: item.StartedAt, FinishedAt: item.FinishedAt, CancelledAt: item.CancelledAt,
 		StageDurations: toStageDurations(item.StageDurations),
 		Load:           item.Load,
+		FirstFailure:   item.FirstFailure,
 		Agent:          valueOf(item.AgentName),
 		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds, MaintenanceUntil: item.MaintenanceUntil,
+		WaitingFor: string(valueOf(item.WaitingFor)), WaitingFailure: valueOf(item.WaitingFailure),
 	}
 	if item.SourceRun != nil {
 		run.SourceRun = item.SourceRun.String()

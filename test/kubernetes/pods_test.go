@@ -8,6 +8,8 @@ package kubernetes_test
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -43,8 +45,9 @@ const (
 	shared    = "/tmp/builder-kind"
 	namespace = "builder-suite"
 	claim     = "builder-suite"
-	image     = "docker.io/library/alpine:3.22"
-	patience  = 5 * time.Minute
+	// image is alpine in the cluster's own registry: no public one is asked, none limits the suite
+	image    = "kind-registry:5000/sandbox:ci"
+	patience = 5 * time.Minute
 )
 
 // suite is the pod runtime on the cluster, its events, and a directory of this test's own on the
@@ -55,6 +58,26 @@ type suite struct {
 	directory string
 	digest    string
 	instance  string
+}
+
+// kindRegistry reaches the cluster's registry under the name the node pulls from it by: its
+// address is BUILDER_KIND_REGISTRY_ADDRESS, its certificate the file BUILDER_KIND_REGISTRY_CA.
+func kindRegistry(t *testing.T) http.RoundTripper {
+	t.Helper()
+	address := os.Getenv("BUILDER_KIND_REGISTRY_ADDRESS")
+	if address == "" {
+		t.Skip("BUILDER_KIND_REGISTRY_ADDRESS names no registry of a kind cluster")
+	}
+	certificate, err := os.ReadFile(os.Getenv("BUILDER_KIND_REGISTRY_CA")) //nolint:gosec // G703: the file the suite's own setup names
+	require.NoError(t, err)
+	authorities := x509.NewCertPool()
+	require.True(t, authorities.AppendCertsFromPEM(certificate))
+	return &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: authorities, MinVersion: tls.VersionTLS12},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(address, "5000"))
+		},
+	}
 }
 
 // prepare makes the namespace with the restricted level, and the claim over the shared directory.
@@ -131,9 +154,14 @@ func newSuite(t *testing.T, shape ...func(*pods.Options)) *suite {
 	require.NoError(t, os.MkdirAll(filepath.Join(created.directory, "input"), 0o755))  //nolint:gosec // G301: the sandbox's user reads it
 	t.Cleanup(func() { _ = os.RemoveAll(created.directory) })
 
+	resolver, err := client.CoreV1().Services(metav1.NamespaceSystem).Get(t.Context(), "kube-dns", metav1.GetOptions{})
+	require.NoError(t, err)
+
 	options := &pods.Options{
-		Client: client, Namespace: namespace, Node: nodes.Items[0].Name, Instance: created.instance,
+		Nameservers: []string{resolver.Spec.ClusterIP},
+		Client:      client, Namespace: namespace, Node: nodes.Items[0].Name, Instance: created.instance,
 		Volumes: []pods.AgentVolume{{MountedAt: shared, Claim: claim}}, Registerer: prometheus.NewRegistry(), MetricsNamespace: "builder",
+		HTTP: &http.Client{Transport: kindRegistry(t)},
 	}
 	for _, change := range shape {
 		change(options)
@@ -232,21 +260,56 @@ mv /workspace/report.tmp /workspace/report; exec sleep 600`))
 	require.ErrorIs(t, err, containers.ErrNotFound)
 }
 
-// A process over the memory limit is told as a kill for memory, by the status and by the watch.
+// The kernel's kill for memory does not always reach the runtime: the container's cgroup can be
+// gone before containerd looked, and its end then says "Error" (measured: 1 of 75 pods). A case
+// that expects the word therefore takes a new sandbox when none came, this many times at most.
+const memoryAttempts = 5
+
+// A process over the memory limit is told as a kill for memory, by the status and by the watch,
+// where the runtime says it.
 func TestAKillForMemoryIsTold(t *testing.T) {
 	fixture := newSuite(t)
-	id, err := fixture.start(t, fixture.sandbox("sleep 2; exec tail /dev/zero"))
-	require.NoError(t, err)
-	fixture.await(t, containers.Event{Kind: containers.MemoryKill, Container: id})
-	fixture.await(t, containers.Event{Kind: containers.ContainerExited, Container: id})
-	state, err := fixture.runtime.InspectContainer(t.Context(), id)
-	require.NoError(t, err)
-	require.True(t, state.OOMKilled)
+	for attempt := range memoryAttempts {
+		id, err := fixture.start(t, fixture.sandbox("sleep 2; exec tail /dev/zero"))
+		require.NoError(t, err)
+		told := fixture.awaitExit(t, id)
+		state, err := fixture.runtime.InspectContainer(t.Context(), id)
+		require.NoError(t, err)
+		require.Equal(t, state.OOMKilled, told, "the watch tells what the status says, before the exit")
+		if state.OOMKilled {
+			return
+		}
+		t.Logf("attempt %d: the sandbox ended with no word of the memory kill", attempt+1)
+	}
+	t.Fatalf("no kill for memory was told in %d sandboxes", memoryAttempts)
+}
+
+// awaitExit reads events until the container's exit and says whether a kill for memory of it
+// came before.
+func (s *suite) awaitExit(t *testing.T, id string) (memoryKill bool) {
+	t.Helper()
+	deadline := time.After(patience)
+	for {
+		select {
+		case event := <-s.events:
+			switch event {
+			case containers.Event{Kind: containers.MemoryKill, Container: id}:
+				memoryKill = true
+			case containers.Event{Kind: containers.ContainerExited, Container: id}:
+				return memoryKill
+			}
+		case <-deadline:
+			t.Fatalf("no exit of %s", id)
+		}
+	}
 }
 
 // imagined answers the lookups of one digest that no registry has, and passes on all others: the
 // runtime takes the image for real, so it is the node that does not find it.
-type imagined struct{ manifest, configuration string }
+type imagined struct {
+	manifest, configuration string
+	others                  http.RoundTripper
+}
 
 func (i imagined) RoundTrip(request *http.Request) (*http.Response, error) {
 	content := ""
@@ -256,7 +319,7 @@ func (i imagined) RoundTrip(request *http.Request) (*http.Response, error) {
 	case digestOf(i.configuration):
 		content = i.configuration
 	default:
-		return http.DefaultTransport.RoundTrip(request)
+		return i.others.RoundTrip(request)
 	}
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(content)), Request: request}, nil
 }
@@ -270,7 +333,7 @@ func digestOf(content string) string {
 // its pod, which never ran, succeeds.
 func TestAnImageTheNodeCannotFindEndsTheStart(t *testing.T) {
 	configuration := `{"config":{}}`
-	images := imagined{manifest: `{"config":{"digest":"` + digestOf(configuration) + `"}}`, configuration: configuration}
+	images := imagined{manifest: `{"config":{"digest":"` + digestOf(configuration) + `"}}`, configuration: configuration, others: kindRegistry(t)}
 	fixture := newSuite(t, func(options *pods.Options) { options.HTTP = &http.Client{Transport: images} })
 	spec := fixture.sandbox("true")
 	spec.Image = digestOf(images.manifest)

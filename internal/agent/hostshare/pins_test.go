@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -41,7 +42,7 @@ func TestTheNextCommitCostsOnlyItsDifference(t *testing.T) {
 		store := server.store(t)
 		directory, err := store.Fetch(t.Context(), server.project, "one", first)
 		require.NoError(t, err)
-		require.NoError(t, store.Unpin(t.Context(), server.project, "one"))
+		store.Unpin(server.project, "one")
 		whole := directoryBytes(t, directory)
 
 		_, err = store.Fetch(t.Context(), server.project, "two", second)
@@ -70,7 +71,7 @@ func TestManyRunsOfOneCommitAskTheServerOnce(t *testing.T) {
 				pin := fmt.Sprintf("%s-%d", prefix, index)
 				_, failures[index] = store.Fetch(t.Context(), server.project, pin, commit)
 				if failures[index] == nil && index%2 == 0 {
-					failures[index] = store.Unpin(t.Context(), server.project, pin)
+					store.Unpin(server.project, pin)
 				}
 			})
 		}
@@ -89,43 +90,101 @@ func TestManyRunsOfOneCommitAskTheServerOnce(t *testing.T) {
 	requirePrepares(t, server, store.GitDirectory(server.project), base)
 }
 
-// A store over its bounds is replaced by an empty one, never while a run's pin reads it (B146).
-func TestAStoreOverItsBoundsIsReplacedOnceNoRunReadsIt(t *testing.T) {
+// stores are the generations' directory names beside directory, sorted.
+func stores(t *testing.T, directory string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(directory))
+	require.NoError(t, err)
+	var names []string
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
+// A store over its bounds hands over to an empty one though runs' pins read it: each keeps the
+// store its pin is in until the pin is gone, and then that store is removed (B146).
+func TestAStoreOverItsBoundsIsHandedOverWhileRunsReadIt(t *testing.T) {
 	t.Parallel()
 	eachSource(t, func(t *testing.T, source string) {
 		server := newServerOn(t, source, "sha1")
 		first := server.commit(map[string]string{"a.txt": "a\n"}, "")
 		second := server.commit(map[string]string{"b.txt": "b\n"}, "")
-		third := server.commit(map[string]string{"c.txt": "c\n"}, "")
 		registry := prometheus.NewRegistry()
 		store := server.storeWith(t, func(options *hostshare.Options) { options.Registerer = registry })
 		hostshare.BoundStore(store, 1<<30, 20, 0) // any pack is one too many
-		directory, err := store.Fetch(t.Context(), server.project, "reading", first)
+		old, err := store.Fetch(t.Context(), server.project, "reading", first)
 		require.NoError(t, err)
 
-		_, err = store.Fetch(t.Context(), server.project, "other", second)
+		next, err := store.Fetch(t.Context(), server.project, "other", second)
 
 		require.NoError(t, err)
-		requirePrepares(t, server, directory, first)
+		require.NotEqual(t, old, next)
+		require.Equal(t, next, store.GitDirectory(server.project))
+		requirePrepares(t, server, old, first)
+		requirePrepares(t, server, next, second)
+		for pin, directory := range map[string]string{"reading": old, "other": next} {
+			read, err := store.Source(t.Context(), server.project, pin)
+			require.NoError(t, err)
+			require.Equal(t, directory, read, pin)
+		}
+		require.InDelta(t, 2, gather(t, registry)["builder_agent_store_packs"], 0, "both are counted")
 
-		require.NoError(t, store.Unpin(t.Context(), server.project, "reading"))
-		require.NoError(t, store.Unpin(t.Context(), server.project, "other"))
-		_, err = store.Fetch(t.Context(), server.project, "hit", second)
-		require.NoError(t, err)
-		gitIn(t, directory, "cat-file", "-e", first) // a commit the store has asks for no new one
-		require.NoError(t, store.Unpin(t.Context(), server.project, "hit"))
+		store.Unpin(server.project, "reading")
+		require.NoError(t, store.RemoveUnread(t.Context()))
 
-		_, err = store.Fetch(t.Context(), server.project, "next", third)
-
-		require.NoError(t, err)
-		requirePrepares(t, server, directory, third)
-		_, err = gitOutput(directory, "", nil, "cat-file", "-e", first)
-		require.Error(t, err, "the old store went")
-		left, err := os.ReadDir(filepath.Dir(directory))
-		require.NoError(t, err)
-		require.Len(t, left, 1)
+		require.Equal(t, []string{filepath.Base(next)}, stores(t, next))
 		require.InDelta(t, 1, gather(t, registry)["builder_agent_store_packs"], 0)
+		store.Unpin(server.project, "other")
+		require.DirExists(t, next, "the newest store stays without a pin")
+		hit, err := store.Fetch(t.Context(), server.project, "hit", second)
+		require.NoError(t, err)
+		require.Equal(t, next, hit, "a commit the store has asks for no new one")
 	})
+}
+
+// A commit both need is not shared: a caller of the new store fetches it again.
+func TestACommitAnOldStoreHasIsFetchedIntoTheNewOne(t *testing.T) {
+	t.Parallel()
+	server := newServerOn(t, sourceServer, "sha1")
+	first := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	second := server.commit(map[string]string{"b.txt": "b\n"}, "")
+	store := server.store(t)
+	hostshare.BoundStore(store, 1<<30, 20, 0)
+	_, err := store.Fetch(t.Context(), server.project, "reading", first)
+	require.NoError(t, err)
+	_, err = store.Fetch(t.Context(), server.project, "other", second)
+	require.NoError(t, err)
+	hostshare.BoundStore(store, 1<<30, 20, 200)
+	asked := server.remote.requests.Load()
+
+	next, err := store.Fetch(t.Context(), server.project, "again", first)
+
+	require.NoError(t, err)
+	require.Greater(t, server.remote.requests.Load(), asked)
+	requirePrepares(t, server, next, first)
+}
+
+// The sweep and the accounts span every generation an earlier agent left.
+func TestAStartSweepsEveryGeneration(t *testing.T) {
+	t.Parallel()
+	server := newServer(t, "sha1")
+	first := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	second := server.commit(map[string]string{"b.txt": "b\n"}, "")
+	earlier := server.store(t)
+	hostshare.BoundStore(earlier, 1<<30, 20, 0)
+	_, err := earlier.Fetch(t.Context(), server.project, "reading", first)
+	require.NoError(t, err)
+	next, err := earlier.Fetch(t.Context(), server.project, "other", second)
+	require.NoError(t, err)
+	registry := prometheus.NewRegistry()
+	restarted := server.storeWith(t, func(options *hostshare.Options) { options.Registerer = registry })
+	require.InDelta(t, 2, gather(t, registry)["builder_agent_store_packs"], 0)
+
+	require.NoError(t, restarted.UnpinAllBut(t.Context(), func(string) bool { return false }))
+
+	require.Equal(t, []string{filepath.Base(next)}, stores(t, next))
+	require.InDelta(t, 1, gather(t, registry)["builder_agent_store_packs"], 0)
 }
 
 // A store's bytes are bounded by a multiple of a whole fetch.
@@ -142,9 +201,10 @@ func TestAStoreOverItsBytesIsReplaced(t *testing.T) {
 		var err error
 		directory, err = store.Fetch(t.Context(), server.project, "run", commit)
 		require.NoError(t, err)
-		require.NoError(t, store.Unpin(t.Context(), server.project, "run"))
+		store.Unpin(server.project, "run")
 	}
 
+	require.Equal(t, []string{filepath.Base(directory)}, stores(t, directory), "nothing read the old one")
 	// three whole fetches are over twice one: the fourth replaced them
 	_, err := gitOutput(directory, "", nil, "cat-file", "-e", commits[0])
 	require.Error(t, err)
@@ -176,7 +236,6 @@ func TestTheBaseIsNoPinOfACaller(t *testing.T) {
 
 	_, err := store.Fetch(t.Context(), server.project, "base", commit)
 	require.ErrorContains(t, err, "is no pin of a caller")
-	require.ErrorContains(t, store.Unpin(t.Context(), server.project, "base"), "is no pin of a caller")
 }
 
 // gitWrapper is a git that runs hook first; hook sees the arguments as "$*" between spaces.
@@ -204,7 +263,7 @@ esac`)
 	hostshare.BoundStore(store, 1<<30, 20, 0)
 	_, err := store.Fetch(t.Context(), server.project, "run", first)
 	require.NoError(t, err)
-	require.NoError(t, store.Unpin(t.Context(), server.project, "run"))
+	store.Unpin(server.project, "run")
 	require.NoError(t, os.WriteFile(slowList, nil, 0o600))
 	require.NoError(t, os.WriteFile(hangInit, nil, 0o600))
 	exists := func(path string) func() bool {
@@ -252,10 +311,10 @@ func TestAStoreThatCannotPinIsFetchedAnew(t *testing.T) {
 			store := server.store(t)
 			directory, err := store.Fetch(t.Context(), server.project, "run", commit)
 			require.NoError(t, err)
-			require.NoError(t, store.Unpin(t.Context(), server.project, "run"))
+			store.Unpin(server.project, "run")
 			damage(t, directory, commit)
 
-			_, err = store.Fetch(t.Context(), server.project, "again", commit)
+			directory, err = store.Fetch(t.Context(), server.project, "again", commit)
 
 			require.NoError(t, err)
 			requirePrepares(t, server, directory, commit)
@@ -305,7 +364,7 @@ func TestTheBoundFollowsTheFirstFetch(t *testing.T) {
 	server := newServer(t, "sha1")
 	small := server.commit(map[string]string{"a.txt": "a\n"}, "")
 	grown := server.commit(map[string]string{"a.txt": "a\n", "big.txt": incompressible(t, 1<<18)}, small)
-	last := server.commit(map[string]string{"a.txt": "b\n"}, "")
+	last := server.commit(map[string]string{"a.txt": "b\n", "c.txt": incompressible(t, 1<<10)}, "") // another size than small's pack
 	first := server.store(t)
 	var directory string
 	var measures []string
@@ -313,19 +372,18 @@ func TestTheBoundFollowsTheFirstFetch(t *testing.T) {
 		var err error
 		directory, err = first.Fetch(t.Context(), server.project, "run", commit)
 		require.NoError(t, err)
-		require.NoError(t, first.Unpin(t.Context(), server.project, "run"))
+		first.Unpin(server.project, "run")
 		measures = append(measures, measure(t, directory))
 	}
 	require.Equal(t, measures[0], measures[1], "written once")
 	restarted := server.store(t)
 	hostshare.BoundStore(restarted, 1, 20, 200)
 
-	_, err := restarted.Fetch(t.Context(), server.project, "run", last)
+	next, err := restarted.Fetch(t.Context(), server.project, "run", last)
 
 	require.NoError(t, err)
-	_, err = gitOutput(directory, "", nil, "cat-file", "-e", small)
-	require.Error(t, err, "the store went")
-	require.NotEqual(t, measures[0], measure(t, directory), "the new store measured again")
+	require.NoDirExists(t, directory, "the store went")
+	require.NotEqual(t, measures[0], measure(t, next), "the new store measured again")
 }
 
 // A store without its measure, an older agent's, is replaced at its next fetch no run reads it at.
@@ -337,10 +395,10 @@ func TestAStoreWithoutItsMeasureIsReplaced(t *testing.T) {
 	store := server.store(t)
 	directory, err := store.Fetch(t.Context(), server.project, "run", first)
 	require.NoError(t, err)
-	require.NoError(t, store.Unpin(t.Context(), server.project, "run"))
+	store.Unpin(server.project, "run")
 	require.NoError(t, os.Remove(filepath.Join(directory, "builder-whole")))
 
-	_, err = store.Fetch(t.Context(), server.project, "run", second)
+	directory, err = store.Fetch(t.Context(), server.project, "run", second)
 
 	require.NoError(t, err)
 	requirePrepares(t, server, directory, second)
@@ -369,9 +427,9 @@ func loseTree(t *testing.T, directory, commit string) {
 	require.Equal(t, commit, strings.TrimSpace(runGit(t, directory, object, "hash-object", "-w", "-t", "commit", "--stdin")))
 }
 
-// A store that lacks objects of a commit only its run reads is replaced and fetched again; a
-// complete one is left.
-func TestAStoreThatLacksObjectsIsRepaired(t *testing.T) {
+// A store a run's commit cannot be read from, a corrupt packed blob say, is left for a new one and
+// the commit fetched again.
+func TestAStoreThatCannotBeReadIsRepaired(t *testing.T) {
 	t.Parallel()
 	eachSource(t, func(t *testing.T, source string) {
 		server := newServerOn(t, source, "sha1")
@@ -379,24 +437,24 @@ func TestAStoreThatLacksObjectsIsRepaired(t *testing.T) {
 		store := server.store(t)
 		directory, err := store.Fetch(t.Context(), server.project, "run", commit)
 		require.NoError(t, err)
-		repaired, err := store.Repair(t.Context(), server.project, "run", commit)
-		require.NoError(t, err)
-		require.False(t, repaired, "complete")
-		loseTree(t, directory, commit)
+		corruptBlobs(t, directory)
 
-		repaired, err = store.Repair(t.Context(), server.project, "run", commit)
+		require.NoError(t, store.Repair(t.Context(), server.project, "run", commit))
 
-		require.NoError(t, err)
-		require.True(t, repaired)
+		damaged := directory
+		directory = store.GitDirectory(server.project)
+		require.NotEqual(t, damaged, directory)
 		requirePrepares(t, server, directory, commit)
 		require.Equal(t, "refs/pins/base/"+commit+"\nrefs/pins/run/"+commit,
 			gitIn(t, directory, "for-each-ref", "--format=%(refname)", "refs/pins/"))
+		store.Unpin(server.project, "run")
+		require.NoError(t, store.RemoveUnread(t.Context()))
+		require.Equal(t, []string{filepath.Base(directory)}, stores(t, directory))
 	})
 }
 
-// While another run reads it, a damaged store is only marked; the next fetch no run reads it at
-// replaces it, though the commit is a hit.
-func TestADamagedStoreOthersReadIsReplacedOnceTheyAreGone(t *testing.T) {
+// A damaged store other runs read is left to them, and the run that found it gets the new one.
+func TestADamagedStoreOthersReadIsHandedOver(t *testing.T) {
 	t.Parallel()
 	server := newServer(t, "sha1")
 	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
@@ -409,35 +467,19 @@ func TestADamagedStoreOthersReadIsReplacedOnceTheyAreGone(t *testing.T) {
 	}
 	loseTree(t, directory, commit)
 
-	repaired, err := store.Repair(t.Context(), server.project, "run", commit)
+	require.NoError(t, store.Repair(t.Context(), server.project, "run", commit))
 
-	require.ErrorIs(t, err, hostshare.ErrStoreDamaged)
-	require.False(t, repaired)
-	require.NoError(t, store.Unpin(t.Context(), server.project, "run"))
-	require.NoError(t, store.Unpin(t.Context(), server.project, "other"))
-	_, err = store.Fetch(t.Context(), server.project, "next", commit)
+	next, err := store.Source(t.Context(), server.project, "run")
 	require.NoError(t, err)
-	requirePrepares(t, server, directory, commit)
-}
-
-// A store that cannot pin while a run reads it fails the fetch as damaged.
-func TestAStoreThatCannotPinWhileARunReadsItIsDamaged(t *testing.T) {
-	t.Parallel()
-	server := newServer(t, "sha1")
-	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
-	store := server.store(t)
-	directory, err := store.Fetch(t.Context(), server.project, "reading", commit)
-	require.NoError(t, err)
-	packs, err := os.ReadDir(filepath.Join(directory, "objects", "pack"))
-	require.NoError(t, err)
-	for _, pack := range packs {
-		require.NoError(t, os.Remove(filepath.Join(directory, "objects", "pack", pack.Name())))
-	}
-
-	_, err = store.Fetch(t.Context(), server.project, "again", commit)
-
-	require.ErrorIs(t, err, hostshare.ErrStoreDamaged)
-	require.FileExists(t, filepath.Join(directory, "builder-broken"))
+	require.NotEqual(t, directory, next)
+	requirePrepares(t, server, next, commit)
+	require.DirExists(t, directory, "the other run's pin is in it")
+	require.NoError(t, store.Repair(t.Context(), server.project, "other", commit))
+	require.Equal(t, []string{filepath.Base(next)}, stores(t, next), "the newest was taken, and nobody reads the old one")
+	store.Unpin(server.project, "other")
+	store.Unpin(server.project, "run")
+	require.NoError(t, store.RemoveUnread(t.Context()))
+	require.Equal(t, []string{filepath.Base(next)}, stores(t, next))
 }
 
 // The stores are read when the agent holds its directory, not at New: what another agent fetched in
@@ -486,4 +528,37 @@ func TestAnInstalledPackCountsThoughItsPinsFail(t *testing.T) {
 
 	require.Error(t, err)
 	require.InDelta(t, 1, gather(t, registry)["builder_agent_store_packs"], 0)
+}
+
+// corruptBlobs damages the content of every packed blob and leaves commits and trees: git lists
+// every object and reads no file.
+func corruptBlobs(t *testing.T, directory string) {
+	t.Helper()
+	indexes, err := filepath.Glob(filepath.Join(directory, "objects", "pack", "*.idx"))
+	require.NoError(t, err)
+	require.NotEmpty(t, indexes)
+	damaged := 0
+	for _, index := range indexes {
+		pack := strings.TrimSuffix(index, ".idx") + ".pack"
+		listing := runGit(t, directory, "", "verify-pack", "-v", index)
+		content, err := os.ReadFile(pack) //nolint:gosec // G304: the test's store
+		require.NoError(t, err)
+		for line := range strings.SplitSeq(listing, "\n") {
+			fields := strings.Fields(line) // id, type, size, size in the pack, offset
+			if len(fields) < 5 || fields[1] != "blob" {
+				continue
+			}
+			size, err := strconv.Atoi(fields[3])
+			require.NoError(t, err)
+			offset, err := strconv.Atoi(fields[4])
+			require.NoError(t, err)
+			for at := offset + 2; at < offset+size; at++ {
+				content[at] ^= 0x55
+			}
+			damaged++
+		}
+		require.NoError(t, os.Chmod(pack, 0o600))
+		require.NoError(t, os.WriteFile(pack, content, 0o600)) //nolint:gosec // G703: the test's store
+	}
+	require.NotZero(t, damaged)
 }

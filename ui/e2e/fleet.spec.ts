@@ -1,6 +1,6 @@
-// covers: ui/src/pages/Fleet test/fakeagent
+// covers: ui/src/pages/Fleet ui/src/pages/Run test/fakeagent
 import { expect, test } from '@playwright/test'
-import { api, connectAgent, issueKey, onAgentServer, signIn, unique } from './helpers'
+import { api, builderRun, connectAgent, createProject, issueKey, onAgentServer, signIn, unique } from './helpers'
 
 // On a server of its own that leaves its runs to agents: the journeys' server refuses an agent (4410).
 onAgentServer('a connected agent shows live with its limits and slots; gone, it is forgotten behind a confirmation', async ({ page, agentServer }) => {
@@ -26,6 +26,10 @@ onAgentServer('a connected agent shows live with its limits and slots; gone, it 
     await expect(section).toContainText('0 of 2 slots running')
     await expect(section.getByRole('button', { name: 'Forget' })).toHaveCount(0) // the server refuses a connected agent
 
+    agent.drain()
+    await expect(section).toHaveAttribute('data-state', 'draining')
+    await expect(section).toContainText('0 running, takes none')
+
     // its process ends: the record says it is gone, live (B1)
     await agent.stop()
     await expect(section).toHaveAttribute('data-state', 'gone')
@@ -49,6 +53,35 @@ onAgentServer('a connected agent shows live with its limits and slots; gone, it 
     await expect(section.getByRole('button', { name: 'Forget' })).toBeVisible()
   } finally {
     await Promise.all(started.map((each) => each.stop()))
+  }
+})
+
+onAgentServer('the image an agent pulls shows on the fleet and on the run that waits for it, until no agent brings it', async ({ page, agentServer }) => {
+  const admin = await api(agentServer.adminKey, agentServer.base)
+  const name = unique('agent')
+  const issued = await admin.post('keys', { data: { name, role: 'agent' } })
+  expect(issued.status()).toBe(201)
+  const project = unique('pulled')
+  await createProject(admin, project)
+  const image = 'example.com/builder/go:1' // createProject's
+
+  await signIn(page, agentServer.adminKey)
+  const agent = await connectAgent(((await issued.json()) as { key: string }).key, agentServer.base, { FAKEAGENT_PULLING: image })
+  try {
+    await page.goto('/fleet')
+    const pulling = page.locator(`[data-agent="${name}"]`).locator('dt:text-is("Pulling") + dd')
+    await expect(pulling).toHaveText(image)
+
+    await page.goto(`/runs/${builderRun(project, { server: agentServer })}`)
+    const waiting = page.getByText('waiting for the image to be pulled')
+    await expect(waiting).toBeVisible()
+    await agent.stop()
+    await expect(waiting).toHaveCount(0)
+    await page.goto('/fleet')
+    await expect(page.locator(`[data-agent="${name}"]`)).toHaveAttribute('data-state', 'gone')
+    await expect(pulling).toHaveCount(0)
+  } finally {
+    await agent.stop()
   }
 })
 

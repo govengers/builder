@@ -6,7 +6,7 @@ import { RouterLink } from 'vue-router'
 import type { RunItem } from '@/api/types'
 import StageBar from '@/charts/StageBar.vue'
 import StatusBadge from '@/charts/StatusBadge.vue'
-import { isOpen, shortID, statusOf } from '@/runs/status'
+import { isOpen, shortID, statusLabel, statusOf } from '@/runs/status'
 import { elapsed, formatClock } from '@/runs/time'
 
 const props = defineProps<{ run: RunItem; now: number; compact?: boolean | undefined }>()
@@ -16,7 +16,7 @@ const open = computed(() => isOpen(props.run))
 <template>
   <article class="run" :data-run="run.id" :data-state="run.state">
     <div class="run__top">
-      <StatusBadge :status="statusOf(run)" />
+      <StatusBadge :status="statusOf(run)" :label="statusLabel(run)" />
       <RouterLink class="run__what" :to="{ name: 'run', params: { id: run.id } }">{{ run.project }} <span>· {{ run.recipe }}</span></RouterLink>
       <span class="chip" title="Kind of the recipe">{{ run.kind }}</span>
       <span class="chip" title="The key that requested the run">{{ run.requestedByName }}</span>

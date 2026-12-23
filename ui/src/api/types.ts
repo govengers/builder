@@ -19,6 +19,9 @@ export interface AgentItem {
   connectedAt: string
   disconnectedAt: string | null
   forgottenAt: string | null
+  pulling: string[] | null
+  projects: string[] | null
+  unknownProjects: string[] | null
 }
 
 /** github.com/govengers/builder/pkg/api.CreateKeyRequest */
@@ -37,6 +40,14 @@ export interface CreateProjectRequest {
   defaultBranch?: string
   protectedBranches?: string[]
   warmRecipes?: string[]
+}
+
+/** github.com/govengers/builder/pkg/api.FirstFailure */
+export interface FirstFailure {
+  unit: string
+  attempt: number
+  tests: string[] | null
+  willRetry: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.HousekeepingItem */
@@ -88,6 +99,7 @@ export interface KeyItem {
   createdAt: string
   revokedAt: string | null
   cacheWriter: boolean
+  singleSignOn: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.OriginCredential */
@@ -136,8 +148,15 @@ export interface Recipe {
   command: string[] | null
   units?: RecipeUnits
   parts?: RecipePart[]
+  closing?: RecipeClosing
   timeoutSeconds: number
   kind: RecipeKind
+}
+
+/** github.com/govengers/builder/pkg/api.RecipeClosing */
+export interface RecipeClosing {
+  command: string[] | null
+  timeoutSeconds?: number
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeKind */
@@ -150,6 +169,9 @@ export interface RecipePart {
   shards?: number
   timeoutSeconds?: number
   image?: string
+  outputs?: string[]
+  inputs?: string[]
+  targetSeconds?: number
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeUnits */
@@ -170,6 +192,7 @@ export interface RequestRunRequest {
   ref?: string
   fresh?: boolean
   requestId?: string
+  line?: string
 }
 
 /** github.com/govengers/builder/pkg/api.RequestedRunItem */
@@ -212,6 +235,7 @@ export interface RunItem {
   command: string[] | null
   units?: RecipeUnits
   parts?: RecipePart[]
+  firstFailure?: FirstFailure
   parentRun: string | null
   part: string | null
   shardIndex: number | null
@@ -244,6 +268,8 @@ export interface RunItem {
   savedSeconds: number | null
   filesPrunedAt: string | null
   maintenanceUntil: string | null
+  waitingFor: WaitingFor | null
+  waitingFailure: string | null
   agentId: string | null
   agentName: string | null
   load: RunLoad | null
@@ -288,6 +314,50 @@ export interface RunStages {
 
 /** github.com/govengers/builder/pkg/api.RunState */
 export type RunState = 'waiting' | 'queued' | 'running' | 'finished' | 'cancelled'
+
+/** github.com/govengers/builder/pkg/api.RunUnitCountsItem */
+export interface RunUnitCountsItem {
+  queued: number
+  running: number
+  green: number
+  red: number
+  errored: number
+  cancelled: number
+  notCached: number
+  compileFailed: number
+  noReport: number
+  invalidName: number
+}
+
+/** github.com/govengers/builder/pkg/api.RunUnitItem */
+export interface RunUnitItem {
+  id: string
+  unit: string
+  directory: string
+  attempt: number
+  state: string
+  outcome: string
+  source: string
+  notice: string
+  durationMs: number | null
+  summary: string
+  tests: RunUnitTestCounts | null
+  failedTests: string[] | null
+  log: string | null
+  decidedAt: string | null
+  assignmentId: string | null
+  agentId: string | null
+  agent: string
+  assignedAt: string | null
+}
+
+/** github.com/govengers/builder/pkg/api.RunUnitTestCounts */
+export interface RunUnitTestCounts {
+  passed: number
+  failed: number
+  skipped: number
+  omitted: number
+}
 
 /** github.com/govengers/builder/pkg/api.SetKeyCacheWriterRequest */
 export interface SetKeyCacheWriterRequest {
@@ -334,3 +404,6 @@ export interface UpdateProjectRequest {
 
 /** github.com/govengers/builder/pkg/api.Verdict */
 export type Verdict = 'green' | 'red' | 'errored'
+
+/** github.com/govengers/builder/pkg/api.WaitingFor */
+export type WaitingFor = 'push' | 'commit'

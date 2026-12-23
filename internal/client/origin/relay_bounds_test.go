@@ -302,21 +302,28 @@ func flushingBackend(t *testing.T, served *bareOrigin, keepAlive int, preparatio
 // keepalives long: a loaded host delays a keepalive through upload-pack, http-backend's pipe and the
 // relay's reader by up to seconds, and at twice the interval such a delay alone failed the fetch.
 func TestUploadPacksKeepalivesAreNoStallButItsSilenceIs(t *testing.T) {
+	t.Parallel()
 	served := newBareOrigin(t)
 	relay := newRelay(t, &origin.Options{StallTimeout: 4 * time.Second})
 
-	alive := open(t, relay, origin.Target{URL: serve(t, flushingBackend(t, served, 1, 6*time.Second))})
-	scratch, err := fetch(t, alive)
-	require.NoError(t, err, "relay: %v", alive.Failure())
-	require.Equal(t, served.main, runGit(t, scratch, "rev-parse", "refs/heads/main"))
-	require.NoError(t, alive.Close())
-
-	silent := open(t, relay, origin.Target{URL: serve(t, flushingBackend(t, served, 0, 6*time.Second))})
-	_, err = fetch(t, silent)
-	require.Error(t, err)
-	var refusal *origin.RefusalError
-	require.ErrorAs(t, silent.Close(), &refusal)
-	require.Equal(t, origin.ReasonStall, refusal.Reason)
+	// Both wait a preparation out: side by side.
+	t.Run("keepalives", func(t *testing.T) {
+		t.Parallel()
+		alive := open(t, relay, origin.Target{URL: serve(t, flushingBackend(t, served, 1, 6*time.Second))})
+		scratch, err := fetch(t, alive)
+		require.NoError(t, err, "relay: %v", alive.Failure())
+		require.Equal(t, served.main, runGit(t, scratch, "rev-parse", "refs/heads/main"))
+		require.NoError(t, alive.Close())
+	})
+	t.Run("silence", func(t *testing.T) {
+		t.Parallel()
+		silent := open(t, relay, origin.Target{URL: serve(t, flushingBackend(t, served, 0, 6*time.Second))})
+		_, err := fetch(t, silent)
+		require.Error(t, err)
+		var refusal *origin.RefusalError
+		require.ErrorAs(t, silent.Close(), &refusal)
+		require.Equal(t, origin.ReasonStall, refusal.Reason)
+	})
 }
 
 func TestASlowUploadOfGitsRequestIsNoStall(t *testing.T) {

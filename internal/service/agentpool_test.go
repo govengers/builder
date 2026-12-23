@@ -23,10 +23,11 @@ func TestThePoolsTargetsAndAnAgentsReport(t *testing.T) {
 	application := onAgents(t)
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	first, commit := project(t, application)
+	awaitTargets(t, application, 1)
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	welcome := agent.Hello(testapplication.NewHello())
 	require.Positive(t, welcome.PoolGeneration)
-	require.Equal(t, []protocol.PoolTarget{{Project: first, Image: "example.com/sandbox:1", Fixtures: []json.RawMessage{}}}, welcome.PoolTargets)
+	require.Equal(t, []protocol.PoolTarget{{Project: first, ProjectName: "builder", Image: "example.com/sandbox:1", Fixtures: []json.RawMessage{}}}, welcome.PoolTargets)
 
 	second, err := application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
 		Name: "second", Image: "example.com/other:2",
@@ -37,7 +38,7 @@ func TestThePoolsTargetsAndAnAgentsReport(t *testing.T) {
 	agent.Read(protocol.TypePoolTargets, &targets)
 	require.Greater(t, targets.Generation, welcome.PoolGeneration, "a change gets the next generation")
 	require.Len(t, targets.Targets, 2)
-	require.Contains(t, targets.Targets, protocol.PoolTarget{Project: second.ID, Image: "example.com/other:2", Fixtures: []json.RawMessage{}})
+	require.Contains(t, targets.Targets, protocol.PoolTarget{Project: second.ID, ProjectName: "second", Image: "example.com/other:2", Fixtures: []json.RawMessage{}})
 
 	digest := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	agent.Send(protocol.Pool{Type: protocol.TypePool, Generation: targets.Generation, Projects: []protocol.PoolProject{
@@ -82,11 +83,12 @@ func TestTheImagesOfAProjectsPartsAreTargets(t *testing.T) {
 	}, nil)
 	require.NoError(t, err)
 
+	awaitTargets(t, application, 2) // the hello's welcome carries what the pool's last refresh found
 	welcome := application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(testapplication.NewHello())
 
 	require.Equal(t, []protocol.PoolTarget{
-		{Project: created.ID, Image: "example.com/sandbox:1", Fixtures: []json.RawMessage{}},
-		{Project: created.ID, Image: "example.com/browser:1", Fixtures: []json.RawMessage{}},
+		{Project: created.ID, ProjectName: "split", Image: "example.com/browser:1", Fixtures: []json.RawMessage{}},
+		{Project: created.ID, ProjectName: "split", Image: "example.com/sandbox:1", Fixtures: []json.RawMessage{}},
 	}, welcome.PoolTargets)
 }
 

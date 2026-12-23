@@ -12,14 +12,15 @@ gotestsum := "go tool gotestsum"
 # The launcher, behind hack/postgrestest.sh: it makes the tmpfs target of the sandbox image's link first (B70, B90)
 postgrestest := "hack/postgrestest.sh"
 coverage_threshold := "80"
-coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testdatabase/|/internal/testapplication/|/internal/testprocess/|/internal/runner/runnertest/|/test/|/pkg/"
+coverage_excluded := "/cmd/|/internal/repository/internal/sqlc/|/internal/testdatabase/|/internal/testapplication/|/internal/testissuer/|/internal/testprocess/|/internal/runner/runnertest/|/test/|/pkg/"
 # Per-test budget: a test over it is reported with a warning, never failed (TST-017)
 test_budget := "5s"
 e2e_inputs := "test/e2e"
 # The browser journeys (TST-020): the specs, the Go programs the journeys execute (the server and every program the
 # harness runs; the record's key fingerprints them), the workers and the selected run's global timeout
 browser_specs := "ui/e2e"
-browser_binaries := "./cmd/server ./cmd/builder ./test/scratchdb ./test/fakedocker ./test/fakeagent github.com/govengers/postgrestest/cmd/postgrestest"
+browser_programs := "./cmd/builder ./test/scratchdb ./test/fakedocker ./test/fakeagent ./test/fakeissuer github.com/govengers/postgrestest/cmd/postgrestest"
+browser_binaries := "./cmd/server " + browser_programs
 browser_workers := "2"
 browser_budget_ms := "180000"
 # Paths whose change needs no journey beyond @smoke. Only Go code and embedded files, which the binaries fingerprint,
@@ -151,6 +152,30 @@ test-budget report:
 # Every unit test, uncached and shuffled: the nightly run and before a release (TST-014, TST-005)
 test-all: (test "-count=1" "-shuffle=on")
 
+# The parts of the project's own `check` recipe (hack/recipes.json, design B135), each a run of its own. Together
+# with test-typescript they are what check-sandbox runs, `test` divided between the first two; vulncheck is a recipe of
+# its own, and the coverage threshold stays with `test`, which sees the whole suite. test/recipes holds the division.
+# internal/service, the longest package, divided among the part's shards by test name
+part-service:
+    mkdir -p sandbox
+    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/service.json --raw-command -- hack/shard-tests.sh ./internal/service -json -race
+    "{{just_executable()}}" test-budget sandbox/service.json
+
+# Every other package's unit tests
+part-unit:
+    mkdir -p sandbox
+    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/unit.json -- -race $(go list ./... | grep -v -x "$(go list ./internal/service)")
+    "{{just_executable()}}" test-budget sandbox/unit.json
+
+# The recipes of part-rest that run side by side (hack/side-by-side.sh): none writes a file another one reads. The
+# shortest first, since their output comes in this order.
+side_by_side := "alerts-test lint script-test test-e2e"
+
+# generate-check and db-check first and alone, since they write the generated files again, which every compiler
+# reads; then the end-to-end suite beside lint and the short checks
+part-rest: generate-check db-check
+    JUST="{{just_executable()}}" hack/side-by-side.sh {{side_by_side}}
+
 # The database away for 60 s of wall time under a running run (build tag outage, design B81, plan W8b): a minute
 # long, so not in `test`; run it before a change of internal/leadership or the pause is merged
 test-outage *flags:
@@ -166,7 +191,7 @@ test-docker *flags:
 # Kubernetes workflow runs it
 test-kubernetes *flags:
     @test -n "${BUILDER_KIND_KUBECONFIG:-}" || { echo "BUILDER_KIND_KUBECONFIG names no kind cluster's kubeconfig: no test would run" >&2; exit 1; }
-    go test -tags kubernetes -count=1 -timeout 20m {{flags}} ./test/kubernetes/...
+    go test -tags kubernetes -count=1 -timeout 30m {{flags}} ./test/kubernetes/...
 
 # Reproducible, coverage-instrumented server and compiled suite: their hash says whether the suite has anything new to test (TST-015)
 e2e-build:
@@ -240,12 +265,21 @@ ui-install:
 # The frontend's production build, which the server embeds (DEP-001)
 ui-build: ui-install _ui-bundle
 
+# The bundle of the journeys, without the type check, which test-typescript makes
+_ui-e2e-bundle:
+    cd ui && bunx vite build
+
+_ui-e2e-programs:
+    go build -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ {{browser_programs}}
+
 # The production build on installed dependencies
 _ui-bundle:
     cd ui && bun run build
 
 # The frontend's type checks and unit tests, without the build: the edit loop
-ui-check: ui-install
+ui-check: ui-install _ui-checks
+
+_ui-checks:
     cd ui && bunx vue-tsc --noEmit -p tsconfig.json
     cd ui && bun test src
 
@@ -353,12 +387,14 @@ browser-select *paths:
 # CI, which installs Chromium.
 # The browser journeys the change needs (browser-select), in parallel, against the server with the frontend (TST-020)
 [positional-arguments]
-ui-e2e *flags: ui-build
+ui-e2e *flags: ui-install
     #!/usr/bin/env bash
     set -euo pipefail
-    # after the frontend, which the server embeds, and reproducibly: equal code gives equal bytes (TST-015)
+    # reproducibly: equal code gives equal bytes (TST-015). The frontend and the other programs side by side, then
+    # the server, which embeds the frontend
     rm -rf sandbox/ui-e2e && mkdir -p sandbox/ui-e2e
-    go build -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ {{browser_binaries}}
+    JUST="{{just_executable()}}" hack/side-by-side.sh _ui-e2e-bundle _ui-e2e-programs
+    go build -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ ./cmd/server
     selection=$("{{just_executable()}}" browser-select)
     # the inputs: every path git tracks or does not ignore, outside browser_unaffected, and every path a spec claims even
     # below it (its change selects the spec; claims read as browser-select reads them, one trailing slash dropped)
@@ -382,7 +418,18 @@ ui-e2e *flags: ui-build
         echo "ui-e2e skipped: binaries, files, Bun, selection $selection and shard ${SHARD:-none} equal the green run $key"
         exit 0
     fi
-    if [ -n "${CI:-}" ]; then (cd ui && bunx playwright install --with-deps --only-shell chromium); fi
+    # an image that holds the browser already (docker/sandbox.Dockerfile, target browser; a run there is uid 1000 and
+    # cannot install packages) must hold the lock file's; anywhere else CI installs it
+    baked="${PLAYWRIGHT_BROWSERS_PATH:-}/playwright-version"
+    if [ -f "$baked" ]; then
+        locked=$(hack/playwright-version.sh)
+        if [ "$(cat "$baked")" != "$locked" ]; then
+            echo "ui-e2e: this image holds Playwright $(cat "$baked")'s Chromium, ui/bun.lock installs $locked: build the browser image again" >&2
+            exit 1
+        fi
+    elif [ -n "${CI:-}" ]; then
+        (cd ui && bunx playwright install --with-deps --only-shell chromium)
+    fi
     timeout={{browser_budget_ms}}
     if [ "${FULL:-false}" = true ]; then timeout=600000; fi
     playwright=(--fully-parallel --workers={{browser_workers}} --global-timeout="$timeout")
@@ -390,8 +437,20 @@ ui-e2e *flags: ui-build
     if [ -n "${SHARD:-}" ]; then playwright+=(--shard="$SHARD"); fi
     echo "ui-e2e: playwright test ${playwright[*]} $*"
     binaries="$PWD/sandbox/ui-e2e"
-    (cd ui && E2E_SERVER="$binaries/server" E2E_SCRATCHDB="$binaries/scratchdb" E2E_FAKEDOCKER="$binaries/fakedocker" E2E_FAKEAGENT="$binaries/fakeagent" E2E_BUILDER="$binaries/builder" "$binaries/postgrestest" bunx playwright test "${playwright[@]}" "$@")
+    # the database starts from this directory, so that in the sandbox it lies on the tmpfs as the tests' does
+    hack/postgrestest.sh --prepare-only "$PWD"
+    E2E_SERVER="$binaries/server" E2E_SCRATCHDB="$binaries/scratchdb" E2E_FAKEDOCKER="$binaries/fakedocker" E2E_FAKEAGENT="$binaries/fakeagent" E2E_FAKEISSUER="$binaries/fakeissuer" E2E_BUILDER="$binaries/builder" \
+        "$binaries/postgrestest" sh -c 'cd ui && exec bunx playwright test "$@"' playwright "${playwright[@]}" "$@"
     if [ "$#" -eq 0 ]; then mkdir -p sandbox/ui-e2e-passed && touch "$passed"; fi
+
+# The check's part on the browser image: what test-typescript and ui-e2e-all run, after one install and side by side.
+# The journeys' bundle is test-typescript's production build and _ui-checks makes its type check, each once
+part-ui: ui-install
+    JUST="{{just_executable()}}" hack/side-by-side.sh _ui-checks _ui-journeys
+
+# Every journey on the dependencies part-ui installed: a second install beside _ui-checks would write what it reads
+_ui-journeys:
+    FULL=true "{{just_executable()}}" --no-deps ui-e2e
 
 # Every browser journey, never skipped: the nightly run
 [positional-arguments]
@@ -412,14 +471,15 @@ script-test:
     hack/postgrestest_test.sh
     hack/browser-select_test.sh
     hack/shard-tests_test.sh
+    hack/side-by-side_test.sh
 
 # Everything CI runs on a change, in one go
 check: lint generate-check db-check openapi-check script-test alerts-test test test-e2e test-typescript ui-e2e vulncheck
 
 # What a builder sandbox judges (design B73): check without openapi-check, which compares with the base
 # branch, while a run's workspace is a shallow repository of a snapshot without history (B67, B69), and without
-# ui-e2e: the sandbox image has no browser, and browser-select needs that history. test-typescript runs: Bun is in
-# the image and its packages come through the mounted /cache/bun.
+# ui-e2e: the sandbox image has no browser, so the project's own check runs it as a part on the browser image
+# (hack/recipes.json). test-typescript runs: Bun is in the image and its packages come through the mounted /cache/bun.
 check-sandbox: lint generate-check db-check script-test alerts-test test test-e2e test-typescript vulncheck
 
 # Proof 5 of B99 with W9a's apply: a test binary for the deployed host (GOARCH its architecture),

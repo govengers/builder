@@ -1,21 +1,18 @@
 package hostshare
 
 import (
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 
 	"github.com/google/uuid"
-	wideevent "github.com/govengers/wide-event-logger"
 )
 
 // A store gains a pack per fetch and keeps what no pin names, and nothing repacks or prunes it: one
-// that outgrew its bounds, or lacks objects, is replaced by an empty one, under the same turn and
-// ownership as a fetch, so it needs no exclusivity of its own (B146).
+// that outgrew its bounds, or cannot be read, hands the project over to an empty one, under the same
+// turn and ownership as a fetch, so it needs no exclusivity of its own (B146).
 
 // storeBounds are what a store may grow to: the greater of bytes and wholes times its first pack,
 // and packs.
@@ -34,28 +31,20 @@ const replacedPrefix = ".replaced-"
 // which found it empty and so fetched whole. Written once per store.
 const wholeFile = "builder-whole"
 
-// brokenFile marks a store that lacks objects while callers' pins read it: the next fetch that
-// finds none replaces it.
-const brokenFile = "builder-broken"
-
-// ErrStoreDamaged is a store that cannot serve a commit and that other callers read, so it cannot
-// be replaced now.
-var ErrStoreDamaged = errors.New("hostshare: the store is damaged and other runs read it")
-
-// outgrown says whether the project's store passed a bound. A store with packs and no record of its
+// outgrown says whether the store passed a bound. A store with packs and no record of its
 // first one (an older agent's, or a record that could not be written) has none to measure by, and
 // counts as outgrown.
-func (s *Store) outgrown(project uuid.UUID) bool {
-	whole := s.recordedWhole(project)
+func (s *Store) outgrown(directory string) bool {
+	whole := s.recordedWhole(directory)
 	s.accountsMutex.Lock()
 	defer s.accountsMutex.Unlock()
-	current, found := s.accounts[project]
+	current, found := s.accounts[directory]
 	return found && (current.packs > s.bounds.packs || whole == 0 && current.packs > 0 || current.bytes > max(s.bounds.bytes, s.bounds.wholes*whole))
 }
 
 // recordedWhole is the recorded size, 0 without a readable one.
-func (s *Store) recordedWhole(project uuid.UUID) int64 {
-	content, err := os.ReadFile(filepath.Join(s.GitDirectory(project), wholeFile))
+func (s *Store) recordedWhole(directory string) int64 {
+	content, err := os.ReadFile(filepath.Join(directory, wholeFile)) //nolint:gosec // G304: the store's own file
 	if err != nil {
 		return 0
 	}
@@ -67,13 +56,13 @@ func (s *Store) recordedWhole(project uuid.UUID) int64 {
 }
 
 // packFiles are the paths of the store's packs.
-func (s *Store) packFiles(project uuid.UUID) ([]string, error) {
-	return entriesNamed(filepath.Join(s.GitDirectory(project), "objects", "pack"), "", ".pack")
+func packFiles(directory string) ([]string, error) {
+	return entriesNamed(filepath.Join(directory, "objects", "pack"), "", ".pack")
 }
 
 // recordWhole records the size of the store's packs, those of its first fetch.
-func (s *Store) recordWhole(project uuid.UUID) error {
-	packs, err := s.packFiles(project)
+func recordWhole(directory string) error {
+	packs, err := packFiles(directory)
 	if err != nil {
 		return err
 	}
@@ -88,122 +77,58 @@ func (s *Store) recordWhole(project uuid.UUID) error {
 	if size == 0 {
 		return nil // the fetch left no pack
 	}
-	return os.WriteFile(filepath.Join(s.GitDirectory(project), wholeFile), []byte(strconv.FormatInt(size, 10)), 0o600)
+	return os.WriteFile(filepath.Join(directory, wholeFile), []byte(strconv.FormatInt(size, 10)), 0o600)
 }
 
-// broken says whether the store is marked as lacking objects.
-func (s *Store) broken(project uuid.UUID) bool {
-	_, err := os.Stat(filepath.Join(s.GitDirectory(project), brokenFile))
-	return err == nil
-}
-
-// markBroken marks the store; without the mark the next checkout that misses an object repairs it.
-func (s *Store) markBroken(ctx context.Context, project uuid.UUID) {
-	if err := os.WriteFile(filepath.Join(s.GitDirectory(project), brokenFile), nil, 0o600); err != nil {
-		wideevent.FromContext(ctx).Err("store.mark_error", err)
-	}
-}
-
-// refetch replaces the store, fetches the commits whole into the empty one and pins them. The caller
-// holds the store's turn and found nothing else reading it.
-func (s *Store) refetch(ctx context.Context, project uuid.UUID, pin string, commits []string) error {
-	if err := s.replace(ctx, project, commits[0]); err != nil {
-		return err
-	}
-	if err := s.fetchPack(ctx, project, pin, commits); err != nil {
-		return err
-	}
-	return s.pinLocally(ctx, project, pin, commits, commits)
-}
-
-// complete says whether the store holds the commit with every tree and blob of it.
-func (s *Store) complete(ctx context.Context, project uuid.UUID, commit string) bool {
-	listing, err := s.git(ctx, s.GitDirectory(project), "rev-list", "--objects", "--missing=print", "--no-walk", commit)
-	// A missing tree or blob is listed as ?<id>; a missing commit fails the listing.
-	return err == nil && !bytes.Contains(listing, []byte("\n?"))
-}
-
-// Repair implements Objects (B146): a store that lacks an object of the commit is replaced and the
-// commit fetched again under pin. It answers false for a complete store, and ErrStoreDamaged, the
-// store marked, while a pin of another caller reads it.
-func (s *Store) Repair(ctx context.Context, project uuid.UUID, pin, commit string) (bool, error) {
+// Repair implements Objects (B146): the store the pin reads is left for a new one and the commit
+// fetched again under pin, whoever else reads it, without looking for what is broken in it. A
+// newer store than the pin's has already taken its place and is fetched into.
+func (s *Store) Repair(ctx context.Context, project uuid.UUID, pin, commit string) error {
 	if err := checkCallersPin(pin, []string{commit}); err != nil {
-		return false, err
+		return err
 	}
 	release, err := s.admit(ctx, project)
 	if err != nil {
-		return false, fmt.Errorf("hostshare: wait for a fetch of %s: %w", project, err)
+		return fmt.Errorf("hostshare: wait for a fetch of %s: %w", project, err)
 	}
 	defer release()
-	complete := s.complete(ctx, project, commit)
-	if complete || ctx.Err() != nil {
-		return false, ctx.Err()
-	}
-	s.markBroken(ctx, project)
-	pins, err := s.pins(ctx, s.GitDirectory(project))
-	if err != nil {
-		return false, err
-	}
-	if pins.anyOfACallerBut(pin) {
-		return false, ErrStoreDamaged
-	}
-	defer s.measure(ctx, project)
-	if err := s.refetch(ctx, project, pin, []string{commit}); err != nil {
-		return false, fmt.Errorf("hostshare: repair the store of %s: %w", project, err)
-	}
-	return true, nil
-}
-
-// replace moves the project's store out of its name, removes it and makes an empty one in the
-// object format of commit. The caller holds the store's turn and found no pin of a caller, so
-// nothing reads it. A removal that fails or never happens (the agent's end) leaves the old store
-// under its other name, which the next start removes (removeReplaced).
-func (s *Store) replace(ctx context.Context, project uuid.UUID, commit string) error {
-	owned, err := s.ownStore(ctx, project) // no process of an earlier fetch still writes it
+	damaged, err := s.Source(ctx, project, pin)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = owned.Close() }()
-	store := s.GitDirectory(project)
-	aside := filepath.Join(filepath.Dir(store), replacedPrefix+uuid.NewString())
-	if err := os.Rename(store, aside); err != nil {
-		return fmt.Errorf("hostshare: replace the store of %s: %w", project, err)
+	newest, _, err := s.current(project)
+	if err == nil && damaged == newest {
+		_, err = s.handOver(ctx, project, commit, brokenStore)
 	}
-	size := s.forget(project)
-	we := wideevent.FromContext(ctx)
-	we.Int64("store.replaced_bytes", size.bytes).Int("store.replaced_packs", size.packs)
-	if err := os.RemoveAll(aside); err != nil {
-		we.Err("store.remove_error", err)
+	if err == nil {
+		_, err = s.bring(ctx, project, pin, []string{commit})
 	}
-	return s.ensureStore(ctx, project, commit)
+	if err != nil {
+		return fmt.Errorf("hostshare: repair the store of %s: %w", project, err)
+	}
+	return nil
 }
 
-// forget takes the project's store out of the totals and answers its size.
-func (s *Store) forget(project uuid.UUID) account {
+// moveAccount keeps a store's size counted under its new name.
+func (s *Store) moveAccount(directory, aside string) {
 	s.accountsMutex.Lock()
 	defer s.accountsMutex.Unlock()
-	current, found := s.accounts[project]
+	if current, found := s.accounts[directory]; found {
+		delete(s.accounts, directory)
+		s.accounts[aside] = current
+	}
+}
+
+// forget takes a removed store out of the totals and answers its size.
+func (s *Store) forget(directory string) account {
+	s.accountsMutex.Lock()
+	defer s.accountsMutex.Unlock()
+	current, found := s.accounts[directory]
 	if !found {
 		return account{}
 	}
-	delete(s.accounts, project)
+	delete(s.accounts, directory)
 	s.bytes.Sub(float64(current.bytes))
 	s.packs.Sub(float64(current.packs))
 	return *current
-}
-
-// removeReplaced removes the replaced stores a removal did not finish.
-func (s *Store) removeReplaced() error {
-	aside, err := entriesNamed(filepath.Dir(s.GitDirectory(uuid.Nil)), replacedPrefix, "")
-	if err != nil {
-		return err
-	}
-	var failures []error
-	for _, directory := range aside {
-		failures = append(failures, os.RemoveAll(directory))
-	}
-	if err := errors.Join(failures...); err != nil {
-		return fmt.Errorf("hostshare: remove the replaced stores: %w", err)
-	}
-	return nil
 }

@@ -13,13 +13,15 @@ import { useNow } from '@/clock'
 import StatusBadge from '@/charts/StatusBadge.vue'
 import StageBar from '@/charts/StageBar.vue'
 import LogView from '@/log/LogView.vue'
+import ImagePull from '@/pages/Run/ImagePull.vue'
 import PartsCard from '@/pages/Run/PartsCard.vue'
+import UnitsCard from '@/pages/Run/UnitsCard.vue'
 import { agentLabel } from '@/runs/agent'
 import type { RunItem } from '@/api/types'
 import { loadFacts } from '@/runs/load'
 import { partLabel } from '@/runs/parts'
 import { measuredSizes, measuredStages } from '@/runs/stages'
-import { isOpen, shortID, statusOf, verdictWord } from '@/runs/status'
+import { isOpen, shortID, statusLabel, statusOf, verdictWord } from '@/runs/status'
 import { elapsed, formatClock, timeline } from '@/runs/time'
 import { identity, isAdmin } from '@/session'
 import Banner from '@/ui/Banner/Banner.vue'
@@ -73,7 +75,8 @@ const facts = computed(() => {
     ...(current.parts ? [] : [['Command', (current.command ?? []).join(' ')] as const]),
     ['Requested by', current.requestedByName],
     ['Commit', current.commit ?? 'not pushed yet'],
-    ['Tree', current.tree ?? 'not pushed yet'],
+    ['Tree', current.tree ?? (current.waitingFor === 'commit' ? 'not fetched yet' : 'not pushed yet')],
+    ...(!current.waitingFailure ? [] : [['Origin', `could not be fetched: ${current.waitingFailure}`] as const]),
     ['Image', current.image],
     ...(current.parts ? [] : [['Image digest', current.imageDigest ?? 'recorded when the sandbox starts'] as const]),
     ['Exit code', current.exitCode === null ? '-' : String(current.exitCode)],
@@ -116,7 +119,7 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
       </PageHeader>
 
       <section class="summary">
-        <StatusBadge :status="statusOf(run)" />
+        <StatusBadge :status="statusOf(run)" :label="statusLabel(run)" />
         <span class="summary__clock num">{{ formatClock(elapsed(run, now)) }} <small>{{ isOpen(run) ? 'elapsed' : 'total' }}</small></span>
         <span v-if="run.verdict" class="summary__verdict">verdict <b>{{ verdictWord(run) }}</b></span>
         <span v-if="run.exitCode !== null" class="summary__verdict">exit code <b class="num">{{ run.exitCode }}</b></span>
@@ -130,9 +133,12 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
           Part {{ partLabel(run) }} of the split run
           <RouterLink :to="{ name: 'run', params: { id: run.parentRun } }">{{ shortID(run.parentRun) }}</RouterLink>
         </p>
+        <!-- only an admin reads the agents -->
+        <ImagePull v-if="run.state === 'queued' && isAdmin()" :image="run.image" />
       </section>
       <StageBar :run="run" :now="now" />
       <PartsCard v-if="run.parts" :key="run.id" :id="run.id" :now="now" :open="isOpen(run)" />
+      <UnitsCard v-if="run.units" :key="run.id" :id="run.id" :now="now" :open="isOpen(run)" :first-failure="run.firstFailure" />
 
       <div class="grid">
         <section class="card" aria-labelledby="facts">

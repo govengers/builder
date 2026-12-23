@@ -88,7 +88,7 @@ func newCluster(t *testing.T) *cluster {
 	})
 	runtime, err := New(&Options{
 		Client: created.client, Namespace: namespace, Node: "node-1", Instance: "instance-1",
-		Volumes: []AgentVolume{{MountedAt: "/data", Claim: "agent-data"}}, Registerer: prometheus.NewRegistry(), MetricsNamespace: "builder",
+		Volumes: []AgentVolume{{MountedAt: "/data", Claim: "agent-data"}}, Nameservers: []string{"10.96.0.10"}, Registerer: prometheus.NewRegistry(), MetricsNamespace: "builder",
 		HTTP: &http.Client{Transport: created.images}, PullSecret: "pull", PriorityClass: "sandboxes",
 		Owner: &metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: "agent-0", UID: "1"},
 	})
@@ -197,6 +197,35 @@ func answered(t *testing.T, result <-chan error) error {
 	}
 }
 
+// expiring is a context whose deadline passes when the test says so: a bound that ends a wait
+// only once the wait has heard what it should, however slow the machine is.
+type expiring struct {
+	context.Context //nolint:containedctx // it is one
+	passed          chan struct{}
+}
+
+func (e expiring) Done() <-chan struct{} { return e.passed }
+
+func (e expiring) Err() error {
+	select {
+	case <-e.passed:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// startUntilHeard starts the pod, which already says what holds it, and passes the start's deadline
+// once the start has looked at it: it watches only after it judged what it listed.
+func (c *cluster) startUntilHeard(t *testing.T, name string) error {
+	t.Helper()
+	starting := expiring{Context: context.WithoutCancel(t.Context()), passed: make(chan struct{})}
+	started := later(func() error { return c.pods.StartContainer(starting, name) })
+	c.watched(t)
+	close(starting.passed)
+	return answered(t, started)
+}
+
 // A sandbox's pod is gated, on the agent's node, as the restricted level asks, with B90's bounds
 // and its mounts as subPaths of the agent's claim.
 func TestASandboxIsAPodOnTheAgentsNode(t *testing.T) {
@@ -297,14 +326,11 @@ func TestAStartThatCannotSucceedSaysWhy(t *testing.T) {
 	}
 
 	fakes := newCluster(t)
-	fakes.pods.startBound = 500 * time.Millisecond
 	id := fakes.create(t)
-	started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
-	fakes.watched(t)
 	fakes.report(t, id, corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{
 		Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", Message: "0/3 nodes have room",
 	}}})
-	err := answered(t, started)
+	err := fakes.startUntilHeard(t, id)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "Unschedulable: 0/3 nodes have room")
 }
@@ -539,7 +565,7 @@ func TestAnImagesVolumeCoversNothingTheSandboxNeeds(t *testing.T) {
 		wanted.Image = fakes.images.put(`{"manifests":[{"digest":"` + of + `","platform":{"os":"linux","architecture":"` + goruntime.GOARCH + `"}}]}`)
 		_, err := fakes.pods.CreateContainer(t.Context(), wanted)
 		if refused {
-			require.ErrorIs(t, err, errVolumeInTheWay, volume)
+			require.ErrorIs(t, err, containers.ErrVolumeInTheWay, volume)
 			require.ErrorContains(t, err, volume)
 			require.Empty(t, fakes.client.Actions(), volume)
 			continue
@@ -555,4 +581,17 @@ func TestADocumentOfAnotherDigestIsRefused(t *testing.T) {
 	fakes.images.documents[digest] = manifestOf(digestOf("another"))
 	_, err := fakes.pods.CreateContainer(t.Context(), spec())
 	require.ErrorContains(t, err, "is not "+digest)
+}
+
+// A sandbox asks the cluster's DNS alone and every name as it is: with the node's search domains
+// behind it, a wildcard among them would answer for a public name (B151).
+func TestASandboxAsksEveryNameAsItIs(t *testing.T) {
+	t.Parallel()
+	fakes := newCluster(t)
+	spec := fakes.pod(t, fakes.create(t)).Spec
+	require.Equal(t, corev1.DNSNone, spec.DNSPolicy)
+	require.Equal(t, &corev1.PodDNSConfig{
+		Nameservers: []string{"10.96.0.10"},
+		Options:     []corev1.PodDNSConfigOption{{Name: "ndots", Value: new("1")}},
+	}, spec.DNSConfig)
 }

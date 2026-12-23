@@ -57,7 +57,7 @@ func (a *Authentication) Hold(request *http.Request) (gone <-chan struct{}, rele
 	}
 	a.streams.open[stream] = struct{}{}
 	a.streams.mutex.Unlock()
-	if a.isRevoked(identity) || stream.session != "" && !a.sessionLives(request) {
+	if a.refuses(identity) || stream.session != "" && !a.sessionLives(request) {
 		stream.end()
 	}
 	stopRevalidating := a.recheckHeld(request, stream)

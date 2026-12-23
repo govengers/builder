@@ -51,6 +51,19 @@ func RunStates() []RunState {
 	return []RunState{RunStateWaiting, RunStateQueued, RunStateRunning, RunStateFinished, RunStateCancelled}
 }
 
+// WaitingFor is what a waiting run waits for (design B113).
+type WaitingFor string
+
+// The things a run waits for: the push of its snapshot, or the commit of its ref, which a fetch
+// of the project's origin brings.
+const (
+	WaitingForPush   WaitingFor = "push"
+	WaitingForCommit WaitingFor = "commit"
+)
+
+// WaitingFors are both, in the order the generated clients list them.
+func WaitingFors() []WaitingFor { return []WaitingFor{WaitingForPush, WaitingForCommit} }
+
 // Verdict is the answer of a finished run (design B14).
 type Verdict string
 
@@ -69,12 +82,14 @@ func Verdicts() []Verdict { return []Verdict{VerdictGreen, VerdictRed, VerdictEr
 // exactly one of the three. A recipe with units or parts has command null; timeoutSeconds bounds
 // the run, units.timeoutSeconds one unit, and is every part's default.
 type Recipe struct {
-	Name           string       `json:"name" validate:"required"`
-	Command        []string     `json:"command"`
-	Units          *RecipeUnits `json:"units,omitempty"`
-	Parts          []RecipePart `json:"parts,omitempty" validate:"omitempty,dive"`
-	TimeoutSeconds int          `json:"timeoutSeconds" validate:"required,min=1,max=86400"`
-	Kind           RecipeKind   `json:"kind" validate:"required,oneof=check full"`
+	Name    string       `json:"name" validate:"required"`
+	Command []string     `json:"command"`
+	Units   *RecipeUnits `json:"units,omitempty"`
+	Parts   []RecipePart `json:"parts,omitempty" validate:"omitempty,dive"`
+	// Closing runs after every part ended green, one more part named closing (design B140).
+	Closing        *RecipeClosing `json:"closing,omitempty"`
+	TimeoutSeconds int            `json:"timeoutSeconds" validate:"required,min=1,max=86400"`
+	Kind           RecipeKind     `json:"kind" validate:"required,oneof=check full"`
 }
 
 // RecipePart is one part of a split recipe (design B135): a run of its own with this command, or
@@ -88,6 +103,21 @@ type RecipePart struct {
 	TimeoutSeconds *int `json:"timeoutSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
 	// Image is the sandbox image of the part's runs, the project's when unset.
 	Image string `json:"image,omitempty" validate:"omitempty,max=255"`
+	// Outputs are the files the closing part reads: path.Match patterns relative to /workspace.
+	Outputs []string `json:"outputs,omitempty" validate:"omitempty,max=20"`
+	// Inputs, when set, are all the part's run holds of the tree (design B141): 1 to 50 paths,
+	// each a path.Match pattern relative to /workspace, ending in "/..." for a subtree.
+	Inputs []string `json:"inputs,omitempty"`
+	// TargetSeconds is how long the part's longest shard should take: the server then chooses the
+	// count of shards from recorded times, at most shards.
+	TargetSeconds *int `json:"targetSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
+}
+
+// RecipeClosing is the part of a split recipe that runs after the others (design B140).
+type RecipeClosing struct {
+	Command []string `json:"command" validate:"required"`
+	// TimeoutSeconds bounds the closing command, the recipe's when unset.
+	TimeoutSeconds *int `json:"timeoutSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
 }
 
 // UnitKind is how a recipe's run is cut into units (design B119): Go's test binaries.
@@ -230,6 +260,8 @@ type RunItem struct {
 	Command []string     `json:"command"`
 	Units   *RecipeUnits `json:"units,omitempty"`
 	Parts   []RecipePart `json:"parts,omitempty"`
+	// FirstFailure is a units run's first red unit (B124), absent while it has none.
+	FirstFailure *FirstFailure `json:"firstFailure,omitempty"`
 	// ParentRun is the split run a part belongs to (design B136), Part its name, ShardIndex and
 	// ShardTotal which shard of the part it is.
 	ParentRun      *uuid.UUID `json:"parentRun"`
@@ -275,6 +307,12 @@ type RunItem struct {
 	// MaintenanceUntil is the end, at the latest, of the object collection's window that refused
 	// a push of the run while it waited (design B117): its waiting deadline lies past it.
 	MaintenanceUntil *time.Time `json:"maintenanceUntil"`
+	// WaitingFor is what a waiting run waits for (design B113), null for a run that does not
+	// wait. WaitingFailure is why the last fetch of the origin failed while the run waits for its
+	// commit, a short class without the origin's own text; null when none failed. Only the read
+	// of one run answers it.
+	WaitingFor     *WaitingFor `json:"waitingFor"`
+	WaitingFailure *string     `json:"waitingFailure"`
 	// AgentID is the key of the agent the run was assigned to (design B83), null for a run no
 	// agent took (it waits, was answered from the record, or the server executed it itself).
 	AgentID *uuid.UUID `json:"agentId"`
@@ -474,13 +512,15 @@ type StageTotal struct {
 // could answer it (design B74). RequestID is the client's id of this request, made once per
 // request and sent again with each retry: a repeat with the same key, project and request id
 // answers the run the first one created, with a new push token while it waits for its push
-// (design B131).
+// (design B131). Line names where the caller works, 64 hex digits (design B127): once queued, the
+// run replaces the older runs of the same key, project, recipe and line that have not started.
 type RequestRunRequest struct {
 	Project   string     `json:"project" validate:"required"`
 	Recipe    string     `json:"recipe" validate:"required"`
 	Ref       *string    `json:"ref,omitempty"`
 	Fresh     *bool      `json:"fresh,omitempty"`
 	RequestID *uuid.UUID `json:"requestId,omitempty"`
+	Line      *string    `json:"line,omitempty"`
 }
 
 // RequestedRunItem is a run just requested: the run, the ref its snapshot is pushed to and,
@@ -507,6 +547,9 @@ type KeyItem struct {
 	RevokedAt *time.Time `json:"revokedAt"`
 	// CacheWriter says the key's green runs write the overlay caches' next generation (design B94).
 	CacheWriter bool `json:"cacheWriter"`
+	// SingleSignOn says the key is the row of a person who signs in at the identity provider and
+	// holds no API key (design B159).
+	SingleSignOn bool `json:"singleSignOn"`
 }
 
 // SetKeyCacheWriterRequest sets whether a key's green runs write the overlay caches (design B94).
@@ -531,6 +574,11 @@ type AgentItem struct {
 	ConnectedAt    time.Time  `json:"connectedAt"`
 	DisconnectedAt *time.Time `json:"disconnectedAt"`
 	ForgottenAt    *time.Time `json:"forgottenAt"` // when an admin declared it gone (B85)
+	Pulling        []string   `json:"pulling"`     // the images it pulls or is to pull (B145)
+	// Projects are the only projects the agent takes work of (B158), empty for every project;
+	// UnknownProjects those among them no project has the name of.
+	Projects        []string `json:"projects"`
+	UnknownProjects []string `json:"unknownProjects"`
 }
 
 // AgentParameters name one agent by its key.

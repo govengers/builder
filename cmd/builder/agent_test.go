@@ -13,7 +13,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
 )
 
 // agentReady serves /api/ready with status on a loopback port and points METRICS_ADDRESS at it.
@@ -175,6 +177,27 @@ func TestTheAgentsRegistryLoginIsWholeOrNone(t *testing.T) { //nolint:parallelte
 	require.Equal(t, "registry.example.com:5000", values.login.Registry)
 	require.Equal(t, "puller", values.login.User)
 	require.Equal(t, "s3cret-password", values.login.Password.Value())
+}
+
+// PROJECTS names the only projects the agent takes; unset or empty is every one, and a text that
+// names none stops the start (B158).
+func TestTheAgentsProjects(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("BUILDER_URL", "https://builder.example.com")
+	t.Setenv("BUILDER_AGENT_KEY", "bld_key")
+	t.Setenv("AGENT_IMAGE", "example.com/agent:1")
+	t.Setenv("PROJECTS", "")
+	values, err := loadAgentSettings()
+	require.NoError(t, err)
+	require.Empty(t, values.projects)
+
+	t.Setenv("PROJECTS", "first,second")
+	values, err = loadAgentSettings()
+	require.NoError(t, err)
+	require.Equal(t, model.AgentProjects{"first", "second"}, values.host(&agent.HostOptions{}).Projects, "the host gets them")
+
+	t.Setenv("PROJECTS", ",")
+	_, err = loadAgentSettings()
+	require.ErrorContains(t, err, "PROJECTS")
 }
 
 // OBJECTS_FROM is `directory` (the default) or `server` (B134); any other value refuses the start,

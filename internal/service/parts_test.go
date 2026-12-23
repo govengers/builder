@@ -33,9 +33,14 @@ func splitProject(t *testing.T, application *testapplication.Application, parts 
 	for index := range parts {
 		parts[index].Command = []string{"just", parts[index].Name}
 	}
+	return seededProject(t, application, api.Recipe{Name: "check", Parts: parts, TimeoutSeconds: 600, Kind: api.RecipeKindCheck})
+}
+
+// seededProject creates the project builder with recipe and seeds its repository with a commit.
+func seededProject(t *testing.T, application *testapplication.Application, recipe api.Recipe) (uuid.UUID, string) {
+	t.Helper()
 	created, err := application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
-		Name: "builder", Image: "example.com/sandbox:1",
-		Recipes: []api.Recipe{{Name: "check", Parts: parts, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}},
+		Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{recipe},
 	}, nil)
 	require.NoError(t, err)
 	require.NoError(t, application.Execution.Remote.Ensure(t.Context(), created.ID))
@@ -794,4 +799,53 @@ func TestAPartsGivenShardsAndTimeoutAreAtLeastOne(t *testing.T) {
 		}, nil)
 		require.ErrorContains(t, err, "400 invalid_request", name)
 	}
+}
+
+// A split run that still waits keeps the images its copied recipe names for its parts targets: its
+// part runs get their rows only when it is queued. The project drops a part's image between the
+// request and the push, and the part still finds the agent that holds it (B91, B135, B143).
+func TestAWaitingSplitRunKeepsItsPartsImagesTargets(t *testing.T) {
+	t.Parallel()
+	const browser = "example.com/browser:1"
+	application := routed(t, time.Hour)
+	projectID, _ := splitProject(t, application, api.RecipePart{Name: "journeys", Image: browser})
+	awaitTargets(t, application, 2) // the pool's first read of the project comes after its creation answered
+	client := application.Client(t, testapplication.AdminKey)
+	requested, err := client.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+
+	recipes := []api.Recipe{{Name: "check", Parts: []api.RecipePart{{Name: "journeys", Command: []string{"just", "journeys"}}}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}}
+	_, err = client.UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Recipes: recipes}, nil)
+	require.NoError(t, err)
+	require.Never(t, func() bool {
+		targets, _ := application.Agents.PoolTargets(nil)
+		return len(targets) != 2
+	}, 500*time.Millisecond, 20*time.Millisecond, "the dropped image stays with its waiting run")
+
+	holder := connectAnswerAgent(t, application, "agent-1")
+	holder.holds(t, application, projectID, firstImage, browser)
+	holder.Capacity(1, 0, 0)
+	other := connectAnswerAgent(t, application, "agent-2")
+	other.holds(t, application, projectID, firstImage)
+	other.Capacity(1, 1, 0)
+	caller := testapplication.NewCheckout(t)
+	caller.Write("main.go", "package main\n\nfunc main() {}\n")
+	commit := caller.Snapshot()
+	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+	require.NoError(t, err, output)
+	require.Eventually(t, func() bool {
+		var queued int
+		err := application.Pool.QueryRow(t.Context(), "SELECT count(*) FROM runs WHERE parent_run = $1 AND state = 'queued'", requested.ID).Scan(&queued)
+		return err == nil && queued == 1
+	}, 20*time.Second, 10*time.Millisecond)
+	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
+	for frame, err := other.Next(100 * time.Millisecond); err == nil; frame, err = other.Next(100 * time.Millisecond) {
+		kind, _ := protocol.TypeOf(frame)
+		require.NotEqual(t, protocol.TypeAssign, kind, "it does not hold the part's image")
+	}
+
+	holder.Capacity(1, 1, 0)
+	var assign protocol.Assign
+	holder.Read(protocol.TypeAssign, &assign)
+	require.Equal(t, browser, assign.Image)
 }

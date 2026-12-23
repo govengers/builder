@@ -1,8 +1,11 @@
 package repository
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -30,16 +33,32 @@ func (r *RunRepository) ListTopLevel(ctx context.Context, listQuery *query.ListQ
 	return page, nil
 }
 
+// QueueSteps are what a run's queue does in its transaction.
+type QueueSteps struct {
+	// Move moves the run to queued.
+	Move func(current model.Run) (model.Run, error)
+	// PartsOf answers a split run's part runs, Unreadable ends a split run whose declaration
+	// makes none.
+	PartsOf    func(run model.Run) ([]model.Run, error)
+	Unreadable func(current model.Run) (model.Run, error)
+	// Then, when set, judges a run that is no split run once it is queued, and may move it on.
+	Then func(ctx context.Context, queued model.Run) error
+}
+
 // Queue moves a run to queued as move says, and, in the same transaction, begins a split run
-// (design B136): it runs at once, and its parts are inserted queued, in declared order, at the
-// commit commitOf names. A split run whose declaration makes no runs is ended as unreadable says
-// instead. A repeat of the queue writes nothing and answers the run, also one that lost its
+// (design B136): it runs at once, and its parts are inserted queued, in declared order, as
+// partsOfRun answers them. A split run whose declaration makes no runs is ended as unreadable says
+// instead. Queueing a run of a line replaces the older ones that have not started, or finds this
+// one replaced already (B142). A repeat of the queue writes nothing and answers the run, also one that lost its
 // guarded statement to the first (B66).
-func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(current model.Run) (model.Run, error), commitOf func(run model.Run) (string, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
+func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, steps QueueSteps) (*model.Run, error) {
 	var queued *model.Run
-	change := Change{Operation: "queueRun", Parameters: map[string]string{"id": id.String()}}
-	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		current, next, err := decideMove(ctx, queries, id, move)
+	audited := map[string]string{"id": id.String()}
+	change := Change{Operation: "queueRun", Parameters: audited}
+	// the intake of a push has nobody to try it again for: its push would fail
+	err := r.transactions.writeAgainOnDeadlock(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		delete(audited, "superseded") // of a try a deadlock undid
+		current, next, err := decideMove(ctx, queries, id, steps.Move)
 		if err != nil {
 			return err
 		}
@@ -47,21 +66,23 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 			queued = current
 			return errNoChange
 		}
+		if next, err = lineMove(ctx, queries, *current, next); err != nil {
+			return err
+		}
 		written, err := writeMove(ctx, queries, next, *current, toMoveRunParameters(next, *current))
 		if err != nil {
 			return err
 		}
 		if written == 0 {
-			if queued, err = retryLostMove(ctx, queries, id, move); err != nil {
+			if queued, err = retryLostMove(ctx, queries, id, steps.Move); err != nil {
 				return err
 			}
 			return errNoChange
 		}
-		if queued, err = getRun(ctx, queries, id); err != nil || !queued.Split() {
+		if queued, err = afterQueue(ctx, queries, id, steps); err != nil {
 			return err
 		}
-		queued, err = beginSplit(ctx, queries, *queued, commitOf, unreadable)
-		return err
+		return supersede(ctx, queries, next, audited)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("queue run %s: %w", id, mapError(err))
@@ -69,13 +90,41 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 	return queued, nil
 }
 
+// afterQueue is what follows a run's queue in its transaction: a split run begins, any other is
+// judged by then.
+func afterQueue(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, steps QueueSteps) (*model.Run, error) {
+	queued, err := getRun(ctx, queries, id)
+	if err != nil {
+		return nil, err
+	}
+	if queued.Split() {
+		return beginSplit(ctx, queries, *queued, steps.PartsOf, steps.Unreadable)
+	}
+	if steps.Then == nil || queued.State != model.RunStateQueued { // a superseded run is not planned
+		return queued, nil
+	}
+	if err := steps.Then(ctx, *queued); err != nil {
+		return nil, err
+	}
+	return getRun(ctx, queries, id)
+}
+
 // beginSplit sets the queued split run running and inserts its parts, or ends it as unreadable
-// says when its declaration makes none.
-func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, commitOf func(run model.Run) (string, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
+// says when its declaration makes none. Any other run is answered as it is.
+func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, partsOfRun func(run model.Run) ([]model.Run, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	if !queued.Split() || queued.State != model.RunStateQueued {
+		return &queued, nil
+	}
 	if len(queued.PartRuns("")) == 0 {
 		return moveWithin(ctx, queries, queued.ID, unreadable)
 	}
-	commit, err := commitOf(queued)
+	// The parts whose trees the intake cut come with their counts (B141): partsOfRun answers them
+	// as they are, and the counts chosen here are the ones of the parts made of the run's tree.
+	counts, err := chooseShards(ctx, queries, queued, nil)
+	if err != nil {
+		return nil, err
+	}
+	parts, err := partsOfRun(queued.WithShards(counts))
 	if err != nil {
 		return nil, err
 	}
@@ -83,30 +132,271 @@ func beginSplit(ctx context.Context, queries *sqlc.Queries, queued model.Run, co
 	if err != nil {
 		return nil, err
 	}
-	return begun, insertPartRuns(ctx, queries, begun.PartRuns(commit))
+	return begun, insertPartRuns(ctx, queries, parts)
+}
+
+// The record a part's shard count is chosen from (B135).
+const (
+	shardHistoryDays = 30
+	shardHistoryRuns = 50
+)
+
+// shardReads are the reads a part's shard count is chosen from.
+type shardReads interface {
+	ListShardTimings(ctx context.Context, arg sqlc.ListShardTimingsParams) ([]sqlc.ListShardTimingsRow, error)
+	ListShardFailures(ctx context.Context, arg sqlc.ListShardFailuresParams) ([]sqlc.ListShardFailuresRow, error)
+	ListShardCountsOfTree(ctx context.Context, arg sqlc.ListShardCountsOfTreeParams) ([]sqlc.ListShardCountsOfTreeRow, error)
+	GetProjectMaximumRunning(ctx context.Context, id uuid.UUID) (*int64, error)
+}
+
+// ShardCounts are the shard counts of the split run's parts with a target (B135), by part name,
+// for the ones the intake makes before the queue: trees names the tree of each part that runs on
+// one of its own (B141).
+func (r *RunRepository) ShardCounts(ctx context.Context, parent model.Run, trees map[string]string) (map[string]int, error) {
+	counts, err := chooseShards(ctx, sqlc.New(r.transactions.database(ctx)), parent, trees)
+	if err != nil {
+		return nil, fmt.Errorf("choose the shards of the parts of run %s: %w", parent.ID, mapError(err))
+	}
+	return counts, nil
+}
+
+// chooseShards answers the shard counts of the split run's parts with a target: the count the
+// same tree ran in before, or its shards could not be answered from the record, else the one
+// model.ChooseShards takes from the part's record, at most the project's limit.
+func chooseShards(ctx context.Context, queries shardReads, parent model.Run, trees map[string]string) (map[string]int, error) {
+	targeted, names, commands := targetedParts(parent.Recipe.Parts)
+	if len(targeted) == 0 {
+		return nil, nil
+	}
+	encoded, err := json.Marshal(commands)
+	if err != nil {
+		return nil, fmt.Errorf("encode the commands of the parts: %w", err)
+	}
+	// The times first, the tree's own counts second: a run of this tree that ends in between is
+	// then in the second read, and its count wins over one chosen without it, so its shards are
+	// still answered from the record.
+	history, err := shardTimings(ctx, queries, parent, names, encoded)
+	if err != nil {
+		return nil, err
+	}
+	failed, err := shardFailures(ctx, queries, parent, names, encoded)
+	if err != nil {
+		return nil, err
+	}
+	keyed, hashes, err := keyTrees(parent, names, trees)
+	if err != nil {
+		return nil, err
+	}
+	earlier, err := queries.ListShardCountsOfTree(ctx, sqlc.ListShardCountsOfTreeParams{
+		ProjectID: parent.ProjectID, Recipe: parent.Recipe.Name, Parts: names, Commands: encoded, Trees: keyed, TreeHashes: hashes,
+		KilledForMemory: model.SummaryKilledForMemory,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the shards of the parts for the tree: %w", err)
+	}
+	limit, err := queries.GetProjectMaximumRunning(ctx, parent.ProjectID)
+	if err != nil {
+		return nil, fmt.Errorf("read the project's limit: %w", err)
+	}
+	counts := map[string]int{}
+	for _, part := range targeted {
+		most := part.Shards
+		if limit != nil {
+			most = min(most, int(*limit))
+		}
+		counts[part.Name] = model.ChooseShards(history[part.Name], failed[part.Name], part.Target, most)
+		index := slices.IndexFunc(earlier, func(row sqlc.ListShardCountsOfTreeRow) bool { return row.Part == part.Name })
+		if index >= 0 && int(earlier[index].Shards) <= most { // the limit goes before the record
+			counts[part.Name] = int(earlier[index].Shards)
+		}
+	}
+	return counts, nil
+}
+
+// targetedParts are the parts with a target, their names and their commands by name.
+func targetedParts(parts []model.Part) (targeted []model.Part, names []string, commands map[string][]string) {
+	commands = map[string][]string{}
+	for _, part := range parts {
+		if part.Target != 0 {
+			targeted, names, commands[part.Name] = append(targeted, part), append(names, part.Name), part.Command
+		}
+	}
+	return targeted, names, commands
+}
+
+// shardFailures are the highest counts of which a shard of the named parts did not finish.
+func shardFailures(ctx context.Context, queries shardReads, parent model.Run, names []string, commands []byte) (map[string]int, error) {
+	rows, err := queries.ListShardFailures(ctx, sqlc.ListShardFailuresParams{
+		ProjectID: parent.ProjectID, Recipe: parent.Recipe.Name, Parts: names, Commands: commands,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the counts of the parts that did not finish: %w", err)
+	}
+	failed := map[string]int{}
+	for _, row := range rows {
+		failed[row.Part] = int(row.Shards)
+	}
+	return failed, nil
+}
+
+// keyTrees is the tree each of the named parts runs on, by name as one document, and those
+// trees' hashes: the run's own tree where trees names none (B141).
+func keyTrees(parent model.Run, names []string, trees map[string]string) (keyed []byte, hashes []string, err error) {
+	byName := map[string]string{}
+	for _, name := range names {
+		byName[name] = cmp.Or(trees[name], parent.Tree)
+		hashes = append(hashes, byName[name])
+	}
+	if keyed, err = json.Marshal(byName); err != nil {
+		return nil, nil, fmt.Errorf("encode the trees of the parts: %w", err)
+	}
+	return keyed, hashes, nil
+}
+
+// shardTimings are the recorded times of the named parts, each the newest first.
+func shardTimings(ctx context.Context, queries shardReads, parent model.Run, names []string, commands []byte) (map[string][]model.ShardTiming, error) {
+	rows, err := queries.ListShardTimings(ctx, sqlc.ListShardTimingsParams{
+		ProjectID: parent.ProjectID, Recipe: parent.Recipe.Name, Parts: names, Commands: commands, Days: shardHistoryDays, Maximum: shardHistoryRuns,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the times of the parts: %w", err)
+	}
+	history := map[string][]model.ShardTiming{}
+	for _, row := range rows {
+		history[row.Part] = append(history[row.Part], model.ShardTiming{Shards: int(row.Shards), Longest: time.Duration(row.LongestSeconds * float64(time.Second))})
+	}
+	return history, nil
 }
 
 func insertPartRuns(ctx context.Context, queries *sqlc.Queries, parts []model.Run) error {
 	for _, part := range parts {
-		id, err := uuid.NewV7() // ascending within the process: the declared order
+		id, err := insertPartRun(ctx, queries, part)
 		if err != nil {
-			return fmt.Errorf("make a run id: %w", err)
-		}
-		parameters := sqlc.InsertPartRunParams{
-			ID: id, ProjectID: part.ProjectID, Recipe: part.Recipe.Name, Command: part.Recipe.Command,
-			TimeoutSeconds: int32(part.Recipe.Timeout / time.Second), //nolint:gosec // G115: model.Part bounds the timeout to a day
-			Kind:           string(part.Recipe.Kind), Image: part.Image, CommitHash: &part.Commit, TreeHash: &part.Tree,
-			RequestedBy: part.RequestedBy, Fresh: part.Fresh, ParentRun: part.ParentRun, Part: &part.Part,
-		}
-		parameters.ShardIndex, parameters.ShardTotal = shardColumns(part.Shard)
-		if totals := part.TreeTotals; totals != nil {
-			parameters.TreeFiles, parameters.TreeBytes, parameters.TreeSubmodules = &totals.Files, &totals.Bytes, &totals.Submodules
-		}
-		if err := queries.InsertPartRun(ctx, parameters); err != nil {
 			return err
+		}
+		if part.Summary == model.SummaryNoInputs {
+			// nothing to execute: red as it is queued (B141)
+			if _, err := moveWithin(ctx, queries, id, model.Run.MatchedNothing); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
+}
+
+func insertPartRun(ctx context.Context, queries *sqlc.Queries, part model.Run) (uuid.UUID, error) {
+	id := part.ID // set where the intake pinned the part's tree under it (B141)
+	if id == uuid.Nil {
+		var err error
+		if id, err = uuid.NewV7(); err != nil { // ascending within the process: the declared order
+			return uuid.Nil, fmt.Errorf("make a run id: %w", err)
+		}
+	}
+	parameters := sqlc.InsertPartRunParams{
+		ID: id, ProjectID: part.ProjectID, Recipe: part.Recipe.Name, Command: part.Recipe.Command,
+		TimeoutSeconds: int32(part.Recipe.Timeout / time.Second), //nolint:gosec // G115: model.Part bounds the timeout to a day
+		Kind:           string(part.Recipe.Kind), Image: part.Image, CommitHash: &part.Commit, TreeHash: &part.Tree,
+		RequestedBy: part.RequestedBy, Fresh: part.Fresh, ParentRun: part.ParentRun, Part: &part.Part,
+		PartFiles: partFilesColumn(part.Files),
+	}
+	parameters.ShardIndex, parameters.ShardTotal = shardColumns(part.Shard)
+	if totals := part.TreeTotals; totals != nil {
+		parameters.TreeFiles, parameters.TreeBytes, parameters.TreeSubmodules = &totals.Files, &totals.Bytes, &totals.Submodules
+	}
+	return id, queries.InsertPartRun(ctx, parameters)
+}
+
+// partFilesColumn is a part's files as its column stores them, nil for none.
+func partFilesColumn(files model.PartFiles) []byte {
+	if files.None() {
+		return nil
+	}
+	encoded, err := json.Marshal(files)
+	if err != nil {
+		panic("repository: encode a part's files: " + err.Error()) // strings and booleans only
+	}
+	return encoded
+}
+
+// partFilesOf reads a part's files, none for a null column; only partFilesColumn writes it.
+func partFilesOf(column []byte) model.PartFiles {
+	files := model.PartFiles{}
+	if column != nil && json.Unmarshal(column, &files) != nil {
+		return model.PartFiles{}
+	}
+	return files
+}
+
+// InsertClosing queues the closing part of the running split run (design B140) under the split
+// run's lock, so a cancel is waited for and none is queued after it; a split run that has it
+// already, or runs no more, is left as it is. The same transaction gives its run the other
+// parts' files, so their contents live as long as it names them; files over a bound queue
+// nothing and are a model.ClosingInputsError.
+func (r *RunRepository) InsertClosing(ctx context.Context, closing model.Run) error {
+	parent := *closing.ParentRun
+	change := Change{Operation: "queueClosingPart", Parameters: map[string]string{"id": parent.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		state, err := queries.LockQueuedRun(ctx, parent)
+		if err != nil || state != string(model.RunStateRunning) {
+			return cmp.Or(err, errNoChange)
+		}
+		return queueClosing(ctx, queries, closing)
+	})
+	if err != nil {
+		return fmt.Errorf("queue the closing part of run %s: %w", parent, mapError(err))
+	}
+	return nil
+}
+
+// queueClosing inserts the closing part's run with the other parts' files, unless it is there.
+func queueClosing(ctx context.Context, queries *sqlc.Queries, closing model.Run) error {
+	parent := *closing.ParentRun
+	rows, err := queries.ListPartRuns(ctx, parent)
+	if err != nil {
+		return err
+	}
+	parts := make([]model.Run, 0, len(rows))
+	for _, row := range rows {
+		part := toRun(row.Run, row.Project, nil)
+		if part.Part == closing.Part {
+			return errNoChange
+		}
+		parts = append(parts, *part)
+	}
+	files, err := partBlobs(ctx, queries, parent)
+	if err != nil {
+		return err
+	}
+	inputs, held, err := model.ClosingInputs(parts, files)
+	if err != nil {
+		return err
+	}
+	closing.Files.Inputs = inputs
+	id, err := insertPartRun(ctx, queries, closing)
+	if err != nil {
+		return err
+	}
+	columns := sqlc.PutClosingFilesParams{RunID: id}
+	for _, blob := range held {
+		columns.Names, columns.Hashes = append(columns.Names, blob.Name), append(columns.Hashes, blob.SHA256)
+		columns.Sizes, columns.Executables = append(columns.Sizes, blob.Bytes), append(columns.Executables, blob.Executable)
+	}
+	return queries.PutClosingFiles(ctx, columns)
+}
+
+// partBlobs are the files of a split run's parts, by part run; what only a build needed is not
+// one of them.
+func partBlobs(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID) (map[uuid.UUID][]model.RunBlob, error) {
+	// one past the bound says that the files are over it
+	rows, err := queries.ListPartBlobs(ctx, sqlc.ListPartBlobsParams{Parent: parent, Maximum: model.MaximumClosingInputs + 1})
+	if err != nil {
+		return nil, err
+	}
+	files := map[uuid.UUID][]model.RunBlob{}
+	for _, row := range rows {
+		files[row.RunID] = append(files[row.RunID], model.RunBlob{Run: row.RunID, Name: row.Name, SHA256: row.Sha256, Bytes: row.Bytes, Executable: row.Executable})
+	}
+	return files, nil
 }
 
 // Parts reads a split run's parts in declared order, none for any other run.
@@ -214,4 +504,30 @@ func shardColumns(shard model.Shard) (index, total *int32) {
 		return nil, nil
 	}
 	return new(int32(shard.Index)), new(int32(shard.Total)) //nolint:gosec // G115: model bounds the shards to 32
+}
+
+// RunFiles are the names and hashes of a run's files.
+func (r *RunRepository) RunFiles(ctx context.Context, run uuid.UUID) ([]model.RunBlob, error) {
+	return runFiles(ctx, sqlc.New(r.transactions.database(ctx)), run)
+}
+
+// keepFilesManifest records what the run's files are as it ends (B140).
+func keepFilesManifest(ctx context.Context, queries *sqlc.Queries, run uuid.UUID) error {
+	files, err := runFiles(ctx, queries, run)
+	if err != nil {
+		return err
+	}
+	return queries.SetRunFilesManifest(ctx, sqlc.SetRunFilesManifestParams{ID: run, Manifest: model.FilesManifest(files)})
+}
+
+func runFiles(ctx context.Context, queries *sqlc.Queries, run uuid.UUID) ([]model.RunBlob, error) {
+	rows, err := queries.ListRunBlobNames(ctx, sqlc.ListRunBlobNamesParams{RunID: run, Maximum: model.MaximumRunFiles + 1}) // one more says they are too many
+	if err != nil {
+		return nil, fmt.Errorf("list the files of run %s: %w", run, mapError(err))
+	}
+	files := make([]model.RunBlob, 0, len(rows))
+	for _, row := range rows {
+		files = append(files, model.RunBlob{Run: run, Name: row.Name, SHA256: row.Sha256, Bytes: row.Bytes, Executable: row.Executable})
+	}
+	return files, nil
 }

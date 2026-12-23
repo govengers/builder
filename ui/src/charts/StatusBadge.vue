@@ -5,7 +5,7 @@
 import { computed } from 'vue'
 import { statusLooks, type Status } from '@/runs/status'
 
-const props = defineProps<{ status: Status }>()
+const props = defineProps<{ status: Status; label?: string | undefined }>()
 const look = computed(() => statusLooks[props.status])
 </script>
 
@@ -21,7 +21,7 @@ const look = computed(() => statusLooks[props.status])
       <path v-else-if="look.glyph === 'hourglass'" d="M3 1.5h6M3 10.5h6M3.5 1.5c0 3 5 3 5 4.5s-5 1.5-5 4.5M8.5 1.5c0 3-5 3-5 4.5s5 1.5 5 4.5" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" />
       <g v-else fill="currentColor"><circle cx="2.5" cy="6" r="1.4" /><circle cx="6" cy="6" r="1.4" /><circle cx="9.5" cy="6" r="1.4" /></g>
     </svg>
-    {{ look.label }}
+    {{ label ?? look.label }}
   </span>
 </template>
 

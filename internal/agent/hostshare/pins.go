@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/process"
 )
@@ -50,16 +50,6 @@ func (p pinSet) without(commits []string) []string {
 	return missing
 }
 
-// anyOfACallerBut says whether a caller's pin besides own reads the store; the base is none.
-func (p pinSet) anyOfACallerBut(own string) bool {
-	for pin := range p {
-		if pin != basePin && pin != own {
-			return true
-		}
-	}
-	return false
-}
-
 // pins reads the store's refs below refs/pins/.
 func (s *Store) pins(ctx context.Context, store string) (pinSet, error) {
 	refs, err := s.git(ctx, store, "for-each-ref", "--format=%(refname)", "refs/pins/")
@@ -75,23 +65,28 @@ func (s *Store) pins(ctx context.Context, store string) (pinSet, error) {
 	return pins, nil
 }
 
-// pinLocally pins under pin those commits the fetch did not (fetched it did), and makes the last of
-// the commits the base, all in one transaction. The caller holds the store's turn.
-func (s *Store) pinLocally(ctx context.Context, project uuid.UUID, pin string, commits, fetched []string) error {
-	owned, err := s.ownStore(ctx, project)
+// pinLocally pins under holder those commits the fetch did not (fetched it did), makes the last of
+// the commits the base and deletes the refs of pins no caller holds any more, all in one
+// transaction. The caller holds the store's turn.
+func (s *Store) pinLocally(ctx context.Context, store string, holder reader, commits, fetched []string) error {
+	owned, err := s.ownStore(ctx, store)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = owned.Close() }() // its git processes are this call's and ended
-	store := s.GitDirectory(project)
 	pins, err := s.pins(ctx, store)
 	if err != nil {
 		return err
 	}
 	var changes strings.Builder
+	for other, held := range pins {
+		if other != basePin && other != holder.pin && !s.reads(holder.project, other) {
+			deletePin(&changes, other, held)
+		}
+	}
 	for _, commit := range commits {
 		if !slices.Contains(fetched, commit) {
-			changes.WriteString("update refs/pins/" + pin + "/" + commit + " " + commit + "\n")
+			changes.WriteString("update refs/pins/" + holder.pin + "/" + commit + " " + commit + "\n")
 		}
 	}
 	newest := commits[len(commits)-1]
@@ -131,66 +126,87 @@ func (s *Store) updateRefs(ctx context.Context, store string, owned *os.File, ch
 	return nil
 }
 
-// Unpin implements Objects: one `update-ref --stdin` deletes every ref of the pin.
-func (s *Store) Unpin(ctx context.Context, project uuid.UUID, pin string) error {
-	if err := checkCallersPin(pin, nil); err != nil {
-		return err
+// deletePin writes the deletion of every ref of the pin into changes.
+func deletePin(changes *strings.Builder, pin string, commits []string) {
+	for _, commit := range commits {
+		changes.WriteString("delete refs/pins/" + pin + "/" + commit + "\n")
 	}
-	return s.unpin(ctx, project, func(name string) bool { return name == pin })
 }
 
-// unpin deletes the refs of the project's pins that takes names. It takes the store's turn as a
-// fetch does, so it never races a fetch writing refs of the same pin, and its ownership before it
-// lists, so a pin a git of a killed agent still writes is listed too.
-func (s *Store) unpin(ctx context.Context, project uuid.UUID, takes func(pin string) bool) error {
-	release, err := s.admit(ctx, project)
+// Unpin implements Objects: the pin reads no store any more. It touches the memory alone.
+func (s *Store) Unpin(project uuid.UUID, pin string) {
+	s.readersMutex.Lock()
+	defer s.readersMutex.Unlock()
+	delete(s.readers, reader{project, pin})
+}
+
+// RemoveUnread implements Objects: it runs no git and waits for no fetch.
+func (s *Store) RemoveUnread(ctx context.Context) error {
+	found, err := s.generations()
 	if err != nil {
-		return fmt.Errorf("hostshare: wait for a fetch of %s: %w", project, err)
+		return err
 	}
-	defer release() // held across the listing and the deletion
-	store := s.GitDirectory(project)
-	if _, err := os.Stat(store); errors.Is(err, os.ErrNotExist) {
-		return nil // nothing was fetched, nothing is pinned
+	var failures []error
+	for project := range found {
+		failures = append(failures, s.retireUnread(ctx, project))
 	}
-	owned, err := s.ownStore(ctx, project)
+	return errors.Join(failures...)
+}
+
+// UnpinAllBut implements Objects, at the agent's start, when no caller is alive: every generation
+// of every project goes but a newest one git can read, and of its pins every one but the base that
+// keep does not keep.
+func (s *Store) UnpinAllBut(ctx context.Context, keep func(pin string) bool) error {
+	found, err := s.generations()
+	if err != nil {
+		return err
+	}
+	failures := []error{s.removeReplaced(ctx)}
+	for project, numbers := range found {
+		release, err := s.admit(ctx, project)
+		if err != nil {
+			return fmt.Errorf("hostshare: wait for a fetch of %s: %w", project, err)
+		}
+		for index, number := range numbers {
+			failures = append(failures, s.sweep(ctx, s.generation(project, number), index == len(numbers)-1, keep))
+		}
+		release()
+	}
+	return errors.Join(failures...)
+}
+
+// sweep is UnpinAllBut on one generation, its ownership before it lists or removes it, so what a
+// git of a killed agent still writes is seen.
+func (s *Store) sweep(ctx context.Context, store string, newest bool, keep func(pin string) bool) error {
+	owned, err := takeStore(ctx, store)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = owned.Close() }() // its git processes are this call's and ended
-	pins, err := s.pins(ctx, store)
-	if err != nil {
+	if !newest {
+		return s.retire(ctx, store)
+	}
+	// A git of a killed agent may have added packs since Load: counted now that none runs.
+	if _, err := s.account(store); err != nil {
+		wideevent.FromContext(ctx).Err("store.size_error", err)
+	}
+	var pins pinSet
+	if err = removeStaleLocks(store); err == nil {
+		pins, err = s.pins(ctx, store)
+	}
+	switch {
+	case err == nil:
+	case ctx.Err() != nil:
 		return err
+	default:
+		wideevent.FromContext(ctx).Err("store.broken", err)
+		return s.retire(ctx, store)
 	}
 	var deletions strings.Builder
 	for pin, commits := range pins {
-		if !takes(pin) {
-			continue
-		}
-		for _, commit := range commits {
-			deletions.WriteString("delete refs/pins/" + pin + "/" + commit + "\n")
+		if pin != basePin && !keep(pin) {
+			deletePin(&deletions, pin, commits)
 		}
 	}
 	return s.updateRefs(ctx, store, owned, deletions.String())
-}
-
-// UnpinAllBut implements Objects: every store below `<data>/agent/git/`, every pin of it but the
-// base that keep does not keep.
-func (s *Store) UnpinAllBut(ctx context.Context, keep func(pin string) bool) error {
-	root := filepath.Dir(s.GitDirectory(uuid.Nil))
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("hostshare: list the stores: %w", err)
-	}
-	var errs []error
-	for _, entry := range entries {
-		project, parseErr := uuid.Parse(strings.TrimSuffix(entry.Name(), ".git"))
-		if !entry.IsDir() || !strings.HasSuffix(entry.Name(), ".git") || parseErr != nil {
-			continue // a store being created or replaced, or none of the agent's
-		}
-		errs = append(errs, s.unpin(ctx, project, func(pin string) bool { return pin != basePin && !keep(pin) }))
-	}
-	return errors.Join(errs...)
 }

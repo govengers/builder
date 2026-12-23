@@ -582,5 +582,6 @@ func isSpace(character rune) bool {
 // agents' pool (B91).
 type ProjectImage struct {
 	Project uuid.UUID
+	Name    string
 	Image   string
 }

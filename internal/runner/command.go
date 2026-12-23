@@ -19,6 +19,7 @@ type command struct {
 	pid       int
 	startedAt time.Time
 	output    *os.File // the read end of the pipe its standard output and error share
+	unraised  error    // why the kernel does not take it before the runner, nil when it does (OOMScore)
 }
 
 // noCommand is the pid reapAll looks for when no command runs; no process has it.
@@ -27,7 +28,7 @@ const noCommand = 0
 // start runs the job's command in its own process group with the container's environment plus
 // the job's. syscall.ForkExec, not os/exec: the runner reaps every child itself with wait4(-1),
 // which would take the status from under os/exec's Wait. An error means execve did not happen.
-func start(job protocol.Job, directory string, containerEnvironment []string) (*command, error) {
+func start(score *OOMScore, job protocol.Job, directory string, containerEnvironment []string) (*command, error) {
 	environment := mergeEnvironment(containerEnvironment, job.Environment)
 	program, err := findExecutable(job.Command[0], directory, environment)
 	if err != nil {
@@ -42,11 +43,19 @@ func start(job protocol.Job, directory string, containerEnvironment []string) (*
 	if err != nil {
 		return nil, fmt.Errorf("create the output pipe: %w", err)
 	}
-	pid, err := syscall.ForkExec(program, job.Command, &syscall.ProcAttr{ //nolint:gosec // G204: running the job's command is the runner's purpose
-		Dir:   directory,
-		Env:   environment,
-		Files: []uintptr{input.Fd(), writeEnd.Fd(), writeEnd.Fd()},
-		Sys:   &syscall.SysProcAttr{Setpgid: true},
+	// the caller keeps this thread (loop.run), so the mask emptied here is the one ForkExec copies
+	if err := unblockAll(); err != nil {
+		_ = readEnd.Close()
+		_ = writeEnd.Close()
+		return nil, fmt.Errorf("unblock the command's signals: %w", err)
+	}
+	pid, unraised, err := score.raised(func() (int, error) {
+		return syscall.ForkExec(program, job.Command, &syscall.ProcAttr{ //nolint:gosec // G204: running the job's command is the runner's purpose
+			Dir:   directory,
+			Env:   environment,
+			Files: []uintptr{input.Fd(), writeEnd.Fd(), writeEnd.Fd()},
+			Sys:   &syscall.SysProcAttr{Setpgid: true},
+		})
 	})
 	startedAt := time.Now()
 	_ = writeEnd.Close() // only the command's processes may hold the write end, so their end is its EOF
@@ -54,7 +63,7 @@ func start(job protocol.Job, directory string, containerEnvironment []string) (*
 		_ = readEnd.Close()
 		return nil, fmt.Errorf("start %s: %w", job.Command[0], err)
 	}
-	return &command{pid: pid, startedAt: startedAt, output: readEnd}, nil
+	return &command{pid: pid, startedAt: startedAt, output: readEnd, unraised: unraised}, nil
 }
 
 // signal sends a signal to the command's process group and to the command itself, which may have

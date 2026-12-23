@@ -25,9 +25,13 @@ import (
 type pool struct {
 	digest func(ctx context.Context, reference string) (string, error)
 	// looked, when set, is told each read of the targets' images (B145).
-	looked  func([]targetImage)
+	looked func([]targetImage)
+	// pulls, when set, says where the pulls of the lacking images stand, for the report.
+	pulls   func(looked []targetImage) []protocol.PoolPull
 	emitter wideevent.Emitter
 	rhythm  time.Duration
+	// projects are the only ones whose targets the agent takes (B158).
+	projects model.AgentProjects
 
 	mutex sync.Mutex
 	// send writes a frame on the connection that delivers; set once the socket exists.
@@ -39,6 +43,7 @@ type pool struct {
 	generation int64
 	targets    []protocol.PoolTarget
 	reported   map[uuid.UUID]map[string]string
+	said       []protocol.PoolPull
 	wake       chan struct{}
 }
 
@@ -52,7 +57,7 @@ func (p *pool) welcomed(welcome protocol.Welcome) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	p.connection, p.delivering = welcome.Generation, false
-	p.generation, p.targets = welcome.PoolGeneration, welcome.PoolTargets
+	p.generation, p.targets = welcome.PoolGeneration, takenTargets(p.projects, welcome.PoolTargets)
 }
 
 // deliver reports the pool on the connection that began to deliver.
@@ -73,7 +78,7 @@ func (p *pool) retarget(data []byte) error {
 	p.mutex.Lock()
 	newer := targets.Generation > p.generation
 	if newer {
-		p.generation, p.targets = targets.Generation, targets.Targets
+		p.generation, p.targets = targets.Generation, takenTargets(p.projects, targets.Targets)
 	}
 	p.mutex.Unlock()
 	if newer {
@@ -150,7 +155,7 @@ func (p *pool) report(ctx context.Context, always bool) {
 	}
 	frame, read, failed := p.read(ctx, generation, targets)
 	p.mutex.Lock()
-	unchanged := p.reported != nil && maps.EqualFunc(p.reported, read, maps.Equal)
+	unchanged := p.reported != nil && maps.EqualFunc(p.reported, read, maps.Equal) && slices.EqualFunc(p.said, frame.Pulls, samePull)
 	p.mutex.Unlock()
 	if !always && unchanged {
 		return // the rhythm's read found what the leader has (a failed lookup names no digest): nothing to say
@@ -175,7 +180,7 @@ func (p *pool) report(ctx context.Context, always bool) {
 		return
 	}
 	p.mutex.Lock()
-	p.reported = read
+	p.reported, p.said = read, frame.Pulls
 	p.mutex.Unlock()
 	we.Success()
 }
@@ -218,6 +223,9 @@ func (p *pool) read(ctx context.Context, generation int64, targets []protocol.Po
 	if p.looked != nil {
 		p.looked(looked)
 	}
+	if p.pulls != nil {
+		frame.Pulls = p.pulls(looked)
+	}
 	return frame, read, failed
 }
 
@@ -236,7 +244,12 @@ func fitting(projects []protocol.PoolProject) []protocol.PoolProject {
 	return projects
 }
 
-// lookup reads one image's digest: none for an image the runtime lacks, and
+// samePull says whether two reports say the same of a pull.
+func samePull(left, right protocol.PoolPull) bool {
+	return left.Image == right.Image && left.State == right.State && left.Reason == right.Reason && left.Failures == right.Failures
+}
+
+// lookup reads one image's digest within poolLookupBound: none for an image the runtime lacks, and
 // none with the failure for one it could not read.
 func (p *pool) lookup(ctx context.Context, image string) (map[string]string, error) {
 	digest, err := p.digest(ctx, image)

@@ -50,9 +50,9 @@ SELECT * FROM assignments WHERE id = @id;
 
 -- name: LockHeldAssignmentsOfRun :many
 -- The build's and units' assignments of a run that agents hold, locked until the transaction ends:
--- a cancel's (B123). Through assignments_run; held ones are bounded by the slots of the run's agent,
--- one row beyond that bound so that a full page shows.
-SELECT id FROM assignments WHERE run_id = @run_id AND state = 'assigned' AND kind <> 'command' ORDER BY id LIMIT 1001 FOR UPDATE;
+-- a cancel's (B123), in id order. Through assignments_run; held ones are bounded by the run's units
+-- and its build (B120), one row beyond that bound so that a full page shows.
+SELECT id FROM assignments WHERE run_id = @run_id AND state = 'assigned' AND kind <> 'command' ORDER BY id LIMIT 2502 FOR UPDATE;
 
 -- name: ListHeldUnitAssignments :many
 -- The builds' and units' assignments agents hold (B83, B85): what a leading period learns from the
@@ -67,3 +67,17 @@ SELECT * FROM assignments
 WHERE agent_id = @agent_id AND state = 'assigned' AND kind <> 'command'
 ORDER BY assigned_at, id
 LIMIT 1001;
+
+-- name: GetBuildAssignment :one
+-- The run's build, the latest if it was given out again.
+SELECT * FROM assignments WHERE run_id = @run_id AND kind = 'build' ORDER BY assigned_at DESC, id DESC LIMIT 1;
+
+-- name: ListUnitAssignmentsEndedSince :many
+-- The builds' and units' assignments that ended since a time (B89): their logs' copies may still
+-- take the last fence's bytes. A page at a time after the assignment (after_ended_at, after_id)
+-- the previous page ended with.
+SELECT * FROM assignments
+WHERE state <> 'assigned' AND kind <> 'command' AND ended_at >= @since::timestamptz
+    AND (ended_at, id) > (@after_ended_at::timestamptz, @after_id::uuid)
+ORDER BY ended_at, id
+LIMIT @maximum;

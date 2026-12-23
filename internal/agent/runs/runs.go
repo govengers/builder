@@ -179,6 +179,11 @@ type Machine struct {
 	stopped bool
 	// cleaning is the removal of an earlier process's leftovers (B86): no free slot, nothing starts.
 	cleaning bool
+	// draining is the agent taken out of service: it has no slot, and ends what it holds. drainedBy
+	// is the generation of the connection whose leader said that no assignment comes any more, 0
+	// for none.
+	draining  bool
+	drainedBy int64
 	// releases are the kept releases not yet reflected by a delivered capacity (B84).
 	releases map[Pair]protocol.Released
 	// removals are the store's removals, done in order outside the lock and retried until they
@@ -327,7 +332,7 @@ func (m *Machine) Hello(session uuid.UUID, version string, limits protocol.Limit
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	hello := protocol.Hello{
-		Type: protocol.TypeHello, Session: session, Version: version, Limits: limits, Capacity: protocol.Capacity{Runs: m.options.Runs},
+		Type: protocol.TypeHello, Session: session, Version: version, Limits: limits, Capacity: protocol.Capacity{Runs: m.slots(), Draining: m.draining},
 		Occupied: m.occupied(), Holding: []json.RawMessage{}, Abandoned: []protocol.AssignmentFence{},
 	}
 	for _, key := range m.sortedPairs() {
@@ -420,6 +425,15 @@ func (m *Machine) Frame(frameType string, data []byte) error {
 			return err
 		}
 		m.settle(settled)
+	case protocol.TypeDrained:
+		var drained protocol.Drained
+		if err := protocol.Decode(data, &drained); err != nil {
+			return err
+		}
+		m.mutex.Lock()
+		defer m.mutex.Unlock()
+		m.drainedBy = m.generation
+		m.signalChanged()
 	}
 	return nil
 }
@@ -854,6 +868,7 @@ func (m *Machine) Fence() {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	m.fenced = true
+	m.drainedBy = 0 // another leader is asked again
 	for key, kept := range m.pairs {
 		switch {
 		case kept.state == Received:
@@ -865,6 +880,7 @@ func (m *Machine) Fence() {
 			m.abandoned[key] = true
 		}
 	}
+	m.signalChanged() // a waiting pair ran nothing: a drain waits for it no longer
 }
 
 // Stop is the agent's stop (B86): it reports no free slot, starts nothing more, stops every
@@ -886,9 +902,7 @@ func (m *Machine) Stop(ctx context.Context) {
 	m.mutex.Unlock()
 	for {
 		m.mutex.Lock()
-		pending := slices.ContainsFunc(slices.Collect(maps.Values(m.pairs)), func(kept *pair) bool {
-			return kept.executing || kept.state == Deciding || kept.state == Decided || kept.state == Reported
-		})
+		pending := m.anyPair((*pair).unfinished)
 		changed := m.changed
 		m.mutex.Unlock()
 		if !pending {
@@ -900,6 +914,50 @@ func (m *Machine) Stop(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// Drain takes the agent out of service without ending a run: it reports no slot from now on and
+// says that it drains. An assignment already on its way is still executed.
+func (m *Machine) Drain() {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	m.draining = true
+	m.enqueueCapacity()
+}
+
+// Drained returns once the drained machine ends without losing anything, or with ctx's error: its
+// socket is connected, the leader of the present connection said that no assignment comes any more,
+// and it holds none, no execution and no verdict to settle, nor one refused for its image that
+// waits for its next fence.
+func (m *Machine) Drained(ctx context.Context, connected func() bool) error {
+	for {
+		m.mutex.Lock()
+		// the connection and its generation are read under one hold of the lock: a reconnect's
+		// welcome waits for it, so an answer of an earlier connection never counts for this one
+		answered := m.drainedBy != 0 && m.drainedBy == m.generation && connected()
+		held := m.anyPair(func(kept *pair) bool { return kept.state == Received || kept.state == Rejected || kept.unfinished() })
+		changed := m.changed
+		m.mutex.Unlock()
+		if answered && !held {
+			return ctx.Err() // a drain cut short is none, however far it was
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// anyPair says whether a kept pair matches; the lock is held.
+func (m *Machine) anyPair(match func(*pair) bool) bool {
+	return slices.ContainsFunc(slices.Collect(maps.Values(m.pairs)), match)
+}
+
+// unfinished says whether the pair's execution has not ended or the leader has not settled its
+// verdict.
+func (p *pair) unfinished() bool {
+	return p.executing || p.state == Deciding || p.state == Decided || p.state == Reported
 }
 
 // Cleaned ends the removal of an earlier process's leftovers (B86): the agent's slots are free to
@@ -1005,17 +1063,25 @@ func (m *Machine) enqueueReleases() {
 func (m *Machine) enqueueCapacity() {
 	occupied := m.occupied()
 	// occupied reports the truth and may exceed Runs when the leader over-assigns; free clamps at 0
-	free := max(0, m.options.Runs-len(occupied))
+	free := max(0, m.slots()-len(occupied))
 	if m.stopped || m.cleaning {
 		free = 0
 	}
 	reflected := slices.Collect(maps.Keys(m.releases))
-	m.enqueue(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: m.options.Runs, Free: free, SeenSeq: m.seenSeq, Occupied: occupied}, func() {
+	m.enqueue(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: m.slots(), Free: free, SeenSeq: m.seenSeq, Occupied: occupied, Draining: m.draining}, func() {
 		for _, key := range reflected {
 			delete(m.releases, key)
 			m.enqueueRemoval(removal{name: "runs.remove_released", key: key, remove: m.options.Store.RemoveReleased})
 		}
 	})
+}
+
+// slots is how many runs the agent takes at once, none once it drains; the lock is held.
+func (m *Machine) slots() int {
+	if m.draining {
+		return 0
+	}
+	return m.options.Runs
 }
 
 // removeOutcome removes a pair's kept outcome; the lock is held.

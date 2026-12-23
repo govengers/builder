@@ -156,14 +156,16 @@ func (a *Agent) runStarted(ctx context.Context, identity Identity, served *liste
 	select {
 	case <-ctx.Done():
 		cancel()
-		return errors.Join(ignoreCanceled(<-ran), a.stop(served))
+		return errors.Join(ignoreStopped(<-ran), a.stop(served))
 	case err := <-served.ended:
 		cancel()
-		return errors.Join(fmt.Errorf("agent: the internal listener: %w", err), ignoreCanceled(<-ran))
+		return errors.Join(fmt.Errorf("agent: the internal listener: %w", err), ignoreStopped(<-ran))
 	case err := <-ran:
 		switch {
 		case ctx.Err() != nil: // the stop came as Start returned
-			return errors.Join(ignoreCanceled(err), a.stop(served))
+			return errors.Join(ignoreStopped(err), a.stop(served))
+		case errors.Is(err, errDrained):
+			return a.stop(served)
 		case err == nil:
 			err = errors.New("agent: its work ended before its stop")
 		default:
@@ -171,6 +173,14 @@ func (a *Agent) runStarted(ctx context.Context, identity Identity, served *liste
 		}
 		return errors.Join(err, a.stop(served))
 	}
+}
+
+// ignoreStopped is err unless it is how a stopped or drained Start ends.
+func ignoreStopped(err error) error {
+	if errors.Is(err, errDrained) {
+		return nil
+	}
+	return ignoreCanceled(err)
 }
 
 // ignoreCanceled is err unless it is the cancel of the agent's stop.

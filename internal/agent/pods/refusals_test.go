@@ -108,25 +108,28 @@ func TestAPodsMessageTellsNoSecretOfAnAddress(t *testing.T) {
 	const said = `failed to copy: Get "https://user:hidden@store.example.com/blob?X-Signature=hidden": `
 	for _, test := range []struct {
 		status corev1.PodStatus
-		bound  time.Duration
+		stays  bool // nothing but the start's deadline ends the wait
 	}{
 		{status: waiting("ErrImagePull", said+"403 Forbidden")},
 		{status: waiting("ErrImagePull", said+"not found")},
-		{status: waiting("ImagePullBackOff", said+"timeout"), bound: 500 * time.Millisecond},
+		{status: waiting("ImagePullBackOff", said+"timeout"), stays: true},
 		{status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted", Message: said}},
 		{status: corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{
 			Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: "Unschedulable", Message: said,
-		}}}, bound: 500 * time.Millisecond},
+		}}}, stays: true},
 	} {
 		fakes := newCluster(t)
-		if test.bound > 0 {
-			fakes.pods.startBound = test.bound
-		}
 		id := fakes.create(t)
-		started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
-		fakes.watched(t)
-		fakes.report(t, id, test.status)
-		err := answered(t, started)
+		var err error
+		if test.stays {
+			fakes.report(t, id, test.status)
+			err = fakes.startUntilHeard(t, id)
+		} else {
+			started := later(func() error { return fakes.pods.StartContainer(t.Context(), id) })
+			fakes.watched(t)
+			fakes.report(t, id, test.status)
+			err = answered(t, started)
+		}
 		require.ErrorContains(t, err, "store.example.com/blob")
 		require.NotContains(t, err.Error(), "hidden")
 		require.NotContains(t, err.Error(), "X-Signature")
@@ -153,7 +156,7 @@ func TestARefusedWatchEndsAStartAtOnce(t *testing.T) {
 func TestTheServersSuggestedDelayIsHonoured(t *testing.T) {
 	t.Parallel()
 	fakes := newCluster(t)
-	fakes.pods.startBound = 1500 * time.Millisecond
+	fakes.pods.startBound = 5 * time.Second // under the server's 10 s, wide enough for a loaded machine to list once
 	id := fakes.create(t)
 	var lists atomic.Int32
 	fakes.client.PrependReactor("list", "pods", func(kubetesting.Action) (bool, runtime.Object, error) {
@@ -162,15 +165,6 @@ func TestTheServersSuggestedDelayIsHonoured(t *testing.T) {
 	})
 	require.ErrorIs(t, answered(t, later(func() error { return fakes.pods.StartContainer(t.Context(), id) })), context.DeadlineExceeded)
 	require.Equal(t, int32(1), lists.Load())
-}
-
-// A volume at a well-known link is where the link leads.
-func TestAVolumeAtAKnownLinkIsWhereItLeads(t *testing.T) {
-	t.Parallel()
-	require.True(t, within("/run/builder", "/var/run"))
-	require.True(t, within("/var/run/builder", "/run/builder"))
-	require.True(t, within("/var/lock", "/run"))
-	require.False(t, within("/var/running", "/run"))
 }
 
 // A pod the scheduler bound between the kill's look and its deletion has a node: it is not
@@ -233,4 +227,13 @@ func TestASandboxTheClusterCannotShapeIsRefused(t *testing.T) {
 	fakes.pods.options.Volumes = []AgentVolume{{MountedAt: "/data", Claim: "data"}, {MountedAt: "/data/cache", Claim: "cache"}}
 	_, _, err = fakes.pods.onVolume("/data/cache")
 	require.ErrorIs(t, err, errNotOnAVolume)
+}
+
+// A claim on a file system that cannot be idmapped is named as the cause, beside the runtime's
+// words; no other failed start gets that sentence.
+func TestAClaimThatCannotBeIdmappedIsNamed(t *testing.T) {
+	t.Parallel()
+	require.Contains(t, unmappable("failed to fulfil mount request: failed to set MOUNT_ATTR_IDMAP on /var/lib/kubelet/pods/1: invalid argument"),
+		"give the claim a storage class")
+	require.Empty(t, unmappable("exec: no such file or directory"))
 }

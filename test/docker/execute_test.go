@@ -233,7 +233,7 @@ func (s *agentSide) requireNothingLeft(t *testing.T) {
 func TestTheAgentsStartCheckProvesThisHostsCgroups(t *testing.T) {
 	t.Parallel()
 	side := newAgentSide(t, false)
-	require.NoError(t, side.executor.ProveCgroups(t.Context(), image, side.imageID))
+	require.NoError(t, side.executor.Prove(t.Context(), image, side.imageID, agentexecute.Limits{}))
 }
 
 // A run end to end on the runtime: the workspace checked out, the output relayed, the status
@@ -280,9 +280,9 @@ func TestARunPastItsTimeoutIsRed(t *testing.T) {
 }
 
 // A command that wants twice its CPU limit reports that it was throttled, and one that ran alone
-// no neighbours (B133): the figures of this host's real cgroup.
-func TestTheLoadOfARunIsMeasuredOnTheRuntime(t *testing.T) {
-	t.Parallel()
+// no neighbours (B133): the figures of this host's real cgroup. Not parallel: the package's
+// parallel tests wait until it ended, so none takes the CPU its container is to be throttled at.
+func TestTheLoadOfARunIsMeasuredOnTheRuntime(t *testing.T) { //nolint:paralleltest // alone, as above
 	side := newAgentSide(t, false)
 	result, _ := side.execute(t, side.imageID, time.Minute, 256<<20, "sh", "-c", "timeout 5 yes >/dev/null & timeout 5 yes >/dev/null; wait")
 	load := result.Load
@@ -290,6 +290,7 @@ func TestTheLoadOfARunIsMeasuredOnTheRuntime(t *testing.T) {
 	require.NotNil(t, load.Periods)
 	require.NotNil(t, load.ThrottledPeriods)
 	require.Positive(t, *load.Periods)
+	require.Positive(t, *load.ThrottledPeriods)
 	require.Greater(t, float64(*load.ThrottledPeriods)/float64(*load.Periods), 0.4, "two busy processes on one CPU")
 	require.NotNil(t, load.UsageMicros)
 	require.Positive(t, *load.UsageMicros)
@@ -299,7 +300,7 @@ func TestTheLoadOfARunIsMeasuredOnTheRuntime(t *testing.T) {
 }
 
 // A job killed for memory is errored "killed for memory", with the runtime's oom event and without
-// it: the cgroup's counter, or the runtime's OOMKilled when the kernel took the runner too (B88).
+// it: the kernel takes the job and leaves the runner (B87), which reads the cgroup's counter (B88).
 func TestARunKilledForMemoryIsErrored(t *testing.T) {
 	t.Parallel()
 	for _, dropOOM := range []bool{false, true} {
@@ -308,6 +309,14 @@ func TestARunKilledForMemoryIsErrored(t *testing.T) {
 		require.Equal(t, model.VerdictErrored, result.Outcome.Verdict, "oom events dropped: %v", dropOOM)
 		require.Equal(t, agentexecute.SummaryKilledForMemory, result.Outcome.Summary, "oom events dropped: %v", dropOOM)
 	}
+}
+
+// A process the job kills itself is no kill for memory: its own exit status decides.
+func TestAJobThatKillsItsOwnChildIsNotKilledForMemory(t *testing.T) {
+	t.Parallel()
+	side := newAgentSide(t, false)
+	result, _ := side.execute(t, side.imageID, time.Minute, 64<<20, "sh", "-c", "sleep 30 & kill -9 $!; wait $!; test $? = 137")
+	require.Equal(t, model.VerdictGreen, result.Outcome.Verdict, result.Outcome.Summary)
 }
 
 // An image's HEALTHCHECK never runs in a sandbox (B90): it would write the workspace.

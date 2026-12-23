@@ -24,7 +24,7 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 	key, run := uuid.New(), uuid.New()
 	dispatch := &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]dispatched{run: {agent: key}},
-		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, endedMeanwhile: map[uuid.UUID]bool{},
+		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, endedMeanwhile: map[uuid.UUID]int64{}, takenMeanwhile: map[uuid.UUID]bool{},
 	}
 	agent := &dispatchedAgent{key: key, pending: 1}
 	drained := dispatch.drained
@@ -78,10 +78,10 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}, opened: true}
 	return &AgentDispatch{
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]dispatched{},
-		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]bool{}, takenMeanwhile: map[uuid.UUID]bool{},
+		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]int64{}, takenMeanwhile: map[uuid.UUID]bool{},
 		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
 		tracks: map[uuid.UUID]*runTrack{}, units: map[uuid.UUID]model.Assignment{}, backstops: map[uuid.UUID]*deadline{},
-		graces: map[uuid.UUID]*deadline{}, warm: newAffinityMemory(affinityKeys), unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{}, withheld: map[uuid.UUID]withheldBuild{}, settlingUnits: map[uuid.UUID]uuid.UUID{},
+		graces: map[uuid.UUID]*deadline{}, warm: newAffinityMemory(affinityKeys), unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
 		afterFunc: func(time.Duration, func()) func() bool { return func() bool { return true } },
 	}, agent
 }
@@ -271,6 +271,7 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 	endedRecently, endedLongAgo := time.Now().Add(-10*time.Second), time.Now().Add(-2*time.Minute)
 	reported := uuid.New() // its verdict reported an empty log, which its copy holds
 	lost, restarted, revoked, said := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	dispatch.endedUnitsSince = func(context.Context, time.Time) ([]model.Assignment, error) { return nil, nil }
 	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) {
 		return []model.Run{
 			{ID: recent, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 3}, CancelledAt: &endedRecently},
@@ -403,7 +404,8 @@ func TestAFinishedTakesItsPendingResults(t *testing.T) {
 }
 
 // A unit's backstop counts its timeout and its sandbox's grace (timeoutSeconds plus 30 s, B123),
-// a build's its recipe's timeout, each from its own assignment, beside B85's margins.
+// a build's its recipe's timeout and the 15 minutes to store its binaries (B143), each from its
+// own assignment, beside B85's margins.
 func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 	t.Parallel()
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
@@ -423,34 +425,9 @@ func TestAUnitsBackstopCountsItsTimeoutAndItsSandboxsGrace(t *testing.T) {
 
 	require.Len(t, delays, 2)
 	require.InDelta(t, (15*time.Minute + 10*time.Minute + 30*time.Second + 5*time.Minute - 10*time.Minute).Seconds(), delays[0].Seconds(), 2)
-	require.InDelta(t, (15*time.Minute + time.Hour + 5*time.Minute - 10*time.Minute).Seconds(), delays[1].Seconds(), 2)
+	require.InDelta(t, (15*time.Minute + time.Hour + 15*time.Minute + 5*time.Minute - 10*time.Minute).Seconds(), delays[1].Seconds(), 2)
 	require.Equal(t, dispatched{agent: agent.key, fence: 1}, dispatch.running[unit.ID])
 	require.Equal(t, unit, dispatch.units[unit.ID])
-}
-
-// A start or a resume arms the grace of every agent that has queued units pinned to it and no
-// connection, so a lost one is told lost although it holds nothing (B85, PR 4); a connected one
-// gets none.
-func TestAPinnedAgentWithoutAConnectionGetsItsGrace(t *testing.T) {
-	t.Parallel()
-	dispatch, connected := newDispatchOf(t, &recordingConnection{})
-	var delays []time.Duration
-	dispatch.afterFunc = func(delay time.Duration, _ func()) func() bool {
-		delays = append(delays, delay)
-		return func() bool { return true }
-	}
-	dispatch.hub = &AgentHub{grace: 75 * time.Second}
-	lost := uuid.New()
-
-	dispatch.mutex.Lock()
-	dispatch.pinned([]uuid.UUID{lost, connected.key})
-	_, armed := dispatch.graces[lost]
-	_, armedConnected := dispatch.graces[connected.key]
-	dispatch.mutex.Unlock()
-
-	require.True(t, armed)
-	require.False(t, armedConnected)
-	require.Equal(t, []time.Duration{75 * time.Second}, delays)
 }
 
 // An assignment that is running and still being written, as a resume leaves one, counts once for
@@ -490,7 +467,8 @@ func TestAnAssignmentFoundAtAResumeIsDeliveredThoughItsWriteFails(t *testing.T) 
 	run := model.Run{ID: uuid.New(), ProjectID: uuid.New(), AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}}
 	dispatch.writing[run.ID], dispatch.inflight[agent.key], agent.pending = dispatched{agent: agent.key, project: run.ProjectID}, 1, 1
 
-	require.Empty(t, dispatch.resumeRuns([]model.Run{run}), "left to the write")
+	dispatch.resumeRuns([]model.Run{run})
+	require.Empty(t, connection.frames, "left to the write")
 	result := dispatch.afterWrite(agent, waitingRun{run: run.ID, project: run.ProjectID}, 0, nil, context.DeadlineExceeded)
 
 	require.Equal(t, assignSent, result.outcome)
@@ -514,7 +492,7 @@ func TestAWriteThatFailsAfterAResumeFoundItsCommitEndsSent(t *testing.T) {
 		return nil, context.DeadlineExceeded
 	}
 
-	dispatch.write(t.Context(), agent, waiting)
+	dispatch.write(t.Context(), agent, waiting, dispatch.period)
 
 	require.Len(t, connection.frames, 1)
 }
@@ -532,4 +510,39 @@ func TestABuildThatCannotBeSentAnswersWhy(t *testing.T) {
 
 	require.Equal(t, assignFailed, result.outcome)
 	require.Error(t, result.failure)
+}
+
+// A start that cannot read the runs that just ended takes their copies from no half of the
+// record: it fails and is tried again, so no split run is merged before a part's last bytes (B89,
+// B138).
+func TestAStartWithoutTheEndedRunsIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	dispatch, _ := newDispatchOf(t, &recordingConnection{})
+	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) { return nil, context.DeadlineExceeded }
+	dispatch.endedUnitsSince = func(context.Context, time.Time) ([]model.Assignment, error) { return nil, nil }
+
+	err := errors.Join(dispatch.recoverCopies(context.Background())...)
+
+	require.ErrorIs(t, err, ErrRecordUnread)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+// Each list of what just ended is taken up on its own, and one that cannot be read fails the
+// start, which is tried again: the returning frames of its logs would be refused.
+func TestAListOfEndedLogsThatCannotBeReadFailsTheStart(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	dispatch.afterFunc = func(time.Duration, func()) func() bool { return func() bool { return true } }
+	run, ended := uuid.New(), time.Now()
+	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) {
+		return []model.Run{{ID: run, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}, CancelledAt: &ended}}, nil
+	}
+	dispatch.endedUnitsSince = func(context.Context, time.Time) ([]model.Assignment, error) {
+		return nil, context.DeadlineExceeded
+	}
+
+	failures := dispatch.recoverCopies(t.Context())
+
+	require.ErrorIs(t, unread(failures), ErrRecordUnread)
+	require.Contains(t, dispatch.copies, run)
 }

@@ -1232,3 +1232,28 @@ func TestAPassUnderTheAgentsAsksNoRuntime(t *testing.T) {
 	fields := pass(t, application)
 	require.NotNil(t, fields["housekeeping"], "the pass ran to its end")
 }
+
+// A build's and a unit's log lies under its assignment's id: it is its run's, kept and removed
+// with it (B75, B143).
+func TestAnAssignmentsLogLivesAndGoesWithItsRun(t *testing.T) {
+	t.Parallel()
+	clock := &housekeepingClock{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{})
+	run, _ := pushedRun(t, application, "package a\n")
+	agent, _ := application.IssueAgentKey(t, "agent-1")
+	assignment := uuid.New()
+	_, err := application.Pool.Exec(t.Context(), `INSERT INTO assignments
+		(id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict)
+		VALUES ($1, $2, 'unit', 'example.com/a', 1, $3, $4, 1, 'finished', now(), now(), 'green')`, assignment, run, agent, uuid.New())
+	require.NoError(t, err)
+	directory := filepath.Join(application.Execution.DataDirectory, "runs", assignment.String())
+	require.NoError(t, os.MkdirAll(directory, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "log"), []byte("ok"), 0o600))
+
+	pass(t, application)
+	require.FileExists(t, filepath.Join(directory, "log"), "the run keeps its files, so its unit's too")
+
+	endedAgo(t, application, run, 31*24*time.Hour)
+	pass(t, application)
+	require.NoDirExists(t, directory, "removed with its run's")
+}

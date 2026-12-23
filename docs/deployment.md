@@ -36,6 +36,12 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `METRICS_ADDRESS` | `:9090` | Internal listener of `/metrics` (Prometheus). Never expose it. |
 | `BOOTSTRAP_ADMIN_KEY` | empty, sensitive | The first admin API key, at least 32 bytes without surrounding spaces, e.g. `openssl rand -base64 32`. Stored as its SHA-256 only while no active admin key exists; never logged. A start without an active admin key and without this variable fails. |
 | `ALLOWED_ORIGINS` | empty | Comma-separated origins besides the server's own that a browser may call it from: its WebSockets and its writes, which carry the UI's session cookie. Every origin listed here is trusted to act as whoever is signed in to the UI, with that key's rights; list only origins you control. Empty allows only the server's own origin. |
+| `OIDC_ISSUER` | empty | The identity provider's issuer URL, https (http on a loopback host only). With the three below it turns single sign-on on; only some of the four set stop the start. See "Single sign-on". |
+| `OIDC_CLIENT_ID` | empty | The client's id at the provider. |
+| `OIDC_CLIENT_SECRET` | empty, sensitive | The client's secret; the client is confidential. |
+| `EXTERNAL_URL` | empty | The origin browsers reach the UI at, e.g. `https://builder.example.com`; no path. |
+| `OIDC_ADMIN_ROLE` | `builder-admin` | The client role that signs a person in as admin. |
+| `OIDC_MEMBER_ROLE` | `builder-user` | The client role that signs a person in as member. |
 | `DEVELOPMENT_LOGS` | `false` | Wide events for a terminal instead of JSON lines (LOG-013); never in a deployment. |
 | `READINESS_DELAY_SECONDS` | `5` | Seconds `/api/ready` answers 503 before the drain starts, so a load balancer stops sending; 0 to 10. Delay and drain together end within 25 s. |
 | `DATA_DIRECTORY` | `/var/lib/builder` | Absolute path of the host's data (layout below). Mount it at the same path on the host and in the server's container: the server hands its paths to the Docker daemon as bind mounts. |
@@ -52,7 +58,8 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `WORKSPACE_MAXIMUM_MEBIBYTES` | `2048` | Largest sum of file sizes of a run's checkout (design B71); a larger tree is counted once at intake and `errored` before it is offered or becomes a base (B92): a small pack of compressible blobs or deltas unpacks huge. |
 | `WORKSPACE_MAXIMUM_FILES` | `200000` | Most files of a run's checkout (B71), checked the same way. The two bounds count the files' contents only; a workspace also holds the fetched pack and the file system's overhead per file, so give the data directory about twice `WORKSPACE_MAXIMUM_MEBIBYTES` per run executing (`RUNS_AT_ONCE`), besides the caches and the logs. |
 | `WAITING_DEADLINE_SECONDS` | `600` | A run still waiting for its push this long after its request is cancelled, "no push received" (design B66). |
-| `AGENT_GRACE_SECONDS` | `75` | How long after the end of an agent's connection (or the leader's own acquisition) the leader gives the agent's runs away, at least 75 (design B85); `welcome` tells it to the agents. |
+| `BLOB_DISK_FLOOR_GIBIBYTES` | `20` | Free space of the data volume an upload of a test binary leaves at least (B144): below it the upload is refused (507) and the build ends `errored`. `0` leaves no floor; a negative value stops the server at its start. |
+| `AGENT_GRACE_SECONDS` | `75` | How long after the end of an agent's connection (or the leader's own acquisition) the leader gives the agent's runs away, at least 75 (design B85); `welcome` tells it to the agents. A units run that no agent can take ends after twice this, 150 s by default (B143). |
 | `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43) and the Insights page's rollups count by (B118), e.g. `Europe/Berlin`. The image carries the zone database. A change computes the rollups of the whole retention again after the next start. |
 | `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that end before the oldest retained day of `TIME_ZONE` begins, and the Insights rollups of the days before it (B118). |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
@@ -78,6 +85,29 @@ among them stay refused by the relay), then the internal network:
 ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.0.0.0/3,64.0.0.0/3,96.0.0.0/6,100.0.0.0/10,100.128.0.0/9,101.0.0.0/8,102.0.0.0/7,104.0.0.0/5,112.0.0.0/4,128.0.0.0/3,160.0.0.0/5,168.0.0.0/6,172.0.0.0/12,172.32.0.0/11,172.64.0.0/10,172.128.0.0/9,173.0.0.0/8,174.0.0.0/7,176.0.0.0/4,192.0.0.0/9,192.128.0.0/11,192.160.0.0/13,192.169.0.0/16,192.170.0.0/15,192.172.0.0/14,192.176.0.0/12,192.192.0.0/10,193.0.0.0/8,194.0.0.0/7,196.0.0.0/7,198.0.0.0/12,198.16.0.0/15,198.20.0.0/14,198.24.0.0/13,198.32.0.0/11,198.64.0.0/10,198.128.0.0/9,199.0.0.0/8,200.0.0.0/5,208.0.0.0/4,224.0.0.0/3,::/1,8000::/2,c000::/3,e000::/4,f000::/5,f800::/6,fe00::/7,10.20.0.0/16
 ```
 
+## Single sign-on
+
+People sign in to the UI at an OpenID Connect provider (authorization code flow with PKCE) and need no API key
+(design B159). Scripts, the CLI and agents keep their keys.
+
+At the provider, create a confidential client with the redirect URI `EXTERNAL_URL/auth/oidc/callback` and two
+roles of the client, `builder-admin` and `builder-user` (or the names in `OIDC_ADMIN_ROLE` and
+`OIDC_MEMBER_ROLE`), in the access or the ID token as Keycloak puts them (`resource_access.<client>.roles`).
+A person with neither role is refused.
+
+- A person's first sign-in makes a row on the Keys page, badge "single sign-on". Revoking it ends that person's
+  sessions at once and for good: the same person cannot sign in again. A row never counts as an admin key, so
+  keep one real admin key.
+- A role taken away or added at the provider counts from the person's next sign-in, at most 12 hours later (a
+  session's lifetime); from that sign-in on it counts at once: a session of the former role is refused and its browser
+  signs in again. A sign-in that finds no role
+  at all ends the person's sessions, sockets and log streams at once, until a sign-in finds one again. To end a
+  session without a sign-in, revoke the person, which is permanent.
+- Signing out ends builder's session, not the provider's.
+- The provider is reached at the first sign-in, so the server starts and serves keys while it is down.
+- The session cookie is `SameSite=Lax` with single sign-on, `Strict` without.
+- The row is bound to the issuer URL and the subject: another spelling of `OIDC_ISSUER` makes new rows.
+
 ## Endpoints
 
 | Path | Port | Authentication |
@@ -91,6 +121,14 @@ ORIGIN_ALLOWED_NETWORKS=0.0.0.0/5,8.0.0.0/7,11.0.0.0/8,12.0.0.0/6,16.0.0.0/4,32.
 | `GET /api/v1/agents/objects/<project id>.git/info/refs?service=git-upload-pack`, `POST /api/v1/agents/objects/<project id>.git/git-upload-pack` (design B134) | `LISTEN_ADDRESS` | HTTP basic: the user `agent` and an agent key that holds a running assignment of the project; git protocol version 2 |
 | `/api/health` (liveness), `/api/ready` (readiness) | `LISTEN_ADDRESS` | none |
 | `/metrics` | `METRICS_ADDRESS` | none; internal only |
+
+A missed delivery costs little: a run with `--ref` of a commit the mirror lacks makes the server
+fetch the origin and waits for it (design B113). A run of a commit that exists nowhere ends
+`errored` after one successful fetch. While the origin cannot be reached such runs wait, the fetch
+tried again every minute, until `WAITING_DEADLINE_SECONDS` ends them with the reason.
+
+Upgrade the CLIs with the server. A CLI from before does not know the reason behind the colon, so while the
+origin cannot be reached it does not push the commit of a `--ref` run itself; the run ends `errored`.
 
 ## Metrics
 
@@ -352,6 +390,11 @@ reaches every host without anybody touching them: push it to a registry, then se
 names its registry (`registry.example.com/team/sandbox@sha256:...`); one that does not is never pulled and has to be
 built or loaded on each host. Prefer a reference by digest: a tag that moved in the registry is not pulled again.
 
+An agent takes every project's runs and pulls every project's image. `PROJECTS` restricts one to the projects it
+names, separated by commas (design B158): for a host or a cluster that may only run trusted code. The server gives it
+no other project's work, and the agent refuses it itself. A run of a project no connected agent takes stays `queued`.
+The Fleet page names a restricted agent's projects and marks a name no project has.
+
 For a registry that wants a login, set all three on each agent, for an account that may only pull:
 
 - `REGISTRY`: the registry's host, with its port if any, exactly as the references name it. The login is sent to no
@@ -362,10 +405,12 @@ For a registry that wants a login, set all three on each agent, for an account t
 The agent's `DOCKER_CONFIG` plays no part: it speaks the Engine API. A registry that hands the login to a token
 service of its own is that registry's business, as with every Docker client.
 
-To switch a project to a new image, push it, set it on the project, and request runs only once every agent holds it,
-which each says by a successful `agent.image_pull`: the project's setting is what tells the agents to pull. A run waits
-only its grace (75 s, design B83) for an agent that reports the image, and a large image takes longer to pull, so a run
-requested right after the change ends `errored` "the image is missing".
+To switch a project to a new image, push it and set it on the project: the setting is what tells the agents to pull.
+A run requested meanwhile stays queued while a connected agent pulls the image, has it in its queue or waits for its
+first or second retry, at the longest `WAITING_DEADLINE_SECONDS` from its queueing; an admin's run page says so.
+Once no agent brings the image, the run waits the grace (75 s, design B83) and ends `errored` "the image cannot be
+pulled", with the pull's reason; where the agent that failed disconnected meanwhile, it says that the image is
+missing. The Fleet page names the images each agent brings, the one being pulled first.
 
 Nothing is pulled while the volume of the agent's data directory, or that of Docker's images, has less than 20 GiB
 free. `DOCKER_VOLUME_DIRECTORY` names a directory in the agent's container that lies on Docker's volume; the compose
@@ -377,7 +422,7 @@ once at its start (`agent.images`) when Docker's root directory is not below the
 A pull that fails, or that leaves no image behind, is tried again after 1, 5 and then every 15 minutes, and said on the
 wide event `agent.image_pull`.
 
-The agents remove no image yet. Remove the ones no project names any more by hand on each host, with
+Agents never remove images, so an operator does it by hand: remove the ones no project names any more by hand on each host, with
 `docker image ls` and `docker image rm <reference>`; Docker refuses one a container uses. An image a project still names
 is pulled again. `docker image prune --all` also removes the sandbox images built or loaded by hand, which no agent
 brings back.
@@ -390,6 +435,7 @@ it, and it fetches a run's objects over the server's two upload-pack routes ("En
 design B134). It needs:
 
 - A Docker host with cgroup v2 and the systemd driver (B88), `<data>/agent` and `<data>/cache` owned by 1000:1000.
+- Disk beside the caches: up to 10 GiB of units' test binaries in `<data>/agent/binaries`, and more while running units hold them, at most 1 GiB per slot (`RUNS_AT_ONCE`) (design B143).
 - A key of its own: an API key of the role `agent` per agent, never shared. Two agents with one key replace each
   other's connection for ever.
 - The same `BUILDER_TAG` as the server, and the same `SANDBOX_*` as the other agents: a run's result must not depend
@@ -398,15 +444,120 @@ design B134). It needs:
 - A synchronised clock, and a network where the server is near: the bounds of a lost connection (B85) allow the way
   1 s. A proxy in between must pass a connection's reset on, not limit request bodies and not buffer answers.
 
+## An agent in a cluster
+
+`deploy/kubernetes` runs an agent in a cluster, its sandboxes as pods beside it (design B156). The base is
+one agent; an overlay names what differs for one node (`overlays/example`). Keep the overlays with the
+cluster's own configuration. One overlay, one StatefulSet of one replica, one node: each agent has a key,
+a number of runs and a claim of its own, and is applied, upgraded and removed alone. Never raise the
+replicas.
+
+The cluster needs:
+
+- A namespace that enforces the pod security level `restricted`, and nodes whose runtime and file system
+  take pods with a user namespace of their own (`hostUsers: false`) and volumes mapped into it. A node
+  without an uncovered mount of `/sys` and `/proc` (a node that is itself a container) holds such pods at
+  `ContainerCreating`; the agent's start check says so after 5 minutes. The file system under the claim of
+  `data` takes idmapped mounts, as ext4, xfs and btrfs do and overlayfs and NFS do not; the start check
+  refuses one that does not (`MOUNT_ATTR_IDMAP`) and says so.
+- The secret of this agent's key (`builder-agent-key-<node>`, key `key`), made outside of the manifests.
+  For images a registry asks a login for: the node's pull secret (`SANDBOX_PULL_SECRET`, also the agent
+  pod's `imagePullSecrets`) and the secret `builder-agent-registry` (`registry`, `username`, `password`),
+  a login that may only pull.
+- A volume of the node for `data` (100 GiB in the manifests). A claim of a local storage class binds to the
+  node of its first pod for good.
+- Every project's image named with its registry (`registry.example.com/team/image:tag`).
+
+Sizes and quota. A sandbox pod requests 0.1 CPU and its whole memory limit, so that it gives way to the
+cluster's services when processors are short and never makes a node evict somebody for memory. What bounds
+an agent is `RUNS_AT_ONCE`, together with a quota of the namespace. Per agent the quota has to hold its own
+pod (limits 4 CPU and 4 GiB) and `RUNS_AT_ONCE` sandboxes (`SANDBOX_CPUS` and `SANDBOX_MEMORY_MEBIBYTES`
+each: with 8 CPUs, 16 GiB and 3 runs, 24 CPU and 48 GiB). A sandbox the quota or the node does not take
+ends its run `errored` with the pod's last condition. A priority class of a negative value with
+`preemptionPolicy: Never` (`SANDBOX_PRIORITY_CLASS`) lets the sandboxes go first when the cluster needs
+room; such a run is `errored`, never red.
+
+A sandbox asks the cluster's DNS for every name as it is, without a search domain (design B151): a job names a
+service of the cluster in full, `<service>.<namespace>.svc.cluster.local`, and no short name resolves. The
+agent's own pod has `ndots:1`, so `BUILDER_URL` and `REGISTRY` are asked as written first; a name there that
+does not exist may still be answered by a search domain of the node with a wildcard, so both are reached over
+https.
+
+Network (design B157). The base's NetworkPolicies let nothing connect to a sandbox. A sandbox connects to
+the cluster's DNS (the pods labelled `k8s-app: kube-dns` in `kube-system`) and to any address outside of the
+private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`,
+`fc00::/7`, `fe80::/10`); one that shall have no network connects to nothing. One destination no policy covers, the node the sandbox runs on: Kubernetes exempts
+it, so the services of the host itself, and the API server of a control plane on that node, stay reachable
+from a sandbox. Keep agents off control-plane nodes, and bind or wall the host's services with the node's own
+firewall where a job must not reach them. A cluster whose API server,
+nodes, pods or services have public addresses adds them to the exceptions, and one with a DNS cache on a
+link-local address of its nodes allows that address. A job that needs a private registry or mirror gets it
+by a patch of the overlay (the node pulls the images itself and is not concerned). The policies select every sandbox of the
+namespace, whichever agent made it, so what one overlay opens is open to all of them:
+
+```yaml
+patches:
+  - target: { kind: NetworkPolicy, name: builder-agent-sandboxes }
+    patch: |-
+      - op: add
+        path: /spec/egress/-
+        value:
+          to:
+            - ipBlock: { cidr: 192.0.2.10/32 } # mirror.example.com
+          ports:
+            - { protocol: TCP, port: 443 }
+```
+
+Without enforcement by the cluster's network plugin nothing is blocked: a job then reaches every service of
+the cluster, and only trusted projects belong there. Where
+it is enforced, a sandbox pod that was just started may still reach what the policy forbids for its first
+seconds, until the plugin has its rules (Kubernetes asks a plugin to isolate a pod before its containers start;
+not every one does). A pod from the ready pool is past that. So only trusted projects belong on such a cluster,
+or it takes a network plugin that holds a pod back until its policy is in force.
+
+Not isolated:
+
+- The disk. A claim of a local storage class (local-path) does not enforce its size, and the limits of
+  ephemeral storage do not count the claim, so one job can fill the node's disk, which other volumes share.
+- The namespace. The right to create pods includes the right to mount any Secret of the namespace into one,
+  although the agent's Role names no Secrets: an agent can read the other agents' keys and the registry's
+  login of its namespace. Give the agents a namespace that holds nothing but them.
+
+Draining a node: `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data` removes the agent's pod and
+its sandboxes; their runs end as at an agent's restart. The claim stays bound to its node, so the agent is
+pending until `kubectl uncordon <node>`.
+
+To change an agent in a cluster without losing what it runs, drain it (design B153), wait until it says it is
+drained, and then change it:
+
+```
+kubectl exec builder-agent-<node>-0 -c agent -- kill -USR1 1
+kubectl wait --for=jsonpath='{.metadata.annotations.builder\.drained}'=true pod/builder-agent-<node>-0 --timeout=1h
+kubectl apply -k <overlay>
+```
+
+A drained agent does not end, since its StatefulSet would start it again: it stays connected without a slot and
+ready, with the annotation `builder.drained` on its pod, until its pod goes. The change may be the upgrade above,
+`kubectl delete -k <overlay>`, a node's drain, or, to take runs again with nothing changed,
+`kubectl delete pod builder-agent-<node>-0`. Queued runs wait meanwhile. A split run (one with units) is running,
+not queued: its waiting units go to other agents. With no other agent that could take them it waits for two
+deadlines, 150 s by default, and then ends `errored`, its summary saying that the project's agents drain (B143).
+
+Upgrade: set the server's release in the overlay (`images`) and apply it, with the server's own upgrade
+(below). The pod is replaced; its runs end as at an agent's restart, and the new pod removes the sandboxes
+left before it takes a run. Removal: `kubectl delete -k <overlay>`, then delete the agent's claim
+(`data-builder-agent-<node>-0`), revoke its key and forget the agent on the server's agents' page.
+
 ## Upgrading the server and the agents
 
 The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's
-subprotocol (`builder-agent.3`). A server and an agent of different versions refuse each other with 4409; the agent
+subprotocol (`builder-agent.4`). A server and an agent of different versions refuse each other with 4409; the agent
 keeps dialing at its backoff's cap (30 s) and says the refusal once a minute, so an upgrade that changes the version
 upgrades both, in either order: an agent connects once both speak one version. Runs in flight end as at
 an agent's restart (B86). An agent of version 2 reads the outcomes and releases a version-1 agent kept in its data
 directory unchanged. Version 3 (design B136) is version 2 with `shard` in `assign`: its kept files are version 2's, so
-what follows about version 2 holds for version 3 too.
+what follows about version 2 holds for version 3 too. Version 4 (design B145) adds the pulls to
+an agent's pool report and keeps the same files.
 
 A downgrade to version 1 works while every assignment is a run's (M3): version 2 writes the kept files with the
 run's id in the field version 1 reads. Once an agent ran unit runs (W11), remove its kept files
@@ -426,26 +577,51 @@ image. While no connected agent has it, the run waits 75 s (`AGENT_GRACE_SECONDS
 and ends it `errored` "the image is missing". So an image only one host has stops being served when that host is
 upgraded, unless the host is back within that time.
 
+**A version with another agent protocol** (the subprotocol below; the release notes name it) is not upgraded one host
+at a time: the new server refuses every old agent, whose runs would be lost. Wait until no host runs anything, or
+drain every host, then upgrade the server and all agents together. The steps below are for versions that speak the
+same protocol.
+
 1. The server's host, the server only. Set the new `BUILDER_TAG` in `.env`, then `docker compose -p builder pull`
    (the old containers keep running) and `docker compose -p builder up -d --wait server`. Keep the gap short: an
    agent that has heard nothing from a leader for 45 s stops its sandboxes (B85). Running runs are sure to survive
    a restart after which the server is ready again at most 35 s after it ended; a longer one can end them
    `errored` "lost the agent".
 2. Then that host's agent, and each further host in turn:
-   - stop: `docker compose -p builder stop agent` (another host: `docker compose -f compose.agent.yaml stop`);
-   - new tag: `BUILDER_TAG` in that host's `.env`, and `pull` with the same files;
-   - start: `docker compose -p builder up -d --wait agent` (another host:
-     `docker compose -f compose.agent.yaml up -d --wait`).
+   - new tag: `BUILDER_TAG` in that host's `.env`, and `docker compose -p builder pull agent` (another host:
+     `docker compose -f compose.agent.yaml pull`), so that the host is away no longer than its restart;
+   - drain: `docker compose -p builder kill -s SIGUSR1 agent` (another host:
+     `docker compose -f compose.agent.yaml kill -s SIGUSR1 agent`);
+   - wait for its end: `ps -a agent` with the same files shows it `Exited (0)`;
+   - start: `docker compose -p builder up -d --wait agent` (another host: `up -d --wait`).
 
    Wait until the Fleet page shows the agent connected before the next host.
 
 What happens to runs:
 
-- A run that executes on the stopped agent ends `errored` "the agent stopped" within seconds. No other agent runs it
-  again: request it again. There is no drain yet, so pick a moment when the Fleet page shows no run on that host; a
-  run can still be assigned between that look and the stop.
+- A drained agent takes no new run, finishes what it runs and ends itself with exit code 0; the Fleet page shows it
+  `draining` until then. The wait is as long as its longest run or unit.
+- A split run's waiting units go to other agents. With no other agent that could take them the run waits for two
+  deadlines, 150 s by default, and then ends `errored`, unless an agent that could, this one started again included,
+  connects within that time (B143). The summary says that no connected agent takes the project; while the drained
+  agent is still connected, because it still runs something, it says that the project's agents drain.
 - A queued run stays queued and goes to another agent that has its image, or to this one once it is back (the image
   rule above).
+
+**Draining** (design B153). `SIGUSR1` to the agent's process drains it; the signal reaches it through tini. The
+agent reports the drain, the leader takes its slots away and answers once no further assignment is on its way; a
+server that does not lead for the moment answers when it leads again. The
+agent ends when it has that answer and holds nothing, with exit code 0. A second `SIGUSR1`, or a stop (`SIGTERM`),
+ends it at once: what still runs ends `errored` "the agent stopped", and the exit code is 143. Under `on-failure`
+Docker starts an agent again that a second `SIGUSR1` ended; `docker compose stop` ends it for now, and a restart of
+Docker or of its host brings it back. A drained agent stays down until `up`.
+
+- Update the server first. A server of an older release never answers a drain: the agent waits until it is stopped.
+- Take the compose files of the new release before the first drain. A drained agent stays down only under their
+  `restart: on-failure`: under `unless-stopped` or `always` Docker starts it again at once.
+- An agent of a release without the drain ignores the signal: upgrade it with `docker compose -p builder stop agent`
+  at a moment when the Fleet page shows no run on that host. Its runs end `errored` "the agent stopped" and are
+  requested again.
 
 Lost connections, as measured on two hosts: a killed agent is noticed after about 76 s and its runs end `errored`
 "lost the agent"; a network cut of 30 s is survived and the run finishes; a cut of more than 90 s ends the run
@@ -498,6 +674,18 @@ docker build --platform linux/amd64 -f docker/sandbox.Dockerfile -t builder-sand
 
 The image is built for linux/amd64 only, the one host of version 1 (design B50); `--platform linux/amd64`
 builds it on any other host too, under emulation.
+
+A second image of the same file, the target `browser`, is the sandbox image with Node.js and the headless Chromium
+of the Playwright version in `ui/bun.lock`, for this repository's browser journeys (the part `ui` of
+`hack/recipes.json`). Its tag names that version, and a change of the version needs a new image on the host and the
+new reference in the project's recipes:
+
+```sh
+docker build --platform linux/amd64 -f docker/sandbox.Dockerfile --target browser \
+    -t "builder-browser:playwright-$(hack/playwright-version.sh)" .
+```
+
+`just ui-e2e` refuses an image whose Chromium belongs to another version than the lock file's.
 
 It holds user `builder` (uid 1000, home `/home/builder`), git 2.50 or later with SHA1_DC (from trixie-backports,
 as the origin mirror's tests need; the build fails on an older one or one without SHA1_DC), Go (the toolchain of

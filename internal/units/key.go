@@ -9,11 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/govengers/builder/internal/glob"
 )
 
 // Absent is the mode of a key entry for a path the tree does not hold (B121): its absence is keyed,
@@ -402,14 +403,14 @@ func (k *keyer) overLinks() error {
 // keyGlob keys every path a declared input matches, component by component below the literal part
 // of the pattern (links followed as resolve follows them), and the files below each match for
 // "/..."; a pattern that matches nothing is keyed as absent under its own text.
-func (k *keyer) keyGlob(ctx context.Context, glob string) error {
-	pattern, subtree := strings.CutSuffix(glob, "/...")
-	matches, err := k.expand(ctx, "", splitPath(pattern))
+func (k *keyer) keyGlob(ctx context.Context, declared string) error {
+	segments, subtree := glob.Split(declared)
+	matches, err := k.expand(ctx, "", segments)
 	if err != nil {
 		return err
 	}
 	if len(matches) == 0 {
-		k.absent(glob)
+		k.absent(declared)
 		return nil
 	}
 	for _, match := range matches {
@@ -450,7 +451,7 @@ func (k *keyer) expand(ctx context.Context, prefix string, segments []string) ([
 	}
 	var matches []string
 	for _, name := range sortedNames(k.layout.dirs[reached.directory].children) {
-		if matched, err := path.Match(segment, name); err != nil || !matched {
+		if !glob.MatchSegment(segment, name) {
 			continue
 		}
 		found, err := k.expand(ctx, join(prefix, name), rest)

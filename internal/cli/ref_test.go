@@ -1,9 +1,15 @@
 package cli_test
 
 import (
+	"context"
 	"errors"
+	"io"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/govengers/builder/internal/testapplication"
 
 	"github.com/stretchr/testify/require"
 
@@ -33,6 +39,7 @@ func lackingRun() cli.Run {
 func TestRunPushesTheRefTheServerLacks(t *testing.T) {
 	harness := newHarness(t)
 	lack(harness)
+	harness.line = "a line" // the fallback's run carries none: it is not this worktree's work (B142)
 
 	exit := harness.run("run", "check", "--fresh", "--ref", refCommit)
 
@@ -169,4 +176,133 @@ func TestRunWithNoFollowPushesNothingForARef(t *testing.T) {
 	require.Empty(t, harness.snapshotted)
 	require.Empty(t, harness.pushes)
 	require.Contains(t, harness.stderr.String(), "builder log "+runID)
+}
+
+// The server waits for a commit before it calls it absent (B113), and its summary then says why it
+// never came: the commit is pushed all the same.
+func TestRunPushesTheRefTheServerWaitedForInVain(t *testing.T) {
+	for _, reason := range []string{
+		"the origin could not be fetched: HTTP 500",
+		"the fetch of the origin is still running",
+		"the fetch of the origin has not started",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			harness := newHarness(t)
+			lack(harness)
+			harness.api.firstReads[0].Summary = model.ErrCommitNotFound.Error() + ": " + reason
+
+			require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--ref", refCommit), harness.stderr.String())
+
+			require.Len(t, harness.pushes, 1)
+		})
+	}
+}
+
+// A followed run that waits for its commit is said once, and why the origin could not be fetched
+// once it did fail.
+func TestRunSaysOnceWhatItWaitsForAndWhy(t *testing.T) {
+	for _, form := range []string{"human", "json"} {
+		t.Run(form, func(t *testing.T) {
+			harness := newHarness(t)
+			waiting := cli.Run{ID: runID, State: cli.RunStateWaiting, WaitingFor: "commit", Commit: refCommit, CreatedAt: time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)}
+			failing := waiting
+			failing.WaitingFailure = "HTTP 500"
+			harness.api.watched = make(chan cli.Run)
+			harness.options.AwaitGrace = time.Millisecond
+			harness.said = &said{}
+			harness.follower.until = func() {
+				push := func(run cli.Run) {
+					select {
+					case harness.api.watched <- run:
+					case <-time.After(10 * time.Second):
+						t.Error("the watch takes no push")
+					}
+				}
+				push(waiting)
+				require.Eventually(t, func() bool { return harness.said.count("waits since", `"event":"waiting"`) == 1 }, 10*time.Second, time.Millisecond)
+				push(waiting)
+				push(failing)
+				push(failing) // taken only after the one before was said
+			}
+			arguments := []string{"run", "check", "--ref", refCommit}
+			if form == "json" {
+				arguments = append(arguments, "--json")
+			}
+
+			require.Equal(t, cli.ExitGreen, harness.run(arguments...), harness.stderr.String())
+
+			if form == "human" {
+				said := harness.stderr.String()
+				require.Equal(t, 2, strings.Count(said, "waits since "), said)
+				require.Equal(t, 1, strings.Count(said, "could not be fetched: HTTP 500"), said)
+				require.Contains(t, said, "for commit 444444444444")
+				return
+			}
+			var failures []any
+			for _, event := range decodeEvents(t, harness.stdout.String()) {
+				if event["event"] == "waiting" {
+					require.Equal(t, "commit", event["waitingFor"])
+					require.Equal(t, "2026-12-01T10:00:00Z", event["since"])
+					failures = append(failures, event["failure"])
+				}
+			}
+			require.Equal(t, []any{nil, "HTTP 500"}, failures)
+		})
+	}
+}
+
+func TestRunsSaysWhatAWaitingRunWaitsFor(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.run = cli.Run{ID: runID, State: cli.RunStateWaiting, WaitingFor: "commit", Commit: refCommit}
+
+	require.Equal(t, cli.ExitGreen, harness.run("runs"), harness.stderr.String())
+
+	require.Contains(t, harness.stdout.String(), "for commit 444444444444")
+}
+
+// said collects what a CLI writes from several goroutines, to be asked while it runs.
+type said struct {
+	mutex sync.Mutex
+	all   strings.Builder
+}
+
+func (s *said) through(next io.Writer) io.Writer {
+	return writeFunc(func(written []byte) (int, error) {
+		s.mutex.Lock()
+		defer s.mutex.Unlock()
+		s.all.Write(written)
+		return next.Write(written)
+	})
+}
+
+func (s *said) count(any ...string) int {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	count := 0
+	for _, part := range any {
+		count += strings.Count(s.all.String(), part)
+	}
+	return count
+}
+
+type writeFunc func([]byte) (int, error)
+
+func (w writeFunc) Write(written []byte) (int, error) { return w(written) }
+
+// The watch's subscription ends once the run waits no more, not only with the following.
+func TestTheWatchEndsWithTheWait(t *testing.T) {
+	harness := newHarness(t)
+	harness.api.watched = make(chan cli.Run)
+	harness.api.watching = make(chan context.Context, 1)
+	harness.follower.until = func() {
+		watch := testapplication.Receive(t, harness.api.watching, 10*time.Second, "the watch")
+		select {
+		case harness.api.watched <- cli.Run{ID: runID, State: cli.RunStateQueued}:
+		case <-time.After(10 * time.Second):
+			t.Error("the watch takes no push")
+		}
+		testapplication.Receive(t, watch.Done(), 10*time.Second, "the watch's end")
+	}
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--ref", refCommit), harness.stderr.String())
 }

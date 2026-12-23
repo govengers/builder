@@ -1,6 +1,6 @@
 // covers: ui/src/pages/Run ui/src/log
 import { expect, test } from '@playwright/test'
-import { api, awaitState, builderRun, createProject, issueKey, requestRun, signIn, unique } from './helpers'
+import { api, awaitState, builderRun, createProject, gate, issueKey, requestRun, signIn, unique } from './helpers'
 
 test('a waiting run streams its empty log live, and its requester cancels it: the real stream ends', async ({ page }) => {
   const admin = await api()
@@ -73,8 +73,10 @@ test('a run the CLI pushed prints coloured output live, resumes by offset after 
   test.setTimeout(60_000)
   const admin = await api()
   const project = unique('real')
-  // the recipe prints three coloured lines with pauses, so the page sees them arrive while it runs
-  const script = "printf '\\033[32mfirst ok\\033[0m\\n'; sleep 4; printf '\\033[31msecond\\033[0m\\n'; sleep 4; printf 'third\\n'"
+  // the recipe prints three coloured lines, each after the first only once the journey has seen the one before
+  const second = gate()
+  const third = gate()
+  const script = `printf '\\033[32mfirst ok\\033[0m\\n'; ${second.wait}; printf '\\033[31msecond\\033[0m\\n'; ${third.wait}; printf 'third\\n'`
   await createProject(admin, project, ['sh', '-c', script])
   // the real stream through the page, its first socket dropped after the first bytes
   const offsets: string[] = []
@@ -98,8 +100,10 @@ test('a run the CLI pushed prints coloured output live, resumes by offset after 
   await expect(log.getByText('first ok')).toHaveCSS('color', 'rgb(15, 123, 42)')
   await expect(log.getByText('third')).toHaveCount(0)
   await expect(page.getByText('Running', { exact: true }).first()).toBeVisible()
-  await expect(log.getByText('second')).toHaveCSS('color', 'rgb(192, 38, 38)', { timeout: 10_000 })
-  await expect(log.getByText('third')).toBeVisible({ timeout: 10_000 })
+  second.open()
+  await expect(log.getByText('second')).toHaveCSS('color', 'rgb(192, 38, 38)')
+  third.open()
+  await expect(log.getByText('third')).toBeVisible()
   // when the run ends is the server's again (its verdict and the sandbox's removal wait on the runtime, which a
   // busy runner answers late); once it ended, the end frame on the page is the page's: the default 5 s
   await awaitState(admin, id, 'finished')
@@ -143,10 +147,11 @@ test('a split run lists its parts, and a red part\'s log opens while another par
   const admin = await api()
   const project = unique('split')
   const long = 'l'.repeat(63) // the longest name, with nothing to break it at
+  const slow = gate()
   const parts = [
     { name: long, command: ['true'] },
     { name: 'broken', command: ['sh', '-c', 'echo boom; exit 1'] },
-    { name: 'slow', command: ['sh', '-c', 'sleep 20'] },
+    { name: 'slow', command: ['sh', '-c', slow.wait] }, // runs until the journey has looked at it
   ]
   const created = await admin.post('projects', { data: { name: project, image: 'example.com/builder/go:1', recipes: [{ name: 'check', parts, timeoutSeconds: 600, kind: 'check' }] } })
   expect(created.status(), await created.text()).toBe(201)
@@ -179,6 +184,7 @@ test('a split run lists its parts, and a red part\'s log opens while another par
   await page.goBack()
   await expect(broken).toBeVisible()
   await expect(page.getByRole('dialog')).toHaveCount(0)
+  slow.open()
   await awaitState(admin, id, 'finished')
   await expect(page.locator('[data-part="slow"]').getByText('Green', { exact: true })).toBeVisible()
 })

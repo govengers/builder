@@ -59,7 +59,7 @@ func (f fakeExecutions) RemoveLeftovers(ctx context.Context) error {
 	return f.removeLeftovers(ctx)
 }
 
-func (f fakeExecutions) ProveCgroups(context.Context) error { return f.proof }
+func (f fakeExecutions) Prove(context.Context) error { return f.proof }
 
 func (f fakeExecutions) UnpinStale(_ context.Context, held func(runs.Pair) bool) ([]string, error) {
 	if f.unpinStale != nil {
@@ -291,7 +291,7 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: bounds,
-		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
+		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, hosts.removeLeftovers), Store: hosts.store,
 		PoolRhythm: hosts.poolRhythm, AgentDirectory: hosts.images,
@@ -412,7 +412,7 @@ func TestTheAgentsStopFinishesItsRunsErrored(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
+		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(),
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -528,6 +528,8 @@ type leaderFake struct {
 	mutex  sync.Mutex
 	frames []json.RawMessage
 	closed chan struct{}
+	// targets are the welcome's pool targets; set before the agent dials.
+	targets []protocol.PoolTarget
 	// silentClose makes the leader never answer the agent's close; set before the agent dials.
 	silentClose atomic.Bool
 }
@@ -554,10 +556,14 @@ func newLeaderFake(t *testing.T, run uuid.UUID, settles bool, after ...any) *lea
 			t.Cleanup(func() { close(hold) })
 			conn.SetCloseHandler(func(int, string) error { <-hold; return nil })
 		}
-		if _, _, err := conn.ReadMessage(); err != nil { // the hello
+		_, hello, err := conn.ReadMessage()
+		if err != nil {
 			return
 		}
-		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75})
+		fake.mutex.Lock()
+		fake.frames = append(fake.frames, hello)
+		fake.mutex.Unlock()
+		_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 75, PoolGeneration: 1, PoolTargets: fake.targets})
 		_ = conn.WriteJSON(protocol.Assign{Type: protocol.TypeAssign, Kind: protocol.KindCommand, Assignment: run, Fence: 1, Seq: 1, Project: uuid.New(), Command: []string{"true"}})
 		for _, frame := range after {
 			_ = conn.WriteJSON(frame)
@@ -628,7 +634,7 @@ func stopsLastFramesReachTheLeader(t *testing.T, settles bool) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		ServerURL:       leader.server.URL, Key: "a key", Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: 2 * time.Second,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -670,7 +676,7 @@ func TestAWelcomeWithoutBoundsClearsTheEarlierOnes(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: bounds,
-		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		ServerURL:       leader.server.URL, Key: "a key", Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: 2 * time.Second,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -699,7 +705,7 @@ func TestABlockedRemovalEndsWithTheStopsBound(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: time.Second,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
@@ -821,7 +827,7 @@ func TestTheRelayGetsWhatIsItsOwn(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		ServerURL:       leader.server.URL, Key: "a key", Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(greenRuns{}, nil), Store: newMemoryStore(),
 		Relay:  func(*socket.Socket) agent.Relay { return relay },
@@ -861,7 +867,7 @@ func TestUnprovenCgroupsRefuseTheStart(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(),
 		Executions: func(context.Context, agent.Identity, containers.Runtime) (agent.Executions, error) {
@@ -884,11 +890,11 @@ func TestNoAssignmentBeforeTheEventStreamOpened(t *testing.T) {
 	commit := project(t, application)
 	host := hosting{runtime: runtimeWithoutEvents(t), session: uuid.New(), store: newMemoryStore()}
 	hostedAs(t, application, key, host)
-	run := requestRef(t, application, commit)
-	time.Sleep(time.Second) //nolint:forbidigo // nothing happens is what the test shows
-	current, err := application.Runs.ByID(t.Context(), run)
-	require.NoError(t, err)
-	require.Equal(t, model.RunStateQueued, current.State, "no free slot before the event stream opened")
+	run := requestRef(t, application, commit) // queued: its intake decided it
+	require.Never(t, func() bool {
+		current, err := application.Runs.ByID(t.Context(), run)
+		return err == nil && current.State != model.RunStateQueued
+	}, time.Second, 10*time.Millisecond, "no free slot before the event stream opened")
 }
 
 // proofWaitingOnShutdown are fakeExecutions whose start check removes its probe on the agent's
@@ -899,7 +905,7 @@ type proofWaitingOnShutdown struct {
 	proving  chan struct{}
 }
 
-func (p proofWaitingOnShutdown) ProveCgroups(context.Context) error {
+func (p proofWaitingOnShutdown) Prove(context.Context) error {
 	close(p.proving)
 	select { // the probe's removal: only the shutdown ends it, or the engine's own 2 min bound
 	case <-p.shutdown.Done():
@@ -919,7 +925,7 @@ func TestAStopDuringTheProbesRemovalKeepsItsBound(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(), StopBound: time.Second,
 		Executions: func(shutdown context.Context, _ agent.Identity, _ containers.Runtime) (agent.Executions, error) {
@@ -966,7 +972,7 @@ func relayHostBuilt(t *testing.T, hosts relayHosting) (cancel func(), ended <-ch
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       hosts.leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		ServerURL:       hosts.leader.server.URL, Key: "a key", Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(hosts.executor, nil), Store: hosts.kept,
 		Relay: hosts.factory, StopBound: hosts.stopBound,
@@ -1047,7 +1053,7 @@ func TestTheOrphanSweepKeepsARestoredRun(t *testing.T) {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       leader.server.URL, Key: "a key", DockerSocket: runtimeSocket, Runs: 1,
+		ServerURL:       leader.server.URL, Key: "a key", Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: kept,
 		Executions: func(context.Context, agent.Identity, containers.Runtime) (agent.Executions, error) {
@@ -1141,7 +1147,7 @@ func pinSweepSaid(t *testing.T, sweep error) map[string]any {
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 1,
+		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: events.emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(),
 		Executions: func(context.Context, agent.Identity, containers.Runtime) (agent.Executions, error) {

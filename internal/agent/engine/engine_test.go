@@ -42,6 +42,7 @@ type fakeEngine struct {
 	queries   []url.Values
 	received  []time.Time // when each event stream's request came
 	events    chan events.Message
+	volumes   map[string]struct{}                                                       // what every image declares volumes at
 	sandboxes func(writer http.ResponseWriter, request *http.Request, path string) bool // the sandbox calls' answers, if set
 }
 
@@ -73,6 +74,7 @@ func (f *fakeEngine) serve(writer http.ResponseWriter, request *http.Request) {
 		reference := strings.TrimSuffix(strings.TrimPrefix(path, "/images/"), "/json")
 		f.mutex.Lock()
 		id, found := f.images[reference]
+		volumes := f.volumes
 		f.mutex.Unlock()
 		writer.Header().Set("Content-Type", "application/json")
 		if !found {
@@ -80,7 +82,7 @@ func (f *fakeEngine) serve(writer http.ResponseWriter, request *http.Request) {
 			_ = json.NewEncoder(writer).Encode(map[string]string{"message": "No such image: " + reference})
 			return
 		}
-		_ = json.NewEncoder(writer).Encode(map[string]string{"Id": id})
+		_ = json.NewEncoder(writer).Encode(map[string]any{"Id": id, "Config": map[string]any{"Volumes": volumes}})
 	case path == "/events":
 		f.stream(writer, request)
 	case f.sandboxes != nil && f.sandboxes(writer, request, path):
@@ -121,10 +123,26 @@ func (f *fakeEngine) stream(writer http.ResponseWriter, request *http.Request) {
 	}
 }
 
+// declare has every image declare volumes at paths.
+func (f *fakeEngine) declare(paths ...string) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	f.volumes = map[string]struct{}{}
+	for _, path := range paths {
+		f.volumes[path] = struct{}{}
+	}
+}
+
 func (f *fakeEngine) setImage(reference, id string) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	f.images[reference] = id
+}
+
+func (f *fakeEngine) removeImage(reference string) {
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+	delete(f.images, reference)
 }
 
 // dropped is the container id whose events the fake drops.
