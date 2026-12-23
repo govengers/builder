@@ -41,7 +41,7 @@ type HousekeepingRecord interface {
 type BlobSweeper interface {
 	DropEndedTransient(ctx context.Context) (int64, error)
 	RemoveOverTotal(ctx context.Context, maximum int64) (model.BlobTrim, error)
-	RemoveExpiredPartFiles(ctx context.Context, kept time.Duration) (model.BlobTrim, error)
+	RemoveExpiredPartFiles(ctx context.Context, kept, preparing time.Duration) (model.BlobTrim, error)
 	NamedBytes(ctx context.Context) (named, open int64, err error)
 	Named(ctx context.Context, project uuid.UUID, hashes []string) (map[string]bool, error)
 	Removing(remove func())

@@ -156,6 +156,17 @@ func (s *RunService) InsertClosing(ctx context.Context, closing model.Run) error
 	return s.runs.InsertClosing(ctx, closing)
 }
 
+// GivenWhole says why a follower's or the closing part's run of the split run lacks files
+// (repository.RunRepository.GivenWhole).
+func (s *RunService) GivenWhole(ctx context.Context, parent model.Run) error {
+	return s.runs.GivenWhole(ctx, parent)
+}
+
+// InsertFollowers queues a split run's due followers once (B168) and answers the runs it queued.
+func (s *RunService) InsertFollowers(ctx context.Context, parent uuid.UUID, followers []model.Insertion) ([]model.Run, error) {
+	return s.runs.InsertFollowers(ctx, parent, followers)
+}
+
 // Parts answers a split run's parts in declared order, none for another run, and
 // model.ErrNotFound for an unknown one.
 func (s *RunService) Parts(ctx context.Context, parent uuid.UUID) ([]model.Run, error) {

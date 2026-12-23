@@ -18,7 +18,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -28,6 +27,8 @@ import (
 	"time"
 
 	"github.com/govengers/builder/internal/git"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/patience"
 	"github.com/govengers/builder/internal/snapshot"
 )
 
@@ -40,22 +41,35 @@ type Target struct {
 	RunID     string
 	// PushToken is the run's push token (B64), the password of HTTP basic authentication.
 	PushToken string
-	// Refused, when set, says whether the server refused an attempt that failed: its object
-	// collection keeps the project's repository for a time (B117), so the attempt is not tried
-	// again blindly and its caller decides. git may report that 503 only as a broken connection.
-	Refused func(ctx context.Context) bool
+	// Settled, when set, is asked before every further attempt whether there is nothing left to
+	// try: the run no longer waits for its push (an attempt whose answer was lost landed, or
+	// someone cancelled it), or the server's object collection keeps the project's repository
+	// for a time (B117). The push then ends with the last failure and its caller decides.
+	Settled func(ctx context.Context) bool
+	// Waiting, when set, hears once per step of a push that the server is away and for how long
+	// the step is tried.
+	Waiting func(cause error, patience time.Duration)
 }
 
 const redacted = "[redacted]"
 
 // Options configure a Pusher; zero values take the defaults.
 type Options struct {
-	// MaximumAttempts bounds the pushes of one snapshot (default 3). Only a transient failure
-	// (HTTP 5xx or 429, a refused or reset connection) is tried again; B66 keeps the push token
-	// valid for a retried push.
+	// Patience is how long a step of a push, the read of the server's references or git push
+	// itself, is tried from its first failure while no leader answers (default 2 min): a change
+	// of leader is ridden out. B66 keeps the push token valid for a retried push.
+	Patience time.Duration
+	// MaximumAttempts bounds the attempts a leader answered with a failure that may pass (HTTP
+	// 500 or 429; default 3). Attempts nobody answered are bounded by Patience alone.
 	MaximumAttempts int
-	// InitialBackoff is the wait before the second attempt (default 500 ms); it doubles.
+	// InitialBackoff is the wait before the second attempt (default 500 ms); it doubles up to 5 s.
 	InitialBackoff time.Duration
+	// AdvertisementTimeout bounds one read of the server's references (default 10 s). A read that
+	// runs out of it counts as one nobody answered.
+	AdvertisementTimeout time.Duration
+	// UserAgent, when set, names the release in every request of git, after git's own product
+	// name, so that the server's events say who is behind.
+	UserAgent string
 }
 
 const (
@@ -65,7 +79,9 @@ const (
 
 // Pusher pushes snapshots.
 type Pusher struct {
-	options Options
+	limits               patience.Limits
+	advertisementTimeout time.Duration
+	userAgent            string
 }
 
 // New answers a Pusher.
@@ -73,14 +89,18 @@ func New(options *Options) (*Pusher, error) {
 	if options == nil {
 		return nil, errors.New("push: options are required")
 	}
-	resolved := *options
-	if resolved.MaximumAttempts <= 0 {
-		resolved.MaximumAttempts = defaultMaximumAttempts
+	limits := patience.Limits{Patience: options.Patience, MaximumAttempts: options.MaximumAttempts, InitialBackoff: options.InitialBackoff}
+	if limits.MaximumAttempts <= 0 {
+		limits.MaximumAttempts = defaultMaximumAttempts
 	}
-	if resolved.InitialBackoff <= 0 {
-		resolved.InitialBackoff = defaultInitialBackoff
+	if limits.InitialBackoff <= 0 {
+		limits.InitialBackoff = defaultInitialBackoff
 	}
-	return &Pusher{options: resolved}, nil
+	bound := options.AdvertisementTimeout
+	if bound <= 0 {
+		bound = defaultAdvertisementTimeout
+	}
+	return &Pusher{limits: limits.WithDefaults(), advertisementTimeout: bound, userAgent: options.UserAgent}, nil
 }
 
 // Push pushes the snapshot from the repository that holds directory to target as
@@ -149,16 +169,25 @@ type pushSession struct {
 	objectFormat string
 }
 
+// environment is git's for a request of this push.
+func (s pushSession) environment() []string {
+	environment := pushEnvironment(s.scratch, s.target)
+	if s.pusher.userAgent != "" {
+		environment = append(environment, "GIT_HTTP_USER_AGENT=git/builder "+s.pusher.userAgent)
+	}
+	return environment
+}
+
 // prepare is the push's pre-flight: it reads the server's advertisement as the push would be
 // sent, refuses a repository whose object format the server does not use, and answers the commit
 // to push. When it fails, git push is not started at all, so no pack can have been sent.
 func (s pushSession) prepare(ctx context.Context) (string, error) {
 	var offered advertisement
-	err := s.pusher.retrying(ctx, func() error {
+	err := s.retrying(ctx, func() error {
 		var err error
-		offered, err = advertisedBases(ctx, s.remote, s.scratch, s.target)
+		offered, err = advertisedBases(ctx, s.remote, s.scratch, s.environment(), s.pusher.advertisementTimeout)
 		return err
-	}, nil)
+	})
 	if err != nil {
 		return "", fmt.Errorf("push to run %s: read the server's references: %w", s.target.RunID, redact(err, s.target))
 	}
@@ -172,12 +201,12 @@ func (s pushSession) send(ctx context.Context, commit string) error {
 	invocation := git.Invocation{
 		Directory:   s.scratch,
 		Arguments:   []string{"push", "--quiet", "--no-verify", s.remote, commit + ":refs/runs/" + s.target.RunID},
-		Environment: pushEnvironment(s.scratch, s.target),
+		Environment: s.environment(),
 	}
-	return s.pusher.retrying(ctx, func() error {
+	return s.retrying(ctx, func() error {
 		_, err := git.Run(ctx, invocation)
 		return err
-	}, s.target.Refused)
+	})
 }
 
 // ErrObjectFormat is a repository whose hash algorithm the server's repositories do not use; git
@@ -235,46 +264,100 @@ func commitToPush(ctx context.Context, scratch string, taken snapshot.Snapshot, 
 	return strings.TrimSpace(string(output)), nil
 }
 
-// retrying runs attempt, again after a transient failure, up to MaximumAttempts times, unless
-// refused says the server refused it for a time (B117).
-func (p *Pusher) retrying(ctx context.Context, attempt func() error, refused func(ctx context.Context) bool) error {
-	var err error
-	for number := range p.options.MaximumAttempts {
-		if number > 0 {
-			if waitError := wait(ctx, p.options.InitialBackoff<<(number-1)); waitError != nil {
-				return err
-			}
+// retrying runs attempt, again after a failure that may pass, as long as the pusher's patience
+// and attempts allow, unless the caller says there is nothing left to try.
+func (s pushSession) retrying(ctx context.Context, attempt func() error) error {
+	budget := patience.New(s.pusher.limits)
+	told := false
+	for {
+		err := attempt()
+		if err == nil || ctx.Err() != nil || refusedForGood(err) {
+			return err
 		}
-		err = attempt()
-		if err == nil || !transient(err) || ctx.Err() != nil || (refused != nil && refused(ctx)) {
+		// a push the server could not store is as one nobody answered: the same outage, outlasted
+		// by patience
+		away := errors.Is(err, errSilent) || matches(err, noLeaderAnswer) || matches(err, askedAgain) ||
+			(matches(err, endedInProtocol) && !matches(err, passingAnswer))
+		if !away && !matches(err, passingAnswer) {
+			return err
+		}
+		pause, spent := budget.Next(patience.Failure{Since: time.Now(), Unanswered: away, Cause: err})
+		if spent != nil {
+			return err
+		}
+		if away && !told && s.target.Waiting != nil {
+			told = true
+			s.target.Waiting(redact(err, s.target), s.pusher.limits.Patience)
+		}
+		if budget.Await(ctx, pause) != nil {
+			return err
+		}
+		// Asked after the wait: the answer is the newest there is when the next attempt begins.
+		if s.settled(ctx, budget) {
 			return err
 		}
 	}
-	return err
 }
 
-func wait(ctx context.Context, backoff time.Duration) error {
-	backoff += rand.N(backoff/5 + 1) //nolint:gosec // G404: jitter needs no cryptographic randomness
-	timer := time.NewTimer(backoff)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+// settled asks the caller, within what is left of the patience, whether there is nothing left to
+// try; so is a patience that ran out while it was asked.
+func (s pushSession) settled(ctx context.Context, budget *patience.Budget) bool {
+	if s.target.Settled == nil {
+		return false
 	}
+	lookup, done := budget.Bound(ctx)
+	defer done()
+	return s.target.Settled(lookup) || budget.Over()
 }
 
-// transientFailure matches what git and curl write for a failure that a new attempt may not
-// meet. git reports the HTTP status and the transport error only as text, so the text is all
-// there is to tell them by (RES-002). A wrong guess is harmless: it costs one attempt more or
-// less, a repeated push of a run whose ref exists is refused by the server (B65), and whether a
-// run is cancelled never depends on it.
-var transientFailure = regexp.MustCompile(`returned error: (5\d\d|429)|RPC failed; HTTP (5\d\d|429)|Failed to connect|Connection reset|Recv failure|Send failure|Empty reply from server`)
+// What git and curl write for a failure that a new attempt may not meet. git reports the HTTP
+// status and the transport error only as text, so the text is all there is to tell them by
+// (RES-002). A wrong guess is harmless: it costs attempts or one attempt less, a repeated push of
+// a run whose ref exists is refused by the server (B65), and whether a run is cancelled never
+// depends on it.
+var (
+	// noLeaderAnswer is no answer of a leader: a proxy's answer for a server that is not there, a
+	// connection that was refused, reset or stalled, or an answer cut on its way (curl 18, 56 and
+	// 92, also after receive-pack reported "ok": whether the run was queued is then unknown).
+	noLeaderAnswer = regexp.MustCompile(`returned error: 50[234]|RPC failed; HTTP 50[234]|RPC failed; curl (16|18|28|52|55|56|92)\b|` +
+		`Failed to connect|Couldn't connect|Connection refused|Connection reset|Connection timed out|Recv failure|Send failure|` +
+		`Empty reply from server|Operation too slow|transfer closed with|was not closed cleanly`)
+	// passingAnswer is a server's own failure that may pass.
+	passingAnswer = regexp.MustCompile(`returned error: (5\d\d|429)|RPC failed; HTTP (5\d\d|429)`)
+	// endedInProtocol is what git says of an answer that ended in order as HTTP and in the middle
+	// of git's protocol, as of a leader that goes while it answers: no status, no curl code. A
+	// refusal ends like that too, behind the line that says why, so those are asked first.
+	endedInProtocol = regexp.MustCompile(`Could not read from remote repository|the remote end hung up|unexpected disconnect`)
+	// finalRefusal is the server's last word, which stands also where the connection broke behind
+	// it and curl says so: the pack's bound (receive.maxInputSize) and a status that refuses the
+	// caller or names nothing (every 4xx but 429). An unpack that failed is none of them.
+	finalRefusal = regexp.MustCompile(`pack exceeds maximum allowed size|repository '[^']*' not found|` +
+		`terminal prompts disabled|Authentication failed|(returned error:|RPC failed; HTTP) 4([013-9]\d|2[0-8])`)
+)
 
-func transient(err error) bool {
+// serverLine is what the server's own lines begin with, as git shows them.
+const serverLine = "remote: builder: "
+
+var askedAgain = regexp.MustCompile(regexp.QuoteMeta(serverLine) + `[^\n]*` + regexp.QuoteMeta(model.PushAgain))
+
+// refusedForGood says whether no new attempt can succeed: a final refusal, or a line of the
+// server's that does not ask for the push again.
+func refusedForGood(err error) bool {
 	var exitError *git.ExitError
-	return errors.As(err, &exitError) && transientFailure.MatchString(exitError.Stderr)
+	if !errors.As(err, &exitError) {
+		return false
+	}
+	for line := range strings.SplitSeq(exitError.Stderr, "\n") {
+		if strings.Contains(line, serverLine) && !strings.Contains(line, model.PushAgain) {
+			return true
+		}
+	}
+	return finalRefusal.MatchString(exitError.Stderr)
+}
+
+func matches(err error, failure *regexp.Regexp) bool {
+	var exitError *git.ExitError
+	return errors.As(err, &exitError) && failure.MatchString(exitError.Stderr)
 }
 
 func remoteURL(target Target) (string, error) {
@@ -391,7 +474,7 @@ func pushEnvironment(scratch string, target Target) []string {
 // isolatedEnvironment is the process environment without any git variable except the TLS ones
 // (a private certificate authority) and without the locale, with neither system nor global
 // configuration and with prompts off: a failed authentication fails instead of asking anyone.
-// git speaks English (LC_ALL=C), because transient reads its messages.
+// git speaks English (LC_ALL=C), because noLeaderAnswer and passingAnswer read its messages.
 func isolatedEnvironment() []string {
 	environment := git.Without(os.Environ(), func(name string) bool {
 		switch {

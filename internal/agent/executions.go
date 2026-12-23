@@ -62,7 +62,7 @@ func ExecutionsOf(options ExecutionsOptions) Executions {
 		limits:     execute.Limits{CPUs: limits.CPUs, Memory: limits.Memory, Processes: int64(limits.Processes), Tmpfs: options.TmpfsBytes},
 		probeImage: options.ProbeImage, sweepInterval: cmp.Or(options.SweepInterval, execute.CacheSweepInterval),
 		boundInterval: cmp.Or(options.BoundInterval, execute.CacheBoundInterval),
-		binaries:      options.Binaries, files: options.Files,
+		binaries:      options.Binaries, files: options.Files, link: os.Link,
 		architecture: options.Architecture, buildOutputsBytes: cmp.Or(options.BuildOutputsBytes, DefaultBuildOutputsBytes),
 	}
 }
@@ -112,6 +112,8 @@ type executions struct {
 	architecture  protocol.Architecture
 	binaries      *hostshare.Binaries
 	files         hostshare.Files
+	// link is os.Link, a test's seam for a filesystem that does not link.
+	link func(source, destination string) error
 	// buildOutputsBytes bounds a build's outputs (B123).
 	buildOutputsBytes int64
 }

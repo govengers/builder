@@ -674,3 +674,65 @@ func TestAPartsFilesGoADayAfterItsSplitRunEnded(t *testing.T) {
 
 	require.Equal(t, "2 parts green", again.Summary, "nothing from the record, and no error")
 }
+
+// A closing part is given all a part ended with or nothing, also when the record lost a file of it
+// after it ended (B140).
+func TestAClosingPartIsNotGivenFilesAPartDidNotEndWith(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	commit := closingProject(t, application, api.RecipePart{Name: "lint", Outputs: []string{"report/..."}}, api.RecipePart{Name: "unit"})
+	id, parts := queuedSplit(t, application, commit)
+	keepFile(t, application, parts[0].ID, "report/a")
+	keepFile(t, application, parts[0].ID, "report/b")
+	for _, part := range parts {
+		finishPart(t, application, part, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	}
+	_, err := application.Pool.Exec(t.Context(), "DELETE FROM run_blobs WHERE run_id = $1 AND name = 'report/b'", parts[0].ID)
+	require.NoError(t, err)
+
+	require.NoError(t, newMerger(t, application).Settle(t.Context(), id))
+
+	run, err := application.Runs.ByID(t.Context(), id)
+	require.NoError(t, err)
+	require.Equal(t, "closing not run: the record holds other files of lint than it ended with", run.Summary)
+	require.Len(t, partsOfRun(t, application, id), 2)
+}
+
+// A part that others need keeps its files one hour after its split run ended, another part a day,
+// and neither goes while the split run is open, however long ago the part ended (B140).
+func TestAPreparingPartsFilesGoAnHourAfterItsSplitRunEnded(t *testing.T) {
+	t.Parallel()
+	application := testapplication.New(t, postgres)
+	outputs := []string{"cover.out"}
+	commit := closingProject(t, application, api.RecipePart{Name: "build", Outputs: outputs}, api.RecipePart{Name: "unit", Outputs: outputs})
+	build, unit := make(chan uuid.UUID, 1), make(chan uuid.UUID, 1)
+	releaseBuild, releaseUnit := make(chan struct{}), make(chan struct{})
+	application.Execution.Sandboxes.SetScript(byPart(map[string]testapplication.Script{"build": held(build, releaseBuild), "unit": held(unit, releaseUnit)}))
+	id := requestRef(t, application, commit)
+	preparing := testapplication.Receive(t, build, testapplication.AwaitDeadline, "the build part's start")
+	keepFile(t, application, preparing, "cover.out")
+	// the mark a part that others need carries from its insertion
+	_, err := application.Pool.Exec(t.Context(), `UPDATE runs SET part_files = part_files || '{"prepares": true}' WHERE id = $1`, preparing)
+	require.NoError(t, err)
+	close(releaseBuild)
+	awaitEnd(t, application, preparing)
+	other := testapplication.Receive(t, unit, testapplication.AwaitDeadline, "the unit part's start")
+	keepFile(t, application, other, "cover.out")
+	kept := func(run uuid.UUID) (rows int) {
+		require.NoError(t, application.Execution.Housekeeping.KeepBlobTotal(t.Context()))
+		require.NoError(t, application.Pool.QueryRow(t.Context(), "SELECT count(*) FROM run_blobs WHERE run_id = $1", run).Scan(&rows))
+		return rows
+	}
+
+	endedAgo(t, application, preparing, 2*time.Hour)
+	require.Positive(t, kept(preparing), "its split run is open")
+
+	close(releaseUnit)
+	require.Equal(t, model.VerdictGreen, awaitEnd(t, application, id).Verdict)
+	endedAgo(t, application, id, 59*time.Minute)
+	require.Positive(t, kept(preparing))
+
+	endedAgo(t, application, id, 61*time.Minute)
+	require.Zero(t, kept(preparing))
+	require.Positive(t, kept(other), "a part nothing needs keeps them a day")
+}

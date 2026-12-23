@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -1282,4 +1283,26 @@ func TestFollowRemembersAPongAcrossConnections(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Less(t, (<-redialed).Sub(time.Unix(0, silentSince.Load())), 3*idleTimeout, "not the 5 times of a way that passes no pongs")
+}
+
+// The handshake of a log says the release of the CLI, as its other requests do.
+func TestFollowNamesItsReleaseInTheHandshake(t *testing.T) {
+	t.Parallel()
+	agents := make(chan string, 1)
+	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
+		sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0)})
+		waitForClient(connection)
+	})
+	logs := server.server.Config.Handler
+	server.server.Config.Handler = http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		agents <- request.UserAgent()
+		logs.ServeHTTP(writer, request)
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, UserAgent: "builder/v1.2.3"})
+	require.NoError(t, err)
+
+	_, err = follower.Follow(t.Context(), runID, 0, io.Discard, follow.Events{})
+
+	require.NoError(t, err)
+	require.Equal(t, "builder/v1.2.3", <-agents)
 }

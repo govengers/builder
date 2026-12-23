@@ -37,6 +37,8 @@ type reporter interface {
 	// requestFailing is the request of a run that failed and is sent again, for up to patience;
 	// serverAnswers follows once an answer came.
 	requestFailing(failure error, patience time.Duration)
+	// pushFailing is a push that no server answers, tried again for up to patience.
+	pushFailing(failure error, patience time.Duration)
 	// following is a connection to the log stream of run that opened: at offset, the attempt-th
 	// connection of this follow.
 	following(runID string, offset int64, attempt int)
@@ -136,6 +138,10 @@ func (h *humanReporter) maintenance(until time.Time) {
 
 func (h *humanReporter) requestFailing(failure error, patience time.Duration) {
 	h.line("the request of the run failed, trying again for up to %s: %v", patience, failure)
+}
+
+func (h *humanReporter) pushFailing(failure error, patience time.Duration) {
+	h.line("the push failed, trying again for up to %s: %v", patience, failure)
 }
 
 func (h *humanReporter) searching(why string, cancels bool, recovery time.Duration) {
@@ -372,6 +378,10 @@ func (j *jsonReporter) pushed(requested RequestedRun, commit string, duration ti
 
 func (j *jsonReporter) requestFailing(failure error, patience time.Duration) {
 	j.stderr.requestFailing(failure, patience)
+}
+
+func (j *jsonReporter) pushFailing(failure error, patience time.Duration) {
+	j.stderr.pushFailing(failure, patience)
 }
 
 func (j *jsonReporter) searching(why string, cancels bool, recovery time.Duration) {

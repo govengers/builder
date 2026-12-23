@@ -282,14 +282,8 @@ func (r *runVerb) pushRunRequest() RunRequest {
 func (r *runVerb) push(ctx context.Context, requested RequestedRun, taken snapshot.Snapshot, began time.Time) (string, error) {
 	askedAgain := false
 	for {
-		attempt := time.Now()
-		target := push.Target{
-			ServerURL: r.settings.ServerURL, Project: r.settings.Project, RunID: requested.Run.ID, PushToken: requested.PushToken,
-			Refused: func(ctx context.Context) bool {
-				run, read := r.readRun(ctx, requested.Run.ID)
-				return read && refusedSince(run, attempt)
-			},
-		}
+		attempt := &pushAttempt{began: time.Now()}
+		target := r.pushTarget(requested, attempt)
 		pushed, err := r.cli.options.PushSnapshot(ctx, r.cli.options.WorkingDirectory, taken, target)
 		if err == nil {
 			return pushed, nil
@@ -315,6 +309,30 @@ func (r *runVerb) push(ctx context.Context, requested RequestedRun, taken snapsh
 	}
 }
 
+// pushAttempt is one push of the snapshot: when it began, and the run as the push last found it
+// settled, nil while it did not.
+type pushAttempt struct {
+	began time.Time
+	seen  *Run
+}
+
+// pushTarget is where attempt pushes to, and what the push asks and says meanwhile: it is settled
+// once the run left waiting, or once the server's object collection refused it.
+func (r *runVerb) pushTarget(requested RequestedRun, attempt *pushAttempt) push.Target {
+	return push.Target{
+		ServerURL: r.settings.ServerURL, Project: r.settings.Project, RunID: requested.Run.ID, PushToken: requested.PushToken,
+		Settled: func(ctx context.Context) bool {
+			run, read := r.readRun(ctx, requested.Run.ID)
+			if !read || (run.State == RunStateWaiting && !refusedSince(run, attempt.began)) {
+				return false
+			}
+			attempt.seen = &run
+			return true
+		},
+		Waiting: r.reporter.pushFailing,
+	}
+}
+
 // renewPushToken repeats the run's request and answers the new push token, when the server
 // answered with the same run still waiting for its push.
 func (r *runVerb) renewPushToken(ctx context.Context, runID string) (string, bool) {
@@ -332,18 +350,26 @@ func (r *runVerb) renewPushToken(ctx context.Context, runID string) (string, boo
 // when no pack can have reached the server, or on the caller's interrupt. Anything else is
 // ambiguous, and a cancel could throw away a run the server accepted: the run is left alone, the
 // server's own deadline ends one that never got its push, and the caller learns how to follow it.
-func (r *runVerb) recoverPush(ctx context.Context, requested RequestedRun, tree string, attempt time.Time, failure error) (time.Time, error) {
+func (r *runVerb) recoverPush(ctx context.Context, requested RequestedRun, tree string, attempt *pushAttempt, failure error) (time.Time, error) {
+	// a cancellation is for good: one seen while the push waited needs no read that may fail now
+	if attempt.seen != nil && attempt.seen.State == RunStateCancelled {
+		r.reporter.cancelled(*attempt.seen)
+		return time.Time{}, &verdictError{code: ExitCancelled}
+	}
 	if ctx.Err() != nil || errors.Is(failure, push.ErrNotSent) {
 		return time.Time{}, r.abandon(ctx, requested, failure)
 	}
 	run, read := r.readRun(ctx, requested.Run.ID)
+	if !read && attempt.seen != nil {
+		run, read = *attempt.seen, true // what was known a moment ago is not forgotten for a read that failed
+	}
 	switch {
 	case read && run.State == RunStateCancelled: // a newer run replaced it, or someone cancelled it
 		r.reporter.cancelled(run)
 		return time.Time{}, &verdictError{code: ExitCancelled}
 	case read && run.State != RunStateWaiting && run.Tree == tree:
 		return time.Time{}, nil
-	case read && refusedSince(run, attempt):
+	case read && refusedSince(run, attempt.began):
 		return *run.MaintenanceUntil, nil
 	}
 	return time.Time{}, fmt.Errorf("%w; the server may have the snapshot, so run %s is left as it is: follow it with %s", failure, requested.Run.ID, reattachCommand(requested.Run.ID))

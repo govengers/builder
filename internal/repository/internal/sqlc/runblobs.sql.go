@@ -16,7 +16,9 @@ const copyRunBlobs = `-- name: CopyRunBlobs :exec
 INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient)
 SELECT $1, name, sha256, bytes, executable, transient FROM run_blobs
 WHERE run_blobs.run_id = $2 AND NOT transient
-ON CONFLICT (run_id, name) DO NOTHING
+ON CONFLICT (run_id, name) DO UPDATE
+SET sha256 = excluded.sha256, bytes = excluded.bytes, executable = excluded.executable, transient = excluded.transient
+WHERE run_blobs.transient
 `
 
 type CopyRunBlobsParams struct {
@@ -25,6 +27,7 @@ type CopyRunBlobsParams struct {
 }
 
 // A run answered from the record has its source's files (B144), but what only its build needed.
+// One of the same name as a file the run was only given (a follower's input, B168) replaces it.
 func (q *Queries) CopyRunBlobs(ctx context.Context, arg CopyRunBlobsParams) error {
 	_, err := q.db.Exec(ctx, copyRunBlobs, arg.RunID, arg.SourceRunID)
 	return err
@@ -208,21 +211,24 @@ const listPartsWithExpiredFiles = `-- name: ListPartsWithExpiredFiles :many
 SELECT own.run_id FROM run_files AS own
 JOIN runs ON runs.id = own.run_id
 JOIN run_files AS split ON split.run_id = runs.parent_run
-WHERE split.ended_at < now() - make_interval(secs => $1::float8)
+WHERE split.ended_at < now() - make_interval(secs => CASE WHEN runs.part_files->>'prepares' = 'true'
+        THEN $1::float8 ELSE $2::float8 END)
   AND EXISTS (SELECT FROM run_blobs WHERE run_blobs.run_id = own.run_id)
 ORDER BY split.ended_at, own.run_id
-LIMIT $2
+LIMIT $3
 `
 
 type ListPartsWithExpiredFilesParams struct {
-	KeptSeconds float64
-	Maximum     int32
+	PreparingSeconds float64
+	KeptSeconds      float64
+	Maximum          int32
 }
 
-// The ended parts whose split run ended longer ago than @kept_seconds and that still have files
-// (B140): only a closing part reads a part's files, and it has ended with its split run.
+// The ended parts that still have files and whose split run ended longer ago than they keep them
+// (B140): @preparing_seconds for a part others need, which its run's record says, @kept_seconds for
+// every other. A part's files are read within its split run alone, which has ended.
 func (q *Queries) ListPartsWithExpiredFiles(ctx context.Context, arg ListPartsWithExpiredFilesParams) ([]uuid.UUID, error) {
-	rows, err := q.db.Query(ctx, listPartsWithExpiredFiles, arg.KeptSeconds, arg.Maximum)
+	rows, err := q.db.Query(ctx, listPartsWithExpiredFiles, arg.PreparingSeconds, arg.KeptSeconds, arg.Maximum)
 	if err != nil {
 		return nil, err
 	}

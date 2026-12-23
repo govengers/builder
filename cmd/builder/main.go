@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -67,7 +68,7 @@ func newCLI() (*cli.CLI, error) {
 	if err != nil {
 		return nil, fmt.Errorf("home directory: %w", err)
 	}
-	pusher, err := push.New(&push.Options{})
+	pusher, err := push.New(&push.Options{UserAgent: cli.UserAgent(version)})
 	if err != nil {
 		return nil, err
 	}
@@ -79,10 +80,10 @@ func newCLI() (*cli.CLI, error) {
 		Stdout:           os.Stdout,
 		Stderr:           os.Stderr,
 		NewAPI: func(connection cli.Connection) (cli.API, error) {
-			return cli.NewAPIClient(&cli.APIClientOptions{ServerURL: connection.ServerURL, APIKey: connection.APIKey})
+			return cli.NewAPIClient(&cli.APIClientOptions{ServerURL: connection.ServerURL, APIKey: connection.APIKey, Version: version})
 		},
 		NewFollower: func(connection cli.Connection) (cli.LogFollower, error) {
-			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey, Unit: connection.Unit})
+			return follow.New(&follow.Options{ServerURL: connection.ServerURL, APIKey: connection.APIKey, Unit: connection.Unit, UserAgent: cli.UserAgent(version)})
 		},
 		TakeSnapshot:   snapshot.Take,
 		Line:           snapshot.Line,
@@ -100,6 +101,9 @@ func apiCommands(ctx context.Context, arguments []string) int {
 		return int(cli.ExitFailure)
 	}
 	cli.ProbeDefaultRequests()
+	// The generated client takes no transport: its requests go through the default one. Its socket
+	// says nothing of the release (docs/dependencies.md).
+	http.DefaultTransport = cli.NamedTransport(http.DefaultTransport, version)
 	return command.Run(ctx, arguments, os.Stdin, os.Stdout, os.Stderr)
 }
 

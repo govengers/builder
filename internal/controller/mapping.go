@@ -53,7 +53,7 @@ func toParts(parts []api.RecipePart, closing *api.RecipeClosing) []model.Part {
 		declared = mapItems(parts, func(part api.RecipePart) model.Part {
 			return model.Part{
 				Name: part.Name, Command: part.Command, Shards: *cmp.Or(part.Shards, &unset), Timeout: seconds(part.TimeoutSeconds),
-				Image: part.Image, Outputs: part.Outputs, Inputs: part.Inputs, Target: seconds(part.TargetSeconds),
+				Image: part.Image, Outputs: part.Outputs, Inputs: part.Inputs, Target: seconds(part.TargetSeconds), Needs: part.Needs,
 			}
 		})
 	}
@@ -69,7 +69,7 @@ func toAPIParts(parts []model.Part) []api.RecipePart {
 	}
 	ordinary := slices.DeleteFunc(slices.Clone(parts), func(part model.Part) bool { return part.Closing })
 	return mapItems(ordinary, func(part model.Part) api.RecipePart {
-		mapped := api.RecipePart{Name: part.Name, Command: part.Command, Shards: &part.Shards, TimeoutSeconds: new(int(part.Timeout / time.Second)), Image: part.Image, Outputs: part.Outputs, Inputs: part.Inputs}
+		mapped := api.RecipePart{Name: part.Name, Command: part.Command, Shards: &part.Shards, TimeoutSeconds: new(int(part.Timeout / time.Second)), Image: part.Image, Outputs: part.Outputs, Inputs: part.Inputs, Needs: part.Needs}
 		if part.Target != 0 {
 			mapped.TargetSeconds = new(int(part.Target / time.Second))
 		}

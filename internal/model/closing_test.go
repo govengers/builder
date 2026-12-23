@@ -76,6 +76,10 @@ func TestTheClosingPartRunsAfterTheDeclaredParts(t *testing.T) {
 	require.True(t, found)
 	require.Equal(t, model.ClosingPartName, last.Part)
 	require.Equal(t, &split.ID, last.ParentRun)
+	require.False(t, split.Holds(append(parts, last)), "the parts have not ended")
+	for index := range parts {
+		parts[index] = ended(parts[index], model.VerdictGreen)
+	}
 	require.True(t, split.Holds(append(parts, last)))
 	require.False(t, split.Holds(append(parts[:1], last)), "a part is missing")
 
@@ -83,7 +87,8 @@ func TestTheClosingPartRunsAfterTheDeclaredParts(t *testing.T) {
 	require.False(t, found)
 }
 
-// A closing part that never started is said, with the first part that stood in its way (B140).
+// A closing part that never started is said, with the first part that stood in its way (B140),
+// before the failed parts.
 func TestAClosingPartThatDidNotRunIsSaid(t *testing.T) {
 	t.Parallel()
 	split := model.Run{ID: uuid.New(), Recipe: splitRecipe(part("lint", 1), part("unit", 2), closing())}
@@ -92,12 +97,11 @@ func TestAClosingPartThatDidNotRunIsSaid(t *testing.T) {
 		parts[index].ID = uuid.Must(uuid.NewV7())
 		parts[index].State, parts[index].Verdict = model.RunStateFinished, model.VerdictGreen
 	}
+	require.Empty(t, model.ClosingNotRun(parts))
 	parts[2].Verdict = model.VerdictRed
-	outcome, line := model.ClosingNotRun(model.Outcome{Verdict: model.VerdictRed, Summary: "1 of 3 parts red: unit 2/2"}, []model.Run{parts[2], parts[0], parts[1]})
-	require.Equal(t, "closing not run: unit 2/2 is red; 1 of 3 parts red: unit 2/2", outcome.Summary)
-	require.Equal(t, "[builder] closing not run: unit 2/2 is red\n", line)
+	require.Equal(t, "closing not run: unit 2/2 is red", model.ClosingNotRun([]model.Run{parts[2], parts[0], parts[1]}))
+	require.Equal(t, "closing not run: unit 2/2 is red; 1 of 3 parts red: unit 2/2", model.MergeParts(split, len(parts), parts).Summary)
 
 	parts[1].State, parts[1].Verdict = model.RunStateCancelled, ""
-	_, line = model.ClosingNotRun(model.Outcome{}, parts)
-	require.Equal(t, "[builder] closing not run: unit 1/2 is cancelled\n", line)
+	require.Equal(t, "closing not run: unit 1/2 is cancelled", model.ClosingNotRun(parts))
 }

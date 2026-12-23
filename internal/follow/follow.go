@@ -118,6 +118,8 @@ type Options struct {
 	// blocks.
 	IdleTimeout      time.Duration
 	HandshakeTimeout time.Duration // default 5 s
+	// UserAgent, when set, is sent with every handshake.
+	UserAgent string
 }
 
 const (
@@ -443,6 +445,9 @@ func (f *Follower) dial(ctx context.Context, followed *target, offset int64) (*w
 	address := f.base.JoinPath("api", "v1", "runs", runID, route)
 	address.RawQuery = query.Encode()
 	header := http.Header{"Authorization": {"Bearer " + f.options.APIKey}}
+	if f.options.UserAgent != "" {
+		header.Set("User-Agent", f.options.UserAgent)
+	}
 	connection, response, err := f.dialAbortable(ctx, address.String(), header)
 	if response != nil && response.Body != nil {
 		_ = response.Body.Close() // the handshake's body is not read

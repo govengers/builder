@@ -489,7 +489,7 @@ func TestAnOwedLogIsWaitedForBeforeItsPartIsMarked(t *testing.T) {
 	owed.Store(true)
 	asked := make(chan struct{}, 8)
 	merger, err := service.NewPartsService(&service.PartsServiceOptions{
-		RunService: application.Runs, Logs: application.Execution.Logs, Emitter: application.Events,
+		RunService: application.Runs, Remote: application.Execution.Remote, Logs: application.Execution.Logs, Emitter: application.Events,
 		LogOwed: func(uuid.UUID) bool {
 			defer func() { asked <- struct{}{} }()
 			return owed.Load()
@@ -772,7 +772,7 @@ func TestEverySplitRunDueIsFoundPastOnePage(t *testing.T) {
 
 func newMerger(t *testing.T, application *testapplication.Application) *service.PartsService {
 	t.Helper()
-	merger, err := service.NewPartsService(&service.PartsServiceOptions{RunService: application.Runs, Logs: application.Execution.Logs, Emitter: application.Events})
+	merger, err := service.NewPartsService(&service.PartsServiceOptions{RunService: application.Runs, Remote: application.Execution.Remote, Logs: application.Execution.Logs, Emitter: application.Events})
 	require.NoError(t, err)
 	return merger
 }

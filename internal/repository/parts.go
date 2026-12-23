@@ -270,18 +270,22 @@ func shardTimings(ctx context.Context, queries shardReads, parent model.Run, nam
 
 func insertPartRuns(ctx context.Context, queries *sqlc.Queries, parts []model.Run) error {
 	for _, part := range parts {
-		id, err := insertPartRun(ctx, queries, part)
-		if err != nil {
+		if _, err := insertRunOfPart(ctx, queries, part); err != nil {
 			return err
-		}
-		if part.Summary == model.SummaryNoInputs {
-			// nothing to execute: red as it is queued (B141)
-			if _, err := moveWithin(ctx, queries, id, model.Run.MatchedNothing); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
+}
+
+// insertRunOfPart inserts a part's run queued, or ended red where its inputs matched nothing.
+func insertRunOfPart(ctx context.Context, queries *sqlc.Queries, part model.Run) (uuid.UUID, error) {
+	id, err := insertPartRun(ctx, queries, part)
+	if err != nil || part.Summary != model.SummaryNoInputs {
+		return id, err
+	}
+	// nothing to execute: red as it is queued (B141)
+	_, err = moveWithin(ctx, queries, id, model.Run.MatchedNothing)
+	return id, err
 }
 
 func insertPartRun(ctx context.Context, queries *sqlc.Queries, part model.Run) (uuid.UUID, error) {
@@ -331,7 +335,7 @@ func partFilesOf(column []byte) model.PartFiles {
 // run's lock, so a cancel is waited for and none is queued after it; a split run that has it
 // already, or runs no more, is left as it is. The same transaction gives its run the other
 // parts' files, so their contents live as long as it names them; files over a bound queue
-// nothing and are a model.ClosingInputsError.
+// nothing and are a model.PartInputsError.
 func (r *RunRepository) InsertClosing(ctx context.Context, closing model.Run) error {
 	parent := *closing.ParentRun
 	change := Change{Operation: "queueClosingPart", Parameters: map[string]string{"id": parent.String()}}
@@ -348,26 +352,225 @@ func (r *RunRepository) InsertClosing(ctx context.Context, closing model.Run) er
 	return nil
 }
 
-// queueClosing inserts the closing part's run with the other parts' files, unless it is there.
-func queueClosing(ctx context.Context, queries *sqlc.Queries, closing model.Run) error {
-	parent := *closing.ParentRun
-	rows, err := queries.ListPartRuns(ctx, parent)
+// InsertFollowers queues the runs of due followers of the running split run (design B168) under
+// the split run's lock, in one transaction, and answers those it inserted: none of a part that
+// has a run already, and none once the split run runs no more. Each run is given the files of the
+// parts its follower needs, from the runs model.FollowerInputs takes them from; files it refuses
+// queue nothing and are a model.PartInputsError.
+func (r *RunRepository) InsertFollowers(ctx context.Context, parent uuid.UUID, followers []model.Insertion) ([]model.Run, error) {
+	var inserted []model.Run
+	change := Change{Operation: "queueFollowers", Parameters: map[string]string{"id": parent.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		inserted = nil // of a try that was undone
+		state, err := queries.LockQueuedRun(ctx, parent)
+		if err != nil || state != string(model.RunStateRunning) {
+			return cmp.Or(err, errNoChange)
+		}
+		inserted, err = queueFollowers(ctx, queries, parent, followers)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("queue the followers of run %s: %w", parent, mapError(err))
+	}
+	return inserted, nil
+}
+
+// queueFollowers inserts the runs of the followers that have none, each follower with the files of
+// the parts it needs, and answers them; errNoChange when every one has its runs. What all of them
+// need is read once: the split run's lock is held.
+func queueFollowers(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID, followers []model.Insertion) ([]model.Run, error) {
+	parts, err := splitParts(ctx, queries, parent)
+	if err != nil {
+		return nil, err
+	}
+	followers = slices.DeleteFunc(slices.Clone(followers), func(follower model.Insertion) bool {
+		return len(follower.Runs) == 0 || slices.ContainsFunc(parts, func(part model.Run) bool { return part.Part == follower.Runs[0].Part })
+	})
+	if len(followers) == 0 {
+		return nil, errNoChange
+	}
+	var names []string
+	for _, follower := range followers {
+		for _, needed := range follower.Needs {
+			names = append(names, needed.Part)
+		}
+	}
+	slices.Sort(names)
+	names = slices.Compact(names)
+	files, err := partBlobs(ctx, queries, parent, names)
+	if err != nil {
+		return nil, err
+	}
+	recorded, err := recordedFiles(ctx, queries, parts, names)
+	if err != nil {
+		return nil, err
+	}
+	var inserted []model.Run
+	for _, follower := range followers {
+		if err := queueFollower(ctx, queries, follower, recorded, files); err != nil {
+			return nil, err
+		}
+		inserted = append(inserted, follower.Runs...)
+	}
+	return inserted, nil
+}
+
+// queueFollower inserts the runs of one follower with the files of the parts it needs: recorded and
+// files are those of the parts any follower needs.
+func queueFollower(ctx context.Context, queries *sqlc.Queries, follower model.Insertion, recorded []model.Run, files map[uuid.UUID][]model.RunBlob) error {
+	inputs, held, err := model.FollowerInputs(follower.Runs[0].Part, follower.Needs, recorded, files)
 	if err != nil {
 		return err
+	}
+	for _, run := range follower.Runs {
+		run.Files.Inputs = inputs
+		id, err := insertRunOfPart(ctx, queries, run)
+		if err != nil {
+			return err
+		}
+		if err := putPartInputs(ctx, queries, id, held, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// recordedFiles are parts with what each of the giving ones that was answered from the record
+// must hold: its source's files (B140, B168). A source that is gone records none. The sources are
+// read at once.
+func recordedFiles(ctx context.Context, queries *sqlc.Queries, parts []model.Run, giving []string) ([]model.Run, error) {
+	recorded := slices.Clone(parts)
+	answered := func(part model.Run) bool { return part.AnsweredFrom != nil && slices.Contains(giving, part.Part) }
+	var sources []uuid.UUID
+	for _, part := range recorded {
+		if answered(part) {
+			sources = append(sources, *part.AnsweredFrom)
+		}
+	}
+	if len(sources) == 0 {
+		return recorded, nil
+	}
+	rows, err := queries.ListRunsByID(ctx, sources) // at most model.MaximumPartRuns
+	if err != nil {
+		return nil, err
+	}
+	manifests := make(map[uuid.UUID]string, len(rows))
+	for _, row := range rows {
+		manifests[row.Run.ID] = toRun(row.Run, row.Project, nil).FilesManifest
+	}
+	for index, part := range recorded {
+		if answered(part) {
+			recorded[index].FilesManifest = manifests[*part.AnsweredFrom]
+		}
+	}
+	return recorded, nil
+}
+
+// GivenWhole says, as a model.PartInputsError, why a follower's or the closing part's run of the
+// split run was not given all the files it is owed (B140, B168), nil when every one was. Each
+// source and file is read once, whatever the number of followers.
+func (r *RunRepository) GivenWhole(ctx context.Context, parent model.Run) error {
+	queries := sqlc.New(r.transactions.database(ctx))
+	parts, err := splitParts(ctx, queries, parent.ID)
+	if err != nil {
+		return fmt.Errorf("list the parts of run %s: %w", parent.ID, mapError(err))
+	}
+	followers, closing, giving := givenRuns(parent, parts)
+	if len(giving) == 0 {
+		return nil
+	}
+	recorded, err := recordedFiles(ctx, queries, parts, giving)
+	if err != nil {
+		return fmt.Errorf("read the sources of run %s: %w", parent.ID, mapError(err))
+	}
+	files, err := partBlobs(ctx, queries, parent.ID, giving)
+	if err != nil {
+		return fmt.Errorf("list the files of run %s: %w", parent.ID, mapError(err))
+	}
+	for _, follower := range followers {
+		if err := follower.run.GivenWhole(follower.needs, recorded, files); err != nil {
+			return err
+		}
+	}
+	if closing == nil {
+		return nil
+	}
+	return closing.ClosingGivenWhole(recorded, files)
+}
+
+// givenRun is a follower's run and the parts it needs.
+type givenRun struct {
+	run   model.Run
+	needs []string
+}
+
+// givenRuns are the runs of a split run's parts that are given files, the closing part's apart,
+// and the names of the parts whose files that takes.
+func givenRuns(parent model.Run, parts []model.Run) (followers []givenRun, closing *model.Run, giving []string) {
+	needs := map[string][]string{}
+	for _, part := range parent.Recipe.Parts {
+		needs[part.Name] = part.Needs
+	}
+	declared, closes := parent.ClosingPart()
+	for _, run := range parts {
+		switch {
+		case closes && run.Part == declared.Name:
+			closing = &run
+		case len(needs[run.Part]) > 0:
+			followers = append(followers, givenRun{run: run, needs: needs[run.Part]})
+			giving = append(giving, needs[run.Part]...)
+		}
+	}
+	if closing != nil {
+		for _, run := range parts {
+			if !run.Files.Prepares && run.Part != closing.Part {
+				giving = append(giving, run.Part)
+			}
+		}
+	}
+	slices.Sort(giving)
+	return followers, closing, slices.Compact(giving)
+}
+
+// splitParts are the runs of a split run's parts, in id order, as a transaction reads them.
+func splitParts(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID) ([]model.Run, error) {
+	rows, err := queries.ListPartRuns(ctx, parent)
+	if err != nil {
+		return nil, err
 	}
 	parts := make([]model.Run, 0, len(rows))
 	for _, row := range rows {
-		part := toRun(row.Run, row.Project, nil)
-		if part.Part == closing.Part {
-			return errNoChange
-		}
-		parts = append(parts, *part)
+		parts = append(parts, *toRun(row.Run, row.Project, nil))
 	}
-	files, err := partBlobs(ctx, queries, parent)
+	return parts, nil
+}
+
+// queueClosing inserts the closing part's run with the other parts' files, unless it is there.
+// Those of a preparing part are its followers' alone (B168).
+func queueClosing(ctx context.Context, queries *sqlc.Queries, closing model.Run) error {
+	parent := *closing.ParentRun
+	parts, err := splitParts(ctx, queries, parent)
 	if err != nil {
 		return err
 	}
-	inputs, held, err := model.ClosingInputs(parts, files)
+	var giving []string
+	for _, part := range parts {
+		if part.Part == closing.Part {
+			return errNoChange
+		}
+		if !part.Files.Prepares {
+			giving = append(giving, part.Part)
+		}
+	}
+	files, err := partBlobs(ctx, queries, parent, giving)
+	if err != nil {
+		return err
+	}
+	recorded, err := recordedFiles(ctx, queries, parts, giving)
+	if err != nil {
+		return err
+	}
+	inputs, held, err := model.ClosingInputs(recorded, files)
 	if err != nil {
 		return err
 	}
@@ -376,19 +579,24 @@ func queueClosing(ctx context.Context, queries *sqlc.Queries, closing model.Run)
 	if err != nil {
 		return err
 	}
-	columns := sqlc.PutClosingFilesParams{RunID: id}
+	return putPartInputs(ctx, queries, id, held, false)
+}
+
+// putPartInputs names the files a part's run is given as its own.
+func putPartInputs(ctx context.Context, queries *sqlc.Queries, run uuid.UUID, held []model.RunBlob, transient bool) error {
+	columns := sqlc.PutPartInputsParams{RunID: run, Transient: transient}
 	for _, blob := range held {
 		columns.Names, columns.Hashes = append(columns.Names, blob.Name), append(columns.Hashes, blob.SHA256)
 		columns.Sizes, columns.Executables = append(columns.Sizes, blob.Bytes), append(columns.Executables, blob.Executable)
 	}
-	return queries.PutClosingFiles(ctx, columns)
+	return queries.PutPartInputs(ctx, columns)
 }
 
-// partBlobs are the files of a split run's parts, by part run; what only a build needed is not
-// one of them.
-func partBlobs(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID) (map[uuid.UUID][]model.RunBlob, error) {
-	// one past the bound says that the files are over it
-	rows, err := queries.ListPartBlobs(ctx, sqlc.ListPartBlobsParams{Parent: parent, Maximum: model.MaximumClosingInputs + 1})
+// partBlobs are the files of the named parts of a split run, by part run; what only a build needed
+// is not one of them.
+func partBlobs(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID, parts []string) (map[uuid.UUID][]model.RunBlob, error) {
+	// one past the bound of each part says that its files, or a taker's together, are over it
+	rows, err := queries.ListPartBlobs(ctx, sqlc.ListPartBlobsParams{Parent: parent, Parts: parts, Maximum: int32(max(len(parts), 1) * (model.MaximumClosingInputs + 1))}) //nolint:gosec // G115: model bounds the parts to 32
 	if err != nil {
 		return nil, err
 	}

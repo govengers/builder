@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"time"
 
@@ -39,6 +41,7 @@ type JobView struct {
 	Directory   string
 	Timeout     time.Duration
 	Inputs      []execute.Input
+	Modes       []fs.FileMode // of the placed inputs, in their order
 }
 
 // JobOf is the job executions build for assign, or the outcome it ends with before anything runs;
@@ -81,6 +84,11 @@ func PartFiles(ctx context.Context, e Executions, assign protocol.Assign, result
 			return view, &protocol.Outcome{Summary: err.Error()}
 		}
 		view.Command = append(view.Command, input.Name+"="+string(content))
+		information, err := os.Stat(input.Path)
+		if err != nil {
+			return view, &protocol.Outcome{Summary: err.Error()}
+		}
+		view.Modes = append(view.Modes, information.Mode().Perm())
 	}
 	_, outcome := made.results(ctx, &result)
 	return view, outcome
@@ -105,4 +113,18 @@ var UntilPassed = untilPassed
 func RestoreUnder(ctx context.Context, emitter wideevent.Emitter, sayer drainSayer, machine *runs.Machine) (<-chan struct{}, error) {
 	host := &Host{options: HostOptions{Emitter: emitter}}
 	return host.restore(ctx, sayer, machine)
+}
+
+// Staged is the job of assign while its host-side work goes on: done ends it.
+func Staged(ctx context.Context, e Executions, assign protocol.Assign) (inputs []execute.Input, done func(), refused *protocol.Outcome) {
+	made, refused := e.(*executions).jobOf(ctx, assign)
+	if refused != nil {
+		return nil, nil, refused
+	}
+	return made.inputs, made.done, nil
+}
+
+// FailLinks makes e run on a filesystem that does not link.
+func FailLinks(e Executions) {
+	e.(*executions).link = func(string, string) error { return errors.New("cross-device link") }
 }

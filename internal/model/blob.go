@@ -40,6 +40,10 @@ func DefaultBlobBounds() BlobBounds {
 // part reads them; until then a run of the same tree is answered with them.
 const PartFilesKept = 24 * time.Hour
 
+// PreparingFilesKept is how long after its split run ended a part others need keeps its files: they
+// are large, and the next run of the tree builds them again.
+const PreparingFilesKept = time.Hour
+
 // BlobTrim is what a removal of files took (B144): the runs, oldest first, their rows and the
 // bytes no run names any more.
 type BlobTrim struct {

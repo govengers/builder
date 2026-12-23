@@ -1050,3 +1050,23 @@ func TestNoRequestWithoutALineStartsAfterAnInterrupt(t *testing.T) {
 		})
 	}
 }
+
+// The server writes the User-Agent on each request's event: it says which release still runs
+// where.
+func TestAPIClientNamesItsReleaseWithEveryRequest(t *testing.T) {
+	for version, want := range map[string]string{"v1.2.3": "builder/v1.2.3", "": "builder/dev"} {
+		agents := make(chan string, 1)
+		testServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			agents <- request.Header.Get("User-Agent")
+			writer.WriteHeader(http.StatusNotFound)
+		}))
+		apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{ServerURL: testServer.URL, APIKey: "key", Version: version})
+		require.NoError(t, err)
+
+		_, err = apiClient.Run(t.Context(), "0195f2a4-0000-7000-8000-000000000001")
+		testServer.Close()
+
+		require.Error(t, err)
+		require.Equal(t, want, <-agents)
+	}
+}

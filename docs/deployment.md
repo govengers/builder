@@ -456,7 +456,7 @@ it, and it fetches a run's objects over the server's two upload-pack routes ("En
 design B134). It needs:
 
 - A Docker host with cgroup v2 and the systemd driver (B88), `<data>/agent` and `<data>/cache` owned by 1000:1000.
-- Disk beside the caches: up to 10 GiB of units' test binaries in `<data>/agent/binaries`, and more while running units hold them, at most 1 GiB per slot (`RUNS_AT_ONCE`) (design B143).
+- Disk beside the caches: up to 10 GiB of units' test binaries in `<data>/agent/binaries`, and more while running units hold them, at most 1 GiB per slot (`RUNS_AT_ONCE`) (design B143). A part that is given other parts' files holds them in its own directory until it ends, at most 4 GiB per slot, also when the store has let them go (design B168).
 - A key of its own: an API key of the role `agent` per agent, never shared. Two agents with one key replace each
   other's connection for ever.
 - The same `BUILDER_TAG` as the server, and the same `SANDBOX_*` as the other agents: a run's result must not depend

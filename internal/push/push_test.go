@@ -1,11 +1,13 @@
 package push_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/cgi" //nolint:gosec // G504: the httpoxy issue was fixed in Go 1.6.3; the test serves git's own http-backend
 	"net/http/httptest"
@@ -14,7 +16,9 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -156,17 +160,106 @@ func TestPushRetriesATransientFailure(t *testing.T) {
 func TestPushGivesUpAfterTheMaximumAttempts(t *testing.T) {
 	isolateGit(t)
 	remote := newGitRemote(t)
-	remote.failures = 100
+	remote.failures, remote.failureStatus = 100, http.StatusInternalServerError
 	caller := newCallerRepository(t)
 	taken, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
 
 	err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
 
-	require.ErrorContains(t, err, "503")
+	require.ErrorContains(t, err, "500")
 	require.ErrorIs(t, err, push.ErrNotSent, "the pre-flight never got through: git push was not started")
 	require.NotErrorIs(t, err, push.ErrTokenRefused)
 	require.Equal(t, 3, remote.unavailable, "three reads of the references, no push")
+}
+
+// A change of leader takes longer than any count of attempts: while no leader answers, the push
+// goes on for its patience, says so once per step and never shows its token.
+func TestPushRidesOutAServerWithoutALeader(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.failures = 8
+	remote.packFailures, remote.packStatus = 8, http.StatusBadGateway
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	var waited []string
+	target := remote.target()
+	target.Waiting = func(cause error, patience time.Duration) {
+		require.Equal(t, 2*time.Minute, patience)
+		waited = append(waited, cause.Error())
+	}
+
+	require.NoError(t, pushOf(newPusher(t).Push(t.Context(), caller.root, taken, target)))
+
+	require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID))
+	require.Len(t, waited, 2, "once for the read of the references, once for git push")
+	require.NotContains(t, strings.Join(waited, " "), pushToken)
+}
+
+func TestPushGivesUpOnAServerAwayLongerThanItsPatience(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.failures = 1000
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	err = pushOf(newImpatientPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
+
+	require.ErrorContains(t, err, "503")
+	require.ErrorIs(t, err, push.ErrNotSent)
+}
+
+// An outage that lasts is ended by the patience, 2 minutes by default, and not by a count of
+// attempts. The bubble's clock runs through the waits and stands while git runs, so the test takes
+// seconds and no load on the machine changes what it sees.
+func TestPushKeepsAskingForAsLongAsItsPatienceLasts(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t) // outside the bubble: a server's waits are not the client's clock
+	remote.failures = 1000
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+
+		err := pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
+
+		require.ErrorIs(t, err, push.ErrNotSent)
+		require.GreaterOrEqual(t, time.Since(started), 110*time.Second, "the last wait ends at the patience")
+		require.LessOrEqual(t, time.Since(started), 2*time.Minute)
+		require.Greater(t, remote.unavailable, 20, "far more attempts than a server that answers is given")
+	})
+}
+
+// git exits with a failure when the answer is cut after receive-pack's "ok": whether the run was
+// queued is unknown, so the push goes again, unless the caller finds it settled.
+func TestPushAfterACutAnswer(t *testing.T) {
+	isolateGit(t)
+	for _, settled := range []bool{false, true} {
+		remote := newGitRemote(t)
+		remote.cuts = 1
+		caller := newCallerRepository(t)
+		taken, err := snapshot.Take(t.Context(), caller.root)
+		require.NoError(t, err)
+		target := remote.target()
+		target.Settled = func(context.Context) bool { return settled }
+
+		err = pushOf(newPusher(t).Push(t.Context(), caller.root, taken, target))
+
+		require.Equal(t, taken.Commit, remote.git("rev-parse", "refs/runs/"+runID), "git took the push")
+		require.Equal(t, 1, remote.answers, "the pack is not sent twice (settled %t)", settled)
+		if settled {
+			require.Error(t, err, "the caller reads the run and decides")
+			require.NotErrorIs(t, err, push.ErrNotSent)
+			require.Equal(t, 2, remote.discoveries, "the read of the references and git push's own")
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, 3, remote.discoveries, "one more for the second git push, which finds the ref there")
+		}
+	}
 }
 
 func TestPushDoesNotRetryARefusal(t *testing.T) {
@@ -329,7 +422,7 @@ func TestPushSaysAPackMayHaveGoneWhenTheUploadFailed(t *testing.T) {
 	taken, err := snapshot.Take(t.Context(), caller.root)
 	require.NoError(t, err)
 
-	_, err = newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+	_, err = newImpatientPusher(t).Push(t.Context(), caller.root, taken, remote.target())
 
 	require.ErrorContains(t, err, "502")
 	require.NotErrorIs(t, err, push.ErrNotSent, "the pack went out: the server may have it")
@@ -372,7 +465,7 @@ func TestPushStopsAtARefusalOfTheServersCollection(t *testing.T) {
 		require.NoError(t, err)
 		asked := 0
 		target := remote.target()
-		target.Refused = func(context.Context) bool { asked++; return true }
+		target.Settled = func(context.Context) bool { asked++; return true }
 
 		_, err = newPusher(t).Push(t.Context(), caller.root, taken, target)
 
@@ -530,9 +623,20 @@ type gitRemote struct {
 	mutex   sync.Mutex
 	routes  []string
 	hostile []string
-	// failures is how many authorized requests answer 503 before the remote works.
-	failures     int
-	unavailable  int
+	// failures is how many authorized requests answer failureStatus (503 when zero) before the
+	// remote works.
+	failures      int
+	failureStatus int
+	// cuts is how many pushes are taken and reported "ok" before the answer is cut.
+	cuts        int
+	unavailable int
+	// hangs is how many authorized requests get no answer at all, hung counts them.
+	hangs, hung int
+	// unstored is how many packs are answered as a server with standbys answers one it could not
+	// store: receive-pack's report gives way to a sentence on the side band's error channel.
+	unstored int
+	// agents are the User-Agents of the requests.
+	agents       []string
 	unauthorized int
 	// refuseTokenAtPack refuses the credentials of every pack, as after a token's rotation.
 	refuseTokenAtPack bool
@@ -546,10 +650,14 @@ type gitRemote struct {
 	refused      int
 	packStatus   int
 	packs        int
+	answers      int
 	// discoveries counts the GETs of info/refs; at number pruneBasesAtDiscovery every base ref
 	// is deleted, as when other runs push it out.
 	discoveries           int
 	pruneBasesAtDiscovery int
+	// the discovery at number cutDiscovery is answered with what cut leaves of it
+	cutDiscovery int
+	cut          func(whole []byte) []byte
 }
 
 // count increments counter and answers its new value.
@@ -621,13 +729,19 @@ func (r *gitRemote) serve(writer http.ResponseWriter, request *http.Request, bac
 		writer.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	if request.Method == http.MethodGet && r.count(&r.discoveries) == r.pruneBasesAtDiscovery {
-		for _, ref := range strings.Fields(r.git("for-each-ref", "--format=%(refname)", "refs/bases/")) {
-			r.git("update-ref", "-d", ref)
-		}
+	discovery := r.countDiscovery(request)
+	r.mutex.Lock()
+	r.agents = append(r.agents, request.UserAgent())
+	r.mutex.Unlock()
+	if r.count(&r.hung) <= r.hangs {
+		<-request.Context().Done()
+		return
+	}
+	if r.answeredUnstored(writer, request) {
+		return
 	}
 	if r.count(&r.unavailable) <= r.failures {
-		writer.WriteHeader(http.StatusServiceUnavailable)
+		writer.WriteHeader(cmp.Or(r.failureStatus, http.StatusServiceUnavailable))
 		return
 	}
 	if request.Method == http.MethodPost && r.refuseUnread && request.ContentLength != int64(len("0000")) {
@@ -650,7 +764,50 @@ func (r *gitRemote) serve(writer http.ResponseWriter, request *http.Request, bac
 	request.Header.Del("Authorization")
 	request.URL.Path = strings.TrimPrefix(request.URL.Path, "/git")
 	request.Body = &countingBody{ReadCloser: request.Body, remote: r}
+	if discovery != 0 && discovery == r.cutDiscovery {
+		endEarly(writer, request, backend, r.cut)
+		return
+	}
+	if request.Method == http.MethodPost && request.ContentLength != int64(len("0000")) && r.count(&r.answers) <= r.cuts {
+		cutAnswer(writer, request, backend)
+	}
 	backend.ServeHTTP(writer, request)
+}
+
+// countDiscovery answers the number of a discovery, 0 for another request, and prunes the bases
+// at the one that is to find them gone.
+func (r *gitRemote) countDiscovery(request *http.Request) int {
+	if request.Method != http.MethodGet {
+		return 0
+	}
+	discovery := r.count(&r.discoveries)
+	if discovery == r.pruneBasesAtDiscovery {
+		for _, ref := range strings.Fields(r.git("for-each-ref", "--format=%(refname)", "refs/bases/")) {
+			r.git("update-ref", "-d", ref)
+		}
+	}
+	return discovery
+}
+
+// endEarly answers what cut leaves of the backend's answer, and ends the HTTP answer in order.
+func endEarly(writer http.ResponseWriter, request *http.Request, backend http.Handler, cut func([]byte) []byte) {
+	recorded := httptest.NewRecorder()
+	backend.ServeHTTP(recorded, request)
+	maps.Copy(writer.Header(), recorded.Header())
+	writer.Header().Del("Content-Length")
+	_, _ = writer.Write(cut(recorded.Body.Bytes()))
+}
+
+// cutAnswer has the backend take the push, sends its whole report and then drops the answer
+// before its end, as a leader that could not queue the run does.
+func cutAnswer(writer http.ResponseWriter, request *http.Request, backend http.Handler) {
+	recorded := httptest.NewRecorder()
+	backend.ServeHTTP(recorded, request)
+	maps.Copy(writer.Header(), recorded.Header())
+	writer.Header().Del("Content-Length")
+	_, _ = writer.Write(recorded.Body.Bytes())
+	_ = http.NewResponseController(writer).Flush()
+	panic(http.ErrAbortHandler)
 }
 
 func (r *gitRemote) target() push.Target {
@@ -753,6 +910,14 @@ func newPusher(t *testing.T) *push.Pusher {
 	return pusher
 }
 
+// newImpatientPusher gives up on a server that is away after two seconds.
+func newImpatientPusher(t *testing.T) *push.Pusher {
+	t.Helper()
+	pusher, err := push.New(&push.Options{Patience: 2 * time.Second, InitialBackoff: 100 * time.Millisecond})
+	require.NoError(t, err)
+	return pusher
+}
+
 // pushOf drops the pushed commit of a Push for the tests that only check its error.
 func pushOf(_ string, err error) error {
 	return err
@@ -815,4 +980,135 @@ done
 `
 	path := filepath.Join(r.root, "project.git", "hooks", "pre-receive")
 	testprocess.WriteExecutable(r.t, path, hook)
+}
+
+// A server that takes the read of the references and says nothing is a server that is away: the
+// read has a bound of its own, and the push goes on past it.
+func TestPushRidesOutAReadOfTheReferencesThatHangs(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.hangs = 1
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	pusher, err := push.New(&push.Options{InitialBackoff: time.Millisecond, AdvertisementTimeout: 2 * time.Second})
+	require.NoError(t, err)
+	var waited atomic.Int32
+	target := remote.target()
+	target.Waiting = func(error, time.Duration) { waited.Add(1) }
+
+	_, err = pusher.Push(t.Context(), caller.root, taken, target)
+
+	require.NoError(t, err)
+	require.EqualValues(t, 1, waited.Load())
+}
+
+// The lookup between two attempts gets what is left of the patience, and no attempt begins once
+// it is spent.
+func TestPushStartsNoAttemptAfterALookupThatOutlastedItsPatience(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.failures = 1000
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	pusher, err := push.New(&push.Options{Patience: 3 * time.Second, InitialBackoff: time.Millisecond})
+	require.NoError(t, err)
+	target := remote.target()
+	bounded := false
+	target.Settled = func(ctx context.Context) bool {
+		_, bounded = ctx.Deadline()
+		time.Sleep(3500 * time.Millisecond) // a lookup that does not heed its context
+		return false
+	}
+
+	_, err = pusher.Push(t.Context(), caller.root, taken, target)
+
+	require.Error(t, err)
+	require.True(t, bounded)
+	require.Equal(t, 1, remote.unavailable, "no second attempt")
+}
+
+// The server's events say which release of the CLI pushes, as they do for its other requests.
+func TestPushNamesItsReleaseWithEveryRequest(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+	pusher, err := push.New(&push.Options{UserAgent: "builder/v1.2.3"})
+	require.NoError(t, err)
+
+	_, err = pusher.Push(t.Context(), caller.root, taken, remote.target())
+
+	require.NoError(t, err)
+	require.NotEmpty(t, remote.agents)
+	for _, agent := range remote.agents {
+		require.Equal(t, "git/builder builder/v1.2.3", agent)
+	}
+}
+
+// A leader that goes while it advertises its references ends the answer where it is, a whole
+// HTTP answer with half of git's in it: the server is away, not refusing.
+func TestPushRidesOutAnAdvertisementThatEndsEarly(t *testing.T) {
+	const serviceLine = "001f# service=git-receive-pack\n0000"
+	for name, cut := range map[string]func(whole []byte) []byte{
+		"nothing":                     func([]byte) []byte { return nil },
+		"the service line":            func(whole []byte) []byte { return whole[:len(serviceLine)] },
+		"a part of the first line":    func(whole []byte) []byte { return whole[:len(serviceLine)+20] },
+		"all but the end of the list": func(whole []byte) []byte { return whole[:len(whole)-len("0000")] },
+	} {
+		// the read of the references and git push's own discovery
+		for _, discovery := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s, discovery %d", name, discovery), func(t *testing.T) {
+				isolateGit(t)
+				remote := newGitRemote(t)
+				remote.cutDiscovery, remote.cut = discovery, cut
+				caller := newCallerRepository(t)
+				taken, err := snapshot.Take(t.Context(), caller.root)
+				require.NoError(t, err)
+
+				commit, err := newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+
+				require.NoError(t, err)
+				require.Equal(t, commit, remote.git("rev-parse", "refs/runs/"+runID))
+				require.Greater(t, remote.discoveries, discovery, "asked again")
+			})
+		}
+	}
+}
+
+// answeredUnstored answers one of the unstored packs, and says whether request was one.
+func (r *gitRemote) answeredUnstored(writer http.ResponseWriter, request *http.Request) bool {
+	if request.Method != http.MethodPost || request.ContentLength == int64(len("0000")) {
+		return false
+	}
+	r.mutex.Lock()
+	r.unstored--
+	left := r.unstored
+	r.mutex.Unlock()
+	if left < 0 {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, request.Body)
+	writer.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+	message := "\x03builder: the server could not store this push for its standbys, push it again\n"
+	_, _ = fmt.Fprintf(writer, "%04x%s", 4+len(message), message)
+	return true
+}
+
+// A server with standbys that could not store a push says so and asks for it again; the
+// hook's prefix is on the line, which makes every other refusal final.
+func TestPushTriesAgainWhereTheServerAsksForIt(t *testing.T) {
+	isolateGit(t)
+	remote := newGitRemote(t)
+	remote.unstored = 1
+	caller := newCallerRepository(t)
+	taken, err := snapshot.Take(t.Context(), caller.root)
+	require.NoError(t, err)
+
+	commit, err := newPusher(t).Push(t.Context(), caller.root, taken, remote.target())
+
+	require.NoError(t, err)
+	require.Equal(t, commit, remote.git("rev-parse", "refs/runs/"+runID))
 }
