@@ -265,3 +265,22 @@ func TestARestartedAgentsUnitIsGivenUpAlone(t *testing.T) {
 	require.Equal(t, model.Errored(model.SummaryAgentRestarted), ended[0].Outcome)
 	require.Equal(t, model.RunStateRunning, awaitRun(t, setup.application, setup.run, func(model.Run) bool { return true }).State)
 }
+
+// A report of another fence than the held unit's is refused and answered nothing: the unit is
+// settled only where the record shows it ended, so its own report's settled is the first (B83).
+func TestAReportOfAnotherFenceSettlesNoHeldUnit(t *testing.T) {
+	t.Parallel()
+	setup := newUnitsSetup(t, nil)
+	exit := 0
+	finished := protocol.Finished{Type: protocol.TypeFinished, Assignment: setup.unit, Fence: 2, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}}
+
+	setup.agent.Send(finished)
+	setup.application.Events.AwaitFields(t, map[string]string{"name": "run.agent_finish", "run.id": setup.unit.String(), "run.finish_refused": "true"})
+	require.True(t, setup.application.Execution.Dispatcher.HoldsUnit(setup.unit))
+	finished.Fence = 1
+	setup.agent.Send(finished)
+
+	var settled protocol.Settled
+	setup.agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, int64(1), settled.Fence)
+}

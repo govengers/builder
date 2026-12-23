@@ -74,6 +74,9 @@ type AgentDispatch struct {
 	settlingTries int
 	settleArmed   bool        // one retry of settleEnded is armed, at most
 	settleStop    func() bool // its timer's stop, for Stop
+	// runningRuns reads the record's running runs, each with its first assignment
+	// (runningWithAssignments; a test's to drive).
+	runningRuns func(ctx context.Context) ([]model.Run, error)
 	// readRun reads a run of the record, runningOf an agent's running runs, giveUpOn ends one (the
 	// RunService's ByID, RunningOfAgent and GiveUpOnAgent; a test's to drive).
 	readRun    func(ctx context.Context, id uuid.UUID) (*model.Run, error)
@@ -194,6 +197,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 	if options.VerdictBackoff != nil {
 		dispatch.verdictBackoff = options.VerdictBackoff
 	}
+	dispatch.runningRuns = dispatch.runningWithAssignments
 	if dispatch.afterFunc == nil {
 		dispatch.afterFunc = hostAfterFunc
 	}
@@ -342,13 +346,15 @@ type dispatchRecord struct {
 	pinned  []uuid.UUID
 }
 
-// readRecord reads the dispatch's record.
+// readRecord reads the dispatch's record: the held builds and units before the running runs, so
+// the run of every unit read is among them unless it ended meanwhile (a run assigned between the
+// two reads would otherwise leave its units without their run, given up "its run ended").
 func (d *AgentDispatch) readRecord(ctx context.Context) (dispatchRecord, error) {
-	running, err := d.runningWithAssignments(ctx)
+	units, err := d.heldUnits(ctx)
 	if err != nil {
 		return dispatchRecord{}, err
 	}
-	units, err := d.heldUnits(ctx)
+	running, err := d.runningRuns(ctx)
 	if err != nil {
 		return dispatchRecord{}, err
 	}

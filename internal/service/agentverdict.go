@@ -141,9 +141,7 @@ func (d *AgentDispatch) verdictDone(ctx context.Context, registered verdictKey, 
 		}
 		we.Success()
 	case unit && errors.Is(err, model.ErrConflict):
-		d.forget(registered, verdict)
-		d.unitEnded(run, verdict.key, finished.Fence) // ended or moved meanwhile: its record stands, settled now
-		we.Bool("run.finish_repeated", true).Success()
+		return d.unitRefused(ctx, registered, verdict, finished)
 	case errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound):
 		// A run the record moved past, or an assignment the dispatch no longer has (a build's or
 		// unit's that ended): the record says which, and an ended one is settled.
@@ -159,6 +157,28 @@ func (d *AgentDispatch) verdictDone(ctx context.Context, registered verdictKey, 
 	default:
 		return false
 	}
+	return true
+}
+
+// unitRefused takes a build's or unit's verdict its guard refused, by what the record shows: an
+// ended one is settled under the fence the agent named; one still held is another fence's or
+// agent's report, answered nothing. It says whether the verdict is done: not while the read fails.
+func (d *AgentDispatch) unitRefused(ctx context.Context, registered verdictKey, verdict *pendingVerdict, finished protocol.Finished) bool {
+	we := wideevent.FromContext(ctx)
+	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+	defer cancel()
+	assignment, err := d.readAssignment(reading, registered.run)
+	if err != nil {
+		we.Err("run.settle_error", err)
+		return false
+	}
+	d.forget(registered, verdict)
+	if assignment.Held() {
+		we.Bool("run.finish_refused", true).Success()
+		return true
+	}
+	d.unitEnded(registered.run, verdict.key, finished.Fence)
+	we.Bool("run.finish_repeated", true).Success()
 	return true
 }
 
