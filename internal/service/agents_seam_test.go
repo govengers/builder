@@ -25,7 +25,8 @@ type fakeAgents struct {
 	unread    error
 }
 
-func (*fakeAgents) Offer(model.Run, time.Time) {}
+func (*fakeAgents) Offer(model.Run, time.Time)    {}
+func (*fakeAgents) Reddened(uuid.UUID, time.Time) {}
 
 func (a *fakeAgents) Withdraw(run model.Run) {
 	select {

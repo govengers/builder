@@ -1161,6 +1161,9 @@ func (d *Dispatcher) mergeParts(run model.Run) {
 	case run.Split() && (run.State == model.RunStateRunning || run.State == model.RunStateCancelled):
 		d.submitSplit(run.ID)
 	case run.Unmerged():
+		if run.Verdict == model.VerdictRed && run.FinishedAt != nil {
+			d.agents.Reddened(*run.ParentRun, *run.FinishedAt)
+		}
 		d.submitSplit(*run.ParentRun)
 	}
 }

@@ -60,6 +60,11 @@ func TestTheFreeSlotsAreSharedByWaitingUnitsAndRuns(t *testing.T) {
 		"units before a run as old": {
 			free: 1, units: []model.WaitingUnits{units(first, 10, 0)}, runs: []waitingRun{run(second, 0)}, shares: map[uuid.UUID]int{first: 1},
 		},
+		"units before an older part of a split run with a red part": {
+			free: 1, units: []model.WaitingUnits{units(first, 10, 1)},
+			runs:   []waitingRun{{run: uuid.New(), project: second, queuedAt: after(0), redAt: time.Now()}},
+			shares: map[uuid.UUID]int{first: 1},
+		},
 		"a run of the units' project counts in their limit": {
 			free: 4, limits: map[uuid.UUID]int{first: 2}, units: []model.WaitingUnits{units(first, 10, 1)}, runs: []waitingRun{run(first, 0)},
 			shares: map[uuid.UUID]int{first: 1},

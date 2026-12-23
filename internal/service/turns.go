@@ -21,6 +21,9 @@ type waitingRun struct {
 	queuedAt    time.Time
 	// splitQueuedAt is when a part's split run was queued, zero for a run that is no part.
 	splitQueuedAt time.Time
+	// split is a part's split run, redAt when the first of its parts ended red (model.Run.SplitRedAt).
+	split uuid.UUID
+	redAt time.Time
 	// The agents' dispatch routes by the run's image (agentroute.go): when it took the run, and
 	// whether a free slot was passed over for the image. The Scheduler leaves them zero.
 	image          string
@@ -35,6 +38,16 @@ type waitingRun struct {
 
 // turnAt is what the run takes its turn by (model.Run.TurnAt).
 func (w waitingRun) turnAt() time.Time { return cmp.Or(w.splitQueuedAt, w.queuedAt) }
+
+// redPartHold is how long at most the waiting parts of a split run with a red part go behind all
+// other waiting work (B139): its author has a verdict to read, and a whole check of the other
+// runs fits into it. Afterwards a part has its turn by its age again, so it is never passed for good.
+const redPartHold = 5 * time.Minute
+
+// held says whether the run is a part that still goes behind the others.
+func (w waitingRun) held(now time.Time) bool {
+	return !w.redAt.IsZero() && now.Before(w.redAt.Add(redPartHold))
+}
 
 func compareWaiting(left, right waitingRun) int {
 	if order := left.turnAt().Compare(right.turnAt()); order != 0 {
@@ -68,6 +81,16 @@ func (t *turns) remove(run uuid.UUID) {
 	t.waiting = slices.DeleteFunc(t.waiting, func(waiting waitingRun) bool { return waiting.run == run })
 }
 
+// reddened notes that a part of the split run ended red at redAt: its waiting parts go behind all
+// other waiting work from now on (B139).
+func (t *turns) reddened(split uuid.UUID, redAt time.Time) {
+	for position := range t.waiting {
+		if waiting := &t.waiting[position]; waiting.split == split && (waiting.redAt.IsZero() || redAt.Before(waiting.redAt)) {
+			waiting.redAt = redAt
+		}
+	}
+}
+
 // next takes the run whose turn it is among those eligible accepts, and counts it in running, the
 // runs each project executes now; false when no waiting run has a turn.
 func (t *turns) next(running map[uuid.UUID]int, eligible func(*waitingRun) bool) (waitingRun, bool) {
@@ -85,11 +108,23 @@ func (t *turns) next(running map[uuid.UUID]int, eligible func(*waitingRun) bool)
 // about runs that would have the turn before the one found so far, and may note on the run why it
 // refused it.
 func (t *turns) turn(running map[uuid.UUID]int, eligible func(*waitingRun) bool) (int, bool) {
+	now := time.Now()
+	if position, found := t.turnAmong(running, eligible, now, false); found {
+		return position, true
+	}
+	return t.turnAmong(running, eligible, now, true)
+}
+
+// turnAmong is turn among the runs that are held, or among those that are not.
+func (t *turns) turnAmong(
+	running map[uuid.UUID]int, eligible func(*waitingRun) bool, now time.Time, held bool,
+) (int, bool) {
 	best, fewest := -1, 0
 	for position := range t.waiting {
 		candidate := &t.waiting[position]
 		count := running[candidate.project]
-		if t.atLimit(candidate.project, count) || (best >= 0 && count >= fewest) || !eligible(candidate) {
+		if candidate.held(now) != held || t.atLimit(candidate.project, count) || (best >= 0 && count >= fewest) ||
+			!eligible(candidate) {
 			continue
 		}
 		best, fewest = position, count
@@ -131,7 +166,7 @@ func (t *turns) share(
 			}
 		}
 		position, found := runs.turn(running, eligible)
-		if found && (best < 0 || cmp.Or(
+		if found && (best < 0 || !runs.waiting[position].held(time.Now()) && cmp.Or(
 			cmp.Compare(running[runs.waiting[position].project], running[left[best].Project]),
 			runs.waiting[position].turnAt().Compare(left[best].Since),
 		) < 0) {

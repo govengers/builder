@@ -28,6 +28,9 @@ type Agents interface {
 	// Offer takes a queued run: it starts when a slot is free, else it waits for its turn (B139).
 	// An earlier failed read of the run to execute it is forgotten: it is read anew.
 	Offer(run model.Run, queuedAt time.Time)
+	// Reddened says a part of the split run ended red at redAt: its waiting parts go behind all
+	// other waiting work (B139).
+	Reddened(split uuid.UUID, redAt time.Time)
 	// Withdraw drops a run that ended in the record from the slots and stops it.
 	Withdraw(run model.Run)
 	// OwesLog says whether an agent may still send bytes of the ended run's log for which no
@@ -122,7 +125,20 @@ func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 // Offer implements Agents.
 func (a *localAgents) Offer(run model.Run, queuedAt time.Time) {
 	a.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
-	a.scheduler.Offer(run.ID, run.ProjectID, run.TurnAt(queuedAt))
+	a.scheduler.offer(waitingRun{
+		run: run.ID, project: run.ProjectID, queuedAt: run.TurnAt(queuedAt), split: splitOf(run), redAt: run.SplitRedAt,
+	})
+}
+
+// Reddened implements Agents.
+func (a *localAgents) Reddened(split uuid.UUID, redAt time.Time) { a.scheduler.reddened(split, redAt) }
+
+// splitOf is a part's split run, uuid.Nil for a run that is no part.
+func splitOf(run model.Run) uuid.UUID {
+	if run.ParentRun == nil {
+		return uuid.Nil
+	}
+	return *run.ParentRun
 }
 
 // Withdraw implements Agents: the run leaves the Scheduler and its execution stops.
