@@ -41,6 +41,29 @@ func TestTheRoomLedgerReservesWithinTheFreeSpace(t *testing.T) {
 	release()
 }
 
+// A floor binds what is reserved while it is held, not only the reservation that named it.
+func TestTheHighestFloorHeldBindsEveryReservation(t *testing.T) {
+	t.Parallel()
+	ledger := &RoomLedger{free: func() (int64, error) { return 100, nil }, memory: func() (int64, bool) { return 0, false }}
+	low, err := ledger.ReserveAbove(10, 20)
+	require.NoError(t, err)
+	high, err := ledger.ReserveAbove(10, 60)
+	require.NoError(t, err)
+
+	_, err = ledger.Reserve(20)
+	require.ErrorIs(t, err, model.ErrNoRoom, "20 held and 20 asked would leave less than 60")
+	high()
+	after, err := ledger.Reserve(20)
+	require.NoError(t, err, "the floor went with its reservation")
+	_, err = ledger.Reserve(50)
+	require.ErrorIs(t, err, model.ErrNoRoom, "the lower floor still holds")
+	low()
+	after()
+	last, err := ledger.Reserve(99)
+	require.NoError(t, err)
+	last()
+}
+
 func TestTheWindowsBoundFollowsItsPackBytes(t *testing.T) {
 	t.Parallel()
 	require.Equal(t, 120*time.Second, windowBound(0))
@@ -433,4 +456,20 @@ func TestEveryRepositoryProgressesWhileOthersKeepFailing(t *testing.T) {
 	for name, project := range map[string]uuid.UUID{"failing one": failingOne, "failing two": failingTwo, "healthy": healthy, "busy": busy} {
 		require.GreaterOrEqual(t, attempts[project], 2, "%s had its turns: %v", name, attempts)
 	}
+}
+
+// The free space is read while no reservation can come or go: one read before could miss the bytes
+// of an upload that has let its reservation go since.
+func TestTheRoomLedgerReadsTheFreeSpaceUnderItsMutex(t *testing.T) {
+	t.Parallel()
+	ledger := &RoomLedger{memory: func() (int64, bool) { return 0, false }}
+	ledger.free = func() (int64, error) {
+		require.False(t, ledger.mutex.TryLock())
+		return 100, nil
+	}
+
+	release, err := ledger.Reserve(1)
+
+	require.NoError(t, err)
+	release()
 }

@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -249,6 +252,8 @@ func hosted(t *testing.T, application *testapplication.Application, key string, 
 // leftovers (none when nil) and where it keeps the welcomes' bounds of a workspace (its own when
 // nil).
 type hosting struct {
+	// images, when set, is where the agent lists what it pulls: it then pulls.
+	images          string
 	runtime         string // the runtime's socket, runtimeAnswering's if empty
 	session         uuid.UUID
 	store           runs.Store
@@ -289,10 +294,11 @@ func startHost(t *testing.T, application *testapplication.Application, key strin
 		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, hosts.removeLeftovers), Store: hosts.store,
-		PoolRhythm: hosts.poolRhythm,
-		Rhythm:     socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		PoolRhythm: hosts.poolRhythm, AgentDirectory: hosts.images,
+		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
+	agent.RoomForImages(host)
 	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
 	result := make(chan error, 1)
 	go func() { result <- host.Start(ctx, agent.Identity{Instance: uuid.New(), Session: hosts.session}) }()
@@ -1241,4 +1247,57 @@ func TestTheAgentsPoolReportsAMovedImageAtItsRhythm(t *testing.T) {
 	id.Store(&moved)
 	require.Eventually(t, func() bool { return application.Agents.PoolDigest(keyID, created.ID, "example.com/sandbox:1") == moved },
 		liveness, 10*time.Millisecond, "reported at the pool's rhythm, no run read it")
+}
+
+// A target's image the runtime lacks is pulled off the runs' path, and the report after it names
+// its digest (B145).
+func TestTheAgentPullsATargetsImageAndReportsIt(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	keyID, key := application.IssueAgentKey(t, "agent-1")
+	project(t, application)
+	created, err := application.Projects.ByName(t.Context(), "builder")
+	require.NoError(t, err)
+	runtimeSocket, pulls := runtimeThatPulls(t)
+	directory := t.TempDir()
+	hostedAs(t, application, key, hosting{runtime: runtimeSocket, session: uuid.New(), store: newMemoryStore(), images: directory})
+
+	require.Eventually(t, func() bool {
+		return application.Agents.PoolDigest(keyID, created.ID, "example.com/sandbox:1") == runtimeImageID
+	}, liveness, 10*time.Millisecond)
+	require.Equal(t, int32(1), pulls.Load())
+}
+
+// runtimeThatPulls is a runtime that holds no image until it was asked to pull one.
+func runtimeThatPulls(t *testing.T) (string, *atomic.Int32) {
+	t.Helper()
+	directory, err := os.MkdirTemp("/tmp", "pulls") // a unix socket's path is short
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(directory) })
+	socket := filepath.Join(directory, "engine.sock")
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", socket)
+	require.NoError(t, err)
+	pulls := &atomic.Int32{}
+	server := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Api-Version", "1.47")
+		writer.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(request.URL.Path, "/_ping"):
+			_, _ = writer.Write([]byte("OK"))
+		case strings.HasSuffix(request.URL.Path, "/events"):
+			writer.WriteHeader(http.StatusOK)
+			writer.(http.Flusher).Flush()
+			<-request.Context().Done()
+		case strings.HasSuffix(request.URL.Path, "/images/create"):
+			pulls.Add(1)
+			_, _ = writer.Write([]byte(`{"status":"Downloaded"}`))
+		case strings.Contains(request.URL.Path, "/images/") && pulls.Load() > 0:
+			_, _ = writer.Write([]byte(`{"Id":"` + runtimeImageID + `"}`))
+		default:
+			http.NotFound(writer, request)
+		}
+	})}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() { _ = server.Close() })
+	return socket, pulls
 }

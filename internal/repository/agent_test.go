@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/secret"
 	"github.com/govengers/builder/internal/testapplication"
 )
@@ -61,6 +62,45 @@ func TestOnlyAnActiveAgentKeyConnects(t *testing.T) {
 	hello := model.AgentConnection{Session: uuid.New(), Version: "1", Capacity: 1, Limits: model.AgentLimits{CPUs: 1, MemoryBytes: 1, Processes: 1}}
 	_, _, err = repositories.Agents.Connect(ctx, member.ID, hello)
 	require.ErrorIs(t, err, model.ErrNotFound)
+}
+
+// The agents the fleet expects and misses: not one whose key is revoked, and not one forgotten since its last
+// connection; one that came back after a forget is expected again.
+func TestTheAbsentAgentsAreNeitherConnectedRevokedNorForgotten(t *testing.T) {
+	t.Parallel()
+	repositories, _ := testapplication.NewRepositories(t, postgres)
+	ctx := asAdmin(t, repositories.Keys)
+	hello := model.AgentConnection{Session: uuid.New(), Version: "1", Capacity: 1, Limits: model.AgentLimits{CPUs: 1, MemoryBytes: 1, Processes: 1}}
+	connected := func(name string) uuid.UUID {
+		issued, err := secret.Generate(secret.PrefixAPIKey)
+		require.NoError(t, err)
+		key, err := repositories.Keys.Create(ctx, model.NewAPIKey{Name: name, Role: model.RoleAgent}, issued.Hash)
+		require.NoError(t, err)
+		_, _, err = repositories.Agents.Connect(ctx, key.ID, hello)
+		require.NoError(t, err)
+		return key.ID
+	}
+	staying, revoked, forgotten := connected("staying"), connected("revoked"), connected("forgotten")
+	repository.SetAbsentPage(repositories.Agents, 1) // every agent is read, whatever the page holds
+	known := func() []uuid.UUID {
+		keys, err := repositories.Agents.Absent(ctx, nil)
+		require.NoError(t, err)
+		return keys
+	}
+	require.ElementsMatch(t, []uuid.UUID{staying, revoked, forgotten}, known())
+
+	_, err := repositories.Keys.Revoke(ctx, revoked, func(model.APIKey, int) error { return nil })
+	require.NoError(t, err)
+	_, err = repositories.Agents.Forget(ctx, forgotten)
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{staying}, known())
+
+	_, _, err = repositories.Agents.Connect(ctx, forgotten, hello)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []uuid.UUID{staying, forgotten}, known())
+	missed, err := repositories.Agents.Absent(ctx, []uuid.UUID{staying})
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{forgotten}, missed)
 }
 
 // The end of a forget's treatment clears only that forget: a delayed clear of an earlier forget

@@ -2,10 +2,14 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -66,20 +70,28 @@ func TestAUnitEndedWhileAWelcomeIsPreparedIsNotTakenBack(t *testing.T) {
 	require.Empty(t, dispatch.endedMeanwhile, "cleared once no read is taken up")
 }
 
-// A welcome takes the agent's held units as the dispatch's, each with its backstop.
+// A welcome takes the agent's held units as the dispatch's, each with its backstop, and delivers
+// again the one its session does not hold.
 func TestAWelcomeTakesTheAgentsUnits(t *testing.T) {
 	t.Parallel()
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
 	delays := armedDelays(dispatch)
-	run := model.Run{ID: uuid.New(), State: model.RunStateRunning, AgentID: &agent.key, Recipe: model.Recipe{Timeout: time.Hour}}
+	run := model.Run{
+		ID: uuid.New(), State: model.RunStateRunning, AgentID: &agent.key,
+		Recipe: model.Recipe{Timeout: time.Hour, Units: &model.Units{Timeout: 10 * time.Minute}},
+	}
 	unit := heldUnitOf(agent, run.ID)
+	unit.Payload = json.RawMessage(`{"build":"` + uuid.NewString() + `","binary":{"index":1,"sha256":"` + strings.Repeat("a", 64) + `"},"directory":".","flags":[],"timeoutSeconds":60}`)
 
-	dispatch.redeliver(agent, model.AgentConnection{}, nil, []model.Assignment{unit}, helloActions{})
+	frames := dispatch.redeliver(agent, model.AgentConnection{}, []model.Run{run}, []model.Assignment{unit}, helloActions{})
 
 	require.Equal(t, unit, dispatch.units[unit.ID])
 	require.Equal(t, dispatched{agent: agent.key, fence: 1}, dispatch.running[unit.ID])
-	require.True(t, agent.delivered[unit.ID])
-	require.Len(t, *delays, 1, "its give-up, as its run is not among the running")
+	require.Len(t, frames, 1)
+	require.Equal(t, unit.ID, frames[0].Assignment)
+	require.True(t, agent.delivered.has(unit.ID, unit.Fence))
+	require.Len(t, *delays, 1, "its backstop")
+	require.Positive(t, (*delays)[0])
 }
 
 // A held unit whose run is not running any more is given up at once at the take: nothing else
@@ -170,6 +182,105 @@ func TestAUnitEndedWhileAResumeReadsIsNotTakenBack(t *testing.T) {
 	require.NotContains(t, dispatch.units, unit.ID)
 }
 
+// recordOf drives a resume's reads of the record: the running runs and the held units.
+func recordOf(dispatch *AgentDispatch, running func() []model.Run, units func() []model.Assignment) {
+	dispatch.hub = &AgentHub{grace: time.Minute, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1)}
+	dispatch.runningRuns = func(context.Context) ([]model.Run, error) { return running(), nil }
+	dispatch.heldUnits = func(context.Context) ([]model.Assignment, error) { return units(), nil }
+}
+
+// Resumed counts its own read of the record (B81): a unit that ends while it reads is not taken
+// back from what it read.
+func TestAResumeTakesNoUnitBackThatEndedWhileItRead(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	run := model.Run{ID: uuid.New(), State: model.RunStateRunning, AgentID: &agent.key, Recipe: model.Recipe{Units: &model.Units{}}}
+	unit := heldUnitOf(agent, run.ID)
+	dispatch.units[unit.ID], dispatch.running[unit.ID] = unit, dispatched{agent: agent.key, fence: 1}
+	recordOf(dispatch, func() []model.Run { return []model.Run{run} }, func() []model.Assignment {
+		dispatch.unitEnded(unit.ID, agent.key, 1)
+		return []model.Assignment{unit}
+	})
+
+	require.Empty(t, dispatch.Resumed(context.Background()))
+
+	require.NotContains(t, dispatch.units, unit.ID)
+	require.NotContains(t, dispatch.running, unit.ID)
+}
+
+// A units run assigned between a resume's two reads of the record leaves no unit without its run:
+// nothing is given up.
+func TestARunAssignedWhileTheRecordIsReadKeepsItsUnits(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	delays := armedDelays(dispatch)
+	run := model.Run{ID: uuid.New(), State: model.RunStateRunning, AgentID: &agent.key, Recipe: model.Recipe{Units: &model.Units{}}}
+	reads := 0
+	assigned := func() bool { reads++; return reads > 1 } // the run is assigned after the first read
+	recordOf(dispatch, func() []model.Run {
+		if !assigned() {
+			return nil
+		}
+		return []model.Run{run}
+	}, func() []model.Assignment {
+		if !assigned() {
+			return nil
+		}
+		return []model.Assignment{heldUnitOf(agent, run.ID)}
+	})
+
+	require.Empty(t, dispatch.Resumed(context.Background()))
+
+	require.NotContains(t, *delays, time.Duration(0), "no unit given up at once")
+}
+
+// A unit the record holds and the dispatch does not is given up as a unit, its assignment alone,
+// never as a run (B85).
+func TestAGiveUpOfAUnitTheDispatchDoesNotHoldIsTheUnits(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	dispatch.hub, dispatch.attemptTimeout = &AgentHub{}, time.Second
+	dispatch.emitter = wideevent.EmitterFunc(func(*wideevent.Event) {})
+	metrics, err := newDispatchMetrics(prometheus.NewRegistry(), "builder")
+	require.NoError(t, err)
+	dispatch.metrics = metrics
+	var given []uuid.UUID
+	dispatch.giveUpUnit = func(_ context.Context, id uuid.UUID, _ model.GiveUp, _ func(context.Context, model.Assignment) error) (*model.Assignment, error) {
+		given = append(given, id)
+		return &model.Assignment{ID: id}, nil
+	}
+	unit := uuid.New()
+
+	require.True(t, dispatch.giveUp(context.Background(), runEnd{run: unit, agent: agent.key, fence: 1, summary: model.SummaryLostAgent, unit: true}))
+
+	require.Equal(t, []uuid.UUID{unit}, given)
+}
+
+// fencedLeader marks the contexts its fence hands out.
+type fencedLeader struct{ AgentLeadership }
+
+type fenceMark struct{}
+
+func (fencedLeader) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithValue(ctx, fenceMark{}, true), func() {}
+}
+
+// A released's sandbox is written under the leadership's fence (B81, B90).
+func TestAReleasedIsWrittenUnderTheFence(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	dispatch.hub, dispatch.attemptTimeout = &AgentHub{leader: fencedLeader{}}, time.Second
+	fenced := false
+	dispatch.recordSandbox = func(ctx context.Context, _, _ uuid.UUID, _ int64, _ string) (bool, error) {
+		fenced = ctx.Value(fenceMark{}) != nil
+		return true, nil
+	}
+
+	require.NoError(t, dispatch.recordRelease(context.Background(), agentReleased{key: agent.key, released: protocol.Released{Assignment: uuid.New(), Fence: 1, Sandbox: "s"}}))
+
+	require.True(t, fenced)
+}
+
 // An agent holds the projects of the assignments it owns, a unit's by its run's project, and no
 // other (B134).
 func TestAnAgentHoldsTheProjectsOfItsAssignments(t *testing.T) {
@@ -191,4 +302,19 @@ func TestAnAgentHoldsTheProjectsOfItsAssignments(t *testing.T) {
 	other := uuid.New()
 	dispatch.takeUnit(model.Assignment{ID: uuid.New(), Run: run, Agent: key, Fence: 1}, map[uuid.UUID]model.Run{run: {ID: run, ProjectID: other}})
 	require.True(t, dispatch.Holds(key, other), "a unit's assignment, by its run")
+}
+
+// A build and each unit of a units run occupy a slot: each counts for the run's project (B139).
+func TestEveryAssignmentOfAUnitsRunCountsForItsProject(t *testing.T) {
+	t.Parallel()
+	dispatch, agent := newDispatchOf(t, &recordingConnection{})
+	run := model.Run{ID: uuid.New(), ProjectID: uuid.New(), State: model.RunStateRunning, AgentID: &agent.key, Recipe: model.Recipe{Units: &model.Units{}}}
+
+	dispatch.mutex.Lock()
+	defer dispatch.mutex.Unlock()
+	for _, unit := range []model.Assignment{heldUnitOf(agent, run.ID), heldUnitOf(agent, run.ID)} {
+		dispatch.takeUnit(unit, map[uuid.UUID]model.Run{run.ID: run})
+	}
+
+	require.Equal(t, map[uuid.UUID]int{run.ProjectID: 2}, dispatch.executingByProject())
 }

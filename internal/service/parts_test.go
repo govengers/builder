@@ -2,10 +2,12 @@ package service_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,6 +44,30 @@ func splitProject(t *testing.T, application *testapplication.Application, parts 
 	commit := caller.Snapshot()
 	caller.Git("push", "--quiet", application.Execution.Remote.Path(created.ID), commit+":refs/bases/seed")
 	return created.ID, commit
+}
+
+// The split recipe docs/cli.md shows is one the server takes as it stands.
+func TestTheDocumentedSplitRecipeIsAccepted(t *testing.T) {
+	t.Parallel()
+	document, err := os.ReadFile("../../docs/cli.md")
+	require.NoError(t, err)
+	_, section, found := strings.Cut(string(document), "## Splitting a check")
+	require.True(t, found)
+	_, section, found = strings.Cut(section, "```json\n")
+	require.True(t, found)
+	block, _, found := strings.Cut(section, "```")
+	require.True(t, found)
+	var recipe api.Recipe
+	decoder := json.NewDecoder(strings.NewReader(block))
+	decoder.DisallowUnknownFields()
+	require.NoError(t, decoder.Decode(&recipe))
+	require.NotEmpty(t, recipe.Parts)
+
+	_, err = testapplication.New(t, postgres).Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
+		Name: "documented", Image: "example.com/sandbox:1", Recipes: []api.Recipe{recipe},
+	}, nil)
+
+	require.NoError(t, err)
 }
 
 // byPart is a fake sandbox that runs each part as scripts says, green when it says nothing.
@@ -444,6 +470,62 @@ func TestAPartsUnendedLogHoldsNeitherAnotherPartNorACancel(t *testing.T) {
 	require.Equal(t, model.RunStateCancelled, awaitEnd(t, application, parts["e2e"].ID).State)
 }
 
+// A log its agent still owes is not complete, though nothing has written it yet: the merge waits
+// for the dispatcher's end of it and for its bytes, and takes them when the writer closes.
+func TestAnOwedLogIsWaitedForBeforeItsPartIsMarked(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "test"})
+	id, parts := queuedSplit(t, application, commit)
+	finishPart(t, application, parts[1], model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	_, err := application.Runs.Abort(t.Context(), parts[0].ID, "cancelled")
+	require.NoError(t, err)
+	var owed atomic.Bool
+	owed.Store(true)
+	asked := make(chan struct{}, 8)
+	merger, err := service.NewPartsService(&service.PartsServiceOptions{
+		RunService: application.Runs, Logs: application.Execution.Logs, Emitter: application.Events,
+		LogOwed: func(uuid.UUID) bool {
+			defer func() { asked <- struct{}{} }()
+			return owed.Load()
+		},
+	})
+	require.NoError(t, err)
+	settled := make(chan error, 1)
+	go func() { settled <- merger.Settle(context.WithoutCancel(t.Context()), id) }()
+	testapplication.Receive(t, asked, testapplication.AwaitDeadline, "asked whether the log is owed")
+
+	// the agent's first frame comes now
+	log, err := application.Execution.Logs.Create(parts[0].ID)
+	require.NoError(t, err)
+	_, err = log.Write([]byte("late frame\n"))
+	require.NoError(t, err)
+	owed.Store(false)
+	application.Execution.Logs.End(parts[0].ID)
+	require.NoError(t, log.CloseDurably())
+
+	require.NoError(t, testapplication.Receive(t, settled, testapplication.AwaitDeadline, "settled"))
+	require.Contains(t, logOf(t, application, id), "late frame\n[builder] end of lint\n")
+}
+
+// A log that fits to the last byte goes in whole.
+func TestAFailedPartsLogThatFitsExactlyIsWhole(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{LogHead: 64000, LogTail: 2000})
+	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"})
+	run := func(content string) string {
+		application.Execution.Sandboxes.SetScript(testapplication.Exits(content, 1))
+		return logOf(t, application, awaitEnd(t, application, requestFresh(t, application, commit)).ID)
+	}
+	around := len(run("short\n")) - len("short\n")
+	content := strings.Repeat("x", 64000-around-1) + "\n"
+
+	log := run(content)
+
+	require.Len(t, log, 64000)
+	require.Contains(t, log, content+"[builder] end of lint\n")
+}
+
 // A paused server writes nothing (B81): a resynchronisation leaves the parts of an ended split
 // run to the resume.
 func TestAResynchronisationOfAPausedServerWritesNothing(t *testing.T) {
@@ -595,6 +677,7 @@ func TestPartsTheServerCannotReadNeverRunAndNeverPass(t *testing.T) {
 	// a split run that runs already, under a server that reads its declaration as another
 	for name, stored := range map[string]string{
 		"unreadable": unknown, "other parts": `[{"name":"vet","command":["just","vet"],"shards":1,"timeoutSeconds":60}]`,
+		"another command":      `[{"name":"lint","command":["just","lint"],"shards":1,"timeoutSeconds":600},{"name":"test","command":["just","integration"],"shards":1,"timeoutSeconds":600}]`,
 		"a part with no shard": `[{"name":"lint","command":["just","lint"],"shards":1,"timeoutSeconds":60},{"name":"test","command":["just","test"],"shards":0,"timeoutSeconds":60}]`,
 	} {
 		t.Run("while it runs, "+name, func(t *testing.T) {

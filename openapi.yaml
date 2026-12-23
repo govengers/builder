@@ -1986,6 +1986,11 @@
           "image": {
             "type": "string"
           },
+          "maximumRunning": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
           "name": {
             "type": "string"
           },
@@ -2040,6 +2045,7 @@
           "defaultBranch",
           "protectedBranches",
           "warmRecipes",
+          "maximumRunning",
           "originCredential",
           "originWebhookSecretRotatedAt",
           "createdBy",
@@ -2679,6 +2685,9 @@
             "nullable": true,
             "type": "array"
           },
+          "image": {
+            "type": "string"
+          },
           "name": {
             "type": "string"
           },
@@ -2765,6 +2774,9 @@
         "properties": {
           "fresh": {
             "type": "boolean"
+          },
+          "line": {
+            "type": "string"
           },
           "project": {
             "type": "string"
@@ -2913,6 +2925,10 @@
         "properties": {
           "agentId": {
             "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
+          "agentName": {
             "nullable": true,
             "type": "string"
           },
@@ -3130,6 +3146,7 @@
           "filesPrunedAt",
           "maintenanceUntil",
           "agentId",
+          "agentName",
           "load"
         ],
         "type": "object"
@@ -4764,6 +4781,9 @@
       },
       "UpdateProjectRequest": {
         "properties": {
+          "clearMaximumRunning": {
+            "type": "boolean"
+          },
           "clearOriginCredential": {
             "type": "boolean"
           },
@@ -4778,6 +4798,10 @@
           },
           "image": {
             "type": "string"
+          },
+          "maximumRunning": {
+            "format": "int64",
+            "type": "integer"
           },
           "originCredential": {
             "$ref": "#/components/schemas/OriginCredential"

@@ -103,10 +103,19 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 	if request.Fresh {
 		body.Fresh = &request.Fresh
 	}
+	if request.Line != "" {
+		body.Line = &request.Line
+	}
 	for attempt := 1; ; attempt++ {
 		requested, err := c.client.RequestRun(ctx, body, nil)
 		if err == nil {
 			return RequestedRun{Run: toRun(requested.Run), RefName: requested.RefName, PushToken: valueOf(requested.PushToken)}, nil
+		}
+		if body.Line != nil && unknownToServer(err, "line") {
+			// a server of an earlier release, which supersedes nothing: the same request without it
+			body.Line = nil
+			attempt--
+			continue
 		}
 		if attempt == maximumRequestAttempts || !retryable(ctx, err) {
 			return RequestedRun{}, err
@@ -119,6 +128,13 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 			return RequestedRun{}, errors.Join(err, fmt.Errorf("the request of a run: %w", ctx.Err()))
 		}
 	}
+}
+
+// unknownToServer says whether the server refused a request for the member field alone, which it
+// does not know.
+func unknownToServer(err error, field string) bool {
+	var refusal *client.Error
+	return errors.As(err, &refusal) && refusal.Status == http.StatusBadRequest && len(refusal.Fields) == 1 && refusal.Fields[field] == "unknown field"
 }
 
 // retryable says whether a run's request may be sent again: the server answered that it cannot
@@ -196,6 +212,23 @@ func (c *APIClient) Run(ctx context.Context, id string) (Run, error) {
 	return toRun(*run), nil
 }
 
+// RunParts reads a split run's parts.
+func (c *APIClient) RunParts(ctx context.Context, id string) ([]Run, error) {
+	runID, err := parseRunID(id)
+	if err != nil {
+		return nil, err
+	}
+	page, err := c.client.GetRunParts(ctx, apiclient.RunPartsParameters{ID: runID})
+	if err != nil {
+		return nil, err
+	}
+	parts := make([]Run, 0, len(page.Items))
+	for _, item := range page.Items {
+		parts = append(parts, toRun(item))
+	}
+	return parts, nil
+}
+
 // CancelRun cancels a run.
 func (c *APIClient) CancelRun(ctx context.Context, id string) (Run, error) {
 	runID, err := parseRunID(id)
@@ -257,11 +290,19 @@ func toRun(item api.RunItem) Run {
 		StartedAt: item.StartedAt, FinishedAt: item.FinishedAt, CancelledAt: item.CancelledAt,
 		StageDurations: toStageDurations(item.StageDurations),
 		Load:           item.Load,
+		Agent:          valueOf(item.AgentName),
 		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds, MaintenanceUntil: item.MaintenanceUntil,
 	}
 	if item.SourceRun != nil {
 		run.SourceRun = item.SourceRun.String()
 	}
+	if item.ParentRun != nil {
+		run.ParentRun = item.ParentRun.String()
+	}
+	if item.AgentID != nil {
+		run.AgentID = item.AgentID.String()
+	}
+	run.Part, run.ShardIndex, run.ShardTotal, run.Split = valueOf(item.Part), item.ShardIndex, item.ShardTotal, item.Parts != nil && item.ParentRun == nil
 	return run
 }
 

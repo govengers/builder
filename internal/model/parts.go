@@ -2,6 +2,7 @@ package model
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -22,12 +23,14 @@ const (
 )
 
 // Part is one named part of a recipe (B135): an ordinary run of its own with this command and
-// timeout, or Shards runs of it that learn which one they are from their environment.
+// timeout, or Shards runs of it that learn which one they are from their environment. Image is the
+// sandbox image of its runs, empty for the project's.
 type Part struct {
 	Name    string
 	Command []string
 	Shards  int
 	Timeout time.Duration
+	Image   string
 }
 
 // canonicalPart is a part's one encoding. Further fields go at the end, omitted when unset, so a
@@ -37,6 +40,7 @@ type canonicalPart struct {
 	Command        []string `json:"command"`
 	Shards         int      `json:"shards"`
 	TimeoutSeconds int64    `json:"timeoutSeconds"`
+	Image          string   `json:"image,omitempty"`
 }
 
 // CanonicalParts is the declaration's canonical JSON, in the declared order: it is the order the
@@ -44,7 +48,7 @@ type canonicalPart struct {
 func CanonicalParts(parts []Part) string {
 	stored := make([]canonicalPart, 0, len(parts))
 	for _, part := range parts {
-		stored = append(stored, canonicalPart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int64(part.Timeout / time.Second)})
+		stored = append(stored, canonicalPart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int64(part.Timeout / time.Second), Image: part.Image})
 	}
 	encoded, err := json.Marshal(stored)
 	if err != nil {
@@ -65,7 +69,7 @@ func ParseParts(encoded []byte) ([]Part, error) {
 	}
 	parts := make([]Part, 0, len(stored))
 	for _, part := range stored {
-		parts = append(parts, Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second})
+		parts = append(parts, Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second, Image: part.Image})
 	}
 	broken := violations{}
 	validateParts(broken, "parts", parts)
@@ -114,6 +118,9 @@ func validateParts(broken violations, field string, parts []Part) {
 		}
 		if part.Shards < 1 || part.Shards > maximumShards {
 			broken.add(entry+".shards", "1 to 32")
+		}
+		if part.Image != "" && !validImage(part.Image) {
+			broken.add(entry+".image", imageRule)
 		}
 		runs += max(part.Shards, 1)
 		if part.Timeout < time.Second || part.Timeout > maximumRecipeTimeout || part.Timeout%time.Second != 0 {
@@ -190,8 +197,8 @@ func (r Run) Begun() (Run, error) {
 }
 
 // PartRuns are the runs of the queued split run's parts, in declared order, without ids (B136):
-// each copies the parent's project, image, kind, freshness, requester and tree, and names commit,
-// the one its workspace sits at, as a run with that ref would (B69), so it is executed, keyed and
+// each copies the parent's project, kind, freshness, requester and tree, its image where the part
+// names none, and names commit, the one its workspace sits at, as a run with that ref would (B69), so it is executed, keyed and
 // answered as such a run. A declaration with a part that would make no run makes none at all, so
 // the runs are never fewer than the declaration's shards together.
 func (r Run) PartRuns(commit string) []Run {
@@ -200,11 +207,12 @@ func (r Run) PartRuns(commit string) []Run {
 		if part.Shards < 1 {
 			return nil
 		}
+		image := cmp.Or(part.Image, r.Image)
 		for index := 1; index <= part.Shards; index++ {
 			child := Run{
 				ProjectID: r.ProjectID, Project: r.Project,
 				Recipe: Recipe{Name: r.Recipe.Name, Command: part.Command, Timeout: part.Timeout, Kind: r.Recipe.Kind},
-				Image:  r.Image, State: RunStateQueued, Commit: commit, Tree: r.Tree, TreeTotals: r.TreeTotals,
+				Image:  image, State: RunStateQueued, Commit: commit, Tree: r.Tree, TreeTotals: r.TreeTotals,
 				RequestedBy: r.RequestedBy, Fresh: r.Fresh, ParentRun: &r.ID, Part: part.Name,
 			}
 			if part.Shards > 1 {
@@ -217,12 +225,13 @@ func (r Run) PartRuns(commit string) []Run {
 }
 
 // Holds says whether parts, in id order, are the ones the split run's declaration makes: one run
-// for every declared part and shard, and at least one (B136). A declaration this server cannot
+// for every declared part and shard, with its command and timeout, and at least one (B136). A declaration this server cannot
 // read makes none.
 func (r Run) Holds(parts []Run) bool {
 	declared := r.PartRuns("")
 	return len(declared) > 0 && slices.EqualFunc(declared, parts, func(want, got Run) bool {
-		return want.Part == got.Part && want.Shard == got.Shard
+		return want.Part == got.Part && want.Shard == got.Shard && want.Image == got.Image &&
+			slices.Equal(want.Recipe.Command, got.Recipe.Command) && want.Recipe.Timeout == got.Recipe.Timeout
 	})
 }
 

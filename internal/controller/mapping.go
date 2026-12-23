@@ -50,7 +50,7 @@ func toParts(parts []api.RecipePart) []model.Part {
 		unset := 0 // the defaults are filled in by model; a value given is at least 1 (the body's validation)
 		return model.Part{
 			Name: part.Name, Command: part.Command, Shards: *cmp.Or(part.Shards, &unset),
-			Timeout: time.Duration(*cmp.Or(part.TimeoutSeconds, &unset)) * time.Second,
+			Timeout: time.Duration(*cmp.Or(part.TimeoutSeconds, &unset)) * time.Second, Image: part.Image,
 		}
 	})
 }
@@ -60,7 +60,7 @@ func toAPIParts(parts []model.Part) []api.RecipePart {
 		return nil
 	}
 	return mapItems(parts, func(part model.Part) api.RecipePart {
-		return api.RecipePart{Name: part.Name, Command: part.Command, Shards: &part.Shards, TimeoutSeconds: new(int(part.Timeout / time.Second))}
+		return api.RecipePart{Name: part.Name, Command: part.Command, Shards: &part.Shards, TimeoutSeconds: new(int(part.Timeout / time.Second)), Image: part.Image}
 	})
 }
 
@@ -74,6 +74,7 @@ func toProjectItem(project model.Project) api.ProjectItem {
 			ClearedAt: project.Secrets.CredentialClearedAt, Reason: project.Secrets.CredentialClearedReason,
 		},
 		OriginWebhookSecretRotatedAt: project.Secrets.WebhookSecretRotatedAt,
+		MaximumRunning:               project.MaximumRunning,
 		CreatedBy:                    project.CreatedBy, UpdatedBy: project.UpdatedBy, CreatedAt: project.CreatedAt, UpdatedAt: project.UpdatedAt,
 	}
 }
@@ -101,6 +102,9 @@ func toRunItem(run model.Run) api.RunItem {
 	}
 	if run.Commit != "" {
 		item.Commit = &run.Commit
+	}
+	if run.AgentName != "" {
+		item.AgentName = &run.AgentName
 	}
 	if run.ImageDigest != "" {
 		item.ImageDigest = &run.ImageDigest

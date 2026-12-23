@@ -121,6 +121,7 @@ export interface ProjectItem {
   defaultBranch: string | null
   protectedBranches: string[] | null
   warmRecipes: string[] | null
+  maximumRunning: number | null
   originCredential: OriginCredentialState
   originWebhookSecretRotatedAt: string | null
   createdBy: string
@@ -148,6 +149,7 @@ export interface RecipePart {
   command: string[] | null
   shards?: number
   timeoutSeconds?: number
+  image?: string
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeUnits */
@@ -168,6 +170,7 @@ export interface RequestRunRequest {
   ref?: string
   fresh?: boolean
   requestId?: string
+  line?: string
 }
 
 /** github.com/govengers/builder/pkg/api.RequestedRunItem */
@@ -243,6 +246,7 @@ export interface RunItem {
   filesPrunedAt: string | null
   maintenanceUntil: string | null
   agentId: string | null
+  agentName: string | null
   load: RunLoad | null
 }
 
@@ -322,6 +326,8 @@ export interface UpdateProjectRequest {
   defaultBranch?: string
   protectedBranches?: string[] | null
   warmRecipes?: string[] | null
+  maximumRunning?: number
+  clearMaximumRunning?: boolean
   originCredential?: OriginCredential
   clearOriginCredential?: boolean
   clearOriginWebhookSecret?: boolean
