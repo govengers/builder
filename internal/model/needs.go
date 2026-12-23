@@ -20,6 +20,13 @@ type Followers struct {
 	Never []NotRun
 }
 
+// Insertion is the runs of one follower, a shard each, and the runs the split run gives the parts
+// it needs, each at its commit and tree: what their files must come from.
+type Insertion struct {
+	Runs  []Run
+	Needs []Run
+}
+
 // NotRun is a follower that never runs, and the run of the needed part that keeps it from it.
 type NotRun struct {
 	Part    Part
@@ -28,6 +35,15 @@ type NotRun struct {
 
 // Unrun is how many followers have no run.
 func (f Followers) Unrun() int { return len(f.Due) + len(f.Held) + len(f.Never) }
+
+// Coming is how many runs the followers that may still be inserted have.
+func (f Followers) Coming() int {
+	runs := 0
+	for _, part := range slices.Concat(f.Due, f.Held) {
+		runs += part.Shards
+	}
+	return runs
+}
 
 // Lines are the split run's log lines of the followers that never run.
 func (f Followers) Lines() string {

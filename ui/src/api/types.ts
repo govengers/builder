@@ -172,6 +172,7 @@ export interface RecipePart {
   outputs?: string[]
   inputs?: string[]
   targetSeconds?: number
+  needs?: string[]
 }
 
 /** github.com/govengers/builder/pkg/api.RecipeUnits */

@@ -61,7 +61,7 @@ func TestAPartsLogFollowedBeforeItsFirstFrameIsStillMerged(t *testing.T) {
 	})
 	require.NoError(t, err)
 	merging, err := service.NewPartsService(&service.PartsServiceOptions{
-		RunService: application.Runs, Logs: application.Execution.Logs, Emitter: application.Events, LogOwed: owed,
+		RunService: application.Runs, Remote: application.Execution.Remote, Logs: application.Execution.Logs, Emitter: application.Events, LogOwed: owed,
 	})
 	require.NoError(t, err)
 	for _, part := range parts {

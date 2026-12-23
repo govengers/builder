@@ -168,7 +168,7 @@ func hostAfterFunc(delay time.Duration, work func()) (stop func() bool) {
 // still owed.
 func dispatcherParts(options *DispatcherOptions, logOwed func(run uuid.UUID) bool) (*PartsService, error) {
 	return NewPartsService(&PartsServiceOptions{
-		RunService: options.RunService, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership, LogOwed: logOwed,
+		RunService: options.RunService, Remote: options.IntakeService.remote, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership, LogOwed: logOwed,
 	})
 }
 
