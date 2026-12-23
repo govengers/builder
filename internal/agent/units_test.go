@@ -112,7 +112,7 @@ func newUnitAgent(t *testing.T) unitAgent {
 }
 
 // newUnitAgentWith is newUnitAgent with a build's outputs bound of outputsBytes (the default for 0).
-func newUnitAgentWith(t *testing.T, outputsBytes int64) unitAgent {
+func newUnitAgentWith(t *testing.T, outputsBytes int64, limits ...protocol.Limits) unitAgent {
 	t.Helper()
 	data := t.TempDir()
 	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
@@ -134,11 +134,15 @@ func newUnitAgentWith(t *testing.T, outputsBytes int64) unitAgent {
 	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(data, "agent", "binaries"), Files: files})
 	require.NoError(t, err)
 	require.NoError(t, binaries.Load())
+	sandbox := protocol.Limits{}
+	if len(limits) > 0 {
+		sandbox = limits[0]
+	}
 	return unitAgent{
 		files: files,
 		executions: agent.ExecutionsOf(agent.ExecutionsOptions{
 			Executor: executor, Runtime: runtimeNever{}, Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
-			BuildOutputsBytes: outputsBytes, Binaries: binaries,
+			BuildOutputsBytes: outputsBytes, Binaries: binaries, Limits: sandbox,
 		}),
 		data: data, build: build, binarySHA: hex.EncodeToString(sum[:]),
 	}
@@ -329,4 +333,25 @@ func TestACutTransferIsNamedByItsCallersEnd(t *testing.T) {
 	require.Equal(t, "the transfer ran out of its time", agent.TransferFault(expired, cut))
 	require.Equal(t, "the run was stopped", agent.TransferFault(stopped, cut))
 	require.Equal(t, "the server could not be reached", agent.TransferFault(t.Context(), cut))
+}
+
+// No more compiles side by side than there is to compile: one candidate is never compiled beside
+// another, so a kill of it is final.
+func TestABuildHasNoMoreWorkersThanCandidates(t *testing.T) {
+	t.Parallel()
+	unitAgent := newUnitAgentWith(t, 0, protocol.Limits{CPUs: 8, Memory: 16 << 30, Processes: 64})
+	for candidates, command := range map[int][]string{
+		1: {"/opt/builder/builder", "units", "build"},
+		3: {"/opt/builder/builder", "units", "build", "--workers=3"},
+		9: {"/opt/builder/builder", "units", "build", "--workers=4"},
+	} {
+		job, refused := agent.JobOf(unitAgent.executions, protocol.Assign{
+			Type: protocol.TypeAssign, Assignment: uuid.New(), Fence: 1, Kind: protocol.KindBuild, Run: uuid.New(), Timeout: 600,
+			Build: &protocol.BuildAssignment{
+				Plan: units.Plan{Patterns: []string{"./..."}, Candidates: make([]string, candidates)}, Environment: model.GoEnvironment{GoArch: "amd64", GoAMD64: "v1"},
+			},
+		})
+		require.Nil(t, refused)
+		require.Equal(t, command, job.Command, "%d candidates", candidates)
+	}
 }

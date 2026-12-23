@@ -40,6 +40,9 @@ type BuildResults struct {
 	Logs     []CompileLog    `json:"logs"`
 }
 
+// WorkersFlag names, before its number, how many compiles `builder units build` runs at once.
+const WorkersFlag = "--workers="
+
 // StepsName is the file of its outputs a build writes its steps' times to. It is a figure: it
 // counts against no bound of the outputs, and nothing about it can change the build's end.
 const StepsName = "steps.json"
