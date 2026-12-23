@@ -13,7 +13,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/blobs"
-	"github.com/govengers/builder/internal/glob"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/runlog"
@@ -250,10 +249,8 @@ func (s *AnswerService) filesKept(ctx context.Context, source model.Run) (bool, 
 	if err != nil {
 		return false, err
 	}
-	for _, pattern := range source.Files.Outputs {
-		if !slices.ContainsFunc(files, func(file model.RunBlob) bool { return glob.Match(pattern, file.Name) }) {
-			return false, nil
-		}
+	if _, unwritten := source.Files.Unwritten(files); unwritten {
+		return false, nil
 	}
 	for _, input := range source.Files.Inputs {
 		name := model.ClosingInputsDirectory + "/" + input.Name

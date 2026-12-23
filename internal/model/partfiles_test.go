@@ -2,6 +2,7 @@ package model_test
 
 import (
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -59,4 +60,37 @@ func TestTheClosingPartsInputsAreThePartsFiles(t *testing.T) {
 		_, refused := errors.AsType[model.ClosingInputsError](err)
 		assert.True(t, refused, name)
 	}
+}
+
+// A green part has a file for every output it declared: a record that holds none of one gives the
+// closing part no inputs to be green over (B140).
+func TestAClosingPartIsNotGivenFilesShortOfADeclaredOutput(t *testing.T) {
+	t.Parallel()
+	part := model.Run{ID: uuid.New(), Part: "unit", Files: model.PartFiles{Outputs: []string{"cover.out", "report/..."}}}
+	files := map[uuid.UUID][]model.RunBlob{part.ID: {{Run: part.ID, Name: "cover.out", SHA256: strings.Repeat("a", 64), Bytes: 1}}}
+
+	_, _, err := model.ClosingInputs([]model.Run{part}, files)
+
+	require.Equal(t, model.ClosingInputsError("closing not run: the record holds no file of the output report/... of unit"), err)
+
+	files[part.ID] = append(files[part.ID], model.RunBlob{Run: part.ID, Name: "report/a.xml", SHA256: strings.Repeat("b", 64), Bytes: 1})
+	inputs, _, err := model.ClosingInputs([]model.Run{part}, files)
+
+	require.NoError(t, err)
+	require.Len(t, inputs, 2)
+}
+
+// Files over the bound are read cut off, so the bound is named, not an output whose files the cut
+// left out (B140).
+func TestOutputsOverTheFileBoundAreRefusedByTheBound(t *testing.T) {
+	t.Parallel()
+	part := model.Run{ID: uuid.New(), Part: "unit", Files: model.PartFiles{Outputs: []string{"profiles/...", "zzz.out"}}}
+	files := map[uuid.UUID][]model.RunBlob{}
+	for index := range model.MaximumClosingInputs + 1 {
+		files[part.ID] = append(files[part.ID], model.RunBlob{Run: part.ID, Name: "profiles/" + strconv.Itoa(index), SHA256: strings.Repeat("a", 64)})
+	}
+
+	_, _, err := model.ClosingInputs([]model.Run{part}, files)
+
+	require.Equal(t, model.ClosingInputsError("closing not run: the parts' outputs are over "+strconv.Itoa(model.MaximumClosingInputs)+" files"), err)
 }

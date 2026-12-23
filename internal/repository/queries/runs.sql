@@ -231,7 +231,7 @@ SELECT pg_advisory_xact_lock(@key::bigint);
 -- name: LockQueuedRun :one
 -- Takes the row lock of a run an answer is about to move (design B74), before its guarded
 -- statement checks the source's age: a move that holds the row (a cancel) is waited for first.
-SELECT state FROM runs WHERE id = @id FOR UPDATE;
+SELECT state FROM runs WHERE id = @id FOR NO KEY UPDATE;
 
 -- name: KeepSourceFiles :one
 -- Holds the files of an answer's source against housekeeping (design B74, B75) for the answer's
@@ -344,23 +344,30 @@ LIMIT 1;
 
 -- name: LockSplitRunsOfLine :exec
 -- Holds the older split runs of a line until the transaction ends (B142), before any of their
--- parts is locked: whoever locks both takes the split run's row first.
+-- parts is locked. The one order of a transaction that locks more than one of these: the
+-- answer's key (advisory), then the split run's row, then its parts' rows by id, then run_files
+-- and run_blobs; a part's end or answer takes its own part's row and never asks for the split
+-- run's but for a key share, which its second write of the row takes and an answer's insert of a
+-- source's run_files takes of that run. So these rows are held FOR NO KEY UPDATE, which lets a
+-- key share pass; no key of runs is ever changed.
 SELECT id FROM runs AS older
 WHERE older.state = 'running' AND older.parts IS NOT NULL
     AND older.requested_by = @requested_by AND older.project_id = @project_id AND older.recipe = @recipe
     AND older.line = @line::text AND older.id < @newer
 ORDER BY older.id
-FOR UPDATE;
+FOR NO KEY UPDATE;
 
 -- name: LockPartsOfLine :exec
--- Holds the parts of the older split runs of a line until the transaction ends (B142), so none of
--- them starts between SupersedeRuns seeing none started and their end.
+-- Holds the parts of the older split runs of a line that have not started until the transaction
+-- ends (B142), so none of them starts between SupersedeRuns seeing none started and their end. A
+-- part that runs or ended is not held: it never is queued again.
 SELECT part.id FROM runs AS older JOIN runs AS part ON part.parent_run = older.id
 WHERE older.state = 'running' AND older.parts IS NOT NULL
     AND older.requested_by = @requested_by AND older.project_id = @project_id AND older.recipe = @recipe
     AND older.line = @line::text AND older.id < @newer
+    AND part.state IN ('waiting', 'queued')
 ORDER BY part.id
-FOR UPDATE OF part;
+FOR NO KEY UPDATE OF part;
 
 -- name: ForgetRunLine :exec
 -- A run refused at its intake replaces no other run and is taken for none that did (B142).
@@ -382,7 +389,7 @@ WHERE id IN (
         AND older.line = @line::text AND older.id < @newer
     ORDER BY older.id
     LIMIT @maximum
-    FOR UPDATE
+    FOR NO KEY UPDATE
 )
 RETURNING id, (parts IS NOT NULL)::boolean AS split;
 

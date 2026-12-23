@@ -42,7 +42,9 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 	var queued *model.Run
 	audited := map[string]string{"id": id.String()}
 	change := Change{Operation: "queueRun", Parameters: audited}
-	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+	// the intake of a push has nobody to try it again for: its push would fail
+	err := r.transactions.writeAgainOnDeadlock(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		delete(audited, "superseded") // of a try a deadlock undid
 		current, next, err := decideMove(ctx, queries, id, move)
 		if err != nil {
 			return err

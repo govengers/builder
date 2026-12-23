@@ -533,3 +533,17 @@ func TestABuildThatCannotBeSentAnswersWhy(t *testing.T) {
 	require.Equal(t, assignFailed, result.outcome)
 	require.Error(t, result.failure)
 }
+
+// A start that cannot read the runs that just ended takes their copies from no half of the
+// record: it fails and is tried again, so no split run is merged before a part's last bytes (B89,
+// B138).
+func TestAStartWithoutTheEndedRunsIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	dispatch, _ := newDispatchOf(t, &recordingConnection{})
+	dispatch.endedSince = func(context.Context, time.Time) ([]model.Run, error) { return nil, context.DeadlineExceeded }
+
+	err := errors.Join(dispatch.recoverCopies(context.Background())...)
+
+	require.ErrorIs(t, err, ErrRecordUnread)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
