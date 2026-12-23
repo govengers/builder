@@ -3,6 +3,7 @@
 package docker
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
@@ -22,8 +23,9 @@ import (
 )
 
 // goImage is the sandbox image of the units' tests: Go's own, without a C compiler, the version and
-// digest the server's image builds with (docker/server.Dockerfile, go.mod's go 1.26).
-const goImage = "public.ecr.aws/docker/library/golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab"
+// digest the server's image builds with (docker/server.Dockerfile, go.mod's go 1.26). CI names another registry of
+// the same images in IMAGE_LIBRARY.
+var goImage = cmp.Or(os.Getenv("IMAGE_LIBRARY"), "public.ecr.aws/docker/library") + "/golang:1.26-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab"
 
 // unitsModule is a tree with a package whose test reads a file of its testdata, and one that does
 // not compile.
