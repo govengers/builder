@@ -25,7 +25,7 @@ func TestARecipeWithUnits(t *testing.T) {
 	request := projectRequest("units")
 	request.Recipes = append(request.Recipes, api.Recipe{
 		Name: "units", TimeoutSeconds: 1800, Kind: api.RecipeKindCheck,
-		Units: &api.RecipeUnits{Kind: api.UnitKindGo, Packages: []string{"./..."}, Flags: []api.UnitFlag{api.UnitFlagRace}},
+		Units: &api.RecipeUnits{Kind: api.UnitKindGo, Packages: []string{"./..."}, Flags: []api.UnitFlag{api.UnitFlagRace}, Reuse: []string{"./..."}},
 	})
 	created, err := admin.CreateProject(ctx, request, nil)
 	require.NoError(t, err)
@@ -34,7 +34,7 @@ func TestARecipeWithUnits(t *testing.T) {
 	require.Equal(t, created.Recipes, read.Recipes)
 	units := read.Recipes[1]
 	require.Nil(t, units.Command)
-	require.Equal(t, &api.RecipeUnits{Kind: api.UnitKindGo, Packages: []string{"./..."}, Flags: []api.UnitFlag{api.UnitFlagRace}, TimeoutSeconds: 600},
+	require.Equal(t, &api.RecipeUnits{Kind: api.UnitKindGo, Packages: []string{"./..."}, Flags: []api.UnitFlag{api.UnitFlagRace}, TimeoutSeconds: 600, Reuse: []string{"./..."}},
 		units.Units, "stored canonically, the unit's timeout at its default")
 	require.Nil(t, read.Recipes[0].Units, "a command recipe has none")
 

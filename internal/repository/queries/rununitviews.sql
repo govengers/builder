@@ -6,7 +6,7 @@
 -- at most ten failed ones.
 SELECT run_units.unit, run_units.attempt, run_units.directory, run_units.state, run_units.assignment_id, run_units.outcome,
     run_units.source, run_units.notice, run_units.duration_ms, run_units.decided_at, run_units.log, run_units.summary,
-    assignments.agent_id, api_keys.name AS agent_name, assignments.assigned_at,
+    assignments.agent_id, api_keys.name AS agent_name, assignments.assigned_at, run_units.replayed_run, run_units.contradicted_run,
     (run_units.tests IS NOT NULL)::boolean AS has_tests,
     coalesce((run_units.tests ->> 'passed')::bigint, 0)::bigint AS passed,
     coalesce((run_units.tests ->> 'failed')::bigint, 0)::bigint AS failed,
@@ -54,7 +54,8 @@ LIMIT 1;
 -- The run's decided attempts whose line its log lacks, in the order they ended (B128), with what
 -- the line says and how much log their agent reported.
 SELECT run_units.unit, run_units.attempt, run_units.assignment_id, run_units.outcome, run_units.source, run_units.notice,
-    run_units.duration_ms, run_units.log, api_keys.name AS agent_name, assignments.log_bytes, assignments.fence
+    run_units.duration_ms, run_units.log, api_keys.name AS agent_name, assignments.log_bytes, assignments.fence,
+    run_units.replayed_run, run_units.contradicted_run
 FROM run_units
 LEFT JOIN assignments ON assignments.id = run_units.assignment_id
 LEFT JOIN api_keys ON api_keys.id = assignments.agent_id

@@ -50,12 +50,25 @@ func (r *RunRepository) LockAndRead(ctx context.Context, ids []uuid.UUID) ([]mod
 	return runs, nil
 }
 
-// SetPlan records the hash of a units run's plan (B120).
-func (r *RunRepository) SetPlan(ctx context.Context, id uuid.UUID, sum []byte) error {
-	if err := sqlc.New(r.transactions.database(ctx)).SetRunPlan(ctx, sqlc.SetRunPlanParams{ID: id, PlanSha256: sum}); err != nil {
+// SetPlan records the hash of a units run's plan (B120) and the run's trust (B114).
+func (r *RunRepository) SetPlan(ctx context.Context, id uuid.UUID, sum []byte, trust model.Trust) error {
+	if err := sqlc.New(r.transactions.database(ctx)).SetRunPlan(ctx, sqlc.SetRunPlanParams{ID: id, PlanSha256: sum, Trust: new(string(trust))}); err != nil {
 		return fmt.Errorf("record the plan of run %s: %w", id, mapError(err))
 	}
 	return nil
+}
+
+// Trust is the trust SetPlan recorded, "" for a run without a readable one: such a run replays
+// nothing.
+func (r *RunRepository) Trust(ctx context.Context, id uuid.UUID) (model.Trust, error) {
+	stored, err := sqlc.New(r.transactions.database(ctx)).GetRunTrust(ctx, id)
+	if err != nil {
+		return "", fmt.Errorf("the trust of run %s: %w", id, mapError(err))
+	}
+	if trust := model.Trust(stored); trust.Valid() {
+		return trust, nil
+	}
+	return "", nil
 }
 
 // SetSkippedPackages records how many packages the run's build left no unit of (B120).

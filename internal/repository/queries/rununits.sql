@@ -27,6 +27,10 @@ UPDATE run_units SET
 WHERE run_id = @run_id AND unit = @unit AND attempt = @attempt
     AND state = @expected_state AND requeues = @expected_requeues;
 
+-- name: SetRunUnitContradiction :exec
+-- The run whose stored green a red attempt contradicts (B160).
+UPDATE run_units SET contradicted_run = @contradicted_run WHERE run_id = @run_id AND unit = @unit AND attempt = @attempt;
+
 -- name: GetRunUnit :one
 SELECT * FROM run_units WHERE run_id = @run_id AND unit = @unit AND attempt = @attempt;
 
@@ -97,6 +101,7 @@ SELECT (SELECT coalesce(runs.untested_packages, 0) FROM runs WHERE runs.id = @ru
        count(*) FILTER (WHERE outcome = 'green') AS green,
        count(*) FILTER (WHERE outcome = 'red') AS red,
        count(*) FILTER (WHERE outcome = 'errored') AS errored,
+       count(*) FILTER (WHERE source = 'replayed') AS reused,
        count(*) FILTER (WHERE outcome = 'red' AND assignment_id IN
            (SELECT assignments.id FROM assignments WHERE assignments.run_id = @run_id AND assignments.timed_out)) AS timed_out
 FROM run_units WHERE run_units.run_id = @run_id;

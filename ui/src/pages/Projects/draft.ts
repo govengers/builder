@@ -76,6 +76,7 @@ export function unitsSummary(units: RecipeUnits): string {
     ...((units.tags ?? []).length > 0 ? [`tags ${(units.tags ?? []).join(', ')}`] : []),
     ...(units.flags ?? []),
     ...(units.timeoutSeconds ? [`${units.timeoutSeconds} s a unit`] : []),
+    ...((units.reuse ?? []).length > 0 ? [`reuse ${(units.reuse ?? []).join(', ')}`] : []),
     ...((units.uncached ?? []).length > 0 ? [`uncached ${(units.uncached ?? []).join(', ')}`] : []),
   ]
   return `${units.kind} ${(units.packages ?? []).join(' ')}${details.length > 0 ? ` (${details.join('; ')})` : ''}`

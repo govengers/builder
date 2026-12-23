@@ -25,7 +25,7 @@ func (q *Queries) CancelQueuedRunUnits(ctx context.Context, runID uuid.UUID) (in
 }
 
 const getRunUnit = `-- name: GetRunUnit :one
-SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary FROM run_units WHERE run_id = $1 AND unit = $2 AND attempt = $3
+SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary, contradicted_run FROM run_units WHERE run_id = $1 AND unit = $2 AND attempt = $3
 `
 
 type GetRunUnitParams struct {
@@ -63,12 +63,13 @@ func (q *Queries) GetRunUnit(ctx context.Context, arg GetRunUnitParams) (RunUnit
 		&i.Tests,
 		&i.Log,
 		&i.Summary,
+		&i.ContradictedRun,
 	)
 	return i, err
 }
 
 const getRunUnitByAssignment = `-- name: GetRunUnitByAssignment :one
-SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary FROM run_units WHERE assignment_id = $1
+SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary, contradicted_run FROM run_units WHERE assignment_id = $1
 `
 
 func (q *Queries) GetRunUnitByAssignment(ctx context.Context, assignmentID *uuid.UUID) (RunUnit, error) {
@@ -100,6 +101,7 @@ func (q *Queries) GetRunUnitByAssignment(ctx context.Context, assignmentID *uuid
 		&i.Tests,
 		&i.Log,
 		&i.Summary,
+		&i.ContradictedRun,
 	)
 	return i, err
 }
@@ -118,7 +120,7 @@ func (q *Queries) HasAssignedRunUnit(ctx context.Context, runID uuid.UUID) (bool
 }
 
 const listQueuedRunUnits = `-- name: ListQueuedRunUnits :many
-SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary FROM run_units
+SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary, contradicted_run FROM run_units
 WHERE run_id = $1 AND state = 'queued'
     AND (rank, unit, attempt) > ($2::bigint, $3::text, $4::bigint)
 ORDER BY rank, unit, attempt
@@ -176,6 +178,7 @@ func (q *Queries) ListQueuedRunUnits(ctx context.Context, arg ListQueuedRunUnits
 			&i.Tests,
 			&i.Log,
 			&i.Summary,
+			&i.ContradictedRun,
 		); err != nil {
 			return nil, err
 		}
@@ -188,7 +191,7 @@ func (q *Queries) ListQueuedRunUnits(ctx context.Context, arg ListQueuedRunUnits
 }
 
 const listRunUnits = `-- name: ListRunUnits :many
-SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary FROM run_units
+SELECT run_id, unit, attempt, directory, project_id, recipe, binary_index, binary_sha256, rank, state, requeues, queued_at, assignment_id, outcome, source, notice, replayed_run, replayed_unit, replayed_attempt, full_key, duration_ms, decided_at, tests, log, summary, contradicted_run FROM run_units
 WHERE run_id = $1 AND (unit, attempt) > ($2::text, $3::bigint)
 ORDER BY unit, attempt
 LIMIT $4
@@ -243,6 +246,7 @@ func (q *Queries) ListRunUnits(ctx context.Context, arg ListRunUnitsParams) ([]R
 			&i.Tests,
 			&i.Log,
 			&i.Summary,
+			&i.ContradictedRun,
 		); err != nil {
 			return nil, err
 		}
@@ -497,6 +501,28 @@ func (q *Queries) MoveRunUnit(ctx context.Context, arg MoveRunUnitParams) (int64
 	return result.RowsAffected(), nil
 }
 
+const setRunUnitContradiction = `-- name: SetRunUnitContradiction :exec
+UPDATE run_units SET contradicted_run = $1 WHERE run_id = $2 AND unit = $3 AND attempt = $4
+`
+
+type SetRunUnitContradictionParams struct {
+	ContradictedRun *uuid.UUID
+	RunID           uuid.UUID
+	Unit            string
+	Attempt         int64
+}
+
+// The run whose stored green a red attempt contradicts (B160).
+func (q *Queries) SetRunUnitContradiction(ctx context.Context, arg SetRunUnitContradictionParams) error {
+	_, err := q.db.Exec(ctx, setRunUnitContradiction,
+		arg.ContradictedRun,
+		arg.RunID,
+		arg.Unit,
+		arg.Attempt,
+	)
+	return err
+}
+
 const tallyRunUnits = `-- name: TallyRunUnits :one
 SELECT (SELECT coalesce(runs.untested_packages, 0) FROM runs WHERE runs.id = $1)::bigint AS untested,
        (SELECT coalesce(runs.excluded_packages, 0) FROM runs WHERE runs.id = $1)::bigint AS excluded,
@@ -504,6 +530,7 @@ SELECT (SELECT coalesce(runs.untested_packages, 0) FROM runs WHERE runs.id = $1)
        count(*) FILTER (WHERE outcome = 'green') AS green,
        count(*) FILTER (WHERE outcome = 'red') AS red,
        count(*) FILTER (WHERE outcome = 'errored') AS errored,
+       count(*) FILTER (WHERE source = 'replayed') AS reused,
        count(*) FILTER (WHERE outcome = 'red' AND assignment_id IN
            (SELECT assignments.id FROM assignments WHERE assignments.run_id = $1 AND assignments.timed_out)) AS timed_out
 FROM run_units WHERE run_units.run_id = $1
@@ -516,6 +543,7 @@ type TallyRunUnitsRow struct {
 	Green    int64
 	Red      int64
 	Errored  int64
+	Reused   int64
 	TimedOut int64
 }
 
@@ -531,6 +559,7 @@ func (q *Queries) TallyRunUnits(ctx context.Context, runID uuid.UUID) (TallyRunU
 		&i.Green,
 		&i.Red,
 		&i.Errored,
+		&i.Reused,
 		&i.TimedOut,
 	)
 	return i, err

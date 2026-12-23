@@ -53,13 +53,16 @@ func toRunUnitItem(view model.RunUnitView) api.RunUnitItem {
 	item := api.RunUnitItem{
 		ID: fmt.Sprintf("%s#%d", view.Unit, view.Attempt), Unit: view.Unit, Directory: view.Directory, Attempt: view.Attempt,
 		State: string(view.State), DecidedAt: view.DecidedAt, AssignmentID: view.Assignment,
-		AgentID: view.AgentID, Agent: view.AgentName, AssignedAt: view.AssignedAt,
+		AgentID: view.AgentID, Agent: view.AgentName, AssignedAt: view.AssignedAt, Contradicts: view.Contradicts,
 	}
 	decision := view.Decision
 	if decision == nil {
 		return item
 	}
 	item.Outcome, item.Source, item.Notice, item.Summary = string(decision.Outcome), string(decision.Source), string(decision.Notice), decision.Summary
+	if decision.Replayed != nil {
+		item.ReusedFrom = &decision.Replayed.Run
+	}
 	if decision.Duration != nil {
 		item.DurationMs = new(decision.Duration.Milliseconds())
 	}

@@ -10,12 +10,12 @@ RETURNING id, (xmax = 0)::boolean AS inserted;
 -- name: UpsertUnitResult :exec
 -- The newest write of a project's full key and trust stands (B122): a red after a green is never
 -- hidden. judged_at is the database's clock at the write.
-INSERT INTO unit_results (project_id, full_key, trust, outcome, run_id, unit, attempt, assignment_id, duration_milliseconds, tests, tests_omitted, input_set_id, judged_at)
-VALUES (@project_id, @full_key, @trust, @outcome, @run_id, @unit, @attempt, @assignment_id, @duration_milliseconds, @tests, @tests_omitted, @input_set_id, clock_timestamp())
+INSERT INTO unit_results (project_id, full_key, trust, outcome, run_id, unit, attempt, assignment_id, duration_milliseconds, tests, tests_omitted, passed, skipped, input_set_id, judged_at)
+VALUES (@project_id, @full_key, @trust, @outcome, @run_id, @unit, @attempt, @assignment_id, @duration_milliseconds, @tests, @tests_omitted, @passed, @skipped, @input_set_id, clock_timestamp())
 ON CONFLICT (project_id, full_key, trust) DO UPDATE SET
     outcome = excluded.outcome, run_id = excluded.run_id, unit = excluded.unit, attempt = excluded.attempt,
     assignment_id = excluded.assignment_id, duration_milliseconds = excluded.duration_milliseconds,
-    tests = excluded.tests, tests_omitted = excluded.tests_omitted, input_set_id = excluded.input_set_id, judged_at = excluded.judged_at;
+    tests = excluded.tests, tests_omitted = excluded.tests_omitted, passed = excluded.passed, skipped = excluded.skipped, input_set_id = excluded.input_set_id, judged_at = excluded.judged_at;
 
 -- name: NewestUnitInputSet :one
 -- The newest input set of a project's static key, which gives its units' full key (B121).
@@ -42,3 +42,22 @@ WHERE project_id = @project_id AND full_key = @full_key
   AND judged_at >= clock_timestamp() - make_interval(secs => @maximum_age_seconds::double precision)
 ORDER BY judged_at DESC, outcome DESC, trust
 LIMIT 1;
+
+-- name: PruneUnitResults :execrows
+-- A row no run can replay any more (B122's age bound).
+DELETE FROM unit_results WHERE judged_at < clock_timestamp() - make_interval(secs => @maximum_age_seconds::double precision);
+
+-- name: PruneUnitInputSets :execrows
+-- A set no row names gives no key a row could answer; one stored within the age bound may be
+-- about to get its row.
+DELETE FROM unit_input_sets AS s
+WHERE s.stored_at < clock_timestamp() - make_interval(secs => @maximum_age_seconds::double precision)
+  AND NOT EXISTS (SELECT 1 FROM unit_results AS r WHERE r.input_set_id = s.id);
+
+-- name: DropUnitResults :many
+-- The rows of a full key go, of either trust: a red contradicts them (B160). It answers the runs
+-- whose green it dropped, at most one a trust.
+WITH dropped AS (
+    DELETE FROM unit_results WHERE project_id = @project_id AND full_key = @full_key RETURNING run_id, outcome, judged_at
+)
+SELECT run_id FROM dropped WHERE outcome = 'green' ORDER BY judged_at DESC LIMIT 2;

@@ -184,6 +184,7 @@ type Run struct {
 	FirstFailure       []byte
 	UntestedPackages   *int64
 	ExcludedPackages   *int64
+	Trust              *string
 }
 
 type RunBlob struct {
@@ -394,6 +395,7 @@ type RunUnit struct {
 	Tests           []byte
 	Log             *string
 	Summary         string
+	ContradictedRun *uuid.UUID
 }
 
 type RunUnitLine struct {
@@ -529,4 +531,6 @@ type UnitResult struct {
 	TestsOmitted         int64
 	InputSetID           uuid.UUID
 	JudgedAt             time.Time
+	Passed               int64
+	Skipped              int64
 }

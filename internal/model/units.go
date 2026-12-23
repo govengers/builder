@@ -72,7 +72,9 @@ func validUnitPattern(pattern string) bool {
 
 // Units is the declaration of a recipe whose run is cut into units (B119): the packages to test,
 // the build tags, the closed flags, one unit's timeout, per package pattern the paths of the tree
-// its tests read beyond its closure (B121), and the packages whose units never replay.
+// its tests read beyond its closure (B121), the packages whose units may replay an earlier result
+// (Reuse: the recipe's owner states that everything their tests read beyond the closure is logged
+// or named in Inputs) and the packages whose units never replay (B122).
 type Units struct {
 	Kind     UnitKind
 	Packages []string
@@ -80,6 +82,7 @@ type Units struct {
 	Flags    []string
 	Timeout  time.Duration
 	Inputs   map[string][]string
+	Reuse    []string
 	Uncached []string
 }
 
@@ -92,6 +95,7 @@ type canonicalUnits struct {
 	Flags          []string            `json:"flags"`
 	TimeoutSeconds int64               `json:"timeoutSeconds"`
 	Inputs         map[string][]string `json:"inputs"`
+	Reuse          []string            `json:"reuse,omitempty"` // left out when empty: a declaration without it encodes as before
 	Uncached       []string            `json:"uncached"`
 }
 
@@ -113,7 +117,7 @@ func (u Units) Canonical() string {
 	}
 	encoded, err := json.Marshal(canonicalUnits{
 		Kind: u.Kind, Packages: sorted(u.Packages), Tags: sorted(u.Tags), Flags: sorted(u.Flags),
-		TimeoutSeconds: int64(u.Timeout / time.Second), Inputs: inputs, Uncached: sorted(u.Uncached),
+		TimeoutSeconds: int64(u.Timeout / time.Second), Inputs: inputs, Reuse: sorted(u.Reuse), Uncached: sorted(u.Uncached),
 	})
 	if err != nil {
 		panic("model: a units declaration is always encodable: " + err.Error())
@@ -137,7 +141,7 @@ func ParseUnits(encoded []byte) (*Units, error) {
 	}
 	return &Units{
 		Kind: stored.Kind, Packages: stored.Packages, Tags: stored.Tags, Flags: stored.Flags,
-		Timeout: time.Duration(stored.TimeoutSeconds) * time.Second, Inputs: stored.Inputs, Uncached: stored.Uncached,
+		Timeout: time.Duration(stored.TimeoutSeconds) * time.Second, Inputs: stored.Inputs, Reuse: stored.Reuse, Uncached: stored.Uncached,
 	}, nil
 }
 
@@ -195,6 +199,9 @@ func validateUnits(broken violations, field string, units Units, recipeTimeout t
 			broken.add(field+".inputs["+strconv.Quote(pattern)+"]", inputsRule(globs,
 				"a package pattern with 1 to 50 unique paths of the tree, each a path.Match pattern relative to /workspace, without '..' or a leading '/', optionally ending in \"/...\" for the subtree"))
 		}
+	}
+	if len(units.Reuse) > maximumUnitPatterns || !validPatterns(units.Reuse) {
+		broken.add(field+".reuse", "at most 50 unique package patterns")
 	}
 	if len(units.Uncached) > maximumUnitPatterns || !validPatterns(units.Uncached) {
 		broken.add(field+".uncached", "at most 50 unique package patterns")

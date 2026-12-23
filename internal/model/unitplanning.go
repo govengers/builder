@@ -6,7 +6,9 @@ type UnitTally struct {
 	Waiting, Green, Red, Errored int
 	// TimedOut are the red ones a timeout ended (B132).
 	TimedOut int
-	Skipped  SkippedPackages
+	// Reused are the green ones answered by an earlier result (B122).
+	Reused  int
+	Skipped SkippedPackages
 }
 
 // SkippedPackages counts the packages of a units run that are no unit (B120): compiled without

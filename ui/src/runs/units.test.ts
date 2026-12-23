@@ -8,6 +8,7 @@ const { default: UnitsList } = await import('@/pages/Run/UnitsList.vue')
 const unit = (change: Partial<RunUnitItem>): RunUnitItem => ({
   id: `${change.unit ?? 'example.com/m/a'}#1`, decidedAt: null, agentId: null, agent: '', assignedAt: null,
   unit: 'example.com/m/a', directory: 'a', attempt: 1, state: 'decided', outcome: 'green', source: 'executed', notice: '',
+  reusedFrom: null, contradicts: null,
   durationMs: 2000, summary: '', tests: null, failedTests: null, log: null, assignmentId: 'x', ...change,
 })
 const counts = (change: Partial<RunUnitCountsItem>): RunUnitCountsItem => ({

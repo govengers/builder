@@ -106,6 +106,10 @@ func unitAnswer(unit model.RunUnit) string {
 	if unit.Decision == nil {
 		return "unit " + unit.Unit + " was cancelled before an agent ran it\n"
 	}
+	if source := unit.Decision.Replayed; source != nil {
+		return fmt.Sprintf("unit %s passed in run %s and was not run again (its inputs are the same); that run's log: builder log %s --unit %s\n",
+			unit.Unit, source.Run, source.Run, source.Unit)
+	}
 	if unit.Decision.Log != "" {
 		return strings.TrimSuffix(unit.Decision.Log, "\n") + "\n"
 	}

@@ -80,7 +80,7 @@ func (q *Queries) CountRunUnitsByState(ctx context.Context, runID uuid.UUID) ([]
 }
 
 const findRunUnit = `-- name: FindRunUnit :one
-SELECT run_units.run_id, run_units.unit, run_units.attempt, run_units.directory, run_units.project_id, run_units.recipe, run_units.binary_index, run_units.binary_sha256, run_units.rank, run_units.state, run_units.requeues, run_units.queued_at, run_units.assignment_id, run_units.outcome, run_units.source, run_units.notice, run_units.replayed_run, run_units.replayed_unit, run_units.replayed_attempt, run_units.full_key, run_units.duration_ms, run_units.decided_at, run_units.tests, run_units.log, run_units.summary, runs.state AS run_state, assignments.fence
+SELECT run_units.run_id, run_units.unit, run_units.attempt, run_units.directory, run_units.project_id, run_units.recipe, run_units.binary_index, run_units.binary_sha256, run_units.rank, run_units.state, run_units.requeues, run_units.queued_at, run_units.assignment_id, run_units.outcome, run_units.source, run_units.notice, run_units.replayed_run, run_units.replayed_unit, run_units.replayed_attempt, run_units.full_key, run_units.duration_ms, run_units.decided_at, run_units.tests, run_units.log, run_units.summary, run_units.contradicted_run, runs.state AS run_state, assignments.fence
 FROM run_units
 JOIN runs ON runs.id = run_units.run_id
 LEFT JOIN assignments ON assignments.id = run_units.assignment_id
@@ -133,6 +133,7 @@ func (q *Queries) FindRunUnit(ctx context.Context, arg FindRunUnitParams) (FindR
 		&i.RunUnit.Tests,
 		&i.RunUnit.Log,
 		&i.RunUnit.Summary,
+		&i.RunUnit.ContradictedRun,
 		&i.RunState,
 		&i.Fence,
 	)
@@ -262,7 +263,8 @@ func (q *Queries) ListRunUnitLogsOwed(ctx context.Context, arg ListRunUnitLogsOw
 
 const listUnloggedRunUnits = `-- name: ListUnloggedRunUnits :many
 SELECT run_units.unit, run_units.attempt, run_units.assignment_id, run_units.outcome, run_units.source, run_units.notice,
-    run_units.duration_ms, run_units.log, api_keys.name AS agent_name, assignments.log_bytes, assignments.fence
+    run_units.duration_ms, run_units.log, api_keys.name AS agent_name, assignments.log_bytes, assignments.fence,
+    run_units.replayed_run, run_units.contradicted_run
 FROM run_units
 LEFT JOIN assignments ON assignments.id = run_units.assignment_id
 LEFT JOIN api_keys ON api_keys.id = assignments.agent_id
@@ -280,17 +282,19 @@ type ListUnloggedRunUnitsParams struct {
 }
 
 type ListUnloggedRunUnitsRow struct {
-	Unit         string
-	Attempt      int64
-	AssignmentID *uuid.UUID
-	Outcome      *string
-	Source       *string
-	Notice       *string
-	DurationMs   *int64
-	Log          *string
-	AgentName    *string
-	LogBytes     *int64
-	Fence        *int64
+	Unit            string
+	Attempt         int64
+	AssignmentID    *uuid.UUID
+	Outcome         *string
+	Source          *string
+	Notice          *string
+	DurationMs      *int64
+	Log             *string
+	AgentName       *string
+	LogBytes        *int64
+	Fence           *int64
+	ReplayedRun     *uuid.UUID
+	ContradictedRun *uuid.UUID
 }
 
 // The run's decided attempts whose line its log lacks, in the order they ended (B128), with what
@@ -316,6 +320,8 @@ func (q *Queries) ListUnloggedRunUnits(ctx context.Context, arg ListUnloggedRunU
 			&i.AgentName,
 			&i.LogBytes,
 			&i.Fence,
+			&i.ReplayedRun,
+			&i.ContradictedRun,
 		); err != nil {
 			return nil, err
 		}
@@ -366,7 +372,7 @@ func (q *Queries) OweRunUnitLog(ctx context.Context, runID uuid.UUID) error {
 const pageRunUnits = `-- name: PageRunUnits :many
 SELECT run_units.unit, run_units.attempt, run_units.directory, run_units.state, run_units.assignment_id, run_units.outcome,
     run_units.source, run_units.notice, run_units.duration_ms, run_units.decided_at, run_units.log, run_units.summary,
-    assignments.agent_id, api_keys.name AS agent_name, assignments.assigned_at,
+    assignments.agent_id, api_keys.name AS agent_name, assignments.assigned_at, run_units.replayed_run, run_units.contradicted_run,
     (run_units.tests IS NOT NULL)::boolean AS has_tests,
     coalesce((run_units.tests ->> 'passed')::bigint, 0)::bigint AS passed,
     coalesce((run_units.tests ->> 'failed')::bigint, 0)::bigint AS failed,
@@ -398,27 +404,29 @@ type PageRunUnitsParams struct {
 }
 
 type PageRunUnitsRow struct {
-	Unit         string
-	Attempt      int64
-	Directory    string
-	State        string
-	AssignmentID *uuid.UUID
-	Outcome      *string
-	Source       *string
-	Notice       *string
-	DurationMs   *int64
-	DecidedAt    *time.Time
-	Log          *string
-	Summary      string
-	AgentID      *uuid.UUID
-	AgentName    *string
-	AssignedAt   *time.Time
-	HasTests     bool
-	Passed       int64
-	Failed       int64
-	Skipped      int64
-	Kept         int64
-	FailedTests  []string
+	Unit            string
+	Attempt         int64
+	Directory       string
+	State           string
+	AssignmentID    *uuid.UUID
+	Outcome         *string
+	Source          *string
+	Notice          *string
+	DurationMs      *int64
+	DecidedAt       *time.Time
+	Log             *string
+	Summary         string
+	AgentID         *uuid.UUID
+	AgentName       *string
+	AssignedAt      *time.Time
+	ReplayedRun     *uuid.UUID
+	ContradictedRun *uuid.UUID
+	HasTests        bool
+	Passed          int64
+	Failed          int64
+	Skipped         int64
+	Kept            int64
+	FailedTests     []string
 }
 
 // A page of a run's unit attempts as a person reads them: what failed first, then what still
@@ -451,6 +459,8 @@ func (q *Queries) PageRunUnits(ctx context.Context, arg PageRunUnitsParams) ([]P
 			&i.AgentID,
 			&i.AgentName,
 			&i.AssignedAt,
+			&i.ReplayedRun,
+			&i.ContradictedRun,
 			&i.HasTests,
 			&i.Passed,
 			&i.Failed,

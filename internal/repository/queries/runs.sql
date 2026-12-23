@@ -210,6 +210,8 @@ UPDATE runs SET
     execution_policy = @execution_policy, answered_from = @answered_from, saved_seconds = @saved_seconds,
     server_version = @server_version, finished_at = clock_timestamp()
 WHERE runs.id = @id AND runs.state = 'queued'
+  AND NOT EXISTS ( -- a run that reused units answers no other (B160): it did not execute them all
+    SELECT 1 FROM run_units WHERE run_units.run_id = @answered_from AND run_units.source = 'replayed')
   AND @answered_from::uuid = (
     SELECT judged.id FROM runs AS judged
     WHERE judged.project_id = @project_id AND judged.tree_hash = @tree_hash AND judged.image_digest = @image_digest
@@ -342,7 +344,7 @@ SELECT id FROM runs WHERE id = ANY(@ids::uuid[]) ORDER BY id FOR NO KEY UPDATE;
 
 -- name: SetRunPlan :exec
 -- The hash of a units run's plan as it was checked at its queue (B120).
-UPDATE runs SET plan_sha256 = @plan_sha256 WHERE id = @id;
+UPDATE runs SET plan_sha256 = @plan_sha256, trust = @trust WHERE id = @id;
 
 -- name: SetRunSkippedPackages :exec
 -- How many packages of a units run its build left no unit of: without tests, and excluded by
@@ -351,6 +353,10 @@ UPDATE runs SET untested_packages = @untested, excluded_packages = @excluded WHE
 
 -- name: GetRunPlan :one
 SELECT plan_sha256 FROM runs WHERE id = @id;
+
+-- name: GetRunTrust :one
+-- The trust of a units run as it was queued (B114).
+SELECT COALESCE(trust, '')::text FROM runs WHERE id = @id;
 
 -- name: SetRunFirstFailure :exec
 -- A run's first red unit, written by the decision that makes it (B124): never twice.

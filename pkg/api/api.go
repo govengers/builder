@@ -146,7 +146,9 @@ func UnitFlags() []UnitFlag { return []UnitFlag{UnitFlagRace, UnitFlagShuffle, U
 // RecipeUnits is a recipe's units declaration (design B119): the package patterns to test
 // ("./..." or "./dir", "./dir/..."), the build tags, flags of -race, -shuffle=on and -short, one
 // unit's timeout (0: 600 s, or the recipe's when shorter), per package pattern more paths of the
-// tree its tests read (B121), and the package patterns whose units never replay.
+// tree its tests read (B121), the package patterns whose units may reuse an earlier green result (the
+// owner states that all their tests read beyond the package and its imports is in the test binary's
+// input log or in Inputs; without it every unit runs) and those whose units never do.
 type RecipeUnits struct {
 	Kind           UnitKind            `json:"kind" validate:"required,oneof=go"`
 	Packages       []string            `json:"packages" validate:"required,min=1"`
@@ -154,6 +156,7 @@ type RecipeUnits struct {
 	Flags          []UnitFlag          `json:"flags,omitempty"`
 	TimeoutSeconds int                 `json:"timeoutSeconds,omitempty"`
 	Inputs         map[string][]string `json:"inputs,omitempty"`
+	Reuse          []string            `json:"reuse,omitempty"`
 	Uncached       []string            `json:"uncached,omitempty"`
 }
 

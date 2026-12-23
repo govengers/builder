@@ -115,6 +115,9 @@ func unitsOutcome(tally model.UnitTally) (model.Outcome, bool) {
 func unitsSummary(tally model.UnitTally) string {
 	units := countsOf("unit",
 		count{tally.Red, "red"}, count{tally.Errored, "errored"}, count{tally.Green, "green"})
+	if tally.Reused > 0 {
+		units += fmt.Sprintf(" (%d reused)", tally.Reused)
+	}
 	packages := countsOf("package",
 		count{tally.Skipped.Untested, "without tests"}, count{tally.Skipped.Excluded, "excluded"})
 	said := slices.DeleteFunc([]string{units, packages}, func(part string) bool { return part == "" })

@@ -561,3 +561,29 @@ func (e *explaining) SendBatch(context.Context, *pgx.Batch) pgx.BatchResults { r
 type noRow struct{}
 
 func (noRow) Scan(...any) error { return pgx.ErrNoRows }
+
+// Pruning removes the rows no run replays any more and then the sets no row names; a row within
+// the age keeps its set.
+func TestPruningKeepsWhatCanStillBeReplayed(t *testing.T) {
+	t.Parallel()
+	store := newResultStore(t)
+	project := store.project("shop")
+	old := execution(project, key("static old"), key("old"), model.TrustClean, model.VerdictGreen)
+	young := execution(project, key("static young"), key("young"), model.TrustClean, model.VerdictGreen)
+	store.store(old)
+	store.store(young)
+	for _, statement := range []string{
+		"UPDATE unit_results SET judged_at = clock_timestamp() - interval '169 hours' WHERE run_id = $1",
+		"UPDATE unit_input_sets SET stored_at = clock_timestamp() - interval '169 hours' WHERE run_id = $1",
+	} {
+		_, err := store.pool.Exec(t.Context(), statement, old.Result.Run)
+		require.NoError(t, err)
+	}
+
+	removed, err := store.results.Prune(t.Context(), replayAge)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), removed, "the old row and its set")
+	_, err = store.results.NewestInputSet(t.Context(), project, key("static old"))
+	require.ErrorIs(t, err, model.ErrNotFound)
+	require.NotNil(t, store.replay(project, key("young"), model.TrustClean))
+}

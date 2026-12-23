@@ -379,15 +379,21 @@ func unitLine(unit model.RunUnitView, missing string) string {
 	decision := unit.Decision
 	word := map[model.Verdict]string{model.VerdictGreen: "ok", model.VerdictRed: "FAIL", model.VerdictErrored: "ERRORED"}[decision.Outcome]
 	line := []string{"[builder]", word, unit.Unit}
-	if decision.Duration != nil {
+	if decision.Duration != nil && decision.Replayed == nil { // a reused unit ran no time
 		line = append(line, fmt.Sprintf("%.1f s", decision.Duration.Round(100*time.Millisecond).Seconds()))
 	}
 	if unit.AgentName != "" {
 		line = append(line, "on "+unit.AgentName)
 	}
 	var notes []string
-	if decision.Source == model.UnitReplayed || decision.Source == model.UnitAttached {
+	switch {
+	case decision.Replayed != nil:
+		notes = append(notes, fmt.Sprintf("reused from run %s", decision.Replayed.Run))
+	case decision.Source == model.UnitAttached:
 		notes = append(notes, string(decision.Source))
+	}
+	if unit.Contradicts != nil {
+		notes = append(notes, fmt.Sprintf("contradicts the green of run %s: input missing or test flaky", unit.Contradicts))
 	}
 	if unit.Attempt > 1 {
 		notes = append(notes, fmt.Sprintf("retried: attempt %d", unit.Attempt))

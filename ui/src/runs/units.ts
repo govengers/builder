@@ -23,7 +23,9 @@ export function unitMilliseconds(unit: Pick<RunUnitItem, 'state' | 'durationMs' 
 export function unitFacts(unit: RunUnitItem, now: number): string[] {
   const facts: string[] = []
   if (unit.attempt > 1) facts.push(`attempt ${unit.attempt}`)
-  if (unit.source === 'replayed' || unit.source === 'attached') facts.push(unit.source)
+  if (unit.reusedFrom !== null) facts.push(`reused from run ${unit.reusedFrom}`)
+  else if (unit.source === 'replayed' || unit.source === 'attached') facts.push(unit.source)
+  if (unit.contradicts !== null) facts.push(`contradicts the green of run ${unit.contradicts}: input missing or test flaky`)
   if (unit.notice !== '') facts.push(unit.notice.replaceAll('-', ' '))
   const took = unitMilliseconds(unit, now)
   if (took !== null) facts.push(formatClock(took))

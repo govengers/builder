@@ -182,6 +182,7 @@ export interface RecipeUnits {
   flags?: UnitFlag[]
   timeoutSeconds?: number
   inputs?: Record<string, string[] | null>
+  reuse?: string[]
   uncached?: string[]
 }
 
@@ -338,6 +339,8 @@ export interface RunUnitItem {
   state: string
   outcome: string
   source: string
+  reusedFrom: string | null
+  contradicts: string | null
   notice: string
   durationMs: number | null
   summary: string

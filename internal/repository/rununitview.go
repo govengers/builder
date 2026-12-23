@@ -23,6 +23,7 @@ func (r *RunUnitRepository) Page(ctx context.Context, run uuid.UUID, skipped, ma
 		view := viewOf(viewColumns{
 			run: run, unit: row.Unit, attempt: row.Attempt, assignment: row.AssignmentID, outcome: row.Outcome, source: row.Source,
 			notice: row.Notice, durationMs: row.DurationMs, log: row.Log, agent: row.AgentName,
+			replayed: row.ReplayedRun, contradicted: row.ContradictedRun,
 		})
 		view.Directory, view.State, view.DecidedAt = row.Directory, model.RunUnitState(row.State), row.DecidedAt
 		view.AgentID, view.AssignedAt = row.AgentID, row.AssignedAt
@@ -49,6 +50,7 @@ type viewColumns struct {
 	outcome, source, notice *string
 	durationMs              *int64
 	log, agent              *string
+	replayed, contradicted  *uuid.UUID
 }
 
 // viewOf is the view of one attempt's columns; one without an outcome has no decision.
@@ -70,6 +72,10 @@ func viewOf(columns viewColumns) model.RunUnitView {
 	if columns.log != nil {
 		decision.Log = *columns.log
 	}
+	if columns.replayed != nil {
+		decision.Replayed = &model.ReplayedUnit{Run: *columns.replayed, Unit: columns.unit}
+	}
+	view.Contradicts = columns.contradicted
 	view.Decision = decision
 	return view
 }
@@ -131,6 +137,7 @@ func (r *RunUnitRepository) Unlogged(ctx context.Context, run uuid.UUID) ([]mode
 		views[index] = viewOf(viewColumns{
 			run: run, unit: row.Unit, attempt: row.Attempt, assignment: row.AssignmentID, outcome: row.Outcome, source: row.Source,
 			notice: row.Notice, durationMs: row.DurationMs, log: row.Log, agent: row.AgentName,
+			replayed: row.ReplayedRun, contradicted: row.ContradictedRun,
 		})
 		views[index].LogBytes = row.LogBytes
 		if row.Fence != nil {

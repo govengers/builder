@@ -108,7 +108,7 @@ Contracts B119 to B130 of `docs/design.md`. M4 starts after W8f, W9a, W9b and W1
 | W13 | Bun and Playwright units. Adds the Bun and Playwright tests to the Tests page W11 owns. | open |
 | W14 | Flakiness: flips, context, classes, burn-in, the Flakiness page (B42). | open |
 
-Replay per unit (B121, B122; the result store exists, nothing uses it) is not built for now, decided on 23.12.2026 from the record of this repository's own `check`: 30 runs of that day, each compared with the runs before it, parts `unit` and `service`, 2 213 s of summed test durations a run on average. A package whose directory, import closure, `go.mod` and `go.sum` some earlier run had already held 535 s (24 %; against the run just before, 234 s, 11 %), an upper bound, since files a test reads outside the closure were ignored. Go's test cache had answered 400 s of those, so replay would have saved 136 s (6 %) a run, median 20 s; `internal/service`, the longest unit (894 s), was unchanged in 2 of the 30 runs, so the wall time would have stayed. A run split into units has no Go test cache: there the whole 24 % would be saved. Look again once `check` itself runs as units and `internal/service` is no longer one unit. The sample is one day of one repository; a module of many independent packages may give another answer.
+Replay per unit (B121, B122) is built, decided on 23.12.2026: a unit's earlier green is reused only for the packages a recipe names in `reuse`, a red never. Attach (B126) stays with W12.
 
 ## The repository's own check in parts
 

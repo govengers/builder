@@ -426,6 +426,8 @@ type services struct {
 	units               *service.UnitPlanner // the planning of units runs
 	unitViews           *service.RunUnitViewService
 	unitRecords         *repository.RunUnitRepository
+	unitResults         *repository.UnitResultRepository
+	unitResultAge       time.Duration
 	runRecords          *repository.RunRepository
 	projectRecords      *repository.ProjectRepository
 	housekeepingRecords *repository.HousekeepingRepository
@@ -623,7 +625,7 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 		ProjectRepository: projectRepository, Mirror: created.publisher, Locks: locks, Leadership: options.Leader, Fetches: created.origins,
 		Secrets: created.secrets, Trust: created.trust,
 	})
-	if err := created.addUnits(pool, runRepository, remote); err != nil {
+	if err := created.addUnits(pool, runRepository, projectRepository, remote, options); err != nil {
 		return nil, err
 	}
 	created.runs, failures[2] = service.NewRunService(&service.RunServiceOptions{
@@ -917,16 +919,42 @@ func recovering(work func() error) func() error {
 // plannedLayouts is how many trees' layouts the planner of units runs keeps.
 const plannedLayouts = 16
 
+// trustOfTree is a tree's trust in a project at its current origin generation (B114).
+func trustOfTree(projects *repository.ProjectRepository, trust *service.TrustService) func(context.Context, uuid.UUID, string) (model.Trust, error) {
+	return func(ctx context.Context, id uuid.UUID, tree string) (model.Trust, error) {
+		project, err := projects.ByID(ctx, id)
+		if err != nil {
+			return model.TrustSnapshot, err
+		}
+		answer, err := trust.Lookup(ctx, id, project.OriginGeneration, tree)
+		return answer.Trust, err
+	}
+}
+
 // addUnits adds the services of units runs: their planning (B120), which reads a run's tree from
 // remote, and the reads of their units, both on one repository of the units.
-func (s *services) addUnits(pool *pgxpool.Pool, runs *repository.RunRepository, remote *git.Repositories) error {
+func (s *services) addUnits(
+	pool *pgxpool.Pool, runs *repository.RunRepository, projects *repository.ProjectRepository, remote *git.Repositories, options *applicationOptions,
+) error {
+	maximumAge := time.Duration(options.Execution.answerMaximumAgeHours) * time.Hour
 	stored, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: pool})
 	if err != nil {
 		return err
 	}
 	s.unitRecords = stored
+	if s.unitResults, err = repository.NewUnitResultRepository(&repository.UnitResultRepositoryOptions{Pool: pool}); err != nil {
+		return err
+	}
+	s.unitResultAge = maximumAge
+	reuse, err := service.NewUnitReuse(&service.UnitReuseOptions{
+		Results: s.unitResults, Units: stored, Trust: trustOfTree(projects, s.trust), MaximumAge: maximumAge,
+		Registerer: options.Metrics, Namespace: server.Namespace,
+	})
+	if err != nil {
+		return err
+	}
 	if s.units, err = service.NewUnitPlanner(&service.UnitPlannerOptions{
-		RunRepository: runs, RunUnitRepository: stored, Trees: remote.Tree, Layouts: units.NewLayouts(plannedLayouts),
+		RunRepository: runs, RunUnitRepository: stored, Trees: remote.Tree, Layouts: units.NewLayouts(plannedLayouts), Reuse: reuse,
 	}); err != nil {
 		return err
 	}

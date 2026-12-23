@@ -22,7 +22,7 @@ func toUnits(units *api.RecipeUnits) *model.Units {
 	}
 	return &model.Units{
 		Kind: model.UnitKind(units.Kind), Packages: units.Packages, Tags: units.Tags, Flags: mapItems(units.Flags, func(flag api.UnitFlag) string { return string(flag) }),
-		Timeout: time.Duration(units.TimeoutSeconds) * time.Second, Inputs: units.Inputs, Uncached: units.Uncached,
+		Timeout: time.Duration(units.TimeoutSeconds) * time.Second, Inputs: units.Inputs, Reuse: units.Reuse, Uncached: units.Uncached,
 	}
 }
 
@@ -39,7 +39,7 @@ func toAPIUnits(units *model.Units) *api.RecipeUnits {
 	}
 	return &api.RecipeUnits{
 		Kind: api.UnitKind(units.Kind), Packages: units.Packages, Tags: units.Tags, Flags: mapItems(units.Flags, func(flag string) api.UnitFlag { return api.UnitFlag(flag) }),
-		TimeoutSeconds: int(units.Timeout / time.Second), Inputs: units.Inputs, Uncached: units.Uncached,
+		TimeoutSeconds: int(units.Timeout / time.Second), Inputs: units.Inputs, Reuse: units.Reuse, Uncached: units.Uncached,
 	}
 }
 

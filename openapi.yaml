@@ -2828,6 +2828,12 @@
             "nullable": true,
             "type": "array"
           },
+          "reuse": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "tags": {
             "items": {
               "type": "string"
@@ -3575,6 +3581,11 @@
             "format": "int64",
             "type": "integer"
           },
+          "contradicts": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
           "decidedAt": {
             "format": "date-time",
             "nullable": true,
@@ -3608,6 +3619,11 @@
           "outcome": {
             "type": "string"
           },
+          "reusedFrom": {
+            "format": "uuid",
+            "nullable": true,
+            "type": "string"
+          },
           "source": {
             "type": "string"
           },
@@ -3638,6 +3654,8 @@
           "state",
           "outcome",
           "source",
+          "reusedFrom",
+          "contradicts",
           "notice",
           "durationMs",
           "summary",

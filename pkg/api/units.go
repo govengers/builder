@@ -8,16 +8,20 @@ import (
 
 // RunUnitItem is one attempt of a unit of a run (design B122 to B126).
 type RunUnitItem struct {
-	ID         string `json:"id"`   // the unit and the attempt, unique within the run
-	Unit       string `json:"unit"` // the package's import path
-	Directory  string `json:"directory"`
-	Attempt    int    `json:"attempt"`
-	State      string `json:"state"` // queued, assigned, decided or cancelled
-	Outcome    string `json:"outcome"`
-	Source     string `json:"source"`
-	Notice     string `json:"notice"`
-	DurationMs *int64 `json:"durationMs"`
-	Summary    string `json:"summary"`
+	ID        string `json:"id"`   // the unit and the attempt, unique within the run
+	Unit      string `json:"unit"` // the package's import path
+	Directory string `json:"directory"`
+	Attempt   int    `json:"attempt"`
+	State     string `json:"state"` // queued, assigned, decided or cancelled
+	Outcome   string `json:"outcome"`
+	Source    string `json:"source"`
+	// ReusedFrom is the run whose result a reused unit took (B122); Contradicts the run whose
+	// stored green a red one contradicts (B160): an input is missing from its key, or a test is flaky.
+	ReusedFrom  *uuid.UUID `json:"reusedFrom"`
+	Contradicts *uuid.UUID `json:"contradicts"`
+	Notice      string     `json:"notice"`
+	DurationMs  *int64     `json:"durationMs"`
+	Summary     string     `json:"summary"`
 	// Tests counts its tests, nil without results; FailedTests names the failed ones kept.
 	Tests       *RunUnitTestCounts `json:"tests"`
 	FailedTests []string           `json:"failedTests"`

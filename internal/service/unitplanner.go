@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
@@ -31,6 +32,8 @@ type UnitPlanner struct {
 	units   *repository.RunUnitRepository
 	trees   func(project uuid.UUID, tree string) units.Tree
 	layouts *units.Layouts
+	// reuse is nil where no result is kept or replayed.
+	reuse *UnitReuse
 	// handing lets one Next hand out at a time: two would read the same waiting units. It is the
 	// first lock of the one order in which they are taken: handing, then run rows in the order of
 	// their ids (LockAndRead), then assignment and unit rows and the agent's key row, and the
@@ -47,6 +50,8 @@ type UnitPlannerOptions struct {
 	// Trees answers a project's tree from its repository.
 	Trees   func(project uuid.UUID, tree string) units.Tree
 	Layouts *units.Layouts
+	// Reuse keeps and replays units' results (B122); nil runs every unit.
+	Reuse *UnitReuse
 }
 
 // NewUnitPlanner fails on a missing dependency.
@@ -54,7 +59,7 @@ func NewUnitPlanner(options *UnitPlannerOptions) (*UnitPlanner, error) {
 	if options == nil || options.RunRepository == nil || options.RunUnitRepository == nil || options.Trees == nil || options.Layouts == nil {
 		return nil, errors.New("unit planner: RunRepository, RunUnitRepository, Trees and Layouts are required")
 	}
-	return &UnitPlanner{runs: options.RunRepository, units: options.RunUnitRepository, trees: options.Trees, layouts: options.Layouts}, nil
+	return &UnitPlanner{runs: options.RunRepository, units: options.RunUnitRepository, trees: options.Trees, layouts: options.Layouts, reuse: options.Reuse}, nil
 }
 
 // unitPlatform is the Go environment of every build and unit: the fleet has one architecture,
@@ -87,7 +92,7 @@ func (p *UnitPlanner) RunQueued(ctx context.Context, run model.Run) error {
 	if err != nil {
 		return err
 	}
-	if err := p.runs.SetPlan(ctx, run.ID, sum); err != nil {
+	if err := p.runs.SetPlan(ctx, run.ID, sum, p.reuse.trustOf(ctx, run)); err != nil {
 		return err
 	}
 	if len(planned.plan.Candidates) == 0 {
@@ -254,6 +259,9 @@ func (p *UnitPlanner) built(ctx context.Context, run model.Run, build model.Assi
 		return err
 	}
 	rankUnits(rows, histories)
+	if err := p.withReuse(ctx, run, func(reuse *runReuse) error { return reuse.replay(ctx, rows) }); err != nil {
+		return err
+	}
 	if err := p.write(ctx, run.ID, rows); err != nil {
 		return err
 	}
@@ -289,10 +297,42 @@ func (p *UnitPlanner) decideUnit(ctx context.Context, run model.Run, ended model
 		}
 		return unit.Executed(ended.ID, unitDecision(ended, results))
 	})
-	if err != nil || moved.Decision == nil || moved.Decision.Outcome != model.VerdictRed {
+	if err != nil || moved.Decision == nil {
 		return err
 	}
+	if moved.Decision.Source == model.UnitExecuted { // a red one its backstop gave up too
+		record := func(reuse *runReuse) error { return reuse.record(ctx, *moved, results) }
+		if err := p.withReuse(ctx, run, record); err != nil {
+			return err
+		}
+	}
+	if moved.Decision.Outcome != model.VerdictRed {
+		return nil
+	}
 	return p.runs.SetFirstFailure(ctx, run.ID, model.NewFirstFailure(*moved))
+}
+
+// withReuse does with the run's reuse what work says, nothing where nothing is kept or replayed for
+// it: without a UnitReuse, and where its recipe's patterns cannot be read, which leaves every unit
+// to run.
+func (p *UnitPlanner) withReuse(ctx context.Context, run model.Run, work func(*runReuse) error) error {
+	if p.reuse == nil {
+		return nil
+	}
+	trust, err := p.runs.Trust(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	layout, err := p.layouts.Read(ctx, run.ProjectID.String(), p.trees(run.ProjectID, run.Tree))
+	if err != nil {
+		return err
+	}
+	reuse, err := p.reuse.of(run, trust, layout)
+	if err != nil {
+		wideevent.FromContext(ctx).Err("reuse.declaration_error", err)
+		return nil
+	}
+	return work(reuse)
 }
 
 // lostAgent says whether a give-up's summary is a lost agent's: past its grace, or its key

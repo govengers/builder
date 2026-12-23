@@ -449,7 +449,7 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	housekeepingOptions.Record, housekeepingOptions.Remote, housekeepingOptions.Sandboxes = businessServices.housekeepingRecords, remote, sandboxes
 	housekeepingOptions.ExecutionService, housekeepingOptions.Logs, housekeepingOptions.Reconciled = executions, logs, dispatcher.AwaitReconciled
 	housekeepingOptions.Room, housekeepingOptions.Registerer, housekeepingOptions.Namespace = reached.room, options.Metrics, server.Namespace
-	housekeepingOptions.Blobs = agentBlobs
+	housekeepingOptions.Blobs, housekeepingOptions.UnitResults, housekeepingOptions.UnitResultAge = agentBlobs, businessServices.unitResults, businessServices.unitResultAge
 	housekeeping, err := service.NewHousekeepingService(&housekeepingOptions)
 	if err != nil {
 		return nil, err

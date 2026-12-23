@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/livewire/postgresadapter"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -21,9 +22,10 @@ import (
 
 // UnitResultRepository is the result store of units (design B122): their stored results per
 // project, full key and trust, and the input sets their keys were computed from, per project and
-// static key (B121). Builder writes it on its own, so its writes are not audited.
+// static key (B121). Builder writes it on its own, so its writes are not audited. Its methods join
+// the caller's transaction in ctx.
 type UnitResultRepository struct {
-	pool *pgxpool.Pool
+	transactions transactions
 }
 
 // UnitResultRepositoryOptions are the dependencies of a UnitResultRepository.
@@ -36,7 +38,7 @@ func NewUnitResultRepository(options *UnitResultRepositoryOptions) (*UnitResultR
 	if options == nil || options.Pool == nil {
 		return nil, errors.New("unit result repository: Pool is required")
 	}
-	return &UnitResultRepository{pool: options.Pool}, nil
+	return &UnitResultRepository{transactions: transactions{pool: options.Pool}}, nil
 }
 
 // maximumTestsBytes bounds a stored result's tests as the store encodes them: B123's 1 MiB of
@@ -63,8 +65,7 @@ func (r *UnitResultRepository) Store(ctx context.Context, execution model.UnitEx
 	if err != nil {
 		return false, fmt.Errorf("store the result of %s: %w", result.Unit, err)
 	}
-	err = database.InTransaction(ctx, r.pool, func(transaction pgx.Tx) error {
-		queries := sqlc.New(transaction)
+	err = r.apart(ctx, func(queries *sqlc.Queries) error {
 		stored, err := queries.InsertUnitInputSet(ctx, sqlc.InsertUnitInputSetParams{
 			ProjectID: set.Project, StaticKey: set.StaticKey[:], Paths: nonNil(set.Paths), Environment: nonNil(set.Environment),
 			RunID: set.Run, Unit: set.Unit, Attempt: int64(set.Attempt),
@@ -73,16 +74,66 @@ func (r *UnitResultRepository) Store(ctx context.Context, execution model.UnitEx
 			return err // a set stored before: its row was written with it
 		}
 		// the row names its own execution's set, of its project: checkExecution holds it
-		return queries.UpsertUnitResult(ctx, sqlc.UpsertUnitResultParams{
-			ProjectID: result.Project, FullKey: result.FullKey[:], Trust: string(result.Trust), Outcome: string(result.Outcome),
-			RunID: result.Run, Unit: result.Unit, Attempt: int64(result.Attempt), AssignmentID: result.Assignment,
-			DurationMilliseconds: result.Duration.Milliseconds(), Tests: tests, TestsOmitted: int64(omitted), InputSetID: stored.ID,
-		})
+		result.InputSet, result.TestsOmitted = stored.ID, omitted
+		return upsertUnitResult(ctx, queries, result, tests)
 	})
 	if err != nil {
 		return false, fmt.Errorf("store the result of %s: %w", result.Unit, mapError(err))
 	}
 	return true, nil
+}
+
+// apart runs work as one unit that fails on its own: in the caller's transaction as a savepoint,
+// so a failed write leaves that transaction usable, else in a transaction of its own.
+func (r *UnitResultRepository) apart(ctx context.Context, work func(queries *sqlc.Queries) error) error {
+	inside := func(transaction pgx.Tx) error { return work(sqlc.New(transaction)) }
+	if transaction := postgresadapter.TransactionFrom(ctx); transaction != nil {
+		outer, ok := transaction.(interface {
+			Begin(ctx context.Context) (pgx.Tx, error)
+		})
+		if !ok {
+			return errors.New("the caller's transaction takes no savepoint")
+		}
+		return pgx.BeginFunc(ctx, outer, inside)
+	}
+	return database.InTransaction(ctx, r.transactions.pool, inside)
+}
+
+func (r *UnitResultRepository) queries(ctx context.Context) *sqlc.Queries {
+	return sqlc.New(r.transactions.database(ctx))
+}
+
+func upsertUnitResult(ctx context.Context, queries *sqlc.Queries, result model.UnitResult, tests []byte) error {
+	return queries.UpsertUnitResult(ctx, sqlc.UpsertUnitResultParams{
+		ProjectID: result.Project, FullKey: result.FullKey[:], Trust: string(result.Trust), Outcome: string(result.Outcome),
+		RunID: result.Run, Unit: result.Unit, Attempt: int64(result.Attempt), AssignmentID: result.Assignment,
+		DurationMilliseconds: result.Duration.Milliseconds(), Tests: tests, TestsOmitted: int64(result.TestsOmitted),
+		Passed: int64(result.Passed), Skipped: int64(result.Skipped), InputSetID: result.InputSet,
+	})
+}
+
+// Prune removes the rows past maximumAge, which no run replays, and then the input sets no row
+// names that are as old.
+func (r *UnitResultRepository) Prune(ctx context.Context, maximumAge time.Duration) (int64, error) {
+	results, err := r.queries(ctx).PruneUnitResults(ctx, maximumAge.Seconds())
+	if err != nil {
+		return 0, fmt.Errorf("prune the unit results: %w", mapError(err))
+	}
+	sets, err := r.queries(ctx).PruneUnitInputSets(ctx, maximumAge.Seconds())
+	if err != nil {
+		return results, fmt.Errorf("prune the unit input sets: %w", mapError(err))
+	}
+	return results + sets, nil
+}
+
+// Drop removes the rows of a full key, of either trust, and answers the runs whose green it
+// removed, the newest first (B160).
+func (r *UnitResultRepository) Drop(ctx context.Context, project uuid.UUID, fullKey model.UnitKey) ([]uuid.UUID, error) {
+	runs, err := r.queries(ctx).DropUnitResults(ctx, sqlc.DropUnitResultsParams{ProjectID: project, FullKey: fullKey[:]})
+	if err != nil {
+		return nil, fmt.Errorf("drop the results of %s: %w", fullKey, mapError(err))
+	}
+	return runs, nil
 }
 
 // checkExecution refuses what the store never holds: an outcome other than green or red (errored
@@ -133,7 +184,7 @@ func failedFirst(test model.UnitTest) int {
 // NewestInputSet answers the newest input set of a project's static key, or model.ErrNotFound:
 // a static key without one has no full key (B121).
 func (r *UnitResultRepository) NewestInputSet(ctx context.Context, project uuid.UUID, staticKey model.UnitKey) (*model.InputSet, error) {
-	row, err := sqlc.New(r.pool).NewestUnitInputSet(ctx, sqlc.NewestUnitInputSetParams{ProjectID: project, StaticKey: staticKey[:]})
+	row, err := r.queries(ctx).NewestUnitInputSet(ctx, sqlc.NewestUnitInputSetParams{ProjectID: project, StaticKey: staticKey[:]})
 	if err != nil {
 		return nil, fmt.Errorf("find the newest input set of %s: %w", staticKey, mapError(err))
 	}
@@ -143,7 +194,7 @@ func (r *UnitResultRepository) NewestInputSet(ctx context.Context, project uuid.
 // InputSetOf answers the input set an execution stored with its result, or model.ErrNotFound when
 // it stored none (B126: an attached unit's full key is computed again from its source's set).
 func (r *UnitResultRepository) InputSetOf(ctx context.Context, project, run uuid.UUID, unit string, attempt int) (*model.InputSet, error) {
-	row, err := sqlc.New(r.pool).UnitInputSetOf(ctx, sqlc.UnitInputSetOfParams{ProjectID: project, RunID: run, Unit: unit, Attempt: int64(attempt)})
+	row, err := r.queries(ctx).UnitInputSetOf(ctx, sqlc.UnitInputSetOfParams{ProjectID: project, RunID: run, Unit: unit, Attempt: int64(attempt)})
 	if err != nil {
 		return nil, fmt.Errorf("find the input set of %s at run %s: %w", unit, run, mapError(err))
 	}
@@ -163,7 +214,7 @@ func (r *UnitResultRepository) Replay(ctx context.Context, project uuid.UUID, fu
 	for _, replayed := range trust.Replays() {
 		trusts = append(trusts, string(replayed))
 	}
-	row, err := sqlc.New(r.pool).ReplayUnitResult(ctx, sqlc.ReplayUnitResultParams{
+	row, err := r.queries(ctx).ReplayUnitResult(ctx, sqlc.ReplayUnitResultParams{
 		ProjectID: project, FullKey: fullKey[:], Trusts: trusts, MaximumAgeSeconds: maximumAge.Seconds(),
 	})
 	if err != nil {
@@ -195,7 +246,7 @@ func toUnitResult(row sqlc.UnitResult) (*model.UnitResult, error) {
 	return &model.UnitResult{
 		Project: row.ProjectID, FullKey: fullKey, Trust: model.Trust(row.Trust), Outcome: model.Verdict(row.Outcome),
 		Run: row.RunID, Unit: row.Unit, Attempt: int(row.Attempt), Assignment: row.AssignmentID,
-		Duration: time.Duration(row.DurationMilliseconds) * time.Millisecond, Tests: tests, TestsOmitted: int(row.TestsOmitted),
+		Duration: time.Duration(row.DurationMilliseconds) * time.Millisecond, Tests: tests, TestsOmitted: int(row.TestsOmitted), Passed: int(row.Passed), Skipped: int(row.Skipped),
 		InputSet: row.InputSetID, JudgedAt: row.JudgedAt,
 	}, nil
 }

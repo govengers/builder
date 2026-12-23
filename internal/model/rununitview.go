@@ -22,6 +22,9 @@ type RunUnitView struct {
 	// Tests is what is shown of the attempt's tests, nil without results and in the read for the
 	// run's log; the decision of a view carries none.
 	Tests *RunUnitTestSummary
+	// Contradicts is the run whose stored green of the same key this red attempt contradicts
+	// (B160): an input missing from the key, or a flaky test.
+	Contradicts *uuid.UUID
 }
 
 // RunUnitTestSummary counts an attempt's tests, those its results did not keep as omitted, and

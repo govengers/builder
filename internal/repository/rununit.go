@@ -50,6 +50,19 @@ func (r *RunUnitRepository) read(ctx context.Context) *sqlc.Queries {
 	return sqlc.New(r.transactions.database(ctx))
 }
 
+// Contradicts records that a red attempt contradicts the stored green of green (B160).
+func (r *RunUnitRepository) Contradicts(ctx context.Context, unit model.RunUnit, green uuid.UUID) error {
+	err := r.write(ctx, func(queries *sqlc.Queries) error {
+		return queries.SetRunUnitContradiction(ctx, sqlc.SetRunUnitContradictionParams{
+			RunID: unit.Run, Unit: unit.Unit, Attempt: int64(unit.Attempt), ContradictedRun: &green,
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("record the contradiction of unit %s: %w", unit.Unit, mapError(err))
+	}
+	return nil
+}
+
 // Insert writes unit attempts, each queued or decided at once, all or none. One that exists is
 // model.ErrConflict, one of a state or content the table refuses model.ErrInvalid.
 func (r *RunUnitRepository) Insert(ctx context.Context, attempts []model.RunUnit) error {
@@ -284,7 +297,7 @@ func (r *RunUnitRepository) Tally(ctx context.Context, run uuid.UUID) (model.Uni
 		return model.UnitTally{}, fmt.Errorf("tally the units of run %s: %w", run, mapError(err))
 	}
 	return model.UnitTally{
-		Waiting: int(row.Waiting), Green: int(row.Green), Red: int(row.Red), Errored: int(row.Errored), TimedOut: int(row.TimedOut),
+		Waiting: int(row.Waiting), Green: int(row.Green), Red: int(row.Red), Errored: int(row.Errored), TimedOut: int(row.TimedOut), Reused: int(row.Reused),
 		Skipped: model.SkippedPackages{Untested: int(row.Untested), Excluded: int(row.Excluded)},
 	}, nil
 }

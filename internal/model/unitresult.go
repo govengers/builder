@@ -80,8 +80,11 @@ type UnitResult struct {
 	Duration     time.Duration
 	Tests        []UnitTest
 	TestsOmitted int
-	InputSet     uuid.UUID
-	JudgedAt     time.Time
+	// Passed and Skipped count its tests, those left out included.
+	Passed   int
+	Skipped  int
+	InputSet uuid.UUID
+	JudgedAt time.Time
 }
 
 // UnitExecution is what an execution of a unit offers the result store (B122): the result under

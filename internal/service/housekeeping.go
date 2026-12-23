@@ -37,6 +37,11 @@ type HousekeepingRecord interface {
 	RequestCollection(ctx context.Context, project uuid.UUID, eventual bool) error
 }
 
+// UnitResultPruner removes the stored unit results no run replays any more (B122).
+type UnitResultPruner interface {
+	Prune(ctx context.Context, maximumAge time.Duration) (int64, error)
+}
+
 // BlobSweeper is what housekeeping's sweep of the files between agents asks (AgentBlobs, B144).
 type BlobSweeper interface {
 	DropEndedTransient(ctx context.Context) (int64, error)
@@ -120,6 +125,8 @@ type HousekeepingService struct {
 	metrics           *housekeepingMetrics
 	// room admits a collection's window (B117); collections knows how each repository's went.
 	room              *RoomLedger
+	unitResults       UnitResultPruner
+	unitResultAge     time.Duration
 	collections       collections
 	collectionMetrics *collectionMetrics
 }
@@ -155,6 +162,9 @@ type HousekeepingServiceOptions struct {
 	Room *RoomLedger
 	// Blobs sweeps the files between agents (B144).
 	Blobs BlobSweeper
+	// UnitResults are pruned past UnitResultAge; nil keeps none.
+	UnitResults   UnitResultPruner
+	UnitResultAge time.Duration
 }
 
 // NewHousekeepingService fails without a dependency or when its metrics are registered already.
@@ -179,6 +189,7 @@ func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingS
 	}
 	service.metrics = metrics
 	service.room = options.Room
+	service.unitResults, service.unitResultAge = options.UnitResults, options.UnitResultAge
 	if service.collectionMetrics, err = newCollectionMetrics(options.Registerer, options.Namespace, func() float64 {
 		return service.oldestFailing().Seconds()
 	}); err != nil {
@@ -289,6 +300,11 @@ func (s *HousekeepingService) run(ctx context.Context, report *passReport, daily
 	}
 	if err := s.sweepBlobs(ctx, removing, report); err != nil {
 		return err
+	}
+	if s.unitResults != nil {
+		if _, err := s.unitResults.Prune(ctx, s.unitResultAge); err != nil {
+			report.failures = append(report.failures, err)
+		}
 	}
 	// After the retention, which made the objects of pruned runs unreachable (B117).
 	return s.collectStep(ctx, report, daily)
