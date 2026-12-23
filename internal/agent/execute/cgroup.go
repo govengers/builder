@@ -1,15 +1,12 @@
 package execute
 
 import (
-	"bufio"
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
+	"github.com/govengers/builder/internal/cgroup"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -39,37 +36,24 @@ var ErrCgroupGone = errors.New("the sandbox's cgroup is gone")
 // Processes counts the entries of the cgroup's cgroup.procs: the agent keeps its own pid
 // namespace, so it counts and matches no pid (a process it cannot see reads 0).
 func (c Cgroups) Processes(containerID string) (int, error) {
-	data, err := c.read(containerID, "cgroup.procs")
+	data, err := c.read(containerID, cgroup.ProcessesFile)
 	if err != nil {
 		return 0, err
 	}
-	count := 0
-	for line := range strings.Lines(string(data)) {
-		if strings.TrimSpace(line) != "" {
-			count++
-		}
-	}
-	return count, nil
+	return cgroup.Processes(data), nil
 }
 
 // OOMKills reads oom_kill of the cgroup's memory.events: the kills of its whole life (B88).
 func (c Cgroups) OOMKills(containerID string) (int64, error) {
-	data, err := c.read(containerID, "memory.events")
+	data, err := c.read(containerID, cgroup.EventsFile)
 	if err != nil {
 		return 0, err
 	}
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	for scanner.Scan() {
-		name, value, found := strings.Cut(scanner.Text(), " ")
-		if found && name == "oom_kill" {
-			kills, err := strconv.ParseInt(strings.TrimSpace(value), 10, 64)
-			if err != nil {
-				return 0, fmt.Errorf("memory.events of %s: oom_kill %q: %w", containerID, value, err)
-			}
-			return kills, nil
-		}
+	kills, err := cgroup.OOMKills(data)
+	if err != nil {
+		return 0, fmt.Errorf("memory.events of %s: %w", containerID, err)
 	}
-	return 0, fmt.Errorf("memory.events of %s has no oom_kill", containerID)
+	return kills, nil
 }
 
 // read reads a file of the container's cgroup; a cgroup that is gone is ErrCgroupGone.
