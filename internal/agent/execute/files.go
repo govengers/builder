@@ -223,7 +223,8 @@ func RemoveLog(directory string) error {
 // removeDurably removes name from directory and syncs the directory, so a restart does not find it
 // again; then it removes the directory if it is empty, the last of the run's files gone, and syncs
 // its parent. A file already gone is no error, and its directory's sync and removal are done all
-// the same: a retry after a failed sync finishes them.
+// the same: a retry after a failed sync finishes them. A directory already gone is none either:
+// the run's files have removers of their own, and two may find it empty at once.
 func removeDurably(directory, name string) error {
 	if err := os.Remove(filepath.Join(directory, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", name, err)
@@ -234,7 +235,7 @@ func removeDurably(directory, name string) error {
 		}
 		return err
 	}
-	if err := os.Remove(directory); err != nil {
+	if err := os.Remove(directory); err != nil && !errors.Is(err, os.ErrNotExist) {
 		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, os.ErrExist) {
 			return nil // another file of the run is still there
 		}
