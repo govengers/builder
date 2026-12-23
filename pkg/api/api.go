@@ -443,13 +443,15 @@ type StageTotal struct {
 // could answer it (design B74). RequestID is the client's id of this request, made once per
 // request and sent again with each retry: a repeat with the same key, project and request id
 // answers the run the first one created, with a new push token while it waits for its push
-// (design B131).
+// (design B131). Line names where the caller works, 64 hex digits (design B127): once queued, the
+// run replaces the older runs of the same key, project, recipe and line that have not started.
 type RequestRunRequest struct {
 	Project   string     `json:"project" validate:"required"`
 	Recipe    string     `json:"recipe" validate:"required"`
 	Ref       *string    `json:"ref,omitempty"`
 	Fresh     *bool      `json:"fresh,omitempty"`
 	RequestID *uuid.UUID `json:"requestId,omitempty"`
+	Line      *string    `json:"line,omitempty"`
 }
 
 // RequestedRunItem is a run just requested: the run, the ref its snapshot is pushed to and,

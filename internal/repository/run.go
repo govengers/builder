@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -106,10 +107,12 @@ func (r *RunRepository) Get(ctx context.Context, listQuery *query.ListQuery) (*m
 type NewRunParameters struct {
 	// ID is the run's id, a UUIDv7 the caller made: a run with ref pins its commit under it before
 	// the row exists (B75).
-	ID            uuid.UUID
-	Recipe        model.Recipe
-	Image         string
-	Fresh         bool
+	ID     uuid.UUID
+	Recipe model.Recipe
+	Image  string
+	Fresh  bool
+	// Line is the run's line (B142), empty for none.
+	Line          string
 	State         model.RunState
 	Commit        *string
 	PushTokenHash []byte
@@ -208,7 +211,7 @@ func insertRun(ctx context.Context, queries *sqlc.Queries, projectID uuid.UUID, 
 		TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 		Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 		CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
-		RequestID: parameters.RequestID,
+		RequestID: parameters.RequestID, Line: optionalText(parameters.Line),
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CreatedRun{}, ErrOtherRequest // the request id's run exists and asks something else
@@ -287,23 +290,30 @@ func (r *RunRepository) MoveAtDeadline(ctx context.Context, id uuid.UUID, operat
 	return r.move(ctx, id, operation, &maintenanceGuard{until: maintenanceUntil}, move)
 }
 
+// lockAnswerKey orders a move that judges its run's key against an answer of the same key (B74):
+// one lock call on the finish.
+func lockAnswerKey(ctx context.Context, queries *sqlc.Queries, current, next model.Run) error {
+	if !judgesItsKey(current, next) {
+		return nil
+	}
+	return queries.LockAnswerKey(ctx, next.AnswerKey().LockID())
+}
+
 // maintenanceGuard is the end of a collection's window a move expects the run to hold.
 type maintenanceGuard struct{ until *time.Time }
 
 // move is Move, guarded besides on the run's maintenance end when guard is set.
 func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string, guard *maintenanceGuard, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var moved *model.Run
-	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
+	audited := map[string]string{"id": id.String()}
+	change := Change{Operation: operation, Parameters: audited}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		current, next, err := decideMove(ctx, queries, id, move)
 		if err != nil {
 			return err
 		}
-		if judgesItsKey(*current, next) {
-			// Ordered against an answer of the same key (B74): one lock call on the finish.
-			if err := queries.LockAnswerKey(ctx, next.AnswerKey().LockID()); err != nil {
-				return err
-			}
+		if err := lockAnswerKey(ctx, queries, *current, next); err != nil {
+			return err
 		}
 		if next.State == current.State && next.Fence() == current.Fence() {
 			moved = current // a repeated move, idempotent where the model allows it (B66); a raised fence is a move (B83)
@@ -324,6 +334,9 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 				return err
 			}
 			return errNoChange
+		}
+		if err := supersede(ctx, queries, *current, next, audited); err != nil {
+			return err
 		}
 		moved, err = getRun(ctx, queries, id)
 		return err
@@ -354,6 +367,28 @@ func (r *RunRepository) MoveThrough(ctx context.Context, id uuid.UUID, operation
 		return nil, fmt.Errorf("move run %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// supersede cancels, as next is queued, the older runs of its line that have not started (B142),
+// and names them in the move's audit row. A run that ends at its intake (QueueRefused) is never
+// queued and replaces nothing.
+func supersede(ctx context.Context, queries *sqlc.Queries, current, next model.Run, audited map[string]string) error {
+	if current.State != model.RunStateWaiting || next.State != model.RunStateQueued || next.Line == "" {
+		return nil
+	}
+	replaced, err := queries.SupersedeRuns(ctx, sqlc.SupersedeRunsParams{
+		Summary: model.SummarySuperseded(next.ID), RequestedBy: next.RequestedBy, ProjectID: next.ProjectID,
+		Recipe: next.Recipe.Name, Line: next.Line, Newer: next.ID,
+	})
+	if err != nil || len(replaced) == 0 {
+		return err
+	}
+	names := make([]string, len(replaced))
+	for index, run := range replaced {
+		names[index] = run.String()
+	}
+	audited["superseded"] = strings.Join(names, ",")
+	return nil
 }
 
 // writeMove writes a decided move: its assignment first (B83), then the run with one guarded
@@ -756,6 +791,9 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 		},
 	}
 	run.Load = loadFrom(row.Load)
+	if row.Line != nil {
+		run.Line = *row.Line
+	}
 	if row.WorkspaceCommit != nil {
 		run.WorkspaceCommit = *row.WorkspaceCommit
 	}

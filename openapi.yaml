@@ -2729,6 +2729,9 @@
           "fresh": {
             "type": "boolean"
           },
+          "line": {
+            "type": "string"
+          },
           "project": {
             "type": "string"
           },

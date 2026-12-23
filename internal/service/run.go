@@ -179,7 +179,7 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 		}
 		return repository.NewRunParameters{
 			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
-			RequestedBy: caller.KeyID, RequestID: run.RequestID,
+			RequestedBy: caller.KeyID, RequestID: run.RequestID, Line: run.Line,
 		}, nil
 	})
 	if errors.Is(err, model.ErrNotFound) {

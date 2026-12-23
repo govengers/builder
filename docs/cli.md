@@ -96,6 +96,13 @@ the process list, the configuration files and every output.
 | `--no-follow` | stop after the push (exit 0) and print how to follow the run |
 | `--cancel-on-interrupt` | on Ctrl-C, cancel the run (exit 3) instead of leaving it running |
 | `--fresh` | execute the recipe even when the record could answer the run |
+| `--no-supersede` | keep the runs of this worktree and branch that have not started |
+
+A run without `--ref` names where you work: a hash over an id that `builder` writes once into the
+worktree's git directory (`builder-line`) and the current branch. Once such a run is queued, the
+earlier runs of the same API key, project, recipe and line that have not started are cancelled,
+their summary naming the run that replaced them, and a command still following or pushing one of
+them exits 3. A run that is executing is never touched.
 
 A run whose tree, recipe and image were green in an earlier run of the project, at most seven
 days ago by default and with no red run of them since, is answered from the record (design B74): it finishes green at once, without a

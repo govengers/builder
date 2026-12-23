@@ -115,6 +115,8 @@ type Run struct {
 	TreeTotals *TreeTotals
 	// Fresh is a run its requester asked to execute whatever the record holds (B74).
 	Fresh bool
+	// Line is where its requester works (B127), empty for none.
+	Line string
 	// AnsweredFrom is the executed run whose verdict answered this one, SavedSeconds that run's
 	// execution time (B74); both nil for a run that executed.
 	AnsweredFrom *uuid.UUID
@@ -529,7 +531,16 @@ type NewRun struct {
 	// RequestID is the client's id of this request, nil without one: a request repeated with the
 	// same key, project and request id answers the run the first one created (B131).
 	RequestID *uuid.UUID
+	// Line names where the caller works, empty for none: queued, the run replaces the older runs
+	// of its line that have not started (B127, B142).
+	Line string
 }
+
+// linePattern is a line: the hex of a SHA-256.
+var linePattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// SummarySuperseded is the summary of a run that run replaced before it started (B142).
+func SummarySuperseded(run uuid.UUID) string { return "superseded by run " + run.String() }
 
 // Validate names the fields of the run that break a rule.
 func (r NewRun) Validate() error {
@@ -545,6 +556,9 @@ func (r NewRun) Validate() error {
 	}
 	if r.RequestID != nil && *r.RequestID == uuid.Nil {
 		broken.add("requestId", "a UUID other than the nil UUID")
+	}
+	if r.Line != "" && !linePattern.MatchString(r.Line) {
+		broken.add("line", "64 lower-case hex digits")
 	}
 	return broken.err()
 }

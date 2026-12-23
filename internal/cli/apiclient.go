@@ -103,6 +103,9 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 	if request.Fresh {
 		body.Fresh = &request.Fresh
 	}
+	if request.Line != "" {
+		body.Line = &request.Line
+	}
 	for attempt := 1; ; attempt++ {
 		requested, err := c.client.RequestRun(ctx, body, nil)
 		if err == nil {

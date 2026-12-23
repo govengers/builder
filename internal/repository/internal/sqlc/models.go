@@ -167,6 +167,7 @@ type Run struct {
 	RequestID          *uuid.UUID
 	TimedOut           bool
 	Load               []byte
+	Line               *string
 }
 
 type RunFact struct {

@@ -5,9 +5,9 @@
 -- conflict). A repeat of a run that still waits for its push takes the new push token's hash: the
 -- first answer, and its token, may never have reached the client. The run's id and its token's
 -- hash say which happened.
-INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, queued_at)
+INSERT INTO runs (id, project_id, recipe, command, units, timeout_seconds, kind, image, state, commit_hash, push_token_hash, requested_by, fresh, request_id, queued_at, line)
 VALUES (@id, @project_id, @recipe, @command, @units, @timeout_seconds, @kind, @image, @state, @commit_hash, @push_token_hash, @requested_by, @fresh, sqlc.narg(request_id),
-        CASE WHEN @state::text = 'queued' THEN now() END)
+        CASE WHEN @state::text = 'queued' THEN now() END, sqlc.narg(line))
 ON CONFLICT (requested_by, project_id, request_id) WHERE request_id IS NOT NULL DO UPDATE SET
     push_token_hash = CASE WHEN runs.state = 'waiting' AND runs.push_token_hash IS NOT NULL THEN EXCLUDED.push_token_hash ELSE runs.push_token_hash END
 WHERE runs.recipe = EXCLUDED.recipe AND runs.fresh = EXCLUDED.fresh
@@ -261,3 +261,13 @@ FROM runs JOIN projects ON projects.id = runs.project_id LEFT JOIN run_files ON 
 WHERE runs.state = 'running' AND runs.agent_id = @agent_id
 ORDER BY runs.started_at, runs.id
 LIMIT 1000;
+
+-- name: SupersedeRuns :many
+-- The runs a newer one of their line replaces as it is queued (B142): the older runs of its
+-- requester, project, recipe and line that have not started. Run ids are UUIDv7s of the request's
+-- time, so older is smaller; a run only ever locks older ones, so two cannot deadlock.
+UPDATE runs SET state = 'cancelled', summary = @summary, cancelled_at = clock_timestamp()
+WHERE state IN ('waiting', 'queued')
+    AND requested_by = @requested_by AND project_id = @project_id AND recipe = @recipe
+    AND line = @line::text AND id < @newer
+RETURNING id;
