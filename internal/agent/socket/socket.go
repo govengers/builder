@@ -24,6 +24,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/retryafter"
 )
 
 // Rhythm is the timing of the socket (B82, B85); a zero field takes its default. Tests shorten it.
@@ -265,11 +266,13 @@ func (s *Socket) Run(ctx context.Context) error {
 		if ended.welcomed && ended.code != protocol.CloseReplaced {
 			wait = s.rhythm.BackoffFirst
 		}
+		// A rate limit's wait is heeded under the same caps, and counts from its answer: what its
+		// dial took is not off it, so a slow answer is never followed by a dial at once (B164).
 		var spent time.Duration // of the standby cap, by a dial that got no welcome or was replaced
-		if !ended.welcomed || ended.code == protocol.CloseReplaced {
+		if (!ended.welcomed || ended.code == protocol.CloseReplaced) && ended.after == 0 {
 			spent = time.Since(dialled)
 		}
-		if err := s.pause(ctx, wait, healable(ended.code), spent); err != nil {
+		if err := s.pause(ctx, max(wait, ended.after), healable(ended.code), spent); err != nil {
 			return err
 		}
 		wait = min(2*wait, s.rhythm.BackoffCap)
@@ -327,6 +330,8 @@ type ending struct {
 	welcomed bool
 	code     int
 	err      error
+	// after is the wait a rate limit's Retry-After asked for at the handshake (B164), 0 without one.
+	after time.Duration
 }
 
 // connect dials once, says hello, and serves the connection until it ends. The dial has one
@@ -398,10 +403,7 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 		_ = response.Body.Close()
 	}
 	if err != nil {
-		if ctx.Err() == nil && (isTimeout(err) || errors.Is(err, context.DeadlineExceeded) || !time.Now().Before(deadline)) {
-			return ending{err: fmt.Errorf("%w: the handshake: %w", errNoWelcome, err)}
-		}
-		return ending{err: err}
+		return noConnection(ctx, response, err, deadline)
 	}
 	defer func() { _ = conn.Close() }()
 	current := &connection{conn: conn, deadline: deadline, ended: make(chan struct{})}
@@ -432,6 +434,30 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 	s.mutex.Unlock()
 	current.end(we)
 	return ending{welcomed: true, err: err}
+}
+
+// noConnection is how a dial that failed with err ended.
+func noConnection(ctx context.Context, response *http.Response, err error, deadline time.Time) ending {
+	if ctx.Err() != nil {
+		return ending{err: err}
+	}
+	// A rate limit that arrived is heeded, however late its answer ended.
+	if after := askedWait(response); after > 0 {
+		return ending{err: err, after: after}
+	}
+	if isTimeout(err) || errors.Is(err, context.DeadlineExceeded) || !time.Now().Before(deadline) {
+		return ending{err: fmt.Errorf("%w: the handshake: %w", errNoWelcome, err)}
+	}
+	return ending{err: err}
+}
+
+// askedWait is the wait a rate limit (429) asks for at a handshake, 0 for none.
+func askedWait(response *http.Response) time.Duration {
+	if response == nil || response.StatusCode != http.StatusTooManyRequests {
+		return 0
+	}
+	after, _ := retryafter.Of(response.Header)
+	return after
 }
 
 // refuseAnotherVersion closes a connection whose server chose another subprotocol with 4409, before

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/govengers/builder/internal/retryafter"
 )
 
 // outgoingRequest is what the relay sends beside the route: git's forwarded headers and body,
@@ -73,7 +75,8 @@ func (s *Session) checkAnswer(response *http.Response, route route, built string
 		return s.refusal(ReasonRedirect, fmt.Sprintf("the origin answered HTTP %d", response.StatusCode))
 	}
 	if response.StatusCode != http.StatusOK {
-		return &StatusError{Status: response.StatusCode}
+		after, _ := retryafter.Of(response.Header)
+		return &StatusError{Status: response.StatusCode, RetryAfter: after}
 	}
 	if contentType := response.Header.Get("Content-Type"); !hasMediaType(contentType, route.answerType) {
 		return s.refusal(route.wrongAnswer, "content type "+printable(contentType))

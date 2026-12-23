@@ -1004,3 +1004,96 @@ func TestAReplacedConnectionsTimeCountsInTheStandbyCap(t *testing.T) {
 	})
 	require.LessOrEqual(t, <-waits, standbyCap-lasted)
 }
+
+// The wait before the next dial after a handshake the server refused (B82, B85, B164): a standby's
+// 503 keeps the standby cap; a rate limit is waited as asked, under the backoff's cap; while the
+// agent holds a running run it dials every holding cap; where the standby cap and a rate limit both
+// apply, the shorter one wins, and it is never no wait.
+func TestTheWaitAfterARefusedHandshake(t *testing.T) {
+	t.Parallel()
+	const second = time.Second
+	rhythm := quick
+	rhythm.BackoffCap, rhythm.StandbyCap, rhythm.WelcomeTimeout = 10*second, 2*second, 500*time.Millisecond
+	for name, row := range map[string]struct {
+		standbys, holding, stalls bool
+		status                    int
+		retryAfter                string
+		standbyCap                time.Duration // the rhythm's where 0
+		atLeast, atMost           time.Duration
+	}{
+		"a standby's 503":                        {standbys: true, status: http.StatusServiceUnavailable, retryAfter: "3", atMost: second},
+		"a standby's 503 while holding":          {standbys: true, holding: true, status: http.StatusServiceUnavailable, retryAfter: "3", atMost: rhythm.HoldingCap},
+		"a rate limit past the standby cap":      {standbys: true, status: http.StatusTooManyRequests, retryAfter: "3", atLeast: rhythm.StandbyCap, atMost: rhythm.StandbyCap},
+		"a rate limit within the standby cap":    {standbys: true, status: http.StatusTooManyRequests, retryAfter: "1", atLeast: second, atMost: second + second/5},
+		"a rate limit while holding":             {standbys: true, holding: true, status: http.StatusTooManyRequests, retryAfter: "3", atLeast: rhythm.HoldingCap, atMost: rhythm.HoldingCap},
+		"a rate limit slower than the cap":       {standbys: true, stalls: true, status: http.StatusTooManyRequests, retryAfter: "3", standbyCap: 200 * time.Millisecond, atLeast: 200 * time.Millisecond, atMost: 200 * time.Millisecond},
+		"without standbys, a 503":                {status: http.StatusServiceUnavailable, retryAfter: "3", atMost: second},
+		"without standbys, a rate limit":         {status: http.StatusTooManyRequests, retryAfter: "3", atLeast: 3 * second, atMost: 3*second + 3*second/5},
+		"without standbys, a rate limit holding": {holding: true, status: http.StatusTooManyRequests, retryAfter: "3", atLeast: rhythm.HoldingCap, atMost: rhythm.HoldingCap},
+		"without standbys, a stalled rate limit": {stalls: true, status: http.StatusTooManyRequests, retryAfter: "3", atLeast: 3 * second, atMost: 3*second + 3*second/5},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			fence := 0
+			if row.standbys {
+				fence = 570
+			}
+			rhythm := rhythm
+			if row.standbyCap > 0 {
+				rhythm.StandbyCap = row.standbyCap
+			}
+			server := welcomesThenRefuses(t, fence, row.status, row.retryAfter, row.stalls)
+			waits := make(chan time.Duration, 1)
+			var dials atomic.Int32
+			run(t, server.URL, "bld_key", rhythm, func(options *socket.Options) {
+				options.Holding = func() bool { return row.holding }
+				options.Wait = func(ctx context.Context, wait time.Duration) error {
+					if dials.Add(1) == 1 {
+						return nil // after the welcomed connection
+					}
+					select {
+					case waits <- wait:
+					default:
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			})
+			select {
+			case wait := <-waits:
+				require.GreaterOrEqual(t, wait, row.atLeast)
+				require.LessOrEqual(t, wait, row.atMost)
+				require.Positive(t, wait)
+			case <-time.After(5 * second):
+				t.Fatal("no wait after the refusal")
+			}
+		})
+	}
+}
+
+// welcomesThenRefuses welcomes its first dial with fence as fenceSeconds and ends that connection;
+// every later handshake it answers with status and retryAfter, and stalls leaves that answer open.
+func welcomesThenRefuses(t *testing.T, fence, status int, retryAfter string, stalls bool) *httptest.Server {
+	t.Helper()
+	welcoming := welcomedOnce(t, fence, nil)
+	ended := make(chan struct{})
+	var dials atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if dials.Add(1) == 1 {
+			welcoming.server.Config.Handler.ServeHTTP(writer, request)
+			return
+		}
+		writer.Header().Set("Retry-After", retryAfter)
+		if !stalls {
+			writer.WriteHeader(status)
+			return
+		}
+		writer.Header().Set("Content-Length", "64")
+		writer.WriteHeader(status)
+		writer.(http.Flusher).Flush() //nolint:forcetypeassert // httptest's writer flushes
+		<-ended
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(ended) }) // before the server's Close
+	return server
+}

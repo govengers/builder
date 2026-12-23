@@ -346,6 +346,17 @@ may hold an older epoch. In this order:
 A restored or copied data directory keeps the original's `installation-id` (see "What the server's container
 needs").
 
+### The leader's address (design B164)
+
+In a cluster the leader names itself in the EndpointSlice `<service>-leader`, its epoch in an annotation. It
+never replaces a slice of a higher epoch, nor one whose epoch it cannot read (the event
+`leader_address.publish` says which, `builder_leader_address_published` stays 0). The two are mended differently:
+
+- **The epoch cannot be read.** Delete the slice: the leader makes it anew.
+- **A higher epoch**, as after a database restored to an earlier state. Stop all servers, delete the slice, then
+  start them. Never delete it while one runs: a superseded leader stays out, and an older one could write itself
+  in.
+
 ## Shutdown
 
 On SIGTERM the server answers readiness with 503, waits `READINESS_DELAY_SECONDS`, drains HTTP requests

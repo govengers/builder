@@ -2,9 +2,11 @@ package agent_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -136,4 +138,29 @@ func TestTheClosingPartsInputsAreFetched(t *testing.T) {
 	}), execute.Result{})
 	require.NotNil(t, refused)
 	assert.Equal(t, "the input lint/a could not be fetched", refused.Summary)
+}
+
+// refusing are files whose server refuses every upload for now, until the transfer's ctx ends.
+type refusing struct{ fakeFiles }
+
+func (r *refusing) Put(ctx context.Context, _ uuid.UUID, _, _ string, _ bool) (string, error) {
+	<-ctx.Done()
+	return "", errors.Join(hostshare.ErrUnavailable, ctx.Err())
+}
+
+// The upload of a part's outputs ends when the leader would end the run (B85, B164): 15 minutes of
+// preparation, the recipe's timeout and 5 more after the agent began.
+func TestAnUploadEndsWithTheRunsBound(t *testing.T) {
+	t.Parallel()
+	executions := executionsWithFiles(t, &refusing{})
+	declares := command(func(assign *protocol.Assign) { assign.Outputs, assign.Timeout = []string{"cover.out"}, 60 })
+	bounded, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	began := time.Now().Add(-(15*time.Minute + time.Minute + 5*time.Minute) + time.Second)
+	outcome := agent.ResultsOf(bounded, executions, began, declares, ended(t, model.VerdictGreen, 0, map[string]string{"cover.out": "1"}))
+
+	require.NoError(t, bounded.Err(), "the run's bound ended it, not the test's")
+	require.NotNil(t, outcome)
+	assert.Equal(t, protocol.Outcome{Verdict: "errored", Summary: "the output cover.out could not be uploaded"}, *outcome)
 }

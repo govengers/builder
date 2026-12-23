@@ -1,6 +1,7 @@
 package hostshare
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +18,9 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+
+	"github.com/govengers/builder/internal/client/origin"
+	"github.com/govengers/builder/internal/retryafter"
 )
 
 // Files are the files between agents (design B144): an assignment puts files of its run through
@@ -61,9 +65,10 @@ const (
 type ServerFilesOptions struct {
 	ServerURL string
 	Key       string
-	// Stall and RetryFirst are fileStall and fileRetryFirst when zero.
+	// Stall, RetryFirst and RetryCap are fileStall, fileRetryFirst and fileRetryCap when zero.
 	Stall      time.Duration
 	RetryFirst time.Duration
+	RetryCap   time.Duration
 }
 
 // serverFiles is Files over the server's routes, one transfer per hash at a time.
@@ -73,6 +78,7 @@ type serverFiles struct {
 	client     *http.Client
 	stall      time.Duration
 	retryFirst time.Duration
+	retryCap   time.Duration
 	turns      *turns // one transfer per hash at a time
 }
 
@@ -90,7 +96,7 @@ func NewServerFiles(options *ServerFilesOptions) (Files, error) {
 	transport.ExpectContinueTimeout = fileContinueWait
 	transport.DisableCompression = true
 	files := &serverFiles{
-		turns: newTurns(), base: base, key: options.Key, stall: options.Stall, retryFirst: options.RetryFirst,
+		turns: newTurns(), base: base, key: options.Key, stall: options.Stall, retryFirst: options.RetryFirst, retryCap: cmp.Or(options.RetryCap, fileRetryCap),
 		client: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
 	if files.stall == 0 {
@@ -131,7 +137,8 @@ func (f *serverFiles) Get(ctx context.Context, assignment uuid.UUID, hash, desti
 }
 
 // transfer runs attempt in the hash's turn until it succeeds, fails for good or ctx ends:
-// ErrUnavailable is tried again, with a growing wait. attempt's ctx ends when nothing moved for
+// ErrUnavailable is tried again, with a growing wait up to the cap, and no sooner than the server
+// asked for, however long. attempt's ctx ends when nothing moved for
 // the stall window; moved restarts it.
 func (f *serverFiles) transfer(ctx context.Context, hash string, attempt func(ctx context.Context, moved func()) error) error {
 	release, err := f.turns.admit(ctx, hash)
@@ -150,14 +157,14 @@ func (f *serverFiles) transfer(ctx context.Context, hash string, attempt func(ct
 			return err
 		}
 		wideevent.FromContext(ctx).Err("files.retried", err)
-		timer := time.NewTimer(wait)
+		timer := time.NewTimer(max(wait, RetryAfter(err)))
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
 			return errors.Join(err, ctx.Err())
 		}
-		wait = min(2*wait, fileRetryCap)
+		wait = min(2*wait, f.retryCap)
 	}
 }
 
@@ -268,8 +275,9 @@ func (f *serverFiles) send(ctx context.Context, hash string, asked outgoing) (*h
 		return nil, ErrFileTooLarge
 	case status == http.StatusInsufficientStorage:
 		return nil, ErrNoServerRoom
-	case status >= http.StatusInternalServerError:
-		return nil, fmt.Errorf("%w: status %d", ErrUnavailable, status)
+	case status >= http.StatusInternalServerError, status == http.StatusTooManyRequests:
+		after, _ := retryafter.Of(response.Header)
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, &origin.StatusError{Status: status, RetryAfter: after})
 	default:
 		return nil, fmt.Errorf("hostshare: the server refused the file with status %d", status)
 	}

@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"runtime"
@@ -103,4 +105,36 @@ func TestStandbysReachTheAgentsHub(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A server among standbys is ready when it leads, paused or not, or is warm (B164);
+// /api/ready goes on meaning that it leads.
+func TestAServerIsStandbyReadyWhenItLeadsOrIsWarm(t *testing.T) {
+	t.Parallel()
+	probes, err := health.New(&health.Options{Checks: map[string]health.Check{
+		"leadership": func(context.Context) error { return errStandby },
+	}})
+	require.NoError(t, err)
+	waiting := &front{health: probes}
+	standby := standbyHandler(probes)
+	waiting.handler.Store(&standby)
+	status := func(route string) int {
+		recorded := httptest.NewRecorder()
+		waiting.ServeHTTP(recorded, httptest.NewRequestWithContext(t.Context(), http.MethodGet, route, nil))
+		return recorded.Code
+	}
+
+	require.Equal(t, http.StatusServiceUnavailable, status(standbyRoute), "a server that is not warm")
+	waiting.warm.Store(true)
+	require.Equal(t, http.StatusOK, status(standbyRoute), "a warm standby")
+	require.Equal(t, http.StatusServiceUnavailable, status(health.ReadinessRoute))
+	require.Equal(t, http.StatusOK, status(health.LivenessRoute))
+
+	waiting.warm.Store(false)
+	waiting.current.Store(&application{})
+	require.Equal(t, http.StatusOK, status(standbyRoute), "a leader")
+
+	require.NoError(t, drainer{health: waiting, wait: wait}.drain(t.Context(), &http.Server{ReadHeaderTimeout: time.Second}, nil))
+	require.Equal(t, http.StatusServiceUnavailable, status(standbyRoute), "a draining server")
+	require.Equal(t, http.StatusServiceUnavailable, status(health.ReadinessRoute))
 }
