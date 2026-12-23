@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"errors"
 	"os"
 	"time"
@@ -9,6 +10,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 )
 
@@ -183,18 +185,29 @@ func (d *AgentDispatch) endCopy(run uuid.UUID, owner dispatched) {
 	d.endCopyIn(run, owner, logCompletion)
 }
 
-// endCopyFrom is endCopy for a run that ended at endedAt, which the record says: the bound runs
-// from then, and a copy whose bound passed closes at once. The caller holds the mutex.
-func (d *AgentDispatch) endCopyFrom(run uuid.UUID, owner dispatched, endedAt *time.Time) {
-	if endedAt == nil {
-		d.endCopy(run, owner)
-		return
+// endCopyOf is endCopy for a run whose end the record holds: the bound runs from that end, and a
+// copy whose bound passed, or which no agent owes a logEnd, closes at once. The caller holds the
+// mutex.
+func (d *AgentDispatch) endCopyOf(ended model.Run, owner dispatched) {
+	endedAt := cmp.Or(ended.FinishedAt, ended.CancelledAt)
+	switch {
+	case owesNoLogEnd(ended):
+		d.closeCopy(ended.ID)
+	case endedAt == nil:
+		d.endCopy(ended.ID, owner)
+	case time.Until(endedAt.Add(logCompletion)) > 0:
+		d.endCopyIn(ended.ID, owner, time.Until(endedAt.Add(logCompletion)))
+	default:
+		d.closeCopy(ended.ID)
 	}
-	if remaining := time.Until(endedAt.Add(logCompletion)); remaining > 0 {
-		d.endCopyIn(run, owner, remaining)
-		return
-	}
-	d.closeCopy(run)
+}
+
+// owesNoLogEnd says whether the server gave the run up because its agent lost it: the agent is
+// gone, revoked, abandoned the run or restarted without it, so no logEnd is waited for (B89). A verdict of
+// the agent's own with such a summary is no give-up: its log's tail is still owed.
+func owesNoLogEnd(ended model.Run) bool {
+	return ended.Assignment != nil && ended.Assignment.State == model.AssignmentStateGivenUp &&
+		(ended.Summary == model.SummaryLostAgent || ended.Summary == model.SummaryAgentRestarted || ended.Summary == model.SummaryAgentRevoked)
 }
 
 // endCopyIn is endCopy with the completion's bound after delay; the caller holds the mutex.
