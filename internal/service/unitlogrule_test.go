@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/model"
@@ -263,17 +262,11 @@ func TestAResumeListsTheOwedLogs(t *testing.T) {
 		owed, err := logOwed(context.Background(), application, run)
 		return err != nil || owed
 	}
-	// both listings of a server that begins to serve have succeeded, Run's and the one of the change
-	// feed's first resynchronisation; a listing that failed says so under the same name and goes on
-	require.Eventually(t, func() bool {
-		succeeded := 0
-		for _, event := range application.Events.Matching("name", "run.unit_log_list") {
-			if event[wideevent.KeyOutcome] == wideevent.OutcomeSuccess {
-				succeeded++
-			}
-		}
-		return succeeded >= 2
-	}, testapplication.AwaitDeadline, 10*time.Millisecond, "both listings")
+	// the server listed at its start and at the feed's first resynchronisation, and lists no more: a
+	// listing's worker ends once one succeeded and none was asked for meanwhile
+	awaitResynchronised(t, application, 1)
+	require.Eventually(t, func() bool { return !application.Execution.Dispatcher.ListsUnitLogs() },
+		testapplication.AwaitDeadline, 10*time.Millisecond, "the listings at the start")
 
 	// a debt nothing signals: the table of the owed logs is not in the change feed
 	_, err = application.Pool.Exec(t.Context(), "INSERT INTO run_unit_logs (run_id) VALUES ($1)", run)
