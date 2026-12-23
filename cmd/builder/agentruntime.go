@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/govengers/config/v2"
 	wideevent "github.com/govengers/wide-event-logger"
@@ -19,6 +20,7 @@ import (
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/pods"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/serverconn"
 )
 
 // The API client's rate: client-go's defaults of 5 requests a second and 10 at once are used up by
@@ -118,8 +120,7 @@ func sandboxRuntimeOf(values *agentSettings, registry prometheus.Registerer, emi
 	if err != nil {
 		return sandboxRuntime{}, fmt.Errorf("RUNTIME=%s runs in a pod: %w", values.runtime, err)
 	}
-	connection.QPS, connection.Burst = clusterQueriesPerSecond, clusterBurst
-	client, err := kubernetes.NewForConfig(connection)
+	client, err := clusterClient(connection)
 	if err != nil {
 		return sandboxRuntime{}, fmt.Errorf("the cluster's client: %w", err)
 	}
@@ -138,6 +139,21 @@ func sandboxRuntimeOf(values *agentSettings, registry prometheus.Registerer, emi
 	return kubernetesRuntime(values, clusterPlace{client: client, namespace: strings.TrimSpace(string(namespace)), nameservers: nameservers},
 		registry, emitter), nil
 }
+
+// clusterClient is the pods' runtime's client of the cluster connection names. Its connections
+// notice a dead API server's node, without the bound of unacknowledged bytes: its watches are
+// long and silent.
+func clusterClient(connection *rest.Config) (*kubernetes.Clientset, error) {
+	connection.QPS, connection.Burst = clusterQueriesPerSecond, clusterBurst
+	connection.Dial = serverconn.KeepaliveDialer(clusterDialTimeout).DialContext
+	if err := serverconn.PingClientGo(); err != nil {
+		return nil, err
+	}
+	return kubernetes.NewForConfig(connection)
+}
+
+// clusterDialTimeout bounds a dial of the cluster's API, as client-go's own does.
+const clusterDialTimeout = 30 * time.Second
 
 // resolverFile is where the agent's pod reads its DNS from: the cluster's own, since the pod keeps
 // Kubernetes' default policy.

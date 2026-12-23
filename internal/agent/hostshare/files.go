@@ -21,6 +21,7 @@ import (
 
 	"github.com/govengers/builder/internal/client/origin"
 	"github.com/govengers/builder/internal/retryafter"
+	"github.com/govengers/builder/internal/serverconn"
 )
 
 // Files are the files between agents (design B144): an assignment puts files of its run through
@@ -92,7 +93,7 @@ func NewServerFiles(options *ServerFilesOptions) (Files, error) {
 	if err != nil {
 		return nil, err
 	}
-	transport := serverTransport()
+	transport := serverconn.Transport(serverTransport(), serverconn.KeepaliveDialer(serverDialTimeout))
 	transport.ExpectContinueTimeout = fileContinueWait
 	transport.DisableCompression = true
 	files := &serverFiles{

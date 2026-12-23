@@ -15,6 +15,7 @@ import (
 
 	"github.com/govengers/builder/internal/netfail"
 	"github.com/govengers/builder/internal/patience"
+	"github.com/govengers/builder/internal/serverconn"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -42,8 +43,23 @@ type APIClientOptions struct {
 // defaultRequestTimeout bounds a request of the API when the options name none.
 const defaultRequestTimeout = 30 * time.Second
 
+// connectTimeout bounds a dial of the server, as http.DefaultTransport's does.
+const connectTimeout = 30 * time.Second
+
 // runsPageSize is how many runs `builder runs` lists.
 const runsPageSize = 50
+
+// serverTransport is the standard transport with connections that notice a silent server.
+func serverTransport() *http.Transport {
+	standard := http.DefaultTransport.(*http.Transport).Clone() //nolint:forcetypeassert // net/http's own
+	return serverconn.Transport(standard, serverconn.Dialer(connectTimeout))
+}
+
+// ProbeDefaultRequests has the process's default transport notice a silent server: the generated
+// commands (`builder api`) build their client themselves and take no transport.
+func ProbeDefaultRequests() {
+	http.DefaultTransport = serverTransport()
+}
 
 // NewAPIClient answers a client, or an error for a missing key or a server URL that is not http
 // or https.
@@ -61,7 +77,7 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 	}
 	transport := options.Transport
 	if transport == nil {
-		transport = http.DefaultTransport
+		transport = serverTransport()
 	}
 	generated, err := apiclient.New(&client.Options{
 		BaseURL: server.JoinPath("api", "v1").String(),

@@ -25,6 +25,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/retryafter"
+	"github.com/govengers/builder/internal/serverconn"
 )
 
 // Rhythm is the timing of the socket (B82, B85); a zero field takes its default. Tests shorten it.
@@ -392,7 +393,7 @@ func (s *Socket) dialAndServe(ctx context.Context, we *wideevent.Event) ending {
 		}
 	}()
 	dialer := websocket.Dialer{Subprotocols: []string{protocol.Subprotocol}, NetDialContext: func(dialContext context.Context, network, address string) (net.Conn, error) {
-		raw, err := (&net.Dialer{}).DialContext(dialContext, network, address)
+		raw, err := serverconn.KeepaliveDialer(0).DialContext(dialContext, network, address)
 		if err == nil {
 			unwatch = context.AfterFunc(ctx, func() { _ = raw.Close() })
 		}

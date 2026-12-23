@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/govengers/builder/internal/client/origin"
+	"github.com/govengers/builder/internal/serverconn"
 )
 
 // ErrUnavailable is a fetch over the network that did not get through for now: the server or the
@@ -82,11 +82,10 @@ func parseServerURL(serverURL string) (*url.URL, error) {
 
 // serverTransport is a connection to the server of its own: no proxy of the environment.
 func serverTransport() *http.Transport {
-	return &http.Transport{
-		DialContext:         (&net.Dialer{Timeout: serverDialTimeout}).DialContext,
+	return serverconn.Transport(&http.Transport{
 		TLSHandshakeTimeout: serverHandshakeTimeout,
 		IdleConnTimeout:     serverIdleTimeout,
-	}
+	}, serverconn.Dialer(serverDialTimeout))
 }
 
 // serverPath is the URL of path below base.
