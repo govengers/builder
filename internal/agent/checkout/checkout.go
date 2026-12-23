@@ -86,18 +86,26 @@ func New(options *Options) (execute.Checkout, error) {
 func (o Options) checkout(ctx context.Context, assignment execute.Assignment, directory string) error {
 	bounds, known := o.Bounds.Get()
 	if !known {
-		return &execute.SummaryError{Summary: summaryNoBounds, Err: ErrNoBounds}
+		return &execute.SummaryError{Summary: summaryNoBounds, Err: ErrNoBounds, Unread: true}
 	}
-	writer, err := workspace.New(&workspace.Options{Home: o.Home, Bounds: bounds})
-	if err == nil {
-		err = writer.Prepare(ctx, workspace.Preparation{
-			Source: o.Store.GitDirectory(assignment.Project), Directory: directory, Tree: assignment.Tree, Commit: assignment.Commit,
-		})
-	}
+	err := o.prepare(ctx, assignment, directory, bounds)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("checkout.error", err)
 	}
 	return summarized(err)
+}
+
+// prepare writes the assignment's tree from the store its pin is in.
+func (o Options) prepare(ctx context.Context, assignment execute.Assignment, directory string, bounds model.TreeBounds) error {
+	writer, err := workspace.New(&workspace.Options{Home: o.Home, Bounds: bounds})
+	if err != nil {
+		return err
+	}
+	source, err := o.Store.Source(ctx, assignment.Project, assignment.Pin())
+	if err != nil {
+		return err
+	}
+	return writer.Prepare(ctx, workspace.Preparation{Source: source, Directory: directory, Tree: assignment.Tree, Commit: assignment.Commit})
 }
 
 // summarized names B92's two summaries of a workspace's failure, the tree's fault ("the tree

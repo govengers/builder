@@ -21,9 +21,9 @@ import (
 const waitDelay = 5 * time.Second
 
 // Fetch implements Objects (B80 (1), B92, B117 (6), B146): it creates the store once and takes its
-// turn. A commit some pin of the store already names is complete there: it is pinned again locally
+// turn, and answers the generation the pin reads from then on. A commit some pin of the store already names is complete there: it is pinned again locally
 // and the source is not asked. For the others it owns the store (takeStore), replaces one that has
-// outgrown its bounds (bring), opens the source, and starts one `git fetch` at depth 1 of
+// outgrown its bounds or that it cannot fetch into (bring), opens the source, and starts one `git fetch` at depth 1 of
 // them from it, writing refs/pins/<pin>/<commit> in the same process, under a timeout process of its own that kills it
 // after Options.Timeout. The descriptors of the store's lock and of what the source holds go to
 // that process group and the agent closes its own right after the start, so a hold ends with the
@@ -43,14 +43,18 @@ func (s *Store) Fetch(ctx context.Context, project uuid.UUID, pin string, commit
 		return "", fmt.Errorf("hostshare: wait for another fetch of %s: %w", project, err)
 	}
 	defer release()
-	// Inside the turn: a replacement before it may have left no store.
-	if err := s.ensureStore(ctx, project, commits[0]); err != nil {
+	// Inside the turn: one before it may have made the store.
+	directory, exists, err := s.current(project)
+	if err == nil && !exists {
+		err = s.makeStore(ctx, project, directory, commits[0])
+	}
+	if err != nil {
 		return "", err
 	}
-	if err := s.bring(ctx, project, pin, commits); err != nil {
+	if directory, err = s.bring(ctx, project, pin, commits); err != nil {
 		return "", fmt.Errorf("hostshare: fetch %d commits of %s for %s: %w", len(commits), project, pin, err)
 	}
-	return s.GitDirectory(project), nil
+	return directory, nil
 }
 
 // lastOfEach answers the commits, each once, where it is asked for last: git refuses two updates of
@@ -65,76 +69,114 @@ func lastOfEach(commits []string) []string {
 	return unique
 }
 
-// bring makes the commits complete in the store and pins them under pin and as the base: fetched
-// are only those no pin names. A store marked broken, one that outgrew its bounds before a fetch,
-// and one that cannot pin, its objects or refs broken, is replaced, and only while no caller's pin
-// reads it. The caller holds the store's turn.
-func (s *Store) bring(ctx context.Context, project uuid.UUID, pin string, commits []string) error {
-	defer s.measure(ctx, project) // what a fetch installed counts, whatever follows
-	pins, err := s.pins(ctx, s.GitDirectory(project))
+// bring makes the commits complete in the project's newest store, pins them under pin and as the
+// base, and answers that store, which the pin reads from then on. A store that outgrew its bounds
+// before a fetch hands over to an empty one, and so does one that fails for a fault of its own,
+// which is then tried once more. The caller holds the project's turn.
+func (s *Store) bring(ctx context.Context, project uuid.UUID, pin string, commits []string) (string, error) {
+	defer func() {
+		if err := s.retireUnread(ctx, project); err != nil {
+			wideevent.FromContext(ctx).Err("store.remove_error", err)
+		}
+	}()
+	directory, _, err := s.current(project)
+	if err != nil {
+		return "", err
+	}
+	if s.outgrown(directory) {
+		if pins, err := s.pins(ctx, directory); err == nil && len(pins.without(commits)) > 0 {
+			if directory, err = s.handOver(ctx, project, commits[0], outgrownStore); err != nil {
+				return "", err
+			}
+		}
+	}
+	err = s.bringInto(ctx, project, directory, pin, commits)
+	if err == nil || !faultOfTheStore(ctx, err) {
+		return directory, err
+	}
+	wideevent.FromContext(ctx).Err("store.broken", err)
+	if directory, err = s.handOver(ctx, project, commits[0], brokenStore); err != nil {
+		return "", err
+	}
+	return directory, s.bringInto(ctx, project, directory, pin, commits)
+}
+
+// bringInto is bring on one store: fetched are only the commits no pin of it names.
+func (s *Store) bringInto(ctx context.Context, project uuid.UUID, directory, pin string, commits []string) error {
+	defer s.measure(ctx, directory) // what a fetch installed counts, whatever follows
+	holder := reader{project, pin}
+	pins, err := s.pins(ctx, directory)
 	if err != nil {
 		return err
 	}
-	read := pins.anyOfACallerBut(basePin)
-	if !read && (s.broken(project) || len(pins.without(commits)) > 0 && s.outgrown(project)) {
-		if err := s.replace(ctx, project, commits[0]); err != nil {
-			return err
-		}
-		pins = pinSet{}
-	}
 	fetched := pins.without(commits)
 	if len(fetched) > 0 {
-		if err := s.fetchPack(ctx, project, pin, fetched); err != nil {
+		if err := s.fetchPack(ctx, project, directory, pin, fetched); err != nil {
 			return err
 		}
 	}
-	err = s.pinLocally(ctx, project, pin, commits, fetched)
-	if err == nil || ctx.Err() != nil {
+	if err := s.pinLocally(ctx, directory, holder, commits, fetched); err != nil {
 		return err
 	}
-	if read {
-		s.markBroken(ctx, project)
-		return fmt.Errorf("%w: %w", ErrStoreDamaged, err)
+	s.readersMutex.Lock()
+	defer s.readersMutex.Unlock()
+	s.readers[holder] = directory
+	return nil
+}
+
+// sourceError marks a fetch's failure that is the source's, which no other store would spare.
+type sourceError struct{ error }
+
+func (e sourceError) Unwrap() error { return e.error }
+
+// faultOfTheStore says whether a fetch's failure may be the store's: not the source's, the commit's,
+// the timeout's or the caller's end, and not a process killed from outside, a supervisor's whose git
+// may still run.
+func faultOfTheStore(ctx context.Context, err error) bool {
+	var source sourceError
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && !exit.Exited() {
+		return false
 	}
-	wideevent.FromContext(ctx).Err("store.broken", err)
-	return s.refetch(ctx, project, pin, commits)
+	return ctx.Err() == nil && !errors.As(err, &source) && !errors.Is(err, ErrCommitMissing) && !errors.Is(err, ErrTimedOut)
 }
 
 // fetchPack fetches the commits. A fetch into a store without a pack is a whole one, whose size is
 // recorded.
-func (s *Store) fetchPack(ctx context.Context, project uuid.UUID, pin string, commits []string) error {
-	before, err := s.packFiles(project)
+func (s *Store) fetchPack(ctx context.Context, project uuid.UUID, directory, pin string, commits []string) error {
+	before, err := packFiles(directory)
 	if err != nil {
 		return err
 	}
-	if err := s.fetchInto(ctx, project, pin, commits); err != nil {
+	if err := s.fetchInto(ctx, project, directory, pin, commits); err != nil {
 		return err
 	}
 	if len(before) == 0 {
-		if err := s.recordWhole(project); err != nil {
-			wideevent.FromContext(ctx).Err("store.size_error", err) // the store is replaced at its next idle fetch
+		if err := recordWhole(directory); err != nil {
+			wideevent.FromContext(ctx).Err("store.size_error", err) // the store is handed over at its next fetch
 		}
 	}
 	return nil
 }
 
 // fetchInto owns the store, opens the source and runs the fetch; the caller holds the store's turn.
-func (s *Store) fetchInto(ctx context.Context, project uuid.UUID, pin string, commits []string) error {
-	store := s.GitDirectory(project)
-	owned, err := s.ownStore(ctx, project)
+func (s *Store) fetchInto(ctx context.Context, project uuid.UUID, store, pin string, commits []string) error {
+	owned, err := s.ownStore(ctx, store)
 	if err != nil {
 		return err
 	}
 	remote, err := s.source.Open(ctx, project)
 	if err != nil {
 		_ = owned.Close()
-		return err
+		return sourceError{err}
 	}
 	arguments := baseArguments()
 	for _, entry := range remote.Configuration {
 		arguments = append(arguments, "-c", entry)
 	}
-	arguments = append(arguments, "--git-dir="+store, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--no-auto-gc", "--depth=1", remote.URL)
+	// One pack per fetch is what the bounds count: said here too, whatever the store's configuration
+	// still holds.
+	arguments = append(arguments, "-c", "fetch.unpackLimit=1", "--git-dir="+store, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no", "--no-auto-gc", "--depth=1", remote.URL)
 	for _, commit := range commits {
 		arguments = append(arguments, "+"+commit+":refs/pins/"+pin+"/"+commit)
 	}
@@ -143,7 +185,7 @@ func (s *Store) fetchInto(ctx context.Context, project uuid.UUID, pin string, co
 	// A commit the server lacks is git's word alone: the server ends that answer by cutting it,
 	// which the source names as unreachable.
 	if err != nil && failed != nil && ctx.Err() == nil && !errors.Is(err, ErrTimedOut) && !errors.Is(err, ErrCommitMissing) {
-		return fmt.Errorf("%w (git: %v)", failed, err) //nolint:errorlint // git's text must not classify what the source named
+		return sourceError{fmt.Errorf("%w (git: %v)", failed, err)} //nolint:errorlint // git's text must not classify what the source named
 	}
 	if remote.MissingIsFinal && errors.Is(err, ErrCommitMissing) {
 		return fmt.Errorf("%w: %w", ErrCommitFinal, err)
@@ -257,11 +299,11 @@ func classify(ctx context.Context, command *exec.Cmd, err error, stderr string) 
 	}
 }
 
-// measure counts the fetch's new pack into the stores' gauges and names the store's own size on
-// the caller's wide event: the store gains one pack per fetch and only grows until W9b prunes and
-// compacts it (B92).
-func (s *Store) measure(ctx context.Context, project uuid.UUID) {
-	size, err := s.account(project)
+// measure counts the fetch's new pack into the stores' gauges and names the size of the store it
+// went into on the caller's wide event: a store gains one pack per fetch and only grows until it is
+// handed over (B146).
+func (s *Store) measure(ctx context.Context, directory string) {
+	size, err := s.account(directory)
 	we := wideevent.FromContext(ctx)
 	if err != nil {
 		we.Err("store.size_error", err)

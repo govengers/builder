@@ -115,15 +115,15 @@ type objectsAtHand struct{}
 func (objectsAtHand) Fetch(context.Context, uuid.UUID, string, ...string) (string, error) {
 	return "", nil
 }
-func (objectsAtHand) Unpin(context.Context, uuid.UUID, string) error { return nil }
+func (objectsAtHand) Unpin(uuid.UUID, string) {}
+
+func (objectsAtHand) RemoveUnread(context.Context) error { return nil }
 
 func (objectsAtHand) UnpinAllBut(context.Context, func(string) bool) error { return nil }
 
 func (objectsAtHand) Load() error { return nil }
 
-func (objectsAtHand) Repair(context.Context, uuid.UUID, string, string) (bool, error) {
-	return false, nil
-}
+func (objectsAtHand) Repair(context.Context, uuid.UUID, string, string) error { return nil }
 
 // eventsSeen are the Executions the Host builds, with the die and oom events the Host routed to
 // them recorded.

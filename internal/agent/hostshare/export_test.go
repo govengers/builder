@@ -1,5 +1,16 @@
 package hostshare
 
+import "github.com/google/uuid"
+
+// GitDirectory is the store that takes the project's fetches.
+func (s *Store) GitDirectory(project uuid.UUID) string {
+	directory, _, err := s.current(project)
+	if err != nil {
+		panic(err)
+	}
+	return directory
+}
+
 // PanicAfterStart makes every later fetch of store panic once its process started.
 func PanicAfterStart(store *Store) {
 	store.afterStart = func(int) { panic("an injected panic after the fetch started") }

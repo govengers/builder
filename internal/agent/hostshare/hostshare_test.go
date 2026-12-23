@@ -87,7 +87,7 @@ func TestShallowFetchesOfRelatedCommitsStayComplete(t *testing.T) {
 	})
 }
 
-// Unpin removes one pin's refs; another pin's objects stay whole, shared or not.
+// A released pin's refs go with the next fetch; another pin's objects stay whole, shared or not.
 func TestUnpinKeepsAnotherPinsObjects(t *testing.T) {
 	t.Parallel()
 	eachSource(t, func(t *testing.T, source string) {
@@ -100,13 +100,15 @@ func TestUnpinKeepsAnotherPinsObjects(t *testing.T) {
 		_, err = store.Fetch(t.Context(), server.project, "sandbox-b", second)
 		require.NoError(t, err)
 
-		require.NoError(t, store.Unpin(t.Context(), server.project, "sandbox-a"))
+		store.Unpin(server.project, "sandbox-a")
+		_, err = store.Fetch(t.Context(), server.project, "sandbox-b", second) // its refs go with the next fetch
+		require.NoError(t, err)
 
 		require.Empty(t, gitIn(t, gitDirectory, "for-each-ref", "refs/pins/sandbox-a/"))
 		require.Equal(t, second, gitIn(t, gitDirectory, "rev-parse", "refs/pins/sandbox-b/"+second))
 		requirePrepares(t, server, gitDirectory, second)
-		require.NoError(t, store.Unpin(t.Context(), server.project, "sandbox-a"), "unpinning twice is harmless")
-		require.NoError(t, store.Unpin(t.Context(), uuid.New(), "never-fetched"))
+		store.Unpin(server.project, "sandbox-a")
+		store.Unpin(uuid.New(), "never-fetched")
 	})
 }
 
@@ -324,7 +326,7 @@ func TestAKilledSupervisorsGroupKeepsTheStore(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// An unpin's deletion holds the store as long as it runs: killed with its agent mid-deletion, it
+// A deletion of pins holds the store as long as it runs: killed with its agent mid-deletion, it
 // still ends before a new agent's fetch of the same pin writes, so it never deletes that pin
 // (review of #97: the surviving update-ref deleted the new agent's pin).
 func TestAnUnpinOfADeadAgentEndsBeforeANewFetch(t *testing.T) {
@@ -340,7 +342,7 @@ func TestAnUnpinOfADeadAgentEndsBeforeANewFetch(t *testing.T) {
 	script := "#!/bin/sh\ncase \" $* \" in *\" update-ref \"*) echo started > '" + started + "'; sleep 1; git \"$@\"; status=$?; echo done > '" + done + "'; exit $status;; esac\nexec git \"$@\"\n"
 	testprocess.WriteExecutable(t, slow, script)
 	agent := exec.CommandContext(t.Context(), os.Args[0]) //nolint:gosec // G204: this test binary, playing an agent
-	agent.Env = append(os.Environ(), variableAgent+"="+server.data, variableProject+"="+server.project.String(), variableGit+"="+slow, variableUnpin+"=victim")
+	agent.Env = append(os.Environ(), variableAgent+"="+server.data, variableProject+"="+server.project.String(), variableGit+"="+slow, variableUnpin+"=1")
 	require.NoError(t, agent.Start())
 	require.Eventually(t, func() bool { _, err := os.Stat(started); return err == nil }, 30*time.Second, 10*time.Millisecond, "the deletion runs")
 	require.NoError(t, agent.Process.Kill())
@@ -355,7 +357,7 @@ func TestAnUnpinOfADeadAgentEndsBeforeANewFetch(t *testing.T) {
 	require.Equal(t, commit, gitIn(t, next.GitDirectory(server.project), "rev-parse", "refs/pins/victim/"+commit), "the new fetch's pin stays")
 }
 
-// An unpin whose context ends kills its deletion's whole group, a descendant that ignores SIGTERM
+// A sweep whose context ends kills its deletion's whole group, a descendant that ignores SIGTERM
 // included, and leaves the store free.
 func TestACanceledUnpinLeavesNoProcess(t *testing.T) {
 	t.Parallel()
@@ -379,7 +381,7 @@ func TestACanceledUnpinLeavesNoProcess(t *testing.T) {
 		cancel()
 	}()
 
-	err = store.Unpin(ctx, server.project, "pin")
+	err = store.UnpinAllBut(ctx, func(string) bool { return false })
 
 	require.ErrorIs(t, err, context.Canceled)
 	server.requireLocksFree(t, store)
@@ -441,7 +443,7 @@ func TestTheStoresSizeAndPacksAreMeasured(t *testing.T) {
 		stores := directoryBytes(t, store.GitDirectory(server.project)) + directoryBytes(t, store.GitDirectory(other.project))
 		require.InDelta(t, float64(stores), gauges["builder_agent_store_bytes"], 0, "the running total equals the stores' objects")
 
-		require.NoError(t, store.Unpin(t.Context(), server.project, "pin"))
+		store.Unpin(server.project, "pin")
 		// An agent started again reads every store once: its totals equal the disk's before any fetch,
 		// the stores it does not fetch again included (the other project).
 		restartedRegistry := prometheus.NewRegistry()
@@ -459,6 +461,9 @@ func gather(t *testing.T, registry *prometheus.Registry) map[string]float64 {
 	require.NoError(t, err)
 	gauges := map[string]float64{}
 	for _, family := range families {
+		if family.GetName() == "builder_agent_store_handovers_total" {
+			continue // a counter by reason: handovers
+		}
 		require.Len(t, family.GetMetric(), 1)
 		require.Empty(t, family.GetMetric()[0].GetLabel(), "no label: a project's id is no label value (MET-004)")
 		gauges[family.GetName()] = family.GetMetric()[0].GetGauge().GetValue()
@@ -521,8 +526,8 @@ func TestStaleLocksOfADeadFetchAreRemovedAtTheNextTurn(t *testing.T) {
 	})
 }
 
-// Unpin holds the store's turn across its listing and its deletion: against a fetch of the same
-// pin the outcome is that of one order or the other, never a mix (review of #97).
+// A release beside a fetch of the same pin leaves both commits pinned: it deletes no ref, which a
+// later fetch does under the store's turn (review of #97).
 func TestUnpinAndAFetchOfTheSamePinEndAsInOneOrder(t *testing.T) {
 	t.Parallel()
 	eachSource(t, func(t *testing.T, source string) {
@@ -535,16 +540,14 @@ func TestUnpinAndAFetchOfTheSamePinEndAsInOneOrder(t *testing.T) {
 			_, err := store.Fetch(t.Context(), server.project, pin, first)
 			require.NoError(t, err)
 			var group sync.WaitGroup
-			var unpinned, fetched error
-			group.Go(func() { unpinned = store.Unpin(t.Context(), server.project, pin) })
+			var fetched error
+			group.Go(func() { store.Unpin(server.project, pin) })
 			group.Go(func() { _, fetched = store.Fetch(t.Context(), server.project, pin, first, second) })
 			group.Wait()
-			require.NoError(t, unpinned)
 			require.NoError(t, fetched)
 
 			refs := gitIn(t, store.GitDirectory(server.project), "for-each-ref", "--format=%(refname)", "refs/pins/"+pin+"/")
-			require.Contains(t, []string{"", "refs/pins/" + pin + "/" + min(first, second) + "\nrefs/pins/" + pin + "/" + max(first, second)}, refs,
-				"unpin then fetch leaves both commits pinned, fetch then unpin none")
+			require.Equal(t, "refs/pins/"+pin+"/"+min(first, second)+"\nrefs/pins/"+pin+"/"+max(first, second), refs)
 		}
 	})
 }

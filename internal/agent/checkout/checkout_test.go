@@ -44,7 +44,7 @@ func TestACheckoutPreparesTheFetchedTreeAndKeepsItsPin(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "b\n", string(content))
 	require.Equal(t, commit, git(t, filepath.Join(directory, ".git"), "rev-parse", "HEAD"))
-	require.NotEmpty(t, git(t, fixture.store.GitDirectory(fixture.project), "for-each-ref", "refs/pins/"+assignment.ID.String()+"/"), "the run's pin stays")
+	require.NotEmpty(t, git(t, fixture.stored(t), "for-each-ref", "refs/pins/"+assignment.Pin()+"/"), "the run's pin stays")
 }
 
 func TestACheckoutNamesB92sSummaries(t *testing.T) {
@@ -78,6 +78,31 @@ func TestACheckoutBeforeTheLeadersBoundsIsRefused(t *testing.T) {
 	require.Equal(t, "the sandbox could not be prepared: the leader named no workspace bounds; upgrade the server before its agents", summarized.Summary)
 }
 
+// A checkout refused before it read an object is no store's fault: nothing is fetched again.
+func TestARefusedCheckoutRepairsNothing(t *testing.T) {
+	t.Parallel()
+	fixture := newFixture(t)
+	refused, err := checkout.New(&checkout.Options{Store: fixture.store, Home: t.TempDir(), Bounds: &checkout.Bounds{}})
+	require.NoError(t, err)
+	objects := &repairsCounted{Objects: fixture.store}
+
+	err = agent.RepairingCheckout(objects, refused)(t.Context(), execute.Assignment{ID: uuid.New(), Project: fixture.project}, t.TempDir())
+
+	require.ErrorIs(t, err, checkout.ErrNoBounds)
+	require.Zero(t, objects.repairs)
+}
+
+// repairsCounted counts the repairs asked for.
+type repairsCounted struct {
+	hostshare.Objects
+	repairs int
+}
+
+func (r *repairsCounted) Repair(context.Context, uuid.UUID, string, string) error {
+	r.repairs++
+	return nil
+}
+
 // A workspace git does not take as the tree's (a name git's index refuses to hold on NTFS, which
 // the writer writes) is B92's mismatch, not the preparation's failure.
 func TestAWorkspaceThatDoesNotMatchItsTreeIsNamedSo(t *testing.T) {
@@ -97,7 +122,7 @@ func TestAWorkspaceThatDoesNotMatchItsTreeIsNamedSo(t *testing.T) {
 }
 
 // A store that lacks a tree of the run's commit is repaired and the checkout tried once more into
-// the emptied workspace; while another run reads the store, the run ends with that reason (B146).
+// the emptied workspace, whether or not another run reads the store (B146).
 func TestACheckoutRepairsAStoreThatLacksObjects(t *testing.T) {
 	t.Parallel()
 	for _, read := range []bool{false, true} {
@@ -110,7 +135,7 @@ func TestACheckoutRepairsAStoreThatLacksObjects(t *testing.T) {
 			fixture.fetched(t, commit)
 		}
 		assignment := execute.Assignment{ID: run, Fence: 1, Project: fixture.project, Commit: commit, Tree: gitInput(fixture.repository, "", "rev-parse", commit+"^{tree}")}
-		directory := fixture.store.GitDirectory(fixture.project)
+		directory := fixture.stored(t)
 		object := git(t, directory, "cat-file", "commit", commit) + "\n"
 		require.NoError(t, os.RemoveAll(filepath.Join(directory, "objects", "pack")))
 		require.NoError(t, os.Mkdir(filepath.Join(directory, "objects", "pack"), 0o750))
@@ -120,12 +145,6 @@ func TestACheckoutRepairsAStoreThatLacksObjects(t *testing.T) {
 
 		err = repairing(t.Context(), assignment, workspaceDirectory)
 
-		if read {
-			summarized, ok := errors.AsType[*execute.SummaryError](err)
-			require.True(t, ok, "%v", err)
-			require.Equal(t, "the sandbox could not be prepared: the agent's object store lacks objects of the run's tree while other runs read it", summarized.Summary)
-			continue
-		}
 		require.NoError(t, err)
 		content, err := os.ReadFile(filepath.Join(workspaceDirectory, "a.txt")) //nolint:gosec // G304: the test's own workspace
 		require.NoError(t, err)
@@ -148,7 +167,7 @@ func TestAFailedCheckoutNamesNoPathOfTheHost(t *testing.T) {
 	summarized, ok := errors.AsType[*execute.SummaryError](err)
 	require.True(t, ok, "%v", err)
 	require.Equal(t, "the sandbox could not be prepared: the workspace could not be checked out", summarized.Summary)
-	require.Contains(t, err.Error(), fixture.store.GitDirectory(fixture.project), "the cause names the store")
+	require.Contains(t, err.Error(), fixture.stored(t), "the cause names the store")
 }
 
 type fixture struct {
@@ -189,7 +208,7 @@ func (f *fixture) commit(files map[string]string) string {
 func (f *fixture) fetched(t *testing.T, commit string) execute.Assignment {
 	t.Helper()
 	run := uuid.New()
-	_, err := f.store.Fetch(t.Context(), f.project, run.String(), commit)
+	_, err := f.store.Fetch(t.Context(), f.project, execute.Assignment{ID: run}.Pin(), commit)
 	require.NoError(t, err)
 	return execute.Assignment{ID: run, Project: f.project, Commit: commit, Tree: gitInput(f.repository, "", "rev-parse", commit+"^{tree}")}
 }
@@ -224,4 +243,12 @@ func gitWith(gitDirectory, input string, environment []string, arguments ...stri
 		panic(fmt.Sprintf("git %v: %v: %s", arguments, err, output))
 	}
 	return strings.TrimSpace(string(output))
+}
+
+// stored is the store that takes the project's fetches: where a pin nobody holds reads.
+func (f *fixture) stored(t *testing.T) string {
+	t.Helper()
+	directory, err := f.store.Source(t.Context(), f.project, "none")
+	require.NoError(t, err)
+	return directory
 }

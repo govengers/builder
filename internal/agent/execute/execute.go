@@ -96,6 +96,10 @@ type Assignment struct {
 	Output func(data []byte) []byte
 }
 
+// Pin names the objects of this assignment's fence in the agent's object store (B92): a pair's
+// unpin still queued never takes the pin of the assignment's next fence.
+func (a Assignment) Pin() string { return a.ID.String() + "-" + strconv.FormatInt(a.Fence, 10) }
+
 // Limits are a sandbox's limits (B90).
 type Limits struct {
 	CPUs      float64
@@ -221,6 +225,8 @@ type Checkout func(ctx context.Context, assignment Assignment, workspace string)
 type SummaryError struct {
 	Summary string
 	Err     error
+	// Unread is a failure before any object was read: no store is at fault.
+	Unread bool
 }
 
 func (e *SummaryError) Error() string { return e.Summary + ": " + e.Err.Error() }

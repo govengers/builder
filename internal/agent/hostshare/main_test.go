@@ -19,7 +19,7 @@ const (
 	variableProject  = "BUILDER_HOSTSHARE_TEST_PROJECT"
 	variableCommit   = "BUILDER_HOSTSHARE_TEST_COMMIT"
 	variableGit      = "BUILDER_HOSTSHARE_TEST_GIT"
-	variableUnpin    = "BUILDER_HOSTSHARE_TEST_UNPIN" // the pin the played agent unpins, instead of fetching
+	variableUnpin    = "BUILDER_HOSTSHARE_TEST_UNPIN" // set: the played agent sweeps every pin, instead of fetching
 	announcedStarted = "the fetch started"
 )
 
@@ -43,8 +43,8 @@ func playAgent(data string) int {
 		fmt.Println(err)
 		return 2
 	}
-	if pin := os.Getenv(variableUnpin); pin != "" {
-		fmt.Println(store.Unpin(context.Background(), uuid.MustParse(os.Getenv(variableProject)), pin))
+	if os.Getenv(variableUnpin) != "" {
+		fmt.Println(store.UnpinAllBut(context.Background(), func(string) bool { return false }))
 		return 1
 	}
 	hostshare.AnnounceStart(store, func(supervisor int) { fmt.Println(announcedStarted, supervisor) })
