@@ -19,7 +19,8 @@ e2e_inputs := "test/e2e"
 # The browser journeys (TST-020): the specs, the Go programs the journeys execute (the server and every program the
 # harness runs; the record's key fingerprints them), the workers and the selected run's global timeout
 browser_specs := "ui/e2e"
-browser_binaries := "./cmd/server ./cmd/builder ./test/scratchdb ./test/fakedocker ./test/fakeagent ./test/fakeissuer github.com/govengers/postgrestest/cmd/postgrestest"
+browser_programs := "./cmd/builder ./test/scratchdb ./test/fakedocker ./test/fakeagent ./test/fakeissuer github.com/govengers/postgrestest/cmd/postgrestest"
+browser_binaries := "./cmd/server " + browser_programs
 browser_workers := "2"
 browser_budget_ms := "180000"
 # Paths whose change needs no journey beyond @smoke. Only Go code and embedded files, which the binaries fingerprint,
@@ -264,12 +265,21 @@ ui-install:
 # The frontend's production build, which the server embeds (DEP-001)
 ui-build: ui-install _ui-bundle
 
+# The bundle of the journeys, without the type check, which test-typescript makes
+_ui-e2e-bundle:
+    cd ui && bunx vite build
+
+_ui-e2e-programs:
+    go build -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ {{browser_programs}}
+
 # The production build on installed dependencies
 _ui-bundle:
     cd ui && bun run build
 
 # The frontend's type checks and unit tests, without the build: the edit loop
-ui-check: ui-install
+ui-check: ui-install _ui-checks
+
+_ui-checks:
     cd ui && bunx vue-tsc --noEmit -p tsconfig.json
     cd ui && bun test src
 
@@ -377,12 +387,14 @@ browser-select *paths:
 # CI, which installs Chromium.
 # The browser journeys the change needs (browser-select), in parallel, against the server with the frontend (TST-020)
 [positional-arguments]
-ui-e2e *flags: ui-build
+ui-e2e *flags: ui-install
     #!/usr/bin/env bash
     set -euo pipefail
-    # after the frontend, which the server embeds, and reproducibly: equal code gives equal bytes (TST-015)
+    # reproducibly: equal code gives equal bytes (TST-015). The frontend and the other programs side by side, then
+    # the server, which embeds the frontend
     rm -rf sandbox/ui-e2e && mkdir -p sandbox/ui-e2e
-    go build -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ {{browser_binaries}}
+    JUST="{{just_executable()}}" hack/side-by-side.sh _ui-e2e-bundle _ui-e2e-programs
+    go build -trimpath -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ ./cmd/server
     selection=$("{{just_executable()}}" browser-select)
     # the inputs: every path git tracks or does not ignore, outside browser_unaffected, and every path a spec claims even
     # below it (its change selects the spec; claims read as browser-select reads them, one trailing slash dropped)
@@ -425,8 +437,20 @@ ui-e2e *flags: ui-build
     if [ -n "${SHARD:-}" ]; then playwright+=(--shard="$SHARD"); fi
     echo "ui-e2e: playwright test ${playwright[*]} $*"
     binaries="$PWD/sandbox/ui-e2e"
-    (cd ui && E2E_SERVER="$binaries/server" E2E_SCRATCHDB="$binaries/scratchdb" E2E_FAKEDOCKER="$binaries/fakedocker" E2E_FAKEAGENT="$binaries/fakeagent" E2E_FAKEISSUER="$binaries/fakeissuer" E2E_BUILDER="$binaries/builder" "$binaries/postgrestest" bunx playwright test "${playwright[@]}" "$@")
+    # the database starts from this directory, so that in the sandbox it lies on the tmpfs as the tests' does
+    hack/postgrestest.sh --prepare-only "$PWD"
+    E2E_SERVER="$binaries/server" E2E_SCRATCHDB="$binaries/scratchdb" E2E_FAKEDOCKER="$binaries/fakedocker" E2E_FAKEAGENT="$binaries/fakeagent" E2E_FAKEISSUER="$binaries/fakeissuer" E2E_BUILDER="$binaries/builder" \
+        "$binaries/postgrestest" sh -c 'cd ui && exec bunx playwright test "$@"' playwright "${playwright[@]}" "$@"
     if [ "$#" -eq 0 ]; then mkdir -p sandbox/ui-e2e-passed && touch "$passed"; fi
+
+# The check's part on the browser image: what test-typescript and ui-e2e-all run, after one install and side by side.
+# The journeys' bundle is test-typescript's production build and _ui-checks makes its type check, each once
+part-ui: ui-install
+    JUST="{{just_executable()}}" hack/side-by-side.sh _ui-checks _ui-journeys
+
+# Every journey on the dependencies part-ui installed: a second install beside _ui-checks would write what it reads
+_ui-journeys:
+    FULL=true "{{just_executable()}}" --no-deps ui-e2e
 
 # Every browser journey, never skipped: the nightly run
 [positional-arguments]

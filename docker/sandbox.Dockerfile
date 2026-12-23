@@ -5,7 +5,7 @@
 # are copied from it:
 #   docker build --platform linux/amd64 -f docker/sandbox.Dockerfile -t builder-sandbox:dev .
 # The target browser is that image with Node.js and the Chromium of the Playwright in ui/bun.lock, for this
-# repository's browser journeys (the part ui-e2e of hack/recipes.json); tagged with that version:
+# repository's browser journeys (the part ui of hack/recipes.json); tagged with that version:
 #   docker build --platform linux/amd64 -f docker/sandbox.Dockerfile --target browser \
 #       -t "builder-browser:playwright-$(hack/playwright-version.sh)" .
 # CI hands in its cache of the PostgreSQL archive as the build context postgres-cache

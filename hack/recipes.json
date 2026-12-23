@@ -6,10 +6,9 @@
       "timeoutSeconds": 900,
       "parts": [
         { "name": "service", "command": ["just", "part-service"], "shards": 3 },
-        { "name": "unit", "command": ["just", "part-unit"] },
-        { "name": "typescript", "command": ["just", "test-typescript"] },
         { "name": "rest", "command": ["just", "part-rest"] },
-        { "name": "ui-e2e", "command": ["just", "ui-e2e-all"], "image": "builder-browser:playwright-1.65.1" }
+        { "name": "unit", "command": ["just", "part-unit"] },
+        { "name": "ui", "command": ["just", "part-ui"], "image": "builder-browser:playwright-1.65.1" }
       ]
     },
     { "name": "coverage", "kind": "full", "timeoutSeconds": 1800, "command": ["just", "test"] },

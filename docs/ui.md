@@ -18,6 +18,7 @@ Screenshots: `docs/screenshots/` (Live and Run, dark and light).
 | `just ui-check` | type check and unit tests, the edit loop |
 | `just ui-build` | the production build the server embeds |
 | `just test-typescript` | `ui-check` and `ui-build`: CI's TypeScript job |
+| `just part-ui` | the check's part on the browser image: what `test-typescript` runs, beside every browser journey |
 | `just ui-e2e` | the browser journeys the change needs (`browser-select`), skipped on a green record (TST-020) |
 | `just ui-e2e-all` | every journey, the nightly run |
 
