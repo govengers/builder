@@ -366,6 +366,11 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 	we := wideevent.Begin(d.emitter, "startup.reconcile")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
+	// Before any part is recovered: the parts of a split run that ended are cancelled (B138).
+	if _, err := d.parts.Recover(ctx); err != nil {
+		we.Failure(err)
+		return err
+	}
 	failures := d.agents.Reconcile(ctx, server)
 	running, err := d.runs.InStates(ctx, model.RunStateRunning)
 	if err != nil {
@@ -672,6 +677,9 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 // server executes: they ran on through the pause.
 func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 	we := wideevent.FromContext(ctx)
+	if _, err := d.parts.Recover(ctx); err != nil {
+		return err
+	}
 	failures := d.agents.Resumed(ctx)
 	executing := d.agents.Executing()
 	elsewhere := func(runs []model.Run) []model.Run {
@@ -813,6 +821,8 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	we := wideevent.Begin(d.emitter, "run.resync")
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
+	// Before any part is offered (B138).
+	splitError := d.resumeSplits(ctx)
 	// A failed read is tried again with the next retry round (readFailed), never in place: change
 	// handling goes on meanwhile. Each page is bounded, not the whole list: a long backlog on a
 	// slow database still completes.
@@ -829,6 +839,9 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	d.mutex.Unlock()
 	slices.SortFunc(open, func(left, right model.Run) int { return queuedAt(left).Compare(queuedAt(right)) })
 	for _, run := range open {
+		if splitError != nil && run.IsPart() {
+			continue // its split run may have been cancelled: the retry offers it
+		}
 		d.dispatch(ctx, run)
 	}
 	watched := d.watched(open)
@@ -843,29 +856,31 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 		}
 		d.dispatch(ctx, *run)
 	}
-	answered = d.resumeSplits(ctx, answered)
+	if splitError != nil {
+		// reported once: a failure above has been already, unless a retry is what it needs
+		if answered || transientFailure(splitError) {
+			d.readFailed(ctx, splitError, true)
+		}
+		answered = false
+	}
 	if answered {
 		d.readsAnswered()
 	}
 	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
 }
 
-// resumeSplits submits the split runs whose parts ended, or that were cancelled, while nobody
-// looked (B138), and answers whether every read of the resynchronisation so far, its own too,
-// was answered. A failure that is not transient is reported once per resynchronisation.
-func (d *Dispatcher) resumeSplits(ctx context.Context, answered bool) bool {
-	due, err := d.parts.Due(ctx)
+// resumeSplits cancels the parts of split runs that ended while nobody looked and submits the
+// split runs whose parts ended meanwhile (B138).
+func (d *Dispatcher) resumeSplits(ctx context.Context) error {
+	due, err := d.parts.Recover(ctx)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("resync.split_error", err)
-		if answered || transientFailure(err) {
-			d.readFailed(ctx, err, true)
-		}
-		return false
+		return err
 	}
 	for _, parent := range due {
 		d.submitSplit(parent)
 	}
-	return answered
+	return nil
 }
 
 // watched are the runs a resynchronisation reads one by one besides the open ones: those this

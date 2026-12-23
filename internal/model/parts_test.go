@@ -73,18 +73,58 @@ func TestTheMergeOfPartsIsRedBeforeErroredBeforeGreen(t *testing.T) {
 
 	// merged unit first: its exit code; named in declared order
 	require.Equal(t, model.Outcome{Verdict: model.VerdictRed, ExitCode: new(3), Summary: "2 of 4 parts red: lint, unit 2/4"},
-		model.MergeParts([]model.Run{unit, lost, lint, green}))
-	require.Equal(t, model.VerdictErrored, model.MergeParts([]model.Run{green, cancelled}).Verdict)
+		model.MergeParts(4, []model.Run{unit, lost, lint, green}))
+	require.Equal(t, model.VerdictErrored, model.MergeParts(2, []model.Run{green, cancelled}).Verdict)
 
 	// a timeout is named; the split run timed out only when no command failed by itself
 	slow := ended("e2e", model.VerdictRed, nil)
 	slow.TimedOut = true
 	require.Equal(t, model.Outcome{Verdict: model.VerdictRed, TimedOut: true, Summary: "1 of 2 parts red: e2e (timed out)"},
-		model.MergeParts([]model.Run{slow, green}))
-	mixed := model.MergeParts([]model.Run{slow, lint})
+		model.MergeParts(2, []model.Run{slow, green}))
+	mixed := model.MergeParts(2, []model.Run{slow, lint})
 	require.False(t, mixed.TimedOut)
 	require.Equal(t, lint.ExitCode, mixed.ExitCode)
-	require.Equal(t, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0), Summary: "1 parts green"}, model.MergeParts([]model.Run{green}))
+	require.Equal(t, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0), Summary: "1 parts green"}, model.MergeParts(1, []model.Run{green}))
+}
+
+// Green is only ever the answer of exactly the declared parts, above none, all ended (B138).
+func TestNoMergeIsGreenWithoutEveryDeclaredPart(t *testing.T) {
+	t.Parallel()
+	green := model.Run{ID: uuid.New(), Part: "a", State: model.RunStateFinished, Verdict: model.VerdictGreen}
+	open := model.Run{ID: uuid.New(), Part: "b", State: model.RunStateRunning}
+	for name, merge := range map[string]struct {
+		declared int
+		parts    []model.Run
+	}{
+		"none declared, none there": {},
+		"none declared, one there":  {declared: 0, parts: []model.Run{green}},
+		"one missing":               {declared: 2, parts: []model.Run{green}},
+		"one too many":              {declared: 1, parts: []model.Run{green, green}},
+		"one still running":         {declared: 2, parts: []model.Run{green, open}},
+	} {
+		outcome := model.MergeParts(merge.declared, merge.parts)
+		require.Equal(t, model.VerdictErrored, outcome.Verdict, name)
+		require.Nil(t, outcome.ExitCode, name)
+	}
+
+	split := model.Run{Recipe: splitRecipe()}
+	require.False(t, split.Holds(nil), "a declaration that reads as none holds nothing")
+	two := model.Run{Recipe: splitRecipe(part("a", 1), part("b", 2))}
+	parts := two.PartRuns("")
+	require.True(t, two.Holds(parts))
+	require.False(t, two.Holds(parts[:2]))
+	require.False(t, two.Holds([]model.Run{parts[1], parts[0], parts[2]}))
+}
+
+// A shard is recorded and answered under a policy of its own, so a server that knows no shards
+// never matches its row (B137); every other run's policy stays byte for byte.
+func TestOnlyAShardsPolicyIsItsOwn(t *testing.T) {
+	t.Parallel()
+	policy := "sha256:" + strings.Repeat("a", 64)
+	require.Equal(t, policy, model.Shard{}.Policy(policy))
+	require.Equal(t, "sha256:c599e55ff335966dc2d5f4e94621439eea754df4fef6786388b3b97305183013", model.Shard{Index: 1, Total: 2}.Policy(policy))
+	require.NotEqual(t, model.Shard{Index: 1, Total: 2}.Policy(policy), model.Shard{Index: 2, Total: 2}.Policy(policy))
+	require.Empty(t, model.Shard{Index: 1, Total: 2}.Policy(""), "no policy stays none")
 }
 
 func TestOnlyAShardNamesItself(t *testing.T) {

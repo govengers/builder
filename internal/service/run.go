@@ -202,6 +202,11 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 				"recipe": fmt.Sprintf("recipe %s declares units, which this server does not run yet", recipe.Name),
 			}}
 		}
+		if recipe.Parts != nil && len(recipe.Parts) == 0 {
+			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{
+				"recipe": fmt.Sprintf("recipe %s declares parts this server cannot read", recipe.Name),
+			}}
+		}
 		return repository.NewRunParameters{
 			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
 			RequestedBy: caller.KeyID, RequestID: run.RequestID,
@@ -562,7 +567,9 @@ func (s *RunService) Cancel(ctx context.Context, id uuid.UUID) (*model.Run, erro
 // commit's tree, with the totals of its tree (B92) and the stages of its push (B8). A split run
 // begins at once and its parts are queued with it (B136).
 func (s *RunService) Queue(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals, stages model.Stages) (*model.Run, error) {
-	return s.runs.Queue(ctx, id, queuedWith(snapshot, &totals, stages), workspaceCommit)
+	return s.runs.Queue(ctx, id, queuedWith(snapshot, &totals, stages), workspaceCommit, func(current model.Run) (model.Run, error) {
+		return s.finishedBy(current, model.Errored(model.SummaryUnreadableParts))
+	})
 }
 
 // QueueRefused queues a waiting run with its snapshot, the totals of its tree (nil for a count

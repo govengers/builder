@@ -202,7 +202,7 @@ func (r Run) Assigned(take Take) (Run, error) {
 	moved.Assignment = &Assignment{
 		ID: r.ID, Run: r.ID, Kind: AssignmentKindCommand, Agent: agent, Session: session, Fence: r.Fence() + 1, State: AssignmentStateAssigned,
 	}
-	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, take.ExecutionPolicy
+	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, r.Shard.Policy(take.ExecutionPolicy)
 	moved.Stages.SlotGranted = &take.Taken // B99: the queue ends when the run's agent is taken
 	return moved, nil
 }
@@ -400,7 +400,7 @@ func (r Run) Started(start Start) (Run, error) {
 		return Run{}, err
 	}
 	moved.ImageDigest, moved.Tree = start.ImageDigest, start.Tree
-	moved.WorkspaceCommit, moved.ExecutionPolicy = start.WorkspaceCommit, start.ExecutionPolicy
+	moved.WorkspaceCommit, moved.ExecutionPolicy = start.WorkspaceCommit, r.Shard.Policy(start.ExecutionPolicy)
 	return moved, nil
 }
 

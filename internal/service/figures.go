@@ -452,8 +452,8 @@ func (f *figuresState) apply(runs []model.Run, windowStart time.Time) {
 // takes them away (sign -1).
 func (f *figuresState) contribute(run *figureRun, sign int) {
 	// Today is [day, nextDay): a rebuild after the clock went back may read a run that ended after it.
-	// a part's verdict is in its split run's (B138)
-	finishedToday := !run.part && run.state == model.RunStateFinished && run.endedAt != nil && !run.endedAt.Before(f.day) && run.endedAt.Before(f.nextDay)
+	ended := run.state == model.RunStateFinished && run.endedAt != nil && !run.endedAt.Before(f.day) && run.endedAt.Before(f.nextDay)
+	finishedToday := ended && !run.part // a part's verdict is in its split run's (B138)
 	sample := sign > 0 && finishedToday
 	if sample && f.full(func(scope *aggregate) *sortedDurations { return &scope.toVerdict }) {
 		sample, f.verdictsTruncated = false, true
@@ -468,11 +468,13 @@ func (f *figuresState) contribute(run *figureRun, sign int) {
 			scope.running += sign
 		case model.RunStateFinished, model.RunStateCancelled:
 		}
+		if ended {
+			scope.saved += time.Duration(sign) * run.saved // a part's too: its split run is never answered itself
+		}
 		if !finishedToday {
 			continue
 		}
 		scope.verdicts[run.verdict] += sign
-		scope.saved += time.Duration(sign) * run.saved
 		switch {
 		case sample:
 			scope.toVerdict.add(timeToVerdict(*run), f.loading)

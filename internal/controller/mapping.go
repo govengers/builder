@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"cmp"
 	"time"
 
 	"github.com/govengers/builder/internal/model"
@@ -46,7 +47,11 @@ func toParts(parts []api.RecipePart) []model.Part {
 		return nil
 	}
 	return mapItems(parts, func(part api.RecipePart) model.Part {
-		return model.Part{Name: part.Name, Command: part.Command, Shards: part.Shards, Timeout: time.Duration(part.TimeoutSeconds) * time.Second}
+		unset := 0 // the defaults are filled in by model; a value given is at least 1 (the body's validation)
+		return model.Part{
+			Name: part.Name, Command: part.Command, Shards: *cmp.Or(part.Shards, &unset),
+			Timeout: time.Duration(*cmp.Or(part.TimeoutSeconds, &unset)) * time.Second,
+		}
 	})
 }
 
@@ -55,7 +60,7 @@ func toAPIParts(parts []model.Part) []api.RecipePart {
 		return nil
 	}
 	return mapItems(parts, func(part model.Part) api.RecipePart {
-		return api.RecipePart{Name: part.Name, Command: part.Command, Shards: part.Shards, TimeoutSeconds: int(part.Timeout / time.Second)}
+		return api.RecipePart{Name: part.Name, Command: part.Command, Shards: &part.Shards, TimeoutSeconds: new(int(part.Timeout / time.Second))}
 	})
 }
 

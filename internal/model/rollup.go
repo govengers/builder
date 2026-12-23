@@ -213,6 +213,7 @@ func newScope(project string) *scope { return &scope{project: project, stages: m
 
 func (s *scope) add(run RollupFact) {
 	if run.Part {
+		s.addAnswer(run) // its verdict is in its split run's; what it saved is its own
 		s.addStages(run)
 		return
 	}
@@ -226,12 +227,16 @@ func (s *scope) add(run RollupFact) {
 		s.errored++
 	}
 	s.toVerdict = append(s.toVerdict, time.Duration(run.VerdictMilliseconds)*time.Millisecond)
+	s.addAnswer(run)
+	s.addStages(run)
+}
+
+// addAnswer counts a run answered from the record and the time that saved (B74).
+func (s *scope) addAnswer(run RollupFact) {
 	if run.Replayed {
 		s.replayed++
 		s.saved += run.SavedSeconds
-		return
 	}
-	s.addStages(run)
 }
 
 // addStages adds what an executed run spent in its stages; a replayed one executed nothing.
