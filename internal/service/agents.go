@@ -140,6 +140,8 @@ type AgentHub struct {
 	// seen is the highest generation the hub admitted per agent, kept across disconnects: a
 	// connect of a lower one, delayed past a newer one's whole connection, is not admitted.
 	seen map[uuid.UUID]int64
+	// runtimes is each agent's runtime from its newest hello (B150), kept across disconnects.
+	runtimes map[uuid.UUID]string
 	// keyLocks serialise per agent its admission, its revocation and the reconciliation's mark
 	// of its row (lockKey).
 	keyLocks map[uuid.UUID]*keyLock
@@ -192,7 +194,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	}
 	hub := &AgentHub{
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
-		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects),
+		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, seen: map[uuid.UUID]int64{}, runtimes: map[uuid.UUID]string{}, pool: newAgentPool(options.PoolProjects),
 		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
 		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
 	}
@@ -303,6 +305,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return 0, AgentWelcome{}, err
 	}
 	defer unlockKey()
+	h.noteRuntime(key, hello.Runtime) // before the write, whose change has the list read again at once
 	generation, forgotten, err := h.connect(ctx, key, hello)
 	hello.Forgotten = forgotten
 	if err != nil {
@@ -342,6 +345,12 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return 0, AgentWelcome{}, err
 	}
 	return generation, welcome, nil
+}
+
+func (h *AgentHub) noteRuntime(key uuid.UUID, declared string) {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	h.runtimes[key] = model.AgentRuntime(declared)
 }
 
 // welcome asks the observer what the connection's welcome carries; one it cannot answer closes
@@ -869,7 +878,16 @@ func (h *AgentHub) Reconciled(ctx context.Context, key, session uuid.UUID, forgo
 
 // List answers the agents as the record knows them, the live resource agents' read.
 func (h *AgentHub) List(ctx context.Context) ([]model.Agent, error) {
-	return h.records.List(ctx)
+	agents, err := h.records.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	for index := range agents {
+		agents[index].Runtime = h.runtimes[agents[index].KeyID]
+	}
+	return agents, nil
 }
 
 // Close closes every agent connection at the server's stop (1001); no hello is admitted after.

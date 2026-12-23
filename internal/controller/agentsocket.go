@@ -216,9 +216,10 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		return uuid.Nil, 0, service.ConnectionExecutes
 	}
 	// The leader reads the architecture from its connection's event until W11's dispatch keeps it (B130).
-	wideevent.FromContext(ctx).String("agent.goarch", hello.GoArch).String("agent.go_level", hello.GoAMD64+hello.GoARM64)
+	wideevent.FromContext(ctx).String("agent.goarch", hello.GoArch).String("agent.go_level", hello.GoAMD64+hello.GoARM64).
+		String("agent.runtime", model.AgentRuntime(hello.Runtime))
 	generation, admitted, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
-		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, GoArch: hello.GoArch, GoLevel: hello.GoAMD64 + hello.GoARM64,
+		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, GoArch: hello.GoArch, GoLevel: hello.GoAMD64 + hello.GoARM64, Runtime: hello.Runtime,
 		Holding: heldRuns(key.ID, hello), Abandoned: abandonedRuns(hello),
 		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes, TmpfsBytes: hello.Limits.Tmpfs},
 	}, socket)

@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,7 @@ import (
 type scriptedRecords struct {
 	mutex       sync.Mutex
 	generations []int64
+	listed      []model.Agent
 }
 
 func (r *scriptedRecords) Connect(context.Context, uuid.UUID, model.AgentConnection) (int64, *time.Time, error) {
@@ -48,7 +50,9 @@ func (*scriptedRecords) Stale(context.Context, map[uuid.UUID]int64) ([]model.Age
 	return nil, false, nil
 }
 
-func (*scriptedRecords) List(context.Context) ([]model.Agent, error) { return nil, nil }
+func (r *scriptedRecords) List(context.Context) ([]model.Agent, error) {
+	return slices.Clone(r.listed), nil
+}
 
 // activeKeys answers every key as an active agent key.
 type activeKeys struct{}
@@ -110,6 +114,30 @@ func TestAnAgentsGenerationNeverGoesBack(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, protocol.CloseReplaced, older.closed(), "generation 1 after generation 2 is closed")
 	require.False(t, hub.Current(key, 1))
+}
+
+// The list of agents names each one's runtime from its newest hello, also once it is gone; an agent
+// that never said hello to this server has none (B150).
+func TestTheListOfAgentsNamesTheirRuntimes(t *testing.T) {
+	t.Parallel()
+	docker, cluster, silent := uuid.New(), uuid.New(), uuid.New()
+	records := &scriptedRecords{generations: []int64{1, 1}, listed: []model.Agent{{KeyID: docker}, {KeyID: cluster}, {KeyID: silent}}}
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
+		AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
+		Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+	})
+	require.NoError(t, err)
+
+	_, _, err = hub.Connect(t.Context(), docker, model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+	require.NoError(t, err)
+	_, _, err = hub.Connect(t.Context(), cluster, model.AgentConnection{Session: uuid.New(), Runtime: model.RuntimeKubernetes}, &recordedConnection{})
+	require.NoError(t, err)
+	hub.Disconnect(t.Context(), cluster, 1, service.DisconnectClosed)
+
+	agents, err := hub.List(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{model.RuntimeDocker, model.RuntimeKubernetes, ""}, []string{agents[0].Runtime, agents[1].Runtime, agents[2].Runtime})
 }
 
 // unreadableKeys fails every read of a key.

@@ -224,3 +224,27 @@ func TestASettledCarriesPromote(t *testing.T) {
 	require.NoError(t, protocol.Decode([]byte(`{"type":"settled","assignment":"`+uuid.NewString()+`","fence":1,"promote":true}`), &protocol.Settled{}),
 		"a settled without its state is not judged")
 }
+
+// A hello names its sandboxes' runtime or none (Docker); another value is malformed, never read
+// as one of the known ones (B150).
+func TestAHellosRuntimeIsAKnownOneOrAbsent(t *testing.T) {
+	t.Parallel()
+	for runtime, valid := range map[string]bool{"": true, "docker": true, "kubernetes": true, "podman": false, "Docker": false} {
+		hello := protocol.Hello{
+			Type: protocol.TypeHello, Session: uuid.New(), Version: "1", Runtime: runtime,
+			Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
+			Limits:       protocol.Limits{CPUs: 1, Memory: 1, Processes: 1},
+		}
+		data, err := json.Marshal(hello)
+		require.NoError(t, err)
+		require.Equal(t, runtime != "", strings.Contains(string(data), `"runtime"`), "absent when none is named")
+		var decoded protocol.Hello
+		err = protocol.Decode(data, &decoded)
+		if valid {
+			require.NoError(t, err, runtime)
+			require.Equal(t, runtime, decoded.Runtime)
+		} else {
+			require.ErrorIs(t, err, protocol.ErrMalformed, runtime)
+		}
+	}
+}
