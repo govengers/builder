@@ -16,6 +16,12 @@ spec:
     spec:
       serviceAccountName: builder-agent
       enableServiceLinks: false
+      # A name with a dot is asked as it is first: by the cluster's default the server's and the registry's
+      # names would be asked with the node's search domains behind them, where a wildcard answers for them.
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
       terminationGracePeriodSeconds: 30 # the agent's stop ends within 25 s (B86)
       securityContext:
         runAsNonRoot: true

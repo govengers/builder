@@ -88,7 +88,7 @@ func newCluster(t *testing.T) *cluster {
 	})
 	runtime, err := New(&Options{
 		Client: created.client, Namespace: namespace, Node: "node-1", Instance: "instance-1",
-		Volumes: []AgentVolume{{MountedAt: "/data", Claim: "agent-data"}}, Registerer: prometheus.NewRegistry(), MetricsNamespace: "builder",
+		Volumes: []AgentVolume{{MountedAt: "/data", Claim: "agent-data"}}, Nameservers: []string{"10.96.0.10"}, Registerer: prometheus.NewRegistry(), MetricsNamespace: "builder",
 		HTTP: &http.Client{Transport: created.images}, PullSecret: "pull", PriorityClass: "sandboxes",
 		Owner: &metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: "agent-0", UID: "1"},
 	})
@@ -581,4 +581,17 @@ func TestADocumentOfAnotherDigestIsRefused(t *testing.T) {
 	fakes.images.documents[digest] = manifestOf(digestOf("another"))
 	_, err := fakes.pods.CreateContainer(t.Context(), spec())
 	require.ErrorContains(t, err, "is not "+digest)
+}
+
+// A sandbox asks the cluster's DNS alone and every name as it is: with the node's search domains
+// behind it, a wildcard among them would answer for a public name (B151).
+func TestASandboxAsksEveryNameAsItIs(t *testing.T) {
+	t.Parallel()
+	fakes := newCluster(t)
+	spec := fakes.pod(t, fakes.create(t)).Spec
+	require.Equal(t, corev1.DNSNone, spec.DNSPolicy)
+	require.Equal(t, &corev1.PodDNSConfig{
+		Nameservers: []string{"10.96.0.10"},
+		Options:     []corev1.PodDNSConfigOption{{Name: "ndots", Value: new("1")}},
+	}, spec.DNSConfig)
 }

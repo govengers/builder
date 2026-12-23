@@ -357,9 +357,15 @@ test -n "$resolved" && test -n "$address" || broken "nslookup names no address: 
 echo "$resolver is $resolved, $name is $address"
 # the control: what the policy allows is reached the way the server is asked, or "closed" says nothing
 try "$resolved" 53 || broken "the DNS, which the policy allows, is not reached by its address"
-# said only, never judged: the same by name
-try "$resolver" 53 || true
+# a sandbox has no search domain, so a name is asked as it is (B151): by name the same machines
+grep -q '^search' /etc/resolv.conf && { echo "the sandbox has search domains"; exit 1; }
+grep -q '^options.*ndots:1' /etc/resolv.conf || { echo "the sandbox's ndots is not 1"; exit 1; }
+try "$resolver" 53 || { echo "the DNS is not reached by name"; exit 1; }
 try "$name" 8080 || true
+case "$said" in
+*"($address:8080)"*) ;;
+*) echo "the server's name was asked as another one"; exit 1 ;;
+esac
 # the DNS over TCP with a real query (an A record of kubernetes.default.svc.cluster.local, its length
 # before it), counted by the answer's bytes
 bytes=$( (printf '\000\066\022\064\001\000\000\001\000\000\000\000\000\000\012kubernetes\007default\003svc\007cluster\005local\000\000\001\000\001'; sleep 2) | nc -w 3 "$resolved" 53 | wc -c)

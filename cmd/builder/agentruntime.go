@@ -127,11 +127,47 @@ func sandboxRuntimeOf(values *agentSettings, registry prometheus.Registerer, emi
 	if err != nil {
 		return sandboxRuntime{}, fmt.Errorf("the agent's namespace: %w", err)
 	}
-	return kubernetesRuntime(values, client, strings.TrimSpace(string(namespace)), registry, emitter), nil
+	resolver, err := os.ReadFile(resolverFile)
+	if err != nil {
+		return sandboxRuntime{}, fmt.Errorf("the cluster's DNS: %w", err)
+	}
+	nameservers := nameserversOf(string(resolver))
+	if len(nameservers) == 0 {
+		return sandboxRuntime{}, fmt.Errorf("the cluster's DNS: %s names no nameserver", resolverFile)
+	}
+	return kubernetesRuntime(values, clusterPlace{client: client, namespace: strings.TrimSpace(string(namespace)), nameservers: nameservers},
+		registry, emitter), nil
+}
+
+// resolverFile is where the agent's pod reads its DNS from: the cluster's own, since the pod keeps
+// Kubernetes' default policy.
+const resolverFile = "/etc/resolv.conf"
+
+// maximumNameservers is how many a pod may name.
+const maximumNameservers = 3
+
+// nameserversOf are the addresses a resolv.conf names, at most maximumNameservers.
+func nameserversOf(resolver string) []string {
+	var found []string
+	for line := range strings.Lines(resolver) {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == "nameserver" && len(found) < maximumNameservers {
+			found = append(found, fields[1])
+		}
+	}
+	return found
+}
+
+// clusterPlace is what the agent's pod finds of the cluster around it: its client, its namespace
+// and the DNS it asks.
+type clusterPlace struct {
+	client      kubernetes.Interface
+	namespace   string
+	nameservers []string
 }
 
 // kubernetesRuntime is the runtime of sandboxes as pods beside the agent's own, which owns them.
-func kubernetesRuntime(values *agentSettings, client kubernetes.Interface, namespace string, registry prometheus.Registerer, emitter wideevent.Emitter) sandboxRuntime {
+func kubernetesRuntime(values *agentSettings, place clusterPlace, registry prometheus.Registerer, emitter wideevent.Emitter) sandboxRuntime {
 	cluster := values.cluster
 	logins := map[string]pods.Login{}
 	if cluster.registry != "" {
@@ -141,10 +177,11 @@ func kubernetesRuntime(values *agentSettings, client kubernetes.Interface, names
 		evidence: execute.RunnersWord{},
 		client: func(instance string) (containers.Runtime, error) {
 			return pods.New(&pods.Options{
-				Client: client, Namespace: namespace, Node: cluster.node, Instance: instance,
-				Volumes:    []pods.AgentVolume{{MountedAt: values.dataDirectory, Claim: cluster.claim}},
-				Owner:      cluster.owner(),
-				PullSecret: cluster.pullSecret, PriorityClass: cluster.priorityClass, Logins: logins,
+				Client: place.client, Namespace: place.namespace, Node: cluster.node, Instance: instance,
+				Volumes:     []pods.AgentVolume{{MountedAt: values.dataDirectory, Claim: cluster.claim}},
+				Nameservers: place.nameservers,
+				Owner:       cluster.owner(),
+				PullSecret:  cluster.pullSecret, PriorityClass: cluster.priorityClass, Logins: logins,
 				Registerer: registry, MetricsNamespace: "builder", Emitter: emitter,
 			})
 		},

@@ -448,7 +448,9 @@ The cluster needs:
 - A namespace that enforces the pod security level `restricted`, and nodes whose runtime and file system
   take pods with a user namespace of their own (`hostUsers: false`) and volumes mapped into it. A node
   without an uncovered mount of `/sys` and `/proc` (a node that is itself a container) holds such pods at
-  `ContainerCreating`; the agent's start check says so after 5 minutes.
+  `ContainerCreating`; the agent's start check says so after 5 minutes. The file system under the claim of
+  `data` takes idmapped mounts, as ext4, xfs and btrfs do and overlayfs and NFS do not; the start check
+  refuses one that does not (`MOUNT_ATTR_IDMAP`) and says so.
 - The secret of this agent's key (`builder-agent-key-<node>`, key `key`), made outside of the manifests.
   For images a registry asks a login for: the node's pull secret (`SANDBOX_PULL_SECRET`, also the agent
   pod's `imagePullSecrets`) and the secret `builder-agent-registry` (`registry`, `username`, `password`),
@@ -465,6 +467,12 @@ each: with 8 CPUs, 16 GiB and 3 runs, 24 CPU and 48 GiB). A sandbox the quota or
 ends its run `errored` with the pod's last condition. A priority class of a negative value with
 `preemptionPolicy: Never` (`SANDBOX_PRIORITY_CLASS`) lets the sandboxes go first when the cluster needs
 room; such a run is `errored`, never red.
+
+A sandbox asks the cluster's DNS for every name as it is, without a search domain (design B151): a job names a
+service of the cluster in full, `<service>.<namespace>.svc.cluster.local`, and no short name resolves. The
+agent's own pod has `ndots:1`, so `BUILDER_URL` and `REGISTRY` are asked as written first; a name there that
+does not exist may still be answered by a search domain of the node with a wildcard, so both are reached over
+https.
 
 Network (design B157). The base's NetworkPolicies let nothing connect to a sandbox. A sandbox connects to
 the cluster's DNS (the pods labelled `k8s-app: kube-dns` in `kube-system`) and to any address outside of the

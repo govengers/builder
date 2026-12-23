@@ -154,8 +154,12 @@ func newSuite(t *testing.T, shape ...func(*pods.Options)) *suite {
 	require.NoError(t, os.MkdirAll(filepath.Join(created.directory, "input"), 0o755))  //nolint:gosec // G301: the sandbox's user reads it
 	t.Cleanup(func() { _ = os.RemoveAll(created.directory) })
 
+	resolver, err := client.CoreV1().Services(metav1.NamespaceSystem).Get(t.Context(), "kube-dns", metav1.GetOptions{})
+	require.NoError(t, err)
+
 	options := &pods.Options{
-		Client: client, Namespace: namespace, Node: nodes.Items[0].Name, Instance: created.instance,
+		Nameservers: []string{resolver.Spec.ClusterIP},
+		Client:      client, Namespace: namespace, Node: nodes.Items[0].Name, Instance: created.instance,
 		Volumes: []pods.AgentVolume{{MountedAt: shared, Claim: claim}}, Registerer: prometheus.NewRegistry(), MetricsNamespace: "builder",
 		HTTP: &http.Client{Transport: kindRegistry(t)},
 	}
