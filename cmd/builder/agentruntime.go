@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/govengers/config/v2"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -104,7 +105,7 @@ var _ execute.CgroupHost = (*engine.Engine)(nil)
 
 // sandboxRuntimeOf is the runtime the settings choose. With Kubernetes nothing of Docker is read
 // or dialed: the client is the pod's service account's.
-func sandboxRuntimeOf(values *agentSettings, registry prometheus.Registerer) (sandboxRuntime, error) {
+func sandboxRuntimeOf(values *agentSettings, registry prometheus.Registerer, emitter wideevent.Emitter) (sandboxRuntime, error) {
 	if values.runtime != model.RuntimeKubernetes {
 		return sandboxRuntime{
 			client: func(instance string) (containers.Runtime, error) {
@@ -126,11 +127,11 @@ func sandboxRuntimeOf(values *agentSettings, registry prometheus.Registerer) (sa
 	if err != nil {
 		return sandboxRuntime{}, fmt.Errorf("the agent's namespace: %w", err)
 	}
-	return kubernetesRuntime(values, client, strings.TrimSpace(string(namespace)), registry), nil
+	return kubernetesRuntime(values, client, strings.TrimSpace(string(namespace)), registry, emitter), nil
 }
 
 // kubernetesRuntime is the runtime of sandboxes as pods beside the agent's own, which owns them.
-func kubernetesRuntime(values *agentSettings, client kubernetes.Interface, namespace string, registry prometheus.Registerer) sandboxRuntime {
+func kubernetesRuntime(values *agentSettings, client kubernetes.Interface, namespace string, registry prometheus.Registerer, emitter wideevent.Emitter) sandboxRuntime {
 	cluster := values.cluster
 	logins := map[string]pods.Login{}
 	if cluster.registry != "" {
@@ -144,7 +145,7 @@ func kubernetesRuntime(values *agentSettings, client kubernetes.Interface, names
 				Volumes:    []pods.AgentVolume{{MountedAt: values.dataDirectory, Claim: cluster.claim}},
 				Owner:      cluster.owner(),
 				PullSecret: cluster.pullSecret, PriorityClass: cluster.priorityClass, Logins: logins,
-				Registerer: registry, MetricsNamespace: "builder",
+				Registerer: registry, MetricsNamespace: "builder", Emitter: emitter,
 			})
 		},
 	}

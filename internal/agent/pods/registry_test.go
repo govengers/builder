@@ -134,6 +134,7 @@ func TestALoginNeverLeavesItsHost(t *testing.T) {
 	require.Empty(t, <-got, "the other host got no login")
 
 	target = "http://" + host + "/plain"
+	runtime.fresh = 0 // asked again, not the answer of a moment ago
 	_, err = runtime.Digest(t.Context(), host+"/team/sandbox:1")
 	require.ErrorContains(t, err, "plain HTTP")
 }

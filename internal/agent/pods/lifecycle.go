@@ -36,14 +36,18 @@ func (p *Pods) CreateContainer(ctx context.Context, spec containers.ContainerSpe
 	if err != nil {
 		return "", fmt.Errorf("container create: %w", err)
 	}
-	err = p.call(ctx, callCreate, callTimeout, func(calling context.Context) error {
-		judged, err := p.checkImageVolumes(calling, spec)
+	err = p.call(ctx, callCreate, lookupBound+callTimeout, func(calling context.Context) error {
+		reading, read := context.WithTimeout(calling, lookupBound) // the registry's tries take no time of the API's
+		defer read()
+		judged, err := p.checkImageVolumes(reading, spec)
 		if err != nil {
 			return err
 		}
 		repository, _, _ := strings.Cut(pod.Spec.Containers[0].Image, "@")
 		pod.Spec.Containers[0].Image = repository + "@" + judged
-		_, err = p.pods.Create(calling, pod, metav1.CreateOptions{})
+		creating, created := context.WithTimeout(calling, callTimeout)
+		defer created()
+		_, err = p.pods.Create(creating, pod, metav1.CreateOptions{})
 		return err
 	})
 	if err != nil {
