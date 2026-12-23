@@ -49,8 +49,14 @@ SELECT * FROM projects WHERE name = @name FOR SHARE;
 SELECT * FROM projects WHERE id = @id;
 
 -- name: ListProjectImages :many
--- One page of every project's image, the pool's targets (B91), after the id the former page ended at.
-SELECT id, image FROM projects
+-- One page of the images every project runs, the pool's targets (B91), after the id the former page
+-- ended at: its own, and every other one a part of its recipes names (B135).
+SELECT id, image, ARRAY(
+    SELECT DISTINCT part->>'image' FROM recipes, jsonb_array_elements(recipes.parts) AS part
+    WHERE recipes.project_id = projects.id AND part->>'image' <> projects.image
+    ORDER BY 1
+)::text[] AS part_images
+FROM projects
 WHERE id > @after
 ORDER BY id
 LIMIT @page_size;

@@ -14,7 +14,7 @@ import (
 	"github.com/govengers/builder/internal/model"
 )
 
-// PoolProjects reads the pool's targets from the record: every project's image (B91).
+// PoolProjects reads the pool's targets from the record: the images every project runs (B91, B135).
 type PoolProjects interface {
 	Images(ctx context.Context) ([]model.ProjectImage, error)
 }

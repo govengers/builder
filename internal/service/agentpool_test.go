@@ -62,6 +62,33 @@ func TestThePoolsTargetsAndAnAgentsReport(t *testing.T) {
 		5*time.Second, 10*time.Millisecond, "the report goes with the connection")
 }
 
+// The images a project's parts name are targets as its own is (B135), each once.
+func TestTheImagesOfAProjectsPartsAreTargets(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	named := func(name, image string) api.RecipePart {
+		return api.RecipePart{Name: name, Command: []string{"true"}, Image: image}
+	}
+	created, err := application.Client(t, testapplication.AdminKey).CreateProject(t.Context(), api.CreateProjectRequest{
+		Name: "split", Image: "example.com/sandbox:1",
+		Recipes: []api.Recipe{
+			{Name: "check", TimeoutSeconds: 60, Kind: api.RecipeKindCheck, Parts: []api.RecipePart{
+				named("lint", ""), named("same", "example.com/sandbox:1"), named("journeys", "example.com/browser:1"),
+			}},
+			{Name: "full", TimeoutSeconds: 60, Kind: api.RecipeKindFull, Parts: []api.RecipePart{named("journeys", "example.com/browser:1")}},
+		},
+	}, nil)
+	require.NoError(t, err)
+
+	welcome := application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(testapplication.NewHello())
+
+	require.Equal(t, []protocol.PoolTarget{
+		{Project: created.ID, Image: "example.com/sandbox:1", Fixtures: []json.RawMessage{}},
+		{Project: created.ID, Image: "example.com/browser:1", Fixtures: []json.RawMessage{}},
+	}, welcome.PoolTargets)
+}
+
 // An agent's stale assigns the run again to it with the digest it read, its fence raised and its
 // start kept, at most three times; a fourth ends it errored "the images kept moving" (B83). A stale
 // of an earlier fence changes nothing.

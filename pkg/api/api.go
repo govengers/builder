@@ -86,6 +86,8 @@ type RecipePart struct {
 	Shards *int `json:"shards,omitempty" validate:"omitempty,min=1,max=32"`
 	// TimeoutSeconds bounds the part's command, the recipe's when unset.
 	TimeoutSeconds *int `json:"timeoutSeconds,omitempty" validate:"omitempty,min=1,max=86400"`
+	// Image is the sandbox image of the part's runs, the project's when unset.
+	Image string `json:"image,omitempty" validate:"omitempty,max=255"`
 }
 
 // UnitKind is how a recipe's run is cut into units (design B119): Go's test binaries.

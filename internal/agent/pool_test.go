@@ -136,6 +136,24 @@ func TestThePoolReportsTheDigestsOfItsTargets(t *testing.T) {
 	require.Error(t, pool.retarget([]byte(`{"type":"poolTargets","generation":0}`)), "a malformed frame closes the connection")
 }
 
+// A project whose parts name images of their own has a target for each (B135) and one entry of the
+// report, with every digest.
+func TestThePoolReportsAProjectsImagesTogether(t *testing.T) {
+	t.Parallel()
+	project := uuid.New()
+	runtime := &poolRuntime{digests: map[string]string{"example.com/a:1": digestOf("a"), "example.com/b:1": digestOf("b")}}
+	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}), time.Hour)
+
+	frame, read, failed := pool.read(t.Context(), 1, []protocol.PoolTarget{
+		{Project: project, Image: "example.com/a:1"}, {Project: project, Image: "example.com/b:1"},
+	})
+
+	both := map[string]string{"example.com/a:1": digestOf("a"), "example.com/b:1": digestOf("b")}
+	require.Empty(t, failed)
+	require.Equal(t, []protocol.PoolProject{{Project: project, Digests: both}}, frame.Projects)
+	require.Equal(t, map[uuid.UUID]map[string]string{project: both}, read)
+}
+
 // An execution tells the pool the digest it read, the moved one when its image moved (B83, B91).
 func TestAnExecutionTellsThePoolTheDigestItRead(t *testing.T) {
 	t.Parallel()

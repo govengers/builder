@@ -149,7 +149,7 @@ func (p *pool) report(ctx context.Context, always bool) {
 	}
 	we := wideevent.Begin(p.emitter, "agent.pool")
 	defer we.Emit()
-	we.Int64("pool.generation", generation).Int("pool.projects", len(targets)).Int("pool.lookups_failed", len(failed)).Bool("pool.changed", !unchanged)
+	we.Int64("pool.generation", generation).Int("pool.projects", len(frame.Projects)).Int("pool.images", len(targets)).Int("pool.lookups_failed", len(failed)).Bool("pool.changed", !unchanged)
 	if len(failed) > 0 {
 		we.Bool("degraded", true).Err("pool.lookup_error", errors.Join(failed...))
 	}
@@ -181,12 +181,17 @@ func (p *pool) read(ctx context.Context, generation int64, targets []protocol.Po
 		})
 	}
 	lookups.Wait()
+	// One entry per project: a project whose parts name images of their own has a target for each.
 	frame := protocol.Pool{Type: protocol.TypePool, Generation: generation, Projects: make([]protocol.PoolProject, 0, len(targets))}
 	read := make(map[uuid.UUID]map[string]string, len(targets))
 	var failed []error
 	for index, target := range targets {
 		if errs[index] != nil {
 			failed = append(failed, errs[index])
+		}
+		if known, seen := read[target.Project]; seen {
+			maps.Copy(known, digests[index]) // the map the project's entry of the frame holds
+			continue
 		}
 		read[target.Project] = digests[index]
 		frame.Projects = append(frame.Projects, protocol.PoolProject{Project: target.Project, Digests: digests[index]})
