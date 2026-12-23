@@ -520,6 +520,16 @@ func (s *HousekeepingService) deleteRefs(ctx context.Context, report *passReport
 // deleteProjectRefs deletes the run refs of the project's repository that model.RefAction lets
 // go, and the retired base refs no push can lean on any more.
 func (s *HousekeepingService) deleteProjectRefs(ctx context.Context, project uuid.UUID, report *passReport) error {
+	// Listed first: it completes a half-made repository, and one that stays held is waited for
+	// only here (B75).
+	runs, err := s.remote.RunRefs(ctx, project)
+	switch {
+	case errors.Is(err, git.ErrRefsBusy):
+		report.refLocksBusy = append(report.refLocksBusy, project.String())
+		return nil
+	case err != nil:
+		return err
+	}
 	// The ref locks a killed git left would fail every deletion below (B75): removed while
 	// the pass holds the repository's refs lock exclusive, so no git of the server holds it.
 	removed, err := s.remote.RemoveStaleRefLocks(ctx, project, refsLockWait)
@@ -533,10 +543,6 @@ func (s *HousekeepingService) deleteProjectRefs(ctx context.Context, project uui
 	}
 	if removed.Files > 0 {
 		report.staleLocks = append(report.staleLocks, staleLock{project: project, removed: removed})
-	}
-	runs, err := s.remote.RunRefs(ctx, project)
-	if err != nil {
-		return err
 	}
 	var deleted []uuid.UUID
 	kinds := map[uuid.UUID]model.RemovedKind{}

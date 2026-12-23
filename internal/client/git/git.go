@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -31,10 +32,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
 
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
 )
@@ -155,25 +158,161 @@ func (r *Repositories) Path(project uuid.UUID) string {
 	return filepath.Join(r.repositories, project.String()+".git")
 }
 
-// Ensure creates the project's bare repository unless it exists, with the files of its object
-// collection (B117), which a reader through a read-only mount cannot create; creating it twice is
-// harmless.
+// Ensure creates the project's bare repository unless it exists whole, with the files of its
+// object collection (B117), which a reader through a read-only mount cannot create; creating it
+// twice is harmless. One process at a time makes a project's repository (makingLock). A new one is
+// built beside its path and renamed into it, so none is ever half made there; one that an earlier
+// server left half made, by a killed git init, is completed where it is (heal).
+//
+// Whoever takes more than one of a repository's locks takes them in this order: the collection's
+// gate, the collection's lock, makingLock, the refs lock. Ensure takes the last two. Every git
+// init inherits the locks it runs under, so one that outlives its server keeps them.
 func (r *Repositories) Ensure(ctx context.Context, project uuid.UUID) error {
+	return r.ensure(ctx, project, 0)
+}
+
+// ensure is Ensure which, with a bound, waits no longer than that for the lock of the making and
+// the refs lock together, and answers ErrRefsBusy for a repository still held then; zero waits for
+// the first as long as ctx lives and for the second recoveryWait.
+func (r *Repositories) ensure(ctx context.Context, project uuid.UUID, bound time.Duration) error {
 	path := r.Path(project)
-	if _, err := os.Stat(filepath.Join(path, collectionLock)); err == nil {
+	if whole(path) {
 		return nil
 	}
-	if _, err := os.Stat(filepath.Join(path, "HEAD")); err != nil {
-		if _, err := r.git(ctx, "", gitCall{arguments: []string{"init", "--quiet", "--bare", "--template=", path}}); err != nil {
-			return err
+	if err := os.MkdirAll(r.repositories, 0o750); err != nil {
+		return fmt.Errorf("git: create %s: %w", r.repositories, err)
+	}
+	making, err := openLockFile(path + makingLock)
+	if err != nil {
+		return err
+	}
+	// Closed, never unlocked, as the refs lock of a ref writer (gitSharingRefs).
+	defer func() { _ = making.Close() }()
+	waiting, refsWait := ctx, func() time.Duration { return r.recoveryWait }
+	if bound > 0 {
+		deadline := time.Now().Add(bound)
+		bounded, cancel := context.WithDeadline(ctx, deadline)
+		defer cancel()
+		waiting, refsWait = bounded, func() time.Duration { return max(time.Until(deadline), 0) }
+	}
+	if err := waitForLock(waiting, making, syscall.LOCK_EX); err != nil {
+		if errors.Is(err, errLockHeld) && ctx.Err() == nil {
+			err = ErrRefsBusy
+		}
+		return fmt.Errorf("git: wait to make %s: %w", path, err)
+	}
+	if whole(path) {
+		return nil
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		return r.heal(ctx, path, making, refsWait())
+	}
+	return r.create(ctx, path, making)
+}
+
+// Beside a project's repository <id>.git: the lock of the one process that makes it, and where a
+// new one is built. Neither name ends in .git, so Projects takes neither for a repository.
+const (
+	makingLock       = ".making"
+	stagedRepository = ".new"
+)
+
+// whole says whether the repository has what is written last: the lock of its collection, and
+// objects/pack, which nothing removes and which a killed git init had not made yet when an earlier
+// server took its HEAD for a whole repository.
+func whole(repository string) bool {
+	for _, name := range []string{collectionLock, filepath.Join("objects", "pack")} {
+		if _, err := os.Stat(filepath.Join(repository, name)); err != nil { //nolint:gosec // G703: a repository path of builder's own
+			return false
 		}
 	}
+	return true
+}
+
+// create builds a new repository beside path and renames it there, durably (B86). The removal of
+// stale locks (RemoveStaleRefLocks) works on repositories at their paths only, so it meets no
+// lock of this init.
+func (r *Repositories) create(ctx context.Context, path string, making *os.File) error {
+	staged := path + stagedRepository
+	if err := os.RemoveAll(staged); err != nil { // what a former attempt left
+		return fmt.Errorf("git: remove %s: %w", staged, err)
+	}
+	if err := r.initialize(ctx, staged, making); err != nil {
+		return err
+	}
+	if err := os.Rename(staged, path); err != nil {
+		return fmt.Errorf("git: publish %s: %w", path, err)
+	}
+	if err := datadir.SyncDirectory(r.repositories); err != nil {
+		return fmt.Errorf("git: sync %s: %w", r.repositories, err)
+	}
+	return nil
+}
+
+// heal completes a half-made repository at its path. Its init holds config.lock and HEAD.lock
+// there, which the removal of stale locks takes for leftovers, so it runs under what that removal
+// respects: the refs lock held exclusive. Under it, a HEAD.lock or config.lock that is there is a
+// killed init's, which nothing else would remove.
+func (r *Repositories) heal(ctx context.Context, path string, making *os.File, within time.Duration) error {
+	exclusive, err := lockRefs(ctx, path, syscall.LOCK_EX, within)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = exclusive.Close() }() // never unlocked: an init that outlives the call keeps it
+	removed, err := removeInitLocks(path)
+	if removed.Files > 0 {
+		recordRefLockRecovery(ctx, path, removed, err)
+	}
+	if err != nil {
+		return err
+	}
+	return r.initialize(ctx, path, making, exclusive)
+}
+
+// removeInitLocks removes the locks a killed git init leaves; its caller holds the refs lock
+// exclusive.
+func removeInitLocks(repository string) (StaleRefLocks, error) {
+	var removed StaleRefLocks
+	now := time.Now()
+	for _, name := range []string{"HEAD.lock", configLock} {
+		path := filepath.Join(repository, name)
+		information, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err == nil {
+			err = os.Remove(path)
+		}
+		if err != nil {
+			return removed, fmt.Errorf("git: remove a killed init's %s: %w", name, err)
+		}
+		removed.Files++
+		removed.Oldest = max(removed.Oldest, now.Sub(information.ModTime()))
+	}
+	return removed, nil
+}
+
+// initialize makes the directory a whole bare repository, durably (B86): git init, under the
+// locks it inherits, creates what is missing and keeps the refs, objects and configuration that
+// are there; then come the files of the object collection.
+func (r *Repositories) initialize(ctx context.Context, directory string, locks ...*os.File) error {
+	if _, err := r.git(ctx, "", gitCall{
+		arguments: []string{"init", "--quiet", "--bare", "--template=", directory}, extraFiles: locks, interrupt: true,
+	}); err != nil {
+		return err
+	}
 	for _, name := range []string{collectionGate, collectionLock} {
-		file, err := openLockFile(filepath.Join(path, name))
+		file, err := openLockFile(filepath.Join(directory, name))
 		if err != nil {
 			return err
 		}
 		_ = file.Close() // created; nothing written
+	}
+	// The entries of a new repository; a file is synced the same way a directory is.
+	for _, name := range []string{"HEAD", "config", collectionGate, collectionLock, "objects", "refs", "."} {
+		if err := datadir.SyncDirectory(filepath.Join(directory, name)); err != nil {
+			return fmt.Errorf("git: sync %s of %s: %w", name, directory, err)
+		}
 	}
 	return nil
 }

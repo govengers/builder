@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +23,10 @@ import (
 // deletes a ref, whether a packed-refs file exists or not. A git killed while it holds it leaves
 // it behind, and every later deletion in the repository then fails after git's wait for it (B75).
 const packedRefsLock = "packed-refs.lock"
+
+// configLock is the lock git takes to write the repository's configuration (hideMirror). The
+// server writes it under the refs lock too, so it is stale, and removed, as the ref locks are.
+const configLock = "config.lock"
 
 // refsLock is the file at a project repository's root whose flock fences the server's ref
 // writers from the removal of stale ref locks (B75). Every git of the server that writes
@@ -48,10 +55,11 @@ type StaleRefLocks struct {
 }
 
 // RemoveStaleRefLocks removes, while it holds the repository's refs lock exclusive (refsLock),
-// every lock a killed ref transaction leaves: packed-refs.lock at the repository's root and every
-// *.lock below refs/. While the exclusive lock is held, no git of the server, and none that
+// every lock a killed ref transaction or configuration write leaves: packed-refs.lock and
+// config.lock at the repository's root and every *.lock below refs/. While the exclusive lock is held, no git of the server, and none that
 // outlived one, holds any of them, whatever their age. within bounds the wait for the refs lock;
-// zero takes it only if it is free at once. A busy lock is ErrRefsBusy.
+// zero takes it only if it is free at once. A busy lock is ErrRefsBusy. within bounds that wait
+// only, not the walk after it, which took under 40 ms for 20,000 loose refs.
 func (r *Repositories) RemoveStaleRefLocks(ctx context.Context, project uuid.UUID, within time.Duration) (StaleRefLocks, error) {
 	return removeStaleRefLocks(ctx, r.Path(project), within)
 }
@@ -86,7 +94,7 @@ func removeStaleRefLocks(ctx context.Context, repository string, within time.Dur
 		removed.Oldest = max(removed.Oldest, now.Sub(information.ModTime()))
 		return nil
 	}
-	failures := []error{remove(packedRefsLock)}
+	failures := []error{remove(packedRefsLock), remove(configLock)}
 	// WalkDir follows a link at its starting path: refs/ itself must be a directory, not a link,
 	// or nothing below it is touched.
 	if information, err := root.Lstat("refs"); err == nil && !information.IsDir() {
@@ -187,10 +195,13 @@ func (r *Repositories) gitSharingRefs(ctx context.Context, directory string, cal
 }
 
 // lockedOut says whether a ref write failed on a lock that exists: git's "File exists" for a lock
-// it could not create (C locale, isolatedEnvironment), packed-refs.lock's included. A write that
-// failed for a reason of its own beside another writer's live lock is no lock failure.
+// it could not create (C locale, isolatedEnvironment), packed-refs.lock's and config.lock's
+// included. A write that failed for a reason of its own beside another writer's live lock is no
+// lock failure.
 func lockedOut(err error) bool {
-	return strings.Contains(err.Error(), ".lock': File exists")
+	text := err.Error()
+	return strings.Contains(text, ".lock': File exists") || // a ref's and packed-refs
+		strings.Contains(text, "could not lock config file") && strings.Contains(text, ": File exists")
 }
 
 // recoverRefLocks removes the stale ref locks of the repository under its refs lock held
@@ -198,27 +209,43 @@ func lockedOut(err error) bool {
 // event: a unit of work may recover more than once (a discard is three writes).
 func (r *Repositories) recoverRefLocks(ctx context.Context, repository string) error {
 	removed, err := removeStaleRefLocks(ctx, repository, r.recoveryWait)
-	we := wideevent.FromContext(ctx)
-	we.String("git.ref_lock_recovery.repository", filepath.Base(repository))
-	combineInt(we, "git.ref_lock_recovery.attempts", 1, add)
-	combineInt(we, "git.ref_lock_recovery.files", removed.Files, add)
-	combineInt(we, "git.ref_lock_recovery.oldest_seconds", int(removed.Oldest.Seconds()), larger)
-	if err != nil {
-		we.Err("git.ref_lock_recovery.error", err)
-	}
+	recordRefLockRecovery(ctx, repository, removed, err)
 	return err
 }
 
-// combineInt sets the integer field key of the event to value combined with the value it holds.
-func combineInt(we *wideevent.Event, key string, value int, combine func(previous, value int) int) {
+// recordRefLockRecovery counts one removal of stale locks on the unit of work's event, per
+// repository (B75): a pass of the housekeeping may recover in more than one. What hangs on the
+// event is never changed, only replaced: it may be written, or counted into by another goroutine
+// of the unit of work, at the same time.
+func recordRefLockRecovery(ctx context.Context, repository string, removed StaleRefLocks, err error) {
+	we := wideevent.FromContext(ctx)
+	name, seconds := filepath.Base(repository), int(removed.Oldest.Seconds())
+	recordingRecovery.Lock() // two recoveries of one event must not lose each other's count
+	defer recordingRecovery.Unlock()
+	var recoveries []map[string]any
 	for _, field := range we.Fields() {
-		if previous, isInt := field.Value.(int); isInt && field.Key == key {
-			value = combine(previous, value)
+		if held, isList := field.Value.([]map[string]any); isList && field.Key == refLockRecoveries {
+			recoveries = slices.Clone(held)
 		}
 	}
-	we.Int(key, value)
+	index := slices.IndexFunc(recoveries, func(entry map[string]any) bool { return entry["repository"] == name })
+	if index < 0 {
+		index = len(recoveries)
+		recoveries = append(recoveries, map[string]any{"repository": name, "attempts": 0, "files": 0, "oldest_seconds": 0})
+	}
+	entry := maps.Clone(recoveries[index])
+	recoveries[index] = entry
+	attempts, _ := entry["attempts"].(int)
+	files, _ := entry["files"].(int)
+	oldest, _ := entry["oldest_seconds"].(int)
+	entry["attempts"], entry["files"], entry["oldest_seconds"] = attempts+1, files+removed.Files, max(oldest, seconds)
+	we.Set(refLockRecoveries, recoveries)
+	if err != nil {
+		we.Err("git.ref_lock_recovery_error", err)
+	}
 }
 
-func add(left, right int) int { return left + right }
+var recordingRecovery sync.Mutex
 
-func larger(left, right int) int { return max(left, right) }
+// refLockRecoveries is the event's field of the recoveries, one entry a repository.
+const refLockRecoveries = "git.ref_lock_recovery"

@@ -147,8 +147,16 @@ func (f *mirrored) run(id uuid.UUID) model.Run {
 // decided waits until the run waits no more.
 func (f *mirrored) decided(id uuid.UUID) model.Run {
 	f.t.Helper()
-	require.Eventually(f.t, func() bool { return f.run(id).State != model.RunStateWaiting },
-		testapplication.AwaitDeadline, 10*time.Millisecond, "the run leaves waiting")
+	if !assert.Eventually(f.t, func() bool { return f.run(id).State != model.RunStateWaiting },
+		testapplication.AwaitDeadline, 10*time.Millisecond, "the run leaves waiting") {
+		// what the fetches and intakes said: a failed fetch is tried again only after a minute
+		for _, event := range f.application.Events.All() {
+			if event["name"] == "origin.fetch" || event["name"] == "run.intake" {
+				f.t.Log(event)
+			}
+		}
+		f.t.FailNow()
+	}
 	return f.run(id)
 }
 

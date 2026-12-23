@@ -46,6 +46,11 @@ func (r *Repositories) Projects() ([]uuid.UUID, error) {
 // refs/pins/<run id> in the project's repository; the base refs are not asked for (B68:
 // housekeeping never removes them).
 func (r *Repositories) RunRefs(ctx context.Context, project uuid.UUID) ([]uuid.UUID, error) {
+	// A project nothing uses any more may be half made: every pass would fail on it. One whose
+	// repair stands still must not hold up the pass: it is left, with ErrRefsBusy, to the next.
+	if err := r.ensure(ctx, project, r.recoveryWait); err != nil {
+		return nil, err
+	}
 	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", acceptedRefs, runRefs, pinRefs}})
 	if err != nil {
 		return nil, err
