@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/stretchr/testify/require"
 )
 
@@ -14,21 +15,19 @@ import (
 func TestAPartOfARedSplitRunGoesBehindTheOthersForABoundedTime(t *testing.T) {
 	t.Parallel()
 	mine, theirs := uuid.New(), uuid.New()
-	split, reported := uuid.New(), uuid.New()
+	split := uuid.New()
 	old := time.Now().Add(-time.Hour)
 	part := waitingRun{run: uuid.New(), project: mine, split: split, queuedAt: old}
 	other := waitingRun{run: uuid.New(), project: theirs, queuedAt: old.Add(time.Minute)}
 	anyRun := func(*waitingRun) bool { return true }
 
 	for name, table := range map[string]struct {
-		reddened  []time.Time
-		reports   bool // an agent reported a red part
-		retracted bool // the record did not keep it red
-		running   map[uuid.UUID]int
-		waiting   []waitingRun
-		ended     bool // the split run ended after the red
-		later     []waitingRun
-		next      uuid.UUID
+		reddened []time.Time
+		running  map[uuid.UUID]int
+		waiting  []waitingRun
+		ended    bool // the split run ended after the red
+		later    []waitingRun
+		next     uuid.UUID
 	}{
 		"not red, the oldest":    {waiting: []waitingRun{part, other}, next: part.run},
 		"red, behind a younger":  {reddened: []time.Time{time.Now()}, waiting: []waitingRun{part, other}, next: other.run},
@@ -37,8 +36,6 @@ func TestAPartOfARedSplitRunGoesBehindTheOthersForABoundedTime(t *testing.T) {
 			reddened: []time.Time{time.Now()}, running: map[uuid.UUID]int{theirs: 3}, waiting: []waitingRun{part, other}, next: other.run,
 		},
 		"added after the red":           {reddened: []time.Time{time.Now()}, later: []waitingRun{part, other}, next: other.run},
-		"reported red":                  {reports: true, waiting: []waitingRun{part, other}, next: other.run},
-		"the report taken back":         {reports: true, retracted: true, waiting: []waitingRun{part, other}, next: part.run},
 		"its split run ended":           {reddened: []time.Time{time.Now()}, ended: true, later: []waitingRun{part, other}, next: part.run},
 		"its age again after the bound": {reddened: []time.Time{time.Now().Add(-redPartHold)}, waiting: []waitingRun{part, other}, next: part.run},
 		"the first red end counts": {
@@ -53,12 +50,6 @@ func TestAPartOfARedSplitRunGoesBehindTheOthersForABoundedTime(t *testing.T) {
 			queue := turns{limits: map[uuid.UUID]int{}}
 			for _, waiting := range table.waiting {
 				queue.add(waiting)
-			}
-			if table.reports {
-				queue.reportRed(reported, split, time.Now())
-			}
-			if table.retracted {
-				queue.retract(reported)
 			}
 			for _, at := range table.reddened {
 				queue.reddened(split, at)
@@ -77,6 +68,48 @@ func TestAPartOfARedSplitRunGoesBehindTheOthersForABoundedTime(t *testing.T) {
 
 			require.True(t, found)
 			require.Equal(t, table.next, next.run)
+		})
+	}
+}
+
+// A red report counts until it is written only from the run's own agent, connection and fence, and
+// the earliest red end, written or reported, starts the bound (B139).
+func TestAPendingRedReportCountsOnlyWhileItCanBeWritten(t *testing.T) {
+	t.Parallel()
+	key, part, split := uuid.New(), uuid.New(), uuid.New()
+	registered := verdictKey{run: part, agent: key}
+	for name, table := range map[string]struct {
+		change func(dispatch *AgentDispatch, verdict *pendingVerdict)
+		held   bool
+	}{
+		"reported":      {held: true},
+		"green":         {change: func(_ *AgentDispatch, v *pendingVerdict) { v.finished.Outcome.Verdict = "green" }},
+		"another fence": {change: func(_ *AgentDispatch, v *pendingVerdict) { v.finished.Fence++ }},
+		"another agent": {change: func(d *AgentDispatch, _ *pendingVerdict) {
+			d.running[part] = dispatched{agent: uuid.New(), fence: 2, split: split}
+		}},
+		"replaced":        {change: func(d *AgentDispatch, _ *pendingVerdict) { d.agents[key].generation++ }},
+		"disconnected":    {change: func(d *AgentDispatch, _ *pendingVerdict) { delete(d.agents, key) }},
+		"no longer runs":  {change: func(d *AgentDispatch, _ *pendingVerdict) { delete(d.running, part) }},
+		"given up":        {change: func(d *AgentDispatch, _ *pendingVerdict) { delete(d.verdicts, registered) }},
+		"after the first": {change: func(d *AgentDispatch, _ *pendingVerdict) { d.queue.reddened(split, time.Now().Add(-redPartHold)) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			verdict := &pendingVerdict{key: key, generation: 1, reported: time.Now(), finished: protocol.Finished{Fence: 2, Outcome: protocol.Outcome{Verdict: "red"}}}
+			dispatch := &AgentDispatch{
+				agents:   map[uuid.UUID]*dispatchedAgent{key: {key: key, generation: 1}},
+				running:  map[uuid.UUID]dispatched{part: {agent: key, fence: 2, split: split}},
+				verdicts: map[verdictKey]*pendingVerdict{registered: verdict},
+			}
+			dispatch.queue.pending = dispatch.pendingRed
+			if table.change != nil {
+				table.change(dispatch, verdict)
+			}
+
+			held := dispatch.queue.held(&waitingRun{split: split}, time.Now())
+
+			require.Equal(t, table.held, held)
 		})
 	}
 }

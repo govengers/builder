@@ -284,6 +284,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 	if dispatch.afterFunc == nil {
 		dispatch.afterFunc = hostAfterFunc
 	}
+	dispatch.queue.pending = dispatch.pendingRed
 	options.AgentHub.SetObserver(dispatch)
 	return dispatch, nil
 }
@@ -317,7 +318,6 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	run := ended.ID
 	d.mutex.Lock()
 	d.queue.remove(run)
-	d.queue.retract(run) // a red end is told as one (Reddened), any other takes its report back
 	if _, written := d.writing[run]; written {
 		d.ended[run] = true
 	}
@@ -875,7 +875,7 @@ func (d *AgentDispatch) assignAtMost(most int) (taken int) {
 		agent, _ := d.route(&next, routes)
 		next.last = d.warm.last(next.affinity)
 		agent.pending++
-		d.writing[next.run] = dispatched{agent: agent.key, project: next.project, split: next.split}
+		d.writing[next.run] = dispatched{agent: agent.key, project: next.project}
 		d.inflight[agent.key]++
 		ctx := d.ctx
 		go d.write(ctx, agent, next, d.period)

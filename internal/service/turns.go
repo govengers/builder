@@ -59,16 +59,11 @@ type turns struct {
 	waiting []waitingRun // oldest first
 	// red says when the first part of a split run ended red, by split run, until the split run ends.
 	red map[uuid.UUID]time.Time
-	// reported are the red parts an agent reported whose record says nothing yet, by part.
-	reported map[uuid.UUID]redReport
+	// pending, when set, is the first red end of the split run that is reported and not yet
+	// written, asked at every look: whatever ends the report ends its hold.
+	pending func(split uuid.UUID) (time.Time, bool)
 	// limits are the projects' most runs executing at once; a project without an entry has none.
 	limits map[uuid.UUID]int
-}
-
-// redReport is a red report of a part of split, taken at at.
-type redReport struct {
-	split uuid.UUID
-	at    time.Time
 }
 
 // add puts a run among the waiting ones; the caller has seen it is not among them.
@@ -98,32 +93,19 @@ func (t *turns) reddened(split uuid.UUID, redAt time.Time) {
 	t.red[split] = redAt
 }
 
-// reportRed takes an agent's report that the part of split ended red: it counts like a recorded
-// end until retract, as the agent's slot is free before the verdict is written.
-func (t *turns) reportRed(part, split uuid.UUID, reportedAt time.Time) {
-	if _, noted := t.reported[part]; noted {
-		return
-	}
-	if t.reported == nil {
-		t.reported = map[uuid.UUID]redReport{}
-	}
-	t.reported[part] = redReport{split: split, at: reportedAt}
-}
-
-// retract forgets the part's report: the record says how it ended, or refused it.
-func (t *turns) retract(part uuid.UUID) { delete(t.reported, part) }
-
-// held says whether the run is a part that still goes behind the others.
+// held says whether the run is a part that still goes behind the others: for redPartHold from the
+// first red end of its split run, written or only reported.
 func (t *turns) held(waiting *waitingRun, now time.Time) bool {
-	if redAt, red := t.red[waiting.split]; red && now.Before(redAt.Add(redPartHold)) {
-		return true
+	if waiting.split == uuid.Nil {
+		return false
 	}
-	for _, report := range t.reported {
-		if report.split == waiting.split && now.Before(report.at.Add(redPartHold)) {
-			return true
+	first, red := t.red[waiting.split]
+	if t.pending != nil {
+		if reported, found := t.pending(waiting.split); found && (!red || reported.Before(first)) {
+			first, red = reported, true
 		}
 	}
-	return false
+	return red && now.Before(first.Add(redPartHold))
 }
 
 // next takes the run whose turn it is among those eligible accepts, and counts it in running, the
@@ -183,7 +165,7 @@ func (t *turns) atLimit(project uuid.UUID, count int) bool {
 func (t *turns) share(
 	free int, executing map[uuid.UUID]int, units []model.WaitingUnits, eligible func(*waitingRun) bool,
 ) (shares map[uuid.UUID]int, granted int) {
-	runs := turns{waiting: slices.Clone(t.waiting), red: t.red, reported: t.reported, limits: t.limits}
+	runs := turns{waiting: slices.Clone(t.waiting), red: t.red, pending: t.pending, limits: t.limits}
 	running, left := maps.Clone(executing), slices.Clone(units)
 	if running == nil {
 		running = map[uuid.UUID]int{}

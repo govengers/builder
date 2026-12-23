@@ -48,7 +48,6 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 	if pending := d.forgetting[key]; pending != nil && pending.runs[finished.Assignment] {
 		return // a forgotten assignment: given up, its report refused (B85); settled follows the end
 	}
-	d.reportedRed(key, finished)
 	registered := verdictKey{run: finished.Assignment, agent: key}
 	if current := d.verdicts[registered]; current != nil {
 		switch {
@@ -69,28 +68,24 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 	go d.finish(d.ctx, registered, verdict)
 }
 
-// reportedRed takes a red part's report before its verdict is written: the agent says its slot is
-// free right after, so the next run gets it without the record saying red yet (B139). The caller
-// holds the mutex.
-func (d *AgentDispatch) reportedRed(key uuid.UUID, finished protocol.Finished) {
-	if model.Verdict(finished.Outcome.Verdict) != model.VerdictRed {
-		return
+// pendingRed is the first report of a red end of a part of the split run that is not written yet.
+// The agent says its slot is free right after its report, so the next run gets it before the record
+// says red (B139). A report counts only from the run's own agent, connection and fence, and only
+// while it waits to be written: written, refused, given up or ended, it is gone. The caller holds
+// the mutex.
+func (d *AgentDispatch) pendingRed(split uuid.UUID) (first time.Time, found bool) {
+	for registered, verdict := range d.verdicts {
+		owner, agent := d.running[registered.run], d.agents[registered.agent]
+		if model.Verdict(verdict.finished.Outcome.Verdict) != model.VerdictRed || owner.split != split ||
+			owner.agent != registered.agent || owner.fence != verdict.finished.Fence ||
+			agent == nil || agent.generation != verdict.generation {
+			continue
+		}
+		if !found || verdict.reported.Before(first) {
+			first, found = verdict.reported, true
+		}
 	}
-	owner, found := d.running[finished.Assignment]
-	current := found && owner.fence == finished.Fence
-	if !found {
-		owner, current = d.writing[finished.Assignment] // reported before its write was answered
-	}
-	if current && owner.agent == key && owner.split != uuid.Nil {
-		d.queue.reportRed(finished.Assignment, owner.split, time.Now())
-	}
-}
-
-// retractRed takes back a red report the record refused.
-func (d *AgentDispatch) retractRed(part uuid.UUID) {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-	d.queue.retract(part)
+	return first, found
 }
 
 // dropVerdict ends a pending verdict; the caller holds the mutex.
@@ -179,7 +174,6 @@ func (d *AgentDispatch) verdictDone(
 		return d.unitRefused(ctx, registered, verdict, finished)
 	case errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound):
 		d.markAsRecorded(ctx, run)
-		d.retractRed(run)
 		// A run the record moved past, or an assignment the dispatch no longer has (a build's or
 		// unit's that ended): the record says which, and an ended one is settled.
 		d.forget(registered, verdict)
@@ -189,7 +183,6 @@ func (d *AgentDispatch) verdictDone(
 		}
 		we.Bool("run.finish_repeated", true).Success()
 	case finalError(err):
-		d.retractRed(run)
 		d.forget(registered, verdict)
 		we.Failure(err)
 	default:
