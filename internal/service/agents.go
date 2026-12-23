@@ -25,6 +25,7 @@ type AgentRecords interface {
 	Forget(ctx context.Context, key uuid.UUID) (*model.Agent, error)
 	Reconciled(ctx context.Context, key, session uuid.UUID, forgottenAt time.Time) error
 	Disconnect(ctx context.Context, key uuid.UUID, generation int64) error
+	SetPulling(ctx context.Context, key uuid.UUID, generation int64, images []string) error
 	Stale(ctx context.Context, kept map[uuid.UUID]int64) (stale []model.AgentGeneration, more bool, err error)
 	List(ctx context.Context) ([]model.Agent, error)
 	Absent(ctx context.Context, connected []uuid.UUID) ([]uuid.UUID, error)
@@ -159,6 +160,8 @@ type AgentHub struct {
 	// wakes the worker that checks them.
 	checking map[uuid.UUID]bool
 	checked  chan struct{}
+	// pulled wakes the writer of what the agents pull.
+	pulled chan struct{}
 	// retrying are the keys whose check failed, checked again after a backoff (one armed retry,
 	// checkTries the failed passes in a row).
 	retrying   map[uuid.UUID]bool
@@ -209,7 +212,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
 		grace: options.Grace, current: map[uuid.UUID]*agentLink{}, absentSince: map[uuid.UUID]time.Time{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
 		runtimes: map[uuid.UUID]map[uuid.UUID]string{}, held: map[uuid.UUID]uuid.UUID{},
-		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1),
+		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1), pulled: make(chan struct{}, 1),
 		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
 	}
 	hub.connected = prometheus.NewGaugeFunc(prometheus.GaugeOpts{
@@ -572,6 +575,7 @@ func (h *AgentHub) Run(ctx context.Context) error {
 			}
 		}
 	})
+	workers.Go(func() { h.recordPullingUntil(checking) })
 	err := h.feed.Run(ctx, func(change livewire.Change) {
 		if change.Table == "projects" { // a project's image may have changed: the pool's targets (B91)
 			signal(refreshPool)

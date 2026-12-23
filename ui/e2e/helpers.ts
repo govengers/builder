@@ -51,13 +51,13 @@ export async function createProject(client: APIRequestContext, name: string, com
  * (B10, B11). Answers the run's id from the CLI's JSON events; removes the repository and the CLI's
  * home afterwards.
  */
-export function builderRun(project: string, key = adminKey()): string {
+export function builderRun(project: string, key = adminKey(), base = process.env['E2E_BASE_URL']!): string {
   const work = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-checkout-'))
   const home = mkdtempSync(join(tmpdir(), 'builder-ui-e2e-home-'))
   const environment = {
     ...process.env, HOME: home, XDG_CONFIG_HOME: home, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
     GIT_AUTHOR_NAME: 'e2e', GIT_AUTHOR_EMAIL: 'e2e@example.com', GIT_COMMITTER_NAME: 'e2e', GIT_COMMITTER_EMAIL: 'e2e@example.com',
-    BUILDER_URL: process.env['E2E_BASE_URL']!, BUILDER_API_KEY: key, BUILDER_PROJECT: project,
+    BUILDER_URL: base, BUILDER_API_KEY: key, BUILDER_PROJECT: project,
   }
   const run = (command: string, ...arguments_: string[]): string => {
     const result = spawnSync(command, arguments_, { cwd: work, env: environment, encoding: 'utf8' })
@@ -116,9 +116,9 @@ export async function awaitState(client: APIRequestContext, id: string, state: s
  * Connects an agent with the key (test/fakeagent, E2E_FAKEAGENT): it says hello with two slots and
  * holds the connection until stopped, which ends it, so the server records the agent as gone.
  */
-export async function connectAgent(key: string, base = process.env['E2E_BASE_URL']!): Promise<{ stop: () => Promise<void> }> {
+export async function connectAgent(key: string, base = process.env['E2E_BASE_URL']!, pulling = ''): Promise<{ stop: () => Promise<void> }> {
   const agent = spawn(resolve(import.meta.dirname, '..', process.env['E2E_FAKEAGENT']!), [], {
-    env: { ...process.env, FAKEAGENT_URL: base, FAKEAGENT_KEY: key }, stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, FAKEAGENT_URL: base, FAKEAGENT_KEY: key, FAKEAGENT_PULLING: pulling }, stdio: ['ignore', 'pipe', 'pipe'],
   })
   await new Promise<void>((connected, fail) => {
     let output = ''

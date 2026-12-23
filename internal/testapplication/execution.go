@@ -386,6 +386,8 @@ type ExecutionOptions struct {
 	// AgentImageWait bounds a run's wait for an agent that reported its image; zero is no wait,
 	// since most fake agents report no pool.
 	AgentImageWait time.Duration
+	// AgentPullWait bounds a run's wait while an agent pulls its image; zero is no wait of its own.
+	AgentPullWait time.Duration
 	// ServerExecutes refuses every agent's hello with 4410, as a server with EXECUTION=server does.
 	ServerExecutes bool
 	// TreeBounds are B71's bounds of a workspace; zero takes 10000 files of MaximumPackBytes.

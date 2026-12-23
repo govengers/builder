@@ -6,7 +6,7 @@ import { agentState, forgetFailure, forgettable, runsByAgent, slotsLine } from '
 
 const agent = (change: Partial<AgentItem>): AgentItem => ({
   id: 'a', name: 'agent-1', session: 's', version: '1', runtime: 'docker', cpus: 4, memoryBytes: 8 << 30, processes: 4096, capacity: 2, generation: 1,
-  connectedAt: '2026-12-05T10:00:00Z', disconnectedAt: null, forgottenAt: null, ...change,
+  connectedAt: '2026-12-05T10:00:00Z', disconnectedAt: null, forgottenAt: null, pulling: [], ...change,
 })
 
 test('an agent is connected, gone or forgotten by its record; only a gone one may be forgotten', () => {

@@ -104,6 +104,22 @@ func (r *AgentRepository) Disconnect(ctx context.Context, key uuid.UUID, generat
 	return nil
 }
 
+// SetPulling records the images the connection of generation says it pulls (B145).
+func (r *AgentRepository) SetPulling(ctx context.Context, key uuid.UUID, generation int64, images []string) error {
+	change := Change{Operation: "setAgentPulling", Parameters: map[string]any{"agent": key, "generation": generation}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		written, err := queries.SetAgentPulling(ctx, sqlc.SetAgentPullingParams{KeyID: key, Generation: generation, Pulling: images})
+		if err == nil && written == 0 {
+			return errNoChange
+		}
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("record what agent %s pulls: %w", key, mapError(err))
+	}
+	return nil
+}
+
 // Stale answers the agents marked connected but the connections of kept (key and generation), at
 // most staleAgentsAPass, and whether more may be left: the disconnects a pause or a stop lost, and
 // the rows of a process that died (B82).
@@ -183,6 +199,6 @@ func agentOf(row sqlc.ListAgentsRow) model.Agent {
 		KeyID: row.KeyID, Name: row.Name, Session: row.Session, Version: row.Version,
 		Limits:   model.AgentLimits{CPUs: row.Cpus, MemoryBytes: row.MemoryBytes, Processes: int(row.Processes)},
 		Capacity: int(row.Capacity), Generation: row.Generation, ConnectedAt: row.ConnectedAt, DisconnectedAt: row.DisconnectedAt,
-		ForgottenSession: row.ForgottenSession, ForgottenAt: row.ForgottenAt,
+		ForgottenSession: row.ForgottenSession, ForgottenAt: row.ForgottenAt, Pulling: row.Pulling,
 	}
 }

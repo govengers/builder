@@ -252,7 +252,7 @@ func (h *Host) greeted(side runtimeSide, machine *runs.Machine, pool *pool) []ta
 	}
 	if directory := h.options.AgentDirectory; directory != "" {
 		pulling := newImages(side.images, h.freeForImages, h.options.Emitter, pool.signal)
-		pool.looked = pulling.look
+		pool.looked, pool.pulls = pulling.look, pulling.states
 		tasks = append(tasks, func(running context.Context) error {
 			if h.options.DockerVolumeDirectory == "" {
 				sayUnwatched(running, side.images, filepath.Dir(directory), h.options.Emitter) // <data>/agent

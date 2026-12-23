@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -369,4 +371,164 @@ func TestTheAffinityMemoryIsBounded(t *testing.T) {
 	var off *affinityMemory
 	off.note(first, agent)
 	require.Equal(t, uuid.Nil, off.last(first))
+}
+
+// While an agent brings a run's image the run waits until the pull's wait after its queueing,
+// past the image wait; after the third failure and without a pull it waits the image wait alone,
+// from the moment the image stopped coming (B145).
+func TestARunWaitsOnWhileItsImageIsComing(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Minute)
+	routes.pullWait = time.Hour
+	puller := routes.connect(1, 1)
+	says := func(pulls ...protocol.PoolPull) {
+		routes.hub.pool.report(puller.key, protocol.Pool{Pulls: pulls})
+	}
+	route := func(queued, offered time.Duration) (*dispatchedAgent, time.Time, waitingRun) {
+		run := routes.run()
+		run.queuedAt, run.offered = time.Now().Add(-queued), time.Now().Add(-offered)
+		agent, until := routes.route(&run, routes.imageRoutes())
+		return agent, until, run
+	}
+	pullOf := func(state string, failures int) protocol.PoolPull {
+		return protocol.PoolPull{Image: routedImage, State: state, Failures: failures}
+	}
+
+	for _, coming := range []protocol.PoolPull{pullOf(protocol.PullPulling, 0), pullOf(protocol.PullQueued, 0), pullOf(protocol.PullRetrying, 1), pullOf(protocol.PullRetrying, 2)} {
+		says(coming)
+		agent, until, run := route(10*time.Minute, 2*time.Minute)
+		require.Nil(t, agent, coming)
+		require.Equal(t, run.queuedAt.Add(time.Hour), until, "from its queueing, whenever offered")
+	}
+	agent, _, _ := route(2*time.Hour, 2*time.Minute)
+	require.Equal(t, puller, agent, "the pull's wait is over")
+
+	for name, stop := range map[string]func(){
+		"the third failure":    func() { says(pullOf(protocol.PullRetrying, 3)) },
+		"pulling after it":     func() { says(pullOf(protocol.PullPulling, 3)) },
+		"a report without it":  func() { says() },
+		"the agent's own loss": func() { routes.hub.pool.forget(puller.key) },
+	} {
+		says(pullOf(protocol.PullPulling, 0))
+		before := time.Now()
+		stop()
+		agent, until, _ := route(10*time.Minute, 10*time.Minute)
+		require.Nil(t, agent, name)
+		require.WithinRange(t, until, before.Add(time.Minute), time.Now().Add(time.Minute), name)
+	}
+}
+
+// A run that waited long behind busy agents gets the grace when its image's holder comes back
+// without it and pulls, as it would without the pull.
+func TestAComingImageIsNeverWaitedForShorter(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Minute)
+	routes.pullWait = 10 * time.Minute
+	holder := routes.connect(1, 1)
+	run := routes.run()
+	run.queuedAt, run.offered = time.Now().Add(-12*time.Minute), time.Now().Add(-12*time.Minute)
+	routes.hub.pool.report(holder.key, protocol.Pool{Projects: []protocol.PoolProject{{Project: run.project, Digests: map[string]string{run.image: routedImage}}}})
+
+	before := time.Now()
+	routes.hub.pool.forget(holder.key) // it reconnects with an empty image store
+	routes.hub.pool.report(holder.key, protocol.Pool{Pulls: []protocol.PoolPull{{Image: run.image, State: protocol.PullPulling}}})
+	agent, until := routes.route(&run, routes.imageRoutes())
+
+	require.Nil(t, agent)
+	require.WithinRange(t, until, before.Add(time.Minute), time.Now().Add(time.Minute))
+}
+
+// writingRecords takes a report while a write is under way.
+type writingRecords struct {
+	AgentRecords
+	during  func()
+	written [][]string
+}
+
+func (r *writingRecords) SetPulling(_ context.Context, _ uuid.UUID, _ int64, images []string) error {
+	r.written = append(r.written, images)
+	if during := r.during; during != nil {
+		r.during = nil
+		during()
+	}
+	return nil
+}
+
+func TestAReportDuringTheWriteOfThePullsIsWrittenToo(t *testing.T) {
+	t.Parallel()
+	key := uuid.New()
+	records := &writingRecords{}
+	hub := &AgentHub{
+		records: records, emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}), pulled: make(chan struct{}, 1),
+		pool: newAgentPool(nil, time.Minute), current: map[uuid.UUID]*agentLink{key: {generation: 2}},
+	}
+	records.during = func() {
+		require.False(t, hub.pool.report(key, protocol.Pool{}), "it equals what the record held before")
+	}
+	hub.pool.report(key, protocol.Pool{Pulls: []protocol.PoolPull{{Image: routedImage, State: protocol.PullPulling}}})
+
+	hub.recordPulling(t.Context())
+	require.Len(t, hub.pulled, 1, "the writer is woken again")
+	hub.recordPulling(t.Context())
+
+	require.Equal(t, [][]string{{routedImage}, {}}, records.written)
+}
+
+func TestARunsEndNamesAnotherAgentsPullFailureWhereItsOwnNamesNone(t *testing.T) {
+	t.Parallel()
+	failed, chosen := uuid.New(), uuid.New()
+	pool := newAgentPool(nil, time.Minute)
+	pool.report(failed, protocol.Pool{Pulls: []protocol.PoolPull{{Image: routedImage, State: protocol.PullRetrying, Failures: 3, Reason: "denied"}}})
+	pool.report(chosen, protocol.Pool{})
+
+	require.Equal(t, "denied", pool.PullFailure(chosen, routedImage))
+	require.Empty(t, pool.PullFailure(chosen, "example.com/other:1"))
+}
+
+// The record keeps the images coming, the one being pulled first.
+func TestTheImageBeingPulledComesFirst(t *testing.T) {
+	t.Parallel()
+	pulls := []protocol.PoolPull{{Image: "never", State: protocol.PullRetrying}}
+	for range pullingShown {
+		pulls = append(pulls, protocol.PoolPull{Image: "queued", State: protocol.PullQueued})
+	}
+	pulls = append(pulls, protocol.PoolPull{Image: "active", State: protocol.PullPulling})
+
+	images := comingImages(pulls)
+
+	require.Len(t, images, pullingShown)
+	require.Equal(t, "active", images[0])
+	require.NotContains(t, images, "never")
+}
+
+type refusingRecords struct {
+	AgentRecords
+	refusals int
+	written  [][]string
+}
+
+func (r *refusingRecords) SetPulling(_ context.Context, _ uuid.UUID, _ int64, images []string) error {
+	if r.refusals > 0 {
+		r.refusals--
+		return errors.New("no database")
+	}
+	r.written = append(r.written, images)
+	return nil
+}
+
+func TestAFailedWriteOfThePullsIsTriedAgain(t *testing.T) {
+	t.Parallel()
+	key := uuid.New()
+	records := &refusingRecords{refusals: 1}
+	hub := &AgentHub{
+		records: records, emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}),
+		pool: newAgentPool(nil, time.Minute), current: map[uuid.UUID]*agentLink{key: {generation: 2}},
+	}
+	require.True(t, hub.pool.report(key, protocol.Pool{Pulls: []protocol.PoolPull{{Image: routedImage, State: protocol.PullPulling}}}))
+
+	require.Equal(t, reconcileFailed, hub.recordPulling(t.Context()))
+	require.Equal(t, reconciled, hub.recordPulling(t.Context()))
+	require.Equal(t, reconciled, hub.recordPulling(t.Context()))
+
+	require.Equal(t, [][]string{{routedImage}}, records.written, "once it took, not again")
 }

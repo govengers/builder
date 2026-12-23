@@ -26,6 +26,8 @@ type Agent struct {
 	// ForgottenAt is when an admin declared the agent gone (B85), ForgottenSession its session then.
 	ForgottenSession *uuid.UUID
 	ForgottenAt      *time.Time
+	// Pulling are the images the agent's newest pool report says it pulls or is to pull (B145).
+	Pulling []string
 }
 
 // Connected says whether the agent's current connection has not ended.

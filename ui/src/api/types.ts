@@ -19,6 +19,7 @@ export interface AgentItem {
   connectedAt: string
   disconnectedAt: string | null
   forgottenAt: string | null
+  pulling: string[] | null
 }
 
 /** github.com/govengers/builder/pkg/api.CreateKeyRequest */

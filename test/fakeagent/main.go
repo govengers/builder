@@ -2,7 +2,8 @@
 // agents' socket of FAKEAGENT_URL with the key FAKEAGENT_KEY (design B82), says hello with two
 // slots and limits of its own, prints "connected" once the welcome came, and then holds the
 // connection, pinging and answering pings, until it is signalled; it takes no run. Its end ends
-// the connection, so the server records the agent as gone.
+// the connection, so the server records the agent as gone. With FAKEAGENT_PULLING set, it reports
+// that it pulls that image (B145).
 //
 // It is a test double of the socket's presence, not an agent: it runs nothing.
 package main
@@ -60,8 +61,17 @@ func run() error {
 	if err := connection.WriteJSON(hello); err != nil {
 		return fmt.Errorf("hello: %w", err)
 	}
-	if _, _, err := connection.ReadMessage(); err != nil {
+	var welcome protocol.Welcome
+	if err := connection.ReadJSON(&welcome); err != nil {
 		return fmt.Errorf("welcome: %w", err)
+	}
+	if image := os.Getenv("FAKEAGENT_PULLING"); image != "" {
+		if err := connection.WriteJSON(protocol.Pool{
+			Type: protocol.TypePool, Generation: welcome.PoolGeneration, Projects: []protocol.PoolProject{},
+			Pulls: []protocol.PoolPull{{Image: image, State: protocol.PullPulling}},
+		}); err != nil {
+			return fmt.Errorf("pool report: %w", err)
+		}
 	}
 	fmt.Println("connected")
 	ended := make(chan error, 1)

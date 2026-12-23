@@ -24,6 +24,7 @@ type Agent struct {
 	DisconnectedAt   *time.Time
 	ForgottenSession *uuid.UUID
 	ForgottenAt      *time.Time
+	Pulling          []string
 }
 
 type ApiKey struct {

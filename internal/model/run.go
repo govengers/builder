@@ -243,6 +243,13 @@ func (r Run) Assigned(take Take) (Run, error) {
 // counts its assignments, and a run leaves queued once.
 const MaximumReassignments = 3
 
+// SummaryImageMissing begins the summary of a run whose image its executor does not hold, and
+// SummaryImageNotPulled that of one whose pull failed.
+const (
+	SummaryImageMissing   = "the image is missing: "
+	SummaryImageNotPulled = "the image cannot be pulled: "
+)
+
 // SummaryImagesMoved ends a run whose image moved at every assignment (B83).
 const SummaryImagesMoved = "the images kept moving"
 

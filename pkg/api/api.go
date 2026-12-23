@@ -533,6 +533,7 @@ type AgentItem struct {
 	ConnectedAt    time.Time  `json:"connectedAt"`
 	DisconnectedAt *time.Time `json:"disconnectedAt"`
 	ForgottenAt    *time.Time `json:"forgottenAt"` // when an admin declared it gone (B85)
+	Pulling        []string   `json:"pulling"`     // the images it pulls or is to pull (B145)
 }
 
 // AgentParameters name one agent by its key.
