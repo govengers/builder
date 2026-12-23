@@ -276,7 +276,7 @@ func serveAgent() (drained bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	sandboxes, err := sandboxRuntimeOf(values, registry)
+	sandboxes, err := sandboxRuntimeOf(values, registry, emitter)
 	if err != nil {
 		return false, err
 	}

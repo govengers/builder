@@ -226,16 +226,15 @@ func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 		{script: "echo judged; exit 0", code: 0, says: "judged"},
 		{script: "echo broken; exit 1", code: 1, says: "broken"},
 		{script: "exec tail /dev/zero", code: 2, says: "killed for memory"},
-		// B157: the cluster's DNS answers, a pod of another namespace does not (the node itself, where this
-		// cluster's API server runs, is exempt from every policy); the sleep lets the policy reach the pod
-		{script: "sleep 5; nc -w 3 kube-dns.kube-system.svc.cluster.local 53 </dev/null || exit 1; " +
-			"nc -w 3 server.builder-server.svc.cluster.local 8080 </dev/null && exit 1; echo walled", code: 0, says: "walled"},
 	} {
 		code, said, err := installed.run(t.Context(), directory, run.script)
 		require.NoError(t, err, said)
 		require.Equal(t, run.code, code, "%s: %s", run.script, said)
 		require.Contains(t, said, run.says)
 	}
+
+	// B157; a case of its own, so a cluster that does not enforce policies still shows the rest
+	t.Run("the network wall", func(t *testing.T) { installed.walled(t, directory) })
 
 	type ended struct {
 		code int
@@ -281,4 +280,17 @@ func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 
 	t.Run("the files of parts reach the closing part", installed.closesOverParts)
 	t.Run("a drained agent ends its run first", installed.drains)
+}
+
+// walled judges a run that asks what its sandbox reaches (B157): the cluster's DNS answers, a pod
+// of another namespace does not (the node itself, where this cluster's API server runs, is exempt
+// from every policy); the sleep lets the policy reach the pod.
+func (i *installation) walled(t *testing.T, directory string) {
+	code, said, err := i.run(t.Context(), directory, "sleep 5\n"+
+		"nc -w 3 kube-dns.kube-system.svc.cluster.local 53 </dev/null || { echo 'the DNS does not answer'; exit 1; }\n"+
+		"if nc -w 3 server.builder-server.svc.cluster.local 8080 </dev/null; then echo 'the server was reached'; exit 1; fi\n"+
+		"echo walled")
+	require.NoError(t, err, said)
+	require.Zero(t, code, said)
+	require.Contains(t, said, "walled")
 }

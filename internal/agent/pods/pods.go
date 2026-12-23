@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -51,6 +52,9 @@ const (
 	// startBound bounds a start: the pod's scheduling, its node's pull of the image, its first
 	// process.
 	startBound = 5 * time.Minute
+	// lookupBound bounds a question to a registry with its further tries: longer than one request,
+	// short beside the 15 minutes a run's preparation has (B85).
+	lookupBound = 30 * time.Second
 	// killBound bounds the wait for a killed pod's end; the kubelet ends one about 6 s after its
 	// deadline was set.
 	killBound = 30 * time.Second
@@ -98,6 +102,8 @@ type Options struct {
 	HTTP             *http.Client
 	Registerer       prometheus.Registerer
 	MetricsNamespace string
+	// Emitter, if set, takes an event for each request a registry did not answer at once.
+	Emitter wideevent.Emitter
 }
 
 // Pods is the agent's runtime on Kubernetes.
@@ -107,7 +113,11 @@ type Pods struct {
 	metrics *containers.Metrics
 	// images is what was found in each image (checked), by its digest: content, which never
 	// changes.
-	images     sync.Map
+	images sync.Map
+	// digests are the registries' last answers by reference (freshDigest).
+	digests    sync.Map
+	fresh      time.Duration
+	pause      time.Duration
 	startBound time.Duration
 }
 
@@ -130,7 +140,7 @@ func New(options *Options) (*Pods, error) {
 	if err != nil {
 		return nil, fmt.Errorf("pods: %w", err)
 	}
-	return &Pods{options: own, pods: own.Client.CoreV1().Pods(own.Namespace), metrics: metrics, startBound: startBound}, nil
+	return &Pods{options: own, pods: own.Client.CoreV1().Pods(own.Namespace), metrics: metrics, startBound: startBound, fresh: digestFresh, pause: firstPause}, nil
 }
 
 // Close has nothing to do: the client belongs to whoever made it.

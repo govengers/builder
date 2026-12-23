@@ -41,7 +41,7 @@ func TestTheAgentsRuntimeSettings(t *testing.T) { //nolint:paralleltest // t.Set
 	owner := values.cluster.owner()
 	require.True(t, *owner.Controller, "a drain refuses a pod that declares no controller")
 	require.Equal(t, "agent-0", owner.Name)
-	sandboxes := kubernetesRuntime(values, fake.NewClientset(), "agents", prometheus.NewRegistry())
+	sandboxes := kubernetesRuntime(values, fake.NewClientset(), "agents", prometheus.NewRegistry(), nil)
 	require.Equal(t, execute.RunnersWord{}, sandboxes.evidence)
 	require.Nil(t, sandboxes.cgroups)
 	runtime, err := sandboxes.client("instance-1")

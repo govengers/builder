@@ -65,7 +65,7 @@ func TestAFailedRequestHandsOutNoAddress(t *testing.T) {
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://registry.example.com/blob?signature=secret", http.NoBody)
 	require.NoError(t, err)
 
-	_, err = fakes.pods.do(request) //nolint:bodyclose // there is no response
+	_, err = fakes.pods.do(request)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.NotContains(t, err.Error(), "secret")
