@@ -73,8 +73,9 @@ type Options struct {
 	MaximumListingBytes int64
 	// Metrics counts the refusals; nil counts nothing.
 	Metrics *Metrics
-
-	allowHTTP bool // tests only: their origins answer plain HTTP on loopback
+	// AllowHTTP admits a target on plain HTTP: an agent whose BUILDER_URL is http (B134), and
+	// tests, whose origins answer plain HTTP on loopback. The origin mirror never sets it (B110).
+	AllowHTTP bool
 }
 
 // Relay opens Sessions, one per fetch.
@@ -107,7 +108,7 @@ func NewRelay(options *Options) (*Relay, error) {
 		maximumRequestBytes: orDefault(options.MaximumRequestBytes, DefaultMaximumRequestBytes),
 		maximumListingBytes: orDefault(options.MaximumListingBytes, DefaultMaximumListingBytes),
 		metrics:             options.Metrics,
-		allowHTTP:           options.allowHTTP,
+		allowHTTP:           options.AllowHTTP,
 	}, nil
 }
 
@@ -180,7 +181,7 @@ func (r *Relay) Open(ctx context.Context, target Target) (*Session, error) {
 	return session, nil
 }
 
-// checkURL admits B110's origin URLs: https, a host, no user information, query or fragment.
+// checkURL admits B110's origin URLs: https (or http with AllowHTTP), a host, no user information, query or fragment.
 func (r *Relay) checkURL(origin *url.URL) error {
 	switch {
 	case origin == nil || origin.Host == "":
