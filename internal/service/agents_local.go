@@ -15,6 +15,10 @@ import (
 	"github.com/govengers/builder/internal/runlog"
 )
 
+// ErrRecordUnread is a Reconcile's or Resumed's failure to read the record it starts from: the
+// dispatcher's establishment fails with it and is tried again, rather than serve from half of it.
+var ErrRecordUnread = errors.New("the record of the agents' work could not be read")
+
 // Agents is where the dispatcher's queued runs execute (design B80): the dispatcher keeps the
 // record's side (lookups, deadlines, the reconciliation of the rows) and hands a run that the
 // record did not answer to Agents, which owns the slots. Version 1 has two implementations,
@@ -23,9 +27,12 @@ import (
 type Agents interface {
 	// Offer takes a queued run: it starts when a slot is free, else it waits, oldest first.
 	// An earlier failed read of the run to execute it is forgotten: it is read anew.
-	Offer(run uuid.UUID, queuedAt time.Time)
+	Offer(run model.Run, queuedAt time.Time)
 	// Withdraw drops a run that ended in the record from the slots and stops it.
 	Withdraw(run model.Run)
+	// OwesLog says whether an agent may still send bytes of the ended run's log for which no
+	// writer is open yet: its log is not complete then, however it looks (B89).
+	OwesLog(run uuid.UUID) bool
 	// Held says whether something of an earlier execution of the run still holds it back.
 	Held(run uuid.UUID) bool
 	// Executing answers the runs that execute now; Unreadable the runs whose read to execute
@@ -107,9 +114,9 @@ func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 }
 
 // Offer implements Agents.
-func (a *localAgents) Offer(run uuid.UUID, queuedAt time.Time) {
-	a.executions.forgetUnreadable(run) // offered again: an execution reads it anew
-	a.scheduler.Offer(run, queuedAt)
+func (a *localAgents) Offer(run model.Run, queuedAt time.Time) {
+	a.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
+	a.scheduler.Offer(run.ID, queuedAt)
 }
 
 // Withdraw implements Agents: the run leaves the Scheduler and its execution stops.
@@ -117,6 +124,10 @@ func (a *localAgents) Withdraw(run model.Run) {
 	a.scheduler.Withdraw(run.ID)
 	a.executions.Cancel(run.ID, run.State) // drops a failed read of it too
 }
+
+// OwesLog implements Agents: no agent, and an execution of this server holds its log's writer
+// from before its command.
+func (a *localAgents) OwesLog(uuid.UUID) bool { return false }
 
 // Held implements Agents: a leftover sandbox of the run is still being removed.
 func (a *localAgents) Held(run uuid.UUID) bool { return a.leftBehind(run) }

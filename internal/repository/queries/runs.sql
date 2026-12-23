@@ -264,6 +264,9 @@ WHERE runs.state = 'running' AND runs.agent_id = @agent_id
 ORDER BY runs.started_at, runs.id
 LIMIT 1000;
 
+-- name: SetRunImageDigest :exec
+UPDATE runs SET image_digest = @image_digest WHERE id = @id AND state = 'running';
+
 -- name: InsertPartRun :exec
 -- One part of a split run, queued in the transaction that begins it (design B136), with a UUIDv7
 -- ascending in the declared order, so the queue keeps it.
@@ -280,6 +283,24 @@ FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester
 WHERE runs.parent_run = @parent_run::uuid
 ORDER BY runs.id
 LIMIT 64; -- a recipe's parts make at most 64 runs (B135)
+
+-- name: ListRunsByID :many
+-- The runs of the ids, for a batch of split runs due (design B138).
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.id = ANY(@ids::uuid[])
+ORDER BY runs.id
+LIMIT 100; -- one batch of split runs
+
+-- name: ListPartRunsOf :many
+-- The parts of a batch of split runs, each one's in declared order, on the index runs_parts.
+SELECT sqlc.embed(runs), projects.name AS project, requester.name AS requested_by_name, run_files.pruned_at AS files_pruned_at
+FROM runs JOIN projects ON projects.id = runs.project_id JOIN api_keys requester ON requester.id = runs.requested_by
+    LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE runs.parent_run = ANY(@parent_runs::uuid[])
+ORDER BY runs.parent_run, runs.id
+LIMIT 6400; -- 100 split runs of at most 64 parts each (B135)
 
 -- name: MarkPartMerged :execrows
 -- A part's end is in its split run's log (design B138): once, after the block is written.

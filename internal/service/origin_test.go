@@ -292,6 +292,79 @@ func TestAPauseEndsTheRunningFetch(t *testing.T) {
 	harness.requireNoStart(t, 100*time.Millisecond)
 }
 
+// A pause cancels the leading period before the period's own goroutine ends it. Held in that
+// window, the service takes no request, and the running fetch's end starts no pending one.
+func TestAPausedPeriodStartsNoFetchBeforeItEnded(t *testing.T) {
+	held := &heldCleaning{cleaningRepositories: &cleaningRepositories{}, release: make(chan struct{})}
+	harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) { options.Repositories = held })
+	t.Cleanup(func() { close(held.release) }) // before the harness's cleanup, which waits for Run
+	require.Eventually(t, func() bool { return held.cleaned.Load() > 0 }, 10*time.Second, time.Millisecond)
+	running, pending := uuid.New(), uuid.New()
+	harness.service.Request(running)
+	require.Equal(t, running, harness.awaitStart(t))
+	harness.service.Request(pending) // the one slot is taken
+
+	harness.leadership.mutex.Lock()
+	harness.leadership.pause()
+	harness.leadership.mutex.Unlock()
+	late := uuid.New()
+	harness.service.Request(late)
+
+	require.False(t, harness.service.HoldsFetchState(late), "a request after the pause is dropped")
+	harness.events.Await(t, "project.id", running.String())
+	harness.requireNoStart(t, 100*time.Millisecond)
+}
+
+// heldCleaning holds the period's goroutine at its cleaning of the staging until the test releases it.
+type heldCleaning struct {
+	*cleaningRepositories
+	release chan struct{}
+}
+
+func (r *heldCleaning) CleanStaging() error {
+	r.cleaned.Add(1)
+	<-r.release
+	return nil
+}
+
+// A pause that falls into a fetch's reservation starts and records nothing, and what was reserved
+// is given back.
+func TestAPauseDuringAReservationStartsAndRecordsNothing(t *testing.T) {
+	for name, refusal := range map[string]error{"reserved": nil, "no room": model.ErrNoRoom} {
+		t.Run(name, func(t *testing.T) {
+			room := &pausingRoom{refusal: refusal}
+			harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) { options.Room = room })
+			waitForLeading(t, harness)
+			room.pause = func() {
+				harness.leadership.mutex.Lock()
+				defer harness.leadership.mutex.Unlock()
+				harness.leadership.pause()
+			}
+
+			harness.service.Request(uuid.New()) // reserves before it returns
+
+			require.Empty(t, harness.events.Matching("fetch.outcome", "no_room"))
+			require.Equal(t, refusal == nil, room.released.Load())
+			harness.requireNoStart(t, 100*time.Millisecond)
+		})
+	}
+}
+
+// pausingRoom pauses the leadership while it answers a reservation.
+type pausingRoom struct {
+	pause    func()
+	refusal  error
+	released atomic.Bool
+}
+
+func (r *pausingRoom) Reserve(int64) (func(), error) {
+	r.pause()
+	if r.refusal != nil {
+		return nil, r.refusal
+	}
+	return func() { r.released.Store(true) }, nil
+}
+
 // waitForLeading waits until Run leads: its leading period cleaned the staging.
 func waitForLeading(t *testing.T, harness *originHarness) {
 	t.Helper()
@@ -575,6 +648,97 @@ func TestAResyncDropsTheTargetsItDidNotList(t *testing.T) {
 	_, found, err = origins.WebhookTarget(kept.String())
 	require.NoError(t, err)
 	require.True(t, found)
+}
+
+// A delivery answered as loading is not retried by its sender, so the fetch that covers it must
+// start after the targets are loaded. A fetch's admission reserves its room synchronously, so the
+// room sees the order without any timing.
+func TestNoFetchIsAdmittedBeforeTheFirstResyncLoadedTheTargets(t *testing.T) {
+	mirrored := uuid.New()
+	projects := &generationsProjects{generations: map[uuid.UUID]int64{mirrored: 1, uuid.New(): 1}}
+	room := &loadingWatchingRoom{name: mirrored.String()}
+	feed := &gatedFeed{connects: make(chan struct{})}
+	origins, requested := newFollowingOrigins(t, projects, &projectsFeed{changes: make(chan livewire.Change)}, func(options *service.OriginServiceOptions) {
+		options.Room, options.ChangeFeed = room, feed
+	})
+	room.origins = origins // before the connect that starts the reads
+	feed.connects <- struct{}{}
+
+	awaitFetch(t, requested)
+	awaitFetch(t, requested)
+	require.False(t, room.early.Load(), "a fetch was admitted while a delivery was still answered as loading")
+}
+
+// loadingWatchingRoom notes a reservation made while the targets are still loading.
+type loadingWatchingRoom struct {
+	origins *service.OriginService
+	name    string
+	early   atomic.Bool
+}
+
+func (r *loadingWatchingRoom) Reserve(int64) (func(), error) {
+	if _, _, err := r.origins.WebhookTarget(r.name); errors.Is(err, service.ErrTargetsLoading) {
+		r.early.Store(true)
+	}
+	return func() {}, nil
+}
+
+// A leading period that ends during the resync's last read loads no targets: a delivery taken
+// then would ask for a fetch nobody starts.
+func TestAResyncCutShortByTheEndOfItsPeriodLoadsNoTargets(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	mirrored := uuid.New()
+	projects := &endingProjects{generationsProjects: &generationsProjects{generations: map[uuid.UUID]int64{mirrored: 1}}, end: cancel}
+	harness := newOriginHarnessWith(t, time.Millisecond, 1, func(options *service.OriginServiceOptions) {
+		options.Projects, options.Leadership = projects, neverLeading{}
+	})
+
+	harness.service.CompareOnResync(ctx)
+
+	_, _, err := harness.service.WebhookTarget(mirrored.String())
+	require.ErrorIs(t, err, service.ErrTargetsLoading)
+}
+
+// endingProjects end the leading period while a project is read.
+type endingProjects struct {
+	*generationsProjects
+	end context.CancelFunc
+}
+
+func (p *endingProjects) ByID(ctx context.Context, id uuid.UUID) (*model.Project, error) {
+	p.end()
+	return p.generationsProjects.ByID(ctx, id)
+}
+
+type neverLeading struct{}
+
+func (neverLeading) WhileLeading(ctx context.Context, _ func(ctx context.Context) error) error {
+	<-ctx.Done()
+	return nil
+}
+
+// A delivery refused while a project's read failed is not sent again: the read that succeeds asks
+// for a fetch, though the origin did not change.
+func TestTheReadThatSucceedsAfterAFailedOneRequestsAFetch(t *testing.T) {
+	mirrored := uuid.New()
+	projects := &generationsProjects{generations: map[uuid.UUID]int64{mirrored: 1}}
+	feed := &projectsFeed{changes: make(chan livewire.Change)}
+	origins, requested := newFollowingOrigins(t, projects, feed, func(options *service.OriginServiceOptions) {
+		options.RetryLadder = []time.Duration{50 * time.Millisecond}
+	})
+	awaitFetch(t, requested) // the start's, which fails for want of an origin
+	awaitFetch(t, requested) // its one retry: nothing else is due now
+
+	projects.fail(true)
+	feed.changes <- livewire.Change{Table: "projects", ID: mirrored.String()}
+	require.Eventually(t, func() bool {
+		_, found, err := origins.WebhookTarget(mirrored.String())
+		return err == nil && !found
+	}, 10*time.Second, 5*time.Millisecond)
+	projects.fail(false)
+
+	require.Equal(t, mirrored, awaitFetch(t, requested))
 }
 
 // askedResyncs resyncs at its connect and whenever the test asks, as after a lost connection.

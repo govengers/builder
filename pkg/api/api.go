@@ -511,6 +511,7 @@ type AgentItem struct {
 	Name           string     `json:"name"`
 	Session        uuid.UUID  `json:"session"`
 	Version        string     `json:"version"`
+	Runtime        string     `json:"runtime"` // docker or kubernetes (B150); empty while unknown
 	CPUs           float64    `json:"cpus"`
 	MemoryBytes    int64      `json:"memoryBytes"`
 	Processes      int        `json:"processes"`

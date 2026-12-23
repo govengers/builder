@@ -14,6 +14,7 @@ import (
 const (
 	flagOffset = "offset"
 	flagSource = "source"
+	flagPart   = "part"
 	flagState  = "state"
 )
 
@@ -25,6 +26,7 @@ func (c *CLI) logCommand() *cli.Command {
 		Flags: []cli.Flag{
 			&cli.Int64Flag{Name: flagOffset, Usage: "start at this byte of the log"},
 			&cli.BoolFlag{Name: flagSource, Usage: "of a run answered from the record, the log of the run that answered it"},
+			&cli.StringFlag{Name: flagPart, Usage: "of a split run, the log of one part: <name> or <name>/<shard>"},
 		},
 		Action: func(ctx context.Context, command *cli.Command) error {
 			runID, err := requireArgument(command, "run id")
@@ -44,6 +46,11 @@ func (c *CLI) logCommand() *cli.Command {
 				return err
 			}
 			verb := logVerb{api: api, follower: follower, reporter: c.reporterFor(command)}
+			if command.IsSet(flagPart) {
+				if runID, err = verb.part(ctx, runID, command.String(flagPart)); err != nil {
+					return err
+				}
+			}
 			if command.Bool(flagSource) {
 				if runID, err = verb.source(ctx, runID); err != nil {
 					return err
@@ -83,11 +90,11 @@ func (l logVerb) follow(ctx context.Context, runID string, offset int64) error {
 	if err != nil {
 		return fmt.Errorf("follow run %s: %w", runID, err)
 	}
-	run, _ := runAfterEnd(ctx, l.api, runID, end) // the end frame says all the summary needs
+	run, unread := runAfterEnd(ctx, l.api, runID, end) // the end frame says all the verdict needs
 	measured := durations{}
 	measured.Queue, measured.Run = stageDurations(run)
 	measured.Total = runTotal(run)
-	return report(l.reporter, run, measured)
+	return report(l.reporter, run, partsOfEnded(ctx, l.api, l.reporter, run, unread), measured)
 }
 
 func (c *CLI) runsCommand() *cli.Command {
@@ -198,9 +205,9 @@ func runTotal(run Run) time.Duration {
 }
 
 // report writes the outcome of a followed run and ends the verb with its exit code.
-func report(output reporter, run Run, measured durations) error {
+func report(output reporter, run Run, parts []Run, measured durations) error {
 	exit := exitCodeOf(run)
-	output.ended(runOutcome{Run: run, Exit: exit, Durations: measured})
+	output.ended(runOutcome{Run: run, Parts: parts, Exit: exit, Durations: measured})
 	if exit != ExitGreen {
 		return &verdictError{code: exit}
 	}

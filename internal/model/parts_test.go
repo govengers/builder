@@ -58,6 +58,36 @@ func TestThePartsDeclarationKeepsItsOrderAndRefusesWhatItDoesNotKnow(t *testing.
 	require.Error(t, err)
 }
 
+// A stored declaration is refused whole when one of its parts breaks a rule: a part that would
+// make no run must never leave the others to pass without it.
+func TestAStoredPartThatBreaksARuleRefusesTheWholeDeclaration(t *testing.T) {
+	t.Parallel()
+	const good = `{"name":"lint","command":["x"],"shards":1,"timeoutSeconds":1}`
+	for name, second := range brokenParts {
+		_, err := model.ParseParts([]byte("[" + good + "," + second + "]"))
+		require.Error(t, err, name)
+	}
+	_, err := model.ParseParts([]byte(`null`))
+	require.Error(t, err)
+
+	split := model.Run{Recipe: model.Recipe{Parts: []model.Part{{Name: "lint", Shards: 1}, {Name: "test"}}}}
+	require.Empty(t, split.PartRuns(""), "never fewer runs than the shards declared")
+}
+
+// brokenParts are second parts of a stored declaration that would make it half a declaration.
+var brokenParts = map[string]string{
+	"no shards":        `{"name":"test","command":["x"],"timeoutSeconds":1}`,
+	"null shards":      `{"name":"test","command":["x"],"shards":null,"timeoutSeconds":1}`,
+	"no shard":         `{"name":"test","command":["x"],"shards":0,"timeoutSeconds":1}`,
+	"negative shards":  `{"name":"test","command":["x"],"shards":-1,"timeoutSeconds":1}`,
+	"too many shards":  `{"name":"test","command":["x"],"shards":33,"timeoutSeconds":1}`,
+	"an unknown field": `{"name":"test","command":["x"],"shards":1,"timeoutSeconds":1,"after":[]}`,
+	"no timeout":       `{"name":"test","command":["x"],"shards":1}`,
+	"no command":       `{"name":"test","shards":1,"timeoutSeconds":1}`,
+	"a name twice":     `{"name":"lint","command":["x"],"shards":1,"timeoutSeconds":1}`,
+	"null":             `null`,
+}
+
 func TestTheMergeOfPartsIsRedBeforeErroredBeforeGreen(t *testing.T) {
 	t.Parallel()
 	ended := func(name string, verdict model.Verdict, code *int) model.Run {
@@ -152,4 +182,19 @@ func TestASplitRunsStagesEndAtItsQueueAndAPartsBeginThere(t *testing.T) {
 	require.Equal(t, []model.Stage{model.StageIntake, model.StageTimeToVerdict}, stages(split))
 	child := model.Run{ParentRun: new(uuid.New()), CreatedAt: *second(1), QueuedAt: second(1), StartedAt: second(3), FinishedAt: second(5)}
 	require.Equal(t, []model.Stage{model.StageStart, model.StageRecord, model.StageTimeToVerdict}, stages(child))
+}
+
+// The parts of a split run are those of its declaration only with its commands and timeouts.
+func TestASplitRunHoldsOnlyTheCommandsItDeclares(t *testing.T) {
+	t.Parallel()
+	split := model.Run{Recipe: model.Recipe{Parts: []model.Part{{Name: "unit", Command: []string{"just", "unit"}, Shards: 1, Timeout: time.Minute}}}}
+	require.True(t, split.Holds(split.PartRuns("")))
+	for name, change := range map[string]func(part *model.Run){
+		"another command": func(part *model.Run) { part.Recipe.Command = []string{"just", "integration"} },
+		"another timeout": func(part *model.Run) { part.Recipe.Timeout = time.Hour },
+	} {
+		parts := split.PartRuns("")
+		change(&parts[0])
+		require.False(t, split.Holds(parts), name)
+	}
 }

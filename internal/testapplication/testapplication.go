@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+
 	"github.com/google/uuid"
 	"github.com/govengers/auth/seal"
 	"github.com/govengers/jobs"
@@ -180,7 +182,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	prepared := newRemote(t, options)
 	application.Runs, err = service.NewRunService(&service.RunServiceOptions{
 		RunRepository: repositories.Runs, Pins: prepared.Remote, Trees: trees(options, prepared.Remote), TreeBounds: treeBounds(options),
-		CountTimeout: options.CountTimeout, ServerVersion: "test",
+		CountTimeout: options.CountTimeout, ServerVersion: "test", Units: cancellerOf(options.AgentUnits),
 	})
 	require.NoError(t, err)
 	application.newRecords(t, repositories, prepared.registerer(options), cmp.Or(options.TimeZone, time.UTC))
@@ -199,7 +201,10 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	require.NoError(t, err)
 	routerOptions := &server.Options{
 		Engine: application.Engine, Authentication: identities, Emitter: application.Events, Metrics: telemetry.NewRegistry(), Health: probes, Version: "test",
-		Public: application.Execution.Git.Register, Agents: application.AgentSockets.Register, Authenticated: application.Execution.LogStream.Register,
+		Public: func(router gin.IRouter) {
+			application.Execution.Git.Register(router)
+			application.Execution.AgentObjects.Register(router)
+		}, Agents: application.AgentSockets.Register, Authenticated: application.Execution.LogStream.Register,
 	}
 	if leader != nil {
 		routerOptions.Available, routerOptions.Fence = leader.Available, leader.FenceContext
@@ -453,4 +458,12 @@ func (a *Application) IssueKey(t *testing.T, name string, role model.Role) (uuid
 func NoonZone(now time.Time) *time.Location {
 	offset := 12 - now.UTC().Hour() // -11 to +12 hours
 	return time.FixedZone(fmt.Sprintf("noon%+d", offset), offset*int(time.Hour/time.Second))
+}
+
+// cancellerOf is a units source as the cancel asks it, nil without one.
+func cancellerOf(units service.UnitsSource) service.UnitsCanceller {
+	if units == nil {
+		return nil
+	}
+	return units
 }

@@ -17,8 +17,11 @@ func (s *IntakeService) Admit(ctx context.Context, run uuid.UUID) (func(), error
 // Offer hands a run to the dispatcher's scheduler as a queued run's change does, for tests
 // outside the package.
 func (d *Dispatcher) Offer(run uuid.UUID) {
-	d.agents.Offer(run, time.Now())
+	d.agents.Offer(model.Run{ID: run}, time.Now())
 }
+
+// ResumeSplits recovers the split runs as a resynchronisation does.
+func (d *Dispatcher) ResumeSplits(ctx context.Context) error { return d.resumeSplits(ctx) }
 
 // TakeSlot takes the run's slot as a start does, before the loop that takes starts looked at it.
 func (d *Dispatcher) TakeSlot(run uuid.UUID) {
@@ -226,4 +229,20 @@ func (d *Dispatcher) HoldsUnit(id uuid.UUID) bool {
 // DeliveredOf is the agent's receipt of an assignment as the agents' dispatch saw it.
 func (d *Dispatcher) DeliveredOf(id uuid.UUID) *time.Time {
 	return d.agents.(*AgentDispatch).delivered(id)
+}
+
+// HoldsFetchState says whether the leading period keeps admission state for the project, as a
+// taken request does.
+func (s *OriginService) HoldsFetchState(project uuid.UUID) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	_, found := s.states[project]
+	return found
+}
+
+// CompareOnResync runs the following goroutine's work on a resync, on the caller's goroutine.
+func (s *OriginService) CompareOnResync(ctx context.Context) {
+	changes := newProjectChanges()
+	changes.onResync()
+	s.compareChanges(ctx, changes)
 }
