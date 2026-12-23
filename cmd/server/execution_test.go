@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/google/uuid"
@@ -293,4 +295,48 @@ type namedExecutors string
 
 func (namedExecutors) ExecutorKeys(context.Context, model.Run) ([]service.ExecutorKey, error) {
 	return nil, nil
+}
+
+// STANDBYS raises the grace's lower bound to 150 s; without it the bound stays 75 (B85).
+func TestStandbysNeedALongerAgentGrace(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("DATABASE_URL", "postgres://builder@db.example.com/builder")
+	load := func(standbys, grace string) (*configuration, error) {
+		t.Setenv("STANDBYS", standbys)
+		t.Setenv("AGENT_GRACE_SECONDS", grace)
+		return loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
+	}
+
+	values, err := load("false", "75")
+	require.NoError(t, err)
+	require.False(t, values.standbys)
+
+	_, err = load("true", "149")
+	require.ErrorContains(t, err, "150 to 600 with STANDBYS")
+
+	_, err = load("true", "601")
+	require.ErrorContains(t, err, "150 to 600 with STANDBYS")
+
+	// Without standbys every grace that started before starts still, one no duration holds apart.
+	values, err = load("false", "7200")
+	require.NoError(t, err)
+	require.Equal(t, 7200, values.agentGraceSeconds)
+	for _, standbys := range []string{"false", "true"} {
+		_, err = load(standbys, "18446744105")
+		require.ErrorContains(t, err, "at most", standbys)
+	}
+
+	for _, grace := range []string{"150", "600"} {
+		values, err = load("true", grace)
+		require.NoError(t, err)
+		require.True(t, values.standbys)
+	}
+}
+
+// The dispatch counts its graces from the leadership's acquisition (B85).
+func TestTheDispatchReadsTheLeadersAcquisition(t *testing.T) {
+	t.Parallel()
+	options := agentDispatchOptions(&applicationOptions{}, &services{}, &dispatching{reached: &clients{}})
+
+	require.NotNil(t, options.Acquired)
+	require.Contains(t, runtime.FuncForPC(reflect.ValueOf(options.Acquired).Pointer()).Name(), "(*Leader).AcquiredAt")
 }

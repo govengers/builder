@@ -343,13 +343,19 @@ func agentsOf(options *applicationOptions, businessServices *services, with *dis
 	if options.Execution.executionMode != executionAgent {
 		return nil, nil //nolint:nilnil // nil Agents: M1's executor
 	}
-	return service.NewAgentDispatch(&service.AgentDispatchOptions{
+	return service.NewAgentDispatch(agentDispatchOptions(options, businessServices, with))
+}
+
+// agentDispatchOptions are what the dispatch of the agents is wired to.
+func agentDispatchOptions(options *applicationOptions, businessServices *services, with *dispatching) *service.AgentDispatchOptions {
+	return &service.AgentDispatchOptions{
 		AgentHub: businessServices.agents, RunService: businessServices.runs, Logs: with.reached.logs, Emitter: options.Emitter,
 		Stages: with.executions, Registerer: options.Metrics, Namespace: server.Namespace, CacheWriters: businessServices.keys,
 		Units:      businessServices.units,
+		Acquired:   options.Leader.AcquiredAt,
 		NoAffinity: !options.Execution.affinity,
 		PullWait:   time.Duration(options.Execution.waitingDeadlineSeconds) * time.Second,
-	})
+	}
 }
 
 // newExecutors wires the services that execute a run and that answer one from the record, both

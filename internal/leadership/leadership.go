@@ -86,6 +86,12 @@ type Hooks struct {
 	// Led, if set, is called each time the server has become the leader: Establish succeeded and
 	// Available answers nil, which it does not yet while Establish runs.
 	Led func()
+	// Withdrawn and Restored, if set, tell of the leadership's own changes: the admission was
+	// withdrawn, the server leads. They run under the leader's mutex, so they come in the order
+	// of the changes and no hook or lock of the server holds them back: neither may block or call
+	// the leader.
+	Withdrawn func()
+	Restored  func()
 }
 
 // Options configure a Leader. DatabaseURL, a non-nil Installation, Migrate, Repository, Emitter
@@ -113,9 +119,13 @@ type Leader struct {
 	configuration *pgx.ConnConfig
 	metrics       *Metrics
 
-	mutex      sync.Mutex
-	state      State
-	epoch      int64
+	mutex sync.Mutex
+	state State
+	epoch int64
+	// acquired is when the lock was taken or the server last resumed.
+	acquired time.Time
+	// hooks are Run's, kept for Withdrawn and Restored.
+	hooks      Hooks
 	generation uint64                          // raised at every withdrawal: sessions and fences of an older one are the pre-pause ones
 	admitted   bool                            // sessions may open and fences hold: from the drain to the next loss
 	live       atomic.Uint64                   // the generation while admitted, else 0: what the pool's sockets check before they send
@@ -207,6 +217,21 @@ func (l *Leader) Acquire(ctx context.Context) error {
 	return nil
 }
 
+// AcquiredAt answers when the server took the lock or last resumed on a kept one, zero before:
+// what another leader did was before it.
+func (l *Leader) AcquiredAt() time.Time {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	return l.acquired
+}
+
+// noteAcquired marks now as the acquisition's time.
+func (l *Leader) noteAcquired() {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.acquired = time.Now()
+}
+
 // lock opens the lock session and takes the lock on it, then refuses a database whose row names
 // another installation.
 func (l *Leader) lock(ctx context.Context) (*lockSession, error) {
@@ -218,6 +243,10 @@ func (l *Leader) lock(ctx context.Context) (*lockSession, error) {
 		if err := l.options.Repository.Lock(ctx, connection, LockKey); err != nil {
 			return err
 		}
+		// The dispatch counts its graces from here (B85). Never before the lock, so no grace
+		// counts from a time the former leader still held it; and before any read, so that a
+		// slow one does not move the graces back.
+		l.noteAcquired()
 		owner, _, err := l.options.Repository.Owner(ctx, connection)
 		switch {
 		case errors.Is(err, repository.ErrNoLeadership):
@@ -390,6 +419,9 @@ func (l *Leader) withdrawLocked() {
 		held.cancel(ErrNotLeading)
 	}
 	clear(l.fences)
+	if l.hooks.Withdrawn != nil {
+		l.hooks.Withdrawn()
+	}
 }
 
 // Run establishes the leadership Acquire took, keeps it and resumes it after every pause, until
@@ -400,6 +432,9 @@ func (l *Leader) withdrawLocked() {
 // fresh one: it checks the epoch, drains, is watched and establishes. Acquire must have succeeded.
 func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
 	l.running.Store(&ctx)
+	l.mutex.Lock()
+	l.hooks = hooks
+	l.mutex.Unlock()
 	err := l.establish(ctx, hooks, 0)
 	for {
 		if err == nil {
@@ -462,6 +497,9 @@ func (l *Leader) lead(generation uint64) error {
 		return fmt.Errorf("the lock session was lost while the server established: %w", ErrNotLeading)
 	}
 	l.becomeLocked(StateLeading)
+	if l.hooks.Restored != nil {
+		l.hooks.Restored()
+	}
 	return nil
 }
 
@@ -528,6 +566,8 @@ func (l *Leader) resume(ctx context.Context, attempt int) error {
 	var err error
 	if session == nil {
 		session, err = l.lock(attemptContext)
+	} else {
+		l.noteAcquired() // a kept lock too: a resume counts as an acquisition (B85)
 	}
 	if err == nil {
 		err = l.checkEpoch(attemptContext, session)

@@ -141,6 +141,13 @@ type AgentDispatch struct {
 	// offeredAnew are the agents offered such a place since the last assign(): no maximum notes them
 	// again until then, so calls that get nothing end after one such offer per agent.
 	offeredAnew map[uuid.UUID]bool
+	// acquisition is when this leadership was acquired (B85), acquisitionTime reads it; promises
+	// is the record's promised grace, nil where none is kept, and promised what this leader last
+	// read or wrote there (agentbounds.go).
+	acquisition     time.Time
+	acquisitionTime func() time.Time
+	promises        GracePromises
+	promised        time.Duration
 	// unserved are the units runs' waits for an agent (agentunserved.go).
 	unserved map[uuid.UUID]*unservedWait
 	// recordSandbox writes the sandbox an assignment's released names (RunService.RecordSandbox).
@@ -222,6 +229,12 @@ type AgentDispatchOptions struct {
 	// Units is the planning of units runs (PR 4): their builds' payloads, their units, and what
 	// each end, a cancel and a lost agent mean; nil where no units run is executed.
 	Units UnitsSource
+	// Acquired answers when the leadership was acquired or resumed last, from which the graces
+	// count (B85); nil is the time of the reconciliation.
+	Acquired func() time.Time
+	// GracePromises keeps in the record the grace the agents' fences were told from, so that a
+	// leader with a smaller one still honours it (B85); nil keeps none.
+	GracePromises GracePromises
 }
 
 // StageObserver observes the stage durations of a run that finished (ExecutionService).
@@ -257,7 +270,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		endedSince:      options.RunService.EndedOnAgentsSince,
 		endedUnitsSince: options.RunService.UnitAssignmentsEndedSince,
 		reconciled:      options.AgentHub.Reconciled,
-		graces:          map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc,
+		graces:          map[uuid.UUID]*deadline{}, backstops: map[uuid.UUID]*deadline{}, revoking: map[uuid.UUID]bool{}, afterFunc: options.AfterFunc, acquisitionTime: options.Acquired, promises: options.GracePromises,
 	}
 	if options.VerdictBackoff != nil {
 		dispatch.verdictBackoff = options.VerdictBackoff
@@ -454,7 +467,15 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 		return []error{err}
 	}
 	running, units := record.running, record.units
+	var failures []error
+	promised := record.promised
+	if !record.assigned() { // only here, never at a resume, whose connections may have lasted
+		if promised, err = d.lowerPromise(ctx, promised); err != nil {
+			failures = append(failures, err)
+		}
+	}
 	d.mutex.Lock()
+	d.acquired(promised)
 	for _, run := range running {
 		switch {
 		case run.IsUnits():
@@ -468,7 +489,7 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 	owners := d.ownersLocked()
 	d.mutex.Unlock()
 	d.hub.Check(owners...) // a revocation while no leader followed the keys (B82)
-	return d.recoverCopies(ctx)
+	return append(failures, d.recoverCopies(ctx)...)
 }
 
 // dispatchRecord is what a leading period starts from (B85, B86): the running runs, each with its
@@ -476,6 +497,8 @@ func (d *AgentDispatch) Reconcile(ctx, _ context.Context) []error {
 type dispatchRecord struct {
 	running []model.Run
 	units   []model.Assignment
+	// promised is the record's promised grace, 0 none (B85).
+	promised time.Duration
 }
 
 // readRecord reads the dispatch's record: the held builds and units before the running runs, so
@@ -491,7 +514,11 @@ func (d *AgentDispatch) readRecord(ctx context.Context) (dispatchRecord, error) 
 	if err != nil {
 		return dispatchRecord{}, fmt.Errorf("%w: the running runs: %w", ErrRecordUnread, err)
 	}
-	return dispatchRecord{running: running, units: units}, nil
+	promised, err := d.promisedGrace(ctx)
+	if err != nil {
+		return dispatchRecord{}, fmt.Errorf("%w: the promised grace: %w", ErrRecordUnread, err)
+	}
+	return dispatchRecord{running: running, units: units, promised: promised}, nil
 }
 
 // runningWithAssignments reads the running runs at the start of a leading period, after giving
@@ -594,6 +621,7 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	}
 	running, units := record.running, record.units
 	d.mutex.Lock()
+	d.acquired(record.promised)
 	d.setAside()
 	for _, unit := range units {
 		delete(d.settling, unit.ID)

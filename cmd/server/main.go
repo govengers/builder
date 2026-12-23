@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -41,6 +42,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/authentication"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
@@ -86,12 +88,15 @@ type configuration struct {
 	readinessDelaySeconds int
 	insecureSessionCookie bool
 	singleSignOn          singleSignOnConfiguration
-	// agentGraceSeconds is B85's grace, at least minimumAgentGraceSeconds.
+	// agentGraceSeconds is B85's grace, at least minimumAgentGraceSeconds, or
+	// minimumStandbyGraceSeconds with standbys.
 	agentGraceSeconds int
-	execution         executionConfiguration
-	figures           figuresConfiguration
-	housekeeping      housekeepingConfiguration
-	origin            originConfiguration
+	// standbys says that other servers wait to take over (B85).
+	standbys     bool
+	execution    executionConfiguration
+	figures      figuresConfiguration
+	housekeeping housekeepingConfiguration
+	origin       originConfiguration
 }
 
 // figuresConfiguration is what the live figures and the fact records read (docs/deployment.md).
@@ -104,6 +109,18 @@ type figuresConfiguration struct {
 // minimumAgentGraceSeconds is B85's lower bound of AGENT_GRACE_SECONDS: below it an agent may
 // still run a run the leader gave away.
 const minimumAgentGraceSeconds = 75
+
+// overflowingGraceSeconds is above every AGENT_GRACE_SECONDS a duration holds with the hour a
+// grace may still be added to.
+const overflowingGraceSeconds = int((math.MaxInt64 - int64(time.Hour)) / int64(time.Second))
+
+// minimumStandbyGraceSeconds and maximumStandbyGraceSeconds bound it with STANDBYS (B85): the
+// agents fence 30 s before the grace; their fence must outlast a database's failover, and those
+// 30 s must hold their clocks' drift over it.
+const (
+	minimumStandbyGraceSeconds = 150
+	maximumStandbyGraceSeconds = protocol.MaximumStandbyGraceSeconds
+)
 
 // maximumFactRetentionDays bounds FACT_RETENTION_DAYS: ten years of daily partitions.
 const maximumFactRetentionDays = 3650
@@ -238,6 +255,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("BLOB_DISK_FLOOR_GIBIBYTES").Default(20).Into(&values.execution.blobDiskFloorGibibytes), // B144; model.BlobDiskFloor by test
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
 		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds),          // B85
+		config.Bool("STANDBYS").Default(false).Into(&values.standbys),                          // B85
 		config.String("TIME_ZONE").Default("UTC").Into(&values.figures.timeZoneName),           // the day of the live figures (B43)
 		config.Int("FACT_RETENTION_DAYS").Default(365).Into(&values.figures.factRetentionDays), // how long the fact records stay (B41)
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
@@ -266,8 +284,14 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	if values.readinessDelaySeconds < 0 || values.readinessDelaySeconds > int(maximumReadinessDelay/time.Second) {
 		return nil, fmt.Errorf("READINESS_DELAY_SECONDS must be 0 to %d: the drain needs the rest of %s", int(maximumReadinessDelay/time.Second), shutdownLimit)
 	}
+	if values.agentGraceSeconds > overflowingGraceSeconds { // before it becomes a duration
+		return nil, fmt.Errorf("AGENT_GRACE_SECONDS must be at most %d (design B85)", overflowingGraceSeconds)
+	}
 	if values.agentGraceSeconds < minimumAgentGraceSeconds {
 		return nil, fmt.Errorf("AGENT_GRACE_SECONDS must be at least %d (design B85)", minimumAgentGraceSeconds)
+	}
+	if values.standbys && (values.agentGraceSeconds < minimumStandbyGraceSeconds || values.agentGraceSeconds > maximumStandbyGraceSeconds) {
+		return nil, fmt.Errorf("AGENT_GRACE_SECONDS must be %d to %d with STANDBYS (design B85)", minimumStandbyGraceSeconds, maximumStandbyGraceSeconds)
 	}
 	if values.figures.factRetentionDays < 1 || values.figures.factRetentionDays > maximumFactRetentionDays {
 		return nil, fmt.Errorf("FACT_RETENTION_DAYS must be 1 to %d", maximumFactRetentionDays)
@@ -378,6 +402,8 @@ type applicationOptions struct {
 	Housekeeping housekeepingConfiguration
 	// AgentGrace is B85's grace, which welcome tells the agents.
 	AgentGrace time.Duration
+	// Standbys says that other servers wait to take over (B85).
+	Standbys bool
 	// AgentAbsence are the absent agents' series the standby registered; nil: the hub's own.
 	AgentAbsence *service.AgentAbsence
 	Origin       originConfiguration
@@ -791,7 +817,7 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 			}
 			return application.leader.WhileLeading(groupContext, application.worker.Run)
 		}))
-		return application.leader.Run(groupContext, leadership.Hooks{Pause: application.pause, Establish: application.dispatcher.Resume, Led: application.agents.Leading})
+		return application.leader.Run(groupContext, application.leadershipHooks())
 	}))
 	err := group.Wait()
 	// Every writer drained: only now the pool closes and the leader's lock goes (LAY-003, B81).

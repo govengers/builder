@@ -958,3 +958,88 @@ func TestWhileLeadingEndsWhenItsContextEndedBeforeTheWorkStarts(t *testing.T) {
 		t.Fatal("WhileLeading went on after its context ended")
 	}
 }
+
+// AcquiredAt is when the lock was taken, and after a lost lock when the server resumed: the
+// agents' graces count from it (B85).
+func TestAcquiredAtMovesWithEveryAcquisition(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	candidate := newCandidate(t, url, uuid.New(), "")
+	require.Zero(t, candidate.AcquiredAt())
+	before := time.Now()
+	leader := lead(t, candidate, nil)
+	first := leader.AcquiredAt()
+	require.WithinRange(t, first, before, time.Now())
+	test := administration(t, url)
+
+	terminate(t, test, lockSession(t, test, leader.candidate))
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
+	testapplication.Receive(t, leader.resumed, leaderEvent, "the resume")
+	awaitState(t, leader.candidate, leadership.StateLeading)
+
+	require.True(t, leader.AcquiredAt().After(first))
+}
+
+// A withdrawal is told as it happens, a hook that hangs or not, and a restoration before any
+// later one: the server's bounds of a pause hang on neither (B85).
+func TestAWithdrawalIsToldWhileAHookHangs(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	leader := newCandidate(t, url, uuid.New(), "")
+	require.NoError(t, leader.Acquire(t.Context()))
+	t.Cleanup(leader.Close)
+	told := make(chan string, 8)
+	hanging, release := make(chan struct{}), make(chan struct{})
+	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
+	ended := make(chan error, 1)
+	go func() {
+		ended <- leader.Run(ctx, leadership.Hooks{
+			Withdrawn: func() { told <- "withdrawn" },
+			Restored:  func() { told <- "restored" },
+			Led: func() {
+				close(hanging)
+				<-release
+			},
+		})
+	}()
+	require.Equal(t, "restored", testapplication.Receive(t, told, leaderEvent, "the start"))
+	testapplication.Receive(t, hanging, leaderEvent, "the hook")
+	test := administration(t, url)
+
+	terminate(t, test, lockSession(t, test, leader))
+
+	require.Equal(t, "withdrawn", testapplication.Receive(t, told, leaderEvent, "the loss under the hanging hook"))
+	stop()
+	close(release)
+	require.NoError(t, testapplication.Receive(t, ended, leaderEvent, "the leader's end"))
+}
+
+// The acquisition is the moment the lock was taken: a read that is slow after it moves no grace
+// back (B85).
+func TestAcquiredAtIsTakenWithTheLock(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	installation := uuid.New()
+	former := newCandidate(t, url, installation, "")
+	require.NoError(t, former.Acquire(t.Context())) // creates the leadership's table
+	former.Close()
+	test := administration(t, url)
+	held, err := test.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = held.Exec(t.Context(), "LOCK TABLE leadership IN ACCESS EXCLUSIVE MODE")
+	require.NoError(t, err)
+	leader := newCandidate(t, url, installation, "")
+	t.Cleanup(leader.Close)
+	acquired := make(chan error, 1)
+	ctx := t.Context()
+	go func() { acquired <- leader.Acquire(ctx) }()
+	require.Eventually(t, func() bool { return !leader.AcquiredAt().IsZero() }, leaderEvent, 5*time.Millisecond,
+		"noted while the ownership read still waits")
+	read := time.Now()
+
+	require.NoError(t, held.Rollback(t.Context()))
+
+	require.NoError(t, testapplication.Receive(t, acquired, leaderEvent, "the acquisition"))
+	require.True(t, leader.AcquiredAt().Before(read))
+}

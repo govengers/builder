@@ -5,17 +5,27 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"reflect"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/controller"
+	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
+	"github.com/govengers/builder/internal/service"
 )
 
 // A standby is not the leader: it closes an agent's dial with 4503 (B81, B82), so the agent
@@ -47,5 +57,50 @@ func TestAStandbysUnreadinessIsNoError(t *testing.T) {
 		require.NoError(t, json.Unmarshal(written.Bytes(), &event))
 		require.Equal(t, level, event.Level, cause)
 		require.Equal(t, cause.Error(), event.Error)
+	}
+}
+
+// STANDBYS and the grace reach the agents' hub, whose welcome tells the fence (B85).
+func TestStandbysReachTheAgentsHub(t *testing.T) {
+	t.Parallel()
+	for name, expected := range map[string]struct {
+		standbys bool
+		fence    time.Duration
+	}{"with standbys": {true, 120 * time.Second}, "without": {false, 0}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			values := &configuration{agentGraceSeconds: 150, standbys: expected.standbys}
+			values.execution.workspaceMaximumFiles, values.execution.workspaceMaximumMebibytes = 1, 1
+			registry := prometheus.NewRegistry()
+			metrics, err := leadership.NewMetrics(registry, server.Namespace)
+			require.NoError(t, err)
+			options := values.applicationOptions()
+			options.Emitter, options.Metrics = wideevent.EmitterFunc(func(*wideevent.Event) {}), registry
+			options.Leader, err = leadership.New(&leadership.Options{
+				DatabaseURL: "postgres://builder@db.example.com/builder", Installation: uuid.New(), Migrate: database.MigrateSession,
+				Repository: repository.NewLeadershipRepository(), Emitter: options.Emitter, Metrics: metrics,
+			})
+			require.NoError(t, err)
+			options.Pool, err = pgxpool.New(t.Context(), "postgres://builder@db.example.com/builder") // opens no connection
+			require.NoError(t, err)
+			defer options.Pool.Close()
+			wired := &services{
+				agentRecords: &repository.AgentRepository{}, keyRecords: &repository.KeyRepository{},
+				projectRecords: &repository.ProjectRepository{}, keys: &service.KeyService{},
+			}
+
+			_, err = newAgents(options, wired, func(error) {})
+
+			require.NoError(t, err)
+			require.Equal(t, 150*time.Second, wired.agents.Grace())
+			require.Equal(t, expected.fence, wired.agents.Fence())
+
+			// The leadership's own changes reach the hub, not only the hooks' turns.
+			hooks := (&application{agents: wired.agents}).leadershipHooks()
+			for hook, method := range map[*func()]string{&hooks.Withdrawn: "Paused", &hooks.Restored: "Restored"} {
+				require.NotNil(t, *hook, method)
+				require.Contains(t, runtime.FuncForPC(reflect.ValueOf(*hook).Pointer()).Name(), "(*AgentHub)."+method)
+			}
+		})
 	}
 }

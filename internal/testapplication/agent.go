@@ -28,6 +28,10 @@ import (
 // AgentGrace is the grace of a test application's hub (B85's lower bound).
 const AgentGrace = 75 * time.Second
 
+// AgentStandbyGrace is the grace of one with ExecutionOptions.AgentStandbys (B85's lower bound
+// with standbys).
+const AgentStandbyGrace = 150 * time.Second
+
 // newAgents wires the hub on a change feed of its own and the agents' socket, as the server does;
 // the socket's welcome names the application's bounds of a workspace, and it refuses every agent
 // when the server executes the runs itself (ExecutionOptions.ServerExecutes).
@@ -45,9 +49,13 @@ func (a *Application) newAgents(t *testing.T, repositories *Repositories, option
 		leader = a.Leader
 	}
 	a.AgentMetrics = prometheus.NewRegistry()
+	grace := AgentGrace
+	if options.AgentStandbys {
+		grace = AgentStandbyGrace
+	}
 	a.Agents, err = service.NewAgentHub(&service.AgentHubOptions{
 		AgentRecords: repositories.Agents, AgentKeys: repositories.Keys, Leadership: leader, ChangeFeed: a.feed(listener),
-		Emitter: a.Events, Grace: AgentGrace, PoolProjects: repositories.Projects, Registerer: a.AgentMetrics, Namespace: server.Namespace,
+		Emitter: a.Events, Grace: grace, Standbys: options.AgentStandbys, PoolProjects: repositories.Projects, Registerer: a.AgentMetrics, Namespace: server.Namespace,
 		ExecutionPolicy: service.AgentExecutionPolicy(treeBounds(options)),
 	})
 	require.NoError(t, err)

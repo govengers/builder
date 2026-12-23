@@ -153,19 +153,23 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	if err != nil {
 		return nil, err
 	}
-	running, err := newApplication(ctx, &applicationOptions{
-		Pool: pool, Leader: leader, Installation: installation, Health: front.health, Emitter: front.emitter, Metrics: front.metricsRegistry,
-		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution, Figures: values.figures, Housekeeping: values.housekeeping,
-		Origin:                values.origin,
-		InsecureSessionCookie: values.insecureSessionCookie,
-		AgentGrace:            time.Duration(values.agentGraceSeconds) * time.Second,
-		AgentAbsence:          front.absence,
-		SingleSignOn:          singleSignOn,
-	})
+	options := values.applicationOptions()
+	options.Pool, options.Leader, options.Installation, options.SingleSignOn = pool, leader, installation, singleSignOn
+	options.Health, options.Emitter, options.Metrics, options.AgentAbsence = front.health, front.emitter, front.metricsRegistry, front.absence
+	running, err := newApplication(ctx, options)
 	if err != nil {
 		return nil, stopped(ctx, err) // a stop during the start's reads (the seal keys' check) is no failed start
 	}
 	return running, nil
+}
+
+// applicationOptions is what the settings say of the application; lead adds what it wired.
+func (values *configuration) applicationOptions() *applicationOptions {
+	return &applicationOptions{
+		AllowedOrigins: values.allowedOrigins, Version: version, Execution: values.execution, Figures: values.figures, Housekeeping: values.housekeeping,
+		Origin: values.origin, InsecureSessionCookie: values.insecureSessionCookie,
+		AgentGrace: time.Duration(values.agentGraceSeconds) * time.Second, Standbys: values.standbys,
+	}
 }
 
 // publish runs the startup tasks once the leadership is established (the start's reconciliation
@@ -262,6 +266,14 @@ func (a *application) ping(ctx context.Context) error {
 		return err
 	}
 	return a.pool.Ping(ctx)
+}
+
+// leadershipHooks are what the server does with its leadership (leadership.Hooks).
+func (a *application) leadershipHooks() leadership.Hooks {
+	return leadership.Hooks{
+		Pause: a.pause, Establish: a.dispatcher.Resume, Led: a.agents.Leading,
+		Withdrawn: a.agents.Paused, Restored: a.agents.Restored,
+	}
 }
 
 // pause is the application's side of a pause (B81): the pool's idle sessions go at once and the
