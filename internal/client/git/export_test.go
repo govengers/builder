@@ -112,8 +112,8 @@ func ClassifyStepFailure(ctx context.Context, err error) error {
 const MirrorStderrBytes = mirrorStderrBytes
 
 // RecoverRefLocks runs a failed write's recovery of the repository's stale ref locks.
-func RecoverRefLocks(ctx context.Context, repository string) error {
-	return recoverRefLocks(ctx, repository)
+func (r *Repositories) RecoverRefLocks(ctx context.Context, repository string) error {
+	return r.recoverRefLocks(ctx, repository)
 }
 
 // ReadListing parses an `ls-tree -z` listing as Tree's Entries does.
@@ -121,3 +121,9 @@ var ReadListing = readListing
 
 // ShortenUploadWait bounds UploadPack's wait for its hold by within.
 func (r *Repositories) ShortenUploadWait(within time.Duration) { r.uploadWait = within }
+
+// ShortenCheckWait bounds each command of the checks before a window by within.
+func (r *Repositories) ShortenCheckWait(within time.Duration) { r.checkWait = within }
+
+// ShortenRecoveryWait bounds a failed ref write's wait for the refs lock by within.
+func (r *Repositories) ShortenRecoveryWait(within time.Duration) { r.recoveryWait = within }

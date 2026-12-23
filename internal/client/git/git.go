@@ -77,6 +77,9 @@ type Options struct {
 	LimitExecutable string
 	// HoldMetrics measure the holds of the repositories' objects (B117); nil for none.
 	HoldMetrics *HoldMetrics
+	// UploadHoldWait bounds UploadPack's wait for its hold, uploadHoldWait when zero; a test waits
+	// less.
+	UploadHoldWait time.Duration
 }
 
 // Repositories are the projects' bare repositories under <data>/git and the hook directory
@@ -97,9 +100,11 @@ type Repositories struct {
 	bases sync.Map // uuid.UUID -> chan struct{}, the project's lock
 	// windows are the ends of the collection windows this server runs, by project (B117).
 	windows sync.Map // uuid.UUID -> time.Time
-	// uploadWait is UploadPack's bound of its hold's wait, a test's to shorten.
-	uploadWait  time.Duration
-	holdMetrics *HoldMetrics
+	// uploadWait is UploadPack's bound of its hold's wait; checkWait bounds each command of the
+	// checks before a collection window, recoveryWait a failed ref write's wait for the refs lock.
+	// A test shortens them.
+	uploadWait, checkWait, recoveryWait time.Duration
+	holdMetrics                         *HoldMetrics
 }
 
 // New checks the options; Prepare creates the directories.
@@ -112,7 +117,8 @@ func New(options *Options) (*Repositories, error) {
 		maximumBases: cmp.Or(options.MaximumBaseRefs, defaultMaximumBaseRefs), holdMetrics: options.HoldMetrics,
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
 		staging: filepath.Join(options.DataDirectory, stagingDirectory), limitExecutable: options.LimitExecutable,
-		dataDirectory: options.DataDirectory, home: filepath.Join(options.DataDirectory, homeDirectory), uploadWait: uploadHoldWait,
+		dataDirectory: options.DataDirectory, home: filepath.Join(options.DataDirectory, homeDirectory), uploadWait: cmp.Or(options.UploadHoldWait, uploadHoldWait),
+		checkWait: checkTimeout, recoveryWait: recoveryWait,
 	}, nil
 }
 
@@ -222,7 +228,7 @@ func (r *Repositories) recoverPush(ctx context.Context, project, run uuid.UUID) 
 	if _, err := os.Lstat(ref + ".lock"); err != nil {
 		return
 	}
-	_ = recoverRefLocks(ctx, path) // on the event
+	_ = r.recoverRefLocks(ctx, path) // on the event
 }
 
 // receiveConfiguration is what receive-pack runs with (B65, B68).

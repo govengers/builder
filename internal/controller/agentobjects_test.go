@@ -204,8 +204,9 @@ func TestAStoreOfManyShallowCommitsFetches(t *testing.T) {
 	require.NoError(t, err)
 	shallows, err := os.ReadFile(filepath.Join(directory, "shallow")) //nolint:gosec // G304: the test's store
 	require.NoError(t, err)
-	// 30 000 lines of 52 bytes each are well over git's default postBuffer of 1 MiB
-	for index := range 30_000 {
+	// 21 000 lines of at least 49 bytes are over git's default postBuffer of 1 MiB; git's time for
+	// them grows faster than their number
+	for index := range 21_000 {
 		shallows = fmt.Appendf(shallows, "%040x\n", index+1)
 	}
 	require.NoError(t, os.WriteFile(filepath.Join(directory, "shallow"), shallows, 0o600)) //nolint:gosec // G703: the test's store
@@ -334,7 +335,7 @@ func TestTheLeadershipsEndFreesTheHoldOfAStalledAnswer(t *testing.T) {
 	held, lose := leadingWithAnAgent(t)
 	repository := held.application.Execution.Remote.Path(held.assign.Project)
 	// far more than the sockets buffer, and nothing a pack compresses
-	content := make([]byte, 64<<20)
+	content := make([]byte, 16<<20)
 	_, err := rand.Read(content)
 	require.NoError(t, err)
 	checkout := testapplication.NewCheckout(t)
@@ -355,7 +356,6 @@ func TestTheLeadershipsEndFreesTheHoldOfAStalledAnswer(t *testing.T) {
 	address := held.application.Server.Listener.Addr().String()
 	connection, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", address)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = connection.Close() })
 	require.NoError(t, connection.(*net.TCPConn).SetReadBuffer(4096)) //nolint:forcetypeassert // a tcp dial's
 	require.NoError(t, connection.SetDeadline(time.Now().Add(time.Minute)))
 	body := "0012command=fetch\n00010032want " + commit + "\n0009done\n0000"
@@ -366,10 +366,15 @@ func TestTheLeadershipsEndFreesTheHoldOfAStalledAnswer(t *testing.T) {
 	require.NoError(t, err)
 	response, err := http.ReadResponse(bufio.NewReader(connection), nil)
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = response.Body.Close() })
+	// the connection first: closing the body alone reads the rest of the answer through the small buffer
+	t.Cleanup(func() {
+		_ = connection.Close()
+		_ = response.Body.Close()
+	})
 	require.Equal(t, http.StatusOK, response.StatusCode)
-	// the pack is under way, then taken no further: the server's write fills the sockets and waits
-	_, err = io.CopyN(io.Discard, response.Body, 1<<20)
+	// the pack is under way, then taken no further: the server's write fills the sockets and waits.
+	// Little is read: through this buffer a megabyte took half a minute on Linux.
+	_, err = io.CopyN(io.Discard, response.Body, 64<<10)
 	require.NoError(t, err)
 	time.Sleep(2 * time.Second) //nolint:forbidigo // a blocked write shows nothing to await
 	require.False(t, collects(), "the answer holds the repository")
@@ -398,7 +403,7 @@ func TestAnAgentFetchesAPushedRunsCommitFromTheServer(t *testing.T) {
 // While a collection holds the repository the agent is told to come again.
 func TestAnUploadDuringACollectionIsAnswered503(t *testing.T) {
 	t.Parallel()
-	held := assignedToAnAgent(t)
+	held := assignedOn(t, testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, UploadHoldWait: 200 * time.Millisecond}))
 	application, key, assign := held.application, held.key, held.assign
 	lock := filepath.Join(application.Execution.Remote.Path(assign.Project), "builder-collection.lock")
 	file, err := os.OpenFile(lock, os.O_RDWR, 0) //nolint:gosec // G304: the test's repository

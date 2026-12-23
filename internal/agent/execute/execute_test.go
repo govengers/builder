@@ -622,22 +622,26 @@ func TestARunnersEndBeforeItsContainersStillSaysMemory(t *testing.T) {
 // finds the container gone (B88).
 func TestAContainersEndEndsTheSupervision(t *testing.T) {
 	t.Parallel()
-	died, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
-		runner.started()
-		runner.runtime.executor().ContainerDied(runner.id)
-		runner.read(protocol.TypeStop) // the connection stays open until the release
-	})
-	require.Equal(t, execute.SummaryRunnerEnded, died.Outcome.Summary)
-
-	gone, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
-		runner.started()
-		runner.runtime.mutex.Lock()
-		runner.runtime.gone = true
-		runner.runtime.mutex.Unlock()
-		runner.runtime.executor().Resync(runner.runtime.t.Context())
-		runner.read(protocol.TypeStop)
-	})
-	require.Equal(t, execute.SummaryRunnerEnded, gone.Outcome.Summary)
+	// Each waits the drain's bound out, its connection held open: side by side.
+	for name, end := range map[string]func(runner *fakeRunner){
+		"a die event": func(runner *fakeRunner) { runner.runtime.executor().ContainerDied(runner.id) },
+		"a resync": func(runner *fakeRunner) {
+			runner.runtime.mutex.Lock()
+			runner.runtime.gone = true
+			runner.runtime.mutex.Unlock()
+			runner.runtime.executor().Resync(runner.runtime.t.Context())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			result, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+				runner.started()
+				end(runner)
+				runner.read(protocol.TypeStop) // the connection stays open until the release
+			})
+			require.Equal(t, execute.SummaryRunnerEnded, result.Outcome.Summary)
+		})
+	}
 }
 
 // A runner that answers the job with neither `started` nor `failed` in time is errored.
