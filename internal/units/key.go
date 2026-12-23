@@ -202,7 +202,7 @@ func (l *Layout) InClosure(closure []string, treePath string) bool {
 		if slices.Contains(closure, l.pathOf(directory)) {
 			return true
 		}
-		if directory == 0 || l.ownPackage(directory) || l.modules[directory] {
+		if directory == 0 || l.ownPackage(directory) || l.otherSource(directory) {
 			return false
 		}
 	}
@@ -325,7 +325,7 @@ func (l *Layout) skeleton() ([]KeyEntry, error) {
 // subdirectories that are no package of their own; another module is never added. top says the
 // directory is a closure's own, whose .go files make it the package it is.
 func (l *Layout) addDirectory(index int32, directoryPath string, gathered *keyer, top bool) {
-	if !top && l.modules[index] {
+	if !top && l.otherSource(index) {
 		return
 	}
 	for _, name := range sortedNames(l.dirs[index].children) {
@@ -340,6 +340,21 @@ func (l *Layout) addDirectory(index int32, directoryPath string, gathered *keyer
 			gathered.present(l.entry(entryPath, found))
 		}
 	}
+}
+
+// otherSource: a directory with a module of its own, whose files are no part of a package above
+// it. Below testdata it is that package's data like every other file there (B121): Go builds
+// nothing of it, and its tests read it.
+func (l *Layout) otherSource(index int32) bool {
+	if !l.modules[index] {
+		return false
+	}
+	for current := index; current > 0; current = l.dirs[current].parent {
+		if l.dirs[current].name == "testdata" {
+			return false
+		}
+	}
+	return true
 }
 
 // ownPackage: a directory a pattern could select as a package of its own.

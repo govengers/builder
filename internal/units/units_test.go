@@ -124,6 +124,8 @@ func module() map[string]string {
 		"a/a_test.go":           "package a\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
 		"a/tagged.go":           "//go:build never\n\npackage a\n\nimport _ \"example.com/m/c\"\n",
 		"a/testdata/golden.txt": "golden\n",
+		"a/testdata/mod/go.mod": "module example.com/fixture\n",
+		"a/testdata/mod/m.go":   "package m\n",
 		"b/b.go":                "package b\n\nconst B = 1\n",
 		"b/sub/sub.go":          "package sub\n",
 		"c/c.go":                "package c\n",
@@ -220,7 +222,8 @@ func TestTheTreePartKeysTheClosureAndNothingElse(t *testing.T) {
 	}
 	for name, content := range map[string]string{
 		"b/b.go": "package b\n\nconst B = 2\n", "a/testdata/golden.txt": "other\n", "go.sum": "x\n", "c/c.go": "package c // changed\n",
-		"a/new.txt": "a file the package's directory gains\n",
+		"a/new.txt":           "a file the package's directory gains\n",
+		"a/testdata/mod/m.go": "package m // a module below testdata is test data\n",
 	} {
 		require.NotEqual(t, base, changed(name, content), "%s is in the key", name)
 	}
@@ -378,6 +381,7 @@ func TestExtraPathsAreTreePaths(t *testing.T) {
 	}
 	closure := []string{"a", "b"}
 	require.True(t, layout.InClosure(closure, "a/a.go"))
+	require.True(t, layout.InClosure(closure, "a/testdata/mod/m.go"), "a module below testdata is test data")
 	require.True(t, layout.InClosure(closure, "a/testdata/golden.txt"))
 	require.False(t, layout.InClosure(closure, "a/../a/a.go"), "a .. on the way")
 	require.False(t, layout.InClosure(closure, "b/sub/sub.go"), "a package of its own")
