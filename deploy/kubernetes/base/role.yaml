@@ -1,0 +1,9 @@
+# Everything the agent may do in the cluster: its sandboxes' pods, in its own namespace. No secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: builder-agent
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "delete", "get", "list", "watch", "patch"]

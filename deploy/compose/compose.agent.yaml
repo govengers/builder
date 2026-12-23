@@ -33,6 +33,7 @@ services:
       METRICS_ADDRESS: ":9091"
       BUILDER_URL: ${BUILDER_URL:?set BUILDER_URL in .env to the server's URL as this host reaches it}
       BUILDER_AGENT_KEY: ${BUILDER_AGENT_KEY:?set BUILDER_AGENT_KEY in .env to this host's own agent key}
+      RUNTIME: docker # this host's engine; a cluster's agent is deploy/kubernetes (B156)
       DOCKER_SOCKET: /var/run/docker.sock
       # The server's repositories are on another host: fetched over its upload-pack routes (B134).
       OBJECTS_FROM: server

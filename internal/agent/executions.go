@@ -34,7 +34,7 @@ type Executions interface {
 	RemoveOrphanLogs(held func(run uuid.UUID) bool) error
 	Background(ctx context.Context) error
 	UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) (malformed []string, err error)
-	ProveCgroups(ctx context.Context) error
+	Prove(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
 	Resync(ctx context.Context)
@@ -47,8 +47,8 @@ type Executions interface {
 // agent's store first (stage `fetch`, B80, B92, B99), pinned by the pair (pairPin) until the execution
 // ended; then it runs in a sandbox of its own id (never reused, B90) under the agent's limits, with
 // the job's environment of B87. The workspace's checkout reads the store itself: the execution,
-// and with it the checkout, starts only once the run's fetch succeeded. The start check of B88
-// probes the runtime's cgroups with probeImage, the agent's own image, by the id the runtime
+// and with it the checkout, starts only once the run's fetch succeeded. The start check (B88, B156)
+// proves a sandbox of the runtime with probeImage, the agent's own image, by the id the runtime
 // answers for it (B74).
 func ExecutionsOf(options ExecutionsOptions) Executions {
 	unpins := options.Unpins
@@ -127,12 +127,12 @@ func (e *executions) Background(ctx context.Context) error {
 	return errors.Join(unpinned, swept, bounded)
 }
 
-func (e *executions) ProveCgroups(ctx context.Context) error {
+func (e *executions) Prove(ctx context.Context) error {
 	id, err := e.runtime.Digest(ctx, e.probeImage)
 	if err != nil {
 		return fmt.Errorf("look the agent's image %s up: %w", e.probeImage, err)
 	}
-	return e.executor.ProveCgroups(ctx, e.probeImage, id)
+	return e.executor.Prove(ctx, e.probeImage, id, e.limits)
 }
 
 // The budget before a run's command (B85, B92, B117 (6)): its fetch and its sandbox's preparation

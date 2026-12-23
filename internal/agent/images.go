@@ -27,6 +27,9 @@ type imageRuntime interface {
 	RootDirectory(ctx context.Context) (string, error)
 }
 
+// Docker's client pulls: a changed signature must not switch pulling off unnoticed.
+var _ imageRuntime = (*engine.Engine)(nil)
+
 // targetImage is what the pool read of a target's image: present, lacking, or neither when the
 // lookup failed.
 type targetImage struct {

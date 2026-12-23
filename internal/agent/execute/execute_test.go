@@ -602,6 +602,22 @@ func TestAnOOMEventDecidesOnTheFastPath(t *testing.T) {
 	require.Equal(t, execute.SummaryKilledForMemory, result.Outcome.Summary)
 }
 
+// A runner the kernel took with its job ends its connection before the runtime knows why its
+// container ended: the verdict waits for that end and says memory (B88).
+func TestARunnersEndBeforeItsContainersStillSaysMemory(t *testing.T) {
+	t.Parallel()
+	result, _, _ := executes(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
+		runner.started()
+		require.NoError(t, runner.connection.Close())
+		time.Sleep(200 * time.Millisecond) // the runtime is behind the socket
+		runner.runtime.mutex.Lock()
+		runner.runtime.state.OOMKilled = true
+		runner.runtime.mutex.Unlock()
+		runner.runtime.executor().ContainerDied(runner.id)
+	})
+	require.Equal(t, execute.SummaryKilledForMemory, result.Outcome.Summary)
+}
+
 // A container's end before `exited` ends the supervision, from a die event or from a resync that
 // finds the container gone (B88).
 func TestAContainersEndEndsTheSupervision(t *testing.T) {

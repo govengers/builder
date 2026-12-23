@@ -123,7 +123,7 @@ func startHostRecorded(
 	host, err := agent.NewHost(&agent.HostOptions{
 		Architecture:    architecture,
 		WorkspaceBounds: &checkout.Bounds{},
-		ServerURL:       application.Server.URL, Key: key, DockerSocket: runtimeSocket, Runs: 2,
+		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 2,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: recorded.emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(loggingRuns{logs: logs, output: runs.output, executed: runs.executed, untilCancelled: runs.untilCancelled, relay: built}, nil),
 		Store:  newMemoryStore(),

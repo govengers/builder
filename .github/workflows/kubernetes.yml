@@ -1,15 +1,20 @@
 name: Kubernetes
 
-# The pod runtime on a real kubelet (`just test-kubernetes`, build tag kubernetes, design B151): a kind cluster on a
+# The pod runtime and an agent in a cluster on a real kubelet (`just test-kubernetes`, build tag kubernetes, designs
+# B151 and B156): a kind cluster on a
 # GitHub-hosted runner, whose images ship kind, on every pull request that touches what the suite compiles, on v* tags
 # and nightly; a red scheduled run or one dispatched on main opens an issue (TST-021). builder's own sandbox runs no
-# cluster, so builder cannot run this suite. It pulls the small public image alpine.
+# cluster, so builder cannot run this suite. It builds the server's image and pushes it, with the small public image
+# alpine as the sandbox's, to a registry of the job's own.
 on:
   pull_request:
     paths:
-      - internal/agent/containers/**
-      - internal/agent/pods/**
+      - internal/agent/**
+      - internal/runner/**
       - internal/model/**
+      - cmd/builder/**
+      - deploy/kubernetes/**
+      - docker/server.Dockerfile
       - test/kubernetes/**
       - hack/kind-cluster.yaml
       - justfile
@@ -33,7 +38,7 @@ jobs:
   test-kubernetes:
     name: just test-kubernetes
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Go minor version from go.mod
@@ -52,6 +57,33 @@ jobs:
           # A pod in a user namespace of its own mounts its /sys and /proc only if the node holds a mount of each
           # that nothing covers; a kind node, itself a container, holds none until they are made.
           docker exec kind-control-plane sh -ec 'mkdir -p /mnt/sys /mnt/proc && mount -t sysfs sysfs /mnt/sys && mount -t proc proc /mnt/proc'
+      - name: Registry with this build's images
+        run: |
+          certificates="$RUNNER_TEMP/registry"
+          mkdir -p "$certificates"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=kind-registry \
+            -addext subjectAltName=DNS:kind-registry,DNS:localhost \
+            -keyout "$certificates/tls.key" -out "$certificates/ca.crt"
+          chmod 644 "$certificates/tls.key" "$certificates/ca.crt"
+          docker run -d --name kind-registry --network kind -p 127.0.0.1:5000:5000 -v "$certificates:/certs:ro" \
+            -e REGISTRY_HTTP_TLS_CERTIFICATE=/certs/ca.crt -e REGISTRY_HTTP_TLS_KEY=/certs/tls.key \
+            public.ecr.aws/docker/library/registry:2
+          docker exec -i kind-control-plane sh -ec 'mkdir -p /etc/containerd/certs.d/kind-registry:5000 &&
+            cat > /etc/containerd/certs.d/kind-registry:5000/hosts.toml' <<'HOSTS'
+          [host."https://kind-registry:5000"]
+            skip_verify = true
+          HOSTS
+          docker build -f docker/server.Dockerfile --build-arg VERSION=ci -t localhost:5000/builder:ci .
+          docker pull public.ecr.aws/docker/library/alpine:3.22
+          docker tag public.ecr.aws/docker/library/alpine:3.22 localhost:5000/sandbox:ci
+          docker push localhost:5000/builder:ci
+          docker push localhost:5000/sandbox:ci
+          go build -ldflags=-X=main.version=ci -o "$RUNNER_TEMP/builder" ./cmd/builder
+          {
+            echo "BUILDER_KIND_REGISTRY_ADDRESS=$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' kind-registry)"
+            echo "BUILDER_KIND_REGISTRY_CA=$certificates/ca.crt"
+            echo "BUILDER_KIND_CLI=$RUNNER_TEMP/builder"
+          } >> "$GITHUB_ENV"
       - name: just test-kubernetes
         run: just test-kubernetes -v
       - name: What the cluster saw
@@ -60,6 +92,12 @@ jobs:
           export KUBECONFIG="$BUILDER_KIND_KUBECONFIG"
           kubectl --namespace builder-suite get pods -o yaml
           kubectl --namespace builder-suite get events
+          for namespace in builder-server builder-agents; do
+            kubectl --namespace "$namespace" get pods -o yaml
+            kubectl --namespace "$namespace" get events
+          done
+          kubectl --namespace builder-server logs deployment/server --tail=300
+          kubectl --namespace builder-agents logs statefulset/builder-agent --tail=300
 
   # A red scheduled run or one dispatched on main opens an issue, every further red run comments, the next green one
   # closes it; a run dispatched on a branch alerts nobody (TST-021)

@@ -401,6 +401,82 @@ design B134). It needs:
 - A synchronised clock, and a network where the server is near: the bounds of a lost connection (B85) allow the way
   1 s. A proxy in between must pass a connection's reset on, not limit request bodies and not buffer answers.
 
+## An agent in a cluster
+
+`deploy/kubernetes` runs an agent in a cluster, its sandboxes as pods beside it (design B156). The base is
+one agent; an overlay names what differs for one node (`overlays/example`). Keep the overlays with the
+cluster's own configuration. One overlay, one StatefulSet of one replica, one node: each agent has a key,
+a number of runs and a claim of its own, and is applied, upgraded and removed alone. Never raise the
+replicas.
+
+The cluster needs:
+
+- A namespace that enforces the pod security level `restricted`, and nodes whose runtime and file system
+  take pods with a user namespace of their own (`hostUsers: false`) and volumes mapped into it. A node
+  without an uncovered mount of `/sys` and `/proc` (a node that is itself a container) holds such pods at
+  `ContainerCreating`; the agent's start check says so after 5 minutes.
+- The secret of this agent's key (`builder-agent-key-<node>`, key `key`), made outside of the manifests.
+  For images a registry asks a login for: the node's pull secret (`SANDBOX_PULL_SECRET`, also the agent
+  pod's `imagePullSecrets`) and the secret `builder-agent-registry` (`registry`, `username`, `password`),
+  a login that may only pull.
+- A volume of the node for `data` (100 GiB in the manifests). A claim of a local storage class binds to the
+  node of its first pod for good.
+- Every project's image named with its registry (`registry.example.com/team/image:tag`).
+
+Sizes and quota. A sandbox pod requests 0.1 CPU and its whole memory limit, so that it gives way to the
+cluster's services when processors are short and never makes a node evict somebody for memory. What bounds
+an agent is `RUNS_AT_ONCE`, together with a quota of the namespace. Per agent the quota has to hold its own
+pod (limits 4 CPU and 4 GiB) and `RUNS_AT_ONCE` sandboxes (`SANDBOX_CPUS` and `SANDBOX_MEMORY_MEBIBYTES`
+each: with 8 CPUs, 16 GiB and 3 runs, 24 CPU and 48 GiB). A sandbox the quota or the node does not take
+ends its run `errored` with the pod's last condition. A priority class of a negative value with
+`preemptionPolicy: Never` (`SANDBOX_PRIORITY_CLASS`) lets the sandboxes go first when the cluster needs
+room; such a run is `errored`, never red.
+
+Network (design B157). The base's NetworkPolicies let nothing connect to a sandbox. A sandbox connects to
+the cluster's DNS (the pods labelled `k8s-app: kube-dns` in `kube-system`) and to any address outside of the
+private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`,
+`fc00::/7`, `fe80::/10`); one that shall have no network connects to nothing. One destination no policy covers, the node the sandbox runs on: Kubernetes exempts
+it, so the services of the host itself, and the API server of a control plane on that node, stay reachable
+from a sandbox. Keep agents off control-plane nodes, and bind or wall the host's services with the node's own
+firewall where a job must not reach them. A cluster whose API server,
+nodes, pods or services have public addresses adds them to the exceptions, and one with a DNS cache on a
+link-local address of its nodes allows that address. A job that needs a private registry or mirror gets it
+by a patch of the overlay (the node pulls the images itself and is not concerned). The policies select every sandbox of the
+namespace, whichever agent made it, so what one overlay opens is open to all of them:
+
+```yaml
+patches:
+  - target: { kind: NetworkPolicy, name: builder-agent-sandboxes }
+    patch: |-
+      - op: add
+        path: /spec/egress/-
+        value:
+          to:
+            - ipBlock: { cidr: 192.0.2.10/32 } # mirror.example.com
+          ports:
+            - { protocol: TCP, port: 443 }
+```
+
+Without enforcement by the cluster's network plugin nothing is blocked: a job then reaches every service of
+the cluster, and only trusted projects belong there.
+
+Not isolated:
+
+- The disk. A claim of a local storage class (local-path) does not enforce its size, and the limits of
+  ephemeral storage do not count the claim, so one job can fill the node's disk, which other volumes share.
+- The namespace. The right to create pods includes the right to mount any Secret of the namespace into one,
+  although the agent's Role names no Secrets: an agent can read the other agents' keys and the registry's
+  login of its namespace. Give the agents a namespace that holds nothing but them.
+
+Draining a node: `kubectl drain <node> --ignore-daemonsets --delete-emptydir-data` removes the agent's pod and
+its sandboxes; their runs end as at an agent's restart. The claim stays bound to its node, so the agent is
+pending until `kubectl uncordon <node>`.
+
+Upgrade: set the server's release in the overlay (`images`) and apply it, with the server's own upgrade
+(below). The pod is replaced; its runs end as at an agent's restart, and the new pod removes the sandboxes
+left before it takes a run. Removal: `kubectl delete -k <overlay>`, then delete the agent's claim
+(`data-builder-agent-<node>-0`), revoke its key and forget the agent on the server's agents' page.
+
 ## Upgrading the server and the agents
 
 The server and its agents speak one version of the agents' protocol (design B82, B130), named by the socket's

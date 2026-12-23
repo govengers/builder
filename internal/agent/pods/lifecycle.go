@@ -316,15 +316,32 @@ func finishedAt(named metav1.Time) time.Time {
 func heldBy(pod *corev1.Pod) string {
 	for _, status := range pod.Status.ContainerStatuses {
 		if waiting := status.State.Waiting; waiting != nil && waiting.Reason != "" {
-			return strings.TrimSuffix(waiting.Reason+": "+redacted(waiting.Message), ": ")
+			held := strings.TrimSuffix(waiting.Reason+": "+redacted(waiting.Message), ": ")
+			if waiting.Reason == containerCreating {
+				held += creatingHint + unmet(pod)
+			}
+			return held
 		}
 	}
+	return cmp.Or(strings.TrimPrefix(unmet(pod), "; "), "phase "+string(pod.Status.Phase))
+}
+
+// The kubelet's waiting reason while it makes a container, and what a start that ends in it says:
+// the reason itself is only told by the pod's events, which the agent has no right to.
+const (
+	containerCreating = "ContainerCreating"
+	creatingHint      = ": the node has not made the container, the pod's events say why (a node without an uncovered " +
+		"mount of /sys and /proc holds every pod with a user namespace of its own here)"
+)
+
+// unmet is the first condition of the pod that does not hold, after "; ", or nothing.
+func unmet(pod *corev1.Pod) string {
 	for _, condition := range pod.Status.Conditions {
 		if condition.Status == corev1.ConditionFalse && condition.Reason != "" {
-			return strings.TrimSuffix(condition.Reason+": "+redacted(condition.Message), ": ")
+			return "; " + strings.TrimSuffix(condition.Reason+": "+redacted(condition.Message), ": ")
 		}
 	}
-	return "phase " + string(pod.Status.Phase)
+	return ""
 }
 
 // errNotExecuted is a start after which no process of the sandbox is known to have run.

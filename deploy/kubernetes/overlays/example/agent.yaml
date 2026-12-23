@@ -1,0 +1,36 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: builder-agent
+spec:
+  template:
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: node-1.example.com
+      imagePullSecrets:
+        - name: registry-pull
+      containers:
+        - name: agent
+          env:
+            - name: BUILDER_URL
+              value: https://builder.example.com
+            - name: BUILDER_AGENT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: builder-agent-key-node-1
+                  key: key
+            - name: SANDBOX_PULL_SECRET
+              value: registry-pull
+            - name: SANDBOX_PRIORITY_CLASS
+              value: builder-sandbox
+            - name: RUNS_AT_ONCE
+              value: "2"
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: local-path
+        resources:
+          requests:
+            storage: 100Gi

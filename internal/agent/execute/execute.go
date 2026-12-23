@@ -1133,7 +1133,9 @@ func (e *Executor) take(ctx context.Context, follow *following, message protocol
 }
 
 // drained reads what the runner sent before its connection ended: an `exited` already in the
-// queue still counts (B88's order), else the runner ended.
+// queue still counts (B88's order), else the runner ended. Its connection can end before the
+// runtime knows how its container did, so the runtime's word on memory is asked for once it told
+// that end, or drainBound passed: a kill that took the runner too is known only then.
 func (e *Executor) drained(ctx context.Context, follow *following) Evidence {
 	for {
 		select {
@@ -1142,6 +1144,12 @@ func (e *Executor) drained(ctx context.Context, follow *following) Evidence {
 				return evidence
 			}
 		default:
+			select {
+			case <-follow.box.died:
+			case <-time.After(drainBound):
+			case <-ctx.Done():
+				return Evidence{Stopped: true}
+			}
 			return e.ended(ctx, follow.box)
 		}
 	}

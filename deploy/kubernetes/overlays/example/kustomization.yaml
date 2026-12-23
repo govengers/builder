@@ -1,0 +1,38 @@
+# The agent of one node. Copy this directory per node, outside of this repository, and fill in the values; each
+# copy is applied, upgraded and removed alone.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: builder-agents # enforces the pod security level restricted
+
+resources:
+  - ../../base
+
+# Every object of this agent has its own name and label, so that agents of several nodes share nothing.
+nameSuffix: -node-1
+labels:
+  - pairs:
+      builder.agent-node: node-1
+    includeSelectors: true
+    includeTemplates: true
+
+images:
+  - name: ghcr.io/govengers/builder
+    newTag: "0.0.0" # the server's release
+
+# The agent names its own image as the one of its start check's probe: one value, written once. Here, after the
+# images above: a base's replacement would copy the image before it got its tag.
+replacements:
+  - source:
+      kind: StatefulSet
+      name: builder-agent
+      fieldPath: spec.template.spec.containers.[name=agent].image
+    targets:
+      - select:
+          kind: StatefulSet
+          name: builder-agent
+        fieldPaths:
+          - spec.template.spec.containers.[name=agent].env.[name=AGENT_IMAGE].value
+
+patches:
+  - path: agent.yaml

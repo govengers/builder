@@ -184,7 +184,7 @@ test-docker *flags:
 # Kubernetes workflow runs it
 test-kubernetes *flags:
     @test -n "${BUILDER_KIND_KUBECONFIG:-}" || { echo "BUILDER_KIND_KUBECONFIG names no kind cluster's kubeconfig: no test would run" >&2; exit 1; }
-    go test -tags kubernetes -count=1 -timeout 20m {{flags}} ./test/kubernetes/...
+    go test -tags kubernetes -count=1 -timeout 30m {{flags}} ./test/kubernetes/...
 
 # Reproducible, coverage-instrumented server and compiled suite: their hash says whether the suite has anything new to test (TST-015)
 e2e-build:
