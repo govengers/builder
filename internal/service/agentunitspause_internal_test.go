@@ -3,12 +3,14 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -250,6 +252,9 @@ func TestAnOvertakenOfferIsAskedAgain(t *testing.T) {
 	dispatch.assign()
 
 	require.Eventually(t, func() bool { return len(calls) == 2 }, 10*time.Second, 10*time.Millisecond)
+	dispatch.mutex.Lock()
+	defer dispatch.mutex.Unlock()
+	require.Empty(t, dispatch.offered)
 }
 
 // A stale whose write lands after a resume sends the run's next fence itself: the resume read the
@@ -335,4 +340,208 @@ func TestAHeldDispatchAsksTheSourceForNoUnit(t *testing.T) {
 
 	require.Empty(t, dispatch.offering)
 	require.Zero(t, agent.pending)
+}
+
+// Two agents offered at once share a project's last place: the slots one call holds count as
+// executing until it gives them back (B139).
+func TestAProjectsLimitHoldsAcrossTwoCalls(t *testing.T) {
+	t.Parallel()
+	dispatch, first, _ := servingDispatch(t, &recordingConnection{})
+	second := &dispatchedAgent{key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	dispatch.agents[second.key] = second
+	first.runs, first.free, second.runs, second.free = 2, 2, 2, 2
+	project := uuid.New()
+	dispatch.queue.limits = map[uuid.UUID]int{project: 1}
+	waiting := []model.WaitingUnits{{Project: project, Units: 4}}
+	call := func(agent *dispatchedAgent) *unitSlots {
+		return &unitSlots{agent: agent, period: dispatch.period, offered: map[uuid.UUID]int{}}
+	}
+	one, other := call(first), call(second)
+
+	require.Equal(t, map[uuid.UUID]int{project: 1}, dispatch.splitSlots(one, waiting))
+	require.Empty(t, dispatch.splitSlots(other, waiting))
+	require.Equal(t, 1, first.pending)
+
+	dispatch.mutex.Lock()
+	defer dispatch.mutex.Unlock()
+	dispatch.release(one)
+	require.Zero(t, first.pending)
+	require.Empty(t, dispatch.offered)
+}
+
+// A queued run the share counted for this agent that goes to another one after all leaves its slot
+// to the units: it is shared again (B139).
+func TestASlotOfARunThatWentElsewhereGoesToTheUnits(t *testing.T) {
+	t.Parallel()
+	dispatch, spare, _ := servingDispatch(t, &recordingConnection{})
+	agent := &dispatchedAgent{key: uuid.UUID{1}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	other := &dispatchedAgent{key: uuid.UUID{2}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	delete(dispatch.agents, spare.key)
+	dispatch.agents[agent.key], dispatch.agents[other.key] = agent, other
+	agent.runs, agent.free, other.runs, other.free = 2, 2, 2, 2
+	release := make(chan struct{})
+	dispatch.takeRun = func(context.Context, uuid.UUID, AgentTake) (*model.Run, error) {
+		<-release
+		return nil, errOvertaken
+	}
+	start := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC)
+	project := uuid.New()
+	dispatch.queue.add(waitingRun{run: uuid.New(), project: uuid.New(), queuedAt: start.Add(time.Second)})
+	slots := &unitSlots{agent: agent, period: dispatch.period, offered: map[uuid.UUID]int{}}
+
+	quota := dispatch.splitSlots(slots, []model.WaitingUnits{{Project: project, Units: 4, Since: start}})
+
+	require.Equal(t, map[uuid.UUID]int{project: 2}, quota)
+	dispatch.mutex.Lock()
+	require.Equal(t, 2, agent.pending)
+	require.Equal(t, 1, other.pending, "the run went to the other agent")
+	dispatch.paused = true
+	dispatch.mutex.Unlock()
+	close(release)
+	require.Eventually(t, func() bool {
+		dispatch.mutex.Lock()
+		defer dispatch.mutex.Unlock()
+		return other.pending == 0
+	}, 10*time.Second, 5*time.Millisecond)
+}
+
+// A units run whose project is at its limit waits for a slot, not for an agent: no wait for one is
+// armed (B139, B143).
+func TestARunAtItsProjectsLimitWaitsForNoAgent(t *testing.T) {
+	t.Parallel()
+	dispatch, agent, source := waitingDispatch(t)
+	dispatch.queue.limits = map[uuid.UUID]int{uuid.Nil: 1}
+	dispatch.running[uuid.New()] = dispatched{agent: agent.key}
+	agent.runs, agent.free = 1, 0
+
+	dispatch.assign()
+
+	require.Empty(t, source.armed)
+}
+
+// onePlace has one unit of one project waiting; asked names each agent the source is asked for,
+// which gets nothing: meanwhile runs within the first call.
+type onePlace struct {
+	UnitsSource
+	project   uuid.UUID
+	asked     chan uuid.UUID
+	meanwhile func()
+	once      *sync.Once
+}
+
+func (s onePlace) Waiting(context.Context, []uuid.UUID) ([]model.WaitingUnits, error) {
+	return []model.WaitingUnits{{Project: s.project, Units: 1}}, nil
+}
+
+func (s onePlace) Next(_ context.Context, agent uuid.UUID, _ map[uuid.UUID]bool, _ map[uuid.UUID]int, _ func(context.Context, NewAssignment) (model.Assignment, error)) error {
+	s.asked <- agent
+	s.once.Do(s.meanwhile)
+	return nil
+}
+
+// A project's last place a call held for an agent that then drains or loses the image goes to the
+// other agent, with no other event (B139).
+func TestAPlaceGivenBackUnusedIsOfferedToTheOtherAgent(t *testing.T) {
+	t.Parallel()
+	for name, leave := range map[string]func(*AgentDispatch, *dispatchedAgent){
+		"the first agent drains": func(_ *AgentDispatch, agent *dispatchedAgent) { agent.draining = true },
+		"the first agent loses the image": func(dispatch *AgentDispatch, agent *dispatchedAgent) {
+			dispatch.hub.pool.report(agent.key, protocol.Pool{})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			placeGivenBack(t, leave)
+		})
+	}
+}
+
+// placeGivenBack lets leave happen to the first agent while its call holds the project's place.
+func placeGivenBack(t *testing.T, leave func(*AgentDispatch, *dispatchedAgent)) {
+	t.Helper()
+	dispatch, first, _ := servingDispatch(t, &recordingConnection{})
+	second := &dispatchedAgent{key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	dispatch.agents[second.key] = second
+	dispatch.hub.pool.report(second.key, knownPool())
+	first.runs, first.free, second.runs, second.free = 1, 1, 1, 1
+	run := unitsRunOn(first) // of the project the known pool reports
+	dispatch.unitRuns[run.ID] = run
+	dispatch.queue.limits = map[uuid.UUID]int{run.ProjectID: 1}
+	source := onePlace{project: run.ProjectID, asked: make(chan uuid.UUID, 8), once: &sync.Once{}}
+	source.meanwhile = func() { // the second agent's call runs through, while the first holds the place
+		dispatch.mutex.Lock()
+		leave(dispatch, first)
+		dispatch.offerTo(second)
+		dispatch.mutex.Unlock()
+		assert.Eventually(t, func() bool {
+			dispatch.mutex.Lock()
+			defer dispatch.mutex.Unlock()
+			return dispatch.offering[second.key] == nil
+		}, 10*time.Second, time.Millisecond)
+	}
+	dispatch.source = source
+
+	dispatch.mutex.Lock()
+	dispatch.offerTo(first)
+	dispatch.mutex.Unlock()
+
+	next := func() uuid.UUID {
+		select {
+		case agent := <-source.asked:
+			return agent
+		case <-time.After(10 * time.Second):
+			require.Fail(t, "the unit waits beside a free agent")
+			return uuid.Nil
+		}
+	}
+	require.Equal(t, first.key, next())
+	require.Equal(t, second.key, next())
+	require.Eventually(t, func() bool {
+		dispatch.mutex.Lock()
+		defer dispatch.mutex.Unlock()
+		return len(dispatch.offering) == 0
+	}, 10*time.Second, time.Millisecond)
+	require.Empty(t, source.asked, "and the offers end")
+}
+
+// A run routed to another agent leaves its slot to the unit whose turn it is, not to a run younger
+// than the unit (B139).
+func TestARunThatWentElsewhereLeavesItsSlotToTheOlderUnit(t *testing.T) {
+	t.Parallel()
+	dispatch, spare, _ := servingDispatch(t, &recordingConnection{})
+	agent := &dispatchedAgent{key: uuid.UUID{2}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	other := &dispatchedAgent{key: uuid.UUID{1}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	delete(dispatch.agents, spare.key)
+	dispatch.agents[agent.key], dispatch.agents[other.key] = agent, other
+	agent.runs, agent.free, other.runs, other.free = 2, 2, 1, 1
+	release := make(chan struct{})
+	dispatch.takeRun = func(context.Context, uuid.UUID, AgentTake) (*model.Run, error) {
+		<-release
+		return nil, errOvertaken
+	}
+	start := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC)
+	queued := func(seconds int) uuid.UUID {
+		id := uuid.New()
+		dispatch.queue.add(waitingRun{run: id, project: uuid.New(), queuedAt: start.Add(time.Duration(seconds) * time.Second)})
+		return id
+	}
+	queued(0)
+	queued(1)
+	youngest := queued(3)
+	project := uuid.New()
+	slots := &unitSlots{agent: agent, period: dispatch.period, offered: map[uuid.UUID]int{}}
+
+	quota := dispatch.splitSlots(slots, []model.WaitingUnits{{Project: project, Units: 1, Since: start.Add(2 * time.Second)}})
+
+	require.Equal(t, map[uuid.UUID]int{project: 1}, quota)
+	dispatch.mutex.Lock()
+	require.True(t, dispatch.queue.has(youngest), "the youngest run waits")
+	dispatch.paused = true
+	dispatch.mutex.Unlock()
+	close(release)
+	require.Eventually(t, func() bool {
+		dispatch.mutex.Lock()
+		defer dispatch.mutex.Unlock()
+		return len(dispatch.writing) == 0
+	}, 10*time.Second, 5*time.Millisecond)
 }

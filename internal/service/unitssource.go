@@ -21,8 +21,8 @@ type UnitsSource interface {
 	// at the queue), so no build is written and the dispatch takes the next run. Any other error is
 	// the infrastructure's: the run stays queued and is tried again.
 	BuildOf(ctx context.Context, run model.Run) (protocol.BuildAssignment, error)
-	// Waiting answers what each of the projects' running units runs have waiting for a slot.
-	Waiting(ctx context.Context, projects []uuid.UUID) ([]model.WaitingUnits, error)
+	// Waiting answers what the named units runs have waiting for a slot, by project.
+	Waiting(ctx context.Context, runs []uuid.UUID) ([]model.WaitingUnits, error)
 	// Next hands out to agent at most quota's waiting units of each of its projects, of the runs
 	// it may take only, in the source's order, each made by create in the source's transaction, which ctx carries
 	// (livewire.WithTransaction), together with the unit's own move to assigned. It is called when

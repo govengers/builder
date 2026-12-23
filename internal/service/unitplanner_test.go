@@ -69,6 +69,7 @@ type builtRun struct {
 	units       *repository.RunUnitRepository
 	planner     *service.UnitPlanner
 	id          uuid.UUID
+	project     uuid.UUID
 	agent       uuid.UUID
 	session     uuid.UUID
 	commit      string
@@ -99,7 +100,7 @@ func newQueuedRun(t *testing.T, tree moduleTree) *builtRun {
 	runs, stored, planner := treePlanner(t, application, tree)
 	fixture := &builtRun{t: t, application: application, runs: runs, units: stored, planner: planner, session: uuid.New()}
 	fixture.agent, _ = application.IssueAgentKey(t, "agent-1")
-	_, fixture.commit = project(t, application)
+	fixture.project, fixture.commit = project(t, application)
 	commit := fixture.commit
 	fixture.id = requestRef(t, application, commit)
 	_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET command = NULL, units = $2 WHERE id = $1", fixture.id, unitsDeclaration)
@@ -520,4 +521,107 @@ func TestARunOfAProjectWithoutAFreeSlotIsNotLocked(t *testing.T) {
 		})
 
 	require.NoError(t, err)
+}
+
+// copyRun writes a second running units run like the fixture's, queued later, with the same
+// waiting units.
+func (fixture *builtRun) copyRun(after time.Duration) uuid.UUID {
+	fixture.t.Helper()
+	id := uuid.Must(uuid.NewV7())
+	_, err := fixture.application.Pool.Exec(fixture.t.Context(), `
+		INSERT INTO runs SELECT (jsonb_populate_record(run, jsonb_build_object(
+			'id', $2::uuid, 'push_token_hash', NULL, 'request_id', NULL, 'queued_at', run.queued_at + $3::interval))).*
+		FROM runs AS run WHERE run.id = $1`, fixture.id, id, after)
+	require.NoError(fixture.t, err)
+	_, err = fixture.application.Pool.Exec(fixture.t.Context(), `
+		INSERT INTO run_units SELECT (jsonb_populate_record(original, jsonb_build_object('run_id', $2::uuid))).*
+		FROM run_units AS original WHERE original.run_id = $1`, fixture.id, id)
+	require.NoError(fixture.t, err)
+	return id
+}
+
+// A hand-out locks no more runs than it has slots, however many wait (B139).
+func TestAHandOutLocksNoMoreRunsThanSlots(t *testing.T) {
+	t.Parallel()
+	fixture := newBuiltRun(t)
+	second, third := fixture.copyRun(time.Second), fixture.copyRun(2*time.Second)
+	lock := func(run uuid.UUID) error {
+		var found uuid.UUID
+		return fixture.application.Pool.QueryRow(t.Context(), "SELECT id FROM runs WHERE id = $1 FOR NO KEY UPDATE NOWAIT", run).Scan(&found)
+	}
+	may := map[uuid.UUID]bool{fixture.id: true, second: true, third: true}
+	asked := false
+
+	require.NoError(t, fixture.planner.Next(t.Context(), fixture.agent, may, fixture.quota(2), func(context.Context, service.NewAssignment) (model.Assignment, error) {
+		if !asked {
+			asked = true
+			assert.Error(t, lock(fixture.id))
+			assert.Error(t, lock(second))
+			assert.NoError(t, lock(third))
+		}
+		return model.Assignment{}, service.ErrAgentUnfit
+	}))
+
+	require.True(t, asked)
+}
+
+// A run that ends between the choice of the runs and their lock gets nothing.
+func TestARunCancelledBeforeItsLockGetsNoUnit(t *testing.T) {
+	t.Parallel()
+	fixture := newBuiltRun(t)
+	cancelling, err := fixture.application.Pool.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = cancelling.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = cancelling.Exec(t.Context(), "UPDATE runs SET state = 'cancelled', cancelled_at = now() WHERE id = $1", fixture.id)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- fixture.planner.Next(context.WithoutCancel(t.Context()), fixture.agent, map[uuid.UUID]bool{fixture.id: true}, map[uuid.UUID]int{fixture.project: 2},
+			func(context.Context, service.NewAssignment) (model.Assignment, error) {
+				return model.Assignment{}, errors.New("no unit of a cancelled run")
+			})
+	}()
+	require.Eventually(t, func() bool {
+		var blocked bool
+		err := fixture.application.Pool.QueryRow(t.Context(),
+			"SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')").Scan(&blocked)
+		return err == nil && blocked
+	}, 20*time.Second, 10*time.Millisecond, "the hand-out waits for the run's row")
+	require.NoError(t, cancelling.Commit(t.Context()))
+
+	require.NoError(t, <-done)
+}
+
+// A place an agent gives back unused reaches the agent the project's maximum turned away, with the
+// planner's own answers: the giving agent can still take what it was made for.
+func TestAReturnedPlaceReachesTheAgentTheMaximumTurnedAway(t *testing.T) {
+	t.Parallel()
+	fixture := newBuiltRun(t)
+	exec := func(statement string, arguments ...any) {
+		t.Helper()
+		_, err := fixture.application.Pool.Exec(t.Context(), statement, arguments...)
+		require.NoError(t, err)
+	}
+	exec("DELETE FROM run_units WHERE run_id = $1 AND unit = 'example.com/shop/a'", fixture.id)
+	other := fixture.copyRun(time.Second)
+	exec(`INSERT INTO assignments SELECT (jsonb_populate_record(original, jsonb_build_object('id', uuidv7(), 'run_id', $2::uuid))).*
+		FROM assignments original WHERE run_id = $1 AND kind = 'build'`, fixture.id, other)
+	exec("UPDATE runs SET image_digest = $2 WHERE id = $1", fixture.id, "sha256:"+strings.Repeat("a", 64))
+	exec("UPDATE runs SET image_digest = $2 WHERE id = $1", other, "sha256:"+strings.Repeat("b", 64))
+	second, err := fixture.runs.ByID(t.Context(), other)
+	require.NoError(t, err)
+	keys := [3]uuid.UUID{fixture.agent}
+	keys[1], _ = fixture.application.IssueAgentKey(t, "agent-2")
+	keys[2], _ = fixture.application.IssueAgentKey(t, "agent-3")
+
+	service.AssertAReturnedPlaceReachesTheTurnedAway(t, service.ReturnedPlace{
+		Planner: fixture.planner, First: *fixture.run(), Second: *second, Keys: keys, Create: fixture.runs.CreateAssignment,
+		Assigned: func() int {
+			var assigned int
+			require.NoError(t, fixture.application.Pool.QueryRow(t.Context(),
+				"SELECT count(*) FROM run_units WHERE run_id IN ($1, $2) AND state = 'assigned'", fixture.id, other).Scan(&assigned))
+			return assigned
+		},
+	})
 }

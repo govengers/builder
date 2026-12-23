@@ -33,7 +33,7 @@ func TestAnOfferOfAPeriodThatIsOverAsksNothing(t *testing.T) {
 	dispatch.period++
 	dispatch.paused = true
 
-	dispatch.nextUnits(t.Context(), agent, unitSlots{free: 1, projects: map[uuid.UUID]bool{run.ProjectID: true}, period: reserved})
+	dispatch.nextUnits(t.Context(), agent, unitSlots{free: 1, runs: map[uuid.UUID]bool{run.ID: true}, period: reserved})
 
 	require.Empty(t, calls)
 	require.Zero(t, agent.pending)

@@ -239,3 +239,116 @@ func TestUnitAttemptsAreWrittenInTheCallersTransaction(t *testing.T) {
 	require.Len(t, attempts, 1)
 	require.Equal(t, model.UnitQueued, attempts[0].State)
 }
+
+// A unit's history is the median of its last ten executed attempts in its project's recipe, and
+// whether it is red in the newest earlier run of the run's line that executed a unit; without a
+// line, or a run of it, in the newest run of the recipe (B124).
+func TestAUnitsHistoryIsItsExecutedAttempts(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	stored := unitRepository(t, pool)
+	line, other := strings.Repeat("1", 64), strings.Repeat("2", 64)
+	runOf := func(recipe, line string) *model.Run {
+		run := queuedOf(t, repositories)
+		_, err := pool.Exec(t.Context(), "UPDATE runs SET recipe = $2, line = nullif($3, '') WHERE id = $1", run.ID, recipe, line)
+		require.NoError(t, err)
+		run.Recipe.Name, run.Line = recipe, line
+		return run
+	}
+	decided := func(run *model.Run, unit string, attempt int, source model.UnitSource, outcome model.Verdict, duration time.Duration) {
+		written := model.NewRunUnit(*run, unit, ".")
+		written.Attempt, written.State = attempt, model.UnitDecided // as an attempt that was held ends
+		written.Decision = &model.UnitDecision{Outcome: outcome, Source: source, Duration: &duration}
+		if source == model.UnitReplayed {
+			written.Decision.Replayed = &model.ReplayedUnit{Run: uuid.New(), Unit: unit, Attempt: 1}
+		}
+		require.NoError(t, stored.Insert(t.Context(), []model.RunUnit{written}))
+	}
+	failed := func(run *model.Run, unit string) bool {
+		histories, err := stored.Histories(t.Context(), *run, []string{unit})
+		require.NoError(t, err)
+		return histories[unit].Failed
+	}
+
+	mine := runOf("check", line)
+	for attempt := range 11 { // the first of the eleven is no longer among the last ten
+		decided(mine, "example.com/a", attempt+1, model.UnitExecuted, model.VerdictGreen, time.Duration(attempt+1)*time.Second)
+	}
+	decided(mine, "example.com/b", 1, model.UnitExecuted, model.VerdictRed, 2*time.Second)
+	decided(mine, "example.com/g", 1, model.UnitExecuted, model.VerdictGreen, time.Millisecond)
+	decided(mine, "example.com/g", 2, model.UnitExecuted, model.VerdictGreen, 2*time.Millisecond)
+	decided(mine, "example.com/c", 1, model.UnitReplayed, model.VerdictRed, 2*time.Second)
+	elsewhere := runOf("check", other)
+	decided(elsewhere, "example.com/e", 1, model.UnitExecuted, model.VerdictRed, 2*time.Second)
+	race := runOf("race", line) // the same line, another recipe: tells nothing of check
+	decided(race, "example.com/f", 1, model.UnitExecuted, model.VerdictRed, 2*time.Second)
+	next := runOf("check", line)
+	later := runOf("check", line) // queued after next: it tells next nothing, however far it is
+	decided(later, "example.com/h", 1, model.UnitExecuted, model.VerdictRed, 2*time.Second)
+
+	histories, err := stored.Histories(t.Context(), *next,
+		[]string{"example.com/a", "example.com/b", "example.com/c", "example.com/d", "example.com/e", "example.com/f", "example.com/g", "example.com/h"})
+
+	require.NoError(t, err)
+	median, two := 6500*time.Millisecond, 2*time.Second
+	require.Equal(t, model.UnitHistory{Median: &median}, histories["example.com/a"])
+	require.Equal(t, model.UnitHistory{Median: &two, Failed: true}, histories["example.com/b"], "red in the line's newest run")
+	require.Equal(t, model.UnitHistory{Failed: true}, histories["example.com/c"], "a replayed red is a failure, and no duration")
+	require.Equal(t, model.UnitHistory{}, histories["example.com/d"])
+	require.False(t, histories["example.com/e"].Failed, "a newer run of another line")
+	require.False(t, histories["example.com/f"].Failed, "a newer run of the line with another recipe")
+	half := 1500 * time.Microsecond
+	require.Equal(t, &half, histories["example.com/g"].Median, "to the microsecond")
+	require.False(t, histories["example.com/h"].Failed, "a later run")
+	require.True(t, failed(runOf("check", ""), "example.com/h"), "without a line, the recipe's newest earlier run")
+	require.True(t, failed(runOf("check", strings.Repeat("3", 64)), "example.com/h"), "a line's first run, too")
+	require.False(t, failed(elsewhere, "example.com/h"), "never a later run's")
+}
+
+// A hand-out takes units of the oldest runs of each project, a red one as if queued the penalty
+// later, never more runs than the project has slots, only of the runs named (B124, B139).
+func TestAHandOutTakesTheOldestRunsARedOneLater(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	stored := unitRepository(t, pool)
+	start := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC)
+	var all []uuid.UUID
+	running := func(queued time.Duration, red bool) *model.Run {
+		run := queuedOf(t, repositories)
+		_, err := pool.Exec(t.Context(),
+			"UPDATE runs SET state = 'running', started_at = $2, queued_at = $2 WHERE id = $1", run.ID, start.Add(queued))
+		require.NoError(t, err)
+		unit := model.NewRunUnit(*run, "example.com/a", "a")
+		units := []model.RunUnit{unit}
+		if red {
+			failed := model.NewRunUnit(*run, "example.com/b", "b")
+			failed.State, failed.Decision = model.UnitDecided, &model.UnitDecision{Outcome: model.VerdictRed, Source: model.UnitExecuted}
+			units = append(units, failed)
+		}
+		require.NoError(t, stored.Insert(t.Context(), units))
+		all = append(all, run.ID)
+		return run
+	}
+	red := running(0, true)
+	soon := running(time.Minute, false)
+	late := running(3*time.Minute, false)
+	quota := func(free int) map[uuid.UUID]int { return map[uuid.UUID]int{red.ProjectID: free} }
+	handed := func(runs []uuid.UUID, free int) []uuid.UUID {
+		found, err := stored.ToHandOut(t.Context(), runs, quota(free), 2*time.Minute)
+		require.NoError(t, err)
+		return found
+	}
+
+	require.Equal(t, []uuid.UUID{soon.ID, red.ID, late.ID}, handed(all, 5),
+		"a run queued within the penalty goes first, one queued after it does not")
+	require.Equal(t, []uuid.UUID{soon.ID}, handed(all, 1), "no more runs than slots")
+	require.Equal(t, []uuid.UUID{red.ID}, handed([]uuid.UUID{red.ID, late.ID}, 1), "a steady stream of younger runs passes it no longer")
+	require.Equal(t, []uuid.UUID{late.ID}, handed([]uuid.UUID{late.ID}, 5), "only the runs named")
+	require.Equal(t, []uuid.UUID{red.ID}, handed([]uuid.UUID{red.ID}, 5), "a red run alone is not passed over")
+
+	waiting, err := stored.Waiting(t.Context(), []uuid.UUID{red.ID, late.ID})
+	require.NoError(t, err)
+	require.Len(t, waiting, 1)
+	require.Equal(t, 2, waiting[0].Units)
+	require.WithinDuration(t, start, waiting[0].Since, 0, "as old as the oldest")
+}

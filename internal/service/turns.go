@@ -1,10 +1,14 @@
 package service
 
 import (
+	"cmp"
+	"maps"
 	"slices"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // waitingRun is a queued run without a slot, ordered by when it was queued.
@@ -59,18 +63,27 @@ func (t *turns) remove(run uuid.UUID) {
 }
 
 // next takes the run whose turn it is among those eligible accepts, and counts it in running, the
-// runs each project executes now. eligible is asked only about runs that would have the turn
-// before the one found so far, and may note on the run why it refused it; false when no waiting
-// run has a turn.
+// runs each project executes now; false when no waiting run has a turn.
 func (t *turns) next(running map[uuid.UUID]int, eligible func(*waitingRun) bool) (waitingRun, bool) {
+	position, found := t.turn(running, eligible)
+	if !found {
+		return waitingRun{}, false
+	}
+	taken := t.waiting[position]
+	t.waiting = slices.Delete(t.waiting, position, position+1)
+	running[taken.project]++
+	return taken, true
+}
+
+// turn is the position of the waiting run whose turn it is, taking nothing. eligible is asked only
+// about runs that would have the turn before the one found so far, and may note on the run why it
+// refused it.
+func (t *turns) turn(running map[uuid.UUID]int, eligible func(*waitingRun) bool) (int, bool) {
 	best, fewest := -1, 0
 	for position := range t.waiting {
 		candidate := &t.waiting[position]
 		count := running[candidate.project]
-		if limit, limited := t.limits[candidate.project]; limited && count >= limit {
-			continue
-		}
-		if (best >= 0 && count >= fewest) || !eligible(candidate) {
+		if t.atLimit(candidate.project, count) || (best >= 0 && count >= fewest) || !eligible(candidate) {
 			continue
 		}
 		best, fewest = position, count
@@ -78,11 +91,54 @@ func (t *turns) next(running map[uuid.UUID]int, eligible func(*waitingRun) bool)
 			break // none executes fewer, and every later run is younger
 		}
 	}
-	if best < 0 {
-		return waitingRun{}, false
+	return best, best >= 0
+}
+
+// atLimit says whether a project that executes count runs takes no further one.
+func (t *turns) atLimit(project uuid.UUID, count int) bool {
+	limit, limited := t.limits[project]
+	return limited && count >= limit
+}
+
+// share says how many of free slots each project's waiting units get, and how many the waiting
+// runs: slot by slot in the order of next, among the waiting units and the waiting runs eligible
+// accepts, the units before a run as old as they are. It takes nothing and counts nothing:
+// executing and the waiting runs are left as they are.
+func (t *turns) share(
+	free int, executing map[uuid.UUID]int, units []model.WaitingUnits, eligible func(*waitingRun) bool,
+) (shares map[uuid.UUID]int, granted int) {
+	runs := turns{waiting: slices.Clone(t.waiting), limits: t.limits}
+	running, left := maps.Clone(executing), slices.Clone(units)
+	if running == nil {
+		running = map[uuid.UUID]int{}
 	}
-	taken := t.waiting[best]
-	t.waiting = slices.Delete(t.waiting, best, best+1)
-	running[taken.project]++
-	return taken, true
+	shares = map[uuid.UUID]int{}
+	for range free {
+		best := -1
+		for position, project := range left {
+			count := running[project.Project]
+			if project.Units <= 0 || t.atLimit(project.Project, count) {
+				continue
+			}
+			if best < 0 || cmp.Or(cmp.Compare(count, running[left[best].Project]), project.Since.Compare(left[best].Since)) < 0 {
+				best = position
+			}
+		}
+		position, found := runs.turn(running, eligible)
+		if found && (best < 0 || cmp.Or(
+			cmp.Compare(running[runs.waiting[position].project], running[left[best].Project]),
+			runs.waiting[position].queuedAt.Compare(left[best].Since),
+		) < 0) {
+			runs.next(running, eligible)
+			granted++
+			continue
+		}
+		if best < 0 {
+			break
+		}
+		left[best].Units--
+		running[left[best].Project]++
+		shares[left[best].Project]++
+	}
+	return shares, granted
 }

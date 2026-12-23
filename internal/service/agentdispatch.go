@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -129,6 +130,15 @@ type AgentDispatch struct {
 	// source call runs.
 	unitRuns map[uuid.UUID]model.Run
 	offering map[uuid.UUID]*unitOffer
+	// offered are the units of each project a call of the source holds slots for, not yet taken:
+	// they count as executing (B139). Each call gives its own back.
+	offered map[uuid.UUID]int
+	// turnedAway are, per project, the agents its maximum turned away while calls held places of it
+	// that no unit had taken yet (B139): a place that comes back unused is offered to them.
+	turnedAway map[uuid.UUID]map[uuid.UUID]bool
+	// offeredAnew are the agents offered such a place since the last assign(): no maximum notes them
+	// again until then, so calls that get nothing end after one such offer per agent.
+	offeredAnew map[uuid.UUID]bool
 	// unserved are the units runs' waits for an agent (agentunserved.go).
 	unserved map[uuid.UUID]*unservedWait
 	// recordSandbox writes the sandbox an assignment's released names (RunService.RecordSandbox).
@@ -539,6 +549,8 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	for _, offer := range d.offering {
 		offer.again = true // the call takes nothing now: its agent is asked again after it
 	}
+	clear(d.turnedAway) // every agent is offered anew as the queue is dispatched
+	clear(d.offeredAnew)
 	clear(d.takenAt)
 	clear(d.takenMeanwhile) // from here on: what is registered while the record is read stays
 	d.mutex.Unlock()
@@ -739,7 +751,8 @@ func (d *AgentDispatch) assign() {
 		return
 	}
 	d.watchUnserved()
-	d.offerUnits() // the units runs' units take an agent's free slots first (B123)
+	clear(d.offeredAnew) // every agent is offered: a new chain may begin
+	d.offerUnits()       // the units runs' units take an agent's free slots first (B123)
 	d.assignWaiting()
 	d.mutex.Unlock()
 }
@@ -752,9 +765,13 @@ func (d *AgentDispatch) serving() bool { return d.ctx != nil && !d.paused && d.c
 func (d *AgentDispatch) owns(period uint64) bool { return d.serving() && d.period == period }
 
 // assignWaiting gives the waiting runs the free slots; the caller holds the mutex.
-func (d *AgentDispatch) assignWaiting() {
+func (d *AgentDispatch) assignWaiting() { d.assignAtMost(math.MaxInt) }
+
+// assignAtMost is assignWaiting that takes at most most runs; it answers how many it took. The
+// caller holds the mutex.
+func (d *AgentDispatch) assignAtMost(most int) (taken int) {
 	if !d.serving() || d.holding || len(d.queue.waiting) == 0 {
-		return
+		return 0
 	}
 	var earliest time.Time
 	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
@@ -773,7 +790,7 @@ func (d *AgentDispatch) assignWaiting() {
 		}
 		return agent != nil
 	}
-	for d.anyTakes() {
+	for taken < most && d.anyTakes() {
 		next, found := d.queue.next(executing, routed)
 		if !found {
 			break
@@ -785,16 +802,21 @@ func (d *AgentDispatch) assignWaiting() {
 		d.inflight[agent.key]++
 		ctx := d.ctx
 		go d.write(ctx, agent, next, d.period)
+		taken++
 	}
 	d.armImageWait(earliest)
+	return taken
 }
 
 // executingByProject counts the runs of each project that execute or are being assigned, a
-// build's and unit's assignment each as one; the caller holds the mutex.
+// build's and unit's assignment each as one, the units a call holds slots for included; the caller holds the mutex.
 func (d *AgentDispatch) executingByProject() map[uuid.UUID]int {
 	executing := map[uuid.UUID]int{}
 	for _, held := range d.running {
 		executing[held.project]++
+	}
+	for project, count := range d.offered {
+		executing[project] += count
 	}
 	for id, written := range d.writing {
 		// An assignment a resume found committed is both until its write ends: it counts once. A

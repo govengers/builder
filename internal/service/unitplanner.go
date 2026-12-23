@@ -31,7 +31,10 @@ type UnitPlanner struct {
 	units   *repository.RunUnitRepository
 	trees   func(project uuid.UUID, tree string) units.Tree
 	layouts *units.Layouts
-	// handing lets one Next hand out at a time: two would read the same waiting units.
+	// handing lets one Next hand out at a time: two would read the same waiting units. It is the
+	// first lock of the one order in which they are taken: handing, then run rows in the order of
+	// their ids (LockAndRead), then assignment and unit rows and the agent's key row, and the
+	// dispatch's mutex only for a moment inside.
 	handing sync.Mutex
 }
 
@@ -242,6 +245,15 @@ func (p *UnitPlanner) built(ctx context.Context, run model.Run, build model.Assi
 	if err := p.runs.SetSkippedPackages(ctx, run.ID, skippedPackages(planned.module, planned.plan, results)); err != nil {
 		return err
 	}
+	names := make([]string, len(rows))
+	for index, row := range rows {
+		names[index] = row.Unit
+	}
+	histories, err := p.units.Histories(ctx, run, names)
+	if err != nil {
+		return err
+	}
+	rankUnits(rows, histories)
 	if err := p.write(ctx, run.ID, rows); err != nil {
 		return err
 	}
@@ -341,58 +353,56 @@ func (p *UnitPlanner) finish(ctx context.Context, run uuid.UUID, outcome model.O
 const queuedUnitsPage = 100
 
 // Waiting implements UnitsSource.
-func (p *UnitPlanner) Waiting(ctx context.Context, projects []uuid.UUID) ([]model.WaitingUnits, error) {
-	return p.units.Waiting(ctx, projects)
+func (p *UnitPlanner) Waiting(ctx context.Context, runs []uuid.UUID) ([]model.WaitingUnits, error) {
+	return p.units.Waiting(ctx, runs)
 }
 
 // Next implements UnitsSource for any agent: of each project of quota the waiting units of its
-// running runs among may, the oldest run first and in their rank, each held by the assignment
-// create makes, in one transaction. Only those runs are read and locked.
+// running runs among may, the oldest run first, a red one as if redRunPenalty younger, each run's
+// units in their rank (B124), each held by the assignment create makes, in one transaction.
+//
+// The rows of the runs handed out of are locked until that transaction ends: at most as many as
+// quota has slots, however many runs wait, since each chosen run has a unit waiting; and no longer
+// than the dispatch gives one attempt (the deadline of ctx).
 func (p *UnitPlanner) Next(
 	ctx context.Context, _ uuid.UUID, may map[uuid.UUID]bool, quota map[uuid.UUID]int,
 	create func(ctx context.Context, next NewAssignment) (model.Assignment, error),
 ) error {
 	p.handing.Lock()
 	defer p.handing.Unlock()
-	if len(quota) == 0 {
+	if len(quota) == 0 || len(may) == 0 {
 		return nil
 	}
 	return p.runs.InOneTransaction(ctx, "assignUnits", func(ctx context.Context) error {
-		waiting, err := p.units.RunsWithWaiting(ctx, slices.Collect(maps.Keys(quota)))
-		waiting = slices.DeleteFunc(waiting, func(run model.ProjectRun) bool { return !may[run.Run] })
-		if err != nil || len(waiting) == 0 {
+		order, err := p.units.ToHandOut(ctx, slices.Collect(maps.Keys(may)), quota, redRunPenalty)
+		if err != nil || len(order) == 0 {
 			return err
 		}
-		// One by one, in the order of their ids, none of a project whose slots are filled: a cancel
-		// or an end comes before or after a run's hand-out.
-		slices.SortFunc(waiting, func(left, right model.ProjectRun) int { return bytes.Compare(left.Run[:], right.Run[:]) })
-		return p.holdRuns(ctx, waiting, maps.Clone(quota), create)
-	})
-}
-
-// holdRuns locks the runs of waiting one after the other and holds their waiting units; left is
-// the free slots per project, and a run of a project without one is not locked.
-func (p *UnitPlanner) holdRuns(
-	ctx context.Context, waiting []model.ProjectRun, left map[uuid.UUID]int, create func(context.Context, NewAssignment) (model.Assignment, error),
-) error {
-	for _, candidate := range waiting {
-		if left[candidate.Project] <= 0 {
-			continue
-		}
-		runs, err := p.runs.LockAndRead(ctx, []uuid.UUID{candidate.Run})
+		// All at once, in the order of their ids: a cancel or an end comes before or after the
+		// whole hand-out.
+		locked, err := p.runs.LockAndRead(ctx, order)
 		if err != nil {
 			return err
 		}
-		for _, run := range runs {
-			if run.State != model.RunStateRunning || run.Assignment == nil {
-				continue
-			}
-			held, err := p.holdRun(ctx, run, left[run.ProjectID], create)
-			if err != nil {
-				return err
-			}
-			left[run.ProjectID] -= held
+		return p.holdRuns(ctx, order, runsByID(locked), maps.Clone(quota), create)
+	})
+}
+
+// holdRuns holds the waiting units of the locked runs in order; left is the free slots per project.
+func (p *UnitPlanner) holdRuns(
+	ctx context.Context, order []uuid.UUID, runs map[uuid.UUID]model.Run, left map[uuid.UUID]int,
+	create func(context.Context, NewAssignment) (model.Assignment, error),
+) error {
+	for _, id := range order {
+		run, found := runs[id]
+		if !found || run.State != model.RunStateRunning || run.Assignment == nil || left[run.ProjectID] <= 0 {
+			continue
 		}
+		held, err := p.holdRun(ctx, run, left[run.ProjectID], create)
+		if err != nil {
+			return err
+		}
+		left[run.ProjectID] -= held
 	}
 	return nil
 }
