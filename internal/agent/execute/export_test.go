@@ -153,3 +153,13 @@ func PlaceInputs(directory string, inputs []Input) error {
 	_, err := placeInputs(directory, inputs)
 	return err
 }
+
+// LoadSince is the difference of two readings of a cgroup.
+var LoadSince = loadSince
+
+// Neighbourhood is the executor's count of the executions under way.
+type Neighbourhood struct{ neighbourhood }
+
+// Enter and Watch are its enter and watch.
+func (n *Neighbourhood) Enter() func()     { return n.enter() }
+func (n *Neighbourhood) Watch() func() int { return n.watch() }

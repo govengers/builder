@@ -25,6 +25,10 @@ func (t TreeTotals) Minus(other TreeTotals) TreeTotals {
 	return TreeTotals{Files: t.Files - other.Files, Bytes: t.Bytes - other.Bytes, Submodules: t.Submodules - other.Submodules}
 }
 
+// DefaultWorkspaceMaximumFiles is B71's bound of a checkout's files, unless the server is
+// configured with another (WORKSPACE_MAXIMUM_FILES).
+const DefaultWorkspaceMaximumFiles = 200000
+
 // TreeBounds are B71's bounds of a workspace: at most MaximumFiles files of at most
 // MaximumBytes bytes in all.
 type TreeBounds struct {

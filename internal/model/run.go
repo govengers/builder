@@ -105,7 +105,9 @@ type Run struct {
 	CancelledAt     *time.Time
 	// Stages are the boundaries the run passed between its states (B8); ServerVersion is the
 	// version of the server that executed it or recorded its end.
-	Stages        Stages
+	Stages Stages
+	// Load is the load on its command as its agent reported it (B133), nil while unknown.
+	Load          *Load
 	ServerVersion string
 	// TreeTotals are the totals of the run's tree, counted once at intake (B92); nil for a run
 	// that waits for its push, a run with a ref whose commit the repository lacks at its request,
@@ -252,7 +254,7 @@ func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
 	if err != nil {
 		return Run{}, err
 	}
-	moved.Assignment = &ended
+	moved.Assignment, moved.Load = &ended, ended.Load
 	return moved, nil
 }
 
@@ -289,6 +291,9 @@ type AgentVerdict struct {
 	// reports, as it sent them (B99, read with W8e).
 	LogBytes    int64
 	AgentStages []byte
+	// AgentLoad is the load on the command as the agent sent it, Load as the server read it (B133).
+	AgentLoad []byte
+	Load      *Load
 	// SandboxKind is the sandbox the agent ran it in, `ready` or `cold`, as its accepted said; empty
 	// when the leader did not see it.
 	SandboxKind string

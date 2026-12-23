@@ -1,6 +1,8 @@
 package snapshot_test
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -428,4 +430,142 @@ func gitDirectoryEntries(t *testing.T, root string) []string {
 		names = append(names, entry.Name())
 	}
 	return names
+}
+
+func TestOfCommitSnapshotsTheTreeOfAnEarlierCommit(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("file", "first")
+	repository.git("add", "-A")
+	repository.git("commit", "-q", "-m", "first")
+	first := repository.git("rev-parse", "HEAD")
+	want, err := snapshot.Take(t.Context(), repository.root)
+	require.NoError(t, err)
+	repository.write("file", "second")
+	repository.git("commit", "-q", "-a", "-m", "second")
+	repository.git("replace", first, "HEAD")
+
+	taken, err := snapshot.OfCommit(t.Context(), repository.root, first)
+
+	require.NoError(t, err)
+	require.Equal(t, want, taken, "the snapshot the working tree gave at that commit, replace refs ignored")
+}
+
+func TestOfCommitRefusesWhatItCannotSnapshot(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("file", "content")
+	repository.git("add", "-A")
+	repository.git("commit", "-q", "-m", "first")
+
+	_, err := snapshot.OfCommit(t.Context(), repository.root, strings.Repeat("e", 40))
+	require.ErrorIs(t, err, snapshot.ErrNoCommit)
+
+	repository.git("update-index", "--add", "--cacheinfo", "160000,"+repository.git("rev-parse", "HEAD")+",module")
+	repository.git("commit", "-q", "-m", "gitlink")
+
+	_, err = snapshot.OfCommit(t.Context(), repository.root, repository.git("rev-parse", "HEAD"))
+	require.ErrorIs(t, err, snapshot.ErrSubmodule)
+}
+
+func TestOfCommitTakesATreeForNoCommit(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("file", "staged only")
+	repository.git("add", "-A")
+
+	_, err := snapshot.OfCommit(t.Context(), repository.root, repository.git("write-tree"))
+
+	require.ErrorIs(t, err, snapshot.ErrNoCommit)
+}
+
+func TestOfCommitReportsAGitThatFails(t *testing.T) {
+	repository := newRepository(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := snapshot.OfCommit(ctx, repository.root, "HEAD")
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, snapshot.ErrNoCommit)
+}
+
+func TestOfCommitNamesWhatAPartialCloneLacks(t *testing.T) {
+	origin := newRepository(t)
+	origin.git("config", "uploadpack.allowFilter", "true")
+	origin.write("file", "first")
+	origin.commitAll("first")
+	first := origin.git("rev-parse", "HEAD")
+	origin.write("file", "second")
+	origin.commitAll("second")
+	clone := filepath.Join(t.TempDir(), "clone")
+	origin.git("clone", "-q", "--filter=blob:none", "file://"+origin.root, clone)
+
+	_, err := snapshot.OfCommit(t.Context(), clone, first)
+
+	require.ErrorIs(t, err, snapshot.ErrIncomplete)
+	require.ErrorContains(t, err, "git archive "+first)
+}
+
+// A tree whose ten entries are the same subtree, twelve levels deep, lists 10^12 files.
+func TestOfCommitStopsListingATreeBeyondTheBound(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("file", "content")
+	repository.commitAll("first")
+	tree := repository.wideTree("100644 blob " + repository.git("rev-parse", "HEAD:file"))
+
+	taken, err := snapshot.OfCommit(t.Context(), repository.root, repository.git("commit-tree", "-m", "wide", tree))
+
+	require.NoError(t, err, "the server judges it")
+	require.Equal(t, tree, taken.Tree)
+}
+
+// Empty directories count too: the listing of this tree names no file at all.
+func TestOfCommitStopsListingATreeOfEmptyDirectories(t *testing.T) {
+	repository := newRepository(t)
+	tree := repository.wideTree("040000 tree " + repository.mktree(""))
+
+	taken, err := snapshot.OfCommit(t.Context(), repository.root, repository.git("commit-tree", "-m", "empty", tree))
+
+	require.NoError(t, err, "the server judges it")
+	require.Equal(t, tree, taken.Tree)
+}
+
+// A treeless clone lacks the tree of an earlier commit: it is named, not fetched.
+func TestOfCommitNamesAMissingTreeWithoutFetchingIt(t *testing.T) {
+	origin := newRepository(t)
+	origin.git("config", "uploadpack.allowFilter", "true")
+	origin.write("directory/file", "first")
+	origin.commitAll("first")
+	first := origin.git("rev-parse", "HEAD")
+	origin.write("directory/file", "second")
+	origin.commitAll("second")
+	clone := filepath.Join(t.TempDir(), "clone")
+	origin.git("clone", "-q", "--filter=tree:0", "file://"+origin.root, clone)
+
+	for range 2 { // the second answer shows that the first fetched nothing
+		_, err := snapshot.OfCommit(t.Context(), clone, first)
+		require.ErrorIs(t, err, snapshot.ErrIncomplete)
+	}
+}
+
+// wideTree is a tree of ten times the entry, twelve levels deep: 10^12 of it, listed.
+func (r gitRepository) wideTree(entry string) string {
+	r.t.Helper()
+	var tree string
+	for range 12 {
+		var listing strings.Builder
+		for index := range 10 {
+			fmt.Fprintf(&listing, "%s\t%d\n", entry, index)
+		}
+		tree = r.mktree(listing.String())
+		entry = "040000 tree " + tree
+	}
+	return tree
+}
+
+func (r gitRepository) mktree(listing string) string {
+	r.t.Helper()
+	command := exec.CommandContext(r.t.Context(), "git", "-C", r.root, "mktree")
+	command.Stdin = strings.NewReader(listing)
+	output, err := command.Output()
+	require.NoError(r.t, err)
+	return strings.TrimSpace(string(output))
 }

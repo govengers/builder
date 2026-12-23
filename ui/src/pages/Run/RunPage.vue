@@ -14,6 +14,7 @@ import StatusBadge from '@/charts/StatusBadge.vue'
 import StageBar from '@/charts/StageBar.vue'
 import LogView from '@/log/LogView.vue'
 import { agentLabel } from '@/runs/agent'
+import { loadFacts } from '@/runs/load'
 import { measuredSizes, measuredStages } from '@/runs/stages'
 import { isOpen, shortID, statusOf, verdictWord } from '@/runs/status'
 import { elapsed, formatClock, timeline } from '@/runs/time'
@@ -74,6 +75,7 @@ const facts = computed(() => {
       ? []
       : [['Push refused', `the repository's maintenance window refused its push; it ends by ${formatDateTime(current.maintenanceUntil)}, and the run waits past it`] as const]),
     ...(current.agentId === null ? [] : [['Agent', agentName(current.agentId)] as const]),
+    ...loadFacts(current),
     ...measuredSizes(current),
     ...(current.serverVersion === null ? [] : [['Server version', current.serverVersion] as const]),
   ] as const
