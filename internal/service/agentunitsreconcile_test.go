@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -50,33 +49,14 @@ func TestSlotsTheSourceLeavesGoToTheQueuedRuns(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond, "nothing happens any more, so the source is not asked again")
 }
 
-// A build reported again after a reconnect stays unsettled while its run needs it (B86, B120).
-func TestABuildReportedAgainAfterAReconnectIsNotSettled(t *testing.T) {
-	t.Parallel()
-	hello := testapplication.NewHello()
-	setup := unitsRunWith(t, &planOf{units: 1}, nil, hello)
-	build, unit := builtWithAUnit(t, setup.agent)
-	require.NoError(t, setup.agent.Connection.Close())
-	again := setup.application.DialAgent(t, testapplication.AgentDial{Key: setup.key})
-	again.Hello(hello)
-
-	again.Send(finishedGreen(build))
-	setup.application.Events.AwaitFields(t, map[string]string{"name": "run.agent_finish", "run.id": build.Assignment.String(), "run.finish_repeated": "true"})
-	again.Send(finishedGreen(unit))
-
-	var settled protocol.Settled
-	again.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, unit.Assignment, settled.Assignment, "the unit's settled is the first: the build's waits")
-}
-
 // A cancel ends the run's units on the agent in its own transaction, so it waits for one that is
-// being written; the unit is settled before the build (B120, B123).
+// being written (B120, B123).
 func TestACancelGivesTheUnitsUpInItsTransaction(t *testing.T) {
 	t.Parallel()
 	plan := &planOf{units: 1}
 	setup := unitsRunWith(t, plan, nil, testapplication.NewHello())
 	application, agent := setup.application, setup.agent
-	build, unit := builtWithAUnit(t, agent)
+	_, unit := builtWithAUnit(t, agent)
 	writing, err := application.Pool.Begin(t.Context())
 	require.NoError(t, err)
 	defer func() { _ = writing.Rollback(t.Context()) }()
@@ -100,10 +80,9 @@ func TestACancelGivesTheUnitsUpInItsTransaction(t *testing.T) {
 	require.Equal(t, model.AssignmentStateGivenUp, assignmentOf(t, application, unit.Assignment).State)
 	decided := plan.decisions()
 	require.Len(t, decided, 2, "the unit decided as given up in the cancel")
-	var first, second protocol.Settled
-	agent.Read(protocol.TypeSettled, &first)
-	agent.Read(protocol.TypeSettled, &second)
-	require.Equal(t, []uuid.UUID{unit.Assignment, build.Assignment}, []uuid.UUID{first.Assignment, second.Assignment}, "the build is settled last")
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, unit.Assignment, settled.Assignment)
 }
 
 // movedImage is the agent's stale of an assignment whose image it reads as another.
@@ -147,24 +126,6 @@ func TestAUnitWhoseImageMovedIsGivenUp(t *testing.T) {
 	ended := assignmentOf(t, setup.application, unit.Assignment)
 	require.Equal(t, model.AssignmentStateGivenUp, ended.State)
 	require.Equal(t, model.Errored("the image moved after the build"), ended.Outcome)
-}
-
-// The planning that did not take a lost agent's loss is told again while the agent stays lost (B85).
-func TestALostAgentIsToldAgainAfterAFailure(t *testing.T) {
-	t.Parallel()
-	afterFunc, armed := deadlines()
-	plan := &planOf{units: 1, lostFailures: 1}
-	agent := unitsRunWith(t, plan, afterFunc, testapplication.NewHello()).agent
-	builtWithAUnit(t, agent)
-
-	require.NoError(t, agent.Connection.Close())
-	go awaitTimer(t, armed, isGrace).work()
-
-	require.Eventually(t, func() bool {
-		plan.mutex.Lock()
-		defer plan.mutex.Unlock()
-		return len(plan.lost) == 1
-	}, 20*time.Second, 20*time.Millisecond)
 }
 
 // A planning that misses something a build needs, whatever it answers, leaves the run queued and

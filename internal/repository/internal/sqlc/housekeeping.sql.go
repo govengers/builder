@@ -109,6 +109,10 @@ const listRunFiles = `-- name: ListRunFiles :many
 SELECT runs.id, runs.project_id, runs.state, run_files.pruned_at AS files_pruned_at
 FROM runs LEFT JOIN run_files ON run_files.run_id = runs.id
 WHERE runs.id = ANY($1::uuid[])
+UNION ALL
+SELECT assignments.id, runs.project_id, runs.state, run_files.pruned_at AS files_pruned_at
+FROM assignments JOIN runs ON runs.id = assignments.run_id LEFT JOIN run_files ON run_files.run_id = runs.id
+WHERE assignments.id = ANY($1::uuid[]) AND assignments.id <> assignments.run_id
 `
 
 type ListRunFilesRow struct {
@@ -118,7 +122,8 @@ type ListRunFilesRow struct {
 	FilesPrunedAt *time.Time
 }
 
-// What housekeeping needs to know of the runs its listing of runs/ and of the refs found.
+// What housekeeping needs to know of the runs its listing of runs/ and of the refs found. A
+// build's or a unit's directory is named by its assignment's id, and is its run's (B143).
 func (q *Queries) ListRunFiles(ctx context.Context, ids []uuid.UUID) ([]ListRunFilesRow, error) {
 	rows, err := q.db.Query(ctx, listRunFiles, ids)
 	if err != nil {

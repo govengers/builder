@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -38,8 +37,12 @@ type pausing struct {
 	paused func()
 }
 
-func (s pausing) Next(ctx context.Context, _ uuid.UUID, _ int, create func(context.Context, NewAssignment) (model.Assignment, error)) error {
-	_, err := create(ctx, NewAssignment{Run: s.run, Attempt: 1, Payload: protocol.UnitAssignment{TimeoutSeconds: 60}})
+func (pausing) Waiting(context.Context, []uuid.UUID) ([]model.WaitingUnits, error) {
+	return []model.WaitingUnits{{Units: 1}}, nil
+}
+
+func (s pausing) Next(ctx context.Context, _ uuid.UUID, _ map[uuid.UUID]bool, _ map[uuid.UUID]int, create func(context.Context, NewAssignment) (model.Assignment, error)) error {
+	_, err := create(ctx, NewAssignment{Of: knownRun, Run: s.run, Attempt: 1, Payload: protocol.UnitAssignment{TimeoutSeconds: 60}})
 	s.paused()
 	return err
 }
@@ -52,7 +55,7 @@ func TestAPausedDispatchSendsNoUnit(t *testing.T) {
 	dispatch, agent := newDispatchOf(t, connection)
 	run := unitsRunOn(agent)
 	run.ImageDigest = "sha256:known"
-	dispatch.ctx, dispatch.hub, dispatch.attemptTimeout = t.Context(), &AgentHub{pool: newAgentPool(nil, 0)}, time.Second
+	dispatch.ctx, dispatch.hub, dispatch.attemptTimeout = t.Context(), hubHolding(agent), time.Second
 	dispatch.emitter = wideevent.EmitterFunc(func(*wideevent.Event) {})
 	dispatch.unitRuns[run.ID] = run
 	dispatch.source = pausing{run: run.ID, paused: func() { dispatch.Pause(true) }}
@@ -71,62 +74,20 @@ func TestAPausedDispatchSendsNoUnit(t *testing.T) {
 	}, 10*time.Second, 10*time.Millisecond)
 	dispatch.mutex.Lock()
 	defer dispatch.mutex.Unlock()
-	require.Empty(t, dispatch.units)
-	require.Empty(t, dispatch.backstops)
-	require.Empty(t, connection.frames)
-	require.Equal(t, 1, agent.freeSlots())
+	require.Len(t, dispatch.units, 1, "taken: nothing has to read it again")
+	require.Len(t, dispatch.backstops, 1)
+	require.Empty(t, connection.frames, "but sent by the pause's end")
 }
 
-// A units run is among the runs the agents execute while it is open and while its build waits, so
-// a resynchronisation reads it and an end the feed missed withdraws it (B72, B120).
-func TestAUnitsRunIsExecutedUntilItsBuildIsReleased(t *testing.T) {
+// A units run is among the runs the agents execute while it is open, so a resynchronisation reads
+// it and an end the feed missed withdraws it (B72, B120).
+func TestAUnitsRunIsExecutedWhileItIsOpen(t *testing.T) {
 	t.Parallel()
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
-	open, ended := unitsRunOn(agent), uuid.New()
+	open := unitsRunOn(agent)
 	dispatch.unitRuns[open.ID] = open
-	dispatch.withheld[ended] = withheldBuild{id: uuid.New(), agent: agent.key, fence: 1}
 
-	require.ElementsMatch(t, []uuid.UUID{open.ID, ended}, dispatch.Executing())
-}
-
-// silentSource is a source whose pinned agents cannot be read.
-type silentSource struct{ UnitsSource }
-
-func (silentSource) PinnedAgents(context.Context) ([]uuid.UUID, error) {
-	return nil, errors.New("the planning is away")
-}
-
-// A record read in part is no record: the resume fails on it (B81).
-func TestAResumeThatCannotReadThePinnedAgentsFails(t *testing.T) {
-	t.Parallel()
-	dispatch, _ := newDispatchOf(t, &recordingConnection{})
-	recordOf(dispatch, func() []model.Run { return nil }, func() []model.Assignment { return nil })
-	dispatch.source = silentSource{}
-
-	failures := dispatch.Resumed(context.Background())
-
-	require.ErrorIs(t, errors.Join(failures...), ErrRecordUnread)
-}
-
-// An agent that has only queued units pinned to it gets its grace anew at a resume, and is among
-// the agents a revocation check reads (B82, B85).
-func TestAPinnedAgentIsGracedAnewAndChecked(t *testing.T) {
-	t.Parallel()
-	dispatch, agent := newDispatchOf(t, &recordingConnection{})
-	delays := armedDelays(dispatch)
-	dispatch.hub = &AgentHub{}
-	run := unitsRunOn(agent)
-	away := uuid.New()
-	run.AgentID = &away
-
-	dispatch.mutex.Lock()
-	defer dispatch.mutex.Unlock()
-	dispatch.takeUnitRun(run)
-	dispatch.pinned([]uuid.UUID{away})
-	dispatch.pinned([]uuid.UUID{away})
-
-	require.Len(t, *delays, 2)
-	require.Equal(t, []uuid.UUID{away}, dispatch.ownersLocked())
+	require.ElementsMatch(t, []uuid.UUID{open.ID}, dispatch.Executing())
 }
 
 // A unit of a run that was assigned after a resume read the runs is kept: the dispatch knows the

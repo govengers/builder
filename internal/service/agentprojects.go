@@ -2,11 +2,9 @@ package service
 
 import (
 	"context"
-	"errors"
 	"slices"
 
 	"github.com/google/uuid"
-	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
@@ -37,64 +35,29 @@ func (d *AgentDispatch) refuse(agent *dispatchedAgent, project string, end runEn
 	}
 }
 
-// endForeignUnitRuns ends errored every units run pinned to the agent whose project its
-// connection does not take, each once, and says whether there is one that has not ended yet. The
-// caller holds the mutex.
-func (d *AgentDispatch) endForeignUnitRuns(agent *dispatchedAgent) bool {
-	ending := false
-	for id, run := range d.unitRuns {
-		if run.AgentID == nil || *run.AgentID != agent.key || agent.takesProject(run.Project) {
-			continue
-		}
-		ending = true
-		if !d.endingForeign[id] {
-			d.endingForeign[id] = true
-			go d.endForeignUnitRun(d.ctx, id, run.Project)
-		}
-	}
-	return ending
-}
-
-// endForeignUnitRun writes the run's end; the feed's withdraw then settles what it holds.
-func (d *AgentDispatch) endForeignUnitRun(ctx context.Context, id uuid.UUID, project string) {
-	summary := model.SummaryForeignProject(project)
-	we := wideevent.Begin(d.emitter, "run.give_up")
-	defer we.Emit()
-	we.UUID("run.id", id).String("run.summary", summary)
-	_, err := retry(wideevent.NewContext(ctx, we), func() error {
-		writing, release := d.hub.fence(ctx)
-		defer release()
-		attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
-		defer cancel()
-		_, err := d.runs.Finish(attempt, id, model.Outcome{Verdict: model.VerdictErrored, Summary: summary}, model.Stages{})
-		return err
-	}, finalError)
-	switch {
-	case err == nil:
-		d.metrics.lost.WithLabelValues(lostReason(summary)).Inc()
-		we.Success()
-	case errors.Is(err, model.ErrConflict):
-		we.Bool("run.give_up_moot", true).Success() // the run ended meanwhile
-	default:
-		we.Failure(err)
-		d.mutex.Lock()
-		delete(d.endingForeign, id) // the next offer tries again
-		d.mutex.Unlock()
-	}
-}
-
 // restricted says whether the agent takes only the projects it names; the caller holds the mutex.
 func (a *dispatchedAgent) restricted() bool { return len(a.projects) > 0 }
 
-// refuseForeign adds to a hello's decisions the end of every assignment the agent holds by the
-// record whose project the hello does not take, so that no welcome delivers it. One the hello
-// decided about already stays as decided.
-func refuseForeign(projects model.AgentProjects, running []model.Run, units []model.Assignment, actions *helloActions) {
+// projectsOfRuns names the project of each run the agent may hold work of: its own runs as read,
+// and every units run, whose units any agent holds (B143).
+func (d *AgentDispatch) projectsOfRuns(read []model.Run) map[uuid.UUID]string {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
 	names := map[uuid.UUID]string{}
-	for _, run := range running {
+	for id, run := range d.unitRuns {
+		names[id] = run.Project
+	}
+	for _, run := range read {
 		names[run.ID] = run.Project
 	}
-	for _, assignment := range heldBy(running, units) {
+	return names
+}
+
+// refuseForeign adds to a hello's decisions the end of every assignment the agent holds by the
+// record whose run's project, as names say, the hello does not take, so that no welcome delivers
+// it. One the hello decided about already stays as decided.
+func refuseForeign(projects model.AgentProjects, names map[uuid.UUID]string, held []model.Assignment, actions *helloActions) {
+	for _, assignment := range held {
 		name, known := names[assignment.Run]
 		if !known || projects.Takes(name) || actions.excluded[assignment.ID] {
 			continue

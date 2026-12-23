@@ -66,7 +66,9 @@ type Dispatcher struct {
 	lookups     map[uuid.UUID]*lookup
 	lookupOrder []*lookup
 	lookingUp   int
-	offered     map[uuid.UUID]bool
+	// taking are the runs whose intake is being retried (takeRef).
+	taking  map[uuid.UUID]bool
+	offered map[uuid.UUID]bool
 	// timedQueues are the queued runs whose first read after their queue recorded how long it
 	// came after it (run.since_queued), until they end; only runs queued after createdAt are
 	// timed, so a restart never reports the wait of a run an earlier process queued.
@@ -547,6 +549,11 @@ func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []mod
 			ended++ // its intake ended it: no deadline, nothing to try again
 		case err == nil, errors.Is(err, ErrPushInFlight):
 			d.arm(server, run)
+		case planningFailed(err):
+			// Its planning is tried again with backoff, as after its push (B143), not only when
+			// its deadline runs out.
+			d.arm(server, run)
+			d.takeLater(server, run.ID)
 		case errors.As(err, &maintenance):
 			// A collection's window put the intake off: no failure, the deadline moves past the
 			// window's end (B117).
@@ -676,6 +683,7 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 	first := !d.established
 	d.paused = false
 	d.mutex.Unlock()
+	d.intake.NewPeriod()
 	we.Bool("reconcile.first", first)
 	var err error
 	if first {
@@ -1427,7 +1435,11 @@ func (d *Dispatcher) takeLater(ctx context.Context, id uuid.UUID) {
 // again with backoff until the run's deadline, which then takes it again or ends it (B66). An
 // intake of the run already under way decides it (ErrPushInFlight).
 func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
+	if !d.own(run.ID) {
+		return // its one retry runs already, in a pause too: whoever asks leaves the run to it
+	}
 	d.goOwned(func() {
+		defer d.disown(run.ID)
 		we := wideevent.Begin(d.emitter, "run.intake")
 		defer we.Emit()
 		we.UUID("run.id", run.ID)
@@ -1453,6 +1465,26 @@ func (d *Dispatcher) takeRef(server context.Context, run model.Run) {
 	})
 }
 
+// own takes the run's intake retry, false while another has it; disown gives it back.
+func (d *Dispatcher) own(run uuid.UUID) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.taking[run] {
+		return false
+	}
+	if d.taking == nil {
+		d.taking = map[uuid.UUID]bool{}
+	}
+	d.taking[run] = true
+	return true
+}
+
+func (d *Dispatcher) disown(run uuid.UUID) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	delete(d.taking, run)
+}
+
 // takeRefWithin takes the intake of a run with ref until its waiting deadline and answers what the
 // last attempt decided. A collection's
 // window that moved the deadline (B117) takes it again until the moved one: its holds then wait
@@ -1464,12 +1496,11 @@ func (d *Dispatcher) takeRefWithin(server context.Context, run model.Run) (Intak
 		ctx, cancel := context.WithDeadline(server, waitingDeadline(run, d.deadline))
 		attempts, err := retry(ctx, func() error {
 			// A paused server writes nothing (B81): each attempt waits for the leader, fenced.
-			if err := awaitLeader(ctx, d.leader); err != nil {
+			fenced, release, err := d.awaitPlanning(ctx, run.ID)
+			if err != nil {
 				return err
 			}
-			fenced, release := fence(ctx, d.leader)
 			defer release()
-			var err error
 			outcome, err = d.intake.Reconcile(fenced, run)
 			return err
 		}, intakeAnswered)
@@ -1480,6 +1511,26 @@ func (d *Dispatcher) takeRefWithin(server context.Context, run model.Run) (Intak
 			return outcome, total, err
 		}
 		run.MaintenanceUntil = &maintenance.Until
+	}
+}
+
+// awaitPlanning waits until the server leads and the run's next planning is due (B143), and
+// returns the leadership's fence for that planning. A failed planning is not tried before its time,
+// which is looked at with the fence held, since a resume's own attempt may have set a new one; the
+// fence is let go before another wait.
+func (d *Dispatcher) awaitPlanning(ctx context.Context, run uuid.UUID) (context.Context, context.CancelFunc, error) {
+	for {
+		if err := sleep(ctx, d.intake.planningWait(run)); err != nil {
+			return nil, nil, err
+		}
+		if err := awaitLeader(ctx, d.leader); err != nil {
+			return nil, nil, err
+		}
+		fenced, release := fence(ctx, d.leader)
+		if d.intake.planningWait(run) == 0 {
+			return fenced, release, nil
+		}
+		release()
 	}
 }
 

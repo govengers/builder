@@ -293,11 +293,11 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 
 // MoveEndingUnits is Move of a run whose build and units end with it: after runs in the move's
 // transaction once it wrote, with the run as it is then; its error rolls the move back, and a move
-// that wrote nothing runs no after. Their assignments are locked before the run is read, the order
-// of their own ends (MoveAssignment, then its decision): the two cannot deadlock, and the move is
-// decided on an end that committed meanwhile rather than lose to it.
+// that wrote nothing runs no after. The run's row is locked before it is read, the order of its
+// units' ends and their handing out (B143): none deadlocks another, no unit is handed out between
+// the move and after, and the move is decided on an end that committed meanwhile.
 func (r *RunRepository) MoveEndingUnits(ctx context.Context, id uuid.UUID, operation string, move func(current model.Run) (model.Run, error), after func(ctx context.Context, moved model.Run) error) (*model.Run, error) {
-	return r.move(ctx, id, operation, move, moveOptions{lockUnits: true, after: after})
+	return r.move(ctx, id, operation, move, moveOptions{lockRun: true, after: after})
 }
 
 // MoveAtDeadline is Move of a waiting run whose deadline passed, guarded besides on the end of the
@@ -321,11 +321,11 @@ func lockAnswerKey(ctx context.Context, queries *sqlc.Queries, current, next mod
 type maintenanceGuard struct{ until *time.Time }
 
 // moveOptions are a move's additions: guard, the run's maintenance end it expects (nil: none),
-// lockUnits, its held build and unit assignments locked first, and after, run in its transaction once it wrote (nil: none).
+// lockRun, its row locked before it is read, and after, run in its transaction once it wrote (nil: none).
 type moveOptions struct {
-	guard     *maintenanceGuard
-	lockUnits bool
-	after     func(ctx context.Context, moved model.Run) error
+	guard   *maintenanceGuard
+	lockRun bool
+	after   func(ctx context.Context, moved model.Run) error
 }
 
 // move is Move with options.
@@ -334,8 +334,8 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 	audited := map[string]string{"id": id.String()}
 	change := Change{Operation: operation, Parameters: audited}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		if options.lockUnits {
-			if _, err := queries.LockHeldAssignmentsOfRun(ctx, id); err != nil {
+		if options.lockRun {
+			if _, err := queries.LockRun(ctx, id); err != nil {
 				return err
 			}
 		}
@@ -370,8 +370,17 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 // Such a run was never queued to execute, so it keeps no line and replaces no other run (B142). A step that finds the
 // run in another state than it decided on is model.ErrConflict and nothing is written.
 func (r *RunRepository) MoveRefused(ctx context.Context, id uuid.UUID, moves ...func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	return r.endAtIntake(ctx, "refuseRun", id, moves)
+}
+
+// MoveUnplanned is MoveRefused for a run whose planning failed for good (B143).
+func (r *RunRepository) MoveUnplanned(ctx context.Context, id uuid.UUID, moves ...func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	return r.endAtIntake(ctx, "endUnplannedRun", id, moves)
+}
+
+func (r *RunRepository) endAtIntake(ctx context.Context, operation string, id uuid.UUID, moves []func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var refused *model.Run
-	change := Change{Operation: "refuseRun", Parameters: map[string]string{"id": id.String()}}
+	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		for _, move := range moves {
 			if _, err := moveWithin(ctx, queries, id, move); err != nil {
@@ -386,7 +395,7 @@ func (r *RunRepository) MoveRefused(ctx context.Context, id uuid.UUID, moves ...
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("refuse run %s: %w", id, mapError(err))
+		return nil, fmt.Errorf("%s %s: %w", operation, id, mapError(err))
 	}
 	return refused, nil
 }

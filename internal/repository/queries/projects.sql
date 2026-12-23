@@ -49,19 +49,32 @@ SELECT * FROM projects WHERE name = @name FOR SHARE;
 SELECT * FROM projects WHERE id = @id;
 
 -- name: ListProjectImages :many
--- One page of the images every project runs, the pool's targets (B91), after the id the former page
--- ended at: its own, and every other one a part of its recipes names (B135).
-SELECT id, name, image, ARRAY(
-    SELECT DISTINCT part->>'image' FROM recipes, jsonb_array_elements(
+-- One page of the pool's targets (B91), after the id the former page ended at: of each project its
+-- image, every one a part of its recipes names (B135), and those its open runs and their parts
+-- copied, so a run's
+-- former image stays a target while the run needs it (B143). Each once and sorted: an unchanged
+-- read is an unchanged list.
+SELECT projects.id, projects.name, ARRAY(
+    SELECT projects.image
+    UNION
+    SELECT part->>'image' FROM recipes, jsonb_array_elements(
         -- anything but a list reads as no parts: one damaged row must not end every project's read
         CASE WHEN jsonb_typeof(recipes.parts) = 'array' THEN recipes.parts ELSE '[]'::jsonb END
     ) AS part
-    WHERE recipes.project_id = projects.id AND part->>'image' <> projects.image
+    WHERE recipes.project_id = projects.id AND part->>'image' <> ''
+    UNION
+    SELECT runs.image FROM runs WHERE runs.project_id = projects.id AND runs.state IN ('waiting', 'queued', 'running')
+    UNION
+    -- a split run that waits has no part runs yet: its parts' images stand in its copied recipe
+    SELECT copied->>'image' FROM runs, jsonb_array_elements(
+        CASE WHEN jsonb_typeof(runs.parts) = 'array' THEN runs.parts ELSE '[]'::jsonb END
+    ) AS copied
+    WHERE runs.project_id = projects.id AND runs.state IN ('waiting', 'queued', 'running') AND copied->>'image' <> ''
     ORDER BY 1
-)::text[] AS part_images
+)::text[] AS images
 FROM projects
-WHERE id > @after
-ORDER BY id
+WHERE projects.id > @after
+ORDER BY projects.id
 LIMIT @page_size;
 
 -- name: ListMirroredProjectIDs :many

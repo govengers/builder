@@ -29,16 +29,20 @@ func TestAMoveThatLostItsGuardDecidesNothing(t *testing.T) {
 	decisions := 0
 	decided := func(context.Context, model.Assignment) error { decisions++; return nil }
 
-	_, err := repositories.Runs.MoveAssignment(t.Context(), unit, "finishAssignment", func(current model.Assignment) (model.Assignment, error) {
-		// the other move ends it between this move's read and its write
-		_, err := repositories.Runs.MoveAssignment(t.Context(), unit, "giveUpAssignment", func(current model.Assignment) (model.Assignment, error) {
-			return current.GivenUpOn(model.GiveUp{Agent: agent, Fence: 1, Summary: model.SummaryLostAgent})
+	// Other moves wait for the run's row (B143), so only one of the same transaction can come
+	// between this move's read and its write.
+	require.NoError(t, repositories.Runs.InOneTransaction(t.Context(), "twoMoves", func(ctx context.Context) error {
+		_, err := repositories.Runs.MoveAssignment(ctx, unit, "finishAssignment", func(current model.Assignment) (model.Assignment, error) {
+			_, err := repositories.Runs.MoveAssignment(ctx, unit, "giveUpAssignment", func(current model.Assignment) (model.Assignment, error) {
+				return current.GivenUpOn(model.GiveUp{Agent: agent, Fence: 1, Summary: model.SummaryLostAgent})
+			}, decided)
+			require.NoError(t, err)
+			return finishUnit(agent)(current)
 		}, decided)
-		require.NoError(t, err)
-		return finishUnit(agent)(current)
-	}, decided)
+		require.ErrorIs(t, err, model.ErrConflict)
+		return nil
+	}))
 
-	require.ErrorIs(t, err, model.ErrConflict)
 	require.Equal(t, 1, decisions, "the give-up's alone")
 	read, err := repositories.Runs.AssignmentByID(t.Context(), unit)
 	require.NoError(t, err)

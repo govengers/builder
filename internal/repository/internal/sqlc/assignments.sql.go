@@ -225,12 +225,12 @@ func (q *Queries) ListHeldUnitAssignmentsOfAgent(ctx context.Context, agentID uu
 }
 
 const lockHeldAssignmentsOfRun = `-- name: LockHeldAssignmentsOfRun :many
-SELECT id FROM assignments WHERE run_id = $1 AND state = 'assigned' AND kind <> 'command' ORDER BY id LIMIT 1001 FOR UPDATE
+SELECT id FROM assignments WHERE run_id = $1 AND state = 'assigned' AND kind <> 'command' ORDER BY id LIMIT 2502 FOR UPDATE
 `
 
 // The build's and units' assignments of a run that agents hold, locked until the transaction ends:
-// a cancel's (B123). Through assignments_run; held ones are bounded by the slots of the run's agent,
-// one row beyond that bound so that a full page shows.
+// a cancel's (B123), in id order. Through assignments_run; held ones are bounded by the run's units
+// and its build (B120), one row beyond that bound so that a full page shows.
 func (q *Queries) LockHeldAssignmentsOfRun(ctx context.Context, runID uuid.UUID) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, lockHeldAssignmentsOfRun, runID)
 	if err != nil {

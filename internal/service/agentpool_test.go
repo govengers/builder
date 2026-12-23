@@ -87,8 +87,8 @@ func TestTheImagesOfAProjectsPartsAreTargets(t *testing.T) {
 	welcome := application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(testapplication.NewHello())
 
 	require.Equal(t, []protocol.PoolTarget{
-		{Project: created.ID, ProjectName: "split", Image: "example.com/sandbox:1", Fixtures: []json.RawMessage{}},
 		{Project: created.ID, ProjectName: "split", Image: "example.com/browser:1", Fixtures: []json.RawMessage{}},
+		{Project: created.ID, ProjectName: "split", Image: "example.com/sandbox:1", Fixtures: []json.RawMessage{}},
 	}, welcome.PoolTargets)
 }
 

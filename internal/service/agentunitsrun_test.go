@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -31,23 +32,26 @@ type planOf struct {
 	end func(ctx context.Context, run model.Run) error
 	// meanwhile, when set, moves the run after its build was answered, before the build is written.
 	meanwhile func(ctx context.Context, run model.Run) error
-	// The failures the planning answers next, each once per count: of BuildOf, of AgentLost, and
-	// of Next after its units were created (a commit whose answer is lost).
+	// The failures the planning answers next, each once per count: of BuildOf, and of Next after
+	// its units were created (a commit whose answer is lost).
 	buildFailures []error
-	lostFailures  int
 	nextFailures  int
 	nexts         int
+	// image is the digest the build ran in, which the run's record has; none: holdsImage's.
+	image string
+	// unserved, when set, takes the request to end a run no agent can serve.
+	unserved func(ctx context.Context, run uuid.UUID, still func(model.Run) (string, bool)) error
 
-	mutex     sync.Mutex
-	builds    int
-	build     uuid.UUID
-	run       uuid.UUID
-	ready     int
+	mutex  sync.Mutex
+	builds int
+	build  uuid.UUID
+	run    uuid.UUID
+	ready  int
+	// of is the run whose build was asked: its units are that run's.
+	of        model.Run
 	handed    int
 	decided   []model.Assignment
 	cancelled []uuid.UUID
-	lost      []uuid.UUID
-	pinned    []uuid.UUID
 }
 
 func environment() model.GoEnvironment { return model.GoEnvironment{GoArch: "amd64", GoAMD64: "v1"} }
@@ -55,6 +59,7 @@ func environment() model.GoEnvironment { return model.GoEnvironment{GoArch: "amd
 func (p *planOf) BuildOf(ctx context.Context, run model.Run) (protocol.BuildAssignment, error) {
 	p.mutex.Lock()
 	p.builds++
+	p.of = run
 	end, meanwhile := p.end, p.meanwhile
 	if len(p.buildFailures) > 0 {
 		failure := p.buildFailures[0]
@@ -87,14 +92,22 @@ func (p *planOf) Decided(_ context.Context, ended model.Assignment, _ json.RawMe
 	return nil
 }
 
-func (p *planOf) Next(ctx context.Context, _ uuid.UUID, free int, create func(context.Context, service.NewAssignment) (model.Assignment, error)) error {
+func (p *planOf) Waiting(context.Context, []uuid.UUID) ([]model.WaitingUnits, error) {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return []model.WaitingUnits{{Project: p.of.ProjectID, Units: p.ready - p.handed}}, nil
+}
+
+func (p *planOf) Next(ctx context.Context, _ uuid.UUID, _ map[uuid.UUID]bool, quota map[uuid.UUID]int, create func(context.Context, service.NewAssignment) (model.Assignment, error)) error {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	p.nexts++
-	for ; free > 0 && p.handed < p.ready; free-- {
+	asRead := p.of
+	asRead.ImageDigest = cmp.Or(p.image, "sha256:"+strings.Repeat("a", 64))
+	for free := quota[p.of.ProjectID]; free > 0 && p.handed < p.ready; free-- {
 		p.handed++
 		_, err := create(ctx, service.NewAssignment{
-			Run: p.run, Unit: fmt.Sprintf("example.com/shop/u%d", p.handed), Attempt: 1,
+			Of: asRead, Run: p.run, Unit: fmt.Sprintf("example.com/shop/u%d", p.handed), Attempt: 1,
 			Payload: protocol.UnitAssignment{
 				Build: p.build, Binary: protocol.UnitBinary{Index: p.handed, SHA256: strings.Repeat("a", 64)}, Directory: ".",
 				Flags: []string{}, TimeoutSeconds: 60, Environment: environment(),
@@ -116,23 +129,6 @@ func (p *planOf) RunCancelled(_ context.Context, run model.Run) error {
 	defer p.mutex.Unlock()
 	p.cancelled = append(p.cancelled, run.ID)
 	return nil
-}
-
-func (p *planOf) AgentLost(_ context.Context, agent uuid.UUID) error {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-	if p.lostFailures > 0 {
-		p.lostFailures--
-		return errors.New("the planning is away")
-	}
-	p.lost = append(p.lost, agent)
-	return nil
-}
-
-func (p *planOf) PinnedAgents(context.Context) ([]uuid.UUID, error) {
-	p.mutex.Lock()
-	defer p.mutex.Unlock()
-	return p.pinned, nil
 }
 
 func (p *planOf) decisions() []model.Assignment {
@@ -160,21 +156,28 @@ type unitsRunSetup struct {
 	key         string
 	run         uuid.UUID
 	commit      string
+	project     uuid.UUID
 }
 
 // unitsRunWith is unitsRun with the dispatch's deadlines armed by afterFunc and the agent's hello.
 func unitsRunWith(t *testing.T, plan *planOf, afterFunc func(time.Duration, func()) func() bool, hello protocol.Hello) unitsRunSetup {
 	t.Helper()
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentUnits: plan, AgentAfterFunc: afterFunc})
+	return queueUnitsRun(t, testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, AgentUnits: plan, AgentAfterFunc: afterFunc}), hello)
+}
+
+// queueUnitsRun is unitsRunWith on an application the caller made.
+func queueUnitsRun(t *testing.T, application *testapplication.Application, hello protocol.Hello) unitsRunSetup {
+	t.Helper()
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	agent.Hello(hello)
 	agent.Capacity(2, 0, 0)
-	_, commit := project(t, application)
+	projectID, commit := project(t, application)
+	holdsImage(agent, projectID)
 	run := requestRef(t, application, commit)
 	_, err := application.Pool.Exec(t.Context(), "UPDATE runs SET command = NULL, units = $2 WHERE id = $1", run, unitsDeclaration)
 	require.NoError(t, err)
-	return unitsRunSetup{application: application, agent: agent, key: key, run: run, commit: commit}
+	return unitsRunSetup{application: application, agent: agent, key: key, run: run, commit: commit, project: projectID}
 }
 
 // builtWithAUnit runs the units run's build to its end and takes its first unit's assign.
@@ -189,9 +192,9 @@ func builtWithAUnit(t *testing.T, agent *testapplication.FakeAgent) (build, unit
 	return build, unit
 }
 
-// A units run's agent lost past its grace: its unit is given up, decided as given up, and the
-// planning hears that the agent is lost, so the run's queued units end with it (B85, PR 4).
-func TestALostUnitsAgentIsToldLost(t *testing.T) {
+// A units run's agent lost past its grace: its unit is given up and decided as given up, with
+// which the planning queues it again (B85, B143).
+func TestALostAgentsUnitIsDecidedAsGivenUp(t *testing.T) {
 	t.Parallel()
 	afterFunc, armed := deadlines()
 	plan := &planOf{units: 2}
@@ -202,13 +205,10 @@ func TestALostUnitsAgentIsToldLost(t *testing.T) {
 	awaitTimer(t, armed, isGrace).work()
 
 	require.Eventually(t, func() bool {
-		plan.mutex.Lock()
-		defer plan.mutex.Unlock()
-		return len(plan.lost) == 1
+		return slices.ContainsFunc(plan.decisions(), func(decided model.Assignment) bool {
+			return decided.ID == unit.Assignment && decided.State == model.AssignmentStateGivenUp
+		})
 	}, 20*time.Second, 20*time.Millisecond)
-	require.True(t, slices.ContainsFunc(plan.decisions(), func(decided model.Assignment) bool {
-		return decided.ID == unit.Assignment && decided.State == model.AssignmentStateGivenUp
-	}), "the unit decided as given up before the agent was told lost")
 }
 
 // A unit's assign lost with its connection is delivered again by the welcome of the agent's same
@@ -234,8 +234,8 @@ func TestAUnitIsDeliveredAgainInTheWelcome(t *testing.T) {
 }
 
 // A units run's build goes to the agent with the run's move (B120); once its end is decided, the
-// units the planning hands out go to the build's agent (B123), each settled at its end, and the
-// build is settled last, once the run ended (the lead's ruling 1).
+// units the planning hands out go to the agent (B123), the build and each unit settled at its end:
+// the binaries are the server's (B144).
 func TestAUnitsRunsBuildAndUnitsGoToTheBuildsAgent(t *testing.T) {
 	t.Parallel()
 	plan := &planOf{units: 2}
@@ -255,6 +255,9 @@ func TestAUnitsRunsBuildAndUnitsGoToTheBuildsAgent(t *testing.T) {
 	exit := 0
 	agent.Send(results)
 	agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: build.Assignment, Fence: build.Fence, UnitResults: &reference, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
+	var built protocol.Settled
+	agent.Read(protocol.TypeSettled, &built)
+	require.Equal(t, build.Assignment, built.Assignment, "the build is settled at its end")
 	agent.Capacity(2, 2, build.Seq) // the build's slot is free again
 	var first, second protocol.Assign
 	agent.Read(protocol.TypeAssign, &first)
@@ -270,19 +273,13 @@ func TestAUnitsRunsBuildAndUnitsGoToTheBuildsAgent(t *testing.T) {
 		agent.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: unit.Assignment, Fence: unit.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
 		var settled protocol.Settled
 		agent.Read(protocol.TypeSettled, &settled)
-		require.Equal(t, unit.Assignment, settled.Assignment, "each unit is settled at its end, never the build before the run")
+		require.Equal(t, unit.Assignment, settled.Assignment, "each unit is settled at its end")
 	}
 	require.Len(t, plan.decisions(), 3, "the build and both units decided")
-	_, err = application.Pool.Exec(t.Context(), "UPDATE runs SET state = 'finished', verdict = 'green', finished_at = now() WHERE id = $1", run)
-	require.NoError(t, err) // PR 4's verdict
-
-	var settled protocol.Settled
-	agent.Read(protocol.TypeSettled, &settled)
-	require.Equal(t, build.Assignment, settled.Assignment, "the build is settled last")
 }
 
-// A cancelled units run's units on the agent are given up, decided as given up, and its build is
-// settled; the planning hears of the cancel in its transaction (B123, PR 4).
+// A cancelled units run's units on the agent are given up, decided as given up, and settled; the
+// planning hears of the cancel in its transaction (B123, PR 4).
 func TestACancelledUnitsRunsUnitsAreGivenUp(t *testing.T) {
 	t.Parallel()
 	plan := &planOf{units: 1}
@@ -299,14 +296,9 @@ func TestACancelledUnitsRunsUnitsAreGivenUp(t *testing.T) {
 	_, err := application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: run}, nil)
 	require.NoError(t, err)
 
-	settled := map[uuid.UUID]bool{}
-	for len(settled) < 2 {
-		var frame protocol.Settled
-		agent.Read(protocol.TypeSettled, &frame)
-		settled[frame.Assignment] = true
-	}
-	require.True(t, settled[unit.Assignment])
-	require.True(t, settled[build.Assignment])
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, unit.Assignment, settled.Assignment)
 	require.Eventually(t, func() bool {
 		decided := plan.decisions()
 		return len(decided) == 2 && decided[1].State == model.AssignmentStateGivenUp
@@ -388,4 +380,28 @@ func assertNextRunTakesTheSlot(t *testing.T, setup unitsRunSetup, plan *planOf) 
 	plan.mutex.Lock()
 	defer plan.mutex.Unlock()
 	require.Equal(t, 1, plan.builds, "the ended run is never tried again")
+}
+
+func (*planOf) RunQueued(context.Context, model.Run) error { return nil }
+
+// holdsImage reports the test project's image as held by the agent, without which no unit goes to
+// it.
+func holdsImage(agent *testapplication.FakeAgent, project uuid.UUID) {
+	holdsImageAt(agent, project, "sha256:"+strings.Repeat("a", 64))
+}
+
+// holdsImageAt is holdsImage at the digest, at none where it is empty.
+func holdsImageAt(agent *testapplication.FakeAgent, project uuid.UUID, digest string) {
+	digests := map[string]string{}
+	if digest != "" {
+		digests["example.com/sandbox:1"] = digest
+	}
+	agent.Send(protocol.Pool{Type: protocol.TypePool, Projects: []protocol.PoolProject{{Project: project, Digests: digests}}})
+}
+
+func (p *planOf) Unserved(ctx context.Context, run uuid.UUID, still func(model.Run) (string, bool)) error {
+	if p.unserved == nil {
+		return nil
+	}
+	return p.unserved(ctx, run, still)
 }

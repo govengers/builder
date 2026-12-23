@@ -257,6 +257,25 @@ const (
 // SummaryImagesMoved ends a run whose image moved at every assignment (B83).
 const SummaryImagesMoved = "the images kept moving"
 
+// SummaryPlanningFailed ends a units run whose build could not be planned for minutes (B143).
+const SummaryPlanningFailed = "the planning kept failing"
+
+// The summaries of a units run its planning ends (B143).
+const (
+	SummaryPlanChanged = "the run's plan changed between its queue and its build"
+	SummaryNoAgent     = "no connected agent has the run's image under its execution policy"
+)
+
+// SummaryAgentsDraining ends a units run whose project only draining agents take (B143, B147).
+func SummaryAgentsDraining(project string) string {
+	return SummaryLine("every connected agent for project " + project + " is draining")
+}
+
+// SummaryNoAgentTakes ends a units run whose project no connected agent takes (B143, B158).
+func SummaryNoAgentTakes(project string) string {
+	return SummaryLine("no connected agent takes project " + project)
+}
+
 // ImageMoved answers the run of agent's assignment of fence, whose image the agent read as digest,
 // not the manifest's (B83): assigned again to the same agent with that digest and its fence raised,
 // or, assigned MaximumReassignments times again already, finished errored "the images kept moving".
@@ -284,7 +303,9 @@ func (r Run) ImageMoved(agent uuid.UUID, fence int64, digest string) (Run, error
 // outcome under that fence (B86). The digest is the image the agent ran (B91): an empty one
 // leaves the run's digest unknown, so the record answers nothing from it (B74).
 func (r Run) FinishedOn(verdict AgentVerdict) (Run, error) {
-	if !r.heldBy(verdict.Agent, verdict.Fence) {
+	// A run is finished by its command's verdict only: a build or a unit is its assignment's, which
+	// its planning decides (B123).
+	if !r.heldBy(verdict.Agent, verdict.Fence) || r.Assignment.Kind != AssignmentKindCommand || r.Assignment.ID != r.ID {
 		return Run{}, fmt.Errorf("finish run %s of fence %d for agent %s: it is %s with fence %d: %w",
 			r.ID, verdict.Fence, verdict.Agent, r.State, r.Fence(), ErrConflict)
 	}
@@ -462,7 +483,10 @@ func (r Run) Finished(outcome Outcome) (Run, error) {
 	if err := outcome.validate(); err != nil {
 		return Run{}, err
 	}
-	if (r.State == RunStateWaiting || r.State == RunStateQueued) && outcome.Verdict != VerdictErrored {
+	// A units run's planning judges it while it is queued: a pattern that selects nothing, or a
+	// package no plan can name, is red (B120).
+	planned := r.IsUnits() && r.State == RunStateQueued && outcome.Verdict == VerdictRed
+	if (r.State == RunStateWaiting || r.State == RunStateQueued) && outcome.Verdict != VerdictErrored && !planned {
 		return Run{}, fmt.Errorf("run %s never ran, it can only be errored: %w", r.ID, ErrConflict)
 	}
 	moved, err := r.moved(RunStateFinished)

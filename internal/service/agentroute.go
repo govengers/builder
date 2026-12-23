@@ -3,11 +3,37 @@ package service
 import (
 	"bytes"
 	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // imageWaitLimit is how often the loss of an agent that held a run's image starts its wait for one
 // anew, so an agent that comes and goes cannot keep the run for ever.
 const imageWaitLimit = 48
+
+// departureCount is how often a whole run waited anew for an agent with its image (route, B83).
+type departureCount struct {
+	// departure is the last loss of an agent the run waited anew for, departures how many it did
+	// (imageWaitLimit).
+	departure  time.Time
+	departures int
+}
+
+// until counts a loss at departed, one since offered and later than any counted, and answers when
+// the wait that began at offered ends.
+func (c *departureCount) until(offered, departed time.Time, wait time.Duration) time.Time {
+	if departed.After(offered) && departed.After(c.departure) && c.departures < imageWaitLimit {
+		c.departure = departed
+		c.departures++
+	}
+	since := offered
+	if c.departure.After(since) {
+		since = c.departure
+	}
+	return since.Add(wait)
+}
 
 // route answers the agent an assignment of run goes to now (design B83): of the agents with a
 // free slot, those that hold the run's image by routes, the one that last executed the run's
@@ -46,15 +72,7 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 	if ceased := routes.ceased[run.image]; ceased.After(departed) {
 		departed = ceased
 	}
-	if departed.After(run.offered) && departed.After(run.departure) && run.departures < imageWaitLimit {
-		run.departure = departed
-		run.departures++
-	}
-	since := run.offered
-	if run.departure.After(since) {
-		since = run.departure
-	}
-	end := since.Add(d.imageWait)
+	end := run.until(run.offered, departed, d.imageWait)
 	if d.pullWait > 0 && routes.coming[run.image] {
 		if pulled := run.queuedAt.Add(d.pullWait); pulled.After(end) {
 			end = pulled // never shorter than without the pull
@@ -64,6 +82,55 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 		return nil, end
 	}
 	return other.agent(), time.Time{}
+}
+
+// mayTake says whether the agent may take a unit of run: it takes new work of the run's project
+// and holds its image (AgentHub.mayTakeAny). The caller holds the mutex.
+func (d *AgentDispatch) mayTake(key uuid.UUID, run model.Run) bool {
+	if agent, connected := d.agents[key]; connected && !agent.worksOn(run.Project) {
+		return false
+	}
+	// without a hub: a dispatch of a test, which has no reports
+	return d.hub == nil || d.hub.mayTakeAny(run, key)
+}
+
+// worksOn says whether the agent takes new work of the project: one it names (B158), while it
+// does not drain (B147).
+func (a *dispatchedAgent) worksOn(project string) bool {
+	return !a.draining && a.takesProject(project)
+}
+
+// workersOn are the connected agents that take new work of the project; the caller holds the mutex.
+func (d *AgentDispatch) workersOn(project string) []uuid.UUID {
+	keys := []uuid.UUID{}
+	for key, agent := range d.agents {
+		if agent.worksOn(project) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// takeableProjects are the projects with a units run the agent may take a unit of, and those runs:
+// only theirs are asked for (B143). The caller holds the mutex.
+func (d *AgentDispatch) takeableProjects(key uuid.UUID) (projects, runs map[uuid.UUID]bool) {
+	projects, runs = map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
+	for id, run := range d.unitRuns {
+		if d.mayTake(key, run) {
+			projects[run.ProjectID], runs[id] = true, true
+		}
+	}
+	return projects, runs
+}
+
+// fitUnit says whether agent takes a unit of run as the source read it: nil or ErrAgentUnfit.
+func (d *AgentDispatch) fitUnit(agent *dispatchedAgent, run model.Run) error {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.mayTake(agent.key, run) {
+		return nil
+	}
+	return ErrAgentUnfit
 }
 
 // imageRoutes is the walk's snapshot of the pool, whose mutex is a leaf under the dispatch's.
@@ -141,6 +208,6 @@ func (d *AgentDispatch) disarmImageWait() {
 	}
 }
 
-// PoolChanged implements AgentObserver: a report may name an image a run waits for, and new
-// targets may take a hold away, after which the run's wait is to be armed.
+// PoolChanged implements AgentObserver: a report may name an image a run waits for, or take one
+// away, after which a units run's wait is to be armed.
 func (d *AgentDispatch) PoolChanged() { d.assign() }

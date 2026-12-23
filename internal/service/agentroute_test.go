@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -173,29 +174,62 @@ func TestAReconnectWithoutAReportSendsNoRunElsewhere(t *testing.T) {
 	holder.assigned(t, run)
 }
 
-// A run queued before its project changed its image still finds the agent that had the former one.
+// awaitTargetImages reads the agent's target frames until one names exactly images, and reports
+// under its generation from then on.
+func (a *answerAgent) awaitTargetImages(t *testing.T, images ...string) {
+	t.Helper()
+	var named []string
+	for !slices.Equal(named, images) {
+		var targets protocol.PoolTargets
+		a.Read(protocol.TypePoolTargets, &targets)
+		named = named[:0]
+		for _, target := range targets.Targets {
+			named = append(named, target.Image)
+		}
+		a.welcome.PoolGeneration = targets.Generation
+	}
+}
+
+// A run queued before its project changed its image still finds an agent: its image stays a
+// target while the run is open, so an agent that connects only after the change is told of it, and
+// a read after the run's end drops it (B91, B143).
 func TestAChangedProjectImageLeavesAQueuedRunItsAgent(t *testing.T) {
 	t.Parallel()
 	application := routed(t, time.Hour)
 	projectID, commit := project(t, application)
-	holder := connectAnswerAgent(t, application, "agent-1")
-	holder.holds(t, application, projectID, firstImage)
-	holder.Capacity(1, 0, 0)
-	run := requestRef(t, application, commit)
-
-	image := secondImage
-	_, err := application.Client(t, testapplication.AdminKey).UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Image: &image}, nil)
-	require.NoError(t, err)
-	var targets protocol.PoolTargets
-	holder.Read(protocol.TypePoolTargets, &targets)
-	for len(targets.Targets) != 1 || targets.Targets[0].Image != secondImage {
-		holder.Read(protocol.TypePoolTargets, &targets)
+	run := requestRef(t, application, commit) // committed just before the change
+	setImage := func(image string) {
+		_, err := application.Client(t, testapplication.AdminKey).UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Image: &image}, nil)
+		require.NoError(t, err)
 	}
-	holder.welcome.PoolGeneration = targets.Generation
-	holder.holds(t, application, projectID, secondImage)
+	setImage(secondImage)
+	require.Eventually(t, func() bool {
+		targets, _ := application.Agents.PoolTargets(nil)
+		return len(targets) == 2
+	}, 10*time.Second, 10*time.Millisecond, "the former image stays with its open run")
 
+	holder := connectAnswerAgent(t, application, "agent-1")
+	named := []string{}
+	for _, target := range holder.welcome.PoolTargets {
+		named = append(named, target.Image)
+	}
+	require.Equal(t, []string{firstImage, secondImage}, named)
+	holder.holds(t, application, projectID, firstImage, secondImage)
+	holder.Capacity(1, 0, 0)
+	other := connectAnswerAgent(t, application, "agent-2")
+	other.holds(t, application, projectID, secondImage)
+	other.Capacity(1, 1, 0)
+	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
+	requireQueued(t, application, run)
 	holder.Capacity(1, 1, 0)
-	require.Equal(t, firstImage, holder.assigned(t, run).Image)
+	assign := holder.assigned(t, run)
+	require.Equal(t, firstImage, assign.Image)
+
+	holder.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "errored", Summary: "the image is missing: " + firstImage}})
+	endedWith(t, application, run, "the image is missing: "+firstImage)
+	const thirdImage = "example.com/sandbox:3"
+	setImage(thirdImage) // a change of a project reads the targets again: no open run names a former image
+	holder.awaitTargetImages(t, thirdImage)
 }
 
 // A digest the pool holds for the routing answers no run (B74): the project's image changed from A

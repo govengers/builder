@@ -41,6 +41,7 @@ const (
 const (
 	summaryInvalidName = "the package's directory or import path is not valid UTF-8 text"
 	summaryLongName    = "the package's import path or directory is too long"
+	summaryUnplannable = "the package's directory is too long or holds a character a build's plan cannot"
 )
 
 // RunUnit is one attempt of a unit of a run: the durable record of its place in the queue and of
@@ -124,6 +125,19 @@ func NewRunUnit(run Run, importPath, directory string) RunUnit {
 	unit.Unit, unit.Directory = quotedName(importPath, maximumUnitName), quotedName(directory, maximumUnitDirectory)
 	unit.State = UnitDecided
 	unit.Decision = &UnitDecision{Outcome: VerdictRed, Source: UnitBuild, Notice: UnitInvalidName, Summary: summary}
+	return unit
+}
+
+// InvalidUnit is the attempt of a candidate no plan can name (B120): decided red at once, its
+// names quoted.
+func InvalidUnit(run Run, importPath, directory string) RunUnit {
+	unit := NewRunUnit(run, importPath, directory)
+	if unit.State == UnitDecided {
+		return unit
+	}
+	unit.Unit, unit.Directory = quotedName(importPath, maximumUnitName), quotedName(directory, maximumUnitDirectory)
+	unit.State = UnitDecided
+	unit.Decision = &UnitDecision{Outcome: VerdictRed, Source: UnitBuild, Notice: UnitInvalidName, Summary: summaryUnplannable}
 	return unit
 }
 
@@ -230,4 +244,17 @@ func (u RunUnit) conflict(move string) error {
 // cleanText is text as the database stores it: bytes that are not UTF-8 as U+FFFD, no NUL.
 func cleanText(text string) string {
 	return strings.ReplaceAll(strings.ToValidUTF8(text, "�"), "\x00", "")
+}
+
+// WaitingUnits are the units of one project's units runs that wait for a slot: how many, and since
+// when the oldest of their runs is queued.
+type WaitingUnits struct {
+	Project uuid.UUID
+	Units   int
+	Since   time.Time
+}
+
+// ProjectRun names a run with its project.
+type ProjectRun struct {
+	Run, Project uuid.UUID
 }
