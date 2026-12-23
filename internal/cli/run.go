@@ -366,7 +366,7 @@ func (r *runVerb) followToEnd(ctx context.Context, runID string) error {
 			return err
 		}
 	}
-	return report(r.reporter, run, r.measured)
+	return report(r.reporter, run, partsOfEnded(ctx, r.api, r.reporter, run), r.measured)
 }
 
 func (r *runVerb) interrupted(ctx context.Context, runID string) error {

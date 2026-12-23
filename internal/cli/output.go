@@ -35,6 +35,9 @@ type reporter interface {
 	// log is the writer the log of run goes to; its Close flushes what it holds.
 	log(runID string) io.WriteCloser
 	ended(outcome runOutcome)
+	// partsUnread is a split run whose parts could not be read for its table; it goes to standard
+	// error in both forms.
+	partsUnread(runID string, failure error)
 	detached(runID string)
 	cancelled(run Run)
 	listed(run Run)
@@ -44,7 +47,9 @@ type reporter interface {
 
 // runOutcome is how a followed run ended, with the durations the CLI measured or read.
 type runOutcome struct {
-	Run       Run
+	Run Run
+	// Parts are an ended split run's parts, none of any other run.
+	Parts     []Run
 	Exit      ExitCode
 	Durations durations
 }
@@ -116,6 +121,13 @@ func (h *humanReporter) ended(outcome runOutcome) {
 	for _, line := range stageTable(outcome.Run.StageDurations) {
 		h.line("%s", line)
 	}
+	for _, line := range partTable(outcome.Parts) {
+		h.line("%s", line)
+	}
+}
+
+func (h *humanReporter) partsUnread(runID string, failure error) {
+	h.line("the parts of run %s could not be read: %v", runID, failure)
 }
 
 func (h *humanReporter) detached(runID string) {
@@ -291,10 +303,17 @@ func (j *jsonReporter) ended(outcome runOutcome) {
 		"load":        run.Load,
 		"replayed":    run.Replayed, "sourceRun": nullable(run.SourceRun), "savedSeconds": run.SavedSeconds,
 	}
-	j.emit(event)
+	for _, part := range outcome.Parts {
+		j.emit(partEvent(run.ID, part))
+	}
+	j.emit(event) // the last event of a followed run
 	if outcome.Exit == ExitFailure {
 		j.stderr.ended(outcome)
 	}
+}
+
+func (j *jsonReporter) partsUnread(runID string, failure error) {
+	j.stderr.partsUnread(runID, failure)
 }
 
 func (j *jsonReporter) detached(runID string) {

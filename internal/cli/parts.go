@@ -1,0 +1,156 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The parts of a split run (design B135, B136): `log --part` follows one, and the table after a
+// split run's verdict has a line for each.
+
+// partName is a part as --part names it and the table shows it: "lint", or "unit/2" for the second
+// shard of unit.
+func partName(part Run) string {
+	if part.ShardIndex == nil {
+		return part.Part
+	}
+	return part.Part + "/" + strconv.Itoa(*part.ShardIndex)
+}
+
+// findPart answers the run of the part name names: "<part>/<shard>", or "<part>" alone for a part
+// of one shard.
+func findPart(runID string, parts []Run, name string) (string, error) {
+	var shards, all []string
+	for _, part := range parts {
+		if partName(part) == name {
+			return part.ID, nil
+		}
+		if part.Part == name {
+			shards = append(shards, partName(part))
+		}
+		all = append(all, partName(part))
+	}
+	switch {
+	case len(parts) == 0:
+		return "", fmt.Errorf("run %s has no parts: it is not split, or its parts are not queued yet", runID)
+	case len(shards) > 0:
+		return "", fmt.Errorf("part %s of run %s runs in shards; name one of: %s", name, runID, strings.Join(shards, ", "))
+	}
+	return "", fmt.Errorf("run %s has no part %s; its parts are: %s", runID, name, strings.Join(all, ", "))
+}
+
+// part answers the run of the part of runID that name names.
+func (l logVerb) part(ctx context.Context, runID, name string) (string, error) {
+	parts, err := l.api.RunParts(ctx, runID)
+	if err != nil {
+		return "", fmt.Errorf("read the parts of run %s: %w", runID, err)
+	}
+	return findPart(runID, parts, name)
+}
+
+// partsOfEnded are the parts of an ended split run, none for any other run. A failed read is said
+// and leaves them out: the run's verdict stands.
+func partsOfEnded(ctx context.Context, api API, output reporter, run Run) []Run {
+	if !run.Split {
+		return nil
+	}
+	parts, err := api.RunParts(ctx, run.ID)
+	if err != nil {
+		output.partsUnread(run.ID, err)
+		return nil
+	}
+	return parts
+}
+
+// stageTime is the time the run spent in the stage, nil where it did not pass it.
+func stageTime(run Run, stage string) *time.Duration {
+	for _, duration := range run.StageDurations {
+		if duration.Stage == stage {
+			return new(time.Duration(duration.Milliseconds) * time.Millisecond)
+		}
+	}
+	return nil
+}
+
+// The stages of B8 the table shows of a part.
+const (
+	stageQueue   = "queue"
+	stageCommand = "command"
+)
+
+// partTable is one aligned line per part, in declared order, under a heading; none without parts.
+// The agent's column is there only when an agent ran one.
+func partTable(parts []Run) []string {
+	if len(parts) == 0 {
+		return nil
+	}
+	rows := [][]string{{"part", "verdict", "command", "waited", "agent", ""}}
+	onAgents := false
+	for _, part := range parts {
+		verdict := verdictWord(part)
+		if verdict == "" {
+			verdict = string(part.State)
+		}
+		note := ""
+		if part.Replayed {
+			note = "from the record"
+		}
+		onAgents = onAgents || part.AgentID != ""
+		rows = append(rows, []string{partName(part), verdict, timeCell(stageTime(part, stageCommand)), timeCell(stageTime(part, stageQueue)), dash(part.AgentID), note})
+	}
+	widths := make([]int, len(rows[0]))
+	for _, row := range rows {
+		for column, cell := range row {
+			widths[column] = max(widths[column], len(cell))
+		}
+	}
+	const agentColumn = 4
+	lines := make([]string, 0, len(rows))
+	for _, row := range rows {
+		line := ""
+		for column, cell := range row {
+			switch {
+			case column == agentColumn && !onAgents:
+			case column == 2 || column == 3: // times end where their heading does
+				line += fmt.Sprintf("  %*s", widths[column], cell)
+			default:
+				line += fmt.Sprintf("  %-*s", widths[column], cell)
+			}
+		}
+		lines = append(lines, strings.TrimRight(line, " "))
+	}
+	return lines
+}
+
+func timeCell(duration *time.Duration) string {
+	if duration == nil {
+		return "-"
+	}
+	return roundDuration(*duration).String()
+}
+
+func dash(value string) string {
+	if value == "" {
+		return "-"
+	}
+	return value
+}
+
+// partEvent is the `part` event of a split run's part (docs/cli.md).
+func partEvent(parent string, part Run) map[string]any {
+	milliseconds := func(duration *time.Duration) any {
+		if duration == nil {
+			return nil
+		}
+		return duration.Milliseconds()
+	}
+	return map[string]any{
+		"event": "part", "run": part.ID, "parentRun": parent, "part": part.Part, "shardIndex": part.ShardIndex, "shardTotal": part.ShardTotal,
+		"state": part.State, "verdict": nullable(string(part.Verdict)), "exitCode": part.ExitCode, "timedOut": part.TimedOut, "summary": part.Summary,
+		"commandMs": milliseconds(stageTime(part, stageCommand)), "queueMs": milliseconds(stageTime(part, stageQueue)),
+		"agent": nullable(part.AgentID), "replayed": part.Replayed, "sourceRun": nullable(part.SourceRun), "stages": stagesOrEmpty(part.StageDurations),
+	}
+}

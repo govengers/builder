@@ -191,12 +191,34 @@ A run answered from the record:
 green  exit 0  run 0195f2b7-...  snapshot 40ms  push 9ms  total 80ms  saved 1m12s  answered from run 0195f2a4-..., green 3 min ago
 ```
 
+A split run (a recipe with parts, design B135) has after its summary line, and after the stage
+table, one line for each of its parts, in the order the recipe declares them, shards by number:
+its verdict (`timed out` for a red by the part's timeout; the state while there is none), the
+seconds of its command, the seconds it waited for a slot, the agent that ran it (the column is
+there only when an agent ran one) and `from the record` for a part that was answered and not
+executed. The log of a split run holds one line for each ended part, and the log of each part that
+is not green (design B138). When the parts cannot be read, the CLI says so on standard error and
+the run's verdict and exit code stand.
+
+```
+  part    verdict    command  waited
+  lint    green          41s     3ms
+  unit/1  green            -       -  from the record
+  unit/2  red          1m58s    1.2s
+  e2e     timed out      10m      0s
+```
+
 ### `builder log <run id>`
 
 Follows a run's log from its start to its verdict and exits with the verdict's code; works for a
 running and for an ended run. `--offset <bytes>` starts later in the log. Ctrl-C stops (exit 4).
 `--source` follows, for a run answered from the record, the log of the run that answered it
 (design B74); the log of the answered run itself is one line that names that run.
+`--part <name>` follows the log of one part of a split run instead, with that part's verdict and
+exit code: `<name>` for a part of one shard, `<name>/<shard>` (from 1) for one of a part in shards.
+A name the run does not have exits 4 and lists the names it has. The parts exist once the split
+run is queued, not while it waits for its push. With `--source` it follows the run that answered
+that part. Following a split run that has ended prints the table of its parts too.
 
 ### `builder runs`
 
@@ -269,10 +291,11 @@ an `event` or a field it does not know.
 | `maintenance` | `until` (RFC 3339, UTC) | the server's object collection refused the push (design B117); the CLI pushes again at `until` |
 | `following` | `run`, `offset` (the log byte the stream reads from; a line begun before it may still come as a `log` event after it), `attempt` (the connection's number in this follow, from 1; a failed connection or a retried unavailable answer counts too, while a refused one ends the follow) | the log stream connected: once at the start, then at each resume after a dropped or silent connection |
 | `log` | `run`, `text` | one line of the log, without its line break; a line over 64 KiB comes in parts cut at a character boundary. `text` is UTF-8: log bytes that are not valid UTF-8 arrive as U+FFFD; `builder log` without `--json` gives the exact bytes |
+| `part` | `run` (the part's own run, which `builder log <run id>` follows), `parentRun`, `part`, `shardIndex` and `shardTotal` (null for a part of one shard), `state`, `verdict` (as in `end`), `exitCode`, `timedOut`, `summary`, `commandMs` and `queueMs` (the command's time and the wait for a slot; null when the part did not get there), `agent` (the agent that ran it, or null), `replayed`, `sourceRun`, `stages` (as in `end`) | a split run ended: one per part, in declared order, before its `end` |
 | `end` | `run`, `state`, `verdict` (`green`, `red`, `errored` or null), `exitCode` (the recipe's, or null), `timedOut` (a `red` by the recipe's timeout, design B132), `summary`, `exit` (the CLI's exit code), `durationsMs` {`snapshot`, `push`, `queue`, `run`, `total`; null when unknown}, `replayed` (answered from the record, design B74), `sourceRun` (the run that answered it, or null), `savedSeconds` (the execution time the answer saved, or null), `stages` (the server's stage times of design B8: a list of {`stage`, `milliseconds`} in the order a run passes them, each from the previous boundary the run reached to its own, so they add up to `verdict`, last, from the request to the verdict; empty for a run that reached none), `load` (the load on the command, design B133: {`cpuSeconds`, `cpuLimit`, `throttledPercent`, `cpuWaitSeconds`, `memoryWaitSeconds`, `ioWaitSeconds`, `memoryPeakBytes`, `memoryLimitBytes`, `neighbours`}, each null when unknown; `load` itself null when unknown) | the run ended |
 | `detached` | `run`, `reattach` (the command that follows it again) | the CLI stopped following, the run goes on |
 | `cancelled` | `run`, `state` | the CLI cancelled the run |
-| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown) | one per run of `runs` |
+| `run` | the run: `id`, `project`, `recipe`, `state`, `verdict`, `commit`, `tree`, `exitCode`, `timedOut` (absent unless true), `summary`, `createdAt`, `queuedAt`, `startedAt`, `finishedAt`, `cancelledAt`, `stageDurations` (the server's stage times, as in `end`'s `stages`) (absent when empty), `replayed`, `sourceRun`, `savedSeconds`, `load` (as in `end`; absent when unknown), of a part of a split run also `parentRun`, `part`, `shardIndex` and `shardTotal` (the last two only for a shard), and `agentId` (absent when no agent ran it) | one per run of `runs` |
 | `version` | `version` | `version` |
 | `error` | `message`, `exit` (4, or 5 for a push refused past its budget) | the CLI could not do its work |
 
@@ -289,6 +312,51 @@ A run, as an agent reads it:
 
 Decide on the exit code or on the `end` event's `verdict`: `red` means the change broke
 something, `errored` means try again.
+
+## Splitting a check
+
+A recipe with `parts` instead of a `command` runs them as runs of their own, as many at once as
+slots are free (design B135 to B138):
+
+```json
+{
+  "name": "check",
+  "parts": [
+    {"name": "e2e", "command": "hack/shard-tests.sh ./test/e2e", "shards": 3, "timeoutSeconds": 900},
+    {"name": "unit", "command": "go test ./internal/..."},
+    {"name": "lint", "command": "just lint"}
+  ]
+}
+```
+
+Make a part of what needs nothing another part made: every part starts from the same tree in a
+sandbox of its own, and nothing one writes reaches another. Every part ends, whatever the others
+said, and the run is green when all of them are. Declare the longest first: parts start in the
+declared order. A part that was green for the same tree is answered from the record, so a tree
+submitted again after a red run executes only what was not green.
+
+A part with `shards` of 2 or more runs its command that many times, with `BUILDER_SHARD_INDEX`
+(from 1) and `BUILDER_SHARD_TOTAL` in the environment. The command does the dividing. Some tools
+take the two as they are and need no script: `playwright test
+--shard=$BUILDER_SHARD_INDEX/$BUILDER_SHARD_TOTAL`, or a list of packages with every n-th line
+picked. For the tests of one Go package, `hack/shard-tests.sh` of this repository is a script to
+copy:
+
+```
+hack/shard-tests.sh <package directory> [go test flags]
+```
+
+Which shard runs what has to follow from the tree and the two variables alone, never from recorded
+times: a shard is answered from the record by its index and total, and a division that moves would
+answer for tests that never ran.
+
+Splitting the tests of one package changes what they may assume:
+
+- `TestMain` runs once in every shard, so a database it starts is one per shard.
+- A test that needs what another left behind fails once they land in different shards;
+  `go test -shuffle=on` finds that before the split does.
+- Subtests stay with their test: a package whose time sits in one test does not get faster.
+- A coverage threshold over the whole package cannot be judged by one shard.
 
 ## Talking to the server
 
