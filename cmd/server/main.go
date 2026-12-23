@@ -289,7 +289,7 @@ func newEmitter(development bool) (wideevent.Emitter, error) {
 	if development {
 		return wideevent.NewDevEmitter(&wideevent.DevEmitterOptions{Writer: os.Stderr})
 	}
-	return wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: os.Stderr}), nil
+	return wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: server.NewRefusalLevels(os.Stderr)}), nil
 }
 
 // openDatabase opens the pool of the leader's sessions (B81: named by installation and process,
@@ -720,7 +720,11 @@ func fenced(leader *leadership.Leader) jobs.Middleware {
 func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 	return func(name string, err error) {
 		we := wideevent.Begin(emitter, "health.check")
-		we.String("health.check", name).Failure(err)
+		we.String("health.check", name)
+		if errors.Is(err, errStandby) {
+			we.Bool("health.standby", true) // normal while another server leads
+		}
+		we.Failure(err)
 		we.Emit()
 	}
 }
