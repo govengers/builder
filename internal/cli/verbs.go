@@ -83,7 +83,7 @@ func (l logVerb) follow(ctx context.Context, runID string, offset int64) error {
 	if err != nil {
 		return fmt.Errorf("follow run %s: %w", runID, err)
 	}
-	run := runAfterEnd(ctx, l.api, runID, end)
+	run, _ := runAfterEnd(ctx, l.api, runID, end) // the end frame says all the summary needs
 	measured := durations{}
 	measured.Queue, measured.Run = stageDurations(run)
 	measured.Total = runTotal(run)
@@ -158,15 +158,15 @@ func followLog(ctx context.Context, follower LogFollower, output reporter, runID
 }
 
 // runAfterEnd is the run as the end frame left it, with its times from the API. The end frame
-// decides state, verdict and exit code (B72); the times only feed the summary, so a failed read
-// costs the queue and run durations and nothing else.
-func runAfterEnd(ctx context.Context, api API, runID string, end follow.End) Run {
+// decides state, verdict and exit code (B72). A failed read is answered with the run as the end
+// frame alone knows it: its times, commit and summary are then missing.
+func runAfterEnd(ctx context.Context, api API, runID string, end follow.End) (Run, error) {
 	run, err := api.Run(ctx, runID)
 	if err != nil {
 		run = Run{ID: runID}
 	}
 	run.State, run.Verdict, run.ExitCode = RunState(end.State), Verdict(end.Verdict), end.ExitCode
-	return run
+	return run, err
 }
 
 // stageDurations are the time a run waited for a sandbox and the time it ran (or ran until it

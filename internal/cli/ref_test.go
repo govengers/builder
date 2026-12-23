@@ -97,3 +97,35 @@ func TestRunReportsAnErroredRefItCannotPush(t *testing.T) {
 		})
 	}
 }
+
+func TestRunKeepsOneEndInJSONWhenTheRefCannotBePushed(t *testing.T) {
+	harness := newHarness(t)
+	lack(harness)
+	harness.commitError = snapshot.ErrSubmodule
+
+	require.Equal(t, cli.ExitErrored, harness.run("run", "check", "--json", "--ref", refCommit))
+
+	for _, event := range decodeEvents(t, harness.stdout.String()) {
+		require.NotEqual(t, "error", event["event"], "the verdict stands: the CLI did not fail")
+	}
+	require.Contains(t, harness.stderr.String(), "cannot be pushed instead")
+}
+
+func TestRunReadsAnErroredRefRunAgain(t *testing.T) {
+	harness := newHarness(t)
+	lack(harness)
+	harness.api.runErrors = 1
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--ref", refCommit), harness.stderr.String())
+	require.Len(t, harness.pushes, 1)
+}
+
+func TestRunFailsWhenItCannotReadAnErroredRefRun(t *testing.T) {
+	harness := newHarness(t)
+	lack(harness)
+	harness.api.runErrors = 2
+
+	require.Equal(t, cli.ExitFailure, harness.run("run", "check", "--ref", refCommit))
+	require.Contains(t, harness.stderr.String(), "nothing was pushed")
+	require.Empty(t, harness.pushes)
+}

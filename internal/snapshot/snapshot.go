@@ -32,6 +32,10 @@ const (
 // ErrNoCommit is a commit the repository does not hold.
 var ErrNoCommit = errors.New("the repository holds no such commit")
 
+// ErrIncomplete is a commit of which the repository lacks objects (a partial clone), so its
+// tree cannot be pushed.
+var ErrIncomplete = errors.New("objects of its tree are not in this repository (a partial clone)")
+
 const gitlinkMode = "160000"
 
 // Snapshot is the commit of a working tree: P(T) of B67, the parentless commit with the fixed
@@ -82,7 +86,8 @@ func Take(ctx context.Context, directory string) (Snapshot, error) {
 
 // OfCommit snapshots the tree of a commit that the repository at directory holds: P(T) of the
 // commit's own tree, so the commit's history stays here and the working tree plays no part. A
-// commit the repository lacks answers ErrNoCommit, a tree with a gitlink ErrSubmodule. Replace
+// commit the repository lacks (a tree or blob is none) answers ErrNoCommit, a tree with a
+// gitlink ErrSubmodule, one with objects not fetched yet ErrIncomplete. Replace
 // refs are ignored: the tree is the named commit's.
 func OfCommit(ctx context.Context, directory, commit string) (Snapshot, error) {
 	read := func(arguments ...string) ([]byte, error) {
@@ -92,11 +97,23 @@ func OfCommit(ctx context.Context, directory, commit string) (Snapshot, error) {
 			Environment: git.WithoutRepositoryOverrides(os.Environ()),
 		})
 	}
-	output, err := read("rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{tree}")
+	output, err := read("rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{commit}^{tree}")
+	var exitError *git.ExitError
+	if errors.As(err, &exitError) && exitError.ExitCode == 1 {
+		return Snapshot{}, fmt.Errorf("snapshot: %s: %w", commit, ErrNoCommit)
+	}
 	if err != nil {
-		return Snapshot{}, fmt.Errorf("snapshot: the tree of %s: %w: %w", commit, ErrNoCommit, err)
+		return Snapshot{}, fmt.Errorf("snapshot: the tree of %s: %w", commit, err)
 	}
 	tree := strings.TrimSpace(string(output))
+	// --missing=print also keeps git from fetching what is missing.
+	objects, err := read("rev-list", "--objects", "--missing=print", tree)
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("snapshot: the objects of %s: %w", commit, err)
+	}
+	if missing := missingObjects(objects); missing > 0 {
+		return Snapshot{}, fmt.Errorf("snapshot: %d %w; fetch them with: git archive %s >/dev/null", missing, ErrIncomplete, commit)
+	}
 	listing, err := read("ls-tree", "-r", "-z", "--full-tree", tree)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("snapshot: list the tree of %s: %w", commit, err)
@@ -109,6 +126,18 @@ func OfCommit(ctx context.Context, directory, commit string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	return Snapshot{Commit: written, Tree: tree}, nil
+}
+
+// missingObjects counts the entries of `git rev-list --missing=print` output that are absent,
+// each a line "?<object>".
+func missingObjects(listing []byte) int {
+	missing := 0
+	for line := range strings.Lines(string(listing)) {
+		if strings.HasPrefix(line, "?") {
+			missing++
+		}
+	}
+	return missing
 }
 
 // repository is a work tree as git resolves it from a directory inside it.

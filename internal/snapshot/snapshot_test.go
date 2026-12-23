@@ -1,6 +1,7 @@
 package snapshot_test
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -461,4 +462,42 @@ func TestOfCommitRefusesWhatItCannotSnapshot(t *testing.T) {
 
 	_, err = snapshot.OfCommit(t.Context(), repository.root, repository.git("rev-parse", "HEAD"))
 	require.ErrorIs(t, err, snapshot.ErrSubmodule)
+}
+
+func TestOfCommitTakesATreeForNoCommit(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("file", "staged only")
+	repository.git("add", "-A")
+
+	_, err := snapshot.OfCommit(t.Context(), repository.root, repository.git("write-tree"))
+
+	require.ErrorIs(t, err, snapshot.ErrNoCommit)
+}
+
+func TestOfCommitReportsAGitThatFails(t *testing.T) {
+	repository := newRepository(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := snapshot.OfCommit(ctx, repository.root, "HEAD")
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, snapshot.ErrNoCommit)
+}
+
+func TestOfCommitNamesWhatAPartialCloneLacks(t *testing.T) {
+	origin := newRepository(t)
+	origin.git("config", "uploadpack.allowFilter", "true")
+	origin.write("file", "first")
+	origin.commitAll("first")
+	first := origin.git("rev-parse", "HEAD")
+	origin.write("file", "second")
+	origin.commitAll("second")
+	clone := filepath.Join(t.TempDir(), "clone")
+	origin.git("clone", "-q", "--filter=blob:none", "file://"+origin.root, clone)
+
+	_, err := snapshot.OfCommit(t.Context(), clone, first)
+
+	require.ErrorIs(t, err, snapshot.ErrIncomplete)
+	require.ErrorContains(t, err, "git archive "+first)
 }

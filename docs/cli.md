@@ -108,7 +108,9 @@ in the project's repository". When the repository in the working directory holds
 CLI says so and requests another run, pushes the commit's tree to it as a snapshot and follows
 that: its verdict and exit code are the CLI's. The working tree plays no part. The checkout in the
 sandbox is then the snapshot's commit, not `<commit>`, so a recipe that reads the history
-(`git describe`) sees the difference. With `--no-follow` the CLI returns before the server looked
+(`git describe`) sees the difference. A commit whose tree
+holds a submodule, or lacks objects here (a partial clone), is not pushed: the CLI says why and the
+first run's verdict stands. With `--no-follow` the CLI returns before the server looked
 for the commit, so nothing is pushed.
 
 A push that meets a transient failure (HTTP 5xx or 429, a refused or reset connection) is tried

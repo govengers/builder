@@ -13,6 +13,7 @@ import (
 	"github.com/urfave/cli/v3"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/govengers/builder/internal/follow"
 	"github.com/govengers/builder/internal/git"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/push"
@@ -349,7 +350,10 @@ func (r *runVerb) followToEnd(ctx context.Context, runID string) error {
 	if err != nil {
 		return fmt.Errorf("follow run %s: %w; follow it again with: %s", runID, err, reattachCommand(runID))
 	}
-	run := runAfterEnd(ctx, r.api, runID, end)
+	run, err := r.endedRun(ctx, runID, end)
+	if err != nil {
+		return err
+	}
 	r.measured.Queue, r.measured.Run = stageDurations(run)
 	r.measured.Total = time.Since(r.started)
 	if taken, lacking := r.lackingCommit(ctx, run); lacking {
@@ -371,6 +375,20 @@ func (r *runVerb) interrupted(ctx context.Context, runID string) error {
 	return &verdictError{code: ExitCancelled}
 }
 
+// endedRun is runAfterEnd. An errored run with --ref is read once more when the read failed:
+// only its summary says whether the commit is to be pushed, so without it the verb fails.
+func (r *runVerb) endedRun(ctx context.Context, runID string, end follow.End) (Run, error) {
+	run, err := runAfterEnd(ctx, r.api, runID, end)
+	if err == nil || r.ref == "" || run.Verdict != VerdictErrored {
+		return run, nil
+	}
+	run, err = runAfterEnd(ctx, r.api, runID, end)
+	if err != nil {
+		return Run{}, fmt.Errorf("run %s ended errored and could not be read, so it is unknown whether the server lacks the commit of --ref %s; nothing was pushed: %w", runID, r.ref, err)
+	}
+	return run, nil
+}
+
 // lackingCommit answers the snapshot to push instead of --ref: the run ended because the
 // server does not have the commit (B69), and the repository here does.
 func (r *runVerb) lackingCommit(ctx context.Context, run Run) (snapshot.Snapshot, bool) {
@@ -378,11 +396,11 @@ func (r *runVerb) lackingCommit(ctx context.Context, run Run) (snapshot.Snapshot
 		return snapshot.Snapshot{}, false
 	}
 	taken, err := r.cli.options.SnapshotCommit(ctx, r.cli.options.WorkingDirectory, run.Commit)
-	if errors.Is(err, snapshot.ErrNoCommit) {
+	if errors.Is(err, snapshot.ErrNoCommit) || ctx.Err() != nil {
 		return snapshot.Snapshot{}, false
 	}
 	if err != nil {
-		r.reporter.failed(fmt.Errorf("--ref %s cannot be pushed instead: %w", r.ref, err))
+		r.reporter.refNotPushed(r.ref, err)
 		return snapshot.Snapshot{}, false
 	}
 	return taken, true
