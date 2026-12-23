@@ -46,6 +46,8 @@ type installation struct {
 	key        string
 	// project is the one `run` judges trees of
 	project string
+	// agentNode, where set, is the label of the node the agent stays on: its disk is that node's.
+	agentNode string
 }
 
 // kubectl runs kubectl against the suite's cluster alone.
@@ -229,9 +231,15 @@ func (i *installation) judges(t *testing.T, inside, registry string) {
 	i.kubectl(t, "--namespace", agentNamespace, "create", "configmap", "registry-ca", "--from-file=ca.crt="+os.Getenv("BUILDER_KIND_REGISTRY_CA"))
 	i.secret(t, agentNamespace, "builder-agent-key", issued.Key)
 	i.kubectl(t, "apply", "-k", "agent")
-	patch := fmt.Sprintf(`{"spec":{"replicas":1,"template":{"spec":{"hostAliases":[{"ip":%q,"hostnames":["kind-registry"]}],`+
-		`"containers":[{"name":"agent","env":[{"name":"BUILDER_URL","value":%q}]}]}}}}`, registry, inside)
-	_, err := i.client.AppsV1().StatefulSets(agentNamespace).Patch(t.Context(), "builder-agent", types.StrategicMergePatchType,
+	node := map[string]string{}
+	if i.agentNode != "" {
+		node[i.agentNode] = ""
+	}
+	selector, err := json.Marshal(node)
+	require.NoError(t, err)
+	patch := fmt.Sprintf(`{"spec":{"replicas":1,"template":{"spec":{"nodeSelector":%s,"hostAliases":[{"ip":%q,"hostnames":["kind-registry"]}],`+
+		`"containers":[{"name":"agent","env":[{"name":"BUILDER_URL","value":%q}]}]}}}}`, selector, registry, inside)
+	_, err = i.client.AppsV1().StatefulSets(agentNamespace).Patch(t.Context(), "builder-agent", types.StrategicMergePatchType,
 		[]byte(patch), metav1.PatchOptions{})
 	require.NoError(t, err)
 	i.ready(t)

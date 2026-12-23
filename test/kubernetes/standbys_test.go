@@ -54,6 +54,8 @@ func TestStandbys(t *testing.T) {
 
 	installed.settled(t)
 	installed.url = "http://" + installed.controlPlane(t) + ":" + nodePort
+	// the node whose drain is not part of the suite: the agent's disk and the run's sandbox are there
+	installed.agentNode = "node-role.kubernetes.io/control-plane"
 	installed.judges(t, "http://builder."+serverNamespace+".svc:8080", registry)
 	directory := t.TempDir()
 	output, err := exec.CommandContext(t.Context(), "git", "init", "--quiet", directory).CombinedOutput()

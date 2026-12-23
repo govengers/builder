@@ -9,6 +9,7 @@ namespace: builder-server
 resources:
   - ../../../deploy/kubernetes/server
   - postgres.yaml
+  - priorityclass.yaml
 
 images:
   - name: ghcr.io/govengers/builder
