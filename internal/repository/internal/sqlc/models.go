@@ -255,6 +255,7 @@ type RunFactsAll struct {
 	AssignMilliseconds    *int64
 	DeliverMilliseconds   *int64
 	ReportMilliseconds    *int64
+	ParentRun             *uuid.UUID
 }
 
 type RunFactsDefault struct {
