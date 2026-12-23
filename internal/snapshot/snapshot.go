@@ -14,6 +14,7 @@ import (
 	"unicode"
 
 	"github.com/govengers/builder/internal/git"
+	"github.com/govengers/builder/internal/model"
 )
 
 // ErrSubmodule is a working tree that holds a submodule or an embedded repository (a gitlink),
@@ -91,11 +92,7 @@ func Take(ctx context.Context, directory string) (Snapshot, error) {
 // refs are ignored: the tree is the named commit's.
 func OfCommit(ctx context.Context, directory, commit string) (Snapshot, error) {
 	read := func(arguments ...string) ([]byte, error) {
-		return git.Run(ctx, git.Invocation{
-			Directory:   directory,
-			Arguments:   append([]string{"--no-replace-objects"}, arguments...),
-			Environment: git.WithoutRepositoryOverrides(os.Environ()),
-		})
+		return git.Run(ctx, committed(directory, arguments...))
 	}
 	output, err := read("rev-parse", "--verify", "--quiet", "--end-of-options", commit+"^{commit}^{tree}")
 	var exitError *git.ExitError
@@ -114,11 +111,11 @@ func OfCommit(ctx context.Context, directory, commit string) (Snapshot, error) {
 	if missing := missingObjects(objects); missing > 0 {
 		return Snapshot{}, fmt.Errorf("snapshot: %d %w; fetch them with: git archive %s >/dev/null", missing, ErrIncomplete, commit)
 	}
-	listing, err := read("ls-tree", "-r", "-z", "--full-tree", tree)
+	gitlinks, err := committedGitlinks(ctx, directory, tree)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("snapshot: list the tree of %s: %w", commit, err)
 	}
-	if err := refuseGitlinks(listing); err != nil {
+	if err := refuseGitlinks(gitlinks); err != nil {
 		return Snapshot{}, err
 	}
 	written, err := writeSnapshotCommit(ctx, directory, tree)
@@ -126,6 +123,58 @@ func OfCommit(ctx context.Context, directory, commit string) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	return Snapshot{Commit: written, Tree: tree}, nil
+}
+
+// committed is git reading the repository's objects as they are named: replace refs ignored.
+func committed(directory string, arguments ...string) git.Invocation {
+	return git.Invocation{
+		Directory:   directory,
+		Arguments:   append([]string{"--no-replace-objects"}, arguments...),
+		Environment: git.WithoutRepositoryOverrides(os.Environ()),
+	}
+}
+
+// committedGitlinks answers the paths of tree's gitlinks. A recursive listing expands every
+// repeated subtree, so a small repository can name 10^12 entries: it is read as a stream and
+// ends beyond the server's default bound of files (B71). The exact judgement of such a tree,
+// its submodules included, is the server's.
+func committedGitlinks(ctx context.Context, directory, tree string) ([]string, error) {
+	listing, stop := context.WithCancel(ctx)
+	defer stop()
+	entries := &treeEntries{limit: model.DefaultWorkspaceMaximumFiles, full: stop}
+	invocation := committed(directory, "ls-tree", "-r", "-z", "--full-tree", tree)
+	invocation.Output = entries
+	if _, err := git.Run(listing, invocation); err != nil && (entries.count <= entries.limit || ctx.Err() != nil) {
+		return nil, err
+	}
+	return entries.gitlinks, nil
+}
+
+// treeEntries reads `git ls-tree -r -z` output entry by entry, keeps the gitlinks' paths and
+// calls full once there are more than limit entries; what follows is dropped.
+type treeEntries struct {
+	pending  []byte
+	count    int
+	limit    int
+	full     func()
+	gitlinks []string
+}
+
+func (t *treeEntries) Write(data []byte) (int, error) {
+	t.pending = append(t.pending, data...)
+	for t.count <= t.limit {
+		entry, rest, complete := bytes.Cut(t.pending, []byte{0})
+		if !complete {
+			return len(data), nil
+		}
+		t.gitlinks = append(t.gitlinks, gitlinkPaths(entry)...)
+		t.pending = rest
+		if t.count++; t.count > t.limit {
+			t.full()
+		}
+	}
+	t.pending = nil
+	return len(data), nil
 }
 
 // missingObjects counts the entries of `git rev-list --missing=print` output that are absent,
@@ -286,13 +335,11 @@ func (i privateIndex) refuseGitlinks(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("snapshot: list the private index: %w", err)
 	}
-	return refuseGitlinks(output)
+	return refuseGitlinks(gitlinkPaths(output))
 }
 
-// refuseGitlinks answers ErrSubmodule for a listing of entries (mode first, path after a tab)
-// that holds a gitlink.
-func refuseGitlinks(listing []byte) error {
-	gitlinks := gitlinkPaths(listing)
+// refuseGitlinks answers ErrSubmodule when the tree holds a gitlink.
+func refuseGitlinks(gitlinks []string) error {
 	if len(gitlinks) > 0 {
 		return fmt.Errorf("snapshot: %s: %w", strings.Join(gitlinks, ", "), ErrSubmodule)
 	}

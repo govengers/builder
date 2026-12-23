@@ -2,6 +2,7 @@ package snapshot_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -500,4 +501,30 @@ func TestOfCommitNamesWhatAPartialCloneLacks(t *testing.T) {
 
 	require.ErrorIs(t, err, snapshot.ErrIncomplete)
 	require.ErrorContains(t, err, "git archive "+first)
+}
+
+// A tree whose ten entries are the same subtree, twelve levels deep, lists 10^12 files.
+func TestOfCommitStopsListingATreeBeyondTheBound(t *testing.T) {
+	repository := newRepository(t)
+	repository.write("file", "content")
+	repository.commitAll("first")
+	entry := "100644 blob " + repository.git("rev-parse", "HEAD:file")
+	var tree string
+	for range 12 {
+		var listing strings.Builder
+		for index := range 10 {
+			fmt.Fprintf(&listing, "%s\t%d\n", entry, index)
+		}
+		command := exec.CommandContext(t.Context(), "git", "-C", repository.root, "mktree")
+		command.Stdin = strings.NewReader(listing.String())
+		output, err := command.Output()
+		require.NoError(t, err)
+		tree = strings.TrimSpace(string(output))
+		entry = "040000 tree " + tree
+	}
+
+	taken, err := snapshot.OfCommit(t.Context(), repository.root, repository.git("commit-tree", "-m", "wide", tree))
+
+	require.NoError(t, err, "the server judges it")
+	require.Equal(t, tree, taken.Tree)
 }

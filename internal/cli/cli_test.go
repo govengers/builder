@@ -705,6 +705,7 @@ type harness struct {
 	snapshotError  error
 	snapshotted    []string // the commits SnapshotCommit was asked for
 	commitError    error
+	commitTakes    time.Duration
 	pushes         []push.Target
 	pushedCommit   string
 	pushError      error
@@ -753,6 +754,7 @@ func newHarness(t *testing.T) *harness {
 		},
 		SnapshotCommit: func(_ context.Context, _ string, of string) (snapshot.Snapshot, error) {
 			built.snapshotted = append(built.snapshotted, of)
+			time.Sleep(built.commitTakes)
 			return snapshot.Snapshot{Commit: commit, Tree: tree}, built.commitError
 		},
 		PushSnapshot: func(ctx context.Context, _ string, taken snapshot.Snapshot, target push.Target) (string, error) {

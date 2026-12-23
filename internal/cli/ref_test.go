@@ -3,6 +3,7 @@ package cli_test
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -128,4 +129,41 @@ func TestRunFailsWhenItCannotReadAnErroredRefRun(t *testing.T) {
 	require.Equal(t, cli.ExitFailure, harness.run("run", "check", "--ref", refCommit))
 	require.Contains(t, harness.stderr.String(), "nothing was pushed")
 	require.Empty(t, harness.pushes)
+}
+
+func TestRunPushesNoCommitItDidNotAskFor(t *testing.T) {
+	harness := newHarness(t)
+	lack(harness)
+	harness.api.firstReads[0].Commit = commit
+
+	require.Equal(t, cli.ExitFailure, harness.run("run", "check", "--ref", refCommit))
+	require.Contains(t, harness.stderr.String(), "nothing was pushed")
+	require.Empty(t, harness.snapshotted)
+	require.Len(t, harness.api.requests, 1)
+}
+
+func TestRunReportsTheTimeOfTheCommitsSnapshot(t *testing.T) {
+	harness := newHarness(t)
+	lack(harness)
+	harness.commitTakes = 30 * time.Millisecond
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--json", "--ref", refCommit))
+
+	for _, event := range decodeEvents(t, harness.stdout.String()) {
+		if event["event"] == "snapshot" {
+			require.GreaterOrEqual(t, event["durationMs"], float64(30))
+		}
+	}
+}
+
+func TestRunWithNoFollowPushesNothingForARef(t *testing.T) {
+	harness := newHarness(t)
+	lack(harness)
+
+	require.Equal(t, cli.ExitGreen, harness.run("run", "check", "--no-follow", "--ref", refCommit))
+
+	require.Len(t, harness.api.requests, 1)
+	require.Empty(t, harness.snapshotted)
+	require.Empty(t, harness.pushes)
+	require.Contains(t, harness.stderr.String(), "builder log "+runID)
 }
