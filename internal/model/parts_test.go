@@ -58,6 +58,36 @@ func TestThePartsDeclarationKeepsItsOrderAndRefusesWhatItDoesNotKnow(t *testing.
 	require.Error(t, err)
 }
 
+// A stored declaration is refused whole when one of its parts breaks a rule: a part that would
+// make no run must never leave the others to pass without it.
+func TestAStoredPartThatBreaksARuleRefusesTheWholeDeclaration(t *testing.T) {
+	t.Parallel()
+	const good = `{"name":"lint","command":["x"],"shards":1,"timeoutSeconds":1}`
+	for name, second := range brokenParts {
+		_, err := model.ParseParts([]byte("[" + good + "," + second + "]"))
+		require.Error(t, err, name)
+	}
+	_, err := model.ParseParts([]byte(`null`))
+	require.Error(t, err)
+
+	split := model.Run{Recipe: model.Recipe{Parts: []model.Part{{Name: "lint", Shards: 1}, {Name: "test"}}}}
+	require.Empty(t, split.PartRuns(""), "never fewer runs than the shards declared")
+}
+
+// brokenParts are second parts of a stored declaration that would make it half a declaration.
+var brokenParts = map[string]string{
+	"no shards":        `{"name":"test","command":["x"],"timeoutSeconds":1}`,
+	"null shards":      `{"name":"test","command":["x"],"shards":null,"timeoutSeconds":1}`,
+	"no shard":         `{"name":"test","command":["x"],"shards":0,"timeoutSeconds":1}`,
+	"negative shards":  `{"name":"test","command":["x"],"shards":-1,"timeoutSeconds":1}`,
+	"too many shards":  `{"name":"test","command":["x"],"shards":33,"timeoutSeconds":1}`,
+	"an unknown field": `{"name":"test","command":["x"],"shards":1,"timeoutSeconds":1,"after":[]}`,
+	"no timeout":       `{"name":"test","command":["x"],"shards":1}`,
+	"no command":       `{"name":"test","shards":1,"timeoutSeconds":1}`,
+	"a name twice":     `{"name":"lint","command":["x"],"shards":1,"timeoutSeconds":1}`,
+	"null":             `null`,
+}
+
 func TestTheMergeOfPartsIsRedBeforeErroredBeforeGreen(t *testing.T) {
 	t.Parallel()
 	ended := func(name string, verdict model.Verdict, code *int) model.Run {

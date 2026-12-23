@@ -367,7 +367,7 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 	defer we.Emit()
 	ctx = wideevent.NewContext(ctx, we)
 	// Before any part is recovered: the parts of a split run that ended are cancelled (B138).
-	if _, err := d.parts.Recover(ctx); err != nil {
+	if err := d.recoverSplits(ctx); err != nil {
 		we.Failure(err)
 		return err
 	}
@@ -677,7 +677,7 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 // server executes: they ran on through the pause.
 func (d *Dispatcher) reconcileAfterPause(ctx, server context.Context) error {
 	we := wideevent.FromContext(ctx)
-	if _, err := d.parts.Recover(ctx); err != nil {
+	if err := d.recoverSplits(ctx); err != nil {
 		return err
 	}
 	failures := d.agents.Resumed(ctx)
@@ -869,12 +869,29 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	we.Int("runs.open", len(open)).Int("runs.watched", len(watched)).Success()
 }
 
-// resumeSplits cancels the parts of split runs that ended while nobody looked and submits the
-// split runs whose parts ended meanwhile (B138).
+// resumeSplits recovers the split runs at a resynchronisation. A paused server writes nothing
+// (B81), so its resume does it instead, and a pause ends this one.
 func (d *Dispatcher) resumeSplits(ctx context.Context) error {
-	due, err := d.parts.Recover(ctx)
+	d.mutex.Lock()
+	paused := d.paused
+	d.mutex.Unlock()
+	if paused {
+		return nil
+	}
+	fenced, release := fence(ctx, d.leader)
+	defer release()
+	err := d.recoverSplits(fenced)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("resync.split_error", err)
+	}
+	return err
+}
+
+// recoverSplits cancels the parts of split runs that ended while nobody looked and submits the
+// split runs whose parts ended meanwhile (B138).
+func (d *Dispatcher) recoverSplits(ctx context.Context) error {
+	due, err := d.parts.Recover(ctx)
+	if err != nil {
 		return err
 	}
 	for _, parent := range due {

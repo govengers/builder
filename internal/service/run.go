@@ -145,9 +145,19 @@ func (s *RunService) Parts(ctx context.Context, parent uuid.UUID) ([]model.Run, 
 	return s.runs.Parts(ctx, parent)
 }
 
+// partsOf is Parts for a run the caller has read already.
+func (s *RunService) partsOf(ctx context.Context, parent uuid.UUID) ([]model.Run, error) {
+	return s.runs.Parts(ctx, parent)
+}
+
 // MarkPartMerged records that an ended part is in its split run's log (B138).
 func (s *RunService) MarkPartMerged(ctx context.Context, part uuid.UUID) error {
 	return s.runs.MarkPartMerged(ctx, part)
+}
+
+// withParts reads a batch of split runs and their parts.
+func (s *RunService) withParts(ctx context.Context, ids []uuid.UUID) ([]model.Run, map[uuid.UUID][]model.Run, error) {
+	return s.runs.WithParts(ctx, ids)
 }
 
 // SplitRunsDue answers the split runs with work left (B138).
