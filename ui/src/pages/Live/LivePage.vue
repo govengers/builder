@@ -19,6 +19,7 @@ import type { TipContent } from '@/charts/tip'
 import VerdictBar from '@/charts/VerdictBar.vue'
 import { daySeries } from '@/runs/figures'
 import { useOpenRuns } from '@/runs/openRuns'
+import { verdictWord } from '@/runs/status'
 import { replaceSockets } from '@/socket'
 import { formatClock, startOfDay } from '@/runs/time'
 import Banner from '@/ui/Banner/Banner.vue'
@@ -84,7 +85,7 @@ const loading = computed(() => open.loading.value || ended.loading.value || figu
 function verdictTip(index: number): TipContent {
   const verdict = series.value.verdicts[index]
   if (verdict === undefined) return { title: '' }
-  return { title: `${verdict.run.project} · ${verdict.run.recipe}`, rows: [['time to verdict', formatClock(verdict.milliseconds)], ['verdict', verdict.run.verdict ?? '-']] }
+  return { title: `${verdict.run.project} · ${verdict.run.recipe}`, rows: [['time to verdict', formatClock(verdict.milliseconds)], ['verdict', verdictWord(verdict.run) ?? '-']] }
 }
 const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`
 function retry(): void {

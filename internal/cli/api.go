@@ -48,6 +48,7 @@ type Run struct {
 	Commit      string     `json:"commit,omitempty"`
 	Tree        string     `json:"tree,omitempty"`
 	ExitCode    *int       `json:"exitCode,omitempty"`
+	TimedOut    bool       `json:"timedOut,omitempty"`
 	Summary     string     `json:"summary,omitempty"`
 	CreatedAt   time.Time  `json:"createdAt"`
 	QueuedAt    *time.Time `json:"queuedAt,omitempty"`

@@ -32,7 +32,9 @@ type End struct {
 	State    string `json:"state"`
 	Verdict  string `json:"verdict"`
 	ExitCode *int   `json:"exitCode"`
-	Offset   int64  `json:"offset"`
+	// TimedOut is a red run by its timeout (B132); a server before it sends none.
+	TimedOut bool  `json:"timedOut"`
+	Offset   int64 `json:"offset"`
 }
 
 // frame is the shape of every text frame; Type tells them apart.

@@ -114,6 +114,7 @@ type endFrame struct {
 	State    string  `json:"state"`
 	Verdict  *string `json:"verdict"`
 	ExitCode *int    `json:"exitCode"`
+	TimedOut bool    `json:"timedOut"`
 	Offset   int64   `json:"offset"`
 }
 
@@ -275,7 +276,7 @@ func (c *LogController) end(ctx context.Context, connection *websocket.Conn, rea
 		c.close(connection, websocket.CloseTryAgainLater, logPruning)
 		return nil
 	}
-	frame := endFrame{Type: "end", State: string(run.State), ExitCode: run.ExitCode, Offset: offset}
+	frame := endFrame{Type: "end", State: string(run.State), ExitCode: run.ExitCode, TimedOut: run.TimedOut, Offset: offset}
 	if run.Verdict != "" {
 		frame.Verdict = new(string(run.Verdict))
 	}

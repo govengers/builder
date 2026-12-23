@@ -25,7 +25,7 @@ func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *
 	}
 	parameters := sqlc.WriteAssignmentParams{
 		ID: next.ID, RunID: next.Run, Kind: string(next.Kind), Unit: optionalText(next.Unit), AgentID: next.Agent, AgentSession: next.Session, Fence: next.Fence,
-		State: string(next.State), Verdict: optionalText(string(next.Outcome.Verdict)), Summary: next.Outcome.Summary,
+		State: string(next.State), Verdict: optionalText(string(next.Outcome.Verdict)), Summary: next.Outcome.Summary, TimedOut: next.Outcome.TimedOut,
 		ImageDigest: optionalText(next.ImageDigest), LogBytes: next.LogBytes, DeliveredAt: next.Delivered, ReportedAt: next.Reported,
 		AgentStages: agentStagesOf(next.AgentStages), SandboxKind: optionalText(next.SandboxKind),
 		ExpectedFence: expectedFence, ExpectedState: expectedState,
@@ -75,7 +75,7 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 	assignment := &model.Assignment{
 		ID: row.ID, Run: row.RunID, Kind: model.AssignmentKind(row.Kind), Agent: row.AgentID, Session: row.AgentSession, Fence: row.Fence,
 		State: model.AssignmentState(row.State), AssignedAt: row.AssignedAt, EndedAt: row.EndedAt,
-		Outcome: model.Outcome{Summary: row.Summary}, LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt,
+		Outcome: model.Outcome{Summary: row.Summary, TimedOut: row.TimedOut}, LogBytes: row.LogBytes, Delivered: row.DeliveredAt, Reported: row.ReportedAt,
 		AgentStages: agentStagesFrom(row.AgentStages),
 	}
 	if row.Verdict != nil {
