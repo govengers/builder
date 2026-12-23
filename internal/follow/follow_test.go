@@ -293,6 +293,53 @@ func TestFollowResumesTheLogItBeganWith(t *testing.T) {
 	require.Equal(t, "hello \n[builder] the unit was taken back from its agent: the log above is not whole. The next agent's follows from its beginning\nagain\n", output.String())
 }
 
+// The bytes of a log that began anew count as progress although the offset is below the one
+// before: the patience starts again with them (B128).
+func TestFollowStartsThePatienceAgainWithALogThatBeganAnew(t *testing.T) {
+	const bound, away = 6 * time.Second, 4 * time.Second // two absences together outlast the patience
+	var streams atomic.Int32
+	var mutex sync.Mutex
+	var dropped time.Time
+	upgrader := websocket.Upgrader{}
+	testServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mutex.Lock()
+		defer mutex.Unlock()
+		if !dropped.IsZero() && time.Since(dropped) < away {
+			writer.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		connection, err := upgrader.Upgrade(writer, request, nil)
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer func() { _ = connection.Close() }()
+		switch streams.Add(1) {
+		case 1:
+			sendText(t, connection, `{"type":"opened","attempt":1,"generation":0}`)
+			sendBinary(t, connection, "a long first log\n")
+		case 2:
+			sendText(t, connection, `{"type":"opened","attempt":1,"generation":1,"restarted":true}`)
+			sendBinary(t, connection, "anew\n")
+		default:
+			sendEnd(t, connection, follow.End{Kind: "unit", State: "finished", Verdict: "green", Offset: 5})
+			return
+		}
+		dropped = time.Now()
+		_ = connection.UnderlyingConn().Close()
+	}))
+	t.Cleanup(testServer.Close)
+	follower, err := follow.New(&follow.Options{
+		ServerURL: testServer.URL, APIKey: apiKey, Unit: follow.Unit{Name: "a"},
+		Limits: patience.Limits{Patience: bound, InitialBackoff: 10 * time.Millisecond, MaximumBackoff: 200 * time.Millisecond},
+	})
+	require.NoError(t, err)
+
+	end, err := follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+	require.NoError(t, err)
+	require.Equal(t, "green", end.Verdict)
+}
+
 func TestFollowRetriesAnUnavailableServer(t *testing.T) {
 	var attempts atomic.Int32
 	upgrader := websocket.Upgrader{}
