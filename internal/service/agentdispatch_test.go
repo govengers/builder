@@ -796,3 +796,40 @@ func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
 	require.Equal(t, model.VerdictGreen, finished.Verdict, "the owner's verdict")
 }
+
+// An agent replaced under its key answers nothing from its earlier images before it reported: a
+// Docker replacement never replays the green of the Docker agent before a Kubernetes red (B74,
+// B91, B150).
+func TestAReplacementReplaysNoGreenBeforeItsReport(t *testing.T) {
+	t.Parallel()
+	application := routed(t, time.Hour)
+	projectID, commit := project(t, application)
+	digest := "sha256:" + strings.Repeat("a", 64)
+	agent := connectAnswerAgent(t, application, "agent-1")
+	replace := func(runtime protocol.RuntimeName) {
+		hello := testapplication.NewHello()
+		hello.Limits.Tmpfs, hello.Runtime = agent.hello.Limits.Tmpfs, runtime
+		next := application.DialAgent(t, testapplication.AgentDial{Key: agent.keyOf})
+		agent.FakeAgent, agent.hello, agent.welcome = next, hello, next.Hello(hello)
+	}
+	judged := func(verdict string) {
+		agent.report(t, application, projectID, digest)
+		agent.Capacity(2, 1, 0)
+		run := requestRef(t, application, commit)
+		agent.finish(t, digest, verdict)
+		awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+		keepLog(t, application, run)
+	}
+
+	judged("green")
+	replace(model.RuntimeKubernetes)
+	judged("red")
+	replace(model.RuntimeDocker)
+	agent.Capacity(2, 1, 0)
+	third := requestRef(t, application, commit)
+	require.Equal(t, false, answerOf(t, application, third)["found"], "no earlier green answers it")
+	requireQueued(t, application, third)
+
+	agent.report(t, application, projectID, digest)
+	awaitRun(t, application, third, func(run model.Run) bool { return run.State != model.RunStateQueued })
+}

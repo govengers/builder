@@ -10,6 +10,7 @@ export interface AgentItem {
   name: string
   session: string
   version: string
+  runtime: string
   cpus: number
   memoryBytes: number
   processes: number
