@@ -35,6 +35,12 @@ concurrency:
   group: docker-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # Where the official images come from. GitHub documents that Docker Hub's pull limit is not applied to its hosted
+  # runners pulling public images; Amazon's mirror, which the files name, refuses their shared addresses past a monthly
+  # data limit. The same digests in both: public.ecr.aws/docker/library here is the way back.
+  IMAGE_LIBRARY: docker.io/library
+
 jobs:
   test-docker:
     name: just test-docker

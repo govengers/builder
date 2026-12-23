@@ -34,6 +34,12 @@ concurrency:
   group: kubernetes-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # Where the official images come from. GitHub documents that Docker Hub's pull limit is not applied to its hosted
+  # runners pulling public images; Amazon's mirror, which the files name, refuses their shared addresses past a monthly
+  # data limit. The same digests in both: public.ecr.aws/docker/library here is the way back.
+  IMAGE_LIBRARY: docker.io/library
+
 jobs:
   test-kubernetes:
     name: just test-kubernetes
@@ -49,6 +55,8 @@ jobs:
           go-version: ${{ steps.go.outputs.version }}
           check-latest: true
       - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+      - name: Images from IMAGE_LIBRARY
+        run: sed -i "s#public\.ecr\.aws/docker/library/#$IMAGE_LIBRARY/#g" docker/server.Dockerfile test/kubernetes/server.yaml
       - name: Cluster
         run: |
           mkdir -p /tmp/builder-kind
@@ -67,15 +75,15 @@ jobs:
           chmod 644 "$certificates/tls.key" "$certificates/ca.crt"
           docker run -d --name kind-registry --network kind -p 127.0.0.1:5000:5000 -v "$certificates:/certs:ro" \
             -e REGISTRY_HTTP_TLS_CERTIFICATE=/certs/ca.crt -e REGISTRY_HTTP_TLS_KEY=/certs/tls.key \
-            public.ecr.aws/docker/library/registry:2
+            "$IMAGE_LIBRARY/registry:2"
           docker exec -i kind-control-plane sh -ec 'mkdir -p /etc/containerd/certs.d/kind-registry:5000 &&
             cat > /etc/containerd/certs.d/kind-registry:5000/hosts.toml' <<'HOSTS'
           [host."https://kind-registry:5000"]
             skip_verify = true
           HOSTS
           docker build -f docker/server.Dockerfile --build-arg VERSION=ci -t localhost:5000/builder:ci .
-          docker pull public.ecr.aws/docker/library/alpine:3.22
-          docker tag public.ecr.aws/docker/library/alpine:3.22 localhost:5000/sandbox:ci
+          docker pull "$IMAGE_LIBRARY/alpine:3.22"
+          docker tag "$IMAGE_LIBRARY/alpine:3.22" localhost:5000/sandbox:ci
           docker push localhost:5000/builder:ci
           docker push localhost:5000/sandbox:ci
           go build -ldflags=-X=main.version=ci -o "$RUNNER_TEMP/builder" ./cmd/builder

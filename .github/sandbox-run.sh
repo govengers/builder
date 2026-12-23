@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Runs this repository's `just check-sandbox` in builder-sandbox:ci the way a run executes (design B70):
-# a fresh workspace that is a snapshot without history (B67, B69), the caches under $RUN/cache, and the
-# server's flags and environment. Used by .github/workflows/sandbox.yml; $1 names the run in the times table.
+# Runs this repository's `just check-sandbox` in builder-sandbox:ci under a run's conditions (design B70):
+# a fresh workspace that is a snapshot without history (B67, B69), the caches under $RUN/cache, the sandbox's
+# flags and environment, and an init as PID 1, which collects orphans as builder's runner does in a run (B87).
+# Used by .github/workflows/sandbox.yml; $1 names the run in the times table.
 set -euo pipefail
 
 name="$1"
@@ -17,7 +18,7 @@ sudo chown -R 1000:1000 "$workspace"
 
 start=$(date +%s)
 status=0
-docker run --rm --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
+docker run --rm --init --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges \
     --pids-limit 4096 --cpus "$(nproc)" --memory 12g --network builder-run-ci \
     --label builder.run="ci-$name" \
     -v "$workspace":/workspace \
