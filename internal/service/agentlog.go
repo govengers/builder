@@ -3,6 +3,8 @@ package service
 import (
 	"cmp"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"time"
 
@@ -37,18 +39,6 @@ const resendAgain = 2 * time.Second
 // logCompletion bounds how long the copy of an ended run waits for the agent's logEnd (B89).
 const logCompletion = 60 * time.Second
 
-// adopt takes the run as the agent's assignment of fence, as the record shows it, and binds its
-// log copy to that fence (B89): an assignment whose commit's answer was lost, or one whose image
-// moved, has a higher fence than the copy an earlier one's logEnd or bytes opened, which would
-// drop every frame of the current one. The copy of an ended run stays with its last fence. The
-// caller holds the mutex.
-func (d *AgentDispatch) adopt(run, key uuid.UUID, fence int64, project uuid.UUID) {
-	d.running[run] = dispatched{agent: key, fence: fence, project: project}
-	if current := d.copies[run]; current != nil && current.agent == key && current.fence < fence && !current.ending {
-		current.fence, current.end, current.asked = fence, -1, -1
-	}
-}
-
 // ReceivedLog implements AgentObserver: a binary frame of a run's log. A frame of the agent's own
 // assignment of the run lands at the copy's end; one after the end asks for the bytes before it
 // (`resend`); a frame of another agent or fence is dropped. A frame that does not decode is an
@@ -72,6 +62,20 @@ func (d *AgentDispatch) ReceivedLog(key uuid.UUID, _ int64, frame []byte) error 
 		we.Emit()
 	}
 	d.copied(log.Assignment, size)
+	return nil
+}
+
+// resetLog drops what the server has of a given-up unit's log before the unit is taken again: the
+// next agent's log begins at its start, not after its predecessor's bytes (B143). Until the next
+// fence is taken the log is no agent's copy, so the old one cannot write it again.
+func (d *AgentDispatch) resetLog(id uuid.UUID) error {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	d.closeCopy(id)
+	d.copies[id] = &runCopy{end: -1, asked: -1}
+	if err := os.Remove(d.logs.Path(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("reset the log of assignment %s: %w", id, err)
+	}
 	return nil
 }
 
@@ -229,7 +233,7 @@ func (d *AgentDispatch) endCopyIn(run uuid.UUID, owner dispatched, delay time.Du
 		current = &runCopy{agent: owner.agent, fence: owner.fence, end: -1, asked: -1}
 		d.copies[run] = current
 	}
-	if current.ending {
+	if current.ending || current.fence > owner.fence { // an old fence's end leaves a newer one's copy
 		return
 	}
 	current.ending = true

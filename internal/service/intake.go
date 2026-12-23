@@ -113,11 +113,14 @@ type IntakeService struct {
 	stopping chan struct{}
 	stopOnce sync.Once
 	leader   Leadership
-	// countLater takes the intake of a landed push whose count found no free count (B92): the
-	// dispatcher's, nil while none runs. waitingCounts are those pushes, by run, so the later
-	// intake holds them to the same push duration (B66).
+	// countLater takes the intake of a landed push whose count found no free count (B92), or whose
+	// planning failed (B143): the dispatcher's, nil while none runs. waitingCounts are those pushes,
+	// by run, so the later intake holds them to the same push duration (B66).
 	countLater    func(run uuid.UUID)
 	waitingCounts map[uuid.UUID]Push
+	// planning are the waiting runs whose planning at their queue failed in this leading period
+	// (B143).
+	planning map[uuid.UUID]planningTries
 }
 
 // OnCountWaiting names who takes the intake of a landed push whose count found no free count
@@ -126,6 +129,20 @@ func (s *IntakeService) OnCountWaiting(then func(run uuid.UUID)) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	s.countLater = then
+}
+
+// planningWait is how long the run's next planning at its queue is still to wait (B143).
+func (s *IntakeService) planningWait(run uuid.UUID) time.Duration {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return max(0, s.planning[run].notBefore.Sub(s.clock()))
+}
+
+// NewPeriod starts another leading period: what failed to plan before it counts anew (B143).
+func (s *IntakeService) NewPeriod() {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	clear(s.planning)
 }
 
 // admission is the lock of one run's pushes, a channel so a wait can end with its context, and
@@ -215,7 +232,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 		return nil, fmt.Errorf("intake service: KeepReserve %s must lie within RecoveryTimeout %s", options.KeepReserve, recoveryTimeout)
 	}
 	return &IntakeService{
-		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
+		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, planning: map[uuid.UUID]planningTries{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
 		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, defaultKeepReserve(recoveryTimeout)), pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
 		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership, origins: options.Origins,
 	}, nil
@@ -495,10 +512,16 @@ func (s *IntakeService) answer(ctx context.Context, push Push, queued *model.Run
 		s.pushes.WithLabelValues("late").Inc()
 		we.String("git.push", "late")
 		return nil
-	case errors.Is(err, ErrNoCount):
-		// The push landed, but no count was free within its taking: the snapshot is kept, and the
-		// run's intake is taken again later, as a run with ref's is (B92). The keep's duration
-		// against its reserve shows whether the reserve holds on the host (B92).
+	case errors.Is(err, ErrNoCount) || planningFailed(err):
+		// The push landed, but no count was free within its taking, or the planning of its queue
+		// failed: the snapshot is kept, and the run's intake is taken again later, as a run with
+		// ref's is (B92, B143). The keep's duration against its reserve shows whether the reserve
+		// holds on the host (B92).
+		outcome := "waiting for a count"
+		if planningFailed(err) {
+			outcome = "waiting for its planning"
+			we.Err("run.planning_error", err)
+		}
 		keeping := time.Now()
 		err := s.keepForCount(ctx, push)
 		we.Duration("git.keep_duration", time.Since(keeping)).Duration("git.keep_reserve", s.keepReserve())
@@ -512,7 +535,7 @@ func (s *IntakeService) answer(ctx context.Context, push Push, queued *model.Run
 			return err
 		}
 		s.pushes.WithLabelValues("waiting").Inc()
-		we.String("git.push", "waiting for a count")
+		we.String("git.push", outcome)
 		return nil
 	case err != nil:
 		s.pushes.WithLabelValues("failed").Inc()
@@ -586,6 +609,7 @@ func (s *IntakeService) LeftWaiting(run uuid.UUID) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	delete(s.waitingCounts, run)
+	delete(s.planning, run)
 }
 
 // waitingCount is the push a run's intake takes: the landed push that waits for a free count, with
@@ -1118,7 +1142,15 @@ func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot mode
 			// a newer run of its line was queued first (B142): the push is late
 			return nil, fmt.Errorf("run %s is %s: %w", run, queued.Summary, model.ErrConflict)
 		}
-		return queued, err
+		if !planningFailed(err) || !s.planningOverdue(run) {
+			return queued, err
+		}
+		wideevent.FromContext(ctx).Err("run.planning_error", err)
+		ended, endError := s.runs.QueueUnplanned(ctx, run, snapshot, arrival.Totals, arrival.Stages)
+		if endError != nil {
+			return nil, fmt.Errorf("%w; its end: %w", err, endError)
+		}
+		return ended, nil
 	}
 	wideevent.FromContext(ctx).String("tree.refused", counted.Refusal.Error())
 	refused, err := s.runs.QueueRefused(ctx, run, snapshot, counted, arrival.Stages)
@@ -1126,6 +1158,18 @@ func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot mode
 		s.failures.CountFailure(counted.Refusal)
 	}
 	return refused, err
+}
+
+// planningOverdue notes a failed planning of the run's queue and says whether it has failed for
+// planningPatience (B143): the run then ends errored instead of being tried again.
+func (s *IntakeService) planningOverdue(run uuid.UUID) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	now := s.clock()
+	tries := s.planning[run]
+	tries.planningFailedAt(now)
+	s.planning[run] = tries
+	return tries.overdue(now)
 }
 
 // abandon ends the run of push (a run with ref's own: no stages) whose count ran into its timeout

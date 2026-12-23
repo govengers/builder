@@ -46,13 +46,14 @@ func (*decisions) BuildOf(context.Context, model.Run) (protocol.BuildAssignment,
 	return protocol.BuildAssignment{}, nil
 }
 
-func (*decisions) Next(context.Context, uuid.UUID, int, func(context.Context, service.NewAssignment) (model.Assignment, error)) error {
+func (*decisions) Waiting(context.Context, []uuid.UUID) ([]model.WaitingUnits, error) {
+	return []model.WaitingUnits{{Units: 0}}, nil
+}
+
+func (*decisions) Next(context.Context, uuid.UUID, map[uuid.UUID]bool, map[uuid.UUID]int, func(context.Context, service.NewAssignment) (model.Assignment, error)) error {
 	return nil
 }
-func (*decisions) RunCancelled(context.Context, model.Run) error     { return nil }
-func (*decisions) AgentLost(context.Context, uuid.UUID) error        { return nil }
-func (*decisions) PinnedAgents(context.Context) ([]uuid.UUID, error) { return nil, nil }
-
+func (*decisions) RunCancelled(context.Context, model.Run) error { return nil }
 func (d *decisions) seen() ([]model.Assignment, []json.RawMessage) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -283,4 +284,10 @@ func TestAReportOfAnotherFenceSettlesNoHeldUnit(t *testing.T) {
 	var settled protocol.Settled
 	setup.agent.Read(protocol.TypeSettled, &settled)
 	require.Equal(t, int64(1), settled.Fence)
+}
+
+func (*decisions) RunQueued(context.Context, model.Run) error { return nil }
+
+func (*decisions) Unserved(context.Context, uuid.UUID, func(model.Run) (string, bool)) error {
+	return nil
 }

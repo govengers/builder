@@ -23,7 +23,7 @@ func unitPayload() json.RawMessage {
 
 // unitsRunOn is a running units run on the agent.
 func unitsRunOn(agent *dispatchedAgent) model.Run {
-	return model.Run{ID: uuid.New(), State: model.RunStateRunning, AgentID: &agent.key, Recipe: model.Recipe{Units: &model.Units{}}}
+	return model.Run{ID: uuid.New(), State: model.RunStateRunning, AgentID: &agent.key, ImageDigest: "sha256:known", Recipe: model.Recipe{Units: &model.Units{}}}
 }
 
 // A resume sends the unit whose commit's answer was lost in the pause: its agent is connected and
@@ -46,9 +46,9 @@ func TestAResumeSendsAUnitItsAgentNeverGot(t *testing.T) {
 	require.Equal(t, unit.ID, frame.Assignment)
 }
 
-// A build whose verdict committed just before a pause stays unsettled after the resume while its
-// run runs; the resume that finds the run ended settles it (B81, B120).
-func TestAResumeKeepsTheBuildOfARunningRun(t *testing.T) {
+// A build whose verdict committed just before a pause is settled at the resume, while its run
+// runs: its binaries are the server's (B81, B144).
+func TestAResumeSettlesTheEndedBuildOfARunningRun(t *testing.T) {
 	t.Parallel()
 	connection := &recordingConnection{}
 	dispatch, agent := newDispatchOf(t, connection)
@@ -70,12 +70,12 @@ func TestAResumeKeepsTheBuildOfARunningRun(t *testing.T) {
 	dispatch.readAssignment = func(context.Context, uuid.UUID) (*model.Assignment, error) { return &build, nil }
 
 	require.Empty(t, dispatch.Resumed(context.Background()))
-	require.Empty(t, connection.frames, "the build waits for its run")
-
-	running = nil // the run ends in another pause, which tells the dispatch nothing
-	require.Empty(t, dispatch.Resumed(context.Background()))
 	require.Equal(t, []any{protocol.Settled{Type: protocol.TypeSettled, Assignment: build.ID, Fence: 1, State: "finished"}}, connection.frames)
 }
+
+// knownRun is what a fake source reads of the run of the units it hands out: the digest they go
+// out at.
+var knownRun = model.Run{ImageDigest: "sha256:known"}
 
 // twoUnits is a source that hands out two units, once.
 type twoUnits struct {
@@ -84,10 +84,14 @@ type twoUnits struct {
 	calls chan struct{}
 }
 
-func (s twoUnits) Next(ctx context.Context, _ uuid.UUID, _ int, create func(context.Context, NewAssignment) (model.Assignment, error)) error {
+func (twoUnits) Waiting(context.Context, []uuid.UUID) ([]model.WaitingUnits, error) {
+	return []model.WaitingUnits{{Units: 2}}, nil
+}
+
+func (s twoUnits) Next(ctx context.Context, _ uuid.UUID, _ map[uuid.UUID]bool, _ map[uuid.UUID]int, create func(context.Context, NewAssignment) (model.Assignment, error)) error {
 	s.calls <- struct{}{}
 	for range 2 {
-		if _, err := create(ctx, NewAssignment{Run: s.run, Attempt: 1, Payload: protocol.UnitAssignment{TimeoutSeconds: 60}}); err != nil {
+		if _, err := create(ctx, NewAssignment{Of: knownRun, Run: s.run, Attempt: 1, Payload: protocol.UnitAssignment{TimeoutSeconds: 60}}); err != nil {
 			return err
 		}
 	}
@@ -134,7 +138,7 @@ func TestACountBetweenTwoSendsOffersNoSlotTwice(t *testing.T) {
 	run := unitsRunOn(agent)
 	run.ImageDigest = "sha256:known"
 	source := twoUnits{run: run.ID, calls: make(chan struct{}, 8)}
-	dispatch.ctx, dispatch.hub, dispatch.attemptTimeout = t.Context(), &AgentHub{pool: newAgentPool(nil, 0)}, time.Second
+	dispatch.ctx, dispatch.hub, dispatch.attemptTimeout = t.Context(), hubHolding(agent), time.Second
 	dispatch.emitter = wideevent.EmitterFunc(func(*wideevent.Event) {})
 	dispatch.source, dispatch.unitRuns[run.ID] = source, run
 	dispatch.createAssignment = func(_ context.Context, assignment model.Assignment) (*model.Assignment, error) {

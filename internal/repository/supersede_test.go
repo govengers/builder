@@ -276,7 +276,10 @@ func TestTwoNewerRunsOfALineQueuedAtOnceDoNotDeadlock(t *testing.T) {
 
 // queueIn queues a run as its intake does, with no parts to begin.
 func queueIn(ctx context.Context, runs *repository.RunRepository, id uuid.UUID, move func(model.Run) (model.Run, error)) (*model.Run, error) {
-	return runs.Queue(ctx, id, move, func(run model.Run) ([]model.Run, error) { return run.PartRuns(run.Commit), nil }, move)
+	return runs.Queue(ctx, id, repository.QueueSteps{
+		Move: move, Unreadable: move,
+		PartsOf: func(run model.Run) ([]model.Run, error) { return run.PartRuns(run.Commit), nil },
+	})
 }
 
 // A newer run that was ever queued replaces the older one that queues late, also when it has ended

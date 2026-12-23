@@ -186,7 +186,9 @@ func (d *AgentDispatch) disarmBackstop(run uuid.UUID) {
 func (d *AgentDispatch) armFromRecord(running []model.Run) {
 	disconnected := map[uuid.UUID]bool{}
 	for _, run := range running {
-		if run.AgentID == nil || run.IsUnits() { // a units run's deadlines are its build's and units'
+		// A units run's deadlines are its build's and units'; a run registered at a later fence than
+		// read has its backstop.
+		if run.AgentID == nil || run.IsUnits() || d.running[run.ID].fence > run.Fence() {
 			continue
 		}
 		d.armBackstop(run)
@@ -282,9 +284,6 @@ func (d *AgentDispatch) giveUpAll(ctx context.Context, end runEnd) {
 		end.run, end.fence, end.unit = unit.ID, unit.Fence, true
 		d.giveUp(ctx, end)
 	}
-	if d.stillValid(valid) {
-		d.agentLost(ctx, end) // the agent's units runs that still wait end (B85, PR 4)
-	}
 }
 
 // stillValid says whether an end may still be written: valid, if set, under the mutex.
@@ -314,6 +313,37 @@ type runEnd struct {
 	absent bool
 }
 
+// takeGiveUp takes a give-up that is through: by the row it wrote, or, where the run or assignment
+// had ended or moved meanwhile, by what the record shows of it now. What was written says what it
+// is, not what the dispatch still holds: it may have let the unit go while the write was out.
+func (d *AgentDispatch) takeGiveUp(ctx context.Context, end runEnd, written writtenEnd, unit bool) {
+	switch {
+	case written.assignment != nil:
+		d.unitEnded(*written.assignment, end.agent, end.fence)
+	case written.run != nil:
+		d.learntEnd(end.run, endOfRun(*written.run))
+	case unit:
+		if assignment := d.recordedAssignment(ctx, end.run); assignment != nil {
+			d.unitEnded(*assignment, end.agent, end.fence)
+		}
+	default:
+		d.markAsRecorded(ctx, end.run)
+	}
+}
+
+// recordedAssignment reads the assignment id, a failed read tried again; nil where the record has
+// none, or the server stops.
+func (d *AgentDispatch) recordedAssignment(ctx context.Context, id uuid.UUID) (assignment *model.Assignment) {
+	_, _ = retry(ctx, func() error {
+		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+		defer cancel()
+		var err error
+		assignment, err = d.readAssignment(reading, id)
+		return err
+	}, finalError)
+	return assignment
+}
+
 // giveUp finishes the run of the agent's assignment `errored` with its summary, guarded by state,
 // agent and fence (B83: never twice), tried again with backoff while the end is still valid. It
 // says whether the run is ended: written now, or moot (it ended or moved meanwhile).
@@ -324,6 +354,9 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) bool {
 	we.UUID("run.id", run).UUID("agent.key", key).Int64("run.fence", fence).String("run.summary", summary)
 	ctx = wideevent.NewContext(ctx, we)
 	errStopped := errors.New("stopped: superseded, paused, or the agent is back")
+	_, unit := d.unitAssignment(run)
+	unit = unit || end.unit // a build's or unit's: its run runs on
+	var written writtenEnd
 	attempts, err := retry(ctx, func() error {
 		if end.absent {
 			unlockKey, err := d.hub.lockKey(ctx, key)
@@ -340,16 +373,21 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) bool {
 		attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 		defer cancel()
 		given := model.GiveUp{Agent: key, Fence: fence, Summary: summary, Seen: model.Stages{Delivered: d.delivered(run)}}
-		if _, unit := d.unitAssignment(run); unit || end.unit { // a build's or unit's: its run runs on
-			_, err := d.giveUpUnit(attempt, run, given, d.decidedOf(nil))
+		if unit {
+			ended, err := d.giveUpUnit(attempt, run, given, d.decidedOf(nil))
+			written.assignment = ended
 			return err
 		}
-		_, err := d.giveUpOn(attempt, run, given)
+		ended, err := d.giveUpOn(attempt, run, given)
+		written.run = ended
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	we.Int("run.give_up_attempts", attempts)
-	if _, unit := d.unitAssignment(run); unit && (err == nil || errors.Is(err, model.ErrConflict)) {
-		d.unitEnded(run, key, fence) // ended now, or before: settled on its agent
+	// Ended or requeued now, or before (a commit whose answer was lost conflicts on the next try):
+	// no registration still to come brings this fence back, and a build or unit is settled on its
+	// agent and offered again, whether the dispatch had registered it or not.
+	if err == nil || errors.Is(err, model.ErrConflict) {
+		d.takeGiveUp(ctx, end, written, unit)
 	}
 	switch {
 	case err == nil:

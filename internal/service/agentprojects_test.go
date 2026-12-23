@@ -5,7 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -178,33 +177,95 @@ func TestAHelloThatNamesFewerProjectsEndsItsPinnedRun(t *testing.T) {
 	endedWith(t, application, run, "the agent does not take project builder")
 }
 
-// The units after a build ask the same before one is made: a connection that does not take the
-// project gets no unit row, and the run pinned to it ends errored, once (B158).
-func TestNoUnitIsMadeForAConnectionThatDoesNotTakeItsProject(t *testing.T) {
+// A unit is given up where its agent takes its run's project no longer, also one of a run another
+// agent built: the welcome does not give it that agent again (B158).
+func TestAUnitOfARunAnotherAgentBuiltIsNotGivenAgain(t *testing.T) {
 	t.Parallel()
-	for name, sameSession := range map[string]bool{"the same session": true, "a new session": false} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			plan := &planOf{units: 3}
-			hello := testapplication.NewHello()
-			setup := unitsRunWith(t, plan, nil, hello)
-			build := builds(t, setup.agent)
-			finishBuild(setup.agent, build, 0) // no free slot: the source is not asked yet
-			require.Eventually(t, func() bool { return len(plan.decisions()) == 1 }, 20*time.Second, 20*time.Millisecond)
-			require.NoError(t, setup.agent.Connection.Close())
-			if !sameSession {
-				hello.Session = uuid.New()
-			}
-			hello.Projects = model.AgentProjects{"other"}
-			again := setup.application.DialAgent(t, testapplication.AgentDial{Key: setup.key})
-			again.Hello(hello)
-			again.Capacity(2, 2, 0)
+	plan := &planOf{units: 1}
+	afterFunc, _ := deadlines()
+	setup := unitsRunWith(t, plan, afterFunc, testapplication.NewHello())
+	build := builds(t, setup.agent)
+	finishBuild(setup.agent, build, 0)
+	require.Eventually(t, func() bool { return len(plan.decisions()) == 1 }, 20*time.Second, 20*time.Millisecond)
 
-			endedWith(t, setup.application, setup.run, "the agent does not take project builder")
-			require.Zero(t, unitRows(t, setup))
-			requireNoAssign(t, again)
-		})
+	_, key := setup.application.IssueAgentKey(t, "agent-2")
+	hello := testapplication.NewHello()
+	other := setup.application.DialAgent(t, testapplication.AgentDial{Key: key})
+	other.Hello(hello)
+	holdsImage(other, setup.project)
+	other.Capacity(2, 2, 0)
+	var unit protocol.Assign
+	other.Read(protocol.TypeAssign, &unit)
+
+	require.NoError(t, other.Connection.Close())
+	hello.Projects = model.AgentProjects{"other"}
+	again := setup.application.DialAgent(t, testapplication.AgentDial{Key: key})
+
+	require.Empty(t, again.Hello(hello).Assignments)
+	require.Eventually(t, func() bool { return refusedUnits(plan) == 1 }, 20*time.Second, 20*time.Millisecond)
+}
+
+// A hello that no longer names the project ends what the agent holds of it, delivered or not, as
+// it does a whole run; neither the welcome nor a later offer gives it that agent again (B158).
+func TestAHelloThatDropsTheProjectGivesUpTheDeliveredUnits(t *testing.T) {
+	t.Parallel()
+	plan := &planOf{units: 3}
+	hello := testapplication.NewHello()
+	afterFunc, _ := deadlines()
+	setup := unitsRunWith(t, plan, afterFunc, hello)
+	builtWithAUnit(t, setup.agent)
+	require.Eventually(t, func() bool { return unitRows(t, setup) == 2 }, 20*time.Second, 20*time.Millisecond)
+
+	require.NoError(t, setup.agent.Connection.Close())
+	hello.Projects = model.AgentProjects{"other"}
+	again := setup.application.DialAgent(t, testapplication.AgentDial{Key: setup.key})
+	require.Empty(t, again.Hello(hello).Assignments)
+	again.Capacity(2, 2, 0)
+
+	require.Eventually(t, func() bool { return refusedUnits(plan) == 2 }, 20*time.Second, 20*time.Millisecond)
+	requireNoAssign(t, again)
+	require.Equal(t, 2, unitRows(t, setup), "no unit is made for it again")
+	require.Equal(t, 2, refusedUnits(plan), "each is given up once")
+}
+
+// refusedUnits counts the units the planning was told are given up for their project.
+func refusedUnits(plan *planOf) (refused int) {
+	for _, decided := range plan.decisions() {
+		if decided.Kind == model.AssignmentKindUnit && decided.State == model.AssignmentStateGivenUp &&
+			decided.Outcome.Summary == model.SummaryForeignProject("builder") {
+			refused++
+		}
 	}
+	return refused
+}
+
+// The binaries are the server's once the build ended (B144): where its agent takes the project no
+// longer, another one that does gets the units.
+func TestAnotherAgentGetsTheUnitsOfABuildAgentThatDropsTheProject(t *testing.T) {
+	t.Parallel()
+	plan := &planOf{units: 1}
+	hello := testapplication.NewHello()
+	afterFunc, _ := deadlines()
+	setup := unitsRunWith(t, plan, afterFunc, hello)
+	build := builds(t, setup.agent)
+	finishBuild(setup.agent, build, 0)
+	require.Eventually(t, func() bool { return len(plan.decisions()) == 1 }, 20*time.Second, 20*time.Millisecond)
+	require.NoError(t, setup.agent.Connection.Close())
+	hello.Projects = model.AgentProjects{"other"}
+	foreign := setup.application.DialAgent(t, testapplication.AgentDial{Key: setup.key})
+	foreign.Hello(hello)
+	foreign.Capacity(2, 2, 0)
+
+	_, key := setup.application.IssueAgentKey(t, "agent-2")
+	other := setup.application.DialAgent(t, testapplication.AgentDial{Key: key})
+	other.Hello(testapplication.NewHello())
+	holdsImage(other, setup.project)
+	other.Capacity(2, 2, 0)
+
+	var unit protocol.Assign
+	other.Read(protocol.TypeAssign, &unit)
+	require.NotEqual(t, build.Assignment, unit.Assignment)
+	requireNoAssign(t, foreign)
 }
 
 // builds gives the units run's agent its slots and takes the build's assign.

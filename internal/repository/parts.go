@@ -33,20 +33,32 @@ func (r *RunRepository) ListTopLevel(ctx context.Context, listQuery *query.ListQ
 	return page, nil
 }
 
+// QueueSteps are what a run's queue does in its transaction.
+type QueueSteps struct {
+	// Move moves the run to queued.
+	Move func(current model.Run) (model.Run, error)
+	// PartsOf answers a split run's part runs, Unreadable ends a split run whose declaration
+	// makes none.
+	PartsOf    func(run model.Run) ([]model.Run, error)
+	Unreadable func(current model.Run) (model.Run, error)
+	// Then, when set, judges a run that is no split run once it is queued, and may move it on.
+	Then func(ctx context.Context, queued model.Run) error
+}
+
 // Queue moves a run to queued as move says, and, in the same transaction, begins a split run
 // (design B136): it runs at once, and its parts are inserted queued, in declared order, as
 // partsOfRun answers them. A split run whose declaration makes no runs is ended as unreadable says
 // instead. Queueing a run of a line replaces the older ones that have not started, or finds this
 // one replaced already (B142). A repeat of the queue writes nothing and answers the run, also one that lost its
 // guarded statement to the first (B66).
-func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(current model.Run) (model.Run, error), partsOfRun func(run model.Run) ([]model.Run, error), unreadable func(current model.Run) (model.Run, error)) (*model.Run, error) {
+func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, steps QueueSteps) (*model.Run, error) {
 	var queued *model.Run
 	audited := map[string]string{"id": id.String()}
 	change := Change{Operation: "queueRun", Parameters: audited}
 	// the intake of a push has nobody to try it again for: its push would fail
 	err := r.transactions.writeAgainOnDeadlock(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		delete(audited, "superseded") // of a try a deadlock undid
-		current, next, err := decideMove(ctx, queries, id, move)
+		current, next, err := decideMove(ctx, queries, id, steps.Move)
 		if err != nil {
 			return err
 		}
@@ -62,15 +74,12 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 			return err
 		}
 		if written == 0 {
-			if queued, err = retryLostMove(ctx, queries, id, move); err != nil {
+			if queued, err = retryLostMove(ctx, queries, id, steps.Move); err != nil {
 				return err
 			}
 			return errNoChange
 		}
-		if queued, err = getRun(ctx, queries, id); err != nil {
-			return err
-		}
-		if queued, err = beginSplit(ctx, queries, *queued, partsOfRun, unreadable); err != nil {
+		if queued, err = afterQueue(ctx, queries, id, steps); err != nil {
 			return err
 		}
 		return supersede(ctx, queries, next, audited)
@@ -79,6 +88,25 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, move func(curre
 		return nil, fmt.Errorf("queue run %s: %w", id, mapError(err))
 	}
 	return queued, nil
+}
+
+// afterQueue is what follows a run's queue in its transaction: a split run begins, any other is
+// judged by then.
+func afterQueue(ctx context.Context, queries *sqlc.Queries, id uuid.UUID, steps QueueSteps) (*model.Run, error) {
+	queued, err := getRun(ctx, queries, id)
+	if err != nil {
+		return nil, err
+	}
+	if queued.Split() {
+		return beginSplit(ctx, queries, *queued, steps.PartsOf, steps.Unreadable)
+	}
+	if steps.Then == nil || queued.State != model.RunStateQueued { // a superseded run is not planned
+		return queued, nil
+	}
+	if err := steps.Then(ctx, *queued); err != nil {
+		return nil, err
+	}
+	return getRun(ctx, queries, id)
 }
 
 // beginSplit sets the queued split run running and inserts its parts, or ends it as unreadable

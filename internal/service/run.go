@@ -188,10 +188,9 @@ func (s *RunService) Get(ctx context.Context, listQuery *query.ListQuery) (*mode
 // unrunnable is why this server runs no run of the stored recipe, empty when it does.
 func (s *RunService) unrunnable(recipe model.Recipe) string {
 	switch {
-	case recipe.Units != nil:
-		// a recipe with units is stored and keyed now (B119, B130) and executed from W11's second
-		// slice on; until then a run of it is refused, never run as a command it does not have
-		return "declares units, which this server does not run yet"
+	case recipe.Units != nil && s.units == nil:
+		// with M1's executor the build's job, the agent's own binary, is never mounted (B80)
+		return "declares units, which run only on agents"
 	case recipe.Parts != nil && len(recipe.Parts) == 0:
 		return "declares parts this server cannot read"
 	case s.serverExecutes && recipe.MovesFiles():
@@ -653,9 +652,24 @@ func (s *RunService) QueueArrived(ctx context.Context, id uuid.UUID, snapshot mo
 		}
 		return run.PartRuns(commit), nil
 	}
-	return s.runs.Queue(ctx, id, queuedWith(snapshot, &arrived.Totals, arrived.Stages), partsOfRun, func(current model.Run) (model.Run, error) {
-		return s.finishedBy(current, model.Errored(model.SummaryUnreadableParts))
+	return s.runs.Queue(ctx, id, repository.QueueSteps{
+		Move: queuedWith(snapshot, &arrived.Totals, arrived.Stages), PartsOf: partsOfRun, Then: s.unitsQueued,
+		Unreadable: func(current model.Run) (model.Run, error) {
+			return s.finishedBy(current, model.Errored(model.SummaryUnreadableParts))
+		},
 	})
+}
+
+// unitsQueued has the planning check a queued units run's plan in its queue's transaction (B120).
+func (s *RunService) unitsQueued(ctx context.Context, run model.Run) error {
+	if s.units == nil || !run.IsUnits() {
+		return nil
+	}
+	err := s.units.RunQueued(ctx, run)
+	if err != nil && !finalError(err) && ctx.Err() == nil {
+		return &planningError{cause: err} // the intake tries it again, for so long (B143)
+	}
+	return err
 }
 
 // QueueRefused queues a waiting run with its snapshot, the totals of its tree (nil for a count
@@ -665,6 +679,14 @@ func (s *RunService) QueueArrived(ctx context.Context, id uuid.UUID, snapshot mo
 func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, counted TreeCount, stages model.Stages) (*model.Run, error) {
 	return s.runs.MoveRefused(ctx, id, queuedWith(snapshot, counted.Totals, stages), func(current model.Run) (model.Run, error) {
 		return s.finishedBy(current, failureOutcome(counted.Refusal))
+	})
+}
+
+// QueueUnplanned queues a waiting run whose planning kept failing at its queue and ends it errored
+// in the same transaction, without planning it again (B143).
+func (s *RunService) QueueUnplanned(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals, stages model.Stages) (*model.Run, error) {
+	return s.runs.MoveUnplanned(ctx, id, queuedWith(snapshot, &totals, stages), func(current model.Run) (model.Run, error) {
+		return s.finishedBy(current, model.Errored(model.SummaryPlanningFailed))
 	})
 }
 
@@ -831,6 +853,25 @@ func (s *RunService) GiveUpAssignmentOnAgent(ctx context.Context, id uuid.UUID, 
 	return s.runs.MoveAssignment(ctx, id, "giveUpAssignment", func(current model.Assignment) (model.Assignment, error) {
 		return current.GivenUpOn(end)
 	}, decided)
+}
+
+// TakeAssignmentAgain writes the given-up assignment taken.ID held again by taken's agent and
+// session with its payload, in the transaction ctx carries (B143).
+func (s *RunService) TakeAssignmentAgain(ctx context.Context, taken model.Assignment) (*model.Assignment, error) {
+	return s.runs.MoveAssignment(ctx, taken.ID, "takeAssignmentAgain", func(current model.Assignment) (model.Assignment, error) {
+		return current.TakenAgain(taken.Agent, taken.Session, taken.Payload)
+	}, nil)
+}
+
+// EndUnplanned ends a queued run errored whose planning kept failing (B143); one that is not queued
+// any more is model.ErrConflict.
+func (s *RunService) EndUnplanned(ctx context.Context, id uuid.UUID) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "endUnplannedRun", func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateQueued {
+			return model.Run{}, fmt.Errorf("end run %s unplanned: it is %s: %w", id, current.State, model.ErrConflict)
+		}
+		return s.finishedBy(current, model.Errored(model.SummaryPlanningFailed))
+	})
 }
 
 // HeldUnitAssignments answers the builds' and units' assignments agents hold (B83, B85).
