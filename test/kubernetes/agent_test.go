@@ -226,13 +226,26 @@ func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 	}{
 		{script: "echo judged; exit 0", code: 0, says: "judged"},
 		{script: "echo broken; exit 1", code: 1, says: "broken"},
-		{script: "exec tail /dev/zero", code: 2, says: "killed for memory"},
 	} {
 		code, said, err := installed.run(t.Context(), directory, run.script)
 		require.NoError(t, err, said)
 		require.Equal(t, run.code, code, "%s: %s", run.script, said)
 		require.Contains(t, said, run.says)
 	}
+
+	// a kill for memory is errored whether or not the runtime says why (memoryAttempts)
+	var said string
+	for range memoryAttempts {
+		var code int
+		code, said, err = installed.run(t.Context(), directory, "exec tail /dev/zero")
+		require.NoError(t, err, said)
+		require.Equal(t, 2, code, said)
+		if !strings.Contains(said, "the runner ended") {
+			break
+		}
+		t.Log("the run ended with no word of the memory kill")
+	}
+	require.Contains(t, said, "killed for memory")
 
 	// B157; a case of its own, so a cluster that does not enforce policies still shows the rest
 	t.Run("the network wall", func(t *testing.T) { installed.walled(t, directory) })

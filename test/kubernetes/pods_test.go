@@ -260,16 +260,48 @@ mv /workspace/report.tmp /workspace/report; exec sleep 600`))
 	require.ErrorIs(t, err, containers.ErrNotFound)
 }
 
-// A process over the memory limit is told as a kill for memory, by the status and by the watch.
+// The kernel's kill for memory does not always reach the runtime: the container's cgroup can be
+// gone before containerd looked, and its end then says "Error" (measured: 1 of 75 pods). A case
+// that expects the word therefore takes a new sandbox when none came, this many times at most.
+const memoryAttempts = 5
+
+// A process over the memory limit is told as a kill for memory, by the status and by the watch,
+// where the runtime says it.
 func TestAKillForMemoryIsTold(t *testing.T) {
 	fixture := newSuite(t)
-	id, err := fixture.start(t, fixture.sandbox("sleep 2; exec tail /dev/zero"))
-	require.NoError(t, err)
-	fixture.await(t, containers.Event{Kind: containers.MemoryKill, Container: id})
-	fixture.await(t, containers.Event{Kind: containers.ContainerExited, Container: id})
-	state, err := fixture.runtime.InspectContainer(t.Context(), id)
-	require.NoError(t, err)
-	require.True(t, state.OOMKilled)
+	for attempt := range memoryAttempts {
+		id, err := fixture.start(t, fixture.sandbox("sleep 2; exec tail /dev/zero"))
+		require.NoError(t, err)
+		told := fixture.awaitExit(t, id)
+		state, err := fixture.runtime.InspectContainer(t.Context(), id)
+		require.NoError(t, err)
+		require.Equal(t, state.OOMKilled, told, "the watch tells what the status says, before the exit")
+		if state.OOMKilled {
+			return
+		}
+		t.Logf("attempt %d: the sandbox ended with no word of the memory kill", attempt+1)
+	}
+	t.Fatalf("no kill for memory was told in %d sandboxes", memoryAttempts)
+}
+
+// awaitExit reads events until the container's exit and says whether a kill for memory of it
+// came before.
+func (s *suite) awaitExit(t *testing.T, id string) (memoryKill bool) {
+	t.Helper()
+	deadline := time.After(patience)
+	for {
+		select {
+		case event := <-s.events:
+			switch event {
+			case containers.Event{Kind: containers.MemoryKill, Container: id}:
+				memoryKill = true
+			case containers.Event{Kind: containers.ContainerExited, Container: id}:
+				return memoryKill
+			}
+		case <-deadline:
+			t.Fatalf("no exit of %s", id)
+		}
+	}
 }
 
 // imagined answers the lookups of one digest that no registry has, and passes on all others: the
