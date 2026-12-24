@@ -320,8 +320,9 @@ func TestAReconciliationDoesNotHoldBackAConnect(t *testing.T) {
 // that resumed meanwhile.
 type pausingLeadership struct{}
 
-func (pausingLeadership) Available() error { return nil }
-func (pausingLeadership) Epoch() int64     { return 1 }
+func (pausingLeadership) Available() error              { return nil }
+func (pausingLeadership) Epoch() int64                  { return 1 }
+func (pausingLeadership) Confirm(context.Context) error { return nil }
 func (pausingLeadership) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	fenced, cancel := context.WithCancelCause(ctx)
 	cancel(leadership.ErrNotLeading)
@@ -337,7 +338,8 @@ func (l *switchedLeadership) Available() error {
 	}
 	return nil
 }
-func (*switchedLeadership) Epoch() int64 { return 1 }
+func (*switchedLeadership) Epoch() int64                  { return 1 }
+func (*switchedLeadership) Confirm(context.Context) error { return nil }
 func (*switchedLeadership) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithCancel(ctx)
 }
@@ -495,7 +497,8 @@ func (l *leadingAgain) Available() error {
 	}
 	return nil
 }
-func (*leadingAgain) Epoch() int64 { return 1 }
+func (*leadingAgain) Epoch() int64                  { return 1 }
+func (*leadingAgain) Confirm(context.Context) error { return nil }
 func (*leadingAgain) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithCancel(ctx)
 }

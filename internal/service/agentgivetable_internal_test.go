@@ -570,7 +570,9 @@ func TestAWelcomeSendsNothingItsReadNoLongerShows(t *testing.T) {
 	dispatch.registerRun(fixture.commandRun(1), fixture.agent.key)
 	dispatch.mutex.Unlock()
 
+	dispatch.mutex.Lock()
 	dispatch.welcomeAssignments(fixture.agent, before, model.AgentConnection{Session: fixture.agent.session}, heldRecord{}, helloActions{})
+	dispatch.mutex.Unlock()
 	dispatch.deliverLacking()
 
 	require.Len(t, fixture.sent(), 1, "registered since the read began")
@@ -735,8 +737,10 @@ func TestAHelloOfARefusedFenceBringsNoCancelledRunBack(t *testing.T) {
 	before := dispatch.heldBefore(fixture.agent.key)
 	dispatch.mutex.Unlock()
 
+	dispatch.mutex.Lock()
 	dispatch.welcomeAssignments(fixture.agent, before,
 		model.AgentConnection{Session: fixture.agent.session, Holding: []model.HeldRun{{Run: fixture.id, Fence: 1}}}, heldRecord{}, helloActions{})
+	dispatch.mutex.Unlock()
 	dispatch.deliverLacking()
 
 	fixture.fence = 2

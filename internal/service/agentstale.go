@@ -38,13 +38,13 @@ func (d *AgentDispatch) stale(key uuid.UUID, generation int64, stale protocol.St
 			summary = model.SummaryImagesMoved
 		}
 		if summary != "" {
-			go d.giveUp(d.ctx, runEnd{run: unit.ID, agent: key, fence: stale.Fence, summary: summary})
+			go d.giveUp(d.leadingContext(), runEnd{run: unit.ID, agent: key, fence: stale.Fence, summary: summary})
 			return
 		}
 		run = unit.Run // a build ran nothing: the run moves to the new image with it
 	}
 	d.inflight[key]++
-	go d.imageMoved(d.ctx, staleRun{agent: key, generation: generation, run: run}, stale)
+	go d.imageMoved(d.leadingContext(), staleRun{agent: key, generation: generation, run: run}, stale)
 }
 
 // staleRun is the run a stale moves, and on which connection of its agent it came.
@@ -66,8 +66,18 @@ func (d *AgentDispatch) imageMoved(ctx context.Context, of staleRun, stale proto
 	write := runWrite{run: run, agent: d.agents[key], period: d.period}
 	d.mutex.Unlock()
 	moved, err := d.writeImageMoved(ctx, key, generation, run, stale)
+	if d.late(ctx, key) { // the resume reads what the write left
+		d.mutex.Lock()
+		d.drain(key)
+		d.mutex.Unlock()
+		we.Bool("run.move_overtaken", true).Success()
+		return
+	}
 	if err == nil && !moved.State.Ended() {
-		err = d.lockStanding(write) // a move committed before a pause, taken up after it
+		var standing *model.Run // a move committed before a pause, taken up after it
+		if standing, err = d.lockStanding(write); standing != nil {
+			moved = standing
+		}
 	} else {
 		d.mutex.Lock()
 	}
@@ -87,10 +97,14 @@ func (d *AgentDispatch) imageMoved(ctx context.Context, of staleRun, stale proto
 		d.buildMoved(*moved, key, we)
 		return
 	}
-	registered := d.registerRun(*moved, key)
-	agent := d.agents[key]
-	if registered {
-		if seq, sent, _ := d.sendHeld(agent, moved.ID); sent {
+	d.commandMoved(*moved, key, we)
+}
+
+// commandMoved takes a command run at its next fence and sends its assign; the caller holds the
+// mutex, which commandMoved releases.
+func (d *AgentDispatch) commandMoved(run model.Run, key uuid.UUID, we *wideevent.Event) {
+	if d.registerRun(run, key) {
+		if seq, sent, _ := d.sendHeld(d.agents[key], run.ID); sent {
 			we.Int64("assign.seq", seq).Success()
 			return
 		}

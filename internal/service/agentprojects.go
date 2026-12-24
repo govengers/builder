@@ -31,7 +31,7 @@ func (d *AgentDispatch) refuse(agent *dispatchedAgent, project string, end runEn
 	agent.delivered[end.run] = end.fence
 	end.agent, end.summary = agent.key, model.SummaryForeignProject(project)
 	if d.ctx != nil {
-		go d.giveUp(d.ctx, end)
+		go d.giveUp(d.leadingContext(), end)
 	}
 }
 

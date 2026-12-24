@@ -27,7 +27,8 @@ func (l *switchedLeadership) Available() error {
 	}
 	return leadership.ErrNotLeading
 }
-func (*switchedLeadership) Epoch() int64 { return 1 }
+func (*switchedLeadership) Epoch() int64                  { return 1 }
+func (*switchedLeadership) Confirm(context.Context) error { return nil }
 func (*switchedLeadership) FenceContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithCancel(ctx)
 }

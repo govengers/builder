@@ -66,7 +66,7 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 		key: key, generation: generation, finished: finished, results: results, reported: time.Now(), wake: make(chan struct{}, 1), stop: make(chan struct{}),
 	}
 	d.verdicts[registered] = verdict
-	go d.finish(d.ctx, registered, verdict)
+	go d.finish(d.leadingContext(), registered, verdict)
 }
 
 // dropVerdict ends a pending verdict; the caller holds the mutex.
@@ -140,6 +140,10 @@ func (d *AgentDispatch) verdictDone(
 ) bool {
 	we := wideevent.FromContext(ctx)
 	run, err := registered.run, written.err
+	if d.late(ctx, verdict.key) {
+		d.forget(registered, verdict) // the agent says it again
+		return true
+	}
 	_, unit := d.unitAssignment(run)
 	switch {
 	case err == nil:
@@ -187,12 +191,12 @@ func (d *AgentDispatch) unitRefused(ctx context.Context, registered verdictKey, 
 	d.forget(registered, verdict)
 	if assignment.Held() {
 		if assignment.Agent != verdict.key || assignment.Fence != finished.Fence {
-			d.forgetUndue(settlePair{agent: verdict.key, assignment: registered.run, fence: finished.Fence})
+			d.forgetUndue(settlePair{agent: verdict.key, assignment: registered.run, fence: finished.Fence}, verdict.generation)
 		}
 		we.Bool("run.finish_refused", true).Success()
 		return true
 	}
-	d.unitEnded(*assignment, verdict.key, finished.Fence)
+	d.readUnitEnded(ctx, *assignment, verdict.key, finished.Fence)
 	we.Bool("run.finish_repeated", true).Success()
 	return true
 }
@@ -290,7 +294,7 @@ func (d *AgentDispatch) forget(registered verdictKey, verdict *pendingVerdict) {
 // past its assignment (B86), an M3 run's or a build's or unit's alike (readEnd); a report of
 // another agent's run is answered nothing. It says whether the record knows the assignment.
 func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, generation int64, finished protocol.Finished) bool {
-	pauses := d.pausesSoFar()
+	period := d.periodSoFar()
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
 	run, _, err := d.readEnd(reading, finished.Assignment)
@@ -301,15 +305,17 @@ func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, gener
 	frame, done := settledOf(*run, key, finished.Fence) // another agent's running run: nothing to settle
 	if !done {
 		if anothers(*run, key, finished.Fence) {
-			d.forgetUndue(settlePair{agent: key, assignment: finished.Assignment, fence: finished.Fence})
+			d.forgetUndue(settlePair{agent: key, assignment: finished.Assignment, fence: finished.Fence}, generation)
 		}
 		return true
 	}
 	d.mutex.Lock()
 	agent, found := d.agents[key]
+	overtaken := d.overtaken(period)
 	d.mutex.Unlock()
-	if found && agent.generation == generation {
-		d.tell(agent, pauses, frame, run)
+	// Overtaken, tell has the connection of now ask anew, whichever one reported.
+	if found && (agent.generation == generation || overtaken) {
+		d.tellRead(ctx, agent, period, frame, run)
 	}
 	return true
 }

@@ -147,7 +147,7 @@ func (d *AgentDispatch) expireUnserved(run uuid.UUID, wait *unservedWait, period
 			return
 		}
 	}
-	ctx := d.ctx
+	ctx := d.leadingContext()
 	d.mutex.Unlock()
 	if wait.last {
 		d.writeUnserved(ctx, run, wait, period)

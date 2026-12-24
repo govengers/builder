@@ -242,7 +242,7 @@ func (d *AgentDispatch) deliverLacking() {
 // if, sent is true.
 func (d *AgentDispatch) sendHeld(agent *dispatchedAgent, id uuid.UUID) (seq int64, sent bool, err error) {
 	held, found := d.running[id]
-	if !found || d.paused || d.agents[held.agent] != agent || agent == nil || agent.greeting {
+	if !found || d.paused || d.withdrawn() || d.agents[held.agent] != agent || agent == nil || agent.greeting {
 		return 0, false, nil
 	}
 	if unit, isUnit := d.units[id]; isUnit {

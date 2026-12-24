@@ -26,7 +26,7 @@ func (d *AgentDispatch) confirmDrained(key uuid.UUID) {
 		return
 	}
 	agent.confirming = true
-	go d.reconcileDrain(d.ctx, agent)
+	go d.reconcileDrain(d.leadingContext(), agent)
 }
 
 // confirms says whether the agent's connection can be told now; the caller holds the mutex.

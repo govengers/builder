@@ -43,6 +43,7 @@ type AgentLeadership interface {
 	Available() error
 	Epoch() int64
 	FenceContext(ctx context.Context) (context.Context, context.CancelFunc)
+	Confirm(ctx context.Context) error
 }
 
 // AgentConnection is one agent socket as the hub drives it: Close ends it with a close code and
@@ -477,6 +478,33 @@ func (h *AgentHub) dismiss(pause uint64) {
 	<-told
 }
 
+// rejoin closes every agent's current connection with 4503 once a pause was resumed and confirmed
+// (B162): the agents dial again at once. It takes the connections open now and does not wait for
+// their closes.
+func (h *AgentHub) rejoin() {
+	h.mutex.Lock()
+	links := slices.Collect(maps.Values(h.current))
+	h.mutex.Unlock()
+	leadAnew(links)
+}
+
+// rejoinOne is rejoin for the agent of key, if it has a connection now.
+func (h *AgentHub) rejoinOne(key uuid.UUID) {
+	h.mutex.Lock()
+	link, found := h.current[key]
+	h.mutex.Unlock()
+	if found {
+		leadAnew([]*agentLink{link})
+	}
+}
+
+func leadAnew(links []*agentLink) {
+	go func() {
+		defer func() { _ = recover() }() // CON-001: a panic here only leaves connections open
+		closeLinks(links, protocol.CloseNotLeader, "leading anew")
+	}()
+}
+
 // agentFarewell is how long the agents' close frames go ahead of the reset of every connection.
 const agentFarewell = 100 * time.Millisecond
 
@@ -536,6 +564,22 @@ func (h *AgentHub) Admit() error {
 		return nil
 	}
 	return h.leader.Available()
+}
+
+// admitted says whether the leadership's admission stands: not from the loss on, which is ahead of
+// the pause's hooks. Unlike Admit it holds through a resume's end.
+func (h *AgentHub) admitted() bool {
+	ctx, release := h.fence(context.Background())
+	defer release()
+	return ctx.Err() == nil
+}
+
+// confirm commits, now, that this process still leads (B162); it waits for the other instance.
+func (h *AgentHub) confirm(ctx context.Context) error {
+	if h.leader == nil {
+		return nil
+	}
+	return h.leader.Confirm(ctx)
 }
 
 // Epoch is the leader's epoch, which welcome tells.

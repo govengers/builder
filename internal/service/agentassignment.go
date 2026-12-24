@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/model"
 )
@@ -62,7 +63,7 @@ func (d *AgentDispatch) takeUnitAssignments(held []model.Assignment, running []m
 // run (B91), with which its units go out and no other. The caller holds no mutex.
 func (d *AgentDispatch) readImage(id uuid.UUID) {
 	d.mutex.Lock()
-	ctx := d.ctx
+	ctx := d.leadingContext()
 	d.mutex.Unlock()
 	if ctx == nil {
 		return
@@ -80,7 +81,7 @@ func (d *AgentDispatch) readImage(id uuid.UUID) {
 	}
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if run, known := d.unitRuns[id]; known {
+	if run, known := d.unitRuns[id]; known && ctx.Err() == nil {
 		run.ImageDigest = read.ImageDigest
 		d.unitRuns[id] = run
 	}
@@ -117,10 +118,43 @@ func (d *AgentDispatch) forgetUnit(id uuid.UUID, held dispatched) {
 // unitEnded settles a build's or unit's assignment of agent key and fence whose end the record
 // holds (written now, or before), and forgets it while the dispatch still has a fence of it that
 // the row ended shows ended (B83): its run runs on. The settled names the fence the agent knows.
+// The end is one this server wrote: its commit was confirmed.
 func (d *AgentDispatch) unitEnded(ended model.Assignment, key uuid.UUID, fence int64) {
-	id, end := ended.ID, endOfAssignment(ended)
 	d.mutex.Lock()
-	pauses := d.pauses
+	d.endUnit(d.period, ended, key, fence)
+}
+
+// readUnitEnded is unitEnded for a row that was read, not written, on ctx: it takes nothing of an
+// answer that comes too late, that is not confirmed or that comes while a leader with standbys does
+// not lead (B162), nor of a row that still shows the agent holding that fence, which must never be
+// told to forget it. It says whether it was taken. A confirmation that fails is tried again while
+// the leading period lasts: the dispatch would keep the ended unit otherwise.
+func (d *AgentDispatch) readUnitEnded(ctx context.Context, ended model.Assignment, key uuid.UUID, fence int64) bool {
+	if ended.IsOf(key, fence) || d.late(ctx, key) {
+		return false
+	}
+	period := d.periodSoFar()
+	attempts, err := retry(ctx, func() error { return d.confirmRead(ctx, period) }, func(err error) bool { return errors.Is(err, errOvertaken) })
+	if attempts > 1 {
+		wideevent.FromContext(ctx).Int("agent.confirm_attempts", attempts)
+	}
+	if err != nil {
+		d.late(ctx, key)
+		return false
+	}
+	d.mutex.Lock()
+	if d.unled() || d.standbys() && ctx.Err() != nil { // a pause may have come since late
+		d.mutex.Unlock()
+		d.late(ctx, key)
+		return false
+	}
+	d.endUnit(d.period, ended, key, fence)
+	return true
+}
+
+// endUnit is unitEnded's work, entered with the mutex held, which it releases.
+func (d *AgentDispatch) endUnit(period uint64, ended model.Assignment, key uuid.UUID, fence int64) {
+	id, end := ended.ID, endOfAssignment(ended)
 	d.markEndedMeanwhile(id, end) // a welcome or a resume that read it held does not take it back
 	var built uuid.UUID           // the run whose build ended, its image not known here
 	// An end of a later fence ends an earlier one the dispatch still has, too.
@@ -143,9 +177,9 @@ func (d *AgentDispatch) unitEnded(ended model.Assignment, key uuid.UUID, fence i
 	if agent != nil {
 		// a build's or unit's: its row has no state of a run, so it promotes no cache
 		row := &model.Run{ID: id, Assignment: &ended}
-		d.tell(agent, pauses, settledFrame(id, fence, model.RunStateFinished, false), row)
+		d.tell(agent, period, settledFrame(id, fence, model.RunStateFinished, false), row)
 		if other != 0 {
-			d.tell(agent, pauses, settledFrame(id, other, model.RunStateFinished, false), row)
+			d.tell(agent, period, settledFrame(id, other, model.RunStateFinished, false), row)
 		}
 	}
 	d.assign() // the units the end made ready, or the slot it freed, go out (B123)

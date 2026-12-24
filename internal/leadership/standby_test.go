@@ -487,3 +487,69 @@ func TestAServerReportsWhetherItIsOneToHandOverTo(t *testing.T) {
 
 	require.Eventually(t, reported(false), leaderEvent, 10*time.Millisecond)
 }
+
+// A standby stopped while it waits for the lock did not fail (B160); an acquisition refused for any
+// other reason did.
+func TestAStandbyStoppedWhileItWaitsDidNotFail(t *testing.T) {
+	t.Parallel()
+	url, installation := led(t)
+	test := administration(t, url)
+	lead(t, newStandby(t, url, installation, quick()), nil)
+	standby := newStandby(t, url, installation, quick())
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	acquired := make(chan error, 1)
+	go func() { acquired <- standby.Acquire(ctx) }()
+	t.Cleanup(standby.Close)
+	awaitLockSession(t, test, standby, func(pid int32) bool { return pid != 0 }, "it asks")
+
+	stop()
+
+	require.ErrorIs(t, testapplication.Receive(t, acquired, leaderEvent, "the acquisition's end"), context.Canceled)
+	ended := standby.events.Matching("name", "leadership.acquire")
+	require.Len(t, ended, 1)
+	require.Equal(t, "success", ended[0]["outcome"])
+	require.NotContains(t, ended[0], "error")
+	require.Contains(t, ended[0]["leadership"], "stopped")
+}
+
+// An acquisition that fails for another reason than the server's stop stays an error.
+func TestAnAcquisitionRefusedForTheDatabaseIsAFailure(t *testing.T) {
+	t.Parallel()
+	url, _ := led(t)
+	standby := newStandby(t, url, uuid.New(), quick())
+	t.Cleanup(standby.Close)
+
+	require.ErrorIs(t, standby.Acquire(t.Context()), leadership.ErrForeignInstallation)
+
+	ended := standby.events.Matching("name", "leadership.acquire")
+	require.Len(t, ended, 1)
+	require.Equal(t, "failure", ended[0]["outcome"])
+	require.Contains(t, ended[0], "error")
+}
+
+// Without standbys a stop that ends the wait for the lock is reported as before them.
+func TestAStopWhileWaitingWithoutStandbysIsAFailure(t *testing.T) {
+	t.Parallel()
+	url, installation := led(t)
+	test := administration(t, url)
+	lead(t, newStandby(t, url, installation, quick()), nil)
+	waiting := newStandbyWith(t, url, installation, quick(), func(options *leadership.Options) { options.Standbys = false })
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	acquired := make(chan error, 1)
+	go func() { acquired <- waiting.Acquire(ctx) }()
+	t.Cleanup(waiting.Close)
+	require.Eventually(t, func() bool {
+		var asks bool
+		err := test.QueryRow(t.Context(), "select exists(select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and query ilike '%pg_advisory_lock%')").Scan(&asks)
+		return err == nil && asks
+	}, leaderEvent, 10*time.Millisecond)
+
+	stop()
+
+	require.ErrorIs(t, testapplication.Receive(t, acquired, leaderEvent, "the acquisition's end"), context.Canceled)
+	ended := waiting.events.Matching("name", "leadership.acquire")
+	require.Len(t, ended, 1)
+	require.Equal(t, "failure", ended[0]["outcome"])
+}

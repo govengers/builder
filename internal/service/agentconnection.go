@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"runtime/debug"
 	"slices"
 	"sync"
 	"time"
@@ -100,169 +99,91 @@ func settledFrame(run uuid.UUID, fence int64, state model.RunState, promote bool
 	return protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: fence, State: string(state), Promote: promote}
 }
 
-// untold is an assignment whose `settled` waits for a confirmed leadership. Only which one is
-// kept: what the frame says is decided from the record then, since the record may have changed.
-type untold struct {
-	agent      *dispatchedAgent
-	assignment uuid.UUID
-	fence      int64
+// rejoin forgets every agent's connection, with what a pause left in memory about ends: the
+// verdicts not written and the ends marked. A failover may have lost what they rest on, and an
+// agent still connected would never say its part again (B162). The caller holds the mutex and then
+// closes the connections.
+func (d *AgentDispatch) rejoin() {
+	for key, agent := range d.agents {
+		d.leave(key, agent.generation)
+	}
+	d.forgetEndMarks()
 }
 
-// keepUntold keeps one, once; the caller holds the mutex.
-func (d *AgentDispatch) keepUntold(one untold) {
-	if !slices.Contains(d.untold, one) {
-		d.untold = append(d.untold, one)
+// forgetEndMarks drops, with standbys, the ends marked: a failover may have taken back what they
+// rest on (B162). The caller holds the mutex.
+func (d *AgentDispatch) forgetEndMarks() {
+	if d.standbys() {
+		clear(d.endedMeanwhile)
+		clear(d.markedAt)
 	}
 }
 
-// decideUntold sends the `settled` that waited for a confirmed leadership, each decided by what the
-// record shows now; one the record shows held again is dropped. One that cannot be read, or whose
-// read a pause overtook, stays and is tried again with backoff; so is every one of a pass that
-// panicked.
-func (d *AgentDispatch) decideUntold() {
-	var kept []untold
-	defer func() { // CON-001
-		if recovered := recover(); recovered != nil {
-			we := wideevent.Begin(d.emitter, "agent.settle.panic")
-			we.Failure(fmt.Errorf("panic: %v\n%s", recovered, debug.Stack()))
-			we.Emit()
-			d.mutex.Lock()
-			defer d.mutex.Unlock()
-			d.retryUntold(kept) // one sent before the panic is sent again, which the agent takes
-		}
-	}()
-	d.mutex.Lock()
-	ctx, pauses := d.ctx, d.pauses
-	if d.paused || d.stopped || ctx == nil || ctx.Err() != nil {
-		d.mutex.Unlock()
-		return // the pause's end decides them
-	}
-	// Only for connections that are still their agents' current one: another connection's welcome
-	// answers the assignment anew.
-	kept = slices.DeleteFunc(d.untold, func(one untold) bool { return d.agents[one.agent.key] != one.agent })
-	d.untold = nil
-	d.mutex.Unlock()
-	var again []untold
-	var failed error
-	for _, one := range kept {
-		frame, run, err := d.settledAnew(ctx, one)
-		if err != nil {
-			failed = err
-		}
-		switch {
-		case err != nil || d.unconfirmedSince(pauses):
-			again = append(again, one)
-		case frame != nil:
-			d.tell(one.agent, pauses, *frame, run)
-		}
-	}
-	d.sayUnread(failed)
+// unconfirmedSince is overtaken for a caller that does not hold the mutex.
+func (d *AgentDispatch) unconfirmedSince(period uint64) bool {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if len(again) == 0 {
-		d.untoldTries = 0
-		return
-	}
-	d.retryUntold(again)
+	return d.overtaken(period)
 }
 
-// retryUntold keeps them again and arms the next pass; the caller holds the mutex.
-func (d *AgentDispatch) retryUntold(again []untold) {
-	for _, one := range again {
-		d.keepUntold(one)
+// overtaken says whether what was read since period does not count (B162): with standbys the
+// leadership is not confirmed now, or a pause began since. What such a read showed may rest on a
+// commit that was not acknowledged, so nothing is told an agent and nothing it told the leader is
+// forgotten on its word. The caller holds the mutex.
+func (d *AgentDispatch) overtaken(period uint64) bool {
+	return d.unled() || d.standbys() && d.period != period
+}
+
+// unled says whether a dispatch with standbys does not lead now; the caller holds the mutex.
+func (d *AgentDispatch) unled() bool { return d.standbys() && (d.paused || d.withdrawn()) }
+
+// standbys says whether other servers stand by to take over (B160).
+func (d *AgentDispatch) standbys() bool { return d.hub != nil && d.hub.standbys }
+
+// confirmRead is what comes between a read, begun at period, and what an agent is told on it
+// (design B162): with standbys the leadership is committed anew, which is acknowledged only once
+// everything committed before it is on the second instance, so what the read showed is. Of an
+// overtaken period nothing is committed: errOvertaken, and what was read is to be dropped. It waits
+// for that instance: the caller holds no mutex and is not the change feed.
+func (d *AgentDispatch) confirmRead(ctx context.Context, period uint64) error {
+	switch {
+	case !d.standbys():
+		return nil
+	case d.unconfirmedSince(period):
+		return errOvertaken
 	}
-	d.untoldTries++
-	if d.untoldArmed || d.stopped {
-		return
-	}
-	d.untoldArmed = true
-	d.untoldStop = d.afterFunc(retryBackoff(d.untoldTries), func() {
+	return d.hub.confirm(ctx)
+}
+
+// tellRead is tell for what a mere read showed: it goes only once the read is confirmed. One that
+// cannot be tells nothing, and the agent's connection is closed for it to ask anew.
+func (d *AgentDispatch) tellRead(ctx context.Context, agent *dispatchedAgent, period uint64, frame protocol.Settled, run *model.Run) {
+	switch err := d.confirmRead(ctx, period); {
+	case err == nil:
+		d.tell(agent, period, frame, run)
+	case d.unconfirmedSince(period): // errOvertaken, or a pause took the confirmation's place
 		d.mutex.Lock()
-		d.untoldArmed, d.untoldStop = false, nil
-		d.mutex.Unlock()
-		d.decideUntold()
-	})
+		defer d.mutex.Unlock()
+		d.rejoinOvertaken(agent.key)
+	default:
+		we := wideevent.Begin(d.emitter, "agent.settled_unconfirmed") // the feed's and a retry's have no event
+		we.UUID("agent.key", agent.key).UUID("run.id", frame.Assignment).Int64("run.fence", frame.Fence).Failure(err)
+		we.Emit()
+		d.hub.rejoinOne(agent.key)
+	}
 }
 
-// sayUnread says why a kept `settled` could not be decided: each changed reason once, not once per
-// pass; a pass that read everything forgets it.
-func (d *AgentDispatch) sayUnread(failed error) {
-	reason := ""
-	if failed != nil {
-		reason = failed.Error()
-	}
-	d.mutex.Lock()
-	said := d.untoldSaid
-	d.untoldSaid = reason
-	d.mutex.Unlock()
-	if failed == nil || reason == said {
-		return
-	}
-	we := wideevent.Begin(d.emitter, "agent.settle")
-	we.Bool("degraded", true).Failure(failed)
-	we.Emit()
+// withdrawn says, with standbys, that the leadership withdrew its admission, which it does before
+// the caller of a commit of unknown outcome has its error: the dispatch hears of the pause only
+// later (B162).
+func (d *AgentDispatch) withdrawn() bool {
+	return d.standbys() && !d.hub.admitted()
 }
 
-// settledAnew is the `settled` the record owes now for one, with the row that says so: nil while
-// the agent holds the assignment under that fence.
-func (d *AgentDispatch) settledAnew(ctx context.Context, one untold) (*protocol.Settled, *model.Run, error) {
-	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
-	defer cancel()
-	frame := protocol.Settled{Type: protocol.TypeSettled, Assignment: one.assignment, Fence: one.fence}
-	run, _, err := d.readEnd(reading, one.assignment)
-	switch {
-	case errors.Is(err, model.ErrNotFound):
-		return &frame, nil, nil
-	case err != nil:
-		return nil, nil, err
-	}
-	held, err := d.stillHeld(reading, *run, one)
-	if err != nil || held {
-		return nil, nil, err
-	}
-	frame.State = string(run.State)
-	return &frame, run, nil
-}
-
-// stillHeld says whether the record, which reads as run, shows the agent of one to hold that
-// assignment under its fence: a run names its agent, a build's or unit's assignment is read.
-func (d *AgentDispatch) stillHeld(ctx context.Context, run model.Run, one untold) (bool, error) {
-	switch {
-	case run.State != model.RunStateRunning:
-		return false, nil
-	case run.AgentID != nil:
-		return *run.AgentID == one.agent.key && run.Fence() == one.fence, nil
-	case d.readAssignment == nil:
-		return false, nil
-	}
-	assignment, err := d.readAssignment(ctx, one.assignment)
-	if errors.Is(err, model.ErrNotFound) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return assignment.Held() && assignment.Agent == one.agent.key && assignment.Fence == one.fence, nil
-}
-
-// unconfirmedSince says whether, with standbys, the server paused since pauses or is paused: what
-// was read then is not confirmed yet.
-func (d *AgentDispatch) unconfirmedSince(pauses int) bool {
+func (d *AgentDispatch) periodSoFar() uint64 {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	return d.overtaken(pauses)
-}
-
-// overtaken says whether what was read since pauses does not count (B162): with standbys the
-// leadership is not confirmed now, or a pause began since. The caller holds the mutex.
-func (d *AgentDispatch) overtaken(pauses int) bool {
-	return (d.paused || d.pauses != pauses) && d.hub.standbys
-}
-
-func (d *AgentDispatch) pausesSoFar() int {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
-	return d.pauses
+	return d.period
 }
 
 // send writes a frame to the agent in order with its assignments, or keeps it until the welcome
@@ -312,7 +233,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	d.mutex.Unlock()
 	d.assign() // the waits for its images are bounded from now, whatever the new one sends
 	defer d.beginRead()()
-	pauses := d.pausesSoFar()
+	period := d.periodSoFar()
 	if err := d.promiseGrace(ctx); err != nil { // before a welcome tells a fence of it
 		return AgentWelcome{}, err
 	}
@@ -327,41 +248,53 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	d.enterConnection(agent, hello)
 	before := d.heldBefore(key)
 	d.mutex.Unlock()
-	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
-	defer cancel()
-	running, err := d.runningOf(reading, key)
+	read, actions, err := d.readHeld(ctx, key, hello)
 	if err != nil {
 		return AgentWelcome{}, err
 	}
-	units, err := d.heldUnitsOf(reading, key)
-	if err != nil {
-		return AgentWelcome{}, err
+	read.period = period
+	if err := d.confirmRead(ctx, period); err != nil { // what the welcome tells rests on that read
+		return AgentWelcome{}, fmt.Errorf("%w: %w", errNotConfirmed, err)
 	}
-	held := heldBy(running, units)
-	actions := reconcileHello(hello, held)
-	refuseForeign(hello.Projects, d.projectsOfRuns(running), heldBy(running, units), &actions)
-	assignments := d.welcomeAssignments(agent, before, hello, heldRecord{running: running, units: units}, actions)
-	settled, records, err := d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
-	if err != nil {
-		return AgentWelcome{}, err
-	}
-	// a welcome names what the agent may forget: the agent dials again once the server leads
-	if d.unconfirmedSince(pauses) {
+	assignments, settled, taken := d.decideWelcome(agent, before, hello, read, actions)
+	if !taken { // a welcome names what the agent may forget: the agent dials again once the server leads
 		return AgentWelcome{}, errNotConfirmed
 	}
-	welcome := AgentWelcome{Assignments: assignments, Sent: func() { d.welcomeSent(agent) }}
-	welcome.Settled = d.welcomeSettled(agent, settled, records, hello.Abandoned)
+	welcome := AgentWelcome{Assignments: assignments, Settled: settled, Sent: func() { d.welcomeSent(agent) }}
 	d.act(key, generation, actions)
 	d.deliverLacking() // what was registered after the welcome's read follows the welcome
 	return welcome, nil
 }
 
-// welcomeSettled answers the welcome's `settled` frames that go with it; the others follow once
-// their logs are here, and an abandoned pair's log is gone.
-func (d *AgentDispatch) welcomeSettled(
-	agent *dispatchedAgent, settled []protocol.Settled, records map[uuid.UUID]*model.Run, abandoned []model.HeldRun,
-) []protocol.Settled {
-	asks := []func(){}
+// readHeld reads what a welcome answers its hello with: what the record shows the agent to hold,
+// what it is told to forget, the records of those, and what follows from the hello beside it. The
+// period of the read is the caller's to set.
+func (d *AgentDispatch) readHeld(
+	ctx context.Context, key uuid.UUID, hello model.AgentConnection,
+) (read heldRecord, actions helloActions, err error) {
+	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+	defer cancel()
+	if read.running, err = d.runningOf(reading, key); err != nil {
+		return read, actions, err
+	}
+	if read.units, err = d.heldUnitsOf(reading, key); err != nil {
+		return read, actions, err
+	}
+	held := heldBy(read.running, read.units)
+	actions = reconcileHello(hello, held)
+	refuseForeign(hello.Projects, d.projectsOfRuns(read.running), heldBy(read.running, read.units), &actions)
+	read.forgotten, read.records, err = d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
+	return read, actions, err
+}
+
+// decideWelcome decides all a welcome tells under one hold of the mutex, so that no pause and no
+// other connection of the agent comes between: what it delivers, and the `settled` frames that go
+// with it. It takes nothing, and says so, of a read a pause overtook (B162), or once the connection
+// is no longer its agent's.
+func (d *AgentDispatch) decideWelcome(
+	agent *dispatchedAgent, before map[uuid.UUID]int64, hello model.AgentConnection, read heldRecord, actions helloActions,
+) (assignments []protocol.Assign, settled []protocol.Settled, taken bool) {
+	var asks []func()
 	defer func() { // once unlocked
 		for _, ask := range asks {
 			ask()
@@ -369,7 +302,22 @@ func (d *AgentDispatch) welcomeSettled(
 	}()
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	return slices.DeleteFunc(settled, func(frame protocol.Settled) bool {
+	if d.overtaken(read.period) || d.agents[agent.key] != agent {
+		return nil, nil, false
+	}
+	// in this order: welcomeSettled takes out of read.forgotten what waits for its log
+	assignments = d.welcomeAssignments(agent, before, hello, read, actions)
+	settled, asks = d.welcomeSettled(agent, read.forgotten, read.records, hello.Abandoned)
+	return assignments, settled, true
+}
+
+// welcomeSettled answers the welcome's `settled` frames that go with it, and what asks for the logs
+// of the others, which follow once those are here; an abandoned pair's log is gone. The caller
+// holds the mutex, and asks once it does not.
+func (d *AgentDispatch) welcomeSettled(
+	agent *dispatchedAgent, settled []protocol.Settled, records map[uuid.UUID]*model.Run, abandoned []model.HeldRun,
+) (left []protocol.Settled, asks []func()) {
+	left = slices.DeleteFunc(settled, func(frame protocol.Settled) bool {
 		pair := settlePair{agent: agent.key, assignment: frame.Assignment, fence: frame.Fence}
 		entry, run := d.settles[pair], records[frame.Assignment]
 		gone := slices.ContainsFunc(abandoned, func(one model.HeldRun) bool { return one.Run == frame.Assignment && one.Fence == frame.Fence })
@@ -383,6 +331,7 @@ func (d *AgentDispatch) welcomeSettled(
 		d.forgetSettlement(pair)
 		return false
 	})
+	return left, asks
 }
 
 // enterConnection makes the connection its agent's current one. The outcomes its hello reports are
@@ -399,18 +348,24 @@ func (d *AgentDispatch) enterConnection(agent *dispatchedAgent, hello model.Agen
 type heldRecord struct {
 	running []model.Run
 	units   []model.Assignment
+	// forgotten are the pairs the welcome tells the agent to forget; records, their runs' rows.
+	forgotten []protocol.Settled
+	records   map[uuid.UUID]*model.Run
+	// period is periodSoFar from before the read.
+	period uint64
 }
 
 // welcomeAssignments are what a welcome delivers by its read; before is what the dispatch held for
-// the agent when the read began.
+// the agent when the read began. The caller holds the mutex.
 func (d *AgentDispatch) welcomeAssignments(
 	agent *dispatchedAgent, before map[uuid.UUID]int64, hello model.AgentConnection, read heldRecord, actions helloActions,
 ) []protocol.Assign {
-	d.mutex.Lock()
-	defer d.mutex.Unlock()
 	agent.greeting = false
+	// A pair the welcome tells it to forget is none it holds: it is not marked as delivered.
 	for _, held := range hello.Holding {
-		agent.delivered[held.Run] = held.Fence
+		if !slices.ContainsFunc(read.forgotten, func(told protocol.Settled) bool { return told.Assignment == held.Run && told.Fence == held.Fence }) {
+			agent.delivered[held.Run] = held.Fence
+		}
 	}
 	// After the hello's names, which may name an older fence, and under the same hold of the mutex:
 	// no delivery comes between.
@@ -573,6 +528,15 @@ func (d *AgentDispatch) learntEnd(id uuid.UUID, end endMark) {
 	d.markEndedMeanwhile(id, end)
 }
 
+// learntRead is learntEnd for what a read begun in period showed, if that still counts.
+func (d *AgentDispatch) learntRead(period uint64, id uuid.UUID, end endMark) {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if !d.overtaken(period) {
+		d.markEndedMeanwhile(id, end)
+	}
+}
+
 // markAsRecorded marks what the record shows of id once a write about it was refused: a refusal
 // alone says nothing, another agent's report is refused too. A read that fails is tried again; the
 // server's stop leaves no mark.
@@ -580,12 +544,13 @@ func (d *AgentDispatch) markAsRecorded(ctx context.Context, id uuid.UUID) {
 	_, _ = retry(ctx, func() error {
 		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 		defer cancel()
+		period := d.periodSoFar()
 		_, end, err := d.readEnd(reading, id)
 		if errors.Is(err, model.ErrNotFound) {
 			return nil // the record knows nothing of it: nothing to mark
 		}
 		if err == nil {
-			d.learntEnd(id, end)
+			d.learntRead(period, id, end)
 		}
 		return err
 	}, finalError)
@@ -630,9 +595,10 @@ func (d *AgentDispatch) settledOfHeld(
 		}) {
 			continue
 		}
+		period := d.periodSoFar()
 		run, end, err := d.readEnd(ctx, held.Run)
 		if err == nil {
-			d.learntEnd(held.Run, end) // what the record shows, whatever fence the agent named
+			d.learntRead(period, held.Run, end) // what the record shows, whatever fence the agent named
 		}
 		switch {
 		case errors.Is(err, model.ErrNotFound):
@@ -641,6 +607,12 @@ func (d *AgentDispatch) settledOfHeld(
 			continue
 		case err != nil:
 			return nil, nil, err
+		}
+		switch shown, err := d.shownHeld(ctx, *run, key, held); {
+		case err != nil:
+			return nil, nil, err
+		case shown:
+			continue // whatever the list of what the agent holds left out
 		}
 		records[held.Run] = run
 		frame := protocol.Settled{
@@ -652,6 +624,27 @@ func (d *AgentDispatch) settledOfHeld(
 		}
 	}
 	return settled, records, nil
+}
+
+// shownHeld says whether the row of held, read as run, shows the agent holding it under that fence:
+// a command's run names its agent, a build's or unit's assignment is read.
+func (d *AgentDispatch) shownHeld(ctx context.Context, run model.Run, key uuid.UUID, held model.HeldRun) (bool, error) {
+	switch {
+	case run.State != model.RunStateRunning:
+		return false, nil
+	case run.AgentID != nil:
+		return *run.AgentID == key && run.Fence() == held.Fence, nil
+	case d.readAssignment == nil:
+		return false, nil
+	}
+	assignment, err := d.readAssignment(ctx, held.Run)
+	if errors.Is(err, model.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return assignment.IsOf(key, held.Fence), nil
 }
 
 // unknownRun reports a run an agent holds that the record does not show as its running assignment
@@ -678,6 +671,11 @@ func (d *AgentDispatch) Disconnected(key uuid.UUID, generation int64) {
 	defer d.assign() // once unlocked: a run that waited for this agent's image now waits bounded
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
+	d.leave(key, generation)
+}
+
+// leave forgets the agent's connection of generation; the caller holds the mutex.
+func (d *AgentDispatch) leave(key uuid.UUID, generation int64) {
 	// B85: the grace runs from the end of the current connection; a connection whose welcome
 	// failed has no entry, and nothing newer replaced it.
 	if agent, found := d.agents[key]; !found || agent.generation == generation {

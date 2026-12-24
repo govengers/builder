@@ -34,7 +34,7 @@ func (d *AgentDispatch) unitsRunEnded(run uuid.UUID, state model.RunState) {
 			held = append(held, unit)
 		}
 	}
-	ctx := d.ctx
+	ctx := d.leadingContext()
 	d.mutex.Unlock()
 	if ctx == nil || len(held) == 0 {
 		return

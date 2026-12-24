@@ -171,22 +171,20 @@ type AgentDispatch struct {
 	metrics dispatchMetrics
 	stages  StageObserver
 	paused  bool
-	untold  []untold // assignments whose `settled` waits for a confirmed leadership (tell)
-	// One retry of decideUntold is armed at most; untoldStop is its timer's, for Stop.
-	untoldTries int
-	untoldSaid  string // why the last pass could not read, empty if it could
-	untoldArmed bool
-	untoldStop  func() bool
 	// settles is what waits to be told of each pair's `settled` (agentsettle.go).
 	settles map[settlePair]*settlement
 	// holding assigns nothing while the queued runs are not all offered yet (B139); unlike a
 	// pause it leaves the deadlines to run.
 	holding bool
-	pauses  int  // the pauses so far: a read that one crossed says nothing
+	pauses  int  // the pauses so far: a drain's answer that one crossed says nothing (B153)
 	retry   bool // a retry of the assignment is armed
-	// period counts the resumes: a resume takes over what a build's write or a source's call
-	// that began before it was making the dispatch's (owns).
+	// period counts the resumes, with standbys the pauses too (endPeriod): a resume takes over what
+	// a build's write or a source's call that began before it was making the dispatch's (owns).
 	period uint64
+	// leading is what the work of this period runs on with standbys, made at its first use
+	// (leadingContext).
+	leading    context.Context //nolint:containedctx // ends with the period, not with a call
+	endLeading context.CancelFunc
 }
 
 // dispatched is an assignment an agent owns: its agent, fence and project. One being written has
@@ -346,10 +344,15 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	delete(d.commands, run)
 	agent := d.agents[held.agent]
 	_, units := d.unitRuns[run]
-	pauses := d.pauses
+	period, leading := d.period, d.leadingContext()
 	d.mutex.Unlock()
 	if found && agent != nil {
-		d.tell(agent, pauses, settledFrame(run, held.fence, ended.State, false), &ended)
+		frame := settledFrame(run, held.fence, ended.State, false)
+		if d.standbys() {
+			go d.tellRead(leading, agent, period, frame, &ended) // the feed waits for no commit
+		} else {
+			d.tell(agent, period, frame, &ended)
+		}
 	}
 	if units {
 		d.unitsRunEnded(run, ended.State)
@@ -440,7 +443,10 @@ func (d *AgentDispatch) Counts() (executing, waiting int) {
 	return len(d.running), len(d.queue.waiting)
 }
 
-// Pause implements Agents: a paused server assigns nothing (B81).
+// Pause implements Agents: a paused server assigns nothing (B81). With standbys the end of a
+// pause, a confirmed resume, is as a takeover to the agents: before anything is dispatched their
+// connections are closed, so that each says again what it holds and has finished, and the record,
+// confirmed now, decides (B162).
 func (d *AgentDispatch) Pause(paused bool) {
 	d.mutex.Lock()
 	d.paused = paused
@@ -448,23 +454,33 @@ func (d *AgentDispatch) Pause(paused bool) {
 	var sends []func()
 	if paused {
 		d.pauses++
+		if d.standbys() {
+			d.endPeriod()
+			d.leading, d.endLeading = context.WithCancel(context.Background())
+			d.endLeading() // until the resume there is no period: what a pause starts ends at once
+		}
+	} else if d.leading != nil && d.leading.Err() != nil {
+		d.leading, d.endLeading = nil, nil // a pause without a resume, as the start's
+	}
+	rejoin := !paused && d.period > 0 && d.hub.standbys
+	if rejoin {
+		d.rejoin() // ahead of the settlements: a connection's go with it
 	}
 	if !paused {
 		overdue = d.takeOverdue()
-		d.setAsideSettlements()
-	}
-	if !paused {
 		sends = d.resumeSettlements()
 	}
 	d.mutex.Unlock()
 	for _, send := range sends {
 		send()
 	}
+	if rejoin {
+		d.hub.rejoin()
+	}
 	for _, expired := range overdue {
 		go expired()
 	}
 	if !paused {
-		go d.decideUntold()
 		d.assign()
 		d.confirmAllDrained()
 	}
@@ -622,7 +638,7 @@ func (d *AgentDispatch) recoverRunCopiesLocked(ended []model.Run, now time.Time)
 // at once.
 func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	d.mutex.Lock()
-	d.period++
+	d.endPeriod()
 	// What the period before counted against a run's planning or its image ends with it (B143).
 	for position := range d.queue.waiting {
 		d.queue.waiting[position].planningTries = planningTries{}
@@ -708,7 +724,7 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 	d.mutex.Unlock()
 	var failures []error
 	for run, held := range pending {
-		pauses := d.pausesSoFar()
+		period := d.periodSoFar()
 		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 		current, end, err := d.readEnd(reading, run)
 		cancel()
@@ -716,7 +732,7 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 			failures = append(failures, err)
 			continue
 		}
-		d.settle(ctx, run, held, endRead{run: current, end: end, pauses: pauses})
+		d.settle(ctx, run, held, endRead{run: current, end: end, period: period})
 	}
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -725,7 +741,7 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 		return failures
 	}
 	d.settlingTries++
-	serving := d.ctx
+	serving := d.leadingContext()
 	if serving == nil || serving.Err() != nil || d.settleArmed || d.stopped {
 		return failures
 	}
@@ -743,15 +759,17 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 }
 
 // endRead is what a read of an assignment that left running answered (readEnd): no run where the
-// record has none of it, and nothing to settle. pauses is pausesSoFar from before the read.
+// record has none of it, and nothing to settle. period is periodSoFar from before the read.
 type endRead struct {
 	run    *model.Run
 	end    endMark
-	pauses int
+	period uint64
 }
 
-// settle settles an assignment that left running in a pause, by what its read answered.
-func (d *AgentDispatch) settle(_ context.Context, run uuid.UUID, held dispatched, read endRead) {
+// settle settles an assignment that left running in a pause, by what its read answered. What it
+// forgets on a read not confirmed yet the next resume reads back from the record; only the agent's
+// forgetting cannot be taken back, which tell guards.
+func (d *AgentDispatch) settle(ctx context.Context, run uuid.UUID, held dispatched, read endRead) {
 	d.mutex.Lock()
 	if d.settling[run] != held {
 		d.mutex.Unlock()
@@ -780,7 +798,7 @@ func (d *AgentDispatch) settle(_ context.Context, run uuid.UUID, held dispatched
 	}
 	d.mutex.Unlock()
 	if ended && agent != nil {
-		d.tell(agent, read.pauses, settledFrame(run, held.fence, current.State, false), current)
+		d.tellRead(ctx, agent, read.period, settledFrame(run, held.fence, current.State, false), current)
 	}
 }
 
@@ -792,7 +810,10 @@ func (d *AgentDispatch) Run(ctx context.Context) error {
 	clear(d.revoking)
 	d.mutex.Unlock()
 	for _, key := range revoked { // revocations a check found before the dispatch served (B82)
-		go d.giveUpAll(ctx, runEnd{agent: key, summary: model.SummaryAgentRevoked})
+		d.mutex.Lock()
+		leading := d.leadingContext()
+		d.mutex.Unlock()
+		go d.giveUpAll(leading, runEnd{agent: key, summary: model.SummaryAgentRevoked})
 	}
 	go d.recordReleases(ctx)
 	go d.watchStranded(ctx)
@@ -825,9 +846,6 @@ func (d *AgentDispatch) Stop() {
 	for _, entry := range d.settles {
 		entry.disarm()
 	}
-	if d.untoldStop != nil {
-		d.untoldStop()
-	}
 	if d.settleStop != nil {
 		d.settleStop()
 		d.settleArmed, d.settleStop = false, nil
@@ -856,6 +874,58 @@ func (d *AgentDispatch) assign() {
 	d.offerUnits()       // the units runs' units take an agent's free slots first (B123)
 	d.assignWaiting()
 	d.mutex.Unlock()
+}
+
+// endPeriod ends the leading period (B81): what began in it is not taken up or sent any more.
+// With standbys its work ends too, with the context it runs on, and what a failover may have
+// taken back of what it learnt is forgotten: nothing begun before a pause acts after the resume,
+// which finds in the record what is still due (B162). The caller holds the mutex.
+func (d *AgentDispatch) endPeriod() {
+	d.period++
+	if d.hub == nil || !d.hub.standbys {
+		return
+	}
+	if d.endLeading != nil {
+		d.endLeading()
+		d.leading, d.endLeading = nil, nil
+	}
+	for run, written := range d.writing {
+		written.found = nil // only what this period reads says that the write landed
+		d.writing[run] = written
+	}
+	clear(d.ended)
+	if d.settleStop != nil {
+		d.settleStop() // its retry ran on the period's context
+		d.settleArmed, d.settleStop = false, nil
+	}
+	d.forgetEndMarks()
+}
+
+// leadingContext is what the work the dispatch starts runs on: Run's, with standbys one that ends
+// with the leading period, and an ended one from a pause until the resume takes it up; nil before
+// Run. The caller holds the mutex.
+func (d *AgentDispatch) leadingContext() context.Context {
+	if d.ctx == nil || d.hub == nil || !d.hub.standbys {
+		return d.ctx
+	}
+	if d.leading == nil {
+		d.leading, d.endLeading = context.WithCancel(d.ctx)
+	}
+	return d.leading
+}
+
+// late says whether an answer to work that ran on ctx comes too late to count (B162): with
+// standbys, its leading period is over. It is to be thrown away. The agent of key may have said its
+// hello before the record held what the answer says, so a server that leads again closes its
+// connection once more. The caller holds no mutex.
+func (d *AgentDispatch) late(ctx context.Context, key uuid.UUID) bool {
+	d.mutex.Lock()
+	lapsed, paused := d.standbys() && ctx.Err() != nil, d.paused
+	d.mutex.Unlock()
+	if lapsed && !paused {
+		d.hub.rejoinOne(key)
+	}
+	return lapsed
 }
 
 // serving says whether the dispatch assigns now; the caller holds the mutex.
@@ -902,8 +972,7 @@ func (d *AgentDispatch) assignAtMost(most int) (taken int) {
 		agent.pending++
 		d.writing[next.run] = dispatched{agent: agent.key, project: next.project}
 		d.inflight[agent.key]++
-		ctx := d.ctx
-		go d.write(ctx, agent, next, d.period)
+		go d.write(d.leadingContext(), agent, next, d.period)
 		taken++
 	}
 	d.armImageWait(earliest)
@@ -1004,7 +1073,7 @@ func (d *AgentDispatch) write(ctx context.Context, agent *dispatchedAgent, waiti
 	d.assign()
 }
 
-// errOvertaken is a write of a period that is over: nothing was written.
+// errOvertaken is of a period that is over: a write of it wrote nothing, a read of it does not count.
 var errOvertaken = errors.New("another leading period took over")
 
 // The outcomes of an assignment's write.
@@ -1033,7 +1102,10 @@ func (d *AgentDispatch) afterWrite(
 ) assignResult {
 	var gone error
 	if err == nil {
-		gone = d.lockStanding(runWrite{run: waiting.run, agent: agent, period: period})
+		var standing *model.Run
+		if standing, gone = d.lockStanding(runWrite{run: waiting.run, agent: agent, period: period}); standing != nil {
+			assigned = standing
+		}
 	} else {
 		d.mutex.Lock()
 	}
@@ -1110,35 +1182,36 @@ type runWrite struct {
 
 // lockStanding takes the mutex to register what a write committed. Once another leading period
 // began than the write's, only what the record shows running on the agent's session, read since,
-// is registered, for what ended in the pause told the dispatch nothing: ErrRunEnded otherwise. A
-// read that fails is tried again. The caller holds no mutex and holds it on return.
-func (d *AgentDispatch) lockStanding(write runWrite) error {
+// is registered, for what ended in the pause told the dispatch nothing: ErrRunEnded otherwise. It
+// answers that row, which takes the place of the write's answer, nil while the write's period
+// stands. A read that fails is tried again. The caller holds no mutex and holds it on return.
+func (d *AgentDispatch) lockStanding(write runWrite) (standing *model.Run, err error) {
 	d.mutex.Lock()
 	for period := write.period; period != d.period; {
 		period = d.period
-		ctx := d.ctx
+		ctx := d.leadingContext()
 		d.mutex.Unlock()
-		err := d.stillAssigned(ctx, write)
+		standing, err = d.stillAssigned(ctx, write)
 		d.mutex.Lock()
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return standing, nil
 }
 
-func (d *AgentDispatch) stillAssigned(ctx context.Context, write runWrite) error {
+func (d *AgentDispatch) stillAssigned(ctx context.Context, write runWrite) (standing *model.Run, err error) {
 	if write.agent == nil {
-		return ErrRunEnded // nothing to send it to: the resume took what the record holds
+		return nil, ErrRunEnded // nothing to send it to: the resume took what the record holds
 	}
-	_, err := retry(ctx, func() error {
-		_, err := d.assignedBefore(ctx, write.run, write.agent)
+	_, err = retry(ctx, func() error {
+		standing, err = d.assignedBefore(ctx, write.run, write.agent)
 		return err
 	}, movedMeanwhile)
 	if movedMeanwhile(err) {
-		return fmt.Errorf("%w: %w", ErrRunEnded, err)
+		return nil, fmt.Errorf("%w: %w", ErrRunEnded, err)
 	}
-	return err
+	return standing, err
 }
 
 // movedMeanwhile says whether an assignment's write failed because its run is no longer queued:

@@ -429,9 +429,8 @@ func TestTheDismissalTakesWhatIsOpenAtOnceAndWaitsForNoBlockedClose(t *testing.T
 	<-resumed
 }
 
-// With standbys nothing that lets an agent forget goes out while the server has not confirmed that
-// it leads (B162): `settled` waits for the pause's end.
-func TestAPausedLeaderWithStandbysKeepsItsSettledUntilItLeads(t *testing.T) {
+// A leader with standbys that pauses tells no agent to forget what it read ended (B162).
+func TestAPausedLeaderWithStandbysSendsNoSettled(t *testing.T) {
 	t.Parallel()
 	for _, standbys := range []bool{true, false} {
 		connection := make(sentFrames, 4)
@@ -440,25 +439,19 @@ func TestAPausedLeaderWithStandbysKeepsItsSettledUntilItLeads(t *testing.T) {
 		run := uuid.New()
 		held := dispatched{agent: agent.key, fence: 1}
 		dispatch.settling[run] = held
-		dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) {
-			return &model.Run{ID: run, State: model.RunStateCancelled}, nil
-		}
 		dispatch.Pause(true)
-		dispatch.settle(t.Context(), run, held, endRead{run: &model.Run{ID: run, State: model.RunStateCancelled}, end: endedForGood})
+
+		dispatch.settle(t.Context(), run, held, endRead{run: &model.Run{ID: run, State: model.RunStateCancelled}, end: endedForGood, period: dispatch.periodSoFar()})
+
 		if !standbys {
 			require.Len(t, connection, 1, "without standbys as before")
 			continue
 		}
 		require.Empty(t, connection)
-		require.True(t, dispatch.unconfirmedSince(dispatch.pausesSoFar()), "nor does a welcome go out")
+		require.True(t, dispatch.unconfirmedSince(dispatch.periodSoFar()), "nor does a welcome go out")
 		dispatch.Pause(false)
-		select {
-		case frame := <-connection:
-			require.Equal(t, run, frame.(protocol.Settled).Assignment)
-		case <-time.After(10 * time.Second): //nolint:forbidigo // bounds a wait for the frame
-			t.Fatal("no settled after the pause")
-		}
-		require.False(t, dispatch.unconfirmedSince(dispatch.pausesSoFar()))
+		require.False(t, dispatch.unconfirmedSince(dispatch.periodSoFar()))
+		require.Empty(t, connection, "the welcome of the connection anew answers it")
 	}
 }
 

@@ -851,6 +851,35 @@ func welcomedOnce(t *testing.T, fence int, next func(conn *websocket.Conn)) *fra
 	})
 }
 
+// A confirmed resume closes a welcomed connection with 4503 while the server leads (B162): the
+// agent is back after the backoff's first wait, idle or holding, not after a grown backoff.
+func TestAWelcomedConnectionClosedByALeaderIsDialledAgainAtOnce(t *testing.T) {
+	t.Parallel()
+	for name, holding := range map[string]bool{"idle": false, "holding": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var dials atomic.Int32
+			closed, returned := make(chan time.Time, 1), make(chan time.Time, 1)
+			fake := newFrameServer(t, func(conn *websocket.Conn) {
+				switch dials.Add(1) {
+				case 1:
+					_ = conn.WriteJSON(protocol.Welcome{Type: protocol.TypeWelcome, Epoch: 1, Generation: 1, GraceSeconds: 600, FenceSeconds: protocol.FenceBound(570)})
+					closed <- time.Now()
+					closeWith(protocol.CloseNotLeader)(conn)
+				case 2:
+					returned <- time.Now()
+					welcome(conn)
+				}
+			})
+			side := run(t, fake.server.URL, "bld_key", socket.Rhythm{}) // the agent's own waits
+			side.holding.Store(holding)
+			waited := (<-returned).Sub(<-closed)
+			t.Logf("dialled again %s after the 4503", waited)
+			require.Less(t, waited, 2*time.Second)
+		})
+	}
+}
+
 // The agent fences after the silence its welcome named, not its own (B85).
 func TestTheAgentFencesAtTheWelcomesBound(t *testing.T) {
 	t.Parallel()

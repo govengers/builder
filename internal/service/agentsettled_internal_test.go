@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync/atomic"
 	"testing"
@@ -15,126 +14,6 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 )
-
-// keptSettled is a dispatch with standbys that kept one `settled` through a pause and leads again,
-// confirmed; decideUntold is the test's to call.
-type keptSettled struct {
-	dispatch *AgentDispatch
-	sent     sentFrames
-	retries  *[]*firedDeadline
-	events   []string
-	run      uuid.UUID
-}
-
-func keepASettled(t *testing.T) *keptSettled {
-	t.Helper()
-	dispatch, _, retries := boundsDispatch(t, true)
-	sent := make(sentFrames, 4)
-	agent := &dispatchedAgent{key: uuid.New(), connection: sent, delivered: deliveries{}, opened: true}
-	kept := &keptSettled{dispatch: dispatch, sent: sent, retries: retries, run: uuid.New()}
-	dispatch.agents[agent.key] = agent
-	dispatch.emitter = wideevent.EmitterFunc(func(event *wideevent.Event) {
-		name, _ := event.FieldsMap()["name"].(string)
-		kept.events = append(kept.events, name)
-	})
-	dispatch.paused = true
-	dispatch.tell(agent, dispatch.pausesSoFar(), protocol.Settled{Type: protocol.TypeSettled, Assignment: kept.run, Fence: 1}, nil)
-	require.Empty(t, sent)
-	dispatch.paused = false
-	return kept
-}
-
-func (k *keptSettled) reads(answer func() (*model.Run, error)) {
-	k.dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { return answer() }
-}
-
-func (k *keptSettled) cancelled() (*model.Run, error) {
-	return &model.Run{ID: k.run, State: model.RunStateCancelled}, nil
-}
-
-// A pass that panics says so and is tried again.
-func TestASettledOfAPassThatPanickedIsSentByTheRetry(t *testing.T) {
-	t.Parallel()
-	kept := keepASettled(t)
-	kept.reads(func() (*model.Run, error) { panic("the record's reader") })
-
-	kept.dispatch.decideUntold()
-
-	require.Equal(t, []string{"agent.settle.panic"}, kept.events)
-	require.Empty(t, kept.sent)
-	kept.reads(kept.cancelled)
-	require.Len(t, *kept.retries, 1)
-	(*kept.retries)[0].work()
-	require.Len(t, kept.sent, 1)
-}
-
-// A read that fails after the confirmed resume is tried again by itself, and its reason is said
-// once however often it fails.
-func TestASettledWhoseReadFailedIsSentByTheRetry(t *testing.T) {
-	t.Parallel()
-	kept := keepASettled(t)
-	failures := 2
-	kept.reads(func() (*model.Run, error) {
-		if failures > 0 {
-			failures--
-			return nil, errors.New("no database")
-		}
-		return kept.cancelled()
-	})
-
-	kept.dispatch.decideUntold()
-	require.Empty(t, kept.sent)
-	require.Len(t, *kept.retries, 1)
-	(*kept.retries)[0].work()
-	require.Empty(t, kept.sent)
-	require.Len(t, *kept.retries, 2)
-	(*kept.retries)[1].work()
-
-	require.Len(t, kept.sent, 1, "with no further pause")
-	require.Equal(t, []string{"agent.settle"}, kept.events, "said once")
-}
-
-// A read that a pause overtook says nothing before the next confirmed resume.
-func TestASettledReadAcrossAPauseWaitsForTheNextResume(t *testing.T) {
-	t.Parallel()
-	kept := keepASettled(t)
-	kept.reads(func() (*model.Run, error) {
-		kept.dispatch.mutex.Lock()
-		defer kept.dispatch.mutex.Unlock()
-		kept.dispatch.paused = true
-		kept.dispatch.pauses++
-		return kept.cancelled()
-	})
-
-	kept.dispatch.decideUntold()
-	require.Empty(t, kept.sent)
-	(*kept.retries)[0].work() // still paused: the pass decides nothing
-	require.Empty(t, kept.sent)
-
-	kept.reads(kept.cancelled)
-	kept.dispatch.paused = false
-	kept.dispatch.decideUntold()
-	require.Len(t, kept.sent, 1)
-}
-
-// A build's assignment that the record shows its agent to hold again under that fence is not
-// settled; under another fence it is.
-func TestAKeptSettledOfABuildHeldAgainIsDropped(t *testing.T) {
-	t.Parallel()
-	for fence, sent := range map[int64]int{1: 0, 2: 1} {
-		kept := keepASettled(t)
-		agent := kept.dispatch.untold[0].agent
-		kept.reads(func() (*model.Run, error) { return nil, model.ErrNotFound })
-		kept.dispatch.readAssignment = func(context.Context, uuid.UUID) (*model.Assignment, error) {
-			return &model.Assignment{ID: kept.run, Agent: agent.key, Fence: fence, Kind: model.AssignmentKindBuild, State: model.AssignmentStateAssigned}, nil
-		}
-
-		kept.dispatch.decideUntold()
-
-		require.Len(t, kept.sent, sent, "held under fence %d", fence)
-		require.Empty(t, kept.dispatch.untold)
-	}
-}
 
 // slowCacheWriter is a key's cache_writer whose first read the test holds.
 type slowCacheWriter struct {
@@ -173,81 +52,344 @@ var settleCallers = map[string]settleCaller{
 }
 
 // A pause and a resume between the read and the send, whoever settles, leave the frame unsaid: the
-// record may have changed in between, so it is decided anew from what it shows then (B162).
-func TestASettledReadBeforeAPauseIsDecidedAnew(t *testing.T) {
+// record may have changed in between, and the welcome of the connection anew answers it (B162).
+func TestASettledReadBeforeAPauseIsNotSent(t *testing.T) {
 	t.Parallel()
 	for name, settle := range settleCallers {
-		for _, heldAgain := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, held again: %t", name, heldAgain), func(t *testing.T) {
-				t.Parallel()
-				settleOverAPause(t, settle, heldAgain)
-			})
-		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			frames := make(sentFrames, 4)
+			dispatch, agent, _ := servingDispatch(t, frames)
+			dispatch.hub.standbys = true
+			writer := slowCacheWriter{&atomic.Bool{}, make(chan struct{}), make(chan struct{})}
+			dispatch.cacheWriters = writer
+			run := model.Run{ID: uuid.New(), AgentID: &agent.key, Assignment: &model.Assignment{Agent: agent.key, Fence: 1}, State: model.RunStateFinished, Verdict: model.VerdictGreen, RequestedBy: uuid.New()}
+			dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { read := run; return &read, nil }
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				settle(t.Context(), dispatch, agent, run)
+			}()
+			<-writer.waiting
+			dispatch.Pause(true)
+			dispatch.Pause(false)
+			close(writer.release)
+			<-done
+			select {
+			case frame := <-frames:
+				t.Fatalf("read before the pause, sent %+v", frame)
+			case <-time.After(500 * time.Millisecond): //nolint:forbidigo // that nothing is sent has no event
+			}
+		})
 	}
 }
 
-// settleOverAPause runs settle with a pause and a resume inside its promotion check, the record
-// showing the run running again from the pause on if heldAgain.
-func settleOverAPause(t *testing.T, settle settleCaller, heldAgain bool) {
+// overtakenUnit is a leader with standbys that holds a unit and the agent's verdict of it.
+type overtakenUnit struct {
+	dispatch   *AgentDispatch
+	agent      *dispatchedAgent
+	frames     sentFrames
+	unit       model.Assignment
+	registered verdictKey
+	verdict    *pendingVerdict
+}
+
+func holdAVerdict(t *testing.T) *overtakenUnit {
 	t.Helper()
 	frames := make(sentFrames, 4)
 	dispatch, agent, _ := servingDispatch(t, frames)
 	dispatch.hub.standbys = true
-	writer := slowCacheWriter{&atomic.Bool{}, make(chan struct{}), make(chan struct{})}
-	dispatch.cacheWriters = writer
-	run := model.Run{ID: uuid.New(), AgentID: &agent.key, Assignment: &model.Assignment{Agent: agent.key, Fence: 1}, State: model.RunStateFinished, Verdict: model.VerdictGreen, RequestedBy: uuid.New()}
-	var runsAgain atomic.Bool
-	dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) {
-		read := run
-		if runsAgain.Load() {
-			read.State, read.Verdict = model.RunStateRunning, ""
-		}
-		return &read, nil
+	run := unitsRunOn(agent)
+	unit := heldUnitOf(agent, run.ID)
+	unit.Payload = unitPayload()
+	dispatch.units[unit.ID], dispatch.running[unit.ID] = unit, dispatched{agent: agent.key, fence: unit.Fence}
+	dispatch.backstops[unit.ID] = &deadline{stop: func() bool { return true }}
+	finished := protocol.Finished{Type: protocol.TypeFinished, Assignment: unit.ID, Fence: unit.Fence}
+	held := &overtakenUnit{
+		dispatch: dispatch, agent: agent, frames: frames, unit: unit, registered: verdictKey{run: unit.ID, agent: agent.key},
+		verdict: &pendingVerdict{key: agent.key, finished: finished, wake: make(chan struct{}, 1), stop: make(chan struct{})},
 	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		settle(t.Context(), dispatch, agent, run)
-	}()
-	<-writer.waiting
-	dispatch.Pause(true)
-	runsAgain.Store(heldAgain)
-	dispatch.Pause(false)
-	close(writer.release)
-	<-done
-	if !heldAgain {
-		select {
-		case frame := <-frames:
-			require.Equal(t, run.ID, frame.(protocol.Settled).Assignment)
-		case <-time.After(5 * time.Second): //nolint:forbidigo // the bound of a failing test
-			t.Fatal("the settled is not decided anew")
-		}
-		return
-	}
-	select {
-	case frame := <-frames:
-		t.Fatalf("the record shows the run running, got %+v", frame)
-	case <-time.After(500 * time.Millisecond): //nolint:forbidigo // that nothing is sent has no event
+	dispatch.verdicts[held.registered] = held.verdict
+	return held
+}
+
+// pauseAndResume is a failover between two of the leader's steps.
+func (h *overtakenUnit) pauseAndResume() {
+	h.dispatch.Pause(true)
+	h.dispatch.Pause(false)
+}
+
+// leading is what the dispatch's work runs on now.
+func (h *overtakenUnit) leading() context.Context {
+	h.dispatch.mutex.Lock()
+	defer h.dispatch.mutex.Unlock()
+	return h.dispatch.leadingContext()
+}
+
+// ended is the unit's row as a failover may take it back.
+func (h *overtakenUnit) ended() *model.Assignment {
+	row := finishedAt(h.unit, h.unit.Fence)
+	row.State = model.AssignmentStateGivenUp
+	return &row
+}
+
+// A confirmed resume is to the agents as a takeover: their connections go, with the verdicts not
+// written and the ends marked, and the run runs on (B162).
+func TestAConfirmedResumeForgetsTheConnectionsAndWhatAPauseLeftOfEnds(t *testing.T) {
+	t.Parallel()
+	for _, standbys := range []bool{true, false} {
+		t.Run(fmt.Sprintf("standbys %t", standbys), func(t *testing.T) {
+			t.Parallel()
+			held := holdAVerdict(t)
+			held.dispatch.hub.standbys = standbys
+			defer held.dispatch.beginRead()()
+			held.dispatch.learntEnd(held.agent.key, endedForGood)
+
+			held.dispatch.Pause(true)
+			held.dispatch.learntEnd(held.unit.ID, endedForGood) // a commit answered during the pause
+			held.dispatch.Pause(false)
+
+			held.dispatch.mutex.Lock()
+			defer held.dispatch.mutex.Unlock()
+			require.Contains(t, held.dispatch.units, held.unit.ID, "the run runs on")
+			if !standbys {
+				require.Same(t, held.agent, held.dispatch.agents[held.agent.key])
+				require.Same(t, held.verdict, held.dispatch.verdicts[held.registered])
+				require.Contains(t, held.dispatch.endedMeanwhile, held.agent.key)
+				return
+			}
+			require.Empty(t, held.dispatch.agents)
+			require.Empty(t, held.dispatch.verdicts)
+			require.Empty(t, held.dispatch.endedMeanwhile)
+			require.Contains(t, held.dispatch.graces, held.agent.key)
+		})
 	}
 }
 
-// The resume that would have decided a kept one may be over when it is kept: it is decided at once.
-func TestASettledOfAPauseThatIsOverIsDecidedAtOnce(t *testing.T) {
+// A give-up's row, read back because the write was refused, forgets nothing and tells nothing if a
+// pause overtook the attempt or the read, or if it shows the agent still holding the fence.
+func TestAGiveUpsRowForgetsNothingThatStillCounts(t *testing.T) {
 	t.Parallel()
-	frames := make(sentFrames, 4)
-	dispatch, agent, _ := servingDispatch(t, frames)
-	dispatch.hub.standbys = true
-	run := uuid.New()
-	dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) {
-		return &model.Run{ID: run, State: model.RunStateCancelled}, nil
+	for name, arrange := range map[string]func(held *overtakenUnit){
+		"a pause in the attempt, the unit still held": func(held *overtakenUnit) {
+			held.dispatch.giveUpUnit = func(context.Context, uuid.UUID, model.GiveUp, func(context.Context, model.Assignment) error) (*model.Assignment, error) {
+				held.pauseAndResume()
+				return nil, model.ErrConflict
+			}
+			held.dispatch.readAssignment = func(context.Context, uuid.UUID) (*model.Assignment, error) { return &held.unit, nil }
+		},
+		"a pause in the attempt, the unit ended": func(held *overtakenUnit) {
+			held.dispatch.giveUpUnit = func(context.Context, uuid.UUID, model.GiveUp, func(context.Context, model.Assignment) error) (*model.Assignment, error) {
+				held.pauseAndResume()
+				return nil, model.ErrConflict
+			}
+			held.dispatch.readAssignment = func(context.Context, uuid.UUID) (*model.Assignment, error) { return held.ended(), nil }
+		},
+		"a pause in the read": func(held *overtakenUnit) {
+			held.dispatch.giveUpUnit = func(context.Context, uuid.UUID, model.GiveUp, func(context.Context, model.Assignment) error) (*model.Assignment, error) {
+				return nil, model.ErrConflict
+			}
+			held.dispatch.readAssignment = func(context.Context, uuid.UUID) (*model.Assignment, error) {
+				held.pauseAndResume()
+				return held.ended(), nil
+			}
+		},
+		"no pause, the unit still held": func(held *overtakenUnit) {
+			held.dispatch.giveUpUnit = func(context.Context, uuid.UUID, model.GiveUp, func(context.Context, model.Assignment) error) (*model.Assignment, error) {
+				return nil, model.ErrConflict
+			}
+			held.dispatch.readAssignment = func(context.Context, uuid.UUID) (*model.Assignment, error) { return &held.unit, nil }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			held := holdAVerdict(t)
+			arrange(held)
+
+			held.dispatch.giveUp(held.leading(), runEnd{run: held.unit.ID, agent: held.agent.key, fence: held.unit.Fence, summary: model.SummaryAgentDidNotReport, unit: true})
+
+			held.dispatch.mutex.Lock()
+			defer held.dispatch.mutex.Unlock()
+			require.Contains(t, held.dispatch.units, held.unit.ID)
+			if len(held.frames) > 0 {
+				t.Fatalf("told %+v", <-held.frames)
+			}
+		})
 	}
+}
 
-	dispatch.tell(agent, dispatch.pausesSoFar()-1, settledFrame(run, 1, model.RunStateCancelled, false), nil)
+// What a read showed that a pause overtook marks no end, which would keep a welcome from taking the
+// assignment.
+func TestAnEndReadAcrossAPauseIsNotMarked(t *testing.T) {
+	t.Parallel()
+	for name, look := range map[string]func(t *testing.T, held *overtakenUnit){
+		"after a refused write": func(t *testing.T, held *overtakenUnit) { held.dispatch.markAsRecorded(t.Context(), held.unit.ID) },
+		"at a welcome": func(t *testing.T, held *overtakenUnit) {
+			_, _, err := held.dispatch.settledOfHeld(t.Context(), held.agent.key, []model.HeldRun{{Run: held.unit.ID, Fence: held.unit.Fence}}, nil)
+			require.NoError(t, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			held := holdAVerdict(t)
+			held.dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) {
+				held.pauseAndResume()
+				return &model.Run{ID: held.unit.ID, State: model.RunStateCancelled}, nil
+			}
+			defer held.dispatch.beginRead()()
 
-	select {
-	case frame := <-frames:
-		require.Equal(t, run, frame.(protocol.Settled).Assignment)
-	case <-time.After(5 * time.Second): //nolint:forbidigo // the bound of a failing test
-		t.Fatal("the settled is not decided")
+			look(t, held)
+
+			require.NotContains(t, held.dispatch.endedMeanwhile, held.unit.ID)
+		})
+	}
+}
+
+// Without standbys a report sent again while a refusal is read changes nothing: the verdict is done.
+func TestWithoutStandbysARepeatedReportDoesNotKeepARefusedVerdict(t *testing.T) {
+	t.Parallel()
+	held := holdAVerdict(t)
+	held.dispatch.hub.standbys = false
+	newer := held.unit
+	newer.Fence++
+	held.dispatch.readAssignment = func(context.Context, uuid.UUID) (*model.Assignment, error) {
+		held.dispatch.report(held.agent.key, held.agent.generation, held.verdict.finished, nil)
+		return &newer, nil
+	}
+	ctx := wideevent.NewContext(t.Context(), wideevent.Begin(held.dispatch.emitter, "test"))
+
+	require.True(t, held.dispatch.verdictDone(ctx, held.registered, held.verdict, held.verdict.finished, writtenVerdict{err: model.ErrConflict}))
+}
+
+// A cancellation read before a pause and taken up in it forgets the run's verdict; the run is held
+// again by the confirmed record, so nothing is told and the agent joins anew to report it (B162).
+func TestAWithdrawalAcrossAPauseLeavesTheAgentToReportAgain(t *testing.T) {
+	t.Parallel()
+	held := holdAVerdict(t)
+	now := time.Now()
+	id := uuid.New()
+	run := model.Run{ID: id, State: model.RunStateRunning, AgentID: &held.agent.key, StartedAt: &now, Assignment: &model.Assignment{ID: id, Agent: held.agent.key, Session: held.agent.session, Fence: 1, Kind: model.AssignmentKindCommand, State: model.AssignmentStateAssigned}}
+	recordOf(held.dispatch, func() []model.Run { return []model.Run{run} }, func() []model.Assignment { return nil })
+	held.dispatch.hub.standbys = true
+	held.dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { read := run; return &read, nil }
+	held.dispatch.units, held.dispatch.running = map[uuid.UUID]model.Assignment{}, map[uuid.UUID]dispatched{}
+	held.dispatch.mutex.Lock()
+	held.dispatch.registerRun(run, held.agent.key)
+	held.dispatch.mutex.Unlock()
+
+	held.dispatch.Pause(true)
+	cancelled := run
+	cancelled.State = model.RunStateCancelled
+	held.dispatch.Withdraw(cancelled)
+	require.Empty(t, held.dispatch.Resumed(t.Context()))
+	held.dispatch.Pause(false)
+
+	held.dispatch.mutex.Lock()
+	defer held.dispatch.mutex.Unlock()
+	require.Equal(t, int64(1), held.dispatch.running[id].fence)
+	require.Empty(t, held.dispatch.agents, "the agent joins anew")
+	require.Empty(t, held.frames)
+}
+
+// The end a resume marked before its confirmation failed does not keep the next one from taking
+// the assignment, whatever read is still open.
+func TestAFailedResumesEndMarkDoesNotOutliveIt(t *testing.T) {
+	t.Parallel()
+	held := holdAVerdict(t)
+	run := unitsRunOn(held.agent)
+	run.ID = held.unit.Run
+	restored := false
+	recordOf(held.dispatch, func() []model.Run { return []model.Run{run} }, func() []model.Assignment {
+		if restored {
+			return []model.Assignment{held.unit}
+		}
+		return nil
+	})
+	held.dispatch.hub.standbys = true
+	held.dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { return nil, model.ErrNotFound }
+	held.dispatch.readAssignment = func(context.Context, uuid.UUID) (*model.Assignment, error) {
+		if restored {
+			return &held.unit, nil
+		}
+		return held.ended(), nil
+	}
+	defer held.dispatch.beginRead()() // another read, open through both resumes
+
+	held.dispatch.Pause(true)
+	require.Empty(t, held.dispatch.Resumed(t.Context()))
+	held.dispatch.Pause(true) // the confirmation failed
+	restored = true
+	require.Empty(t, held.dispatch.Resumed(t.Context()))
+	held.dispatch.Pause(false)
+
+	_, taken := held.dispatch.unitAssignment(held.unit.ID)
+	require.True(t, taken)
+}
+
+// closedOn is a connection that hands over the code it is closed with.
+type closedOn struct {
+	sentFrames
+	codes chan int
+}
+
+func (c closedOn) Close(code int, _ string) { c.codes <- code }
+
+// A read of the record from before a pause, the agent's new hello answered in between and the end
+// in the record only afterwards: nothing is told on that read, and nothing would be told at all, so
+// the connection is closed once more for the agent to ask anew (B162). While the pause lasts, the
+// confirmed resume still to come does that.
+func TestASettlementThatMissedTheNewHelloHasTheAgentAskAnew(t *testing.T) {
+	t.Parallel()
+	for name, telling := range map[string]func(held *overtakenUnit, across func()){
+		"a settlement": func(held *overtakenUnit, across func()) {
+			period := held.dispatch.periodSoFar()
+			across()
+			held.dispatch.tell(held.agent, period, settledFrame(held.unit.ID, held.unit.Fence, model.RunStateCancelled, false), nil)
+		},
+		"a unit's row read back": func(held *overtakenUnit, across func()) {
+			leading := held.leading()
+			across()
+			require.False(t, held.dispatch.readUnitEnded(leading, *held.ended(), held.agent.key, held.unit.Fence))
+		},
+		"a repeated finished": func(held *overtakenUnit, across func()) {
+			held.dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) {
+				across()
+				return &model.Run{ID: held.unit.ID, State: model.RunStateCancelled}, nil
+			}
+			require.True(t, held.dispatch.settleRepeated(t.Context(), held.agent.key, held.agent.generation, held.verdict.finished))
+		},
+	} {
+		for _, leading := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, leading again %t", name, leading), func(t *testing.T) {
+				t.Parallel()
+				held := holdAVerdict(t)
+				anew := closedOn{sentFrames: make(sentFrames, 4), codes: make(chan int, 4)}
+
+				telling(held, func() {
+					held.dispatch.Pause(true)
+					if !leading {
+						return
+					}
+					held.dispatch.Pause(false)
+					held.dispatch.hub.mutex.Lock()
+					held.dispatch.hub.current = map[uuid.UUID]*agentLink{held.agent.key: {connection: anew}}
+					held.dispatch.hub.mutex.Unlock()
+					held.dispatch.mutex.Lock()
+					defer held.dispatch.mutex.Unlock()
+					held.dispatch.agents[held.agent.key] = &dispatchedAgent{key: held.agent.key, generation: held.agent.generation + 1, connection: anew, delivered: deliveries{}}
+				})
+
+				if leading {
+					select {
+					case code := <-anew.codes:
+						require.Equal(t, protocol.CloseNotLeader, code)
+					case <-time.After(time.Minute): //nolint:forbidigo // bounds the wait for the close
+						t.Fatal("the agent is not asked to say anew what it holds")
+					}
+				}
+				require.Empty(t, anew.sentFrames)
+				require.Empty(t, held.frames)
+			})
+		}
 	}
 }
