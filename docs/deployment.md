@@ -879,6 +879,7 @@ Lost connections, as measured on two hosts: a killed agent is noticed after abou
 - The server's and the agent's containers have 2 GiB each (`BUILDER_MEMORY`, `BUILDER_AGENT_MEMORY`), far more
   than the processes use: the kernel's cache of the checkouts' files and inodes counts against the limit too, and
   at 1 GiB a host with 8 places ran into it all the time, so every checkout waited for the kernel to reclaim.
+  Set each limit and its `GOMEMLIMIT` together; an existing `.env` keeps its own values.
 - PostgreSQL publishes no port. A sandbox's egress is open in M1 (design B70), so nothing private may be
   reachable on the host's addresses.
 - The server mounts `/var/lib/builder` at the same path (design "Layout of a host's data") and runs as
