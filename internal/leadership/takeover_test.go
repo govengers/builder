@@ -35,14 +35,28 @@ func named(t *testing.T, url, name string) *pgx.Conn {
 	return connection
 }
 
-// led is a database an installation led once, with standbys.
+// led is a database a server with standbys led once, at epoch 1, and left: its row stands still.
 func led(t *testing.T) (string, uuid.UUID) {
 	t.Helper()
 	url, installation := postgres.Database(t), uuid.New()
 	first := newStandby(t, url, installation, quick())
 	require.NoError(t, first.Acquire(t.Context()))
 	first.Close()
+	awaitSessionsGone(t, administration(t, url), installation)
 	return url, installation
+}
+
+// awaitSessionsGone waits for the database to have ended every session of the installation. Close
+// gives up a confirmation in flight without waiting for the database, which can still commit it:
+// only with its session gone does the row stand still.
+func awaitSessionsGone(t *testing.T, test *pgx.Conn, installation uuid.UUID) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var sessions int
+		err := test.QueryRow(t.Context(), "SELECT count(*) FROM pg_stat_activity WHERE application_name LIKE $1",
+			leadership.SessionPrefix(installation)+"%").Scan(&sessions)
+		return err == nil && sessions == 0
+	}, leaderEvent, 10*time.Millisecond, "the former leader's sessions are gone")
 }
 
 // holder is a session that holds the leader's lock under name, as a server's lock session does.
