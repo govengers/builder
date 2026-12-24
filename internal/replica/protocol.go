@@ -74,6 +74,7 @@ type Line struct {
 	// Complete and Time are of head, listed and alive; the time is the database's.
 	Complete bool      `json:"complete,omitempty"`
 	Time     time.Time `json:"time,omitzero"`
-	// Mark, of an alive line, is the value to say back once everything before it is on the disk.
+	// Mark, of an alive line, is the value to say back once everything before it is on the disk;
+	// of a file line, once that file, Size bytes of it, is.
 	Mark string `json:"mark,omitempty"`
 }

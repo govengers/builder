@@ -100,7 +100,7 @@ func NewTree(directory string) (*Tree, error) {
 	if !filepath.IsAbs(directory) {
 		return nil, errors.New("replica: an absolute data directory is required")
 	}
-	tree := &Tree{directory: directory, hashes: map[string]hashed{}, sync: syncDirectory}
+	tree := &Tree{directory: directory, hashes: map[string]hashed{}, sync: syncPath}
 	// A file that cannot be read is copies that never were whole.
 	if until, err := CopiedUntil(directory); err == nil {
 		tree.copiedUntil = until
@@ -114,7 +114,7 @@ func NewTree(directory string) (*Tree, error) {
 // the next start reads what is there. Set it before the first write.
 func (t *Tree) OnSyncFailure(told func(name string, err error)) { t.onFailure = told }
 
-// FailSyncs has the directory syncs answer what failing does, nil for as before: the failing
+// FailSyncs has the syncs, of directories and of files, answer what failing does, nil for as before: the failing
 // disk of a test, which no file system hands out on demand.
 func (t *Tree) FailSyncs(failing func(directory string) error) {
 	t.sync = func(root *os.Root, name string) error {
@@ -123,7 +123,7 @@ func (t *Tree) FailSyncs(failing func(directory string) error) {
 				return err
 			}
 		}
-		return syncDirectory(root, name)
+		return syncPath(root, name)
 	}
 }
 
@@ -265,8 +265,26 @@ func (t *Tree) Put(name string, write func(io.Writer) error) error {
 	return t.noteFailure(name, putIn(root, name, write, t.sync))
 }
 
-// errUnsynced is a file in its place whose entry may not be durable.
-var errUnsynced = errors.New("replica: the file's directory was not synced")
+// Sync makes a file that is here durable, its content and its entry: one that was kept need not
+// have been written by this process.
+func (t *Tree) Sync(name string) error {
+	root, err := t.root(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }() // a directory handle
+	// The sync of a directory serves a file as well.
+	switch err := t.sync(root, name); {
+	case errors.Is(err, fs.ErrNotExist): // removed meanwhile: nothing to say of the disk
+		return err
+	case err != nil:
+		return t.noteFailure(name, fmt.Errorf("%w: %w", errUnsynced, err))
+	}
+	return t.noteFailure(name, syncUp(root, path.Dir(name), t.sync))
+}
+
+// errUnsynced is a file in its place that, itself or its entry, may not be durable.
+var errUnsynced = errors.New("replica: the file or its directory was not synced")
 
 // put writes a file of this package's own at the top of the data directory.
 func (t *Tree) put(name string, content []byte) error {
@@ -310,6 +328,11 @@ func putIn(root *os.Root, name string, write func(io.Writer) error, sync func(*o
 		return fmt.Errorf("replica: put %s in place: %w", name, err)
 	}
 	// The entry, and those of the directories that may be new, up to the data directory.
+	return syncUp(root, directory, sync)
+}
+
+// syncUp syncs directory and those above it, up to the data directory.
+func syncUp(root *os.Root, directory string, sync func(*os.Root, string) error) error {
 	for ; ; directory = path.Dir(directory) {
 		if err := sync(root, directory); err != nil {
 			return fmt.Errorf("%w: %w", errUnsynced, err)
@@ -500,7 +523,7 @@ func plain(root *os.Root, name string) (fs.FileInfo, error) {
 	return information, nil
 }
 
-func syncDirectory(root *os.Root, name string) error {
+func syncPath(root *os.Root, name string) error {
 	directory, err := root.Open(name)
 	if err == nil {
 		err = errors.Join(directory.Sync(), directory.Close())

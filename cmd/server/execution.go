@@ -417,6 +417,7 @@ func agentDispatchOptions(options *applicationOptions, businessServices *service
 		Mender:     with.mender,
 		Acquired:   options.Leader.AcquiredAt,
 		Assignable: with.catchUp.assignable(),
+		LogCopies:  options.LogCopies,
 		NoAffinity: !options.Execution.affinity,
 		PullWait:   time.Duration(options.Execution.waitingDeadlineSeconds) * time.Second,
 	}

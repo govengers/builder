@@ -54,6 +54,8 @@ type Feed struct {
 	followers map[*subscription]struct{}
 	// handover, when set, is the wait for a standby's acknowledgement (handover.go).
 	handover *handover
+	// awaited are the waits for a standby's copy of a file, by their mark (copies.go).
+	awaited map[string]*awaitedCopy
 }
 
 // NewFeed checks the options.
@@ -61,7 +63,7 @@ func NewFeed(options *FeedOptions) (*Feed, error) {
 	if options == nil || options.Repositories == nil || options.Files == nil || options.Complete == nil || options.EndedLogs == nil || options.Now == nil {
 		return nil, errors.New("replica: FeedOptions needs the Repositories, the Files, Complete, EndedLogs and Now")
 	}
-	feed := &Feed{options: *options, followers: map[*subscription]struct{}{}}
+	feed := &Feed{options: *options, followers: map[*subscription]struct{}{}, awaited: map[string]*awaitedCopy{}}
 	if feed.options.Heartbeat <= 0 {
 		feed.options.Heartbeat = DefaultHeartbeat
 	}
@@ -104,6 +106,11 @@ type subscription struct {
 func (f *Feed) publish(line Line) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
+	f.publishLocked(line)
+}
+
+// publishLocked is publish for a caller that holds the mutex.
+func (f *Feed) publishLocked(line Line) {
 	for follower := range f.followers {
 		select {
 		case follower.lines <- line:
@@ -111,6 +118,7 @@ func (f *Feed) publish(line Line) {
 			follower.lagged.Store(true)
 			delete(f.followers, follower)
 			close(follower.lines)
+			f.lost(follower)
 		}
 	}
 }
@@ -124,6 +132,7 @@ func (f *Feed) follow() (follower *subscription, leave func()) {
 		f.mutex.Lock()
 		defer f.mutex.Unlock()
 		delete(f.followers, follower)
+		f.lost(follower)
 	}
 }
 

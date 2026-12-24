@@ -4,6 +4,8 @@ package e2e
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -13,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/govengers/builder/pkg/apiclient"
 	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/testwait"
@@ -157,6 +160,38 @@ func TestTakeoverGivesARunOutOnlyWithItsTree(t *testing.T) {
 	}, withoutTree, 100*time.Millisecond, "the run was given out without its tree")
 	require.NoError(t, holding.Commit(t.Context()))
 	waiting.requireRun(t, installed)
+}
+
+// The leader is killed between a run's verdict and the standby's copy of its log: the agent was
+// not told to forget the log, so the new leader gets it (design B166).
+func TestTakeoverOfALeaderKilledBeforeAStandbyHasTheLog(t *testing.T) {
+	t.Parallel()
+	command := held(t, 0)
+	installed := startInstallation(t, command.recipe("count"), recipe("green", 60, "true"))
+	_, epoch := leading(t, installed.leader)
+	installed.standby.awaitCopies(t)
+	run := installed.front.submit(t, installed.admin, "count").ID.String()
+	followed := installed.follow(t, run, heldMarker)
+	followed.awaitMarker(t)
+
+	freeze(t, installed.standby) // connected, and it takes no copy
+	command.release(t)
+	log, _ := followed.ended(t) // the verdict is told; the settled waits 5 s for the standby
+	fault := time.Now()
+	require.NoError(t, installed.leader.process.Process.Kill())
+	<-installed.leader.exited
+	*installed.leader.exit = nil // killed on purpose
+	copied := filepath.Join(installed.standby.data, "runs", run, "log")
+	require.NoFileExists(t, copied)
+	require.NoError(t, installed.standby.process.Process.Signal(syscall.SIGCONT))
+
+	installed.requireTakeover(t, fault, killedTakeover, epoch)
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		kept, err := os.ReadFile(copied) //nolint:gosec // G304: a file of this test's server
+		assert.NoError(check, err)
+		assert.Equal(check, log, string(kept))
+	}, takeover, 100*time.Millisecond, "the new leader got the log from the agent")
+	installed.requireSound(t, run, command, followed)
 }
 
 // freeze stops the server's process where it stands.

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -351,6 +352,11 @@ type session struct {
 
 	// reached carries the value of a mark everything before which is done (handover.go).
 	reached chan string
+	// answered says that answers wait; asked are the marks of the files to come and answers those
+	// to say back, both guarded by mutex.
+	answered chan struct{}
+	asked    map[string][]askedMark
+	answers  []string
 
 	// The workers read it.
 	leaderComplete atomic.Bool
@@ -399,7 +405,7 @@ func (f *Follower) open(ctx context.Context, leader Leader) (*session, error) {
 	created := &session{
 		follower: f, following: leader, leader: address, relay: started, next: 1,
 		client:       &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		repositories: newQueue(f.options.Retry), files: newQueue(f.options.Retry), reached: make(chan string, 1),
+		repositories: newQueue(f.options.Retry), files: newQueue(f.options.Retry), reached: make(chan string, 1), answered: make(chan struct{}, 1), asked: map[string][]askedMark{},
 		listedProjects: map[uuid.UUID]bool{}, listedFiles: map[string]bool{}, localFiles: map[string]File{}, stuck: map[string]bool{}, deferred: map[uuid.UUID]*time.Timer{},
 	}
 	for _, file := range local {
@@ -743,18 +749,32 @@ func (s *session) takeFile(line Line) {
 	}
 	name, size := line.Path, line.Size
 	// A log the list names that this connection found here at that size is that log (B166): no job
-	// is made of it, so a reconnect costs what it lacks. Short of room every name gets one.
-	if here, found := s.localFiles[name]; !s.listed && found && isLog(name) && here.Size == size && !s.follower.Short() {
+	// is made of it, so a reconnect costs what it lacks. Short of room every name gets one, and so
+	// does one with a mark, which only a job answers.
+	if here, found := s.localFiles[name]; line.Mark == "" && !s.listed && found && isLog(name) && here.Size == size && !s.follower.Short() {
 		return
 	}
-	// What the list names waits behind every change told meanwhile.
-	s.add(s.files, name, !s.listed, func(ctx context.Context, _ int) error { return s.fetch(ctx, name, size) })
+	if line.Mark != "" {
+		s.ask(line)
+	}
+	// What the list names waits behind every change told meanwhile, not what a mark waits for.
+	s.add(s.files, name, !s.listed && line.Mark == "", func(ctx context.Context, _ int) error {
+		here, err := s.fetch(ctx, name, size)
+		switch {
+		case here:
+			s.have(name, size)
+		case err == nil || errors.Is(err, errNothing): // none comes: no room, or gone
+			s.unask(name, size)
+		}
+		return err
+	})
 }
 
 // removeFile removes a file on the word of the leader, asked again right before; of one that is
 // not here nobody is asked. A removal waits with the list's backlog, behind the copies told: the
 // leader prunes many at once, and a log that just ended does not wait for them.
 func (s *session) removeFile(name string) {
+	s.unask(name, math.MaxInt64) // its fetch, if one waits, gives way to this: no mark stays for it
 	s.add(s.files, name, true, func(ctx context.Context, _ int) error {
 		if _, here, err := s.follower.options.Files.Size(name); err != nil || !here {
 			return cmp.Or(err, errNothing)
@@ -890,45 +910,46 @@ func (s *session) leadersHash(ctx context.Context, name string, length int, quer
 // that begins with it is kept, and named: it may be the only whole one. One the leader does not give is a failure, a
 // 404 too, which is also the answer to a refused signature: the file's removal, once told, takes
 // this copy's place.
-func (s *session) fetch(ctx context.Context, name string, size int64) error {
+// here says that this disk has the file, size bytes of it at least.
+func (s *session) fetch(ctx context.Context, name string, size int64) (here bool, err error) {
 	// The one place where a named file stops being owed without arriving: the leader says that it
 	// is not there (pruned or removed since it named it). Its removal, told or listed, follows.
-	err := s.copyNamed(ctx, name, size)
+	here, err = s.copyNamed(ctx, name, size)
 	if errors.Is(err, errGone) {
-		return errNothing
+		return false, errNothing
 	}
-	return err
+	return here, err
 }
 
-func (s *session) copyNamed(ctx context.Context, name string, size int64) error {
+func (s *session) copyNamed(ctx context.Context, name string, size int64) (here bool, err error) {
 	if !copied.MatchString(name) {
-		return fmt.Errorf("replica: the leader named %q, which is no copied file", name)
+		return false, fmt.Errorf("replica: the leader named %q, which is no copied file", name)
 	}
 	kept, lost, err := s.keeps(ctx, name, size)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if kept {
-		return errNothing
+		return true, errNothing
 	}
 	release, fits, err := s.follower.reserve(name, size)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !fits {
-		return errNothing // without room it is lacked: a connection of a time with room lists it again
+		return false, errNothing // without room it is lacked: a connection of a time with room lists it again
 	}
 	defer release()
 	response, err := s.get(ctx, FilesPath+name)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusNotFound && response.Header.Get(NotHereHeader) != "" {
-		return fmt.Errorf("replica: the file %s: %w", name, errGone)
+		return false, fmt.Errorf("replica: the file %s: %w", name, errGone)
 	}
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("replica: the file %s: status %d", name, response.StatusCode)
+		return false, fmt.Errorf("replica: the file %s: status %d", name, response.StatusCode)
 	}
 	// A log may have grown since it was named: all of it is taken then, under its own hash.
 	if said, err := strconv.ParseInt(response.Header.Get(SizeHeader), 10, 64); err == nil && isLog(name) {
@@ -950,7 +971,7 @@ func (s *session) copyNamed(ctx context.Context, name string, size int64) error 
 	if err == nil && lost > 0 {
 		s.longerLog("replica.replaced_longer_log", name, lost, size) // only now are its bytes gone
 	}
-	return err
+	return err == nil, err
 }
 
 func (s *session) add(jobs *queue, key string, listed bool, run func(context.Context, int) error) {

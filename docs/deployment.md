@@ -175,6 +175,7 @@ included; restrict it in the `DOCKER-USER` chain or in a firewall outside the ho
 | `agents_absent` | | agents with a key that is not revoked, not forgotten since their last connection, and no current connection to the leader (B152). An agent that is gone for good is forgotten (Fleet page) or its key revoked |
 | `agents_absent_seconds` | | for how long the one of them that is absent the longest has been so without a break, as this leader saw it (a new leader counts anew); the alert `BuilderAgentGone` fires above 600 |
 | `runs_lost_total` | `reason` | runs the leader ended for a lost agent or an agent that did not report (B85, B86) |
+| `settled_uncopied_total` | | with `STANDBYS=true`, agents told to forget a log after 5 s without a standby that had it on its disk (design B166): a standby is behind |
 | `output_dropped_lines_total` | | with `STANDBYS=true`, lines of the server's output dropped because standard error did not take them and the queue was full (design B173) |
 | `change_feed_errors_total` | | lost connections and dropped notifications of the record's change feed |
 | `origin_fetches_total` | `outcome`, `step` | steps of the origins' fetches (design B116): `published`, `unchanged`, `failed`, `bounded`, `discarded`, `no_room`; a fetch refused its start or failed before its steps counts in both steps |

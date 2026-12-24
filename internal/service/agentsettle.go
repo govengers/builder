@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"time"
 
 	"github.com/google/uuid"
@@ -18,6 +19,20 @@ import (
 // waits for its log, and with standbys every `settled`, until its resume closes the connections
 // (B162); a stopped one sends none. Nobody
 // else waits for this: the caller has its verdict.
+//
+// With standbys the `settled` of an outcome whose log is here waits, copyWait at most, until one
+// of them has the log on its disk (B166): this server's disk may die with it. After that wait the
+// leadership is confirmed anew.
+
+// LogCopies are the standbys' copies of the logs. *replica.Feed satisfies it.
+type LogCopies interface {
+	// AwaitCopy calls done once, on a goroutine of its own, as soon as a standby has size bytes of
+	// the log at path on its disk, or none could; ctx ends the wait without it.
+	AwaitCopy(ctx context.Context, path string, size int64, done func())
+}
+
+// copyWait bounds the wait of a `settled` for a standby's copy of its log.
+const copyWait = 5 * time.Second
 
 // settlePair is an agent's assignment of one fence, as its `settled` names it.
 type settlePair struct {
@@ -46,6 +61,10 @@ type settlement struct {
 	size    int64
 	grown   time.Time
 	stop    func() bool
+	// copying is set once a standby was asked for the log, copied once one has it or the wait is
+	// over.
+	copying, copied, late bool
+	forget                context.CancelFunc // the question to the standbys
 }
 
 // declareOutcome enters that the agent's connection reported an outcome of the pair, with its
@@ -106,6 +125,10 @@ func (entry *settlement) disarm() {
 	if entry.stop != nil {
 		entry.stop()
 		entry.stop = nil
+	}
+	if entry.forget != nil {
+		entry.forget()
+		entry.forget = nil
 	}
 }
 
@@ -168,7 +191,7 @@ func (d *AgentDispatch) due(agent *dispatchedAgent, frame protocol.Settled, run 
 	case entry == nil || entry.connection != agent.generation:
 		d.forgetSettlement(pair)
 		if !d.holdsEverySettled() {
-			return d.sender(agent, frame, run)
+			return d.sender(agent, frame, run, false)
 		}
 		entry = d.enter(pair, agent.generation)
 	}
@@ -230,15 +253,42 @@ func (d *AgentDispatch) decide(pair settlePair) (send func()) {
 			return ask
 		}
 	}
+	if d.uncopied(pair, entry) {
+		return d.awaitCopy(pair, entry)
+	}
 	d.forgetSettlement(pair)
-	return d.sender(agent, *entry.due, entry.run)
+	send = d.sender(agent, *entry.due, entry.run, entry.late)
+	if entry.copied {
+		return d.afterWait(agent, *entry.due, send)
+	}
+	return send
+}
+
+// afterWait sends once the leadership is committed anew: the confirmation of the read is older
+// than a wait for a copy takes (B162, B166). The caller holds the mutex.
+func (d *AgentDispatch) afterWait(agent *dispatchedAgent, frame protocol.Settled, send func()) func() {
+	ctx, period := d.leadingContext(), d.period
+	return func() {
+		if err := d.confirmRead(ctx, period); err != nil {
+			d.unconfirmed(agent, period, frame, err)
+			return
+		}
+		d.mutex.Lock()
+		overtaken := d.dropOvertaken(agent, period, frame)
+		d.mutex.Unlock()
+		if !overtaken {
+			send()
+		}
+	}
 }
 
 // sender sends the frame, asking right before whether it promotes: a key revoked while it waited
 // promotes nothing (B94). That question's answer is not confirmed (B162): a promotion is a
 // permission, which an admin is just giving, and nothing the agent forgets or stops. A pause that
-// began during that question leaves the frame unsaid (B162). The caller holds the mutex.
-func (d *AgentDispatch) sender(agent *dispatchedAgent, frame protocol.Settled, run *model.Run) (send func()) {
+// began during that question leaves the frame unsaid (B162). uncopied is a frame that goes without
+// a standby's copy of its log, the wait for one over: counted as it goes (B166). The caller holds
+// the mutex.
+func (d *AgentDispatch) sender(agent *dispatchedAgent, frame protocol.Settled, run *model.Run, uncopied bool) (send func()) {
 	ctx, period := d.ctx, d.period
 	return func() {
 		if run != nil {
@@ -249,6 +299,9 @@ func (d *AgentDispatch) sender(agent *dispatchedAgent, frame protocol.Settled, r
 			if overtaken {
 				return
 			}
+		}
+		if uncopied {
+			d.metrics.uncopied.Inc()
 		}
 		agent.send(frame)
 	}
@@ -290,6 +343,42 @@ func (d *AgentDispatch) await(pair settlePair, entry *settlement) (ask func(), w
 		d.armSettlement(pair, entry, left)
 	}
 	return ask, true
+}
+
+// uncopied says whether the pair's `settled` still waits for a standby's copy of its log; the
+// caller holds the mutex.
+func (d *AgentDispatch) uncopied(pair settlePair, entry *settlement) bool {
+	return d.logCopies != nil && entry.outcome && !entry.copied && d.logSizeLocked(pair.assignment, entry.generation) > 0
+}
+
+// awaitCopy asks the standbys for the pair's log, once, and decides the pair again as soon as one
+// has it or copyWait passed. It answers what asks them. The caller holds the mutex.
+func (d *AgentDispatch) awaitCopy(pair settlePair, entry *settlement) (ask func()) {
+	if entry.copying {
+		return func() {}
+	}
+	entry.copying = true
+	entry.disarm() // the bound of the wait for its bytes
+	// The entry's own: whoever drops it takes the question back.
+	ctx, cancel := context.WithCancel(context.Background())
+	entry.forget = cancel
+	size, path := d.logSizeLocked(pair.assignment, entry.generation), d.logs.PathOf(pair.assignment, entry.generation)
+	entry.stop = d.afterFunc(copyWait, func() { d.copyOver(pair, entry, true) })
+	return func() { d.logCopies.AwaitCopy(ctx, path, size, func() { d.copyOver(pair, entry, false) }) }
+}
+
+// copyOver ends the wait for a standby's copy: one has it, none could, or, late, the bound passed.
+func (d *AgentDispatch) copyOver(pair settlePair, entry *settlement, late bool) {
+	d.mutex.Lock()
+	if d.settles[pair] != entry || entry.copied {
+		d.mutex.Unlock()
+		return
+	}
+	entry.copied, entry.late = true, late
+	entry.disarm()
+	send := d.decide(pair)
+	d.mutex.Unlock()
+	send()
 }
 
 // armSettlement decides the pair again after delay; the caller holds the mutex.
