@@ -57,9 +57,14 @@ func newOutput(t *testing.T, writer io.Writer, maximum int, wait time.Duration) 
 
 func droppedLines(t *testing.T, registry *prometheus.Registry, count int) {
 	t.Helper()
-	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(fmt.Sprintf(
+	require.NoError(t, comparedDroppedLines(registry, count))
+}
+
+// comparedDroppedLines is nil once the registry has counted count dropped lines.
+func comparedDroppedLines(registry *prometheus.Registry, count int) error {
+	return testutil.GatherAndCompare(registry, strings.NewReader(fmt.Sprintf(
 		"# HELP builder_output_dropped_lines_total Lines of the server's output dropped because standard error did not take them and the queue was full.\n"+
-			"# TYPE builder_output_dropped_lines_total counter\nbuilder_output_dropped_lines_total %d\n", count))))
+			"# TYPE builder_output_dropped_lines_total counter\nbuilder_output_dropped_lines_total %d\n", count)))
 }
 
 // A writer that never returns holds up no emitter; what does not fit is counted, and Close gives up.
@@ -197,7 +202,8 @@ func TestAFailedWriteIsADroppedLineToldOnceItCanBe(t *testing.T) {
 	writer.mutex.Lock()
 	require.Equal(t, "abcd", writer.taken.String())
 	writer.mutex.Unlock()
-	droppedLines(t, registry, 1)
+	// the line is counted once its write has returned, which the writer holding its half does not say
+	require.Eventually(t, func() bool { return comparedDroppedLines(registry, 1) == nil }, time.Minute, time.Millisecond)
 
 	write("next\n")
 	require.Eventually(t, has(`"dropped_lines":1`), 10*time.Second, time.Millisecond)
