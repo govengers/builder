@@ -280,7 +280,7 @@ func TestAMergeWaitsForAQuietedPartsClaim(t *testing.T) {
 	<-source.started
 	parts := PartsService{logs: dispatch.logs, logOwed: dispatch.OwesLog, mender: dispatch.mender}
 
-	ready, late, err := parts.failedLogs(t.Context(), []model.Run{part})
+	ready, late, err := parts.failedLogs(t.Context(), []model.Run{part}, false)
 	close(source.answer)
 	<-asked
 

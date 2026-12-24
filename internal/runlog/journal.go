@@ -39,7 +39,7 @@ func (l *Logs) Journal(run uuid.UUID) (*Journal, error) {
 func (j *Journal) Size() int64 { return j.size }
 
 // Room is how much the log takes until its head is full (B71).
-func (j *Journal) Room() int64 { return max(int64(j.logs.head)-j.size, 0) }
+func (j *Journal) Room() int64 { return j.logs.Room(j.size) }
 
 // Truncate cuts the log to size bytes: what lies past what the record counts was never shown.
 func (j *Journal) Truncate(size int64) error {

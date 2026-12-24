@@ -236,6 +236,81 @@ func (q *Queries) GetRunUnitJournal(ctx context.Context, runID uuid.UUID) (GetRu
 	return i, err
 }
 
+const listLoggedRunUnits = `-- name: ListLoggedRunUnits :many
+SELECT run_units.unit, run_units.attempt, run_units.assignment_id, run_units.outcome, run_units.source, run_units.notice,
+    run_units.duration_ms, run_units.log, api_keys.name AS agent_name, assignments.log_bytes, assignments.fence,
+    assignments.agent_id, assignments.state AS assignment_state, assignments.ended_at, assignments.summary
+FROM run_units
+JOIN run_unit_lines ON run_unit_lines.run_id = run_units.run_id AND run_unit_lines.unit = run_units.unit AND run_unit_lines.attempt = run_units.attempt
+LEFT JOIN assignments ON assignments.id = run_units.assignment_id
+LEFT JOIN api_keys ON api_keys.id = assignments.agent_id
+WHERE run_units.run_id = $1
+ORDER BY run_units.decided_at, run_units.unit, run_units.attempt
+LIMIT $3 OFFSET $2::bigint
+`
+
+type ListLoggedRunUnitsParams struct {
+	RunID   uuid.UUID
+	Skip    int64
+	Maximum int32
+}
+
+type ListLoggedRunUnitsRow struct {
+	Unit            string
+	Attempt         int64
+	AssignmentID    *uuid.UUID
+	Outcome         *string
+	Source          *string
+	Notice          *string
+	DurationMs      *int64
+	Log             *string
+	AgentName       *string
+	LogBytes        *int64
+	Fence           *int64
+	AgentID         *uuid.UUID
+	AssignmentState *string
+	EndedAt         *time.Time
+	Summary         *string
+}
+
+// The run's attempts whose line its log holds, in the order they ended: what a log whose file was
+// lost is written anew from.
+func (q *Queries) ListLoggedRunUnits(ctx context.Context, arg ListLoggedRunUnitsParams) ([]ListLoggedRunUnitsRow, error) {
+	rows, err := q.db.Query(ctx, listLoggedRunUnits, arg.RunID, arg.Skip, arg.Maximum)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLoggedRunUnitsRow{}
+	for rows.Next() {
+		var i ListLoggedRunUnitsRow
+		if err := rows.Scan(
+			&i.Unit,
+			&i.Attempt,
+			&i.AssignmentID,
+			&i.Outcome,
+			&i.Source,
+			&i.Notice,
+			&i.DurationMs,
+			&i.Log,
+			&i.AgentName,
+			&i.LogBytes,
+			&i.Fence,
+			&i.AgentID,
+			&i.AssignmentState,
+			&i.EndedAt,
+			&i.Summary,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRunUnitLogsOwed = `-- name: ListRunUnitLogsOwed :many
 SELECT run_id FROM run_unit_logs WHERE NOT settled AND run_id > $1 ORDER BY run_id LIMIT $2
 `

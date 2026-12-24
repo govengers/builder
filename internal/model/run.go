@@ -213,6 +213,12 @@ func (r Run) heldBy(agent uuid.UUID, fence int64) bool {
 	return r.State == RunStateRunning && r.Assignment != nil && r.Assignment.IsOf(agent, fence)
 }
 
+// DueRun is a split run with work left, with the state it was in as it was listed.
+type DueRun struct {
+	ID    uuid.UUID
+	State RunState
+}
+
 // Take is a queued run's assignment to an agent (B83): the agent's key and the session of its
 // process, when its slot was taken, and what the run executes under there: its manifest's digest
 // of the image, the one the agent last reported for it (B91; empty for none, the agent's current

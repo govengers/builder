@@ -372,7 +372,7 @@ func logServiceOf(options *applicationOptions, businessServices *services, logs 
 	}
 	served, err = service.NewLogService(&service.LogServiceOptions{
 		RunService: businessServices.runs, Units: businessServices.unitViews, Logs: logs, Leadership: options.Leader, Registerer: options.Metrics,
-		Namespace: server.Namespace, LogOwed: businessServices.slots.owesLog, Mender: mender,
+		Namespace: server.Namespace, LogOwed: businessServices.slots.owesLog, SettleSplit: businessServices.slots.settleSplit, Mender: mender,
 	})
 	return served, mender, err
 }

@@ -324,10 +324,10 @@ WHERE id = @id AND parent_run IS NOT NULL AND part_merged_at IS NULL AND state I
 -- name: ListSplitRunsDue :many
 -- The split runs a start and a resynchronisation look at again (design B138): every running one,
 -- and every ended one that still has an open part, one page after the id after.
-SELECT due.id FROM (
-    SELECT id FROM runs WHERE state = 'running' AND parts IS NOT NULL
+SELECT due.id, due.state FROM (
+    SELECT id, state FROM runs WHERE state = 'running' AND parts IS NOT NULL
     UNION
-    SELECT parent.id FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
+    SELECT parent.id, parent.state FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
     WHERE part.state IN ('waiting', 'queued', 'running') AND parent.state IN ('finished', 'cancelled')
 ) AS due
 WHERE due.id > @after::uuid

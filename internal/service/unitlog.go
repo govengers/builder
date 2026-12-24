@@ -118,12 +118,26 @@ func (s *UnitLogService) Settle(ctx context.Context, id uuid.UUID) (err error) {
 	if journal.Build == nil && !journal.RunState.Ended() {
 		return &pendingError{} // no unit is decided before the build
 	}
+	if err := s.rebuild(ctx, id, journal); err != nil {
+		return err
+	}
+	if err := s.write(ctx, id, journal); err != nil {
+		return err
+	}
+	return s.settle(ctx, id) // only over a file that closed well
+}
+
+// write appends to the units run's log what it lacks of what the record says, and closes it.
+func (s *UnitLogService) write(ctx context.Context, id uuid.UUID, journal *model.UnitJournal) (err error) {
 	file, err := s.logs.Journal(id)
 	if err != nil {
 		return err // an announced prune too: the record says whether it happened
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
 	writing := &unitLog{service: s, run: id, file: file, length: journal.Length, buildDone: journal.BuildDone}
+	if file.Size() == 0 && writing.length > 0 {
+		return &pendingError{} // who wrote it anew meanwhile left none: the next look does
+	}
 	if err := writing.resume(ctx); err != nil {
 		return err
 	}
@@ -135,10 +149,7 @@ func (s *UnitLogService) Settle(ctx context.Context, id uuid.UUID) (err error) {
 	if err := writing.appendUnits(ctx); err != nil {
 		return err
 	}
-	if err := file.Sync(); err != nil { // a log is never ended over bytes no sync vouched for
-		return err
-	}
-	return s.settle(ctx, id)
+	return file.Sync() // a log is never ended over bytes no sync vouched for
 }
 
 // ended claims an ended execution's log and says the length the record has of it, 0 where none
@@ -172,12 +183,12 @@ func (s *UnitLogService) claimed(ctx context.Context, execution model.Assignment
 	return state.want, nil
 }
 
-// claimUnits claims the logs the units' entries will take, all at once.
-func (s *UnitLogService) claimUnits(ctx context.Context, units []model.RunUnitView) {
+// claimUnits claims the logs the units' entries will take, and others, all at once.
+func (s *UnitLogService) claimUnits(ctx context.Context, units []model.RunUnitView, others ...OwedLog) {
 	if s.mender == nil {
 		return
 	}
-	var logs []OwedLog
+	logs := others
 	for _, unit := range units {
 		red := unit.Decision.Outcome == model.VerdictRed || unit.Decision.Notice == model.UnitFlaky
 		if !red || unit.Decision.Log != "" || unit.Execution == nil {
@@ -213,6 +224,151 @@ type unitLog struct {
 	buildDone bool
 }
 
+// rebuild writes anew a log whose file is gone, as that of a server that took over without it: the
+// build's share and the lines of the units the record counts in it. One that comes out shorter than
+// the record counts is filled up to it, a longer one is counted anew, so that offsets a reader
+// holds stay valid as far as the parts' own logs are whole. It comes into its place whole
+// (runlog.Logs.Place). A longer one is counted before it takes its place: whoever finds a file
+// cuts it to what the record counts, and no file at all is written anew and filled up to it. No
+// reader is promised more than the file holds meanwhile. journal is brought to what the record
+// counts.
+func (s *UnitLogService) rebuild(ctx context.Context, id uuid.UUID, journal *model.UnitJournal) error {
+	if size, err := s.logs.FileSize(id, 1); err != nil || size > 0 || journal.Length == 0 {
+		return err
+	}
+	writing := &unitLog{service: s, run: id, length: journal.Length, buildDone: journal.BuildDone}
+	_, err := s.logs.Place(ctx, id, func(put func([]byte) error) error {
+		content, err := writing.anew(ctx, journal)
+		if err != nil {
+			return err
+		}
+		if err := put(content); err != nil {
+			return err
+		}
+		written := int64(len(content))
+		if written <= journal.Length {
+			return nil
+		}
+		if err := s.units.CommitLog(ctx, model.UnitLogCommit{Run: id, Counted: journal.Length, Length: written, BuildDone: journal.BuildDone}); err != nil {
+			return err
+		}
+		journal.Length = written
+		return nil
+	})
+	return err
+}
+
+// anew is the whole of a log written anew, filled up to what the record counts.
+func (w *unitLog) anew(ctx context.Context, journal *model.UnitJournal) ([]byte, error) {
+	logged, err := w.claimRebuild(ctx, journal)
+	if err != nil {
+		return nil, err
+	}
+	content, err := w.share(ctx, journal)
+	if err != nil {
+		return nil, err
+	}
+	for _, unit := range logged {
+		entry, err := w.service.entry(ctx, unit, w.service.logs.Room(int64(len(content))))
+		if err != nil {
+			return nil, err
+		}
+		content = append(content, entry...)
+	}
+	lost := w.length - int64(len(content))
+	if lost <= 0 {
+		return content, nil
+	}
+	if err := w.counted(ctx); err != nil {
+		return nil, err
+	}
+	w.sayLost(lost)
+	return runlog.Filled(content, w.lostNote(lost), w.length), nil
+}
+
+// claimRebuild reads the units whose lines the record counts and claims every log the writing anew
+// will take, the build's and theirs, before the first line is made: none of them waits for another
+// to be claimed while the server that has it may still forget it.
+func (w *unitLog) claimRebuild(ctx context.Context, journal *model.UnitJournal) (logged []model.RunUnitView, err error) {
+	for w.buildDone {
+		page, err := w.service.units.Logged(ctx, w.run, len(logged))
+		if err != nil {
+			return nil, err
+		}
+		if len(page) == 0 {
+			break
+		}
+		logged = append(logged, page...)
+	}
+	var build []OwedLog
+	if w.service.mender != nil && journal.Build != nil {
+		current, err := w.service.runs.AssignmentByID(ctx, journal.Build.ID)
+		if err != nil {
+			return nil, err
+		}
+		if log, found := assignmentLogOf(*current); found && current.Fence == journal.Build.Fence {
+			build = append(build, log)
+		}
+	}
+	w.service.claimUnits(ctx, logged, build...)
+	return logged, nil
+}
+
+// share is the build's part of the log: its head and tail once the record counts them in, else as
+// far as the record counts, for which it waits until the build's log has as many bytes again.
+func (w *unitLog) share(ctx context.Context, journal *model.UnitJournal) (share []byte, err error) {
+	build := journal.Build
+	if build == nil {
+		return nil, nil
+	}
+	want, owed := w.service.ended(ctx, build.ID, build.Fence)
+	if owed != nil && !isPending(owed) {
+		return nil, owed
+	}
+	follower, err := w.service.logs.FollowUnder(build.ID, build.Fence, w.run)
+	if err != nil {
+		return nil, fmt.Errorf("copy the log of build %s: %w", build.ID, err)
+	}
+	defer func() { err = errors.Join(err, follower.Close()) }()
+	look, err := w.service.logs.Look(build.ID, build.Fence, w.run)
+	if err != nil {
+		return nil, fmt.Errorf("copy the log of build %s: %w", build.ID, err)
+	}
+	head := min(look.Size, buildHeadBytes)
+	// an ended build's share waits as long as its log is owed
+	if owed != nil && (w.buildDone || look.Size < w.length) {
+		return nil, owed
+	}
+	if !w.buildDone {
+		head = min(w.length, look.Size)
+	}
+	if w.growing(journal, look) {
+		return nil, &pendingError{wake: wakeOn(look.Changed, look.Released)}
+	}
+	share = make([]byte, head)
+	if _, err := follower.ReadAt(share, 0); err != nil && head > 0 {
+		return nil, fmt.Errorf("copy the log of build %s: %w", build.ID, err)
+	}
+	if !w.buildDone {
+		return share, nil
+	}
+	rest, err := w.buildRest(follower, build, head, look.Size, max(want-look.Size, 0))
+	if err != nil {
+		return nil, fmt.Errorf("copy the log of build %s: %w", build.ID, err)
+	}
+	return append(share, rest...), nil
+}
+
+// growing says whether the build's log, as far as the share takes it, can still grow: the running
+// build's up to what was counted of it, an ended one's while somebody writes it.
+func (w *unitLog) growing(journal *model.UnitJournal, look runlog.Look) bool {
+	build := journal.Build
+	if w.buildDone {
+		return look.Claimed
+	}
+	return look.Size < w.length && (look.Claimed || build.State == model.AssignmentStateAssigned && !journal.RunState.Ended())
+}
+
 // isPending says whether the error is that something is still to come.
 func isPending(err error) bool {
 	_, pending := errors.AsType[*pendingError](err)
@@ -236,26 +392,40 @@ func (w *unitLog) resume(ctx context.Context) error {
 	if w.file.Size() == w.length {
 		return nil
 	}
-	// only once no commit still under way counts otherwise
-	counted, err := w.service.units.CountedLog(ctx, w.run)
-	if err != nil {
+	if err := w.counted(ctx); err != nil {
 		return err
-	}
-	if counted != w.length {
-		return &pendingError{} // it landed: the next look goes by it
 	}
 	lost := w.length - w.file.Size()
 	if lost < 0 {
 		return w.file.Truncate(w.length)
 	}
-	note := fmt.Sprintf("\n[builder] %d bytes of this log were lost here; the build's and each unit's log is whole: builder log %s --build, --unit <unit>\n", lost, w.run)
-	if err := w.file.Fill(note, w.length); err != nil { // the worker says it, at its own rate
+	if err := w.file.Fill(w.lostNote(lost), w.length); err != nil { // the worker says it, at its own rate
 		return fmt.Errorf("the run's log lost %d bytes, not filled: %w", lost, err)
 	}
+	w.sayLost(lost)
+	return nil
+}
+
+// counted says nil once no commit still under way counts the log otherwise than this look read;
+// else it is pending: the commit landed, and the next look goes by it.
+func (w *unitLog) counted(ctx context.Context) error {
+	counted, err := w.service.units.CountedLog(ctx, w.run)
+	if err == nil && counted != w.length {
+		err = &pendingError{}
+	}
+	return err
+}
+
+// lostNote is the line a log that lost counted bytes is filled with.
+func (w *unitLog) lostNote(lost int64) string {
+	return fmt.Sprintf("\n[builder] %d bytes of this log were lost here; the build's and each unit's log is whole: builder log %s --build, --unit <unit>\n", lost, w.run)
+}
+
+// sayLost reports that the run's log lost bytes.
+func (w *unitLog) sayLost(lost int64) {
 	we := wideevent.Begin(w.service.emitter, "run.unit_log")
 	we.UUID("run.id", w.run).Int64("log.lost_bytes", lost).Failure(errors.New("the run's log lost bytes"))
 	we.Emit()
-	return nil
 }
 
 // append writes data at the log's end, then has the record count it, with the lines it holds, and

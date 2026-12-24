@@ -552,6 +552,13 @@ func (e *Execution) owesLog(run uuid.UUID) bool {
 	return e.Dispatcher != nil && e.Dispatcher.OwesLog(run)
 }
 
+// settleSplit has the dispatcher, made after the log service, look at an ended split run.
+func (e *Execution) settleSplit(run uuid.UUID) {
+	if e.Dispatcher != nil {
+		e.Dispatcher.SettleSplit(run)
+	}
+}
+
 // newExecution wires the execution on its data directory and git remote, which execution holds
 // already: the run service pins and counts trees in that remote (B92).
 func newExecution(t *testing.T, application *Application, repositories *Repositories, options ExecutionOptions, execution *Execution) *Execution {
@@ -699,7 +706,7 @@ func (e *Execution) serveLogs(t *testing.T, application *Application, options Ex
 	}
 	e.LogService, err = service.NewLogService(&service.LogServiceOptions{
 		RunService: application.Runs, Units: application.UnitViews, Logs: e.Logs, Leadership: application.leadership(), Registerer: metrics,
-		Namespace: server.Namespace, LogOwed: e.owesLog, Mender: e.Mender,
+		Namespace: server.Namespace, LogOwed: e.owesLog, SettleSplit: e.settleSplit, Mender: e.Mender,
 	})
 	require.NoError(t, err)
 }

@@ -192,7 +192,7 @@ func (s *RunService) withParts(ctx context.Context, ids []uuid.UUID) ([]model.Ru
 }
 
 // SplitRunsDue answers the split runs with work left (B138).
-func (s *RunService) SplitRunsDue(ctx context.Context) ([]uuid.UUID, error) {
+func (s *RunService) SplitRunsDue(ctx context.Context) ([]model.DueRun, error) {
 	return s.runs.SplitRunsDue(ctx)
 }
 

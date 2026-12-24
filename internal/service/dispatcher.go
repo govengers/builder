@@ -636,11 +636,14 @@ func (d *Dispatcher) Slots() (inUse, total int) {
 	return d.agents.Slots()
 }
 
-// Ready says whether the dispatcher runs with all of its slots: not while a leftover sandbox
-// the runtime did not remove holds one, or while the runtime cannot be asked for them (Agents),
 // OwesLog says whether an agent may still send bytes of the ended run's log (Agents.OwesLog).
 func (d *Dispatcher) OwesLog(run uuid.UUID) bool { return d.agents.OwesLog(run) }
 
+// SettleSplit has an ended split run's merge look at it: its log is ended there (design B163).
+func (d *Dispatcher) SettleSplit(run uuid.UUID) { d.submitSplit(run) }
+
+// Ready says whether the dispatcher runs with all of its slots: not while a leftover sandbox
+// the runtime did not remove holds one, or while the runtime cannot be asked for them (Agents),
 // or while a read of the record failed for good (readiness, design B66).
 func (d *Dispatcher) Ready(context.Context) error {
 	d.mutex.Lock()
@@ -1166,7 +1169,11 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 		d.disarm(run.ID)
 		d.forget(run.ID)
 		d.agents.Withdraw(run)
-		d.logs.End(run.ID) // a units run's readers ask the record (B128)
+		// a units run's readers ask the record (B128); a split run's log is ended by its merge's
+		// worker, once what it begins with stands
+		if !run.Split() {
+			d.logs.End(run.ID)
+		}
 		// The record took a run's end: stages it refused earlier go now (B8).
 		d.settleStages(ctx)
 	case model.RunStateRunning:
@@ -1178,7 +1185,7 @@ func (d *Dispatcher) dispatch(ctx context.Context, run model.Run) {
 // cancelled, and the parent of a part that ended and is not merged.
 func (d *Dispatcher) mergeParts(run model.Run) {
 	switch {
-	case run.Split() && (run.State == model.RunStateRunning || run.State == model.RunStateCancelled):
+	case run.Split() && (run.State == model.RunStateRunning || run.State.Ended()):
 		d.submitSplit(run.ID)
 	case run.Unmerged():
 		d.submitSplit(*run.ParentRun)

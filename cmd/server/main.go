@@ -584,6 +584,13 @@ func (d *dispatcherSlots) owesLog(run uuid.UUID) bool {
 	return d.dispatcher != nil && d.dispatcher.OwesLog(run)
 }
 
+// settleSplit has the dispatcher look at an ended split run whose log has nothing yet.
+func (d *dispatcherSlots) settleSplit(run uuid.UUID) {
+	if d.dispatcher != nil {
+		d.dispatcher.SettleSplit(run)
+	}
+}
+
 // newApplication wires stores, repositories, services, the registry and the engine, the job
 // worker and the router, in this order (LAY-002).
 func newApplication(ctx context.Context, options *applicationOptions) (*application, error) {

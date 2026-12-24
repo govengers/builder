@@ -715,21 +715,24 @@ func (r *RunRepository) MarkPartMerged(ctx context.Context, part uuid.UUID) erro
 // splitRunsPage is one page of SplitRunsDue.
 const splitRunsPage = 1000
 
-// SplitRunsDue answers every split run that is running, and every ended one with an open part.
-func (r *RunRepository) SplitRunsDue(ctx context.Context) ([]uuid.UUID, error) {
+// SplitRunsDue answers every split run that is running, and every ended one with an open part,
+// each with its state.
+func (r *RunRepository) SplitRunsDue(ctx context.Context) ([]model.DueRun, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
-	var due []uuid.UUID
+	var due []model.DueRun
 	after := uuid.Nil
 	for {
 		page, err := queries.ListSplitRunsDue(ctx, sqlc.ListSplitRunsDueParams{After: after, Maximum: splitRunsPage})
 		if err != nil {
 			return nil, fmt.Errorf("list the split runs due: %w", mapError(err))
 		}
-		due = append(due, page...)
+		for _, row := range page {
+			due = append(due, model.DueRun{ID: row.ID, State: model.RunState(row.State)})
+		}
 		if len(page) < splitRunsPage {
 			return due, nil
 		}
-		after = page[len(page)-1]
+		after = page[len(page)-1].ID
 	}
 }
 
