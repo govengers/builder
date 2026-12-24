@@ -116,8 +116,10 @@ groups:
         annotations:
           summary: "no server leads"
           description: >-
-            If the database's primary hangs, delete its pod:
-            kubectl delete pod <primary> --grace-period=5 (not proven for a hung disk).
+            If the database's primary hangs, end PostgreSQL in it, then delete its pod:
+            kubectl exec <primary> -c postgres -- pkill -KILL -x postgres;
+            kubectl delete pod <primary> --grace-period=5 --wait=false.
+            Deleting the pod alone does not help while its disk hangs.
       - alert: BuilderTwoLeaders
         # More than one server says it leads: a former leader that has not noticed (design B161). Needs a
         # scrape every 15 s at most.
