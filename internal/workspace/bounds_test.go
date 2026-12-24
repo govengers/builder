@@ -185,15 +185,20 @@ func TestAPreparationHoldsTheFilesAndBytesBoundsExactly(t *testing.T) {
 	}
 }
 
+// legacyTree writes a tree of one file, a.txt, with the legacy mode 100664.
+func (s *source) legacyTree(content string) string {
+	s.t.Helper()
+	raw, err := hex.DecodeString(s.gitInput(content, "hash-object", "-w", "--stdin"))
+	require.NoError(s.t, err)
+	return s.gitInput("100664 a.txt\x00"+string(raw), "hash-object", "-t", "tree", "--literally", "-w", "--stdin")
+}
+
 // A tree whose objects carry the legacy mode 100664 (fsck only warns about it) is written as git
 // reads it, 100644, and proven equal: git reads both trees' modes the same way.
 func TestATreeWithTheLegacyFileModeIsPreparedAndProvenEqual(t *testing.T) {
 	t.Parallel()
 	source := newSource(t, "sha1")
-	blob := source.gitInput("hello\n", "hash-object", "-w", "--stdin")
-	raw, err := hex.DecodeString(blob)
-	require.NoError(t, err)
-	tree := source.gitInput("100664 a.txt\x00"+string(raw), "hash-object", "-t", "tree", "--literally", "-w", "--stdin")
+	tree := source.legacyTree("hello\n")
 	require.Contains(t, source.git("cat-file", "tree", tree), "100664 a.txt", "the object holds the legacy mode")
 	commit := source.git("commit-tree", tree, "-m", "legacy mode")
 	directory := filepath.Join(t.TempDir(), "workspace")

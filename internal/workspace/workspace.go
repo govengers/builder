@@ -3,8 +3,8 @@
 // bytes exactly, mode 0644 or 0755, symlinks as symlinks, and every file's and directory's
 // modification time derived from its object id, so a file keeps its time while its content stays
 // and has the same time in every sandbox. The workspace gets a `.git` of its own holding the
-// tree's objects and the commit its HEAD names; `git update-index` hashes every written file and
-// `git write-tree` must answer the tree, else the workspace does not match it.
+// tree's objects and the commit its HEAD names; `git update-index` hashes every written file,
+// storing none, and `git write-tree` must answer the tree, else the workspace does not match it.
 //
 // It is the one writer of a sandbox's workspace: the agent's execution calls it (W9a's A3), and
 // nothing else writes `/workspace` before the job starts.
