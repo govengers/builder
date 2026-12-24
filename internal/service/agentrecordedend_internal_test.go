@@ -192,7 +192,9 @@ func TestADeliveryDuringAWelcomeSendsNoEndedRun(t *testing.T) {
 		dispatch.running[id] = dispatched{agent: agent.key, fence: 1}
 		dispatch.mutex.Unlock()
 
+		dispatch.mutex.Lock()
 		dispatch.welcomeAssignments(agent, map[uuid.UUID]int64{id: 1}, model.AgentConnection{Session: agent.session}, heldRecord{}, helloActions{})
+		dispatch.mutex.Unlock()
 
 		agent.sending.Lock()
 		sent := len(connection.frames)

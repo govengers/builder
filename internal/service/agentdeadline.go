@@ -76,7 +76,7 @@ func (d *AgentDispatch) graceEnded(key uuid.UUID, armed *deadline) {
 		d.mutex.Unlock()
 		return
 	}
-	ctx := d.ctx
+	ctx := d.leadingContext()
 	if ctx == nil && !d.paused && !d.stopped {
 		armed.stop = d.afterFunc(assignRetry, func() { d.graceEnded(key, armed) }) // Run has not begun yet
 		d.mutex.Unlock()
@@ -139,7 +139,7 @@ func (d *AgentDispatch) armEndIn(id, key uuid.UUID, fence int64, delay time.Dura
 			d.mutex.Unlock()
 			return
 		}
-		ctx, paused, stopped := d.ctx, d.paused, d.stopped
+		ctx, paused, stopped := d.leadingContext(), d.paused, d.stopped
 		if ctx == nil && !paused && !stopped {
 			d.armEndIn(id, key, fence, assignRetry, summary) // Run has not begun yet
 			d.mutex.Unlock()
@@ -225,7 +225,7 @@ func (d *AgentDispatch) ownersLocked() []uuid.UUID {
 func (d *AgentDispatch) Revoked(key uuid.UUID) {
 	d.mutex.Lock()
 	d.disarmGrace(key)
-	ctx := d.ctx
+	ctx := d.leadingContext()
 	if ctx == nil {
 		d.revoking[key] = true // a check at the start, before Run: kept until the dispatch serves
 	}
@@ -317,16 +317,15 @@ func (d *AgentDispatch) takeGiveUp(ctx context.Context, end runEnd, written writ
 	case written.run != nil:
 		d.learntEnd(end.run, endOfRun(*written.run))
 	case unit:
-		if assignment := d.recordedAssignment(ctx, end.run); assignment != nil {
-			d.takeEndedUnit(*assignment, end)
+		if assignment := d.recordedAssignment(ctx, end.run); assignment != nil && d.readUnitEnded(ctx, *assignment, end.agent, end.fence) {
+			d.releaseLost(*assignment)
 		}
 	default:
 		d.markAsRecorded(ctx, end.run)
 	}
 }
 
-// takeEndedUnit takes a build's or unit's row as the record has it after a give-up, written or
-// read back.
+// takeEndedUnit takes a build's or unit's row as a give-up wrote it.
 func (d *AgentDispatch) takeEndedUnit(ended model.Assignment, end runEnd) {
 	d.unitEnded(ended, end.agent, end.fence)
 	d.releaseLost(ended) // after the end, which would claim it anew
@@ -384,6 +383,10 @@ func (d *AgentDispatch) giveUp(ctx context.Context, end runEnd) bool {
 		return err
 	}, func(err error) bool { return finalError(err) || errors.Is(err, errStopped) })
 	we.Int("run.give_up_attempts", attempts)
+	if d.late(ctx, key) {
+		we.Bool("run.give_up_stopped", true).Success() // its leading period is over
+		return false
+	}
 	// Ended or requeued now, or before (a commit whose answer was lost conflicts on the next try):
 	// no registration still to come brings this fence back, and a build or unit is settled on its
 	// agent and offered again, whether the dispatch had registered it or not.
@@ -484,7 +487,7 @@ func (d *AgentDispatch) act(key uuid.UUID, generation int64, actions helloAction
 		// keeps no later one from work (its own session's next hello reconciles again).
 		delete(d.forgetting, key)
 	}
-	ctx := d.ctx
+	ctx := d.leadingContext()
 	d.mutex.Unlock()
 	for _, finished := range actions.verdicts {
 		d.report(key, generation, finished, nil) // a held outcome with results waits for its finished

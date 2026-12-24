@@ -49,7 +49,7 @@ func (d *AgentDispatch) offerTo(agent *dispatchedAgent) {
 	d.offering[agent.key] = &unitOffer{}
 	agent.pending += free
 	d.inflight[agent.key]++
-	go d.nextUnits(d.ctx, agent, unitSlots{free: free, runs: runs, period: d.period})
+	go d.nextUnits(d.leadingContext(), agent, unitSlots{free: free, runs: runs, period: d.period})
 }
 
 // nextUnits takes the source's next units of the agent: each assignment is created in the source's

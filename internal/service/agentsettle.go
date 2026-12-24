@@ -15,7 +15,8 @@ import (
 // it is, or until the connected agent sent no further byte of it for logCompletion: one that can no
 // longer open its log gets it all the same. A pair without an outcome, one the record shows as
 // another agent's or fence's, and an abandoned one wait for no byte. A paused server holds what
-// waits for its log, and with standbys every `settled` (B162); a stopped one sends none. Nobody
+// waits for its log, and with standbys every `settled`, until its resume closes the connections
+// (B162); a stopped one sends none. Nobody
 // else waits for this: the caller has its verdict.
 
 // settlePair is an agent's assignment of one fence, as its `settled` names it.
@@ -90,12 +91,12 @@ func (d *AgentDispatch) forgetSettlement(pair settlePair) {
 	}
 }
 
-// forgetUndue drops the pair's entry where no `settled` follows its report: the record shows the
-// pair as another's. One that is due stays.
-func (d *AgentDispatch) forgetUndue(pair settlePair) {
+// forgetUndue drops the entry the report of the agent's connection left, where no `settled` follows
+// it: the record shows the pair as another's. One that is due stays, and a newer connection's.
+func (d *AgentDispatch) forgetUndue(pair settlePair, connection int64) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	if entry := d.settles[pair]; entry != nil && entry.due == nil {
+	if entry := d.settles[pair]; entry != nil && entry.connection == connection && entry.due == nil {
 		d.forgetSettlement(pair)
 	}
 }
@@ -118,14 +119,14 @@ func (d *AgentDispatch) forgetSettlements(agent uuid.UUID, generation int64) {
 	}
 }
 
-// tell sends `settled`, which lets the agent forget what it holds of the assignment: with standbys
-// only while the leadership stayed confirmed from before the record was read (B162), else it is
-// decided anew once a resume was confirmed. pauses is pausesSoFar from before that read. run is
-// the record it was decided by: nil, or one that shows the assignment as another agent's or
-// fence's, waits for no byte of a log.
-func (d *AgentDispatch) tell(agent *dispatchedAgent, pauses int, frame protocol.Settled, run *model.Run) {
+// tell sends `settled`, which lets the agent forget what it holds of the assignment and cannot be
+// taken back. With standbys it goes only while the leadership stayed confirmed since before the
+// read or the write it rests on, period being periodSoFar from then (B162). run is the record it
+// was decided by: nil, or one that shows the assignment as another agent's or fence's, waits for no
+// byte of a log.
+func (d *AgentDispatch) tell(agent *dispatchedAgent, period uint64, frame protocol.Settled, run *model.Run) {
 	d.mutex.Lock()
-	if d.keepOvertaken(agent, pauses, frame) {
+	if d.dropOvertaken(agent, period, frame) {
 		d.mutex.Unlock()
 		return
 	}
@@ -134,22 +135,26 @@ func (d *AgentDispatch) tell(agent *dispatchedAgent, pauses int, frame protocol.
 	send()
 }
 
-// setAsideSettlements keeps of every due `settled` only which pair it is, over a pause with
-// standbys: it is decided anew from the record, its wait for the log too, after a confirmed resume
-// (B162). The caller holds the mutex.
-func (d *AgentDispatch) setAsideSettlements() {
-	if !d.hub.standbys {
-		return
+// dropOvertaken drops a `settled` whose read or question, begun at period, does not count (B162),
+// and says whether it does not. It is not kept: the agent's next welcome answers the pair. The
+// pair's entry stays, which may be a newer connection's by now: an entry goes with its connection or
+// with its own decision, nowhere else (B163). A paused leader closes the connections at its
+// confirmed resume; after that the agent may have had its welcome before this end was written, so
+// its connection is closed once more for it to ask anew. The caller holds the mutex.
+func (d *AgentDispatch) dropOvertaken(agent *dispatchedAgent, period uint64, frame protocol.Settled) bool {
+	if !d.overtaken(period) {
+		return false
 	}
-	for pair, entry := range d.settles {
-		if entry.due == nil {
-			continue
-		}
-		entry.due, entry.run, entry.waiting = nil, nil, false
-		entry.disarm()
-		if agent := d.agents[pair.agent]; agent != nil && agent.generation == entry.connection {
-			d.keepUntold(untold{agent: agent, assignment: pair.assignment, fence: pair.fence})
-		}
+	d.rejoinOvertaken(agent.key)
+	return true
+}
+
+// rejoinOvertaken closes the connection of an agent that was not told what a read a pause overtook
+// showed, for it to ask anew; while the leader does not lead, its confirmed resume does that. The
+// caller holds the mutex.
+func (d *AgentDispatch) rejoinOvertaken(key uuid.UUID) {
+	if !d.paused && !d.withdrawn() {
+		d.hub.rejoinOne(key)
 	}
 }
 
@@ -193,9 +198,10 @@ func anothers(run model.Run, agent uuid.UUID, fence int64) bool {
 }
 
 // holdsEverySettled says whether no `settled` may go now, whatever it is of: a stopped server
-// sends none, and one with standbys none while it is paused (B162). The caller holds the mutex.
+// sends none, and one with standbys none while it is paused or its admission is withdrawn (B162).
+// The caller holds the mutex.
 func (d *AgentDispatch) holdsEverySettled() bool {
-	return d.stopped || d.paused && d.hub.standbys
+	return d.stopped || d.unled()
 }
 
 // decide is the one place a pair's `settled` is decided, at every event of it: it reads what is
@@ -229,15 +235,16 @@ func (d *AgentDispatch) decide(pair settlePair) (send func()) {
 }
 
 // sender sends the frame, asking right before whether it promotes: a key revoked while it waited
-// promotes nothing (B94). A pause that began during that question leaves the frame unsaid, to be
-// decided anew (B162). The caller holds the mutex.
+// promotes nothing (B94). That question's answer is not confirmed (B162): a promotion is a
+// permission, which an admin is just giving, and nothing the agent forgets or stops. A pause that
+// began during that question leaves the frame unsaid (B162). The caller holds the mutex.
 func (d *AgentDispatch) sender(agent *dispatchedAgent, frame protocol.Settled, run *model.Run) (send func()) {
-	ctx, pauses := d.ctx, d.pauses
+	ctx, period := d.ctx, d.period
 	return func() {
 		if run != nil {
 			frame.Promote = d.promotes(ctx, *run, agent.key, frame.Fence)
 			d.mutex.Lock()
-			overtaken := d.keepOvertaken(agent, pauses, frame)
+			overtaken := d.dropOvertaken(agent, period, frame)
 			d.mutex.Unlock()
 			if overtaken {
 				return
@@ -245,19 +252,6 @@ func (d *AgentDispatch) sender(agent *dispatchedAgent, frame protocol.Settled, r
 		}
 		agent.send(frame)
 	}
-}
-
-// keepOvertaken keeps the pair of a `settled` whose read or question, begun at pauses, does not
-// count (B162), and says whether it does not. The caller holds the mutex.
-func (d *AgentDispatch) keepOvertaken(agent *dispatchedAgent, pauses int, frame protocol.Settled) bool {
-	if !d.overtaken(pauses) {
-		return false
-	}
-	d.keepUntold(untold{agent: agent, assignment: frame.Assignment, fence: frame.Fence})
-	if !d.paused { // the resume that would have decided it is over
-		go d.decideUntold()
-	}
-	return true
 }
 
 // lacks says whether the pair's log is still to come; the caller holds the mutex.

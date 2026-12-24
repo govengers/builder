@@ -136,7 +136,7 @@ func TestTheCountOfWarmStandbysExpiresWithItsLastLook(t *testing.T) {
 	url := postgres.Database(t)
 	id := uuid.New()
 	timing := quick()
-	timing.Stale = 800 * time.Millisecond
+	timing.Stale = 5 * time.Second // the row written below counts for this long
 	first := lead(t, newStandby(t, url, id, timing), nil)
 	test := administration(t, url)
 	metric := func() float64 {
@@ -153,7 +153,7 @@ func TestTheCountOfWarmStandbysExpiresWithItsLastLook(t *testing.T) {
 	}
 	_, err := test.Exec(t.Context(), "INSERT INTO server_processes(process,release,schema_version,state,healthy,seen_at) values ('other','test',1,'standby',true,clock_timestamp())")
 	require.NoError(t, err)
-	require.Eventually(t, func() bool { return metric() == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return metric() == 1 }, leaderEvent, 10*time.Millisecond)
 	_, err = test.Exec(t.Context(), "create function refuse_reports() returns trigger language plpgsql as $$ begin raise exception 'cannot report'; end $$; create trigger refuse_reports before insert or update on server_processes for each row execute function refuse_reports()")
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { return metric() == 0 }, leaderEvent, 10*time.Millisecond)
@@ -168,7 +168,7 @@ func TestTheCountOfWarmStandbysExpiresWhileAReportHangs(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)
 	timing := quick()
-	timing.Stale = 800 * time.Millisecond
+	timing.Stale = 5 * time.Second // the row written below counts for this long
 	first := lead(t, newStandby(t, url, uuid.New(), timing), nil)
 	test := administration(t, url)
 	metric := func() float64 {
@@ -185,12 +185,12 @@ func TestTheCountOfWarmStandbysExpiresWhileAReportHangs(t *testing.T) {
 	}
 	_, err := test.Exec(t.Context(), "INSERT INTO server_processes(process,release,schema_version,state,healthy,seen_at) values ('other','test',1,'standby',true,clock_timestamp())")
 	require.NoError(t, err)
-	require.Eventually(t, func() bool { return metric() == 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return metric() == 1 }, leaderEvent, 10*time.Millisecond)
 	transaction, err := test.Begin(t.Context())
 	require.NoError(t, err)
 	defer func() { _ = transaction.Rollback(context.WithoutCancel(t.Context())) }()
 	_, err = transaction.Exec(t.Context(), "LOCK TABLE server_processes IN ACCESS EXCLUSIVE MODE")
 	require.NoError(t, err)
-	require.Eventually(t, func() bool { return metric() == 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return metric() == 0 }, leaderEvent, 10*time.Millisecond)
 	require.NoError(t, first.Available())
 }

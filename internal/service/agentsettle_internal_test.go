@@ -52,7 +52,7 @@ func (waiting waitingPair) declare(named int64) {
 
 func (waiting waitingPair) settle(fence int64) {
 	frame := protocol.Settled{Type: protocol.TypeSettled, Assignment: waiting.id, Fence: fence, State: string(waiting.run.State)}
-	waiting.dispatch.tell(waiting.agent, waiting.dispatch.pausesSoFar(), frame, &waiting.run)
+	waiting.dispatch.tell(waiting.agent, waiting.dispatch.periodSoFar(), frame, &waiting.run)
 }
 
 // sent names the frames the agent was sent.
@@ -289,7 +289,7 @@ func TestAReconnectedAgentIsAskedForTheLogAgain(t *testing.T) {
 	waiting.dispatch.mutex.Unlock()
 	frame := protocol.Settled{Type: protocol.TypeSettled, Assignment: waiting.id, Fence: 1, State: string(waiting.run.State)}
 
-	waiting.dispatch.tell(again, waiting.dispatch.pausesSoFar(), frame, &waiting.run)
+	waiting.dispatch.tell(again, waiting.dispatch.periodSoFar(), frame, &waiting.run)
 
 	require.Len(t, next.frames, 1)
 	require.IsType(t, protocol.Resend{}, next.frames[0])
@@ -392,7 +392,10 @@ func TestAWelcomesSettledWaitsForTheNamedLog(t *testing.T) {
 				gone = []model.HeldRun{{Run: taking.id, Fence: 1}}
 			}
 
-			left := taking.dispatch.welcomeSettled(taking.agent, []protocol.Settled{frame}, map[uuid.UUID]*model.Run{taking.id: &run}, gone)
+			left, asks := taking.dispatch.welcomeSettled(taking.agent, []protocol.Settled{frame}, map[uuid.UUID]*model.Run{taking.id: &run}, gone)
+			for _, ask := range asks {
+				ask()
+			}
 
 			if abandoned {
 				require.Len(t, left, 1)
@@ -457,38 +460,55 @@ func TestAWithdrawalWithinAWelcomeWaitsForTheHellosLog(t *testing.T) {
 	require.NotEmpty(t, connection.frames, "the log is asked for")
 }
 
-// With standbys a `settled` that waited for its log over a pause is not sent with what was read
-// before it: the record is read anew after the resume, and says whether one is owed (B162).
-func TestAWaitingSettledIsDecidedAnewAfterAPause(t *testing.T) {
+// With standbys a `settled` that waits for its log over a pause is not sent at all, however the
+// log comes: the confirmed resume closes the connections and the agents say their pairs again (B162).
+func TestAWaitingSettledDoesNotOutliveAPause(t *testing.T) {
 	t.Parallel()
-	for name, heldAgain := range map[string]bool{"ended": false, "held again": true} {
+	waiting := newWaitingPair(t)
+	waiting.dispatch.hub.standbys = true
+
+	waiting.dispatch.Pause(true)
+	waiting.logBytes(t, 0, 45)
+	waiting.quiet()
+	require.Zero(t, waiting.settled(), "none during a pause")
+	waiting.dispatch.Pause(false)
+
+	require.Zero(t, waiting.settled())
+	require.Empty(t, waiting.dispatch.settles)
+}
+
+// An entry goes with its connection or with its own decision: what comes late of an older
+// connection, overtaken or not, leaves a newer one's, with the length of the log its hello named
+// (B163).
+func TestWhatComesOfAnOlderConnectionLeavesANewersEntry(t *testing.T) {
+	t.Parallel()
+	for name, late := range map[string]func(waiting waitingPair, frame protocol.Settled){
+		"an overtaken settled": func(waiting waitingPair, frame protocol.Settled) {
+			period := waiting.dispatch.periodSoFar()
+			waiting.dispatch.hub.standbys = true
+			waiting.dispatch.hub.leader = withdrawnAdmission{}
+			waiting.dispatch.tell(waiting.agent, period, frame, &waiting.run)
+		},
+		"a settled": func(waiting waitingPair, frame protocol.Settled) {
+			waiting.dispatch.tell(waiting.agent, waiting.dispatch.periodSoFar(), frame, &waiting.run)
+		},
+		"a refused report": func(waiting waitingPair, _ protocol.Settled) {
+			waiting.dispatch.forgetUndue(waiting.pair, waiting.agent.generation)
+		},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			waiting := newWaitingPair(t)
-			waiting.dispatch.hub.standbys = true
-			read := waiting.run
-			if heldAgain {
-				read.State = model.RunStateRunning
-			}
-			waiting.dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { return &read, nil }
+			newer := waiting.agent.generation + 1
 			waiting.dispatch.mutex.Lock()
-			waiting.dispatch.paused = true
-			waiting.dispatch.pauses++
-			waiting.dispatch.setAsideSettlements()
-			waiting.dispatch.mutex.Unlock()
-			waiting.logBytes(t, 0, 45)
-			require.Zero(t, waiting.settled(), "none during a pause")
-			waiting.dispatch.mutex.Lock()
-			waiting.dispatch.paused = false
+			waiting.dispatch.declareOutcome(waiting.pair, newer, 45)
 			waiting.dispatch.mutex.Unlock()
 
-			waiting.dispatch.decideUntold()
+			late(waiting, protocol.Settled{Type: protocol.TypeSettled, Assignment: waiting.id, Fence: 1, State: string(waiting.run.State)})
 
-			if heldAgain {
-				require.Zero(t, waiting.settled())
-				return
-			}
-			require.Equal(t, 1, waiting.settled())
+			require.Equal(t, newer, waiting.dispatch.settles[waiting.pair].connection)
+			require.Equal(t, int64(45), waiting.dispatch.settles[waiting.pair].named)
+			require.Zero(t, waiting.settled())
 		})
 	}
 }

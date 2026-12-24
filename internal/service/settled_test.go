@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -14,9 +15,9 @@ import (
 	"github.com/govengers/builder/internal/testapplication"
 )
 
-// What a resume would have told an agent is decided anew once a resume was confirmed: the record
-// may have changed in between (B162).
-func TestASettlementOfAFailedResumeIsDecidedAnew(t *testing.T) {
+// What a resume would have told an agent is not sent once a failed confirmation followed: the
+// record may have changed in between, and the agent joins anew after the confirmed one (B162).
+func TestASettlementOfAFailedResumeIsNotSent(t *testing.T) {
 	t.Parallel()
 	var confirmations atomic.Int32
 	failed := make(chan struct{})
@@ -56,13 +57,15 @@ func TestASettlementOfAFailedResumeIsDecidedAnew(t *testing.T) {
 	require.NoError(t, observer.QueryRow(t.Context(), "select state from runs where id=$1", run).Scan(&state))
 	require.Equal(t, "running", state)
 
+	// the confirmed resume has the agent join anew: no frame of a `settled` comes before the close
 	for {
-		frame, err := agent.Next(2 * time.Second) // that none comes has no event
-		if errors.Is(err, testapplication.ErrNoFrame) {
+		frame, err := agent.Next(20 * time.Second)
+		if err != nil {
+			var closed *websocket.CloseError
+			require.ErrorAs(t, err, &closed)
+			require.Equal(t, protocol.CloseNotLeader, closed.Code)
 			return
 		}
-		require.NoError(t, err)
-		t.Log(string(frame))
 		require.NotContains(t, string(frame), "settled")
 	}
 }

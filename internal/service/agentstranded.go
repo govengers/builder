@@ -66,6 +66,11 @@ func (d *AgentDispatch) pass(ctx context.Context) {
 			we.Emit()
 		}
 	}()
+	d.mutex.Lock()
+	if d.ctx != nil {
+		ctx = d.leadingContext() // a pass a pause overtakes writes no more (B162)
+	}
+	d.mutex.Unlock()
 	d.endStrandedRuns(ctx)
 }
 

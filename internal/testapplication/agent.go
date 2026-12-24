@@ -21,6 +21,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
 )
@@ -72,8 +73,15 @@ func (a *Application) agentDispatch(t *testing.T, options ExecutionOptions, exec
 	if !options.OnAgents {
 		return nil
 	}
+	var promises service.GracePromises // as the server: with or without standbys
+	if a.Leader != nil {
+		kept, err := repository.NewGracePromises(a.Pool, a.Leader.Epoch)
+		require.NoError(t, err)
+		promises = kept
+	}
 	dispatch, err := service.NewAgentDispatch(&service.AgentDispatchOptions{
-		AgentHub: a.Agents, RunService: a.Runs, Logs: execution.Logs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
+		GracePromises: promises,
+		AgentHub:      a.Agents, RunService: a.Runs, Logs: execution.Logs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
 		Stages: execution.Executions, Registerer: metrics, Namespace: server.Namespace,
 		AfterFunc: options.AgentAfterFunc, ImageWait: cmp.Or(options.AgentImageWait, -1), PullWait: options.AgentPullWait, VerdictBackoff: options.AgentVerdictBackoff, Units: options.AgentUnits, CacheWriters: a.Keys,
 	})
@@ -92,6 +100,7 @@ func (a *Application) IssueAgentKey(t *testing.T, name string) (uuid.UUID, strin
 // frame as it comes, so the agent answers the server's pings while a test does something else for
 // longer than the server's idle bound, as a real agent does; the test reads the frames it queued.
 type FakeAgent struct {
+	session    uuid.UUID // its hello's, guarded by mutex
 	t          *testing.T
 	Connection *websocket.Conn
 	// Welcome is the leader's answer to Hello.
@@ -204,7 +213,11 @@ func (f *FakeAgent) Next(within time.Duration) ([]byte, error) {
 		if len(f.frames) > 0 {
 			data := f.frames[0]
 			f.frames = f.frames[1:]
+			session := f.session
 			f.mutex.Unlock()
+			if !remember(session, data) {
+				continue
+			}
 			return data, nil
 		}
 		done, err := f.done, f.err
@@ -282,9 +295,13 @@ func (f *FakeAgent) SendRaw(data string) {
 // Hello says hello and reads the welcome.
 func (f *FakeAgent) Hello(hello protocol.Hello) protocol.Welcome {
 	f.t.Helper()
+	f.mutex.Lock()
+	f.session = hello.Session
+	f.mutex.Unlock()
 	f.Send(hello)
 	data := f.ReadText()
 	require.NoError(f.t, protocol.Decode(data, &f.Welcome), string(data))
+	takeWelcome(hello.Session, &f.Welcome)
 	return f.Welcome
 }
 

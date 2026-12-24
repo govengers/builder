@@ -270,7 +270,10 @@ func (l *Leader) Acquire(ctx context.Context) (failed error) {
 		}
 	}()
 	we := wideevent.Begin(l.options.Emitter, "leadership.acquire")
-	defer we.Emit()
+	defer func() {
+		l.endAcquire(ctx, we, failed)
+		we.Emit()
+	}()
 	we.String("leadership.session", l.name)
 	ctx = wideevent.NewContext(ctx, we)
 	var session *lockSession
@@ -282,7 +285,6 @@ func (l *Leader) Acquire(ctx context.Context) (failed error) {
 		session, err = l.lock(ctx)
 	}
 	if err != nil {
-		we.Failure(err)
 		return err
 	}
 	if l.options.Standbys {
@@ -291,17 +293,28 @@ func (l *Leader) Acquire(ctx context.Context) (failed error) {
 	held, stopConfirming, err := l.claim(ctx, session)
 	defer stopConfirming() // the ownership confirms from here on
 	if err != nil {
-		we.Failure(err)
 		return errors.Join(err, session.close())
 	}
 	l.own(held)
 	if l.deposed.Load() {
 		l.disown()
-		we.Failure(ErrDeposed)
 		return ErrDeposed
 	}
-	we.Int64("leadership.epoch", l.Epoch()).Success()
+	we.Int64("leadership.epoch", l.Epoch())
 	return nil
+}
+
+// endAcquire says how an acquisition ended. With standbys one the server's own stop ended is no
+// failure.
+func (l *Leader) endAcquire(ctx context.Context, we *wideevent.Event, failed error) {
+	switch {
+	case failed == nil:
+		we.Success()
+	case l.options.Standbys && errors.Is(ctx.Err(), context.Canceled) && errors.Is(failed, context.Canceled):
+		we.String("leadership.stopped", "the server stopped before it led").Success()
+	default:
+		we.Failure(failed)
+	}
 }
 
 // AcquiredAt answers when the server took the lock or last resumed on a kept one, zero before:

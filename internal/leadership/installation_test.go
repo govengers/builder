@@ -29,7 +29,7 @@ func TestAnUnreplicatedInstallationIsNotGivenOut(t *testing.T) {
 	defer pool.Close()
 	require.NoError(t, database.Migrate(t.Context(), pool))
 	unreplicated(t, test)
-	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), leaderEvent)
 	defer cancel()
 	type result struct {
 		id  uuid.UUID
@@ -44,8 +44,14 @@ func TestAnUnreplicatedInstallationIsNotGivenOut(t *testing.T) {
 		var yes bool
 		err := test.QueryRow(ctx, "select pg_cancel_backend(pid) from pg_stat_activity where wait_event='SyncRep' and query like '%INSERT INTO leadership%'").Scan(&yes)
 		return err == nil && yes
-	}, 4*time.Second, 10*time.Millisecond)
-	got := <-done
+	}, leaderEvent, 10*time.Millisecond)
+	var got result
+	select {
+	case got = <-done:
+	case <-time.After(absent): //nolint:forbidigo // that it is not given out has no event
+		cancel()
+		got = <-done
+	}
 	t.Logf("settled %s (%v)", got.id, got.err)
 	require.Error(t, got.err)
 }
@@ -60,7 +66,7 @@ func TestALookForTheInstallationIsBounded(t *testing.T) {
 	defer func() { _ = transaction.Rollback(context.WithoutCancel(t.Context())) }()
 	_, err = transaction.Exec(t.Context(), "lock table leadership in access exclusive mode")
 	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), leaderEvent)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
@@ -76,11 +82,11 @@ func TestALookForTheInstallationIsBounded(t *testing.T) {
 	require.Eventually(t, func() bool {
 		err := admin.QueryRow(ctx, "select extract(epoch from (clock_timestamp()-query_start))::float8 from pg_stat_activity where datname=current_database() and application_name='builder-installation' and wait_event_type='Lock'").Scan(&dur)
 		return err == nil && dur > 0
-	}, time.Second, 10*time.Millisecond)
+	}, leaderEvent, 10*time.Millisecond)
 	<-time.After(3500 * time.Millisecond) //nolint:forbidigo // the age of a wait is what is measured
 	err = admin.QueryRow(ctx, "select coalesce(max(extract(epoch from (clock_timestamp()-query_start))::float8),0) from pg_stat_activity where datname=current_database() and application_name='builder-installation' and wait_event_type='Lock'").Scan(&dur)
 	require.NoError(t, err)
-	require.Less(t, dur, 2.1)
+	require.Less(t, dur, 3.0, "a look lasts 2 s, and an unbounded one as long as the wait above")
 }
 
 // A database that takes a connection and never answers holds no try longer than a look's bound,
