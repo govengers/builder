@@ -516,13 +516,8 @@ func (l *Leader) raise(ctx context.Context, session *lockSession, again bool) (i
 func (l *Leader) beforeRaise(ctx context.Context, session *lockSession, again bool, work func(ctx context.Context, connection *pgx.Conn) error) error {
 	bounded, release := session.bound(ctx)
 	defer release()
-	broken := false
-	err := session.run(bounded, func(connection *pgx.Conn) error {
-		err := work(bounded, connection)
-		broken = connection.IsClosed()
-		return err
-	})
-	unanswered := broken || session.givenUp() || errors.Is(err, errLockSessionGone) || errors.Is(err, database.ErrCommitUnconfirmed)
+	lost, err := session.ask(bounded, func(connection *pgx.Conn) error { return work(bounded, connection) })
+	unanswered := lost || session.givenUp() || errors.Is(err, database.ErrCommitUnconfirmed)
 	if err != nil && again && unanswered && ctx.Err() == nil && !errors.Is(err, ErrForeignInstallation) {
 		return fmt.Errorf("%w: %w", errRaiseLost, err)
 	}

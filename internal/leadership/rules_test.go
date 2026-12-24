@@ -22,6 +22,7 @@ import (
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testdatabase"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // recorder keeps every statement a connection sends, in lower case.
@@ -359,15 +360,15 @@ func TestAFormerLeaderThatWaitsExitsOnceAnotherLeads(t *testing.T) {
 	first.ended <- nil // for the cleanup's stop
 }
 
-// A standby that lost its lock session queues again at once: the former leader's precedence is for
-// an outage of the database.
-func TestAStandbyWaitsNoPrecedenceAfterALostSession(t *testing.T) {
+// A standby whose lock session is lost cannot tell that from a restart of the database: it leaves
+// the former leader its precedence once, then queues and stays.
+func TestAStandbyWaitsThePrecedenceOnceAfterALostSession(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)
 	installation := uuid.New()
 	lead(t, newStandby(t, url, installation, quick()), nil)
 	timing := quick()
-	timing.Precedence = time.Hour
+	timing.Precedence = 3 * time.Second
 	// a connection that is slow on a loaded machine is not one the database did not answer
 	timing.Dial, timing.LookBound = leaderEvent/2, leaderEvent/2
 	second := newStandby(t, url, installation, timing)
@@ -375,8 +376,13 @@ func TestAStandbyWaitsNoPrecedenceAfterALostSession(t *testing.T) {
 	test := administration(t, url)
 	awaitLockSession(t, test, second, func(pid int32) bool { return pid != 0 }, "it queues")
 	before := lockSessionOf(t, test, second)
+	ended := time.Now()
 	terminate(t, test, before)
 	awaitLockSession(t, test, second, func(pid int32) bool { return pid != 0 && pid != before }, "it queues again")
+	require.GreaterOrEqual(t, time.Since(ended), timing.Precedence, "after the former leader's precedence")
+
+	again := lockSessionOf(t, test, second)
+	testwait.Never(t, func() bool { return lockSessionOf(t, test, second) != again }, timing.Precedence+time.Second, 100*time.Millisecond, "it waits once, not again and again")
 }
 
 // One connection the database refused is taken for its outage: the standby leaves the former

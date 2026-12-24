@@ -228,7 +228,11 @@ func (c *candidate) query(ctx context.Context, work func(ctx context.Context, co
 	defer cancel()
 	bounded, release := c.session.bound(bounded)
 	defer release()
-	return c.session.run(bounded, func(connection *pgx.Conn) error { return work(bounded, connection) })
+	lost, err := c.session.ask(bounded, func(connection *pgx.Conn) error { return work(bounded, connection) })
+	// A session lost without an answer is the database being away. A restart can be over before
+	// this server dials anything, and then nothing else would tell of it.
+	c.away = c.away || (err != nil && lost)
+	return err
 }
 
 // stillCandidate fails when this server may not lead now, or, for a former leader, another one
