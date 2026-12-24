@@ -95,7 +95,13 @@ func (s *side) refs(t *testing.T, project uuid.UUID) string {
 // age makes a file of the side hours old.
 func (s *side) age(t *testing.T, name string) {
 	t.Helper()
-	old := time.Now().Add(-3 * time.Hour)
+	s.ageBy(t, name, 3*time.Hour)
+}
+
+// ageBy makes a file of the side as old as age.
+func (s *side) ageBy(t *testing.T, name string, age time.Duration) {
+	t.Helper()
+	old := time.Now().Add(-age)
 	require.NoError(t, os.Chtimes(filepath.Join(s.directory, filepath.FromSlash(name)), old, old))
 }
 

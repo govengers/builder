@@ -242,7 +242,8 @@ runs need.
 
 With `STANDBYS=true` every standby holds a copy of the repositories and of these files (design B166), so give
 each server's data directory the same room. Only the leader sweeps and keeps the files' total; a standby removes
-what the leader removed. After a restart a standby reads every object of its repositories once before it counts
+what the leader removed. Under `BLOB_DISK_FLOOR_GIBIBYTES` of free disk a standby gives up its copies of files and
+of old logs, never repositories, and counts as not complete until there is room again. After a restart a standby reads every object of its repositories once before it counts
 as complete, which takes minutes for a big one (measured on a laptop: 1.45 million objects in 600 MiB, 5.5
 minutes, two repositories at a time).
 
