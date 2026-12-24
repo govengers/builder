@@ -238,16 +238,12 @@ func TestTheExampleDatabaseProbe(t *testing.T) {
 	require.Greater(t, liveness.FailureThreshold, readiness.FailureThreshold)
 	// PostgreSQL is killed by the third readiness probe that fails for a write, no earlier one: a write is as old
 	// as the periods since it started
-	stale := regexp.MustCompile(`(?m)^stale=(\d+) `).FindStringSubmatch(string(script))
-	later := regexp.MustCompile(`(?m)^doomed=\$\(\(stale \+ (\d+)\)\) `).FindStringSubmatch(string(script))
-	require.Len(t, stale, 2, "the script's stale=<seconds>")
-	require.Len(t, later, 2, "the script's doomed=$((stale + <seconds>))")
-	first, err := strconv.Atoi(stale[1])
+	after := regexp.MustCompile(`(?m)^doomed=(\d+) `).FindStringSubmatch(string(script))
+	require.Len(t, after, 2, "the script's doomed=<seconds>")
+	age, err := strconv.Atoi(after[1])
 	require.NoError(t, err)
-	more, err := strconv.Atoi(later[1])
-	require.NoError(t, err)
-	require.Greater(t, first+more, int(readiness.PeriodSeconds*(readiness.FailureThreshold-1)), "an earlier probe kills")
-	require.Less(t, first+more, int(readiness.PeriodSeconds*readiness.FailureThreshold), "the third probe does not kill")
+	require.Greater(t, age, int(readiness.PeriodSeconds*(readiness.FailureThreshold-1)), "an earlier probe kills")
+	require.Less(t, age, int(readiness.PeriodSeconds*readiness.FailureThreshold), "the third probe does not kill")
 }
 
 // The policies limit what comes in and nothing that goes out, select no pod by accident, and name foreign

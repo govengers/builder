@@ -19,7 +19,7 @@ set -u
 
 role=${1:?liveness or readiness}
 stale=9 # seconds: a write still under way at the next probe hangs, a merely slow one does not
-doomed=$((stale + 20)) # seconds: two periods later, so at the third failure in a row and never before
+doomed=25 # seconds: between the second failure in a row, at about 20, and the third, at about 30
 look=10 # seconds: a probe stays for its writes until this second of its own; its time limit is 5 s above
 wal=/var/lib/postgresql/wal
 failures=

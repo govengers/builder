@@ -72,6 +72,13 @@ databases() {
     echo "$count"
 }
 
+# now is the time since the boot in hundredths of a second.
+now() {
+    local uptime
+    read -r uptime _ </proc/uptime
+    echo $((10#${uptime/./}))
+}
+
 # pipe makes the writes of role $2 into volume $1 hang; thaw lets them end.
 pipe() { rm -f "$1/.database-probe-$2" && mkfifo "$1/.database-probe-$2"; }
 hang() { pipe "$1" liveness && pipe "$1" readiness; }
@@ -176,22 +183,27 @@ fails liveness "$primary" 5432 "hangs" "a hung write"
 fails readiness "$primary" 5432 "hangs" "a hung write"
 fails liveness "$primary" 5432 "hangs" "a hung write, again"
 [[ $(writers) == 2 ]] || failed "$(writers) writers after five probes of a hung write, one of each role wanted"
-[[ $(databases) -gt 0 ]] || failed "PostgreSQL killed for a write younger than 29 s"
+[[ $(databases) -gt 0 ]] || failed "PostgreSQL killed for a write younger than 25 s"
 
-echo "a write that has hung for 29 s: the third failure of readiness kills PostgreSQL, liveness never does"
-sleep 15 # the readiness probe's write is about 27 s old: its second failure in a row, were it 10 s apart
+echo "a write that has hung for 25 s: the third failure of readiness kills PostgreSQL, liveness never does"
+sleep 8 # the readiness probe's write is about 20 s old: its second failure in a row, were it 10 s apart
+kill -STOP "$server" # the probe waits 6 s for the manager: the write's age is the one it started with
 fails readiness "$primary" 5432 "hangs" "a hung write, before the third failure"
+kill -CONT "$server"
 sleep 1 # a killed process takes a moment to end
-[[ $(databases) -gt 0 ]] || failed "PostgreSQL killed for a write younger than 29 s"
+[[ $(databases) -gt 0 ]] || failed "PostgreSQL killed at the second failure"
 sleep 3
 fails liveness "$primary" 5432 "hangs" "a long hung write, liveness"
 sleep 1
 [[ $(databases) -gt 0 ]] || failed "the liveness probe kills PostgreSQL"
-manager "500 Internal Server Error" # the write is looked at first, whatever the manager says
+kill -STOP "$server" # the probe that kills asks nobody: its result has to arrive
+before=$(now)
 fails readiness "$primary" 5432 "PostgreSQL is ended" "a long hung write"
-manager "200 OK"
+took=$(($(now) - before))
+((took <= 100)) || failed "the probe that kills takes $took hundredths of a second"
+kill -CONT "$server"
 sleep 1
-[[ $(databases) == 0 ]] || failed "$(databases) processes of PostgreSQL live after a write hung for 29 s"
+[[ $(databases) == 0 ]] || failed "$(databases) processes of PostgreSQL live after a write hung for 25 s"
 fails liveness "$primary" 5432 "hangs" "a hung write after the kill"
 fails readiness "$primary" 5432 "hangs" "a hung write after the kill"
 thaw "$root/primary"
