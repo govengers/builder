@@ -174,7 +174,7 @@ func TestAPushTriedAgainNeverSucceedsWithARunThatWaits(t *testing.T) {
 
 // The CLI that does not follow says 0 only once its run no longer waits: after a count that
 // failed once, by the push it tries again. (A count that goes on failing keeps it trying for its
-// two minutes; plain git shows above that no try of such a push succeeds.)
+// five minutes; plain git shows above that no try of such a push succeeds.)
 func TestTheCLIWithoutAFollowEndsWellOnlyWithItsRunTaken(t *testing.T) {
 	t.Parallel()
 	server, admin, marker := failingCount(t)

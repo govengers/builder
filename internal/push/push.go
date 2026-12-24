@@ -56,7 +56,7 @@ const redacted = "[redacted]"
 // Options configure a Pusher; zero values take the defaults.
 type Options struct {
 	// Patience is how long a step of a push, the read of the server's references or git push
-	// itself, is tried from its first failure while no leader answers (default 2 min): a change
+	// itself, is tried from its first failure while no leader answers (default 5 min): a change
 	// of leader is ridden out. B66 keeps the push token valid for a retried push.
 	Patience time.Duration
 	// MaximumAttempts bounds the attempts a leader answered with a failure that may pass (HTTP

@@ -11,7 +11,7 @@ import (
 
 // Limits bound a Budget. Zero values take the defaults.
 type Limits struct {
-	// Patience is how long attempts go on without progress, whatever they answer (default 2 min).
+	// Patience is how long attempts go on without progress, whatever they answer (default 5 min).
 	Patience time.Duration
 	// MaximumAttempts bounds the answered attempts without progress (default 6); attempts the
 	// server did not answer are bounded by Patience alone.
@@ -23,7 +23,8 @@ type Limits struct {
 }
 
 const (
-	defaultPatience        = 2 * time.Minute
+	// longer than a database takes to choose a new primary after its disk hangs (B72)
+	defaultPatience        = 5 * time.Minute
 	defaultMaximumAttempts = 6
 	defaultInitialBackoff  = 200 * time.Millisecond
 	defaultMaximumBackoff  = 5 * time.Second
