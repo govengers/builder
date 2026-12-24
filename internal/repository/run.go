@@ -724,8 +724,15 @@ func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) 
 	return r.inStates(ctx, nil, states)
 }
 
-// PageBound gives one page of a read its bound, and what releases it.
+// PageBound gives one page of a read its bound, and what releases it; nil is no bound.
 type PageBound func(ctx context.Context) (context.Context, context.CancelFunc)
+
+func (b PageBound) of(ctx context.Context) (context.Context, context.CancelFunc) {
+	if b == nil {
+		return ctx, func() {}
+	}
+	return b(ctx)
+}
 
 // InStatesEachPageWithin reads every run in the states like InStates, each page with its
 // assignments within a bound of its own, so a long list on a slow database still completes page by
@@ -757,11 +764,8 @@ func (r *RunRepository) inStates(ctx context.Context, bound PageBound, states []
 
 // pageInStates reads one page of runs in their states with their assignments.
 func pageInStates(ctx context.Context, queries *sqlc.Queries, bound PageBound, parameters sqlc.ListRunsInStatesParams) ([]*model.Run, error) {
-	if bound != nil {
-		var cancel context.CancelFunc
-		ctx, cancel = bound(ctx)
-		defer cancel()
-	}
+	ctx, cancel := bound.of(ctx)
+	defer cancel()
 	read := time.Now()
 	rows, err := queries.ListRunsInStates(ctx, parameters)
 	if err != nil {

@@ -182,8 +182,16 @@ type boundRecord struct {
 	calls  boundCalls
 }
 
-func (r boundRecord) KeptPushes(ctx context.Context) ([]repository.KeptPush, error) {
-	return asked(ctx, r.calls, "KeptPushes", func() ([]repository.KeptPush, error) { return r.record.KeptPushes(ctx) })
+// KeptPushes holds each page to its bound.
+func (r boundRecord) KeptPushes(ctx context.Context, page repository.PageBound) ([]repository.KeptPush, error) {
+	return r.record.KeptPushes(ctx, func(ctx context.Context) (context.Context, context.CancelFunc) {
+		cancel := context.CancelFunc(func() {})
+		if page != nil {
+			ctx, cancel = page(ctx)
+		}
+		_ = r.calls.at(ctx, "KeptPushes") // one that hung answers with its context's end
+		return ctx, cancel
+	})
 }
 
 func (r boundRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
