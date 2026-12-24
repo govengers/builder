@@ -394,6 +394,12 @@ func TestTheSnapshotCommitIsThereBeforeItsBaseIsPublished(t *testing.T) {
 	require.NoError(t, <-there, "the commit is written before the queue")
 }
 
+// intakeClock is the clock of an intake that keeps its pushes; it holds each step to the server's bound.
+func intakeClock(t *testing.T) *stepClock {
+	t.Helper()
+	return &stepClock{t: t, bounds: map[string]time.Duration{"recovery": 45 * time.Second, "packing": 15 * time.Second}}
+}
+
 // noBase is a remote whose base refs are never written: the second try takes all the time its push
 // has.
 type noBase struct {
@@ -413,8 +419,7 @@ func (b noBase) PublishBase(ctx context.Context, _, _ uuid.UUID, _ string) error
 // once its time is over, and the run stays queued with the commit it is checked out at.
 func TestAPushWhoseBaseCannotBePublishedStaysQueued(t *testing.T) {
 	t.Parallel()
-	clock := &stepClock{t: t, bounds: map[string]time.Duration{"recovery": 45 * time.Second, "packing": 15 * time.Second}}
-	tries := &atomic.Int32{}
+	clock, tries := intakeClock(t), &atomic.Int32{}
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
 		Idle: true, IntakeWithTimeout: clock.withTimeout,
 		IntakeRemote: func(remote *git.Repositories) service.Remote {
@@ -436,6 +441,55 @@ func TestAPushWhoseBaseCannotBePublishedStaysQueued(t *testing.T) {
 	commit, err := git.BaseCommitID(run.Tree)
 	require.NoError(t, err)
 	kept.caller.Git("-C", application.Execution.Remote.Path(projectID), "cat-file", "-e", commit)
+}
+
+// noBody is a remote that never gives a push's body while stuck.
+type noBody struct {
+	*git.Repositories
+	clock *stepClock
+	stuck *atomic.Bool
+}
+
+func (b noBody) PackOf(ctx context.Context, project, run uuid.UUID, commit string, output io.Writer) (string, error) {
+	if b.stuck.Load() {
+		return "", b.clock.hang(ctx)
+	}
+	return b.Repositories.PackOf(ctx, project, run, commit, output)
+}
+
+// The making of a body that never ends takes its own 15 s and not the push's whole time: the push
+// is told so, its run waits on, and the same push is taken later.
+func TestAPushWhoseBodyIsNeverMadeIsToldSoWithinItsBudget(t *testing.T) {
+	t.Parallel()
+	clock, stuck := intakeClock(t), &atomic.Bool{}
+	stuck.Store(true)
+	var record *repository.RunRepository
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, IntakeWithTimeout: clock.withTimeout,
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return noBody{Repositories: remote, clock: clock, stuck: stuck}
+		},
+		PushedPacks: func(runs *repository.RunRepository) service.PushedPacks {
+			record = runs
+			return runs
+		},
+	})
+	projectID, _ := project(t, application)
+	kept := &keeping{intake: &intake{application: application, project: projectID, caller: testapplication.NewCheckout(t)}, record: record}
+	kept.caller.Write("main.go", "package main\n")
+	requested, commit := kept.request(t), kept.snapshot(t, "")
+
+	output, err := kept.try(t, requested, commit)
+
+	require.Error(t, err, output)
+	require.Contains(t, output, "could not store this push for its standbys")
+	require.Equal(t, 15*time.Second, clock.at())
+	require.Equal(t, model.RunStateWaiting, kept.run(t, requested.ID).State)
+	kept.requireNoPack(t, requested.ID)
+	stuck.Store(false)
+	output, err = kept.try(t, requested, commit)
+	require.NoError(t, err, output)
+	require.Equal(t, model.RunStateQueued, kept.run(t, requested.ID).State)
 }
 
 // pushWindows is a remote that notes how long a push still has.

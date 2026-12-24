@@ -26,7 +26,7 @@ func (k *keeping) catchUp(t *testing.T, record service.CatchUpRecord) *service.C
 	if record == nil {
 		record = k.record
 	}
-	created, err := service.NewCatchUp(&service.CatchUpOptions{Record: record, Remote: k.application.Execution.Remote, RunService: k.application.Runs})
+	created, err := service.NewCatchUp(allBounded(t, &service.CatchUpOptions{Record: record, Remote: k.application.Execution.Remote, RunService: k.application.Runs}))
 	require.NoError(t, err)
 	return created
 }
@@ -90,7 +90,9 @@ func TestARunWhoseFilesNoServerHasEndsErrored(t *testing.T) {
 // withoutPushes is a record that kept no push.
 type withoutPushes struct{ *repository.RunRepository }
 
-func (withoutPushes) KeptPushes(context.Context) ([]repository.KeptPush, error) { return nil, nil }
+func (withoutPushes) KeptPushes(context.Context, repository.PageBound) ([]repository.KeptPush, error) {
+	return nil, nil
+}
 
 // otherBody is a record whose kept push of a run brings another commit than the run's.
 type otherBody struct {

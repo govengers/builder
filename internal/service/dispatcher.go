@@ -923,7 +923,7 @@ func (d *Dispatcher) resynchronise(ctx context.Context) {
 	// A failed read is tried again with the next retry round (readFailed), never in place: change
 	// handling goes on meanwhile. Each page is bounded, not the whole list: a long backlog on a
 	// slow database still completes.
-	open, err := d.runs.InStatesEachPageWithin(ctx, recordAttemptTimeout, model.RunStateWaiting, model.RunStateQueued)
+	open, err := d.runs.InStatesEachPageWithin(ctx, withinAttempt, model.RunStateWaiting, model.RunStateQueued)
 	if err != nil {
 		we.Failure(err)
 		d.heldReadFailed(ctx, err)
@@ -1120,6 +1120,11 @@ func (d *Dispatcher) firstReadOfQueue(run uuid.UUID) bool {
 	}
 	d.timedQueues[run] = true
 	return true
+}
+
+// withinAttempt is ctx within recordAttemptTimeout.
+func withinAttempt(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, recordAttemptTimeout)
 }
 
 // byID reads one run within recordAttemptTimeout: a hung statement must not hold the

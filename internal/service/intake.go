@@ -96,8 +96,8 @@ type PushedPacks interface {
 	// KeepPushedPack writes the header of a push kept for a count.
 	KeepPushedPack(ctx context.Context, project, run uuid.UUID, pack model.PushedPack) error
 	PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error)
-	// KeptPushes are the pushes the record holds, oldest first.
-	KeptPushes(ctx context.Context) ([]repository.KeptPush, error)
+	// KeptPushes are the pushes the record holds, oldest first, each page read within page.
+	KeptPushes(ctx context.Context, page repository.PageBound) ([]repository.KeptPush, error)
 }
 
 // PushDuration bounds one push from its authentication to its admission, upload included: a
@@ -1736,7 +1736,7 @@ func (s *IntakeService) ReacceptKept(ctx context.Context, open []model.Run) []er
 		return runs[project]
 	}
 	var failures []error
-	kept, err := s.record.KeptPushes(ctx)
+	kept, err := s.record.KeptPushes(ctx, nil) // the start or resume it is part of has a bound
 	if err != nil {
 		failures = append(failures, err)
 	}
