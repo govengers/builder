@@ -16,7 +16,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -585,26 +587,84 @@ func TestARunsRequestGivesUpWithItsPatience(t *testing.T) {
 	require.ErrorContains(t, err, "a run may have been made", "no interrupt: the run may wait or go on unseen all the same")
 }
 
-// Without options the patience is 2 minutes, as a follow's.
-func TestARunsRequestHasTwoMinutesByDefault(t *testing.T) {
+// Without options the patience is 5 minutes, as a follow's: a server away for 4 is ridden out,
+// and the repeat asks under the same request id.
+func TestARunsRequestOutlastsFourMinutesByDefault(t *testing.T) {
 	t.Parallel()
-	closed := httptest.NewServer(http.NotFoundHandler())
-	closed.Close()
-	apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{ServerURL: closed.URL, APIKey: "key"})
-	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	request := checkRequest()
-	var told time.Duration
-	request.Lost = func(_ error, patienceOf time.Duration) {
-		told = patienceOf
-		cancel()
+	synctest.Test(t, func(t *testing.T) {
+		server := &awayServer{back: time.Now().Add(4 * time.Minute)}
+		apiClient := server.client(t)
+		request := checkRequest()
+		var told time.Duration
+		request.Lost = func(_ error, patienceOf time.Duration) { told = patienceOf }
+
+		requested, err := apiClient.RequestRun(t.Context(), request)
+
+		require.NoError(t, err)
+		require.Equal(t, runID, requested.Run.ID)
+		require.Equal(t, 5*time.Minute, told)
+		require.Greater(t, len(server.requestIDs), 6)
+		for _, requestID := range server.requestIDs {
+			require.Equal(t, request.RequestID.String(), requestID)
+		}
+	})
+}
+
+// A server away for good ends the request after the 5 minutes, and a caller's own bound that ends
+// earlier wins.
+func TestARunsRequestEndsWithTheDefaultPatienceOrTheCallersBound(t *testing.T) {
+	t.Parallel()
+	for name, testCase := range map[string]struct {
+		bound, least, most time.Duration
+		says               string
+	}{
+		"patience": {bound: time.Hour, least: 290 * time.Second, most: 5 * time.Minute, says: "no progress from the server for 5m0s"},
+		"caller":   {bound: time.Minute, least: time.Minute, most: time.Minute, says: context.DeadlineExceeded.Error()},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now()
+				server := &awayServer{back: started.Add(24 * time.Hour)}
+				ctx, cancel := context.WithTimeout(t.Context(), testCase.bound)
+				defer cancel()
+
+				_, err := server.client(t).RequestRun(ctx, checkRequest())
+
+				require.ErrorContains(t, err, testCase.says)
+				require.GreaterOrEqual(t, time.Since(started), testCase.least)
+				require.LessOrEqual(t, time.Since(started), testCase.most)
+			})
+		})
 	}
+}
 
-	_, err = apiClient.RequestRun(ctx, request)
+// awayServer refuses every connection until back and answers a run's request from then on. It is
+// the client's transport, so that a synctest bubble's clock runs through the waits.
+type awayServer struct {
+	back       time.Time
+	requestIDs []string
+}
 
-	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, 2*time.Minute, told)
+func (s *awayServer) client(t *testing.T) *cli.APIClient {
+	t.Helper()
+	apiClient, err := cli.NewAPIClient(&cli.APIClientOptions{ServerURL: "http://builder.example.com", APIKey: "key", Transport: s})
+	require.NoError(t, err)
+	return apiClient
+}
+
+func (s *awayServer) RoundTrip(request *http.Request) (*http.Response, error) {
+	var received map[string]any
+	if err := json.NewDecoder(request.Body).Decode(&received); err != nil {
+		return nil, err
+	}
+	s.requestIDs = append(s.requestIDs, fmt.Sprint(received["requestId"]))
+	if time.Now().Before(s.back) {
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	}
+	return &http.Response{
+		StatusCode: http.StatusCreated, Header: http.Header{"Content-Type": {"application/json"}},
+		Body: io.NopCloser(strings.NewReader(requestedRunJSON)), Request: request,
+	}, nil
 }
 
 // Answers that come and get nowhere are bounded by their number, and any other refusal is final:

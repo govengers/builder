@@ -40,7 +40,7 @@ type APIClientOptions struct {
 	Version        string
 	RequestTimeout time.Duration
 	// Patience bounds how long the request of a run is tried while the server is away or answers
-	// that it cannot serve (B131); zero values take patience's defaults, 2 minutes.
+	// that it cannot serve (B131); zero values take patience's defaults, 5 minutes.
 	Patience patience.Limits
 	// Recovery bounds how long after an interrupt a run's request is still tried while the
 	// server may have made the run (default 30 s).

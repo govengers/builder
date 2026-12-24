@@ -186,7 +186,7 @@ func TestPushRidesOutAServerWithoutALeader(t *testing.T) {
 	var waited []string
 	target := remote.target()
 	target.Waiting = func(cause error, patience time.Duration) {
-		require.Equal(t, 2*time.Minute, patience)
+		require.Equal(t, 5*time.Minute, patience)
 		waited = append(waited, cause.Error())
 	}
 
@@ -211,7 +211,7 @@ func TestPushGivesUpOnAServerAwayLongerThanItsPatience(t *testing.T) {
 	require.ErrorIs(t, err, push.ErrNotSent)
 }
 
-// An outage that lasts is ended by the patience, 2 minutes by default, and not by a count of
+// An outage that lasts is ended by the patience, 5 minutes by default, and not by a count of
 // attempts. The bubble's clock runs through the waits and stands while git runs, so the test takes
 // seconds and no load on the machine changes what it sees.
 func TestPushKeepsAskingForAsLongAsItsPatienceLasts(t *testing.T) {
@@ -228,8 +228,8 @@ func TestPushKeepsAskingForAsLongAsItsPatienceLasts(t *testing.T) {
 		err := pushOf(newPusher(t).Push(t.Context(), caller.root, taken, remote.target()))
 
 		require.ErrorIs(t, err, push.ErrNotSent)
-		require.GreaterOrEqual(t, time.Since(started), 110*time.Second, "the last wait ends at the patience")
-		require.LessOrEqual(t, time.Since(started), 2*time.Minute)
+		require.GreaterOrEqual(t, time.Since(started), 290*time.Second, "the last wait ends at the patience")
+		require.LessOrEqual(t, time.Since(started), 5*time.Minute)
 		require.Greater(t, remote.unavailable, 20, "far more attempts than a server that answers is given")
 	})
 }
