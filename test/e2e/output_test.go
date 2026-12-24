@@ -21,8 +21,8 @@ import (
 func TestAServerWhoseOutputNobodyReadsGoesOn(t *testing.T) {
 	t.Parallel()
 	command := serverCommand(t, launch{
-		database: postgres.Database(t), data: t.TempDir(),
-		environment: []string{"STANDBYS=true", "AGENT_GRACE_SECONDS=150"},
+		database: postgres.Database(t) + replicating, data: t.TempDir(),
+		environment: standbys,
 	})
 	pipe, err := command.StderrPipe()
 	require.NoError(t, err)
