@@ -258,9 +258,10 @@ const listRunsToHandOut = `-- name: ListRunsToHandOut :many
 WITH open AS (
     SELECT run.id, run.project_id, coalesce(run.queued_at, run.created_at)
         + CASE WHEN EXISTS (SELECT FROM run_units AS red WHERE red.run_id = run.id AND red.outcome = 'red')
-            THEN make_interval(secs => $3::double precision) ELSE interval '0' END AS since
+            THEN make_interval(secs => $3::double precision) ELSE interval '0' END
+        - CASE WHEN run.first_in_project THEN make_interval(secs => $4::double precision) ELSE interval '0' END AS since
     FROM runs AS run
-    WHERE run.id = ANY($4::uuid[]) AND run.state = 'running'
+    WHERE run.id = ANY($5::uuid[]) AND run.state = 'running'
         AND EXISTS (SELECT FROM run_units AS unit WHERE unit.run_id = run.id AND unit.state = 'queued')
 )
 SELECT ranked.id
@@ -275,18 +276,22 @@ type ListRunsToHandOutParams struct {
 	Projects          []uuid.UUID
 	Free              []int64
 	RedPenaltySeconds float64
+	FirstLeadSeconds  float64
 	Runs              []uuid.UUID
 }
 
 // Of the named runs those a hand-out takes units of, at most free of each project of the quota:
 // each has a unit waiting, so these fill it. In the order their units go out (B124), by the time
-// they were queued, a run with a red unit as if queued red_penalty later.
+// they were queued, a run with a red unit as if queued red_penalty later, a first run as if queued
+// first_lead earlier (B174). The quota per project is enough for units of first runs and others
+// apart: the dispatch counts them in this same order.
 // two unnests in one select list go row by row together (sqlc knows no unnest of two arrays)
 func (q *Queries) ListRunsToHandOut(ctx context.Context, arg ListRunsToHandOutParams) ([]uuid.UUID, error) {
 	rows, err := q.db.Query(ctx, listRunsToHandOut,
 		arg.Projects,
 		arg.Free,
 		arg.RedPenaltySeconds,
+		arg.FirstLeadSeconds,
 		arg.Runs,
 	)
 	if err != nil {
@@ -397,22 +402,24 @@ func (q *Queries) ListUnitHistories(ctx context.Context, arg ListUnitHistoriesPa
 }
 
 const listWaitingUnits = `-- name: ListWaitingUnits :many
-SELECT run.project_id, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
+SELECT run.project_id, run.first_in_project, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
 FROM run_units AS unit
 JOIN runs AS run ON run.id = unit.run_id
 WHERE unit.state = 'queued' AND run.state = 'running' AND run.id = ANY($1::uuid[])
-GROUP BY run.project_id
-ORDER BY since, run.project_id
+GROUP BY run.project_id, run.first_in_project
+ORDER BY since, run.project_id, run.first_in_project
 `
 
 type ListWaitingUnitsRow struct {
-	ProjectID uuid.UUID
-	Units     int64
-	Since     time.Time
+	ProjectID      uuid.UUID
+	FirstInProject bool
+	Units          int64
+	Since          time.Time
 }
 
-// What the named units runs have waiting for a slot, by project, the longest waiting first (B139).
-// The runs are those the dispatch knows the agent may take: read by primary key.
+// What the named units runs have waiting for a slot, by project and apart for the runs that go
+// first and the others (B174), the longest waiting first (B139). The runs are those the dispatch
+// knows the agent may take: read by primary key.
 func (q *Queries) ListWaitingUnits(ctx context.Context, runs []uuid.UUID) ([]ListWaitingUnitsRow, error) {
 	rows, err := q.db.Query(ctx, listWaitingUnits, runs)
 	if err != nil {
@@ -422,7 +429,12 @@ func (q *Queries) ListWaitingUnits(ctx context.Context, runs []uuid.UUID) ([]Lis
 	items := []ListWaitingUnitsRow{}
 	for rows.Next() {
 		var i ListWaitingUnitsRow
-		if err := rows.Scan(&i.ProjectID, &i.Units, &i.Since); err != nil {
+		if err := rows.Scan(
+			&i.ProjectID,
+			&i.FirstInProject,
+			&i.Units,
+			&i.Since,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

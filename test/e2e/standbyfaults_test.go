@@ -21,6 +21,7 @@ const beforeAssignmentsEnded = `
 	DROP TRIGGER runs_refused_pushed_pack ON runs;
 	DROP FUNCTION builder_forget_pushed_pack();
 	DROP TABLE pushed_packs, pushed_pack_chunks;
+	ALTER TABLE runs DROP COLUMN first_in_project;
 	DELETE FROM goose_db_version WHERE version_id >= 70;`
 
 // A standby waits while the leader migrates the database of an installation: an index built

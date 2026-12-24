@@ -100,7 +100,13 @@ func (s *logStream) end(t *testing.T) (string, end) {
 // `builder run` does (B11, B64).
 func (b *builder) submit(t *testing.T, admin *apiclient.Client, recipe string) *api.RequestedRunItem {
 	t.Helper()
-	requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: recipe}, nil)
+	return b.submitAs(t, admin, api.RequestRunRequest{Project: "builder", Recipe: recipe})
+}
+
+// submitAs is submit of the request.
+func (b *builder) submitAs(t *testing.T, admin *apiclient.Client, request api.RequestRunRequest) *api.RequestedRunItem {
+	t.Helper()
+	requested, err := admin.RequestRun(t.Context(), request, nil)
 	require.NoError(t, err)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("go.mod", "module example.com/builder\n")

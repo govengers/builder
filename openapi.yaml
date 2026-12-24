@@ -2887,6 +2887,9 @@
       },
       "RequestRunRequest": {
         "properties": {
+          "first": {
+            "type": "boolean"
+          },
           "fresh": {
             "type": "boolean"
           },
@@ -3087,6 +3090,9 @@
             "nullable": true,
             "type": "string"
           },
+          "first": {
+            "type": "boolean"
+          },
           "firstFailure": {
             "$ref": "#/components/schemas/FirstFailure"
           },
@@ -3271,6 +3277,7 @@
           "stages",
           "stageDurations",
           "fresh",
+          "first",
           "replayed",
           "sourceRun",
           "savedSeconds",

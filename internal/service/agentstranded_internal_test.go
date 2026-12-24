@@ -131,7 +131,7 @@ func TestARunHandedToAWriteWaitsAnewWhenItComesBack(t *testing.T) {
 	dispatch.queue.add(waitingRun{run: uuid.New(), follows: true, strandedSince: time.Now().Add(-time.Hour), offered: time.Now()})
 
 	dispatch.mutex.Lock()
-	require.Equal(t, 1, dispatch.assignAtMost(1))
+	require.Equal(t, 1, dispatch.assignGranted(nil))
 	dispatch.paused = true // the write finds its period over and the run waits again
 	dispatch.mutex.Unlock()
 

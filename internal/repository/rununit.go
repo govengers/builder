@@ -216,7 +216,7 @@ func (r *RunUnitRepository) Waiting(ctx context.Context, runs []uuid.UUID) ([]mo
 	}
 	waiting := make([]model.WaitingUnits, len(rows))
 	for index, row := range rows {
-		waiting[index] = model.WaitingUnits{Project: row.ProjectID, Units: int(row.Units), Since: row.Since}
+		waiting[index] = model.WaitingUnits{Project: row.ProjectID, Units: int(row.Units), Since: row.Since, First: row.FirstInProject}
 	}
 	return waiting, nil
 }
@@ -225,7 +225,7 @@ func (r *RunUnitRepository) Waiting(ctx context.Context, runs []uuid.UUID) ([]mo
 // each project of quota, by the time they were queued, a run with a red unit as if queued
 // redPenalty later.
 func (r *RunUnitRepository) ToHandOut(ctx context.Context, runs []uuid.UUID, quota map[uuid.UUID]int, redPenalty time.Duration) ([]uuid.UUID, error) {
-	parameters := sqlc.ListRunsToHandOutParams{Runs: runs, RedPenaltySeconds: redPenalty.Seconds()}
+	parameters := sqlc.ListRunsToHandOutParams{Runs: runs, RedPenaltySeconds: redPenalty.Seconds(), FirstLeadSeconds: model.FirstLead.Seconds()}
 	for project, free := range quota {
 		parameters.Projects, parameters.Free = append(parameters.Projects, project), append(parameters.Free, int64(free))
 	}

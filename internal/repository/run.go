@@ -120,6 +120,7 @@ type NewRunParameters struct {
 	Recipe model.Recipe
 	Image  string
 	Fresh  bool
+	First  bool
 	// Line is the run's line (B142), empty for none.
 	Line          string
 	State         model.RunState
@@ -161,6 +162,7 @@ type Repeat struct {
 	RequestID   uuid.UUID
 	Recipe      string
 	Fresh       bool
+	First       bool
 	// Commit is the ref's commit of a run with a ref, nil for a push.
 	Commit *string
 	// PushTokenHash is the hash of the new push token of a push, nil for a run with a ref.
@@ -220,7 +222,7 @@ func insertRun(ctx context.Context, queries *sqlc.Queries, projectID uuid.UUID, 
 		TimeoutSeconds: int32(recipe.Timeout / time.Second), //nolint:gosec // G115: model.Recipe bounds the timeout to a day
 		Kind:           string(recipe.Kind), Image: parameters.Image, State: string(parameters.State),
 		CommitHash: parameters.Commit, PushTokenHash: parameters.PushTokenHash, RequestedBy: parameters.RequestedBy, Fresh: parameters.Fresh,
-		RequestID: parameters.RequestID, Line: optionalText(parameters.Line),
+		RequestID: parameters.RequestID, Line: optionalText(parameters.Line), FirstInProject: parameters.First,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CreatedRun{}, ErrOtherRequest // the request id's run exists and asks something else
@@ -249,7 +251,7 @@ func repeatRun(ctx context.Context, queries *sqlc.Queries, projectID uuid.UUID, 
 	if err != nil {
 		return CreatedRun{}, err
 	}
-	hash, err := queries.RepeatRun(ctx, sqlc.RepeatRunParams{ID: id, Recipe: repeat.Recipe, Fresh: repeat.Fresh, CommitHash: repeat.Commit, PushTokenHash: repeat.PushTokenHash})
+	hash, err := queries.RepeatRun(ctx, sqlc.RepeatRunParams{ID: id, Recipe: repeat.Recipe, Fresh: repeat.Fresh, FirstInProject: repeat.First, CommitHash: repeat.Commit, PushTokenHash: repeat.PushTokenHash})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CreatedRun{}, ErrOtherRequest
 	}
@@ -999,7 +1001,7 @@ func toRun(row sqlc.Run, project string, filesPrunedAt *time.Time) *model.Run {
 		},
 		TimedOut: row.TimedOut, Summary: row.Summary, RequestedBy: row.RequestedBy, CancelledBy: row.CancelledBy, CreatedAt: row.CreatedAt,
 		QueuedAt: row.QueuedAt, StartedAt: row.StartedAt, FinishedAt: row.FinishedAt, CancelledAt: row.CancelledAt,
-		Fresh: row.Fresh, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil, FilesPrunedAt: filesPrunedAt,
+		Fresh: row.Fresh, First: row.FirstInProject, AnsweredFrom: row.AnsweredFrom, Pushed: row.PushTokenHash != nil, FilesPrunedAt: filesPrunedAt,
 		MaintenanceUntil: row.MaintenanceUntil,
 		Stages: model.Stages{
 			PushBegan: row.PushBeganAt, PushReceived: row.PushReceivedAt, PackBytes: row.PackBytes, PackObjects: row.PackObjects,

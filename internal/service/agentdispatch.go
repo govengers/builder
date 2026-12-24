@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 	"sync"
 	"time"
@@ -332,7 +331,7 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
 }
@@ -1055,11 +1054,11 @@ func (d *AgentDispatch) mayGo(run *waitingRun) bool {
 }
 
 // assignWaiting gives the waiting runs the free slots; the caller holds the mutex.
-func (d *AgentDispatch) assignWaiting() { d.assignAtMost(math.MaxInt) }
+func (d *AgentDispatch) assignWaiting() { d.assignGranted(nil) }
 
-// assignAtMost is assignWaiting that takes at most most runs; it answers how many it took. The
-// caller holds the mutex.
-func (d *AgentDispatch) assignAtMost(most int) (taken int) {
+// assignGranted is assignWaiting that takes of each project at most the runs granted holds, any
+// number when granted is nil; it answers how many it took. The caller holds the mutex.
+func (d *AgentDispatch) assignGranted(granted map[uuid.UUID]int) (taken int) {
 	if !d.serving() || d.holding || len(d.queue.waiting) == 0 {
 		return 0
 	}
@@ -1067,7 +1066,7 @@ func (d *AgentDispatch) assignAtMost(most int) (taken int) {
 	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
 	executing := d.executingByProject()
 	routed := func(run *waitingRun) bool {
-		if !d.mayGo(run) {
+		if granted != nil && granted[run.project] <= 0 || !d.mayGo(run) {
 			return false
 		}
 		agent, until := d.route(run, routes)
@@ -1079,7 +1078,7 @@ func (d *AgentDispatch) assignAtMost(most int) (taken int) {
 		}
 		return agent != nil
 	}
-	for taken < most && d.anyTakes() {
+	for d.anyTakes() {
 		next, found := d.queue.next(executing, routed)
 		if !found {
 			break
@@ -1092,6 +1091,9 @@ func (d *AgentDispatch) assignAtMost(most int) (taken int) {
 		d.inflight[agent.key]++
 		go d.write(d.leadingContext(), agent, next, d.period)
 		taken++
+		if granted != nil {
+			granted[next.project]--
+		}
 	}
 	d.armImageWait(earliest)
 	return taken

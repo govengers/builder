@@ -306,7 +306,9 @@ type RunItem struct {
 	StageDurations []StageDuration `json:"stageDurations"`
 	// Fresh is a run that executes whatever the record holds; Replayed one answered from the
 	// record (design B74): green from SourceRun, an executed run, which saved SavedSeconds.
-	Fresh        bool       `json:"fresh"`
+	Fresh bool `json:"fresh"`
+	// First is a run that goes first within its project (design B174).
+	First        bool       `json:"first"`
 	Replayed     bool       `json:"replayed"`
 	SourceRun    *uuid.UUID `json:"sourceRun"`
 	SavedSeconds *int       `json:"savedSeconds"`
@@ -528,6 +530,7 @@ type RequestRunRequest struct {
 	Recipe    string     `json:"recipe" validate:"required"`
 	Ref       *string    `json:"ref,omitempty"`
 	Fresh     *bool      `json:"fresh,omitempty"`
+	First     *bool      `json:"first,omitempty"`
 	RequestID *uuid.UUID `json:"requestId,omitempty"`
 	Line      *string    `json:"line,omitempty"`
 }
