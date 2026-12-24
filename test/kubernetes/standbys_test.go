@@ -37,7 +37,7 @@ const (
 	// takeover is what a change of leader may take, the node's drain included.
 	takeover = 3 * time.Minute
 	// leaderless is how long one change of leader may leave the Service without one.
-	leaderless = 10 * time.Second
+	leaderless = 5 * time.Second
 	// nextImage is the next release, which hack/kind-registry.sh builds: this tree with the one
 	// migration nextMigration more.
 	nextImage     = "kind-registry:5000/builder:ci-next"
