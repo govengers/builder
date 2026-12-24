@@ -202,10 +202,16 @@ const realBound = 3 * time.Second
 // does, until there.
 func leadUntil(t *testing.T, caughtUp *service.CatchUp, short bool, there func() bool) error {
 	t.Helper()
-	left := caughtUp.Lead(t.Context())
-	for end := time.Now().Add(testapplication.AwaitDeadline); short && !there() && time.Now().Before(end); {
-		left = caughtUp.Lead(t.Context())
+	if !short {
+		return caughtUp.Lead(t.Context())
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*testapplication.AwaitDeadline) // a try takes several bounds
+	defer cancel()
+	left := caughtUp.Lead(ctx)
+	for !there() && ctx.Err() == nil {
+		left = caughtUp.Lead(ctx)
+	}
+	require.NoError(t, ctx.Err(), "a step does not end with its bound, or the row never has what it waits for")
 	return left
 }
 

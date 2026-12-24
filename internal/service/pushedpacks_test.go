@@ -349,7 +349,8 @@ func (b *baseOrder) PublishBase(ctx context.Context, project, run uuid.UUID, tre
 }
 
 // beforeBase is a remote that notes, when a run's base ref is to be published, whether its commit is
-// in the repository already.
+// in the repository already. One that is not is written then: a base that cannot be published is
+// tried again until the push gives up, long after the test has its answer.
 type beforeBase struct {
 	*git.Repositories
 	there chan error
@@ -363,6 +364,11 @@ func (b beforeBase) PublishBase(ctx context.Context, project, run uuid.UUID, tre
 	select {
 	case b.there <- err:
 	default: // the first time decides
+	}
+	if err != nil {
+		if err := b.EnsureBaseCommits(ctx, project, []string{tree}); err != nil {
+			return err
+		}
 	}
 	return b.Repositories.PublishBase(ctx, project, run, tree)
 }
@@ -384,7 +390,7 @@ func TestTheSnapshotCommitIsThereBeforeItsBaseIsPublished(t *testing.T) {
 	run := kept.push(t, kept.snapshot(t, ""))
 
 	require.Equal(t, model.RunStateQueued, run.State)
-	require.NoError(t, <-there)
+	require.NoError(t, <-there, "the commit is written before the queue")
 }
 
 // With standbys the base ref follows the queue's commit; without them it is written with the

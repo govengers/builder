@@ -115,10 +115,13 @@ func TestAHangingLastLookEndsWithItsBound(t *testing.T) {
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 	passed.Store(int64(11 * time.Minute))
 	remote.held.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
 
-	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
+	left := caughtUp.Lead(ctx)
 
-	require.NoError(t, t.Context().Err())
+	require.NoError(t, ctx.Err(), "the last look does not end with its bound")
+	require.ErrorIs(t, left, model.ErrCatchingUp)
 	require.Equal(t, model.RunStateWaiting, kept.run(t, run.ID).State)
 }
 
