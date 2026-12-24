@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/govengers/builder/internal/cli"
 	"github.com/govengers/builder/internal/follow"
 	"github.com/govengers/builder/internal/push"
@@ -30,6 +32,9 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "agent" {
 		os.Exit(runAgent(os.Args[2:], os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "seed-home" {
+		os.Exit(runSeedHome(os.Args[2:], os.Stderr, corev1.TerminationMessagePathDefault))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "units" {
 		os.Exit(runUnits(os.Args[2:]))

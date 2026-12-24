@@ -23,6 +23,7 @@ const (
 	inputsDirectory    = "inputs"
 	outputsDirectory   = "outputs"
 	workspaceDirectory = "workspace"
+	homeDirectory      = "home" // what the sandbox writes at its home, where the runtime puts it there (B178)
 )
 
 // Input is one file the agent places into a sandbox's inputs before the job (B123): Name its name

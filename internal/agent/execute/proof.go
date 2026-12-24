@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"time"
 
@@ -85,10 +84,8 @@ func (e *Executor) startProbe(
 	box := e.newSandbox(id)
 	labels := e.labels(Assignment{Sandbox: id})
 	delete(labels, "builder.project") // of no project
-	for _, directory := range []string{"socket", "workspace", inputsDirectory, outputsDirectory} {
-		if err := os.MkdirAll(filepath.Join(box.directory, directory), 0o755); err != nil { //nolint:gosec // G301: the probe's user reads them
-			return box, err
-		}
+	if err := box.layDirectories(); err != nil {
+		return box, err
 	}
 	var err error
 	if box.session, err = Listen(filepath.Join(box.directory, "socket", "agent.sock")); err != nil {

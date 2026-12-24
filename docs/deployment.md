@@ -666,6 +666,14 @@ agent's own pod has `ndots:1`, so `BUILDER_URL` and `REGISTRY` are asked as writ
 does not exist may still be answered by a search domain of the node with a wildcard, so both are reached over
 https.
 
+A sandbox's home lies on the agent's claim, not on the pod's own layer, which on many clusters is storage of the
+network (design B178): an init container of the sandbox's image copies what the image has in `/home/builder`
+there, at most 2 GiB in 200000 entries and 100 directories deep, before the sandbox runs. Keep `SANDBOX_TMPFS_MEBIBYTES` above 0:
+without it `/tmp` lies on that layer.
+The base sets `DISK_LOW_GIBIBYTES=20`: under 20 GiB free the agent offers no slot, and offers one again from
+22 GiB. A claim with a file system of its own therefore needs more than 22 GiB besides what it shall hold (the base
+asks for 100 GiB).
+
 Network (design B157). The base's NetworkPolicies let nothing connect to a sandbox. A sandbox connects to
 the cluster's DNS (the pods labelled `k8s-app: kube-dns` in `kube-system`) and to any address outside of the
 private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`,
@@ -702,6 +710,9 @@ Not isolated:
 
 - The disk. A claim of a local storage class (local-path) does not enforce its size, and the limits of
   ephemeral storage do not count the claim, so one job can fill the node's disk, which other volumes share.
+  That holds for its workspace, its caches and its home (`/home/builder`, design B178): only the run's
+  timeout ends a job that writes without end. `DISK_LOW_GIBIBYTES` keeps new runs away from a disk that
+  is filling; it stops no running one.
 - The namespace. The right to create pods includes the right to mount any Secret of the namespace into one,
   although the agent's Role names no Secrets: an agent can read the other agents' keys and the registry's
   login of its namespace. Give the agents a namespace that holds nothing but them.

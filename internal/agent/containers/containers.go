@@ -16,6 +16,10 @@ import (
 // implementation lists and watches what its own agent made and nothing else.
 const AgentLabel = "builder.agent"
 
+// ErrImageHome is StartContainer's word for an image whose home is more than a sandbox copies, in
+// bytes, entries or depth of directories (B178): the same on every host, unlike a copy that failed.
+var ErrImageHome = errors.New("the image's home is larger than a sandbox copies")
+
 // ErrNotFound is InspectContainer's word for a container that does not exist.
 var ErrNotFound = errors.New("no such container")
 
@@ -85,11 +89,16 @@ type ContainerSpec struct {
 	Entrypoint []string // process 1 and its arguments
 	Env        []string // NAME=value, over the image's
 	Mounts     []Mount
-	Network    string  // a name given to CreateNetwork, or "none"
-	CPUs       float64 // how many processors at most
-	Memory     int64   // bytes; no swap on top
-	Processes  int64   // at most, where the implementation can bound them
-	Tmpfs      int64   // bytes of memory-backed /tmp, 0 for none
+	// Home is what the sandbox writes at its home, none for the zero value: an implementation
+	// whose containers write their own files elsewhere than the agent's volume fills Source, an
+	// empty directory, with what the image has at Target, and mounts it there before the sandbox's
+	// first process (B178). The Engine's containers write on their host's own disk and ignore it.
+	Home      Mount
+	Network   string  // a name given to CreateNetwork, or "none"
+	CPUs      float64 // how many processors at most
+	Memory    int64   // bytes; no swap on top
+	Processes int64   // at most, where the implementation can bound them
+	Tmpfs     int64   // bytes of memory-backed /tmp, 0 for none
 }
 
 // Mount shows a directory or file below the agent's data directory inside the sandbox (B80).

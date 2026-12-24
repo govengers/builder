@@ -108,7 +108,8 @@ type Options struct {
 	HTTP             *http.Client
 	Registerer       prometheus.Registerer
 	MetricsNamespace string
-	// Emitter, if set, takes an event for each request a registry did not answer at once.
+	// Emitter, if set, takes an event for each request a registry did not answer at once, and for a
+	// sandbox whose home lacks something its image has there.
 	Emitter wideevent.Emitter
 }
 

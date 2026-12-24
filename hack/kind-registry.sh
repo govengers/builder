@@ -26,7 +26,10 @@ HOSTS
     done
     docker build -f docker/server.Dockerfile --build-arg VERSION=ci -t localhost:5000/builder:ci .
     docker pull "$IMAGE_LIBRARY/alpine:3.22"
-    docker tag "$IMAGE_LIBRARY/alpine:3.22" localhost:5000/sandbox:ci
+    # with a file and a link in its home, which a sandbox's home on the agent's claim has to keep (B178),
+    # and a pipe, which it leaves out and says so
+    printf 'FROM %s\nRUN mkdir -p /home/builder && echo from-the-image >/home/builder/shipped && ln -s /tmp/linked /home/builder/link && mkfifo /home/builder/pipe\n' \
+        "$IMAGE_LIBRARY/alpine:3.22" | docker build -t localhost:5000/sandbox:ci -
     docker push localhost:5000/builder:ci
     docker push localhost:5000/sandbox:ci
     # The suite with standbys rolls a next release over this one: the same tree with one migration more.

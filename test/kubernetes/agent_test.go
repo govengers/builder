@@ -248,6 +248,17 @@ func (i *installation) judges(t *testing.T, inside, registry string) {
 // The agent of the manifests in a cluster (B156): its start check passes under the restricted
 // level with only its Role, a run is green, red, or errored for memory and never red, and a
 // deleted agent leaves its run errored and no sandbox behind, after which the next one works.
+// homeScript judges a sandbox's home: a mount of its own, holding the image's file and link, and
+// nothing an earlier run wrote.
+const homeScript = `set -e
+grep -q " $HOME " /proc/self/mountinfo
+test "$(cat "$HOME/shipped")" = from-the-image
+test "$(readlink "$HOME/link")" = /tmp/linked
+test ! -e "$HOME/pipe"
+test ! -e "$HOME/written"
+echo x >"$HOME/written"
+echo "home is the claim's"`
+
 func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 	installed := install(t)
 	require.Equal(t, []string{"kubernetes"}, installed.runtimes(t), "the hello names the runtime (B150)")
@@ -262,12 +273,18 @@ func TestAnAgentInTheClusterJudgesRuns(t *testing.T) {
 	}{
 		{script: "echo judged; exit 0", code: 0, says: "judged"},
 		{script: "echo broken; exit 1", code: 1, says: "broken"},
+		// B178: the home is the claim's, with what the image ships there, and new for every run
+		{script: homeScript, code: 0, says: "home is the claim's"},
+		{script: homeScript, code: 0, says: "home is the claim's"},
 	} {
 		code, said, err := installed.run(t.Context(), directory, run.script)
 		require.NoError(t, err, said)
 		require.Equal(t, run.code, code, "%s: %s", run.script, said)
 		require.Contains(t, said, run.says)
 	}
+	// what the home's copy left out reaches the agent as the init container's termination message,
+	// which only a kubelet writes (B178)
+	require.Contains(t, installed.kubectl(t, "--namespace", agentNamespace, "logs", agentPod), `the first of them [\"pipe\"]`)
 
 	// a kill for memory is errored whether or not the runtime says why (memoryAttempts)
 	var said string

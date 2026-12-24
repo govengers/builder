@@ -21,6 +21,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/cgroup"
+	"github.com/govengers/builder/internal/homecopy"
 	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
@@ -774,12 +775,22 @@ func (e *Executor) imageOf(ctx context.Context, assignment Assignment) (string, 
 	return e.options.Runtime.Digest(ctx, assignment.Image)
 }
 
-// layOut makes the sandbox's directories and M1's cache directories and listens for its runner.
-func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
-	for _, directory := range []string{"socket", workspaceDirectory, inputsDirectory, outputsDirectory} {
-		if err := os.MkdirAll(filepath.Join(box.directory, directory), 0o755); err != nil { //nolint:gosec // G301: the sandbox's user reads them
+// layDirectories makes every directory of the sandbox's own that a sandbox mounts, before any
+// create: a mounted directory that is missing the kubelet makes itself, as root's, and the agent
+// cannot remove that again (B178).
+func (s *sandbox) layDirectories() error {
+	for _, directory := range []string{"socket", workspaceDirectory, inputsDirectory, outputsDirectory, homeDirectory} {
+		if err := os.MkdirAll(filepath.Join(s.directory, directory), 0o755); err != nil { //nolint:gosec // G301: the sandbox's user reads them
 			return err
 		}
+	}
+	return nil
+}
+
+// layOut makes the sandbox's directories and M1's cache directories and listens for its runner.
+func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
+	if err := box.layDirectories(); err != nil {
+		return err
 	}
 	session, err := Listen(filepath.Join(box.directory, "socket", "agent.sock"))
 	if err != nil {
@@ -819,6 +830,10 @@ func (e *Executor) startContainer(ctx context.Context, box *sandbox, assignment 
 	err = e.options.Runtime.StartContainer(ctx, id)
 	started := time.Since(stage)
 	e.saySlowStart(box, assignment, started, err)
+	if errors.Is(err, containers.ErrImageHome) {
+		return &SummaryError{Summary: fmt.Sprintf("the image's home is over %d GiB or %d entries, or nests over %d directories deep: "+
+			"more than a sandbox copies", homecopy.MaximumBytes>>30, homecopy.MaximumEntries, homecopy.MaximumDepth), Err: err}
+	}
 	if err = cmp.Or(err, ctx.Err()); err != nil { // a start that came too late is a failed preparation too
 		return err
 	}
@@ -877,7 +892,7 @@ func (e *Executor) spec(assignment Assignment, box *sandbox, labels map[string]s
 		Name: sandboxName(assignment.Sandbox), Image: box.image, Reference: assignment.Image, Labels: labels, User: model.AgentSandboxUser,
 		Entrypoint: model.AgentSandboxEntrypoint(), Mounts: mounts, Network: box.network, Env: environment,
 		CPUs: assignment.Limits.CPUs, Memory: assignment.Limits.Memory, Processes: assignment.Limits.Processes,
-		Tmpfs: assignment.Limits.Tmpfs,
+		Tmpfs: assignment.Limits.Tmpfs, Home: containers.Mount{Source: filepath.Join(box.directory, homeDirectory), Target: model.SandboxHome},
 	}
 }
 
