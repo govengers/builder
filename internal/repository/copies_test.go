@@ -13,7 +13,7 @@ import (
 	"github.com/govengers/builder/internal/repository"
 )
 
-// The comparison of a new leader reads every file the record names, 100,000 too, in pages (B166):
+// The comparison of a new leader reads every file the record names, in pages where they are many (B166):
 // the builds' binaries of ended runs are not among them, and a pruned run keeps no log.
 func TestTheNamedFilesAreReadInPages(t *testing.T) {
 	t.Parallel()
