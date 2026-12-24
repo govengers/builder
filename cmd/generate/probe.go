@@ -61,7 +61,7 @@ func writeDatabaseProbePatch(root string) error {
 		return map[string]any{"path": path, "port": 8000, "scheme": "HTTPS"}
 	}
 	probe := func(role string, grace int) execProbe {
-		made := execProbe{PeriodSeconds: 10, TimeoutSeconds: 12, FailureThreshold: 3, TerminationGracePeriodSeconds: grace}
+		made := execProbe{PeriodSeconds: 10, TimeoutSeconds: 15, FailureThreshold: 3, TerminationGracePeriodSeconds: grace}
 		made.Exec.Command = []string{"bash", "-c", string(script), "database-probe", role}
 		return made
 	}

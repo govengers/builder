@@ -41,7 +41,7 @@ failed() {
 }
 
 # run is the probe of role $1 on the instance in $2 at port $3.
-run() { PGDATA=$2 PGPORT=$3 timeout 12 bash -c "$(<"$probe")" database-probe "$1" 2>"$root/said"; } # as the patch runs it
+run() { PGDATA=$2 PGPORT=$3 timeout 15 bash -c "$(<"$probe")" database-probe "$1" 2>"$root/said"; } # as the patch runs it
 passes() { run "$@" || failed "$4: $1 failed: $(cat "$root/said")"; }
 fails() {
     ! run "$1" "$2" "$3" || failed "$5: $1 passed"
@@ -118,12 +118,12 @@ fails liveness "$primary" 5432 "PostgreSQL does not answer" "a frozen PostgreSQL
 kill -CONT $frozen
 passes liveness "$primary" 5432 "a PostgreSQL that goes on"
 
-echo "a disk that is slow, 7 s a write, both roles 5 s apart"
+echo "a disk that is slow, 8.5 s a write, both roles 5 s apart"
 pipe "$root/primary" liveness
 pipe "$root/primary" readiness
-slow() { # one probe of role $1 whose write ends after 7 s
-    (sleep 7 && cat "$root/primary/.database-probe-$1" >/dev/null) &
-    PGDATA=$primary PGPORT=5432 timeout 12 bash -c "$(<"$probe")" database-probe "$1" 2>"$root/said-$1" ||
+slow() { # one probe of role $1 whose write ends after 8.5 s
+    (sleep 8.5 && cat "$root/primary/.database-probe-$1" >/dev/null) &
+    PGDATA=$primary PGPORT=5432 timeout 15 bash -c "$(<"$probe")" database-probe "$1" 2>"$root/said-$1" ||
         failed "a slow disk: $1 failed: $(cat "$root/said-$1")"
 }
 for _ in $(seq 6); do

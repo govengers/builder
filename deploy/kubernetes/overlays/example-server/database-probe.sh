@@ -1,10 +1,10 @@
 #!/bin/bash
 # The liveness and readiness probe of the database's instances: database-probe.yaml, which "just generate"
-# writes from this file, puts it in the place of the operator's own two probes. It asks the instance manager what those ask, and adds what a hung primary needs:
-# the operator waits for as long as PostgreSQL's processes stand still or its disk does not write, and the
-# manager renews the primary's lease all that time. Kubelet's three failures, 10 s apart, end the instance, so
-# nothing here acts on less than about 25 s; a write that hangs ends it after 30 to 40 s, since the probe that
-# starts such a write passes.
+# writes from this file, puts it in the place of the operator's own two probes. It asks the instance manager
+# what those ask, and adds what a hung primary needs: the operator waits for as long as PostgreSQL's processes
+# stand still or its disk does not write, and the manager renews the primary's lease all that time. Kubelet's
+# three failures, 10 s apart, end the instance, so nothing here acts on less than about 25 s; a write that hangs
+# ends it after 30 to 40 s, since the probe that starts such a write passes.
 #
 # A failure restarts PostgreSQL (liveness), so only "it hangs" is one: a stopped PostgreSQL (a rewind, a
 # fence), one that starts or recovers, and a full disk are none.
@@ -74,7 +74,7 @@ written() {
     # The probe stays for its writes as long as its own time allows, never waiting in one: a writer that
     # ends meanwhile is collected here. Nobody else would: the container's first process collects only
     # processes called postgres, and every other ended one stays.
-    deadline=$((SECONDS + 2 > 8 ? SECONDS + 2 : 8))
+    deadline=$((SECONDS + 2 > 10 ? SECONDS + 2 : 10))
     for pid in "${started[@]}"; do
         while running "$pid" && ((SECONDS < deadline)); do sleep 0.1; done
         running "$pid" || wait "$pid" 2>/dev/null

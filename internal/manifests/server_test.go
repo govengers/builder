@@ -223,7 +223,7 @@ func TestTheExampleDatabaseProbe(t *testing.T) {
 	} {
 		require.Equal(t, []string{"bash", "-c", string(script), "database-probe", role}, probe.Exec.Command, "just generate")
 		// three failures, 10 s apart: nothing acts on a stall of 20 s
-		require.EqualValues(t, []int32{10, 12, 3}, []int32{probe.PeriodSeconds, probe.TimeoutSeconds, probe.FailureThreshold}, role)
+		require.EqualValues(t, []int32{10, 15, 3}, []int32{probe.PeriodSeconds, probe.TimeoutSeconds, probe.FailureThreshold}, role)
 	}
 }
 
