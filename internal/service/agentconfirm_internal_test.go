@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -176,9 +177,13 @@ func TestAUnitsRowReadBeforeAFailoverIsNotTaken(t *testing.T) {
 	held := holdAVerdict(t)
 	recordOf(held.dispatch, func() []model.Run { return nil }, func() []model.Assignment { return []model.Assignment{held.unit} })
 	held.dispatch.hub.standbys = true // recordOf set another hub
+	// The pause ends the leading period, and readUnitEnded waits no longer for a confirmation
+	// that still runs: what it changes is looked at once it returned.
+	confirmed := make(chan struct{})
 	held.dispatch.hub.leader = confirming{confirm: func() error {
+		defer close(confirmed)
 		held.dispatch.Pause(true)
-		require.Empty(t, held.dispatch.Resumed(t.Context()))
+		assert.Empty(t, held.dispatch.Resumed(t.Context()))
 		held.dispatch.Pause(false)
 		return nil
 	}}
@@ -186,6 +191,9 @@ func TestAUnitsRowReadBeforeAFailoverIsNotTaken(t *testing.T) {
 	took := held.dispatch.readUnitEnded(held.leading(), *held.ended(), held.agent.key, held.unit.Fence)
 
 	require.False(t, took)
+	<-confirmed
+	held.dispatch.mutex.Lock()
+	defer held.dispatch.mutex.Unlock()
 	require.Contains(t, held.dispatch.units, held.unit.ID)
 	require.Empty(t, held.frames)
 }
