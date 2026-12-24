@@ -238,8 +238,10 @@ _e2e-suite flags="" report="e2e":
 # The takeover cases of the end-to-end suite, two servers and an agent, wait out real timeouts: they are a part of
 # their own, which test-e2e leaves out (test/recipes holds the division)
 takeover_cases := "^TestTakeover"
+# The cases spend their time waiting, so all run at once: the default, one per processor, queues them behind each other
+takeover_parallel := "16"
 
-test-takeover: e2e-build (_e2e-suite ("-run " + takeover_cases) "takeover")
+test-takeover: e2e-build (_e2e-suite ("-run " + takeover_cases + " -parallel " + takeover_parallel) "takeover")
 
 # The end-to-end suite without the takeover cases, skipped when server, suite and inputs equal a green run (TST-015); keeps sandbox/e2e.json for CI badges
 test-e2e: e2e-build

@@ -111,9 +111,10 @@ func TestTakeoverOfALeaderCutOffItsDatabase(t *testing.T) {
 	pause := awaitPause(t, installed.leader)
 	t.Logf("the cut leader paused after %s", pause.Sub(fault).Round(100*time.Millisecond))
 	require.LessOrEqual(t, pause.Sub(fault), cutPause, "the cut leader pauses")
-	raised, led := installed.requireTakeover(t, fault, cutTakeover, epoch)
+	raised, _ := installed.requireTakeover(t, fault, cutTakeover, epoch)
 	installed.requireLetGo(t, fault, pause)
-	installed.agent.requireBack(t, comeback{"the agent", fault, led, frozenAgentBack, installed.standby, raised})
+	installed.agent.requireBack(t, comeback{"the agent", fault, fault, cutBack, installed.standby, raised})
+	installed.callers.requireBack(t, comeback{"the follower", fault, fault, cutBack, installed.standby, 0})
 	cut.heal()
 	requireDeposed(t, installed.leader)
 	copies := requireUnchanged(t, before, installed.leader.data, run, waiting.running)
@@ -128,11 +129,25 @@ func TestTakeoverOfALeaderCutOffItsDatabase(t *testing.T) {
 }
 
 // awaitPause waits for the leader's event of the leadership it lost, with which its pause
-// begins, and answers when it came.
+// begins, and answers when it was read.
 func awaitPause(t *testing.T, server *builder) time.Time {
 	t.Helper()
-	server.events.await(t, takeover, func(event map[string]any) bool { return event["name"] == "leadership.lost" })
-	return time.Now()
+	lost := func(event map[string]any) bool { return event["name"] == "leadership.lost" }
+	server.events.await(t, takeover, lost)
+	return server.events.readAt(t, lost)
+}
+
+// awaitResume waits for the event of a leader that leads again after its pause and answers when
+// it was read.
+func awaitResume(t *testing.T, server *builder) time.Time {
+	t.Helper()
+	resumed := func(event map[string]any) bool {
+		leadership, _ := event["leadership"].(map[string]any)
+		_, failed := leadership["error"]
+		return event["name"] == "leadership.resume" && !failed
+	}
+	server.events.await(t, takeover, resumed)
+	return server.events.readAt(t, resumed)
 }
 
 // epochOf is the database's epoch.
@@ -154,7 +169,8 @@ func (i *installation) requireLetGo(t *testing.T, fault, pause time.Time) {
 }
 
 // The database is gone for a few seconds and comes back, for both servers (timeline f): the same
-// server leads again under the same epoch, no connection is broken and the run goes on.
+// server leads again under the same epoch, the followers' connections stay and the run goes on.
+// The agent is told to join anew, as after a takeover (B162).
 func TestTakeoverNotOnARestartOfTheDatabase(t *testing.T) {
 	t.Parallel()
 	installed, link, command := startOnOneLink(t)
@@ -168,7 +184,8 @@ func TestTakeoverNotOnARestartOfTheDatabase(t *testing.T) {
 	time.Sleep(5 * time.Second)
 	link.down.Store(false)
 	require.Eventually(t, func() bool { return ready(installed.leader) }, takeover, 100*time.Millisecond, "the same server leads again")
-	installed.agent.requireKept(t, "the agent's socket", fault)
+	led := awaitResume(t, installed.leader)
+	installed.agent.requireBack(t, comeback{"the agent", fault, led, agentReturns, installed.leader, epoch})
 	installed.callers.requireKept(t, "the follower's stream", fault)
 	require.Equal(t, epoch, epochOf(t, installed.database), "no raise")
 	command.release(t)
@@ -191,8 +208,8 @@ func TestTakeoverNotOnALongOutageOfTheDatabase(t *testing.T) {
 	installed.requireLetGo(t, fault, awaitPause(t, installed.leader))
 	time.Sleep(time.Until(fault.Add(outage)))
 	link.down.Store(false)
+	led := awaitResume(t, installed.leader)
 	require.Eventually(t, func() bool { return ready(installed.leader) }, takeover, 100*time.Millisecond, "the same server leads again")
-	led := time.Now()
 	installed.agent.requireBack(t, comeback{"the agent", fault, led, agentReturns, installed.leader, epoch})
 	installed.callers.requireBack(t, comeback{"the follower", fault, led, followerReturns, installed.leader, 0})
 	require.Equal(t, epoch, epochOf(t, installed.database), "no raise")

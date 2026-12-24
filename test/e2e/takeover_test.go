@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/govengers/builder/pkg/apiclient"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
@@ -23,6 +25,11 @@ const (
 	frozenTakeover  = 40 * time.Second
 	frozenAgentBack = 15 * time.Second
 	cutTakeover     = 40 * time.Second
+	// cutBack is by when the agent and the followers of a cut leader are at the next one, from
+	// the cut on.
+	cutBack = 45 * time.Second
+	// withoutTree is for how long a run is watched that a new leader must not give out yet.
+	withoutTree = 10 * time.Second
 	// A process that is killed closes its sockets; one that stands still is given up by the
 	// agent after 15 s without a frame; one cut off from its database pauses after 20 s without
 	// a confirmation (B162).
@@ -110,6 +117,44 @@ func TestTakeoverOfALeaderThatStandsStill(t *testing.T) {
 	log := installed.requireSound(t, run, command, followed)
 	require.True(t, strings.HasPrefix(log, copied), "the former leader's copy of the log:\n%s", copied)
 	installed.requireNoWriteAfter(t, former, raised)
+	waiting.requireRun(t, installed)
+}
+
+// A run is pushed while the standby stands still, and the leader is killed before the standby has
+// copied it: the next leader has its tree only from the push kept in the database (B167), and
+// gives the run out only once that is replayed into its repository (B166).
+func TestTakeoverGivesARunOutOnlyWithItsTree(t *testing.T) {
+	t.Parallel()
+	command := held(t, 0)
+	waiting := newBacklog(t)
+	installed := startInstallation(t, append(waiting.recipes(), command.recipe("count"), recipe("green", 60, "true"))...)
+	run := installed.front.submit(t, installed.admin, "count").ID.String()
+	followed := installed.follow(t, run, heldMarker)
+	followed.awaitMarker(t)
+	awaitCopies(t, installed.standby.data)
+
+	freeze(t, installed.standby)
+	waiting.fill(t, installed)
+	require.NoError(t, installed.leader.process.Process.Kill())
+	<-installed.leader.exited
+	*installed.leader.exit = nil // killed on purpose
+
+	// The replay waits for the table of the pushes' bytes: the test's hold on it keeps the next
+	// leader without the tree while the agent comes back with free slots.
+	holder := connect(t, installed.database)
+	holding, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = holding.Exec(t.Context(), "LOCK TABLE pushed_pack_chunks IN ACCESS EXCLUSIVE MODE")
+	require.NoError(t, err)
+	require.NoError(t, installed.standby.process.Process.Signal(syscall.SIGCONT))
+	installed.standby.events.await(t, takeover, leads)
+	command.release(t)
+	waiting.release(t)
+	require.Never(t, func() bool {
+		stored, err := installed.admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: uuid.MustParse(waiting.queued)})
+		return err == nil && stored.State != api.RunState("queued")
+	}, withoutTree, 100*time.Millisecond, "the run was given out without its tree")
+	require.NoError(t, holding.Commit(t.Context()))
 	waiting.requireRun(t, installed)
 }
 
