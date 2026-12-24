@@ -347,11 +347,13 @@ first commit 59 to 65 s after the freeze, while the disk still hung. On a disk t
 ended nothing: a write that ends within its own probe is never looked at. While a disk is that slow, each write that
 outlasts its probe leaves an ended `dd` in the container, about 6 a minute, since the container's first process collects
 only ended processes called `postgres`; each takes a process number until the instance's pod is restarted. Where the
-kubelet sets no `podPidsLimit`, the pod has no limit of its own and only the node's apply, a million processes or more:
-months at that rate. Two limits. Where a probe looks at a hung write 5 s or more later than usual, the kill can come
-with the second failure; the pod may then still count as ready, and nothing takes over until the disk answers. On a node
-where starting a process takes more than 15 s, the probes fail by their time limit, and PostgreSQL can be restarted
-although it is healthy.
+kubelet sets no `podPidsLimit`, the pod has no limit of its own, only the node's applies, about 8,000 per GiB of memory:
+that is weeks at that rate, and then the whole node cannot start processes. A `dd` ended while it was still loading
+stays as an ended process too. Two limits. Where a probe looks at a hung write 5 s or more later than usual, the kill
+can come with the second failure; the pod may then still count as ready, and the operator waits. PostgreSQL has ended by
+then, so the first command below fails; the second one, deleting the pod, lets the operator go on (read in the
+operator's source, not tried). On a node where starting a program takes about 8 s or more, the question to the instance
+manager fails by its time limit, and after four such probes in a row a healthy PostgreSQL is restarted.
 
 **By hand**, when the primary hangs and nothing takes over, end PostgreSQL in it, then delete its pod:
 

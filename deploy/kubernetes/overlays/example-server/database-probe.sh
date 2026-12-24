@@ -38,10 +38,11 @@ report() {
     exit 1
 }
 
-# manager asks the instance manager's status port for $1, as the operator's probe does, within $2 seconds.
+# manager asks the instance manager's status port for $1, as the operator's probe does, within 8 seconds. They
+# cover openssl's own start, which takes seconds on a loaded node.
 manager() {
     local line
-    line=$(printf 'GET %s HTTP/1.0\r\n\r\n' "$1" | timeout "$2" openssl s_client -quiet -connect 127.0.0.1:8000 2>/dev/null | head -n 1)
+    line=$(printf 'GET %s HTTP/1.0\r\n\r\n' "$1" | timeout 8 openssl s_client -quiet -connect 127.0.0.1:8000 2>/dev/null | head -n 1)
     [[ $line == *" 200 "* ]] || fail "the instance manager does not answer $1 with 200: ${line:-no answer}"
 }
 
@@ -140,14 +141,14 @@ fi
 
 case $role in
 liveness)
-    manager /healthz 3
+    manager /healthz
     # 2 is "no answer", which only a PostgreSQL whose first process is there can owe
     pg_isready -q -t 5 -U postgres -d postgres
     if (($? == 2)) && postmaster; then
         fail "PostgreSQL does not answer"
     fi
     ;;
-readiness) manager /readyz 6 ;;
+readiness) manager /readyz ;;
 *)
     echo "unknown probe: $role" >&2
     exit 1

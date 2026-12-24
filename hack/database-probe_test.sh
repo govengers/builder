@@ -133,6 +133,14 @@ sleep 1
 rm "$root/primary"/.database-probe-*
 manager "200 OK"
 
+echo "an openssl that takes long to start is no silent manager"
+mkdir "$root/late"
+printf '#!/bin/bash\nsleep "$LATE"\nexec %s "$@"\n' "$(command -v openssl)" >"$root/late/openssl"
+chmod +x "$root/late/openssl"
+LATE=4 PATH=$root/late:$PATH passes liveness "$primary" 5432 "an openssl 4 s late"
+LATE=7 PATH=$root/late:$PATH passes liveness "$primary" 5432 "an openssl 7 s late"
+LATE=7 PATH=$root/late:$PATH passes readiness "$primary" 5432 "an openssl 7 s late"
+
 echo "a healthy replica, and one whose disk hangs"
 passes liveness "$replica" 5433 "a healthy replica"
 passes readiness "$replica" 5433 "a healthy replica"
@@ -321,6 +329,7 @@ manager "200 OK"
 passes liveness "$primary" 5432 "a healthy manager"
 kill -STOP "$server"
 fails liveness "$primary" 5432 "no answer" "a manager that stands still"
+fails readiness "$primary" 5432 "no answer" "a manager that stands still" # said by the probe: in its own time
 kill -CONT "$server"
 kill "$server"
 server=
