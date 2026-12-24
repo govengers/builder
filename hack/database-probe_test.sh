@@ -231,6 +231,30 @@ passes liveness "$primary" 5432 "a disk that stays full"
 passes readiness "$primary" 5432 "a full disk"
 rm "$root/primary"/.database-probe-*
 
+# Known and accepted: the container's first process collects no ended dd, see docs/deployment.md. One stays for
+# each write that outlasts its probe, and nothing else does.
+echo "a write that outlasts its probe leaves one ended dd"
+left() { # the ended processes of any name but PostgreSQL's
+    local count=0 process
+    for process in /proc/[0-9]*; do
+        if [[ $(cat "$process/comm" 2>/dev/null) != postgres && $(awk '{print $3}' "$process/stat" 2>/dev/null) == Z ]]; then
+            count=$((count + 1))
+        fi
+    done
+    echo "$count"
+}
+before=$(left)
+writes=$(ended)
+for role in liveness readiness; do
+    pipe "$root/primary" "$role"
+    passes "$role" "$primary" 5432 "a write that outlasts its probe"
+    timeout 2 cat "$root/primary/.database-probe-$role" >/dev/null || failed "$role left no write behind"
+done
+sleep 1
+[[ $(($(left) - before)) == 2 && $(($(ended) - writes)) == 2 && $(writers) == 0 ]] ||
+    failed "2 writes that outlasted their probe leave $(($(left) - before)) ended processes, $(writers) writers"
+rm "$root/primary"/.database-probe-*
+
 echo "a crash, a stop and a start that rejects connections"
 kill -KILL "$postmaster"
 sleep 1
