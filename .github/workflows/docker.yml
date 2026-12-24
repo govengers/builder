@@ -82,7 +82,7 @@ jobs:
           small="$RUNNER_TEMP/small"
           mkdir "$small"
           sudo mount -t tmpfs -o size=1152m,mode=1777 tmpfs "$small"
-          BUILDER_SMALL_FILESYSTEM="$small" go test -count=1 -v -run FilledFileSystem ./internal/agent/execute/
+          BUILDER_SMALL_FILESYSTEM="$small" go test -race -count=1 -v -run FilledFileSystem ./internal/agent/execute/
       # also after failed tests, which must not hide a lock that drifted from the launcher
       - name: The launcher used the pinned PostgreSQL
         if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
