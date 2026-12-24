@@ -297,15 +297,15 @@ func TestAPushThatCannotBeTakenIsProvenByTheCommitLyingElsewhere(t *testing.T) {
 	requireCaughtUp(t, kept, caughtUp, run)
 }
 
-// unreadOnce is a record whose kept pushes cannot be read the first time.
-type unreadOnce struct {
+// unreadTwice is a record whose kept pushes cannot be read the first two times.
+type unreadTwice struct {
 	*repository.RunRepository
-	read bool
+	failed int
 }
 
-func (u *unreadOnce) KeptPushes(ctx context.Context, page repository.PageBound) ([]repository.KeptPush, error) {
-	if !u.read {
-		u.read = true
+func (u *unreadTwice) KeptPushes(ctx context.Context, page repository.PageBound) ([]repository.KeptPush, error) {
+	if u.failed < 2 {
+		u.failed++
 		return nil, errInterrupted
 	}
 	return u.RunRepository.KeptPushes(ctx, page)
@@ -318,7 +318,7 @@ func TestAnUnreadRecordShowsSinceWhenEveryProjectIsClosed(t *testing.T) {
 	registry := prometheus.NewRegistry()
 	now := time.Unix(1_000_000, 0)
 	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Record: &unreadOnce{RunRepository: kept.record}, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs,
+		Record: &unreadTwice{RunRepository: kept.record}, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs,
 		Registerer: registry, Now: func() time.Time { return now },
 	})
 	require.NoError(t, err)
@@ -327,9 +327,11 @@ func TestAnUnreadRecordShowsSinceWhenEveryProjectIsClosed(t *testing.T) {
 
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), errInterrupted)
 	require.Equal(t, 1_000_000.0, since())
+	now = now.Add(time.Minute)
+	require.ErrorIs(t, caughtUp.Lead(t.Context()), errInterrupted)
+	require.Equal(t, 1_000_000.0, since(), "the first try's time")
 	caughtUp.Forget()
 	require.Zero(t, since(), "the leadership ended")
-	now = now.Add(time.Minute)
 	require.NoError(t, caughtUp.Lead(t.Context()))
 	require.Zero(t, since(), "nothing is left")
 }
