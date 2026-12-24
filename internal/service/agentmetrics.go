@@ -18,6 +18,7 @@ type dispatchMetrics struct {
 	assignments *prometheus.CounterVec
 	lost        *prometheus.CounterVec
 	launch      *prometheus.HistogramVec
+	uncopied    prometheus.Counter
 }
 
 // The outcomes of an assignment's write, the label set of builder_assignments_total.
@@ -57,6 +58,10 @@ func newDispatchMetrics(registerer prometheus.Registerer, namespace string) (dis
 			Namespace: namespace, Subsystem: "runs", Name: "lost_total",
 			Help: "Agents' runs the leader ended errored without their verdict (design B85, B86), by reason.",
 		}, []string{"reason"}),
+		uncopied: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: namespace, Name: "settled_uncopied_total",
+			Help: "Agents told to forget a log after 5 s without a standby that had it (design B166): a standby is behind.",
+		}),
 		launch: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: namespace, Subsystem: "runs", Name: "launch_seconds",
 			Help:    "From an agent's run's push received, or its queue for a run with ref, to the runner's start of its command (design B99), by sandbox: ready or cold.",
@@ -72,7 +77,7 @@ func newDispatchMetrics(registerer prometheus.Registerer, namespace string) (dis
 	for _, sandbox := range launchSandboxes {
 		metrics.launch.WithLabelValues(sandbox)
 	}
-	for _, collector := range []prometheus.Collector{metrics.assignments, metrics.lost, metrics.launch} {
+	for _, collector := range []prometheus.Collector{metrics.assignments, metrics.lost, metrics.launch, metrics.uncopied} {
 		if err := registerer.Register(collector); err != nil {
 			return dispatchMetrics{}, err
 		}

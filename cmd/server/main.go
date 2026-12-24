@@ -493,6 +493,8 @@ type applicationOptions struct {
 	CatchUpSources []func(ctx context.Context, project uuid.UUID) error
 	// LogSource, when set, asks the other replicas for a log's bytes (B163).
 	LogSource service.LogSource
+	// LogCopies, when set, has an agent told to forget a log only once a standby has it (B166).
+	LogCopies service.LogCopies
 	// Cut ends the jobs under way at a drain's cut; nil without standbys.
 	Cut context.Context //nolint:containedctx // the process's one cut, a lifetime and no call's
 	// AgentAbsence are the absent agents' series the standby registered; nil: the hub's own.

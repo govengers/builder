@@ -19,6 +19,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
+	"github.com/govengers/builder/internal/sharedlook"
 )
 
 // AgentDispatch gives the dispatcher's runs to the agents (EXECUTION=agent; design B83, B84): an
@@ -122,6 +123,8 @@ type AgentDispatch struct {
 	heldUnitsOf func(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error)
 	// readAssignment reads an assignment of the record (RunService.AssignmentByID).
 	readAssignment func(ctx context.Context, id uuid.UUID) (*model.Assignment, error)
+	// logCopies are the standbys' copies of the logs, nil without them (B166).
+	logCopies LogCopies
 	// mender is the other servers' logs on a server with standbys, else nil (B163); ledSince is
 	// when this leading period took up the ended logs, claims what is known
 	// of the logs claimed in it.
@@ -197,6 +200,9 @@ type AgentDispatch struct {
 	// (leadingContext).
 	leading    context.Context //nolint:containedctx // ends with the period, not with a call
 	endLeading context.CancelFunc
+	// confirmations are the commits that confirm the leadership, shared by all who ask (B162).
+	sharing       sync.Once
+	confirmations sharedlook.Look[struct{}]
 }
 
 // dispatched is an assignment an agent owns: its agent, fence and project. One being written has
@@ -246,7 +252,9 @@ type AgentDispatchOptions struct {
 	CacheWriters   CacheWriters
 	Stages         StageObserver
 	Registerer     prometheus.Registerer
-	Namespace      string
+	// LogCopies, with standbys, has a `settled` wait until one of them has the log (B166).
+	LogCopies LogCopies
+	Namespace string
 	// Units is the planning of units runs (PR 4): their builds' payloads, their units, and what
 	// each end, a cancel and a lost agent mean; nil where no units run is executed.
 	Units UnitsSource
@@ -287,7 +295,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		ended:    map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]int64{}, takenMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]dispatched{}, readRun: options.RunService.ByID, takeRun: options.RunService.Assign,
 		runningOf: options.RunService.RunningOfAgent, moveImage: options.RunService.ImageMovedOnAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
-		mender: options.Mender, ledSince: time.Now(), claims: map[logClaimKey]claimState{}, reached: map[logClaimKey]int64{}, decided: map[logClaimKey]time.Time{},
+		mender: options.Mender, logCopies: options.LogCopies, ledSince: time.Now(), claims: map[logClaimKey]claimState{}, reached: map[logClaimKey]int64{}, decided: map[logClaimKey]time.Time{},
 		finishUnit: options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
 		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
 		createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endErrored: options.RunService.EndQueued, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},

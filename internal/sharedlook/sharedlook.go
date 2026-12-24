@@ -1,4 +1,5 @@
-package main
+// Package sharedlook lets all who ask at once share one question.
+package sharedlook
 
 import (
 	"context"
@@ -6,14 +7,15 @@ import (
 	"time"
 )
 
-// sharedLook lets all who ask share one look at the record: one is under way at a time, and who
-// asks meanwhile takes the next one with the others. An asker that goes away ends its wait, never
-// the look.
-type sharedLook[T any] struct {
-	look func(context.Context) (T, error)
-	// keeps is how long after its beginning an answer serves who asks later; a failure serves
+// Look lets all who ask share one look, at the record or the like: one is under way at a time, and
+// who asks meanwhile takes the next one with the others. An asker that goes away ends its wait,
+// never the look.
+type Look[T any] struct {
+	// Of takes the look.
+	Of func(context.Context) (T, error)
+	// Keeps is how long after its beginning an answer serves who asks later; a failure serves
 	// nobody later. At 0 an asker takes only a look that began after it asked.
-	keeps time.Duration
+	Keeps time.Duration
 
 	mutex          sync.Mutex
 	latest, coming *flight[T]
@@ -26,7 +28,7 @@ type flight[T any] struct {
 	err   error
 }
 
-func (s *sharedLook[T]) get(ctx context.Context) (value T, err error) {
+func (s *Look[T]) Get(ctx context.Context) (value T, err error) {
 	taken := s.join(ctx)
 	select {
 	case <-taken.done:
@@ -36,12 +38,12 @@ func (s *sharedLook[T]) get(ctx context.Context) (value T, err error) {
 	}
 }
 
-func (s *sharedLook[T]) join(ctx context.Context) *flight[T] {
+func (s *Look[T]) join(ctx context.Context) *flight[T] {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	switch {
 	case s.coming != nil:
-	case s.latest != nil && time.Since(s.latest.began) < s.keeps && !s.latest.failed():
+	case s.latest != nil && time.Since(s.latest.began) < s.Keeps && !s.latest.failed():
 		return s.latest
 	default:
 		s.coming = &flight[T]{done: make(chan struct{})}
@@ -51,7 +53,7 @@ func (s *sharedLook[T]) join(ctx context.Context) *flight[T] {
 }
 
 // fly takes the look once the one before it is over.
-func (s *sharedLook[T]) fly(ctx context.Context, next, before *flight[T]) {
+func (s *Look[T]) fly(ctx context.Context, next, before *flight[T]) {
 	defer close(next.done)
 	if before != nil {
 		<-before.done
@@ -60,7 +62,7 @@ func (s *sharedLook[T]) fly(ctx context.Context, next, before *flight[T]) {
 	next.began = time.Now()
 	s.latest, s.coming = next, nil
 	s.mutex.Unlock()
-	next.value, next.err = s.look(ctx)
+	next.value, next.err = s.Of(ctx)
 }
 
 func (f *flight[T]) failed() bool {

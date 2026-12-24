@@ -155,25 +155,47 @@ func (d *AgentDispatch) confirmRead(ctx context.Context, period uint64) error {
 	case d.unconfirmedSince(period):
 		return errOvertaken
 	}
-	return d.hub.confirm(ctx)
+	// Those who ask at once share one commit: one that began after they asked (sharedlook).
+	d.sharing.Do(func() { d.confirmations.Of = d.confirmNow })
+	_, err := d.confirmations.Get(ctx)
+	return err
+}
+
+// confirmNow commits for all who wait for it, on the leading period it begins in: a period's end
+// ends their wait.
+func (d *AgentDispatch) confirmNow(context.Context) (struct{}, error) {
+	d.mutex.Lock()
+	ctx := d.leadingContext()
+	d.mutex.Unlock()
+	if ctx == nil { // before Run
+		ctx = context.Background()
+	}
+	return struct{}{}, d.hub.confirm(ctx)
 }
 
 // tellRead is tell for what a mere read showed: it goes only once the read is confirmed. One that
 // cannot be tells nothing, and the agent's connection is closed for it to ask anew.
 func (d *AgentDispatch) tellRead(ctx context.Context, agent *dispatchedAgent, period uint64, frame protocol.Settled, run *model.Run) {
-	switch err := d.confirmRead(ctx, period); {
-	case err == nil:
-		d.tell(agent, period, frame, run)
-	case d.unconfirmedSince(period): // errOvertaken, or a pause took the confirmation's place
+	if err := d.confirmRead(ctx, period); err != nil {
+		d.unconfirmed(agent, period, frame, err)
+		return
+	}
+	d.tell(agent, period, frame, run)
+}
+
+// unconfirmed closes the agent's connection for a `settled` that could not be confirmed with err:
+// it asks anew.
+func (d *AgentDispatch) unconfirmed(agent *dispatchedAgent, period uint64, frame protocol.Settled, err error) {
+	if d.unconfirmedSince(period) { // errOvertaken, or a pause took the confirmation's place
 		d.mutex.Lock()
 		defer d.mutex.Unlock()
 		d.rejoinOvertaken(agent.key)
-	default:
-		we := wideevent.Begin(d.emitter, "agent.settled_unconfirmed") // the feed's and a retry's have no event
-		we.UUID("agent.key", agent.key).UUID("run.id", frame.Assignment).Int64("run.fence", frame.Fence).Failure(err)
-		we.Emit()
-		d.hub.rejoinOne(agent.key)
+		return
 	}
+	we := wideevent.Begin(d.emitter, "agent.settled_unconfirmed") // the feed's and a retry's have no event
+	we.UUID("agent.key", agent.key).UUID("run.id", frame.Assignment).Int64("run.fence", frame.Fence).Failure(err)
+	we.Emit()
+	d.hub.rejoinOne(agent.key)
 }
 
 // withdrawn says, with standbys, that the leadership withdrew its admission, which it does before
@@ -327,7 +349,7 @@ func (d *AgentDispatch) welcomeSettled(
 		gone := slices.ContainsFunc(abandoned, func(one model.HeldRun) bool { return one.Run == frame.Assignment && one.Fence == frame.Fence })
 		if entry != nil && entry.connection == agent.generation && entry.outcome && !gone && run != nil && !anothers(*run, agent.key, frame.Fence) {
 			entry.generation = logGeneration(run, frame.Fence)
-			if d.lacks(pair, entry) {
+			if d.lacks(pair, entry) || d.uncopied(pair, entry) {
 				asks = append(asks, d.due(agent, frame, run))
 				return true
 			}

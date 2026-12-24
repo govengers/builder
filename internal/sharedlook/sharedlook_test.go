@@ -1,4 +1,4 @@
-package main
+package sharedlook
 
 import (
 	"context"
@@ -28,10 +28,10 @@ func (h *heldLook) look(ctx context.Context) (int64, error) {
 }
 
 // answered asks in the background and answers what came.
-func answered(ctx context.Context, shared *sharedLook[int64]) <-chan int64 {
+func answered(ctx context.Context, shared *Look[int64]) <-chan int64 {
 	got := make(chan int64, 1)
 	go func() {
-		number, err := shared.get(ctx)
+		number, err := shared.Get(ctx)
 		if err != nil {
 			number = -1
 		}
@@ -43,7 +43,7 @@ func answered(ctx context.Context, shared *sharedLook[int64]) <-chan int64 {
 func TestWhoAsksWhileALookIsUnderWayTakesTheNextOne(t *testing.T) {
 	t.Parallel()
 	held := &heldLook{answers: make(chan error)}
-	shared := &sharedLook[int64]{look: held.look}
+	shared := &Look[int64]{Of: held.look}
 	leaving, leave := context.WithCancel(t.Context())
 	first := answered(leaving, shared)
 	require.Eventually(t, func() bool { return held.looks.Load() == 1 }, time.Minute, time.Millisecond)
@@ -72,7 +72,7 @@ func TestWhoAsksWhileALookIsUnderWayTakesTheNextOne(t *testing.T) {
 func TestAnAnswerServesWhoAsksSoonAfterAndAFailureNobody(t *testing.T) {
 	t.Parallel()
 	held := &heldLook{answers: make(chan error, 3)}
-	shared := &sharedLook[int64]{look: held.look, keeps: time.Hour}
+	shared := &Look[int64]{Of: held.look, Keeps: time.Hour}
 	held.answers <- errors.New("no record")
 	held.answers <- nil
 
@@ -81,7 +81,7 @@ func TestAnAnswerServesWhoAsksSoonAfterAndAFailureNobody(t *testing.T) {
 	var all sync.WaitGroup
 	for range 20 {
 		all.Go(func() {
-			number, err := shared.get(context.Background())
+			number, err := shared.Get(context.Background())
 			if err != nil || number != 2 {
 				t.Errorf("look %d: %v", number, err)
 			}
