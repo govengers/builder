@@ -162,7 +162,7 @@ func TestTheWaitForABodysEndComesOutOfTheRecoveryWindow(t *testing.T) {
 	recovering, stop := intake.recovery(t.Context(), waited)
 	defer stop()
 
-	require.GreaterOrEqual(t, waited, bodyEndWait)
+	require.Greater(t, waited, bodyEndWait/2) // measured from a moment after the wait's timer began
 	deadline, bounded := recovering.Deadline()
 	require.True(t, bounded)
 	require.WithinDuration(t, ended.Add(window), deadline, bodyEndWait/2)
