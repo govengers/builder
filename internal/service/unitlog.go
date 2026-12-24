@@ -86,9 +86,7 @@ func (s *UnitLogService) Relist(ctx context.Context, spawn func(work func())) {
 
 // listOwed asks for every owed log.
 func (s *UnitLogService) listOwed(ctx context.Context, _ uuid.UUID) error {
-	ctx, cancel := s.within(ctx, recordAttemptTimeout)
-	defer cancel()
-	owed, err := s.Pending(ctx)
+	owed, err := s.units.LogsOwedEachPageWithin(ctx, s.reading)
 	if err != nil {
 		return err
 	}
@@ -101,6 +99,19 @@ func (s *UnitLogService) listOwed(ctx context.Context, _ uuid.UUID) error {
 	return nil
 }
 
+// step is one read of the record, or one write to it, within a bound of its own: never one over a
+// loop, so a slow database gets through a log of any size.
+func (s *UnitLogService) step(ctx context.Context, call func(ctx context.Context) error) error {
+	ctx, cancel := s.within(ctx, recordAttemptTimeout)
+	defer cancel()
+	return cutBy(ctx, call(ctx))
+}
+
+// reading is ctx within the bound of one page of a read.
+func (s *UnitLogService) reading(ctx context.Context) (context.Context, context.CancelFunc) {
+	return s.within(ctx, recordAttemptTimeout)
+}
+
 // Pending are the runs whose log the server still owes.
 func (s *UnitLogService) Pending(ctx context.Context) ([]uuid.UUID, error) {
 	return s.units.LogsOwed(ctx)
@@ -111,9 +122,11 @@ func (s *UnitLogService) Pending(ctx context.Context) ([]uuid.UUID, error) {
 // pendingError: the log is owed, its readers wait while it is (LogService). Signals only make the
 // next look come sooner; none is needed.
 func (s *UnitLogService) Settle(ctx context.Context, id uuid.UUID) (err error) {
-	ctx, cancel := s.within(ctx, settleBound)
-	defer cancel()
-	journal, err := s.runs.UnitJournal(ctx, id)
+	var journal *model.UnitJournal
+	err = s.step(ctx, func(ctx context.Context) (err error) {
+		journal, err = s.runs.UnitJournal(ctx, id)
+		return err
+	})
 	if errors.Is(err, model.ErrNotFound) || err == nil && !journal.Owed {
 		return nil // no row or settled: no debt, and no file is opened for it
 	}
@@ -167,11 +180,24 @@ func (s *UnitLogService) ended(ctx context.Context, assignment uuid.UUID, fence 
 	if s.mender == nil {
 		return 0, nil
 	}
-	current, err := s.runs.AssignmentByID(ctx, assignment)
+	current, err := s.assignment(ctx, assignment)
 	if err != nil || current.Fence != fence {
 		return 0, err
 	}
 	return s.claimed(ctx, *current)
+}
+
+func (s *UnitLogService) assignment(ctx context.Context, id uuid.UUID) (assignment *model.Assignment, err error) {
+	err = s.step(ctx, func(ctx context.Context) (err error) {
+		assignment, err = s.runs.AssignmentByID(ctx, id)
+		return err
+	})
+	return assignment, err
+}
+
+// commit counts what the log got in the record.
+func (s *UnitLogService) commit(ctx context.Context, commit model.UnitLogCommit) error {
+	return s.step(ctx, func(ctx context.Context) error { return s.units.CommitLog(ctx, commit) })
 }
 
 // claimed is ended of an execution as it was read.
@@ -212,7 +238,11 @@ func (s *UnitLogService) claimUnits(ctx context.Context, units []model.RunUnitVi
 // settle ends the run's log if the record says nothing more comes, and only then wakes its
 // readers.
 func (s *UnitLogService) settle(ctx context.Context, id uuid.UUID) error {
-	settled, err := s.units.SettleLog(ctx, id)
+	var settled bool
+	err := s.step(ctx, func(ctx context.Context) (err error) {
+		settled, err = s.units.SettleLog(ctx, id)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -257,7 +287,7 @@ func (s *UnitLogService) rebuild(ctx context.Context, id uuid.UUID, journal *mod
 		if written <= journal.Length {
 			return nil
 		}
-		if err := s.units.CommitLog(ctx, model.UnitLogCommit{Run: id, Counted: journal.Length, Length: written, BuildDone: journal.BuildDone}); err != nil {
+		if err := s.commit(ctx, model.UnitLogCommit{Run: id, Counted: journal.Length, Length: written, BuildDone: journal.BuildDone}); err != nil {
 			return err
 		}
 		journal.Length = written
@@ -299,7 +329,11 @@ func (w *unitLog) anew(ctx context.Context, journal *model.UnitJournal) ([]byte,
 // to be claimed while the server that has it may still forget it.
 func (w *unitLog) claimRebuild(ctx context.Context, journal *model.UnitJournal) (logged []model.RunUnitView, err error) {
 	for w.buildDone {
-		page, err := w.service.units.Logged(ctx, w.run, len(logged))
+		var page []model.RunUnitView
+		err := w.service.step(ctx, func(ctx context.Context) (err error) {
+			page, err = w.service.units.Logged(ctx, w.run, len(logged))
+			return err
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -310,7 +344,7 @@ func (w *unitLog) claimRebuild(ctx context.Context, journal *model.UnitJournal) 
 	}
 	var build []OwedLog
 	if w.service.mender != nil && journal.Build != nil {
-		current, err := w.service.runs.AssignmentByID(ctx, journal.Build.ID)
+		current, err := w.service.assignment(ctx, journal.Build.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -417,7 +451,11 @@ func (w *unitLog) resume(ctx context.Context) error {
 // counted says nil once no commit still under way counts the log otherwise than this look read;
 // else it is pending: the commit landed, and the next look goes by it.
 func (w *unitLog) counted(ctx context.Context) error {
-	counted, err := w.service.units.CountedLog(ctx, w.run)
+	var counted int64
+	err := w.service.step(ctx, func(ctx context.Context) (err error) {
+		counted, err = w.service.units.CountedLog(ctx, w.run)
+		return err
+	})
 	if err == nil && counted != w.length {
 		err = &pendingError{}
 	}
@@ -442,7 +480,7 @@ func (w *unitLog) append(ctx context.Context, data []byte, buildDone bool, lines
 	if err := w.file.Append(data); err != nil {
 		return err
 	}
-	if err := w.service.units.CommitLog(ctx, model.UnitLogCommit{Run: w.run, Counted: w.length, Length: w.length + int64(len(data)), BuildDone: buildDone, Lines: lines}); err != nil {
+	if err := w.service.commit(ctx, model.UnitLogCommit{Run: w.run, Counted: w.length, Length: w.length + int64(len(data)), BuildDone: buildDone, Lines: lines}); err != nil {
 		return err
 	}
 	w.length, w.buildDone = w.length+int64(len(data)), buildDone
@@ -566,7 +604,11 @@ const frameChunk = 32 << 10
 // appendUnits appends the lines the run's log lacks, a page of them at once.
 func (w *unitLog) appendUnits(ctx context.Context) error {
 	for {
-		pending, err := w.service.units.Unlogged(ctx, w.run)
+		var pending []model.RunUnitView
+		err := w.service.step(ctx, func(ctx context.Context) (err error) {
+			pending, err = w.service.units.Unlogged(ctx, w.run)
+			return err
+		})
 		if err != nil || len(pending) == 0 {
 			return err
 		}

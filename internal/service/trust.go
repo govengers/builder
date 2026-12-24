@@ -215,7 +215,7 @@ func (s *TrustService) beginPeriod(ctx context.Context) {
 		return // each project's first fetch brings it here (Ended)
 	}
 	for attempt := 0; ctx.Err() == nil; attempt++ {
-		ids, err := s.listMirrored(ctx)
+		ids, err := s.projects.MirroredIDsEachPageWithin(ctx, s.reading)
 		if err == nil {
 			for _, id := range ids {
 				s.reconcile(ctx, id)
@@ -232,11 +232,9 @@ func (s *TrustService) beginPeriod(ctx context.Context) {
 	}
 }
 
-// listMirrored is one bounded read of the mirrored projects.
-func (s *TrustService) listMirrored(ctx context.Context) ([]uuid.UUID, error) {
-	ctx, cancel := s.within(ctx, recordAttemptTimeout)
-	defer cancel()
-	return s.projects.MirroredIDs(ctx)
+// reading is ctx within the bound of one read of the record.
+func (s *TrustService) reading(ctx context.Context) (context.Context, context.CancelFunc) {
+	return s.within(ctx, recordAttemptTimeout)
 }
 
 // readMirrored reads the project and, of a mirrored one, its mirror's heads, within one bound.

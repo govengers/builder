@@ -146,7 +146,7 @@ func (s *OriginService) compareChanges(ctx context.Context, changes *projectChan
 // ladder's rungs, its last one repeating, until it succeeds or the leading period ends.
 func (s *OriginService) mirroredIDs(ctx context.Context, name string) []uuid.UUID {
 	for attempt := 0; ; attempt++ {
-		ids, err := s.listMirrored(ctx)
+		ids, err := s.projects.MirroredIDsEachPageWithin(ctx, s.reading)
 		if err == nil {
 			return ids
 		}
@@ -161,11 +161,9 @@ func (s *OriginService) mirroredIDs(ctx context.Context, name string) []uuid.UUI
 	}
 }
 
-// listMirrored is one bounded read of the mirrored projects.
-func (s *OriginService) listMirrored(ctx context.Context) ([]uuid.UUID, error) {
-	ctx, cancel := s.within(ctx, recordAttemptTimeout)
-	defer cancel()
-	return s.projects.MirroredIDs(ctx)
+// reading is ctx within the bound of one read of the record.
+func (s *OriginService) reading(ctx context.Context) (context.Context, context.CancelFunc) {
+	return s.within(ctx, recordAttemptTimeout)
 }
 
 // compare answers moved for a project whose mirrored origin the service has not seen at its

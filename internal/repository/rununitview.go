@@ -209,10 +209,17 @@ func (r *RunUnitRepository) CountedLog(ctx context.Context, run uuid.UUID) (int6
 
 // LogsOwed are the units runs whose log the server still owes, all of them.
 func (r *RunUnitRepository) LogsOwed(ctx context.Context) ([]uuid.UUID, error) {
+	return r.LogsOwedEachPageWithin(ctx, nil)
+}
+
+// LogsOwedEachPageWithin is LogsOwed with each page within a bound of its own.
+func (r *RunUnitRepository) LogsOwedEachPageWithin(ctx context.Context, bound PageBound) ([]uuid.UUID, error) {
 	var owed []uuid.UUID
 	after := uuid.Nil
 	for {
-		page, err := r.read(ctx).ListRunUnitLogsOwed(ctx, sqlc.ListRunUnitLogsOwedParams{After: after, Maximum: unloggedPage})
+		reading, cancel := bound.of(ctx)
+		page, err := r.read(ctx).ListRunUnitLogsOwed(reading, sqlc.ListRunUnitLogsOwedParams{After: after, Maximum: unloggedPage})
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("list the units runs whose logs are owed: %w", mapError(err))
 		}

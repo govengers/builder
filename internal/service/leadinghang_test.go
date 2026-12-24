@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/runlog"
@@ -28,10 +29,9 @@ type leadingHang struct {
 
 func newLeadingHang(t *testing.T, step string, turn int) leadingHang {
 	t.Helper()
-	const read, settle = 10 * time.Second, time.Minute
+	const read = 10 * time.Second
 	clock := &stepClock{t: t, bounds: map[string]time.Duration{
-		"reading": read, "recover": settle, "refuseFile": settle, "look": settle, "Settle": settle, "listOwed": read,
-		"listMirrored": read, "compare": read, "readMirrored": read, "ended": read, "page": read,
+		"reading": read, "step": read, "compare": read, "readMirrored": read, "ended": read, "page": read,
 	}}
 	hung := &hungStep{clock: clock, name: step, turn: turn, nth: 1}
 	return leadingHang{clock: clock, step: hung, calls: boundCalls{t: t, clocked: true, step: hung}}
@@ -130,7 +130,9 @@ func (m *hungMirror) after() {
 	}
 }
 
-func (m *hungMirror) MirroredIDs(ctx context.Context) ([]uuid.UUID, error) {
+func (m *hungMirror) MirroredIDsEachPageWithin(ctx context.Context, page repository.PageBound) ([]uuid.UUID, error) {
+	ctx, cancel := page(ctx)
+	defer cancel()
 	return asked(ctx, m.calls, "MirroredIDs", func() ([]uuid.UUID, error) {
 		m.after()
 		return []uuid.UUID{m.project.ID}, nil
@@ -149,10 +151,10 @@ func (m *hungMirror) ByID(ctx context.Context, _ uuid.UUID) (*model.Project, err
 // one that hangs ends with it, and what is tried again then is done.
 func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 	t.Parallel()
-	recovery := func(turn int) func(t *testing.T, places *hungPlaces) {
+	recovery := func(step string) func(t *testing.T, places *hungPlaces) {
 		return func(t *testing.T, places *hungPlaces) {
 			application, splits := endedSplits(t)
-			hang := newLeadingHang(t, "reading", turn)
+			hang := newLeadingHang(t, step, 1)
 			merger := hang.parts(t, application, false)
 
 			_, err := merger.Recover(t.Context())
@@ -167,11 +169,11 @@ func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 		}
 	}
 	rows := map[string]func(t *testing.T, places *hungPlaces){
-		"the list of the split runs due": recovery(1),
-		"a batch of them":                recovery(2),
-		"one split run's recovery, which holds up no other": func(t *testing.T, places *hungPlaces) {
+		"the list of the split runs due": recovery("reading"),
+		"a batch of them":                recovery("step"),
+		"the cancel of one part, which holds up no other split run": func(t *testing.T, places *hungPlaces) {
 			application, splits := endedSplits(t)
-			hang := newLeadingHang(t, "recover", 1)
+			hang := newLeadingHang(t, "step", 2)
 			merger := hang.parts(t, application, false)
 
 			_, err := merger.Recover(t.Context())
@@ -185,7 +187,7 @@ func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 		},
 		"the end of a split run that moves files": func(t *testing.T, places *hungPlaces) {
 			application, split := movingSplit(t)
-			hang := newLeadingHang(t, "refuseFile", 1)
+			hang := newLeadingHang(t, "step", 1)
 			merger := hang.parts(t, application, true)
 
 			_, err := merger.Recover(t.Context())
@@ -201,7 +203,7 @@ func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 			for _, part := range parts {
 				finishPart(t, application, part, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
 			}
-			hang := newLeadingHang(t, "look", 1)
+			hang := newLeadingHang(t, "step", 1)
 
 			var workers sync.WaitGroup
 			hang.parts(t, application, false).Submit(t.Context(), split, workers.Go) // tries again itself
@@ -212,7 +214,7 @@ func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 		},
 		"a look at a units run's log": func(t *testing.T, places *hungPlaces) {
 			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
-			hang := newLeadingHang(t, "Settle", 1)
+			hang := newLeadingHang(t, "step", 1)
 			written := hang.unitLogs(t, application)
 
 			var workers sync.WaitGroup
@@ -223,7 +225,7 @@ func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 		},
 		"the list of the owed logs": func(t *testing.T, places *hungPlaces) {
 			application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
-			hang := newLeadingHang(t, "listOwed", 1)
+			hang := newLeadingHang(t, "reading", 1)
 
 			var workers sync.WaitGroup
 			hang.unitLogs(t, application).Relist(t.Context(), workers.Go)
@@ -232,7 +234,7 @@ func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 			hang.met(t, places)
 		},
 	}
-	for name, step := range map[string]string{"the origins' list of the mirrored projects": "listMirrored", "the comparison of a project's origin": "compare"} {
+	for name, step := range map[string]string{"the origins' list of the mirrored projects": "reading", "the comparison of a project's origin": "compare"} {
 		rows[name] = func(t *testing.T, places *hungPlaces) {
 			hang := newLeadingHang(t, step, 1)
 			mirror := &hungMirror{calls: hang.calls, project: model.Project{ID: uuid.New()}}
@@ -246,7 +248,7 @@ func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 			hang.met(t, places)
 		}
 	}
-	for name, step := range map[string]string{"the trust index's list of the mirrored projects": "listMirrored", "the read of a project for its trust index": "readMirrored"} {
+	for name, step := range map[string]string{"the trust index's list of the mirrored projects": "reading", "the read of a project for its trust index": "readMirrored"} {
 		rows[name] = func(t *testing.T, places *hungPlaces) {
 			hang := newLeadingHang(t, step, 1)
 			mirror := &hungMirror{calls: hang.calls, project: model.Project{
@@ -310,7 +312,6 @@ func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 	}
 	places := &hungPlaces{}
 	t.Cleanup(func() {
-		// "reading" is one place for the list and its batches
 		places.requireAll(t, len(rows), "parts.go", "unitlog.go", "origin_feed.go", "trust.go", "logsweep.go")
 	})
 	for name, row := range rows {
@@ -319,4 +320,36 @@ func TestAHungCallOfTheLeadingPeriodEndsWithItsOwnBound(t *testing.T) {
 			row(t, places)
 		})
 	}
+}
+
+// The bound of a write cuts its statements and never its commit: a split run of eight parts whose
+// every commit takes longer than the bound is merged all the same. A deadline would cut each of
+// these commits, whose outcome then is unknown, which pauses the leader.
+func TestACommitSlowerThanItsBoundIsNotCut(t *testing.T) {
+	t.Parallel()
+	const bound, commit = time.Second, "1.5"
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	var declared []api.RecipePart
+	for _, name := range []string{"one", "two", "three", "four", "five", "six", "seven", "eight"} {
+		declared = append(declared, api.RecipePart{Name: name})
+	}
+	_, revision := splitProject(t, application, declared...)
+	split := queuedByItsPush(t, application, revision)
+	for _, part := range partsOfRun(t, application, split) {
+		finishPart(t, application, part, model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	}
+	_, err := application.Pool.Exec(t.Context(), `CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(`+commit+`); RETURN NULL; END';
+		CREATE CONSTRAINT TRIGGER linger AFTER UPDATE ON runs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION linger()`)
+	require.NoError(t, err)
+	merger, err := service.NewPartsService(&service.PartsServiceOptions{
+		RunService: application.Runs, Remote: application.Execution.Remote, Logs: application.Execution.Logs, Emitter: application.Events,
+		WithTimeout: func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
+			return database.BoundContext(ctx, bound)
+		},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, merger.Settle(t.Context(), split))
+
+	require.Equal(t, model.VerdictGreen, awaitEnd(t, application, split).Verdict)
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/govengers/builder/internal/client/origin"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 )
 
 // retryLadder is when a fetch with a failed step is tried again; after its last rung the step's
@@ -24,7 +25,7 @@ var retryLadder = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute
 // originProjects read what a fetch needs of a project (repository.ProjectRepository).
 type originProjects interface {
 	ByID(ctx context.Context, id uuid.UUID) (*model.Project, error)
-	MirroredIDs(ctx context.Context) ([]uuid.UUID, error)
+	MirroredIDsEachPageWithin(ctx context.Context, page repository.PageBound) ([]uuid.UUID, error)
 }
 
 // RelaySession is the relay of one fetch (origin.Session).

@@ -376,11 +376,18 @@ func (r *ProjectRepository) ByID(ctx context.Context, id uuid.UUID) (*model.Proj
 
 // MirroredIDs answers the projects whose origin the server mirrors, read in pages.
 func (r *ProjectRepository) MirroredIDs(ctx context.Context) ([]uuid.UUID, error) {
+	return r.MirroredIDsEachPageWithin(ctx, nil)
+}
+
+// MirroredIDsEachPageWithin is MirroredIDs with each page within a bound of its own.
+func (r *ProjectRepository) MirroredIDsEachPageWithin(ctx context.Context, bound PageBound) ([]uuid.UUID, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var ids []uuid.UUID
 	after := uuid.Nil
 	for {
-		page, err := queries.ListMirroredProjectIDs(ctx, sqlc.ListMirroredProjectIDsParams{After: after, PageSize: r.mirroredPage})
+		reading, cancel := bound.of(ctx)
+		page, err := queries.ListMirroredProjectIDs(reading, sqlc.ListMirroredProjectIDsParams{After: after, PageSize: r.mirroredPage})
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("mirrored projects: %w", mapError(err))
 		}
