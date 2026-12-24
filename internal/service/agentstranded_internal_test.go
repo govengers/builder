@@ -141,3 +141,93 @@ func TestARunHandedToAWriteWaitsAnewWhenItComesBack(t *testing.T) {
 		return len(dispatch.queue.waiting) == 1 && dispatch.queue.waiting[0].strandedSince.IsZero()
 	}, 10*time.Second, 5*time.Millisecond)
 }
+
+// A follower meets the room rule (B172) and the files rule (B168) at once. Whoever is there, it goes
+// only to an agent that takes files and has room; without room of such an agent it waits for that,
+// however long; only while no such agent is there at all does its time run. An older agent changes
+// none of it, though it has the image and room.
+func TestAFollowerWaitsForRoomAndEndsOnlyWithoutACapableAgent(t *testing.T) {
+	t.Parallel()
+	const none, room, noRoom = "none", "with room", "without room"
+	for name, testCase := range map[string]struct {
+		capable string
+		older   bool
+		taken   bool
+		ends    bool
+	}{
+		"capable with room, an older one beside": {capable: room, older: true, taken: true},
+		"capable without room, an older one":     {capable: noRoom, older: true},
+		"capable without room alone":             {capable: noRoom},
+		"only an older one with room":            {capable: none, older: true, ends: true},
+		"none":                                   {capable: none},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			routes := newRouting(time.Minute)
+			if testCase.older {
+				routes.reports(routes.connect(1, 9), map[string]string{routedImage: "sha256:a"})
+			}
+			var capable *dispatchedAgent
+			if testCase.capable != none {
+				capable = routes.connect(2, 1)
+				capable.partFiles = true
+				routes.reports(capable, map[string]string{routedImage: "sha256:a"})
+			}
+			if testCase.capable == noRoom {
+				capable.noRoom, capable.free = true, 0
+			}
+			run := routes.run()
+			run.follows, run.offered = true, time.Now().Add(-time.Hour)
+
+			agent, until := routes.pick(run)
+			due := routes.strandedTooLong(&run)
+			since := run.strandedSince
+
+			require.Zero(t, until)
+			if testCase.taken {
+				require.Same(t, capable, agent)
+			} else {
+				require.Nil(t, agent)
+			}
+			require.False(t, due, "its time only begins")
+			require.Equal(t, testCase.ends, !since.IsZero())
+
+			run.strandedSince = time.Now().Add(-time.Minute)
+			require.Equal(t, testCase.ends, routes.strandedTooLong(&run))
+		})
+	}
+}
+
+// Neither clock starts the other's anew: the older agent's room changes neither since when no
+// capable agent is there nor the wait for the image, which the capable one's does; and once the
+// capable one without room is gone, the time without one begins then.
+func TestTheRoomsClockAndTheFilesClockAreTwo(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Minute)
+	older := routes.connect(1, 1)
+	run := routes.run()
+	run.follows = true
+	require.False(t, routes.strandedTooLong(&run))
+	since := run.strandedSince
+	older.noRoom = true
+	require.False(t, routes.strandedTooLong(&run))
+	older.noRoom, older.roomSince = false, time.Now()
+	require.False(t, routes.strandedTooLong(&run))
+	require.Equal(t, since, run.strandedSince)
+
+	capable := routes.connect(2, 1)
+	capable.partFiles = true
+	older.roomSince = time.Now().Add(time.Second)
+	_, until := routes.route(&run, routes.imageRoutes())
+	require.Equal(t, run.offered.Add(time.Minute), until, "the older one's room is not its")
+	capable.roomSince = time.Now().Add(time.Second)
+	_, until = routes.route(&run, routes.imageRoutes())
+	require.Equal(t, capable.roomSince.Add(time.Minute), until)
+
+	capable.noRoom, capable.free = true, 0
+	require.False(t, routes.strandedTooLong(&run))
+	require.Zero(t, run.strandedSince)
+	delete(routes.agents, capable.key)
+	require.False(t, routes.strandedTooLong(&run))
+	require.WithinDuration(t, time.Now(), run.strandedSince, 10*time.Second)
+}

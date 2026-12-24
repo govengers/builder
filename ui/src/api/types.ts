@@ -20,6 +20,7 @@ export interface AgentItem {
   disconnectedAt: string | null
   forgottenAt: string | null
   pulling: string[] | null
+  noRoom: boolean
   projects: string[] | null
   unknownProjects: string[] | null
 }
@@ -140,6 +141,11 @@ export interface ProjectItem {
   updatedBy: string
   createdAt: string
   updatedAt: string
+}
+
+/** github.com/govengers/builder/pkg/api.ProjectRoomItem */
+export interface ProjectRoomItem {
+  noRoom: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.Recipe */

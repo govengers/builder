@@ -52,6 +52,11 @@ services:
       SANDBOX_TMPFS_MEBIBYTES: ${SANDBOX_TMPFS_MEBIBYTES:-4096}
       # The bound of a project's image caches, which the agent owns with the agents (B70, B101).
       CACHE_PROJECT_MAXIMUM_GIBIBYTES: ${CACHE_PROJECT_MAXIMUM_GIBIBYTES:-10}
+      # The agent's share of its disk (B172), in GiB, 0 for off: no new run under DISK_LOW of free space, unused
+      # caches go whole under DISK_FLOOR, and CACHE_TOTAL_MAXIMUM bounds the unused caches of all projects.
+      DISK_LOW_GIBIBYTES: ${DISK_LOW_GIBIBYTES:-0}
+      DISK_FLOOR_GIBIBYTES: ${DISK_FLOOR_GIBIBYTES:-0}
+      CACHE_TOTAL_MAXIMUM_GIBIBYTES: ${CACHE_TOTAL_MAXIMUM_GIBIBYTES:-0}
       # The unit binaries' level per architecture (B130).
       UNIT_GOAMD64: ${UNIT_GOAMD64:-v1}
       UNIT_GOARM64: ${UNIT_GOARM64:-v8.0}

@@ -14,6 +14,7 @@ import StatusBadge from '@/charts/StatusBadge.vue'
 import StageBar from '@/charts/StageBar.vue'
 import LogView from '@/log/LogView.vue'
 import ImagePull from '@/pages/Run/ImagePull.vue'
+import NoRoom from './NoRoom.vue'
 import PartsCard from '@/pages/Run/PartsCard.vue'
 import UnitsCard from '@/pages/Run/UnitsCard.vue'
 import { agentLabel } from '@/runs/agent'
@@ -135,6 +136,8 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
         </p>
         <!-- only an admin reads the agents -->
         <ImagePull v-if="run.state === 'queued' && isAdmin()" :image="run.image" />
+        <!-- a units or split run waits for agents while it is running, too -->
+        <NoRoom v-if="run.state === 'queued' || (run.state === 'running' && (run.units || run.parts))" :project="run.project" />
       </section>
       <StageBar :run="run" :now="now" />
       <PartsCard v-if="run.parts" :key="run.id" :id="run.id" :declared="run.parts" :now="now" :open="isOpen(run)" />

@@ -152,7 +152,7 @@ func TestTheSweepEndsItsClaimOnlyOnceTheCachesAreAside(t *testing.T) {
 	parent := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(parent, "caches", "go-build"), 0o750))
 	moved := false
-	require.NoError(t, execute.Discard(parent, "caches", func() {
+	require.NoError(t, execute.Discard(&execute.Executor{}, parent, "caches", func() {
 		moved = true
 		_, err := os.Lstat(filepath.Join(parent, "caches"))
 		require.True(t, os.IsNotExist(err), "the name is free when a waiting sandbox goes on")

@@ -367,6 +367,17 @@ container's healthcheck. It executes each assignment in a cold sandbox (B86 to B
 executes the runs itself (`EXECUTION=server`) refuses its hello with 4410; the agent dials again at its
 backoff and says so once a minute.
 
+Three settings bound what the agent takes of its disk (B172), all in GiB, all 0, off, by default.
+`DISK_LOW_GIBIBYTES`: while the data directory's volume has less free, the agent offers no slot, begins no pull and
+removes what no sandbox uses and none used for an hour, the longest unused first across all projects: entries of image
+caches, and a project's downloads as a whole. Once a tenth above the mark is free it stops, offers its slots and pulls
+again. Runs under way go on. The volume may be shared: where nothing of the agent's is left to take it stays without
+slots. `DISK_FLOOR_GIBIBYTES`, under the former: below it everything no run uses may go, however shortly unused, each
+whole: caches, object stores and unit test binaries, again the longest unused first and until there is room.
+`CACHE_TOTAL_MAXIMUM_GIBIBYTES`: every 15 minutes the same entries and downloads go, the longest unused first, until
+those left take no more than this, all projects together. What is mounted or was used within the hour does not count, so
+the caches can take more than the setting while runs use them. The agent removes no image.
+
 `RUNTIME` (default `docker`) says what runs the sandboxes. `kubernetes` is for an agent that is itself a
 pod (design B156, `docs/deployment.md`, "An agent in a cluster"): it reads `AGENT_NODE`, `AGENT_CLAIM`,
 `AGENT_POD_NAME` and `AGENT_POD_UID` (all required), `SANDBOX_PULL_SECRET` and `SANDBOX_PRIORITY_CLASS`

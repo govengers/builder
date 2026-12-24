@@ -1263,7 +1263,7 @@ func TestAPreparationWhoseSlowStartUsedItsBudgetUpIsErrored(t *testing.T) {
 	t.Parallel()
 	budget := time.Now().Add(time.Second)
 	result, runtime, _ := executesOn(t, time.Minute, greenScript, func(runtime *fakeRuntime) {
-		runtime.startTakes = 2 * time.Millisecond
+		runtime.startTakes = 200 * time.Millisecond // slow on a busy host too
 		runtime.options = func(options execute.Options) execute.Options {
 			options.Emitter = wideevent.EmitterFunc(func(*wideevent.Event) { time.Sleep(time.Until(budget) + 50*time.Millisecond) })
 			return execute.WithSlowStart(options, time.Millisecond)

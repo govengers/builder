@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/govengers/livewire"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -691,5 +692,63 @@ func TestADrainingAgentsCapacityIsRecordedOnce(t *testing.T) {
 		require.Equal(t, []int64{3, 3}, records.drained(), "and the one that holds")
 		cancel()
 		require.NoError(t, <-ran)
+	})
+}
+
+// The room of an agent is that of its current connection, told as a change when the hello or a
+// report changes it: a replaced connection's word changes nothing, a record of another connection
+// has none, and the agents without room are counted.
+func TestAnAgentsRoomIsItsCurrentConnections(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		key := uuid.New()
+		records := &scriptedRecords{generations: []int64{3}, listed: []model.Agent{{KeyID: key, Generation: 3}}}
+		registry := prometheus.NewRegistry()
+		hub, err := service.NewAgentHub(&service.AgentHubOptions{
+			PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
+			AgentRecords: records, AgentKeys: activeKeys{}, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
+			Grace: time.Minute, Registerer: registry, Namespace: "builder",
+		})
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		var changes []string
+		ran := make(chan error, 1)
+		go func() {
+			ran <- hub.Feed(quietFeed{}).Run(ctx, func(change livewire.Change) { changes = append(changes, change.Table) }, func() {})
+		}()
+		expect := func(noRoom bool, told int, why string) {
+			t.Helper()
+			synctest.Wait()
+			agents, err := hub.List(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, noRoom, agents[0].NoRoom, why)
+			require.Len(t, changes, told, why)
+		}
+		report := func(generation int64, noRoom bool) {
+			data, err := json.Marshal(protocol.CapacityReport{Type: protocol.TypeCapacity, Occupied: []uuid.UUID{}, NoRoom: noRoom})
+			require.NoError(t, err)
+			require.NoError(t, hub.Receive(key, generation, protocol.TypeCapacity, data))
+		}
+		expect(false, 0, "not connected")
+
+		generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New(), Capacity: 2, NoRoom: true}, &recordedConnection{})
+		require.NoError(t, err)
+		expect(true, 1, "the hello says it")
+		report(generation, true)
+		report(generation-1, false)
+		expect(true, 1, "nothing new, and a replaced connection's")
+		require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`
+# HELP builder_agents_no_room Connected agents that offer no slot for lack of free space.
+# TYPE builder_agents_no_room gauge
+builder_agents_no_room 1
+`), "builder_agents_no_room"))
+		records.listed[0].Generation = 4
+		expect(false, 1, "the record is a newer connection's already")
+		records.listed[0].Generation = 3
+		report(generation, false)
+		expect(false, 2, "room again")
+		require.Equal(t, []string{service.AgentRoomsTable, service.AgentRoomsTable}, changes)
+		cancel()
+		require.ErrorIs(t, <-ran, context.Canceled)
 	})
 }

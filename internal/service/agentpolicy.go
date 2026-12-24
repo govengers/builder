@@ -57,17 +57,26 @@ func (h *AgentHub) mayTakeAny(run model.Run, keys ...uuid.UUID) bool {
 	return false
 }
 
-// pullsImageAny says whether one of these agents, which runs under the run's policy, is pulling
-// the run's image (B145).
-func (h *AgentHub) pullsImageAny(run model.Run, keys ...uuid.UUID) bool {
+// pullImage are those of these agents that run under the run's policy and are pulling the run's
+// image (B145), asked in one hold of the mutex as by mayTakeAny.
+func (h *AgentHub) pullImage(run model.Run, keys ...uuid.UUID) []uuid.UUID {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
+	var pulling []uuid.UUID
 	for _, key := range keys {
 		if h.pool.Coming(key, run.Image) && h.runsUnderLocked(key, run) {
-			return true
+			pulling = append(pulling, key)
 		}
 	}
-	return false
+	return pulling
+}
+
+// runsUnderAny says whether one of these agents runs under the run's policy, whatever images it
+// holds.
+func (h *AgentHub) runsUnderAny(run model.Run, keys ...uuid.UUID) bool {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	return slices.ContainsFunc(keys, func(key uuid.UUID) bool { return h.runsUnderLocked(key, run) })
 }
 
 // runsUnderLocked says whether the agent's runs execute under the policy of the run's build; the

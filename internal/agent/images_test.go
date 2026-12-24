@@ -11,6 +11,8 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -23,6 +25,7 @@ type imageHost struct {
 	// vanishing, when set, is a pull that succeeds and leaves no image behind.
 	vanishing bool
 	blind     map[string]error // the inspections of these references
+	looking   func()           // runs during every inspection, when set
 }
 
 func (h *imageHost) Pull(_ context.Context, image string) error {
@@ -38,6 +41,9 @@ func (h *imageHost) Pull(_ context.Context, image string) error {
 
 func (h *imageHost) Digest(_ context.Context, image string) (string, error) {
 	h.asked = append(h.asked, image)
+	if h.looking != nil {
+		h.looking()
+	}
 	if err := h.blind[image]; err != nil {
 		return "", err
 	}
@@ -169,6 +175,67 @@ func TestAFailedLookupKeepsTheWaitAfterAFailedPull(t *testing.T) {
 	driven.read([]string{sandbox}, []string{sandbox})
 
 	require.Len(t, driven.host.pulls, 1)
+}
+
+// While the agent is short of disk space no pull begins, and none that waits counts as a try: the
+// image stays queued, so the server goes on expecting it, and is pulled as soon as there is room
+// again (B172).
+func TestAPullThatWaitsForRoomIsNoTry(t *testing.T) {
+	t.Parallel()
+	driven := newPuller(t)
+	full := true
+	driven.full = func() bool { return full }
+
+	for range 4 {
+		driven.read([]string{sandbox}, []string{sandbox})
+	}
+	require.Empty(t, driven.host.asked)
+	require.Equal(t, []protocol.PoolPull{{Image: sandbox, State: protocol.PullQueued}}, driven.states([]targetImage{{reference: sandbox, lacking: true}}))
+	full = false
+	driven.pass(t.Context())
+
+	require.Equal(t, []string{sandbox}, driven.host.pulls)
+}
+
+// The lookups before a pull can take long: an agent that lost its room during one of them begins
+// none, which is no try either.
+func TestARoomLostDuringALookupStopsThePull(t *testing.T) {
+	t.Parallel()
+	for name, during := range map[string]func(driven *puller, lose func()){
+		"of the image": func(driven *puller, lose func()) { driven.host.looking = lose },
+		"of the free space": func(driven *puller, lose func()) {
+			driven.images.free = func() (int64, error) { lose(); return 1 << 40, nil }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			driven := newPuller(t)
+			full := false
+			driven.full = func() bool { return full }
+			during(driven, func() { full = true })
+
+			both := []string{sandbox, "registry.example.com/other:1"}
+			driven.read(both, both)
+
+			require.Empty(t, driven.host.pulls)
+			require.Zero(t, driven.changes, "nothing said to begin")
+			require.Len(t, driven.host.asked, 1, "nor is another looked up")
+			require.Equal(t, []protocol.PoolPull{{Image: sandbox, State: protocol.PullQueued}}, driven.states([]targetImage{{reference: sandbox, lacking: true}}))
+		})
+	}
+}
+
+// The keeper measures the agent's own volume alone: what it removes frees nothing on the runtime's.
+func TestTheKeeperMeasuresTheAgentsVolumeAlone(t *testing.T) {
+	t.Parallel()
+	host := &Host{options: HostOptions{AgentDirectory: "/data/agent", DockerVolumeDirectory: "/docker-volume", DiskLowBytes: 1}}
+	free := map[string]int64{"/data/agent": 100, "/docker-volume": 7}
+	host.freeBytes = func(directory string) (int64, error) { return free[directory], nil }
+
+	seen, err := host.roomKeeper(runtimeSide{}, &runs.Machine{}).free()
+
+	require.NoError(t, err)
+	require.Equal(t, int64(100), seen)
 }
 
 // The floor holds for the data directory's volume and, when one is watched, for Docker's.

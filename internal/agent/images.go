@@ -54,6 +54,9 @@ type pullRetry struct {
 // time, so no run ever waits for a pull. The pool tells it what it read, every PoolRhythm at least,
 // which is also when a retry comes due. It removes nothing.
 type images struct {
+	// full, when set, says that the agent is short of disk space: no pull begins meanwhile, which is
+	// no attempt of one. Whoever set it signals once there is room again.
+	full    func() bool
 	runtime imageRuntime
 	free    func() (int64, error)
 	emitter wideevent.Emitter
@@ -116,8 +119,8 @@ func (i *images) pass(ctx context.Context) {
 	targets := i.targets
 	i.mutex.Unlock()
 	for _, image := range i.due(targets) {
-		if ctx.Err() != nil {
-			return
+		if ctx.Err() != nil || i.suspended() {
+			return // what is due stays queued
 		}
 		if i.pull(ctx, image) {
 			i.signal()
@@ -125,6 +128,9 @@ func (i *images) pass(ctx context.Context) {
 		}
 	}
 }
+
+// suspended says whether no pull may begin for lack of room.
+func (i *images) suspended() bool { return i.full != nil && i.full() }
 
 // due are the lacking images whose pull may be tried, the one that waited longest first, so images
 // whose pulls keep failing never keep another from its turn. A failed image's wait ends only once
@@ -172,12 +178,18 @@ func (i *images) pull(ctx context.Context, image string) bool {
 	if _, err := i.runtime.Digest(ctx, image); !errors.Is(err, model.ErrImageMissing) {
 		return false
 	}
+	err := i.checkFree()
+	if i.suspended() { // asked last: the lookups can take long, and no more than a pull that begins is said
+		return false
+	}
 	we := wideevent.Begin(i.emitter, "agent.image_pull")
 	defer we.Emit()
 	we.String("image.reference", image).String("image.registry", host)
 	name := canonical(image)
 	i.note(func() { i.pulling, i.active = name, image })
-	err := i.fetch(ctx, image)
+	if err == nil {
+		err = i.fetch(ctx, image)
+	}
 	i.note(func() {
 		i.pulling, i.active = "", ""
 		if err != nil {
@@ -271,20 +283,22 @@ func (i *images) queueOrder(left, right protocol.PoolPull) int {
 	return cmp.Or(cmp.Compare(rank(left), rank(right)), due(left).Compare(due(right)))
 }
 
-// fetch pulls image if the volumes have the room, and succeeds only once the runtime holds it: a
-// pull that ends without the image waits its turn like a failed one.
-func (i *images) fetch(ctx context.Context, image string) error {
+// checkFree is the failure of a pull whose volumes lack the room.
+func (i *images) checkFree() error {
 	free, err := i.free()
-	if err != nil {
-		return err
+	if err == nil && free < pullFreeBytes {
+		err = errors.New("less than 20 GiB are free: nothing is pulled")
 	}
-	if free < pullFreeBytes {
-		return errors.New("less than 20 GiB are free: nothing is pulled")
-	}
+	return err
+}
+
+// fetch pulls image, and succeeds only once the runtime holds it: a pull that ends without the
+// image waits its turn like a failed one.
+func (i *images) fetch(ctx context.Context, image string) error {
 	if err := i.runtime.Pull(ctx, image); err != nil {
 		return err
 	}
-	_, err = i.runtime.Digest(ctx, image)
+	_, err := i.runtime.Digest(ctx, image)
 	return err
 }
 

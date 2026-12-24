@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/runner/protocol"
 )
 
@@ -152,7 +153,7 @@ var (
 )
 
 // Discard is the sweep's removal of one cache directory.
-var Discard = discard
+var Discard = (*Executor).discard
 
 // PlaceInputs places inputs into directory as a sandbox's preparation does.
 func PlaceInputs(directory string, inputs []Input) error {
@@ -168,3 +169,8 @@ type Neighbourhood struct{ neighbourhood }
 // Enter and Watch are its enter and watch.
 func (n *Neighbourhood) Enter() func()     { return n.enter() }
 func (n *Neighbourhood) Watch() func() int { return n.watch() }
+
+// ClaimEviction claims an image's caches of a project as a cleanup beside does.
+func ClaimEviction(e *Executor, project uuid.UUID, name string) (func(), bool) {
+	return e.cacheUses.ClaimEviction(imagecache.Key(project, name))
+}

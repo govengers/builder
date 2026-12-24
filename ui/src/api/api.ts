@@ -116,6 +116,15 @@ export function getAgents(client: runtime.Client, options?: runtime.RequestOptio
   return client.read(reads.agents, {}, options)
 }
 
+export interface ProjectRoomParameters {
+  name: string
+}
+
+/** GET /api/v1/projects/{name}/room (socket target 'projectRoom'). */
+export function getProjectRoom(client: runtime.Client, parameters: ProjectRoomParameters, options?: runtime.RequestOptions): Promise<types.ProjectRoomItem> {
+  return client.read(reads.projectRoom, parameters, options)
+}
+
 export type KeysParameters = runtime.NoParameters
 
 /** GET /api/v1/keys (socket target 'keys'). */
@@ -136,6 +145,7 @@ export const reads = {
   runFigures: runtime.liveRead<RunFiguresParameters, types.RunFiguresItem>({ target: 'runFigures', path: '/run-figures', pathParameters: [], list: false }),
   insights: runtime.liveRead<InsightsParameters, types.InsightsItem>({ target: 'insights', path: '/insights', pathParameters: [], list: false }),
   agents: runtime.liveRead<AgentsParameters, runtime.ListResponse<types.AgentItem>>({ target: 'agents', path: '/agents', pathParameters: [], list: true }),
+  projectRoom: runtime.liveRead<ProjectRoomParameters, types.ProjectRoomItem>({ target: 'projectRoom', path: '/projects/{name}/room', pathParameters: ['name'], list: false }),
   keys: runtime.liveRead<KeysParameters, runtime.ListResponse<types.KeyItem>>({ target: 'keys', path: '/keys', pathParameters: [], list: true }),
 } as const
 
@@ -152,6 +162,7 @@ export const live = {
   runFigures: reads.runFigures,
   insights: reads.insights,
   agents: reads.agents,
+  projectRoom: reads.projectRoom,
   keys: reads.keys,
 } as const
 

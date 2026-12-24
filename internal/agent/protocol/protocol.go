@@ -136,6 +136,8 @@ type Capacity struct {
 	Free int `json:"free"`
 	// Draining says that the agent drains (B153): it asks for `drained`.
 	Draining bool `json:"draining,omitempty"`
+	// NoRoom says that the agent takes no new run for lack of disk space.
+	NoRoom bool `json:"noRoom,omitempty"`
 }
 
 // AssignmentFence names one assignment of a run: the run and its fence (B83).
@@ -487,6 +489,9 @@ type CapacityReport struct {
 	Occupied []uuid.UUID `json:"occupied"`
 	// Draining says that the agent drains (B153): it asks for `drained`.
 	Draining bool `json:"draining,omitempty"`
+	// NoRoom says that the agent takes no new run for lack of disk space; its slots count none
+	// free meanwhile.
+	NoRoom bool `json:"noRoom,omitempty"`
 }
 
 func (c *CapacityReport) validate() error {

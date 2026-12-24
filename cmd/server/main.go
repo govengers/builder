@@ -724,9 +724,9 @@ func newEngine(
 		return nil, err
 	}
 	return livewire.NewEngine(&livewire.EngineOptions{
-		// The record's changes, while the server leads (B81), and the figures' own (B43), so a live
-		// read of the figures re-runs after the figures applied a change.
-		Registry: registry, ChangeFeed: businessServices.figures.Feed(livewireStores.feed), IdentitySource: identities, Transactor: livewireStores.transactor,
+		// The record's changes, while the server leads (B81), the figures' own (B43), so a live read
+		// of the figures re-runs after the figures applied a change, and those of the agents' room.
+		Registry: registry, ChangeFeed: businessServices.figures.Feed(businessServices.agents.Feed(livewireStores.feed)), IdentitySource: identities, Transactor: livewireStores.transactor,
 		// Saves of filters commit on database.CommitContext (B81); the job controller's sweeps
 		// take the store itself.
 		FilterStore: database.NewFilterStore(livewireStores.filters), IdempotencyStore: livewireStores.idempotency, AuditStore: livewireStores.audit,

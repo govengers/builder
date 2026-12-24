@@ -485,6 +485,41 @@ func (c *Client) SubscribeAgents(ctx context.Context) (<-chan client.Push[livewi
 	return client.Subscribe[livewire.ListResponse[api.AgentItem]](ctx, c.runtime, "agents", wire)
 }
 
+// ProjectRoomParameters are the parameters of GetProjectRoom and SubscribeProjectRoom.
+type ProjectRoomParameters struct {
+	// Name: path parameter; required.
+	Name string
+}
+
+func (parameters ProjectRoomParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.SetPath("name", parameters.Name)
+	return wire, nil
+}
+
+// GetProjectRoom reads GET /api/v1/projects/{name}/room, the socket target "projectRoom".
+func (c *Client) GetProjectRoom(ctx context.Context, parameters ProjectRoomParameters) (*api.ProjectRoomItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.ProjectRoomItem
+	if err := c.runtime.Read(ctx, "/projects/{name}/room", wire, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// SubscribeProjectRoom subscribes to the socket target "projectRoom" (client.Subscribe): its pushes
+// arrive on the channel until ctx ends or one of kind error.
+func (c *Client) SubscribeProjectRoom(ctx context.Context, parameters ProjectRoomParameters) (<-chan client.Push[api.ProjectRoomItem], error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	return client.Subscribe[api.ProjectRoomItem](ctx, c.runtime, "projectRoom", wire)
+}
+
 // GetKeys reads GET /api/v1/keys, the socket target "keys".
 func (c *Client) GetKeys(ctx context.Context) (*livewire.ListResponse[api.KeyItem], error) {
 	var wire client.Parameters

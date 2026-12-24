@@ -156,7 +156,9 @@ type AgentHub struct {
 	// each agent's write still to do, which outlives the connection: a drained agent is gone at once.
 	drains    chan struct{}
 	undrained map[uuid.UUID]int64
-	closed    bool
+	// roomed announces a change of some connection's noRoom, which no record holds (Feed).
+	roomed chan struct{}
+	closed bool
 	// seen is the highest generation the hub admitted per agent, kept across disconnects: a
 	// connect of a lower one, delayed past a newer one's whole connection, is not admitted.
 	seen map[uuid.UUID]int64
@@ -193,6 +195,8 @@ type agentLink struct {
 	policy string
 	// draining says that the connection's agent reported its drain (B153).
 	draining bool
+	// noRoom is what the connection's agent last said of its room: unlike a drain it goes back.
+	noRoom bool
 	// projects are the hello's (B158).
 	projects model.AgentProjects
 }
@@ -234,7 +238,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 		records: options.AgentRecords, keys: options.AgentKeys, leader: options.Leadership, feed: options.ChangeFeed, emitter: options.Emitter,
 		grace: options.Grace, standbys: options.Standbys, afterFunc: options.AfterFunc, current: map[uuid.UUID]*agentLink{}, absentSince: map[uuid.UUID]time.Time{}, seen: map[uuid.UUID]int64{}, pool: newAgentPool(options.PoolProjects, options.Grace),
 		runtimes: map[uuid.UUID]map[uuid.UUID]helloNamed{}, held: map[uuid.UUID]uuid.UUID{},
-		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1), pulled: make(chan struct{}, 1), drains: make(chan struct{}, 1), undrained: map[uuid.UUID]int64{},
+		keyLocks: map[uuid.UUID]*keyLock{}, checking: map[uuid.UUID]bool{}, checked: make(chan struct{}, 1), pulled: make(chan struct{}, 1), drains: make(chan struct{}, 1), undrained: map[uuid.UUID]int64{}, roomed: make(chan struct{}, 1),
 		retrying: map[uuid.UUID]bool{}, policy: options.ExecutionPolicy,
 	}
 	if hub.afterFunc == nil {
@@ -246,6 +250,19 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 		hub.mutex.Lock()
 		defer hub.mutex.Unlock()
 		return float64(len(hub.current))
+	})
+	without := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Namespace: options.Namespace, Name: "agents_no_room", Help: "Connected agents that offer no slot for lack of free space.",
+	}, func() float64 {
+		hub.mutex.Lock()
+		defer hub.mutex.Unlock()
+		count := 0
+		for _, link := range hub.current {
+			if link.noRoom {
+				count++
+			}
+		}
+		return float64(count)
 	})
 	hub.dials = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: options.Namespace, Name: "agent_connections_total", Help: "Agent dials by outcome.",
@@ -259,7 +276,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	for _, reason := range disconnectReasons {
 		hub.disconnect.WithLabelValues(reason)
 	}
-	for _, collector := range []prometheus.Collector{hub.connected, hub.dials, hub.disconnect} {
+	for _, collector := range []prometheus.Collector{hub.connected, without, hub.dials, hub.disconnect} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("agent hub: register metrics: %w", err)
 		}
@@ -300,23 +317,32 @@ func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, fr
 		}
 	}
 	if frameType == protocol.TypeCapacity {
-		h.noteDrain(key, generation, frame)
+		h.noteCapacity(key, generation, frame)
 	}
 	return nil
 }
 
-// noteDrain has the record learn of a draining agent's connection (the fleet shows it, B153), off
-// the socket's reader; the observer reads and judges the frame itself.
-func (h *AgentHub) noteDrain(key uuid.UUID, generation int64, frame []byte) {
+// noteCapacity has the record learn of an agent's drain (the fleet shows it, B153), off the
+// socket's reader, and keeps what it says of its room; the observer reads and judges the frame
+// itself.
+func (h *AgentHub) noteCapacity(key uuid.UUID, generation int64, frame []byte) {
 	var report protocol.CapacityReport
-	if protocol.Decode(frame, &report) != nil || !report.Draining {
+	if protocol.Decode(frame, &report) != nil {
 		return
 	}
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
-	if link, found := h.current[key]; found && link.generation == generation && !link.draining {
+	link, found := h.current[key]
+	if !found || link.generation != generation {
+		return
+	}
+	if report.Draining && !link.draining {
 		link.draining, h.undrained[key] = true, generation
 		signal(h.drains)
+	}
+	if report.NoRoom != link.noRoom {
+		link.noRoom = report.NoRoom
+		signal(h.roomed)
 	}
 }
 
@@ -567,7 +593,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		connection.Close(protocol.CloseReplaced, "replaced")
 		return generation, AgentWelcome{}, nil
 	}
-	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello), projects: hello.Projects})
+	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello), projects: hello.Projects, noRoom: hello.NoRoom})
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
@@ -588,6 +614,9 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 
 // admitLocked makes link the agent's current connection; the caller holds the hub's mutex.
 func (h *AgentHub) admitLocked(key uuid.UUID, link *agentLink) {
+	if link.noRoom {
+		signal(h.roomed) // the record has the connection already and may have been read without this
+	}
 	h.seen[key] = link.generation
 	h.current[key] = link
 	delete(h.absentSince, key)
@@ -625,14 +654,28 @@ func (h *AgentHub) keepRuntime(key, session uuid.UUID) {
 	h.runtimes[key], h.held[key] = kept, session
 }
 
-// nameRuntimes gives each agent the runtime and projects of the session its record holds.
-func (h *AgentHub) nameRuntimes(agents []model.Agent) {
+// nameUnrecorded gives each agent what the record does not hold: the runtime and projects of the
+// session its record holds, and whether the connection it holds has no room (B172).
+func (h *AgentHub) nameUnrecorded(agents []model.Agent) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 	for index := range agents {
-		named := h.runtimes[agents[index].KeyID][agents[index].Session]
-		agents[index].Runtime, agents[index].Projects = named.runtime, named.projects
+		agent := &agents[index]
+		named := h.runtimes[agent.KeyID][agent.Session]
+		agent.Runtime, agent.Projects = named.runtime, named.projects
+		link, connected := h.current[agent.KeyID]
+		agent.NoRoom = connected && link.generation == agent.Generation && link.noRoom
 	}
+}
+
+// AgentRoomsTable is the name under which the agents' room changes in the engine's change feed: no
+// table of the record (Feed).
+const AgentRoomsTable = "agent_rooms"
+
+// Feed is the engine's change feed: the changes of inner, and one of AgentRoomsTable whenever an
+// agent has no room or has it again, which only the hub knows.
+func (h *AgentHub) Feed(inner livewire.ChangeFeed) livewire.ChangeFeed {
+	return announcedFeed{inner: inner, table: AgentRoomsTable, announced: h.roomed}
 }
 
 // closeReplaced ends the connection a newer one of the agent took over from.
@@ -1162,7 +1205,7 @@ func (h *AgentHub) Forget(ctx context.Context, key uuid.UUID) (*model.Agent, err
 		return nil, err
 	}
 	named := []model.Agent{*forgotten}
-	h.nameRuntimes(named)
+	h.nameUnrecorded(named)
 	if err := h.markUnknownProjects(ctx, named); err != nil {
 		return nil, err
 	}
@@ -1185,7 +1228,7 @@ func (h *AgentHub) List(ctx context.Context) ([]model.Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	h.nameRuntimes(agents)
+	h.nameUnrecorded(agents)
 	if err := h.markUnknownProjects(ctx, agents); err != nil {
 		return nil, err
 	}

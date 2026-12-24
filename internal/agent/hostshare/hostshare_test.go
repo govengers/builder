@@ -838,3 +838,140 @@ func TestUnpinAllButKeepsOnlyTheKeptPins(t *testing.T) {
 		require.Equal(t, "refs/pins/base/"+commit+"\nrefs/pins/held/"+commit, pins, "the base stays")
 	})
 }
+
+// A store is idle once no caller's pin reads it, whatever refs are left in it: a released pin's, or
+// after a restart those of a pair the agent still reports, which has run and reads nothing. The
+// next fetch brings a new one (B172).
+func TestOnlyAnIdleStoreIsRemoved(t *testing.T) {
+	t.Parallel()
+	eachSource(t, func(t *testing.T, source string) {
+		server := newServerOn(t, source, "sha1")
+		commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+		store := server.store(t)
+		idle := func() []*hostshare.IdleStore {
+			stores, err := store.Idle()
+			require.NoError(t, err)
+			return stores
+		}
+		remove := func(listed *hostshare.IdleStore) bool {
+			removed, err := listed.Remove(t.Context())
+			require.NoError(t, err)
+			return removed
+		}
+		directory, err := store.Fetch(t.Context(), server.project, "run", commit)
+		require.NoError(t, err)
+		require.Empty(t, idle(), "a caller reads it")
+
+		store.Unpin(server.project, "run")
+		listed := idle()
+		require.Len(t, listed, 1)
+		_, err = store.Fetch(t.Context(), server.project, "next", commit)
+		require.NoError(t, err)
+		mark := filepath.Join(directory, "last-use")
+		require.NoError(t, os.Chtimes(mark, listed[0].Used(), listed[0].Used()))
+		require.False(t, remove(listed[0]), "a pin reads it by now, whatever its mark says")
+		require.NoError(t, os.Chtimes(mark, time.Now(), time.Now()))
+		store.Unpin(server.project, "next")
+		require.False(t, remove(listed[0]), "a pin read it since the listing")
+		require.DirExists(t, directory)
+		require.True(t, remove(idle()[0]))
+		require.NoDirExists(t, directory)
+
+		directory, err = store.Fetch(t.Context(), server.project, "held", commit)
+		require.NoError(t, err)
+		store.Unpin(server.project, "held") // the process ends, the refs stay
+		require.NoError(t, store.UnpinAllBut(t.Context(), func(pin string) bool { return pin == "held" }))
+		listed = idle()
+		require.Len(t, listed, 1, "the pair it still reports has run")
+		require.True(t, remove(listed[0]))
+		require.NoDirExists(t, directory)
+	})
+}
+
+// The background removal of a generation nobody reads and the removal of the whole idle store never
+// mix: once all generations are gone the next one has the first one's name again, and what was
+// decided about the old one must not take the new one, which a run reads (B172).
+func TestARetiredGenerationNeverTakesItsSuccessorsStore(t *testing.T) {
+	t.Parallel()
+	server := newServer(t, "sha1")
+	first, second := server.commit(map[string]string{"a.txt": "a\n"}, ""), server.commit(map[string]string{"b.txt": "b\n"}, "")
+	store := server.store(t)
+	hostshare.BoundStore(store, 1<<30, 20, 0)
+	for pin, commit := range map[string]string{"one": first, "two": second} {
+		_, err := store.Fetch(t.Context(), server.project, pin, commit)
+		require.NoError(t, err)
+	}
+	store.Unpin(server.project, "one")
+	store.Unpin(server.project, "two")
+	deciding, decided := make(chan struct{}), make(chan struct{})
+	hostshare.BeforeAside(store, func() {
+		close(deciding)
+		<-decided
+	})
+	unread := make(chan error, 1)
+	go func() { unread <- store.RemoveUnread(t.Context()) }()
+	<-deciding
+	hostshare.BeforeAside(store, func() {})
+	idle, err := store.Idle()
+	require.NoError(t, err)
+	require.Len(t, idle, 1)
+	fetched := make(chan string, 1)
+	go func() {
+		_, _ = idle[0].Remove(t.Context())
+		directory, _ := store.Fetch(t.Context(), server.project, "reading", first)
+		fetched <- directory
+	}()
+	time.Sleep(time.Second) // long enough for both where nothing keeps them apart
+
+	close(decided)
+
+	require.NoError(t, <-unread)
+	directory := <-fetched
+	require.NotEmpty(t, directory)
+	requirePrepares(t, server, directory, first)
+}
+
+// The removals of what was interrupted end with their pass.
+func TestReplacedStoresAreRemovedWithinTheirTime(t *testing.T) {
+	t.Parallel()
+	server := newServer(t, "sha1")
+	store := server.store(t)
+	directory, err := store.Fetch(t.Context(), server.project, "run", server.commit(map[string]string{"a.txt": "a\n"}, ""))
+	require.NoError(t, err)
+	left := filepath.Join(filepath.Dir(directory), ".replaced-left")
+	require.NoError(t, os.Mkdir(left, 0o750))
+	ended, end := context.WithCancel(t.Context())
+	end()
+
+	require.ErrorIs(t, store.RemoveReplaced(ended), context.Canceled)
+	require.DirExists(t, left)
+	require.NoError(t, store.RemoveReplaced(t.Context()))
+	require.NoDirExists(t, left)
+}
+
+// The last use of a store is when a pin began to read it, across a restart, and not the time of its
+// directory, which git and the agent's own upkeep change.
+func TestAStoresLastUseIsARunsNotItsUpkeeps(t *testing.T) {
+	t.Parallel()
+	server := newServerOn(t, "directory", "sha1")
+	commit := server.commit(map[string]string{"a.txt": "a\n"}, "")
+	store := server.store(t)
+	directory, err := store.Fetch(t.Context(), server.project, "run", commit)
+	require.NoError(t, err)
+	store.Unpin(server.project, "run")
+	yesterday := time.Now().Add(-24 * time.Hour)
+	require.NoError(t, os.Chtimes(filepath.Join(directory, "last-use"), yesterday, yesterday))
+	require.NoError(t, store.UnpinAllBut(t.Context(), func(string) bool { return false }))
+
+	idle, err := store.Idle()
+
+	require.NoError(t, err)
+	require.Len(t, idle, 1)
+	require.WithinDuration(t, yesterday, idle[0].Used(), time.Second)
+	_, err = store.Fetch(t.Context(), server.project, "again", commit)
+	require.NoError(t, err)
+	store.Unpin(server.project, "again")
+	idle, err = store.Idle()
+	require.NoError(t, err)
+	require.WithinDuration(t, time.Now(), idle[0].Used(), time.Minute)
+}

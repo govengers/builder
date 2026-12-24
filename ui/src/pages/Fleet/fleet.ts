@@ -6,26 +6,36 @@ import type { AgentItem, RunItem } from '@/api/types'
 import { isPaused, pausedSentence } from '@/errors'
 
 /** An agent as the record knows it: connected now, gone (its connection ended), or forgotten by an admin. */
-export type AgentState = 'connected' | 'draining' | 'gone' | 'forgotten'
+export type AgentState = 'connected' | 'draining' | 'noRoom' | 'gone' | 'forgotten'
 
 /**
  * The agent's state from the record's chronology: a hello clears disconnectedAt and keeps
  * forgottenAt (B82, B85), so an agent that came back after it was forgotten is connected again, and
  * gone (forgettable anew) once that connection ends; it is forgotten only while no connection came
  * after the forget (a forget writes its own disconnect if none was written). The times are the
- * server's, one clock. A connected agent without any slot is draining.
+ * server's, one clock. A connected agent without any slot is draining; one whose file system has too
+ * little free space says so and offers none until it has.
  */
 export function agentState(agent: AgentItem): AgentState {
-  if (agent.disconnectedAt === null) return agent.capacity === 0 ? 'draining' : 'connected'
+  if (agent.disconnectedAt === null) {
+    if (agent.capacity === 0) return 'draining'
+    return agent.noRoom ? 'noRoom' : 'connected'
+  }
   if (agent.forgottenAt !== null && Date.parse(agent.forgottenAt) >= Date.parse(agent.disconnectedAt)) return 'forgotten'
   return 'gone'
 }
 
-export const agentStateLabels: Record<AgentState, string> = { connected: 'connected', draining: 'draining', gone: 'gone', forgotten: 'forgotten' }
-export const stateVariants = { connected: 'success', draining: 'warning', gone: 'neutral', forgotten: 'neutral' } as const satisfies Record<AgentState, string>
+export const agentStateLabels: Record<AgentState, string> = { connected: 'connected', draining: 'draining', noRoom: 'no room', gone: 'gone', forgotten: 'forgotten' }
+export const stateVariants = { connected: 'success', draining: 'warning', noRoom: 'warning', gone: 'neutral', forgotten: 'neutral' } as const satisfies Record<AgentState, string>
 
 /** Whether an admin may forget the agent: gone, not yet forgotten (the server refuses a connected one, B85). */
 export const forgettable = (agent: AgentItem): boolean => agentState(agent) === 'gone'
+
+/** The connected agents that take the project and offer no slot for lack of room, by name. */
+export const withoutRoom = (agents: readonly AgentItem[], project: string): string[] =>
+  agents
+    .filter((agent) => agentState(agent) === 'noRoom' && (!agent.projects?.length || agent.projects.includes(project)))
+    .map((agent) => agent.name)
 
 /** The projects a restricted agent takes (B158), a name no project has said to be unknown. */
 export function projectsLine(agent: AgentItem): string {

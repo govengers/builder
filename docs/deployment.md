@@ -514,6 +514,11 @@ Once no agent brings the image, the run waits the grace (75 s, design B83) and e
 pulled", with the pull's reason; where the agent that failed disconnected meanwhile, it says that the image is
 missing. The Fleet page names the images each agent brings, the one being pulled first.
 
+An agent can give way on a full disk (design B172; the settings, all off by default, are in docs/cli.md, "builder
+agent"). Under `DISK_LOW_GIBIBYTES` it takes no new work: the fleet page shows it as `no room`, and
+`builder_agents_no_room` counts such agents. A run that only missing room keeps from the agents waits as long as that
+lasts, and its page says that no agent has room at the moment; admins see which.
+
 Nothing is pulled while the volume of the agent's data directory, or that of Docker's images, has less than 20 GiB
 free. `DOCKER_VOLUME_DIRECTORY` names a directory in the agent's container that lies on Docker's volume; the compose
 files mount an empty Docker volume there, read-only, and only its free space is read. With the containerd image

@@ -448,6 +448,38 @@ func TestARunsEndNamesAnotherAgentsPullFailureWhereItsOwnNamesNone(t *testing.T)
 	require.Empty(t, pool.PullFailure(chosen, "example.com/other:1"))
 }
 
+// While an agent had no room it pulled nothing: a run's waits for its image count from when the
+// agent has room again, which counts as a loss of the image does (B172).
+func TestTheWaitForAnImageCountsFromTheAgentsRoom(t *testing.T) {
+	t.Parallel()
+	routes := newRouting(time.Minute)
+	routes.pullWait = time.Hour
+	agent := routes.connect(1, 1)
+	run := routes.run()
+	run.offered = time.Now().Add(-3 * time.Hour)
+	run.queuedAt = run.offered
+	agent.roomSince = time.Now()
+
+	taker, until := routes.route(&run, routes.imageRoutes())
+	require.Nil(t, taker)
+	require.Equal(t, agent.roomSince.Add(time.Minute), until)
+
+	routes.hub.pool.report(agent.key, protocol.Pool{Pulls: []protocol.PoolPull{{Image: routedImage, State: protocol.PullPulling}}})
+	taker, until = routes.route(&run, routes.imageRoutes())
+	require.Nil(t, taker)
+	require.Equal(t, agent.roomSince.Add(time.Hour), until)
+
+	late := routes.run() // offered only after the agent had room again
+	late.queuedAt, agent.roomSince = time.Now().Add(-2*time.Hour), late.offered.Add(-time.Minute)
+	taker, until = routes.route(&late, routes.imageRoutes())
+	require.Nil(t, taker)
+	require.Equal(t, agent.roomSince.Add(time.Hour), until)
+
+	run.departures, agent.roomSince = imageWaitLimit, time.Now().Add(time.Millisecond)
+	_, until = routes.route(&run, routes.imageRoutes())
+	require.True(t, until.Before(agent.roomSince.Add(time.Hour)), "an agent whose room comes and goes keeps no run for ever")
+}
+
 // The record keeps the images coming, the one being pulled first.
 func TestTheImageBeingPulledComesFirst(t *testing.T) {
 	t.Parallel()

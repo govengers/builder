@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -43,9 +44,11 @@ func (c *departureCount) until(offered, departed time.Time, wait time.Duration) 
 // last loss of an agent that held the image or was to, of which it counts imageWaitLimit on the
 // run. until is when that wait ends; after it any free agent takes the run and ends it errored
 // "the image is missing". While the image is coming (B145) the run waits until pullWait after it
-// was queued, whenever it was offered, and no shorter than it would without the pull. Only agents that
-// take the run's project are asked (B158), and of a run that follows others those that can take its
-// files (B168); while no connected one does, the run stays queued. The caller holds the mutex.
+// was queued, whenever it was offered, and no shorter than it would without the pull. An agent
+// without room pulls nothing (B172): that it has room again starts both waits anew, counted as a
+// loss is. Only agents that take the run's project are asked (B158), and of a run that follows
+// others those that can take its files (B168); while no connected one does, or those that do have no
+// room, the run stays queued. The caller holds the mutex.
 func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispatchedAgent, until time.Time) {
 	image := projectImage{project: run.project, reference: run.image}
 	var holder, other choice
@@ -68,13 +71,15 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 	if reported {
 		return holder.agent(), time.Time{}
 	}
-	departed := routes.departed[image]
-	if ceased := routes.ceased[run.image]; ceased.After(departed) {
-		departed = ceased
-	}
+	roomSince := d.roomSince(run)
+	departed := latest(routes.departed[image], routes.ceased[run.image], roomSince)
 	end := run.until(run.offered, departed, d.imageWait)
 	if d.pullWait > 0 && routes.coming[run.image] {
-		if pulled := run.queuedAt.Add(d.pullWait); pulled.After(end) {
+		from := run.queuedAt
+		if roomSince.After(from) && (run.departures < imageWaitLimit || !run.departure.Before(roomSince)) {
+			from = roomSince // also before the offer, which counts as no loss
+		}
+		if pulled := from.Add(d.pullWait); pulled.After(end) {
 			end = pulled // never shorter than without the pull
 		}
 	}
@@ -82,6 +87,21 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 		return nil, end
 	}
 	return other.agent(), time.Time{}
+}
+
+// latest is the last of the times.
+func latest(times ...time.Time) time.Time { return slices.MaxFunc(times, time.Time.Compare) }
+
+// roomSince is when an agent that can be given the run last had room again, zero for never; the
+// caller holds the mutex.
+func (d *AgentDispatch) roomSince(run *waitingRun) time.Time {
+	var last time.Time
+	for _, agent := range d.agents {
+		if agent.takesProject(run.projectName) && agent.canTake(run) && agent.roomSince.After(last) {
+			last = agent.roomSince
+		}
+	}
+	return last
 }
 
 // mayTake says whether the agent may take a unit of run: it takes new work of the run's project
@@ -95,8 +115,13 @@ func (d *AgentDispatch) mayTake(key uuid.UUID, run model.Run) bool {
 }
 
 // worksOn says whether the agent takes new work of the project: one it names (B158), while it
-// does not drain (B147).
+// does not drain (B147) and has room on its disk (B172).
 func (a *dispatchedAgent) worksOn(project string) bool {
+	return a.willWorkOn(project) && !a.noRoom
+}
+
+// willWorkOn is worksOn apart from the room, which comes back.
+func (a *dispatchedAgent) willWorkOn(project string) bool {
 	return !a.draining && a.takesProject(project)
 }
 
@@ -105,6 +130,18 @@ func (d *AgentDispatch) workersOn(project string) []uuid.UUID {
 	keys := []uuid.UUID{}
 	for key, agent := range d.agents {
 		if agent.worksOn(project) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// roomlessOf are the connected agents that take new work of the project once they have room; the
+// caller holds the mutex.
+func (d *AgentDispatch) roomlessOf(project string) []uuid.UUID {
+	keys := []uuid.UUID{}
+	for key, agent := range d.agents {
+		if agent.noRoom && agent.willWorkOn(project) {
 			keys = append(keys, key)
 		}
 	}

@@ -44,6 +44,8 @@ func (o *objectsFailing) Fetch(_ context.Context, _ uuid.UUID, pin string, commi
 	return "", failure
 }
 
+func (*objectsFailing) Idle() ([]*hostshare.IdleStore, error)                { return nil, nil }
+func (*objectsFailing) RemoveReplaced(context.Context) error                 { return nil }
 func (*objectsFailing) UnpinAllBut(context.Context, func(string) bool) error { return nil }
 
 func (*objectsFailing) Load() error { return nil }

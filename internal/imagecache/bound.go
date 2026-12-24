@@ -107,14 +107,15 @@ func EvictionFields(evictions []Eviction) []map[string]any {
 func (b Bound) Evict(ctx context.Context, images *os.Root, project uuid.UUID, now time.Time) (Eviction, error) {
 	eviction := Eviction{Project: project.String()}
 	began := time.Now()
-	measured, err := measure(ctx, images, now.Add(-evictionAge))
+	measured, unread := measure(ctx, images, now.Add(-evictionAge))
 	eviction.Walked, eviction.WalkMilliseconds, eviction.BytesBefore = measured.walked, time.Since(began).Milliseconds(), measured.total
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return eviction, err
 	}
+	// what could not be read is left out and answered; the rest is bounded all the same
 	b.Sizes.note(project, measured.total, now)
 	if measured.total <= b.Bytes {
-		return eviction, nil
+		return eviction, unread
 	}
 	excess := measured.total - int64(float64(b.Bytes)*evictionFloor)
 	slices.SortFunc(measured.candidates, func(left, right entry) int { return left.modified.Compare(right.modified) })
@@ -136,7 +137,7 @@ func (b Bound) Evict(ctx context.Context, images *os.Root, project uuid.UUID, no
 		}
 	}
 	b.Sizes.note(project, measured.total-eviction.Bytes, now)
-	return eviction, nil
+	return eviction, unread
 }
 
 // evict removes one entry under its image's claim, when it is still the file it was with the time
@@ -151,19 +152,15 @@ func (b Bound) evict(images *os.Root, project uuid.UUID, candidate entry) (bool,
 	if b.BeforeEviction != nil {
 		b.BeforeEviction(candidate.name)
 	}
-	information, err := images.Lstat(candidate.name)
-	if err != nil || !information.Mode().IsRegular() || !information.ModTime().Equal(candidate.modified) {
-		return false, nil // gone, replaced or used since (Go marks a use by the time)
+	if !candidate.untouched(images) {
+		return false, nil
 	}
 	// Go marks an entry it looks up only when its time is an hour old: a sandbox that began before
 	// the entry was an hour old may have looked it up without marking it, and reads it still.
 	if started, used := b.Uses.OldestUse(Key(project, candidate.image)); used && !candidate.modified.Add(evictionAge).Before(started) {
 		return false, nil
 	}
-	if err := images.Remove(candidate.name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return false, err
-	}
-	return true, nil
+	return candidate.remove(images)
 }
 
 // entry is an entry of an image's cache the eviction may take: its name below images/, its
@@ -175,6 +172,24 @@ type entry struct {
 	bytes    int64
 }
 
+// untouched says whether the entry is still the file it was; else it is gone, replaced or used
+// since (Go marks a use by the time).
+func (e entry) untouched(images *os.Root) bool {
+	information, err := images.Lstat(e.name)
+	return err == nil && e.is(information)
+}
+
+// is says whether the file is the entry with the time it had.
+func (e entry) is(information fs.FileInfo) bool {
+	return information.Mode().IsRegular() && information.ModTime().Equal(e.modified)
+}
+
+// remove removes the entry and says that it went; one already gone went.
+func (e entry) remove(images *os.Root) (bool, error) {
+	err := ignoreMissing(images.Remove(e.name))
+	return err == nil, err
+}
+
 // measured is a walk's measure of a project's image caches: their blocks, the entries untouched
 // for an hour, and the files walked.
 type measured struct {
@@ -184,7 +199,8 @@ type measured struct {
 }
 
 // measure measures, in one walk, the blocks of every regular file below images and the entries
-// untouched since untouched, the eviction's candidates (about a hundred bytes of memory each).
+// untouched since untouched, the eviction's candidates (about a hundred bytes of memory each). It
+// answers what it measured also with an error.
 func measure(ctx context.Context, images *os.Root, untouched time.Time) (measured, error) {
 	var walk measured
 	err := walkFiles(ctx, images, func(name string, information fs.FileInfo) {
@@ -200,13 +216,20 @@ func measure(ctx context.Context, images *os.Root, untouched time.Time) (measure
 
 // walkFiles calls visit with every regular file of an image's caches below images (a directory
 // named as IsName says), links not followed, checking ctx at every entry; what goes while it walks
-// is passed over. Nothing else below images is the bound's: an agent's sweep moves an image's caches
+// is passed over, and so is what cannot be read, which is answered at the end. Nothing else below images is the bound's: an agent's sweep moves an image's caches
 // aside there (.removing-...) before it removes them, and counting those would evict live entries
 // in their place.
 func walkFiles(ctx context.Context, images *os.Root, visit func(name string, information fs.FileInfo)) error {
-	return fs.WalkDir(images.FS(), ".", func(name string, directoryEntry fs.DirEntry, err error) error {
+	var unread []error
+	passOver := func(err error) error {
+		if err = ignoreMissing(err); err != nil {
+			unread = append(unread, err)
+		}
+		return nil
+	}
+	err := fs.WalkDir(images.FS(), ".", func(name string, directoryEntry fs.DirEntry, err error) error {
 		if err != nil {
-			return ignoreMissing(err)
+			return passOver(err)
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -222,11 +245,12 @@ func walkFiles(ctx context.Context, images *os.Root, visit func(name string, inf
 		}
 		information, err := directoryEntry.Info()
 		if err != nil {
-			return ignoreMissing(err)
+			return passOver(err)
 		}
 		visit(name, information)
 		return nil
 	})
+	return errors.Join(append(unread, err)...)
 }
 
 // ignoreMissing is err but for what is gone.

@@ -6,6 +6,7 @@ package imagecache
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,6 +25,7 @@ type Uses struct {
 	users    map[uuid.UUID]use // the cache a user uses, since when
 	counts   map[string]int    // the users per cache
 	removing map[string]chan struct{}
+	changes  map[string]uint64 // per cache and per project, the uses and claims that ended (state)
 	now      func() time.Time
 }
 
@@ -35,7 +37,7 @@ type use struct {
 
 // New is an empty record of uses on the system's clock.
 func New() *Uses {
-	return &Uses{users: map[uuid.UUID]use{}, counts: map[string]int{}, removing: map[string]chan struct{}{}, now: time.Now}
+	return &Uses{users: map[uuid.UUID]use{}, counts: map[string]int{}, removing: map[string]chan struct{}{}, changes: map[string]uint64{}, now: time.Now}
 }
 
 // SetClock sets the clock a use's start is read from (tests).
@@ -69,7 +71,7 @@ func Key(project uuid.UUID, name string) string {
 func (u *Uses) Acquire(ctx context.Context, user uuid.UUID, cache string) error {
 	for {
 		u.mutex.Lock()
-		removed, removing := u.removing[cache]
+		removed, removing := u.held(cache)
 		if !removing {
 			u.counts[cache]++
 			u.users[user] = use{cache: cache, started: u.now()}
@@ -94,6 +96,9 @@ func (u *Uses) Release(user uuid.UUID) {
 		return
 	}
 	delete(u.users, user)
+	u.changes[use.cache]++
+	project, _, _ := strings.Cut(use.cache, "/")
+	u.changes[project]++
 	if u.counts[use.cache]--; u.counts[use.cache] <= 0 {
 		delete(u.counts, use.cache)
 	}
@@ -111,8 +116,19 @@ func (u *Uses) Uses(user uuid.UUID) bool {
 func (u *Uses) Claimed(cache string) bool {
 	u.mutex.Lock()
 	defer u.mutex.Unlock()
-	_, removing := u.removing[cache]
+	_, removing := u.held(cache)
 	return removing
+}
+
+// held answers the claim that holds the image's caches, its own or its project's (ClaimProject),
+// under the lock.
+func (u *Uses) held(cache string) (chan struct{}, bool) {
+	if removed, removing := u.removing[cache]; removing {
+		return removed, true
+	}
+	project, _, _ := strings.Cut(cache, "/")
+	removed, removing := u.removing[project]
+	return removed, removing
 }
 
 // ClaimEviction claims an image's caches while an entry of them is evicted: a user of that image
@@ -121,7 +137,7 @@ func (u *Uses) Claimed(cache string) bool {
 func (u *Uses) ClaimEviction(cache string) (func(), bool) {
 	u.mutex.Lock()
 	defer u.mutex.Unlock()
-	if _, removing := u.removing[cache]; removing {
+	if _, removing := u.held(cache); removing {
 		return nil, false
 	}
 	return u.hold(cache), true
@@ -132,10 +148,55 @@ func (u *Uses) ClaimEviction(cache string) (func(), bool) {
 func (u *Uses) Claim(cache string, stillUnused func() bool) (func(), bool) {
 	u.mutex.Lock()
 	defer u.mutex.Unlock()
-	if _, removing := u.removing[cache]; removing || u.counts[cache] > 0 || !stillUnused() {
+	if _, removing := u.held(cache); removing || u.counts[cache] > 0 || !stillUnused() {
 		return nil, false
 	}
 	return u.hold(cache), true
+}
+
+// InUse says whether a user has the cache.
+func (u *Uses) InUse(cache string) bool {
+	u.mutex.Lock()
+	defer u.mutex.Unlock()
+	return u.counts[cache] > 0
+}
+
+// Mounted says whether a user has a cache of the project, and with it the project's downloads.
+func (u *Uses) Mounted(project uuid.UUID) bool {
+	u.mutex.Lock()
+	defer u.mutex.Unlock()
+	return u.mounted(project.String())
+}
+
+// mounted is Mounted under the lock.
+func (u *Uses) mounted(project string) bool {
+	for cache := range u.counts {
+		if strings.HasPrefix(cache, project+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// ClaimProject claims all of a project's caches, its downloads among them, for their removal when
+// no user has a cache of it and no removal holds it; a user that wants one meanwhile waits, as for
+// Claim.
+func (u *Uses) ClaimProject(project uuid.UUID) (func(), bool) {
+	u.mutex.Lock()
+	defer u.mutex.Unlock()
+	name := project.String()
+	own := func(cache string) bool { return cache == name || strings.HasPrefix(cache, name+"/") }
+	for cache := range u.counts {
+		if own(cache) {
+			return nil, false
+		}
+	}
+	for cache := range u.removing {
+		if own(cache) {
+			return nil, false
+		}
+	}
+	return u.hold(name), true
 }
 
 // hold claims the cache under the lock and answers the claim's end.
@@ -145,6 +206,7 @@ func (u *Uses) hold(cache string) func() {
 	return func() {
 		u.mutex.Lock()
 		defer u.mutex.Unlock()
+		u.changes[cache]++
 		delete(u.removing, cache)
 		close(removed)
 	}

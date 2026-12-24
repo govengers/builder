@@ -295,7 +295,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	})
 	require.NoError(t, errors.Join(transactorError, filtersError, idempotencyError, listenerError))
 	engine, err := livewire.NewEngine(&livewire.EngineOptions{
-		Registry: registry, ChangeFeed: application.Figures.Feed(application.feed(listener)), IdentitySource: identities, Transactor: transactor,
+		Registry: registry, ChangeFeed: application.Figures.Feed(application.Agents.Feed(application.feed(listener))), IdentitySource: identities, Transactor: transactor,
 		FilterStore: database.NewFilterStore(filters), IdempotencyStore: idempotency, AuditStore: application.Audit, SameHostOnly: true,
 	})
 	require.NoError(t, err)

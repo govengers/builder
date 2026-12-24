@@ -2,16 +2,19 @@ import { expect, test } from 'bun:test'
 import { ApiError } from '@/api/runtime'
 import type { AgentItem, RunItem } from '@/api/types'
 import { pausedSentence } from '@/errors'
-import { agentState, forgetFailure, forgettable, projectsLine, runsByAgent, slotsLine } from './fleet'
+import { agentState, forgetFailure, forgettable, projectsLine, runsByAgent, slotsLine, withoutRoom } from './fleet'
 
 const agent = (change: Partial<AgentItem>): AgentItem => ({
   id: 'a', name: 'agent-1', session: 's', version: '1', runtime: 'docker', projects: [], unknownProjects: [], cpus: 4, memoryBytes: 8 << 30, processes: 4096, capacity: 2, generation: 1,
-  connectedAt: '2026-12-05T10:00:00Z', disconnectedAt: null, forgottenAt: null, pulling: [], ...change,
+  connectedAt: '2026-12-05T10:00:00Z', disconnectedAt: null, forgottenAt: null, pulling: [], noRoom: false, ...change,
 })
 
 test('an agent is connected, gone or forgotten by its record; only a gone one may be forgotten', () => {
   expect(agentState(agent({}))).toBe('connected')
   expect(agentState(agent({ capacity: 0 }))).toBe('draining')
+  expect(agentState(agent({ noRoom: true }))).toBe('noRoom')
+  expect(agentState(agent({ noRoom: true, disconnectedAt: '2026-12-05T11:00:00Z' }))).toBe('gone')
+  expect(withoutRoom([agent({}), agent({ name: 'full', noRoom: true }), agent({ name: 'foreign', noRoom: true, projects: ['other'] })], 'mine')).toEqual(['full'])
   expect(agentState(agent({ capacity: 0, disconnectedAt: '2026-12-05T11:00:00Z' }))).toBe('gone')
   expect(agentState(agent({ disconnectedAt: '2026-12-05T11:00:00Z' }))).toBe('gone')
   expect(agentState(agent({ disconnectedAt: '2026-12-05T11:00:00Z', forgottenAt: '2026-12-05T12:00:00Z' }))).toBe('forgotten')

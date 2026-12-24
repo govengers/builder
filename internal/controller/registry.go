@@ -138,7 +138,11 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 		}),
 		livewire.NewList("agents", "/agents", &livewire.ListOptions[api.AgentItem, livewire.NoParameters]{
 			Description: "The agents that connected (design B82), the most recently connected first, at most 1000: each key's session, version, limits, slots and the generation of its current connection.",
-			Tables:      []string{"agents", "projects"}, Read: isAdmin, Load: declarations.listAgents,
+			Tables:      []string{"agents", "projects", service.AgentRoomsTable}, Read: isAdmin, Load: declarations.listAgents,
+		}),
+		livewire.NewObject("projectRoom", "/projects/{name}/room", &livewire.ObjectOptions[api.ProjectRoomItem, api.ProjectParameters]{
+			Description: "Whether the project's runs wait for room: connected agents take the project and none of them has room on its disk (design B172).",
+			Tables:      []string{"agents", service.AgentRoomsTable}, Read: isKey, Load: declarations.projectRoom,
 		}),
 		livewire.NewMutation("forgetAgent", http.MethodPost, "/agents/{id}/forget", &livewire.MutationOptions[api.AgentParameters, livewire.NoBody, api.AgentItem]{
 			Description: "Declares an agent gone (design B85), one that was stopped and will not come back: refused while it has a current connection. A later hello of its session is told to stop every run it holds.",
@@ -404,6 +408,14 @@ func (c *controllers) listAgents(ctx context.Context, _ *livewire.NoParameters) 
 		return nil, responseError(err)
 	}
 	return mapItems(agents, toAgentItem), nil
+}
+
+func (c *controllers) projectRoom(ctx context.Context, parameters *api.ProjectParameters) (*api.ProjectRoomItem, error) {
+	agents, err := c.agents.List(ctx)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return &api.ProjectRoomItem{NoRoom: model.NoRoomFor(agents, parameters.Name)}, nil
 }
 
 func (c *controllers) listKeys(ctx context.Context, _ *livewire.NoParameters) ([]api.KeyItem, error) {

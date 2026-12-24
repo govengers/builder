@@ -158,35 +158,63 @@ func (s *Store) handOver(ctx context.Context, project uuid.UUID, commit string, 
 // and tries again what an earlier removal left. It answers the generations it could not take out of
 // their names, and those whose removal failed just now.
 func (s *Store) retireUnread(ctx context.Context, project uuid.UUID) error {
-	found, err := s.generations()
-	if err != nil {
-		return err
-	}
 	// What is left of an earlier removal was answered when it failed, and the start says it again:
 	// here it fails no release, its own project's or another's.
 	_ = s.removeReplaced(ctx)
-	var failures []error
+	unread, failures, err := s.setUnreadAside(project)
+	if err != nil {
+		return err
+	}
+	for _, aside := range unread {
+		failures = append(failures, s.removeStore(ctx, aside))
+	}
+	return errors.Join(failures...)
+}
+
+// setUnreadAside takes every generation of the project but the newest that no caller's pin reads
+// out of its name and answers where they are now.
+func (s *Store) setUnreadAside(project uuid.UUID) (aside []string, failures []error, err error) {
+	s.retiring.Lock()
+	defer s.retiring.Unlock()
+	found, err := s.generations()
+	if err != nil {
+		return nil, nil, err
+	}
 	numbers := found[project]
 	for _, number := range numbers[:max(0, len(numbers)-1)] {
 		if directory := s.generation(project, number); !s.isRead(directory) {
-			failures = append(failures, s.retire(ctx, directory))
+			s.beforeAside()
+			moved, err := s.setAside(directory)
+			failures = append(failures, err)
+			if moved != "" {
+				aside = append(aside, moved)
+			}
 		}
 	}
-	return errors.Join(failures...)
+	return aside, failures, nil
 }
 
 // retire takes a generation nobody reads out of its name and removes it; a removal that does not
 // finish leaves it under its other name (replacedPrefix), counted until it is gone. One already
 // gone is no failure.
 func (s *Store) retire(ctx context.Context, directory string) error {
+	aside, err := s.setAside(directory)
+	if err != nil || aside == "" {
+		return err
+	}
+	return s.removeStore(ctx, aside)
+}
+
+// setAside takes a generation out of its name and answers its other one, empty for one that is gone.
+func (s *Store) setAside(directory string) (string, error) {
 	aside := filepath.Join(s.stores(), replacedPrefix+uuid.NewString())
 	if err := os.Rename(directory, aside); errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return "", nil
 	} else if err != nil {
-		return fmt.Errorf("hostshare: retire a store: %w", err)
+		return "", fmt.Errorf("hostshare: retire a store: %w", err)
 	}
 	s.moveAccount(directory, aside)
-	return s.removeStore(ctx, aside)
+	return aside, nil
 }
 
 // removeStore removes a replaced store and then takes it out of the totals.
@@ -200,7 +228,7 @@ func (s *Store) removeStore(ctx context.Context, aside string) error {
 	return nil
 }
 
-// removeReplaced removes the replaced stores a removal did not finish.
+// removeReplaced removes the replaced stores a removal did not finish, until ctx ends.
 func (s *Store) removeReplaced(ctx context.Context) error {
 	aside, err := entriesNamed(s.stores(), replacedPrefix, "")
 	if err != nil {
@@ -208,6 +236,9 @@ func (s *Store) removeReplaced(ctx context.Context) error {
 	}
 	var failures []error
 	for _, directory := range aside {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
 		failures = append(failures, s.removeStore(ctx, directory))
 	}
 	return errors.Join(failures...)

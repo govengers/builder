@@ -121,6 +121,9 @@ func Command() *cli.Command {
 			{Name: "agents", Usage: "the reads of agents", Commands: []*cli.Command{
 				readCommand("list", "GET /api/v1/agents, the socket target agents", "/agents", nil),
 			}},
+			{Name: "project-room", Usage: "the reads of projectRoom", Commands: []*cli.Command{
+				readCommand("get", "GET /api/v1/projects/{name}/room, the socket target projectRoom", "/projects/{name}/room", projectRoomParameters()),
+			}},
 			{Name: "keys", Usage: "the reads of keys", Commands: []*cli.Command{
 				readCommand("list", "GET /api/v1/keys, the socket target keys", "/keys", nil),
 			}},
@@ -166,6 +169,9 @@ func Command() *cli.Command {
 				}},
 				{Name: "agents", Usage: "the live reads of agents", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to agents (GET /api/v1/agents)", "agents", nil),
+				}},
+				{Name: "project-room", Usage: "the live reads of projectRoom", Commands: []*cli.Command{
+					subscribeCommand("get", "subscribes to projectRoom (GET /api/v1/projects/{name}/room)", "projectRoom", projectRoomParameters()),
 				}},
 				{Name: "keys", Usage: "the live reads of keys", Commands: []*cli.Command{
 					subscribeCommand("list", "subscribes to keys (GET /api/v1/keys)", "keys", nil),
@@ -738,6 +744,12 @@ func insightsParameters() []parameter {
 	return []parameter{
 		{flag: "project", wire: "project", kind: kindString, usage: "query parameter"},
 		{flag: "weeks", wire: "weeks", kind: kindInteger, usage: "query parameter"},
+	}
+}
+
+func projectRoomParameters() []parameter {
+	return []parameter{
+		{flag: "name", wire: "name", kind: kindString, required: true, usage: "path parameter; required"},
 	}
 }
 

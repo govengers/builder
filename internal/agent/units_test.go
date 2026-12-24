@@ -142,7 +142,7 @@ func newUnitAgentWith(t *testing.T, outputsBytes int64, limits ...protocol.Limit
 		files: files,
 		executions: agent.ExecutionsOf(agent.ExecutionsOptions{
 			Executor: executor, Runtime: runtimeNever{}, Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
-			BuildOutputsBytes: outputsBytes, Binaries: binaries, Limits: sandbox,
+			BuildOutputsBytes: outputsBytes, Binaries: binaries, Objects: &storesUnlisted{}, Limits: sandbox,
 		}),
 		data: data, build: build, binarySHA: hex.EncodeToString(sum[:]),
 	}
@@ -264,6 +264,34 @@ func TestABuildsSettlementRemovesItsBinaries(t *testing.T) {
 	require.DirExists(t, bin, "another pair's settlement keeps them")
 	unitAgent.executions.Settled(runs.Pair{Assignment: unitAgent.build, Fence: 1})
 	require.NoDirExists(t, bin)
+}
+
+// storesUnlisted is an object store whose stores cannot be listed.
+type storesUnlisted struct{ objectsFailing }
+
+func (*storesUnlisted) Idle() ([]*hostshare.IdleStore, error) { return nil, errNever }
+
+// Only a cleanup under the floor is offered test binaries and object stores, beside the caches; that
+// one kind cannot be listed is reported and keeps back none of the others (B172).
+func TestOnlyUnderTheFloorBinariesAndStoresAreOffered(t *testing.T) {
+	t.Parallel()
+	unitAgent := newUnitAgent(t)
+	_, refused := agent.JobOf(unitAgent.executions, unitAgent.unit(func(*protocol.UnitAssignment) {}))
+	require.Nil(t, refused)
+	directory := filepath.Join(unitAgent.data, "cache", uuid.NewString(), "go-mod")
+	require.NoError(t, os.MkdirAll(directory, 0o750))
+	twoHours := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, os.Chtimes(directory, twoHours, twoHours))
+
+	pieces, err := unitAgent.executions.Unused(t.Context(), false)
+	require.NoError(t, err)
+	require.Len(t, pieces.Removables, 1)
+	require.Empty(t, pieces.Unreadable)
+
+	whole, err := unitAgent.executions.Unused(t.Context(), true)
+	require.NoError(t, err)
+	require.Len(t, whole.Removables, 2, "the project's caches and the binary no job holds any more")
+	require.ErrorIs(t, errors.Join(whole.Unreadable...), errNever)
 }
 
 // A build whose outputs exceed the agent's bound ends errored naming it (B123).

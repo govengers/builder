@@ -72,6 +72,15 @@ type HostOptions struct {
 	// DockerVolumeDirectory is a directory on the volume of Docker's images, whose free space
 	// bounds the pulls beside the data directory's; empty, that volume is not watched.
 	DockerVolumeDirectory string
+	// DiskLowBytes is the free space under which the agent gives way (DISK_LOW_GIBIBYTES), 0 for
+	// never; it needs an AgentDirectory.
+	DiskLowBytes int64
+	// DiskFloorBytes is the free space under which it drops all it can do without
+	// (DISK_FLOOR_GIBIBYTES), 0 for no such step; under DiskLowBytes.
+	DiskFloorBytes int64
+	// CacheMaximumBytes bounds the caches of all projects together (CACHE_TOTAL_MAXIMUM_GIBIBYTES), 0 for
+	// no such bound.
+	CacheMaximumBytes int64
 }
 
 // Relay copies the runs' logs to the leader (B89, W8f-2b). It is safe for concurrent use: its
@@ -113,6 +122,8 @@ type Host struct {
 	drained atomic.Bool
 	// cleaned is the start's removal of what an earlier process left, done (B86).
 	cleaned atomic.Bool
+	// cleanedSignal is closed once cleaned is set.
+	cleanedSignal chan struct{}
 	// sending, nil but in tests, is called before each frame is written: a slow sender.
 	sending func()
 	// freeBytes reads a volume's free space before a pull; datadir.FreeBytes but in tests.
@@ -133,7 +144,7 @@ func NewHost(options *HostOptions) (*Host, error) {
 	if _, err := socket.URL(options.ServerURL); err != nil {
 		return nil, fmt.Errorf("agent: %w", err) // before the lock: a typo takes no directory
 	}
-	return &Host{options: *options, freeBytes: datadir.FreeBytes}, nil
+	return &Host{options: *options, freeBytes: datadir.FreeBytes, cleanedSignal: make(chan struct{})}, nil
 }
 
 // errNotStarted is a readiness asked before the agent holds its directory.
@@ -267,8 +278,16 @@ func (h *Host) greeted(side runtimeSide, machine *runs.Machine, pool *pool) []ta
 		side.watch,
 		pool.run,
 	}
+	keeper := h.roomKeeper(side, machine)
+	if keeper != nil {
+		keeper.look() // before the socket starts: the first capacity report knows a full disk
+		tasks = append(tasks, keeper.watch, keeper.clean)
+	}
 	if directory := h.options.AgentDirectory; directory != "" && side.images != nil {
 		pulling := newImages(side.images, h.freeForImages, h.options.Emitter, pool.signal)
+		if keeper != nil {
+			pulling.full, keeper.back = keeper.full, pulling.signal // a full disk takes no new image either
+		}
 		pool.looked, pool.pulls = pulling.look, pulling.states
 		tasks = append(tasks, func(running context.Context) error {
 			if h.options.DockerVolumeDirectory == "" {
@@ -278,6 +297,23 @@ func (h *Host) greeted(side runtimeSide, machine *runs.Machine, pool *pool) []ta
 		})
 	}
 	return tasks
+}
+
+// roomKeeper is the keeper of the agent's disk, nil where neither a mark nor a bound is set.
+func (h *Host) roomKeeper(side runtimeSide, machine *runs.Machine) *roomKeeper {
+	low := h.options.DiskLowBytes
+	if h.options.AgentDirectory == "" {
+		low = 0 // no directory whose volume to watch
+	}
+	if low == 0 && h.options.CacheMaximumBytes == 0 {
+		return nil
+	}
+	// the agent's own volume alone: its removals free nothing on another the runtime has
+	free := func() (int64, error) { return h.freeBytes(h.options.AgentDirectory) }
+	return &roomKeeper{
+		low: low, floor: h.options.DiskFloorBytes, maximum: h.options.CacheMaximumBytes, free: free, space: side.executions,
+		say: machine.SetNoRoom, emitter: h.options.Emitter, cleaned: h.cleanedSignal, wake: make(chan struct{}, 1),
+	}
 }
 
 // freeForImages is the least free space of the volumes a pull may fill.
@@ -506,6 +542,7 @@ func (h *Host) prepare(ctx context.Context, side runtimeSide, machine *runs.Mach
 	}
 	h.cleaned.Store(true)
 	machine.Cleaned()
+	close(h.cleanedSignal) // behind the report: the removals begin
 	return nil
 }
 

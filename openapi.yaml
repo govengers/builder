@@ -53,6 +53,9 @@
           "name": {
             "type": "string"
           },
+          "noRoom": {
+            "type": "boolean"
+          },
           "processes": {
             "format": "int64",
             "type": "integer"
@@ -104,6 +107,7 @@
           "disconnectedAt",
           "forgottenAt",
           "pulling",
+          "noRoom",
           "projects",
           "unknownProjects"
         ],
@@ -2141,6 +2145,17 @@
           "offset",
           "total",
           "items"
+        ],
+        "type": "object"
+      },
+      "ProjectRoomItem": {
+        "properties": {
+          "noRoom": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "noRoom"
         ],
         "type": "object"
       },
@@ -6389,6 +6404,59 @@
             "call"
           ],
           "target": "rotateOriginWebhookSecret"
+        }
+      }
+    },
+    "/api/v1/projects/{name}/room": {
+      "get": {
+        "description": "Whether the project's runs wait for room: connected agents take the project and none of them has room on its disk (design B172).",
+        "operationId": "getProjectRoom",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectRoomItem"
+                }
+              }
+            },
+            "description": "The object."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "projectRoom"
+        ],
+        "x-websocket": {
+          "ops": [
+            "query",
+            "subscribe"
+          ],
+          "target": "projectRoom"
         }
       }
     },
