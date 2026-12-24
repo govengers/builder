@@ -98,6 +98,8 @@ type CatchUpOptions struct {
 	// PassBound bounds one pass over one project, ReplayBound one replay, ProofBound another proof
 	// and SourceBound one source; 2 minutes, 1 minute, 30 s and 30 s when zero.
 	PassBound, ReplayBound, ProofBound, SourceBound time.Duration
+	// WithTimeout gives a step's context its bound, context.WithTimeout when nil.
+	WithTimeout func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
 	// Now is the clock of the bound after which a run without proof is lost, time.Now when nil.
 	Now func() time.Time
 	// Registerer, when set, gets the closed projects, since when, and the runs held back.
@@ -120,6 +122,7 @@ type CatchUp struct {
 	woken   func(runs []uuid.UUID)
 	wake    func()
 	bounds  catchUpBounds
+	within  func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
 	now     func() time.Time
 
 	disk, away chan struct{} // the places for work here and for waiting on a source
@@ -146,12 +149,15 @@ func NewCatchUp(options *CatchUpOptions) (*CatchUp, error) {
 	if options == nil || options.Record == nil || options.Remote == nil || options.RunService == nil {
 		return nil, errors.New("catch-up: Record, Remote and RunService are required")
 	}
-	wake, now, admit, woken := options.Wake, options.Now, options.Admit, options.Woken
+	wake, now, within, admit, woken := options.Wake, options.Now, options.WithTimeout, options.Admit, options.Woken
 	if wake == nil {
 		wake = func() {}
 	}
 	if now == nil {
 		now = time.Now
+	}
+	if within == nil {
+		within = context.WithTimeout
 	}
 	if admit == nil {
 		admit = func(uuid.UUID) (func(), bool) { return func() {}, true }
@@ -160,7 +166,7 @@ func NewCatchUp(options *CatchUpOptions) (*CatchUp, error) {
 		woken = func([]uuid.UUID) {}
 	}
 	created := &CatchUp{
-		record: options.Record, remote: options.Remote, runs: options.RunService, sources: options.Sources, admit: admit, woken: woken, wake: wake, now: now,
+		record: options.Record, remote: options.Remote, runs: options.RunService, sources: options.Sources, admit: admit, woken: woken, wake: wake, now: now, within: within,
 		bounds: catchUpBounds{
 			pass: cmp.Or(options.PassBound, catchUpProjectBound), replay: cmp.Or(options.ReplayBound, catchUpReplayBound),
 			proof: cmp.Or(options.ProofBound, catchUpProofBound), source: cmp.Or(options.SourceBound, catchUpSourceBound),

@@ -48,8 +48,9 @@ type tableRecord struct {
 	// away is the receive whose chunks cannot be read, damaged the one whose chunks are not the
 	// header's, hidden the run whose push the record lacks.
 	away, damaged, hidden uuid.UUID
-	// stuck is the receive of another push, whose chunks never come.
+	// stuck is the receive of a push whose chunks never come: its read lets the clock pass.
 	stuck uuid.UUID
+	clock stepClock
 }
 
 func (r *tableRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
@@ -61,8 +62,7 @@ func (r *tableRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.Push
 
 func (r *tableRecord) PushedPackChunk(ctx context.Context, receive uuid.UUID, number int) ([]byte, error) {
 	if receive == r.stuck {
-		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, r.clock.hang(ctx)
 	}
 	body, err := r.RunRepository.PushedPackChunk(ctx, receive, number)
 	switch {
@@ -76,9 +76,8 @@ func (r *tableRecord) PushedPackChunk(ctx context.Context, receive uuid.UUID, nu
 	return body, err
 }
 
-// fault makes the record fail as the named push of the table does, and answers the bound of its
-// replay.
-func (r *tableRecord) fault(push string, receive, base uuid.UUID, bound time.Duration) time.Duration {
+// fault makes the record fail as the named push of the table does.
+func (r *tableRecord) fault(push string, receive, base uuid.UUID) {
 	switch push {
 	case "unreadable for now":
 		r.away = receive
@@ -88,9 +87,7 @@ func (r *tableRecord) fault(push string, receive, base uuid.UUID, bound time.Dur
 		r.damaged = receive
 	case "out of time":
 		r.stuck = receive
-		return 3 * time.Second
 	}
-	return bound
 }
 
 // source is the named source of the table; the one that has the push heals the record.
@@ -102,8 +99,7 @@ func (r *tableRecord) source(kind string) func(context.Context, uuid.UUID) error
 		case "fails":
 			return errors.New("the origin is away")
 		case "hangs":
-			<-ctx.Done()
-			return ctx.Err()
+			return r.clock.hang(ctx)
 		}
 		return nil
 	}
@@ -173,18 +169,6 @@ func TestAPushWhoseReplayRunsOutOfTime(t *testing.T) {
 	}
 }
 
-// leadUntil leads and answers the last try's error. Short bounds are there so that a stuck read
-// ends, and a loaded host may miss them with the healthy work too: it asks again, as the server
-// does, until there.
-func leadUntil(t *testing.T, caughtUp *service.CatchUp, short bool, there func() bool) error {
-	t.Helper()
-	left := caughtUp.Lead(t.Context())
-	for end := time.Now().Add(testapplication.AwaitDeadline); short && !there() && time.Now().Before(end); {
-		left = caughtUp.Lead(t.Context())
-	}
-	return left
-}
-
 // tableCase is one of the table. shared is a commit a healthy run of the same tree and base
 // brought before (B67), busy another, older push whose replay takes all of a pass.
 type tableCase struct {
@@ -229,17 +213,17 @@ func catchUpOne(t *testing.T, one tableCase) {
 	was := *kept.run(t, run.ID)
 	require.Equal(t, state == "waiting", was.State == model.RunStateWaiting, "a waiting run of the table waits")
 	record := &tableRecord{RunRepository: kept.record}
-	var passBound, replayBound time.Duration // the defaults
+	var replayBound time.Duration // the default
 	if busy {
-		record.stuck, passBound, replayBound = kept.pack(t, stuck.ID).ReceiveID, 3*time.Second, 3*time.Second
+		record.stuck, replayBound = kept.pack(t, stuck.ID).ReceiveID, 2*time.Minute // as long as a pass
 	}
-	replayBound = record.fault(push, pack.ReceiveID, base.ID, replayBound)
+	record.fault(push, pack.ReceiveID, base.ID)
 	kept.loseRepository(t)
 	trees.armed.Store(false) // the intake that takes a replayed push over counts it
 	var passed atomic.Int64
 	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Record: record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs, SourceBound: 100 * time.Millisecond,
-		PassBound: passBound, ReplayBound: replayBound,
+		Record: record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs,
+		ReplayBound: replayBound, WithTimeout: record.clock.withTimeout,
 		Admit: kept.application.Execution.Intake.TryAdmit,
 		Woken: func(runs []uuid.UUID) {
 			for _, id := range runs {
@@ -257,14 +241,7 @@ func catchUpOne(t *testing.T, one tableCase) {
 	// A replay that ran out of time is a passing failure: nothing of its project is lost by proof.
 	lost := fault && source == "answers without it" && push != "unreadable for now" && push != "out of time" && !busy
 	held := fault && source != "has it" && !lost
-	// The row has what it waits for: its project open and, unless its run is kept back or lost, the
-	// run proven and, a waiting one, taken on.
-	left := leadUntil(t, caughtUp, passBound != 0 || replayBound != 0, func() bool {
-		if caughtUp.Ready(kept.project) != nil {
-			return false
-		}
-		return held || lost || caughtUp.Assignable(run.ID, uuid.Nil) && (state != "waiting" || kept.run(t, run.ID).State == model.RunStateQueued)
-	})
+	left := caughtUp.Lead(t.Context())
 
 	require.NoError(t, caughtUp.Ready(kept.project))
 	after := kept.run(t, run.ID)
