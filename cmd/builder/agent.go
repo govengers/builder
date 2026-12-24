@@ -404,7 +404,7 @@ func executionsOf(
 		}
 		executor, err := execute.New(execute.Options{
 			DataDirectory: values.dataDirectory, Instance: identity.Instance.String(), RunnerBinary: runner, Runtime: sandboxes,
-			Cgroups: runtime.cgroups, Evidence: runtime.evidence, Logs: logged.logs, Logged: logged, Checkout: checkout, Shutdown: shutdown, Emitter: observed.emitter,
+			Cgroups: runtime.cgroups, Evidence: runtime.evidence, RuntimeVolume: values.dockerVolumeDirectory, Logs: logged.logs, Logged: logged, Checkout: checkout, Shutdown: shutdown, Emitter: observed.emitter,
 			Registerer: observed.registerer, Namespace: "builder", CacheProjectMaximumBytes: values.cacheProjectMaximumBytes,
 		})
 		if err != nil {

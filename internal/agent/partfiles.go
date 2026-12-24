@@ -138,6 +138,10 @@ func (e *executions) putOutputs(ctx context.Context, assign protocol.Assign, res
 	}
 	green := result.Outcome.Verdict == model.VerdictGreen
 	failed := func(verdict model.Verdict, summary string) *protocol.Outcome {
+		// an output that is missing or unreadable after a full disk may be the disk's doing (B179)
+		if verdict == model.VerdictRed && result.DiskFull {
+			verdict, summary = model.VerdictErrored, execute.SummaryDiskFull
+		}
 		// an errored run keeps its reason ("killed for memory"), a red one its own failure
 		if result.Outcome.Verdict == model.VerdictErrored || verdict == model.VerdictRed && !green {
 			return nil

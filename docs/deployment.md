@@ -617,6 +617,13 @@ agent"). Under `DISK_LOW_GIBIBYTES` it takes no new work: the fleet page shows i
 `builder_agents_no_room` counts such agents. A run that only missing room keeps from the agents waits as long as that
 lasts, and its page says that no agent has room at the moment; admins see which.
 
+A run that fails while a volume of the agent's (`<data>/agent`, `<data>/cache`) or Docker's has less than 1 GiB or
+1 % of its inodes free is `errored`, not `red` (design B179): the failure may be the disk's. Run it again once there
+is room; a job that fills the disk itself ends so every time. Such a host keeps taking runs unless it gives way:
+`DISK_LOW_GIBIBYTES` is 0, off, by default (the Kubernetes base sets 20), so set it above 1. It counts the free
+bytes of `<data>/agent`'s volume only, so a volume out of inodes, or a full cache or Docker volume of its own, keeps
+taking runs until an operator frees room.
+
 Nothing is pulled while the volume of the agent's data directory, or that of Docker's images, has less than 20 GiB
 free. `DOCKER_VOLUME_DIRECTORY` names a directory in the agent's container that lies on Docker's volume; the compose
 files mount an empty Docker volume there, read-only, and only its free space is read. With the containerd image
@@ -721,6 +728,14 @@ agent's own pod has `ndots:1`, so `BUILDER_URL` and `REGISTRY` are asked as writ
 does not exist may still be answered by a search domain of the node with a wildcard, so both are reached over
 https.
 
+A sandbox's home lies on the agent's claim, not on the pod's own layer, which on many clusters is storage of the
+network (design B178): an init container of the sandbox's image copies what the image has in `/home/builder`
+there, at most 2 GiB in 200000 entries and 100 directories deep, before the sandbox runs. Keep `SANDBOX_TMPFS_MEBIBYTES` above 0:
+without it `/tmp` lies on that layer.
+The base sets `DISK_LOW_GIBIBYTES=20`: under 20 GiB free the agent offers no slot, and offers one again from
+22 GiB. A claim with a file system of its own therefore needs more than 22 GiB besides what it shall hold (the base
+asks for 100 GiB).
+
 Network (design B157). The base's NetworkPolicies let nothing connect to a sandbox. A sandbox connects to
 the cluster's DNS (the pods labelled `k8s-app: kube-dns` in `kube-system`) and to any address outside of the
 private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`,
@@ -757,6 +772,9 @@ Not isolated:
 
 - The disk. A claim of a local storage class (local-path) does not enforce its size, and the limits of
   ephemeral storage do not count the claim, so one job can fill the node's disk, which other volumes share.
+  That holds for its workspace, its caches and its home (`/home/builder`, design B178): only the run's
+  timeout ends a job that writes without end. `DISK_LOW_GIBIBYTES` keeps new runs away from a disk that
+  is filling; it stops no running one.
 - The namespace. The right to create pods includes the right to mount any Secret of the namespace into one,
   although the agent's Role names no Secrets: an agent can read the other agents' keys and the registry's
   login of its namespace. Give the agents a namespace that holds nothing but them.

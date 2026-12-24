@@ -349,6 +349,45 @@ func TestABuildStoresItsBinariesBeforeItAnswers(t *testing.T) {
 	require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: "the build's test binaries could not be stored: the server has no room for them"}, failed)
 }
 
+// A build ends 0 also when a compile met a full disk, which it reports as that package's failure:
+// after a full disk no candidate that failed or went unreported is judged, the build is `errored`
+// (B179).
+func TestABuildOnAFullDiskIsNoCompileFailure(t *testing.T) {
+	t.Parallel()
+	unitAgent := newUnitAgent(t)
+	const compiled = `{"directory":".","importPath":"example.com/m","state":"compiled","tests":false,"binary":null}`
+	const failed = `{"directory":".","importPath":"example.com/m","state":"failed","tests":false,"binary":null}`
+	for name, test := range map[string]struct {
+		report     string
+		candidates []string
+		full       bool
+		errored    bool
+	}{
+		"a failed compile":                 {"[" + failed + "]", []string{"."}, true, true},
+		"a candidate not reported":         {"[" + compiled + "]", []string{".", "a"}, true, true},
+		"a report cut short":               {`[{"directory":`, []string{"."}, true, true},
+		"all compiled":                     {"[" + compiled + "]", []string{"."}, true, false},
+		"a failed compile with room":       {"[" + failed + "]", []string{"."}, false, false},
+		"a candidate unreported with room": {"[]", []string{"."}, false, false},
+	} {
+		outputs := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(outputs, units.ReportName), []byte(test.report), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(outputs, units.StepsName), []byte(`{}`), 0o600))
+		exited := 0
+		result := &execute.Result{Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: &exited}, Outputs: outputs, DiskFull: test.full}
+
+		results, refused := agent.BuildResultsOf(t.Context(), unitAgent.executions, uuid.New(), result, test.candidates...)
+
+		if test.errored {
+			require.Nil(t, results, name)
+			require.Equal(t, &protocol.Outcome{Verdict: "errored", Summary: execute.SummaryDiskFull}, refused, name)
+			continue
+		}
+		require.Nil(t, refused, name)
+		require.NotNil(t, results, name)
+	}
+}
+
 // A transfer the caller's end cut is named so, though it reads like an unreachable server.
 func TestACutTransferIsNamedByItsCallersEnd(t *testing.T) {
 	t.Parallel()

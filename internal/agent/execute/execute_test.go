@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/containers"
@@ -139,6 +141,13 @@ func (r *fakeRuntime) CreateContainer(_ context.Context, spec containers.Contain
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.specs = append(r.specs, spec)
+	// a directory that is missing here the kubelet makes itself, as root's, which the agent cannot
+	// remove again (B178)
+	for _, mount := range append(slices.Clone(spec.Mounts), spec.Home) {
+		if filepath.IsAbs(mount.Source) && mount.Target != "/opt/builder/builder" { // the program is a file
+			assert.DirExists(r.t, mount.Source, "mounted at %s", mount.Target)
+		}
+	}
 	if r.loseCreate {
 		return "", context.DeadlineExceeded // made, but its answer was lost
 	}

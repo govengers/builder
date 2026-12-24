@@ -32,6 +32,7 @@ const (
 
 // CreateContainer creates the pod behind its scheduling gate. Its name is the id.
 func (p *Pods) CreateContainer(ctx context.Context, spec containers.ContainerSpec) (string, error) {
+	spec = withHome(spec)
 	pod, err := p.pod(spec)
 	if err != nil {
 		return "", fmt.Errorf("container create: %w", err)
@@ -45,6 +46,9 @@ func (p *Pods) CreateContainer(ctx context.Context, spec containers.ContainerSpe
 		}
 		repository, _, _ := strings.Cut(pod.Spec.Containers[0].Image, "@")
 		pod.Spec.Containers[0].Image = repository + "@" + judged
+		for index := range pod.Spec.InitContainers {
+			pod.Spec.InitContainers[index].Image = repository + "@" + judged
+		}
 		creating, created := context.WithTimeout(calling, callTimeout)
 		defer created()
 		_, err = p.pods.Create(creating, pod, metav1.CreateOptions{})
@@ -64,7 +68,7 @@ func (p *Pods) StartContainer(ctx context.Context, id string) error {
 		if err := p.patch(starting, id, types.StrategicMergePatchType, openGate); err != nil {
 			return err
 		}
-		held := "nothing was heard of the pod"
+		held, lacking := "nothing was heard of the pod", ""
 		err := p.await(starting, id, func(pod *corev1.Pod) (bool, error) {
 			if pod == nil {
 				return false, containers.ErrNotFound
@@ -73,6 +77,7 @@ func (p *Pods) StartContainer(ctx context.Context, id string) error {
 				return false, err
 			}
 			if state := stateOf(pod); state.Running || !state.FinishedAt.IsZero() {
+				lacking = leftOut(pod)
 				return true, nil
 			}
 			held = heldBy(pod)
@@ -81,6 +86,7 @@ func (p *Pods) StartContainer(ctx context.Context, id string) error {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("the pod did not start: %s: %w", held, err)
 		}
+		p.sayLeftOut(id, lacking)
 		return err
 	})
 }
@@ -316,16 +322,34 @@ func finishedAt(named metav1.Time) time.Time {
 	return named.Time
 }
 
+// statuses are the pod's containers' in the order they run: the one that fills the home (B178)
+// before the sandbox's.
+func statuses(pod *corev1.Pod) []corev1.ContainerStatus {
+	return slices.Concat(pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses)
+}
+
 // heldBy quotes the cluster on why the pod does not run.
 func heldBy(pod *corev1.Pod) string {
-	for _, status := range pod.Status.ContainerStatuses {
+	for _, status := range pod.Status.InitContainerStatuses {
+		if status.State.Running != nil {
+			return "the image's home is still being copied"
+		}
+	}
+	// the one that is next to run says it: an init container that ended well is behind
+	for _, status := range statuses(pod) {
+		if ended := status.State.Terminated; ended != nil && ended.ExitCode == 0 {
+			continue
+		}
 		if waiting := status.State.Waiting; waiting != nil && waiting.Reason != "" {
 			held := strings.TrimSuffix(waiting.Reason+": "+redacted(waiting.Message), ": ")
-			if waiting.Reason == containerCreating {
+			// the node is still making the container: ContainerCreating, and PodInitializing in a pod
+			// with an init container
+			if waiting.Reason == containerCreating || waiting.Reason == podInitializing {
 				held += creatingHint + unmet(pod)
 			}
 			return held
 		}
+		break
 	}
 	return cmp.Or(strings.TrimPrefix(unmet(pod), "; "), "phase "+string(pod.Status.Phase))
 }
@@ -334,6 +358,7 @@ func heldBy(pod *corev1.Pod) string {
 // the reason itself is only told by the pod's events, which the agent has no right to.
 const (
 	containerCreating = "ContainerCreating"
+	podInitializing   = "PodInitializing"
 	creatingHint      = ": the node has not made the container, the pod's events say why (a node without an uncovered " +
 		"mount of /sys and /proc holds every pod with a user namespace of its own here)"
 )
@@ -359,6 +384,9 @@ var unstartedReasons = []string{"StartError", "ContainerCannotRun", "ContainerSt
 // execute it, or turned the pod away, evicted it or let its deadline pass before the container
 // had any state. Docker refuses such a start, and so does this runtime, in the cluster's words.
 func neverRan(pod *corev1.Pod) error {
+	if err := notSeeded(pod); err != nil {
+		return err
+	}
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.State.Running != nil {
 			return nil
@@ -391,7 +419,7 @@ var errPullForbidden = errors.New("the node is not allowed to pull the image")
 
 // refusedImage recognizes, by the kubelet's message, a pull that retrying will not repair.
 func refusedImage(pod *corev1.Pod) error {
-	for _, status := range pod.Status.ContainerStatuses {
+	for _, status := range statuses(pod) {
 		waiting := status.State.Waiting
 		if waiting == nil {
 			continue

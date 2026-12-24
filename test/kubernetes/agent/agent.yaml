@@ -21,6 +21,9 @@ spec:
               value: "512"
             - name: SANDBOX_TMPFS_MEBIBYTES
               value: "128"
+            # a kind node has little free: the base's mark would give no place
+            - name: DISK_LOW_GIBIBYTES
+              value: "0"
             - name: SSL_CERT_FILE
               value: /etc/registry-ca/ca.crt
           resources:

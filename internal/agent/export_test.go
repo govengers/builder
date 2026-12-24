@@ -59,8 +59,8 @@ func JobOf(e Executions, assign protocol.Assign) (JobView, *protocol.Outcome) {
 var UnitResults = unitResults
 
 // BuildResultsOf are a build's results from its execution's result, as executions take them.
-func BuildResultsOf(ctx context.Context, e Executions, build uuid.UUID, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
-	return e.(*executions).buildResults(ctx, build, result)
+func BuildResultsOf(ctx context.Context, e Executions, build uuid.UUID, result *execute.Result, candidates ...string) (json.RawMessage, *protocol.Outcome) {
+	return e.(*executions).buildResults(ctx, build, candidates, result)
 }
 
 // SizeOf names a bound of bytes as its setting does.

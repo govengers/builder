@@ -91,6 +91,10 @@ spec:
               value: "16384"
             - name: SANDBOX_TMPFS_MEBIBYTES
               value: "4096"
+            # No new run while the data volume has less free (design B172): the pod's limit on
+            # ephemeral storage counts nothing of the claim, where the sandboxes' homes lie (B178).
+            - name: DISK_LOW_GIBIBYTES
+              value: "20"
             - name: GOMEMLIMIT
               value: 2GiB
           ports:

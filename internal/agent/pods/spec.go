@@ -70,6 +70,13 @@ func (p *Pods) pod(spec containers.ContainerSpec) (*corev1.Pod, error) {
 	}
 	pod.Spec.Volumes = volumes
 	pod.Spec.Containers = []corev1.Container{sandboxOf(spec, named.Name()+"@"+spec.Image, mounts, p.options.CPURequest)}
+	if spec.Home.Source != "" {
+		seed, err := seeding(spec, pod.Spec.Containers[0])
+		if err != nil {
+			return nil, err
+		}
+		pod.Spec.InitContainers = []corev1.Container{seed}
+	}
 	if p.options.Owner != nil {
 		pod.OwnerReferences = []metav1.OwnerReference{*p.options.Owner}
 	}

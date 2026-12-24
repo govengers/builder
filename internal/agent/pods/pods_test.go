@@ -77,7 +77,7 @@ type cluster struct {
 	watching chan struct{}
 }
 
-func newCluster(t *testing.T) *cluster {
+func newCluster(t *testing.T, shape ...func(*Options)) *cluster {
 	t.Helper()
 	created := &cluster{client: fake.NewClientset(), watching: make(chan struct{}, 64), images: &shelf{documents: map[string]string{}}}
 	created.images.image(`{"config":{}}`)
@@ -86,12 +86,16 @@ func newCluster(t *testing.T) *cluster {
 		created.watching <- struct{}{}
 		return true, watcher, err
 	})
-	runtime, err := New(&Options{
+	options := &Options{
 		Client: created.client, Namespace: namespace, Node: "node-1", Instance: "instance-1",
 		Volumes: []AgentVolume{{MountedAt: "/data", Claim: "agent-data"}}, Nameservers: []string{"10.96.0.10"}, Registerer: prometheus.NewRegistry(), MetricsNamespace: "builder",
 		HTTP: &http.Client{Transport: created.images}, PullSecret: "pull", PriorityClass: "sandboxes",
 		Owner: &metav1.OwnerReference{APIVersion: "v1", Kind: "Pod", Name: "agent-0", UID: "1"},
-	})
+	}
+	for _, change := range shape {
+		change(options)
+	}
+	runtime, err := New(options)
 	require.NoError(t, err)
 	created.pods = runtime
 	return created
