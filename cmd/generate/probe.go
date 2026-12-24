@@ -60,8 +60,8 @@ func writeDatabaseProbePatch(root string) error {
 	handler := func(path string) map[string]any {
 		return map[string]any{"path": path, "port": 8000, "scheme": "HTTPS"}
 	}
-	probe := func(role string, grace int) execProbe {
-		made := execProbe{PeriodSeconds: 10, TimeoutSeconds: 15, FailureThreshold: 3, TerminationGracePeriodSeconds: grace}
+	probe := func(role string, failures, grace int) execProbe {
+		made := execProbe{PeriodSeconds: 10, TimeoutSeconds: 15, FailureThreshold: failures, TerminationGracePeriodSeconds: grace}
 		made.Exec.Command = []string{"bash", "-c", string(script), "database-probe", role}
 		return made
 	}
@@ -73,8 +73,8 @@ func writeDatabaseProbePatch(root string) error {
 		{"test", container + "name", "postgres"},
 		{"test", container + "livenessProbe/httpGet", handler("/healthz")},
 		{"test", container + "readinessProbe/httpGet", handler("/readyz")},
-		{"replace", container + "livenessProbe", probe("liveness", 5)},
-		{"replace", container + "readinessProbe", probe("readiness", 0)},
+		{"replace", container + "livenessProbe", probe("liveness", 4, 5)},
+		{"replace", container + "readinessProbe", probe("readiness", 3, 0)},
 	}); err != nil {
 		return fmt.Errorf("database probe: %w", err)
 	}

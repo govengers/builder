@@ -223,23 +223,25 @@ func TestTheExampleDatabaseProbe(t *testing.T) {
 		"liveness": probes["/spec/containers/0/livenessProbe"], "readiness": probes["/spec/containers/0/readinessProbe"],
 	} {
 		require.Equal(t, []string{"bash", "-c", string(script), "database-probe", role}, probe.Exec.Command, "just generate")
-		// three failures, 10 s apart: nothing acts on a stall of 20 s
-		require.EqualValues(t, []int32{10, 15, 3}, []int32{probe.PeriodSeconds, probe.TimeoutSeconds, probe.FailureThreshold}, role)
+		// probes 10 s apart: nothing acts on a stall of 20 s, and the instance is not ready one probe before it ends
+		threshold := map[string]int32{"liveness": 4, "readiness": 3}[role]
+		require.EqualValues(t, []int32{10, 15, threshold}, []int32{probe.PeriodSeconds, probe.TimeoutSeconds, probe.FailureThreshold}, role)
 		// the script stays for its writes until its "look", and the start of a probe needs room on top
 		look := regexp.MustCompile(`(?m)^look=(\d+) `).FindStringSubmatch(string(script))
 		require.Len(t, look, 2, "the script's look=<seconds>")
 		seconds, err := strconv.Atoi(look[1])
 		require.NoError(t, err)
 		require.GreaterOrEqual(t, int(probe.TimeoutSeconds), seconds+5, "%s: the time limit leaves no room above look", role)
-		// PostgreSQL is killed by the probe whose failure ends the container, no earlier one: a write is as old
-		// as the periods since it started
-		after := regexp.MustCompile(`(?m)^kill_after=(\d+) `).FindStringSubmatch(string(script))
-		require.Len(t, after, 2, "the script's kill_after=<seconds>")
-		age, err := strconv.Atoi(after[1])
-		require.NoError(t, err)
-		require.Greater(t, age, int(probe.PeriodSeconds*(probe.FailureThreshold-1)), "%s: an earlier probe kills", role)
-		require.Less(t, age, int(probe.PeriodSeconds*probe.FailureThreshold), "%s: the last probe does not kill", role)
 	}
+	// PostgreSQL is killed by the third readiness probe that fails for a write, no earlier one: a write is as old
+	// as the periods since it started
+	after := regexp.MustCompile(`(?m)^kill_after=(\d+) `).FindStringSubmatch(string(script))
+	require.Len(t, after, 2, "the script's kill_after=<seconds>")
+	age, err := strconv.Atoi(after[1])
+	require.NoError(t, err)
+	readiness := probes["/spec/containers/0/readinessProbe"]
+	require.Greater(t, age, int(readiness.PeriodSeconds*(readiness.FailureThreshold-1)), "an earlier probe kills")
+	require.Less(t, age, int(readiness.PeriodSeconds*readiness.FailureThreshold), "the third probe does not kill")
 }
 
 // The policies limit what comes in and nothing that goes out, select no pod by accident, and name foreign

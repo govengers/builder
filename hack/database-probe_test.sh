@@ -164,13 +164,13 @@ fails liveness "$primary" 5432 "hangs" "a hung write, again"
 [[ $(writers) == 2 ]] || failed "$(writers) writers after five probes of a hung write, one of each role wanted"
 [[ $(databases) -gt 0 ]] || failed "PostgreSQL killed for a write younger than 25 s"
 
-echo "a write that has hung for 25 s: the liveness probe kills PostgreSQL, the readiness probe does not"
+echo "a write that has hung for 25 s: the readiness probe kills PostgreSQL, the liveness probe does not"
 sleep 14 # both roles' writes are older than 25 s now
-fails readiness "$primary" 5432 "hangs" "a long hung write, readiness"
+fails liveness "$primary" 5432 "hangs" "a long hung write, liveness"
 sleep 1 # a killed process takes a moment to end
-[[ $(databases) -gt 0 ]] || failed "the readiness probe kills PostgreSQL"
+[[ $(databases) -gt 0 ]] || failed "the liveness probe kills PostgreSQL"
 manager "500 Internal Server Error" # whatever else is wrong, the write is looked at
-fails liveness "$primary" 5432 "killing PostgreSQL" "a long hung write"
+fails readiness "$primary" 5432 "killing PostgreSQL" "a long hung write"
 grep -q "instance manager" "$root/said" || failed "the manager's failure is not said: $(cat "$root/said")"
 manager "200 OK"
 sleep 1

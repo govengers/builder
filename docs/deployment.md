@@ -331,14 +331,15 @@ Prerequisites of version 1:
 whose disk does not write, and the server waits with it. The example's cluster
 (`deploy/kubernetes/overlays/example-server`) therefore replaces the liveness and readiness probes of its instances by
 `database-probe.sh`, with the annotation `cnpg.io/podPatch` (`database-probe.yaml`, which `just generate` writes from
-the script): three failures, 10 s apart, end the instance, and the operator promotes another. The operator does so only
-once no replica's receiver is connected to the primary, and while a thread of the instance's first process hangs in the
-disk, the kernel leaves PostgreSQL running when the container ends. The liveness probe that fails for the third time
-over a write therefore kills PostgreSQL's processes in the container itself. Applying it, and every change of the
-script, replaces the instances one by one. At every update of the operator compare its probes with the script: where the
-container, a path, the port or the scheme of its probes changed, the patch no longer applies and no new instance pod is
-made until it is fitted or removed: an instance lost meanwhile stays lost. The script is tested against PostgreSQL in a
-container (`just test-database-probe`); it has not yet been proven against a frozen disk on a cluster.
+the script): probes run 10 s apart, three failures make the instance not ready, four end it, and the operator promotes
+another. It does so only once no replica's receiver is connected to the primary, and while a thread of the instance's
+first process hangs in the disk, the kernel leaves PostgreSQL running when the container ends. The readiness probe that
+fails for the third time over a write therefore kills PostgreSQL's processes in the container itself, before the
+container is ended. Applying it, and every change of the script, replaces the instances one by one. At every update of
+the operator compare its probes with the script: where the container, a path, the port or the scheme of its probes
+changed, the patch no longer applies and no new instance pod is made until it is fitted or removed: an instance lost
+meanwhile stays lost. The script is tested against PostgreSQL in a container (`just test-database-probe`); it has not
+yet been proven against a frozen disk on a cluster.
 
 Leadership: one server per data directory leads one database. The data directory's flock admits one process;
 a second one on the same directory waits for it as a standby, says so on the wide event `startup.data_lock`,

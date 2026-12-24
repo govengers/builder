@@ -2,14 +2,16 @@
 # The liveness and readiness probe of the database's instances: database-probe.yaml, which "just generate"
 # writes from this file, puts it in the place of the operator's own two probes. It asks the instance manager
 # what those ask, and adds what a hung primary needs: the operator waits for as long as PostgreSQL's processes
-# stand still or its disk does not write, and the manager renews the primary's lease all that time. Kubelet's
-# three failures, 10 s apart, end the instance, so nothing here acts on less than about 25 s; a write that hangs
-# ends it after 30 to 40 s, since the probe that starts such a write passes.
+# stand still or its disk does not write, and the manager renews the primary's lease all that time. Probes run
+# 10 s apart; readiness fails for the instance at the third failure, liveness ends it at the fourth, so nothing
+# here acts on less than about 25 s.
 #
 # Ending the container is not enough for a primary whose disk hangs: a replica takes over only once no
 # replica's receiver is connected to it any more, and while a thread of the container's first process hangs in
-# the disk, the kernel leaves PostgreSQL running. So the liveness probe that finds a write of $kill_after
-# seconds, the third to fail, kills PostgreSQL's processes itself.
+# the disk, the kernel leaves PostgreSQL running. So the readiness probe that finds a write of $kill_after
+# seconds, its third to fail for it, kills PostgreSQL's processes itself, 30 to 40 s after the disk stopped.
+# Readiness and not liveness: the operator does not replace a primary it still sees as ready, and the result
+# of a probe in a container that is ending is thrown away. So "not ready" comes first, the end second.
 #
 # A failure restarts PostgreSQL (liveness), so only "it hangs" is one: a stopped PostgreSQL (a rewind, a
 # fence), one that starts or recovers, and a full disk are none.
@@ -20,7 +22,7 @@ set -u
 role=${1:?liveness or readiness}
 stale=9 # seconds: a write still under way at the next probe hangs, a merely slow one does not
 look=10 # seconds: a probe stays for its writes until this second of its own; its time limit is 5 s above
-kill_after=25 # seconds: the age of a write at the third probe that fails for it, the one that ends the container
+kill_after=25 # seconds: the age of a write at the third readiness probe that fails for it
 wal=/var/lib/postgresql/wal
 failures=
 
@@ -86,7 +88,7 @@ written() {
         if writing "$file"; then
             if ((age >= stale)); then
                 fail "a write to $volume hangs for $age s"
-                if [[ $role == liveness ]] && ((age >= kill_after)); then
+                if [[ $role == readiness ]] && ((age >= kill_after)); then
                     kills=yes
                 fi
             fi
