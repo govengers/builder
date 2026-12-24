@@ -192,9 +192,10 @@ part-takeover: test-takeover
 side_by_side := "alerts-test lint script-test test-e2e"
 
 # generate-check and db-check first and alone, since they write the generated files again, which every compiler
-# reads; then the end-to-end suite beside lint and the short checks
+# reads; then the end-to-end suite beside lint and the short checks, each command with the time it began at, since
+# their output comes only at each one's end
 part-rest: generate-check db-check
-    JUST="{{just_executable()}}" hack/side-by-side.sh {{side_by_side}}
+    JUST_TIMESTAMP=true JUST="{{just_executable()}}" hack/side-by-side.sh {{side_by_side}}
 
 # The database away for 60 s of wall time under a running run (build tag outage, design B81, plan W8b): a minute
 # long, so not in `test`; run it before a change of internal/leadership or the pause is merged
