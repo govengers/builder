@@ -6,6 +6,11 @@
 # three failures, 10 s apart, end the instance, so nothing here acts on less than about 25 s; a write that hangs
 # ends it after 30 to 40 s, since the probe that starts such a write passes.
 #
+# Ending the container is not enough for a primary whose disk hangs: a replica takes over only once no
+# replica's receiver is connected to it any more, and while a thread of the container's first process hangs in
+# the disk, the kernel leaves PostgreSQL running. So the liveness probe that finds a write of $kill_after
+# seconds, the third to fail, kills PostgreSQL's processes itself.
+#
 # A failure restarts PostgreSQL (liveness), so only "it hangs" is one: a stopped PostgreSQL (a rewind, a
 # fence), one that starts or recovers, and a full disk are none.
 #
@@ -15,11 +20,13 @@ set -u
 role=${1:?liveness or readiness}
 stale=9 # seconds: a write still under way at the next probe hangs, a merely slow one does not
 look=10 # seconds: a probe stays for its writes until this second of its own; its time limit is 5 s above
+kill_after=25 # seconds: the age of a write at the third probe that fails for it, the one that ends the container
 wal=/var/lib/postgresql/wal
+failures=
 
+# fail notes why the probe fails. The probe goes on: a hung write is looked for whatever else is wrong.
 fail() {
-    echo "$1" >&2
-    exit 1
+    failures=${failures:+$failures; }$1
 }
 
 # manager asks the instance manager's status port for $1, as the operator's probe does, within $2 seconds.
@@ -58,20 +65,41 @@ writing() {
     return 1
 }
 
+# kill_postgres kills every PostgreSQL process of the container, without starting a program to do it.
+kill_postgres() {
+    local process name processes=()
+    for process in /proc/[0-9]*; do
+        read -r name 2>/dev/null <"$process/comm" && [[ $name == postgres ]] && processes+=("${process#/proc/}")
+    done
+    ((${#processes[@]} == 0)) || kill -KILL "${processes[@]}" 2>/dev/null
+}
+
 # written writes one byte with fsync into each of the volumes, in the background, and fails for one whose
 # write of an earlier probe is $stale seconds old. Each role has its own file, so that no probe takes the
-# other's slow write for its own hung one. A write that fails at once, a full disk, is none.
+# other's slow write for its own hung one. A write that fails at once, a full disk, is none. A hung write fails
+# the probe whether PostgreSQL still runs or not, so that no probe passes between the kill and the container's
+# end; a new write is started only beside a running PostgreSQL.
 written() {
-    local volume file started=() hung='' deadline pid
+    local volume file started=() kills='' deadline pid
     for volume in "$@"; do
         file=$volume/.database-probe-$role
         if writing "$file"; then
-            ((age < stale)) || hung=$volume
+            if ((age >= stale)); then
+                fail "a write to $volume hangs for $age s"
+                if [[ $role == liveness ]] && ((age >= kill_after)); then
+                    kills=yes
+                fi
+            fi
             continue
         fi
+        postmaster || continue
         setsid dd if=/dev/zero of="$file" bs=1 count=1 conv=notrunc,fsync </dev/null >/dev/null 2>&1 &
         started+=("$!")
     done
+    if [[ $kills ]]; then
+        fail "killing PostgreSQL, so that a replica can take over"
+        kill_postgres
+    fi
     # The probe stays for its writes as long as its own time allows, never waiting in one: a writer that
     # ends meanwhile is collected here. Nobody else would: the container's first process collects only
     # processes called postgres, and every other ended one stays.
@@ -80,7 +108,6 @@ written() {
         while running "$pid" && ((SECONDS < deadline)); do sleep 0.1; done
         running "$pid" || wait "$pid" 2>/dev/null
     done
-    [[ -z $hung ]] || fail "a write to $hung hangs"
 }
 
 case $role in
@@ -93,13 +120,20 @@ liveness)
     fi
     ;;
 readiness) manager /readyz 6 ;;
-*) fail "unknown probe: $role" ;;
+*)
+    echo "unknown probe: $role" >&2
+    exit 1
+    ;;
 esac
 
 # Only a primary's disk is written: a replica whose disk hangs holds no commit back, and it has no lease.
-if [[ ! -e $PGDATA/standby.signal ]] && postmaster; then
+if [[ ! -e $PGDATA/standby.signal ]]; then
     volumes=("${PGDATA%/*}")
     [[ ! -d $wal ]] || volumes+=("$wal")
     written "${volumes[@]}"
 fi
-exit 0 # only what has failed above fails
+if [[ $failures ]]; then
+    echo "$failures" >&2
+    exit 1
+fi
+exit 0 # only what was noted above fails

@@ -231,6 +231,14 @@ func TestTheExampleDatabaseProbe(t *testing.T) {
 		seconds, err := strconv.Atoi(look[1])
 		require.NoError(t, err)
 		require.GreaterOrEqual(t, int(probe.TimeoutSeconds), seconds+5, "%s: the time limit leaves no room above look", role)
+		// PostgreSQL is killed by the probe whose failure ends the container, no earlier one: a write is as old
+		// as the periods since it started
+		after := regexp.MustCompile(`(?m)^kill_after=(\d+) `).FindStringSubmatch(string(script))
+		require.Len(t, after, 2, "the script's kill_after=<seconds>")
+		age, err := strconv.Atoi(after[1])
+		require.NoError(t, err)
+		require.Greater(t, age, int(probe.PeriodSeconds*(probe.FailureThreshold-1)), "%s: an earlier probe kills", role)
+		require.Less(t, age, int(probe.PeriodSeconds*probe.FailureThreshold), "%s: the last probe does not kill", role)
 	}
 }
 

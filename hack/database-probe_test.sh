@@ -61,6 +61,17 @@ processes() {
 writers() { echo $(($(processes D) + $(processes S))); }
 ended() { processes Z; }
 
+# databases counts the PostgreSQL processes of the container that have not ended.
+databases() {
+    local count=0 process
+    for process in /proc/[0-9]*; do
+        if [[ $(cat "$process/comm" 2>/dev/null) == postgres && $(awk '{print $3}' "$process/stat" 2>/dev/null) != Z ]]; then
+            count=$((count + 1))
+        fi
+    done
+    echo "$count"
+}
+
 # pipe makes the writes of role $2 into volume $1 hang; thaw lets them end.
 pipe() { rm -f "$1/.database-probe-$2" && mkfifo "$1/.database-probe-$2"; }
 hang() { pipe "$1" liveness && pipe "$1" readiness; }
@@ -107,7 +118,9 @@ passes readiness "$replica" 5433 "a healthy replica"
 [[ -z $(compgen -G "$root/replica/.database-probe*") ]] || failed "the replica's volume was written"
 hang "$root/replica"
 passes liveness "$replica" 5433 "a replica's hung disk"
+passes readiness "$replica" 5433 "a replica's hung disk"
 [[ $(writers) == 0 ]] || failed "a replica's probe writes"
+pg_ctl -D "$replica" status >/dev/null || failed "a replica's probe stops its PostgreSQL"
 rm "$root/replica"/.database-probe-*
 
 echo "a PostgreSQL that stands still"
@@ -149,10 +162,28 @@ fails liveness "$primary" 5432 "hangs" "a hung write"
 fails readiness "$primary" 5432 "hangs" "a hung write"
 fails liveness "$primary" 5432 "hangs" "a hung write, again"
 [[ $(writers) == 2 ]] || failed "$(writers) writers after five probes of a hung write, one of each role wanted"
+[[ $(databases) -gt 0 ]] || failed "PostgreSQL killed for a write younger than 25 s"
+
+echo "a write that has hung for 25 s: the liveness probe kills PostgreSQL, the readiness probe does not"
+sleep 14 # both roles' writes are older than 25 s now
+fails readiness "$primary" 5432 "hangs" "a long hung write, readiness"
+sleep 1 # a killed process takes a moment to end
+[[ $(databases) -gt 0 ]] || failed "the readiness probe kills PostgreSQL"
+manager "500 Internal Server Error" # whatever else is wrong, the write is looked at
+fails liveness "$primary" 5432 "killing PostgreSQL" "a long hung write"
+grep -q "instance manager" "$root/said" || failed "the manager's failure is not said: $(cat "$root/said")"
+manager "200 OK"
+sleep 1
+[[ $(databases) == 0 ]] || failed "$(databases) processes of PostgreSQL live after a write hung for 25 s"
+fails liveness "$primary" 5432 "hangs" "a hung write after the kill"
+fails readiness "$primary" 5432 "hangs" "a hung write after the kill"
 thaw "$root/primary"
 sleep 1
 [[ $(writers) == 0 ]] || failed "a writer stays after the thaw"
+start "$primary" 5432
+start "$replica" 5433 # the kill took it too: here both instances share what a pod has to itself
 passes liveness "$primary" 5432 "after the thaw"
+postmaster=$(head -n 1 "$primary/postmaster.pid")
 
 echo "a hung volume of the write-ahead log"
 mkdir -p "$wal"
