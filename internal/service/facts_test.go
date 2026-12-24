@@ -217,6 +217,11 @@ func TestTheFactPartitionsAreKept(t *testing.T) {
 		_, err := fixture.pool.Exec(t.Context(), fmt.Sprintf("CREATE TABLE run_facts_200001%02d PARTITION OF run_facts FOR VALUES FROM ('2000-01-%02d') TO ('2000-01-%02d')", day, day, day+1))
 		require.NoError(t, err)
 	}
+	day := func() (today string) {
+		require.NoError(t, fixture.pool.QueryRow(t.Context(), "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')").Scan(&today))
+		return today
+	}
+	before := day()
 	fixture.maintain(t)
 	require.Equal(t, 3, fixture.oldPartitions(t), "at most seven days dropped a run: a clock that jumped forward costs days, never the table")
 	fixture.maintain(t)
@@ -227,7 +232,11 @@ func TestTheFactPartitionsAreKept(t *testing.T) {
 	var partitions int
 	require.NoError(t, fixture.pool.QueryRow(t.Context(),
 		"SELECT count(*) FROM pg_inherits JOIN pg_class ON pg_class.oid = inhrelid WHERE inhparent = 'run_facts'::regclass AND relname ~ '^run_facts_[0-9]{8}$'").Scan(&partitions))
-	require.Equal(t, 8, partitions, "today and seven days ahead")
+	kept := []int{8}
+	if day() != before { // maintenances on both sides of a midnight keep a day more
+		kept = append(kept, 9)
+	}
+	require.Contains(t, kept, partitions, "today and seven days ahead")
 }
 
 func (f *factFixture) oldPartitions(t *testing.T) int {
