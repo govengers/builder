@@ -112,6 +112,7 @@ type RunRequest struct {
 	Recipe  string
 	Ref     string
 	Fresh   bool
+	First   bool
 	// Line is where the caller works (B127), empty to replace no run.
 	Line string
 	// RequestID names the request in all its attempts and repeats: the server answers every

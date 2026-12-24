@@ -351,4 +351,16 @@ func TestAHandOutTakesTheOldestRunsARedOneLater(t *testing.T) {
 	require.Len(t, waiting, 1)
 	require.Equal(t, 2, waiting[0].Units)
 	require.WithinDuration(t, start, waiting[0].Since, 0, "as old as the oldest")
+	require.False(t, waiting[0].First)
+
+	_, err = pool.Exec(t.Context(), "UPDATE runs SET first_in_project = true WHERE id = $1", late.ID)
+	require.NoError(t, err)
+	require.Equal(t, []uuid.UUID{late.ID, soon.ID, red.ID}, handed(all, 5), "a first run as if queued model.FirstLead earlier (B174)")
+	waiting, err = stored.Waiting(t.Context(), []uuid.UUID{red.ID, late.ID})
+	require.NoError(t, err)
+	require.Len(t, waiting, 2, "the units of first runs and the others apart")
+	require.Equal(t, []bool{false, true}, []bool{waiting[0].First, waiting[1].First})
+	require.Equal(t, []int{1, 1}, []int{waiting[0].Units, waiting[1].Units})
+	require.WithinDuration(t, start, waiting[0].Since, 0)
+	require.WithinDuration(t, start.Add(3*time.Minute), waiting[1].Since, 0, "each with its own age")
 }

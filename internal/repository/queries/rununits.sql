@@ -51,23 +51,27 @@ ORDER BY rank, unit, attempt
 LIMIT @maximum;
 
 -- name: ListWaitingUnits :many
--- What the named units runs have waiting for a slot, by project, the longest waiting first (B139).
--- The runs are those the dispatch knows the agent may take: read by primary key.
-SELECT run.project_id, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
+-- What the named units runs have waiting for a slot, by project and apart for the runs that go
+-- first and the others (B174), the longest waiting first (B139). The runs are those the dispatch
+-- knows the agent may take: read by primary key.
+SELECT run.project_id, run.first_in_project, count(*)::bigint AS units, min(coalesce(run.queued_at, run.created_at))::timestamptz AS since
 FROM run_units AS unit
 JOIN runs AS run ON run.id = unit.run_id
 WHERE unit.state = 'queued' AND run.state = 'running' AND run.id = ANY(@runs::uuid[])
-GROUP BY run.project_id
-ORDER BY since, run.project_id;
+GROUP BY run.project_id, run.first_in_project
+ORDER BY since, run.project_id, run.first_in_project;
 
 -- name: ListRunsToHandOut :many
 -- Of the named runs those a hand-out takes units of, at most free of each project of the quota:
 -- each has a unit waiting, so these fill it. In the order their units go out (B124), by the time
--- they were queued, a run with a red unit as if queued red_penalty later.
+-- they were queued, a run with a red unit as if queued red_penalty later, a first run as if queued
+-- first_lead earlier (B174). The quota per project is enough for units of first runs and others
+-- apart: the dispatch counts them in this same order.
 WITH open AS (
     SELECT run.id, run.project_id, coalesce(run.queued_at, run.created_at)
         + CASE WHEN EXISTS (SELECT FROM run_units AS red WHERE red.run_id = run.id AND red.outcome = 'red')
-            THEN make_interval(secs => @red_penalty_seconds::double precision) ELSE interval '0' END AS since
+            THEN make_interval(secs => @red_penalty_seconds::double precision) ELSE interval '0' END
+        - CASE WHEN run.first_in_project THEN make_interval(secs => @first_lead_seconds::double precision) ELSE interval '0' END AS since
     FROM runs AS run
     WHERE run.id = ANY(@runs::uuid[]) AND run.state = 'running'
         AND EXISTS (SELECT FROM run_units AS unit WHERE unit.run_id = run.id AND unit.state = 'queued')

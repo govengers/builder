@@ -256,9 +256,15 @@ func cleanText(text string) string {
 }
 
 // WaitingUnits are the units of one project's units runs that wait for a slot: how many, and since
-// when the oldest of their runs is queued.
+// when the oldest of their runs is queued. A project's units of first runs and its others wait apart
+// (B174).
 type WaitingUnits struct {
 	Project uuid.UUID
 	Units   int
 	Since   time.Time
+	// First says they are units of runs that go first.
+	First bool
 }
+
+// RankedAt is what they take their turn by within their project (B174).
+func (w WaitingUnits) RankedAt() time.Time { return RankedAt(w.Since, w.First) }

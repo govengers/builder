@@ -127,7 +127,7 @@ func newLocalAgents(options localAgentsOptions) (*localAgents, error) {
 func (a *localAgents) Offer(run model.Run, queuedAt time.Time) {
 	a.executions.forgetUnreadable(run.ID) // offered again: an execution reads it anew
 	a.scheduler.offer(waitingRun{
-		run: run.ID, project: run.ProjectID, queuedAt: run.TurnAt(queuedAt), split: splitOf(run),
+		run: run.ID, project: run.ProjectID, queuedAt: run.TurnAt(queuedAt), split: splitOf(run), first: run.First,
 	})
 }
 

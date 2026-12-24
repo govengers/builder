@@ -283,7 +283,7 @@ func (r Run) partRun(part Part, commit string) Run {
 		ProjectID: r.ProjectID, Project: r.Project,
 		Recipe: Recipe{Name: r.Recipe.Name, Command: part.Command, Timeout: part.Timeout, Kind: r.Recipe.Kind},
 		Image:  cmp.Or(part.Image, r.Image), Files: PartFiles{Outputs: part.Outputs, Prepares: r.prepares(part.Name), Needs: part.Needs}, State: RunStateQueued, Commit: commit, Tree: r.Tree, TreeTotals: r.TreeTotals,
-		RequestedBy: r.RequestedBy, Fresh: r.Fresh, ParentRun: &r.ID, Part: part.Name,
+		RequestedBy: r.RequestedBy, Fresh: r.Fresh, First: r.First, ParentRun: &r.ID, Part: part.Name,
 	}
 }
 
