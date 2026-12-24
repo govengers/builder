@@ -41,7 +41,8 @@ type installation struct {
 	front           *builder // the address a caller and the agent use; it has no process
 	admin           *apiclient.Client
 	database        string
-	agent, callers  *tap // the agent's sockets and the callers' log streams
+	agent, callers  *tap      // the agent's sockets and the callers' log streams
+	agentLink       *cutProxy // the agent's way to the servers: cut, the agent is gone
 }
 
 // startInstallation starts the installation with a project of the recipes. The runner is Linux
@@ -73,7 +74,8 @@ func startInstallationOn(t *testing.T, reach func(database string) (leader, stan
 	require.NoError(t, err)
 	key, err := started.admin.CreateKey(t.Context(), api.CreateKeyRequest{Name: "agent-1", Role: api.RoleAgent}, nil)
 	require.NoError(t, err)
-	startAgent(t, "http://"+newCutProxyTo(t, started.agent.over(ready)).address, key.Key)
+	started.agentLink = newCutProxyTo(t, started.agent.over(ready))
+	startAgent(t, "http://"+started.agentLink.address, key.Key)
 	return started
 }
 

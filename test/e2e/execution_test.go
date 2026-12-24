@@ -42,7 +42,13 @@ type logStream struct {
 // openLog connects to a run's log stream from offset 0; the test's end closes it.
 func (b *builder) openLog(t *testing.T, run string) *logStream {
 	t.Helper()
-	address := "ws" + strings.TrimPrefix(b.serverURL, "http") + "/api/v1/runs/" + run + "/log?offset=0"
+	return b.openStream(t, "/api/v1/runs/"+run+"/log?offset=0")
+}
+
+// openStream connects to the log stream the path serves; the test's end closes it.
+func (b *builder) openStream(t *testing.T, path string) *logStream {
+	t.Helper()
+	address := "ws" + strings.TrimPrefix(b.serverURL, "http") + path
 	connection, response, err := websocket.DefaultDialer.DialContext(t.Context(), address, http.Header{"Authorization": {"Bearer " + adminKey}})
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())

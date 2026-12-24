@@ -3,8 +3,6 @@
 package e2e
 
 import (
-	"os"
-	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -45,8 +43,7 @@ func TestTakeoverSparesTheLeadersMigration(t *testing.T) {
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
 	awaitCount(t, watcher, 1, `SELECT count(*) FROM pg_stat_activity
 		WHERE datname = current_database() AND query LIKE '%INDEX CONCURRENTLY%' AND wait_event_type = 'Lock'`)
-	data := t.TempDir()
-	standby := startWith(t, launch{database: database, data: data, until: "startup.listen", environment: standbys})
+	standby := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
 	// The standby has tried for the lock. One that waits for it inside a statement is let be
 	// until the database has looked for a deadlock of its wait, which it does once, 1 s after
 	// the wait began: so the build's own look finds the cycle.
@@ -60,7 +57,7 @@ func TestTakeoverSparesTheLeadersMigration(t *testing.T) {
 	require.NoError(t, watcher.QueryRow(t.Context(), "SELECT count(*) FROM pg_index WHERE NOT indisvalid").Scan(&invalid))
 	require.Zero(t, invalid, "indexes left invalid")
 	require.Nil(t, standby.event("startup.lead"), "the standby waits")
-	awaitCopies(t, data) // only a standby with complete copies follows a leader that stops
+	standby.awaitCopies(t) // only a standby with complete copies follows a leader that stops
 	leader.stop(t)
 	standby.events.await(t, takeover, leads)
 }
@@ -72,9 +69,8 @@ func TestTakeoverAfterASlowPhaseOfTheDatabase(t *testing.T) {
 	database := postgres.Database(t) + replicating
 	link := newDatabaseLink(t, database)
 	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
-	data := t.TempDir()
-	standby := startWith(t, launch{database: link.url, data: data, until: "startup.listen", environment: standbys})
-	awaitCopies(t, data)
+	standby := startWith(t, launch{database: link.url, data: t.TempDir(), until: "startup.listen", environment: standbys})
+	standby.awaitCopies(t)
 	freeze(t, leader)
 	time.Sleep(5 * time.Second) // the standby has seen the leader stand still
 	// Above the 2 s within which a report counts as fast, far below what would fail it; two
@@ -90,14 +86,4 @@ func TestTakeoverAfterASlowPhaseOfTheDatabase(t *testing.T) {
 	require.GreaterOrEqual(t, standby.events.readAt(t, leads).Sub(fast), 30*time.Second, "the standby waits out a fast database")
 	require.NoError(t, leader.process.Process.Signal(syscall.SIGCONT))
 	requireDeposed(t, leader)
-}
-
-// awaitCopies waits until the standby on the data directory has had complete copies: one that
-// never had them ends no leader, and follows one that stopped only after a long wait.
-func awaitCopies(t *testing.T, data string) {
-	t.Helper()
-	require.Eventually(t, func() bool {
-		_, err := os.Stat(filepath.Join(data, "copied-until"))
-		return err == nil
-	}, takeover, 100*time.Millisecond, "the standby's copies are complete")
 }

@@ -132,7 +132,7 @@ func TestTakeoverGivesARunOutOnlyWithItsTree(t *testing.T) {
 	run := installed.front.submit(t, installed.admin, "count").ID.String()
 	followed := installed.follow(t, run, heldMarker)
 	followed.awaitMarker(t)
-	awaitCopies(t, installed.standby.data)
+	installed.standby.awaitCopies(t)
 
 	freeze(t, installed.standby)
 	waiting.fill(t, installed)

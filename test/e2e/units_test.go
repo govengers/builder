@@ -40,6 +40,8 @@ type unitAgent struct {
 	*testapplication.FakeAgent
 	server, key, name string
 	hello             protocol.Hello
+	// said is how long the log of each assignment is that the agent has sent.
+	said map[uuid.UUID]int64
 }
 
 // assigned waits for the agent's next assignment.
@@ -69,8 +71,9 @@ func (a unitAgent) finish(assign protocol.Assign, verdict string, exit int, resu
 	a.Send(protocol.Finished{
 		Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence,
 		Outcome: protocol.Outcome{Verdict: verdict, ExitCode: &exit, TimedOut: slices.Contains(timedOut, true)}, UnitResults: &reference,
+		LogBytes: a.said[assign.Assignment],
 	})
-	a.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence})
+	a.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence, Bytes: a.said[assign.Assignment]})
 }
 
 // transfer moves a test binary between the agent and the server for an assignment, which query
@@ -150,6 +153,37 @@ func (a unitAgent) forgotten(t *testing.T, admin *apiclient.Client) {
 	again.Hello(a.hello)
 }
 
+// dialUnitAgent makes a key for a fake agent of that name and dials the server with it: it has
+// said hello and holds the project's image, without which the server waits its grace for one that
+// does.
+func dialUnitAgent(t *testing.T, server *builder, project uuid.UUID, name string) unitAgent {
+	t.Helper()
+	issued, err := server.client(t, adminKey).CreateKey(t.Context(), api.CreateKeyRequest{Name: name, Role: api.RoleAgent}, nil)
+	require.NoError(t, err)
+	agent := unitAgent{
+		FakeAgent: testapplication.DialAgentAt(t, server.serverURL, testapplication.AgentDial{Key: issued.Key}),
+		server:    server.serverURL, key: issued.Key, name: name, hello: testapplication.NewHello(),
+		said: map[uuid.UUID]int64{},
+	}
+	agent.Hello(agent.hello)
+	agent.Send(protocol.Pool{Type: protocol.TypePool, Projects: []protocol.PoolProject{{
+		Project: project, Digests: map[string]string{unitsImage: "sha256:" + strings.Repeat("a", 64)},
+	}}})
+	return agent
+}
+
+// pushUnitsModule pushes the units module for the requested run: the root, a and b.
+func pushUnitsModule(t *testing.T, server *builder, requested *api.RequestedRunItem) {
+	t.Helper()
+	caller := testapplication.NewCheckout(t)
+	caller.Write("go.mod", "module "+unitsModule+"\n")
+	caller.Write("main.go", "package main\n")
+	caller.Write("a/a.go", "package a\n")
+	caller.Write("b/b.go", "package b\n")
+	output, err := caller.Push(server.serverURL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+	require.NoError(t, err, output)
+}
+
 // A units run over two agents (B120, B123, B143): one builds, both run units, and one is lost
 // with its unit, which the other runs. The run is judged by its units.
 func TestAUnitsRunOutlivesALostAgent(t *testing.T) {
@@ -178,33 +212,14 @@ func unitsRunLosingAnAgent(t *testing.T, outcome units.Outcome, timedOut bool, e
 	})
 	admin := server.client(t, adminKey)
 	project := createUnitsProject(t, server)
-	dial := func(name string) unitAgent {
-		issued, err := admin.CreateKey(t.Context(), api.CreateKeyRequest{Name: name, Role: api.RoleAgent}, nil)
-		require.NoError(t, err)
-		agent := unitAgent{
-			FakeAgent: testapplication.DialAgentAt(t, server.serverURL, testapplication.AgentDial{Key: issued.Key}),
-			server:    server.serverURL, key: issued.Key, name: name, hello: testapplication.NewHello(),
-		}
-		agent.Hello(agent.hello)
-		// it holds the project's image: without that the server waits its grace for one that does
-		agent.Send(protocol.Pool{Type: protocol.TypePool, Projects: []protocol.PoolProject{{
-			Project: project, Digests: map[string]string{unitsImage: "sha256:" + strings.Repeat("a", 64)},
-		}}})
-		return agent
-	}
+	dial := func(name string) unitAgent { return dialUnitAgent(t, server, project, name) }
 	builds, lost := dial("agent-1"), dial("agent-2")
 	builds.Capacity(1, 1, 0)
 	lost.Capacity(1, 0, 0)
 
 	requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "units"}, nil)
 	require.NoError(t, err)
-	caller := testapplication.NewCheckout(t)
-	caller.Write("go.mod", "module "+unitsModule+"\n")
-	caller.Write("main.go", "package main\n")
-	caller.Write("a/a.go", "package a\n")
-	caller.Write("b/b.go", "package b\n")
-	output, err := caller.Push(server.serverURL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
-	require.NoError(t, err, output)
+	pushUnitsModule(t, server, requested)
 
 	build := builds.assigned(t)
 	lost.Capacity(1, 1, 0)
