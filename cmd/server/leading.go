@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -52,6 +53,10 @@ type front struct {
 	checkStorage func(string) error
 	// draining says that the server stops: it is no standby to count on (B164).
 	draining atomic.Bool
+	// replicas serves the routes between replicas, with STANDBYS only (B166).
+	replicas atomic.Pointer[replication]
+	// accepted are the API's connections with standbys, set before the first is served; nil without.
+	accepted *acceptedConnections
 	// standby answers until the server leads; unavailable answers a server with standbys that drains.
 	standby     http.Handler
 	unavailable http.Handler
@@ -125,14 +130,24 @@ const retryAfterSeconds = "1"
 // paused or not, or it is warm. /api/ready keeps meaning that it leads.
 const standbyRoute = "/api/standby"
 
+// handOver is a stopping leader's last word to its standbys, behind the cut of what else was under
+// way (B166); the replicas' streams end with it.
+func (f *front) handOver(ctx context.Context) {
+	if copies := f.replicas.Load(); copies != nil {
+		copies.handOver(ctx)
+		copies.end()
+	}
+}
+
 // SetDraining withdraws both readinesses, at the start of the drain (LAY-003).
 func (f *front) SetDraining() {
 	f.draining.Store(true)
 	f.health.SetDraining()
 }
 
-// ServeHTTP answers standbyRoute itself, before the leadership and after it, and hands every
-// other request to the standby's handler or the router.
+// ServeHTTP answers standbyRoute itself, before the leadership and after it, and the routes between
+// replicas, a standby's and the leader's alike; every other request is the standby's handler's or
+// the router's.
 func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	// whatever a draining server among standbys refuses, the next leader answers soon
 	if f.standbys && f.draining.Load() && request.URL.Path != health.LivenessRoute {
@@ -146,6 +161,14 @@ func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		}
 		_, body := livewire.ResponseFor(errStandby)
 		writeJSON(writer, http.StatusServiceUnavailable, body)
+		return
+	}
+	if copies := f.replicas.Load(); copies != nil && strings.HasPrefix(request.URL.Path, replicaRoutes) {
+		// served through a drain, and left out of its cut: the standbys get what this leader has
+		if f.accepted != nil {
+			defer f.accepted.spare(request.RemoteAddr)()
+		}
+		copies.ServeHTTP(writer, request)
 		return
 	}
 	if f.standbys && f.draining.Load() {
@@ -199,8 +222,10 @@ func unavailableHandler(probes *health.Health) *http.ServeMux {
 }
 
 // lead takes the data directory's lock and the leadership of the database (B81) and wires the
-// application on it. It answers nil without an application when ctx ended first. Nothing serves
-// and nothing is written yet: publish does both, once the leadership is established.
+// application on it. It answers nil without an application when ctx ended first. Nothing of the
+// application serves and nothing of the record is written yet: publish does both, once the
+// leadership is established. With STANDBYS the routes between replicas serve from here on, and the
+// data directory follows the leader's until this server is the leader (B166).
 func lead(ctx context.Context, front *front, values *configuration) (*application, error) {
 	dataLock, err := lockDataDirectory(ctx, values.execution.dataDirectory, front.emitter)
 	if err != nil {
@@ -225,11 +250,8 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 			return nil, err
 		}
 	}
-	leader, err := newLeader(ctx, front, values, installation)
+	leader, copies, err := front.takeLeadership(ctx, values, installation, ready)
 	if err != nil {
-		return nil, stopped(ctx, err)
-	}
-	if err := leader.Acquire(ctx); err != nil {
 		return nil, stopped(ctx, err)
 	}
 	front.mutex.Lock()
@@ -250,7 +272,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	wired := values.applicationOptions()
 	wired.Pool, wired.Leader, wired.Installation, wired.Prepared, wired.Cut = pool, leader, installation, ready, front.cut
 	wired.Health, wired.Emitter, wired.Metrics, wired.AgentAbsence = front.health, front.emitter, front.metricsRegistry, front.absence
-	running, err := newApplication(ctx, wired)
+	running, err := copies.application(ctx, wired)
 	if err != nil {
 		return nil, stopped(ctx, err) // a stop during the start's reads (the seal keys' check) is no failed start
 	}
@@ -259,7 +281,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 
 // newLeader is this server's side of the leadership, which its own disk decides about where
 // there are standbys (B160).
-func newLeader(ctx context.Context, front *front, values *configuration, installation uuid.UUID) (*leadership.Leader, error) {
+func newLeader(ctx context.Context, front *front, values *configuration, installation uuid.UUID, copies **replication) (*leadership.Leader, error) {
 	options := &leadership.Options{
 		DatabaseURL: values.databaseURL, Installation: installation, Migrate: database.MigrateSession,
 		Standbys: values.standbys, Release: version, Address: peerAddress(values.podAddress, front.bound),
@@ -270,6 +292,9 @@ func newLeader(ctx context.Context, front *front, values *configuration, install
 	}
 	if err := guardByStorage(ctx, values, front.emitter, options, front.checkStorage); err != nil {
 		return nil, err
+	}
+	if values.standbys {
+		askCopies(options, copies) // after the disk's guard, which it asks as well
 	}
 	leader, err := leadership.New(options)
 	if err != nil {
@@ -316,6 +341,35 @@ func (f *front) leave(after time.Duration) {
 	case <-time.After(lastWordBound):
 	}
 	f.exit(1)
+}
+
+// syncFailed ends a server whose disk did not sync a directory of the copies (B166): leader and
+// standby alike, so that the lock is free for another and the next start reads from the disk what
+// is there.
+func (f *front) syncFailed(name string, err error) {
+	we := wideevent.Begin(f.emitter, "storage.sync_failed")
+	we.String("storage.path", name).Bool("degraded", true).Failure(err)
+	we.Emit()
+	f.leave(0)
+}
+
+// takeLeadership queues for the leadership and takes it. With STANDBYS the copies follow the leader
+// while it waits, built before the first question whether this server may lead, and end once the
+// leadership is taken, before the application touches the data directory (B166). Without them
+// copies is nil.
+func (f *front) takeLeadership(ctx context.Context, values *configuration, installation uuid.UUID, ready *prepared) (leader *leadership.Leader, copies *replication, err error) {
+	if leader, err = newLeader(ctx, f, values, installation, &copies); err != nil {
+		return nil, nil, err
+	}
+	if !values.standbys {
+		return leader, nil, leader.Acquire(ctx)
+	}
+	if copies, err = newReplication(ctx, f, values, leader, ready.clients); err != nil {
+		return nil, nil, err
+	}
+	f.replicas.Store(copies)
+	defer copies.follow(ctx)() // the follower ends before the application touches the data directory
+	return leader, copies, leader.Acquire(ctx)
 }
 
 // applicationOptions is what the settings say of the application; lead adds what it wired.
@@ -399,6 +453,9 @@ func (f *front) close() {
 	}
 	if f.leader != nil {
 		f.leader.Close()
+	}
+	if copies := f.replicas.Load(); copies != nil {
+		copies.release() // the leadership confirms no more
 	}
 	if f.dataLock != nil {
 		// the process ends; the lock goes at once, a forked child's copy of its descriptor or not

@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -362,6 +363,30 @@ func (r *RunRepository) InsertClosing(ctx context.Context, closing model.Run) er
 	})
 	if err != nil {
 		return fmt.Errorf("queue the closing part of run %s: %w", parent, mapError(err))
+	}
+	return nil
+}
+
+// UnderSplitLock runs work in one transaction that holds the split run's lock, the one its
+// closing part and its followers are inserted under (B140, B168): none is inserted while work
+// runs, and none after it where work ends the split run. work gets the split run's parts as they
+// are there, by id, the one order their rows are locked in (B142); its writes join the
+// transaction.
+func (r *RunRepository) UnderSplitLock(ctx context.Context, parent uuid.UUID, work func(ctx context.Context, parts []model.Run) error) error {
+	change := Change{Operation: "endSplitRun", Parameters: map[string]string{"id": parent.String()}}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		if _, err := queries.LockQueuedRun(ctx, parent); err != nil {
+			return err
+		}
+		parts, err := splitParts(ctx, queries, parent)
+		if err != nil {
+			return err
+		}
+		slices.SortFunc(parts, func(first, second model.Run) int { return bytes.Compare(first.ID[:], second.ID[:]) })
+		return work(ctx, parts)
+	})
+	if err != nil {
+		return fmt.Errorf("end split run %s: %w", parent, mapError(err))
 	}
 	return nil
 }

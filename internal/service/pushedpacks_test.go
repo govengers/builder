@@ -46,8 +46,14 @@ func (f *failingChunks) WritePushedPack(ctx context.Context, receive uuid.UUID, 
 
 func newKeeping(t *testing.T, options testapplication.ExecutionOptions, failures int32) *keeping {
 	t.Helper()
-	created := &keeping{}
 	options.Idle = true
+	return newDispatchingKeeping(t, options, failures)
+}
+
+// newDispatchingKeeping is newKeeping with a dispatcher that runs, which arms the deadlines.
+func newDispatchingKeeping(t *testing.T, options testapplication.ExecutionOptions, failures int32) *keeping {
+	t.Helper()
+	created := &keeping{}
 	options.PushedPacks = func(record *repository.RunRepository) service.PushedPacks {
 		created.record = record
 		faulty := &failingChunks{RunRepository: record}
@@ -92,8 +98,8 @@ func (k *keeping) body(t *testing.T, run uuid.UUID) []byte {
 // largestPush bounds the pushes of the largest replay.
 const largestPush = 64 << 20
 
-// replica is an empty repository of its own, as a standby's.
-func replica(t *testing.T) *git.Repositories {
+// standbyRepositories is an empty repository of its own, as a standby's.
+func standbyRepositories(t *testing.T) *git.Repositories {
 	t.Helper()
 	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: largestPush})
 	require.NoError(t, err)
@@ -149,7 +155,7 @@ func TestAKeptPushIsReplayedIntoAnEmptyRepository(t *testing.T) {
 			second := kept.push(t, kept.snapshot(t, base))
 			require.Equal(t, model.RunStateQueued, second.State)
 
-			into := replica(t)
+			into := standbyRepositories(t)
 			kept.replay(t, into, first)
 			kept.replay(t, into, second)
 		})
@@ -189,7 +195,7 @@ func TestAChunkWriteThatFailsOnceIsTriedAgain(t *testing.T) {
 	run := kept.push(t, kept.snapshot(t, ""))
 
 	require.Equal(t, model.RunStateQueued, run.State)
-	kept.replay(t, replica(t), run)
+	kept.replay(t, standbyRepositories(t), run)
 }
 
 // All chunks of a body are one commit: a slow commit is paid once.
@@ -287,7 +293,7 @@ func TestAPushOnABaseIsReplayedAfterTheOneItStandsOn(t *testing.T) {
 
 	require.Empty(t, kept.pack(t, first.ID).Parent, "brought whole")
 	require.Equal(t, kept.base(t, first.ID), kept.pack(t, second.ID).Parent, "what a replay must have first")
-	into := replica(t)
+	into := standbyRepositories(t)
 	kept.replay(t, into, first)
 	kept.replay(t, into, second)
 }
@@ -479,7 +485,7 @@ func TestAPushKeptForACountCanBeReplayedBeforeItsRunIsQueued(t *testing.T) {
 	run := kept.push(t, commit)
 
 	require.Equal(t, model.RunStateWaiting, run.State)
-	into := replica(t)
+	into := standbyRepositories(t)
 	pack := kept.pack(t, run.ID)
 	require.Equal(t, commit, pack.Tip)
 	require.NoError(t, into.Replay(t.Context(), kept.project, run.ID, pack.Tip, bytes.NewReader(kept.body(t, run.ID))))

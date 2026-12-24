@@ -114,7 +114,7 @@ func TestAKeptBodyBringsWhatTheClientLeftOut(t *testing.T) {
 	second := kept.push(t, commit)
 
 	require.Equal(t, model.RunStateQueued, second.State)
-	kept.replay(t, replica(t), second)
+	kept.replay(t, standbyRepositories(t), second)
 }
 
 // Every way a run ends before it is queued takes its pack along, and a queued or running run
@@ -207,7 +207,7 @@ func TestAReplayProvesTheRefItMade(t *testing.T) {
 	kept := newKeeping(t, testapplication.ExecutionOptions{}, 0)
 	kept.caller.Write("main.go", "package main\n")
 	run := kept.push(t, kept.snapshot(t, ""))
-	into, body := replica(t), kept.body(t, run.ID)
+	into, body := standbyRepositories(t), kept.body(t, run.ID)
 	require.NoError(t, into.Replay(t.Context(), kept.project, run.ID, run.Commit, bytes.NewReader(body)))
 
 	require.NoError(t, into.Replay(t.Context(), kept.project, run.ID, run.Commit, bytes.NewReader(body)), "there already")

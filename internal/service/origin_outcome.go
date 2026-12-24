@@ -73,6 +73,9 @@ func outcomeOf(err error) FetchOutcome {
 
 // OriginFetch is one fetch's end: its steps, or the failure before them.
 type OriginFetch struct {
+	// PeriodEnded says whether the leading period the fetch began in is over, nil for never: what
+	// such a fetch found says nothing about the period after it (B114).
+	PeriodEnded func() bool
 	// Generation is the project's origin generation the fetch read.
 	Generation  int64
 	ID          uuid.UUID

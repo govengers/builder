@@ -153,14 +153,22 @@ func newTrustFixtureLeading(t *testing.T, leadership interface {
 }, perBranch, perProject int, protected ...string,
 ) *trustFixture {
 	t.Helper()
+	return newTrustFixtureWith(t, leadership, false, [2]int{perBranch, perProject}, protected...)
+}
+
+func newTrustFixtureWith(t *testing.T, leadership interface {
+	WhileLeading(ctx context.Context, work func(ctx context.Context) error) error
+}, awaitFetch bool, maximum [2]int, protected ...string, // per branch, per project
+) *trustFixture {
+	t.Helper()
 	fixture := &trustFixture{locks: service.NewProjectLocks(), graph: newMirrorGraph(), project: uuid.New()}
 	fixture.projects = &trustProjects{project: model.Project{
 		ID: fixture.project, Name: "mirrored", OriginURL: new("https://example.com/a.git"), OriginGeneration: 1,
 		OriginSettings: model.OriginSettings{DefaultBranch: new("main"), ProtectedBranches: protected},
 	}}
 	trust, err := service.NewTrustService(&service.TrustServiceOptions{
-		Locks: fixture.locks, Walker: fixture.graph, Projects: fixture.projects, Leadership: leadership, Emitter: &testapplication.Events{},
-		MaximumPerBranch: perBranch, MaximumPerProject: perProject, RetryLadder: []time.Duration{20 * time.Millisecond},
+		AwaitFetch: awaitFetch, Locks: fixture.locks, Walker: fixture.graph, Projects: fixture.projects, Leadership: leadership, Emitter: &testapplication.Events{},
+		MaximumPerBranch: maximum[0], MaximumPerProject: maximum[1], RetryLadder: []time.Duration{20 * time.Millisecond},
 	})
 	require.NoError(t, err)
 	fixture.trust = trust
@@ -737,4 +745,92 @@ func TestAMoveBackThatBypassedTheWithdrawalIsRebuilt(t *testing.T) {
 	fixture.awaitTrust(t, "m3", model.TrustSnapshot)
 	require.Equal(t, model.TrustSnapshot, fixture.lookup(t, "m2"))
 	require.Equal(t, model.TrustClean, fixture.lookup(t, "m1"))
+}
+
+// With standbys a new period's index waits for the first fetch of the origin (B166): the mirror a
+// new leader finds may be seconds old.
+func TestAnIndexWaitsForTheFirstFetchWithStandbys(t *testing.T) {
+	fixture := newTrustFixtureWith(t, &leadingOnce{}, true, [2]int{100, 1000})
+	fixture.graph.move("main", fixture.graph.commit("", "a1", "a2"))
+	fixture.run(t)
+	require.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
+
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1})
+
+	fixture.awaitTrust(t, "a2", model.TrustClean)
+}
+
+// The end of a fetch of an earlier leading period, cancelled at its loss, says nothing about this
+// one: the mirror may be older than a push the former leader took.
+func TestAFetchOfAFormerPeriodMarksNothingAsFetched(t *testing.T) {
+	fixture := newTrustFixtureWith(t, &leadingOnce{}, true, [2]int{100, 1000})
+	fixture.graph.move("main", fixture.graph.commit("", "a1", "a2"))
+	fixture.run(t)
+
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1, PeriodEnded: func() bool { return true }})
+
+	require.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1, PeriodEnded: func() bool { return false }})
+	fixture.awaitTrust(t, "a2", model.TrustClean)
+}
+
+// With standbys every rebuild waits for the project's first fetch of the leading period, and the
+// one after a change of the origin for a fetch of the new origin.
+func TestNoRebuildRunsBeforeTheFirstFetchWithStandbys(t *testing.T) {
+	fixture := newTrustFixtureWith(t, &leadingOnce{}, true, [2]int{100, 1000})
+	fixture.graph.move("main", fixture.graph.commit("", "a1", "a2"))
+	fixture.run(t)
+	never := func() {
+		require.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
+	}
+
+	fixture.trust.Rebuild(fixture.project)
+	never()
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1})
+	fixture.awaitTrust(t, "a2", model.TrustClean)
+
+	fixture.trust.Drop(fixture.project)
+	fixture.trust.Rebuild(fixture.project)
+	never()
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1})
+	fixture.awaitTrust(t, "a2", model.TrustClean)
+}
+
+// The end of an older origin's fetch says nothing about the newer origin, and neither does a
+// reconcile retried since before the change: nothing is installed before a fetch of the new one.
+func TestNothingOfAnOlderOriginsFetchIsInstalledForTheNewOne(t *testing.T) {
+	fixture := newTrustFixtureWith(t, &leadingOnce{}, true, [2]int{100, 1000})
+	fixture.graph.move("main", fixture.graph.commit("", "a1", "a2"))
+	fixture.run(t)
+	never := func() {
+		require.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
+	}
+	fixture.projects.mutex.Lock()
+	fixture.projects.failures = 3 // the reconcile of the fetch's end fails, its retries wait
+	fixture.projects.mutex.Unlock()
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1})
+
+	fixture.trust.Drop(fixture.project)
+	fixture.projects.change(func(project *model.Project) { project.OriginGeneration = 2 })
+	never()
+
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1})
+	never()
+
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 2})
+	fixture.awaitTrust(t, "a2", model.TrustClean)
+}
+
+// Without standbys a fetch's end is taken as ever, whatever it says of its period.
+func TestWithoutStandbysTheEndOfAFetchIsTakenAsEver(t *testing.T) {
+	fixture := newTrustFixtureWith(t, &leadingOnce{}, false, [2]int{100, 1000})
+	fixture.graph.move("main", fixture.graph.commit("", "a1"))
+	fixture.run(t)
+	fixture.trust.Rebuild(fixture.project)
+	fixture.awaitTrust(t, "a1", model.TrustClean)
+	fixture.graph.move("main", fixture.graph.commit("a1", "a2"))
+
+	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1, PeriodEnded: func() bool { return true }})
+
+	fixture.awaitTrust(t, "a2", model.TrustClean)
 }

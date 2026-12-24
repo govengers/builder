@@ -28,6 +28,7 @@ type trustWalker interface {
 // projects, the default branches first; their results are installed under the lock only when the
 // branch did not move meanwhile.
 type TrustService struct {
+	awaitFetch bool
 	index      *trustIndex
 	locks      *ProjectLocks
 	walker     trustWalker
@@ -44,6 +45,9 @@ type TrustService struct {
 	leading context.Context //nolint:containedctx // the current leading period's, which every walk derives from
 	// retrying are the projects whose failed reconcile waits on the ladder: one retry each.
 	retrying map[uuid.UUID]bool
+	// fetched are, with awaitFetch, the origin generation of each project's newest fetch that ended
+	// in this leading period.
+	fetched map[uuid.UUID]int64
 }
 
 // trustBuild is one branch's walk, a build or a fast-forward's additions.
@@ -56,6 +60,10 @@ type trustBuild struct {
 
 // TrustServiceOptions are the dependencies of a TrustService.
 type TrustServiceOptions struct {
+	// AwaitFetch, set with standbys, keeps every index incomplete at the start of a leading period
+	// until the first fetch of its origin in it has ended: the mirror a new leader finds may be
+	// seconds old (B166).
+	AwaitFetch bool
 	Locks      *ProjectLocks  // required: the projects' admission boundaries, shared (B114)
 	Walker     trustWalker    // required
 	Projects   originProjects // required
@@ -78,7 +86,8 @@ func NewTrustService(options *TrustServiceOptions) (*TrustService, error) {
 		return nil, errors.New("trust service: Locks, Walker, Projects, Leadership, Emitter and caps (the project's at least the branch's) are required")
 	}
 	created := &TrustService{
-		index: newTrustIndex(options.MaximumPerBranch, options.MaximumPerProject), locks: options.Locks, walker: options.Walker,
+		awaitFetch: options.AwaitFetch,
+		index:      newTrustIndex(options.MaximumPerBranch, options.MaximumPerProject), locks: options.Locks, walker: options.Walker,
 		projects: options.Projects, leadership: options.Leadership, emitter: options.Emitter, ladder: orLadder(options.RetryLadder),
 		signal: make(chan struct{}, 1),
 	}
@@ -125,6 +134,9 @@ func (s *TrustService) Withdraw(project uuid.UUID, heads map[string]string) {
 // Drop forgets the project's index in the step of a change of its origin generation, before the
 // change takes effect for trust (B114). The caller holds the project's lock.
 func (s *TrustService) Drop(project uuid.UUID) {
+	s.mutex.Lock()
+	delete(s.fetched, project) // the new origin's fetch is awaited
+	s.mutex.Unlock()
 	s.index.drop(project)
 }
 
@@ -143,6 +155,18 @@ func (s *TrustService) Rebuild(project uuid.UUID) {
 func (s *TrustService) Ended(project uuid.UUID, fetch OriginFetch) {
 	s.mutex.Lock()
 	leadingPeriod := s.leading
+	// Looked at under the mutex: a period that ended did so before this one's maps were made.
+	if s.awaitFetch && fetch.PeriodEnded != nil && fetch.PeriodEnded() { // standbys only
+		s.mutex.Unlock()
+		return
+	}
+	if leadingPeriod != nil && s.awaitFetch && !fetch.NotMirrored {
+		if s.fetched == nil {
+			s.fetched = map[uuid.UUID]int64{}
+		}
+		// An older origin's fetch may end late: it says nothing about the newer one.
+		s.fetched[project] = max(s.fetched[project], fetch.Generation)
+	}
 	s.mutex.Unlock()
 	if leadingPeriod == nil {
 		return
@@ -167,7 +191,7 @@ func (s *TrustService) Ended(project uuid.UUID, fetch OriginFetch) {
 func (s *TrustService) Run(ctx context.Context) error {
 	return s.leadership.WhileLeading(ctx, func(leadingPeriod context.Context) error {
 		s.mutex.Lock()
-		s.leading, s.queued, s.retrying = leadingPeriod, nil, nil
+		s.leading, s.queued, s.retrying, s.fetched = leadingPeriod, nil, nil, nil
 		s.mutex.Unlock()
 		defer func() {
 			s.mutex.Lock()
@@ -183,6 +207,9 @@ func (s *TrustService) Run(ctx context.Context) error {
 
 // beginPeriod reconciles every mirrored project, its index begun afresh.
 func (s *TrustService) beginPeriod(ctx context.Context) {
+	if s.awaitFetch {
+		return // each project's first fetch brings it here (Ended)
+	}
 	for attempt := 0; ctx.Err() == nil; attempt++ {
 		ids, err := s.projects.MirroredIDs(ctx)
 		if err == nil {
@@ -261,6 +288,13 @@ func (s *TrustService) reconciled(ctx context.Context, id uuid.UUID) error {
 	unlock, err := s.locks.Lock(ctx, id)
 	if err != nil {
 		return nil //nolint:nilerr // the leading period ended: nothing to retry
+	}
+	// Asked under the lock, so a change of the origin cannot slip in, and of every reconcile, a
+	// retry scheduled earlier too: nothing is installed of a mirror no fetch of this generation
+	// has seen (B166).
+	if s.awaitFetch && !s.hasFetched(id, project.OriginGeneration) {
+		unlock()
+		return nil // that fetch's end brings it here
 	}
 	stale := s.index.track(id, project.OriginGeneration, selection.DefaultBranch, protected)
 	unlock()
@@ -468,4 +502,13 @@ func (s *TrustService) record(name string, project uuid.UUID, err error) {
 	}
 	we.Err("error", err)
 	we.Emit()
+}
+
+// hasFetched says whether a fetch of the project's origin of generation ended in this leading
+// period.
+func (s *TrustService) hasFetched(project uuid.UUID, generation int64) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	fetched, ended := s.fetched[project]
+	return ended && fetched == generation
 }

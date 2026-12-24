@@ -85,9 +85,16 @@ func (c *GitController) advertise(ginContext *gin.Context) {
 	header.Set("Cache-Control", "no-cache")
 	ginContext.Status(http.StatusOK)
 	ctx := ginContext.Request.Context()
-	switch err := c.intake.Advertise(ctx, push, ginContext.Writer); {
+	err := c.intake.Advertise(ctx, push, ginContext.Writer)
+	var maintenance *model.MaintenanceError
+	switch {
 	case err == nil:
-	case ginContext.Writer.Written() || !c.intake.KeepsPushes(): // without standbys as ever
+	case errors.As(err, &maintenance) && !ginContext.Writer.Written():
+		writeMaintenance(ginContext, maintenance.Until)
+	case ginContext.Writer.Written():
+		wideevent.FromContext(ctx).Failure(err)
+		cutAnswered(ginContext)
+	case !c.intake.KeepsPushes(): // without standbys as ever
 		wideevent.FromContext(ctx).Failure(err)
 	default:
 		c.writeDiscoveryError(ginContext, err)
@@ -159,8 +166,20 @@ func (c *GitController) receive(ginContext *gin.Context) {
 	case errors.Is(err, model.ErrInvalid) && !ginContext.Writer.Written():
 		we.Err("git.body_error", err)
 		writeRouteError(ginContext, livewire.Invalid(map[string]string{"body": "a gzip stream"}))
+	case errors.Is(err, service.ErrReportCut):
+		we.Failure(err)
+		cutAnswered(ginContext)
 	case err != nil:
 		we.Failure(err)
+	}
+}
+
+// cutAnswered cuts the connection of an answer that is half there: an advertisement or a report
+// cut short and then ended in order leaves git push waiting for ever. Before the first byte there
+// is nothing to cut.
+func cutAnswered(ginContext *gin.Context) {
+	if ginContext.Writer.Written() {
+		panic(http.ErrAbortHandler)
 	}
 }
 
@@ -190,6 +209,9 @@ func (c *GitController) takePush(ctx context.Context, ginContext *gin.Context, p
 		return nil
 	case errors.As(err, &maintenance), errors.Is(err, model.ErrInvalid):
 		return err // refused before receive-pack said a word
+	case errors.Is(err, service.ErrReportCut):
+		// receive-pack died in its report: the push may be taken, so nothing can be said of it,
+		// and the connection is cut.
 	case report.refuse(notTaken(err)):
 		wideevent.FromContext(ctx).Failure(err)
 		return nil

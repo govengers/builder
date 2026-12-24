@@ -216,6 +216,10 @@ func (l *Leader) Await(ctx context.Context) error {
 	}
 }
 
+// Period names the leading period that stands now, from one admission to the next withdrawal; 0
+// for none.
+func (l *Leader) Period() uint64 { return l.live.Load() }
+
 // Available answers ErrNotLeading unless the server leads.
 func (l *Leader) Available() error {
 	if state, _ := l.State(); state != StateLeading {

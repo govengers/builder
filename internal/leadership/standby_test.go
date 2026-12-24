@@ -293,12 +293,33 @@ func TestWithoutStandbysNothingIsConfirmedOrReported(t *testing.T) {
 // A database that is away for both is nobody's fault: the leader leads again and no standby ends it.
 func TestAfterADatabaseRestartTheSameLeaderLeadsAndNoStandbyEndsIt(t *testing.T) {
 	t.Parallel()
+	// one that reads the record to say whether it may lead is told no while the database is away
+	for name, asks := range map[string]bool{"may always lead": false, "may lead once the record answers": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			sameLeaderAfterARestart(t, asks)
+		})
+	}
+}
+
+func sameLeaderAfterARestart(t *testing.T, asksTheRecord bool) {
+	t.Helper()
 	restarted := testdatabase.NewRestartable(t)
 	installation := uuid.New()
 	eager := quick()
 	eager.Still, eager.StillUnconfirmed, eager.Precedence = 2*time.Second, 2*time.Second, time.Second
 	first := lead(t, newStandby(t, restarted.URL(), installation, eager), nil)
-	acquired := waiting(t, newStandby(t, restarted.URL(), installation, eager))
+	var second *candidate
+	second = newStandbyWith(t, restarted.URL(), installation, eager, func(options *leadership.Options) {
+		if !asksTheRecord {
+			return
+		}
+		options.MayLead = func() bool {
+			_, err := second.View(context.Background())
+			return err == nil
+		}
+	})
+	acquired := waiting(t, second)
 
 	restarted.Stop(t)
 	testapplication.Receive(t, first.paused, leaderEvent, "the pause")
@@ -363,7 +384,8 @@ func TestAConfirmationThatWaitedForARaiseFindsTheOtherLeader(t *testing.T) {
 	former := administration(t, url)
 	confirmed := make(chan error, 1)
 	go func() {
-		confirmed <- repository.NewLeadershipRepository().Confirm(t.Context(), former, epoch, process)
+		_, err := repository.NewLeadershipRepository().Confirm(t.Context(), former, epoch, process)
+		confirmed <- err
 	}()
 	require.Eventually(t, func() bool {
 		var waiting bool
@@ -552,4 +574,38 @@ func TestAStopWhileWaitingWithoutStandbysIsAFailure(t *testing.T) {
 	ended := waiting.events.Matching("name", "leadership.acquire")
 	require.Len(t, ended, 1)
 	require.Equal(t, "failure", ended[0]["outcome"])
+}
+
+// Who holds the lock and whom the row names are two things until the next leader raised the epoch.
+func TestAViewSaysWhetherTheRowsProcessHoldsTheLock(t *testing.T) {
+	t.Parallel()
+	url, installation := led(t)
+	test := administration(t, url)
+	var process string
+	require.NoError(t, test.QueryRow(t.Context(), "SELECT process FROM leadership").Scan(&process))
+	asker := newStandby(t, url, installation, quick())
+	for name, holds := range map[string]bool{"0000000000000002": false, process: true} {
+		holder := named(t, url, leadership.SessionPrefix(installation)+name+":k")
+		_, err := holder.Exec(t.Context(), "SELECT pg_advisory_lock($1)", repository.LeaderLockKey)
+		require.NoError(t, err)
+		seen, err := asker.View(t.Context())
+		require.NoError(t, err)
+		require.True(t, seen.Held, name)
+		require.Equal(t, holds, seen.HeldByProcess, name)
+		_, err = holder.Exec(t.Context(), "SELECT pg_advisory_unlock($1)", repository.LeaderLockKey)
+		require.NoError(t, err)
+	}
+}
+
+// A database from before the columns of standbys was never led with them: a server with standbys
+// may lead it, and migrates it.
+func TestAViewOfADatabaseBeforeStandbysSaysNobodyLed(t *testing.T) {
+	t.Parallel()
+	url, installation := led(t)
+	test := administration(t, url)
+	asker := newStandby(t, url, installation, quick())
+	_, err := test.Exec(t.Context(), "ALTER TABLE leadership DROP COLUMN process, DROP COLUMN confirmed_at, DROP COLUMN forced_at, DROP COLUMN forced_by, DROP COLUMN promised_grace_seconds")
+	require.NoError(t, err)
+	_, err = asker.View(t.Context())
+	require.ErrorIs(t, err, repository.ErrNoLeadership)
 }

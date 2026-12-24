@@ -166,3 +166,13 @@ func (r *Repositories) StopSwapsAfter(step int) {
 
 // FailSync makes every sync through the seam fail with err.
 func (r *Repositories) FailSync(err error) { r.sync = func(string) error { return err } }
+
+// FailSyncsOf makes the syncs of one path fail with err.
+func (r *Repositories) FailSyncsOf(failing string, err error) {
+	r.sync = func(path string) error {
+		if path == failing {
+			return err
+		}
+		return syncPath(path)
+	}
+}

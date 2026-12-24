@@ -106,7 +106,9 @@ func (s *session) keepRoom(ctx context.Context, end context.CancelCauseFunc) {
 	for {
 		again, err := s.lookAtRoom(ctx)
 		if again {
+			// first: this session never marks again, so no word of it follows the end of short
 			end(errRoomAgain)
+			s.roomAgain()
 			return
 		}
 		if err != nil && ctx.Err() == nil && !errors.Is(err, errLeaderIncomplete) {
@@ -120,6 +122,22 @@ func (s *session) keepRoom(ctx context.Context, end context.CancelCauseFunc) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// roomAgain ends the follower's being short, after the session that was short.
+func (s *session) roomAgain() {
+	follower := s.follower
+	follower.room.Lock()
+	var lacked int64
+	for _, size := range follower.lacked {
+		lacked += size
+	}
+	follower.short.Store(false)
+	clear(follower.lacked)
+	follower.room.Unlock()
+	we := wideevent.Begin(follower.options.Emitter, "replica.room_again")
+	we.Int64("replica.bytes_lacked", lacked)
+	we.Emit()
 }
 
 // lookAtRoom is one look; again when a follower that was short has room for all it lacks.
@@ -145,11 +163,6 @@ func (s *session) lookAtRoom(ctx context.Context) (again bool, err error) {
 	release, err := follower.options.Room.ReserveAbove(lacked, follower.options.Floor+follower.options.Floor/spareShare)
 	if err == nil {
 		release()
-		follower.short.Store(false)
-		clear(follower.lacked)
-		we := wideevent.Begin(follower.options.Emitter, "replica.room_again")
-		we.Int64("replica.bytes_lacked", lacked)
-		we.Emit()
 		return true, nil
 	}
 	if !errors.Is(err, model.ErrNoRoom) {
@@ -186,23 +199,60 @@ func (s *session) giveUp(ctx context.Context) error {
 	if err := s.confirm(ctx); err != nil {
 		return err
 	}
-	var files, bytes int64
+	if err := follower.options.Files.ForgetCopiedUntil(); err != nil {
+		return err
+	}
+	var given givenUp
 	defer func() {
 		we := wideevent.Begin(follower.options.Emitter, "replica.gave_up_for_room")
-		we.Int64("replica.files", files).Int64("replica.bytes", bytes)
+		we.Int64("replica.files", given.files).Int64("replica.bytes", given.bytes)
 		we.Emit()
 	}()
 	for _, group := range [][]File{blobs, logs} {
 		if under, err := follower.under(follower.options.Floor); !under || err != nil {
 			return err
 		}
-		for _, file := range group {
-			if err := follower.options.Files.Remove(file.Path); err != nil {
-				return err
-			}
-			follower.lacked[file.Path] = file.Size
-			files, bytes = files+1, bytes+file.Size
+		if err := s.giveUpHeld(ctx, group, &given); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// givenUp counts the copies given up for want of room.
+type givenUp struct{ files, bytes int64 }
+
+// giveUpHeld removes those of the files the leader has just said it has: any other may be the only
+// one of its kind.
+func (s *session) giveUpHeld(ctx context.Context, group []File, given *givenUp) error {
+	follower := s.follower
+	for _, file := range group {
+		held, err := s.leaderHolds(ctx, file.Path)
+		if err != nil {
+			return err
+		}
+		if !held {
+			continue
+		}
+		if err := follower.options.Files.Remove(file.Path); err != nil {
+			return err
+		}
+		follower.lacked[file.Path] = file.Size
+		given.files, given.bytes = given.files+1, given.bytes+file.Size
+	}
+	return nil
+}
+
+// leaderHolds asks right now whether a leader with complete copies has this very file, in one
+// answer that says both.
+func (s *session) leaderHolds(ctx context.Context, name string) (bool, error) {
+	here, err := s.follower.options.Files.Hash(name)
+	if err != nil {
+		return false, err
+	}
+	there, err := s.leadersHash(ctx, name, len(here), VouchedHashQuery)
+	if errors.Is(err, errNotThere) || errors.Is(err, errNotVouched) {
+		return false, nil
+	}
+	return there == here, err
 }

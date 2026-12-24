@@ -52,6 +52,8 @@ type Feed struct {
 
 	mutex     sync.Mutex
 	followers map[*subscription]struct{}
+	// handover, when set, is the wait for a standby's acknowledgement (handover.go).
+	handover *handover
 }
 
 // NewFeed checks the options.
@@ -94,6 +96,8 @@ func (f *Feed) FileRemoved(name string) {
 type subscription struct {
 	lines  chan Line
 	lagged atomic.Bool
+	// asked is the value of a mark this follower is to say back.
+	asked chan string
 }
 
 // publish never waits: a change is told from where the leader did its work.
@@ -112,7 +116,7 @@ func (f *Feed) publish(line Line) {
 }
 
 func (f *Feed) follow() (follower *subscription, leave func()) {
-	follower = &subscription{lines: make(chan Line, f.options.Backlog)}
+	follower = &subscription{lines: make(chan Line, f.options.Backlog), asked: make(chan string, 1)}
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
 	f.followers[follower] = struct{}{}
@@ -133,30 +137,43 @@ func (f *Feed) Stream(ctx context.Context, send func(Line) error) error {
 	follower, leave := f.follow()
 	defer leave()
 	// A mark says that everything before its time was sent: never after a change was lost.
-	mark := func(kind Kind, moment time.Time) error {
+	mark := func(kind Kind, moment time.Time, value string) error {
 		if follower.lagged.Load() {
 			return ErrLagged
 		}
-		return send(Line{Kind: kind, Complete: f.options.Complete(), Time: moment})
+		return send(Line{Kind: kind, Complete: f.options.Complete(), Time: moment, Mark: value})
 	}
 	listed, err := f.options.Now(ctx)
 	if err != nil {
 		return fmt.Errorf("replica: the database's time: %w", err)
 	}
-	if err := mark(KindHead, listed); err != nil {
+	if err := mark(KindHead, listed, ""); err != nil {
 		return err
 	}
 	if err := f.list(ctx, send); err != nil {
 		return err
 	}
-	if err := mark(KindListed, listed); err != nil {
+	if err := mark(KindListed, listed, ""); err != nil {
 		return err
 	}
-	return f.live(ctx, follower.lines, send, mark)
+	return f.live(ctx, follower, send, mark)
 }
 
-// live sends every change as it is told, with a line of life in between.
-func (f *Feed) live(ctx context.Context, changes <-chan Line, send func(Line) error, mark func(Kind, time.Time) error) error {
+// live sends every change as it is told, with a line of life in between and when the leader asks
+// for an acknowledgement.
+func (f *Feed) live(ctx context.Context, follower *subscription, send func(Line) error, mark func(Kind, time.Time, string) error) error {
+	changes := follower.lines
+	// The time first, then what waits: every change before the time is sent before it.
+	alive := func(value string) error {
+		moment, err := f.options.Now(ctx)
+		if err != nil {
+			return fmt.Errorf("replica: the database's time: %w", err)
+		}
+		if err := drain(changes, send); err != nil {
+			return err
+		}
+		return mark(KindAlive, moment, value)
+	}
 	heartbeat := time.NewTicker(f.options.Heartbeat)
 	defer heartbeat.Stop()
 	for {
@@ -171,15 +188,11 @@ func (f *Feed) live(ctx context.Context, changes <-chan Line, send func(Line) er
 				return err
 			}
 		case <-heartbeat.C:
-			// The time first, then what waits: every change before the time is sent before it.
-			moment, err := f.options.Now(ctx)
-			if err != nil {
-				return fmt.Errorf("replica: the database's time: %w", err)
-			}
-			if err := drain(changes, send); err != nil {
+			if err := alive(""); err != nil {
 				return err
 			}
-			if err := mark(KindAlive, moment); err != nil {
+		case value := <-follower.asked:
+			if err := alive(value); err != nil {
 				return err
 			}
 		}

@@ -181,6 +181,8 @@ part-unit:
     {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/unit.json -- -race $(go list ./... | grep -v -x "$(go list ./internal/service)")
     "{{just_executable()}}" test-budget sandbox/unit.json
 
+part-takeover: test-takeover
+
 # The recipes of part-rest that run side by side (hack/side-by-side.sh): none writes a file another one reads. The
 # shortest first, since their output comes in this order.
 side_by_side := "alerts-test lint script-test test-e2e"
@@ -220,30 +222,37 @@ e2e-build:
     go build -cover -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/e2e-build/server ./cmd/server
     go test -c -tags e2e -buildvcs=false -o sandbox/e2e-build/ ./test/e2e/...
     go build -buildvcs=false -o sandbox/e2e-build/fakedocker ./test/fakedocker
+    go build -buildvcs=false -o sandbox/e2e-build/fakeengine ./test/fakeengine
     go build -buildvcs=false -o sandbox/e2e-build/builder ./cmd/builder
 
 # The end-to-end suite against the built server, always and shuffled (TST-011, TST-005); the nightly run calls it
 test-e2e-all *flags: e2e-build (_e2e-suite flags)
 
 # The end-to-end suite against the server e2e-build built: test-e2e-all and test-e2e build once, then run it
-_e2e-suite flags="":
+_e2e-suite flags="" report="e2e":
     rm -rf sandbox/coverage && mkdir -p sandbox/coverage
-    E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker E2E_CLI={{justfile_directory()}}/sandbox/e2e-build/builder GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/e2e.json -- -tags e2e -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
+    E2E_BINARY={{justfile_directory()}}/sandbox/e2e-build/server E2E_FAKEDOCKER={{justfile_directory()}}/sandbox/e2e-build/fakedocker E2E_CLI={{justfile_directory()}}/sandbox/e2e-build/builder E2E_FAKEENGINE={{justfile_directory()}}/sandbox/e2e-build/fakeengine GOCOVERDIR={{justfile_directory()}}/sandbox/coverage {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/{{report}}.json -- -tags e2e -buildvcs=false -count=1 -shuffle=on {{flags}} ./test/e2e/...
     go tool covdata percent -i=sandbox/coverage
-    "{{just_executable()}}" test-budget sandbox/e2e.json
+    "{{just_executable()}}" test-budget sandbox/{{report}}.json
 
-# The end-to-end suite, skipped when server, suite and inputs equal a green run (TST-015); keeps sandbox/e2e.json for CI badges
+# The takeover cases of the end-to-end suite, two servers and an agent, wait out real timeouts: they are a part of
+# their own, which test-e2e leaves out (test/recipes holds the division)
+takeover_cases := "^TestTakeover"
+
+test-takeover: e2e-build (_e2e-suite ("-run " + takeover_cases) "takeover")
+
+# The end-to-end suite without the takeover cases, skipped when server, suite and inputs equal a green run (TST-015); keeps sandbox/e2e.json for CI badges
 test-e2e: e2e-build
     #!/usr/bin/env bash
     set -euo pipefail
-    key=$(find sandbox/e2e-build {{e2e_inputs}} -type f -print0 | sort -z | xargs -0 shasum -a 256 | shasum -a 256 | cut -c1-32)
+    key=$({ find sandbox/e2e-build {{e2e_inputs}} -type f -print0 | sort -z | xargs -0 shasum -a 256; echo '{{takeover_cases}}'; } | shasum -a 256 | cut -c1-32)
     passed="sandbox/e2e-passed/$key"
     if [ -f "$passed/e2e.json" ]; then
         echo "e2e skipped: server, suite and inputs equal the green run $key"
         cp "$passed/e2e.json" sandbox/e2e.json
         exit 0
     fi
-    "{{just_executable()}}" _e2e-suite
+    "{{just_executable()}}" _e2e-suite "-skip {{takeover_cases}}"
     mkdir -p "$passed"
     cp sandbox/e2e.json "$passed/e2e.json"
 
@@ -495,13 +504,13 @@ script-test:
     hack/side-by-side_test.sh
 
 # Everything CI runs on a change, in one go
-check: lint generate-check db-check openapi-check script-test alerts-test test test-e2e test-typescript ui-e2e vulncheck
+check: lint generate-check db-check openapi-check script-test alerts-test test test-e2e test-takeover test-typescript ui-e2e vulncheck
 
 # What a builder sandbox judges (design B73): check without openapi-check, which compares with the base
 # branch, while a run's workspace is a shallow repository of a snapshot without history (B67, B69), and without
 # ui-e2e: the sandbox image has no browser, so the project's own check runs it as a part on the browser image
 # (hack/recipes.json). test-typescript runs: Bun is in the image and its packages come through the mounted /cache/bun.
-check-sandbox: lint generate-check db-check script-test alerts-test test test-e2e test-typescript vulncheck
+check-sandbox: lint generate-check db-check script-test alerts-test test test-e2e test-takeover test-typescript vulncheck
 
 # Proof 5 of B99 with W9a's apply: a test binary for the deployed host (GOARCH its architecture),
 # run there as internal/workspace/proof_test.go says

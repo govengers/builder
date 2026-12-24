@@ -136,7 +136,7 @@ func TestAServerIsStandbyReadyWhenItLeadsOrIsWarm(t *testing.T) {
 	waiting.current.Store(&application{})
 	require.Equal(t, http.StatusOK, status(standbyRoute), "a leader")
 
-	require.NoError(t, drainer{health: waiting, wait: wait}.drain(t.Context(), &http.Server{ReadHeaderTimeout: time.Second}, nil))
+	require.NoError(t, drainer{health: waiting, wait: wait}.drain(t.Context(), shutdown(func() {}), nil))
 	require.Equal(t, http.StatusServiceUnavailable, status(standbyRoute), "a draining server")
 	require.Equal(t, http.StatusServiceUnavailable, status(health.ReadinessRoute))
 
@@ -152,3 +152,13 @@ func TestAServerIsStandbyReadyWhenItLeadsOrIsWarm(t *testing.T) {
 	}
 	require.Empty(t, retryAfter(health.LivenessRoute))
 }
+
+// shutdown is an httpServer that only says when it is shut down.
+type shutdown func()
+
+func (s shutdown) Shutdown(context.Context) error {
+	s()
+	return nil
+}
+
+func (s shutdown) Close() error { return nil }

@@ -3,7 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"syscall"
 	"testing"
 	"time"
@@ -51,7 +54,7 @@ func drained(t *testing.T, sockets socketCloser, running *chan struct{}) (client
 	require.NoError(t, err)
 
 	started := time.Now()
-	front.drainForStandby(t.Context(), accepted, sockets)
+	front.drainForStandby(t.Context(), accepted, sockets, front.handOver)
 	front.ended() // the last resort is a second behind the cut
 	return client, time.Since(started), events
 }
@@ -193,4 +196,85 @@ func TestAJobCutByADrainIsReadyAgainInTheRecord(t *testing.T) {
 	require.True(t, ready)
 	event := events.AwaitFields(t, map[string]string{"job.kind": "test.held"})
 	require.NotEqual(t, "failure", event["outcome"], "snoozed, not failed: %v", event)
+}
+
+// pair is a connection of accepted with a request under way: the client's end and the server's.
+func pair(t *testing.T, accepted *acceptedConnections) (client, server net.Conn) {
+	t.Helper()
+	client, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", accepted.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	server, err = accepted.Accept()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = server.Close() })
+	accepted.observe(server, http.StateActive)
+	return client, server
+}
+
+// A replica's request is neither waited for nor cut, and the standbys get their turn once the rest
+// is cut: what was answered by then is all there is (B166).
+func TestTheCutSparesTheReplicasAndTheHandOverComesBehindIt(t *testing.T) {
+	t.Parallel()
+	values := &configuration{listenAddress: "127.0.0.1:0", metricsAddress: "127.0.0.1:0", standbys: true}
+	front, err := newFront(values, &testapplication.Events{}, prometheus.NewRegistry())
+	require.NoError(t, err)
+	front.exit = func(int) { panic("the drain ran into the last resort") }
+	t.Cleanup(front.ended)
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, listener.Close()) })
+	accepted := newAcceptedConnections(listener)
+	pushing, _ := pair(t, accepted)
+	following, replica := pair(t, accepted)
+	release := accepted.spare(replica.RemoteAddr().String())
+	defer release()
+	handedOver := false
+
+	front.drainForStandby(t.Context(), accepted, socketsThatHang{release: closed()}, func(context.Context) {
+		requireReset(t, pushing)
+		handedOver = true
+	})
+
+	require.True(t, handedOver)
+	_, err = replica.Write([]byte("here"))
+	require.NoError(t, err)
+	answer := make([]byte, 4)
+	require.NoError(t, following.SetReadDeadline(time.Now().Add(time.Minute)))
+	_, err = io.ReadFull(following, answer)
+	require.NoError(t, err)
+}
+
+func closed() chan struct{} {
+	channel := make(chan struct{})
+	close(channel)
+	return channel
+}
+
+// A draining leader still answers its standbys, on a connection the cut leaves alone.
+func TestADrainingServerStillServesTheReplicas(t *testing.T) {
+	t.Parallel()
+	values := &configuration{listenAddress: "127.0.0.1:0", metricsAddress: "127.0.0.1:0", standbys: true}
+	front, err := newFront(values, &testapplication.Events{}, prometheus.NewRegistry())
+	require.NoError(t, err)
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, listener.Close()) })
+	front.accepted = newAcceptedConnections(listener)
+	_, server := pair(t, front.accepted)
+	copies, _ := standbyReplication(t)
+	spared := 0
+	copies.routes = http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		spared = front.accepted.cut()
+		writer.WriteHeader(http.StatusNoContent)
+	})
+	front.replicas.Store(copies)
+	front.SetDraining()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, replicaRoutes+"changes", nil)
+	request.RemoteAddr = server.RemoteAddr().String()
+	answered := httptest.NewRecorder()
+
+	front.ServeHTTP(answered, request)
+
+	require.Equal(t, http.StatusNoContent, answered.Code)
+	require.Zero(t, spared, "the replica's connection was not cut")
 }

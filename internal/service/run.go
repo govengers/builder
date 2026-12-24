@@ -729,6 +729,53 @@ func (s *RunService) Refuse(ctx context.Context, id uuid.UUID, commit string, ca
 	})
 }
 
+// LoseFiles ends a queued or running run errored whose files no server has any more (B166).
+func (s *RunService) LoseFiles(ctx context.Context, id uuid.UUID) error {
+	_, err := s.FinishRecovered(ctx, id, model.Errored(model.SummaryFilesLost), model.Stages{})
+	return err
+}
+
+// LoseFamily is LoseFiles of a split run and, before it, of its open parts, in one write under
+// the split run's lock (B166): no part is inserted meanwhile, and none is left open. It answers the
+// runs it ended.
+func (s *RunService) LoseFamily(ctx context.Context, parent uuid.UUID) (ended []uuid.UUID, err error) {
+	err = s.runs.UnderSplitLock(ctx, parent, func(ctx context.Context, parts []model.Run) error {
+		ids := make([]uuid.UUID, 0, len(parts)+1)
+		for _, part := range parts {
+			if !part.State.Ended() {
+				ids = append(ids, part.ID)
+			}
+		}
+		for _, id := range append(ids, parent) {
+			switch err := s.LoseFiles(ctx, id); {
+			case errors.Is(err, model.ErrConflict): // ended meanwhile
+			case err != nil:
+				return fmt.Errorf("end run %s: %w", id, err)
+			default:
+				ended = append(ended, id)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ended, nil
+}
+
+// LosePush ends a waiting run errored whose kept push is not the one to run (B166): the refusal
+// of an intake, so its header goes in the same transaction.
+func (s *RunService) LosePush(ctx context.Context, id uuid.UUID, commit string) error {
+	_, err := s.runs.MoveRefused(ctx, id, func(current model.Run) (model.Run, error) {
+		if current.State != model.RunStateWaiting {
+			return model.Run{}, fmt.Errorf("run %s is %s, only a waiting run loses its push: %w", id, current.State, model.ErrConflict)
+		}
+		current.Commit = commit
+		return s.finishedBy(current, model.Errored(model.SummaryFilesLost))
+	})
+	return err
+}
+
 // finishedBy is the run finished with outcome by this server: a run the record ended names the
 // version of the server that recorded its end, unless one that executed it is named (B41).
 func (s *RunService) finishedBy(current model.Run, outcome model.Outcome) (model.Run, error) {

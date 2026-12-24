@@ -4,6 +4,7 @@ package kubernetes_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -57,6 +58,8 @@ func TestStandbys(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "builder-server"},
 		StringData: map[string]string{
 			"database-url": "postgres://builder@postgres:5432/builder?sslmode=disable", "bootstrap-admin-key": installed.key,
+			// the standbys sign their requests under it (B166)
+			"seal-keys": "suite:" + base64.StdEncoding.EncodeToString([]byte("fedcba9876543210fedcba9876543210")),
 		},
 	}, metav1.CreateOptions{})
 	require.NoError(t, err)

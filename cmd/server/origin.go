@@ -198,6 +198,14 @@ func (r *originRequests) Request(project uuid.UUID) {
 	}
 }
 
+// Fetched is the origins as a new leader's source (B166).
+func (r *originRequests) Fetched(ctx context.Context, project uuid.UUID) error {
+	if origins := r.origins.Load(); origins != nil {
+		return origins.Fetched(ctx, project)
+	}
+	return errors.New("the origin service has not started")
+}
+
 // Register, Await, News, Told, Waiting, Waits and Forget are the intake's waits for a commit (B113), asked only after
 // Mirrors answered nil.
 func (r *originRequests) Register(project, run uuid.UUID) service.OriginTicket {

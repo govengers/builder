@@ -207,3 +207,71 @@ func TestAPrivateOriginIsFetchedWithItsCredential(t *testing.T) {
 		require.Equal(t, "builder:t0ken", credential, "every request of the relay carries the opened credential")
 	}
 }
+
+// The origin is a new leader's source (B166): it has answered once a fetch of this leading period
+// succeeded, asks for none, and has nothing to bring for a project without a mirror.
+func TestTheOriginAnswersAsASourceOnceItsFetchSucceeded(t *testing.T) {
+	host := newCodeHost(t)
+	host.commit("README", "first\n")
+	project := &model.Project{
+		ID: uuid.New(), OriginURL: new(host.server.URL + "/.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")},
+	}
+	fetching := newFetchingOrigins(t, host, project, nil)
+	soon, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, fetching.origins.Fetched(soon, project.ID), context.DeadlineExceeded)
+	require.Empty(t, fetching.ended, "a source asks for no fetch")
+
+	answered := make(chan error, 1)
+	go func() { answered <- fetching.origins.Fetched(t.Context(), project.ID) }()
+	require.True(t, fetching.fetch(t, project.ID).Succeeded())
+	require.NoError(t, testapplication.Receive(t, answered, testapplication.AwaitDeadline, "the source"))
+
+	project.OriginGeneration++
+	later, cancelLater := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancelLater()
+	require.ErrorIs(t, fetching.origins.Fetched(later, project.ID), context.DeadlineExceeded, "another origin since")
+
+	project.OriginURL = nil
+	require.NoError(t, fetching.origins.Fetched(t.Context(), project.ID))
+}
+
+// A mirrored project whose mirror is not ready cannot be asked, which is no "nothing there": the
+// catch-up answers with that error and its runs stay.
+func TestACatchUpFromAnUnreadyMirrorLosesNoRun(t *testing.T) {
+	t.Parallel()
+	kept := newKeeping(t, testapplication.ExecutionOptions{}, 0)
+	host := newCodeHost(t)
+	commit := host.commit("main.go", "package main")
+	project := &model.Project{ID: kept.project, OriginURL: new(host.server.URL + "/.git"), OriginSettings: model.OriginSettings{DefaultBranch: new("main")}}
+	host.git("push", "--quiet", kept.application.Execution.Remote.Path(kept.project), commit+":refs/heads/seed")
+	run := takeRef(t, kept.application, commit)
+	kept.loseRepository(t)
+	repositories, err := git.New(&git.Options{Runner: process.Exec{}, Program: "git", DataDirectory: t.TempDir(), MaximumPackBytes: 64 << 20})
+	require.NoError(t, err)
+	require.NoError(t, repositories.Prepare())
+	relay, err := origin.NewRelay(&origin.Options{Upstream: host.server.Client()})
+	require.NoError(t, err)
+	fetcher, err := service.NewMirrorFetcher(&service.MirrorFetcherOptions{Repositories: repositories})
+	require.NoError(t, err)
+	publisher, err := service.NewMirrorPublisher(&service.MirrorPublisherOptions{
+		Repositories: repositories, Fence: fence{}, Locks: service.NewProjectLocks(), Consolidations: &consolidationRequests{}, RepositoryMaximumBytes: 1 << 30,
+	})
+	require.NoError(t, err)
+	origins, err := service.NewOriginService(&service.OriginServiceOptions{
+		Unavailable: model.ErrMirrorUnavailable, Projects: fixedProjects{project: project, listed: make(chan struct{})},
+		Repositories: repositories, Fetcher: fetcher, Publisher: publisher,
+		Relay: func(ctx context.Context, target origin.Target) (service.RelaySession, error) {
+			return relay.Open(ctx, target)
+		},
+		Leadership: &leadingOnce{}, Limits: model.NewFetchLimits(64), Interval: time.Millisecond, AtOnce: 2,
+		Room: service.NewRoomLedgerOf(func() (int64, error) { return 1 << 40, nil }), Emitter: &testapplication.Events{},
+		Ended: func(uuid.UUID, service.OriginFetch) {},
+	})
+	require.NoError(t, err)
+
+	err = kept.catchUpWith(t, kept.record, origins.Fetched).Lead(t.Context())
+
+	require.ErrorIs(t, err, model.ErrMirrorUnavailable)
+	require.Equal(t, model.RunStateQueued, kept.run(t, run.ID).State)
+}

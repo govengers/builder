@@ -15,6 +15,8 @@ import (
 const (
 	handoverCut = 3 * time.Second
 	handoverEnd = 4 * time.Second
+	// handoverSlack is what the hand over leaves before handoverEnd for the rest of the stop.
+	handoverSlack = 300 * time.Millisecond
 )
 
 // workerDrain is the job worker's own bound on a job under way at the server's stop. With standbys
@@ -70,7 +72,7 @@ func (f *front) work(ctx context.Context, running *application) error {
 // sockets' closing until handoverCut, never longer than they take, and none of them holds the cut
 // up. What is left then is reset. Only once it returned, every reset done, may the writers'
 // context end: a handler whose work is cancelled can no longer end its answer as if it had done it.
-func (f *front) drainForStandby(ctx context.Context, accepted *acceptedConnections, sockets socketCloser) {
+func (f *front) drainForStandby(ctx context.Context, accepted *acceptedConnections, sockets socketCloser, handOver func(context.Context)) {
 	f.lastResort = time.AfterFunc(handoverEnd, f.endNow)
 	started := time.Now()
 	f.SetDraining()
@@ -98,6 +100,10 @@ func (f *front) drainForStandby(ctx context.Context, accepted *acceptedConnectio
 		we.Err("shutdown.socket_error", err).Bool("degraded", true) // cut with the rest
 	}
 	we.Int("shutdown.cut_connections", accepted.cut()).Int64("shutdown.in_flight_ms", time.Since(started).Milliseconds()).Success()
+	// What was answered is all there is to hand over now; the last resort must not overtake it.
+	last, stop := context.WithDeadline(ctx, started.Add(handoverEnd-handoverSlack))
+	defer stop()
+	handOver(last)
 }
 
 // closedBy waits for the sockets' closing until ctx ends, and answers its result and whether

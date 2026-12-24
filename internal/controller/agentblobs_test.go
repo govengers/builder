@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
@@ -410,4 +412,58 @@ func TestAnUploadRefusedAtItsRecordLeavesNothing(t *testing.T) {
 	require.ElementsMatch(t, []int{http.StatusCreated, http.StatusRequestEntityTooLarge}, []int{first(), second()})
 
 	require.Len(t, blobsOf(t, held.application, held.assign.Project), 1)
+}
+
+// A file the record names and this disk lacks is not lost while a new leader has not looked for it
+// everywhere (B166): the agent is told to come again.
+func TestAFileANewLeaderStillLacksIsAskedForAgain(t *testing.T) {
+	t.Parallel()
+	var complete atomic.Bool
+	held := assignedOn(t, testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, Complete: complete.Load}))
+	application, assignment := held.application, held.assign.Assignment.String()
+	_, hash := writtenFile(t, "content")
+	put := blobRequest{method: http.MethodPut, hash: hash, assignment: assignment, key: held.key, name: "out", body: "content"}
+	require.Equal(t, http.StatusCreated, requestBlob(t, application, put))
+	require.NoError(t, os.Remove(filepath.Join(application.Execution.DataDirectory, blobs.DirectoryName, held.assign.Project.String(), hash)))
+	get := put
+	get.method, get.body = http.MethodGet, ""
+
+	require.Equal(t, http.StatusServiceUnavailable, requestBlob(t, application, get))
+
+	complete.Store(true)
+	require.Equal(t, http.StatusNotFound, requestBlob(t, application, get))
+}
+
+// Completeness is asked before the file is opened, and a cut file is as good as missing (B166).
+func TestACutOrJustArrivedFileIsNotAnsweredWrong(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"cut", "arrives"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			var stored string
+			complete := func() bool {
+				if mode == "cut" {
+					return false
+				}
+				assert.NoError(t, os.WriteFile(stored, []byte("content"), 0o600))
+				return true
+			}
+			held := assignedOn(t, testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{OnAgents: true, Complete: complete}))
+			application := held.application
+			_, hash := writtenFile(t, "content")
+			put := blobRequest{method: http.MethodPut, hash: hash, assignment: held.assign.Assignment.String(), key: held.key, name: "out", body: "content"}
+			require.Equal(t, http.StatusCreated, requestBlob(t, application, put))
+			stored = filepath.Join(application.Execution.DataDirectory, blobs.DirectoryName, held.assign.Project.String(), hash)
+			get := put
+			get.method, get.body = http.MethodGet, ""
+			if mode == "cut" {
+				require.NoError(t, os.Truncate(stored, 0))
+				require.Equal(t, http.StatusServiceUnavailable, requestBlob(t, application, get))
+				return
+			}
+			require.NoError(t, os.Remove(stored))
+			require.NotEqual(t, http.StatusNotFound, requestBlob(t, application, get))
+			require.Equal(t, http.StatusOK, requestBlob(t, application, get))
+		})
+	}
 }

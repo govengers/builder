@@ -136,6 +136,11 @@ func (c *AgentBlobsController) download(ginContext *gin.Context) {
 	case errors.Is(err, model.ErrNotFound):
 		writeRouteError(ginContext, livewire.NotFound())
 		return
+	case errors.Is(err, model.ErrCatchingUp):
+		we.Err("blob.catching_up", err)
+		ginContext.Header("Retry-After", refusedRetryAfter(err))
+		ginContext.AbortWithStatus(http.StatusServiceUnavailable)
+		return
 	case err != nil:
 		writeRouteError(ginContext, err)
 		return

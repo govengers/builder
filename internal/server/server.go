@@ -89,13 +89,7 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 	if options == nil || options.Engine == nil || options.Authentication == nil || options.Emitter == nil || options.Metrics == nil || options.Health == nil {
 		return nil, errors.New("server: Options needs the Engine, the Authentication, the Emitter, the Metrics and the Health")
 	}
-	wideEvents, err := wideeventginadapter.NewMiddleware(&wideeventginadapter.Options{
-		Emitter:   options.Emitter,
-		SkipPaths: probes,
-		PreEnricher: func(we *wideevent.Event, _ *gin.Context) {
-			we.String("service.version", options.Version) // OBS-002
-		},
-	})
+	wideEvents, err := wideEventMiddleware(options.Emitter, options.Version)
 	if err != nil {
 		return nil, err
 	}
@@ -146,6 +140,17 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 		socket(ginContext)
 	})
 	return router, nil
+}
+
+// wideEventMiddleware is the one event of every request, the probes' left out.
+func wideEventMiddleware(emitter wideevent.Emitter, version string) (gin.HandlerFunc, error) {
+	return wideeventginadapter.NewMiddleware(&wideeventginadapter.Options{
+		Emitter:   emitter,
+		SkipPaths: probes,
+		PreEnricher: func(we *wideevent.Event, _ *gin.Context) {
+			we.String("service.version", version) // OBS-002
+		},
+	})
 }
 
 // notFound answers what no route serves: a GET or HEAD outside the server's own paths is the UI's

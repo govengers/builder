@@ -187,6 +187,8 @@ func newTransactions(pool *pgxpool.Pool, auditor Auditor) (transactions, error) 
 // The SQLSTATEs the repositories map.
 const (
 	uniqueViolation     = "23505"
+	undefinedColumn     = "42703"
+	undefinedTable      = "42P01"
 	lockNotAvailable    = "55P03" // a lock_timeout passed
 	queryCanceled       = "57014" // a statement_timeout passed
 	deadlockDetected    = "40P01"

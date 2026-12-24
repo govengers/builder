@@ -30,12 +30,15 @@ const (
 )
 
 const (
-	uploadPackService                 = "git-upload-pack"
-	uploadPackAdvertisementType       = "application/x-git-upload-pack-advertisement"
-	uploadPackRequestType             = "application/x-git-upload-pack-request"
-	uploadPackResultType              = "application/x-git-upload-pack-result"
-	agentObjectsUser                  = "agent"
-	agentObjectsRetryAfter            = "5"
+	uploadPackService           = "git-upload-pack"
+	uploadPackAdvertisementType = "application/x-git-upload-pack-advertisement"
+	uploadPackRequestType       = "application/x-git-upload-pack-request"
+	uploadPackResultType        = "application/x-git-upload-pack-result"
+	agentObjectsUser            = "agent"
+	agentObjectsRetryAfter      = "5"
+	// catchingUpRetryAfter: a catch-up lasts seconds, and an agent's budget for a step has no
+	// room for the usual wait (B166).
+	catchingUpRetryAfter              = "1"
 	agentObjectsProtocolVersionHeader = "Git-Protocol"
 )
 
@@ -131,6 +134,10 @@ func (c *AgentObjectsController) authorize(ginContext *gin.Context) (uuid.UUID, 
 	case errors.Is(err, model.ErrNotFound):
 		writeRouteError(ginContext, livewire.NotFound())
 		return uuid.Nil, false
+	case errors.Is(err, model.ErrCatchingUp):
+		ginContext.Header("Retry-After", refusedRetryAfter(err))
+		ginContext.AbortWithStatus(http.StatusServiceUnavailable)
+		return uuid.Nil, false
 	case err != nil:
 		writeRouteError(ginContext, err)
 		return uuid.Nil, false
@@ -195,4 +202,13 @@ func readUploadRequest(ginContext *gin.Context) ([]byte, error) {
 		return nil, err
 	}
 	return io.ReadAll(io.LimitReader(source, agentObjectsRequestBytes+1))
+}
+
+// refusedRetryAfter is when a request a repository refuses for the moment (model.ErrObjectsCollected)
+// is to come again.
+func refusedRetryAfter(err error) string {
+	if errors.Is(err, model.ErrCatchingUp) {
+		return catchingUpRetryAfter
+	}
+	return agentObjectsRetryAfter
 }

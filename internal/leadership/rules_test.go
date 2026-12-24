@@ -59,7 +59,8 @@ func TestEveryWriteOfTheLeadershipRowIsAStatementOfItsOwn(t *testing.T) {
 	require.NoError(t, records.Found(t.Context(), connection, installation))
 	epoch, err := records.Raise(t.Context(), connection, installation, "aaaaaaaaaaaaaaaa")
 	require.NoError(t, err)
-	require.NoError(t, records.Confirm(t.Context(), connection, epoch, "aaaaaaaaaaaaaaaa"))
+	_, err = records.Confirm(t.Context(), connection, epoch, "aaaaaaaaaaaaaaaa")
+	require.NoError(t, err)
 	seen, err := records.Observe(t.Context(), connection)
 	require.NoError(t, err)
 	won, err := records.Claim(t.Context(), connection, seen, "bbbbbbbbbbbbbbbb", repository.ClaimTimes{Cooldown: time.Minute, Abandoned: time.Minute})
@@ -119,7 +120,8 @@ func TestAWarnedRaiseConfirmationAndClaimDoNotCount(t *testing.T) {
 	})
 	require.Zero(t, epoch, "no raise, no drain")
 	warned(func(ctx context.Context) error {
-		return records.Confirm(ctx, connection, epochOf(t, administration(t, url)), "aaaaaaaaaaaaaaaa")
+		_, err := records.Confirm(ctx, connection, epochOf(t, administration(t, url)), "aaaaaaaaaaaaaaaa")
+		return err
 	})
 	seen, err := records.Observe(t.Context(), test)
 	require.NoError(t, err)

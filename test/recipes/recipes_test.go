@@ -67,6 +67,8 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 			require.NotNil(t, beside, "part-rest's recipes side by side")
 			require.Contains(t, string(justfile), "hack/side-by-side.sh {{side_by_side}}")
 			checks = append(checks, strings.Fields(string(beside[1]))...)
+		case "part-takeover":
+			checks = append(checks, dependencies[name]...)
 		case "part-ui": // on the browser image: test-typescript, and the journeys, which check-sandbox cannot run
 			requireUIPartRunsTestTypescriptAndTheJourneys(t, string(justfile), dependencies)
 			checks = append(checks, "test-typescript")
@@ -77,7 +79,7 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 			checks = append(checks, name)
 		}
 	}
-	require.Subset(t, parts, []string{"part-service", "part-unit", "part-ui"})
+	require.Subset(t, parts, []string{"part-service", "part-unit", "part-takeover", "part-ui"})
 	require.ElementsMatch(t, slices.Compact(slices.Sorted(slices.Values(parts))), parts, "a part runs twice")
 	checks = append(checks, "test")
 	require.Equal(t, []string{"just", "vulncheck"}, recipes["vulncheck"].Command)
@@ -203,6 +205,39 @@ func TestShardTestsMatchesInputsAsTheCutTreeDoes(t *testing.T) {
 		_, err := unlisted(pattern)
 		require.Error(t, err, "the shape %q is taken", pattern)
 	}
+}
+
+// takeoverCases is the justfile's pattern of the end-to-end tests that part-takeover runs and part-rest leaves out.
+var takeoverCases = regexp.MustCompile(`(?m)^takeover_cases := "([^"]*)"$`)
+
+var testFunction = regexp.MustCompile(`(?m)^func (Test[A-Za-z0-9_]*)\(t \*testing\.T\)`)
+
+// One part runs what the pattern matches and the other one skips it, so each test runs in exactly one; the files of
+// the takeover cases hold nothing the pattern misses, and no other file a test it takes.
+func TestEveryEndToEndTestRunsInExactlyOnePart(t *testing.T) {
+	read, err := os.ReadFile("../../justfile")
+	require.NoError(t, err)
+	justfile := string(read)
+	declared := takeoverCases.FindStringSubmatch(justfile)
+	require.NotNil(t, declared, "takeover_cases")
+	require.Contains(t, justfile, "\n"+`test-takeover: e2e-build (_e2e-suite ("-run " + takeover_cases) "takeover")`+"\n")
+	require.Contains(t, body(t, justfile, "test-e2e"), `_e2e-suite "-skip {{takeover_cases}}"`)
+	pattern := regexp.MustCompile(declared[1])
+	apart := []string{"takeover_test.go", "faults_test.go", "standbyfaults_test.go", "quiet_test.go"}
+	files, err := filepath.Glob("../e2e/*_test.go")
+	require.NoError(t, err)
+	taken := 0
+	for _, file := range files {
+		source, err := os.ReadFile(file) //nolint:gosec // G304: a source file of this repository
+		require.NoError(t, err)
+		for _, match := range testFunction.FindAllStringSubmatch(string(source), -1) {
+			require.Equal(t, slices.Contains(apart, filepath.Base(file)), pattern.MatchString(match[1]), "%s in %s", match[1], file)
+			if pattern.MatchString(match[1]) {
+				taken++
+			}
+		}
+	}
+	require.Positive(t, taken, "part-takeover runs no test")
 }
 
 // requireUIPartRunsTestTypescriptAndTheJourneys holds part-ui, which runs neither recipe by its name: it takes them apart

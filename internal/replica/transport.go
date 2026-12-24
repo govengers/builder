@@ -54,6 +54,13 @@ func (s signing) RoundTrip(request *http.Request) (*http.Response, error) {
 	return response, nil
 }
 
+// CloseIdleConnections closes what the transport keeps open: http.Client asks its transport for it.
+func (s signing) CloseIdleConnections() {
+	if next, ok := s.next.(interface{ CloseIdleConnections() }); ok {
+		next.CloseIdleConnections()
+	}
+}
+
 // progressing is an answer's body: every byte of it puts the end off.
 type progressing struct {
 	body   io.ReadCloser

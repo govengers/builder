@@ -121,7 +121,11 @@ type Options struct {
 	HandedOver func()
 	// Healthy, if set, is asked at every report of a server with standbys: whether it is one a
 	// leader whose own storage fails may hand over to. Unset, it is.
-	Healthy      func() bool
+	Healthy func() bool
+	// Confirmed, if set, is told the database's time of each confirmation that was committed, and
+	// the leading period (Period) it was made in. It is called where the confirming is done: it
+	// must not wait for anything.
+	Confirmed    func(at time.Time, period uint64)
 	Timing       *Timing
 	DatabaseURL  string
 	Installation uuid.UUID

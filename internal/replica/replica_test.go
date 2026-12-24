@@ -1,9 +1,11 @@
 package replica_test
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -150,6 +152,8 @@ func (s *side) contents(check assert.TestingT) map[string]string {
 // leading is a leader serving its data directory.
 type leading struct {
 	*side
+	// name is the process name its requests are signed for, "leader" when empty.
+	name   string
 	feed   *replica.Feed
 	server *httptest.Server
 	// epoch is the one the server leads under.
@@ -157,6 +161,14 @@ type leading struct {
 	// running and recorded are what the record says of a log: not ended, or ended at a length.
 	running, recorded sync.Map
 	incomplete        atomic.Bool
+	// deposed is a server that does not lead: a standby, or a leader that is paused.
+	deposed atomic.Bool
+	// unconfirmed is a leader that does not know yet that it is paused: its commit fails.
+	unconfirmed atomic.Bool
+	// whileConfirming, when set, happens during the commit; lost cancels the leading periods
+	// given out.
+	whileConfirming atomic.Pointer[func()]
+	periods         periods
 	// meddle, when set, answers a request instead of the routes.
 	meddle atomic.Pointer[func(http.ResponseWriter, *http.Request) bool]
 }
@@ -175,7 +187,15 @@ func newLeading(t *testing.T) *leading {
 	created.feed = feed
 	signer, err := replica.NewSigner(keys, "installation", nil)
 	require.NoError(t, err)
-	routes, err := controller.NewReplicaController(&controller.ReplicaControllerOptions{Signer: signer, Feed: feed, Repositories: created.repositories, Files: created.files, Self: created.self})
+	routes, err := controller.NewReplicaController(&controller.ReplicaControllerOptions{Signer: signer, Feed: feed, Repositories: created.repositories, Files: created.files, Self: created.self, Leading: func() bool { return !created.deposed.Load() }, Confirm: func(context.Context) error {
+		if during := created.whileConfirming.Load(); during != nil {
+			(*during)()
+		}
+		if created.unconfirmed.Load() {
+			return errors.New("not confirmed")
+		}
+		return nil
+	}, Period: created.periods.begin})
 	require.NoError(t, err)
 	router := gin.New()
 	routes.Register(router)
@@ -219,12 +239,12 @@ func (l *leading) endedLogs(_ context.Context, names []string) (map[string]int64
 }
 
 func (l *leading) self() replica.Audience {
-	return replica.Audience{Name: "leader", Epoch: l.epoch.Load()}
+	return replica.Audience{Name: cmp.Or(l.name, "leader"), Epoch: l.epoch.Load()}
 }
 
 // address is the leader as a follower is told of it.
 func (l *leading) address() replica.Leader {
-	return replica.Leader{Address: l.server.URL, Name: "leader", Epoch: l.epoch.Load()}
+	return replica.Leader{Address: l.server.URL, Name: cmp.Or(l.name, "leader"), Epoch: l.epoch.Load()}
 }
 
 // follower runs a follower of the leader on side until the test ends, or stop.
@@ -236,7 +256,7 @@ func follow(t *testing.T, leader *leading, standby *side, adjust ...func(*replic
 		Leader: func(context.Context) (replica.Leader, bool) {
 			return leader.address(), true
 		},
-		Signer: signer, Repositories: standby.repositories, Files: standby.files, Emitter: wideevent.EmitterFunc(func(we *wideevent.Event) {
+		Signer: signer, Repositories: standby.repositories, Files: standby.files, Record: &named{}, Emitter: wideevent.EmitterFunc(func(we *wideevent.Event) {
 			if we.HasError() {
 				t.Log(we.FieldsMap())
 			}
@@ -919,4 +939,54 @@ func TestOnlyCopiedFilesAreServed(t *testing.T) {
 		}
 	}
 	require.NoFileExists(t, filepath.Join(leader.directory, "blobs", "installation-id"))
+}
+
+// named is a record that names what a test puts in it, or does not answer.
+type named struct {
+	mutex    sync.Mutex
+	files    map[string]bool
+	projects map[uuid.UUID]bool
+	failed   error
+}
+
+func (n *named) Named(_ context.Context, names []string) (map[string]bool, error) {
+	n.mutex.Lock()
+	defer n.mutex.Unlock()
+	found := map[string]bool{}
+	for _, name := range names {
+		found[name] = n.files[name]
+	}
+	return found, n.failed
+}
+
+func (n *named) Projects(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]bool, error) {
+	n.mutex.Lock()
+	defer n.mutex.Unlock()
+	found := map[uuid.UUID]bool{}
+	for _, id := range ids {
+		found[id] = n.projects[id]
+	}
+	return found, n.failed
+}
+
+// periods are the leading periods given out, which ended ends.
+type periods struct {
+	mutex sync.Mutex
+	ends  []context.CancelFunc
+}
+
+func (p *periods) begin(ctx context.Context) (context.Context, context.CancelFunc) {
+	period, end := context.WithCancel(ctx)
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	p.ends = append(p.ends, end)
+	return period, end
+}
+
+func (p *periods) ended() {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	for _, end := range p.ends {
+		end()
+	}
 }

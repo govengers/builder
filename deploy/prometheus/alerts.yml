@@ -86,6 +86,15 @@ groups:
           severity: warning
         annotations:
           summary: "an expected agent has been gone for {{ $value | humanizeDuration }}"
+      - alert: BuilderNoCompleteStandby
+        # With STANDBYS no standby has a complete copy of the leader's repositories and files: a
+        # takeover now may lose what only the leader has (design B166). The series exists only there.
+        expr: max by (job) (builder_replica_complete) < 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "no standby has had complete copies for 10 minutes"
       - alert: BuilderRunsLost
         # Runs the leader ended errored without their agent's verdict: a lost agent, a restart, a revoked key
         # (design B85, B86); the reason label names which.

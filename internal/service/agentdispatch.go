@@ -31,6 +31,7 @@ import (
 // and then delivers again every running run of the agent's session that the agent does not hold
 // (agentconnection.go).
 type AgentDispatch struct {
+	assignable     func(run, split uuid.UUID) bool // nil: every run
 	hub            *AgentHub
 	runs           *RunService
 	cacheWriters   CacheWriters
@@ -210,6 +211,9 @@ const assignRetry = time.Second
 // write after its attempt-th failed, nil is the server's backoff (1 s doubling to 30 s), a test's
 // shorter one.
 type AgentDispatchOptions struct {
+	// Assignable, when set, holds back a run a former leader left until its files are proven
+	// (B166, CatchUp.Assignable).
+	Assignable           func(run, split uuid.UUID) bool
 	AgentHub             *AgentHub
 	RunService           *RunService
 	Logs                 *runlog.Logs
@@ -259,7 +263,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		return nil, fmt.Errorf("agent dispatch: register metrics: %w", err)
 	}
 	dispatch := &AgentDispatch{
-		hub: options.AgentHub, runs: options.RunService, cacheWriters: options.CacheWriters, logs: options.Logs, emitter: options.Emitter, copies: map[uuid.UUID]*runCopy{},
+		assignable: options.Assignable, hub: options.AgentHub, runs: options.RunService, cacheWriters: options.CacheWriters, logs: options.Logs, emitter: options.Emitter, copies: map[uuid.UUID]*runCopy{},
 		tracks: map[uuid.UUID]*runTrack{}, metrics: metrics, stages: options.Stages,
 		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), verdictBackoff: retryBackoff,
 		imageWait: cmp.Or(options.ImageWait, options.AgentHub.Grace()), pullWait: options.PullWait,
@@ -340,6 +344,7 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 		}
 	}
 	delete(d.tracks, run)
+	d.unwithhold(run)
 	delete(d.running, run)
 	delete(d.commands, run)
 	agent := d.agents[held.agent]
@@ -374,6 +379,29 @@ func (d *AgentDispatch) Holds(agent, project uuid.UUID) bool {
 	defer d.mutex.Unlock()
 	for id, owner := range d.running {
 		if track := d.tracks[id]; owner.agent == agent && track != nil && track.project == project {
+			return true
+		}
+	}
+	return false
+}
+
+// Unproven implements AgentHoldings: the run of an assignment is its unit's run.
+func (d *AgentDispatch) Unproven(agent, project uuid.UUID) bool {
+	if d.assignable == nil {
+		return false
+	}
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	for id, owner := range d.running {
+		track := d.tracks[id]
+		if owner.agent != agent || track == nil || track.project != project {
+			continue
+		}
+		run := id // a command's assignment is its run's
+		if unit, found := d.units[id]; found {
+			run = unit.Run
+		}
+		if !d.assignable(run, uuid.Nil) {
 			return true
 		}
 	}
@@ -852,6 +880,13 @@ func (d *AgentDispatch) Stop() {
 	}
 }
 
+// Reconsider gives out what may go out now that a catch-up proved the files of a run (B166): what
+// was held back first, then the free slots; a draining agent that held nothing else is told.
+func (d *AgentDispatch) Reconsider() {
+	d.assign()
+	d.confirmAllDrained()
+}
+
 // assign gives the waiting runs the free slots, each in its turn (B139) to the agent route names;
 // each assignment is written on a goroutine of its own. A run that waits for its image's agents
 // keeps its place and holds back none that another agent takes.
@@ -935,6 +970,21 @@ func (d *AgentDispatch) serving() bool { return d.ctx != nil && !d.paused && d.c
 // no resume took over since (B81). The caller holds the mutex.
 func (d *AgentDispatch) owns(period uint64) bool { return d.serving() && d.period == period }
 
+// mayGo says whether the queued run may be given now, asked by the share's count and by the
+// assignment alike, so that neither has a condition the other lacks: not while the catch-up holds
+// it back, which wakes the dispatcher once it may be, nor before its retry's time, which is armed
+// here. The caller holds the mutex.
+func (d *AgentDispatch) mayGo(run *waitingRun) bool {
+	if d.assignable != nil && !d.assignable(run.run, run.split) {
+		return false
+	}
+	if time.Now().Before(run.notBefore) {
+		d.retryLater()
+		return false
+	}
+	return true
+}
+
 // assignWaiting gives the waiting runs the free slots; the caller holds the mutex.
 func (d *AgentDispatch) assignWaiting() { d.assignAtMost(math.MaxInt) }
 
@@ -948,8 +998,7 @@ func (d *AgentDispatch) assignAtMost(most int) (taken int) {
 	routes := d.imageRoutes() // one for the walk: a report that comes during it assigns anew
 	executing := d.executingByProject()
 	routed := func(run *waitingRun) bool {
-		if time.Now().Before(run.notBefore) {
-			d.retryLater()
+		if !d.mayGo(run) {
 			return false
 		}
 		agent, until := d.route(run, routes)
@@ -1320,4 +1369,36 @@ func (d *AgentDispatch) assignFrame(run model.Run, seq, logBytes int64) protocol
 	}
 	frame.Outputs, frame.Inputs = run.Files.Outputs, run.Files.Inputs
 	return frame
+}
+
+// heldBack says whether the assign of the assignment id, of run, has to wait: a run a former
+// leader left goes to no agent before the catch-up proved its files (B166). The agent hears nothing
+// of it, the record keeps it the agent's, and it takes one of its slots; Reconsider sends it. Every
+// way an assign goes out asks here: sendHeld and the welcome's redelivery. The caller holds the
+// mutex.
+func (d *AgentDispatch) heldBack(agent *dispatchedAgent, id uuid.UUID, run model.Run) bool {
+	if d.assignable == nil || d.assignable(run.ID, splitOf(run)) {
+		delete(agent.withheld, id)
+		return false
+	}
+	if agent.withheld == nil {
+		agent.withheld = map[uuid.UUID]bool{}
+	}
+	agent.withheld[id] = true
+	return true
+}
+
+// unwithhold frees the slot of an assignment the dispatch holds no more; a draining agent whose
+// last held back one this was is looked at again, since nothing else would. The caller holds the
+// mutex.
+func (d *AgentDispatch) unwithhold(id uuid.UUID) {
+	for _, agent := range d.agents {
+		if !agent.withheld[id] {
+			continue
+		}
+		delete(agent.withheld, id)
+		if len(agent.withheld) == 0 {
+			d.confirmDrainedLocked(agent)
+		}
+	}
 }

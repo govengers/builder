@@ -112,6 +112,7 @@ func (d *AgentDispatch) forgetUnit(id uuid.UUID, held dispatched) {
 	d.endCopy(id, held)
 	delete(d.units, id)
 	delete(d.tracks, id)
+	d.unwithhold(id)
 	delete(d.running, id)
 }
 

@@ -111,9 +111,13 @@ type Repositories struct {
 	cutting chan struct{}
 	// cutWaits counts the cuts that wait for a collection's window, without the place.
 	cutWaits atomic.Int32
+	// publisher, when set, is told of every change (Publish).
+	publisher Publisher
 	// stopped is a test's seam: true ends a swap after that step, as a stop of the process would.
 	stopped func(step int) bool
-	// sync syncs one path of a new copy: syncPath, which a test wraps.
+	// unsynced is told a directory of a swap that could not be synced (OnSyncFailure).
+	unsynced func(path string, err error)
+	// sync syncs one path of a copy: syncPath, which a test wraps.
 	sync func(path string) error
 	// checks are what this process knows of its repositories (check.go).
 	checking sync.Mutex
@@ -587,6 +591,19 @@ func (r *Repositories) DropPushed(ctx context.Context, project, run uuid.UUID, s
 	return err
 }
 
+// Land writes the run's pushed ref at commit, which the repository has whole: the ref the run's
+// own push would have made, where another run's brought the same commit (B67, B167).
+func (r *Repositories) Land(ctx context.Context, project, run uuid.UUID, commit string) error {
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
+	if err != nil {
+		return err
+	}
+	defer release()
+	path := r.Path(project)
+	_, err = r.git(ctx, path, gitCall{refs: path, arguments: []string{"update-ref", runRefs + run.String(), commit}})
+	return err
+}
+
 // PushedRefs are the commits the run's pushed and accepted refs name.
 func (r *Repositories) PushedRefs(ctx context.Context, project, run uuid.UUID) (model.PushedRefs, error) {
 	if err := r.Ensure(ctx, project); err != nil {
@@ -614,13 +631,9 @@ func (r *Repositories) Unbased(ctx context.Context, project uuid.UUID) (map[uuid
 	if err := r.Ensure(ctx, project); err != nil {
 		return nil, err
 	}
-	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", runRefs, acceptedRefs, baseRefs, retiredRefs}})
-	if err != nil {
-		return nil, err
-	}
 	unbased, based := map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
-	for line := range strings.Lines(string(output)) {
-		ref := strings.TrimSpace(line)
+	err := r.lines(ctx, r.Path(project), gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", runRefs, acceptedRefs, baseRefs, retiredRefs}}, func(line []byte) error {
+		ref := string(line)
 		run, err := uuid.Parse(ref[strings.LastIndex(ref, "/")+1:])
 		switch {
 		case err != nil:
@@ -629,6 +642,10 @@ func (r *Repositories) Unbased(ctx context.Context, project uuid.UUID) (map[uuid
 		default:
 			based[run] = true
 		}
+		return nil //nolint:nilerr // a ref that names no run is skipped
+	})
+	if err != nil {
+		return nil, err
 	}
 	maps.DeleteFunc(unbased, func(run uuid.UUID, _ bool) bool { return based[run] })
 	return unbased, nil
@@ -736,6 +753,53 @@ func (r *Repositories) writeBase(ctx context.Context, path, tree string) (string
 		}
 	}
 	return "", errors.Join(failures...)
+}
+
+// EnsureBaseCommits writes P(T) of each tree the repository lacks it of (B167): the commit a push
+// on that tree's base stands on. One git reads which are there; only the missing are written.
+func (r *Repositories) EnsureBaseCommits(ctx context.Context, project uuid.UUID, trees []string) error {
+	if len(trees) == 0 {
+		return nil
+	}
+	if err := r.Ensure(ctx, project); err != nil {
+		return err
+	}
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
+	if err != nil {
+		return err
+	}
+	defer release()
+	path := r.Path(project)
+	var commits strings.Builder
+	for _, tree := range trees {
+		commit, err := BaseCommitID(tree)
+		if err != nil {
+			return err
+		}
+		commits.WriteString(commit + "\n")
+	}
+	var missing []string
+	index := 0
+	// Streamed, as every listing that grows with what is asked: a cut answer would skip trees.
+	err = r.lines(ctx, path, gitCall{arguments: []string{"cat-file", "--batch-check=%(objectname)"}, stdin: strings.NewReader(commits.String())}, func(answer []byte) error {
+		if bytes.HasSuffix(answer, []byte(" missing")) {
+			missing = append(missing, trees[index])
+		}
+		index++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if index != len(trees) {
+		return fmt.Errorf("git: cat-file answered %d of %d objects", index, len(trees))
+	}
+	for _, tree := range missing {
+		if _, err := r.writeBase(ctx, path, tree); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // TreeOf answers the tree of a commit the project's repository holds; model.ErrCommitNotFound
@@ -870,6 +934,7 @@ const mirrorStderrBytes = 64 << 10
 // hooks unless the configuration names them, no submodules and no prompts.
 func (r *Repositories) git(ctx context.Context, directory string, call gitCall) ([]byte, error) {
 	if call.refs != "" {
+		defer r.refsWritten(call.refs)
 		return r.gitWritingRefs(ctx, directory, call)
 	}
 	return r.run(ctx, directory, call)

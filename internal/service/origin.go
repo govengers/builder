@@ -92,6 +92,8 @@ type OriginService struct {
 	woken   func(runs []uuid.UUID)
 	// fetching counts the fetches under way, which Run waits for before it returns.
 	fetching sync.WaitGroup
+	// ends is closed, and made anew, as a fetch of the current period ends (origin_source.go).
+	ends chan struct{}
 }
 
 // originState is one project's admission (B112): at most one fetch, the interval between starts,
@@ -112,6 +114,8 @@ type originState struct {
 	early      bool
 	counts     bool
 	staleSince map[MirrorStep]time.Time
+	// fetched is the origin generation of this period's last successful fetch, nil before one.
+	fetched *int64
 }
 
 // OriginServiceOptions are the dependencies of an OriginService.
@@ -161,6 +165,7 @@ func NewOriginService(options *OriginServiceOptions) (*OriginService, error) {
 		emitter: options.Emitter, ended: options.Ended, woken: options.Woken, states: map[uuid.UUID]*originState{}, waits: map[uuid.UUID]*originWait{}, imports: map[uuid.UUID]int{},
 		ladder: orLadder(options.RetryLadder), feed: options.ChangeFeed, secrets: orSecrets(options.Secrets),
 		targets: targetRegistry{byName: map[string]WebhookTarget{}, names: map[uuid.UUID]string{}},
+		ends:    make(chan struct{}),
 	}, nil
 }
 
@@ -477,6 +482,11 @@ func (s *OriginService) finished(run context.Context, project uuid.UUID, number 
 	} else {
 		s.decided(project, state, fetch.failedSteps())
 	}
+	if fetch.Succeeded() {
+		state.fetched = &fetch.Generation
+	}
+	close(s.ends)
+	s.ends = make(chan struct{})
 	s.schedule()
 	return waiting
 }
@@ -498,6 +508,7 @@ func (s *OriginService) fetch(run context.Context, project uuid.UUID, number uin
 	ctx, cancel := context.WithTimeout(run, s.limits.Budget)
 	defer cancel()
 	fetch := s.fetchSteps(ctx, project)
+	fetch.PeriodEnded = func() bool { return run.Err() != nil }
 	fetch.Duration = time.Since(began)
 	s.report(project, fetch)
 	if s.ended != nil {

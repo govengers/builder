@@ -47,7 +47,7 @@ func streamPack(ginContext *gin.Context, contentType string, serve func(ctx cont
 		panic(http.ErrAbortHandler)
 	case errors.Is(err, model.ErrObjectsCollected):
 		we.Err("objects.collected", err)
-		header.Set("Retry-After", agentObjectsRetryAfter)
+		header.Set("Retry-After", refusedRetryAfter(err))
 		header.Del("Content-Type")
 		ginContext.AbortWithStatus(http.StatusServiceUnavailable)
 	default:

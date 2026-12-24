@@ -80,9 +80,10 @@ func (q *Queries) ClaimHandover(ctx context.Context, arg ClaimHandoverParams) (i
 	return result.RowsAffected(), nil
 }
 
-const confirmLeadership = `-- name: ConfirmLeadership :execrows
+const confirmLeadership = `-- name: ConfirmLeadership :one
 UPDATE leadership SET confirmed_at = clock_timestamp()
 WHERE singleton AND epoch = $1 AND process = $2
+RETURNING confirmed_at::timestamptz
 `
 
 type ConfirmLeadershipParams struct {
@@ -92,12 +93,11 @@ type ConfirmLeadershipParams struct {
 
 // No row is a leader that another one replaced; PostgreSQL checks the condition again after a wait
 // for the raise's row lock.
-func (q *Queries) ConfirmLeadership(ctx context.Context, arg ConfirmLeadershipParams) (int64, error) {
-	result, err := q.db.Exec(ctx, confirmLeadership, arg.Epoch, arg.Process)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+func (q *Queries) ConfirmLeadership(ctx context.Context, arg ConfirmLeadershipParams) (time.Time, error) {
+	row := q.db.QueryRow(ctx, confirmLeadership, arg.Epoch, arg.Process)
+	var confirmed_at time.Time
+	err := row.Scan(&confirmed_at)
+	return confirmed_at, err
 }
 
 const countInstallationSessions = `-- name: CountInstallationSessions :one
@@ -339,6 +339,44 @@ func (q *Queries) LeadershipTableExists(ctx context.Context) (bool, error) {
 	return present, err
 }
 
+const listServerPeers = `-- name: ListServerPeers :many
+SELECT process, address FROM server_processes
+WHERE process <> $1 AND address <> '' AND seen_at > clock_timestamp() - make_interval(secs => $2::float8)
+ORDER BY process
+LIMIT 32
+`
+
+type ListServerPeersParams struct {
+	Process       string
+	WithinSeconds float64
+}
+
+type ListServerPeersRow struct {
+	Process string
+	Address string
+}
+
+// The other servers that say where they are reached and reported lately.
+func (q *Queries) ListServerPeers(ctx context.Context, arg ListServerPeersParams) ([]ListServerPeersRow, error) {
+	rows, err := q.db.Query(ctx, listServerPeers, arg.Process, arg.WithinSeconds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListServerPeersRow{}
+	for rows.Next() {
+		var i ListServerPeersRow
+		if err := rows.Scan(&i.Process, &i.Address); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockLeadership = `-- name: LockLeadership :exec
 SELECT pg_advisory_lock($1::bigint)
 `
@@ -537,4 +575,56 @@ func (q *Queries) TryLockLeadership(ctx context.Context, lockKey int64) (bool, e
 	var taken bool
 	err := row.Scan(&taken)
 	return taken, err
+}
+
+const viewLeader = `-- name: ViewLeader :one
+SELECT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+    WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+        AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
+        AND l.classid = ($1::bigint >> 32)::oid AND l.objid = ($1::bigint & 4294967295)::oid
+        AND a.application_name <> $2::text
+) AS held,
+    EXISTS (
+        SELECT 1 FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+        WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+            AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
+            AND l.classid = ($1::bigint >> 32)::oid AND l.objid = ($1::bigint & 4294967295)::oid
+            AND a.application_name <> $2::text
+            AND right(a.application_name, length(s.process) + 3) = ':' || s.process || ':k'
+    ) AS held_by_process,
+    s.epoch, coalesce(s.process, '')::text AS process, coalesce(p.address, '')::text AS address,
+    clock_timestamp()::timestamptz AS now
+FROM leadership s LEFT JOIN server_processes p ON p.process = s.process
+WHERE s.singleton
+`
+
+type ViewLeaderParams struct {
+	LockKey        int64
+	OwnLockSession string
+}
+
+type ViewLeaderRow struct {
+	Held          bool
+	HeldByProcess bool
+	Epoch         int64
+	Process       string
+	Address       string
+	Now           time.Time
+}
+
+// Who leads, as a standby's copies ask (B166): whether somebody but the asker's own lock session
+// holds the lock, whether that is the lock session of the row's process, the row's epoch and process, where that process is reached, and the database's time.
+func (q *Queries) ViewLeader(ctx context.Context, arg ViewLeaderParams) (ViewLeaderRow, error) {
+	row := q.db.QueryRow(ctx, viewLeader, arg.LockKey, arg.OwnLockSession)
+	var i ViewLeaderRow
+	err := row.Scan(
+		&i.Held,
+		&i.HeldByProcess,
+		&i.Epoch,
+		&i.Process,
+		&i.Address,
+		&i.Now,
+	)
+	return i, err
 }

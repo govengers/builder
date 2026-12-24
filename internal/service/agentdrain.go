@@ -21,7 +21,11 @@ import (
 func (d *AgentDispatch) confirmDrained(key uuid.UUID) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
-	agent := d.agents[key]
+	d.confirmDrainedLocked(d.agents[key])
+}
+
+// confirmDrainedLocked is confirmDrained for a caller that holds the mutex.
+func (d *AgentDispatch) confirmDrainedLocked(agent *dispatchedAgent) {
 	if agent == nil || !agent.draining || agent.confirmed || agent.confirming || !d.confirms(agent) {
 		return
 	}
@@ -114,6 +118,11 @@ func (d *AgentDispatch) answerDrain(ctx context.Context, agent *dispatchedAgent,
 	}
 	if sent, err := d.deliverOneLacking(agent, running); sent {
 		return false, err
+	}
+	if len(agent.withheld) > 0 {
+		agent.confirming = false // not drained: Reconsider sends them and looks again
+		d.mutex.Unlock()
+		return true, nil
 	}
 	if full {
 		agent.confirming = false

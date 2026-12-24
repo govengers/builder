@@ -4,6 +4,7 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -77,3 +78,7 @@ func (v violations) err() error {
 	}
 	return &ValidationError{Fields: maps.Clone(v)}
 }
+
+// ErrCatchingUp is a request about a project a new leader has not caught up with yet (B166): it is
+// tried again shortly, as one a collection keeps out is.
+var ErrCatchingUp = fmt.Errorf("the server is catching up after a takeover: %w", ErrObjectsCollected)

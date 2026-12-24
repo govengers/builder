@@ -68,7 +68,7 @@ spec:
                   key: database-url
             - name: SEAL_KEYS
               valueFrom:
-                secretKeyRef: {name: builder-server, key: seal-keys, optional: true}
+                secretKeyRef: {name: builder-server, key: seal-keys} # required with standbys (B166)
             - name: BOOTSTRAP_ADMIN_KEY
               valueFrom:
                 secretKeyRef: {name: builder-server, key: bootstrap-admin-key, optional: true}

@@ -176,7 +176,7 @@ func (r *Repositories) swap(project uuid.UUID, staged string) error {
 	if r.stoppedAt(swapRenamed) {
 		return errStopped
 	}
-	if err := errors.Join(syncPath(r.repositories), syncPath(r.staging)); err != nil {
+	if err := r.syncEntries(r.repositories, r.staging); err != nil {
 		return err
 	}
 	if r.stoppedAt(swapReplaced) {
@@ -217,7 +217,7 @@ func (r *Repositories) setAside(path, former string) (bool, error) {
 	if r.stoppedAt(swapMoved) {
 		return true, errStopped
 	}
-	return true, errors.Join(syncPath(r.staging), syncPath(r.repositories))
+	return true, r.syncEntries(r.staging, r.repositories)
 }
 
 // RecoverCopies puts back every repository a swap moved aside and did not replace, and removes
@@ -280,10 +280,33 @@ func (r *Repositories) retireFormer(project uuid.UUID) error {
 	if err := os.RemoveAll(r.former(project)); err != nil {
 		return fmt.Errorf("git: remove a former repository of %s: %w", project, err)
 	}
-	if err := r.sync(r.staging); !errors.Is(err, fs.ErrNotExist) {
-		return err
+	return r.syncEntries(r.staging)
+}
+
+// OnSyncFailure has told a directory of a swap that could not be synced: a failed disk, on which
+// the swap's renames may not last (B166). Set it before anything copies.
+func (r *Repositories) OnSyncFailure(told func(path string, err error)) { r.unsynced = told }
+
+// Directories are where the repositories and the swaps' staged ones lie, below the data
+// directory.
+func (r *Repositories) Directories() []string {
+	return []string{filepath.Base(r.repositories), filepath.Base(r.staging)}
+}
+
+// syncEntries syncs directories a swap renames in; one that is not there has nothing to sync.
+func (r *Repositories) syncEntries(directories ...string) error {
+	var failures []error
+	for _, directory := range directories {
+		err := r.sync(directory)
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if r.unsynced != nil {
+			r.unsynced(directory, err)
+		}
+		failures = append(failures, err)
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 // recoverCopy puts the project's former repository back where the project's place is empty.
@@ -318,7 +341,7 @@ func (r *Repositories) recoverCopy(project uuid.UUID) error {
 		return fmt.Errorf("git: put the repository of %s back: %w", project, err)
 	}
 	r.unchecked(project)
-	return errors.Join(syncPath(r.repositories), syncPath(r.staging))
+	return r.syncEntries(r.repositories, r.staging)
 }
 
 // syncTree syncs every file and directory below and including root.
