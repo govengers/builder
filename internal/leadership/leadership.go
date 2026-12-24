@@ -154,14 +154,10 @@ type Leader struct {
 	reporter *reporter      // the report session of the confirmations and looks, with standbys
 	reports  *reporter      // the report session of the process's own row
 	deposed  atomic.Bool    // a confirmation found another leader
-	slowed   atomic.Int64   // when the last report was slow or failed, in Unix nanoseconds
-	reported atomic.Int64   // when the last fast report was committed
+	pace     pace           // how the database answers the reports
+	standing atomic.Int32   // a standing: what the last look learnt of whether this server may lead
 	stopped  chan struct{}  // closed by Close: ends the reports
 	ongoing  sync.WaitGroup // the reports
-	// committed is when the last report was committed, in Unix nanoseconds; outdated that the schema
-	// was last seen newer than this release's.
-	committed atomic.Int64
-	outdated  atomic.Bool
 }
 
 // New checks the options and draws the process id; it connects nothing.
@@ -186,7 +182,7 @@ func New(options *Options) (*Leader, error) {
 	if resolved.Wait == nil {
 		ceiling := resumeCap
 		if resolved.Standbys {
-			ceiling = timing.Retry
+			ceiling = timing.Retry * 5 / 6 // with its jitter at most Retry (B160)
 		}
 		resolved.Wait = backoffTo(ceiling)
 	}
@@ -206,6 +202,7 @@ func New(options *Options) (*Leader, error) {
 		timing: timing, stopped: make(chan struct{}), lockName: lockName,
 		options: resolved, name: name, prefix: prefix, configuration: configuration, metrics: resolved.Metrics,
 		state: StateStandby, changed: make(chan struct{}), lost: make(chan string, 1),
+		pace:     pace{fast: timing.Fast},
 		sessions: map[*pgx.Conn]uint64{}, fences: map[*fence]struct{}{},
 	}
 	if resolved.Standbys {
@@ -298,21 +295,33 @@ func (l *Leader) noteAcquired() {
 	l.acquired = time.Now()
 }
 
-// lock opens the lock session and takes the lock on it, then refuses a database whose row names
-// another installation.
-func (l *Leader) lock(ctx context.Context) (*lockSession, error) {
+// openLock opens a lock session, judged as every session that commits for the leadership.
+func (l *Leader) openLock(ctx context.Context) (*lockSession, error) {
 	session, err := openLockSession(ctx, l.configuration)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errNoDatabase, err)
 	}
 	err = session.run(ctx, func(connection *pgx.Conn) error {
 		settings, err := l.options.Repository.Settings(ctx, connection)
 		if err != nil {
 			return err
 		}
-		if err := l.admitsOwn(settings, l.lockName); err != nil {
-			return err
-		}
+		return l.admitsOwn(settings, l.lockName)
+	})
+	if err != nil {
+		return nil, errors.Join(err, session.close())
+	}
+	return session, nil
+}
+
+// lock opens the lock session and waits on it for the lock, as a server without standbys does,
+// then refuses a database whose row names another installation.
+func (l *Leader) lock(ctx context.Context) (*lockSession, error) {
+	session, err := l.openLock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	err = session.run(ctx, func(connection *pgx.Conn) error {
 		if err := l.options.Repository.Lock(ctx, connection, LockKey); err != nil {
 			return err
 		}
@@ -320,21 +329,26 @@ func (l *Leader) lock(ctx context.Context) (*lockSession, error) {
 		// counts from a time the former leader still held it; and before any read, so that a
 		// slow one does not move the graces back.
 		l.noteAcquired()
-		owner, _, err := l.options.Repository.Owner(ctx, connection)
-		switch {
-		case errors.Is(err, repository.ErrNoLeadership):
-			return nil
-		case err != nil:
-			return err
-		case owner != l.options.Installation:
-			return foreign(owner)
-		}
-		return nil
+		return l.ownInstallation(ctx, connection)
 	})
 	if err != nil {
 		return nil, errors.Join(err, session.close())
 	}
 	return session, nil
+}
+
+// ownInstallation refuses a database whose row names another installation.
+func (l *Leader) ownInstallation(ctx context.Context, connection *pgx.Conn) error {
+	owner, _, err := l.options.Repository.Owner(ctx, connection)
+	switch {
+	case errors.Is(err, repository.ErrNoLeadership):
+		return nil
+	case err != nil:
+		return err
+	case owner != l.options.Installation:
+		return foreign(owner)
+	}
+	return nil
 }
 
 func foreign(owner uuid.UUID) error {
@@ -375,6 +389,9 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained,
 	held, err = l.drain(ctx, session)
 	if err == nil && raiseFirst {
 		err = l.options.Migrate(ctx, session.database)
+	}
+	if err == nil {
+		err = l.confirmAdmission(ctx)
 	}
 	return held, stop, err
 }
@@ -432,8 +449,8 @@ type ownership struct {
 	stop    context.CancelFunc
 	done    chan struct{}
 	broken  bool // the session ended under the watch; read once done is closed
-	// confirmed is closed once the leadership was confirmed; nil without standbys.
-	confirmed  chan struct{}
+	// lapse pauses the server unless a confirmation puts it off; nil without standbys.
+	lapse      *time.Timer
 	confirming sync.WaitGroup
 }
 
@@ -450,11 +467,13 @@ func (l *Leader) own(ready drained) {
 	l.generation++
 	l.admitted = true
 	l.live.Store(l.generation)
+	if l.options.Standbys {
+		held.lapse = time.AfterFunc(l.timing.Unconfirmed, func() { l.lapsed(held) })
+	}
 	l.mutex.Unlock()
 	if l.options.Standbys {
-		held.confirmed = make(chan struct{})
 		epoch := l.Epoch()
-		held.confirming.Go(func() { l.confirm(watching, epoch, held.confirmed) })
+		held.confirming.Go(func() { l.confirm(watching, epoch, func() { l.renew(held) }) })
 	}
 	go func() {
 		defer close(held.done)
@@ -477,6 +496,9 @@ func (l *Leader) unwatch() *lockSession {
 		return nil
 	}
 	held.stop()
+	if held.lapse != nil {
+		held.lapse.Stop() // nothing renews it any more: it is no owner's
+	}
 	<-held.done
 	held.confirming.Wait()
 	if held.broken {
@@ -598,8 +620,8 @@ func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error 
 	defer release()
 	bounded, cancel := context.WithTimeout(fenced, resumeAttemptTimeout)
 	defer cancel()
-	err := l.awaitConfirmation(bounded)
-	if err == nil && hooks.Establish != nil {
+	var err error
+	if hooks.Establish != nil {
 		err = hooks.Establish(bounded)
 	}
 	if err == nil {
@@ -733,6 +755,9 @@ func (l *Leader) resume(ctx context.Context, attempt int) error {
 		if err == nil {
 			held, err = l.drain(attemptContext, session)
 		}
+		if err == nil {
+			err = l.confirmAdmission(attemptContext)
+		}
 	}
 	if err != nil && session != nil {
 		err = errors.Join(err, session.close())
@@ -791,6 +816,9 @@ func (l *Leader) becomeLocked(state State) {
 	}
 	l.state = state
 	l.metrics.setState(state)
+	if state != StateLeading {
+		l.metrics.warmStandbys.Set(0)
+	}
 	close(l.changed)
 	l.changed = make(chan struct{})
 }

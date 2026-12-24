@@ -73,13 +73,20 @@ UPDATE leadership SET confirmed_at = clock_timestamp()
 WHERE singleton AND epoch = @epoch AND process = @process;
 
 -- name: ReportServerProcess :exec
-INSERT INTO server_processes (process, address, release, schema_version, state, seen_at)
-VALUES (@process, @address, @release, @schema_version, @state, clock_timestamp())
+INSERT INTO server_processes (process, address, release, schema_version, state, healthy, seen_at)
+VALUES (@process, @address, @release, @schema_version, @state, @healthy, clock_timestamp())
 ON CONFLICT (process) DO UPDATE SET address = EXCLUDED.address, release = EXCLUDED.release,
-    schema_version = EXCLUDED.schema_version, state = EXCLUDED.state, seen_at = EXCLUDED.seen_at;
+    schema_version = EXCLUDED.schema_version, state = EXCLUDED.state,
+    healthy = EXCLUDED.healthy, seen_at = EXCLUDED.seen_at;
 
 -- name: DeleteGoneServerProcesses :exec
 DELETE FROM server_processes WHERE seen_at < clock_timestamp() - interval '1 day';
+
+-- name: CountWarmStandbys :one
+-- The standbys that could take over (B164): they said so in a report that is not old.
+SELECT count(*) FROM server_processes
+WHERE process <> @process AND state = 'standby' AND healthy
+    AND seen_at > clock_timestamp() - make_interval(secs => @stale_seconds::float8);
 
 -- name: ObserveLeader :one
 -- What a standby looks at (B162): who holds the lock, and what the row says.

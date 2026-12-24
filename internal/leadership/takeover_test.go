@@ -344,3 +344,90 @@ func TestConfirmCommitsAtItsCall(t *testing.T) {
 	require.ErrorIs(t, testapplication.Receive(t, leader.ended, leaderEvent, "the leader's end"), leadership.ErrDeposed)
 	testapplication.Send(t, leader.ended, nil, leaderEvent, "leader.ended") // for the cleanup
 }
+
+// A claim and an end take only a leader that is still as it was seen: one that confirmed since
+// came back (B162).
+func TestALeaderThatCameBackIsNeitherClaimedNorEnded(t *testing.T) {
+	t.Parallel()
+	url, installation := led(t)
+	test := administration(t, url)
+	records := repository.NewLeadershipRepository()
+	process := "aaaaaaaaaaaaaaaa"
+	_, err := test.Exec(t.Context(), "UPDATE leadership SET process = $1, confirmed_at = clock_timestamp()", process)
+	require.NoError(t, err)
+	stopped := holder(t, url, leadership.SessionPrefix(installation)+process+":k")
+	standby := named(t, url, "one")
+	times := repository.ClaimTimes{Cooldown: 10 * time.Minute, Abandoned: 10 * time.Second}
+	observe := func() repository.Observation {
+		seen, err := records.Observe(t.Context(), test)
+		require.NoError(t, err)
+		return seen
+	}
+	confirm := func() {
+		_, err := test.Exec(t.Context(), "UPDATE leadership SET confirmed_at = clock_timestamp()")
+		require.NoError(t, err)
+	}
+
+	seen := observe()
+	confirm()
+	won, err := records.Claim(t.Context(), standby, seen, "one", times)
+	require.NoError(t, err)
+	require.False(t, won, "no claim on a leader that confirmed since")
+
+	seen = observe()
+	won, err = records.Claim(t.Context(), standby, seen, "one", times)
+	require.NoError(t, err)
+	require.True(t, won)
+	confirm()
+	for _, raised := range []bool{true, false} {
+		ended, err := records.End(t.Context(), standby, seen, raised, "one")
+		require.NoError(t, err)
+		require.False(t, ended, "raised %t", raised)
+	}
+	require.NoError(t, stopped.Ping(t.Context()))
+}
+
+// A holder that raised and never confirmed may be in the middle of a migration: it has the longer
+// patience (B162).
+func TestAHolderThatNeverConfirmedHasTheLongerPatience(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	installation := uuid.New()
+	stalled := quick()
+	stalled.Confirm, stalled.Unconfirmed = time.Hour, time.Hour
+	first := lead(t, newStandby(t, url, installation, stalled), nil)
+	_, err := administration(t, url).Exec(t.Context(), "UPDATE leadership SET confirmed_at = NULL")
+	require.NoError(t, err)
+
+	patient := quick()
+	patient.Still, patient.StillUnconfirmed = time.Second, time.Hour
+	acquired := waiting(t, newStandby(t, url, installation, patient))
+	select {
+	case err := <-acquired:
+		t.Fatalf("the standby took over: %v", err)
+	case <-time.After(5 * time.Second): //nolint:forbidigo // an absence has no event
+	}
+	require.NoError(t, first.Available())
+}
+
+// A leader that a confirmation found replaced drains nothing on its way out: the sessions are its
+// successor's.
+func TestAReplacedLeaderEndsNobodysSession(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	installation := uuid.New()
+	timing := quick()
+	timing.Confirm, timing.Unconfirmed = time.Hour, time.Hour
+	leader := lead(t, newStandby(t, url, installation, timing), nil)
+	successors := named(t, url, leadership.SessionPrefix(installation)+"ffffffffffffffff")
+	// The row names another leader, under the same epoch: only the confirmation can tell.
+	_, err := administration(t, url).Exec(t.Context(), "UPDATE leadership SET process = 'ffffffffffffffff'")
+	require.NoError(t, err)
+
+	require.ErrorIs(t, leader.Confirm(t.Context()), repository.ErrReplaced)
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
+	require.ErrorIs(t, testapplication.Receive(t, leader.ended, leaderEvent, "the leader's end"), leadership.ErrDeposed)
+	require.NoError(t, successors.Ping(t.Context()))
+	testapplication.Send(t, leader.ended, nil, leaderEvent, "leader.ended") // for the cleanup
+}

@@ -109,6 +109,15 @@ func unreplicated(t *testing.T, test *pgx.Conn) {
 	}
 }
 
+// replicatedAgain lets commits wait for no standby again.
+func replicatedAgain(t *testing.T, test *pgx.Conn) {
+	t.Helper()
+	for _, statement := range []string{`ALTER SYSTEM RESET synchronous_standby_names`, `SELECT pg_reload_conf()`} {
+		_, err := test.Exec(t.Context(), statement)
+		require.NoError(t, err)
+	}
+}
+
 // commitWaits commits once on probe, and says whether that commit waited for the standby; it
 // cancels the wait it found.
 func commitWaits(t *testing.T, test, probe *pgx.Conn) bool {
@@ -508,9 +517,9 @@ func TestAReloadLoosensNoAdmittedSession(t *testing.T) {
 	go func() { acquired <- successor.Acquire(t.Context()) }()
 	require.Eventually(t, func() bool {
 		var waiting bool
-		err := test.QueryRow(t.Context(), "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)").Scan(&waiting)
+		err := test.QueryRow(t.Context(), "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1)", successor.ApplicationName()+":k").Scan(&waiting)
 		return err == nil && waiting
-	}, leaderEvent, 10*time.Millisecond, "the successor's wait for the lock")
+	}, leaderEvent, 10*time.Millisecond, "the successor asks for the lock")
 	require.Eventually(t, func() bool {
 		var reported int
 		err := test.QueryRow(t.Context(), "SELECT count(*) FROM server_processes WHERE process = $1", successor.Process()).Scan(&reported)

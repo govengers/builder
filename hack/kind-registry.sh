@@ -29,6 +29,14 @@ HOSTS
     docker tag "$IMAGE_LIBRARY/alpine:3.22" localhost:5000/sandbox:ci
     docker push localhost:5000/builder:ci
     docker push localhost:5000/sandbox:ci
+    # The suite with standbys rolls a next release over this one: the same tree with one migration more.
+    if [ "$cluster" = standbys ]; then
+        next="$RUNNER_TEMP/next"
+        cp -R . "$next"
+        printf -- '-- +goose Up\nSELECT 1;\n' >"$next/internal/database/migrations/99990_next_release.sql"
+        docker build -f "$next/docker/server.Dockerfile" --build-arg VERSION=ci-next -t localhost:5000/builder:ci-next "$next"
+        docker push localhost:5000/builder:ci-next
+    fi
     go build -ldflags=-X=main.version=ci -o "$RUNNER_TEMP/builder" ./cmd/builder
 } >&2
 echo "BUILDER_KIND_REGISTRY_ADDRESS=$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' kind-registry)"

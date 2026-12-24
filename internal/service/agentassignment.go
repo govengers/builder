@@ -140,9 +140,9 @@ func (d *AgentDispatch) unitEnded(ended model.Assignment, key uuid.UUID, fence i
 		d.readImage(built) // before the first unit is offered
 	}
 	if agent != nil {
-		agent.settle(id, fence, model.RunStateFinished, false) // a build's or unit's promotes no cache of its run
+		d.settleOn(agent, id, fence, model.RunStateFinished, false) // a build's or unit's promotes no cache of its run
 		if other != 0 {
-			agent.settle(id, other, model.RunStateFinished, false)
+			d.settleOn(agent, id, other, model.RunStateFinished, false)
 		}
 	}
 	d.assign() // the units the end made ready, or the slot it freed, go out (B123)

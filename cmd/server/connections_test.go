@@ -4,6 +4,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -64,4 +65,36 @@ func TestResetCutsEveryAcceptedConnectionSoThatNoAnswerLooksWhole(t *testing.T) 
 	require.NoError(t, err, "the later connection still serves")
 	_, err = io.ReadAll(response.Body)
 	require.ErrorIs(t, err, syscall.ECONNRESET, "reset, not closed: a followed answer ends with an error, never as complete")
+}
+
+// Without standbys nothing is wrapped; with them a connection still half closes and copies as its
+// TCP connection does, which net/http asks each for.
+func TestOnlyWithStandbysIsAConnectionWrappedAndItStaysATCPOne(t *testing.T) {
+	t.Parallel()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, listener.Close()) }()
+	plain, none := dismissable(listener, false)
+	require.Same(t, listener, plain)
+	require.Nil(t, none)
+
+	wrapped, accepted := dismissable(listener, true)
+	require.NotNil(t, accepted)
+	client, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close()) }()
+	server, err := wrapped.Accept()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, server.Close()) }()
+	require.Implements(t, (*io.ReaderFrom)(nil), server)
+	half, ok := server.(interface{ CloseWrite() error })
+	require.True(t, ok)
+	_, err = io.Copy(server, strings.NewReader("answer"))
+	require.NoError(t, err)
+	require.NoError(t, half.CloseWrite())
+	answered, err := io.ReadAll(client)
+	require.NoError(t, err)
+	require.Equal(t, "answer", string(answered))
+	_, err = io.WriteString(client, "more")
+	require.NoError(t, err, "the other direction stays open")
 }

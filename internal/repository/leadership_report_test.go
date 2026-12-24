@@ -18,6 +18,6 @@ func TestTheReportWritesOnlyColumnsAnOlderSchemaHas(t *testing.T) {
 	written := regexp.MustCompile(`-- name: ReportServerProcess :exec\nINSERT INTO server_processes \(([^)]*)\)`).FindSubmatch(queries)
 	require.NotNil(t, written, "the report's query is not where this test looks")
 
-	require.Equal(t, "process, address, release, schema_version, state, seen_at", string(written[1]),
+	require.Equal(t, "process, address, release, schema_version, state, healthy, seen_at", string(written[1]),
 		"a new column of the report needs a release of its own: first the migration that adds it, in a later release the report that writes it (B162)")
 }

@@ -15,6 +15,9 @@ type Metrics struct {
 	pauses  *prometheus.CounterVec
 	drained prometheus.Counter
 	epoch   prometheus.Gauge
+	// warm is this server's own, warmStandbys what the leader sees of the others (B164).
+	warm         prometheus.Gauge
+	warmStandbys prometheus.Gauge
 }
 
 // NewMetrics registers the leadership's metrics, the state at standby.
@@ -36,12 +39,20 @@ func NewMetrics(registerer prometheus.Registerer, namespace string) (*Metrics, e
 			Namespace: namespace, Subsystem: "leadership", Name: "epoch",
 			Help: "The epoch this server acquired; 0 before it led.",
 		}),
+		warm: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "leadership", Name: "warm",
+			Help: "1 while this server is a standby that could take over now.",
+		}),
+		warmStandbys: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "leadership", Name: "warm_standbys",
+			Help: "The standbys the leader sees that could take over now; 0 on every other server.",
+		}),
 	}
 	for _, cause := range causes {
 		created.pauses.WithLabelValues(cause)
 	}
 	created.setState(StateStandby)
-	for _, collector := range []prometheus.Collector{created.state, created.pauses, created.drained, created.epoch} {
+	for _, collector := range []prometheus.Collector{created.state, created.pauses, created.drained, created.epoch, created.warm, created.warmStandbys} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("leadership: register metrics: %w", err)
 		}

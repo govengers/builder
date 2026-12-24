@@ -83,6 +83,25 @@ func (q *Queries) CountInstallationSessions(ctx context.Context, arg CountInstal
 	return count, err
 }
 
+const countWarmStandbys = `-- name: CountWarmStandbys :one
+SELECT count(*) FROM server_processes
+WHERE process <> $1 AND state = 'standby' AND healthy
+    AND seen_at > clock_timestamp() - make_interval(secs => $2::float8)
+`
+
+type CountWarmStandbysParams struct {
+	Process      string
+	StaleSeconds float64
+}
+
+// The standbys that could take over (B164): they said so in a report that is not old.
+func (q *Queries) CountWarmStandbys(ctx context.Context, arg CountWarmStandbysParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countWarmStandbys, arg.Process, arg.StaleSeconds)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteGoneServerProcesses = `-- name: DeleteGoneServerProcesses :exec
 DELETE FROM server_processes WHERE seen_at < clock_timestamp() - interval '1 day'
 `
@@ -358,10 +377,11 @@ func (q *Queries) RaisePromisedGrace(ctx context.Context, arg RaisePromisedGrace
 }
 
 const reportServerProcess = `-- name: ReportServerProcess :exec
-INSERT INTO server_processes (process, address, release, schema_version, state, seen_at)
-VALUES ($1, $2, $3, $4, $5, clock_timestamp())
+INSERT INTO server_processes (process, address, release, schema_version, state, healthy, seen_at)
+VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
 ON CONFLICT (process) DO UPDATE SET address = EXCLUDED.address, release = EXCLUDED.release,
-    schema_version = EXCLUDED.schema_version, state = EXCLUDED.state, seen_at = EXCLUDED.seen_at
+    schema_version = EXCLUDED.schema_version, state = EXCLUDED.state,
+    healthy = EXCLUDED.healthy, seen_at = EXCLUDED.seen_at
 `
 
 type ReportServerProcessParams struct {
@@ -370,6 +390,7 @@ type ReportServerProcessParams struct {
 	Release       string
 	SchemaVersion int64
 	State         string
+	Healthy       bool
 }
 
 func (q *Queries) ReportServerProcess(ctx context.Context, arg ReportServerProcessParams) error {
@@ -379,6 +400,7 @@ func (q *Queries) ReportServerProcess(ctx context.Context, arg ReportServerProce
 		arg.Release,
 		arg.SchemaVersion,
 		arg.State,
+		arg.Healthy,
 	)
 	return err
 }

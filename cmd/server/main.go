@@ -799,14 +799,14 @@ func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 func serve(ctx context.Context, front *front, values *configuration, apiListener, metricsListener net.Listener) error {
 	front.bound = apiListener.Addr() // before lead reads it
 	group, groupContext := errgroup.WithContext(ctx)
-	accepted := newAcceptedConnections(apiListener)
+	apiListener, accepted := dismissable(apiListener, values.standbys)
 	// The engine outlives SIGTERM: live subscribers keep getting the changes that requests commit
 	// during the readiness delay and the drain; it stops after the API drained (LAY-003).
 	engineContext, stopEngine := context.WithCancel(context.WithoutCancel(groupContext))
 	defer stopEngine()
 	group.Go(recovering(func() error {
 		defer stopEngine()
-		if err := listen(groupContext, front.api, accepted); err != nil {
+		if err := listen(groupContext, front.api, apiListener); err != nil {
 			return err
 		}
 		api := drainer{health: front, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
@@ -850,7 +850,9 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 		}))
 		// Only a paused leader with standbys dismisses its agents, and then lets go of every
 		// other connection too (B162).
-		application.agents.OnDismissal(accepted.take)
+		if accepted != nil {
+			application.agents.OnDismissal(accepted.take)
+		}
 		return application.leader.Run(groupContext, application.leadershipHooks())
 	}))
 	err := group.Wait()

@@ -115,6 +115,15 @@ groups:
           severity: critical
         annotations:
           summary: "{{ $value }} servers say they lead"
+      - alert: BuilderNoWarmStandby
+        # The leader sees no standby that could take over: losing it is an outage (design B164). Only the
+        # leader's figure counts, and only of a server that publishes its address (LEADER_SERVICE).
+        expr: builder_leadership_warm_standbys < 1 and on(job, instance) builder_leadership_state{state="leading"} == 1 and on(job, instance) builder_leader_address_published
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "no standby could take over: look at the other servers' pods, their events and logs"
       - alert: BuilderTakeovers
         # More than 3 new epochs in 10 minutes: servers that fail one after the other, or a restored database
         # older than the leader's EndpointSlice, which raises the epoch at each try until it passes (design

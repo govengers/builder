@@ -18,7 +18,7 @@ import (
 // not for safety: safety is the lock, the fenced sessions and the synchronous commit.
 type Timing struct {
 	Confirm          time.Duration // between two confirmations
-	ConfirmBound     time.Duration // of one confirmation, one report, one look: a commit's bound (B81)
+	ConfirmBound     time.Duration // of one confirmation and one report: a commit's bound (B81)
 	ClaimBound       time.Duration // of a forced takeover's claim, which proves the standby can commit
 	Abandoned        time.Duration // after it, a claim nobody followed with a raise is another's to finish
 	Unconfirmed      time.Duration // without a confirmation: the leader pauses
@@ -31,15 +31,18 @@ type Timing struct {
 	Cooldown         time.Duration // between two forced takeovers of the installation
 	Retry            time.Duration // the longest wait between two attempts
 	Precedence       time.Duration // a standby's extra wait after its database was away
+	Poll             time.Duration // between two questions for the lock
+	LookBound        time.Duration // of one question and one look of a standby
+	Stale            time.Duration // a server whose last committed report is this old could not take over
 	Dial             time.Duration // of one dial to the database
-	Stale            time.Duration // a standby whose last committed report is this old could not take over
 }
 
 var defaultTiming = Timing{
 	Confirm: 3 * time.Second, ConfirmBound: database.CommitTimeout, ClaimBound: 5 * time.Second, Abandoned: 10 * time.Second, Unconfirmed: 20 * time.Second,
 	Report: 5 * time.Second, Fast: 2 * time.Second, Look: 2 * time.Second,
 	Still: 30 * time.Second, StillUnconfirmed: 2 * time.Minute, StillUnraised: 5 * time.Second, Cooldown: 10 * time.Minute,
-	Retry: 2 * time.Second, Precedence: 3 * time.Second, Dial: 2 * time.Second, Stale: 30 * time.Second,
+	Retry: 2 * time.Second, Precedence: 3 * time.Second, Dial: 2 * time.Second,
+	Poll: 500 * time.Millisecond, LookBound: 2 * time.Second, Stale: 30 * time.Second,
 }
 
 // DefaultTiming is the timing of a server.
@@ -110,21 +113,16 @@ func (l *Leader) admitReports(ctx context.Context, connection *pgx.Conn) error {
 func (l *Leader) confirmUntil(epoch int64) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var confirming sync.WaitGroup
-	confirming.Go(func() { l.confirm(ctx, epoch, make(chan struct{})) })
+	confirming.Go(func() { l.confirm(ctx, epoch, func() {}) })
 	return func() {
 		cancel()
 		confirming.Wait()
 	}
 }
 
-// Confirm commits, now, that this process still leads (B162): what it read before the call was
-// read by a leader whose commit after it reached a second instance. Without standbys it does
-// nothing.
-func (l *Leader) Confirm(ctx context.Context) error {
-	if !l.options.Standbys {
-		return nil
-	}
-	epoch := l.Epoch()
+// commitConfirmation commits once that this process leads under epoch (B162), and pauses the server
+// when it finds another leader or its outcome is unknown.
+func (l *Leader) commitConfirmation(ctx context.Context, epoch int64) error {
 	err := l.bounded(ctx, func(ctx context.Context, connection *pgx.Conn) error {
 		return l.options.Repository.Confirm(ctx, connection, epoch, l.options.Process)
 	})
@@ -135,72 +133,95 @@ func (l *Leader) Confirm(ctx context.Context) error {
 	case errors.Is(err, database.ErrCommitUnconfirmed):
 		l.lose(causeUnsettled, err)
 	}
-	if err != nil {
-		return fmt.Errorf("confirm the leadership: %w", err)
-	}
-	return nil
+	return err
 }
 
-// bounded runs work on the report session within ConfirmBound.
-func (l *Leader) bounded(ctx context.Context, work func(ctx context.Context, connection *pgx.Conn) error) error {
-	return l.reporter.run(ctx, l.timing.ConfirmBound, work)
-}
-
-// confirm commits every Confirm that this process leads (B162), from its sessions' admission
-// until ctx ends, and pauses the server when no confirmation was committed for Unconfirmed, when
-// one was answered with a warning, or when one finds another leader.
-func (l *Leader) confirm(ctx context.Context, epoch int64, confirmed chan<- struct{}) {
-	var last error
-	lapse := time.AfterFunc(l.timing.Unconfirmed, func() { l.lose(causeUnconfirmed, nil) })
-	defer lapse.Stop()
-	first := true
-	for {
-		started := time.Now()
-		last = l.bounded(ctx, func(ctx context.Context, connection *pgx.Conn) error {
-			return l.options.Repository.Confirm(ctx, connection, epoch, l.options.Process)
-		})
-		switch {
-		case ctx.Err() != nil:
-			return
-		case last == nil:
-			lapse.Reset(l.timing.Unconfirmed)
-			if first {
-				first = false
-				close(confirmed)
-			}
-		case errors.Is(last, repository.ErrReplaced):
-			l.deposed.Store(true)
-			l.lose(causeReplaced, last)
-			return
-		case errors.Is(last, database.ErrCommitUnconfirmed):
-			l.lose(causeUnsettled, last)
-			return
-		}
-		// one that took longer than the interval is followed at once (B162)
-		if time.Since(started) <= l.timing.Confirm && sleep(ctx, l.timing.Confirm) != nil {
-			return
-		}
-	}
-}
-
-// awaitConfirmation waits for the first confirmation of this admission: a leader leads, first or
-// again, only after one.
-func (l *Leader) awaitConfirmation(ctx context.Context) error {
+// Confirm commits, now, that this process still leads (B162): what it read before the call was
+// read by a leader whose commit after it reached a second instance. Without standbys it does
+// nothing.
+func (l *Leader) Confirm(ctx context.Context) error {
 	if !l.options.Standbys {
 		return nil
 	}
 	l.mutex.Lock()
 	held := l.owner
 	l.mutex.Unlock()
-	if held == nil {
-		return ErrNotLeading
+	if err := l.commitConfirmation(ctx, l.Epoch()); err != nil {
+		return fmt.Errorf("confirm the leadership: %w", err)
 	}
-	select {
-	case <-held.confirmed:
+	l.renew(held)
+	return nil
+}
+
+// confirmAdmission commits, after everything migrated and read so far, that this process leads:
+// only then are the pool's sessions admitted (B162). It tries until it has, another leads, or ctx
+// ends. Without standbys it does nothing.
+func (l *Leader) confirmAdmission(ctx context.Context) error {
+	if !l.options.Standbys {
 		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("the leadership was not confirmed: %w", context.Cause(ctx))
 	}
+	for {
+		err := l.commitConfirmation(ctx, l.Epoch())
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, repository.ErrReplaced):
+			return fmt.Errorf("%w: %w", ErrDeposed, err)
+		}
+		if ended := sleep(ctx, l.timing.Retry); ended != nil {
+			return fmt.Errorf("the leadership was not confirmed: %w", errors.Join(ended, err))
+		}
+	}
+}
+
+// renew puts the lapse of the admission held off: a confirmation of it was committed.
+func (l *Leader) renew(held *ownership) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if held != nil && l.owner == held {
+		held.lapse.Reset(l.timing.Unconfirmed)
+	}
+}
+
+// lapsed pauses the server if held is still its admission: no confirmation of it was committed
+// for Unconfirmed.
+func (l *Leader) lapsed(held *ownership) {
+	l.mutex.Lock()
+	current := l.owner == held
+	l.mutex.Unlock()
+	if current {
+		l.lose(causeUnconfirmed, nil)
+	}
+}
+
+// confirm commits every Confirm that this process leads (B162), from the raise on until ctx ends,
+// and calls committed after each commit. One that took longer than Confirm is followed at once. A
+// commit of unknown outcome does not end it: during a claim the next one has to follow, and after
+// the admission the pause it caused ends ctx.
+func (l *Leader) confirm(ctx context.Context, epoch int64, committed func()) {
+	for {
+		started := time.Now()
+		err := l.commitConfirmation(ctx, epoch)
+		switch {
+		case ctx.Err() != nil, errors.Is(err, repository.ErrReplaced):
+			return
+		case err == nil:
+			committed()
+		}
+		if time.Since(started) <= l.timing.Confirm && sleep(ctx, l.timing.Confirm) != nil {
+			return
+		}
+	}
+}
+
+// looking runs a standby's look on the report session, bounded as one.
+func (l *Leader) looking(ctx context.Context, work func(ctx context.Context, connection *pgx.Conn) error) error {
+	return l.reporter.run(ctx, l.timing.LookBound, work)
+}
+
+// bounded runs work on the report session within ConfirmBound.
+func (l *Leader) bounded(ctx context.Context, work func(ctx context.Context, connection *pgx.Conn) error) error {
+	return l.reporter.run(ctx, l.timing.ConfirmBound, work)
 }
 
 // report starts the reports of this process's row, every Report until Close.
@@ -214,25 +235,7 @@ func (l *Leader) report() {
 		}()
 		failing := false
 		for {
-			state, _ := l.State()
-			schema, _ := database.NewestMigration() // 0 for a list that fails, as at the start it would
-			started := time.Now()
-			// on a session of its own: a slow report delays no confirmation
-			err := l.reports.run(ctx, l.timing.ConfirmBound, func(ctx context.Context, connection *pgx.Conn) error {
-				return l.options.Repository.Report(ctx, connection, repository.ProcessReport{
-					Process: l.options.Process, Address: l.options.Address, Release: l.options.Release, Schema: schema, State: string(state),
-				})
-			})
-			if err == nil {
-				l.committed.Store(time.Now().UnixNano())
-				l.lookAtSchema(ctx) // a standby queued for the lock looks no other way (CouldLead)
-			}
-			switch {
-			case err == nil && time.Since(started) < l.timing.Fast:
-				l.reported.Store(time.Now().UnixNano())
-			default:
-				l.slowed.Store(time.Now().UnixNano())
-			}
+			err := l.reportOnce(ctx)
 			if err != nil && !failing && ctx.Err() == nil {
 				we := wideevent.Begin(l.options.Emitter, "leadership.report")
 				we.Err("leadership.error", err).Bool("degraded", true).Success()
@@ -244,6 +247,37 @@ func (l *Leader) report() {
 			}
 		}
 	})
+}
+
+// reportOnce writes this process's row, on a session of its own so that a slow report delays no
+// confirmation, and counts what the metrics say of the standbys.
+func (l *Leader) reportOnce(ctx context.Context) error {
+	state, _ := l.State()
+	schema, _ := database.NewestMigration() // 0 for a list that fails, as at the start it would
+	l.pace.begin()
+	err := l.reports.run(ctx, l.timing.ConfirmBound, func(ctx context.Context, connection *pgx.Conn) error {
+		return l.options.Repository.Report(ctx, connection, repository.ProcessReport{
+			Process: l.options.Process, Address: l.options.Address, Release: l.options.Release, Schema: schema, State: string(state),
+			Healthy: standing(l.standing.Load()) == standingMayLead,
+		})
+	})
+	l.pace.answered(err)
+	l.metrics.warm.Set(0)
+	if state == StateStandby && l.CouldLead() == nil {
+		l.metrics.warm.Set(1)
+	}
+	if err != nil || state != StateLeading {
+		return err
+	}
+	var warm int64
+	err = l.reports.run(ctx, l.timing.LookBound, func(ctx context.Context, connection *pgx.Conn) (err error) {
+		warm, err = l.options.Repository.WarmStandbys(ctx, connection, l.options.Process, l.timing.Stale)
+		return err
+	})
+	if state, _ := l.State(); err == nil && state == StateLeading {
+		l.metrics.warmStandbys.Set(float64(warm))
+	}
+	return err
 }
 
 // endReports stops the reports and closes their session.

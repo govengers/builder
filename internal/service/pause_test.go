@@ -575,8 +575,18 @@ func TestAWaitingRunWhosePushLandedIsQueuedByTheResume(t *testing.T) {
 	url := postgres.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
+	// What the record says at each confirmation: the dispatcher confirms after it read the record
+	// and wrote what follows from it, so no confirmation of the resume finds a waiting run (B162).
+	confirming, waiting := connect(t, url), atomic.Int64{}
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{AfterFunc: neverFires},
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{AfterFunc: neverFires, Confirm: func(ctx context.Context) error {
+			var count int64
+			if err := confirming.QueryRow(ctx, "SELECT count(*) FROM runs WHERE state = 'waiting'").Scan(&count); err != nil {
+				return err
+			}
+			waiting.Store(count)
+			return nil
+		}},
 	})
 	projectID, _ := project(t, application)
 	requested := requestPushed(t, application)
@@ -589,6 +599,7 @@ func TestAWaitingRunWhosePushLandedIsQueuedByTheResume(t *testing.T) {
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, requested.ID).Verdict, "the resume queued the run, then it ran")
 	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "leadership.reconcile", "reconcile.first": "false"})
 	require.Equal(t, 1, reconciled["reconcile"].(map[string]any)["waiting_queued"])
+	require.Zero(t, waiting.Load(), "confirmed only after the read")
 }
 
 func TestAWaitingRunWhosePushLandedIsQueuedAtTheStart(t *testing.T) {

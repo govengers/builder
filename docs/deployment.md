@@ -344,13 +344,15 @@ and records `forced_at` and `forced_by` in the row: alert on a forced takeover. 
 `STANDBYS=true` only, never of `cmd/migrate` or of a server without the setting.
 
 `GET /api/standby` answers 200 where the server leads, or waits and could take over: a report of its own was
-committed within 30 s and no newer release migrated the database. A cluster's readiness probe asks it (design
-B164).
+committed within 30 s, it may lead, and its last schema check succeeded and found no newer release. A cluster's
+readiness probe asks it (design B164).
 
 Metrics: `builder_leadership_state{state}` (1 for `standby`, `leading` or `paused`), `builder_leadership_epoch`,
 `builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`, `unconfirmed`, `replaced`) and
-`builder_leadership_drained_sessions_total`. A server paused for minutes, or one that stays a standby, wants an
-operator.
+`builder_leadership_drained_sessions_total`, with standbys `builder_leadership_warm` (1 on a standby that could take over)
+and `builder_leadership_warm_standbys` (on the leader, how many could; 0 elsewhere). A server paused for minutes, or one that stays a standby, wants an
+operator. The alert `BuilderNoWarmStandby` says that the leader of a cluster has had no standby that could take
+over for 5 minutes.
 
 The test of a real 60 s outage under a running run is `just test-outage` (build tag `outage`); it is not part of
 `just check` and runs in no CI job yet.

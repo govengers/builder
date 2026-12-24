@@ -392,3 +392,65 @@ func TestAPanickingCloseIsContained(t *testing.T) {
 
 	require.Equal(t, []int{protocol.CloseNotLeader}, other.closedWith())
 }
+
+// The pause's check and the snapshot of what goes are one step, and an agent's close that blocks
+// holds back nothing else (B162).
+func TestTheDismissalTakesWhatIsOpenAtOnceAndWaitsForNoBlockedClose(t *testing.T) {
+	t.Parallel()
+	blocked := make(chan struct{})
+	connection := &closedConnection{blocked: blocked}
+	hub, armed := pausedHub(true, connection)
+	resumed, reset := make(chan struct{}), make(chan struct{})
+	hub.OnDismissal(func() func() {
+		go func() {
+			defer close(resumed)
+			hub.Restored()
+		}()
+		select {
+		case <-resumed:
+			t.Error("a resume came between the pause's check and the snapshot")
+		case <-time.After(100 * time.Millisecond): //nolint:forbidigo // that nothing happens has no event
+		}
+		return func() { close(reset) }
+	})
+	hub.Paused()
+	dismissed := make(chan struct{})
+	go func() {
+		defer close(dismissed)
+		(*armed)[0].work()
+	}()
+	select {
+	case <-reset:
+	case <-time.After(10 * time.Second): //nolint:forbidigo // the test's bound
+		t.Error("the blocked close holds back the reset")
+	}
+	close(blocked)
+	<-dismissed
+	<-resumed
+}
+
+// With standbys nothing that lets an agent forget goes out while the server has not confirmed that
+// it leads (B162): `settled` waits for the pause's end.
+func TestAPausedLeaderWithStandbysKeepsItsSettledUntilItLeads(t *testing.T) {
+	t.Parallel()
+	for _, standbys := range []bool{true, false} {
+		connection := &recordingConnection{}
+		dispatch, agent, _ := servingDispatch(t, connection)
+		dispatch.hub.standbys = standbys
+		run := uuid.New()
+		held := dispatched{agent: agent.key, fence: 1}
+		dispatch.settling[run] = held
+		dispatch.Pause(true)
+		dispatch.settle(t.Context(), run, held, endRead{run: &model.Run{ID: run, State: model.RunStateCancelled}, end: endedForGood})
+		if !standbys {
+			require.Len(t, connection.frames, 1, "without standbys as before")
+			continue
+		}
+		require.Empty(t, connection.frames)
+		require.True(t, dispatch.unconfirmedSince(dispatch.pausesSoFar()), "nor does a welcome go out")
+		dispatch.Pause(false)
+		require.Len(t, connection.frames, 1)
+		require.Equal(t, run, connection.frames[0].(protocol.Settled).Assignment)
+		require.False(t, dispatch.unconfirmedSince(dispatch.pausesSoFar()))
+	}
+}

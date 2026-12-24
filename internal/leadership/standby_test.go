@@ -227,6 +227,7 @@ func TestAStandbyEndsALeaderThatStandsStill(t *testing.T) {
 	var forced bool
 	require.NoError(t, test.QueryRow(t.Context(), "SELECT forced_by IS NOT NULL FROM leadership").Scan(&forced))
 	require.True(t, forced)
+	require.Subset(t, second.events.Await(t, "name", "leadership.force")["leadership"], map[string]any{"ended": true}, "the event tells what it did")
 	require.Equal(t, int64(2), epochOf(t, test))
 	testapplication.Send(t, first.resumes, struct{}{}, leaderEvent, "first.resumes")
 	require.ErrorIs(t, testapplication.Receive(t, first.ended, leaderEvent, "the former leader's end"), leadership.ErrDeposed)

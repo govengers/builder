@@ -195,19 +195,35 @@ type ProcessReport struct {
 	Release string
 	Schema  int64 // the newest migration of its release
 	State   string
+	Healthy bool // it could take over (B164)
 }
 
-// Report writes the process's own row and forgets those gone for a day.
+// Report writes the process's own row and forgets those gone for a day, each a statement of its
+// own: a standby never keeps a transaction open (B160). A warned commit is ErrCommitUnconfirmed.
 func (r *LeadershipRepository) Report(ctx context.Context, connection *pgx.Conn, report ProcessReport) error {
-	return database.InTransaction(ctx, connection, func(transaction pgx.Tx) error {
-		queries := sqlc.New(transaction)
-		if err := queries.ReportServerProcess(ctx, sqlc.ReportServerProcessParams{
-			Process: report.Process, Address: report.Address, Release: report.Release, SchemaVersion: report.Schema, State: report.State,
-		}); err != nil {
-			return err
-		}
-		return queries.DeleteGoneServerProcesses(ctx)
+	queries := sqlc.New(connection)
+	err := database.Confirmed(ctx, func(ctx context.Context) error {
+		return queries.ReportServerProcess(ctx, sqlc.ReportServerProcessParams{
+			Process: report.Process, Address: report.Address, Release: report.Release, SchemaVersion: report.Schema,
+			State: report.State, Healthy: report.Healthy,
+		})
 	})
+	if err == nil {
+		err = database.Confirmed(ctx, queries.DeleteGoneServerProcesses)
+	}
+	if err != nil {
+		return fmt.Errorf("report the server process: %w", mapError(err))
+	}
+	return nil
+}
+
+// WarmStandbys counts the other servers that reported within stale that they could take over.
+func (r *LeadershipRepository) WarmStandbys(ctx context.Context, connection *pgx.Conn, process string, stale time.Duration) (int64, error) {
+	count, err := sqlc.New(connection).CountWarmStandbys(ctx, sqlc.CountWarmStandbysParams{Process: process, StaleSeconds: stale.Seconds()})
+	if err != nil {
+		return 0, fmt.Errorf("count the warm standbys: %w", mapError(err))
+	}
+	return count, nil
 }
 
 // Observation is what a standby sees of the leader: the backend that holds the lock and its

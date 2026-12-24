@@ -64,6 +64,10 @@ func (d deliveries) has(id uuid.UUID, fence int64) bool {
 // in which the agent expects its welcome (B82).
 const agentWelcomeWait = 1500 * time.Millisecond
 
+// errNotConfirmed is a welcome read while the leadership was not confirmed (B162): the dial closes
+// with 1013 and the agent dials again.
+var errNotConfirmed = errors.New("the server has not confirmed that it leads")
+
 // errAssignmentsInFlight is a welcome that could not wait for the agent's assignments in flight:
 // the dial closes with 1013 and the agent dials again.
 var errAssignmentsInFlight = errors.New("the agent's assignments are still being written")
@@ -83,9 +87,50 @@ func (a *dispatchedAgent) freeSlots() int {
 // busySlots are the agent's slots that are not free; the caller holds the mutex.
 func (a *dispatchedAgent) busySlots() int { return a.runs - a.freeSlots() }
 
-// settle sends `settled` of the run, after the welcome (B83, B86).
-func (a *dispatchedAgent) settle(run uuid.UUID, fence int64, state model.RunState, promote bool) {
-	a.send(protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: fence, State: string(state), Promote: promote})
+// settleOn sends `settled` of the run, after the welcome (B83, B86), as tell says.
+func (d *AgentDispatch) settleOn(agent *dispatchedAgent, run uuid.UUID, fence int64, state model.RunState, promote bool) {
+	d.tell(agent, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: fence, State: string(state), Promote: promote})
+}
+
+// untold is a `settled` kept until the leadership is confirmed.
+type untold struct {
+	agent *dispatchedAgent
+	frame protocol.Settled
+}
+
+// tell sends `settled`, which lets the agent forget what it holds of the assignment: with standbys
+// only while the leadership was confirmed after the record was read (B162), else at the pause's end.
+func (d *AgentDispatch) tell(agent *dispatchedAgent, frame protocol.Settled) {
+	d.mutex.Lock()
+	if d.paused && d.hub.standbys {
+		d.untold = append(d.untold, untold{agent: agent, frame: frame})
+		d.mutex.Unlock()
+		return
+	}
+	d.mutex.Unlock()
+	agent.send(frame)
+}
+
+// takeUntold takes what was kept for connections that are still their agents' current one: another
+// connection's welcome answers it anew. The caller holds the mutex.
+func (d *AgentDispatch) takeUntold() []untold {
+	kept := slices.DeleteFunc(d.untold, func(one untold) bool { return d.agents[one.agent.key] != one.agent })
+	d.untold = nil
+	return kept
+}
+
+// unconfirmedSince says whether, with standbys, the server paused since pauses or is paused: what
+// was read then is not confirmed yet.
+func (d *AgentDispatch) unconfirmedSince(pauses int) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return d.hub.standbys && (d.paused || d.pauses != pauses)
+}
+
+func (d *AgentDispatch) pausesSoFar() int {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	return d.pauses
 }
 
 // send writes a frame to the agent in order with its assignments, or keeps it until the welcome
@@ -135,6 +180,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	d.mutex.Unlock()
 	d.assign() // the waits for its images are bounded from now, whatever the new one sends
 	defer d.beginRead()()
+	pauses := d.pausesSoFar()
 	if err := d.promiseGrace(ctx); err != nil { // before a welcome tells a fence of it
 		return AgentWelcome{}, err
 	}
@@ -166,6 +212,10 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	settled, err := d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
 	if err != nil {
 		return AgentWelcome{}, err
+	}
+	// a welcome names what the agent may forget: the agent dials again once the server leads
+	if d.unconfirmedSince(pauses) {
+		return AgentWelcome{}, errNotConfirmed
 	}
 	welcome := AgentWelcome{Assignments: assignments, Settled: settled, Sent: func() { d.welcomeSent(agent) }}
 	d.act(key, generation, actions)

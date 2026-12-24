@@ -30,6 +30,9 @@ const replicating = "&synchronous_commit=on"
 // takeover bounds a standby's takeover of a leader that stands still: 30 s unchanged and a margin.
 const takeover = time.Minute
 
+// standstillBudget is what the failover budget allows for a leader that stands still (B162).
+const standstillBudget = 40 * time.Second
+
 func startStandbys(t *testing.T) (leader, standby *builder) {
 	t.Helper()
 	database := postgres.Database(t) + replicating
@@ -60,7 +63,9 @@ func TestAStandbyLeadsWhenTheLeaderStandsStill(t *testing.T) {
 	leader, standby := startStandbys(t)
 	require.NoError(t, leader.process.Process.Signal(syscall.SIGSTOP))
 	t.Cleanup(func() { _ = leader.process.Process.Signal(syscall.SIGCONT) })
+	stopped := time.Now()
 	standby.events.await(t, takeover, leads)
+	require.Less(t, time.Since(stopped), standstillBudget)
 	require.Equal(t, http.StatusOK, standby.status(t, "/api/v1/projects"))
 
 	require.NoError(t, leader.process.Process.Signal(syscall.SIGCONT))

@@ -11,6 +11,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/database"
@@ -20,20 +22,20 @@ import (
 	"github.com/govengers/builder/internal/testdatabase"
 )
 
-// statements records what a connection sends.
-type statements struct {
-	mutex sync.Mutex
-	sent  []string
+// recorder keeps every statement a connection sends, in lower case.
+type recorder struct {
+	mutex      sync.Mutex
+	statements []string
 }
 
-func (s *statements) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-	s.sent = append(s.sent, strings.ToLower(data.SQL))
-	return ctx
+func (r *recorder) TraceQueryStart(running context.Context, _ *pgx.Conn, traced pgx.TraceQueryStartData) context.Context {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.statements = append(r.statements, strings.ToLower(traced.SQL))
+	return running
 }
 
-func (*statements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (*recorder) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // Every write of the leadership row is one statement without a transaction of the client's, so a
 // process that stands still between two messages leaves the row unlocked (B162).
@@ -43,7 +45,7 @@ func TestEveryWriteOfTheLeadershipRowIsAStatementOfItsOwn(t *testing.T) {
 	installation := uuid.New()
 	lead(t, newStandby(t, url, installation, quick()), nil).stop()
 
-	recorded := &statements{}
+	recorded := &recorder{}
 	configuration, err := pgx.ParseConfig(url)
 	require.NoError(t, err)
 	configuration.Tracer = recorded
@@ -61,8 +63,21 @@ func TestEveryWriteOfTheLeadershipRowIsAStatementOfItsOwn(t *testing.T) {
 	won, err := records.Claim(t.Context(), connection, seen, "bbbbbbbbbbbbbbbb", repository.ClaimTimes{Cooldown: time.Minute, Abandoned: time.Minute})
 	require.NoError(t, err)
 	require.True(t, won)
+	require.NoError(t, records.Report(t.Context(), connection, repository.ProcessReport{Process: "aaaaaaaaaaaaaaaa", State: "standby"}))
 
-	for _, statement := range recorded.sent {
+	// the promised grace writes the row too, from the pool
+	pooled, err := pgxpool.ParseConfig(url)
+	require.NoError(t, err)
+	pooled.ConnConfig.Tracer = recorded
+	pool, err := pgxpool.NewWithConfig(t.Context(), pooled)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	promises, err := repository.NewGracePromises(pool, func() int64 { return epoch })
+	require.NoError(t, err)
+	require.NoError(t, promises.RaisePromisedGrace(t.Context(), time.Minute))
+	require.NoError(t, promises.SetPromisedGrace(t.Context(), 0))
+
+	for _, statement := range recorded.statements {
 		require.NotContains(t, []string{"begin", "commit", "rollback"}, statement)
 	}
 }
@@ -203,28 +218,42 @@ func TestAServerThatMayNotLeadAnyMoreLeavesTheQueue(t *testing.T) {
 	}
 }
 
-// A server that got the lock looks once more: one that may not lead by then raises nothing.
+// A server that got the lock looks once more: one that may not lead by then, by what it is told or
+// by a newer schema, raises nothing.
 func TestAServerLooksOnceMoreWithTheLockInHand(t *testing.T) {
 	t.Parallel()
-	url, installation := led(t)
-	timing := quick()
-	timing.Look = time.Hour // only the two looks around the lock
-	asked := make(chan struct{}, 64)
-	var calls atomic.Int64
-	second := newStandbyWith(t, url, installation, timing, func(options *leadership.Options) {
-		options.MayLead = func() bool {
-			select {
-			case asked <- struct{}{}:
-			default:
+	for name, lose := range map[string]func(t *testing.T, test *pgx.Conn) bool{
+		"told": func(*testing.T, *pgx.Conn) bool { return false },
+		"a newer schema": func(t *testing.T, test *pgx.Conn) bool {
+			_, err := test.Exec(context.WithoutCancel(t.Context()), "INSERT INTO goose_db_version (version_id, is_applied) VALUES (999999, true)")
+			return assert.NoError(t, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			url, installation := led(t)
+			test, during := administration(t, url), administration(t, url)
+			timing := quick()
+			timing.Look = time.Hour // only the two looks around the lock
+			asked := make(chan struct{}, 64)
+			var calls atomic.Int64
+			waiting(t, newStandbyWith(t, url, installation, timing, func(options *leadership.Options) {
+				options.MayLead = func() bool {
+					call := calls.Add(1)
+					select {
+					case asked <- struct{}{}:
+					default:
+					}
+					// the first is before the lock, the second with it in hand
+					return call == 1 || call == 2 && lose(t, during)
+				}
+			}))
+			for range 3 {
+				testapplication.Receive(t, asked, leaderEvent, "a look")
 			}
-			return calls.Add(1) == 1
-		}
-	})
-	waiting(t, second)
-	for range 3 {
-		testapplication.Receive(t, asked, leaderEvent, "a look")
+			require.Equal(t, int64(1), epochOf(t, test))
+		})
 	}
-	require.Equal(t, int64(1), epochOf(t, administration(t, url)))
 }
 
 // waitingForTheLock is a lock session, named as a server's that never raised, queued for the lock.
@@ -369,4 +398,44 @@ func TestAPausedLeaderThatMayNotLeadGivesUpTheLockItKept(t *testing.T) {
 	testapplication.Receive(t, first.paused, leaderEvent, "the pause")
 	testapplication.Send(t, first.resumes, struct{}{}, leaderEvent, "first.resumes")
 	require.NoError(t, testapplication.Receive(t, acquired, leaderEvent, "the other one leads"))
+}
+
+// A confirmation answered with a warning before the admission does not end the confirming: a
+// migration may go on for longer than any standby's patience (B162).
+func TestAWarnedConfirmationDuringAMigrationIsFollowedByTheNext(t *testing.T) {
+	t.Parallel()
+	url := testdatabase.NewRestartable(t).URL()
+	installation := uuid.New()
+	lead(t, newStandby(t, url, installation, quick()), nil).stop()
+	leader, migrating, migrated := longMigration(t, url, installation, true)
+	acquiring := make(chan error, 1)
+	go func() { acquiring <- leader.Acquire(t.Context()) }()
+	t.Cleanup(leader.Close)
+	testapplication.Receive(t, migrating, leaderEvent, "the migration's start")
+	test := administration(t, url)
+
+	unreplicated(t, test)
+	require.Eventually(t, func() bool {
+		var cancelled bool
+		err := test.QueryRow(t.Context(), `SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+			WHERE wait_event = 'SyncRep' AND query LIKE '%SET confirmed_at = clock_timestamp()%'`).Scan(&cancelled)
+		if err == nil && cancelled {
+			return true
+		}
+		// A report waits before it on the same session: let it go.
+		_, _ = test.Exec(t.Context(), `SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+			WHERE wait_event = 'SyncRep' AND backend_type = 'client backend'`)
+		return false
+	}, leaderEvent, 10*time.Millisecond, "a confirmation answered with a warning")
+	var warned time.Time
+	require.NoError(t, test.QueryRow(t.Context(), "SELECT confirmed_at FROM leadership").Scan(&warned))
+	replicatedAgain(t, test)
+
+	require.Eventually(t, func() bool {
+		var confirmed time.Time
+		err := test.QueryRow(t.Context(), "SELECT confirmed_at FROM leadership").Scan(&confirmed)
+		return err == nil && confirmed.After(warned)
+	}, leaderEvent, 10*time.Millisecond, "the next confirmation")
+	close(migrated)
+	require.NoError(t, testapplication.Receive(t, acquiring, leaderEvent, "the migration"))
 }

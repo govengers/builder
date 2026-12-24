@@ -119,7 +119,7 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 			requireRegistered(t, registered.labels, rule.Alert, rule.Expr)
 		}
 	}
-	require.Equal(t, 17, alerts, "every rule read")
+	require.Equal(t, 18, alerts, "every rule read")
 }
 
 // registerLeaderAddress registers the metrics of the leader's address, which no request is made for.

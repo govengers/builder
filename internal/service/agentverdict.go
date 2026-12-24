@@ -302,7 +302,7 @@ func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, gener
 	agent, found := d.agents[key]
 	d.mutex.Unlock()
 	if found && agent.generation == generation {
-		agent.send(frame)
+		d.tell(agent, frame)
 	}
 	return true
 }

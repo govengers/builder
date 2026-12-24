@@ -100,6 +100,39 @@ tests:
         alertname: BuilderTakeovers
         exp_alerts: []
 
+  # the leader's figure alone counts, not the standbys' own 0, and a server without LEADER_SERVICE has none
+  - name: no standby could take over
+    interval: 1m
+    input_series:
+      - series: 'builder_leadership_warm_standbys{job="builder",instance="a"}'
+        values: "2x2 0x9 2x3"
+      - series: 'builder_leadership_state{job="builder",instance="a",state="leading"}'
+        values: "1x14"
+      - series: 'builder_leader_address_published{job="builder",instance="a"}'
+        values: "1x14"
+      - series: 'builder_leadership_warm_standbys{job="builder",instance="b"}'
+        values: "0x14"
+      - series: 'builder_leadership_state{job="builder",instance="b",state="leading"}'
+        values: "0x14"
+      - series: 'builder_leader_address_published{job="builder",instance="b"}'
+        values: "0x14"
+      - series: 'builder_leadership_warm_standbys{job="alone",instance="c"}'
+        values: "0x14"
+      - series: 'builder_leadership_state{job="alone",instance="c",state="leading"}'
+        values: "1x14"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: BuilderNoWarmStandby
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: BuilderNoWarmStandby
+        exp_alerts:
+          - exp_labels: {severity: warning, job: builder, instance: a}
+            exp_annotations: {summary: "no standby could take over: look at the other servers' pods, their events and logs"}
+      - eval_time: 14m
+        alertname: BuilderNoWarmStandby
+        exp_alerts: []
+
   # a database restored after the slice was deleted starts lower: 20, three minutes without a server, 11
   - name: a restore is no takeover
     interval: 1m

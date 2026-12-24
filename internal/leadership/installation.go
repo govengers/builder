@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/repository"
@@ -36,20 +38,42 @@ func Installation(ctx context.Context, options *SettleOptions) (uuid.UUID, error
 	if err != nil {
 		return uuid.Nil, err
 	}
+	dialBound(configuration, defaultTiming.Dial)
+	for {
+		settled, err := settleOnce(ctx, configuration, options)
+		switch {
+		case err == nil && settled != uuid.Nil:
+			return settled, nil
+		case err != nil && !transient(err):
+			return uuid.Nil, err
+		}
+		if ended := sleep(ctx, time.Second); ended != nil {
+			return uuid.Nil, errors.Join(ended, err)
+		}
+	}
+}
+
+// settleOnce is one look on a session of its own, whose end releases the lock.
+func settleOnce(ctx context.Context, configuration *pgx.ConnConfig, options *SettleOptions) (uuid.UUID, error) {
 	session, err := openLockSession(ctx, configuration)
 	if err != nil {
 		return uuid.Nil, err
 	}
-	defer func() { _ = session.close() }() // releases the lock with the session
-	for {
-		settled, err := settle(ctx, session, options)
-		if err != nil || settled != uuid.Nil {
-			return settled, err
-		}
-		if err := sleep(ctx, time.Second); err != nil {
-			return uuid.Nil, err
-		}
+	defer func() { _ = session.close() }()
+	return settle(ctx, session, options)
+}
+
+// transient says whether another attempt may answer where this one failed: the database was not
+// there, or it was failing over (its connections refused or ended, a standby that takes no write).
+func transient(err error) bool {
+	if errors.Is(err, ErrSessionSettings) || errors.Is(err, database.ErrQuietSession) || errors.Is(err, database.ErrCommitUnconfirmed) {
+		return errors.Is(err, database.ErrCommitUnconfirmed)
 	}
+	var answered *pgconn.PgError
+	if !errors.As(err, &answered) {
+		return true // no answer of the database: the network, a timeout, a lost connection
+	}
+	return strings.HasPrefix(answered.Code, "08") || strings.HasPrefix(answered.Code, "57P") || answered.Code == "25006"
 }
 
 // settle is one look: the row's id, or uuid.Nil while another session holds the lock of a

@@ -171,6 +171,7 @@ type AgentDispatch struct {
 	metrics dispatchMetrics
 	stages  StageObserver
 	paused  bool
+	untold  []untold // `settled` frames kept while paused (tell)
 	// holding assigns nothing while the queued runs are not all offered yet (B139); unlike a
 	// pause it leaves the deadlines to run.
 	holding bool
@@ -341,7 +342,7 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	ctx := d.ctx
 	d.mutex.Unlock()
 	if found && agent != nil {
-		agent.settle(run, held.fence, ended.State, d.promotes(ctx, ended, held.agent, held.fence))
+		d.settleOn(agent, run, held.fence, ended.State, d.promotes(ctx, ended, held.agent, held.fence))
 	}
 	if units {
 		d.unitsRunEnded(run, ended.State)
@@ -437,13 +438,18 @@ func (d *AgentDispatch) Pause(paused bool) {
 	d.mutex.Lock()
 	d.paused = paused
 	var overdue []func()
+	var kept []untold
 	if paused {
 		d.pauses++
 	}
 	if !paused {
 		overdue = d.takeOverdue()
+		kept = d.takeUntold()
 	}
 	d.mutex.Unlock()
+	for _, one := range kept {
+		one.agent.send(one.frame)
+	}
 	for _, expired := range overdue {
 		go expired()
 	}
@@ -760,7 +766,7 @@ func (d *AgentDispatch) settle(ctx context.Context, run uuid.UUID, held dispatch
 	}
 	d.mutex.Unlock()
 	if ended && agent != nil {
-		agent.settle(run, held.fence, current.State, d.promotes(ctx, *current, held.agent, held.fence))
+		d.settleOn(agent, run, held.fence, current.State, d.promotes(ctx, *current, held.agent, held.fence))
 	}
 }
 

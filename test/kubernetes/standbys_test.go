@@ -6,10 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +32,12 @@ const (
 	nodePort = "30080"
 	// takeover is what a change of leader may take, the node's drain included.
 	takeover = 3 * time.Minute
+	// leaderless is how long one change of leader may leave the Service without one.
+	leaderless = 15 * time.Second
+	// nextImage is the next release, which hack/kind-registry.sh builds: this tree with the one
+	// migration nextMigration more.
+	nextImage     = "kind-registry:5000/builder:ci-next"
+	nextMigration = "99990"
 )
 
 // TestStandbys is the server with standbys from deploy/kubernetes on three nodes (design B160 to B164);
@@ -68,7 +76,7 @@ func TestStandbys(t *testing.T) {
 		disturb func(t *testing.T)
 	}{
 		{"the leader's pod is deleted during a run", installed.deleteLeader},
-		{"a rolling restart during a run", installed.restart},
+		{"a rolling update to the next release during a run", installed.upgrade},
 		{"the leader's node is drained during a run", installed.drainLeader},
 	} {
 		t.Run(disturbed.name, func(t *testing.T) {
@@ -210,12 +218,12 @@ func (i *installation) controlPlane(t *testing.T) string {
 	return ""
 }
 
-// outlasting is how long a disturbed run's job takes: longer than the slowest rolling restart, so that
+// outlasting is how long a disturbed run's job takes: longer than the slowest rolling update, so that
 // the run is still open when the new leader is there.
 const outlasting = "sleep 180; echo lived"
 
 // greenThrough runs a check, disturbs the installation while its sandbox runs, and requires it green,
-// with a new leader that was there before the verdict.
+// with a new leader that was there before the verdict and no longer than leaderless without one.
 func (i *installation) greenThrough(t *testing.T, directory string, disturb func(t *testing.T)) {
 	t.Helper()
 	earlier, err := i.sandboxes(t.Context(), false)
@@ -232,8 +240,13 @@ func (i *installation) greenThrough(t *testing.T, directory string, disturb func
 	}()
 	i.started(t, earlier)
 	before := i.epoch(t)
+	watched := i.watchLeader(t.Context())
 	disturb(t)
 	i.settled(t)
+	longest, total := watched()
+	t.Logf("no leader for %s at the longest, %s in all, over %d changes of leader",
+		longest.Round(100*time.Millisecond), total.Round(100*time.Millisecond), i.epoch(t)-before)
+	assert.LessOrEqual(t, longest, leaderless, "the Service was without a leader for too long")
 	require.Greater(t, i.epoch(t), before, "no other leadership came")
 	require.Empty(t, verdict, "the run ended before the new leader was there")
 	select {
@@ -242,6 +255,61 @@ func (i *installation) greenThrough(t *testing.T, directory string, disturb func
 		require.Zero(t, result.code, result.said)
 	case <-time.After(8 * time.Minute):
 		t.Fatal("the run did not end")
+	}
+}
+
+// watchLeader asks the Service for a ready leader, each time on a connection of its own, until the function
+// it returns is called: that one answers the longest time none answered, and all such times together.
+func (i *installation) watchLeader(ctx context.Context) func() (longest, total time.Duration) {
+	ctx, stop := context.WithCancel(ctx)
+	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	ready := func() bool {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, i.url+"/api/ready", nil)
+		if err != nil {
+			return false
+		}
+		response, err := client.Do(request)
+		if err != nil {
+			return false
+		}
+		_ = response.Body.Close()
+		return response.StatusCode == http.StatusOK
+	}
+	var longest, total time.Duration
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		answered, missed := time.Now(), false
+		count := func() {
+			gap := time.Since(answered)
+			longest, total = max(longest, gap), total+gap
+		}
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			switch {
+			case ready():
+				if missed {
+					count()
+				}
+				answered, missed = time.Now(), false
+			case ctx.Err() == nil:
+				missed = true
+			}
+			select {
+			case <-ctx.Done():
+				if missed {
+					count()
+				}
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return func() (time.Duration, time.Duration) {
+		stop()
+		<-done
+		return longest, total
 	}
 }
 
@@ -275,10 +343,15 @@ func (i *installation) deleteLeader(t *testing.T) {
 	require.NotEqual(t, former, i.settled(t).UID)
 }
 
-// restart is a rolling update of all three, which waits for no old pod to be ready.
-func (i *installation) restart(t *testing.T) {
-	i.kubectl(t, "--namespace", serverNamespace, "rollout", "restart", "statefulset/builder")
+// upgrade is a rolling update of all three to the next release while this one leads, which waits for no
+// old pod to be ready: the next one's standbys report into the older schema, and the first of them to
+// lead migrates it.
+func (i *installation) upgrade(t *testing.T) {
+	i.kubectl(t, "--namespace", serverNamespace, "set", "image", "statefulset/builder", "server="+nextImage)
 	i.kubectl(t, "--namespace", serverNamespace, "rollout", "status", "statefulset/builder", "--timeout=8m")
+	i.settled(t)
+	require.Equal(t, "1", i.query(t.Context(), t,
+		"SELECT count(*) FROM goose_db_version WHERE version_id = "+nextMigration), "the next release did not lead")
 }
 
 // updatesTheUnready stands for a release the database was migrated past: the standbys are not ready, and
@@ -330,12 +403,13 @@ func (i *installation) updatesTheUnready(t *testing.T) {
 	i.settled(t)
 }
 
-// query runs a statement in the suite's database.
-func (i *installation) query(ctx context.Context, t *testing.T, statement string) {
+// query runs a statement in the suite's database and answers what it returned.
+func (i *installation) query(ctx context.Context, t *testing.T, statement string) string {
 	t.Helper()
 	output, err := exec.CommandContext(ctx, "kubectl", "--kubeconfig", i.kubeconfig, "--namespace", serverNamespace,
-		"exec", "deployment/postgres", "--", "psql", "-U", "builder", "-d", "builder", "-v", "ON_ERROR_STOP=1", "-c", statement).CombinedOutput()
+		"exec", "deployment/postgres", "--", "psql", "-U", "builder", "-d", "builder", "-v", "ON_ERROR_STOP=1", "-tA", "-c", statement).CombinedOutput()
 	require.NoError(t, err, "%s: %s", statement, output)
+	return strings.TrimSpace(string(output))
 }
 
 // drainLeader drains the node the leader is on, never the control plane's, which holds the database: a
