@@ -234,7 +234,13 @@ func (r *RunUnitRepository) LogsOwedEachPageWithin(ctx context.Context, bound Pa
 // SettleLog notes that nothing more comes into the units run's log, if the record says so: its
 // files are gone, or it ended and every part is in. It answers whether it did.
 func (r *RunUnitRepository) SettleLog(ctx context.Context, run uuid.UUID) (bool, error) {
-	rows, err := r.read(ctx).SettleRunUnitLog(ctx, run)
+	var rows int64
+	// in a transaction: a bound that cuts it must not leave a log settled that the caller was not
+	// told of, for only that caller wakes its readers
+	err := r.write(ctx, func(queries *sqlc.Queries) (err error) {
+		rows, err = queries.SettleRunUnitLog(ctx, run)
+		return err
+	})
 	if err != nil {
 		return false, fmt.Errorf("settle the log of run %s: %w", run, mapError(err))
 	}
