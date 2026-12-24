@@ -84,11 +84,20 @@ func (l *Leader) isAdmitted() bool {
 // admissionTimeout bounds the read a new session is admitted by.
 const admissionTimeout = 2 * time.Second
 
-// register admits a pool's new session only if the database's epoch is still this process's
-// (B161) and the session is as the leadership needs it (admits), and notes the generation it opened in. A process that stood still while another one
-// led has noticed no loss yet; its session, already named, is either listed by the other's drain
-// or reads the raised epoch here, since the raise is committed before the drain.
+// register admits a pool's new session (judge) and notes the generation it opened in.
 func (l *Leader) register(ctx context.Context, connection *pgx.Conn) error {
+	return l.judge(ctx, connection, func(generation uint64) { l.sessions[connection] = generation })
+}
+
+// judge admits a new session made from the pool's configuration only if the database's epoch is
+// still this process's (B161), the session is as the leadership needs it (admits), and, with
+// standbys, it is on the instance of the database that was drained (B160): a read on another one, which lives on and
+// commits nothing, would be of old rows. A process that stood still while another one led has
+// noticed no loss yet; its session, already named, is either listed by the other's drain or reads
+// the raised epoch here, since the raise is committed before the drain. admitted is called with
+// the generation the session opened in, under the leader's mutex. A refusal pauses nothing: the
+// session may be the one that went astray.
+func (l *Leader) judge(ctx context.Context, connection *pgx.Conn, admitted func(generation uint64)) error {
 	// pgx connects on a context no caller ends: without a bound of its own a read that waits
 	// would hold the pool's slot for ever. pgx closes the connection when it expires.
 	bounded, cancel := context.WithTimeout(ctx, admissionTimeout)
@@ -108,8 +117,27 @@ func (l *Leader) register(ctx context.Context, connection *pgx.Conn) error {
 	if !l.admitted {
 		return ErrNotLeading
 	}
-	l.sessions[connection] = l.generation
+	// without standbys nothing follows another instance: the lost lock session pauses the server
+	if l.options.Standbys && !settings.Instance.Equal(l.instance) {
+		return fmt.Errorf("the session is on another instance of the database than the drained one: %w", ErrNotLeading)
+	}
+	admitted(l.generation)
 	return nil
+}
+
+// Listener connects a session of its own for a change feed, outside pool and made from its
+// configuration: admitted like the pool's sessions.
+func (l *Leader) Listener(pool *pgxpool.Pool) func(ctx context.Context) (*pgx.Conn, error) {
+	return func(ctx context.Context) (*pgx.Conn, error) {
+		connection, err := pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
+		if err != nil {
+			return nil, err
+		}
+		if err := l.judge(ctx, connection, func(uint64) {}); err != nil {
+			return nil, errors.Join(err, connection.Close(ctx))
+		}
+		return connection, nil
+	}
 }
 
 func (l *Leader) forget(connection *pgx.Conn) {

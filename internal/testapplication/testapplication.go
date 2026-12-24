@@ -289,9 +289,7 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 	filters, filtersError := postgresadapter.NewFilterStore(&postgresadapter.FilterStoreOptions{Pool: pool})
 	idempotency, idempotencyError := postgresadapter.NewIdempotencyStore(&postgresadapter.IdempotencyStoreOptions{Pool: pool})
 	listener, listenerError := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
-		Connect: func(ctx context.Context) (*pgx.Conn, error) {
-			return pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
-		},
+		Connect: application.listen(),
 	})
 	require.NoError(t, errors.Join(transactorError, filtersError, idempotencyError, listenerError))
 	engine, err := livewire.NewEngine(&livewire.EngineOptions{
@@ -347,6 +345,16 @@ func run(t *testing.T, application *Application, dispatching bool) {
 		require.NoError(t, <-hubbed)
 	})
 	t.Cleanup(application.stop)
+}
+
+// listen connects a change feed's session as the server does: through its leader.
+func (a *Application) listen() func(ctx context.Context) (*pgx.Conn, error) {
+	if a.Leader != nil {
+		return a.Leader.Listener(a.Pool)
+	}
+	return func(ctx context.Context) (*pgx.Conn, error) {
+		return pgx.ConnectConfig(ctx, a.Pool.Config().ConnConfig.Copy())
+	}
 }
 
 // feed is the change feed as the application's server follows it: while its leader leads.

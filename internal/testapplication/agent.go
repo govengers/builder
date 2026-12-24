@@ -2,7 +2,6 @@ package testapplication
 
 import (
 	"cmp"
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -14,7 +13,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/govengers/livewire/postgresadapter"
-	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
@@ -38,11 +36,8 @@ const AgentStandbyGrace = 150 * time.Second
 // when the server executes the runs itself (ExecutionOptions.ServerExecutes).
 func (a *Application) newAgents(t *testing.T, repositories *Repositories, options ExecutionOptions) {
 	t.Helper()
-	pool := a.Pool
 	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
-		Connect: func(ctx context.Context) (*pgx.Conn, error) {
-			return pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
-		},
+		Connect: a.listen(),
 	})
 	require.NoError(t, err)
 	var leader service.AgentLeadership

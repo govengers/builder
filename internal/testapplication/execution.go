@@ -15,7 +15,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/govengers/livewire/postgresadapter"
 	"github.com/govengers/telemetry"
-	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
@@ -581,11 +580,8 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	})
 	require.NoError(t, err)
 	execution.serveLogs(t, application, options, metrics)
-	pool := application.Pool
 	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
-		Connect: func(ctx context.Context) (*pgx.Conn, error) {
-			return pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
-		},
+		Connect: application.listen(),
 	})
 	require.NoError(t, err)
 	deadline, slots := cmp.Or(options.WaitingDeadline, 10*time.Minute), cmp.Or(options.Slots, 4)

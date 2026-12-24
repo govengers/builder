@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -188,6 +190,61 @@ func TestTheExampleDatabase(t *testing.T) {
 	postgresql := spec["postgresql"].(map[string]any) //nolint:forcetypeassert // a manifest
 	require.Equal(t, map[string]any{"method": "any", "number": 1, "dataDurability": "required", "failoverQuorum": true}, postgresql["synchronous"])
 	require.Equal(t, map[string]any{"max_wal_size": "2GB", "max_slot_wal_keep_size": "4GB", "wal_keep_size": "4GB"}, postgresql["parameters"])
+}
+
+// The database's probes are the script's, as it stands in the repository, on the operator's own
+// probes as this release knows them.
+func TestTheExampleDatabaseProbe(t *testing.T) {
+	t.Parallel()
+	script, err := os.ReadFile("../../deploy/kubernetes/overlays/example-server/database-probe.sh")
+	require.NoError(t, err)
+	// the kubelet rewrites "$$" and "$(NAME)" in a probe's command
+	require.NotRegexp(t, `\$\$|\$\([A-Za-z_][A-Za-z0-9_]*\)`, string(script))
+	annotations := ofKind(t, "Cluster")["builder-db"]["metadata"].(map[string]any)["annotations"].(map[string]any) //nolint:forcetypeassert // a manifest
+	var patch []struct {
+		Op, Path string
+		Value    any
+	}
+	require.NoError(t, json.Unmarshal([]byte(annotations["cnpg.io/podPatch"].(string)), &patch)) //nolint:forcetypeassert // a manifest
+	probes := map[string]corev1.Probe{}
+	for _, operation := range patch {
+		if operation.Op != "replace" {
+			require.Equal(t, "test", operation.Op)
+			continue
+		}
+		// the operator reads the patched pod over its own: a handler it is not told to drop stays beside exec
+		value := operation.Value.(map[string]any) //nolint:forcetypeassert // a manifest
+		dropped, named := value["httpGet"]
+		require.True(t, named && dropped == nil, "%s: httpGet: null", operation.Path)
+		probes[operation.Path] = typed[corev1.Probe](t, value)
+	}
+	require.Len(t, probes, 2)
+	for role, probe := range map[string]corev1.Probe{
+		"liveness": probes["/spec/containers/0/livenessProbe"], "readiness": probes["/spec/containers/0/readinessProbe"],
+	} {
+		require.Equal(t, []string{"bash", "-c", string(script), "database-probe", role}, probe.Exec.Command, "just generate")
+		// probes 10 s apart: nothing acts on a stall of 20 s, and the instance is not ready one probe before it ends
+		threshold := map[string]int32{"liveness": 4, "readiness": 3}[role]
+		require.EqualValues(t, []int32{10, 15, threshold}, []int32{probe.PeriodSeconds, probe.TimeoutSeconds, probe.FailureThreshold}, role)
+		// the script stays for its writes until its "look", and the start of a probe needs room on top
+		look := regexp.MustCompile(`(?m)^look=(\d+) `).FindStringSubmatch(string(script))
+		require.Len(t, look, 2, "the script's look=<seconds>")
+		seconds, err := strconv.Atoi(look[1])
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, int(probe.TimeoutSeconds), seconds+5, "%s: the time limit leaves no room above look", role)
+	}
+	// the instance is not ready one failure before it ends
+	readiness, liveness := probes["/spec/containers/0/readinessProbe"], probes["/spec/containers/0/livenessProbe"]
+	require.Greater(t, liveness.FailureThreshold, readiness.FailureThreshold)
+	// PostgreSQL is killed by the third readiness probe that fails for a write, no earlier one: a write is as old
+	// as the periods since it started
+	require.Contains(t, string(script), "conv=notrunc,fsync", "a write that does not wait for the disk finds no hung one")
+	after := regexp.MustCompile(`(?m)^doomed=(\d+) `).FindStringSubmatch(string(script))
+	require.Len(t, after, 2, "the script's doomed=<seconds>")
+	age, err := strconv.Atoi(after[1])
+	require.NoError(t, err)
+	require.Greater(t, age, int(readiness.PeriodSeconds*(readiness.FailureThreshold-1)), "an earlier probe kills")
+	require.Less(t, age, int(readiness.PeriodSeconds*readiness.FailureThreshold), "the third probe does not kill")
 }
 
 // The policies limit what comes in and nothing that goes out, select no pod by accident, and name foreign

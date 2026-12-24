@@ -2,6 +2,8 @@
 // Go client and the CLI's commands. Run it from the module's directory after a change to the
 // API (`just generate`) and commit what it writes; the tests fail while a committed file is not
 // current.
+//
+// It also writes the patch of the example database's probe (probe.go) from its script.
 package main
 
 import (
@@ -22,6 +24,9 @@ func main() {
 }
 
 func run() error {
+	if err := writeDatabaseProbePatch("."); err != nil {
+		return err
+	}
 	registry, err := controller.Contract()
 	if err != nil {
 		return err

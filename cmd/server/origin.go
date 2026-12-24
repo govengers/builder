@@ -16,7 +16,6 @@ import (
 	"github.com/govengers/events/safehttp"
 	"github.com/govengers/livewire/postgresadapter"
 	wideevent "github.com/govengers/wide-event-logger"
-	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/client/git"
@@ -300,9 +299,7 @@ func newOrigins(options *applicationOptions, businessServices *services, reached
 	// The origins' own LISTEN connection (design B1): the projects' changes after their commits
 	// (B112 (4)); its failures are recorded and counted with the engine's (LOG-002).
 	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
-		Connect: func(ctx context.Context) (*pgx.Conn, error) {
-			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
-		},
+		Connect: options.Leader.Listener(options.Pool),
 		OnError: feedErrors,
 	})
 	if err != nil {

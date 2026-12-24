@@ -1,10 +1,7 @@
 package main
 
 import (
-	"context"
-
 	"github.com/govengers/livewire/postgresadapter"
-	"github.com/jackc/pgx/v5"
 
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/server"
@@ -21,9 +18,7 @@ type agents struct {
 // services, whose live resource agents reads it.
 func newAgents(options *applicationOptions, businessServices *services, feedErrors func(err error)) (*agents, error) {
 	listener, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
-		Connect: func(ctx context.Context) (*pgx.Conn, error) {
-			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
-		},
+		Connect: options.Leader.Listener(options.Pool),
 		OnError: feedErrors,
 	})
 	if err != nil {

@@ -17,19 +17,23 @@ SELECT installation_id, epoch FROM leadership WHERE singleton;
 
 -- name: GetAdmission :one
 -- What a new session of the pool is admitted by (B161). What synchronous_commit is now is set for
--- the session, or a reload of the server's configuration could loosen an admitted one.
+-- the session, or a reload of the server's configuration could loosen an admitted one. instance is
+-- as in GetSessionSettings.
 SELECT epoch, current_setting('application_name')::text AS application_name,
     current_setting('client_min_messages')::text AS client_min_messages,
-    set_config('synchronous_commit', current_setting('synchronous_commit'), false)::text AS synchronous_commit
+    set_config('synchronous_commit', current_setting('synchronous_commit'), false)::text AS synchronous_commit,
+    pg_postmaster_start_time()::timestamptz AS instance
 FROM leadership WHERE singleton;
 
 -- name: GetSessionSettings :one
 -- What is effective in the session, before the tables exist too; synchronous_commit stays, as in
--- GetAdmission.
+-- GetAdmission. instance is when the database server that answers started: it tells one instance of
+-- the database from another.
 SELECT current_setting('application_name')::text AS application_name,
     current_setting('client_min_messages')::text AS client_min_messages,
     set_config('synchronous_commit', current_setting('synchronous_commit'), false)::text AS synchronous_commit,
-    current_setting('idle_in_transaction_session_timeout')::text AS idle_in_transaction;
+    current_setting('idle_in_transaction_session_timeout')::text AS idle_in_transaction,
+    pg_postmaster_start_time()::timestamptz AS instance;
 
 -- name: InsertLeadership :execrows
 -- The first server's row; a row that exists already is kept.

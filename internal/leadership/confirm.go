@@ -56,9 +56,14 @@ var errNoDatabase = errors.New("the database does not answer")
 // confirmation, on which nothing but this package's statements run.
 type reporter struct {
 	configuration *pgx.ConnConfig
-	admit         func(ctx context.Context, connection *pgx.Conn) error // judges a new connection
-	mutex         sync.Mutex
+	admit         func(ctx context.Context, connection *pgx.Conn) (instance time.Time, err error) // judges a new connection
+	mutex         sync.Mutex                                                                      // held while work runs
 	connection    *pgx.Conn
+	// state guards what giveUpUnless reads and writes while work runs.
+	state    sync.Mutex
+	instance time.Time          // of the database the connection is to, zero without one
+	cancel   context.CancelFunc // of the work under way
+	outdated bool               // the database is another instance than the connection's
 	// failedToConnect says that a connect of this session failed since a candidate last asked
 	// (candidate.open). A report that works does not clear it: a standby's reports work again as
 	// soon as the database does, which may be before its candidate asks, and the former leader
@@ -66,7 +71,7 @@ type reporter struct {
 	failedToConnect atomic.Bool
 }
 
-func newReporter(databaseURL, applicationName string, dial time.Duration, admit func(ctx context.Context, connection *pgx.Conn) error) (*reporter, error) {
+func newReporter(databaseURL, applicationName string, dial time.Duration, admit func(ctx context.Context, connection *pgx.Conn) (time.Time, error)) (*reporter, error) {
 	configuration, err := lockConfiguration(databaseURL, applicationName)
 	if err != nil {
 		return nil, err
@@ -78,22 +83,66 @@ func newReporter(databaseURL, applicationName string, dial time.Duration, admit 
 // run runs work on the session, which it connects first when it has none, within bound. The bound
 // counts from the session's being free, so a slow statement before takes nothing from it.
 func (r *reporter) run(ctx context.Context, bound time.Duration, work func(ctx context.Context, connection *pgx.Conn) error) error {
+	return r.runOn(ctx, bound, time.Time{}, work)
+}
+
+// runOn is run on a session on instance, any for zero: one on another instance is opened anew
+// once, and work does not run if that one is on another instance too.
+func (r *reporter) runOn(ctx context.Context, bound time.Duration, instance time.Time, work func(ctx context.Context, connection *pgx.Conn) error) error {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
+	r.state.Lock()
+	r.cancel = cancel
+	outdated := r.outdated || (!instance.IsZero() && !instance.Equal(r.instance))
+	r.state.Unlock()
+	if r.connection != nil && outdated {
+		_ = r.connection.Close(ctx) // the database ends it with the socket
+	}
 	if r.connection == nil || r.connection.IsClosed() {
-		connection, err := pgx.ConnectConfig(ctx, r.configuration)
-		if err != nil {
-			r.failedToConnect.Store(true)
-			return fmt.Errorf("connect the report session: %w: %w", errNoDatabase, err)
+		if err := r.connect(ctx); err != nil {
+			return err
 		}
-		if err := r.admit(ctx, connection); err != nil {
-			return errors.Join(err, connection.Close(ctx))
-		}
-		r.connection = connection
+	}
+	if !instance.IsZero() && !instance.Equal(r.instance) {
+		return errOtherInstance
 	}
 	return work(ctx, r.connection)
+}
+
+// connect opens and judges the session's connection; the caller holds the mutex.
+func (r *reporter) connect(ctx context.Context) error {
+	r.state.Lock()
+	r.instance, r.outdated = time.Time{}, false
+	r.state.Unlock()
+	connection, err := pgx.ConnectConfig(ctx, r.configuration)
+	if err != nil {
+		r.failedToConnect.Store(true)
+		return fmt.Errorf("connect the report session: %w: %w", errNoDatabase, err)
+	}
+	instance, err := r.admit(ctx, connection)
+	if err != nil {
+		return errors.Join(err, connection.Close(ctx))
+	}
+	r.connection = connection
+	r.state.Lock()
+	r.instance = instance
+	r.state.Unlock()
+	return nil
+}
+
+// giveUpUnless gives the session up if it is on another instance than instance: the work under way
+// is cut and the next one connects anew. It answers whether it did.
+func (r *reporter) giveUpUnless(instance time.Time) bool {
+	r.state.Lock()
+	defer r.state.Unlock()
+	if r.outdated || r.instance.IsZero() || r.instance.Equal(instance) {
+		return false
+	}
+	r.outdated = true
+	r.cancel()
+	return true
 }
 
 func (r *reporter) close() {
@@ -108,19 +157,19 @@ func (r *reporter) close() {
 }
 
 // admitReports judges a report session as every session that commits for the leadership.
-func (l *Leader) admitReports(ctx context.Context, connection *pgx.Conn) error {
+func (l *Leader) admitReports(ctx context.Context, connection *pgx.Conn) (time.Time, error) {
 	settings, err := l.options.Repository.Settings(ctx, connection)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
-	return l.admitsOwn(settings, l.name+reportRole)
+	return settings.Instance, l.admitsOwn(settings, l.name+reportRole)
 }
 
 // confirmUntil confirms epoch until the answered function is called.
-func (l *Leader) confirmUntil(epoch int64) (stop func()) {
+func (l *Leader) confirmUntil(epoch int64, instance time.Time) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
 	var confirming sync.WaitGroup
-	confirming.Go(func() { l.confirm(ctx, epoch, func() {}) })
+	confirming.Go(func() { l.confirm(ctx, epoch, instance, func() {}) })
 	return func() {
 		cancel()
 		confirming.Wait()
@@ -128,11 +177,13 @@ func (l *Leader) confirmUntil(epoch int64) (stop func()) {
 }
 
 // commitConfirmation commits once that this process leads under epoch (B162), and pauses the server
-// when it finds another leader or its outcome is unknown.
-func (l *Leader) commitConfirmation(ctx context.Context, epoch int64) error {
+// when it finds another leader or its outcome is unknown. It commits on instance only, the one the
+// lock session was drained on, or a commit on another would keep a server leading with sessions
+// nobody admits any more.
+func (l *Leader) commitConfirmation(ctx context.Context, epoch int64, instance time.Time) error {
 	var moment time.Time
 	period := l.Period() // before the commit: it may end only after the period it was made in did
-	err := l.bounded(ctx, func(ctx context.Context, connection *pgx.Conn) (err error) {
+	err := l.reporter.runOn(ctx, l.timing.ConfirmBound, instance, func(ctx context.Context, connection *pgx.Conn) (err error) {
 		moment, err = l.options.Repository.Confirm(ctx, connection, epoch, l.options.Process)
 		return err
 	})
@@ -156,9 +207,9 @@ func (l *Leader) Confirm(ctx context.Context) error {
 		return nil
 	}
 	l.mutex.Lock()
-	held := l.owner
+	held, instance := l.owner, l.instance
 	l.mutex.Unlock()
-	if err := l.commitConfirmation(ctx, l.Epoch()); err != nil {
+	if err := l.commitConfirmation(ctx, l.Epoch(), instance); err != nil {
 		return fmt.Errorf("confirm the leadership: %w", err)
 	}
 	l.renew(held)
@@ -166,17 +217,21 @@ func (l *Leader) Confirm(ctx context.Context) error {
 }
 
 // confirmAdmission commits, after everything migrated and read so far, that this process leads:
-// only then are the pool's sessions admitted (B162). It tries until it has, another leads, or ctx
-// ends. Without standbys it does nothing.
-func (l *Leader) confirmAdmission(ctx context.Context) error {
+// only then are the pool's sessions admitted (B162), and only on the instance of the database that
+// was drained. It tries until it has, another leads, ctx ends, or the confirmation session is on
+// another instance, opened anew once: the drained one may be gone for good, so whoever asks gives
+// up, a claim its start and a resume its attempt. Without standbys it does nothing.
+func (l *Leader) confirmAdmission(ctx context.Context, instance time.Time) error {
 	if !l.options.Standbys {
 		return nil
 	}
 	for {
-		err := l.commitConfirmation(ctx, l.Epoch())
+		err := l.commitConfirmation(ctx, l.Epoch(), instance)
 		switch {
 		case err == nil:
 			return nil
+		case errors.Is(err, errOtherInstance):
+			return fmt.Errorf("the leadership was not confirmed: %w", err)
 		case errors.Is(err, repository.ErrReplaced):
 			return fmt.Errorf("%w: %w", ErrDeposed, err)
 		}
@@ -206,14 +261,14 @@ func (l *Leader) lapsed(held *ownership) {
 	}
 }
 
-// confirm commits every Confirm that this process leads (B162), from the raise on until ctx ends,
-// and calls committed after each commit. One that took longer than Confirm is followed at once. A
-// commit of unknown outcome does not end it: during a claim the next one has to follow, and after
+// confirm commits every Confirm that this process leads (B162) on instance, from the raise on until
+// ctx ends, and calls committed after each commit. One that took longer than Confirm is followed at
+// once. A commit of unknown outcome does not end it: during a claim the next one has to follow, and after
 // the admission the pause it caused ends ctx.
-func (l *Leader) confirm(ctx context.Context, epoch int64, committed func()) {
+func (l *Leader) confirm(ctx context.Context, epoch int64, instance time.Time, committed func()) {
 	for {
 		started := time.Now()
-		err := l.commitConfirmation(ctx, epoch)
+		err := l.commitConfirmation(ctx, epoch, instance)
 		switch {
 		case ctx.Err() != nil, errors.Is(err, repository.ErrReplaced):
 			return
@@ -269,13 +324,18 @@ func (l *Leader) reportOnce(ctx context.Context) error {
 	// one answer for the row and for the server's own gauge
 	quick := l.options.Healthy == nil || l.options.Healthy()
 	l.pace.begin()
+	var instance time.Time // of the database that commits this report
 	err := l.reports.run(ctx, l.timing.ConfirmBound, func(ctx context.Context, connection *pgx.Conn) error {
+		instance = l.reports.instance
 		return l.options.Repository.Report(ctx, connection, repository.ProcessReport{
 			Process: l.options.Process, Address: l.options.Address, Release: l.options.Release, Schema: schema, State: string(state),
 			Healthy: l.barred() == nil && quick,
 		})
 	})
 	l.pace.answered(err)
+	if err == nil {
+		l.follow(instance)
+	}
 	l.metrics.warm.Set(0)
 	if state == StateStandby && quick && l.CouldLead() == nil {
 		l.metrics.warm.Set(1)
