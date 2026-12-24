@@ -37,6 +37,25 @@ type HousekeepingRecord interface {
 	RequestCollection(ctx context.Context, project uuid.UUID, eventual bool) error
 }
 
+// PackSweeper removes the kept bodies of pushes that no standby replays any more (B167).
+type PackSweeper interface {
+	SweepPushedPacks(ctx context.Context, cut time.Time) (int64, error)
+}
+
+// pushedPackAge is how long a kept push stays once its run no longer waits or is queued.
+const pushedPackAge = 2 * time.Hour
+
+// SweepPushedPacks removes the kept bodies of pushes older than pushedPackAge whose run no longer
+// waits or is queued, a job of its own (B167); without a record of pushes it does nothing.
+func (s *HousekeepingService) SweepPushedPacks(ctx context.Context) error {
+	if s.pushedPacks == nil {
+		return nil
+	}
+	removed, err := s.pushedPacks.SweepPushedPacks(ctx, s.now().Add(-pushedPackAge))
+	wideevent.FromContext(ctx).Int64("housekeeping.pushed_packs_removed", removed)
+	return err
+}
+
 // BlobSweeper is what housekeeping's sweep of the files between agents asks (AgentBlobs, B144).
 type BlobSweeper interface {
 	DropEndedTransient(ctx context.Context) (int64, error)
@@ -102,6 +121,7 @@ type HousekeepingService struct {
 	blobs BlobSweeper
 	// blobsMaximum bounds the files between agents together, 0 for no bound (B144).
 	blobsMaximum int64
+	pushedPacks  PackSweeper // nil: none
 	record       HousekeepingRecord
 	remote       HousekeepingRemote
 	sandboxes    Sandboxes
@@ -163,6 +183,8 @@ type HousekeepingServiceOptions struct {
 	// BlobsMaximumBytes bounds the files between agents together: above it ended runs' files go
 	// (B144). Zero is no bound.
 	BlobsMaximumBytes int64
+	// PushedPacks sweeps the kept bodies of pushes (B167); nil for none.
+	PushedPacks PackSweeper
 }
 
 // NewHousekeepingService fails without a dependency or when its metrics are registered already.
@@ -176,7 +198,7 @@ func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingS
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
 		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, now: options.Now, serverExecutes: options.ServerExecutes,
 		cacheBound: cmp.Or(options.CacheProjectMaximumBytes, imagecache.DefaultProjectMaximumBytes),
-		remover:    remover{beforeOpen: options.BeforeOpen}, blobs: options.Blobs, blobsMaximum: options.BlobsMaximumBytes, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
+		remover:    remover{beforeOpen: options.BeforeOpen}, blobs: options.Blobs, blobsMaximum: options.BlobsMaximumBytes, pushedPacks: options.PushedPacks, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
 	}
 	if service.now == nil {
 		service.now = time.Now

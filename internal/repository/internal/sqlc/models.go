@@ -103,6 +103,26 @@ type Project struct {
 	MaximumRunning                 *int64
 }
 
+type PushedPack struct {
+	RunID     uuid.UUID
+	ProjectID uuid.UUID
+	ReceiveID uuid.UUID
+	Tip       string
+	Tree      string
+	Parent    string
+	Chunks    int64
+	Bytes     int64
+	Sha256    []byte
+	CreatedAt time.Time
+}
+
+type PushedPackChunk struct {
+	ReceiveID uuid.UUID
+	Number    int64
+	Body      []byte
+	CreatedAt time.Time
+}
+
 type Recipe struct {
 	ProjectID      uuid.UUID
 	Name           string
