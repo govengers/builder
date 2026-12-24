@@ -16,12 +16,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/govengers/config/v2"
 	wideevent "github.com/govengers/wide-event-logger"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/docker"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/datadir"
+	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/service"
@@ -358,4 +360,20 @@ func TestTheFilesTotalMustBeInItsRange(t *testing.T) {
 		valid.blobsMaximumGibibytes = total
 		require.ErrorContains(t, valid.validate(), "BLOBS_MAXIMUM_GIBIBYTES must be 0 to 8589934591", total)
 	}
+}
+
+// With standbys the dispatcher confirms after it read the record, and the dispatch keeps its
+// promised grace there (B162, B85).
+func TestTheDispatchersConfirmTheLeadershipAndKeepThePromisedGrace(t *testing.T) {
+	t.Parallel()
+	pool, err := pgxpool.New(t.Context(), "postgres://nobody@localhost/none") // connects to nothing here
+	require.NoError(t, err)
+	defer pool.Close()
+	options := &applicationOptions{Pool: pool, Leader: &leadership.Leader{}}
+	with := &dispatching{reached: &clients{}}
+
+	require.NotNil(t, dispatcherOptions(options, &services{}, with).Confirm)
+	agents, err := promisingDispatchOptions(options, &services{}, with)
+	require.NoError(t, err)
+	require.NotNil(t, agents.GracePromises)
 }

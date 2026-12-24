@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/govengers/livewire"
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
@@ -153,12 +154,13 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	front.mutex.Lock()
 	front.dataLock = dataLock
 	front.mutex.Unlock()
-	installation, err := installationOf(values.execution.dataDirectory, front.emitter)
+	installation, err := settledInstallation(ctx, values, front.emitter)
 	if err != nil {
-		return nil, err
+		return nil, stopped(ctx, err)
 	}
 	leader, err := leadership.New(&leadership.Options{
 		DatabaseURL: values.databaseURL, Installation: installation, Migrate: database.MigrateSession,
+		Standbys: values.standbys, Release: version, Address: values.peerAddress(),
 		Repository: repository.NewLeadershipRepository(), Emitter: front.emitter, Metrics: front.leadership,
 	})
 	if err != nil {
@@ -296,12 +298,46 @@ func (a *application) ping(ctx context.Context) error {
 	return a.pool.Ping(ctx)
 }
 
+// settledInstallation is the id the server leads under. Without standbys the data directory's
+// file decides; with them every server has a directory of its own and the database's row decides
+// (B160): an empty directory takes its id, a directory of another installation refuses the start.
+func settledInstallation(ctx context.Context, values *configuration, emitter wideevent.Emitter) (uuid.UUID, error) {
+	directory := values.execution.dataDirectory
+	if !values.standbys {
+		return installationOf(directory, emitter)
+	}
+	held, err := datadir.Lookup(directory, installationFile)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	candidate := held
+	if candidate == uuid.Nil {
+		candidate = uuid.New()
+	}
+	installation, err := leadership.Installation(ctx, &leadership.SettleOptions{
+		DatabaseURL: values.databaseURL, Candidate: candidate, Migrate: database.MigrateSession,
+		Repository: repository.NewLeadershipRepository(), Emitter: emitter, Held: held,
+	})
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return keepInstallation(directory, installation, emitter)
+}
+
 // leadershipHooks are what the server does with its leadership (leadership.Hooks).
 func (a *application) leadershipHooks() leadership.Hooks {
 	return leadership.Hooks{
-		Pause: a.pause, Establish: a.dispatcher.Resume, Led: a.agents.Leading,
+		Pause: a.pause, Establish: a.establish, Led: a.agents.Leading,
 		Withdrawn: a.agents.Paused, Restored: a.agents.Restored,
 	}
+}
+
+// establish runs each time the server takes or resumes its leadership, after the leadership was
+// confirmed and before anything is dispatched, appended to a log or answered to an agent.
+func (a *application) establish(ctx context.Context) error {
+	// S4: service.TakeOverLogs goes here, before the dispatcher unpauses. Nothing here may read a
+	// file a former leader wrote.
+	return a.dispatcher.Resume(ctx)
 }
 
 // pause is the application's side of a pause (B81): the pool's idle sessions go at once and the

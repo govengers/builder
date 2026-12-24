@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
@@ -473,4 +474,32 @@ func TestTheStopsBoundEndsTheConnectionsStillWaitingForAnAnswer(t *testing.T) {
 	require.Eventually(t, func() bool { return len(application.Events.Matching("agent.close_answered", false)) == 1 }, 3*time.Second, 10*time.Millisecond,
 		"the connection ended with the stop's bound, not its own 10 s")
 	application.Events.AwaitFields(t, map[string]string{"agent.close_answered": "false", "degraded": "true"})
+}
+
+// A former leader sends no welcome: it raises the agent's generation before one, which no session
+// of its pool can once another raised the epoch (B161).
+func TestAHelloToAFormerLeaderGetsNoWelcome(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: url, Events: &testapplication.Events{},
+		Wait: func(ctx context.Context, _ int) error { <-ctx.Done(); return ctx.Err() }, // it stays paused
+		Execution: testapplication.ExecutionOptions{
+			Idle: true, AgentRhythm: controller.AgentRhythm{HelloTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, PingInterval: 500 * time.Millisecond},
+		},
+	})
+	_, key := application.IssueAgentKey(t, "agent-1")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+
+	other, err := pgx.Connect(t.Context(), url)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = other.Close(context.WithoutCancel(t.Context())) })
+	_, err = other.Exec(t.Context(), "UPDATE leadership SET epoch = epoch + 1")
+	require.NoError(t, err)
+	application.Pool.Reset() // as a new leader's drain ends every session of the former one
+
+	agent.SendUnlessClosed(testapplication.NewHello())
+	data, err := agent.Next(20 * time.Second)
+	require.Error(t, err, "%s", data)
+	require.NotErrorIs(t, err, testapplication.ErrNoFrame, "the connection ends")
 }

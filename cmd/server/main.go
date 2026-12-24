@@ -92,7 +92,9 @@ type configuration struct {
 	// minimumStandbyGraceSeconds with standbys.
 	agentGraceSeconds int
 	// standbys says that other servers wait to take over (B85).
-	standbys     bool
+	standbys bool
+	// podAddress is where the other servers reach this one (POD_ADDRESS), "" when not known.
+	podAddress   string
 	execution    executionConfiguration
 	figures      figuresConfiguration
 	housekeeping housekeepingConfiguration
@@ -256,8 +258,9 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("BLOB_DISK_FLOOR_GIBIBYTES").Default(20).Into(&values.execution.blobDiskFloorGibibytes), // B144; model.BlobDiskFloor by test
 		config.Int("BLOBS_MAXIMUM_GIBIBYTES").Default(20).Into(&values.execution.blobsMaximumGibibytes),    // B144
 		config.Int("WAITING_DEADLINE_SECONDS").Default(600).Into(&values.execution.waitingDeadlineSeconds),
-		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds),          // B85
-		config.Bool("STANDBYS").Default(false).Into(&values.standbys),                          // B85
+		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds), // B85
+		config.Bool("STANDBYS").Default(false).Into(&values.standbys),                 // B85
+		config.String("POD_ADDRESS").Default("").Into(&values.podAddress),
 		config.String("TIME_ZONE").Default("UTC").Into(&values.figures.timeZoneName),           // the day of the live figures (B43)
 		config.Int("FACT_RETENTION_DAYS").Default(365).Into(&values.figures.factRetentionDays), // how long the fact records stay (B41)
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
@@ -286,15 +289,6 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	if values.readinessDelaySeconds < 0 || values.readinessDelaySeconds > int(maximumReadinessDelay/time.Second) {
 		return nil, fmt.Errorf("READINESS_DELAY_SECONDS must be 0 to %d: the drain needs the rest of %s", int(maximumReadinessDelay/time.Second), shutdownLimit)
 	}
-	if values.agentGraceSeconds > overflowingGraceSeconds { // before it becomes a duration
-		return nil, fmt.Errorf("AGENT_GRACE_SECONDS must be at most %d (design B85)", overflowingGraceSeconds)
-	}
-	if values.agentGraceSeconds < minimumAgentGraceSeconds {
-		return nil, fmt.Errorf("AGENT_GRACE_SECONDS must be at least %d (design B85)", minimumAgentGraceSeconds)
-	}
-	if values.standbys && (values.agentGraceSeconds < minimumStandbyGraceSeconds || values.agentGraceSeconds > maximumStandbyGraceSeconds) {
-		return nil, fmt.Errorf("AGENT_GRACE_SECONDS must be %d to %d with STANDBYS (design B85)", minimumStandbyGraceSeconds, maximumStandbyGraceSeconds)
-	}
 	if values.figures.factRetentionDays < 1 || values.figures.factRetentionDays > maximumFactRetentionDays {
 		return nil, fmt.Errorf("FACT_RETENTION_DAYS must be 1 to %d", maximumFactRetentionDays)
 	}
@@ -304,7 +298,39 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	if err := values.validateSections(); err != nil {
 		return nil, err
 	}
+	if err := values.validateStandbys(); err != nil {
+		return nil, err
+	}
 	return values, values.execution.validate()
+}
+
+// validateStandbys checks the agents' grace and what STANDBYS needs of the other values.
+func (c *configuration) validateStandbys() error {
+	if c.agentGraceSeconds > overflowingGraceSeconds { // before it becomes a duration
+		return fmt.Errorf("AGENT_GRACE_SECONDS must be at most %d (design B85)", overflowingGraceSeconds)
+	}
+	if c.agentGraceSeconds < minimumAgentGraceSeconds {
+		return fmt.Errorf("AGENT_GRACE_SECONDS must be at least %d (design B85)", minimumAgentGraceSeconds)
+	}
+	if c.standbys && (c.agentGraceSeconds < minimumStandbyGraceSeconds || c.agentGraceSeconds > maximumStandbyGraceSeconds) {
+		return fmt.Errorf("AGENT_GRACE_SECONDS must be %d to %d with STANDBYS (design B85)", minimumStandbyGraceSeconds, maximumStandbyGraceSeconds)
+	}
+	if c.standbys && c.execution.executionMode == executionServer {
+		return errors.New("EXECUTION=server cannot be used with STANDBYS: its sandboxes are this host's (design B160)")
+	}
+	return nil
+}
+
+// peerAddress is host:port of this server's API for the other servers, "" without POD_ADDRESS.
+func (c *configuration) peerAddress() string {
+	if c.podAddress == "" {
+		return ""
+	}
+	_, port, err := net.SplitHostPort(c.listenAddress)
+	if err != nil {
+		return "" // the listener refuses such an address at the start
+	}
+	return net.JoinHostPort(c.podAddress, port)
 }
 
 // validateSections checks the settings that come in groups.
@@ -775,6 +801,7 @@ func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 // reconciliation completed (B66); the leader's lock is released last.
 func serve(ctx context.Context, front *front, values *configuration, apiListener, metricsListener net.Listener) error {
 	group, groupContext := errgroup.WithContext(ctx)
+	apiListener, accepted := dismissable(apiListener, values.standbys)
 	// The engine outlives SIGTERM: live subscribers keep getting the changes that requests commit
 	// during the readiness delay and the drain; it stops after the API drained (LAY-003).
 	engineContext, stopEngine := context.WithCancel(context.WithoutCancel(groupContext))
@@ -819,6 +846,11 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 			}
 			return application.leader.WhileLeading(groupContext, application.worker.Run)
 		}))
+		// Only a paused leader with standbys dismisses its agents, and then lets go of every
+		// other connection too (B162).
+		if accepted != nil {
+			application.agents.OnDismissal(accepted.take)
+		}
 		return application.leader.Run(groupContext, application.leadershipHooks())
 	}))
 	err := group.Wait()

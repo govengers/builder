@@ -22,6 +22,7 @@ import (
 	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
@@ -214,7 +215,12 @@ const installationFile = "installation-id"
 // data directory, published once (datadir.ID). An empty or broken id file is replaced with a new
 // id and a loud event. The caller holds the data directory's lock (lockDataDirectory).
 func installationOf(dataDirectory string, emitter wideevent.Emitter) (uuid.UUID, error) {
-	return datadir.ID(dataDirectory, installationFile, func(path string) {
+	return keepInstallation(dataDirectory, uuid.New(), emitter)
+}
+
+// keepInstallation answers the id the data directory holds, publishing id when it holds none.
+func keepInstallation(dataDirectory string, id uuid.UUID, emitter wideevent.Emitter) (uuid.UUID, error) {
+	return datadir.Keep(dataDirectory, installationFile, id, func(path string) {
 		we := wideevent.Begin(emitter, "startup.installation")
 		we.String("installation.file", path).Bool("degraded", true).Failure(errors.New("the installation id file holds no id; a new one replaces it"))
 		we.Emit()
@@ -305,7 +311,6 @@ type dispatching struct {
 // the other, design B1; its failures are recorded and counted with the engine's, LOG-002) and the
 // Agents of EXECUTION.
 func newDispatcher(options *applicationOptions, businessServices *services, with *dispatching, feedErrors func(err error)) (*service.Dispatcher, error) {
-	values := options.Execution
 	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
 		Connect: func(ctx context.Context) (*pgx.Conn, error) {
 			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
@@ -323,14 +328,21 @@ func newDispatcher(options *applicationOptions, businessServices *services, with
 	if err != nil {
 		return nil, err
 	}
-	return service.NewDispatcher(&service.DispatcherOptions{
-		UnitLogs:   unitLogs,
+	dispatched := dispatcherOptions(options, businessServices, with)
+	dispatched.Agents, dispatched.UnitLogs, dispatched.ChangeFeed = onAgents, unitLogs, options.Leader.Feed(feed)
+	return service.NewDispatcher(dispatched)
+}
+
+// dispatcherOptions are what the dispatcher is wired to, but for what newDispatcher builds for it.
+func dispatcherOptions(options *applicationOptions, businessServices *services, with *dispatching) *service.DispatcherOptions {
+	values := options.Execution
+	return &service.DispatcherOptions{
 		RunService: businessServices.runs, IntakeService: with.intake, ExecutionService: with.executions, AnswerService: with.answers,
-		Sandboxes: with.reached.serverSandboxes(), Logs: with.reached.logs, ChangeFeed: options.Leader.Feed(feed), Leadership: options.Leader, Emitter: options.Emitter,
+		Sandboxes: with.reached.serverSandboxes(), Logs: with.reached.logs, Leadership: options.Leader, Confirm: options.Leader.Confirm, Emitter: options.Emitter,
 		Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
-		Registerer: options.Metrics, Namespace: server.Namespace, Agents: onAgents,
+		Registerer: options.Metrics, Namespace: server.Namespace,
 		Observers: []service.RunObserver{businessServices.figures, businessServices.facts}, SlotsChanged: businessServices.figures.SlotsChanged,
-	})
+	}
 }
 
 // unitLogsOf writes the logs of units runs (B128). Only agents execute such runs, but what the
@@ -347,7 +359,22 @@ func agentsOf(options *applicationOptions, businessServices *services, with *dis
 	if options.Execution.executionMode != executionAgent {
 		return nil, nil //nolint:nilnil // nil Agents: M1's executor
 	}
-	return service.NewAgentDispatch(agentDispatchOptions(options, businessServices, with))
+	dispatch, err := promisingDispatchOptions(options, businessServices, with)
+	if err != nil {
+		return nil, err
+	}
+	return service.NewAgentDispatch(dispatch)
+}
+
+// promisingDispatchOptions are agentDispatchOptions with the grace kept in the record.
+func promisingDispatchOptions(options *applicationOptions, businessServices *services, with *dispatching) (*service.AgentDispatchOptions, error) {
+	promises, err := repository.NewGracePromises(options.Pool, options.Leader.Epoch)
+	if err != nil {
+		return nil, err
+	}
+	dispatch := agentDispatchOptions(options, businessServices, with)
+	dispatch.GracePromises = promises // with or without standbys: a promise outlives the setting
+	return dispatch, nil
 }
 
 // agentDispatchOptions are what the dispatch of the agents is wired to.

@@ -91,6 +91,7 @@ type Dispatcher struct {
 	paused  bool
 	hold    hold
 	resumes chan resumption
+	confirm func(ctx context.Context) error // DispatcherOptions.Confirm
 	// established is a dispatcher whose start was reconciled: later resumes are a pause's.
 	established bool
 	led         bool
@@ -157,6 +158,9 @@ type DispatcherOptions struct {
 	// start's reconciliation, and its writes are fenced by the leadership. Without one, Run
 	// reconciles at its start and nothing pauses.
 	Leadership Leadership
+	// Confirm, when set, runs at each Resume after the record was read and before the first
+	// dispatch; its failure fails the Resume (B162).
+	Confirm func(ctx context.Context) error
 }
 
 // hostAfterFunc runs work after delay on the host's clock; its stop is time.Timer's.
@@ -206,7 +210,7 @@ func NewDispatcher(options *DispatcherOptions) (*Dispatcher, error) {
 		dispatcher.now = time.Now
 	}
 	dispatcher.createdAt = dispatcher.now()
-	dispatcher.leader, dispatcher.led = options.Leadership, options.Leadership != nil
+	dispatcher.leader, dispatcher.led, dispatcher.confirm = options.Leadership, options.Leadership != nil, options.Confirm
 	dispatcher.paused = dispatcher.led
 	dispatcher.lookupDeadline = cmp.Or(max(options.LookupDeadline, 0), defaultLookupDeadline)
 	if dispatcher.afterFunc == nil {
@@ -698,6 +702,9 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 		err = d.reconcile(ctx, server)
 	} else {
 		err = d.reconcileAfterPause(wideevent.NewContext(ctx, we), server)
+	}
+	if err == nil && d.confirm != nil {
+		err = d.confirm(ctx) // begins after the record was read
 	}
 	if err == nil {
 		err = ctx.Err() // a given-up attempt dispatches nothing
