@@ -346,7 +346,8 @@ three times in a kind cluster with operator 1.30.3 and the primary's disk frozen
 first commit 59 to 65 s after the freeze, while the disk still hung. On a disk that took over 7 s for each write it
 ended nothing. While a disk is that slow, each write that outlasts its probe leaves an ended `dd` in the container,
 about 6 a minute, since the container's first process collects only ended processes called `postgres`; each takes a
-process number (the kubelet's `podPidsLimit`, where set) until the instance's pod is restarted.
+process number until the instance's pod is restarted. Where the kubelet sets no `podPidsLimit`, the pod has no limit of
+its own and only the node's apply, a million processes or more: months at that rate.
 
 **By hand**, when the primary hangs and nothing takes over, end PostgreSQL in it, then delete its pod:
 
