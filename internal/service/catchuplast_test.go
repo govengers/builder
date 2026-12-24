@@ -142,15 +142,20 @@ func (r *basesOnce) EnsureBaseCommits(ctx context.Context, project uuid.UUID, tr
 func TestACatchUpAsksForTheBaseOfATreeOnce(t *testing.T) {
 	t.Parallel()
 	kept := newKeeping(t, testapplication.ExecutionOptions{}, 0)
-	kept.caller.Write("main.go", "package main\n")
-	commit := kept.snapshot(t, "")
-	run := kept.push(t, commit)
-	kept.loseRepository(t)
 	remote := kept.application.Execution.Remote
-	require.NoError(t, remote.Ensure(t.Context(), kept.project))
-	for number := range 3 {
-		kept.caller.Git("push", "--quiet", remote.Path(kept.project), fmt.Sprintf("%s:refs/accepted/01912345-1234-7000-8000-%012x", commit, number))
+	push := []string{"push", "--quiet", remote.Path(kept.project)}
+	var trees []string
+	for content := range 2 {
+		kept.caller.Write("main.go", fmt.Sprintf("package main // %d\n", content))
+		commit := kept.snapshot(t, "")
+		trees = append(trees, kept.push(t, commit).Tree)
+		for number := range 8 { // so many that the trees never come sorted by chance
+			push = append(push, fmt.Sprintf("%s:refs/accepted/01912345-1234-7000-800%d-%012x", commit, content, number))
+		}
 	}
+	kept.loseRepository(t)
+	require.NoError(t, remote.Ensure(t.Context(), kept.project))
+	kept.caller.Git(push...)
 	bases := &basesOnce{Repositories: remote}
 	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{Record: kept.record, Remote: bases, RunService: kept.application.Runs})
 	require.NoError(t, err)
@@ -158,9 +163,11 @@ func TestACatchUpAsksForTheBaseOfATreeOnce(t *testing.T) {
 	require.NoError(t, caughtUp.Lead(t.Context()))
 
 	require.Equal(t, int64(1), bases.most.Load())
-	base, err := git.BaseCommitID(run.Tree)
-	require.NoError(t, err)
-	kept.caller.Git("-C", remote.Path(kept.project), "cat-file", "-e", base)
+	for _, tree := range trees {
+		base, err := git.BaseCommitID(tree)
+		require.NoError(t, err)
+		kept.caller.Git("-C", remote.Path(kept.project), "cat-file", "-e", base)
+	}
 }
 
 // A listing of more than 4 MiB of refs is read to its end: the pin of an ended run among them
