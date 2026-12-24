@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -459,6 +460,8 @@ func TestASplitRunIsGreenOnlyWhenEveryDeclaredRunIs(t *testing.T) {
 		combinations += waysToGo(declaredRuns(parts))
 	}
 	require.Greater(t, combinations, 10_000)
+	var judged atomic.Int64
+	t.Cleanup(func() { require.EqualValues(t, combinations, judged.Load(), "every way is judged") })
 	// Every way is garbage at once: at the default the collector takes as long as the ways.
 	percent := debug.SetGCPercent(1600)
 	t.Cleanup(func() { debug.SetGCPercent(percent) })
@@ -466,14 +469,15 @@ func TestASplitRunIsGreenOnlyWhenEveryDeclaredRunIs(t *testing.T) {
 		t.Run(strconv.Itoa(hand), func(t *testing.T) {
 			t.Parallel()
 			for _, parts := range all {
-				requireGreenOnlyWhenEveryRunIs(t, parts, hand, hands)
+				judged.Add(requireGreenOnlyWhenEveryRunIs(t, parts, hand, hands))
 			}
 		})
 	}
 }
 
-// requireGreenOnlyWhenEveryRunIs judges every step-th way the runs of parts can have gone, from the first on.
-func requireGreenOnlyWhenEveryRunIs(t *testing.T, parts []model.Part, first, step int) {
+// requireGreenOnlyWhenEveryRunIs judges every step-th way the runs of parts can have gone, from the first on,
+// and says how many it judged.
+func requireGreenOnlyWhenEveryRunIs(t *testing.T, parts []model.Part, first, step int) (judged int64) {
 	t.Helper()
 	split := model.Run{ID: uuid.Must(uuid.NewV7()), Recipe: splitRecipe(parts...)}
 	declared := declaredRuns(parts)
@@ -483,7 +487,9 @@ func requireGreenOnlyWhenEveryRunIs(t *testing.T, parts []model.Part, first, ste
 		if (outcome.Verdict == model.VerdictGreen) != every {
 			require.Failf(t, "wrong verdict", "%+v, combination %d: %s %s", parts, combination, outcome.Verdict, outcome.Summary)
 		}
+		judged++
 	}
+	return judged
 }
 
 // waysToGo is how many ways the declared runs can have gone (gone).
