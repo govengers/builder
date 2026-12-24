@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	wideevent "github.com/govengers/wide-event-logger"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
@@ -26,6 +27,12 @@ type LogSource interface {
 
 // logSourceWait bounds how long the other servers are asked for a log.
 const logSourceWait = 2 * time.Second
+
+// logFetchRoom bounds the bytes asked for at once, so that the claims of many logs at a takeover do
+// not fill the memory: each replica asked may hold its answer, 256 MiB with two others. Eight logs
+// of unknown length are asked at once, and any number of short ones: a replica that hangs costs
+// them its 2 s together, not one after another.
+const logFetchRoom = 128 << 20
 
 // OwedLog is the log of an ended run or execution of an agent, as the record has it.
 type OwedLog struct {
@@ -73,6 +80,8 @@ func assignmentLogOf(assignment model.Assignment) (OwedLog, bool) {
 type LogMender struct {
 	logs   *runlog.Logs
 	source LogSource
+	// room is what is left of logFetchRoom.
+	room *semaphore.Weighted
 	// claim is the dispatch's, nil on a server that dispatches to no agent.
 	claim func(ctx context.Context, logs []OwedLog)
 }
@@ -82,7 +91,7 @@ func NewLogMender(logs *runlog.Logs, source LogSource) (*LogMender, error) {
 	if logs == nil {
 		return nil, errors.New("log mender: the logs are required")
 	}
-	return &LogMender{logs: logs, source: source}, nil
+	return &LogMender{logs: logs, source: source, room: semaphore.NewWeighted(logFetchRoom)}, nil
 }
 
 // Claim has the dispatch claim every one of the logs that is not whole here, all at once.
@@ -118,18 +127,26 @@ func (m *LogMender) Owed(log OwedLog) (Owing, error) {
 	return Owing{waiting: look.Claimed && look.Size < want, changed: look.Changed, released: look.Released, want: want}, nil
 }
 
-// fetch is what the other servers have of a log, nothing where none is asked or the question fails.
-// Somebody who goes away meanwhile changes nothing.
-func (m *LogMender) fetch(ctx context.Context, log uuid.UUID, generation, from, length int64) []byte {
+// fetch hands take what the other servers have of a log, if they have anything: nothing where none
+// is asked or the question fails. It waits for room first, and the question's time begins then;
+// the room is free again once take returns. Somebody who goes away meanwhile changes nothing.
+func (m *LogMender) fetch(ctx context.Context, log OwedLog, from, length int64, take func([]byte)) {
 	if m.source == nil {
-		return nil
+		return
 	}
+	weight := min(max(length, 1), logFetchRoom)
+	if err := m.room.Acquire(context.WithoutCancel(ctx), weight); err != nil {
+		return // never: the context does not end
+	}
+	defer m.room.Release(weight)
 	asking, cancel := context.WithTimeout(context.WithoutCancel(ctx), logSourceWait)
 	defer cancel()
-	fetched, err := m.source.LogBytes(asking, log, generation, from, length)
+	fetched, err := m.source.LogBytes(asking, log.ID, log.Generation, from, length)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("log.source_error", err).Bool("degraded", true)
-		return nil
+		return
 	}
-	return fetched
+	if len(fetched) > 0 {
+		take(fetched)
+	}
 }

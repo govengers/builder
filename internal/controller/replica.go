@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -216,12 +217,21 @@ func (c *ReplicaController) file(ginContext *gin.Context, _ []byte) {
 		c.hash(ginContext, name, query == replica.VouchedHashQuery)
 		return
 	}
+	asked, err := replica.ByteRangeOf(ginContext.Request.URL.Query())
+	if err != nil {
+		writeRouteError(ginContext, livewire.NotFound())
+		return
+	}
 	file, size, err := c.options.Files.Open(name)
 	if err != nil {
 		writeFileError(ginContext, err)
 		return
 	}
 	defer func() { _ = file.Close() }() // read only
+	if asked != nil {
+		sendRange(ginContext, file, size, *asked)
+		return
+	}
 	header := ginContext.Writer.Header()
 	header.Set("Content-Type", "application/octet-stream")
 	header.Set("Trailer", replica.HashTrailer)
@@ -234,6 +244,22 @@ func (c *ReplicaController) file(ginContext *gin.Context, _ []byte) {
 		panic(http.ErrAbortHandler)
 	}
 	header.Set(replica.HashTrailer, hash)
+}
+
+// sendRange sends the bytes of a copied file from an offset on, at most length of them, with the
+// file's size ahead. A log may grow meanwhile: what the size said is what is sent, and one that
+// shrank aborts the connection.
+func sendRange(ginContext *gin.Context, file *os.File, size int64, asked replica.ByteRange) {
+	count := asked.Count(size)
+	header := ginContext.Writer.Header()
+	header.Set("Content-Type", "application/octet-stream")
+	header.Set("Content-Length", strconv.FormatInt(count, 10))
+	header.Set(replica.SizeHeader, strconv.FormatInt(size, 10))
+	ginContext.Status(http.StatusOK)
+	if _, err := io.CopyN(ginContext.Writer, io.NewSectionReader(file, asked.From, count), count); err != nil {
+		wideevent.FromContext(ginContext.Request.Context()).Failure(err)
+		panic(http.ErrAbortHandler)
+	}
 }
 
 // hash sends a copied file's sha256, for a follower that has one of the same length. vouched

@@ -234,14 +234,14 @@ func (d *AgentDispatch) completeClaim(ctx context.Context, taken claim) {
 	if log.Length != nil {
 		want = min(want, *log.Length)
 	}
-	if fetched := d.mender.fetch(ctx, log.ID, log.Generation, size, want-size); len(fetched) > 0 {
+	d.mender.fetch(ctx, log, size, want-size, func(fetched []byte) {
 		added, err := taken.copy.Append(size, fetched)
 		if err != nil {
 			d.logCopyFailed(log.ID, err)
 		}
 		size = added
 		d.copied(log.ID, taken.copy, size)
-	}
+	})
 	if !taken.expired {
 		if log.Length == nil {
 			return // the welcome asks for what the agent has of it

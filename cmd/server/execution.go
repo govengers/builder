@@ -363,11 +363,10 @@ func unitLogsOf(options *applicationOptions, businessServices *services, with *d
 }
 
 // logServiceOf serves the logs to their readers. Only a server with standbys makes ended logs
-// whole after a takeover (B163), with the mender it answers too; no other server is asked for a log
-// yet.
+// whole after a takeover (B163), with the mender it answers too.
 func logServiceOf(options *applicationOptions, businessServices *services, logs *runlog.Logs) (served *service.LogService, mender *service.LogMender, err error) {
 	if options.Standbys {
-		if mender, err = service.NewLogMender(logs, nil); err != nil {
+		if mender, err = service.NewLogMender(logs, options.LogSource); err != nil {
 			return nil, nil, err
 		}
 	}
