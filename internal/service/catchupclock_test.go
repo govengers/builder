@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"strings"
@@ -31,6 +32,7 @@ type stepClock struct {
 	now   atomic.Int64 // how much time has passed; it moves under the mutex
 	mutex sync.Mutex
 	open  map[*boundContext]struct{}
+	turns map[string]int // how often each function asked for a bound
 }
 
 // catchUpClock is the clock of a catch-up with these options; it holds each step to the bound they
@@ -53,6 +55,8 @@ type boundContext struct {
 	context.Context //nolint:containedctx // it is a context: the parent's values
 
 	clock *stepClock
+	step  string // the function that asked for it, for the turn-th time
+	turn  int
 	ends  time.Duration
 	done  chan struct{}
 
@@ -74,14 +78,18 @@ func (b *boundContext) Deadline() (time.Time, bool) {
 type nearestBound struct{}
 
 // boundOf is the bound that ends ctx, nil when none does. A context detached from its bound
-// (context.WithoutCancel) still answers the key, but has no deadline.
+// (context.WithoutCancel) still answers the key, whatever deadline it got since. Only its name
+// tells: the contexts' names give the way up to the first that is not the standard library's.
 func boundOf(ctx context.Context) *boundContext {
-	if _, bounded := ctx.Deadline(); !bounded {
+	bound, _ := ctx.Value(nearestBound{}).(*boundContext)
+	if bound == nil || strings.Contains(fmt.Sprint(ctx), ".WithoutCancel") {
 		return nil
 	}
-	bound, _ := ctx.Value(nearestBound{}).(*boundContext)
 	return bound
 }
+
+// String keeps the name of a context to the way up to its nearest bound.
+func (b *boundContext) String() string { return "bound" }
 
 func (b *boundContext) Value(key any) any {
 	if key == (nearestBound{}) {
@@ -131,10 +139,11 @@ func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (co
 	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	bounded := &boundContext{Context: parent, clock: c, ends: c.at() + bound, done: make(chan struct{})}
 	if c.open == nil {
-		c.open = map[*boundContext]struct{}{}
+		c.open, c.turns = map[*boundContext]struct{}{}, map[string]int{}
 	}
+	c.turns[step]++
+	bounded := &boundContext{Context: parent, clock: c, step: step, turn: c.turns[step], ends: c.at() + bound, done: make(chan struct{})}
 	c.open[bounded] = struct{}{}
 	stop := context.AfterFunc(parent, func() { bounded.end(endedAbove(parent)) })
 	if bounded.Err() == nil && bound <= 0 {
@@ -267,7 +276,11 @@ func TestTheClocksBoundsHaveADeadlineAndLetGo(t *testing.T) {
 	detached := context.WithoutCancel(bounded)
 	cancellable, cancelIt := context.WithCancel(detached)
 	defer cancelIt()
-	for name, parent := range map[string]context.Context{"detached": detached, "detached, with a cancel": cancellable} {
+	limited, cancelLimited := context.WithTimeout(detached, 10*time.Minute)
+	defer cancelLimited()
+	for name, parent := range map[string]context.Context{
+		"detached": detached, "detached, with a cancel": cancellable, "detached, with a time of its own": limited,
+	} {
 		own, cancelOwn := clock.withTimeout(parent, time.Hour)
 		require.NoError(t, own.Err(), name)
 		cancelOwn()
