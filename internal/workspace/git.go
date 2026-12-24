@@ -24,10 +24,12 @@ const (
 type gitCall struct {
 	directory    string
 	gitDirectory string
-	arguments    []string
-	environment  []string
-	stdin        io.Reader
-	stdout       io.Writer
+	// settings are git's configuration for this call alone, each "name=value".
+	settings    []string
+	arguments   []string
+	environment []string
+	stdin       io.Reader
+	stdout      io.Writer
 }
 
 // run runs git with no configuration but the call's own, no hooks and no prompts (B69, B92): an
@@ -37,6 +39,9 @@ func (w *Workspaces) run(ctx context.Context, call gitCall) ([]byte, error) {
 	arguments := []string{
 		"-c", "core.hooksPath=" + os.DevNull, "-c", "core.attributesFile=" + os.DevNull,
 		"-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "submodule.recurse=false",
+	}
+	for _, setting := range call.settings {
+		arguments = append(arguments, "-c", setting)
 	}
 	switch {
 	case call.gitDirectory != "":
@@ -81,7 +86,10 @@ func (w *Workspaces) initRepository(ctx context.Context, directory string, objec
 
 // copyObjects packs exactly the listed objects of the source, without a revision walk, into the
 // repository: `pack-objects --stdout --window=0` (stored deltas reused, none searched) into
-// `index-pack --stdin` through an operating system pipe (B92). Either's failure kills both.
+// `index-pack --stdin` through an operating system pipe (B92). Either's failure kills both. No
+// time goes into the pack that a workspace does not need: what pack-objects has to write anew, a
+// loose object of the source, is not compressed (what it reuses of the source's packs stays as it
+// is), and nothing is synced, since no workspace is used again after a host crash.
 func (w *Workspaces) copyObjects(ctx context.Context, source, repository string, objects []string) error {
 	pipes, err := openPipes(1)
 	if err != nil {
@@ -91,10 +99,10 @@ func (w *Workspaces) copyObjects(ctx context.Context, source, repository string,
 	packing, cancel := context.WithCancel(ctx)
 	defer cancel()
 	packed := w.start(packing, gitCall{
-		gitDirectory: source, arguments: []string{"pack-objects", "--stdout", "--window=0", "--quiet"},
+		gitDirectory: source, settings: []string{"pack.compression=0"}, arguments: []string{"pack-objects", "--stdout", "--window=0", "--quiet"},
 		stdin: strings.NewReader(strings.Join(objects, "\n") + "\n"), stdout: pack.writer,
 	}, pack.writer)
-	indexed := w.start(packing, gitCall{gitDirectory: repository, arguments: []string{"index-pack", "--stdin"}, stdin: pack.reader}, pack.reader)
+	indexed := w.start(packing, gitCall{gitDirectory: repository, settings: []string{"core.fsync=none"}, arguments: []string{"index-pack", "--stdin"}, stdin: pack.reader}, pack.reader)
 	var failures []error
 	for range 2 {
 		select {
