@@ -258,11 +258,16 @@ func (l *Leader) reportOnce(ctx context.Context) error {
 	err := l.reports.run(ctx, l.timing.ConfirmBound, func(ctx context.Context, connection *pgx.Conn) error {
 		return l.options.Repository.Report(ctx, connection, repository.ProcessReport{
 			Process: l.options.Process, Address: l.options.Address, Release: l.options.Release, Schema: schema, State: string(state),
-			Healthy: standing(l.standing.Load()) == standingMayLead,
+			Healthy: l.barred() == nil,
 		})
 	})
 	l.pace.answered(err)
 	l.metrics.warm.Set(0)
+	defer func() { // a count that no look renewed says nothing
+		if time.Since(l.counted) > l.timing.Stale {
+			l.metrics.warmStandbys.Set(0)
+		}
+	}()
 	if state == StateStandby && l.CouldLead() == nil {
 		l.metrics.warm.Set(1)
 	}
@@ -276,6 +281,7 @@ func (l *Leader) reportOnce(ctx context.Context) error {
 	})
 	if state, _ := l.State(); err == nil && state == StateLeading {
 		l.metrics.warmStandbys.Set(float64(warm))
+		l.counted = time.Now()
 	}
 	return err
 }

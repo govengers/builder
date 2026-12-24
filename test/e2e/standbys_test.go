@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/pkg/api"
@@ -196,5 +197,42 @@ func (p *cutProxy) forward(source, destination net.Conn) {
 			}
 			return
 		}
+	}
+}
+
+// Servers that start together on an unmigrated database: one leads, and every directory holds the
+// installation's one id (B160).
+func TestServersStartedAtOnceOnAnEmptyDatabaseTakeOneInstallation(t *testing.T) {
+	t.Parallel()
+	database := postgres.Database(t)
+	reached := make([]func() *builder, 5)
+	for index := range reached {
+		reached[index] = spawn(t, launch{database: database + replicating, data: t.TempDir(), until: "startup.listen", environment: standbys})
+	}
+	servers := make([]*builder, len(reached))
+	for index, listening := range reached {
+		servers[index] = listening()
+	}
+	// A server reports itself once it settled the installation and started its leadership.
+	watcher, err := pgx.Connect(t.Context(), database)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, watcher.Close(context.WithoutCancel(t.Context()))) })
+	require.Eventually(t, func() bool {
+		var reported int // the query fails until the migration made the table
+		err := watcher.QueryRow(t.Context(), "SELECT count(*) FROM server_processes").Scan(&reported)
+		return err == nil && reported == len(servers)
+	}, takeover, 100*time.Millisecond, "every server reports itself")
+	leading := func() (count int) {
+		for _, server := range servers {
+			if server.event("startup.lead") != nil {
+				count++
+			}
+		}
+		return count
+	}
+	require.Eventually(t, func() bool { return leading() > 0 }, takeover, 100*time.Millisecond, "one leads")
+	require.Equal(t, 1, leading())
+	for _, server := range servers[1:] {
+		require.Equal(t, installationIn(t, servers[0]), installationIn(t, server))
 	}
 }

@@ -115,10 +115,12 @@ type AgentDispatch struct {
 	// finishUnit and giveUpUnit end a build's or unit's assignment, heldUnits reads the ones
 	// agents hold, heldUnitsOf an agent's (the RunService's; a test's to drive); source decides
 	// what their ends mean (PR 4), nil for none.
-	finishUnit  func(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error)
-	giveUpUnit  func(ctx context.Context, id uuid.UUID, end model.GiveUp, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error)
-	heldUnits   func(ctx context.Context) ([]model.Assignment, error)
-	heldUnitsOf func(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error)
+	finishUnit func(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error)
+	giveUpUnit func(ctx context.Context, id uuid.UUID, end model.GiveUp, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error)
+	// runningOfAgent reads the running runs of one agent, which its welcome answers from.
+	runningOfAgent func(ctx context.Context, agent uuid.UUID) ([]model.Run, error)
+	heldUnits      func(ctx context.Context) ([]model.Assignment, error)
+	heldUnitsOf    func(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error)
 	// readAssignment reads an assignment of the record (RunService.AssignmentByID).
 	readAssignment func(ctx context.Context, id uuid.UUID) (*model.Assignment, error)
 	source         UnitsSource
@@ -171,7 +173,11 @@ type AgentDispatch struct {
 	metrics dispatchMetrics
 	stages  StageObserver
 	paused  bool
-	untold  []untold // `settled` frames kept while paused (tell)
+	untold  []untold // assignments whose `settled` waits for a confirmed leadership (tell)
+	// One retry of decideUntold is armed at most; untoldStop is its timer's, for Stop.
+	untoldTries int
+	untoldArmed bool
+	untoldStop  func() bool
 	// holding assigns nothing while the queued runs are not all offered yet (B139); unlike a
 	// pause it leaves the deadlines to run.
 	holding bool
@@ -265,7 +271,8 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		settling: map[uuid.UUID]dispatched{}, readRun: options.RunService.ByID, takeRun: options.RunService.Assign,
 		runningOf: options.RunService.RunningOfAgent, moveImage: options.RunService.ImageMovedOnAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
 		finishUnit: options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
-		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
+		runningOfAgent: options.RunService.RunningOfAgent,
+		heldUnits:      options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
 		createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endUnplanned: options.RunService.EndUnplanned, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
 		readAssignment:  options.RunService.AssignmentByID,
 		endedSince:      options.RunService.EndedOnAgentsSince,
@@ -438,22 +445,18 @@ func (d *AgentDispatch) Pause(paused bool) {
 	d.mutex.Lock()
 	d.paused = paused
 	var overdue []func()
-	var kept []untold
 	if paused {
 		d.pauses++
 	}
 	if !paused {
 		overdue = d.takeOverdue()
-		kept = d.takeUntold()
 	}
 	d.mutex.Unlock()
-	for _, one := range kept {
-		one.agent.send(one.frame)
-	}
 	for _, expired := range overdue {
 		go expired()
 	}
 	if !paused {
+		go d.decideUntold()
 		d.assign()
 		d.confirmAllDrained()
 	}
@@ -806,6 +809,9 @@ func (d *AgentDispatch) Stop() {
 		if current.stop != nil {
 			current.stop() // the copy stays open: the process ends
 		}
+	}
+	if d.untoldStop != nil {
+		d.untoldStop()
 	}
 	if d.settleStop != nil {
 		d.settleStop()

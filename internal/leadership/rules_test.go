@@ -257,9 +257,11 @@ func TestAServerLooksOnceMoreWithTheLockInHand(t *testing.T) {
 }
 
 // waitingForTheLock is a lock session, named as a server's that never raised, queued for the lock.
-func waitingForTheLock(t *testing.T, url string, installation uuid.UUID) *pgx.Conn {
+// The connection is the test's again once answered is closed: its question for the lock runs until
+// then.
+func waitingForTheLock(t *testing.T, url string, installation uuid.UUID) (connection *pgx.Conn, answered <-chan struct{}) {
 	t.Helper()
-	connection := named(t, url, leadership.SessionPrefix(installation)+"dddddddddddddddd:k")
+	connection = named(t, url, leadership.SessionPrefix(installation)+"dddddddddddddddd:k")
 	pid := connection.PgConn().PID()
 	locked := make(chan struct{})
 	go func() {
@@ -267,12 +269,16 @@ func waitingForTheLock(t *testing.T, url string, installation uuid.UUID) *pgx.Co
 		_, _ = connection.Exec(context.WithoutCancel(t.Context()), "SELECT pg_advisory_lock($1)", leadership.LockKey)
 	}()
 	test := administration(t, url)
+	t.Cleanup(func() { // before the connection is closed: end the question and wait for it
+		_, _ = test.Exec(context.WithoutCancel(t.Context()), "SELECT pg_terminate_backend($1)", pid)
+		<-locked
+	})
 	require.Eventually(t, func() bool {
 		var waits bool
 		err := test.QueryRow(t.Context(), "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted)", pid).Scan(&waits)
 		return err == nil && waits
 	}, leaderEvent, 10*time.Millisecond, "it queues")
-	return connection
+	return connection, locked
 }
 
 // A former leader that waits for the lock is a candidate like any other: it ends a holder that
@@ -284,13 +290,14 @@ func TestAFormerLeaderThatWaitsEndsAHolderThatStandsStill(t *testing.T) {
 	timing := quick()
 	timing.StillUnraised = 500 * time.Millisecond
 	first := lead(t, newStandby(t, url, installation, timing), nil)
-	holding := waitingForTheLock(t, url, installation)
+	holding, answered := waitingForTheLock(t, url, installation)
 	test := administration(t, url)
 
 	terminate(t, test, lockSessionOf(t, test, first.candidate))
 	testapplication.Receive(t, first.paused, leaderEvent, "the pause")
 	testapplication.Send(t, first.resumes, struct{}{}, leaderEvent, "first.resumes")
 	awaitState(t, first.candidate, leadership.StateLeading)
+	testapplication.Receive(t, answered, leaderEvent, "the holder's question")
 	require.Error(t, holding.Ping(t.Context()))
 	require.Equal(t, int64(1), epochOf(t, test), "it goes on under its own epoch")
 }

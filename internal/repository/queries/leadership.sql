@@ -36,6 +36,10 @@ SELECT current_setting('application_name')::text AS application_name,
 INSERT INTO leadership (installation_id) VALUES (@installation_id)
 ON CONFLICT (singleton) DO NOTHING;
 
+-- name: ReplicateLeadership :exec
+-- Writes the row as it is: a commit that reached the second instance, and with it all before it.
+UPDATE leadership SET installation_id = installation_id WHERE singleton;
+
 -- name: RaiseLeadershipEpoch :one
 -- acquired_at is the clock's time, not the statement's: the claim compares it (B162).
 UPDATE leadership SET epoch = epoch + 1, acquired_at = clock_timestamp(), process = @process, confirmed_at = NULL

@@ -55,6 +55,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: LEADER_SERVICE
               value: builder # the Service whose EndpointSlice the leader writes (design B164)
+            - name: READINESS_DELAY_SECONDS
+              value: "0" # clients follow that slice, not the pod's readiness: waiting would only hold up the next leader
             - name: DATA_DIRECTORY
               value: /var/lib/builder
             - name: BLOB_DISK_FLOOR_GIBIBYTES

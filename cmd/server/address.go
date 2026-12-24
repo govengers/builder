@@ -77,19 +77,19 @@ func peerAddress(podAddress string, bound net.Addr) string {
 
 // addressRunner keeps a server named as the leader of epoch until ctx ends (leaderaddress.Address).
 type addressRunner interface {
-	Run(ctx context.Context, epoch int64) error
+	Run(ctx context.Context, epoch int64, superseded func(why error)) error
 }
 
 // keepPublished names this server as the leader for exactly as long as it leads: a pause, a deposal
 // and the server's stop end the writing, a resume begins it again. A slice of a higher epoch ends it
-// with leaderaddress.ErrSuperseded, and with it the leadership and the server, also where a pause
-// came at the same time: the server does not resume.
+// with leaderaddress.ErrSuperseded, and with it the leadership, given up before anything is said, and the
+// server, also where a pause came at the same time: the server does not resume.
 func keepPublished(ctx context.Context, leader *leadership.Leader, address addressRunner) error {
 	publishing, end := context.WithCancel(ctx)
 	defer end()
 	var superseded error
 	err := leader.WhileLeading(publishing, func(leading context.Context) error {
-		err := address.Run(leading, leader.Epoch())
+		err := address.Run(leading, leader.Epoch(), leader.Depose)
 		if errors.Is(err, leaderaddress.ErrSuperseded) {
 			superseded = err
 			end() // WhileLeading drops the error of work whose leadership paused

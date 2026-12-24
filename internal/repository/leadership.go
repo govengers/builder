@@ -292,6 +292,16 @@ func (r *LeadershipRepository) End(ctx context.Context, connection *pgx.Conn, se
 	return len(ended) > 0 && ended[0], nil
 }
 
+// Replicate commits the row unchanged: once it returns without error, what the database held of
+// the row before is on the second instance too.
+func (r *LeadershipRepository) Replicate(ctx context.Context, connection *pgx.Conn) error {
+	err := database.Confirmed(ctx, sqlc.New(connection).ReplicateLeadership)
+	if err != nil {
+		return fmt.Errorf("replicate the leadership row: %w", mapError(err))
+	}
+	return nil
+}
+
 // Found writes the row of installation if there is none; a row that is there stays.
 func (r *LeadershipRepository) Found(ctx context.Context, connection *pgx.Conn, installation uuid.UUID) error {
 	err := database.Confirmed(ctx, func(ctx context.Context) error {

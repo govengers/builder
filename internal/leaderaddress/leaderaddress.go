@@ -83,10 +83,12 @@ type Address struct {
 	known known
 }
 
-// known are the Service and the slice as last read, nil where not.
+// known are the Service and the slice as last read, nil where not; absent says that the read found no
+// slice.
 type known struct {
 	served *service
 	held   *endpointSlice
+	absent bool
 }
 
 // supersession is the epoch a slice held that superseded this server, and why.
@@ -134,8 +136,10 @@ func New(options *Options) (*Address, error) {
 // caller does when it leads no longer: a write that failed is tried again after a second, and a
 // slice that went or was changed is written again. While the cluster's API is away it goes on
 // trying and the server leads on. It ends with ErrSuperseded where a slice holds a higher epoch,
-// which the caller takes as the loss of its leadership, and with nil when ctx ended.
-func (a *Address) Run(ctx context.Context, epoch int64) error {
+// which the caller takes as the loss of its leadership, and with nil when ctx ended. It calls
+// superseded with that error before it says anything of it: the caller withdraws the leadership there,
+// which no telling that blocks may hold up.
+func (a *Address) Run(ctx context.Context, epoch int64, superseded func(why error)) error {
 	defer a.published.Set(0)
 	var said report
 	for {
@@ -144,6 +148,9 @@ func (a *Address) Run(ctx context.Context, epoch int64) error {
 		if err == nil {
 			a.published.Set(1)
 			others, err = a.otherSlices(ctx, wanted, epoch)
+		}
+		if errors.Is(err, ErrSuperseded) {
+			superseded(err)
 		}
 		// A higher epoch is passed on even where ctx ended meanwhile: a pause must not swallow it.
 		if ctx.Err() != nil && !errors.Is(err, ErrSuperseded) {
@@ -263,20 +270,26 @@ func (a *Address) publish(ctx context.Context, epoch int64) (wanted endpointSlic
 	}
 	collection := slicesPath(a.options.Namespace)
 	object := collection + "/" + url.PathEscape(wanted.Metadata.Name)
-	if a.known.held == nil {
-		err = a.read(ctx, object)
+	if a.known.held == nil && !a.known.absent {
+		if err = a.read(ctx, object); errors.Is(err, errNotFound) {
+			a.known.absent, err = true, nil
+		}
+		if err != nil {
+			return wanted, false, fmt.Errorf("leaderaddress: read the slice: %w", err)
+		}
 	}
-	if errors.Is(err, errNotFound) {
+	if a.known.absent { // an unanswered create is tried again as it is, a conflict has the slice read
 		err = a.create(ctx, collection, wanted)
 		return wanted, err == nil, err
 	}
-	if err != nil {
-		return wanted, false, fmt.Errorf("leaderaddress: read the slice: %w", err)
-	}
 	held := *a.known.held
 	current, err := a.judge(held, wanted, epoch)
-	if err != nil || current {
+	if err != nil {
+		a.known = known{} // a slice nothing may be written over is read anew: an operator may delete it
 		return wanted, false, err
+	}
+	if current {
+		return wanted, false, nil
 	}
 	wanted.Metadata.ResourceVersion = held.Metadata.ResourceVersion
 	// The server's own fields are written over what was read: what others added stays.

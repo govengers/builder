@@ -17,12 +17,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/govengers/config/v2"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/leaderaddress"
@@ -324,7 +326,7 @@ type supersededInAPause struct {
 	leader *leadership.Leader
 }
 
-func (s supersededInAPause) Run(ctx context.Context, _ int64) error {
+func (s supersededInAPause) Run(ctx context.Context, _ int64, _ func(error)) error {
 	terminateSessions(s.t, s.url, s.leader.ApplicationName())
 	<-ctx.Done()
 	return fmt.Errorf("%w: it has epoch 7", leaderaddress.ErrSuperseded)
@@ -347,6 +349,43 @@ func TestAPauseSwallowsNoHigherEpoch(t *testing.T) {
 	published := make(chan error, 1)
 	go func() { published <- keepPublished(ctx, leader, supersededInAPause{t: t, url: url, leader: leader}) }()
 
+	require.ErrorIs(t, testapplication.Receive(t, published, time.Minute, "the publisher's end"), leaderaddress.ErrSuperseded)
+}
+
+// The leadership is given up before anything is said of a higher epoch: while the telling blocks, a lost
+// lock session is resumed by no one (B164).
+func TestASupersededLeaderIsGivenUpThoughTellingBlocks(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	resumes := make(chan struct{})
+	close(resumes) // every attempt to resume runs at once
+	leader := testLeader(t, url, uuid.New(), resumes)
+	cluster := &sliceAPI{slice: &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "builder-leader", Annotations: map[string]string{"builder.govengers.github.io/leader-epoch": "7"}},
+	}}
+	said, release := make(chan struct{}), make(chan struct{})
+	address, err := newLeaderAddress(&configuration{
+		listenAddress: ":8080", leaderService: "builder", podNamespace: "installation", podAddress: "192.0.2.1", clusterAPI: cluster.reach(t),
+	}, wideevent.EmitterFunc(func(*wideevent.Event) {
+		close(said)
+		<-release
+	}), prometheus.NewRegistry())
+	require.NoError(t, err)
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	ran := make(chan error, 1)
+	go func() { ran <- leader.Run(ctx, leadership.Hooks{}) }()
+	require.NoError(t, leader.Await(ctx))
+	published := make(chan error, 1)
+	go func() { published <- keepPublished(ctx, leader, address) }()
+	testapplication.Receive(t, said, time.Minute, "the event of the higher epoch")
+
+	state, _ := leader.State()
+	require.NotEqual(t, leadership.StateLeading, state)
+	terminateSessions(t, url, leader.ApplicationName())
+
+	require.ErrorIs(t, testapplication.Receive(t, ran, time.Minute, "the leader's end"), leadership.ErrDeposed)
+	close(release)
 	require.ErrorIs(t, testapplication.Receive(t, published, time.Minute, "the publisher's end"), leaderaddress.ErrSuperseded)
 }
 

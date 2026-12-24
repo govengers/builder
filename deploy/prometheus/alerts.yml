@@ -117,8 +117,8 @@ groups:
           summary: "{{ $value }} servers say they lead"
       - alert: BuilderNoWarmStandby
         # The leader sees no standby that could take over: losing it is an outage (design B164). Only the
-        # leader's figure counts, and only of a server that publishes its address (LEADER_SERVICE).
-        expr: builder_leadership_warm_standbys < 1 and on(job, instance) builder_leadership_state{state="leading"} == 1 and on(job, instance) builder_leader_address_published
+        # leader's figure counts, and only of a server with STANDBYS.
+        expr: builder_leadership_warm_standbys < 1 and on(job, instance) builder_leadership_state{state="leading"} == 1 and on(job, instance) builder_leadership_standbys_enabled == 1
         for: 5m
         labels:
           severity: warning

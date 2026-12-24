@@ -406,6 +406,7 @@ func TestServersSettleOneInstallation(t *testing.T) {
 	settle := func(candidate uuid.UUID) (uuid.UUID, error) {
 		return leadership.Installation(t.Context(), &leadership.SettleOptions{
 			DatabaseURL: url + replicating, Candidate: candidate, Migrate: database.MigrateSession, Repository: repository.NewLeadershipRepository(),
+			Emitter: &testapplication.Events{},
 		})
 	}
 	first, err := settle(uuid.New()) // migrates the database

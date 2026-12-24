@@ -153,9 +153,11 @@ type Leader struct {
 	timing   Timing
 	reporter *reporter      // the report session of the confirmations and looks, with standbys
 	reports  *reporter      // the report session of the process's own row
-	deposed  atomic.Bool    // a confirmation found another leader
+	deposed  atomic.Bool    // another server leads after this one: a confirmation found it, or Depose
 	pace     pace           // how the database answers the reports
 	standing atomic.Int32   // a standing: what the last look learnt of whether this server may lead
+	queued   atomic.Bool    // a lock session is open that asks for the lock
+	counted  time.Time      // when the warm standbys were last counted; the report loop\'s own
 	stopped  chan struct{}  // closed by Close: ends the reports
 	ongoing  sync.WaitGroup // the reports
 }
@@ -180,11 +182,7 @@ func New(options *Options) (*Leader, error) {
 		timing = *resolved.Timing
 	}
 	if resolved.Wait == nil {
-		ceiling := resumeCap
-		if resolved.Standbys {
-			ceiling = timing.Retry * 5 / 6 // with its jitter at most Retry (B160)
-		}
-		resolved.Wait = backoffTo(ceiling)
+		resolved.Wait = backoffTo(resumeCeiling(resolved.Standbys, timing.Retry))
 	}
 	prefix := SessionPrefix(resolved.Installation)
 	name := prefix + resolved.Process
@@ -197,6 +195,9 @@ func New(options *Options) (*Leader, error) {
 	configuration, err := lockConfiguration(resolved.DatabaseURL, lockName)
 	if err != nil {
 		return nil, fmt.Errorf("leadership: %w", err)
+	}
+	if resolved.Standbys {
+		resolved.Metrics.standbys.Set(1)
 	}
 	leader := &Leader{
 		timing: timing, stopped: make(chan struct{}), lockName: lockName,
@@ -449,6 +450,8 @@ type ownership struct {
 	stop    context.CancelFunc
 	done    chan struct{}
 	broken  bool // the session ended under the watch; read once done is closed
+	// quiet ends the confirmations: every withdrawal does, before anything is said of it.
+	quiet context.CancelFunc
 	// lapse pauses the server unless a confirmation puts it off; nil without standbys.
 	lapse      *time.Timer
 	confirming sync.WaitGroup
@@ -461,19 +464,23 @@ type ownership struct {
 func (l *Leader) own(ready drained) {
 	session := ready.session
 	watching, stop := context.WithCancel(context.Background())
-	held := &ownership{session: session, stop: stop, done: make(chan struct{})}
+	confirming, quiet := context.WithCancel(watching)
+	held := &ownership{session: session, stop: stop, quiet: quiet, done: make(chan struct{})}
 	l.mutex.Lock()
 	l.owner = held
 	l.generation++
-	l.admitted = true
-	l.live.Store(l.generation)
+	if l.admitted = !l.deposed.Load(); l.admitted { // a resume under way when Depose came admits nothing
+		l.live.Store(l.generation)
+	} else {
+		quiet()
+	}
 	if l.options.Standbys {
 		held.lapse = time.AfterFunc(l.timing.Unconfirmed, func() { l.lapsed(held) })
 	}
 	l.mutex.Unlock()
 	if l.options.Standbys {
 		epoch := l.Epoch()
-		held.confirming.Go(func() { l.confirm(watching, epoch, func() { l.renew(held) }) })
+		held.confirming.Go(func() { l.confirm(confirming, epoch, func() { l.renew(held) }) })
 	}
 	go func() {
 		defer close(held.done)
@@ -535,8 +542,19 @@ const (
 
 var causes = []string{causeLockSession, causeStatement, causeUnsettled, causeEstablish, causeUnconfirmed, causeReplaced}
 
-// lose withdraws the admission at once, ending every fenced context, and tells Run, once per
-// generation: a loss of a session or a statement of an older generation changed nothing new.
+// Depose gives this process's leadership up for good: another server is known to lead after it. The
+// admission is withdrawn before anything is said of it, so nothing that tells can hold it up, no resume
+// takes it again, and Run ends with ErrDeposed.
+func (l *Leader) Depose(why error) {
+	l.mutex.Lock()
+	l.deposed.Store(true)
+	l.mutex.Unlock()
+	l.lose(causeReplaced, why)
+}
+
+// lose withdraws the admission at once, ending every fenced context and the confirmations, and tells
+// Run, once per generation: a loss of a session or a statement of an older generation changed nothing
+// new. The event comes last: emitting may block, and no standby waits for it.
 func (l *Leader) lose(cause string, err error) {
 	l.mutex.Lock()
 	if !l.admitted {
@@ -548,22 +566,25 @@ func (l *Leader) lose(cause string, err error) {
 		l.becomeLocked(StatePaused) // writers await the resume from now on; Run pauses the rest
 	}
 	l.mutex.Unlock()
-	we := wideevent.Begin(l.options.Emitter, "leadership.lost")
-	we.String("leadership.cause", cause).Int64("leadership.epoch", l.Epoch()).Bool("degraded", true)
-	we.Err("leadership.error", err).Success()
-	we.Emit()
 	select {
 	case l.lost <- cause:
 	default: // a loss is due already
 	}
+	we := wideevent.Begin(l.options.Emitter, "leadership.lost")
+	we.String("leadership.cause", cause).Int64("leadership.epoch", l.Epoch()).Bool("degraded", true)
+	we.Err("leadership.error", err).Success()
+	we.Emit()
 }
 
-// withdrawLocked admits no new session, makes every open one a pre-pause session and ends every
-// fenced context; the caller holds the mutex.
+// withdrawLocked admits no new session, makes every open one a pre-pause session, ends every fenced
+// context and the confirmations of the leadership; the caller holds the mutex.
 func (l *Leader) withdrawLocked() {
 	l.generation++
 	l.admitted = false
 	l.live.Store(0)
+	if l.owner != nil {
+		l.owner.quiet()
+	}
 	for held := range l.fences {
 		held.cancel(ErrNotLeading)
 	}
@@ -628,6 +649,13 @@ func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error 
 		err = l.lead(generation)
 	}
 	if err != nil {
+		if ctx.Err() == nil {
+			l.mutex.Lock()
+			if l.admitted {
+				l.withdrawLocked() // before the event, which may block: a standby takes over all the same
+			}
+			l.mutex.Unlock()
+		}
 		we.Err("leadership.error", err).Bool("degraded", true).Success() // the server pauses and tries again
 		return err
 	}
@@ -713,7 +741,7 @@ func (l *Leader) takeKept() *lockSession {
 func (l *Leader) lockAgain(ctx context.Context, kept *lockSession) (*lockSession, error) {
 	wideevent.FromContext(ctx).Bool("leadership.lock_kept", kept != nil)
 	if l.deposed.Load() {
-		err := fmt.Errorf("a confirmation found another leader: %w", ErrDeposed)
+		err := fmt.Errorf("another server leads after this one: %w", ErrDeposed)
 		if kept != nil {
 			err = errors.Join(err, kept.close())
 		}
@@ -823,13 +851,26 @@ func (l *Leader) becomeLocked(state State) {
 	l.changed = make(chan struct{})
 }
 
-// backoffTo waits before the attempt-th attempt to resume: exponential with jitter, capped at
-// ceiling.
+// resumeCeiling is what the backoff of a resume grows to; with standbys the delay with its jitter
+// stays within Retry (B160).
+func resumeCeiling(standbys bool, retry time.Duration) time.Duration {
+	if standbys {
+		return retry * 5 / 6
+	}
+	return resumeCap
+}
+
+// resumeDelay is the wait before the attempt-th attempt to resume: exponential up to ceiling, plus
+// jitter of up to a fifth.
+func resumeDelay(ceiling time.Duration, attempt int) time.Duration {
+	delay := min(resumeFirst<<min(attempt-1, 8), ceiling)
+	return delay + mathrand.N(delay/5+1) //nolint:gosec // G404: jitter needs no cryptographic randomness
+}
+
+// backoffTo waits resumeDelay before an attempt to resume.
 func backoffTo(ceiling time.Duration) func(ctx context.Context, attempt int) error {
 	return func(ctx context.Context, attempt int) error {
-		delay := min(resumeFirst<<min(attempt-1, 8), ceiling)
-		delay += mathrand.N(delay/5 + 1) //nolint:gosec // G404: jitter needs no cryptographic randomness
-		return sleep(ctx, delay)
+		return sleep(ctx, resumeDelay(ceiling, attempt))
 	}
 }
 

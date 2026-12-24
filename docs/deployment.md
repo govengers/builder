@@ -354,9 +354,10 @@ readiness probe asks it (design B164).
 Metrics: `builder_leadership_state{state}` (1 for `standby`, `leading` or `paused`), `builder_leadership_epoch`,
 `builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`, `unconfirmed`, `replaced`) and
 `builder_leadership_drained_sessions_total`, with standbys `builder_leadership_warm` (1 on a standby that could take over)
-and `builder_leadership_warm_standbys` (on the leader, how many could; 0 elsewhere). A server paused for minutes, or one that stays a standby, wants an
-operator. The alert `BuilderNoWarmStandby` says that the leader of a cluster has had no standby that could take
-over for 5 minutes.
+and `builder_leadership_warm_standbys` (on the leader, how many could; 0 elsewhere);
+`builder_leadership_standbys_enabled` is 1 on a server with `STANDBYS`. A server paused for minutes, or one that stays a standby, wants an
+operator. The alert `BuilderNoWarmStandby` says that a leader with standbys has had none that could take over for
+5 minutes.
 
 The test of a real 60 s outage under a running run is `just test-outage` (build tag `outage`); it is not part of
 `just check` and runs in no CI job yet.
@@ -410,7 +411,9 @@ never replaces a slice of a higher epoch, nor one whose epoch it cannot read (th
 each with a disk of its own, one leading. `deploy/kubernetes/overlays/example-server` names what an
 installation decides: copy `deploy/kubernetes` as a whole out of the repository (the overlay refers to the base
 beside it), or replace that reference by the repository's address with a release as its `ref`, and replace every
-placeholder. Sign-in is off in the example: its four settings belong together.
+placeholder. Sign-in is off in the example: its four settings belong together. The servers run with
+`READINESS_DELAY_SECONDS=0`: the clients follow the leader's EndpointSlice, not a pod's readiness, so a stopping
+leader has no load balancer to wait for.
 
 - **The database** is a CloudNativePG cluster of three instances that acknowledges no commit without a second
   one. The server connects to the primary's service, never through a pooler.

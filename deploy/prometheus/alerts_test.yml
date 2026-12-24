@@ -100,7 +100,7 @@ tests:
         alertname: BuilderTakeovers
         exp_alerts: []
 
-  # the leader's figure alone counts, not the standbys' own 0, and a server without LEADER_SERVICE has none
+  # the leader's figure alone counts, not the standbys' own 0, and a server without STANDBYS has none
   - name: no standby could take over
     interval: 1m
     input_series:
@@ -108,18 +108,20 @@ tests:
         values: "2x2 0x9 2x3"
       - series: 'builder_leadership_state{job="builder",instance="a",state="leading"}'
         values: "1x14"
-      - series: 'builder_leader_address_published{job="builder",instance="a"}'
+      - series: 'builder_leadership_standbys_enabled{job="builder",instance="a"}'
         values: "1x14"
       - series: 'builder_leadership_warm_standbys{job="builder",instance="b"}'
         values: "0x14"
       - series: 'builder_leadership_state{job="builder",instance="b",state="leading"}'
         values: "0x14"
-      - series: 'builder_leader_address_published{job="builder",instance="b"}'
+      - series: 'builder_leadership_standbys_enabled{job="builder",instance="b"}'
         values: "0x14"
       - series: 'builder_leadership_warm_standbys{job="alone",instance="c"}'
         values: "0x14"
       - series: 'builder_leadership_state{job="alone",instance="c",state="leading"}'
         values: "1x14"
+      - series: 'builder_leadership_standbys_enabled{job="alone",instance="c"}'
+        values: "0x14"
     alert_rule_test:
       - eval_time: 7m
         alertname: BuilderNoWarmStandby

@@ -434,23 +434,72 @@ func TestTheDismissalTakesWhatIsOpenAtOnceAndWaitsForNoBlockedClose(t *testing.T
 func TestAPausedLeaderWithStandbysKeepsItsSettledUntilItLeads(t *testing.T) {
 	t.Parallel()
 	for _, standbys := range []bool{true, false} {
-		connection := &recordingConnection{}
+		connection := make(sentFrames, 4)
 		dispatch, agent, _ := servingDispatch(t, connection)
 		dispatch.hub.standbys = standbys
 		run := uuid.New()
 		held := dispatched{agent: agent.key, fence: 1}
 		dispatch.settling[run] = held
+		dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) {
+			return &model.Run{ID: run, State: model.RunStateCancelled}, nil
+		}
 		dispatch.Pause(true)
 		dispatch.settle(t.Context(), run, held, endRead{run: &model.Run{ID: run, State: model.RunStateCancelled}, end: endedForGood})
 		if !standbys {
-			require.Len(t, connection.frames, 1, "without standbys as before")
+			require.Len(t, connection, 1, "without standbys as before")
 			continue
 		}
-		require.Empty(t, connection.frames)
+		require.Empty(t, connection)
 		require.True(t, dispatch.unconfirmedSince(dispatch.pausesSoFar()), "nor does a welcome go out")
 		dispatch.Pause(false)
-		require.Len(t, connection.frames, 1)
-		require.Equal(t, run, connection.frames[0].(protocol.Settled).Assignment)
+		select {
+		case frame := <-connection:
+			require.Equal(t, run, frame.(protocol.Settled).Assignment)
+		case <-time.After(10 * time.Second): //nolint:forbidigo // bounds a wait for the frame
+			t.Fatal("no settled after the pause")
+		}
 		require.False(t, dispatch.unconfirmedSince(dispatch.pausesSoFar()))
 	}
+}
+
+// sentFrames is a connection whose frames a test may wait for.
+type sentFrames chan any
+
+func (c sentFrames) Send(frame any) error { c <- frame; return nil }
+func (sentFrames) Close(int, string)      {}
+
+// pausingPromise is a record that the leadership pauses over while a welcome writes to it.
+type pausingPromise struct {
+	*recordedPromise
+	pause func()
+}
+
+func (p pausingPromise) RaisePromisedGrace(ctx context.Context, grace time.Duration) error {
+	p.pause()
+	return p.recordedPromise.RaisePromisedGrace(ctx, grace)
+}
+
+// closedWith is a connection that says what it was closed with.
+type closedWith struct {
+	recordingConnection
+	code int
+}
+
+func (c *closedWith) Close(code int, _ string) { c.code = code }
+
+// A welcome names what the agent may forget, so one whose read a pause overtook is not sent: the
+// agent dials again (B162).
+func TestAWelcomeThatAPauseOvertookIsRefused(t *testing.T) {
+	t.Parallel()
+	dispatch, absent, _ := boundsDispatch(t, true)
+	dispatch.promises = pausingPromise{recordedPromise: &recordedPromise{}, pause: func() { dispatch.Pause(true) }}
+	dispatch.runningOfAgent = func(context.Context, uuid.UUID) ([]model.Run, error) { return nil, nil }
+	dispatch.heldUnitsOf = func(context.Context, uuid.UUID) ([]model.Assignment, error) { return nil, nil }
+	connection := &closedWith{}
+	hub := &AgentHub{observer: dispatch}
+
+	_, err := hub.welcome(t.Context(), absent, 1, model.AgentConnection{}, connection)
+
+	require.ErrorIs(t, err, errNotConfirmed)
+	require.Equal(t, protocol.CloseTryAgain, connection.code)
 }

@@ -92,18 +92,21 @@ func (d *AgentDispatch) settleOn(agent *dispatchedAgent, run uuid.UUID, fence in
 	d.tell(agent, protocol.Settled{Type: protocol.TypeSettled, Assignment: run, Fence: fence, State: string(state), Promote: promote})
 }
 
-// untold is a `settled` kept until the leadership is confirmed.
+// untold is an assignment whose `settled` waits for a confirmed leadership. Only which one is
+// kept: what the frame says is decided from the record then, since the record may have changed.
 type untold struct {
-	agent *dispatchedAgent
-	frame protocol.Settled
+	agent      *dispatchedAgent
+	assignment uuid.UUID
+	fence      int64
 }
 
 // tell sends `settled`, which lets the agent forget what it holds of the assignment: with standbys
-// only while the leadership was confirmed after the record was read (B162), else at the pause's end.
+// only while the leadership was confirmed after the record was read (B162), else it is decided
+// anew once a resume was confirmed.
 func (d *AgentDispatch) tell(agent *dispatchedAgent, frame protocol.Settled) {
 	d.mutex.Lock()
 	if d.paused && d.hub.standbys {
-		d.untold = append(d.untold, untold{agent: agent, frame: frame})
+		d.keepUntold(untold{agent: agent, assignment: frame.Assignment, fence: frame.Fence})
 		d.mutex.Unlock()
 		return
 	}
@@ -111,12 +114,100 @@ func (d *AgentDispatch) tell(agent *dispatchedAgent, frame protocol.Settled) {
 	agent.send(frame)
 }
 
-// takeUntold takes what was kept for connections that are still their agents' current one: another
-// connection's welcome answers it anew. The caller holds the mutex.
-func (d *AgentDispatch) takeUntold() []untold {
+// keepUntold keeps one, once; the caller holds the mutex.
+func (d *AgentDispatch) keepUntold(one untold) {
+	if !slices.Contains(d.untold, one) {
+		d.untold = append(d.untold, one)
+	}
+}
+
+// decideUntold sends the `settled` that waited for a confirmed leadership, each decided by what the
+// record shows now; one the record shows held again is dropped. One that cannot be read, or whose
+// read a pause overtook, stays and is tried again with backoff.
+func (d *AgentDispatch) decideUntold() {
+	d.mutex.Lock()
+	ctx, pauses := d.ctx, d.pauses
+	if d.paused || d.stopped || ctx == nil || ctx.Err() != nil {
+		d.mutex.Unlock()
+		return // the pause's end decides them
+	}
+	// Only for connections that are still their agents' current one: another connection's welcome
+	// answers the assignment anew.
 	kept := slices.DeleteFunc(d.untold, func(one untold) bool { return d.agents[one.agent.key] != one.agent })
 	d.untold = nil
-	return kept
+	d.mutex.Unlock()
+	var again []untold
+	for _, one := range kept {
+		frame, owed, err := d.settledAnew(ctx, one)
+		switch {
+		case err != nil || d.unconfirmedSince(pauses):
+			again = append(again, one)
+		case owed:
+			one.agent.send(frame)
+		}
+	}
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if len(again) == 0 {
+		d.untoldTries = 0
+		return
+	}
+	for _, one := range again {
+		d.keepUntold(one)
+	}
+	d.untoldTries++
+	if d.untoldArmed || d.stopped {
+		return
+	}
+	d.untoldArmed = true
+	d.untoldStop = d.afterFunc(retryBackoff(d.untoldTries), func() {
+		d.mutex.Lock()
+		d.untoldArmed, d.untoldStop = false, nil
+		d.mutex.Unlock()
+		d.decideUntold()
+	})
+}
+
+// settledAnew is the `settled` the record owes now for one, if it owes any: none while the agent
+// holds the assignment under that fence.
+func (d *AgentDispatch) settledAnew(ctx context.Context, one untold) (protocol.Settled, bool, error) {
+	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
+	defer cancel()
+	frame := protocol.Settled{Type: protocol.TypeSettled, Assignment: one.assignment, Fence: one.fence}
+	run, _, err := d.readEnd(reading, one.assignment)
+	switch {
+	case errors.Is(err, model.ErrNotFound):
+		return frame, true, nil
+	case err != nil:
+		return frame, false, err
+	}
+	held, err := d.stillHeld(reading, *run, one)
+	if err != nil || held {
+		return frame, false, err
+	}
+	frame.State, frame.Promote = string(run.State), d.promotes(ctx, *run, one.agent.key, one.fence)
+	return frame, true, nil
+}
+
+// stillHeld says whether the record, which reads as run, shows the agent of one to hold that
+// assignment under its fence: a run names its agent, a build's or unit's assignment is read.
+func (d *AgentDispatch) stillHeld(ctx context.Context, run model.Run, one untold) (bool, error) {
+	switch {
+	case run.State != model.RunStateRunning:
+		return false, nil
+	case run.AgentID != nil:
+		return *run.AgentID == one.agent.key && run.Fence() == one.fence, nil
+	case d.readAssignment == nil:
+		return false, nil
+	}
+	assignment, err := d.readAssignment(ctx, one.assignment)
+	if errors.Is(err, model.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return assignment.Held() && assignment.Agent == one.agent.key && assignment.Fence == one.fence, nil
 }
 
 // unconfirmedSince says whether, with standbys, the server paused since pauses or is paused: what
@@ -197,7 +288,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	d.mutex.Unlock()
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
-	running, err := d.runs.RunningOfAgent(reading, key)
+	running, err := d.runningOfAgent(reading, key)
 	if err != nil {
 		return AgentWelcome{}, err
 	}

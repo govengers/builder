@@ -40,6 +40,9 @@ const namespace = "installation"
 
 const slicesURL = "/apis/discovery.k8s.io/v1/namespaces/" + namespace + "/endpointslices"
 
+// unheeded stands for a caller that has no leadership to withdraw.
+func unheeded(error) {}
+
 // cluster is the API's side of the package's five requests over HTTP, in the API's own types,
 // refusing a field they lack: a write under another resource version than the held one is a
 // conflict. away refuses every request; beforeReplace runs once, before the next replacement.
@@ -262,7 +265,7 @@ func run(t *testing.T, leader *Address, epoch int64) (stop func()) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = leader.Run(ctx, epoch) // the tests that care call Run themselves
+		_ = leader.Run(ctx, epoch, unheeded) // the tests that care call Run themselves
 	}()
 	stop = func() { cancel(); <-done }
 	t.Cleanup(stop)
@@ -375,12 +378,12 @@ func TestASupersededPublisherStopsForGood(t *testing.T) {
 
 	bounded, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	require.ErrorIs(t, former.Run(bounded, 7), ErrSuperseded)
+	require.ErrorIs(t, former.Run(bounded, 7, unheeded), ErrSuperseded)
 	require.NoError(t, bounded.Err(), "Run ended by itself")
 
 	api.remove("builder-leader")
-	require.ErrorIs(t, former.Run(bounded, 7), ErrSuperseded)
-	require.ErrorIs(t, former.Run(bounded, 8), ErrSuperseded, "the epoch that was seen")
+	require.ErrorIs(t, former.Run(bounded, 7, unheeded), ErrSuperseded)
+	require.ErrorIs(t, former.Run(bounded, 8, unheeded), ErrSuperseded, "the epoch that was seen")
 	assert.Empty(t, api.named())
 
 	_, written, err := former.publish(t.Context(), 9)
@@ -573,6 +576,13 @@ func TestASliceWhoseEpochCannotBeReadIsNotReplaced(t *testing.T) {
 			assert.False(t, written)
 			assert.Equal(t, "10.0.0.1", api.named())
 			assert.Zero(t, testutil.ToFloat64(leader.published))
+
+			api.remove("builder-leader") // the documented repair
+			_, written, err = leader.publish(t.Context(), 7)
+
+			require.NoError(t, err)
+			assert.True(t, written)
+			assert.Equal(t, "10.0.0.2", api.named())
 		})
 	}
 }
@@ -648,10 +658,10 @@ func TestAHigherEpochInTheListEndsThePublisher(t *testing.T) {
 	bounded, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	require.ErrorIs(t, leader.Run(bounded, 7), ErrSuperseded)
+	require.ErrorIs(t, leader.Run(bounded, 7, unheeded), ErrSuperseded)
 	require.NoError(t, bounded.Err(), "Run ended by itself")
 	api.remove("builder-leader")
-	require.ErrorIs(t, leader.Run(bounded, 7), ErrSuperseded)
+	require.ErrorIs(t, leader.Run(bounded, 7, unheeded), ErrSuperseded)
 	assert.Empty(t, api.named())
 }
 
@@ -894,4 +904,49 @@ func TestAnUnansweredWriteIsTriedWithWhatWasRead(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, written)
 	assert.Greater(t, api.reads.Load(), read, "a conflict has it read anew")
+}
+
+// A create the API did not answer is tried again as it is; a conflict has the slice read.
+func TestAnUnansweredCreateIsTriedAgainBeforeAnyRead(t *testing.T) {
+	t.Parallel()
+	api := newCluster(t, ownService())
+	leader := address(t, api, "10.0.0.1")
+	api.drop.Store(true)
+	_, _, err := leader.publish(t.Context(), 1)
+	require.Error(t, err)
+	read := api.reads.Load()
+
+	_, written, err := leader.publish(t.Context(), 1)
+
+	require.NoError(t, err)
+	assert.True(t, written)
+	assert.Equal(t, read, api.reads.Load(), "created with no read before it")
+
+	api.remove("builder-leader")
+	other := address(t, api, "10.0.0.2")
+	api.drop.Store(true)
+	_, _, err = other.publish(t.Context(), 2)
+	require.Error(t, err)
+	_, _, err = address(t, api, "10.0.0.3").publish(t.Context(), 3) // somebody created it meanwhile
+	require.NoError(t, err)
+	_, _, err = other.publish(t.Context(), 2)
+	require.ErrorContains(t, err, "409")
+	_, _, err = other.publish(t.Context(), 2)
+	require.ErrorIs(t, err, ErrSuperseded, "read after the conflict")
+}
+
+// The caller hears of a higher epoch before anything is said of it.
+func TestTheCallerHearsOfASupersessionBeforeTheEvent(t *testing.T) {
+	t.Parallel()
+	api := newCluster(t, ownService())
+	_, _, err := address(t, api, "10.0.0.1").publish(t.Context(), 8)
+	require.NoError(t, err)
+	var order []string
+	former := address(t, api, "10.0.0.2")
+	former.options.Emitter = wideevent.EmitterFunc(func(*wideevent.Event) { order = append(order, "said") })
+
+	err = former.Run(t.Context(), 7, func(error) { order = append(order, "heard") })
+
+	require.ErrorIs(t, err, ErrSuperseded)
+	assert.Equal(t, []string{"heard", "said"}, order)
 }

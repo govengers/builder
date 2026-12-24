@@ -53,9 +53,10 @@ func TestTheExampleOverlaysConfigurationLoads(t *testing.T) {
 				}
 			}
 
-			_, err := loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
+			values, err := loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
 
 			require.NoError(t, err)
+			require.Zero(t, values.readinessDelay(), "0 is no delay, not the default's 5 s")
 		})
 	}
 }

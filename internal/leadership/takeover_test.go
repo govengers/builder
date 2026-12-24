@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,7 +54,7 @@ func holder(t *testing.T, url, name string) *pgx.Conn {
 	return connection
 }
 
-// The drain ends a former leader's open transaction and leaves its report session.
+// The drain ends a former leader's open transaction and spares its report sessions.
 func TestATakeoverEndsTheFormerLeadersTransactionAndSparesItsReports(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)
@@ -87,7 +89,12 @@ func TestATakeoverEndsTheFormerLeadersTransactionAndSparesItsReports(t *testing.
 
 	require.Error(t, transaction.Commit(t.Context()))
 	require.Zero(t, sessions(first.ApplicationName()), "no session of the former pool")
-	require.Equal(t, reporting, reports(), "its report sessions are the same")
+	// The former leader's pause cancels a confirmation in flight, and its client then closes that
+	// session itself and opens another at its next use. The drain tells its two report sessions by
+	// nothing, so one that is still there shows that it spared them.
+	left := strings.Split(reports(), ",")
+	require.True(t, slices.ContainsFunc(strings.Split(reporting, ","), func(pid string) bool { return slices.Contains(left, pid) }),
+		"of %s none is left: %s", reporting, left)
 }
 
 // Two standbys that see the same stopped leader end it once: one claim wins, the loser's end
@@ -430,4 +437,37 @@ func TestAReplacedLeaderEndsNobodysSession(t *testing.T) {
 	require.ErrorIs(t, testapplication.Receive(t, leader.ended, leaderEvent, "the leader's end"), leadership.ErrDeposed)
 	require.NoError(t, successors.Ping(t.Context()))
 	testapplication.Send(t, leader.ended, nil, leaderEvent, "leader.ended") // for the cleanup
+}
+
+// The patience is asked for again after the claim, which may take long (B162).
+func TestADatabaseThatGotSlowDuringTheClaimEndsNobody(t *testing.T) {
+	t.Parallel()
+	frozen := frozenLeader(t)
+	timing := quick()
+	timing.Still = 500 * time.Millisecond
+	gate, err := frozen.test.Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = gate.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = gate.Exec(t.Context(), "select 1 from leadership for update")
+	require.NoError(t, err)
+	second := newStandby(t, frozen.url, frozen.installation, timing)
+	waiting(t, second)
+	admin := administration(t, frozen.url)
+	wait := func(pattern string) {
+		require.Eventually(t, func() bool {
+			var yes bool
+			err := admin.QueryRow(t.Context(), "select exists(select 1 from pg_stat_activity where datname=current_database() and wait_event_type='Lock' and query like $1)", pattern).Scan(&yes)
+			return err == nil && yes
+		}, 4*time.Second, 10*time.Millisecond, pattern)
+	}
+	wait("%forced_by%")
+	block, err := administration(t, frozen.url).Begin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = block.Rollback(context.WithoutCancel(t.Context())) }()
+	_, err = block.Exec(t.Context(), "lock table server_processes in access exclusive mode")
+	require.NoError(t, err)
+	wait("%INSERT INTO server_processes%")
+	<-time.After(timing.Fast + 100*time.Millisecond) //nolint:forbidigo // a report is overdue by the clock alone
+	require.NoError(t, gate.Commit(t.Context()))
+	stays(t, frozen.leader, 500*time.Millisecond)
 }

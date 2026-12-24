@@ -173,7 +173,11 @@ func TestStandbysAskWhileTheLeaderBuildsAnIndexConcurrently(t *testing.T) {
 	leader := newStandbyWith(t, url, installation, quick(), func(options *leadership.Options) {
 		options.Migrate = func(ctx context.Context, handle *sql.DB) error {
 			close(migrating)
-			<-standing
+			select {
+			case <-standing:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 			if err := database.MigrateSession(ctx, handle); err != nil {
 				return err
 			}
@@ -191,7 +195,9 @@ func TestStandbysAskWhileTheLeaderBuildsAnIndexConcurrently(t *testing.T) {
 		awaitLockSession(t, test, standby, func(pid int32) bool { return pid != 0 }, "it asks")
 	}
 	var waits int
-	require.NoError(t, test.QueryRow(t.Context(), "SELECT count(*) FROM pg_locks WHERE NOT granted").Scan(&waits))
+	// the candidates' own sessions alone: the server holds other tests' databases too
+	require.NoError(t, test.QueryRow(t.Context(), `SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+		WHERE NOT l.granted AND a.application_name LIKE $1`, leadership.SessionPrefix(installation)+"%").Scan(&waits))
 	require.Zero(t, waits, "no session waits for a lock")
 	close(standing)
 	require.NoError(t, testapplication.Receive(t, acquired, leaderEvent, "the leader's acquisition"))

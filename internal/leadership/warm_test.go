@@ -2,16 +2,19 @@ package leadership_test
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/testapplication"
 )
 
@@ -57,6 +60,10 @@ func TestAStandbyCouldLeadOnlyWhileItCouldTakeOver(t *testing.T) {
 
 	held.Store(true)
 	require.Eventually(t, not, leaderEvent, 10*time.Millisecond, "held back")
+	require.Eventually(t, func() bool {
+		err := standby.CouldLead()
+		return err != nil && strings.Contains(err.Error(), "may not lead")
+	}, leaderEvent, 10*time.Millisecond, "and it says why")
 	held.Store(false)
 	require.Eventually(t, could, leaderEvent, 10*time.Millisecond)
 
@@ -85,4 +92,73 @@ func TestAStandbyCouldLeadOnlyWhileItCouldTakeOver(t *testing.T) {
 	require.Eventually(t, not, leaderEvent, 10*time.Millisecond)
 	require.NoError(t, transaction.Rollback(t.Context()))
 	require.Eventually(t, could, leaderEvent, 10*time.Millisecond)
+}
+
+// A server that waits without a lock session asks for nothing and ends no frozen leader, so it
+// could not take over, however well its reports go (B164).
+func TestAStandbyWithoutALockSessionIsNotWarm(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	installation := uuid.New()
+	lead(t, newCandidate(t, url, installation, ""), nil)
+	standby := newStandby(t, url, installation, quick())
+	waiting(t, standby)
+	could := func() bool { return standby.CouldLead() == nil }
+	require.Eventually(t, could, leaderEvent, 10*time.Millisecond)
+
+	// From outside the database, which takes no new session and keeps the open ones.
+	configuration, err := pgx.ParseConfig(url)
+	require.NoError(t, err)
+	name := pgx.Identifier{configuration.Database}.Sanitize()
+	configuration.Database = "postgres"
+	outside, err := pgx.ConnectConfig(t.Context(), configuration)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = outside.Close(context.WithoutCancel(t.Context())) })
+	allow := func(allowed string) {
+		_, err := outside.Exec(context.WithoutCancel(t.Context()), "ALTER DATABASE "+name+" ALLOW_CONNECTIONS "+allowed)
+		require.NoError(t, err)
+	}
+	allow("false")
+	t.Cleanup(func() { allow("true") })
+	var lockSession int32
+	require.NoError(t, outside.QueryRow(t.Context(), "SELECT pid FROM pg_stat_activity WHERE application_name = $1",
+		standby.ApplicationName()+":k").Scan(&lockSession))
+	terminate(t, outside, lockSession)
+
+	require.Eventually(t, func() bool { return !could() }, leaderEvent, 10*time.Millisecond, "no lock session")
+	allow("true")
+	require.Eventually(t, could, leaderEvent, 10*time.Millisecond)
+}
+
+// A leader whose reports fail says of no standby that it is warm once its last count is old (B164).
+func TestTheCountOfWarmStandbysExpiresWithItsLastLook(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	id := uuid.New()
+	timing := quick()
+	timing.Stale = 800 * time.Millisecond
+	first := lead(t, newStandby(t, url, id, timing), nil)
+	test := administration(t, url)
+	metric := func() float64 {
+		families, err := first.registry.Gather()
+		if err != nil {
+			return -1
+		}
+		for _, family := range families {
+			if family.GetName() == "builder_leadership_warm_standbys" {
+				return family.GetMetric()[0].GetGauge().GetValue()
+			}
+		}
+		return -1
+	}
+	_, err := test.Exec(t.Context(), "INSERT INTO server_processes(process,release,schema_version,state,healthy,seen_at) values ('other','test',1,'standby',true,clock_timestamp())")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return metric() == 1 }, 2*time.Second, 10*time.Millisecond)
+	_, err = test.Exec(t.Context(), "create function refuse_reports() returns trigger language plpgsql as $$ begin raise exception 'cannot report'; end $$; create trigger refuse_reports before insert or update on server_processes for each row execute function refuse_reports()")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return metric() == 0 }, leaderEvent, 10*time.Millisecond)
+	require.NoError(t, first.Available())
+	count, err := repository.NewLeadershipRepository().WarmStandbys(t.Context(), test, first.Process(), timing.Stale)
+	require.NoError(t, err)
+	require.Zero(t, count)
 }

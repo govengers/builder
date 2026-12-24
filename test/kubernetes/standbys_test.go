@@ -4,14 +4,18 @@ package kubernetes_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,7 +37,7 @@ const (
 	// takeover is what a change of leader may take, the node's drain included.
 	takeover = 3 * time.Minute
 	// leaderless is how long one change of leader may leave the Service without one.
-	leaderless = 15 * time.Second
+	leaderless = 10 * time.Second
 	// nextImage is the next release, which hack/kind-registry.sh builds: this tree with the one
 	// migration nextMigration more.
 	nextImage     = "kind-registry:5000/builder:ci-next"
@@ -240,15 +244,23 @@ func (i *installation) greenThrough(t *testing.T, directory string, disturb func
 	}()
 	i.started(t, earlier)
 	before := i.epoch(t)
-	watched := i.watchLeader(t.Context())
+	told := i.timeline(t)
+	watched := i.watchLeader(t)
+	// deferred too: a case that fails in the disturbance or never settles is the one to be explained
+	collect := sync.OnceValues(func() (time.Duration, time.Duration) {
+		longest, total := watched()
+		told()
+		return longest, total
+	})
+	defer collect()
 	disturb(t)
 	i.settled(t)
-	longest, total := watched()
+	longest, total := collect()
 	t.Logf("no leader for %s at the longest, %s in all, over %d changes of leader",
 		longest.Round(100*time.Millisecond), total.Round(100*time.Millisecond), i.epoch(t)-before)
 	assert.LessOrEqual(t, longest, leaderless, "the Service was without a leader for too long")
 	require.Greater(t, i.epoch(t), before, "no other leadership came")
-	require.Empty(t, verdict, "the run ended before the new leader was there")
+	require.Equal(t, 1, i.running(t), "the run ended before the new leader was there")
 	select {
 	case result := <-verdict:
 		require.NoError(t, result.err, result.said)
@@ -258,59 +270,128 @@ func (i *installation) greenThrough(t *testing.T, directory string, disturb func
 	}
 }
 
-// watchLeader asks the Service for a ready leader, each time on a connection of its own, until the function
-// it returns is called: that one answers the longest time none answered, and all such times together.
-func (i *installation) watchLeader(ctx context.Context) func() (longest, total time.Duration) {
-	ctx, stop := context.WithCancel(ctx)
+// probe is one request to the Service's /api/ready: when it went, and whether its dial got a connection
+// and the answer was the leader's.
+type probe struct {
+	sent             time.Time
+	connected, leads bool
+}
+
+// observation is what a watch of the Service saw, from began to ended, the probes by when they went.
+type observation struct {
+	began, ended time.Time
+	probes       []probe
+}
+
+// watchLeader asks the Service for a ready leader every 200 ms, each time on a connection of its own and
+// without waiting for the one before, until the function it returns is called: that one answers the
+// longest time no leader answered, and all such times together. A time still open then ends then.
+func (i *installation) watchLeader(t *testing.T) func() (longest, total time.Duration) {
+	watching, stop := context.WithCancel(t.Context())
 	client := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
-	ready := func() bool {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, i.url+"/api/ready", nil)
+	ask := func() (made probe) {
+		made.sent = time.Now()
+		var connected atomic.Bool // the dial's own goroutine may say so after the request gave up
+		traced := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{ConnectDone: func(_, _ string, err error) {
+			if err == nil {
+				connected.Store(true)
+			}
+		}})
+		defer func() { made.connected = connected.Load() }()
+		request, err := http.NewRequestWithContext(traced, http.MethodGet, i.url+"/api/ready", nil)
 		if err != nil {
-			return false
+			return made
 		}
 		response, err := client.Do(request)
 		if err != nil {
-			return false
+			return made
 		}
 		_ = response.Body.Close()
-		return response.StatusCode == http.StatusOK
+		made.leads = response.StatusCode == http.StatusOK
+		return made
 	}
-	var longest, total time.Duration
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		answered, missed := time.Now(), false
-		count := func() {
-			gap := time.Since(answered)
-			longest, total = max(longest, gap), total+gap
-		}
+	var probes []probe
+	var mutex sync.Mutex
+	var asking sync.WaitGroup
+	began := time.Now()
+	asking.Go(func() {
 		ticker := time.NewTicker(200 * time.Millisecond)
 		defer ticker.Stop()
 		for {
-			switch {
-			case ready():
-				if missed {
-					count()
-				}
-				answered, missed = time.Now(), false
-			case ctx.Err() == nil:
-				missed = true
-			}
+			asking.Go(func() {
+				made := ask() // the stop ends none that is under way: its second tells what it met
+				mutex.Lock()
+				defer mutex.Unlock()
+				probes = append(probes, made)
+			})
 			select {
-			case <-ctx.Done():
-				if missed {
-					count()
-				}
+			case <-watching.Done():
 				return
 			case <-ticker.C:
 			}
 		}
-	}()
+	})
 	return func() (time.Duration, time.Duration) {
 		stop()
-		<-done
-		return longest, total
+		ended := time.Now()
+		asking.Wait()
+		slices.SortFunc(probes, func(one, other probe) int { return one.sent.Compare(other.sent) })
+		seen := observation{began: began, ended: ended, probes: probes}
+		refused, inAll := seen.gaps(t, "no connection", func(made probe) bool { return made.connected })
+		t.Logf("no connection through the Service for %s at the longest, %s in all", refused.Round(100*time.Millisecond), inAll.Round(100*time.Millisecond))
+		return seen.gaps(t, "no leader", func(made probe) bool { return made.leads })
 	}
+}
+
+// gaps are the longest time between two probes that were answered as wanted with others between them, and
+// all such times together; a time still open when the watch ended runs until then.
+func (seen observation) gaps(t *testing.T, what string, answered func(probe) bool) (longest, total time.Duration) {
+	last, missed := seen.began, false
+	counted := func(until time.Time) {
+		gap := until.Sub(last)
+		longest, total = max(longest, gap), total+gap
+		t.Logf("%s from %+.2fs to %+.2fs", what, last.Sub(seen.began).Seconds(), until.Sub(seen.began).Seconds())
+	}
+	for _, made := range seen.probes {
+		if !answered(made) {
+			missed = true
+			continue
+		}
+		if missed {
+			counted(made.sent)
+		}
+		last, missed = made.sent, false
+	}
+	if missed {
+		counted(seen.ended)
+	}
+	return longest, total
+}
+
+// running is how many runs the record holds as running. The CLI's silence would prove nothing: it may
+// still be connecting again, or reading the details of a run that ended.
+func (i *installation) running(t *testing.T) int {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, i.url+"/api/v1/runs", nil)
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer "+i.key)
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	defer func() { _ = response.Body.Close() }()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	var listed struct {
+		Items []struct {
+			State string `json:"state"`
+		} `json:"items"`
+	}
+	require.NoError(t, json.NewDecoder(response.Body).Decode(&listed))
+	running := 0
+	for _, run := range listed.Items {
+		if run.State == "running" {
+			running++
+		}
+	}
+	return running
 }
 
 // epoch is the leadership's, as the leader's slice says it.
@@ -354,6 +435,13 @@ func (i *installation) upgrade(t *testing.T) {
 		"SELECT count(*) FROM goose_db_version WHERE version_id = "+nextMigration), "the next release did not lead")
 }
 
+// isReady says what the pod's Ready condition does.
+func isReady(pod corev1.Pod) bool {
+	return slices.ContainsFunc(pod.Status.Conditions, func(condition corev1.PodCondition) bool {
+		return condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue
+	})
+}
+
 // updatesTheUnready stands for a release the database was migrated past: the standbys are not ready, and
 // a rolling update replaces such a pod all the same.
 func (i *installation) updatesTheUnready(t *testing.T) {
@@ -381,6 +469,8 @@ func (i *installation) updatesTheUnready(t *testing.T) {
 		for _, pod := range pods {
 			if pod.UID != leader.UID {
 				assert.False(collect, i.answers(t.Context(), pod.Name, "/api/standby"), "%s is warm", pod.Name)
+				// the kubelet takes three probes to say so, and the rollout is to meet a pod that is said to be unready
+				assert.False(collect, isReady(pod), "%s is still ready", pod.Name)
 			}
 		}
 	}, takeover, 2*time.Second)

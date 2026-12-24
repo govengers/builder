@@ -376,6 +376,16 @@ func (q *Queries) RaisePromisedGrace(ctx context.Context, arg RaisePromisedGrace
 	return result.RowsAffected(), nil
 }
 
+const replicateLeadership = `-- name: ReplicateLeadership :exec
+UPDATE leadership SET installation_id = installation_id WHERE singleton
+`
+
+// Writes the row as it is: a commit that reached the second instance, and with it all before it.
+func (q *Queries) ReplicateLeadership(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, replicateLeadership)
+	return err
+}
+
 const reportServerProcess = `-- name: ReportServerProcess :exec
 INSERT INTO server_processes (process, address, release, schema_version, state, healthy, seen_at)
 VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())

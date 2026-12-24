@@ -18,6 +18,12 @@ import (
 // leader.
 var errIneligible = errors.New("this server may not lead now")
 
+// errSlowMeanwhile is a forced takeover given up: this server's own database got slow during it.
+var errSlowMeanwhile = errors.New("this server's database was slow meanwhile")
+
+// errNotQueued is a server without a lock session: it asks for nothing and ends nobody.
+var errNotQueued = errors.New("this server does not ask for the lock now")
+
 // errUnchecked is a server that does not know whether the schema is one it may lead.
 var errUnchecked = errors.New("the schema was not checked lately")
 
@@ -46,7 +52,8 @@ type candidate struct {
 // error.
 func (l *Leader) waitForLock(ctx context.Context, mine int64) (*lockSession, error) {
 	asking := &candidate{leader: l, mine: mine}
-	var said string // the last reason told, so an outage emits one event, not one per attempt
+	l.queued.Store(false) // a former leader's lost session is no longer one it asks on
+	waiting := reasons{emitter: l.options.Emitter, name: "leadership.standby"}
 	for {
 		taken, pause, err := asking.step(ctx)
 		switch {
@@ -64,13 +71,7 @@ func (l *Leader) waitForLock(ctx context.Context, mine int64) (*lockSession, err
 		default:
 			asking.drop()
 			asking.away = asking.away || errors.Is(err, errNoDatabase)
-			if reason := err.Error(); reason != said {
-				said = reason
-				wideevent.FromContext(ctx).Err("leadership.standby_error", err)
-				we := wideevent.Begin(l.options.Emitter, "leadership.standby")
-				we.Err("leadership.error", err).Bool("degraded", true).Success()
-				we.Emit()
-			}
+			waiting.say(ctx, err)
 			// at most Retry, spread so the standbys do not come back at once
 			pause = l.timing.Retry/2 + mathrand.N(l.timing.Retry/2+1) //nolint:gosec // G404: jitter
 		}
@@ -81,8 +82,28 @@ func (l *Leader) waitForLock(ctx context.Context, mine int64) (*lockSession, err
 	}
 }
 
+// reasons says why a server goes on waiting: each changed reason once, so an outage emits one
+// event, not one per attempt.
+type reasons struct {
+	emitter    wideevent.Emitter
+	name, said string
+}
+
+func (r *reasons) say(ctx context.Context, err error) {
+	reason := err.Error()
+	if reason == r.said {
+		return
+	}
+	r.said = reason
+	wideevent.FromContext(ctx).Err("leadership.standby_error", err)
+	we := wideevent.Begin(r.emitter, r.name)
+	we.Err("leadership.error", err).Bool("degraded", true).Success()
+	we.Emit()
+}
+
 // drop ends the lock session, and forgets what was seen: the server asks no longer.
 func (c *candidate) drop() {
+	c.leader.queued.Store(false)
 	if c.session != nil {
 		_ = c.session.close() // the database ends it with the socket
 		c.session = nil
@@ -148,7 +169,11 @@ func (c *candidate) open(ctx context.Context) error {
 		return err
 	}
 	c.session, c.looked = session, time.Now()
-	return c.query(ctx, leader.ownInstallation)
+	if err := c.query(ctx, leader.ownInstallation); err != nil {
+		return err
+	}
+	leader.queued.Store(true)
+	return nil
 }
 
 // query runs work on the lock session, bounded as a look.
@@ -200,23 +225,32 @@ func (l *Leader) eligible(ctx context.Context) error {
 }
 
 // CouldLead says whether this server, which waits for its leadership, could take it over now
-// (B164): a report of its own was committed within Timing.Stale, and at the leadership's last look
-// MayLead, if set, agreed and the schema check succeeded and found no newer release. It answers
+// (B164): a report of its own was committed within Timing.Stale and nothing bars it. It answers
 // what stands in the way. It asks nothing itself: any goroutine may call it, as often as it likes.
 func (l *Leader) CouldLead() error {
 	if !l.options.Standbys || !l.pace.committedWithin(l.timing.Stale) {
 		return errNotReported
 	}
+	return l.barred()
+}
+
+// barred is what keeps a waiting server from taking over, as the leadership last saw it: at the
+// last look MayLead said no, or the schema check failed or found a newer release, or it holds no
+// open lock session.
+func (l *Leader) barred() error {
 	switch standing(l.standing.Load()) {
-	case standingMayLead:
-		return nil
 	case standingForbidden:
 		return errIneligible
 	case standingOutdated:
 		return database.ErrSchemaNewer
-	default:
+	case standingUnknown:
 		return errUnchecked
+	case standingMayLead: // and it asks for the lock?
 	}
+	if !l.queued.Load() {
+		return errNotQueued
+	}
+	return nil
 }
 
 // look looks at the leader and ends a lock session that stood still (B162). It goes by what it has
@@ -256,14 +290,19 @@ func (c *candidate) look(ctx context.Context) (ended bool, err error) {
 	case seen.ConfirmedAt.IsZero():
 		still = leader.timing.StillUnconfirmed
 	}
-	// A database slow for the leader is slow for the standby too, and then nobody moves: the
-	// patience counts from when this server's own database was last slow.
-	from, fast := leader.pace.fastFrom(c.since)
-	if !fast || time.Since(from) < still || !c.end(ctx, seen, raised) {
+	if !c.stoodStill(still) || !c.end(ctx, seen, raised, still) {
 		return false, nil
 	}
 	c.seen = repository.Observation{}
 	return true, nil
+}
+
+// stoodStill says whether the leader has been seen unchanged for still. A database slow for the
+// leader is slow for the standby too, and then nobody moves: the patience counts from when this
+// server's own database was last slow.
+func (c *candidate) stoodStill(still time.Duration) bool {
+	from, fast := c.leader.pace.fastFrom(c.since)
+	return fast && time.Since(from) >= still
 }
 
 func same(a, b repository.Observation) bool {
@@ -277,8 +316,9 @@ func (l *Leader) isLockSession(name string) bool {
 
 // end claims the forced takeover, which also proves that this standby can commit, then ends the
 // session seen; a holder that never raised the epoch leads nothing and needs no claim. It asks
-// again right before the end whether this server may still lead: the claim may have taken long.
-func (c *candidate) end(ctx context.Context, seen repository.Observation, raised bool) bool {
+// again right before the end whether this server may still lead and the leader still counts as
+// standing still: the claim may have taken long.
+func (c *candidate) end(ctx context.Context, seen repository.Observation, raised bool, still time.Duration) bool {
 	leader := c.leader
 	we := wideevent.Begin(leader.options.Emitter, "leadership.force")
 	var won, ended bool
@@ -295,6 +335,9 @@ func (c *candidate) end(ctx context.Context, seen repository.Observation, raised
 	}
 	if err == nil {
 		err = leader.stillCandidate(ctx, c.mine)
+	}
+	if err == nil && !c.stoodStill(still) {
+		err = errSlowMeanwhile
 	}
 	if err == nil {
 		// A server told to end meanwhile still learns, and tells, whether it ended one.

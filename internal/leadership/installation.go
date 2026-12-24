@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
@@ -27,6 +28,7 @@ type SettleOptions struct {
 	Candidate   uuid.UUID
 	Migrate     func(ctx context.Context, database *sql.DB) error
 	Repository  *repository.LeadershipRepository
+	Emitter     wideevent.Emitter // told why the server still looks
 }
 
 // Installation answers the id of the database's installation, for servers that have a data
@@ -39,6 +41,7 @@ func Installation(ctx context.Context, options *SettleOptions) (uuid.UUID, error
 		return uuid.Nil, err
 	}
 	dialBound(configuration, defaultTiming.Dial)
+	waiting := reasons{emitter: options.Emitter, name: "leadership.installation"}
 	for {
 		settled, err := settleOnce(ctx, configuration, options)
 		switch {
@@ -46,6 +49,8 @@ func Installation(ctx context.Context, options *SettleOptions) (uuid.UUID, error
 			return settled, nil
 		case err != nil && !transient(err):
 			return uuid.Nil, err
+		case err != nil:
+			waiting.say(ctx, err)
 		}
 		if ended := sleep(ctx, time.Second); ended != nil {
 			return uuid.Nil, errors.Join(ended, err)
@@ -55,12 +60,35 @@ func Installation(ctx context.Context, options *SettleOptions) (uuid.UUID, error
 
 // settleOnce is one look on a session of its own, whose end releases the lock.
 func settleOnce(ctx context.Context, configuration *pgx.ConnConfig, options *SettleOptions) (uuid.UUID, error) {
-	session, err := openLockSession(ctx, configuration)
+	var session *lockSession
+	err := within(ctx, defaultTiming.LookBound, func(ctx context.Context) (err error) {
+		session, err = openLockSession(ctx, configuration)
+		return err
+	})
 	if err != nil {
 		return uuid.Nil, err
 	}
 	defer func() { _ = session.close() }()
-	return settle(ctx, session, options)
+	owner, err := settle(ctx, session, options)
+	if err != nil || owner == uuid.Nil {
+		return uuid.Nil, err
+	}
+	// The row may be read from a commit the second instance never got, warned or of unknown
+	// outcome: one confirmed behind it shows that it did (B160).
+	err = within(ctx, defaultTiming.ConfirmBound, func(ctx context.Context) error {
+		return session.run(ctx, func(connection *pgx.Conn) error { return options.Repository.Replicate(ctx, connection) })
+	})
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("confirm the installation's row: %w", err)
+	}
+	return owner, nil
+}
+
+// within runs work under bound: a look, which the dial's bound does not cover, or a commit.
+func within(ctx context.Context, bound time.Duration, work func(ctx context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
+	return work(ctx)
 }
 
 // transient says whether another attempt may answer where this one failed: the database was not
@@ -77,34 +105,15 @@ func transient(err error) bool {
 }
 
 // settle is one look: the row's id, or uuid.Nil while another session holds the lock of a
-// database without a row.
+// database without a row. The reads and the founding each have their bound, the migration none.
 func settle(ctx context.Context, session *lockSession, options *SettleOptions) (uuid.UUID, error) {
 	var owner uuid.UUID
-	read := func(connection *pgx.Conn) error {
-		found, _, err := options.Repository.Owner(ctx, connection)
-		if errors.Is(err, repository.ErrNoLeadership) {
-			return nil
-		}
-		owner = found
-		return err
-	}
 	var taken bool
-	err := session.run(ctx, func(connection *pgx.Conn) error {
-		if err := read(connection); err != nil || owner != uuid.Nil {
+	err := within(ctx, defaultTiming.LookBound, func(ctx context.Context) error {
+		return session.run(ctx, func(connection *pgx.Conn) (err error) {
+			owner, taken, err = lookUp(ctx, connection, options.Repository)
 			return err
-		}
-		settings, err := options.Repository.Settings(ctx, connection)
-		if err == nil {
-			// the row this session may write must outlast a failover
-			err = errors.Join(database.RefuseQuiet(settings.ClientMinMessages), replicated(settings))
-		}
-		if err == nil {
-			taken, err = options.Repository.TryLock(ctx, connection)
-		}
-		if err != nil || !taken {
-			return err
-		}
-		return read(connection) // another may have written it before the lock
+		})
 	})
 	if err != nil || owner != uuid.Nil || !taken {
 		return owner, err
@@ -112,11 +121,44 @@ func settle(ctx context.Context, session *lockSession, options *SettleOptions) (
 	if err := options.Migrate(ctx, session.database); err != nil {
 		return uuid.Nil, err
 	}
-	err = session.run(ctx, func(connection *pgx.Conn) error {
-		if err := options.Repository.Found(ctx, connection, options.Candidate); err != nil {
-			return fmt.Errorf("found the installation: %w", err)
-		}
-		return read(connection)
+	err = within(ctx, defaultTiming.ConfirmBound, func(ctx context.Context) error {
+		return session.run(ctx, func(connection *pgx.Conn) (err error) {
+			if err := options.Repository.Found(ctx, connection, options.Candidate); err != nil {
+				return fmt.Errorf("found the installation: %w", err)
+			}
+			owner, err = ownerOf(ctx, connection, options.Repository)
+			return err
+		})
 	})
+	return owner, err
+}
+
+// lookUp reads the row's id; without a row it takes the leader's lock, if it is free, to found one.
+func lookUp(ctx context.Context, connection *pgx.Conn, records *repository.LeadershipRepository) (owner uuid.UUID, taken bool, err error) {
+	settings, err := records.Settings(ctx, connection)
+	if err == nil {
+		// a row this session writes or confirms must outlast a failover
+		err = errors.Join(database.RefuseQuiet(settings.ClientMinMessages), replicated(settings))
+	}
+	if err == nil {
+		owner, err = ownerOf(ctx, connection, records)
+	}
+	if err != nil || owner != uuid.Nil {
+		return owner, false, err
+	}
+	taken, err = records.TryLock(ctx, connection)
+	if err != nil || !taken {
+		return uuid.Nil, false, err
+	}
+	owner, err = ownerOf(ctx, connection, records) // another may have written it before the lock
+	return owner, true, err
+}
+
+// ownerOf is the row's id, uuid.Nil without a row.
+func ownerOf(ctx context.Context, connection *pgx.Conn, records *repository.LeadershipRepository) (uuid.UUID, error) {
+	owner, _, err := records.Owner(ctx, connection)
+	if errors.Is(err, repository.ErrNoLeadership) {
+		return uuid.Nil, nil
+	}
 	return owner, err
 }

@@ -341,7 +341,7 @@ func settledInstallation(ctx context.Context, values *configuration, emitter wid
 	}
 	installation, err := leadership.Installation(ctx, &leadership.SettleOptions{
 		DatabaseURL: values.databaseURL, Candidate: candidate, Migrate: database.MigrateSession,
-		Repository: repository.NewLeadershipRepository(),
+		Repository: repository.NewLeadershipRepository(), Emitter: emitter,
 	})
 	if err != nil {
 		return uuid.Nil, err
