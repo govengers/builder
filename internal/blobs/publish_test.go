@@ -46,6 +46,7 @@ func TestWhatAStorePutsAndRemovesIsPublished(t *testing.T) {
 	store.Removing(project, hash, func(gone func()) {
 		require.NoError(t, os.Remove(filepath.Join(directory, project.String(), hash)))
 		gone()
+		require.Equal(t, told{"removed " + name}, *published, "told when it went, not after what follows")
 	})
 	require.Equal(t, told{"removed " + name}, *published)
 }
