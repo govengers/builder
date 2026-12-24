@@ -348,18 +348,33 @@ func (b *baseOrder) PublishBase(ctx context.Context, project, run uuid.UUID, tre
 	return b.Repositories.PublishBase(ctx, project, run, tree)
 }
 
-// noBase is a remote whose base refs are never written.
-type noBase struct{ *git.Repositories }
+// beforeBase is a remote that notes, when a run's base ref is to be published, whether its commit is
+// in the repository already.
+type beforeBase struct {
+	*git.Repositories
+	there chan error
+}
 
-func (noBase) PublishBase(context.Context, uuid.UUID, uuid.UUID, string) error {
-	return errors.New("the ref cannot be written")
+func (b beforeBase) PublishBase(ctx context.Context, project, run uuid.UUID, tree string) error {
+	commit, err := git.BaseCommitID(tree)
+	if err == nil {
+		_, err = b.TreeOf(ctx, project, commit)
+	}
+	select {
+	case b.there <- err:
+	default: // the first time decides
+	}
+	return b.Repositories.PublishBase(ctx, project, run, tree)
 }
 
 // A queued run can be given out before its base is published: the commit it is checked out at is
 // written before the queue.
 func TestTheSnapshotCommitIsThereBeforeItsBaseIsPublished(t *testing.T) {
 	t.Parallel()
-	options := testapplication.ExecutionOptions{Idle: true, IntakeRemote: func(remote *git.Repositories) service.Remote { return noBase{remote} }}
+	there := make(chan error, 1)
+	options := testapplication.ExecutionOptions{Idle: true, IntakeRemote: func(remote *git.Repositories) service.Remote {
+		return beforeBase{Repositories: remote, there: there}
+	}}
 	options.PushedPacks = func(record *repository.RunRepository) service.PushedPacks { return record }
 	application := testapplication.NewWithExecution(t, postgres, options)
 	projectID, _ := project(t, application)
@@ -369,9 +384,7 @@ func TestTheSnapshotCommitIsThereBeforeItsBaseIsPublished(t *testing.T) {
 	run := kept.push(t, kept.snapshot(t, ""))
 
 	require.Equal(t, model.RunStateQueued, run.State)
-	commit, err := git.BaseCommitID(run.Tree)
-	require.NoError(t, err)
-	kept.caller.Git("-C", application.Execution.Remote.Path(projectID), "cat-file", "-e", commit)
+	require.NoError(t, <-there)
 }
 
 // With standbys the base ref follows the queue's commit; without them it is written with the

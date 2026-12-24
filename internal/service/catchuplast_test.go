@@ -108,7 +108,7 @@ func TestAHangingLastLookEndsWithItsBound(t *testing.T) {
 	record := &tableRecord{RunRepository: kept.record, away: kept.pack(t, run.ID).ReceiveID}
 	var passed atomic.Int64
 	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Remote: remote, Record: record, RunService: kept.application.Runs, ProofBound: time.Second,
+		Remote: remote, Record: record, RunService: kept.application.Runs, PassBound: 4 * time.Second, ReplayBound: 2 * time.Second, ProofBound: time.Second,
 		Now: func() time.Time { return time.Now().Add(time.Duration(passed.Load())) },
 	})
 	require.NoError(t, err)

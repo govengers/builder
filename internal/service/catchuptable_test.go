@@ -110,26 +110,46 @@ func (r *tableRecord) source(kind string) func(context.Context, uuid.UUID) error
 }
 
 // The catch-up's one procedure (B167), every push against every state of its run and every kind of
-// source: kept, held back or lost, and the project open after the first pass in each.
-func TestTheCatchUpsProcedure(t *testing.T) {
+// source: kept, held back or lost, and the project open after the first pass in each. A push is a test of
+// its own, since the shards of a check divide the tests and not their rows.
+func TestTheCatchUpsProcedureBaseGone(t *testing.T) {
 	t.Parallel()
-	for _, push := range []string{"replayable", "unreadable for now", "base gone", "damaged"} {
-		for _, state := range []string{"waiting", "queued", "running", "ended"} {
-			for _, source := range []string{"has it", "answers without it", "fails", "hangs"} {
-				t.Run(push+", "+state+", a source that "+source+", another push's replay using up the pass", func(t *testing.T) {
-					t.Parallel()
-					catchUpOne(t, tableCase{push: push, state: state, source: source, busy: true})
-				})
-				for _, shared := range []bool{false, true} {
-					name := push + ", " + state + ", a source that " + source
-					if shared {
-						name += ", the commit another run's too"
-					}
-					t.Run(name, func(t *testing.T) {
-						t.Parallel()
-						catchUpOne(t, tableCase{push: push, state: state, source: source, shared: shared})
-					})
+	catchUpRows(t, "base gone")
+}
+
+func TestTheCatchUpsProcedureDamaged(t *testing.T) {
+	t.Parallel()
+	catchUpRows(t, "damaged")
+}
+
+func TestTheCatchUpsProcedureReplayable(t *testing.T) {
+	t.Parallel()
+	catchUpRows(t, "replayable")
+}
+
+func TestTheCatchUpsProcedureUnreadableForNow(t *testing.T) {
+	t.Parallel()
+	catchUpRows(t, "unreadable for now")
+}
+
+// catchUpRows are the table's rows of one push.
+func catchUpRows(t *testing.T, push string) {
+	t.Helper()
+	for _, state := range []string{"waiting", "queued", "running", "ended"} {
+		for _, source := range []string{"has it", "answers without it", "fails", "hangs"} {
+			t.Run(push+", "+state+", a source that "+source+", another push's replay using up the pass", func(t *testing.T) {
+				t.Parallel()
+				catchUpOne(t, tableCase{push: push, state: state, source: source, busy: true})
+			})
+			for _, shared := range []bool{false, true} {
+				name := push + ", " + state + ", a source that " + source
+				if shared {
+					name += ", the commit another run's too"
 				}
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					catchUpOne(t, tableCase{push: push, state: state, source: source, shared: shared})
+				})
 			}
 		}
 	}
