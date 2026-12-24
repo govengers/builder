@@ -2,8 +2,11 @@ package model_test
 
 import (
 	"fmt"
+	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -447,24 +450,50 @@ func shapes(parts []model.Part, preparing []string) [][]model.Part {
 }
 
 // Every recipe of up to four parts and every way its runs can have gone: green only when every
-// declared run is there and green.
+// declared run is there and green. The ways are dealt out to tests that run at once.
 func TestASplitRunIsGreenOnlyWhenEveryDeclaredRunIs(t *testing.T) {
 	t.Parallel()
-	checked := 0
-	for _, parts := range shapes(nil, nil) {
-		split := model.Run{ID: uuid.Must(uuid.NewV7()), Recipe: splitRecipe(parts...)}
-		declared := declaredRuns(parts)
-		for combination := range 1 << (2 * len(declared)) {
-			present, every := gone(declared, combination)
-			outcome := model.MergeParts(split, len(present), present)
-			if (outcome.Verdict == model.VerdictGreen) != every {
-				require.Failf(t, "wrong verdict", "%+v, combination %d: %s %s", parts, combination, outcome.Verdict, outcome.Summary)
-			}
-			checked++
-		}
+	const hands = 16
+	all := shapes(nil, nil)
+	combinations := 0
+	for _, parts := range all {
+		combinations += waysToGo(declaredRuns(parts))
 	}
-	require.Greater(t, checked, 10_000)
+	require.Greater(t, combinations, 10_000)
+	var judged atomic.Int64
+	t.Cleanup(func() { require.EqualValues(t, combinations, judged.Load(), "every way is judged") })
+	// Every way is garbage at once: at the default the collector takes as long as the ways.
+	percent := debug.SetGCPercent(1600)
+	t.Cleanup(func() { debug.SetGCPercent(percent) })
+	for hand := range hands {
+		t.Run(strconv.Itoa(hand), func(t *testing.T) {
+			t.Parallel()
+			for _, parts := range all {
+				judged.Add(requireGreenOnlyWhenEveryRunIs(t, parts, hand, hands))
+			}
+		})
+	}
 }
+
+// requireGreenOnlyWhenEveryRunIs judges every step-th way the runs of parts can have gone, from the first on,
+// and says how many it judged.
+func requireGreenOnlyWhenEveryRunIs(t *testing.T, parts []model.Part, first, step int) (judged int64) {
+	t.Helper()
+	split := model.Run{ID: uuid.Must(uuid.NewV7()), Recipe: splitRecipe(parts...)}
+	declared := declaredRuns(parts)
+	for combination := first; combination < waysToGo(declared); combination += step {
+		present, every := gone(declared, combination)
+		outcome := model.MergeParts(split, len(present), present)
+		if (outcome.Verdict == model.VerdictGreen) != every {
+			require.Failf(t, "wrong verdict", "%+v, combination %d: %s %s", parts, combination, outcome.Verdict, outcome.Summary)
+		}
+		judged++
+	}
+	return judged
+}
+
+// waysToGo is how many ways the declared runs can have gone (gone).
+func waysToGo(declared []model.Run) int { return 1 << (2 * len(declared)) }
 
 // The merge itself counts each shard once, all of one total: the same shard twice is no whole.
 func TestASplitRunWithAShardTwiceIsNotGreen(t *testing.T) {

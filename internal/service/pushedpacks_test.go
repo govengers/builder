@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -348,18 +349,39 @@ func (b *baseOrder) PublishBase(ctx context.Context, project, run uuid.UUID, tre
 	return b.Repositories.PublishBase(ctx, project, run, tree)
 }
 
-// noBase is a remote whose base refs are never written.
-type noBase struct{ *git.Repositories }
+// beforeBase is a remote that notes, when a run's base ref is to be published, whether its commit is
+// in the repository already. One that is not is written then: a base that cannot be published is
+// tried again until the push gives up, long after the test has its answer.
+type beforeBase struct {
+	*git.Repositories
+	there chan error
+}
 
-func (noBase) PublishBase(context.Context, uuid.UUID, uuid.UUID, string) error {
-	return errors.New("the ref cannot be written")
+func (b beforeBase) PublishBase(ctx context.Context, project, run uuid.UUID, tree string) error {
+	commit, err := git.BaseCommitID(tree)
+	if err == nil {
+		_, err = b.TreeOf(ctx, project, commit)
+	}
+	select {
+	case b.there <- err:
+	default: // the first time decides
+	}
+	if err != nil {
+		if err := b.EnsureBaseCommits(ctx, project, []string{tree}); err != nil {
+			return err
+		}
+	}
+	return b.Repositories.PublishBase(ctx, project, run, tree)
 }
 
 // A queued run can be given out before its base is published: the commit it is checked out at is
 // written before the queue.
 func TestTheSnapshotCommitIsThereBeforeItsBaseIsPublished(t *testing.T) {
 	t.Parallel()
-	options := testapplication.ExecutionOptions{Idle: true, IntakeRemote: func(remote *git.Repositories) service.Remote { return noBase{remote} }}
+	there := make(chan error, 1)
+	options := testapplication.ExecutionOptions{Idle: true, IntakeRemote: func(remote *git.Repositories) service.Remote {
+		return beforeBase{Repositories: remote, there: there}
+	}}
 	options.PushedPacks = func(record *repository.RunRepository) service.PushedPacks { return record }
 	application := testapplication.NewWithExecution(t, postgres, options)
 	projectID, _ := project(t, application)
@@ -369,9 +391,85 @@ func TestTheSnapshotCommitIsThereBeforeItsBaseIsPublished(t *testing.T) {
 	run := kept.push(t, kept.snapshot(t, ""))
 
 	require.Equal(t, model.RunStateQueued, run.State)
+	require.NoError(t, <-there, "the commit is written before the queue")
+}
+
+// noBase is a remote whose base refs are never written: the second try takes all the time its push
+// has.
+type noBase struct {
+	*git.Repositories
+	clock *stepClock
+	tries *atomic.Int32
+}
+
+func (b noBase) PublishBase(ctx context.Context, _, _ uuid.UUID, _ string) error {
+	if b.tries.Add(1) == 2 {
+		_ = b.clock.hang(ctx)
+	}
+	return errors.New("the ref cannot be written")
+}
+
+// A base that cannot be published costs its run nothing but the base: the push says so in its event
+// once its time is over, and the run stays queued with the commit it is checked out at.
+func TestAPushWhoseBaseCannotBePublishedStaysQueued(t *testing.T) {
+	t.Parallel()
+	clock := &stepClock{t: t, bounds: map[string]time.Duration{"recovery": 45 * time.Second, "packing": 15 * time.Second}}
+	tries := &atomic.Int32{}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, IntakeWithTimeout: clock.withTimeout,
+		IntakeRemote: func(remote *git.Repositories) service.Remote {
+			return noBase{Repositories: remote, clock: clock, tries: tries}
+		},
+		PushedPacks: func(record *repository.RunRepository) service.PushedPacks { return record },
+	})
+	projectID, _ := project(t, application)
+	kept := &keeping{intake: &intake{application: application, project: projectID, caller: testapplication.NewCheckout(t)}}
+	kept.caller.Write("main.go", "package main\n")
+
+	run := kept.push(t, kept.snapshot(t, ""))
+
+	require.Equal(t, model.RunStateQueued, run.State)
+	require.Equal(t, int32(2), tries.Load(), "tried again until the push's time was over")
+	application.Events.AwaitFields(t, map[string]string{
+		"git.push": "accepted", "git.base_error": "the ref cannot be written", "degraded": "true",
+	})
 	commit, err := git.BaseCommitID(run.Tree)
 	require.NoError(t, err)
 	kept.caller.Git("-C", application.Execution.Remote.Path(projectID), "cat-file", "-e", commit)
+}
+
+// pushWindows is a remote that notes how long a push still has.
+type pushWindows struct {
+	*git.Repositories
+	seen *boundsSeen
+}
+
+func (r pushWindows) PackOf(ctx context.Context, project, run uuid.UUID, commit string, output io.Writer) (string, error) {
+	r.seen.note("the body's making", ctx)
+	return r.Repositories.PackOf(ctx, project, run, commit, output)
+}
+
+func (r pushWindows) PublishBase(ctx context.Context, project, run uuid.UUID, tree string) error {
+	r.seen.note("the taking", ctx)
+	return r.Repositories.PublishBase(ctx, project, run, tree)
+}
+
+// Without options, as the server makes it, a push has its bounds of the real clock.
+func TestAPushsBoundsByDefault(t *testing.T) {
+	t.Parallel()
+	seen := &boundsSeen{left: map[string][]time.Duration{}}
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle:         true,
+		IntakeRemote: func(remote *git.Repositories) service.Remote { return pushWindows{Repositories: remote, seen: seen} },
+		PushedPacks:  func(record *repository.RunRepository) service.PushedPacks { return record },
+	})
+	projectID, _ := project(t, application)
+	kept := &keeping{intake: &intake{application: application, project: projectID, caller: testapplication.NewCheckout(t)}}
+	kept.caller.Write("main.go", "package main\n")
+
+	kept.push(t, kept.snapshot(t, ""))
+
+	seen.require(t, map[string]time.Duration{"the body's making": 15 * time.Second, "the taking": 45 * time.Second})
 }
 
 // With standbys the base ref follows the queue's commit; without them it is written with the

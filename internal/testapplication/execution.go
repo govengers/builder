@@ -395,6 +395,8 @@ type ExecutionOptions struct {
 	// service's default when zero: 6 s, but half of a window below 12 s.
 	RecoveryTimeout time.Duration
 	KeepReserve     time.Duration
+	// IntakeWithTimeout is the intake service's WithTimeout.
+	IntakeWithTimeout func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
 	// MaximumBaseRefs bounds the base refs, 50 when zero (B68).
 	MaximumBaseRefs int
 	// UploadHoldWait bounds an upload-pack's wait for the repository, 20 s when zero.
@@ -574,7 +576,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		PushedPacks: pushedPacks(options, repositories.Runs), Gate: options.Gate,
 		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
 		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
-		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, Leadership: application.leadership(),
+		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, WithTimeout: options.IntakeWithTimeout, Leadership: application.leadership(),
 		PushHoldTimeout: options.PushHoldTimeout, Origins: execution.newOrigins(t, application, repositories, options),
 	})
 	require.NoError(t, err)

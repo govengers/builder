@@ -131,7 +131,7 @@ func (p *projectCatchUp) further(ctx context.Context) error {
 func (p *projectCatchUp) ask(ctx context.Context, source func(context.Context, uuid.UUID) error) error {
 	p.away <- struct{}{}
 	defer func() { <-p.away }()
-	ctx, cancel := context.WithTimeout(ctx, p.bounds.source)
+	ctx, cancel := p.within(ctx, p.bounds.source)
 	defer cancel()
 	return source(ctx, p.project)
 }
@@ -142,7 +142,7 @@ func (p *projectCatchUp) ask(ctx context.Context, source func(context.Context, u
 func (p *projectCatchUp) passes(ctx context.Context) error {
 	p.disk <- struct{}{}
 	defer func() { <-p.disk }()
-	bounded, cancel := context.WithTimeout(ctx, p.bounds.pass)
+	bounded, cancel := p.within(ctx, p.bounds.pass)
 	defer cancel()
 	p.cut = false
 	for {
@@ -182,7 +182,7 @@ func (p *projectCatchUp) pass(whole, ctx context.Context) (moved bool, err error
 	moved = p.replayPushes(ctx, refs)
 	// The runs are proven whatever the replays used of the pass, on a time of their own: a run
 	// whose ref is here must not wait for another's push.
-	proving, cancel := context.WithTimeout(whole, p.bounds.pass)
+	proving, cancel := p.within(whole, p.bounds.pass)
 	defer cancel()
 	if refs, err = p.remote.RunCommits(proving, p.project); err != nil {
 		return false, err
@@ -230,7 +230,7 @@ func (p *projectCatchUp) proveRuns(ctx context.Context, refs map[uuid.UUID]git.R
 		if _, other := p.left.other[id]; other || p.left.here[id] || p.left.ended[id] || runs[id].State == model.RunStateWaiting {
 			continue
 		}
-		step, cancel := context.WithTimeout(ctx, p.bounds.proof)
+		step, cancel := p.within(ctx, p.bounds.proof)
 		held, err := p.holds(step, runs[id], refs[id])
 		proven := err == nil && held && p.markUnder(step, id)
 		// A slow mark goes only with a success: a quick failure behind it says nothing of the time.
@@ -283,6 +283,8 @@ func (p *projectCatchUp) writeBases(ctx context.Context) (map[uuid.UUID]git.RunC
 			}
 		}
 	}
+	slices.Sort(trees)
+	trees = slices.Compact(trees) // many runs of one tree are one commit, whose write is a git each
 	if err := p.remote.EnsureBaseCommits(ctx, p.project, trees); err != nil {
 		p.passing(ctx, fmt.Errorf("write the base commits: %w", err))
 	}
@@ -308,7 +310,7 @@ func (p *projectCatchUp) replay(ctx context.Context, id uuid.UUID, listed git.Ru
 		return false, nil
 	}
 	defer release()
-	step, cancel := context.WithTimeout(ctx, p.bounds.replay)
+	step, cancel := p.within(ctx, p.bounds.replay)
 	defer cancel()
 	// The record's failure to answer is the caller's to note, but a read the step's bound cut is
 	// the step's. A bound that ran out, the step's or the pass's, puts the replay last.
@@ -365,7 +367,7 @@ func (p *projectCatchUp) bring(ctx, step context.Context, run model.Run, pack mo
 		}
 		return false
 	}
-	marking, stop := context.WithTimeout(ctx, p.bounds.proof)
+	marking, stop := p.within(ctx, p.bounds.proof)
 	defer stop()
 	here = p.markHere(marking, run)
 	switch {
@@ -402,7 +404,7 @@ func (p *projectCatchUp) takeHeader(ctx context.Context, run model.Run, kept mod
 // adds what keeps it unknown to the replay's failure. The step's time may be what failed, so the
 // look has a time of its own; where that runs out too, the replay goes last in the next pass.
 func (p *projectCatchUp) brought(ctx context.Context, run model.Run, kept model.Snapshot, failure error) (bool, error) {
-	looking, cancel := context.WithTimeout(ctx, p.bounds.proof)
+	looking, cancel := p.within(ctx, p.bounds.proof)
 	defer cancel()
 	taken, err := p.fromAnother(looking, run, kept)
 	if !taken && looking.Err() != nil {
@@ -603,7 +605,7 @@ func (p *projectCatchUp) markHere(ctx context.Context, run model.Run) bool {
 		p.passing(ctx, fmt.Errorf("the files of run %s are looked at without its admission", run.ID))
 		return false
 	}
-	ctx, cancel := context.WithTimeout(ctx, p.bounds.proof)
+	ctx, cancel := p.within(ctx, p.bounds.proof)
 	defer cancel()
 	here, err := p.stands(ctx, run)
 	if err != nil {
@@ -739,7 +741,7 @@ func (p *projectCatchUp) letOutOne(ctx context.Context, run model.Run) (model.Ru
 		release = held
 	}
 	defer release()
-	reading, cancel := context.WithTimeout(ctx, p.bounds.proof)
+	reading, cancel := p.within(ctx, p.bounds.proof)
 	defer cancel()
 	current, err := p.runs.ByID(reading, run.ID)
 	p.left.slowOuts[run.ID] = err != nil
@@ -919,7 +921,7 @@ func (p *projectCatchUp) judgeOne(ctx context.Context, run model.Run, against ve
 
 // current is the run as the record has it now.
 func (p *projectCatchUp) current(ctx context.Context, run uuid.UUID) (*model.Run, error) {
-	reading, cancel := context.WithTimeout(ctx, p.bounds.proof)
+	reading, cancel := p.within(ctx, p.bounds.proof)
 	defer cancel()
 	return p.runs.ByID(reading, run)
 }
@@ -990,7 +992,7 @@ func (p *projectCatchUp) lastHeader(ctx context.Context, run model.Run) (model.P
 	if !slices.Contains(p.left.pushes, run.ID) {
 		return model.PushedPack{}, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, p.bounds.proof)
+	ctx, cancel := p.within(ctx, p.bounds.proof)
 	defer cancel()
 	pack, err := p.readHeader(ctx, run.ID)
 	if errors.Is(err, model.ErrNotFound) {
@@ -1012,19 +1014,17 @@ func (p *projectCatchUp) lastProof(ctx context.Context, run model.Run, pack mode
 			p.passing(ctx, fmt.Errorf("the files of run %s: %w", run.ID, err))
 		}
 	}
-	listing, cancel := context.WithTimeout(ctx, p.bounds.proof)
+	listing, cancel := p.within(ctx, p.bounds.proof)
 	defer cancel()
 	refs, err := p.remote.RunCommits(listing, p.project)
 	failing(err)
 	if pack.Tip != "" && !p.left.here[run.ID] {
-		step, stop := context.WithTimeout(ctx, p.bounds.replay)
-		defer stop()
-		p.bring(ctx, step, run, pack, refs[run.ID])
+		p.lastReplay(ctx, run, pack, refs[run.ID])
 	}
 	if _, other := p.left.other[run.ID]; other || p.left.here[run.ID] || run.State == model.RunStateWaiting {
 		return
 	}
-	proving, stop := context.WithTimeout(ctx, p.bounds.proof)
+	proving, stop := p.within(ctx, p.bounds.proof)
 	defer stop()
 	held, err := p.holds(proving, run, refs[run.ID])
 	failing(err)
@@ -1033,10 +1033,17 @@ func (p *projectCatchUp) lastProof(ctx context.Context, run model.Run, pack mode
 	}
 }
 
+// lastReplay is the kept push's replay of the last look, within the bound of one.
+func (p *projectCatchUp) lastReplay(ctx context.Context, run model.Run, pack model.PushedPack, listed git.RunCommit) {
+	step, cancel := p.within(ctx, p.bounds.replay)
+	defer cancel()
+	p.bring(ctx, step, run, pack, listed)
+}
+
 // ownRef reads the run's own refs: whether one names its commit, a waiting run's that of its kept
 // push.
 func (p *projectCatchUp) ownRef(ctx context.Context, run model.Run, kept model.Snapshot) (named bool, err error) {
-	ctx, cancel := context.WithTimeout(ctx, p.bounds.proof)
+	ctx, cancel := p.within(ctx, p.bounds.proof)
 	defer cancel()
 	if run.State != model.RunStateWaiting {
 		refs, err := p.remote.RunCommits(ctx, p.project)
@@ -1084,7 +1091,7 @@ func (p *projectCatchUp) lose(ctx context.Context, run model.Run, commit string)
 	if p.over() {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, p.bounds.proof)
+	ctx, cancel := p.within(ctx, p.bounds.proof)
 	defer cancel()
 	wideevent.FromContext(ctx).UUID("catch_up.lost_run", run.ID)
 	ended, err := p.runs.LoseFamily(ctx, run.ID)
@@ -1105,7 +1112,7 @@ func (p *projectCatchUp) end(ctx context.Context, run model.Run, commit string) 
 	if p.over() {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, p.bounds.proof)
+	ctx, cancel := p.within(ctx, p.bounds.proof)
 	defer cancel()
 	var err error
 	switch run.State {

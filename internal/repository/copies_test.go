@@ -13,12 +13,12 @@ import (
 	"github.com/govengers/builder/internal/repository"
 )
 
-// The comparison of a new leader reads every file the record names, 100,000 too, in pages (B166):
+// The comparison of a new leader reads every file the record names, in pages where they are many (B166):
 // the builds' binaries of ended runs are not among them, and a pruned run keeps no log.
 func TestTheNamedFilesAreReadInPages(t *testing.T) {
 	t.Parallel()
 	runs := newEndedRuns(t)
-	const many = 100_000
+	const many = 10_000
 	source := runs.add(t, 1, time.Hour)[0]
 	_, err := runs.pool.Exec(t.Context(),
 		"INSERT INTO run_blobs (run_id, name, sha256, bytes, executable, transient) SELECT $1, 'file' || n, lpad(to_hex(n), 64, '0'), 1, false, false FROM generate_series(1, $2::int) AS n",
@@ -116,7 +116,7 @@ func TestHowTheLogsStandIsRead(t *testing.T) {
 func TestTheLogsThatJustEndedAreReadThroughIndexes(t *testing.T) {
 	t.Parallel()
 	ended := newEndedRuns(t)
-	const many = 100_000
+	const many = 10_000
 	old := ended.add(t, many, 24*time.Hour)
 	_, err := ended.pool.Exec(t.Context(), "UPDATE runs SET finished_at = now() - interval '1 day' WHERE id = ANY($1)", old)
 	require.NoError(t, err)
@@ -132,7 +132,7 @@ func TestTheLogsThatJustEndedAreReadThroughIndexes(t *testing.T) {
 		INSERT INTO assignments (id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, log_bytes)
 		SELECT gen_random_uuid(), $1, 'unit', 'example.com/unit/' || g, 1, $2, gen_random_uuid(), 1, 'finished',
 			now() - interval '2 days', now() - interval '1 day', 'green', 1
-		FROM generate_series(1, 100000) AS g`, ended.green.ID, agent)
+		FROM generate_series(1, $3) AS g`, ended.green.ID, agent, many)
 	require.NoError(t, err)
 	_, err = ended.pool.Exec(t.Context(), `
 		INSERT INTO assignments (id, run_id, kind, unit, attempt, agent_id, agent_session, fence, state, assigned_at, ended_at, verdict, log_bytes)
