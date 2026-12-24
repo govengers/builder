@@ -409,7 +409,7 @@ ui-e2e *flags: ui-install
     # frontend and the other programs side by side, then the server, which embeds the frontend
     rm -rf sandbox/ui-e2e && mkdir -p sandbox/ui-e2e
     JUST="{{just_executable()}}" hack/side-by-side.sh _ui-e2e-bundle _ui-e2e-programs
-    go build -buildvcs=false -tags journeys -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ ./cmd/server
+    go build -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ ./cmd/server
     selection=$("{{just_executable()}}" browser-select)
     # the inputs: every path git tracks or does not ignore, outside browser_unaffected, and every path a spec claims even
     # below it (its change selects the spec; claims read as browser-select reads them, one trailing slash dropped)

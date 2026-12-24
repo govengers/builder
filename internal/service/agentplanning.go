@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/govengers/builder/internal/model"
 )
 
 // A units run whose planning fails, at its queue or at its build, waits longer before each
@@ -39,7 +41,7 @@ func (d *AgentDispatch) giveUpPlanning(ctx context.Context, waiting waitingRun, 
 	}
 	bounded, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
-	if _, err := d.endUnplanned(bounded, waiting.run); err != nil {
+	if _, err := d.endErrored(bounded, waiting.run, model.SummaryPlanningFailed); err != nil {
 		return fmt.Errorf("%w; its end: %w", cause, err)
 	}
 	return fmt.Errorf("%w: %w", ErrRunEnded, cause)

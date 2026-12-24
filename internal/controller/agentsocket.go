@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -218,7 +219,8 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 	c.sayHello(ctx, hello)
 	generation, admitted, err := c.hub.Connect(ctx, key.ID, model.AgentConnection{
 		Session: hello.Session, Version: hello.Version, Capacity: hello.Capacity.Runs, Draining: hello.Capacity.Draining, GoArch: hello.GoArch, GoLevel: hello.GoAMD64 + hello.GoARM64, Runtime: string(hello.Runtime), Projects: hello.Projects,
-		Holding: heldRuns(key.ID, hello), Abandoned: abandonedRuns(hello),
+		PartFiles: slices.Contains(hello.Capabilities, protocol.CapabilityPartFiles),
+		Holding:   heldRuns(key.ID, hello), Abandoned: abandonedRuns(hello),
 		Limits: model.AgentLimits{CPUs: hello.Limits.CPUs, MemoryBytes: hello.Limits.Memory, Processes: hello.Limits.Processes, TmpfsBytes: hello.Limits.Tmpfs},
 	}, socket)
 	if err != nil {

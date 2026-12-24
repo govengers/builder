@@ -18,7 +18,11 @@ type waitingRun struct {
 	project uuid.UUID
 	// projectName is what a restricted agent is matched by (B158), the agents' dispatch alone.
 	projectName string
-	queuedAt    time.Time
+	// follows says the run is given files of the parts it needs (B168), which not every agent can
+	// take; strandedSince is since when no connected one can, the zero time while one can.
+	follows       bool
+	strandedSince time.Time
+	queuedAt      time.Time
 	// splitQueuedAt is when a part's split run was queued, zero for a run that is no part.
 	splitQueuedAt time.Time
 	// split is a part's split run.

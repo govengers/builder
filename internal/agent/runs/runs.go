@@ -338,6 +338,7 @@ func (m *Machine) Hello(session uuid.UUID, version string, limits protocol.Limit
 	hello := protocol.Hello{
 		Type: protocol.TypeHello, Session: session, Version: version, Limits: limits, Capacity: protocol.Capacity{Runs: m.slots(), Draining: m.draining},
 		Occupied: m.occupied(), Holding: []json.RawMessage{}, Abandoned: []protocol.AssignmentFence{},
+		Capabilities: []string{protocol.CapabilityPartFiles},
 	}
 	for _, key := range m.sortedPairs() {
 		kept := m.pairs[key]

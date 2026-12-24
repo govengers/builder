@@ -23,6 +23,7 @@ type dispatchedAgent struct {
 	generation int64
 	session    uuid.UUID
 	projects   model.AgentProjects // the hello's (B158)
+	partFiles  bool                // the hello's (B168)
 	connection AgentConnection
 	runs       int
 	// draining is an agent that takes no assignment any more (B153); confirmed that `drained` went
@@ -142,16 +143,17 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	agent := &dispatchedAgent{
-		key: key, generation: generation, session: hello.Session, projects: hello.Projects, connection: connection, runs: hello.Capacity, draining: hello.Draining, delivered: deliveries{},
+		key: key, generation: generation, session: hello.Session, projects: hello.Projects, partFiles: hello.PartFiles, connection: connection, runs: hello.Capacity, draining: hello.Draining, delivered: deliveries{},
 		greeting: true,
 	}
 	d.mutex.Lock()
 	d.agents[key] = agent
+	d.unstrand(agent)
 	before := d.heldBefore(key)
 	d.mutex.Unlock()
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
-	running, err := d.runs.RunningOfAgent(reading, key)
+	running, err := d.runningOf(reading, key)
 	if err != nil {
 		return AgentWelcome{}, err
 	}

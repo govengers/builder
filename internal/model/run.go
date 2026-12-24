@@ -275,6 +275,10 @@ const (
 	SummaryNoAgent     = "no connected agent has the run's image under its execution policy"
 )
 
+// SummaryNoAgentTakesFiles ends a run that follows others while the connected agents that take its
+// project are all from before files moved between parts (B168).
+const SummaryNoAgentTakesFiles = "no connected agent takes the files of a part: update the agents"
+
 // SummaryAgentsDraining ends a units run whose project only draining agents take (B143, B147).
 func SummaryAgentsDraining(project string) string {
 	return SummaryLine("every connected agent for project " + project + " is draining")

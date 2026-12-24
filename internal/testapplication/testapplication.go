@@ -202,7 +202,7 @@ func build(t *testing.T, base foundation, options ExecutionOptions, changes ...O
 	application.Identities = identities
 	application.newAgents(t, repositories, options) // before the dispatcher: EXECUTION=agent dispatches on the hub
 	application.Execution = newExecution(t, application, repositories, options, prepared)
-	application.Engine = newEngine(t, application, identities, !options.RefusePartNeeds)
+	application.Engine = newEngine(t, application, identities)
 	identities.AttachSockets(application.Engine)
 	application.Registry = application.Engine.Registry()
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{"database": pool.Ping}})
@@ -267,7 +267,7 @@ func (a *Application) newRecords(t *testing.T, repositories *Repositories, metri
 	require.NoError(t, err)
 }
 
-func newEngine(t *testing.T, application *Application, identities *authentication.Authentication, partNeeds bool) *livewire.Engine {
+func newEngine(t *testing.T, application *Application, identities *authentication.Authentication) *livewire.Engine {
 	t.Helper()
 	pool := application.Pool
 	metrics, err := prometheusadapter.New(&prometheusadapter.Options{Registerer: telemetry.NewRegistry(), Namespace: server.Namespace})
@@ -277,7 +277,6 @@ func newEngine(t *testing.T, application *Application, identities *authenticatio
 		commitWaits = application.Execution.Origins
 	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
-		PartNeeds:      partNeeds,
 		CommitWaits:    commitWaits,
 		ProjectService: application.Projects, RunService: application.Runs, KeyService: application.Keys, FiguresService: application.Figures, InsightsService: application.Insights, AgentHub: application.Agents,
 		RunUnitViewService:  application.UnitViews,

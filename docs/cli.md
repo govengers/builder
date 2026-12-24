@@ -502,8 +502,9 @@ Splitting the tests of one package changes what they may assume:
 
 A part may name, in `needs`, parts declared before it that have `outputs` (design B168). It is
 queued once they ended green, and finds their files read-only below
-`/opt/builder/inputs/<part>/`. The server does not take `needs` yet: it refuses a recipe that
-declares it, until it does all the decision asks.
+`/opt/builder/inputs/<part>/`. Only an agent of a release with this gets such a part; while every
+connected one is older, the part ends `errored` after a wait. Before going back to an older server
+take `needs` out.
 
 ```json
 {

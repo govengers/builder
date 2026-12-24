@@ -57,8 +57,10 @@ type AgentConnection struct {
 	// Runtime is the runtime the hello names, empty for Docker (B150, AgentRuntime).
 	Runtime  string
 	Projects AgentProjects // the hello's (B158)
-	Limits   AgentLimits
-	Capacity int
+	// PartFiles says that the hello names the capability to give a sandbox its files (B168).
+	PartFiles bool
+	Limits    AgentLimits
+	Capacity  int
 	// Draining says that the agent drains (B153).
 	Draining bool
 	// Holding are the runs the agent holds an outcome or a running sandbox of (B86): welcome does

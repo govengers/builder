@@ -46,7 +46,7 @@ func TestAResumeStartsThePlanningStateAnew(t *testing.T) {
 	t.Parallel()
 	dispatch, _, _ := servingDispatch(t, &recordingConnection{})
 	recordOf(dispatch, func() []model.Run { return nil }, func() []model.Assignment { return nil })
-	dispatch.queue.waiting = []waitingRun{{run: uuid.New(), planningTries: planningTries{failingSince: time.Now().Add(-time.Hour), notBefore: time.Now().Add(time.Hour)}}}
+	dispatch.queue.waiting = []waitingRun{{run: uuid.New(), strandedSince: time.Now().Add(-time.Hour), planningTries: planningTries{failingSince: time.Now().Add(-time.Hour), notBefore: time.Now().Add(time.Hour)}}}
 	dispatch.unserved = map[uuid.UUID]*unservedWait{uuid.New(): {stop: func() bool { return true }}}
 
 	dispatch.Pause(true)
@@ -55,5 +55,6 @@ func TestAResumeStartsThePlanningStateAnew(t *testing.T) {
 	require.Len(t, dispatch.queue.waiting, 1)
 	require.Zero(t, dispatch.queue.waiting[0].failingSince)
 	require.Zero(t, dispatch.queue.waiting[0].notBefore)
+	require.Zero(t, dispatch.queue.waiting[0].strandedSince)
 	require.Empty(t, dispatch.unserved)
 }

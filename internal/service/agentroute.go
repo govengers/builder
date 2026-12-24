@@ -44,16 +44,16 @@ func (c *departureCount) until(offered, departed time.Time, wait time.Duration) 
 // run. until is when that wait ends; after it any free agent takes the run and ends it errored
 // "the image is missing". While the image is coming (B145) the run waits until pullWait after it
 // was queued, whenever it was offered, and no shorter than it would without the pull. Only agents that
-// take the run's project are asked (B158); while no connected one does, the run stays queued. The
-// caller holds the mutex.
+// take the run's project are asked (B158), and of a run that follows others those that can take its
+// files (B168); while no connected one does, the run stays queued. The caller holds the mutex.
 func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispatchedAgent, until time.Time) {
 	image := projectImage{project: run.project, reference: run.image}
 	var holder, other choice
 	last := d.warm.last(run.affinity)
 	reported := false
 	for _, candidate := range d.agents {
-		if !candidate.takesProject(run.projectName) {
-			continue // B158: it neither takes the run nor counts as a holder of its image
+		if !candidate.takesProject(run.projectName) || !candidate.canTake(run) {
+			continue // B158, B168: it neither takes the run nor counts as a holder of its image
 		}
 		holds := routes.holds[candidate.key][image]
 		reported = reported || holds

@@ -487,11 +487,10 @@ func partsExitCode(red []Run) *int {
 // running, some are counted only, so the closing part's reason stays.
 func (r Run) failedSummary(verb string, failed, parts []Run) string {
 	var reasons []string
-	named := map[string]bool{}
-	for _, never := range r.Followers(parts).Never {
-		if !named[never.Blocker.Part] {
-			named[never.Blocker.Part] = true
-			reasons = append(reasons, never.reason())
+	nevers := r.Followers(parts).Never
+	for _, needed := range r.Recipe.Parts {
+		if reason, kept := keptBy(nevers, needed.Name); kept {
+			reasons = append(reasons, reason)
 		}
 	}
 	unrun := ""
@@ -504,6 +503,18 @@ func (r Run) failedSummary(verb string, failed, parts []Run) string {
 		reasons = append(counted(reasons, maximumSummaryLength-len("; ")-len(unrun)), unrun)
 	}
 	return SummaryLine(strings.Join(append(reasons, partsSummary(verb, failed, len(parts))), "; "))
+}
+
+// keptBy is what the part of that name kept from running, said of the first follower it did.
+func keptBy(nevers []NotRun, name string) (string, bool) {
+	for _, never := range nevers {
+		for _, blocker := range never.Blockers {
+			if blocker.Part == name {
+				return never.reason(blocker), true
+			}
+		}
+	}
+	return "", false
 }
 
 // counted is reasons as they fit into room bytes joined: as many as do, then how many more there are.

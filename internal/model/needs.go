@@ -27,10 +27,11 @@ type Insertion struct {
 	Needs []Run
 }
 
-// NotRun is a follower that never runs, and the run of the needed part that keeps it from it.
+// NotRun is a follower that never runs, and the runs of the needed parts that keep it from it, one
+// at least, in the order it names them.
 type NotRun struct {
-	Part    Part
-	Blocker Run
+	Part     Part
+	Blockers []Run
 }
 
 // Unrun is how many followers have no run.
@@ -59,21 +60,18 @@ func (f Followers) Waiting() string {
 func (f Followers) Lines() string {
 	var lines strings.Builder
 	for _, never := range f.Never {
-		lines.WriteString("[builder] " + never.reason() + "\n")
+		lines.WriteString("[builder] " + never.reason(never.Blockers[0]) + "\n")
 	}
 	return lines.String()
 }
 
-// reason names the follower that never runs and what kept it from it.
-func (n NotRun) reason() string { return n.Part.Name + " not run: " + n.kept() }
-
-// kept says which needed part ended how.
-func (n NotRun) kept() string {
-	kept := n.Blocker.Part + " is " + n.Blocker.ended()
-	if n.Blocker.TimedOut {
-		kept += " (timed out)"
+// reason names the follower that never runs and a needed part that kept it from it.
+func (n NotRun) reason(blocker Run) string {
+	reason := n.Part.Name + " not run: " + blocker.Part + " is " + blocker.ended()
+	if blocker.TimedOut {
+		reason += " (timed out)"
 	}
-	return kept
+	return reason
 }
 
 // Followers says what the record, parts being the split run's runs, leaves to do for the
@@ -84,8 +82,8 @@ func (r Run) Followers(parts []Run) Followers {
 		if len(part.Needs) == 0 || slices.ContainsFunc(parts, ofPart(part.Name)) {
 			continue
 		}
-		if blocker, blocked := blockerOf(part.Needs, parts); blocked {
-			followers.Never = append(followers.Never, NotRun{Part: part, Blocker: blocker})
+		if blockers := blockersOf(part.Needs, parts); len(blockers) > 0 {
+			followers.Never = append(followers.Never, NotRun{Part: part, Blockers: blockers})
 			continue
 		}
 		if allGreen(part.Needs, parts) {
@@ -100,15 +98,16 @@ func (r Run) Followers(parts []Run) Followers {
 // FollowerRuns are the runs of one follower of the split run, without ids, at commit.
 func (r Run) FollowerRuns(part Part, commit string) []Run { return r.shardRuns(part, commit) }
 
-// blockerOf is the first of the needed parts, as declared, whose run ended merged and not green.
-func blockerOf(needs []string, parts []Run) (Run, bool) {
+// blockersOf are the runs of the needed parts, as declared, that ended merged and not green.
+func blockersOf(needs []string, parts []Run) []Run {
+	var blockers []Run
 	for _, name := range needs {
 		index := slices.IndexFunc(parts, ofPart(name))
 		if index >= 0 && parts[index].State.Ended() && parts[index].PartMergedAt != nil && parts[index].Verdict != VerdictGreen {
-			return parts[index], true
+			blockers = append(blockers, parts[index])
 		}
 	}
-	return Run{}, false
+	return blockers
 }
 
 // allGreen says whether each of the needed parts has its run, ended green and merged.
