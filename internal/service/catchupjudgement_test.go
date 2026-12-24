@@ -242,7 +242,10 @@ func TestALostSplitRunEndsItsProvenPartToo(t *testing.T) {
 	kept.caller.Git("push", "--quiet", path, pin+":"+pin)
 	require.ErrorIs(t, remote.Whole(t.Context(), kept.project, parent.Commit), model.ErrNotFound)
 	require.NoError(t, remote.Whole(t.Context(), kept.project, part.Commit))
-	caughtUp := kept.catchUp(t, nil)
+	options := &service.CatchUpOptions{Record: kept.record, Remote: remote, RunService: application.Runs}
+	catchUpClock(t, options) // no table row is a split run, whose end has a bound of its own
+	caughtUp, err := service.NewCatchUp(options)
+	require.NoError(t, err)
 
 	require.NoError(t, caughtUp.Lead(t.Context()))
 
