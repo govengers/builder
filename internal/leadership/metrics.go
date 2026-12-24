@@ -2,6 +2,8 @@ package leadership
 
 import (
 	"fmt"
+	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -15,6 +17,32 @@ type Metrics struct {
 	pauses  *prometheus.CounterVec
 	drained prometheus.Counter
 	epoch   prometheus.Gauge
+	warm    prometheus.Gauge // this server's own (B164)
+	// standbys is what the leader sees of the others, until that look is stale.
+	standbys standbyCount
+}
+
+// standbyCount is the leader's last look at the warm standbys. It expires when it is collected: a
+// report that hangs renews nothing, and it cannot be waited for.
+type standbyCount struct {
+	mutex sync.Mutex
+	count int64
+	until time.Time
+}
+
+func (c *standbyCount) set(count int64, stale time.Duration) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.count, c.until = count, time.Now().Add(stale)
+}
+
+func (c *standbyCount) collect() float64 {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if time.Now().After(c.until) {
+		return 0
+	}
+	return float64(c.count)
 }
 
 // NewMetrics registers the leadership's metrics, the state at standby.
@@ -36,12 +64,20 @@ func NewMetrics(registerer prometheus.Registerer, namespace string) (*Metrics, e
 			Namespace: namespace, Subsystem: "leadership", Name: "epoch",
 			Help: "The epoch this server acquired; 0 before it led.",
 		}),
+		warm: prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: namespace, Subsystem: "leadership", Name: "warm",
+			Help: "1 while this server is a standby that could take over now.",
+		}),
 	}
+	warmStandbys := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Namespace: namespace, Subsystem: "leadership", Name: "warm_standbys",
+		Help: "The standbys the leader sees that could take over now; 0 on every other server.",
+	}, created.standbys.collect)
 	for _, cause := range causes {
 		created.pauses.WithLabelValues(cause)
 	}
 	created.setState(StateStandby)
-	for _, collector := range []prometheus.Collector{created.state, created.pauses, created.drained, created.epoch} {
+	for _, collector := range []prometheus.Collector{created.state, created.pauses, created.drained, created.epoch, created.warm, warmStandbys} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("leadership: register metrics: %w", err)
 		}

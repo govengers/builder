@@ -1,0 +1,267 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/repository"
+	"github.com/govengers/builder/internal/testapplication"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/pkg/api"
+)
+
+// standbys are the settings of a server that shares its database and data directory with others.
+var standbys = []string{"STANDBYS=true", "EXECUTION=agent", "AGENT_GRACE_SECONDS=150"}
+
+// replicating lets a server with standbys use the suite's cluster, which commits without waiting.
+const replicating = "&synchronous_commit=on"
+
+// takeover bounds a standby's takeover of a leader that stands still: 30 s unchanged and a margin.
+const takeover = time.Minute
+
+// standstillBudget is what the failover budget allows for a leader that stands still (B162).
+const standstillBudget = 40 * time.Second
+
+func startStandbys(t *testing.T) (leader, standby *builder) {
+	t.Helper()
+	database := postgres.Database(t) + replicating
+	leader = startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
+	standby = startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
+	return leader, standby
+}
+
+func leads(event map[string]any) bool { return event["name"] == "startup.lead" }
+
+func TestAStandbyLeadsWhenTheLeaderIsKilled(t *testing.T) {
+	t.Parallel()
+	leader, standby := startStandbys(t)
+	require.Equal(t, http.StatusOK, standby.status(t, "/api/health"))
+	require.Equal(t, http.StatusServiceUnavailable, standby.status(t, "/api/ready"))
+
+	require.NoError(t, leader.process.Process.Kill())
+	<-leader.exited
+	*leader.exit = nil // killed on purpose
+	standby.events.await(t, takeover, leads)
+	require.Equal(t, http.StatusOK, standby.status(t, "/api/v1/projects"))
+}
+
+// A frozen process keeps its lock and its connections: the standby ends its session, and once it
+// runs again it finds another epoch and exits.
+func TestAStandbyLeadsWhenTheLeaderStandsStill(t *testing.T) {
+	t.Parallel()
+	leader, standby := startStandbys(t)
+	require.NoError(t, leader.process.Process.Signal(syscall.SIGSTOP))
+	t.Cleanup(func() { _ = leader.process.Process.Signal(syscall.SIGCONT) })
+	stopped := time.Now()
+	standby.events.await(t, takeover, leads)
+	require.Less(t, time.Since(stopped), standstillBudget)
+	require.Equal(t, http.StatusOK, standby.status(t, "/api/v1/projects"))
+
+	require.NoError(t, leader.process.Process.Signal(syscall.SIGCONT))
+	select {
+	case <-leader.exited:
+	case <-time.After(takeover):
+		t.Fatal("the former leader goes on")
+	}
+	require.Error(t, *leader.exit, "it fails: another server raised the epoch")
+	require.Contains(t, leader.events.text(), "another server raised the epoch")
+	*leader.exit = nil // ended as it should
+}
+
+// Every server has a directory of its own: the database's row decides the installation's id, and
+// a directory of another installation refuses the start.
+func TestStandbysTakeTheInstallationFromTheDatabase(t *testing.T) {
+	t.Parallel()
+	database, foreign := postgres.Database(t)+replicating, t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(foreign, "installation-id"), []byte("0123abcd-0000-4000-8000-00000000ffff\n"), 0o600))
+	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
+	standby := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
+	other := startWith(t, launch{database: database, data: foreign, until: "startup.listen", environment: standbys})
+	<-other.exited
+	require.Error(t, *other.exit)
+	require.Contains(t, other.events.text(), "the data directory to 0123abcd")
+	require.Equal(t, "0123abcd-0000-4000-8000-00000000ffff\n", installationIn(t, other), "a refused directory's file stays")
+	*other.exit = nil
+
+	leader.stop(t)
+	standby.events.await(t, takeover, leads)
+	require.Equal(t, installationIn(t, leader), installationIn(t, standby))
+}
+
+func installationIn(t *testing.T, server *builder) string {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(server.data, "installation-id"))
+	require.NoError(t, err)
+	return string(content)
+}
+
+// A follower of a log on a leader cut off from its database is let go of, 20 s after the pause,
+// so that it asks again and reaches whoever leads by then.
+func TestALogFollowerOnACutOffLeaderIsLetGo(t *testing.T) {
+	t.Parallel()
+	direct, err := url.Parse(postgres.Database(t) + replicating)
+	require.NoError(t, err)
+	// The suite's cluster listens on a socket: the server reaches it over TCP through the proxy.
+	parameters := direct.Query()
+	proxy := newCutProxy(t, "unix", filepath.Join(parameters.Get("host"), ".s.PGSQL."+parameters.Get("port")))
+	parameters.Del("host")
+	parameters.Del("port")
+	through := *direct
+	through.Host, through.RawQuery = proxy.address, parameters.Encode()
+	server := startWith(t, launch{database: through.String(), data: t.TempDir(), until: "startup.lead", environment: standbys})
+	admin := server.client(t, adminKey)
+	_, err = admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
+		recipe("green", 60, "true"),
+	}}, nil)
+	require.NoError(t, err)
+	stream := server.openLog(t, server.submit(t, admin, "green").ID.String()) // queued: no agent takes it
+
+	cut := time.Now()
+	proxy.cut.Store(true)
+	require.NoError(t, stream.connection.SetReadDeadline(cut.Add(takeover*2)))
+	for err == nil {
+		_, _, err = stream.connection.ReadMessage()
+	}
+
+	var timeout net.Error
+	require.False(t, errors.As(err, &timeout) && timeout.Timeout(), "the follower is still held: %v", err)
+	require.Greater(t, time.Since(cut), 25*time.Second, "not before the pause lasted its 20 s: %v", err)
+}
+
+// cutProxy forwards TCP to a database until it is cut: from then on nothing passes, and nothing
+// is closed, as between two hosts whose network is gone.
+type cutProxy struct {
+	address string
+	cut     atomic.Bool
+	mutex   sync.Mutex
+	open    []net.Conn
+}
+
+func newCutProxy(t *testing.T, network, target string) *cutProxy {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	proxy := &cutProxy{address: listener.Addr().String()}
+	t.Cleanup(func() {
+		_ = listener.Close()
+		proxy.mutex.Lock()
+		defer proxy.mutex.Unlock()
+		for _, connection := range proxy.open {
+			_ = connection.Close()
+		}
+	})
+	go func() {
+		for {
+			client, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			backend, err := (&net.Dialer{}).DialContext(context.Background(), network, target)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			proxy.mutex.Lock()
+			proxy.open = append(proxy.open, client, backend)
+			proxy.mutex.Unlock()
+			go proxy.forward(client, backend)
+			go proxy.forward(backend, client)
+		}
+	}()
+	return proxy
+}
+
+// forward copies what source sends to destination until the proxy is cut.
+func (p *cutProxy) forward(source, destination net.Conn) {
+	buffer := make([]byte, 64<<10)
+	for {
+		read, err := source.Read(buffer)
+		if read > 0 && !p.cut.Load() {
+			_, _ = destination.Write(buffer[:read])
+		}
+		if err != nil {
+			if !p.cut.Load() {
+				_ = destination.Close()
+			}
+			return
+		}
+	}
+}
+
+// Servers that start together on an unmigrated database: one leads, and every directory holds the
+// installation's one id (B160).
+func TestServersStartedAtOnceOnAnEmptyDatabaseTakeOneInstallation(t *testing.T) {
+	t.Parallel()
+	empty := postgres.Database(t)
+	reached := make([]func() *builder, 5)
+	for index := range reached {
+		reached[index] = spawn(t, launch{database: empty + replicating, data: t.TempDir(), until: "startup.listen", environment: standbys})
+	}
+	servers := make([]*builder, len(reached))
+	for index, listening := range reached {
+		servers[index] = listening()
+	}
+	// A server reports itself once it settled the installation and started its leadership.
+	watcher, err := pgx.Connect(t.Context(), empty)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, watcher.Close(context.WithoutCancel(t.Context()))) })
+	require.Eventually(t, func() bool {
+		var reported int // the query fails until the migration made the table
+		err := watcher.QueryRow(t.Context(), "SELECT count(*) FROM server_processes").Scan(&reported)
+		return err == nil && reported == len(servers)
+	}, takeover, 100*time.Millisecond, "every server reports itself")
+	leading := func() (count int) {
+		for _, server := range servers {
+			if server.event("startup.lead") != nil {
+				count++
+			}
+		}
+		return count
+	}
+	require.Eventually(t, func() bool { return leading() > 0 }, takeover, 100*time.Millisecond, "one leads")
+	require.Equal(t, 1, leading())
+	for _, server := range servers[1:] {
+		require.Equal(t, installationIn(t, servers[0]), installationIn(t, server))
+	}
+}
+
+// A server refused for its directory's id wrote nothing to the database (B160).
+func TestADirectoryOfAnotherInstallationWritesNothing(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t) + replicating
+	_, err := leadership.Installation(t.Context(), &leadership.SettleOptions{DatabaseURL: url, Candidate: uuid.New(), Migrate: database.MigrateSession, Repository: repository.NewLeadershipRepository(), Emitter: &testapplication.Events{}})
+	require.NoError(t, err)
+	connection, err := pgx.Connect(t.Context(), url)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, connection.Close(context.WithoutCancel(t.Context()))) })
+	xmin := func() string {
+		var version string
+		require.NoError(t, connection.QueryRow(t.Context(), "select xmin::text from leadership").Scan(&version))
+		return version
+	}
+	before := xmin()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "installation-id"), []byte(uuid.NewString()+"\n"), 0o600))
+	output, err := serverCommand(t, launch{database: url, data: dir, environment: standbys}).CombinedOutput()
+	require.Error(t, err)
+	require.Contains(t, string(output), "the data directory to")
+	require.Equal(t, before, xmin(), "foreign server updated the row")
+}

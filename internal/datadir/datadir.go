@@ -89,6 +89,28 @@ func waitForLock(ctx context.Context, file *os.File) error {
 // that never was. The caller holds the directory's lock (Lock), so no other process reads it
 // meanwhile.
 func ID(directory, name string, replaced func(path string)) (uuid.UUID, error) {
+	return Keep(directory, name, uuid.New(), replaced)
+}
+
+// Lookup answers the UUID kept in the file name in directory, uuid.Nil while there is none; a file
+// that holds none is an error, and stays as it is.
+func Lookup(directory, name string) (uuid.UUID, error) {
+	content, err := os.ReadFile(filepath.Join(directory, name)) //nolint:gosec // G304: the process's own data directory
+	if errors.Is(err, fs.ErrNotExist) {
+		return uuid.Nil, nil
+	}
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("read %s: %w", name, err)
+	}
+	id, err := uuid.Parse(strings.TrimSpace(string(content)))
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("%s holds no id, restore it or remove it: %w", name, err)
+	}
+	return id, nil
+}
+
+// Keep is ID whose first call publishes id instead of one of its own.
+func Keep(directory, name string, id uuid.UUID, replaced func(path string)) (uuid.UUID, error) {
 	path := filepath.Join(directory, name)
 	content, err := os.ReadFile(path) //nolint:gosec // G304: the process's own data directory
 	if err == nil {
@@ -102,7 +124,6 @@ func ID(directory, name string, replaced func(path string)) (uuid.UUID, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return uuid.Nil, fmt.Errorf("read %s: %w", path, err)
 	}
-	id := uuid.New()
 	staged := path + ".new"
 	if err := writeSynced(staged, []byte(id.String()+"\n")); err != nil {
 		return uuid.Nil, fmt.Errorf("write %s: %w", staged, err)
