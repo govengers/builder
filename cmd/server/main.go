@@ -526,6 +526,8 @@ type application struct {
 	catchUp      *catchingUp // nil without standbys
 	// nameLogs tells the standbys of the logs that ended, nil without standbys.
 	nameLogs func(ctx context.Context) error
+	// within is context.WithTimeout but in a test.
+	within func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 }
 
 // stores are livewire's Postgres adapters.

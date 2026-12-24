@@ -38,6 +38,7 @@ type PartsService struct {
 	mender      *LogMender
 	partLogWait time.Duration
 	workers     runWorkers
+	within      boundedBy
 	mutex       sync.Mutex
 	// late are the ended parts whose log is not complete yet, since when the merge found it so.
 	late map[uuid.UUID]time.Time
@@ -58,6 +59,8 @@ type PartsServiceOptions struct {
 	// Mender claims a part's short log before it goes into the split run's (design B163); nil
 	// without standbys.
 	Mender *LogMender
+	// WithTimeout is context.WithTimeout but in a test.
+	WithTimeout boundedBy
 }
 
 // defaultPartLogWait bounds the wait for an ended part's whole log: an agent's copy closes within
@@ -74,7 +77,7 @@ func NewPartsService(options *PartsServiceOptions) (*PartsService, error) {
 		logOwed = func(uuid.UUID) bool { return false }
 	}
 	service := &PartsService{
-		logOwed: logOwed, mender: options.Mender,
+		logOwed: logOwed, mender: options.Mender, within: boundedByDefault(options.WithTimeout),
 		runs: options.RunService, remote: options.Remote, logs: options.Logs, emitter: options.Emitter, leader: options.Leadership,
 		partLogWait: defaultPartLogWait, late: map[uuid.UUID]time.Time{}, written: map[uuid.UUID]bool{},
 	}
@@ -93,13 +96,14 @@ func (s *PartsService) Submit(ctx context.Context, parent uuid.UUID, spawn func(
 // declares. It reads them in batches, and answers the split runs due, which the caller submits
 // for their merge. A start, a resume and a resynchronisation call it before they recover or offer
 // a run. A server that executes runs itself first ends those that move files between parts (B140).
+// Each batch and each split run has a bound of its own.
 func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
 	if s.runs.serverExecutes {
 		if err := s.refuseFiles(ctx); err != nil {
 			return nil, err
 		}
 	}
-	listed, err := s.runs.SplitRunsDue(ctx)
+	listed, err := s.dueSplits(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -109,58 +113,83 @@ func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
 	}
 	var failures []error
 	for batch := range slices.Chunk(due, repository.SplitRunsBatch) {
-		parents, parts, err := s.runs.withParts(ctx, batch)
+		parents, parts, err := s.batch(ctx, batch)
 		if err != nil {
 			return due, errors.Join(append(failures, err)...)
 		}
 		for _, parent := range parents {
-			switch {
-			case !parent.Split():
-			case parent.State.Ended():
-				failures = append(failures, s.end(ctx, parent, parts[parent.ID]))
-			case parent.State == model.RunStateRunning:
-				summary, err := s.unfit(ctx, parent, parts[parent.ID])
-				if err == nil && summary != "" {
-					err = s.refuse(ctx, parent, parts[parent.ID], summary)
-				}
-				failures = append(failures, err)
-			}
+			failures = append(failures, s.recover(ctx, parent, parts[parent.ID]))
 		}
 	}
 	return due, errors.Join(failures...)
 }
 
-// refuseFiles ends errored every split run that has not ended and moves files between its parts:
-// one a server that ran agents left. Executed here, its closing part would be judged without them.
+// reading is ctx within the bound of one read of the record.
+func (s *PartsService) reading(ctx context.Context) (context.Context, context.CancelFunc) {
+	return s.within(ctx, recordAttemptTimeout)
+}
+
+func (s *PartsService) dueSplits(ctx context.Context) ([]model.DueRun, error) {
+	ctx, cancel := s.reading(ctx)
+	defer cancel()
+	return s.runs.SplitRunsDue(ctx)
+}
+
+func (s *PartsService) batch(ctx context.Context, ids []uuid.UUID) ([]model.Run, map[uuid.UUID][]model.Run, error) {
+	ctx, cancel := s.reading(ctx)
+	defer cancel()
+	return s.runs.withParts(ctx, ids)
+}
+
+// recover is what Recover does for one split run.
+func (s *PartsService) recover(ctx context.Context, parent model.Run, parts []model.Run) error {
+	if !parent.Split() || !parent.State.Ended() && parent.State != model.RunStateRunning {
+		return nil
+	}
+	ctx, cancel := s.within(ctx, settleBound)
+	defer cancel()
+	if parent.State.Ended() {
+		return s.end(ctx, parent, parts)
+	}
+	summary, err := s.unfit(ctx, parent, parts)
+	if err != nil || summary == "" {
+		return err
+	}
+	return s.refuse(ctx, parent, parts, summary)
+}
+
 func (s *PartsService) refuseFiles(ctx context.Context) error {
-	open, err := s.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
+	open, err := s.runs.InStatesEachPageWithin(ctx, s.reading, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
 	if err != nil {
 		return err
 	}
 	var failures []error
 	for _, run := range open {
-		if !run.Split() || !run.Recipe.MovesFiles() {
-			continue
+		if run.Split() && run.Recipe.MovesFiles() {
+			failures = append(failures, s.refuseFile(ctx, run))
 		}
-		ended, err := s.endMovingFiles(ctx, run)
-		if errors.Is(err, model.ErrConflict) {
-			continue // ended meanwhile
-		}
-		if err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		parts, err := s.runs.partsOf(ctx, run.ID)
-		if err == nil {
-			err = s.end(ctx, *ended, parts)
-		}
-		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
 }
 
-// endMovingFiles ends the run errored; one that still waits for its first push has no commit a
-// verdict could be of, and is cancelled as a waiting run is that never gets one (B66).
+// refuseFile ends one split run that moves files, and what is open of it.
+func (s *PartsService) refuseFile(ctx context.Context, run model.Run) error {
+	ctx, cancel := s.within(ctx, settleBound)
+	defer cancel()
+	ended, err := s.endMovingFiles(ctx, run)
+	if errors.Is(err, model.ErrConflict) {
+		return nil // ended meanwhile
+	}
+	if err != nil {
+		return err
+	}
+	parts, err := s.runs.partsOf(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	return s.end(ctx, *ended, parts)
+}
+
 func (s *PartsService) endMovingFiles(ctx context.Context, run model.Run) (*model.Run, error) {
 	if run.State == model.RunStateWaiting && run.Commit == "" {
 		return s.runs.AbortWaiting(ctx, run.ID, model.SummaryMovesFiles)
@@ -190,35 +219,38 @@ func (s *PartsService) read(ctx context.Context, id uuid.UUID) (*model.Run, []mo
 // is asked for, so a cancel or another part's end never waits behind that log.
 func (s *PartsService) Settle(ctx context.Context, id uuid.UUID) error {
 	for {
-		parent, parts, err := s.read(ctx, id)
-		switch {
-		case err != nil || parent == nil:
-			return err
-		case parent.State.Ended():
-			return s.end(ctx, *parent, parts)
+		late, again, err := s.look(ctx, id)
+		if err == nil && !again && len(late) > 0 {
+			err, again = s.awaitLogs(ctx, id, late), true // outside the look's bound
 		}
-		summary, err := s.unfit(ctx, *parent, parts)
-		if err != nil {
-			return err
-		}
-		if summary != "" {
-			return s.refuse(ctx, *parent, parts, summary)
-		}
-		late, inserted, err := s.merge(ctx, *parent, parts)
-		if err == nil && inserted {
-			// read again: a follower's run may have ended as it was queued
-			if err := late.close(); err != nil {
-				return err
-			}
-			continue
-		}
-		if err != nil || len(late) == 0 {
-			return errors.Join(err, late.close())
-		}
-		if err := errors.Join(s.awaitLogs(ctx, id, late), late.close()); err != nil {
+		if err = errors.Join(err, late.close()); err != nil || !again {
 			return err
 		}
 	}
+}
+
+// look is one pass of Settle, within settleBound. It answers the logs it waits for, still
+// followed, or that the split run is to be read again.
+func (s *PartsService) look(ctx context.Context, id uuid.UUID) (late failedLogs, again bool, err error) {
+	ctx, cancel := s.within(ctx, settleBound)
+	defer cancel()
+	parent, parts, err := s.read(ctx, id)
+	switch {
+	case err != nil || parent == nil:
+		return nil, false, err
+	case parent.State.Ended():
+		return nil, false, s.end(ctx, *parent, parts)
+	}
+	summary, err := s.unfit(ctx, *parent, parts)
+	if err != nil {
+		return nil, false, err
+	}
+	if summary != "" {
+		return nil, false, s.refuse(ctx, *parent, parts, summary)
+	}
+	late, inserted, err := s.merge(ctx, *parent, parts)
+	// read again: a follower's run may have ended as it was queued
+	return late, err == nil && inserted, err
 }
 
 // awaitLogs waits until one of the late logs, followed since the merge found it incomplete, is

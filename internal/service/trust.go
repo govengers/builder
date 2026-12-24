@@ -28,6 +28,7 @@ type trustWalker interface {
 // projects, the default branches first; their results are installed under the lock only when the
 // branch did not move meanwhile.
 type TrustService struct {
+	within     boundedBy
 	awaitFetch bool
 	index      *trustIndex
 	locks      *ProjectLocks
@@ -77,6 +78,8 @@ type TrustServiceOptions struct {
 	// Registerer takes builder_trust_index_commits; nil registers nothing.
 	Registerer prometheus.Registerer
 	Namespace  string
+	// WithTimeout is context.WithTimeout but in a test.
+	WithTimeout boundedBy
 }
 
 // NewTrustService checks its options and registers the index's metric.
@@ -89,6 +92,7 @@ func NewTrustService(options *TrustServiceOptions) (*TrustService, error) {
 		awaitFetch: options.AwaitFetch,
 		index:      newTrustIndex(options.MaximumPerBranch, options.MaximumPerProject), locks: options.Locks, walker: options.Walker,
 		projects: options.Projects, leadership: options.Leadership, emitter: options.Emitter, ladder: orLadder(options.RetryLadder),
+		within: boundedByDefault(options.WithTimeout),
 		signal: make(chan struct{}, 1),
 	}
 	if options.Registerer != nil {
@@ -211,7 +215,7 @@ func (s *TrustService) beginPeriod(ctx context.Context) {
 		return // each project's first fetch brings it here (Ended)
 	}
 	for attempt := 0; ctx.Err() == nil; attempt++ {
-		ids, err := s.projects.MirroredIDs(ctx)
+		ids, err := s.listMirrored(ctx)
 		if err == nil {
 			for _, id := range ids {
 				s.reconcile(ctx, id)
@@ -226,6 +230,29 @@ func (s *TrustService) beginPeriod(ctx context.Context) {
 		case <-wait.C:
 		}
 	}
+}
+
+// listMirrored is one bounded read of the mirrored projects.
+func (s *TrustService) listMirrored(ctx context.Context) ([]uuid.UUID, error) {
+	ctx, cancel := s.within(ctx, recordAttemptTimeout)
+	defer cancel()
+	return s.projects.MirroredIDs(ctx)
+}
+
+// readMirrored reads the project and, of a mirrored one, its mirror's heads, within one bound.
+// The project is nil for one that is gone or not mirrored (anymore).
+func (s *TrustService) readMirrored(ctx context.Context, id uuid.UUID) (*model.Project, map[string]string, error) {
+	ctx, cancel := s.within(ctx, recordAttemptTimeout)
+	defer cancel()
+	project, err := s.projects.ByID(ctx, id)
+	if errors.Is(err, model.ErrNotFound) {
+		return nil, nil, nil
+	}
+	if err != nil || !project.Mirrored() || project.DefaultBranch == nil {
+		return nil, nil, err
+	}
+	heads, err := s.walker.MirrorHeads(ctx, id)
+	return project, heads, err
 }
 
 // reconcile brings the project's index in line with its row and its mirror: begun afresh at another
@@ -262,21 +289,13 @@ func (s *TrustService) reconcile(ctx context.Context, id uuid.UUID) {
 
 // reconciled is one reconcile; its error is a failed read of the project or of the mirror's heads.
 func (s *TrustService) reconciled(ctx context.Context, id uuid.UUID) error {
-	project, err := s.projects.ByID(ctx, id)
-	if errors.Is(err, model.ErrNotFound) {
-		s.forgetProject(ctx, id)
-		return nil
-	}
+	project, heads, err := s.readMirrored(ctx, id)
 	if err != nil {
 		return err
 	}
-	if !project.Mirrored() || project.DefaultBranch == nil {
+	if project == nil {
 		s.forgetProject(ctx, id)
 		return nil
-	}
-	heads, err := s.walker.MirrorHeads(ctx, id)
-	if err != nil {
-		return err
 	}
 	selection := MirrorSelection{DefaultBranch: *project.DefaultBranch, Patterns: project.Protected()}
 	protected := map[string]string{}

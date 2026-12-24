@@ -423,6 +423,21 @@ func (f *front) publish(ctx context.Context, running *application, bootstrapAdmi
 	return nil
 }
 
+// startupTaskBound bounds each of the startup's writes: the server answers nothing before they
+// are through.
+const startupTaskBound = 30 * time.Second
+
+// startupTask runs one of them within its bound.
+func (a *application) startupTask(ctx context.Context, task func(ctx context.Context) error) error {
+	within := a.within
+	if within == nil {
+		within = context.WithTimeout
+	}
+	ctx, cancel := within(ctx, startupTaskBound)
+	defer cancel()
+	return task(ctx)
+}
+
 // startupTasks run the startup's writes once the server leads, each fenced like every write: a
 // pause during them (B81: a loss during the start pauses) ends them, and they run again once the
 // server leads again; both are idempotent. Any other failure fails the start.
@@ -432,10 +447,10 @@ func (a *application) startupTasks(ctx context.Context, emitter wideevent.Emitte
 			return err
 		}
 		fenced, release := a.leader.FenceContext(ctx)
-		err := bootstrapAdmin(fenced, emitter, a.keys, bootstrapAdminKey)
+		err := a.startupTask(fenced, func(ctx context.Context) error { return bootstrapAdmin(ctx, emitter, a.keys, bootstrapAdminKey) })
 		if err == nil {
-			maintainFacts(fenced, emitter, a.facts)
-			err = requestHousekeeping(fenced, emitter, a.housekeeping)
+			_ = a.startupTask(fenced, func(ctx context.Context) error { maintainFacts(ctx, emitter, a.facts); return nil })
+			err = a.startupTask(fenced, func(ctx context.Context) error { return requestHousekeeping(ctx, emitter, a.housekeeping) })
 		}
 		paused := errors.Is(context.Cause(fenced), leadership.ErrNotLeading)
 		release()

@@ -23,6 +23,7 @@ import (
 // in, and whether nothing more comes. A writer remembers nothing between two looks, so it may be
 // asked any number of times, after a restart, a failure or a panic, and nothing is written twice.
 type UnitLogService struct {
+	within  boundedBy
 	runs    *repository.RunRepository
 	units   *repository.RunUnitRepository
 	logs    *runlog.Logs
@@ -49,6 +50,8 @@ type UnitLogServiceOptions struct {
 	Leadership        Leadership
 	// Mender makes a build's or unit's log whole before it goes into the run's (design B163).
 	Mender *LogMender
+	// WithTimeout is context.WithTimeout but in a test.
+	WithTimeout boundedBy
 }
 
 // NewUnitLogService fails without a dependency.
@@ -58,6 +61,7 @@ func NewUnitLogService(options *UnitLogServiceOptions) (*UnitLogService, error) 
 	}
 	service := &UnitLogService{
 		runs: options.RunRepository, units: options.RunUnitRepository, logs: options.Logs, emitter: options.Emitter, mender: options.Mender,
+		within: boundedByDefault(options.WithTimeout),
 	}
 	service.workers = runWorkers{emitter: options.Emitter, leader: options.Leadership, event: "run.unit_log", settle: service.Settle}
 	service.listing = runWorkers{emitter: options.Emitter, leader: options.Leadership, event: "run.unit_log_list", settle: service.listOwed}
@@ -82,6 +86,8 @@ func (s *UnitLogService) Relist(ctx context.Context, spawn func(work func())) {
 
 // listOwed asks for every owed log.
 func (s *UnitLogService) listOwed(ctx context.Context, _ uuid.UUID) error {
+	ctx, cancel := s.within(ctx, recordAttemptTimeout)
+	defer cancel()
 	owed, err := s.Pending(ctx)
 	if err != nil {
 		return err
@@ -105,6 +111,8 @@ func (s *UnitLogService) Pending(ctx context.Context) ([]uuid.UUID, error) {
 // pendingError: the log is owed, its readers wait while it is (LogService). Signals only make the
 // next look come sooner; none is needed.
 func (s *UnitLogService) Settle(ctx context.Context, id uuid.UUID) (err error) {
+	ctx, cancel := s.within(ctx, settleBound)
+	defer cancel()
 	journal, err := s.runs.UnitJournal(ctx, id)
 	if errors.Is(err, model.ErrNotFound) || err == nil && !journal.Owed {
 		return nil // no row or settled: no debt, and no file is opened for it

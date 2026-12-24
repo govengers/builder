@@ -282,7 +282,7 @@ func TestAStepThatHangsEndsWithItsOwnBound(t *testing.T) {
 		"the end of a lost split run":        {of: lostSplit, step: "lose", takes: proof, again: true},
 	}
 	hung := &hungPlaces{}
-	t.Cleanup(func() { hung.requireAll(t, len(hangs)) })
+	t.Cleanup(func() { hung.requireAll(t, len(hangs), "catchup.go", "catchupproject.go") })
 	for name, one := range hangs {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -342,7 +342,7 @@ func (h *hungPlaces) note(place any) {
 
 // requireAll requires every place that asks for a bound to have been hung by one of the rows. It
 // says nothing where a row failed or -run left some out.
-func (h *hungPlaces) requireAll(t *testing.T, rows int) {
+func (h *hungPlaces) requireAll(t *testing.T, rows int, files ...string) {
 	t.Helper()
 	if int(h.rows.Load()) < rows {
 		return
@@ -352,7 +352,7 @@ func (h *hungPlaces) requireAll(t *testing.T, rows int) {
 		places = append(places, place.(string))
 		return true
 	})
-	require.ElementsMatch(t, boundedPlaces(t, "catchup.go", "catchupproject.go"), places, "every bound of the source has a row")
+	require.ElementsMatch(t, boundedPlaces(t, files...), places, "every bound of the source has a row")
 }
 
 // boundedPlaces are the lines of the files that ask for a bound.
