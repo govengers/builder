@@ -11,6 +11,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -216,7 +217,7 @@ func requireCounts(t *testing.T, queue queueUnderTest, executing, waiting int) {
 		return nowExecuting == executing && nowWaiting == waiting
 	}
 	require.Eventually(t, settled, 10*time.Second, 5*time.Millisecond)
-	require.Never(t, func() bool { return !settled() }, 200*time.Millisecond, 20*time.Millisecond)
+	testwait.Never(t, func() bool { return !settled() }, 200*time.Millisecond, 20*time.Millisecond)
 }
 
 // One project fills every slot and has more waiting: another project's run gets the next free one.

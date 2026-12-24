@@ -19,6 +19,7 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/internal/units"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
@@ -537,7 +538,7 @@ func TestALimitOfOneHandsOutOneUnit(t *testing.T) {
 			setup.agent.Capacity(4, 2, 0)
 
 			require.Eventually(t, func() bool { return handed() > 0 }, 10*time.Second, 5*time.Millisecond)
-			require.Never(t, func() bool { return handed() > limit }, 2*time.Second, 20*time.Millisecond)
+			testwait.Never(t, func() bool { return handed() > limit }, 2*time.Second, 20*time.Millisecond)
 		})
 	}
 }

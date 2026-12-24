@@ -17,6 +17,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // poolRuntime answers each reference's digest as the test sets it.
@@ -101,7 +102,7 @@ func TestThePoolReportsTheDigestsOfItsTargets(t *testing.T) {
 		{Project: first, Image: "example.com/a:1"}, {Project: second, Image: "example.com/b:1"}, {Project: third, Image: "example.com/c:1"},
 	}})
 	pool.signal()
-	require.Never(t, func() bool { return len(wire.sent()) > 0 }, 50*time.Millisecond, 5*time.Millisecond, "no report before the delivery")
+	testwait.Never(t, func() bool { return len(wire.sent()) > 0 }, 50*time.Millisecond, 5*time.Millisecond, "no report before the delivery")
 
 	pool.deliver()
 	require.Eventually(t, func() bool { return len(wire.sent()) == 1 }, 5*time.Second, 5*time.Millisecond)
@@ -124,10 +125,10 @@ func TestThePoolReportsTheDigestsOfItsTargets(t *testing.T) {
 	require.Equal(t, int64(3), wire.sent()[1].Generation)
 	require.Len(t, wire.sent()[1].Projects, 1)
 	retarget(1, protocol.PoolTarget{Project: second, Image: "example.com/b:1"})
-	require.Never(t, func() bool { return len(wire.sent()) > 2 }, 50*time.Millisecond, 5*time.Millisecond, "an older generation is dropped")
+	testwait.Never(t, func() bool { return len(wire.sent()) > 2 }, 50*time.Millisecond, 5*time.Millisecond, "an older generation is dropped")
 
 	pool.observed(first, "example.com/a:1", digestOf("a"))
-	require.Never(t, func() bool { return len(wire.sent()) > 2 }, 50*time.Millisecond, 5*time.Millisecond, "a digest reported already")
+	testwait.Never(t, func() bool { return len(wire.sent()) > 2 }, 50*time.Millisecond, 5*time.Millisecond, "a digest reported already")
 	runtime.set("example.com/a:1", digestOf("b"))
 	pool.observed(first, "example.com/a:1", digestOf("b"))
 	require.Eventually(t, func() bool { return len(wire.sent()) == 3 }, 5*time.Second, 5*time.Millisecond)
@@ -220,7 +221,7 @@ func TestThePoolReportsADigestThatMovedWithinItsRhythm(t *testing.T) {
 	pool.welcomed(protocol.Welcome{Generation: 1, PoolGeneration: 1, PoolTargets: []protocol.PoolTarget{{Project: project, Image: "example.com/a:1"}}})
 	pool.deliver()
 	require.Eventually(t, func() bool { return len(wire.sent()) == 1 }, 5*time.Second, 5*time.Millisecond)
-	require.Never(t, func() bool { return len(wire.sent()) > 1 }, 200*time.Millisecond, 10*time.Millisecond, "unchanged: nothing sent")
+	testwait.Never(t, func() bool { return len(wire.sent()) > 1 }, 200*time.Millisecond, 10*time.Millisecond, "unchanged: nothing sent")
 
 	runtime.set("example.com/a:1", digestOf("b")) // a pull of the same tag, no execution
 	require.Eventually(t, func() bool { return len(wire.sent()) == 2 }, 5*time.Second, 5*time.Millisecond)

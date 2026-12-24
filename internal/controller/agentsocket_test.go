@@ -18,6 +18,7 @@ import (
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -211,15 +212,8 @@ func TestAFakeAgentAnswersPingsBetweenItsTestsReads(t *testing.T) {
 	_, key := application.IssueAgentKey(t, "agent-1")
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	agent.Hello(testapplication.NewHello())
-	// Looked at from the test's goroutine: require.Never would leave its last look running past the
-	// test's end, whose context then cancels that look's request.
-	for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
-		require.Nil(t, agents(t, application)[0].DisconnectedAt, "connected past the 2 s idle bound without a read of its test")
-		select {
-		case <-time.After(50 * time.Millisecond):
-		case <-t.Context().Done():
-		}
-	}
+	testwait.Never(t, func() bool { return agents(t, application)[0].DisconnectedAt != nil }, 3*time.Second, 50*time.Millisecond,
+		"connected past the 2 s idle bound without a read of its test")
 	// The server still reads the connection: a malformed frame closes it 1007, not an idle end.
 	agent.SendRaw(`[1, 2]`)
 	require.Equal(t, websocket.CloseInvalidFramePayloadData, agent.AwaitClose())

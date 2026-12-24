@@ -14,6 +14,7 @@ linters:
     - errname           # ERR-005: ErrX sentinels, XError types
     - exhaustive        # DES-009: switches over typed constants cover every case
     - fatcontext        # CON-002: context re-wrapped in a loop, growing without bound
+    - forbidigo         # tests wait with internal/testwait (settings below)
     - funlen            # FUN-004: long functions do several things
     - gochecknoinits    # DES-002: no init()
     - gocognit          # FUN-004: hard-to-follow control flow
@@ -31,6 +32,12 @@ linters:
     - usestdlibvars     # http.MethodGet, http.StatusOK instead of literals
     - varnamelen        # NAM-001: single-letter and two-letter names outside the allowed list
   settings:
+    forbidigo:
+      analyze-types: true # by package, whatever it is imported as
+      forbid: # in place of the linter's own defaults
+        - pattern: ^(require|assert)\.(Assertions\.)?Never(f)?$
+          pkg: ^github\.com/stretchr/testify/(require|assert)$
+          msg: it leaves its last look running past the test's end, use testwait.Never
     exhaustive:
       default-signifies-exhaustive: true
     funlen:
@@ -86,6 +93,8 @@ linters:
   exclusions:
     generated: strict
     rules:
+      - linters: [nolintlint] # the reasons at test sleeps name forbidigo, which forbids only testify's Never here
+        text: 'is unused for linter "forbidigo"'
       - path: _test\.go
         linters: [funlen] # table tests are long by design
       - path: _test\.go

@@ -33,6 +33,7 @@ import (
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -898,7 +899,7 @@ func TestNoAssignmentBeforeTheEventStreamOpened(t *testing.T) {
 	host := hosting{runtime: runtimeWithoutEvents(t), session: uuid.New(), store: newMemoryStore()}
 	hostedAs(t, application, key, host)
 	run := requestRef(t, application, commit) // queued: its intake decided it
-	require.Never(t, func() bool {
+	testwait.Never(t, func() bool {
 		current, err := application.Runs.ByID(t.Context(), run)
 		return err == nil && current.State != model.RunStateQueued
 	}, time.Second, 10*time.Millisecond, "no free slot before the event stream opened")

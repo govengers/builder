@@ -16,6 +16,7 @@ import (
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 )
 
@@ -206,7 +207,7 @@ func TestARunHeldBackIsGivenToAnAgentOnceItsFilesAreProven(t *testing.T) {
 	agent.holds(t, application, projectID, firstImage)
 	agent.Capacity(1, 1, 0)
 	run := requestRef(t, application, commit)
-	require.Never(t, func() bool {
+	testwait.Never(t, func() bool {
 		current, err := application.Runs.ByID(context.Background(), run)
 		return err == nil && current.State != model.RunStateQueued
 	}, 300*time.Millisecond, 20*time.Millisecond)

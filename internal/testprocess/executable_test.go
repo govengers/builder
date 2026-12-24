@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/testprocess"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 func TestAWrittenExecutableRuns(t *testing.T) {
@@ -38,7 +39,7 @@ func TestAWriteWaitsForAForkUnderWay(t *testing.T) { //nolint:paralleltest // it
 		testprocess.WriteExecutable(t, program, "#!/bin/sh\n")
 	}()
 
-	require.Never(t, func() bool {
+	testwait.Never(t, func() bool {
 		_, err := os.Stat(program)
 		return err == nil
 	}, 100*time.Millisecond, 10*time.Millisecond)

@@ -19,6 +19,7 @@ import (
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // ruled is a units run whose log is written by services that hear no signal: their logs are not
@@ -113,7 +114,7 @@ func TestAnOwedLogWithoutASignalCompletesAfterTheNextListing(t *testing.T) {
 	setup.endBuild(t, buildOutput, "green", 0)
 	owe("INSERT INTO run_unit_logs (run_id) VALUES ($1) ON CONFLICT DO NOTHING")
 	setup.decideAndFinish(t)
-	require.Never(t, func() bool {
+	testwait.Never(t, func() bool {
 		owed, err := logOwed(context.Background(), setup.application, setup.run)
 		return err == nil && !owed
 	}, 3*time.Second, 100*time.Millisecond)
@@ -271,7 +272,7 @@ func TestAResumeListsTheOwedLogs(t *testing.T) {
 	// a debt nothing signals: the table of the owed logs is not in the change feed
 	_, err = application.Pool.Exec(t.Context(), "INSERT INTO run_unit_logs (run_id) VALUES ($1)", run)
 	require.NoError(t, err)
-	require.Never(t, func() bool { return !owed() }, 3*time.Second, 100*time.Millisecond)
+	testwait.Never(t, func() bool { return !owed() }, 3*time.Second, 100*time.Millisecond)
 
 	application.Execution.Dispatcher.Pause()
 	require.NoError(t, application.Execution.Dispatcher.Resume(t.Context()))

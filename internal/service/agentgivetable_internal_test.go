@@ -12,6 +12,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // given is a dispatch with one agent, the record it reads, and one assignment being given to the
@@ -599,7 +600,7 @@ func TestAPausesEndSendsWhatIsHeldBeforeItOffersItsSlot(t *testing.T) {
 	dispatch.Pause(false)
 
 	require.Len(t, fixture.sent(), 1)
-	require.Never(t, func() bool { return len(calls) > 0 }, 200*time.Millisecond, 20*time.Millisecond, "its one slot is taken")
+	testwait.Never(t, func() bool { return len(calls) > 0 }, 200*time.Millisecond, 20*time.Millisecond, "its one slot is taken")
 }
 
 // A mark goes once no read is open that began before it, though reads overlap without end.

@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 )
 
@@ -150,7 +151,7 @@ func TestTakeoverGivesARunOutOnlyWithItsTree(t *testing.T) {
 	installed.standby.events.await(t, takeover, leads)
 	command.release(t)
 	waiting.release(t)
-	require.Never(t, func() bool {
+	testwait.Never(t, func() bool {
 		stored, err := installed.admin.GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: uuid.MustParse(waiting.queued)})
 		return err == nil && stored.State != api.RunState("queued")
 	}, withoutTree, 100*time.Millisecond, "the run was given out without its tree")

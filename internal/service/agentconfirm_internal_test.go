@@ -11,6 +11,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // confirming is a leadership whose confirmation is the test's.
@@ -122,7 +123,7 @@ func TestNothingIsToldOnAReadThatIsNotConfirmed(t *testing.T) {
 				}
 				<-answered
 				if answer != nil {
-					require.Never(t, func() bool { return len(told) > 0 }, 200*time.Millisecond, 20*time.Millisecond)
+					testwait.Never(t, func() bool { return len(told) > 0 }, 200*time.Millisecond, 20*time.Millisecond)
 					return
 				}
 				require.Eventually(t, func() bool { return len(told) > 0 }, 10*time.Second, 10*time.Millisecond)

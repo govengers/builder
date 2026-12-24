@@ -25,6 +25,7 @@ import (
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // A standby without complete copies takes over in an installation nobody led, with copies that are
@@ -179,12 +180,12 @@ func TestAConfirmationOfAnEndedPeriodMarksNothing(t *testing.T) {
 	copies.noteConfirmed(confirmation{time.Now(), period})
 	require.Eventually(t, asked.Load, testapplication.AwaitDeadline, time.Millisecond)
 
-	require.Never(t, func() bool { return !copies.files.CopiedUntil().IsZero() }, 500*time.Millisecond, 10*time.Millisecond)
+	testwait.Never(t, func() bool { return !copies.files.CopiedUntil().IsZero() }, 500*time.Millisecond, 10*time.Millisecond)
 
 	caught := func() bool { return true }
 	copies.caughtUp.Store(&caught)
 	copies.noteConfirmed(confirmation{time.Now(), period}) // late
-	require.Never(t, func() bool { return !copies.files.CopiedUntil().IsZero() }, 500*time.Millisecond, 10*time.Millisecond)
+	testwait.Never(t, func() bool { return !copies.files.CopiedUntil().IsZero() }, 500*time.Millisecond, 10*time.Millisecond)
 }
 
 // A directory that cannot be synced ends the server: one event, the exit, and until then it is no

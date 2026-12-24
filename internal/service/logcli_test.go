@@ -21,6 +21,7 @@ import (
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/snapshot"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // `builder log` against the server itself: every field of the frames it acts on comes from the
@@ -61,7 +62,7 @@ func TestTheCLIReadsUnitAndBuildLogsFromTheServer(t *testing.T) {
 		// one that comes while the unit waits for its next agent waits, as one of a unit no agent took yet
 		between = startCLI(t.Context(), t, application.Server.URL, "log", setup.run.String(), "--unit", "u1", "--json")
 		later = startCLI(t.Context(), t, application.Server.URL, "log", setup.run.String(), "--unit", "later", "--json")
-		require.Never(t, func() bool {
+		testwait.Never(t, func() bool {
 			return strings.Contains(dropped.stdout.String()+between.stdout.String(), `"event":"unitEnd"`)
 		}, 2*time.Second, 50*time.Millisecond)
 	})
