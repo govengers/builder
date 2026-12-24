@@ -3,7 +3,8 @@
 # writes from this file, puts it in the place of the operator's own two probes. It asks the instance manager what those ask, and adds what a hung primary needs:
 # the operator waits for as long as PostgreSQL's processes stand still or its disk does not write, and the
 # manager renews the primary's lease all that time. Kubelet's three failures, 10 s apart, end the instance, so
-# nothing here acts on less than about 25 s.
+# nothing here acts on less than about 25 s; a write that hangs ends it after 30 to 40 s, since the probe that
+# starts such a write passes.
 #
 # A failure restarts PostgreSQL (liveness), so only "it hangs" is one: a stopped PostgreSQL (a rewind, a
 # fence), one that starts or recovers, and a full disk are none.
@@ -12,8 +13,7 @@
 set -u
 
 role=${1:?liveness or readiness}
-state=/dev/shm # in memory: nothing the probe keeps lies on a disk that may hang
-stale=5        # a write that takes this long hangs
+stale=9 # seconds: a write still under way at the next probe hangs, a merely slow one does not
 wal=/var/lib/postgresql/wal
 
 fail() {
@@ -28,32 +28,58 @@ manager() {
     [[ $line == *" 200 "* ]] || fail "the instance manager does not answer $1 with 200: ${line:-no answer}"
 }
 
+# running says whether process $1 is there and has not ended.
+running() {
+    local status
+    read -r _ _ status _ 2>/dev/null <"/proc/$1/stat" && [[ $status != Z ]]
+}
+
 # postmaster says whether PostgreSQL's first process is there.
 postmaster() {
     local pid name
-    read -r pid 2>/dev/null <"$PGDATA/postmaster.pid" && read -r name 2>/dev/null <"/proc/$pid/comm" && [[ $name == postgres ]]
+    read -r pid 2>/dev/null <"$PGDATA/postmaster.pid" && read -r name 2>/dev/null <"/proc/$pid/comm" &&
+        [[ $name == postgres ]] && running "$pid"
 }
 
-# in_flight says whether process $1 is still writing: a writer that ended may wait to be reaped.
-in_flight() {
-    local name status
-    read -r name 2>/dev/null <"/proc/$1/comm" && [[ $name == dd ]] &&
-        read -r _ _ status _ 2>/dev/null <"/proc/$1/stat" && [[ $status != Z ]]
+# writing says whether a write into the file $1 is still under way, and puts its age in seconds into age.
+# It looks at the processes: the probe keeps nothing that could be full or hang.
+writing() {
+    local process name arguments status uptime
+    for process in /proc/[0-9]*; do
+        read -r name 2>/dev/null <"$process/comm" && [[ $name == dd ]] || continue
+        mapfile -d '' -t arguments 2>/dev/null <"$process/cmdline" # empty once it has ended
+        [[ " ${arguments[*]} " == *" of=$1 "* ]] || continue
+        read -r -a status 2>/dev/null <"$process/stat" || continue
+        read -r uptime _ </proc/uptime
+        age=$((${uptime%.*} - status[21] / 100)) # both since the boot, stat's in hundredths
+        return 0
+    done
+    return 1
 }
 
-# writes writes one byte with fsync into the volume at $1, in the background, one writer at a time, and fails
-# once that write has been under way for $stale seconds. A write that fails at once, a full disk, is none.
-writes() {
-    local key=$state/database-probe${1//\//_}
-    (
-        flock -w 1 9 || exit 0
-        if read -r pid started 2>/dev/null <"$key" && in_flight "$pid"; then
-            ((EPOCHSECONDS - started < stale))
-            exit
+# written writes one byte with fsync into each of the volumes, in the background, and fails for one whose
+# write of an earlier probe is $stale seconds old. Each role has its own file, so that no probe takes the
+# other's slow write for its own hung one. A write that fails at once, a full disk, is none.
+written() {
+    local volume file started=() hung='' deadline pid
+    for volume in "$@"; do
+        file=$volume/.database-probe-$role
+        if writing "$file"; then
+            ((age < stale)) || hung=$volume
+            continue
         fi
-        setsid dd if=/dev/zero of="$1/.database-probe" bs=1 count=1 conv=notrunc,fsync </dev/null >/dev/null 2>&1 9>&- &
-        echo "$! $EPOCHSECONDS" >"$key"
-    ) 9>"$key.lock" || fail "a write to $1 hangs"
+        setsid dd if=/dev/zero of="$file" bs=1 count=1 conv=notrunc,fsync </dev/null >/dev/null 2>&1 &
+        started+=("$!")
+    done
+    # The probe stays for its writes as long as its own time allows, never waiting in one: a writer that
+    # ends meanwhile is collected here. Nobody else would: the container's first process collects only
+    # processes called postgres, and every other ended one stays.
+    deadline=$((SECONDS + 2 > 8 ? SECONDS + 2 : 8))
+    for pid in "${started[@]}"; do
+        while running "$pid" && ((SECONDS < deadline)); do sleep 0.1; done
+        running "$pid" || wait "$pid" 2>/dev/null
+    done
+    [[ -z $hung ]] || fail "a write to $hung hangs"
 }
 
 case $role in
@@ -71,8 +97,8 @@ esac
 
 # Only a primary's disk is written: a replica whose disk hangs holds no commit back, and it has no lease.
 if [[ ! -e $PGDATA/standby.signal ]] && postmaster; then
-    writes "${PGDATA%/*}"
-    if [[ -d $wal ]]; then
-        writes "$wal"
-    fi
+    volumes=("${PGDATA%/*}")
+    [[ ! -d $wal ]] || volumes+=("$wal")
+    written "${volumes[@]}"
 fi
+exit 0 # only what has failed above fails

@@ -6,6 +6,21 @@
 set -euo pipefail
 
 probe=${1:?the path of database-probe.sh}
+# As in the pod, where process 1 is the instance manager, which collects no ended process but those called
+# postgres: run below a first process that does the same, and collects this script.
+if (($$ == 1)); then
+    exec perl -e '
+        my $script = fork;
+        exec @ARGV unless $script;
+        while (waitpid($script, 1) == 0) { # 1: without waiting
+            for my $file (glob "/proc/[0-9]*/stat") {
+                open my $handle, "<", $file or next;
+                waitpid($1, 1) if (<$handle> // "") =~ /^(\d+) \(postgres\) Z 1 /;
+            }
+            select(undef, undef, undef, 0.1);
+        }
+        exit($? >> 8)' bash "$0" "$@"
+fi
 root=$(mktemp -d)
 export PGHOST=$root PGUSER=postgres
 primary=$root/primary/pgdata
@@ -33,24 +48,30 @@ fails() {
     grep -q "$4" "$root/said" || failed "$5: $1 said: $(cat "$root/said")"
 }
 
-# writers are the processes of the probe's writes.
-writers() {
-    local count=0 comm
-    for comm in /proc/[0-9]*/comm; do
-        if [[ $(cat "$comm" 2>/dev/null) == dd && $(awk '{print $3}' "${comm%comm}stat" 2>/dev/null) != Z ]]; then
+# processes counts the writes of the probe in state $1: D and S are under way, Z has ended and stays.
+processes() {
+    local count=0 process
+    for process in /proc/[0-9]*; do
+        if [[ $(cat "$process/comm" 2>/dev/null) == dd && $(awk '{print $3}' "$process/stat" 2>/dev/null) == "$1" ]]; then
             count=$((count + 1))
         fi
     done
     echo "$count"
 }
+writers() { echo $(($(processes D) + $(processes S))); }
+ended() { processes Z; }
 
-# hang makes the next write into volume $1 hang; thaw lets it end.
-hang() { rm -f "$1/.database-probe" && mkfifo "$1/.database-probe"; }
+# pipe makes the writes of role $2 into volume $1 hang; thaw lets them end.
+pipe() { rm -f "$1/.database-probe-$2" && mkfifo "$1/.database-probe-$2"; }
+hang() { pipe "$1" liveness && pipe "$1" readiness; }
 thaw() {
-    timeout 5 cat "$1/.database-probe" >/dev/null || true
-    rm -f "$1/.database-probe"
+    local file
+    for file in "$1"/.database-probe-*; do
+        [[ -p $file ]] || continue
+        timeout 2 cat "$file" >/dev/null || true
+        rm -f "$file"
+    done
 }
-forget() { rm -f /dev/shm/database-probe*; }
 
 manager() { # the status the instance manager answers with
     for path in healthz readyz; do printf 'HTTP/1.0 %s\r\n\r\n' "$1" >"$root/manager/$path"; done
@@ -72,16 +93,22 @@ for _ in $(seq 50); do run liveness "$primary" 5432 && break; sleep 0.2; done
 echo "a healthy primary"
 passes liveness "$primary" 5432 "a healthy primary"
 passes readiness "$primary" 5432 "a healthy primary"
-[[ -f $root/primary/.database-probe ]] || failed "the primary's volume was not written"
+for _ in $(seq 10); do
+    passes liveness "$primary" 5432 "a healthy primary, again"
+    passes readiness "$primary" 5432 "a healthy primary, again"
+done
+[[ $(ended) == 0 ]] || failed "$(ended) ended writers stay after twenty probes"
+[[ -f $root/primary/.database-probe-liveness && -f $root/primary/.database-probe-readiness ]] ||
+    failed "the primary's volume was not written by both roles"
 
 echo "a healthy replica, and one whose disk hangs"
 passes liveness "$replica" 5433 "a healthy replica"
 passes readiness "$replica" 5433 "a healthy replica"
-[[ ! -e $root/replica/.database-probe ]] || failed "the replica's volume was written"
+[[ -z $(compgen -G "$root/replica/.database-probe*") ]] || failed "the replica's volume was written"
 hang "$root/replica"
 passes liveness "$replica" 5433 "a replica's hung disk"
 [[ $(writers) == 0 ]] || failed "a replica's probe writes"
-rm "$root/replica/.database-probe"
+rm "$root/replica"/.database-probe-*
 
 echo "a PostgreSQL that stands still"
 postmaster=$(head -n 1 "$primary/postmaster.pid")
@@ -91,38 +118,58 @@ fails liveness "$primary" 5432 "PostgreSQL does not answer" "a frozen PostgreSQL
 kill -CONT $frozen
 passes liveness "$primary" 5432 "a PostgreSQL that goes on"
 
+echo "a disk that is slow, 7 s a write, both roles 5 s apart"
+pipe "$root/primary" liveness
+pipe "$root/primary" readiness
+slow() { # one probe of role $1 whose write ends after 7 s
+    (sleep 7 && cat "$root/primary/.database-probe-$1" >/dev/null) &
+    PGDATA=$primary PGPORT=5432 timeout 12 bash -c "$(<"$probe")" database-probe "$1" 2>"$root/said-$1" ||
+        failed "a slow disk: $1 failed: $(cat "$root/said-$1")"
+}
+for _ in $(seq 6); do
+    slow liveness &
+    first=$!
+    sleep 5
+    slow readiness &
+    second=$!
+    sleep 5
+    wait "$first" || exit 1
+    wait "$second" || exit 1
+done
+sleep 3
+[[ $(writers) == 0 && $(ended) == 0 ]] || failed "a slow disk leaves $(writers) writers, $(ended) ended"
+rm "$root/primary"/.database-probe-*
+
 echo "a write that hangs"
-forget
 hang "$root/primary"
 passes liveness "$primary" 5432 "a write just started"
-sleep 6
+passes readiness "$primary" 5432 "a write just started"
+sleep 2
 fails liveness "$primary" 5432 "hangs" "a hung write"
 fails readiness "$primary" 5432 "hangs" "a hung write"
 fails liveness "$primary" 5432 "hangs" "a hung write, again"
-[[ $(writers) == 1 ]] || failed "$(writers) writers after four probes of a hung write"
+[[ $(writers) == 2 ]] || failed "$(writers) writers after five probes of a hung write, one of each role wanted"
 thaw "$root/primary"
 sleep 1
-[[ $(writers) == 0 ]] || failed "the writer stays after the thaw"
+[[ $(writers) == 0 ]] || failed "a writer stays after the thaw"
 passes liveness "$primary" 5432 "after the thaw"
 
 echo "a hung volume of the write-ahead log"
 mkdir -p "$wal"
-forget
 hang "$wal"
 passes liveness "$primary" 5432 "a write to the log's volume just started"
-sleep 6
+sleep 2
 fails liveness "$primary" 5432 "$wal hangs" "a hung log volume"
 thaw "$wal"
 rm -rf "$wal"
 
 echo "a full disk"
-forget
-ln -sf /dev/full "$root/primary/.database-probe"
+ln -sf /dev/full "$root/primary/.database-probe-liveness"
+ln -sf /dev/full "$root/primary/.database-probe-readiness"
 passes liveness "$primary" 5432 "a full disk"
-sleep 6
 passes liveness "$primary" 5432 "a disk that stays full"
 passes readiness "$primary" 5432 "a full disk"
-rm "$root/primary/.database-probe"
+rm "$root/primary"/.database-probe-*
 
 echo "a crash, a stop and a start that rejects connections"
 kill -KILL "$postmaster"
