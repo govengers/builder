@@ -288,7 +288,7 @@ func TestAReplayCutByThePassGoesLast(t *testing.T) {
 	options := &service.CatchUpOptions{RunService: kept.application.Runs, PassBound: 4 * time.Second, ReplayBound: 2 * time.Second}
 	clock := catchUpClock(t, options)
 	options.Remote = slowBases{Repositories: kept.application.Execution.Remote, clock: clock}
-	options.Record = stuckHeader{RunRepository: kept.record, stalled: runs[0].ID, clock: clock}
+	options.Record = &stuckHeaders{RunRepository: kept.record, stalled: []uuid.UUID{runs[0].ID}, clock: clock}
 	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 

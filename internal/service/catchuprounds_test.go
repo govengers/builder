@@ -239,21 +239,33 @@ func TestAHangingProofOpensItsProjectAndLosesItsRunOnlyByTime(t *testing.T) {
 }
 
 // A pass cut short by its bound opens its project like any other and loses nobody by proof, not
-// even a run whose files it did not look for.
+// even a run whose files it did not look for. A header that hangs leaves nothing but the cut to
+// tell: that no file of either run is here is proven, and no step has failed.
 func TestAPassOutOfTimeLosesNoRunByProof(t *testing.T) {
 	t.Parallel()
-	kept, first, second := twoDependent(t)
-	kept.loseRepository(t)
-	options := &service.CatchUpOptions{PassBound: 5 * time.Second}
-	options.Remote = replayHeld{Repositories: kept.application.Execution.Remote, clock: catchUpClock(t, options)}
-	caughtUp, _ := steppedCatchUp(t, kept, options)
+	for name, header := range map[string]bool{"replays that hang": false, "a header that hangs": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kept, first, second := twoDependent(t)
+			kept.loseRepository(t)
+			options := &service.CatchUpOptions{Record: kept.record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs, PassBound: 5 * time.Second}
+			clock := catchUpClock(t, options)
+			if header {
+				options.Record = &stuckHeaders{RunRepository: kept.record, stalled: []uuid.UUID{first.ID}, clock: clock}
+			} else {
+				options.Remote = replayHeld{Repositories: kept.application.Execution.Remote, clock: clock}
+			}
+			caughtUp, err := service.NewCatchUp(options)
+			require.NoError(t, err)
 
-	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
+			require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 
-	require.NoError(t, caughtUp.Ready(kept.project))
-	for _, run := range []*model.Run{first, second} {
-		require.False(t, caughtUp.Assignable(run.ID, uuid.Nil))
-		require.Equal(t, model.RunStateQueued, kept.run(t, run.ID).State)
+			require.NoError(t, caughtUp.Ready(kept.project))
+			for _, run := range []*model.Run{first, second} {
+				require.False(t, caughtUp.Assignable(run.ID, uuid.Nil))
+				require.Equal(t, model.RunStateQueued, kept.run(t, run.ID).State)
+			}
+		})
 	}
 }
 
