@@ -45,8 +45,11 @@ type front struct {
 	// couldLead answers what keeps a server that waits from taking over (B164), nil before it waits
 	// for the database's lock and without STANDBYS.
 	couldLead atomic.Pointer[func() error]
-	// bound is the address the API's listener took, nil before it listens.
-	bound net.Addr
+	// replicasBound is the address the replicas' listener took, nil before it listens and without
+	// STANDBYS.
+	replicasBound net.Addr
+	// replicaServer serves the replicas' port (serveReplicas), nil without STANDBYS.
+	replicaServer *http.Server
 	// address names the leader in the cluster's Service (B164), nil without LEADER_SERVICE.
 	address *leaderaddress.Address
 	// checkStorage replaces the check of the data directory in tests; nil is datadir.Probe.
@@ -116,6 +119,9 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 	created.standby, created.unavailable = standbyHandler(probes), unavailableHandler(probes)
 	created.handler.Store(&created.standby)
 	created.api = newServer(values.listenAddress, created)
+	if values.standbys {
+		created.replicaServer = newServer(values.replicaAddress, http.HandlerFunc(created.serveReplicas))
+	}
 	created.metrics, err = telemetry.NewMetricsServer(&telemetry.MetricsServerOptions{Registry: metrics, Address: values.metricsAddress})
 	if err != nil {
 		return nil, err
@@ -145,9 +151,9 @@ func (f *front) SetDraining() {
 	f.health.SetDraining()
 }
 
-// ServeHTTP answers standbyRoute itself, before the leadership and after it, and the routes between
-// replicas, a standby's and the leader's alike; every other request is the standby's handler's or
-// the router's.
+// ServeHTTP is the API's port: it answers standbyRoute itself, before the leadership and after it,
+// and with STANDBYS 404 to the routes between replicas, which have a port of their own; every other
+// request is the standby's handler's or the router's.
 func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	// whatever a draining server among standbys refuses, the next leader answers soon
 	if f.standbys && f.draining.Load() && request.URL.Path != health.LivenessRoute {
@@ -163,12 +169,8 @@ func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		writeJSON(writer, http.StatusServiceUnavailable, body)
 		return
 	}
-	if copies := f.replicas.Load(); copies != nil && strings.HasPrefix(request.URL.Path, replicaRoutes) {
-		// served through a drain, and left out of its cut: the standbys get what this leader has
-		if f.accepted != nil {
-			defer f.accepted.spare(request.RemoteAddr)()
-		}
-		copies.ServeHTTP(writer, request)
+	if f.standbys && strings.HasPrefix(request.URL.Path, replicaRoutes) {
+		writeNotFound(writer)
 		return
 	}
 	if f.standbys && f.draining.Load() {
@@ -178,6 +180,28 @@ func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	(*f.handler.Load()).ServeHTTP(writer, request)
+}
+
+// serveReplicas is the replicas' port, which no Ingress names (B166): the routes between replicas,
+// of a standby and of the leader alike, through a pause and a drain, so that the standbys get what
+// this leader has; 503 until they are there, 404 for every other path.
+func (f *front) serveReplicas(writer http.ResponseWriter, request *http.Request) {
+	if !strings.HasPrefix(request.URL.Path, replicaRoutes) {
+		writeNotFound(writer)
+		return
+	}
+	copies := f.replicas.Load()
+	if copies == nil {
+		f.unavailable.ServeHTTP(writer, request)
+		return
+	}
+	copies.ServeHTTP(writer, request)
+}
+
+// writeNotFound answers 404 with the one error body.
+func writeNotFound(writer http.ResponseWriter) {
+	_, body := livewire.ResponseFor(livewire.NotFound())
+	writeJSON(writer, http.StatusNotFound, body)
 }
 
 // warm says whether this server, which waits, is one to count on: it could take over now.
@@ -284,7 +308,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 func newLeader(ctx context.Context, front *front, values *configuration, installation uuid.UUID, copies **replication) (*leadership.Leader, error) {
 	options := &leadership.Options{
 		DatabaseURL: values.databaseURL, Installation: installation, Migrate: database.MigrateSession,
-		Standbys: values.standbys, Release: version, Address: peerAddress(values.podAddress, front.bound),
+		Standbys: values.standbys, Release: version, Address: peerAddress(values.podAddress, front.replicasBound),
 		Repository: repository.NewLeadershipRepository(), Emitter: front.emitter, Metrics: front.leadership,
 	}
 	if values.standbys {

@@ -24,7 +24,8 @@ import (
 	"github.com/govengers/builder/internal/service"
 )
 
-// replicaRoutes is the prefix of the routes between replicas, served with STANDBYS only.
+// replicaRoutes is the prefix of the routes between replicas, served with STANDBYS only, on the
+// port of REPLICA_ADDRESS.
 const replicaRoutes = controller.BasePath + "/replicas/"
 
 // askCopies has the leadership ask the copies, beside the disk's guard, whether this server may

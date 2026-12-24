@@ -77,6 +77,8 @@ spec:
               containerPort: 8080
             - name: metrics
               containerPort: 9090
+            - name: replicas # the routes between the servers: no Service an Ingress names has this port
+              containerPort: 8081
           # Neither the database nor the data directory: a stall of theirs must not restart three servers.
           livenessProbe:
             httpGet: {path: /api/health, port: http}

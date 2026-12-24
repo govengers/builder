@@ -81,10 +81,12 @@ const (
 // configuration is every value the server reads from the environment (CFG-001); deployment.md
 // lists them.
 type configuration struct {
-	databaseURL           string
-	maximumConnections    int
-	listenAddress         string
-	metricsAddress        string
+	databaseURL        string
+	maximumConnections int
+	listenAddress      string
+	metricsAddress     string
+	// replicaAddress is where the routes between replicas listen, with standbys only (B166).
+	replicaAddress        string
 	bootstrapAdminKey     string
 	allowedOrigins        []string
 	developmentLogs       bool
@@ -239,11 +241,11 @@ func run() (output io.Writer, closeOutput func() error, failure error) {
 		return output, closeOutput, err
 	}
 	front.exit = writtenThen(closeWritten, os.Exit)
-	apiListener, metricsListener, err := bind(ctx, emitter, front.api, front.metrics)
+	listening, err := bind(ctx, emitter, front.api, front.metrics, front.replicaServer)
 	if err != nil {
 		return output, closeOutput, err
 	}
-	return output, closeOutput, serve(ctx, front, values, apiListener, metricsListener)
+	return output, closeOutput, serve(ctx, front, values, listening)
 }
 
 // loadConfiguration reads and checks the configuration; options nil reads a .env in the
@@ -255,6 +257,7 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("DATABASE_MAXIMUM_CONNECTIONS").Default(20).Into(&values.maximumConnections),
 		config.String("LISTEN_ADDRESS").Default(":8080").Into(&values.listenAddress),
 		config.String("METRICS_ADDRESS").Default(":9090").Into(&values.metricsAddress), // the internal listener (MET-001)
+		config.String("REPLICA_ADDRESS").Default(":8081").Into(&values.replicaAddress), // with STANDBYS; in no Ingress (B166)
 		config.String("BOOTSTRAP_ADMIN_KEY").Default("").Sensitive().Into(&values.bootstrapAdminKey),
 		config.StringArray("ALLOWED_ORIGINS").Default(nil).Into(&values.allowedOrigins), // sockets and cookie writes from these origins too; empty: the own origin only
 		config.Bool("DEVELOPMENT_LOGS").Default(false).Into(&values.developmentLogs),
@@ -844,23 +847,16 @@ func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 // within its DrainTimeout, side by side, so both fit a 30 s termination grace period; the engine
 // stops once the API drained. The router serves, and readiness may pass, only once the start's
 // reconciliation completed (B66); the leader's lock is released last.
-func serve(ctx context.Context, front *front, values *configuration, apiListener, metricsListener net.Listener) error {
-	front.bound = apiListener.Addr() // before lead reads it
+func serve(ctx context.Context, front *front, values *configuration, listening listeners) error {
 	group, groupContext := errgroup.WithContext(ctx)
-	apiListener, accepted := dismissable(apiListener, values.standbys)
+	apiListener, accepted := dismissable(listening.api, values.standbys)
 	front.accepted = accepted
 	// The engine outlives SIGTERM: live subscribers keep getting the changes that requests commit
 	// during the readiness delay and the drain; it stops after the API drained (LAY-003).
 	engineContext, stopEngine := context.WithCancel(context.WithoutCancel(groupContext))
 	defer stopEngine()
-	// What writes ends with the server's stop; with standbys only at the drain's cut, once no
-	// answer can still pass for a whole one (B160). The engine's context is that cut.
-	writers := groupContext
-	if values.standbys {
-		writers, front.cut = engineContext, engineContext
-		front.api.ConnState = accepted.observe
-		front.api.BaseContext = func(net.Listener) context.Context { return writers }
-	}
+	writers := front.writersContext(groupContext, engineContext, accepted)
+	front.listenForReplicas(groupContext, group, listening.replicas) // before lead reads its address
 	group.Go(recovering(func() error {
 		defer stopEngine()
 		if err := listen(groupContext, front.api, apiListener); err != nil {
@@ -873,7 +869,7 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 		api := drainer{health: front, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
 		return api.drain(context.WithoutCancel(groupContext), front.api, front)
 	}))
-	group.Go(recovering(func() error { return serveMetrics(groupContext, front.metrics, metricsListener, values.standbys) }))
+	group.Go(recovering(func() error { return serveMetrics(groupContext, front.metrics, listening.metrics, values.standbys) }))
 	group.Go(recovering(func() error {
 		application, err := lead(groupContext, front, values)
 		if err != nil || application == nil {
@@ -914,12 +910,37 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 	}))
 	err := group.Wait()
 	if values.standbys {
-		_ = front.api.Close() // it answered 503 until now; the lock goes next
+		_ = front.api.Close()           // it answered 503 until now; the lock goes next
+		_ = front.replicaServer.Close() // behind the handover, which needed it
 	}
 	// Every writer drained: only now the pool closes and the leader's lock goes (LAY-003, B81).
 	front.close()
 	front.ended()
 	return err
+}
+
+// writersContext is what the server's writing work and its requests run under: they end with the
+// server's stop, ctx; with standbys only at the drain's cut, once no answer can still pass for a
+// whole one (B160), which is the engine's end. It wires the servers to that cut.
+func (f *front) writersContext(ctx, engine context.Context, accepted *acceptedConnections) context.Context {
+	if !f.standbys {
+		return ctx
+	}
+	f.cut = engine
+	f.api.ConnState = accepted.observe
+	f.api.BaseContext = func(net.Listener) context.Context { return engine }
+	f.replicaServer.BaseContext = f.api.BaseContext
+	return engine
+}
+
+// listenForReplicas serves the replicas' port, where listener is not nil, in group. The server
+// goes on behind ctx's end, through the drain and the handover: serve closes it behind them.
+func (f *front) listenForReplicas(ctx context.Context, group *errgroup.Group, listener net.Listener) {
+	if listener == nil {
+		return
+	}
+	f.replicasBound = listener.Addr()
+	group.Go(recovering(func() error { return listen(ctx, f.replicaServer, listener) }))
 }
 
 // serveMetrics serves the metrics until ctx ends and then stops their server. Nobody waits for a
@@ -1021,25 +1042,47 @@ func newServer(address string, handler http.Handler) *http.Server {
 	}
 }
 
-// bind opens the listeners of the API and the metrics before anything serves, and records the
-// addresses they got on a wide event of its own (LOG-001): an address with port 0 gets a free
-// port, which the end-to-end suite reads from this event instead of polling for the server.
-func bind(ctx context.Context, emitter wideevent.Emitter, apiServer, metricsServer *http.Server) (net.Listener, net.Listener, error) {
+// listeners are the server's open ports; replicas is nil without standbys.
+type listeners struct{ api, metrics, replicas net.Listener }
+
+// bind opens the listeners of the API, the metrics and, unless replicaServer is nil, the replicas
+// before anything serves, and records the addresses they got on a wide event of its own (LOG-001):
+// an address with port 0 gets a free port, which the end-to-end suite reads from this event instead
+// of polling for the server.
+func bind(ctx context.Context, emitter wideevent.Emitter, apiServer, metricsServer, replicaServer *http.Server) (listeners, error) {
 	we := wideevent.Begin(emitter, "startup.listen")
 	defer we.Emit()
 	var configuration net.ListenConfig
-	apiListener, err := configuration.Listen(ctx, "tcp", apiServer.Addr)
-	if err != nil {
-		we.Failure(err)
-		return nil, nil, fmt.Errorf("listen on %s: %w", apiServer.Addr, err)
+	var opened []net.Listener
+	open := func(server *http.Server, field string) (net.Listener, error) {
+		listener, err := configuration.Listen(ctx, "tcp", server.Addr)
+		if err != nil {
+			err = fmt.Errorf("listen on %s: %w", server.Addr, err)
+			we.Failure(err)
+			for _, earlier := range opened {
+				err = errors.Join(err, earlier.Close())
+			}
+			return nil, err
+		}
+		opened = append(opened, listener)
+		we.String(field, listener.Addr().String())
+		return listener, nil
 	}
-	metricsListener, err := configuration.Listen(ctx, "tcp", metricsServer.Addr)
-	if err != nil {
-		we.Failure(err)
-		return nil, nil, errors.Join(fmt.Errorf("listen on %s: %w", metricsServer.Addr, err), apiListener.Close())
+	var listening listeners
+	var err error
+	if listening.api, err = open(apiServer, "listen.api"); err != nil {
+		return listeners{}, err
 	}
-	we.String("listen.api", apiListener.Addr().String()).String("listen.metrics", metricsListener.Addr().String()).Success()
-	return apiListener, metricsListener, nil
+	if listening.metrics, err = open(metricsServer, "listen.metrics"); err != nil {
+		return listeners{}, err
+	}
+	if replicaServer != nil {
+		if listening.replicas, err = open(replicaServer, "listen.replicas"); err != nil {
+			return listeners{}, err
+		}
+	}
+	we.Success()
+	return listening, nil
 }
 
 // listen serves on listener until ctx ends, or answers why the server failed.

@@ -148,12 +148,33 @@ func named(name string) func(event map[string]any) bool {
 	return func(event map[string]any) bool { return event["name"] == name }
 }
 
+// The routes between replicas have their own port and are not on the API's, a standby's too; the
+// address a leader reports, which a standby dials, is that port (B166).
+func TestTheRoutesBetweenReplicasAreOnTheirOwnPort(t *testing.T) {
+	t.Parallel()
+	database := postgres.Database(t) + replicating
+	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
+	standby := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
+	standby.awaitCopies(t)
+
+	for _, server := range []*builder{leader, standby} {
+		require.Equal(t, http.StatusNotFound, server.status(t, "/api/v1/replicas/state"), "the API's port")
+		require.NotEmpty(t, server.replicas)
+	}
+	// the standby's copies are complete: it got them from the address the leader reports
+	var reported string
+	require.NoError(t, connect(t, database).QueryRow(t.Context(),
+		"SELECT p.address FROM leadership l JOIN server_processes p ON p.process = l.process").Scan(&reported))
+	require.Equal(t, leader.replicas, reported)
+}
+
 // Without STANDBYS there are no routes between replicas (B166).
 func TestWithoutStandbysThereAreNoRoutesBetweenReplicas(t *testing.T) {
 	t.Parallel()
 	server := start(t)
 
 	require.Equal(t, http.StatusNotFound, server.status(t, "/api/v1/replicas/state"))
+	require.Empty(t, server.replicas, "and no port for them")
 	_, err := os.Stat(filepath.Join(server.data, "copied-until"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
