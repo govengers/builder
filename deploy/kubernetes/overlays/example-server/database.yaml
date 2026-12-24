@@ -34,12 +34,13 @@ spec:
     parameters:
       max_wal_size: 2GB
       max_slot_wal_keep_size: 4GB # an instance that is away must not fill the primary's disk
+      wal_keep_size: 4GB # an old primary needs its log back to the last checkpoint to come back (docs/deployment.md)
   bootstrap:
     initdb:
       database: builder
       owner: builder
   storage:
-    size: 10Gi
+    size: 15Gi
     storageClass: local-path
   resources:
     requests:

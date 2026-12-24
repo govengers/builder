@@ -552,8 +552,8 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		}
 	}
 	counted := &packMeter{reader: input}
-	receiveError := s.receive(held, push, counted, output)
-	release()
+	endBody, receiveError := s.receive(held, push, counted, output)
+	gone, waited := s.endBodyRead(ctx, release, endBody, receiveError == nil)
 	if receiveError == nil && counted.count <= int64(len(flushPacket)) {
 		// git's probe of a large push: a flush and nothing else, no command to take.
 		we.String("git.push", "probe")
@@ -564,8 +564,8 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		// reported): it is taken all the same, so a retry finds the run queued.
 		we.Err("git.receive_error", receiveError)
 	}
-	push.gone = ctx.Done()
-	recovering, stopRecovering := s.recovery(ctx)
+	push.gone = gone
+	recovering, stopRecovering := s.recovery(ctx, waited)
 	defer stopRecovering()
 	received := s.clock()
 	push.stages = model.Stages{PushBegan: &push.Began, PushReceived: &received, PackBytes: new(counted.count), PackObjects: counted.objects()}
@@ -673,6 +673,18 @@ func (s *IntakeService) makeBody(ctx context.Context, push Push, snapshot model.
 // push's request.
 func (s *IntakeService) packing(ctx context.Context, gone <-chan struct{}) (context.Context, context.CancelFunc) {
 	bounded, cancel := s.within(ctx, packBudget)
+	s.endsWith(bounded, cancel, gone)
+	return bounded, cancel
+}
+
+// endsWith cancels bounded at the server's stop and at gone, the end of the push's request: at
+// once when the request has ended already.
+func (s *IntakeService) endsWith(bounded context.Context, cancel context.CancelFunc, gone <-chan struct{}) {
+	select {
+	case <-gone:
+		cancel()
+	default:
+	}
 	go func() {
 		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
 		select {
@@ -683,22 +695,20 @@ func (s *IntakeService) packing(ctx context.Context, gone <-chan struct{}) (cont
 		case <-bounded.Done():
 		}
 	}()
-	return bounded, cancel
 }
 
 // receive runs receive-pack on the push's body through a pipe the intake owns: os/exec then never
-// waits for a read of the body, which a silent client holds. The read that copies the body into
-// the pipe is interrupted (Push.InterruptInput) when the receive's context ends and when
-// receive-pack ended without reading the body to its end (it exited by itself, or was ended);
-// the receive returns once that copy has stopped, so nothing reads the body after it.
-func (s *IntakeService) receive(ctx context.Context, push Push, input io.Reader, output io.Writer) error {
+// waits for a read of the body, which a silent client holds. It answers once receive-pack ended,
+// with the end of the body's read, which the caller must run (endBodyRead): the read may still be
+// under way then, and nothing may read the body once the handler returned.
+func (s *IntakeService) receive(ctx context.Context, push Push, input io.Reader, output io.Writer) (endBody bodyEnd, err error) {
 	interrupt := push.InterruptInput
 	if interrupt == nil {
 		interrupt = func() {}
 	}
 	reader, writer, err := os.Pipe()
 	if err != nil {
-		return fmt.Errorf("a pipe for receive-pack: %w", err)
+		return func(context.Context, context.Context) (bool, time.Duration) { return false, 0 }, fmt.Errorf("a pipe for receive-pack: %w", err)
 	}
 	copied := make(chan struct{})
 	go func() {
@@ -706,22 +716,71 @@ func (s *IntakeService) receive(ctx context.Context, push Push, input io.Reader,
 		_, _ = io.Copy(writer, input) // its end is receive-pack's: an error ends the copy, the pack's checks say the rest
 		_ = writer.Close()
 	}()
-	// On every way out, a panic too: no copy reads the body after the receive. A context's end
-	// ends receive-pack (git is interrupted), so this covers it as well. A copy still running
-	// when receive-pack is gone is ended: a write by the reader's close (EPIPE), a read of a
-	// silent client by the interrupt. On a good push receive-pack may exit just before the copy
-	// read the body's very end (a chunk's terminator); the interrupt then ends that read too, and
-	// the event says git.input_interrupted for a push that succeeded, which is rare and harmless.
-	defer func() {
+	// A copy still running when receive-pack is gone is ended: a write by the reader's close
+	// (EPIPE), a read of the body by the interrupt, once waiting ends.
+	endBody = func(waiting, request context.Context) (cutPresent bool, waited time.Duration) {
 		_ = reader.Close()
 		select {
 		case <-copied:
+			return false, 0
 		default:
-			interrupt()
-			<-copied
+		}
+		began := time.Now()
+		select {
+		case <-copied:
+			return false, time.Since(began)
+		case <-waiting.Done():
+		}
+		present := request.Err() == nil // asked before the interrupt, which ends it
+		interrupt()
+		<-copied
+		return present, time.Since(began)
+	}
+	// A panic ends the copy at once. A context's end ends receive-pack (git is interrupted), so
+	// the caller's end covers it.
+	returned := false
+	defer func() {
+		if !returned {
+			ended, cancel := context.WithCancel(ctx)
+			cancel()
+			endBody(ended, ended)
 		}
 	}()
-	return s.remote.Receive(ctx, push.Project, push.Run, reader, output)
+	err = s.remote.Receive(ctx, push.Project, push.Run, reader, output)
+	returned = true
+	return endBody, err
+}
+
+// bodyEnd ends the read of a push's body that may still run when receive-pack is gone: it waits
+// for it until waiting ends, then interrupts it, and says whether it cut off a client whose
+// request had not ended, and how long it waited, zero where the read had ended already.
+type bodyEnd func(waiting, request context.Context) (cutPresent bool, waited time.Duration)
+
+// bodyEndWait is how long a push that receive-pack took well waits for the end of its body:
+// receive-pack is done with the pack's last byte, and the closing chunk of a large push may still
+// be on its way, on a busy host or a slow link.
+const bodyEndWait = 3 * time.Second
+
+// endBodyRead releases the hold, which covers receive-pack only, ends the read of the push's
+// body, and answers what says from here on that the client left: the request's end. It answers
+// nil where this server cut off, on a push receive-pack took well, the body of a client that had
+// not left: the request's context ends with that read, and says nothing of the client then. After
+// a receive-pack that did not end well the read is interrupted at once. waited is how long the
+// client has heard nothing for it.
+func (s *IntakeService) endBodyRead(request context.Context, release func(), endBody bodyEnd, tookWell bool) (gone <-chan struct{}, waited time.Duration) {
+	release()
+	wait := time.Duration(0)
+	if tookWell {
+		wait = bodyEndWait
+	}
+	waiting, cancel := context.WithTimeout(request, wait)
+	defer cancel()
+	s.endsWith(waiting, cancel, nil)
+	cutPresent, waited := endBody(waiting, request)
+	if cutPresent && tookWell {
+		return nil, waited
+	}
+	return request.Done(), waited
 }
 
 // HeaderReader is a push's body with a header of its own, a gzip stream's: Receive reads it once
@@ -978,9 +1037,10 @@ func (s *IntakeService) RecoveryTimeout() time.Duration { return s.recoveryTimeo
 var ErrNotAccepted = errors.New("the push could not be accepted")
 
 // recovery is the context of taking a push once the request may be gone: the request's values,
-// at most recoveryTimeout, and ended by the server's shutdown (Stop).
-func (s *IntakeService) recovery(ctx context.Context) (context.Context, func()) {
-	budget := s.recoveryTimeout
+// at most recoveryTimeout less waited, and ended by the server's shutdown (Stop). waited is the
+// client's silence before it, so the whole silent tail stays within one window (docs/cli.md).
+func (s *IntakeService) recovery(ctx context.Context, waited time.Duration) (context.Context, func()) {
+	budget := s.recoveryTimeout - waited
 	if s.record != nil {
 		budget += packBudget // the body's making comes on top of the count and the queue (B167)
 	}

@@ -361,10 +361,11 @@ func TestAnEndedRunsLostLogIsAskedForBeforeItIsSettled(t *testing.T) {
 		Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, LogBytes: 4, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
 	})
 	awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
-	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence, Bytes: 4})
-	path := application.Execution.Logs.Path(assign.Assignment)
+	// Followed while the copy is open: a follower that comes after it closed knows of no end.
 	follower, err := application.Execution.Logs.Follow(assign.Assignment)
 	require.NoError(t, err)
+	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence, Bytes: 4})
+	path := application.Execution.Logs.Path(assign.Assignment)
 	waiting, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	for complete := false; !complete; {

@@ -346,6 +346,22 @@ kubectl delete pod <primary> --grace-period=5 --wait=false
 Tried with operator 1.30.3 and a disk frozen for 180 s: another instance took the first commit 21 s after the
 command, while the disk still hung. Deleting the pod alone did not end the outage before the disk answered again.
 
+**An old primary that stays down.** After a failover the old primary is rewound with `pg_rewind`, which needs the log
+since the last completed checkpoint, on the old and on the new primary. If it is gone, the instance's log says "could
+not find previous WAL record" or "requested WAL segment ... has already been removed", and it never comes back by
+itself. `wal_keep_size` prevents that: at least twice `max_wal_size`, and room on the volume for one and a half times
+`wal_keep_size` beside the data. It holds until the new primary has written more than `wal_keep_size` less
+`max_wal_size` while the old one is away; after that the repair is needed all the same. The repair makes the instance
+anew:
+
+1. `kubectl get cluster <cluster> -o jsonpath='{.status.currentPrimary} {.status.targetPrimary}'` has to name the
+   same instance twice, and not the broken one.
+2. On that primary, `select application_name, state from pg_stat_replication` has to show the third instance as
+   `streaming`. Otherwise stop: the broken one may be needed.
+3. `kubectl annotate pod <broken> alpha.cnpg.io/unrecoverable=true`. The operator deletes the instance's volumes and
+   pod and makes it anew; it refuses for the primary. A storage class that keeps its volumes leaves the old one on the
+   node, to be removed by hand.
+
 Leadership: one server per data directory leads one database. The data directory's flock admits one process;
 a second one on the same directory waits for it as a standby, says so on the wide event `startup.data_lock`,
 answers `/api/health` with 200 and `/api/ready` and every other route with 503 until the first one ended. Then it
@@ -871,6 +887,10 @@ Lost connections, as measured on two hosts: a killed agent is noticed after abou
   `DEVELOPMENT_LOGS`) are fixed in `compose.yaml`, the rest come from `.env` with the defaults of the table.
   The tests of `cmd/server` (`configuration_test.go`) fail when the server's declarations, this table, the
   compose file and `.env.example` disagree on a name or a default.
+- The server's and the agent's containers have 2 GiB each (`BUILDER_MEMORY`, `BUILDER_AGENT_MEMORY`), far more
+  than the processes use: the kernel's cache of the checkouts' files and inodes counts against the limit too, and
+  at 1 GiB a host with 8 places ran into it all the time, so every checkout waited for the kernel to reclaim.
+  Set each limit and its `GOMEMLIMIT` together; an existing `.env` keeps its own values.
 - PostgreSQL publishes no port. A sandbox's egress is open in M1 (design B70), so nothing private may be
   reachable on the host's addresses.
 - The server mounts `/var/lib/builder` at the same path (design "Layout of a host's data") and runs as

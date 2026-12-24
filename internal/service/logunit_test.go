@@ -290,3 +290,56 @@ func TestAPruneOfARunEndsTheReadersOfItsUnitsAndBuild(t *testing.T) {
 		require.False(t, reader.AdmitEnd(), reader.Kind)
 	}
 }
+
+// Whoever opens a build's or a unit's log once its copy has closed gets it whole and its end, also
+// where the run was cancelled and the execution ended without a result (B128): the reader judges
+// the end by the record, not by what was told to the readers there were.
+func TestAnExecutionsLogOpenedAfterItsCopyClosedEnds(t *testing.T) {
+	t.Parallel()
+	for name, ofUnit := range map[string]bool{"build": false, "unit": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			setup := unitsRunWith(t, &planOf{units: 1}, nil, testapplication.NewHello())
+			application, agent := setup.application, setup.agent
+			var assign protocol.Assign
+			if ofUnit {
+				_, assign = builtWithAUnit(t, agent)
+				units, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: application.Pool})
+				require.NoError(t, err)
+				run := awaitRun(t, application, setup.run, func(model.Run) bool { return true })
+				require.NoError(t, units.Insert(t.Context(), []model.RunUnit{model.NewRunUnit(run, "example.com/shop/u1", "u1")}))
+				_, err = units.Move(t.Context(), setup.run, "example.com/shop/u1", 1, func(unit model.RunUnit) (model.RunUnit, error) { return unit.Assigned(assign.Assignment) })
+				require.NoError(t, err)
+			} else {
+				agent.Capacity(2, 2, 0)
+				agent.Read(protocol.TypeAssign, &assign)
+			}
+			agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("half a line")})
+			_, err := application.Runs.Cancel(asAdmin(t, application), setup.run)
+			require.NoError(t, err)
+			agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence, Bytes: 11})
+			require.Eventually(t, func() bool {
+				look, err := application.Execution.Logs.Look(assign.Assignment, assign.Fence, setup.run)
+				return err == nil && !look.Claimed && look.Size == 11 && look.Changed == nil // no writer and no reader is left
+			}, time.Minute, 10*time.Millisecond)
+
+			logs := application.Execution.LogService
+			var reader *service.LogReader
+			if ofUnit {
+				reader, err = logs.FollowUnit(t.Context(), setup.run, "u1", 0)
+			} else {
+				reader, err = logs.FollowBuild(t.Context(), setup.run)
+			}
+			require.NoError(t, err)
+			defer func() { require.NoError(t, reader.Close()) }()
+
+			require.Equal(t, "half a line", wholeLog(t, reader))
+			ending, err := reader.Ended(t.Context())
+			require.NoError(t, err)
+			require.NotContains(t, []model.Verdict{model.VerdictGreen, model.VerdictRed}, ending.Verdict, "no result")
+			if ofUnit {
+				require.Equal(t, model.RunStateCancelled, ending.State)
+			}
+		})
+	}
+}
