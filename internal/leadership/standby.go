@@ -41,6 +41,7 @@ type candidate struct {
 	session *lockSession
 	away    bool // the database did not answer: a standby is a precedence later once it does
 	looked  time.Time
+	free    time.Time              // since when a candidate with slow storage saw the lock free
 	seen    repository.Observation // the leader as it was seen, unchanged since
 	since   time.Time
 }
@@ -108,7 +109,7 @@ func (c *candidate) drop() {
 		_ = c.session.close() // the database ends it with the socket
 		c.session = nil
 	}
-	c.seen = repository.Observation{}
+	c.seen, c.free = repository.Observation{}, time.Time{}
 }
 
 // step asks once, looks at the leader when a look is due, and answers whether the lock was taken,
@@ -120,10 +121,16 @@ func (c *candidate) step(ctx context.Context) (taken bool, pause time.Duration, 
 			return false, 0, err
 		}
 	}
-	err = c.query(ctx, func(ctx context.Context, connection *pgx.Conn) (err error) {
-		taken, err = leader.options.Repository.TryLock(ctx, connection)
-		return err
-	})
+	wait, err := c.letsOthersGoFirst(ctx)
+	if err == nil && !wait {
+		err = c.query(ctx, func(ctx context.Context, connection *pgx.Conn) (err error) {
+			taken, err = leader.options.Repository.TryLock(ctx, connection)
+			return err
+		})
+		if !taken {
+			c.free = time.Time{} // somebody had it: the next free lock is another one
+		}
+	}
 	if err != nil {
 		return false, 0, err
 	}
@@ -147,6 +154,32 @@ func (c *candidate) step(ctx context.Context) (taken bool, pause time.Duration, 
 		}
 	}
 	return false, leader.timing.Poll*4/5 + mathrand.N(leader.timing.Poll/5+1), nil //nolint:gosec // G404: jitter
+}
+
+// letsOthersGoFirst says whether this candidate leaves the lock to others for now: one whose own
+// storage is too slow to be handed to (Options.Healthy) asks only once it has seen the lock free
+// for Precedence, so a quick one is always first, and among slow ones somebody still leads.
+func (c *candidate) letsOthersGoFirst(ctx context.Context) (bool, error) {
+	leader := c.leader
+	if leader.options.Healthy == nil || leader.options.Healthy() {
+		c.free = time.Time{}
+		return false, nil
+	}
+	var held bool
+	err := c.query(ctx, func(ctx context.Context, connection *pgx.Conn) (err error) {
+		held, err = leader.options.Repository.LockHeld(ctx, connection)
+		return err
+	})
+	switch {
+	case err != nil:
+		return true, err
+	case held:
+		c.free = time.Time{}
+		return true, nil
+	case c.free.IsZero():
+		c.free = time.Now()
+	}
+	return time.Since(c.free) < leader.timing.Precedence, nil
 }
 
 // open connects the lock session of a server that may lead.

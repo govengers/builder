@@ -237,6 +237,7 @@ func run() (output io.Writer, closeOutput func() error, failure error) {
 	if err != nil {
 		return output, closeOutput, err
 	}
+	front.exit = writtenThen(closeWritten, os.Exit)
 	apiListener, metricsListener, err := bind(ctx, emitter, front.api, front.metrics)
 	if err != nil {
 		return output, closeOutput, err

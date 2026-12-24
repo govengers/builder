@@ -23,6 +23,8 @@ const (
 // ownStorage is what the checks of the data directory say about leading.
 type ownStorage struct {
 	watch *datadir.Watch
+	// checked gets a value after each check.
+	checked <-chan struct{}
 }
 
 // mayLead says whether the server may queue for the leadership and take it.
@@ -40,16 +42,22 @@ func (s ownStorage) healthy() bool {
 // server does not ask for the leadership before it knows its own disk.
 func watchStorage(ctx context.Context, options datadir.WatchOptions, emitter wideevent.Emitter) (ownStorage, error) {
 	first := make(chan struct{})
+	checked := make(chan struct{}, 1)
 	checks, failed := 0, false // of the watch's goroutine alone, which calls Checked
 	options.Checked = func(state datadir.CheckState) {
-		if failed == state.Healthy || (checks == 0 && !state.Healthy) {
-			failed = !state.Healthy
-			reportStorage(emitter, state)
-		}
+		changed := failed == state.Healthy || (checks == 0 && !state.Healthy)
 		if checks == 0 {
 			close(first)
 		}
 		checks++
+		select {
+		case checked <- struct{}{}:
+		default: // one is waiting already
+		}
+		if changed {
+			failed = !state.Healthy
+			reportStorage(emitter, state) // after the wake: the output may lie on the failed disk
+		}
 	}
 	watch, err := datadir.NewWatch(&options)
 	if err != nil {
@@ -70,7 +78,7 @@ func watchStorage(ctx context.Context, options datadir.WatchOptions, emitter wid
 	case <-ctx.Done():
 		return ownStorage{}, ctx.Err()
 	}
-	return ownStorage{watch: watch}, nil
+	return ownStorage{watch: watch, checked: checked}, nil
 }
 
 // guardByStorage lets the server's own disk decide whether it leads. Without standbys there is
@@ -83,7 +91,7 @@ func guardByStorage(ctx context.Context, values *configuration, emitter wideeven
 	if err != nil {
 		return err
 	}
-	options.MayLead, options.Healthy = storage.mayLead, storage.healthy
+	options.MayLead, options.Healthy, options.Checked = storage.mayLead, storage.healthy, storage.checked
 	return nil
 }
 

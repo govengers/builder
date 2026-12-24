@@ -19,6 +19,8 @@ type Metrics struct {
 	epoch   prometheus.Gauge
 	warm    prometheus.Gauge // this server's own (B164)
 	enabled prometheus.Gauge // 1 with STANDBYS
+	// takeover is how long each step of this server's takeover took.
+	takeover *prometheus.GaugeVec
 	// standbys is what the leader sees of the others, until that look is stale.
 	standbys standbyCount
 }
@@ -67,22 +69,26 @@ func NewMetrics(registerer prometheus.Registerer, namespace string) (*Metrics, e
 		}),
 		warm: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "leadership", Name: "warm",
-			Help: "1 while this server is a standby that could take over now.",
+			Help: "1 while this server is a standby that could take over now and whose storage answers in time.",
 		}),
 		enabled: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: namespace, Subsystem: "leadership", Name: "standbys_enabled",
 			Help: "1 on a server with STANDBYS.",
 		}),
+		takeover: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: namespace, Name: "takeover_seconds",
+			Help: "How long each step of this server's takeover took, from the lock to leading (total).",
+		}, []string{"step"}),
 	}
 	warmStandbys := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Namespace: namespace, Subsystem: "leadership", Name: "warm_standbys",
-		Help: "The standbys the leader sees that could take over now; 0 on every other server.",
+		Help: "The standbys the leader sees that could take over now and whose storage answers in time; 0 on every other server.",
 	}, created.standbys.collect)
 	for _, cause := range causes {
 		created.pauses.WithLabelValues(cause)
 	}
 	created.setState(StateStandby)
-	for _, collector := range []prometheus.Collector{created.state, created.pauses, created.drained, created.epoch, created.warm, warmStandbys, created.enabled} {
+	for _, collector := range []prometheus.Collector{created.state, created.pauses, created.drained, created.epoch, created.warm, warmStandbys, created.enabled, created.takeover} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("leadership: register metrics: %w", err)
 		}

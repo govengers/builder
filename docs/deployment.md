@@ -363,9 +363,16 @@ reads back a file there. After two checks in a row that failed or took over 10 s
 not queue for the leadership and says so on the event `storage.health`, until a check passes again. A server whose
 disk cannot be written therefore waits as a standby instead of leading.
 
+A leader whose disk fails in the same way hands over, but only to a standby whose own check just passed in under
+1 s, and at most once in 10 minutes together with the forced takeovers: it records `forced_at` and `forced_by`,
+says so on the event `leadership.handover`, releases the lock and exits, at the latest 2 s later
+(`shutdown.forced`). With no such standby it stays. A standby whose disk is slow waits until the lock has been free
+for 3 s, so a quick one is first.
+
 Metrics: `builder_leadership_state{state}` (1 for `standby`, `leading` or `paused`), `builder_leadership_epoch`,
-`builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`, `unconfirmed`, `replaced`) and
-`builder_leadership_drained_sessions_total`, with standbys `builder_leadership_warm` (1 on a standby that could take over)
+`builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`, `unconfirmed`, `replaced`, `handover`),
+`builder_leadership_drained_sessions_total`, `builder_takeover_seconds{step}` (what this server's takeover took:
+`migrate`, `raise`, `drain`, `confirm`, `wire`, `establish`, and `total` from the lock to leading), with standbys `builder_leadership_warm` (1 on a standby that could take over and whose storage answers in time)
 and `builder_leadership_warm_standbys` (on the leader, how many could; 0 elsewhere);
 `builder_leadership_standbys_enabled` is 1 on a server with `STANDBYS`. A server paused for minutes, or one that stays a standby, wants an
 operator. The alert `BuilderNoWarmStandby` says that a leader with standbys has had none that could take over for

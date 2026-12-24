@@ -120,6 +120,28 @@ WHERE singleton AND epoch = @epoch AND confirmed_at IS NOT DISTINCT FROM sqlc.na
         OR (forced_at < clock_timestamp() - make_interval(secs => @abandoned_seconds::float8) AND acquired_at < forced_at
             AND (confirmed_at IS NULL OR confirmed_at < forced_at)));
 
+-- name: LeaderLockHeld :one
+-- Whether any session holds the leader's lock: what a candidate that lets others go first sees.
+SELECT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_locks l
+    WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+        AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
+        AND l.classid = (@lock_key::bigint >> 32)::oid AND l.objid = (@lock_key::bigint & 4294967295)::oid
+) AS held;
+
+-- name: ClaimHandover :execrows
+-- A leader whose own storage fails marks the handover as a forced takeover is marked, at most
+-- once in the cooldown, and only while a standby that reported lately that it is healthy is still
+-- there: its lock session, which it keeps while it asks, is connected now (B160).
+UPDATE leadership SET forced_at = clock_timestamp(), forced_by = @process::text
+WHERE singleton AND epoch = @epoch AND process = @process::text
+    AND (forced_at IS NULL OR forced_at < clock_timestamp() - make_interval(secs => @cooldown_seconds::float8))
+    AND EXISTS (SELECT 1 FROM server_processes s
+        JOIN pg_catalog.pg_stat_activity a
+            ON a.application_name = @session_prefix::text || s.process || ':k' AND a.datname = current_database()
+        WHERE s.process <> @process::text AND s.state = 'standby' AND s.healthy
+            AND s.seen_at > clock_timestamp() - make_interval(secs => @fresh_seconds::float8));
+
 -- name: EndLeaderSession :many
 -- Ends the lock session that was observed, only while the row is as it was observed; claimed is
 -- false for a holder that never raised the epoch, which is ended by its pid alone.

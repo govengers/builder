@@ -70,6 +70,9 @@ var (
 	ErrDeposed = errors.New("another server raised the epoch while this one was paused")
 	// ErrForeignInstallation is a database whose leadership row names another installation.
 	ErrForeignInstallation = errors.New("the database belongs to another installation")
+	// ErrHandedOver is a leader that may not lead any more and left the lock to a healthy
+	// standby (B160): this process exits.
+	ErrHandedOver = errors.New("this server handed the leadership to a standby")
 	// ErrUndrained is a drain that left a session of the installation.
 	ErrUndrained = errors.New("a session of the installation did not end")
 )
@@ -110,6 +113,12 @@ type Options struct {
 	// MayLead, if set, is asked before a server queues for the lock, while it waits and once more
 	// with the lock in hand: while it answers false, the server leads nothing and ends nobody.
 	MayLead func() bool
+	// Checked, if set, wakes a server with standbys that holds the lock to ask MayLead again,
+	// whatever else it does: while it answers false, it tries to hand over to a healthy standby.
+	// Once it has, the lock is released, Run ends with ErrHandedOver and HandedOver is called: it
+	// ends the process soon, whether Run returned or not, and must not block.
+	Checked    <-chan struct{}
+	HandedOver func()
 	// Healthy, if set, is asked at every report of a server with standbys: whether it is one a
 	// leader whose own storage fails may hand over to. Unset, it is.
 	Healthy      func() bool
@@ -162,6 +171,14 @@ type Leader struct {
 	queued   atomic.Bool    // a lock session is open that asks for the lock
 	stopped  chan struct{}  // closed by Close: ends the reports
 	ongoing  sync.WaitGroup // the reports
+
+	// takeover times the steps of the first one, nil once the server led; of Acquire's and Run's
+	// goroutine alone.
+	takeover *takeover
+	// stayed says that the last wish to hand over was refused and told; the guard's alone.
+	stayed bool
+	// gone is closed once this server handed the leadership over: it never asks for it again.
+	gone chan struct{}
 }
 
 // New checks the options and draws the process id; it connects nothing.
@@ -206,6 +223,7 @@ func New(options *Options) (*Leader, error) {
 		options: resolved, name: name, prefix: prefix, configuration: configuration, metrics: resolved.Metrics,
 		state: StateStandby, changed: make(chan struct{}), lost: make(chan string, 1),
 		pace:     pace{fast: timing.Fast},
+		gone:     make(chan struct{}),
 		sessions: map[*pgx.Conn]uint64{}, fences: map[*fence]struct{}{},
 	}
 	if resolved.Standbys {
@@ -266,6 +284,9 @@ func (l *Leader) Acquire(ctx context.Context) (failed error) {
 	if err != nil {
 		we.Failure(err)
 		return err
+	}
+	if l.options.Standbys {
+		l.takeover = newTakeover(l.metrics, l.AcquiredAt())
 	}
 	held, stopConfirming, err := l.claim(ctx, session)
 	defer stopConfirming() // the ownership confirms from here on
@@ -374,11 +395,13 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained,
 	}
 	if err == nil && !raiseFirst {
 		err = l.options.Migrate(ctx, session.database)
+		l.takeover.done(ctx, stepMigrate)
 	}
 	if err != nil {
 		return drained{}, stop, err
 	}
 	epoch, err := l.raise(ctx, session)
+	l.takeover.done(ctx, stepRaise)
 	if err != nil {
 		return drained{}, stop, err
 	}
@@ -390,11 +413,14 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained,
 		stop = l.confirmUntil(epoch)
 	}
 	held, err = l.drain(ctx, session)
+	l.takeover.done(ctx, stepDrain)
 	if err == nil && raiseFirst {
 		err = l.options.Migrate(ctx, session.database)
+		l.takeover.done(ctx, stepMigrate)
 	}
 	if err == nil {
 		err = l.confirmAdmission(ctx)
+		l.takeover.done(ctx, stepConfirm)
 	}
 	return held, stop, err
 }
@@ -457,6 +483,7 @@ type ownership struct {
 	// lapse pauses the server unless a confirmation puts it off; nil without standbys.
 	lapse      *time.Timer
 	confirming sync.WaitGroup
+	guarding   sync.WaitGroup // the guard of the server's own storage
 }
 
 // own watches the drained lock session (an event, never a poll: it waits for a notification and
@@ -483,6 +510,9 @@ func (l *Leader) own(ready drained) {
 	if l.options.Standbys {
 		epoch := l.Epoch()
 		held.confirming.Go(func() { l.confirm(confirming, epoch, func() { l.renew(held) }) })
+		if l.options.Checked != nil {
+			held.guarding.Go(func() { l.guard(watching, held) })
+		}
 	}
 	go func() {
 		defer close(held.done)
@@ -510,6 +540,7 @@ func (l *Leader) unwatch() *lockSession {
 	}
 	<-held.done
 	held.confirming.Wait()
+	held.guarding.Wait()
 	if held.broken {
 		_ = held.session.close() // lost already; the database ended it
 		return nil
@@ -540,6 +571,7 @@ const (
 	causeEstablish   = "establish"
 	causeUnconfirmed = "unconfirmed"
 	causeReplaced    = "replaced"
+	causeHandOver    = "handover"
 )
 
 var causes = []string{causeLockSession, causeStatement, causeUnsettled, causeEstablish, causeUnconfirmed, causeReplaced}
@@ -578,9 +610,17 @@ func (l *Leader) lose(cause string, err error) {
 	we.Emit()
 }
 
-// withdrawLocked admits no new session, makes every open one a pre-pause session, ends every fenced
-// context and the confirmations of the leadership; the caller holds the mutex.
+// withdrawLocked withdraws the admission and tells the hook; the caller holds the mutex.
 func (l *Leader) withdrawLocked() {
+	l.abandonLocked()
+	if l.hooks.Withdrawn != nil {
+		l.hooks.Withdrawn()
+	}
+}
+
+// abandonLocked admits no new session, makes every open one a pre-pause session, ends every fenced
+// context and the confirmations of the leadership; the caller holds the mutex.
+func (l *Leader) abandonLocked() {
 	l.generation++
 	l.admitted = false
 	l.live.Store(0)
@@ -591,9 +631,6 @@ func (l *Leader) withdrawLocked() {
 		held.cancel(ErrNotLeading)
 	}
 	clear(l.fences)
-	if l.hooks.Withdrawn != nil {
-		l.hooks.Withdrawn()
-	}
 }
 
 // Run establishes the leadership Acquire took, keeps it and resumes it after every pause, until
@@ -613,6 +650,8 @@ func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
 			select {
 			case cause := <-l.lost:
 				l.pause(cause, hooks)
+			case <-l.gone:
+				return ErrHandedOver
 			case <-ctx.Done():
 				return nil
 			}
@@ -620,10 +659,18 @@ func (l *Leader) Run(ctx context.Context, hooks Hooks) error {
 			if ctx.Err() != nil {
 				return nil //nolint:nilerr // the server stops; its establishment failed with it
 			}
+			if l.handedOver() {
+				return ErrHandedOver
+			}
 			l.pause(causeEstablish, hooks)
+		}
+		if l.handedOver() {
+			return ErrHandedOver // whatever else was lost with it
 		}
 		err = l.resumeWithBackoff(ctx, hooks)
 		switch {
+		case l.handedOver():
+			return ErrHandedOver
 		case ctx.Err() != nil:
 			return nil //nolint:nilerr // the server stops while paused; Close releases what is left
 		case errors.Is(err, ErrDeposed), errors.Is(err, ErrForeignInstallation):
@@ -639,7 +686,9 @@ func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error 
 	we := wideevent.Begin(l.options.Emitter, "leadership.establish")
 	defer we.Emit()
 	we.Int("leadership.attempt", attempt).Int64("leadership.epoch", l.Epoch())
-	fenced, release, generation := l.Fence(wideevent.NewContext(ctx, we))
+	ctx = wideevent.NewContext(ctx, we)
+	l.takeover.done(ctx, stepWire)
+	fenced, release, generation := l.Fence(ctx)
 	defer release()
 	bounded, cancel := context.WithTimeout(fenced, resumeAttemptTimeout)
 	defer cancel()
@@ -661,6 +710,9 @@ func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error 
 		we.Err("leadership.error", err).Bool("degraded", true).Success() // the server pauses and tries again
 		return err
 	}
+	l.takeover.done(ctx, stepEstablish)
+	l.takeover.total(ctx)
+	l.takeover = nil
 	if hooks.Led != nil {
 		hooks.Led()
 	}
@@ -702,9 +754,21 @@ func (l *Leader) pause(cause string, hooks Hooks) {
 		hooks.Pause()
 	}
 	if session := l.unwatch(); session != nil {
-		l.mutex.Lock()
+		l.keep(session)
+	}
+}
+
+// keep holds on to the lock session of a pause, unless this server handed the leadership over
+// meanwhile: then the lock goes now.
+func (l *Leader) keep(session *lockSession) {
+	l.mutex.Lock()
+	over := l.handedOver()
+	if !over {
 		l.kept = session
-		l.mutex.Unlock()
+	}
+	l.mutex.Unlock()
+	if over {
+		_ = session.close()
 	}
 }
 
@@ -717,9 +781,12 @@ func (l *Leader) resumeWithBackoff(ctx context.Context, hooks Hooks) error {
 		err := l.resume(ctx, attempt)
 		if err == nil {
 			err = l.establish(ctx, hooks, attempt)
-			if err != nil {
+			if err != nil && !l.handedOver() {
 				l.pause(causeEstablish, hooks)
 			}
+		}
+		if l.handedOver() {
+			return ErrHandedOver
 		}
 		if err == nil || errors.Is(err, ErrDeposed) || errors.Is(err, ErrForeignInstallation) || ctx.Err() != nil {
 			return err

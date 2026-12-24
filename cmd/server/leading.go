@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -49,6 +50,7 @@ type front struct {
 	address *leaderaddress.Address
 	// checkStorage replaces the check of the data directory in tests; nil is datadir.Probe.
 	checkStorage func(string) error
+	exit         func(code int) // os.Exit, in run behind the output's last write (B173); a test's own
 	// draining says that the server stops: it is no standby to count on (B164).
 	draining atomic.Bool
 
@@ -78,7 +80,7 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 	if err != nil {
 		return nil, err
 	}
-	created := &front{emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics, absence: absence, release: (*datadir.Held).Unlock}
+	created := &front{emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics, absence: absence, release: (*datadir.Held).Unlock, exit: os.Exit}
 	if values.leaderService != "" { // registered here, so a standby reports it too
 		if created.address, err = newLeaderAddress(values, emitter, metrics); err != nil {
 			return nil, err
@@ -230,6 +232,9 @@ func newLeader(ctx context.Context, front *front, values *configuration, install
 		Standbys: values.standbys, Release: version, Address: peerAddress(values.podAddress, front.bound),
 		Repository: repository.NewLeadershipRepository(), Emitter: front.emitter, Metrics: front.leadership,
 	}
+	if values.standbys {
+		options.HandedOver = front.leaveSoon
+	}
 	if err := guardByStorage(ctx, values, front.emitter, options, front.checkStorage); err != nil {
 		return nil, err
 	}
@@ -244,6 +249,40 @@ func newLeader(ctx context.Context, front *front, values *configuration, install
 		front.couldLead.Store(&couldLead)
 	}
 	return leader, nil
+}
+
+// handedOverExit is how long a server that handed its leadership over is there at most.
+const handedOverExit = 2 * time.Second
+
+// lastWriteBound is the share of handedOverExit left for a forced end to write the queued output
+// out, which its exit waits for no longer (B173).
+const lastWriteBound = time.Second
+
+// leaveSoon ends the process of a server that handed over, if the ordinary way has not by then: a
+// call on its failed disk may never return.
+func (f *front) leaveSoon() {
+	time.AfterFunc(handedOverExit-lastWriteBound, func() { f.leave(handedOverExit - lastWriteBound) })
+}
+
+// lastWordBound is how long a process that ends itself waits for its last event to get out.
+const lastWordBound = 200 * time.Millisecond
+
+// leave ends the process, which did not end in order within after, and says so beside it: the
+// output may lie on the failed disk, and the exit waits for it no longer than lastWordBound.
+func (f *front) leave(after time.Duration) {
+	told := make(chan struct{})
+	go func() {
+		defer close(told)
+		defer func() { _ = recover() }() // CON-001: the process ends anyway
+		we := wideevent.Begin(f.emitter, "shutdown.forced")
+		we.Int64("shutdown.after_ms", after.Milliseconds()).Bool("degraded", true).Success()
+		we.Emit()
+	}()
+	select {
+	case <-told:
+	case <-time.After(lastWordBound):
+	}
+	f.exit(1)
 }
 
 // applicationOptions is what the settings say of the application; lead adds what it wired.
