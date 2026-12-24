@@ -672,7 +672,7 @@ func TestOnlyAFinalEndRefusesALaterFence(t *testing.T) {
 		"a hello naming a rejected fence": func(t *testing.T, fixture *given) {
 			fixture.register(fixture.commandRun(2))
 			fixture.record(func() { fixture.running = []model.Run{fixture.commandRun(2)} })
-			_, err := fixture.dispatch.settledOfHeld(t.Context(), fixture.agent.key, []model.HeldRun{{Run: fixture.id, Fence: 1}}, nil)
+			_, _, err := fixture.dispatch.settledOfHeld(t.Context(), fixture.agent.key, []model.HeldRun{{Run: fixture.id, Fence: 1}}, nil)
 			require.NoError(t, err)
 			fixture.resume(t)
 			require.Contains(t, fixture.dispatch.running, fixture.id)

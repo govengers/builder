@@ -141,17 +141,19 @@ func (d *AgentDispatch) unitEnded(ended model.Assignment, key uuid.UUID, fence i
 		d.readImage(built) // before the first unit is offered
 	}
 	if agent != nil {
-		d.tell(agent, pauses, settledFrame(id, fence, model.RunStateFinished, false)) // a build's or unit's promotes no cache of its run
+		// a build's or unit's: its row has no state of a run, so it promotes no cache
+		row := &model.Run{ID: id, Assignment: &ended}
+		d.tell(agent, pauses, settledFrame(id, fence, model.RunStateFinished, false), row)
 		if other != 0 {
-			d.tell(agent, pauses, settledFrame(id, other, model.RunStateFinished, false))
+			d.tell(agent, pauses, settledFrame(id, other, model.RunStateFinished, false), row)
 		}
 	}
 	d.assign() // the units the end made ready, or the slot it freed, go out (B123)
 }
 
 // readEnd reads how an assignment the dispatch had stands in the record, as a run, and what the
-// row shows ended: an M3 run's is its run, with no assignment beside it; a build's or unit's reads
-// as `finished` once it ended, with the assignment and its summary, which say whether its agent
+// row shows ended: an M3 run's is its run; a build's or unit's reads with its assignment, which
+// says whose it is, as `finished` once it ended, with the summary, which says whether its agent
 // lost it (B89), else as `running`, (B83).
 func (d *AgentDispatch) readEnd(ctx context.Context, id uuid.UUID) (current *model.Run, end endMark, err error) {
 	run, err := d.readRun(ctx, id)
@@ -166,7 +168,7 @@ func (d *AgentDispatch) readEnd(ctx context.Context, id uuid.UUID) (current *mod
 		return nil, noEnd, err
 	}
 	if assignment.Held() {
-		return &model.Run{ID: id, State: model.RunStateRunning}, endOfAssignment(*assignment), nil
+		return &model.Run{ID: id, State: model.RunStateRunning, Assignment: assignment}, endOfAssignment(*assignment), nil
 	}
 	ended := &model.Run{ID: id, State: model.RunStateFinished, FinishedAt: assignment.EndedAt, Assignment: assignment, Summary: assignment.Outcome.Summary}
 	return ended, endOfAssignment(*assignment), nil // given up, it may be taken again

@@ -177,6 +177,8 @@ type AgentDispatch struct {
 	untoldSaid  string // why the last pass could not read, empty if it could
 	untoldArmed bool
 	untoldStop  func() bool
+	// settles is what waits to be told of each pair's `settled` (agentsettle.go).
+	settles map[settlePair]*settlement
 	// holding assigns nothing while the queued runs are not all offered yet (B139); unlike a
 	// pause it leaves the deadlines to run.
 	holding bool
@@ -344,10 +346,10 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	delete(d.commands, run)
 	agent := d.agents[held.agent]
 	_, units := d.unitRuns[run]
-	ctx, pauses := d.ctx, d.pauses
+	pauses := d.pauses
 	d.mutex.Unlock()
 	if found && agent != nil {
-		d.tell(agent, pauses, settledFrame(run, held.fence, ended.State, d.promotes(ctx, ended, held.agent, held.fence)))
+		d.tell(agent, pauses, settledFrame(run, held.fence, ended.State, false), &ended)
 	}
 	if units {
 		d.unitsRunEnded(run, ended.State)
@@ -443,13 +445,21 @@ func (d *AgentDispatch) Pause(paused bool) {
 	d.mutex.Lock()
 	d.paused = paused
 	var overdue []func()
+	var sends []func()
 	if paused {
 		d.pauses++
 	}
 	if !paused {
 		overdue = d.takeOverdue()
+		d.setAsideSettlements()
+	}
+	if !paused {
+		sends = d.resumeSettlements()
 	}
 	d.mutex.Unlock()
+	for _, send := range sends {
+		send()
+	}
 	for _, expired := range overdue {
 		go expired()
 	}
@@ -741,7 +751,7 @@ type endRead struct {
 }
 
 // settle settles an assignment that left running in a pause, by what its read answered.
-func (d *AgentDispatch) settle(ctx context.Context, run uuid.UUID, held dispatched, read endRead) {
+func (d *AgentDispatch) settle(_ context.Context, run uuid.UUID, held dispatched, read endRead) {
 	d.mutex.Lock()
 	if d.settling[run] != held {
 		d.mutex.Unlock()
@@ -770,7 +780,7 @@ func (d *AgentDispatch) settle(ctx context.Context, run uuid.UUID, held dispatch
 	}
 	d.mutex.Unlock()
 	if ended && agent != nil {
-		d.tell(agent, read.pauses, settledFrame(run, held.fence, current.State, d.promotes(ctx, *current, held.agent, held.fence)))
+		d.tell(agent, read.pauses, settledFrame(run, held.fence, current.State, false), current)
 	}
 }
 
@@ -811,6 +821,9 @@ func (d *AgentDispatch) Stop() {
 		if current.stop != nil {
 			current.stop() // the copy stays open: the process ends
 		}
+	}
+	for _, entry := range d.settles {
+		entry.disarm()
 	}
 	if d.untoldStop != nil {
 		d.untoldStop()

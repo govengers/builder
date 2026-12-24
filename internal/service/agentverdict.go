@@ -45,6 +45,7 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 	if d.ctx == nil {
 		return // not dispatching yet: the agent reports again after its next reconnect
 	}
+	d.declareOutcome(settlePair{agent: key, assignment: finished.Assignment, fence: finished.Fence}, generation, finished.LogBytes)
 	if pending := d.forgetting[key]; pending != nil && pending.runs[finished.Assignment] {
 		return // a forgotten assignment: given up, its report refused (B85); settled follows the end
 	}
@@ -185,6 +186,9 @@ func (d *AgentDispatch) unitRefused(ctx context.Context, registered verdictKey, 
 	}
 	d.forget(registered, verdict)
 	if assignment.Held() {
+		if assignment.Agent != verdict.key || assignment.Fence != finished.Fence {
+			d.forgetUndue(settlePair{agent: verdict.key, assignment: registered.run, fence: finished.Fence})
+		}
 		we.Bool("run.finish_refused", true).Success()
 		return true
 	}
@@ -296,14 +300,16 @@ func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, gener
 	}
 	frame, done := settledOf(*run, key, finished.Fence) // another agent's running run: nothing to settle
 	if !done {
+		if anothers(*run, key, finished.Fence) {
+			d.forgetUndue(settlePair{agent: key, assignment: finished.Assignment, fence: finished.Fence})
+		}
 		return true
 	}
-	frame.Promote = d.promotes(ctx, *run, key, finished.Fence)
 	d.mutex.Lock()
 	agent, found := d.agents[key]
 	d.mutex.Unlock()
 	if found && agent.generation == generation {
-		d.tell(agent, pauses, frame)
+		d.tell(agent, pauses, frame, run)
 	}
 	return true
 }
