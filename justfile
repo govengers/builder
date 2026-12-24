@@ -27,7 +27,7 @@ browser_budget_ms := "180000"
 # and files no journey process reads: the record's key leaves them out, except a path a spec claims (TST-020)
 browser_unaffected := "cmd internal pkg test docs docker .github sqlc.yaml openapi.yaml README.md"
 # Generated files, committed; generate-check fails when they differ from what generate writes (TCH-003)
-generated := "internal/repository/internal/sqlc pkg/apiclient pkg/command openapi.yaml ui/src/api"
+generated := "internal/repository/internal/sqlc pkg/apiclient pkg/command openapi.yaml ui/src/api deploy/kubernetes/overlays/example-server/database-probe.yaml"
 
 default:
     @just --list
@@ -196,6 +196,13 @@ part-rest: generate-check db-check
 # long, so not in `test`; run it before a change of internal/leadership or the pause is merged
 test-outage *flags:
     {{postgrestest}} go test -tags outage -race -count=1 -run SixtySecondOutage {{flags}} ./internal/service/...
+
+# The database's probe of the example overlay against a PostgreSQL of the example's image, in a container of it
+test-database-probe runtime="docker":
+    {{runtime}} run --rm --user 26 \
+        -v "{{justfile_directory()}}/deploy/kubernetes/overlays/example-server:/probe" -v "{{justfile_directory()}}/hack:/hack" \
+        "$(sed -n 's/^  imageName: \([^ ]*\).*/\1/p' deploy/kubernetes/overlays/example-server/database.yaml)" \
+        bash /hack/database-probe_test.sh /probe/database-probe.sh
 
 # The sandboxes on a real Docker daemon (build tag docker): verdicts, cancel, the restart reconciliation and the runner as
 # PID 1 (B87); CI's Docker workflow runs it, or a Linux host with Docker before a change of internal/client/docker is merged

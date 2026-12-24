@@ -22,3 +22,4 @@ images:
 patches:
   - path: server.yaml
   - path: service.yaml
+  - path: database-probe.yaml # the database's own liveness and readiness (database-probe.sh)

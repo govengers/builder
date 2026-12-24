@@ -336,6 +336,31 @@ Prerequisites of version 1:
   `application_name = builder:<installation id>:<process id>`, and the leader ends those of a former process
   before it reconciles.
 
+**A primary that hangs** (CloudNativePG). The operator waits without end for a primary whose PostgreSQL stands still or
+whose disk does not write, and the server waits with it. The example's cluster
+(`deploy/kubernetes/overlays/example-server`) therefore replaces the liveness and readiness probes of its instances by
+`database-probe.sh`, with the annotation `cnpg.io/podPatch` (`database-probe.yaml`, which `just generate` writes from
+the script): probes run 10 s apart, three failures make the instance not ready, four end it, and the operator promotes
+another. It does so only once no replica's receiver is connected to the primary, and while a thread of the instance's
+first process hangs in the disk, the kernel leaves PostgreSQL running when the container ends. The readiness probe that
+fails for the third time over a write therefore kills PostgreSQL's processes in the container itself, before the
+container is ended. Applying it, and every change of the script, replaces the instances one by one. At every update of
+the operator compare its probes with the script: where the container, a path, the port or the scheme of its probes
+changed, the patch no longer applies and no new instance pod is made until it is fitted or removed: an instance lost
+meanwhile stays lost. The script is tested against PostgreSQL in a container (`just test-database-probe`). It was tried
+three times in a kind cluster with operator 1.30.3 and the primary's disk frozen for 180 s: another instance took the
+first commit 59 to 65 s after the freeze, while the disk still hung. On a disk that took over 7 s for each write it
+ended nothing: a write that ends within its own probe is never looked at. While a disk is that slow, each write that
+outlasts its probe leaves an ended `dd` in the container, about 6 a minute, since the container's first process collects
+only ended processes called `postgres`; each takes a process number until the instance's pod is restarted. Where the
+kubelet sets no `podPidsLimit`, the pod has no limit of its own, only the node's applies, about 8,000 per GiB of memory:
+that is weeks at that rate, and then the whole node cannot start processes. A `dd` ended while it was still loading
+stays as an ended process too. Two limits. Where a probe looks at a hung write 5 s or more later than usual, the kill
+can come with the second failure; the pod may then still count as ready, and the operator waits. PostgreSQL has ended by
+then, so the first command below fails; the second one, deleting the pod, lets the operator go on (read in the
+operator's source, not tried). On a node where starting a program takes about 8 s or more, the question to the instance
+manager fails by its time limit, and after four such probes in a row a healthy PostgreSQL is restarted.
+
 **By hand**, when the primary hangs and nothing takes over, end PostgreSQL in it, then delete its pod:
 
 ```sh
