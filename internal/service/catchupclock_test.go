@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -36,7 +37,7 @@ type stepClock struct {
 }
 
 // catchUpClock is the clock of a catch-up with these options; it holds each step to the bound they
-// name, or to the default.
+// name, or to the default, and each call of the repository and the record they name to some bound.
 func catchUpClock(t *testing.T, options *service.CatchUpOptions) *stepClock {
 	t.Helper()
 	pass, replay := cmp.Or(options.PassBound, 2*time.Minute), cmp.Or(options.ReplayBound, time.Minute)
@@ -47,6 +48,7 @@ func catchUpClock(t *testing.T, options *service.CatchUpOptions) *stepClock {
 		"lastHeader": proof, "lastProof": proof, "ownRef": proof, "lose": proof, "end": proof,
 	}}
 	options.WithTimeout = clock.withTimeout
+	allBounded(t, options)
 	return clock
 }
 
@@ -57,6 +59,7 @@ type boundContext struct {
 	clock *stepClock
 	step  string // the function that asked for it, for the turn-th time
 	turn  int
+	place string // and where: file and line
 	ends  time.Duration
 	done  chan struct{}
 
@@ -133,7 +136,7 @@ func (b *boundContext) end(err error) {
 
 // withTimeout is the WithTimeout of the options of a catch-up or an intake.
 func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (context.Context, context.CancelFunc) {
-	step := boundedStep()
+	step, place := boundedStep()
 	if wanted, known := c.bounds[step]; !known || bound != wanted {
 		c.t.Errorf("%s bounds its step by %s, want %s (0s: no bound known of it)", step, bound, wanted)
 	}
@@ -143,7 +146,7 @@ func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (co
 		c.open, c.turns = map[*boundContext]struct{}{}, map[string]int{}
 	}
 	c.turns[step]++
-	bounded := &boundContext{Context: parent, clock: c, step: step, turn: c.turns[step], ends: c.at() + bound, done: make(chan struct{})}
+	bounded := &boundContext{Context: parent, clock: c, step: step, turn: c.turns[step], place: place, ends: c.at() + bound, done: make(chan struct{})}
 	c.open[bounded] = struct{}{}
 	stop := context.AfterFunc(parent, func() { bounded.end(endedAbove(parent)) })
 	if bounded.Err() == nil && bound <= 0 {
@@ -158,17 +161,24 @@ func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (co
 	}
 }
 
-// boundedStep is the name of the server's function that asks for a bound.
-func boundedStep() string {
+// asked says whether the server has asked for a bound yet.
+func (c *stepClock) asked() bool {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return len(c.turns) > 0
+}
+
+// boundedStep is the name of the server's function that asks for a bound, and the place it does so.
+func boundedStep() (name, place string) {
 	callers := make([]uintptr, 16)
 	frames := runtime.CallersFrames(callers[:runtime.Callers(2, callers)])
 	for {
 		frame, more := frames.Next()
 		if !strings.HasSuffix(frame.File, "_test.go") && strings.Contains(frame.Function, "/internal/service.") {
-			return frame.Function[strings.LastIndex(frame.Function, ".")+1:]
+			return frame.Function[strings.LastIndex(frame.Function, ".")+1:], fmt.Sprintf("%s:%d", filepath.Base(frame.File), frame.Line)
 		}
 		if !more {
-			return "nobody"
+			return "nobody", ""
 		}
 	}
 }

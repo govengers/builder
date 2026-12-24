@@ -2,9 +2,12 @@ package service_test
 
 import (
 	"context"
+	"fmt"
 	"io"
-	"maps"
+	"os"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,77 +23,189 @@ import (
 	"github.com/govengers/builder/pkg/api"
 )
 
-// hungStep hangs the first call made within one bounded step of the server: within the turn-th
-// bound its function asked for. A step without its bound, or whose call got another context, is
-// never met.
+// hungStep hangs one call made within one bounded step of the server: within the turn-th bound its
+// function asked for, the first call or, where one is named, its nth. A step without its bound, or
+// whose call got another context, is never met.
 type hungStep struct {
 	clock *stepClock
 	name  string
 	turn  int
+	call  string
+	nth   int32
+	takes time.Duration // of the clock, each of the named calls before the nth
+
+	asked atomic.Int32
 	met   atomic.Bool
+	place atomic.Value // where the server asked for the bound
 }
 
-func (h *hungStep) at(ctx context.Context) error {
+func (h *hungStep) at(ctx context.Context, call string) error {
 	for bound := boundOf(ctx); bound != nil; bound = boundOf(bound.Context) {
-		if bound.step == h.name && bound.turn == h.turn && !h.met.Swap(true) {
+		if bound.step != h.name || bound.turn != h.turn || h.call != "" && call != h.call {
+			continue
+		}
+		if h.asked.Add(1) < h.nth {
+			h.clock.spend(h.takes)
+			return nil
+		}
+		if !h.met.Swap(true) {
+			h.place.Store(bound.place)
 			return h.clock.hang(ctx)
 		}
 	}
 	return nil
 }
 
-// hungRemote is a repository in which the step hangs.
-type hungRemote struct {
-	*git.Repositories
-	step *hungStep
+// boundCalls holds each call of a catch-up to lie in a bound, whatever step it belongs to: one
+// without would hang for as long as the leadership lasts. The step, where there is one, hangs.
+type boundCalls struct {
+	t       *testing.T
+	clocked bool // by a stepClock, whose bound it has to be
+	step    *hungStep
 }
 
-func (r hungRemote) Ensure(ctx context.Context, project uuid.UUID) error {
-	if err := r.step.at(ctx); err != nil {
+func (c boundCalls) at(ctx context.Context, call string) error {
+	_, bounded := ctx.Deadline()
+	if c.clocked {
+		bounded = boundOf(ctx) != nil
+	}
+	if !bounded {
+		c.t.Errorf("%s is asked without a bound", call)
+	}
+	if c.step == nil {
+		return nil
+	}
+	return c.step.at(ctx, call)
+}
+
+func asked[T any](ctx context.Context, calls boundCalls, call string, ask func() (T, error)) (T, error) {
+	if err := calls.at(ctx, call); err != nil {
+		var none T
+		return none, err
+	}
+	return ask()
+}
+
+// boundRemote is a repository whose calls are held to a bound. It embeds nothing, so a new method
+// of the catch-up's is one here too.
+type boundRemote struct {
+	remote service.CatchUpRemote
+	calls  boundCalls
+}
+
+func (r boundRemote) Ensure(ctx context.Context, project uuid.UUID) error {
+	if err := r.calls.at(ctx, "Ensure"); err != nil {
 		return err
 	}
-	return r.Repositories.Ensure(ctx, project)
+	return r.remote.Ensure(ctx, project)
 }
 
-func (r hungRemote) RunCommits(ctx context.Context, project uuid.UUID) (map[uuid.UUID]git.RunCommit, error) {
-	if err := r.step.at(ctx); err != nil {
-		return nil, err
-	}
-	return r.Repositories.RunCommits(ctx, project)
+func (r boundRemote) RunCommits(ctx context.Context, project uuid.UUID) (map[uuid.UUID]git.RunCommit, error) {
+	return asked(ctx, r.calls, "RunCommits", func() (map[uuid.UUID]git.RunCommit, error) { return r.remote.RunCommits(ctx, project) })
 }
 
-func (r hungRemote) Replay(ctx context.Context, project, run uuid.UUID, commit string, body io.Reader) error {
-	if err := r.step.at(ctx); err != nil {
+func (r boundRemote) Replay(ctx context.Context, project, run uuid.UUID, commit string, body io.Reader) error {
+	if err := r.calls.at(ctx, "Replay"); err != nil {
 		return err
 	}
-	return r.Repositories.Replay(ctx, project, run, commit, body)
+	return r.remote.Replay(ctx, project, run, commit, body)
 }
 
-func (r hungRemote) TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error) {
-	if err := r.step.at(ctx); err != nil {
-		return "", err
-	}
-	return r.Repositories.TreeOf(ctx, project, commit)
+func (r boundRemote) PushedRefs(ctx context.Context, project, run uuid.UUID) (model.PushedRefs, error) {
+	return asked(ctx, r.calls, "PushedRefs", func() (model.PushedRefs, error) { return r.remote.PushedRefs(ctx, project, run) })
 }
 
-func (r hungRemote) Whole(ctx context.Context, project uuid.UUID, object string) error {
-	if err := r.step.at(ctx); err != nil {
+func (r boundRemote) Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error) {
+	return asked(ctx, r.calls, "Snapshot", func() (model.Snapshot, error) { return r.remote.Snapshot(ctx, project, run) })
+}
+
+func (r boundRemote) TreeOf(ctx context.Context, project uuid.UUID, commit string) (string, error) {
+	return asked(ctx, r.calls, "TreeOf", func() (string, error) { return r.remote.TreeOf(ctx, project, commit) })
+}
+
+func (r boundRemote) Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error {
+	if err := r.calls.at(ctx, "Accept"); err != nil {
 		return err
 	}
-	return r.Repositories.Whole(ctx, project, object)
+	return r.remote.Accept(ctx, project, run, snapshot, base)
 }
 
-// hungRecord is the table's record in which the step hangs.
-type hungRecord struct {
-	*tableRecord
-	step *hungStep
-}
-
-func (r hungRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
-	if err := r.step.at(ctx); err != nil {
-		return model.PushedPack{}, err
+func (r boundRemote) EnsureBaseCommits(ctx context.Context, project uuid.UUID, trees []string) error {
+	if err := r.calls.at(ctx, "EnsureBaseCommits"); err != nil {
+		return err
 	}
-	return r.tableRecord.PushedPack(ctx, run)
+	return r.remote.EnsureBaseCommits(ctx, project, trees)
+}
+
+func (r boundRemote) Discard(ctx context.Context, project, run uuid.UUID) error {
+	if err := r.calls.at(ctx, "Discard"); err != nil {
+		return err
+	}
+	return r.remote.Discard(ctx, project, run)
+}
+
+func (r boundRemote) DropPushed(ctx context.Context, project, run uuid.UUID, stray model.PushedRefs) error {
+	if err := r.calls.at(ctx, "DropPushed"); err != nil {
+		return err
+	}
+	return r.remote.DropPushed(ctx, project, run, stray)
+}
+
+func (r boundRemote) Land(ctx context.Context, project, run uuid.UUID, commit string) error {
+	if err := r.calls.at(ctx, "Land"); err != nil {
+		return err
+	}
+	return r.remote.Land(ctx, project, run, commit)
+}
+
+func (r boundRemote) Whole(ctx context.Context, project uuid.UUID, object string) error {
+	if err := r.calls.at(ctx, "Whole"); err != nil {
+		return err
+	}
+	return r.remote.Whole(ctx, project, object)
+}
+
+func (r boundRemote) Pin(ctx context.Context, project, run uuid.UUID, commit string) error {
+	if err := r.calls.at(ctx, "Pin"); err != nil {
+		return err
+	}
+	return r.remote.Pin(ctx, project, run, commit)
+}
+
+func (r boundRemote) Cut(ctx context.Context, project uuid.UUID, tree string, keeps []func(name string) bool) ([]model.CutTree, error) {
+	return asked(ctx, r.calls, "Cut", func() ([]model.CutTree, error) { return r.remote.Cut(ctx, project, tree, keeps) })
+}
+
+// boundRecord is a record whose calls are held to a bound.
+type boundRecord struct {
+	record service.CatchUpRecord
+	calls  boundCalls
+}
+
+// KeptPushes has no bound: it is read once for all projects, before any step of one.
+func (r boundRecord) KeptPushes(ctx context.Context) ([]repository.KeptPush, error) {
+	return r.record.KeptPushes(ctx)
+}
+
+func (r boundRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
+	return asked(ctx, r.calls, "PushedPack", func() (model.PushedPack, error) { return r.record.PushedPack(ctx, run) })
+}
+
+func (r boundRecord) PushedPackChunk(ctx context.Context, receive uuid.UUID, number int) ([]byte, error) {
+	return asked(ctx, r.calls, "PushedPackChunk", func() ([]byte, error) { return r.record.PushedPackChunk(ctx, receive, number) })
+}
+
+// allBounded are the options with each call of their repository and their record held to a bound.
+func allBounded(t *testing.T, options *service.CatchUpOptions) *service.CatchUpOptions {
+	t.Helper()
+	calls := boundCalls{t: t, clocked: options.WithTimeout != nil}
+	if options.Remote != nil {
+		options.Remote = boundRemote{remote: options.Remote, calls: calls}
+	}
+	if options.Record != nil {
+		options.Record = boundRecord{record: options.Record, calls: calls}
+	}
+	return options
 }
 
 // keptOrLost are a kept push whose repository is gone, and one whose body is damaged too.
@@ -138,12 +253,15 @@ func TestAStepThatHangsEndsWithItsOwnBound(t *testing.T) {
 		of     func(t *testing.T) (*keeping, *tableRecord, *model.Run)
 		step   string
 		turn   int
+		second string        // the call whose second one hangs, the first of any when empty
+		before time.Duration // what its first one takes
 		takes  time.Duration
 		again  bool // only the next try makes up for it
 		closed bool // and the project is closed until then
 	}
 	hangs := map[string]hang{
 		"the pass":                           {of: here, step: "passes", takes: pass, again: true, closed: true},
+		"the pass, in its second round":      {of: here, step: "passes", second: "Ensure", before: 90 * time.Second, takes: pass, again: true, closed: true},
 		"the listing behind the replays":     {of: here, step: "pass", takes: pass, again: true, closed: true},
 		"a replay":                           {of: here, step: "replay", takes: replay},
 		"the look at what a replay brought":  {of: here, step: "bring", takes: proof},
@@ -162,18 +280,27 @@ func TestAStepThatHangsEndsWithItsOwnBound(t *testing.T) {
 		"the end of a lost run":              {of: gone, step: "end", takes: proof, again: true},
 		"the end of a lost split run":        {of: lostSplit, step: "lose", takes: proof, again: true},
 	}
-	steps := map[string]time.Duration{}
+	hung := &hungPlaces{}
+	t.Cleanup(func() { hung.requireAll(t, len(hangs)) })
 	for name, one := range hangs {
-		steps[one.step] = one.takes
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			kept, record, run := one.of(t)
-			step := &hungStep{name: one.step, turn: max(one.turn, 1)}
+			step := &hungStep{name: one.step, turn: max(one.turn, 1), nth: 1}
+			if one.second != "" {
+				step.call, step.nth, step.takes = one.second, 2, one.before
+			}
+			calls := boundCalls{t: t, clocked: true, step: step}
 			remote := kept.application.Execution.Remote
 			options := &service.CatchUpOptions{
-				Record: hungRecord{tableRecord: record, step: step}, Remote: hungRemote{Repositories: remote, step: step},
-				RunService:  faultyRuns(t, kept.application, remote, step.at),
-				Sources:     []func(context.Context, uuid.UUID) error{func(ctx context.Context, _ uuid.UUID) error { return step.at(ctx) }},
+				Record: boundRecord{record: record, calls: calls}, Remote: boundRemote{remote: remote, calls: calls},
+				RunService: faultyRuns(t, kept.application, remote, func(ctx context.Context) error {
+					if !step.clock.asked() { // the open runs are read as KeptPushes is
+						return nil
+					}
+					return calls.at(ctx, "a statement of the record")
+				}),
+				Sources:     []func(context.Context, uuid.UUID) error{func(ctx context.Context, _ uuid.UUID) error { return calls.at(ctx, "a source") }},
 				SourceBound: source,
 			}
 			step.clock = catchUpClock(t, options)
@@ -183,6 +310,7 @@ func TestAStepThatHangsEndsWithItsOwnBound(t *testing.T) {
 			err = caughtUp.Lead(t.Context())
 
 			require.True(t, step.met.Load(), "the step has no bound of its own, or its call does not lie in it")
+			hung.note(step.place.Load())
 			require.Equal(t, one.takes, step.clock.at(), "what the step took")
 			require.Equal(t, one.closed, caughtUp.Ready(kept.project) != nil, "a project is closed until its first pass is through")
 			if one.again {
@@ -203,6 +331,46 @@ func TestAStepThatHangsEndsWithItsOwnBound(t *testing.T) {
 			require.Equal(t, model.SummaryFilesLost, kept.run(t, run.ID).Summary)
 		})
 	}
-	clock := catchUpClock(t, &service.CatchUpOptions{SourceBound: source})
-	require.Equal(t, slices.Sorted(maps.Keys(clock.bounds)), slices.Sorted(maps.Keys(steps)), "every bounded step has its row")
+}
+
+// hungPlaces are the places in the source whose bound ended a hang, and how many rows did so.
+type hungPlaces struct {
+	places sync.Map
+	rows   atomic.Int32
+}
+
+func (h *hungPlaces) note(place any) {
+	h.places.Store(place, true)
+	h.rows.Add(1)
+}
+
+// requireAll requires every place that asks for a bound to have been hung by one of the rows. It
+// says nothing where a row failed or -run left some out.
+func (h *hungPlaces) requireAll(t *testing.T, rows int) {
+	t.Helper()
+	if int(h.rows.Load()) < rows {
+		return
+	}
+	var places []string
+	h.places.Range(func(place, _ any) bool {
+		places = append(places, place.(string))
+		return true
+	})
+	require.ElementsMatch(t, boundedPlaces(t, "catchup.go", "catchupproject.go"), places, "every bound of the source has a row")
+}
+
+// boundedPlaces are the lines of the files that ask for a bound.
+func boundedPlaces(t *testing.T, files ...string) []string {
+	t.Helper()
+	var places []string
+	for _, file := range files {
+		source, err := os.ReadFile(file) //nolint:gosec // G304: a source file of this package
+		require.NoError(t, err)
+		for number, line := range slices.Collect(strings.Lines(string(source))) {
+			if strings.Contains(line, ".within(") {
+				places = append(places, fmt.Sprintf("%s:%d", file, number+1))
+			}
+		}
+	}
+	return places
 }

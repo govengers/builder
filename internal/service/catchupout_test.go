@@ -322,9 +322,9 @@ func TestARunTakenOnWithAnotherCommitsPushEnds(t *testing.T) {
 	record := &otherTip{RunRepository: kept.record}
 	release, admitted := intake.TryAdmit(run.ID)
 	require.True(t, admitted)
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
+	caughtUp, err := service.NewCatchUp(allBounded(t, &service.CatchUpOptions{
 		Record: record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs, Admit: intake.TryAdmit,
-	})
+	}))
 	require.NoError(t, err)
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 	release()

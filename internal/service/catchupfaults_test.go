@@ -58,7 +58,7 @@ func (f *faultyRecord) KeptPushes(ctx context.Context) ([]repository.KeptPush, e
 
 func (k *keeping) catchUpWith(t *testing.T, record service.CatchUpRecord, sources ...func(context.Context, uuid.UUID) error) *service.CatchUp {
 	t.Helper()
-	created, err := service.NewCatchUp(&service.CatchUpOptions{Record: record, Remote: k.application.Execution.Remote, RunService: k.application.Runs, Sources: sources})
+	created, err := service.NewCatchUp(allBounded(t, &service.CatchUpOptions{Record: record, Remote: k.application.Execution.Remote, RunService: k.application.Runs, Sources: sources}))
 	require.NoError(t, err)
 	return created
 }
@@ -261,10 +261,10 @@ func TestAPartIsProvenWithItsOwnCommitAndEndsWithItsRun(t *testing.T) {
 func (k *keeping) leadUntilLost(t *testing.T, run uuid.UUID, record service.CatchUpRecord) {
 	t.Helper()
 	var passed atomic.Int64
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
+	caughtUp, err := service.NewCatchUp(allBounded(t, &service.CatchUpOptions{
 		Record: record, Remote: k.application.Execution.Remote, RunService: k.application.Runs,
 		Now: func() time.Time { return time.Now().Add(time.Duration(passed.Load())) },
-	})
+	}))
 	require.NoError(t, err)
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 	require.NotEqual(t, model.RunStateFinished, k.run(t, run).State)

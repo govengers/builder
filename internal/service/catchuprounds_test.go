@@ -180,6 +180,23 @@ func TestAStrayPushedRefEndsNoRunAtACatchUp(t *testing.T) {
 	requireCaughtUp(t, kept, caughtUp, run)
 }
 
+// A push that landed and was not taken before its server ended is taken at the catch-up, even one
+// that is no longer kept.
+func TestALandedPushIsTakenAtACatchUp(t *testing.T) {
+	t.Parallel()
+	kept := newKeeping(t, testapplication.ExecutionOptions{}, 0)
+	kept.caller.Write("main.go", "package main\n")
+	run := kept.push(t, kept.snapshot(t, ""))
+	remote := kept.application.Execution.Remote
+	require.NoError(t, remote.Discard(t.Context(), kept.project, run.ID))
+	kept.caller.Git("push", "--quiet", remote.Path(kept.project), run.Commit+":"+run.RefName())
+	caughtUp := kept.catchUp(t, withoutPushes{kept.record})
+
+	require.NoError(t, caughtUp.Lead(t.Context()))
+
+	requireCaughtUp(t, kept, caughtUp, run)
+}
+
 // commitHeld is a repository in which the wholeness of one commit is never answered.
 type commitHeld struct {
 	*git.Repositories
@@ -210,7 +227,7 @@ func steppedCatchUp(t *testing.T, kept *keeping, options *service.CatchUpOptions
 	var passed atomic.Int64
 	options.Record, options.RunService = kept.record, kept.application.Runs
 	options.Now = func() time.Time { return time.Now().Add(time.Duration(passed.Load())) }
-	created, err := service.NewCatchUp(options)
+	created, err := service.NewCatchUp(allBounded(t, options))
 	require.NoError(t, err)
 	return created, func() { passed.Store(int64(11 * time.Minute)) }
 }
