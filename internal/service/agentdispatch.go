@@ -171,6 +171,12 @@ type AgentDispatch struct {
 	metrics dispatchMetrics
 	stages  StageObserver
 	paused  bool
+	untold  []untold // assignments whose `settled` waits for a confirmed leadership (tell)
+	// One retry of decideUntold is armed at most; untoldStop is its timer's, for Stop.
+	untoldTries int
+	untoldSaid  string // why the last pass could not read, empty if it could
+	untoldArmed bool
+	untoldStop  func() bool
 	// holding assigns nothing while the queued runs are not all offered yet (B139); unlike a
 	// pause it leaves the deadlines to run.
 	holding bool
@@ -338,10 +344,10 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	delete(d.commands, run)
 	agent := d.agents[held.agent]
 	_, units := d.unitRuns[run]
-	ctx := d.ctx
+	ctx, pauses := d.ctx, d.pauses
 	d.mutex.Unlock()
 	if found && agent != nil {
-		agent.settle(run, held.fence, ended.State, d.promotes(ctx, ended, held.agent, held.fence))
+		d.tell(agent, pauses, settledFrame(run, held.fence, ended.State, d.promotes(ctx, ended, held.agent, held.fence)))
 	}
 	if units {
 		d.unitsRunEnded(run, ended.State)
@@ -448,6 +454,7 @@ func (d *AgentDispatch) Pause(paused bool) {
 		go expired()
 	}
 	if !paused {
+		go d.decideUntold()
 		d.assign()
 		d.confirmAllDrained()
 	}
@@ -691,6 +698,7 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 	d.mutex.Unlock()
 	var failures []error
 	for run, held := range pending {
+		pauses := d.pausesSoFar()
 		reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 		current, end, err := d.readEnd(reading, run)
 		cancel()
@@ -698,7 +706,7 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 			failures = append(failures, err)
 			continue
 		}
-		d.settle(ctx, run, held, endRead{run: current, end: end})
+		d.settle(ctx, run, held, endRead{run: current, end: end, pauses: pauses})
 	}
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
@@ -725,10 +733,11 @@ func (d *AgentDispatch) settleEnded(ctx context.Context) []error {
 }
 
 // endRead is what a read of an assignment that left running answered (readEnd): no run where the
-// record has none of it, and nothing to settle.
+// record has none of it, and nothing to settle. pauses is pausesSoFar from before the read.
 type endRead struct {
-	run *model.Run
-	end endMark
+	run    *model.Run
+	end    endMark
+	pauses int
 }
 
 // settle settles an assignment that left running in a pause, by what its read answered.
@@ -761,7 +770,7 @@ func (d *AgentDispatch) settle(ctx context.Context, run uuid.UUID, held dispatch
 	}
 	d.mutex.Unlock()
 	if ended && agent != nil {
-		agent.settle(run, held.fence, current.State, d.promotes(ctx, *current, held.agent, held.fence))
+		d.tell(agent, read.pauses, settledFrame(run, held.fence, current.State, d.promotes(ctx, *current, held.agent, held.fence)))
 	}
 }
 
@@ -802,6 +811,9 @@ func (d *AgentDispatch) Stop() {
 		if current.stop != nil {
 			current.stop() // the copy stays open: the process ends
 		}
+	}
+	if d.untoldStop != nil {
+		d.untoldStop()
 	}
 	if d.settleStop != nil {
 		d.settleStop()

@@ -40,6 +40,10 @@ var lockSettings = map[string]string{
 	"client_connection_check_interval": "1s",
 }
 
+// idleInTransaction ends a session of the leader's own (lock, report, migrating) that stands still
+// inside a transaction: a frozen process must not keep the leadership row locked (B162).
+const idleInTransaction = "10s"
+
 // errLockSessionGone is what the lock session's database answers once its one connection broke:
 // it never opens a second one, which would hold no lock.
 var errLockSessionGone = errors.New("the leader's lock session is gone")
@@ -62,6 +66,7 @@ func lockConfiguration(databaseURL, applicationName string) (*pgx.ConnConfig, er
 	for name, value := range lockSettings {
 		database.SetParameter(configuration, name, value)
 	}
+	database.SetParameter(configuration, "idle_in_transaction_session_timeout", idleInTransaction)
 	dialer := lockDialer()
 	configuration.DialFunc = dialer.DialContext
 	database.WatchStatements(configuration, nil) // its raise must know a warned commit (B81)

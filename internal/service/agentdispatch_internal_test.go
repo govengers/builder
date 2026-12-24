@@ -110,8 +110,8 @@ func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
 	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}}
 	first, second := uuid.New(), uuid.New()
 
-	agent.settle(first, 1, model.RunStateCancelled, false)
-	agent.settle(second, 1, model.RunStateFinished, false)
+	agent.send(protocol.Settled{Type: protocol.TypeSettled, Assignment: first, Fence: 1, State: string(model.RunStateCancelled)})
+	agent.send(protocol.Settled{Type: protocol.TypeSettled, Assignment: second, Fence: 1, State: string(model.RunStateFinished)})
 	require.Empty(t, connection.frames, "before the welcome")
 	agent.open()
 

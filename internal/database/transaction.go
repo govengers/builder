@@ -51,7 +51,7 @@ func InTransaction(ctx context.Context, database Beginner, work func(transaction
 	}
 	committing, cancel := CommitContext(ctx)
 	defer cancel()
-	return confirmed(committing, transaction.Commit)
+	return Confirmed(committing, transaction.Commit)
 }
 
 // NewTransactor makes livewire's transactions commit on CommitContext: livewire runs a read on
@@ -111,7 +111,7 @@ type committingTransaction struct {
 func (t committingTransaction) Commit(ctx context.Context) error {
 	committing, cancel := CommitContext(ctx)
 	defer cancel()
-	return confirmed(committing, t.Transaction.Commit)
+	return Confirmed(committing, t.Transaction.Commit)
 }
 
 // describingTransaction is a committingTransaction whose inner transaction describes each call of
@@ -142,7 +142,7 @@ func (s committingFilterStore) Save(ctx context.Context, filter *livewire.Stored
 	saving, cancel := CommitContext(ctx)
 	defer cancel()
 	var saved *livewire.StoredFilter
-	err := confirmed(saving, func(saving context.Context) (err error) {
+	err := Confirmed(saving, func(saving context.Context) (err error) {
 		saved, err = s.FilterStore.Save(saving, filter)
 		return err
 	})

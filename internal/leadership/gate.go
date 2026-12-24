@@ -97,7 +97,7 @@ func (l *Leader) register(ctx context.Context, connection *pgx.Conn) error {
 	if err != nil {
 		return err
 	}
-	if err := l.admits(settings); err != nil {
+	if err := l.admits(settings, l.name); err != nil {
 		return err
 	}
 	if own := l.Epoch(); epoch != own {
@@ -302,14 +302,34 @@ var ErrSessionSettings = errors.New("the database session is not set as the lead
 // admits judges what is effective in a session, whatever was configured: a role, a database or a
 // login trigger may set it otherwise. The drain finds a session by its name alone, and a commit
 // that waits for no second instance is lost by a failover without a warning.
-func (l *Leader) admits(settings repository.SessionSettings) error {
+func (l *Leader) admits(settings repository.SessionSettings, name string) error {
 	if err := database.RefuseQuiet(settings.ClientMinMessages); err != nil {
 		return err
 	}
-	if settings.ApplicationName != l.name {
-		return fmt.Errorf("application_name is %s, not %s: %w", settings.ApplicationName, l.name, ErrSessionSettings)
+	if settings.ApplicationName != name {
+		return fmt.Errorf("application_name is %s, not %s: %w", settings.ApplicationName, name, ErrSessionSettings)
 	}
-	if level := settings.SynchronousCommit; l.options.Standbys && level != "on" && level != "remote_apply" {
+	if l.options.Standbys {
+		return replicated(settings)
+	}
+	return nil
+}
+
+// admitsOwn judges a session of the leader's own, its lock or a report session: with standbys the
+// database also ends one that stands still in a transaction, so it holds no lock of the row for long.
+func (l *Leader) admitsOwn(settings repository.SessionSettings, name string) error {
+	if err := l.admits(settings, name); err != nil {
+		return err
+	}
+	if l.options.Standbys && settings.IdleInTransaction != idleInTransaction {
+		return fmt.Errorf("idle_in_transaction_session_timeout is %s, not %s: %w", settings.IdleInTransaction, idleInTransaction, ErrSessionSettings)
+	}
+	return nil
+}
+
+// replicated refuses a session whose commits do not wait for a second instance.
+func replicated(settings repository.SessionSettings) error {
+	if level := settings.SynchronousCommit; level != "on" && level != "remote_apply" {
 		return fmt.Errorf("synchronous_commit is %s, with standbys it must be on or remote_apply: %w", level, ErrSessionSettings)
 	}
 	return nil

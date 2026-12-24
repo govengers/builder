@@ -136,6 +136,7 @@ type AgentHub struct {
 	// afterFunc arms dismissal, a pause's closing of the agents (B85).
 	afterFunc  func(delay time.Duration, work func()) func() bool
 	dismissal  dismissal
+	dismissed  func() func() // OnDismissal
 	connected  prometheus.GaugeFunc
 	dials      *prometheus.CounterVec
 	disconnect *prometheus.CounterVec
@@ -424,12 +425,39 @@ func (h *AgentHub) dismiss(pause uint64) {
 	defer func() { _ = recover() }() // CON-001: a panic here only leaves connections open
 	h.mutex.Lock()
 	var links []*agentLink
-	if h.dismissal.take(pause) {
+	var letGo func()
+	// the pause's check and both snapshots are one step: a resume comes before or after it, whole
+	h.dismissal.take(pause, func() {
 		links = slices.Collect(maps.Values(h.current))
-	}
+		if h.dismissed != nil {
+			letGo = h.dismissed()
+		}
+	})
 	h.mutex.Unlock()
-	closeLinks(links, protocol.CloseNotLeader, "not the leader")
+	told := make(chan struct{})
+	go func() {
+		defer close(told)
+		closeLinks(links, protocol.CloseNotLeader, "not the leader")
+	}()
+	if letGo == nil {
+		<-told
+		return
+	}
+	select {
+	case <-told:
+	case <-time.After(agentFarewell): // a close that blocks holds back nobody else's
+	}
+	letGo()
+	<-told
 }
+
+// agentFarewell is how long the agents' close frames go ahead of the reset of every connection.
+const agentFarewell = 100 * time.Millisecond
+
+// OnDismissal sets what else a paused leader lets go of at the same deadline (B162): take is
+// called at the deadline, while the pause is checked, and must only take what is open then; what it
+// answers closes that, after the agents were told. Call it before the leadership runs.
+func (h *AgentHub) OnDismissal(take func() (release func())) { h.dismissed = take }
 
 // dismissal is the armed closing of a paused leader's agents, under a lock of its own.
 type dismissal struct {
@@ -456,16 +484,16 @@ func (d *dismissal) disarm() {
 	}
 }
 
-// take ends the armed dismissal of that number and says whether there was one: one that fired as
-// it was disarmed closes nothing, also where a later pause armed another.
-func (d *dismissal) take(pause uint64) bool {
+// take ends the armed dismissal of that number and runs then while no resume can end it: one that
+// fired as it was disarmed closes nothing, also where a later pause armed another.
+func (d *dismissal) take(pause uint64, then func()) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if d.stop == nil || d.pause != pause {
-		return false
+		return
 	}
 	d.stop = nil
-	return true
+	then()
 }
 
 // Leading tells the observer that the server has become the active leader
@@ -621,8 +649,8 @@ func (h *AgentHub) welcome(ctx context.Context, key uuid.UUID, generation int64,
 	}
 	welcome, err := h.observer.Connected(ctx, key, generation, hello, connection)
 	if err != nil {
-		if errors.Is(err, errAssignmentsInFlight) {
-			connection.Close(protocol.CloseTryAgain, "the agent's assignments are being written; dial again")
+		if errors.Is(err, errAssignmentsInFlight) || errors.Is(err, errNotConfirmed) {
+			connection.Close(protocol.CloseTryAgain, "the server cannot answer the hello yet; dial again")
 		} else {
 			connection.Close(closeInternalError, "the record could not be read")
 		}

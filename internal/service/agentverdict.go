@@ -286,6 +286,7 @@ func (d *AgentDispatch) forget(registered verdictKey, verdict *pendingVerdict) {
 // past its assignment (B86), an M3 run's or a build's or unit's alike (readEnd); a report of
 // another agent's run is answered nothing. It says whether the record knows the assignment.
 func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, generation int64, finished protocol.Finished) bool {
+	pauses := d.pausesSoFar()
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
 	run, _, err := d.readEnd(reading, finished.Assignment)
@@ -302,7 +303,7 @@ func (d *AgentDispatch) settleRepeated(ctx context.Context, key uuid.UUID, gener
 	agent, found := d.agents[key]
 	d.mutex.Unlock()
 	if found && agent.generation == generation {
-		agent.send(frame)
+		d.tell(agent, pauses, frame)
 	}
 	return true
 }

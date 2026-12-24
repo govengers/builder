@@ -76,7 +76,8 @@ func TestTheRaiseIsCommittedBeforeTheDrain(t *testing.T) {
 	go func() { acquired <- successor.Acquire(t.Context()) }()
 	require.Eventually(t, func() bool {
 		var waiting bool
-		err := test.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objid = 4343 AND NOT granted)`).Scan(&waiting)
+		err := test.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objid = 4343 AND NOT granted
+			AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waiting)
 		return err == nil && waiting
 	}, leaderEvent, 10*time.Millisecond, "the raise's commit")
 	require.NoError(t, former.Ping(t.Context()), "no session is ended while the raise is not committed")
@@ -106,6 +107,15 @@ func unreplicated(t *testing.T, test *pgx.Conn) {
 			t.Fatal("no commit ever waits for the standby")
 		default:
 		}
+	}
+}
+
+// replicatedAgain lets commits wait for no standby again.
+func replicatedAgain(t *testing.T, test *pgx.Conn) {
+	t.Helper()
+	for _, statement := range []string{`ALTER SYSTEM RESET synchronous_standby_names`, `SELECT pg_reload_conf()`} {
+		_, err := test.Exec(t.Context(), statement)
+		require.NoError(t, err)
 	}
 }
 
@@ -492,8 +502,11 @@ func TestAReloadLoosensNoAdmittedSession(t *testing.T) {
 	t.Parallel()
 	url := testdatabase.NewRestartable(t).URL()
 	installation := uuid.New()
+	// Nothing else may commit, or wait for a standby, while the test looks for the raise's wait.
+	timing := leadership.DefaultTiming()
+	timing.Confirm, timing.Unconfirmed, timing.Report, timing.Still = time.Hour, time.Hour, time.Hour, time.Hour
 	candidate := func() *candidate {
-		return newCandidateWith(t, url, installation, func(options *leadership.Options) { options.Standbys = true })
+		return newCandidateWith(t, url, installation, func(options *leadership.Options) { options.Standbys, options.Timing = true, &timing })
 	}
 	leader := lead(t, candidate(), nil)
 	admitted, err := newPool(t, leader.candidate).Acquire(t.Context())
@@ -505,9 +518,14 @@ func TestAReloadLoosensNoAdmittedSession(t *testing.T) {
 	go func() { acquired <- successor.Acquire(t.Context()) }()
 	require.Eventually(t, func() bool {
 		var waiting bool
-		err := test.QueryRow(t.Context(), "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted)").Scan(&waiting)
+		err := test.QueryRow(t.Context(), "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1)", successor.ApplicationName()+":k").Scan(&waiting)
 		return err == nil && waiting
-	}, leaderEvent, 10*time.Millisecond, "the successor's wait for the lock")
+	}, leaderEvent, 10*time.Millisecond, "the successor asks for the lock")
+	require.Eventually(t, func() bool {
+		var reported int
+		err := test.QueryRow(t.Context(), "SELECT count(*) FROM server_processes WHERE process = $1", successor.Process()).Scan(&reported)
+		return err == nil && reported == 1
+	}, leaderEvent, 10*time.Millisecond, "the successor's one report") // the leader's came before its tables
 	unreplicated(t, test)
 
 	for _, statement := range []string{

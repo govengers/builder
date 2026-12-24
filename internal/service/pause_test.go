@@ -575,8 +575,18 @@ func TestAWaitingRunWhosePushLandedIsQueuedByTheResume(t *testing.T) {
 	url := postgres.Database(t)
 	observer := connect(t, url)
 	resumes := make(gate)
+	// What the record says at each confirmation: the dispatcher confirms after it read the record
+	// and wrote what follows from it, so no confirmation of the resume finds a waiting run (B162).
+	confirming, waiting := connect(t, url), atomic.Int64{}
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
-		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{AfterFunc: neverFires},
+		URL: url, Events: &testapplication.Events{}, Wait: resumes.wait, Execution: testapplication.ExecutionOptions{AfterFunc: neverFires, Confirm: func(ctx context.Context) error {
+			var count int64
+			if err := confirming.QueryRow(ctx, "SELECT count(*) FROM runs WHERE state = 'waiting'").Scan(&count); err != nil {
+				return err
+			}
+			waiting.Store(count)
+			return nil
+		}},
 	})
 	projectID, _ := project(t, application)
 	requested := requestPushed(t, application)
@@ -589,6 +599,7 @@ func TestAWaitingRunWhosePushLandedIsQueuedByTheResume(t *testing.T) {
 	require.Equal(t, model.VerdictGreen, awaitExecution(t, application, requested.ID).Verdict, "the resume queued the run, then it ran")
 	reconciled := application.Events.AwaitFields(t, map[string]string{"name": "leadership.reconcile", "reconcile.first": "false"})
 	require.Equal(t, 1, reconciled["reconcile"].(map[string]any)["waiting_queued"])
+	require.Zero(t, waiting.Load(), "confirmed only after the read")
 }
 
 func TestAWaitingRunWhosePushLandedIsQueuedAtTheStart(t *testing.T) {
@@ -1129,4 +1140,23 @@ func TestAnAgentThatLeftDuringAPauseIsMarkedDisconnectedAtTheResume(t *testing.T
 	var audited int
 	require.NoError(t, observer.QueryRow(t.Context(), "SELECT count(*) FROM livewire_audit WHERE mutation = 'disconnectAgent' AND parameters->>'agent' = $1", keyID.String()).Scan(&audited))
 	require.Equal(t, 1, audited, "with its audit row")
+}
+
+// The dispatcher confirms the leadership after it read the record and before it dispatches: a
+// confirmation that fails fails the resume, and the next one tries again (B162).
+func TestAResumeDispatchesOnlyAfterItsConfirmation(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
+		URL: postgres.Database(t), Events: &testapplication.Events{},
+		Wait: func(context.Context, int) error { return nil },
+		Execution: testapplication.ExecutionOptions{Confirm: func(context.Context) error {
+			if calls.Add(1) == 1 {
+				return errors.New("no second instance")
+			}
+			return nil
+		}},
+	})
+	require.NoError(t, application.Leader.Available())
+	require.Equal(t, int32(2), calls.Load(), "the first establishment failed with it")
 }

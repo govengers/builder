@@ -70,6 +70,7 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `BLOB_DISK_FLOOR_GIBIBYTES` | `20` | Free space of the data volume an upload of a test binary leaves at least (B144): below it the upload is refused (507) and the build ends `errored`. `0` leaves no floor; a negative value stops the server at its start. |
 | `AGENT_GRACE_SECONDS` | `75` | How long after the end of an agent's connection (or the leader's own acquisition) the leader gives the agent's runs away, at least 75 (design B85), with `STANDBYS=true` 150 to 600; `welcome` tells it to the agents, and with standbys also their self-fence, 30 s shorter. A units run that no agent can take ends after twice this, 150 s by default (B143). |
 | `STANDBYS` | `false` | Whether other servers wait to take over: the agents then fence themselves 30 s before the grace and dial at least every 5 s, a server paused for 20 s closes their sockets, and a new leader waits 45 s longer before it gives runs away. Needs `AGENT_GRACE_SECONDS` of 150 to 600. Lowering the grace, or switching this off, takes effect on when runs are given away only once a server starts while no agent holds unfinished work, so late on a busy installation (design B85). |
+| `POD_ADDRESS` | (empty) | The host or IP at which the other servers reach this one; it is reported with the port of `LISTEN_ADDRESS`. Empty: none is reported. |
 | `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43) and the Insights page's rollups count by (B118), e.g. `Europe/Berlin`. The image carries the zone database. A change computes the rollups of the whole retention again after the next start. |
 | `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that end before the oldest retained day of `TIME_ZONE` begins, and the Insights rollups of the days before it (B118). |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
@@ -335,9 +336,25 @@ session, so `cmd/migrate` stays refused while the server is paused. On SIGTERM t
 while it drains, and releases the lock last. The compose health check (`server probe`) reports a paused server
 unhealthy; compose does not restart it for that.
 
+### Standbys
+
+`STANDBYS=true` on two or more servers with one database and a data directory each: one leads, the others wait,
+answer `/api/health` with 200 and `/api/ready` with 503, and take over when the leader's lock session ends. The
+`leadership` row holds the installation's id: an empty directory takes it, a directory of another installation
+refuses the start, and so does a damaged `installation-id` file: restore it or remove it. `EXECUTION=server` is
+refused with standbys. The server's own lock and report sessions end after 10 s idle in a transaction
+(`idle_in_transaction_session_timeout`), and a server refuses to start where a role or database setting overrides it. `POD_ADDRESS`, where set, is the address the
+other servers reach this one at; each server reports it with its release and state in `server_processes`.
+
+The leader confirms its leadership in the row. One that cannot for 20 s pauses, and 20 s into any pause closes
+every connection it had accepted. A standby that sees no confirmation for long ends the old leader's sessions
+and records `forced_at` and `forced_by` in the row: alert on a forced takeover. It ends sessions of servers with
+`STANDBYS=true` only, never of `cmd/migrate` or of a server without the setting.
+
 Metrics: `builder_leadership_state{state}` (1 for `standby`, `leading` or `paused`), `builder_leadership_epoch`,
-`builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`) and
-`builder_leadership_drained_sessions_total`. A server paused for minutes, or one that stays a standby, wants an
+`builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`, `unconfirmed`, `replaced`) and
+`builder_leadership_drained_sessions_total`, with standbys `builder_leadership_warm` (1 on a standby that could take over)
+and `builder_leadership_warm_standbys` (on the leader, how many could; 0 elsewhere). A server paused for minutes, or one that stays a standby, wants an
 operator.
 
 The test of a real 60 s outage under a running run is `just test-outage` (build tag `outage`); it is not part of

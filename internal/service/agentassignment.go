@@ -120,6 +120,7 @@ func (d *AgentDispatch) forgetUnit(id uuid.UUID, held dispatched) {
 func (d *AgentDispatch) unitEnded(ended model.Assignment, key uuid.UUID, fence int64) {
 	id, end := ended.ID, endOfAssignment(ended)
 	d.mutex.Lock()
+	pauses := d.pauses
 	d.markEndedMeanwhile(id, end) // a welcome or a resume that read it held does not take it back
 	var built uuid.UUID           // the run whose build ended, its image not known here
 	// An end of a later fence ends an earlier one the dispatch still has, too.
@@ -140,9 +141,9 @@ func (d *AgentDispatch) unitEnded(ended model.Assignment, key uuid.UUID, fence i
 		d.readImage(built) // before the first unit is offered
 	}
 	if agent != nil {
-		agent.settle(id, fence, model.RunStateFinished, false) // a build's or unit's promotes no cache of its run
+		d.tell(agent, pauses, settledFrame(id, fence, model.RunStateFinished, false)) // a build's or unit's promotes no cache of its run
 		if other != 0 {
-			agent.settle(id, other, model.RunStateFinished, false)
+			d.tell(agent, pauses, settledFrame(id, other, model.RunStateFinished, false))
 		}
 	}
 	d.assign() // the units the end made ready, or the slot it freed, go out (B123)

@@ -321,6 +321,8 @@ type Execution struct {
 // deadlines and the log stream's write timeout, zero for the real ones. Idle keeps the dispatcher
 // from running, so a requested run stays as the test left it.
 type ExecutionOptions struct {
+	// Confirm is the dispatcher's DispatcherOptions.Confirm.
+	Confirm func(ctx context.Context) error
 	// BlobBounds bound the files between agents, the server's without a disk floor when zero.
 	BlobBounds model.BlobBounds
 	// BlobsMaximumBytes bounds the files between agents together (B144), no bound when zero.
@@ -558,7 +560,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 				options.SlotsChanged()
 			}
 		},
-		LookupDeadline: options.LookupDeadline, Leadership: application.leadership(),
+		LookupDeadline: options.LookupDeadline, Leadership: application.leadership(), Confirm: options.Confirm,
 	})
 	require.NoError(t, err)
 	if execution.Origins != nil {

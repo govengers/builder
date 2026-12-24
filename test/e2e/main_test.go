@@ -148,28 +148,38 @@ func start(t *testing.T, environment ...string) *builder {
 // names, its address known.
 func startWith(t *testing.T, options launch) *builder {
 	t.Helper()
+	return spawn(t, options)()
+}
+
+// spawn starts the server binary as launch says, so that several start at once; reached answers as
+// startWith does, on the test's goroutine.
+func spawn(t *testing.T, options launch) (reached func() *builder) {
+	t.Helper()
 	command := serverCommand(t, options)
 	events, err := command.StderrPipe()
 	require.NoError(t, err)
 	require.NoError(t, command.Start())
 	exited := make(chan struct{})
-	reached := make(chan string, 1)
+	address := make(chan string, 1)
 	started := &builder{events: &serverEvents{}, data: options.data, exited: exited, exit: new(error), process: command}
-	go started.readEvents(events, options.until, reached, exited)
+	go started.readEvents(events, options.until, address, exited)
 	t.Cleanup(func() {
 		started.stop(t)
 		if t.Failed() { // the server's side of a failure: its events, the leadership's among them
 			t.Logf("the server's events:\n%s", started.events.text())
 		}
 	})
-	select {
-	case api := <-reached:
-		started.serverURL = "http://" + api
-		started.baseURL = started.serverURL + "/api/v1"
-		return started
-	case <-exited:
-		t.Fatalf("the server stopped before %s: %v\n%s", options.until, *started.exit, started.events.text())
-		return nil
+	return func() *builder {
+		t.Helper()
+		select {
+		case api := <-address:
+			started.serverURL = "http://" + api
+			started.baseURL = started.serverURL + "/api/v1"
+			return started
+		case <-exited:
+			t.Fatalf("the server stopped before %s: %v\n%s", options.until, *started.exit, started.events.text())
+			return nil
+		}
 	}
 }
 

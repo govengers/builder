@@ -73,9 +73,10 @@ func forgetWarning(connection *pgx.Conn) {
 // unconfirmedKey holds, in the context of a commit, where its statement notes that it was warned.
 type unconfirmedKey struct{}
 
-// confirmed runs commit, which may commit more than once, and answers ErrCommitUnconfirmed,
-// joined to commit's own error, when one of its commits was warned.
-func confirmed(ctx context.Context, commit func(ctx context.Context) error) error {
+// Confirmed runs commit, a commit or a statement that commits by itself, maybe more than once, and
+// answers ErrCommitUnconfirmed, joined to commit's own error, when one of its commits was warned.
+// PostgreSQL commits a statement after it reported it done: the warning comes behind it.
+func Confirmed(ctx context.Context, commit func(ctx context.Context) error) error {
 	var warned error
 	err := commit(context.WithValue(ctx, unconfirmedKey{}, &warned))
 	return errors.Join(warned, err)
