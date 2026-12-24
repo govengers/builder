@@ -24,10 +24,6 @@ var errUnlisted = errors.New("the repository cannot be read")
 
 func (unlisting) Advertise(context.Context, uuid.UUID, io.Writer) error { return errUnlisted }
 
-func (unlisting) AdvertiseOwn(context.Context, uuid.UUID, uuid.UUID, io.Writer) error {
-	return errUnlisted
-}
-
 // With standbys a discovery that failed is one to try again, not a 500, after three of which the
 // client cancels its run. Without standbys its answer is the one it was.
 func TestAFailedDiscoveryIsTriedAgainWithStandbys(t *testing.T) {

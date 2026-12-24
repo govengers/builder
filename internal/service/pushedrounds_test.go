@@ -318,8 +318,8 @@ type hooked struct {
 	droppedRef  func()
 }
 
-func (h *hooked) AdvertiseOwn(ctx context.Context, project, run uuid.UUID, output io.Writer) error {
-	err := h.Repositories.AdvertiseOwn(ctx, project, run, output)
+func (h *hooked) Advertise(ctx context.Context, project uuid.UUID, output io.Writer) error {
+	err := h.Repositories.Advertise(ctx, project, output)
 	if h.advertising != nil {
 		h.advertising()
 	}
@@ -420,9 +420,9 @@ func TestAReconcileNeverMakesAHeader(t *testing.T) {
 	kept.requireNoPack(t, requested.ID)
 }
 
-// Where the run's ref is all a repository advertises, it is its first line, the one with the
-// capabilities: a ref that stands for the stored push is left alone there too.
-func TestTheOnlyAdvertisedRefOfTheStoredPushIsLeftAlone(t *testing.T) {
+// With standbys too: the run's own ref that stands for its stored push is not shown while the run
+// waits, so the push tried again is sent, refused, and what it brought is taken.
+func TestAPushTriedAgainForAStoredPushIsSentAndTakesTheRun(t *testing.T) {
 	t.Parallel()
 	kept := newKeeping(t, oneFile(), 0)
 	kept.caller.Write("1", "1")
@@ -432,13 +432,13 @@ func TestTheOnlyAdvertisedRefOfTheStoredPushIsLeftAlone(t *testing.T) {
 	remote := kept.application.Execution.Remote
 	require.NoError(t, remote.Discard(t.Context(), kept.project, requested.ID))
 	kept.caller.Git("push", "--quiet", remote.Path(kept.project), commit+":"+requested.RefName)
+	require.Equal(t, model.RunStateWaiting, kept.run(t, requested.ID).State)
 
 	output, err = kept.try(t, requested, commit)
 
-	require.NoError(t, err, output)
-	refs, err := remote.PushedRefs(t.Context(), kept.project, requested.ID)
-	require.NoError(t, err)
-	require.Equal(t, commit, refs.Pushed)
+	require.Error(t, err)
+	require.Contains(t, output, "the commit "+commit+" is the one that runs"+model.PushAgain)
+	require.Equal(t, model.RunStateQueued, kept.run(t, requested.ID).State)
 }
 
 // Of a run's two refs only the stray one is dropped.
@@ -483,8 +483,9 @@ func TestADiscoveryOfARunCancelledMeanwhileIsRefused(t *testing.T) {
 	require.Zero(t, output.Len())
 }
 
-// Another run's ref is not shown: a push to it with this run's token would hear "up to date".
-func TestADiscoveryShowsNoOtherRunsRef(t *testing.T) {
+// No run's ref is shown: a push to a ref it saw would hear "up to date", another run's with this
+// run's token, and the run's own however little became of it.
+func TestADiscoveryShowsNoRunsRef(t *testing.T) {
 	t.Parallel()
 	kept := newKeeping(t, oneFile(), 0)
 	kept.caller.Write("1", "1")
@@ -497,28 +498,9 @@ func TestADiscoveryShowsNoOtherRunsRef(t *testing.T) {
 	output, err := kept.try(t, requested, commit)
 	require.NoError(t, err, output)
 	var advertised bytes.Buffer
-	require.NoError(t, kept.application.Execution.Intake.Advertise(t.Context(), service.Push{Project: kept.project, Run: kept.request(t).ID}, &advertised))
+	asking := kept.request(t)
+	kept.caller.Git("push", "--quiet", remote.Path(kept.project), commit+":"+asking.RefName) // landed, not taken
+	require.NoError(t, kept.application.Execution.Intake.Advertise(t.Context(), service.Push{Project: kept.project, Run: asking.ID}, &advertised))
 
 	require.NotContains(t, advertised.String(), "refs/runs/")
-}
-
-// A ref written again after it was dropped, by a late hook, is not advertised either: the
-// discovery fails and the next one drops it.
-func TestARefBackAfterItsDropIsNotAdvertised(t *testing.T) {
-	t.Parallel()
-	hooks := &hooked{}
-	kept := newHooked(t, hooks, 0)
-	kept.caller.Write("main.go", "package main\n")
-	requested, commit := kept.request(t), kept.snapshot(t, "")
-	remote := kept.application.Execution.Remote
-	require.NoError(t, remote.Ensure(t.Context(), kept.project))
-	ref := func() { kept.caller.Git("push", "--quiet", remote.Path(kept.project), commit+":"+requested.RefName) }
-	ref()
-	hooks.droppedRef = ref
-	var output bytes.Buffer
-
-	err := kept.application.Execution.Intake.Advertise(t.Context(), service.Push{Project: kept.project, Run: requested.ID}, &output)
-
-	require.ErrorContains(t, err, "is back")
-	require.Zero(t, output.Len())
 }

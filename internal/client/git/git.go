@@ -341,16 +341,11 @@ func (r *Repositories) initialize(ctx context.Context, directory string, locks .
 const serviceAdvertisement = "001f# service=git-receive-pack\n0000"
 
 // Advertise writes the answer of `GET info/refs?service=git-receive-pack`: the refs a push sees,
-// refs/accepted hidden, and receive-pack's capabilities.
+// refs/accepted hidden, and receive-pack's capabilities. No run's ref is among them, the pushing
+// run's own neither: a client that saw its ref would hear "up to date" and send no push, which
+// ends as a success whatever became of the run (B66, B167). receive-pack itself does not hide them.
 func (r *Repositories) Advertise(ctx context.Context, project uuid.UUID, output io.Writer) error {
-	return r.advertise(ctx, project, r.receiveConfiguration(), output)
-}
-
-// AdvertiseOwn is Advertise with no other run's ref: a push learns nothing of them, and none to
-// another run's ref hears "up to date" (B167).
-func (r *Repositories) AdvertiseOwn(ctx context.Context, project, run uuid.UUID, output io.Writer) error {
-	hidden := append(r.receiveConfiguration(), "receive.hideRefs="+runRefs, "receive.hideRefs=!"+runRefs+run.String())
-	return r.advertise(ctx, project, hidden, output)
+	return r.advertise(ctx, project, append(r.receiveConfiguration(), "receive.hideRefs="+runRefs), output)
 }
 
 func (r *Repositories) advertise(ctx context.Context, project uuid.UUID, configuration []string, output io.Writer) error {

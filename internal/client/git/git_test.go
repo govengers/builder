@@ -333,6 +333,7 @@ func TestTheHookRefusesEveryPushButTheCreationOfTheRunsRef(t *testing.T) {
 	output, err = caller.push(served.url(), second+":"+runRef)
 	require.Error(t, err, "an accepted run takes no second push")
 	require.Contains(t, output, "pushed already")
+	require.Contains(t, output, "the commit "+commit+" is the one that runs"+model.PushAgain)
 	snapshot, err := served.repositories.Snapshot(t.Context(), served.project, served.run)
 	require.NoError(t, err)
 	require.Equal(t, commit, snapshot.Commit)
@@ -401,7 +402,7 @@ func TestTheHookReadsNoTree(t *testing.T) {
 			commands = append(commands, strings.Fields(call)[0])
 		}
 	}
-	require.Equal(t, []string{"rev-parse", "cat-file", "rev-list", "for-each-ref"}, commands, "no command of the hook reads a tree")
+	require.Equal(t, []string{"rev-parse", "rev-parse", "cat-file", "rev-list", "for-each-ref"}, commands, "no command of the hook reads a tree")
 }
 
 func TestTheHookDecidesOnTheCommandsAlone(t *testing.T) {

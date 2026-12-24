@@ -775,7 +775,8 @@ Lost connections, as measured on two hosts: a killed agent is noticed after abou
 - The server starts in `/`: govengers/config looks for a `.env` in the working directory, and the runtime
   image's working directory may be unreadable for uid 1000, which fails the start.
 - Behind a reverse proxy the WebSocket and git pushes need no request timeout, no idle timeout on upgraded
-  connections and no body limit.
+  connections and no body limit. The proxy speaks HTTP/1.1 to the server: only there does a cut answer
+  show as one.
 - A rollback past migration 00041 (the agents' `assignments`, design B123) keeps the table, and the server
   of the earlier release reads the runs' own columns: a run the newer server assigned to an agent reads to
   it as another session's, so the agent's next hello ends it `errored` "the agent restarted"; its verdict is

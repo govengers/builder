@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"sync"
 	"time"
 
@@ -25,7 +24,6 @@ import (
 // the source of a run's workspace (B69).
 type Remote interface {
 	Advertise(ctx context.Context, project uuid.UUID, output io.Writer) error
-	AdvertiseOwn(ctx context.Context, project, run uuid.UUID, output io.Writer) error
 	Receive(ctx context.Context, project, run uuid.UUID, input io.Reader, output io.Writer) error
 	Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error)
 	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error
@@ -391,8 +389,7 @@ func (s *IntakeService) leave(run uuid.UUID, current *admission) {
 }
 
 // Advertise writes the refs a push of the run sees (B68). With standbys they are read under the
-// run's admission and written once it is let go: what the client sees is what the record holds, or
-// it would take a ref another push is about to lose for stored and skip its own (B167).
+// run's admission and written once it is let go, so a slow client holds nothing.
 func (s *IntakeService) Advertise(ctx context.Context, push Push, output io.Writer) error {
 	if s.record == nil {
 		return s.remote.Advertise(ctx, push.Project, output)
@@ -405,11 +402,9 @@ func (s *IntakeService) Advertise(ctx context.Context, push Push, output io.Writ
 	return err
 }
 
-// advertisedUnderAdmission is the advertisement with no other run's ref, and with no ref of this
-// one that does not stand for its stored push. A run that no longer waits, cancelled meanwhile, is
-// shown nothing: its push is refused as at its authentication. The advertisement itself is the
-// listing: git is asked again only after a ref it showed was dropped, and what it says then is held
-// to the same: a ref a late hook wrote again fails the discovery, which is tried again.
+// advertisedUnderAdmission is the advertisement of a run that waits: it waits out a push or an
+// intake of the run under way, and a run that no longer waits then, or was cancelled meanwhile, is
+// shown nothing, its push refused as at its authentication.
 func (s *IntakeService) advertisedUnderAdmission(ctx context.Context, push Push) ([]byte, error) {
 	unlock, err := s.admit(ctx, push.Run, true)
 	if err != nil {
@@ -417,56 +412,18 @@ func (s *IntakeService) advertisedUnderAdmission(ctx context.Context, push Push)
 	}
 	defer unlock()
 	var advertised bytes.Buffer
-	for dropped := false; ; dropped = true {
-		advertised.Reset()
-		if err := s.remote.AdvertiseOwn(ctx, push.Project, push.Run, &advertised); err != nil {
-			return nil, err
-		}
-		run, err := s.runs.ByID(ctx, push.Run)
-		if err != nil {
-			return nil, err
-		}
-		if run.State != model.RunStateWaiting {
-			wideevent.FromContext(ctx).String("authn.reason", "the run waits for no push")
-			return nil, auth.ErrUnauthenticated
-		}
-		shown := advertisedCommit(advertised.Bytes(), push.Run)
-		if shown == "" {
-			return advertised.Bytes(), nil
-		}
-		tip, err := s.storedTip(ctx, push.Run)
-		if err != nil || tip == shown {
-			return advertised.Bytes(), err
-		}
-		if dropped {
-			return nil, fmt.Errorf("the dropped ref of run %s is back at %s", push.Run, shown)
-		}
-		if _, err := s.heldToRecord(ctx, push.Project, push.Run); err != nil {
-			return nil, err
-		}
+	if err := s.remote.Advertise(ctx, push.Project, &advertised); err != nil {
+		return nil, err
 	}
-}
-
-// advertisedCommit is the commit an advertisement names the run's pushed ref with, empty for none.
-// The advertisement is read packet by packet: each is four hex digits of its length and, but for a
-// flush, a line of the commit, a blank and the ref, the first one with the capabilities after a
-// zero byte.
-func advertisedCommit(advertisement []byte, run uuid.UUID) string {
-	const lengthBytes = 4
-	name := model.Run{ID: run}.RefName()
-	for len(advertisement) >= lengthBytes {
-		length, err := strconv.ParseUint(string(advertisement[:lengthBytes]), 16, 16)
-		size := max(int(length), lengthBytes)
-		if err != nil || size > len(advertisement) {
-			break
-		}
-		line, _, _ := bytes.Cut(advertisement[lengthBytes:size], []byte{0})
-		if commit, ref, found := bytes.Cut(bytes.TrimSuffix(line, []byte("\n")), []byte(" ")); found && string(ref) == name {
-			return string(commit)
-		}
-		advertisement = advertisement[size:]
+	run, err := s.runs.ByID(ctx, push.Run)
+	if err != nil {
+		return nil, err
 	}
-	return ""
+	if run.State != model.RunStateWaiting {
+		wideevent.FromContext(ctx).String("authn.reason", "the run waits for no push")
+		return nil, auth.ErrUnauthenticated
+	}
+	return advertised.Bytes(), nil
 }
 
 // storedTip is the commit of the push the record holds of the run, empty for none.
@@ -571,6 +528,12 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	// silent tail stays within one recovery window (docs/cli.md: the CLI's stall bound is above it).
 	return s.answer(recovering, push, queued, err, receiveError)
 }
+
+// ErrNotTaken is a push whose ref landed and whose run was not taken: its answer must not end as
+// a success, whatever receive-pack told git and however it ended (B66).
+var ErrNotTaken = errors.New("the push's ref landed and its run was not taken")
+
+func notTakenOf(err error) error { return fmt.Errorf("%w: %w", ErrNotTaken, err) }
 
 // packBudget bounds the making of a push's body and the writing of its chunks, tries again
 // included (B167); it comes on top of the recovery window.
@@ -775,14 +738,14 @@ func (s *IntakeService) answer(ctx context.Context, push Push, queued *model.Run
 		}
 		if err != nil {
 			s.pushes.WithLabelValues("failed").Inc()
-			return err
+			return notTakenOf(err)
 		}
 		s.pushes.WithLabelValues("waiting").Inc()
 		we.String("git.push", outcome)
 		return nil
 	case err != nil:
 		s.pushes.WithLabelValues("failed").Inc()
-		return err
+		return notTakenOf(err)
 	}
 	s.recordAccepted(we, push.stages)
 	we.String("git.push", "accepted").String("run.commit", queued.Commit).String("run.tree", queued.Tree).String("run.state", string(queued.State))

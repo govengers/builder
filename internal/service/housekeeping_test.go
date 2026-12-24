@@ -883,7 +883,7 @@ func TestAnAcceptThatNeverHealsCancelsTheRunAtItsDeadline(t *testing.T) {
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
-	require.NoError(t, err, output)
+	require.Error(t, err, "git was told the ref landed, and the push was not taken: %s", output)
 	waiting, err := application.Runs.ByID(t.Context(), requested.ID)
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateWaiting, waiting.State, "a run is queued only once its push is accepted (B66, B68)")
