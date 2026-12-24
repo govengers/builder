@@ -37,6 +37,9 @@ generate:
     go tool sqlc generate
     go run ./cmd/generate
 
+# The packages of the generated Go files
+generated_packages := "./internal/repository/internal/sqlc ./pkg/apiclient ./pkg/command"
+
 # Fail when a generated file is not what generate writes, changed or new (TCH-003, DAT-016)
 generate-check: generate
     git diff --exit-code -- {{generated}}
@@ -45,10 +48,11 @@ generate-check: generate
 # golangci-lint takes one lock per user (golangci-lint.lock in the temporary directory, whatever
 # the cache directory), so a second checkout's lint at the same time failed with "parallel
 # golangci-lint is running": --allow-serial-runners waits for that lock instead.
+# The linter runs go vet's analyzers itself (govet), on test files and with the tag e2e too, but reports nothing in
+# generated code: only the packages that hold some are vetted here (test/recipes), and what other tags build.
 # Vet and lint with the govengers baseline (.golangci.yml, copied from govengers/standards)
 lint: sandbox-versions
-    go vet ./...
-    go vet -tags e2e ./test/e2e/...
+    go vet {{generated_packages}}
     go vet -tags docker ./test/docker/...
     go vet -tags kubernetes ./test/kubernetes/...
     go vet -tags outage ./internal/service/...
@@ -188,9 +192,10 @@ part-takeover: test-takeover
 side_by_side := "alerts-test lint script-test test-e2e"
 
 # generate-check and db-check first and alone, since they write the generated files again, which every compiler
-# reads; then the end-to-end suite beside lint and the short checks
+# reads; then the end-to-end suite beside lint and the short checks, each command with the time it began at, since
+# their output comes only at each one's end
 part-rest: generate-check db-check
-    JUST="{{just_executable()}}" hack/side-by-side.sh {{side_by_side}}
+    JUST_TIMESTAMP=true JUST="{{just_executable()}}" hack/side-by-side.sh {{side_by_side}}
 
 # The database away for 60 s of wall time under a running run (build tag outage, design B81, plan W8b): a minute
 # long, so not in `test`; run it before a change of internal/leadership or the pause is merged
@@ -242,7 +247,7 @@ _e2e-suite flags="" report="e2e":
     go tool covdata percent -i=sandbox/coverage
     "{{just_executable()}}" test-budget sandbox/{{report}}.json
 
-# The takeover cases of the end-to-end suite, two servers and an agent, wait out real timeouts: they are a part of
+# The takeover cases of the end-to-end suite, servers with standbys mostly, wait out real timeouts: they are a part of
 # their own, which test-e2e leaves out (test/recipes holds the division)
 takeover_cases := "^TestTakeover"
 # The cases spend their time waiting, so all run at once: the default, one per processor, queues them behind each other

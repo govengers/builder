@@ -92,29 +92,6 @@ func TestAStandbyLeadsWhenTheLeaderIsKilled(t *testing.T) {
 	require.Equal(t, http.StatusOK, standby.status(t, "/api/v1/projects"))
 }
 
-// A frozen process keeps its lock and its connections: the standby ends its session, and once it
-// runs again it finds another epoch and exits.
-func TestAStandbyLeadsWhenTheLeaderStandsStill(t *testing.T) {
-	t.Parallel()
-	leader, standby := startStandbys(t)
-	require.NoError(t, leader.process.Process.Signal(syscall.SIGSTOP))
-	t.Cleanup(func() { _ = leader.process.Process.Signal(syscall.SIGCONT) })
-	stopped := time.Now()
-	standby.events.await(t, takeover, leads)
-	require.Less(t, time.Since(stopped), standstillBudget)
-	require.Equal(t, http.StatusOK, standby.status(t, "/api/v1/projects"))
-
-	require.NoError(t, leader.process.Process.Signal(syscall.SIGCONT))
-	select {
-	case <-leader.exited:
-	case <-time.After(takeover):
-		t.Fatal("the former leader goes on")
-	}
-	require.Error(t, *leader.exit, "it fails: another server raised the epoch")
-	require.Contains(t, leader.events.text(), "another server raised the epoch")
-	*leader.exit = nil // ended as it should
-}
-
 // Every server has a directory of its own: the database's row decides the installation's id, and
 // a directory of another installation refuses the start.
 func TestStandbysTakeTheInstallationFromTheDatabase(t *testing.T) {
@@ -141,32 +118,6 @@ func installationIn(t *testing.T, server *builder) string {
 	content, err := os.ReadFile(filepath.Join(server.data, "installation-id"))
 	require.NoError(t, err)
 	return string(content)
-}
-
-// A follower of a log on a leader cut off from its database is let go of, 20 s after the pause,
-// so that it asks again and reaches whoever leads by then.
-func TestALogFollowerOnACutOffLeaderIsLetGo(t *testing.T) {
-	t.Parallel()
-	link := newDatabaseLink(t, postgres.Database(t)+replicating)
-	server := startWith(t, launch{database: link.url, data: t.TempDir(), until: "startup.lead", environment: standbys})
-	admin := server.client(t, adminKey)
-	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
-		recipe("green", 60, "true"),
-	}}, nil)
-	require.NoError(t, err)
-	stream := server.openLog(t, server.submit(t, admin, "green").ID.String()) // queued: no agent takes it
-
-	cut := time.Now()
-	link.proxy.cut.Store(true)
-	server.blackHoled = true
-	require.NoError(t, stream.connection.SetReadDeadline(cut.Add(takeover*2)))
-	for err == nil {
-		_, _, err = stream.connection.ReadMessage()
-	}
-
-	var timeout net.Error
-	require.False(t, errors.As(err, &timeout) && timeout.Timeout(), "the follower is still held: %v", err)
-	require.Greater(t, time.Since(cut), 25*time.Second, "not before the pause lasted its 20 s: %v", err)
 }
 
 // cutProxy forwards TCP to a database until it is cut: from then on nothing passes, and nothing

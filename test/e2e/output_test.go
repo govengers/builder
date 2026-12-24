@@ -18,7 +18,7 @@ import (
 
 // With standbys a server whose standard error nobody reads answers on and stays the leader
 // (B173): the disk under a container's log must not end a leadership, or hold one up.
-func TestAServerWhoseOutputNobodyReadsGoesOn(t *testing.T) {
+func TestTakeoverNotOnAnOutputNobodyReads(t *testing.T) {
 	t.Parallel()
 	command := serverCommand(t, launch{
 		database: postgres.Database(t) + replicating, data: t.TempDir(),
