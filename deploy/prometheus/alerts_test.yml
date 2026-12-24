@@ -68,7 +68,7 @@ tests:
         alertname: BuilderNoLeader
         exp_alerts:
           - exp_labels: {severity: critical, job: builder}
-            exp_annotations: {summary: "no server leads"}
+            exp_annotations: {summary: "no server leads", description: &hung "If the database's primary hangs, delete its pod: kubectl delete pod <primary> --grace-period=5 (not proven for a hung disk)."}
       - eval_time: 4m
         alertname: BuilderNoLeader
         exp_alerts: []
@@ -212,7 +212,7 @@ tests:
         alertname: BuilderNoLeader
         exp_alerts:
           - exp_labels: {severity: critical, job: builder}
-            exp_annotations: {summary: "no server leads"}
+            exp_annotations: {summary: "no server leads", description: *hung}
 
   # no standby complete from minute 2 to minute 14; the leader's own series is always 0
   - name: no standby with complete copies for more than 10 minutes
