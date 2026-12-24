@@ -14,6 +14,7 @@ set -u
 
 role=${1:?liveness or readiness}
 stale=9 # seconds: a write still under way at the next probe hangs, a merely slow one does not
+look=10 # seconds: a probe stays for its writes until this second of its own; its time limit is 5 s above
 wal=/var/lib/postgresql/wal
 
 fail() {
@@ -74,7 +75,7 @@ written() {
     # The probe stays for its writes as long as its own time allows, never waiting in one: a writer that
     # ends meanwhile is collected here. Nobody else would: the container's first process collects only
     # processes called postgres, and every other ended one stays.
-    deadline=$((SECONDS + 2 > 10 ? SECONDS + 2 : 10))
+    deadline=$((SECONDS + 2 > look ? SECONDS + 2 : look))
     for pid in "${started[@]}"; do
         while running "$pid" && ((SECONDS < deadline)); do sleep 0.1; done
         running "$pid" || wait "$pid" 2>/dev/null

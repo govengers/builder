@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -224,6 +225,12 @@ func TestTheExampleDatabaseProbe(t *testing.T) {
 		require.Equal(t, []string{"bash", "-c", string(script), "database-probe", role}, probe.Exec.Command, "just generate")
 		// three failures, 10 s apart: nothing acts on a stall of 20 s
 		require.EqualValues(t, []int32{10, 15, 3}, []int32{probe.PeriodSeconds, probe.TimeoutSeconds, probe.FailureThreshold}, role)
+		// the script stays for its writes until its "look", and the start of a probe needs room on top
+		look := regexp.MustCompile(`(?m)^look=(\d+) `).FindStringSubmatch(string(script))
+		require.Len(t, look, 2, "the script's look=<seconds>")
+		seconds, err := strconv.Atoi(look[1])
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, int(probe.TimeoutSeconds), seconds+5, "%s: the time limit leaves no room above look", role)
 	}
 }
 
