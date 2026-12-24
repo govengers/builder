@@ -12,6 +12,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 )
 
 // pendingVerdict is an agent's `finished` not written yet: registered before its first attempt
@@ -46,6 +47,7 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 		return // not dispatching yet: the agent reports again after its next reconnect
 	}
 	d.declareOutcome(settlePair{agent: key, assignment: finished.Assignment, fence: finished.Fence}, generation, finished.LogBytes)
+	d.tellWholeLocked(key, finished)
 	if pending := d.forgetting[key]; pending != nil && pending.runs[finished.Assignment] {
 		return // a forgotten assignment: given up, its report refused (B85); settled follows the end
 	}
@@ -67,6 +69,21 @@ func (d *AgentDispatch) report(key uuid.UUID, generation int64, finished protoco
 	}
 	d.verdicts[registered] = verdict
 	go d.finish(d.leadingContext(), registered, verdict)
+}
+
+// tellWholeLocked tells the copies of a log that is whole as its agent reports it finished, before
+// the verdict is written; the caller holds the mutex. Any other end is named by the leader's look
+// at the record (EndedLogs.Sweep).
+func (d *AgentDispatch) tellWholeLocked(key uuid.UUID, finished protocol.Finished) {
+	held, found := d.running[finished.Assignment]
+	if d.mender == nil || d.mender.copies == nil || !found || held.agent != key || held.fence != finished.Fence {
+		return
+	}
+	generation := d.generationOf(finished.Assignment, held.fence)
+	size := d.logSizeLocked(finished.Assignment, generation)
+	if size > 0 && size >= min(finished.LogBytes, d.logs.CopyBound()) {
+		d.mender.copies.FilePut(runlog.Name(finished.Assignment, generation), size)
+	}
 }
 
 // dropVerdict ends a pending verdict; the caller holds the mutex.

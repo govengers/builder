@@ -381,6 +381,8 @@ type ExecutionOptions struct {
 	// HousekeepingNow its clock, nil for the real one.
 	Retention       time.Duration
 	HousekeepingNow func() time.Time
+	// HousekeepingCopies, when set, is told of the logs housekeeping removes (B166).
+	HousekeepingCopies interface{ FileRemoved(name string) }
 	// CacheProjectMaximumBytes bounds a project's image caches; zero is the service's default.
 	CacheProjectMaximumBytes int64
 	// GitProgram is the git the repositories run, "git" when empty (a test's wrapper).
@@ -615,7 +617,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.serverSandboxes(options), ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
 		Room: room, Blobs: execution.BlobSweeper, PushedPacks: packSweeper(options, repositories.Runs), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes, ServerExecutes: !options.AgentExecution && !options.OnAgents,
-		BlobsMaximumBytes: options.BlobsMaximumBytes,
+		BlobsMaximumBytes: options.BlobsMaximumBytes, Copies: options.HousekeepingCopies,
 	})
 	require.NoError(t, err)
 	execution.HousekeepingRecords = repositories.Housekeeping

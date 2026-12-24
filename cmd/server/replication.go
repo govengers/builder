@@ -74,6 +74,8 @@ type replication struct {
 	// caughtUp is the catch-up's CaughtUp, once there is an application.
 	caughtUp atomic.Pointer[func() bool]
 	signer   *replica.Signer
+	// nameLogs tells the followers of the logs that ended, while the server leads.
+	nameLogs func(ctx context.Context) error
 	// Of the record, shared by all who ask at once: how it stands, for the epoch a standby answers
 	// under, which each request has read after it came, so no older than one look of its own; and
 	// who is asked for a log, the same for a second.
@@ -118,10 +120,11 @@ func newReplication(ctx context.Context, front *front, values *configuration, le
 	if err != nil {
 		return nil, err
 	}
+	record := copiesRecord{leader: leader, files: repository.NewCopiesRepository()}
 	created := &replication{
 		emitter: front.emitter, leader: leader, signer: signer, repositories: repositories, files: files, directory: directory, askFor: askForMissing, loseAfter: loseAfter, reportsWithin: peerLives,
 		room: reached.room, floor: int64(values.execution.blobDiskFloorGibibytes) << 30,
-		record: copiesRecord{leader: leader, files: repository.NewCopiesRepository()}, closing: make(chan struct{}), confirmed: make(chan confirmation, 1),
+		record: record, closing: make(chan struct{}), confirmed: make(chan confirmation, 1),
 	}
 	created.seen.look = leader.View
 	created.logHolders.keeps, created.logHolders.look = time.Second, func(ctx context.Context) ([]replica.Leader, error) { return created.peers(ctx, peerLives) }
@@ -140,12 +143,7 @@ func newReplication(ctx context.Context, front *front, values *configuration, le
 		return nil, err // nothing counts as here that was not walked to its end
 	}
 	created.whileLeading(ctx)
-	if created.feed, err = replica.NewFeed(&replica.FeedOptions{
-		Repositories: repositories, Files: files, Now: created.now,
-		Complete: func() bool { return created.holdsAll() && leader.Available() == nil },
-		// No log is named ended before the record holds its length (S4).
-		EndedLogs: func(context.Context, []string) (map[string]int64, error) { return nil, nil },
-	}); err != nil {
+	if created.feed, err = created.newFeed(record, reached.logs); err != nil {
 		return nil, err
 	}
 	if created.follower, err = replica.NewFollower(&replica.FollowerOptions{
@@ -184,6 +182,7 @@ func (r *replication) application(ctx context.Context, options *applicationOptio
 		caughtUp := running.catchUp.CaughtUp
 		r.caughtUp.Store(&caughtUp)
 		running.catchUp.compare, running.catchUp.whole = r.compare, r.holdsAll
+		running.nameLogs = r.nameLogs
 	}
 	return running, err
 }

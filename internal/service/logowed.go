@@ -85,6 +85,8 @@ type LogMender struct {
 	source LogSource
 	// room is what is left of logFetchRoom.
 	room *semaphore.Weighted
+	// copies is told of a log that is whole before its end is recorded, nil where none is told.
+	copies logCopies
 	// claim is the dispatch's, nil on a server that dispatches to no agent.
 	claim func(ctx context.Context, logs []OwedLog)
 }
@@ -96,6 +98,13 @@ func NewLogMender(logs *runlog.Logs, source LogSource) (*LogMender, error) {
 	}
 	return &LogMender{logs: logs, source: source, room: semaphore.NewWeighted(logFetchRoom)}, nil
 }
+
+// logCopies is what is told of a log to copy, by its runlog.Name.
+type logCopies interface{ FilePut(name string, size int64) }
+
+// TellCopies has copies told of each agent's log that is whole as its agent reports it finished, so
+// that the standbys have it before anything waits for it (design B166).
+func (m *LogMender) TellCopies(copies logCopies) { m.copies = copies }
 
 // Claim has the dispatch claim every one of the logs that is not whole here, all at once.
 func (m *LogMender) Claim(ctx context.Context, logs ...OwedLog) {

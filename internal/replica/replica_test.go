@@ -475,6 +475,59 @@ func TestAFileThatArrivesCutTakesNoPlace(t *testing.T) {
 	require.Equal(t, int32(5), answers.Load(), "each spoilt answer was refused and the file asked again")
 }
 
+// A file the leader named and has no longer, a log pruned before its fetch or before its hash was
+// asked, keeps no standby incomplete (B166).
+func TestAFileTheLeaderHasNoLongerIsOwedNoMore(t *testing.T) {
+	t.Parallel()
+	for name, standbys := range map[string]string{"not copied yet": "", "a copy to compare": "one line\n"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			leader, standby := newLeading(t), newSide(t)
+			log := logName()
+			leader.write(t, log, "one line\n")
+			if standbys != "" {
+				standby.write(t, log, standbys)
+			}
+			prune := func(_ http.ResponseWriter, request *http.Request) bool {
+				if strings.HasSuffix(request.URL.Path, log) {
+					assert.NoError(t, os.RemoveAll(filepath.Dir(filepath.Join(leader.directory, filepath.FromSlash(log)))))
+				}
+				return false
+			}
+			leader.meddle.Store(&prune)
+
+			follower, _ := follow(t, leader, standby)
+
+			requireComplete(t, follower)
+		})
+	}
+}
+
+// A log that grew behind the line that named it is taken whole, under the hash it ends with.
+func TestALogThatGrewSinceItWasNamedIsTaken(t *testing.T) {
+	t.Parallel()
+	leader, standby := newLeading(t), newSide(t)
+	log := logName()
+	leader.write(t, log, "one line\n")
+	var grown sync.Once
+	grow := func(_ http.ResponseWriter, request *http.Request) bool {
+		if strings.HasSuffix(request.URL.Path, log) {
+			grown.Do(func() { leader.write(t, log, "one line\nand another\n") })
+		}
+		return false
+	}
+	leader.meddle.Store(&grow)
+
+	follower, _ := follow(t, leader, standby)
+
+	requireComplete(t, follower)
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		content, err := os.ReadFile(filepath.Join(standby.directory, filepath.FromSlash(log)))
+		assert.NoError(check, err)
+		assert.Equal(check, "one line\nand another\n", string(content))
+	}, time.Minute, 10*time.Millisecond)
+}
+
 // A side that is days behind loses what the leader no longer has: refs, repositories and files.
 func TestASideDaysBehindBecomesEqual(t *testing.T) {
 	t.Parallel()

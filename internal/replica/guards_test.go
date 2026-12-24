@@ -515,29 +515,44 @@ func TestAConnectionThatIsOverIsNotComplete(t *testing.T) {
 	stop()
 }
 
-// Two logs of one length may hold their parts in another order: the leader's is taken.
-func TestAnEndedLogOfTheSameLengthIsComparedByItsContent(t *testing.T) {
+// A log of the leader's name and length is the same log (B166), with its parts in another order
+// too: neither it nor its hash is asked, both stay whole as they are, and no event says anything
+// of it.
+func TestAnEndedLogOfTheSameLengthIsNotAskedFor(t *testing.T) {
 	t.Parallel()
 	leader, standby := newLeading(t), newSide(t)
-	name, same := logName(), logName()
+	name, short := logName(), logName()
 	leader.write(t, name, "part 1\npart 2\n")
 	standby.write(t, name, "part 2\npart 1\n")
-	leader.write(t, same, "alike")
-	standby.write(t, same, "alike")
-	var fetched atomic.Int32
+	leader.write(t, short, "part 1\npart 2\n")
+	standby.write(t, short, "part 1\n")
+	var asked atomic.Int32
 	counting := func(_ http.ResponseWriter, request *http.Request) bool {
-		if strings.Contains(request.URL.Path, "/runs/") && request.URL.RawQuery == "" {
-			fetched.Add(1)
+		if strings.HasSuffix(request.URL.Path, name) {
+			asked.Add(1)
 		}
 		return false
 	}
 	leader.meddle.Store(&counting)
 
-	follower, _ := follow(t, leader, standby)
+	var copies sync.Map
+	follower, stop := follow(t, leader, standby, func(options *replica.FollowerOptions) {
+		options.Emitter = wideevent.EmitterFunc(func(event *wideevent.Event) {
+			if fields := event.FieldsMap(); fields["name"] == "replica.copy" {
+				copies.Store(fields["replica"].(map[string]any)["key"], true)
+			}
+		})
+	})
 
 	requireComplete(t, follower)
-	requireEqual(t, leader, standby)
-	require.Equal(t, int32(1), fetched.Load(), "the log that is alike is not sent again")
+	stop()
+	require.Equal(t, map[string]string{name: "part 2\npart 1\n", short: "part 1\npart 2\n"}, standby.contents(t), "the shorter one is fetched")
+	require.Equal(t, map[string]string{name: "part 1\npart 2\n", short: "part 1\npart 2\n"}, leader.contents(t))
+	require.Zero(t, asked.Load())
+	_, told := copies.Load(name)
+	require.False(t, told, "nothing was copied")
+	_, told = copies.Load(short)
+	require.True(t, told)
 }
 
 // A copy that keeps failing: the copies are not complete, however new the failure.
@@ -857,4 +872,47 @@ func TestAVeryLongListIsQueuedQuickly(t *testing.T) { //nolint:paralleltest // a
 
 	// Seconds under the race detector; a queue that walks its list takes minutes.
 	require.Less(t, time.Since(began), time.Minute)
+}
+
+// asked notes what a follower asks the record about.
+type asked struct {
+	named
+	names sync.Map
+}
+
+func (a *asked) Named(ctx context.Context, names []string) (map[string]bool, error) {
+	for _, name := range names {
+		a.names.Store(name, true)
+	}
+	return a.named.Named(ctx, names)
+}
+
+// The removal of a file that is not here costs nothing (B166): a pass prunes thousands of runs at
+// once, and a standby may have none of their logs.
+func TestARemovalOfAFileThatIsNotHereAsksNobody(t *testing.T) {
+	t.Parallel()
+	leader, standby := newLeading(t), newSide(t)
+	there, absent := logName(), logName()
+	leader.write(t, there, "a log\n")
+	record := &asked{}
+	var confirmed atomic.Int32
+	counting := func(_ http.ResponseWriter, request *http.Request) bool {
+		if strings.HasSuffix(request.URL.Path, replica.StatePath) {
+			confirmed.Add(1)
+		}
+		return false
+	}
+	leader.meddle.Store(&counting)
+	follower, stop := follow(t, leader, standby, func(options *replica.FollowerOptions) { options.Record = record })
+	requireComplete(t, follower)
+	require.NoError(t, os.Remove(filepath.Join(leader.directory, filepath.FromSlash(there))))
+
+	leader.feed.FileRemoved(there)
+	leader.feed.FileRemoved(absent)
+
+	require.Eventually(t, func() bool { return len(standby.contents(t)) == 0 }, 10*time.Second, 10*time.Millisecond)
+	stop()
+	_, queried := record.names.Load(absent)
+	require.False(t, queried)
+	require.Equal(t, int32(1), confirmed.Load(), "for the file that was here")
 }

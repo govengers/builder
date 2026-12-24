@@ -53,3 +53,41 @@ func TestAKeysResultsAreReportedInOrder(t *testing.T) {
 		require.Equal(t, index+1, failures)
 	}
 }
+
+// What a change told now asks for goes ahead of the list's backlog, which is worked off newest
+// first (B166).
+func TestChangesToldGoBeforeTheListAndItsNewestFirst(t *testing.T) {
+	t.Parallel()
+	jobs := newQueue(time.Microsecond)
+	var mutex sync.Mutex
+	var ran []string
+	var sequence uint64
+	add := func(key string, listed bool) {
+		sequence++
+		jobs.add(&job{key: key, sequence: sequence, since: time.Now(), listed: listed, run: func(context.Context, int) error {
+			mutex.Lock()
+			defer mutex.Unlock()
+			ran = append(ran, key)
+			return nil
+		}})
+	}
+	add("listed 1", true)
+	add("listed 2", true)
+	add("listed 3", true)
+	add("told 1", false)
+	add("told 2", false)
+	add("listed 1", false) // told again while it waited in the list: it goes with the told
+
+	ctx, stop := context.WithCancel(t.Context())
+	var worker sync.WaitGroup
+	worker.Go(func() { jobs.work(ctx, func(string, int, error) {}) })
+	require.Eventually(t, func() bool {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return len(ran) == 5
+	}, 30*time.Second, time.Millisecond)
+	stop()
+	worker.Wait()
+
+	require.Equal(t, []string{"told 1", "told 2", "listed 1", "listed 3", "listed 2"}, ran)
+}

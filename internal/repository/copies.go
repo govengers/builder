@@ -3,10 +3,12 @@ package repository
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository/internal/sqlc"
 )
 
@@ -39,6 +41,33 @@ func (r *CopiesRepository) KeptLogs(ctx context.Context, connection *pgx.Conn, i
 		}
 	}
 	return kept, nil
+}
+
+// LogEnds answers how the logs of these runs, builds and units stand; an id nothing has is left
+// out.
+func (r *CopiesRepository) LogEnds(ctx context.Context, connection *pgx.Conn, ids []uuid.UUID) ([]model.LogEnd, error) {
+	rows, err := sqlc.New(connection).ListLogEnds(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("read how the logs stand: %w", mapError(err))
+	}
+	ends := make([]model.LogEnd, len(rows))
+	for index, row := range rows {
+		ends[index] = model.LogEnd{ID: row.ID, Generation: row.Generation, Over: row.Over, Length: row.LogBytes}
+	}
+	return ends, nil
+}
+
+// LogsOverSince answers the logs that ended within that long, those not over yet too.
+func (r *CopiesRepository) LogsOverSince(ctx context.Context, connection *pgx.Conn, within time.Duration) ([]model.LogEnd, error) {
+	rows, err := sqlc.New(connection).ListLogsOverSince(ctx, within.Seconds())
+	if err != nil {
+		return nil, fmt.Errorf("read the logs that ended: %w", mapError(err))
+	}
+	ends := make([]model.LogEnd, len(rows))
+	for index, row := range rows {
+		ends[index] = model.LogEnd{ID: row.ID, Generation: row.Generation, Over: row.Over, Length: row.LogBytes}
+	}
+	return ends, nil
 }
 
 // Projects answers which of these projects there are.

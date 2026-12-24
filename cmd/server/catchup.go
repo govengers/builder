@@ -25,6 +25,23 @@ type catchingUp struct {
 	// of what the record names is left to ask for (B166). Nil without one.
 	compare func(ctx context.Context)
 	whole   func() bool
+	// removeOwnLogs is service.RemoveOwnLogs, and raised says that it ran in this process.
+	removeOwnLogs func(ctx context.Context) error
+	raised        bool
+}
+
+// atTheRaise removes what this disk has of the logs this server writes itself (B163), once: a
+// server that resumes after a pause leads under the same epoch, and its logs are the current ones.
+// Nil without standbys, where a server's logs are its own from one start to the next.
+func (c *catchingUp) atTheRaise(ctx context.Context) error {
+	if c == nil || c.raised {
+		return nil
+	}
+	if err := c.removeOwnLogs(ctx); err != nil {
+		return fmt.Errorf("remove the logs written anew: %w", err)
+	}
+	c.raised = true
+	return nil
 }
 
 // newCatchUp is nil without standbys.

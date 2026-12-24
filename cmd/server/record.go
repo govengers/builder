@@ -5,11 +5,13 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
 	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/replica"
 	"github.com/govengers/builder/internal/repository"
 )
@@ -90,6 +92,24 @@ func (c copiesRecord) Projects(ctx context.Context, ids []uuid.UUID) (there map[
 		return err
 	})
 	return there, err
+}
+
+// logEnds answers how the logs of these runs, builds and units stand.
+func (c copiesRecord) logEnds(ctx context.Context, ids []uuid.UUID) (ends []model.LogEnd, err error) {
+	err = c.leader.Read(ctx, func(ctx context.Context, connection *pgx.Conn) (err error) {
+		ends, err = c.files.LogEnds(ctx, connection, ids)
+		return err
+	})
+	return ends, err
+}
+
+// logsOverSince answers the logs that ended within that long.
+func (c copiesRecord) logsOverSince(ctx context.Context, within time.Duration) (ends []model.LogEnd, err error) {
+	err = c.leader.Read(ctx, func(ctx context.Context, connection *pgx.Conn) (err error) {
+		ends, err = c.files.LogsOverSince(ctx, connection, within)
+		return err
+	})
+	return ends, err
 }
 
 // wanted are all files between agents the record names, a page at a time.

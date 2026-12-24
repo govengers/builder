@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"container/list"
 	"context"
+	"errors"
 	"math"
 	"sync"
 	"time"
@@ -18,7 +19,10 @@ type job struct {
 	since     time.Time
 	failures  int
 	notBefore time.Time
-	run       func(ctx context.Context, failures int) error
+	// listed is a job of the list a connection begins with: it waits behind every change told,
+	// and of those of the list the one that came last is taken first.
+	listed bool
+	run    func(ctx context.Context, failures int) error
 	// place is the job's index among the outstanding ones.
 	place int
 }
@@ -47,22 +51,29 @@ func (o *outstanding) Pop() any {
 	return last
 }
 
+// errNothing is what a job answers that found nothing to copy: done, and nothing to say of it.
+var errNothing = errors.New("replica: nothing to copy")
+
 // queue runs jobs, one of a key at a time: what comes for a key while it waits or runs folds into
-// one job. A failed job is tried again after retry.
+// one job. A failed job is tried again after retry. Changes told are run first come first, ahead of
+// the list's jobs, which are run newest first: the list names the logs in their runs' order, so
+// what ended last, which a reader is likeliest to want, comes first. Removals wait with the
+// list's jobs.
 type queue struct {
 	retry time.Duration
 
 	mutex sync.Mutex
-	// order holds the waiting jobs, first come first; waiting finds them by key.
-	order   *list.List
-	waiting map[string]*list.Element
-	running map[string]*job
-	pending outstanding
-	changed chan struct{} // closed and replaced by every change
+	// told and listed hold the waiting jobs in the order they are taken; waiting finds them by
+	// key.
+	told, listed *list.List
+	waiting      map[string]*list.Element
+	running      map[string]*job
+	pending      outstanding
+	changed      chan struct{} // closed and replaced by every change
 }
 
 func newQueue(retry time.Duration) *queue {
-	return &queue{retry: retry, order: list.New(), waiting: map[string]*list.Element{}, running: map[string]*job{}, changed: make(chan struct{})}
+	return &queue{retry: retry, told: list.New(), listed: list.New(), waiting: map[string]*list.Element{}, running: map[string]*job{}, changed: make(chan struct{})}
 }
 
 // add takes a change: it replaces what waits for its key.
@@ -73,12 +84,27 @@ func (q *queue) add(added *job) {
 		former := element.Value.(*job) //nolint:forcetypeassert // jobs only
 		added.sequence, added.failures, added.since = min(added.sequence, former.sequence), former.failures, former.since
 		heap.Remove(&q.pending, former.place)
-		element.Value = added
+		added.listed = added.listed && former.listed
+		if added.listed == former.listed {
+			element.Value = added
+		} else { // told now: it leaves the list's backlog
+			q.listed.Remove(element)
+			q.waiting[added.key] = q.told.PushBack(added)
+		}
 	} else {
-		q.waiting[added.key] = q.order.PushBack(added)
+		q.enqueue(added)
 	}
 	heap.Push(&q.pending, added)
 	q.wake()
+}
+
+// enqueue puts a job where it waits; the mutex is held.
+func (q *queue) enqueue(added *job) {
+	if added.listed {
+		q.waiting[added.key] = q.listed.PushFront(added)
+	} else {
+		q.waiting[added.key] = q.told.PushBack(added)
+	}
 }
 
 // oldest is the sequence of the oldest change not done yet, the largest number with none.
@@ -135,19 +161,21 @@ func (q *queue) take() (*job, <-chan struct{}, time.Duration) {
 	q.mutex.Lock()
 	defer q.mutex.Unlock()
 	now, pause := time.Now(), time.Hour
-	for element := q.order.Front(); element != nil; element = element.Next() {
-		waiting := element.Value.(*job) //nolint:forcetypeassert // jobs only
-		if q.running[waiting.key] != nil {
-			continue
+	for _, order := range []*list.List{q.told, q.listed} {
+		for element := order.Front(); element != nil; element = element.Next() {
+			waiting := element.Value.(*job) //nolint:forcetypeassert // jobs only
+			if q.running[waiting.key] != nil {
+				continue
+			}
+			if until := waiting.notBefore.Sub(now); until > 0 {
+				pause = min(pause, until)
+				continue
+			}
+			order.Remove(element)
+			delete(q.waiting, waiting.key)
+			q.running[waiting.key] = waiting
+			return waiting, nil, 0
 		}
-		if until := waiting.notBefore.Sub(now); until > 0 {
-			pause = min(pause, until)
-			continue
-		}
-		q.order.Remove(element)
-		delete(q.waiting, waiting.key)
-		q.running[waiting.key] = waiting
-		return waiting, nil, 0
 	}
 	return nil, q.changed, pause
 }
@@ -159,7 +187,7 @@ func (q *queue) finish(done *job, err error) int {
 	q.mutex.Lock()
 	defer q.mutex.Unlock()
 	heap.Remove(&q.pending, done.place)
-	if err != nil {
+	if err != nil && !errors.Is(err, errNothing) {
 		done.failures++
 		if element, found := q.waiting[done.key]; found {
 			newer := element.Value.(*job) //nolint:forcetypeassert // jobs only
@@ -168,7 +196,8 @@ func (q *queue) finish(done *job, err error) int {
 			heap.Fix(&q.pending, newer.place)
 		} else {
 			done.notBefore = time.Now().Add(q.retry)
-			q.waiting[done.key] = q.order.PushBack(done)
+			done.listed = false // a failed one is tried behind the changes told, ahead of the list
+			q.enqueue(done)
 			heap.Push(&q.pending, done)
 		}
 	}

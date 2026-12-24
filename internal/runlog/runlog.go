@@ -23,7 +23,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"sync"
 
 	"github.com/google/uuid"
@@ -104,7 +103,7 @@ func New(options *Options) (*Logs, error) {
 	if options == nil || !filepath.IsAbs(options.DataDirectory) {
 		return nil, errors.New("runlog: Options needs an absolute DataDirectory")
 	}
-	logs := &Logs{directory: filepath.Join(options.DataDirectory, "runs"), unplaced: filepath.Join(options.DataDirectory, unplaced), head: HeadBytes, tail: TailBytes, entries: map[logKey]*entry{}, pruning: map[uuid.UUID]bool{}}
+	logs := &Logs{directory: filepath.Join(options.DataDirectory, root), unplaced: filepath.Join(options.DataDirectory, unplaced), head: HeadBytes, tail: TailBytes, entries: map[logKey]*entry{}, pruning: map[uuid.UUID]bool{}}
 	if options.Head > 0 {
 		logs.head = options.Head
 	}
@@ -145,11 +144,7 @@ func (l *Logs) PathOf(run uuid.UUID, generation int64) string {
 }
 
 func (l *Logs) path(key logKey) string {
-	name := "log"
-	if key.generation > 1 {
-		name += "." + strconv.FormatInt(key.generation, 10)
-	}
-	return filepath.Join(l.Directory(key.run), name)
+	return filepath.Join(l.Directory(key.run), fileName(key.generation))
 }
 
 // Create opens the run's log for its one writer: ErrWriting while another writer has it open. A

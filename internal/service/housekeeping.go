@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -119,6 +120,8 @@ const (
 // the repositories' unreachable objects in exclusive windows (B117). The record's rows stay.
 type HousekeepingService struct {
 	blobs BlobSweeper
+	// copies is told of every log removed, nil without standbys.
+	copies interface{ FileRemoved(name string) }
 	// blobsMaximum bounds the files between agents together, 0 for no bound (B144).
 	blobsMaximum int64
 	pushedPacks  PackSweeper // nil: none
@@ -180,6 +183,9 @@ type HousekeepingServiceOptions struct {
 	Room *RoomLedger
 	// Blobs sweeps the files between agents (B144).
 	Blobs BlobSweeper
+	// Copies, when set, is told of every log removed, by its runlog.Name, so that the standbys
+	// drop theirs (B166).
+	Copies interface{ FileRemoved(name string) }
 	// BlobsMaximumBytes bounds the files between agents together: above it ended runs' files go
 	// (B144). Zero is no bound.
 	BlobsMaximumBytes int64
@@ -198,7 +204,7 @@ func NewHousekeepingService(options *HousekeepingServiceOptions) (*HousekeepingS
 		record: options.Record, remote: options.Remote, sandboxes: options.Sandboxes, executions: options.ExecutionService, logs: options.Logs,
 		reconciled: options.Reconciled, data: options.DataDirectory, retention: options.Retention, now: options.Now, serverExecutes: options.ServerExecutes,
 		cacheBound: cmp.Or(options.CacheProjectMaximumBytes, imagecache.DefaultProjectMaximumBytes),
-		remover:    remover{beforeOpen: options.BeforeOpen}, blobs: options.Blobs, blobsMaximum: options.BlobsMaximumBytes, pushedPacks: options.PushedPacks, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
+		remover:    remover{beforeOpen: options.BeforeOpen}, blobs: options.Blobs, copies: options.Copies, blobsMaximum: options.BlobsMaximumBytes, pushedPacks: options.PushedPacks, settleLockTimeout: cmp.Or(options.SettleLockTimeout, defaultSettleLockTimeout),
 	}
 	if service.now == nil {
 		service.now = time.Now
@@ -495,13 +501,45 @@ func (s *HousekeepingService) sweepRun(ctx context.Context, sweep *runSweep, id 
 		// A mark that committed in an earlier pass: its followers end before its log goes.
 		s.logs.Prune(id)
 		s.logs.Settle(id)
+		logs := s.logNames(sweep, directory, id)
 		report.discard(ctx, removing, path, inspected, kind)
+		s.tellRemoved(sweep, id, logs)
 	case model.RemoveWorkspaceOnly:
 		report.discard(ctx, removing, path+"/"+workspaceDirectory, workspace, kind)
 	case model.KeepDirectory:
 	}
 	if err := directory.Close(); err != nil {
 		report.failures = append(report.failures, err)
+	}
+}
+
+// logNames are the logs in a run's directory that the standbys are to be told of, none on a
+// server without them.
+func (s *HousekeepingService) logNames(sweep *runSweep, directory *os.Root, id uuid.UUID) []string {
+	if s.copies == nil {
+		return nil
+	}
+	entries, err := fs.ReadDir(directory.FS(), ".")
+	if err != nil {
+		sweep.report.failures = append(sweep.report.failures, fmt.Errorf("read the logs of run %s: %w", id, err))
+	}
+	var names []string
+	for _, entry := range entries {
+		name := path.Join(runsDirectory, id.String(), entry.Name())
+		if _, _, isLog := runlog.ParseName(name); isLog {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// tellRemoved tells the standbys of a run's logs once its directory left its place.
+func (s *HousekeepingService) tellRemoved(sweep *runSweep, id uuid.UUID, logs []string) {
+	if _, err := sweep.runs.Lstat(id.String()); !errors.Is(err, fs.ErrNotExist) {
+		return // still there: the next pass tries again
+	}
+	for _, name := range logs {
+		s.copies.FileRemoved(name)
 	}
 }
 

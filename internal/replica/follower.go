@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -309,7 +310,10 @@ var (
 	errLeaderChanged    = errors.New("replica: another server leads")
 	errLeaderIncomplete = errors.New("replica: the leader's copies are not complete")
 	errNotThere         = errors.New("replica: the other server does not have the file")
-	errNotVouched       = errors.New("replica: the leader does not say that it leads with complete copies")
+	// errGone is the other server's own word that the file is not on its disk, which a refused
+	// request does not say: what it has no longer, it names no longer, so nothing is owed of it.
+	errGone       = fmt.Errorf("replica: the file is gone: %w", errNotThere)
+	errNotVouched = errors.New("replica: the leader does not say that it leads with complete copies")
 )
 
 // watch ends the connection once it is lost who leads, or somebody else does.
@@ -467,7 +471,7 @@ func (s *session) take(line Line) error {
 	case KindRemoved:
 		// The word of a leader that is not complete removes nothing: its list, once it is,
 		// does.
-		s.follower.forget(func(name string) bool { return name != line.Path })
+		s.follower.forget(line.Path)
 		if s.leaderComplete.Load() {
 			s.removeFile(line.Path)
 		}
@@ -501,7 +505,7 @@ func (s *session) takeProject(line Line) {
 }
 
 func (s *session) copyProject(project uuid.UUID) {
-	s.add(s.repositories, project.String(), func(ctx context.Context, _ int) error {
+	s.add(s.repositories, project.String(), false, func(ctx context.Context, _ int) error {
 		err := s.follower.copyRepository(ctx, s.copyOf(ctx, project), s.leaderComplete.Load())
 		if err == nil {
 			s.deferRenewal(ctx, project)
@@ -738,12 +742,23 @@ func (s *session) takeFile(line Line) {
 		return // the leader has it, but not to copy
 	}
 	name, size := line.Path, line.Size
-	s.add(s.files, name, func(ctx context.Context, _ int) error { return s.fetch(ctx, name, size) })
+	// A log the list names that this connection found here at that size is that log (B166): no job
+	// is made of it, so a reconnect costs what it lacks. Short of room every name gets one.
+	if here, found := s.localFiles[name]; !s.listed && found && isLog(name) && here.Size == size && !s.follower.Short() {
+		return
+	}
+	// What the list names waits behind every change told meanwhile.
+	s.add(s.files, name, !s.listed, func(ctx context.Context, _ int) error { return s.fetch(ctx, name, size) })
 }
 
-// removeFile removes a file on the word of the leader, asked again right before.
+// removeFile removes a file on the word of the leader, asked again right before; of one that is
+// not here nobody is asked. A removal waits with the list's backlog, behind the copies told: the
+// leader prunes many at once, and a log that just ended does not wait for them.
 func (s *session) removeFile(name string) {
-	s.add(s.files, name, func(ctx context.Context, _ int) error {
+	s.add(s.files, name, true, func(ctx context.Context, _ int) error {
+		if _, here, err := s.follower.options.Files.Size(name); err != nil || !here {
+			return cmp.Or(err, errNothing)
+		}
 		if err := s.confirm(ctx); err != nil {
 			return err
 		}
@@ -768,7 +783,7 @@ func (s *session) takeListed() error {
 	}
 	for _, project := range projects {
 		if !s.listedProjects[project] {
-			s.add(s.repositories, project.String(), func(ctx context.Context, _ int) error {
+			s.add(s.repositories, project.String(), false, func(ctx context.Context, _ int) error {
 				if err := s.confirm(ctx); err != nil {
 					return err
 				}
@@ -780,7 +795,7 @@ func (s *session) takeListed() error {
 			})
 		}
 	}
-	s.follower.forget(func(name string) bool { return s.listedFiles[name] })
+	s.follower.forgetUnnamed(s.listedFiles)
 	for name, file := range s.localFiles {
 		if !s.listedFiles[name] && time.Since(file.Modified) >= unlistedGrace {
 			s.removeFile(name)
@@ -798,8 +813,13 @@ func (s *session) keeps(ctx context.Context, name string, size int64) (kept bool
 		return false, 0, err
 	}
 	if isLog(name) {
+		// The same name and length is the same log, and nothing is asked (B166): a follower that
+		// reconnects has every ended log already.
+		if here == size {
+			return true, 0, nil
+		}
 		kept, err = s.keepsLog(ctx, name, here, size)
-		if !kept && err == nil && here > size {
+		if !kept && err == nil {
 			lost = here
 		}
 		return kept, lost, err
@@ -811,9 +831,9 @@ func (s *session) keeps(ctx context.Context, name string, size int64) (kept bool
 	return sum == path.Base(name), 0, err
 }
 
-// keepsLog says whether the log here, of here bytes, begins with the leader's size bytes: the
-// same log, or a longer one of it. Two logs may differ at any length: the server's own are written
-// anew by a new leader, their parts perhaps in another order. A longer one that is kept is named.
+// keepsLog says whether the log here, of here bytes and longer than the leader's, begins with the
+// leader's size bytes. It may not: the server's own are written anew by a new leader, their parts
+// perhaps in another order. A longer one that is kept is named.
 func (s *session) keepsLog(ctx context.Context, name string, here, size int64) (bool, error) {
 	sum, err := s.follower.options.Files.HashFirst(name, size)
 	if err != nil {
@@ -824,7 +844,7 @@ func (s *session) keepsLog(ctx context.Context, name string, here, size int64) (
 		return false, err
 	}
 	same := leaders == sum
-	if same && here > size {
+	if same {
 		s.longerLog("replica.kept_longer_log", name, here, size)
 	}
 	return same, nil
@@ -846,7 +866,11 @@ func (s *session) leadersHash(ctx context.Context, name string, length int, quer
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode == http.StatusNotFound {
-		return "", fmt.Errorf("replica: the hash of %s: %w", name, errNotThere)
+		absent := errNotThere
+		if response.Header.Get(NotHereHeader) != "" {
+			absent = errGone
+		}
+		return "", fmt.Errorf("replica: the hash of %s: %w", name, absent)
 	}
 	if response.StatusCode == http.StatusConflict {
 		return "", fmt.Errorf("replica: the hash of %s: %w", name, errNotVouched)
@@ -867,16 +891,32 @@ func (s *session) leadersHash(ctx context.Context, name string, length int, quer
 // 404 too, which is also the answer to a refused signature: the file's removal, once told, takes
 // this copy's place.
 func (s *session) fetch(ctx context.Context, name string, size int64) error {
+	// The one place where a named file stops being owed without arriving: the leader says that it
+	// is not there (pruned or removed since it named it). Its removal, told or listed, follows.
+	err := s.copyNamed(ctx, name, size)
+	if errors.Is(err, errGone) {
+		return errNothing
+	}
+	return err
+}
+
+func (s *session) copyNamed(ctx context.Context, name string, size int64) error {
 	if !copied.MatchString(name) {
 		return fmt.Errorf("replica: the leader named %q, which is no copied file", name)
 	}
 	kept, lost, err := s.keeps(ctx, name, size)
-	if kept || err != nil {
+	if err != nil {
 		return err
 	}
+	if kept {
+		return errNothing
+	}
 	release, fits, err := s.follower.reserve(name, size)
-	if !fits || err != nil {
-		return err // without room it is lacked: a connection of a time with room lists it again
+	if err != nil {
+		return err
+	}
+	if !fits {
+		return errNothing // without room it is lacked: a connection of a time with room lists it again
 	}
 	defer release()
 	response, err := s.get(ctx, FilesPath+name)
@@ -884,8 +924,15 @@ func (s *session) fetch(ctx context.Context, name string, size int64) error {
 		return err
 	}
 	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusNotFound && response.Header.Get(NotHereHeader) != "" {
+		return fmt.Errorf("replica: the file %s: %w", name, errGone)
+	}
 	if response.StatusCode != http.StatusOK {
 		return fmt.Errorf("replica: the file %s: status %d", name, response.StatusCode)
+	}
+	// A log may have grown since it was named: all of it is taken then, under its own hash.
+	if said, err := strconv.ParseInt(response.Header.Get(SizeHeader), 10, 64); err == nil && isLog(name) {
+		size = max(size, said)
 	}
 	err = s.follower.options.Files.Put(name, func(output io.Writer) error {
 		hash := sha256.New()
@@ -906,12 +953,12 @@ func (s *session) fetch(ctx context.Context, name string, size int64) error {
 	return err
 }
 
-func (s *session) add(jobs *queue, key string, run func(context.Context, int) error) {
+func (s *session) add(jobs *queue, key string, listed bool, run func(context.Context, int) error) {
 	s.mutex.Lock()
 	sequence := s.next
 	s.next++
 	s.mutex.Unlock()
-	jobs.add(&job{key: key, sequence: sequence, since: time.Now(), run: run})
+	jobs.add(&job{key: key, sequence: sequence, since: time.Now(), listed: listed, run: run})
 }
 
 func (s *session) mark(moment time.Time, listed bool, value string) {
@@ -925,9 +972,13 @@ func (s *session) mark(moment time.Time, listed bool, value string) {
 
 // done reports one copy and settles the marks it held back.
 func (s *session) done(key string, failures int, err error) {
+	// A job that copied nothing has no event, unless settling fails: a list names every file there is.
+	nothing := errors.Is(err, errNothing)
+	if nothing {
+		err = nil
+	}
 	we := wideevent.Begin(s.follower.options.Emitter, "replica.copy")
 	we.String("replica.key", strings.ReplaceAll(key, "\n", " "))
-	defer we.Emit()
 	s.mutex.Lock()
 	if err != nil {
 		we.Int("replica.failures", failures).Failure(err)
@@ -938,8 +989,12 @@ func (s *session) done(key string, failures int, err error) {
 		delete(s.stuck, key)
 	}
 	s.mutex.Unlock()
-	if err := s.settle(); err != nil {
-		we.Failure(err)
+	settled := s.settle()
+	if settled != nil {
+		we.Failure(settled)
+	}
+	if !nothing || settled != nil {
+		we.Emit()
 	}
 }
 

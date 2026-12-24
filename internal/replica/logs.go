@@ -7,11 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"strconv"
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/govengers/builder/internal/runlog"
 )
 
 // What this server's copy of a log lacks, another replica may have (B163): a standby's copy of an
@@ -71,7 +72,7 @@ func (s *LogSources) LogBytes(ctx context.Context, log uuid.UUID, generation, fr
 	answers := make(chan answer, len(peers))
 	for _, peer := range peers {
 		go func() {
-			bytes, err := s.ask(ctx, peer, logFile(log, generation), from, length)
+			bytes, err := s.ask(ctx, peer, runlog.Name(log, generation), from, length)
 			answers <- answer{bytes, err}
 		}()
 	}
@@ -95,15 +96,6 @@ func (s *LogSources) LogBytes(ctx context.Context, log uuid.UUID, generation, fr
 		return longest, nil
 	}
 	return nil, errors.Join(failures...)
-}
-
-// logFile is the path of one generation of a log below the data directory, as runlog names it.
-func logFile(log uuid.UUID, generation int64) string {
-	name := "log"
-	if generation > 1 {
-		name += "." + strconv.FormatInt(generation, 10)
-	}
-	return path.Join("runs", log.String(), name)
 }
 
 // ask asks one replica; nothing and no error where it does not have the log. An answer whose
