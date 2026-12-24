@@ -70,6 +70,9 @@ func (k *gateKeys) AllowsAssignment(_ context.Context, _, assignment uuid.UUID) 
 type frameLog struct {
 	mutex  sync.Mutex
 	frames []string
+	// welcome is what Connected answers, connection the one it was given.
+	welcome    service.AgentWelcome
+	connection service.AgentConnection
 }
 
 func (l *frameLog) add(frame string) {
@@ -86,8 +89,9 @@ func (l *frameLog) taken() []string {
 	return frames
 }
 
-func (*frameLog) Connected(context.Context, uuid.UUID, int64, model.AgentConnection, service.AgentConnection) (service.AgentWelcome, error) {
-	return service.AgentWelcome{}, nil
+func (l *frameLog) Connected(_ context.Context, _ uuid.UUID, _ int64, _ model.AgentConnection, connection service.AgentConnection) (service.AgentWelcome, error) {
+	l.connection = connection
+	return l.welcome, nil
 }
 
 func (l *frameLog) Received(_ uuid.UUID, _ int64, frameType string, _ []byte) error {
@@ -133,17 +137,22 @@ type gated struct {
 	generation int64
 }
 
-func gatedConnection(t *testing.T, leader service.AgentLeadership) *gated {
+// gatedConnection is one with observed behind the gate; what the hello holds is the allowed
+// assignment.
+func gatedConnection(t *testing.T, leader service.AgentLeadership, observed *frameLog, holding ...model.HeldRun) *gated {
 	t.Helper()
-	made := &gated{keys: &gateKeys{allowed: uuid.New(), foreign: uuid.New()}, observed: &frameLog{}, connection: &recordedConnection{}, agent: uuid.New()}
+	made := &gated{keys: &gateKeys{allowed: uuid.New(), foreign: uuid.New()}, observed: observed, connection: &recordedConnection{}, agent: uuid.New()}
 	hub, err := service.NewAgentHub(&service.AgentHubOptions{
 		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: made.keys, ChangeFeed: quietFeed{}, Emitter: &testapplication.Events{},
 		Grace: time.Minute, Registerer: prometheus.NewRegistry(), PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy, Leadership: leader,
 	})
 	require.NoError(t, err)
+	if len(holding) > 0 {
+		made.keys.allowed = holding[0].Run
+	}
 	hub.SetObserver(made.observed)
 	made.hub = hub
-	made.generation, _, err = hub.Connect(t.Context(), made.agent, model.AgentConnection{Session: uuid.New()}, made.connection)
+	made.generation, _, err = hub.Connect(t.Context(), made.agent, model.AgentConnection{Session: uuid.New(), Holding: holding}, made.connection)
 	require.NoError(t, err)
 	return made
 }
@@ -158,7 +167,7 @@ func (g *gated) log(t *testing.T, assignment uuid.UUID) {
 // and a record that does not answer closes the connection (B175).
 func TestEveryFrameNamingAnAssignmentIsHeldToTheKeysProjects(t *testing.T) {
 	t.Parallel()
-	made := gatedConnection(t, nil)
+	made := gatedConnection(t, nil, &frameLog{})
 	hub, keys, observed, connection, agent, generation := made.hub, made.keys, made.observed, made.connection, made.agent, made.generation
 	send := func(assignment uuid.UUID) []string {
 		t.Helper()
@@ -186,7 +195,7 @@ func TestEveryFrameNamingAnAssignmentIsHeldToTheKeysProjects(t *testing.T) {
 // repeated frame asks nothing; an agent can invent only so many the hub keeps (B175).
 func TestTheGatesRefusalsAreKeptAndBounded(t *testing.T) {
 	t.Parallel()
-	gated := gatedConnection(t, nil)
+	gated := gatedConnection(t, nil, &frameLog{})
 	invented := uuid.New()
 
 	for range 3 {
@@ -206,21 +215,27 @@ func TestTheGatesRefusalsAreKeptAndBounded(t *testing.T) {
 	require.Empty(t, gated.observed.taken())
 }
 
-// A paused leader, which cannot read the key, keeps the connection and lets no frame through; once
-// it leads again it closes it, so the agent says what was dropped anew (B81, B175).
-func TestAPausedLeadersGateKeepsTheConnectionUntilItLeadsAgain(t *testing.T) {
+// A paused leader, which cannot read the key, keeps the connection and takes the frames of what
+// the agent was assigned, at its welcome or later, and of what its hello holds; only a frame that
+// names something else is dropped (B81, B175).
+func TestAPausedLeadersGateTakesTheAgentsOwnFrames(t *testing.T) {
 	t.Parallel()
 	leader := &gateLeadership{}
-	gated := gatedConnection(t, leader)
+	welcomed, assigned, held := uuid.New(), uuid.New(), uuid.New()
+	observed := &frameLog{welcome: service.AgentWelcome{Assignments: []protocol.Assign{{Assignment: welcomed, ProjectName: "builder"}}}}
+	gated := gatedConnection(t, leader, observed, model.HeldRun{Run: held, Fence: 1})
+	require.NoError(t, observed.connection.Send(protocol.Assign{Assignment: assigned, ProjectName: "builder"}))
+	asked := gated.keys.asked.Load()
 	leader.paused.Store(true)
 	gated.keys.unread.Store(true)
 
-	gated.log(t, gated.keys.allowed)
+	for _, own := range []uuid.UUID{welcomed, assigned, held} {
+		gated.log(t, own)
+		require.Len(t, observed.taken(), 1)
+	}
+	require.Equal(t, asked, gated.keys.asked.Load(), "none of them asked the record")
+	gated.log(t, uuid.New())
 
-	require.Empty(t, gated.observed.taken())
+	require.Empty(t, observed.taken())
 	require.Zero(t, gated.connection.closed())
-	leader.paused.Store(false)
-	gated.keys.unread.Store(false)
-	gated.hub.Restored()
-	require.Eventually(t, func() bool { return gated.connection.closed() == protocol.CloseNotLeader }, 5*time.Second, 10*time.Millisecond)
 }
