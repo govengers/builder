@@ -10,6 +10,7 @@ import (
 
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/govengers/builder/internal/leaderaddress"
 	"github.com/govengers/builder/internal/leadership"
@@ -78,6 +79,14 @@ func peerAddress(podAddress string, bound net.Addr) string {
 // addressRunner keeps a server named as the leader of epoch until ctx ends (leaderaddress.Address).
 type addressRunner interface {
 	Run(ctx context.Context, epoch int64, superseded func(why error)) error
+}
+
+// announce keeps the clients of a cluster's Service sent here while this server leads (B164);
+// without LEADER_SERVICE it does nothing.
+func (f *front) announce(ctx context.Context, group *errgroup.Group, leader *leadership.Leader) {
+	if f.address != nil {
+		group.Go(recovering(func() error { return keepPublished(ctx, leader, f.address) }))
+	}
 }
 
 // keepPublished names this server as the leader for exactly as long as it leads: a pause, a deposal

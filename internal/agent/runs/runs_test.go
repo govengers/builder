@@ -34,6 +34,7 @@ type executions struct {
 	started map[runs.Pair]chan struct{}
 	ends    map[runs.Pair]chan protocol.Outcome
 	calls   []runs.Pair
+	ages    map[runs.Pair]int64 // AssignedSeconds as each execution got it
 	stopped []runs.Pair
 	// failRemovals are the removals that leave something before one succeeds.
 	failRemovals atomic.Int32
@@ -44,7 +45,7 @@ type executions struct {
 }
 
 func newExecutions() *executions {
-	return &executions{started: map[runs.Pair]chan struct{}{}, ends: map[runs.Pair]chan protocol.Outcome{}}
+	return &executions{started: map[runs.Pair]chan struct{}{}, ends: map[runs.Pair]chan protocol.Outcome{}, ages: map[runs.Pair]int64{}}
 }
 
 func (e *executions) channels(key runs.Pair) (chan struct{}, chan protocol.Outcome) {
@@ -57,10 +58,17 @@ func (e *executions) channels(key runs.Pair) (chan struct{}, chan protocol.Outco
 	return e.started[key], e.ends[key]
 }
 
+func (e *executions) ageOf(key runs.Pair) int64 {
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	return e.ages[key]
+}
+
 func (e *executions) Execute(ctx context.Context, assign protocol.Assign, started func(at time.Time)) runs.Execution {
 	key := runs.Pair{Assignment: assign.Assignment, Fence: assign.Fence}
 	e.mutex.Lock()
 	e.calls = append(e.calls, key)
+	e.ages[key] = assign.AssignedSeconds
 	e.mutex.Unlock()
 	begun, end := e.channels(key)
 	if digests := e.moved[key]; digests != nil {
@@ -525,6 +533,37 @@ func TestAnAssignWithoutAFreeSlotWaits(t *testing.T) {
 		e, ok := frame.(protocol.AssignmentEvent)
 		return ok && e.Type == protocol.TypeStarted && e.Assignment == second
 	})
+}
+
+// Under a leader with standbys the age of an assignment counts its wait for a slot on the agent
+// too; without them nothing is counted here.
+func TestAnAssignmentsAgeCountsItsWaitOnTheAgent(t *testing.T) {
+	t.Parallel()
+	for name, tested := range map[string]struct {
+		fence protocol.FenceBound
+		age   int64
+	}{"a leader with standbys": {fence: 20, age: 90}, "one without": {}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var passed atomic.Int64
+			began := time.Now()
+			agent := newMachineWith(t, 1, nil, func(options *runs.Options) {
+				options.Now = func() time.Time { return began.Add(time.Duration(passed.Load())) }
+			})
+			agent.wire.welcomed(1)
+			agent.Welcomed(protocol.Welcome{Type: protocol.TypeWelcome, Generation: 1, FenceSeconds: tested.fence})
+			first, second := uuid.New(), uuid.New()
+			require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, first, 1, 1)))
+			require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, second, 1, 2)))
+
+			passed.Store(int64(90 * time.Second))
+			agent.executions.end(runs.Pair{Assignment: first, Fence: 1})
+
+			require.Eventually(t, func() bool { return len(agent.executions.callsOf()) == 2 }, 5*time.Second, 5*time.Millisecond)
+			require.Equal(t, tested.age, agent.executions.ageOf(runs.Pair{Assignment: second, Fence: 1}))
+			require.Zero(t, agent.executions.ageOf(runs.Pair{Assignment: first, Fence: 1}))
+		})
+	}
 }
 
 // The self-fence stops every executing pair and keeps them abandoned until a welcome took the list:

@@ -50,6 +50,9 @@ type builder struct {
 	process   *exec.Cmd
 	// metricsURL is the server's /metrics, known with its address.
 	metricsURL string
+	// blackHoled says that the test cut the server's database off: a call that goes nowhere may
+	// hold its stop up until it ends itself.
+	blackHoled bool
 }
 
 // serverEvents are the wide events a server wrote, as JSON lines.
@@ -229,7 +232,10 @@ func (b *builder) stop(t *testing.T) {
 		}
 		t.Fatalf("the server did not stop within %s of SIGTERM; its events and goroutines:\n%s", stopTimeout, b.events.text())
 	}
-	require.NoError(t, *b.exit, "the server stops cleanly on SIGTERM (LAY-003)")
+	if b.blackHoled && *b.exit != nil && strings.Contains(b.events.text(), `"shutdown.forced"`) {
+		return // exit 1, by design (B160)
+	}
+	require.NoError(t, *b.exit, "the server stops cleanly on SIGTERM (LAY-003); its events:\n%s", b.events.text())
 }
 
 // stopTimeout bounds a server's stop on SIGTERM: its drain's own bound (30 s) and some margin.

@@ -218,7 +218,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	})
 	result.Stages.Fetch = &fetched
 	outcome := protocol.OutcomeOf(job.judged(result))
-	results, failed := resultsOf(ctx, began, job, &result) // after `exited`, before the release (B123)
+	results, failed := resultsOf(ctx, assignedAt(began, assign), job, &result) // after `exited`, before the release (B123)
 	if failed != nil {
 		outcome, results = *failed, nil
 	}
@@ -240,10 +240,16 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 // its timeout.
 const resultsGrace = 5 * time.Minute
 
+// assignedAt is when the leader's record gave the assignment to this agent, from which the
+// leader counts: a welcome's assign is older than the execution it begins.
+func assignedAt(began time.Time, assign protocol.Assign) time.Time {
+	return began.Add(-time.Duration(assign.AssignedSeconds) * time.Second)
+}
+
 // resultsOf takes the job's results by the time the leader would end the run: an upload the server
 // goes on refusing for now ends then, while a paused leader ends nothing.
-func resultsOf(ctx context.Context, began time.Time, made job, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
-	bounded, cancel := context.WithDeadline(ctx, began.Add(preparationBudget+made.timeout+resultsGrace))
+func resultsOf(ctx context.Context, assigned time.Time, made job, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
+	bounded, cancel := context.WithDeadline(ctx, assigned.Add(preparationBudget+made.timeout+resultsGrace))
 	defer cancel()
 	return made.results(bounded, result)
 }

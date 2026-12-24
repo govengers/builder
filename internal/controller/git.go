@@ -169,8 +169,15 @@ func (c *GitController) receive(ginContext *gin.Context) {
 // said so ends the answer cut short, and is answered nil.
 func (c *GitController) takePush(ctx context.Context, ginContext *gin.Context, push service.Push, input io.Reader) error {
 	output := flushingWriter{ginContext.Writer}
-	if !c.intake.KeepsPushes() {
-		return c.intake.Receive(ctx, push, input, output)
+	// Over HTTP/1.0 a cut answer looks like a whole one: such a push waits for its report too.
+	if !c.intake.KeepsPushes() && ginContext.Request.ProtoAtLeast(1, 1) {
+		err := c.intake.Receive(ctx, push, input, output)
+		if errors.Is(err, service.ErrNotTaken) {
+			wideevent.FromContext(ctx).Failure(err)
+			cutShort(ginContext, err) // git may have its "ok": only a cut answer fails the push
+			return nil
+		}
+		return err
 	}
 	report := &heldReport{to: output}
 	err := c.intake.Receive(ctx, push, input, report)
@@ -203,15 +210,30 @@ func notTaken(err error) string {
 	return "builder: the push was not taken" + model.PushAgain
 }
 
-// cutShort ends the answer of a push that was not taken, on a server with standbys: its client
-// must not count it as landed, since this server may be the only one that has it (B167). Where no
-// side band can say so (heldReport), receive-pack's "ok" may be out already, so the connection is
-// cut; git then reports a failure,
+// cutAnswerKey marks, on a request, an answer to be cut.
+const cutAnswerKey = "builder.cut_answer"
+
+// CutAnswers cuts the answer of a request whose handler asked for it, by closing the connection
+// (http.ErrAbortHandler). It is mounted outside the request's wide event: a cut that is meant is
+// no panic of the request's, and the event keeps why it failed.
+func CutAnswers() gin.HandlerFunc {
+	return func(ginContext *gin.Context) {
+		ginContext.Next()
+		if ginContext.GetBool(cutAnswerKey) {
+			panic(http.ErrAbortHandler)
+		}
+	}
+}
+
+// cutShort ends the answer of a push that was not taken: its client must not count it as landed
+// (B66), with standbys also because this server may be the only one that has it (B167). Where no
+// side band can say so (heldReport, and every push without standbys), receive-pack's "ok" may be
+// out already, so the connection is cut; git then reports a failure,
 // over HTTP/1.1 and HTTP/2. Before the first byte a status says it.
 func cutShort(ginContext *gin.Context, err error) {
 	switch {
 	case ginContext.Writer.Written():
-		panic(http.ErrAbortHandler)
+		ginContext.Set(cutAnswerKey, true) // CutAnswers cuts it, behind the request's event
 	case errors.Is(err, model.ErrConflict):
 		writeRouteError(ginContext, err)
 	default:

@@ -27,10 +27,11 @@ type runCopy struct {
 	ending     bool
 	stop       func() bool // the logCompletion timer of an ended run
 	end        int64       // the length of the agent's closed file (logEnd), -1 before
-	// asked is the offset the last resend asked for, at askedAt: a gap is asked for once until
-	// the copy moves past it or resendAgain passed.
-	asked   int64
-	askedAt time.Time
+	// asked is the offset the last resend asked for, at askedAt, of the agent's connection
+	// askedOf: a gap is asked for once of a connection until the copy moves past it or
+	// resendAgain passed, and the next connection is asked anew.
+	asked, askedOf int64
+	askedAt        time.Time
 }
 
 // resendAgain is how long a resend of one offset stands before it is asked again.
@@ -99,6 +100,11 @@ func (d *AgentDispatch) copierOf(key, run uuid.UUID, fence int64) *runCopy {
 	defer d.mutex.Unlock()
 	current := d.copies[run]
 	if current == nil {
+		// frames of a pair whose `settled` waits are taken also after its copy closed: the copy's
+		// bound and the wait's are two clocks (B163)
+		if entry := d.settles[settlePair{agent: key, assignment: run, fence: fence}]; entry != nil && entry.waiting {
+			return d.reclaimLog(run, dispatched{agent: key, fence: fence}, entry.generation)
+		}
 		owner, owned := d.running[run]
 		if !owned || owner.agent != key || owner.fence != fence {
 			return nil
@@ -110,6 +116,16 @@ func (d *AgentDispatch) copierOf(key, run uuid.UUID, fence int64) *runCopy {
 		return nil
 	}
 	return current
+}
+
+// reclaimLog opens an ended log's copy again, nil where another writer has the log. The caller
+// holds the mutex.
+func (d *AgentDispatch) reclaimLog(run uuid.UUID, owner dispatched, generation int64) *runCopy {
+	d.endLogIn(run, owner, generation, logCompletion)
+	if current := d.copies[run]; current != nil && current.fence == owner.fence && current.copier != nil {
+		return current
+	}
+	return nil
 }
 
 // Append writes a frame into the copy, which has its copier.
@@ -128,6 +144,8 @@ func (d *AgentDispatch) copyOf(run uuid.UUID) *runCopy {
 // tried, and the copy of an ended run whose agent closed its file at no more than size closes,
 // unless another has taken its place meanwhile.
 func (d *AgentDispatch) copied(run uuid.UUID, measured *runCopy, size int64) {
+	send := func() {}
+	defer func() { send() }() // once unlocked
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	for registered, verdict := range d.verdicts {
@@ -135,6 +153,7 @@ func (d *AgentDispatch) copied(run uuid.UUID, measured *runCopy, size int64) {
 			signal(verdict.wake)
 		}
 	}
+	send = d.decide(settlePair{agent: measured.agent, assignment: run, fence: measured.fence})
 	if current := d.copies[run]; current != nil && current == measured && current.ending && current.end >= 0 && size >= current.end {
 		d.closeCopy(run)
 	}
@@ -178,11 +197,11 @@ func (d *AgentDispatch) askResend(key, run uuid.UUID, offset int64, measured *ru
 	current := d.copies[run]
 	if current != measured {
 		agent = nil
-	} else if current != nil {
-		if current.asked == offset && time.Since(current.askedAt) < resendAgain {
+	} else if current != nil && agent != nil {
+		if current.asked == offset && current.askedOf == agent.generation && time.Since(current.askedAt) < resendAgain {
 			agent = nil // asked already: the agent is sending from there
 		} else {
-			current.asked, current.askedAt = offset, time.Now()
+			current.asked, current.askedOf, current.askedAt = offset, agent.generation, time.Now()
 		}
 	}
 	d.mutex.Unlock()
@@ -207,7 +226,13 @@ func (d *AgentDispatch) logNeeded(key uuid.UUID, finished protocol.Finished) int
 // endLog takes the agent's logEnd: the copy of the ended run closes once it has the bytes, which
 // are asked for when it lacks them (B89).
 func (d *AgentDispatch) endLog(key uuid.UUID, end protocol.LogEnd) {
+	send := func() {}
+	defer func() { send() }() // once unlocked
 	d.mutex.Lock()
+	pair := settlePair{agent: key, assignment: end.Assignment, fence: end.Fence}
+	if entry := d.settles[pair]; entry != nil {
+		entry.end = end.Bytes
+	}
 	current := d.copies[end.Assignment]
 	if current == nil {
 		if owner, owned := d.running[end.Assignment]; owned && owner.agent == key && owner.fence == end.Fence {
@@ -216,11 +241,13 @@ func (d *AgentDispatch) endLog(key uuid.UUID, end protocol.LogEnd) {
 		}
 	}
 	if current == nil || current.agent != key || current.fence != end.Fence {
+		send = d.decide(pair)
 		d.mutex.Unlock()
 		return
 	}
 	current.end = end.Bytes
 	size := d.logSizeLocked(end.Assignment, current.generation)
+	send = d.decide(pair)
 	d.mutex.Unlock()
 	if size < end.Bytes {
 		d.askResend(key, end.Assignment, size, current)

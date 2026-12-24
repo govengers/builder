@@ -113,7 +113,8 @@ func NewRouter(options *Options) (*gin.Engine, error) {
 		return nil, err
 	}
 	router := gin.New()
-	router.Use(recovery(), wideEvents, countQueries, requestMetrics, crossOrigin)
+	// The metrics are outside CutAnswers: a cut answer counts as the failed request it is.
+	router.Use(recovery(), requestMetrics, controller.CutAnswers(), wideEvents, countQueries, crossOrigin)
 	router.NoRoute(notFound(options.UI))
 	telemetryginadapter.RegisterHealthRoutes(router, options.Health)
 	router.GET(VersionPath, func(ginContext *gin.Context) { ginContext.JSON(http.StatusOK, version{Version: options.Version}) })

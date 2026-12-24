@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/git"
+	"github.com/govengers/builder/internal/model"
 )
 
 // attemptsOf answers how often retrying runs an attempt that fails once with stderr and then
@@ -75,7 +76,6 @@ func TestAFinalRefusalIsNotPushedAgain(t *testing.T) {
 	for name, refusal := range map[string]string{
 		"a pack that is too large":   "remote: fatal: pack exceeds maximum allowed size (limit 524288000)\nerror: remote unpack failed: index-pack abnormal exit",
 		"a ref the run may not make": "remote: builder: this push may create refs/runs/x only, not refs/heads/main",
-		"a ref pushed already":       "remote: builder: refs/runs/x was pushed already; a run takes one push",
 		"a project that is gone":     "fatal: repository 'https://example.com/git/gone.git/' not found",
 		"a key that is not taken":    "error: RPC failed; HTTP 401 curl 22",
 		"a forbidden push":           "fatal: unable to access 'https://example.com/': The requested URL returned error: 403",
@@ -86,4 +86,6 @@ func TestAFinalRefusalIsNotPushedAgain(t *testing.T) {
 		require.Equal(t, 1, attemptsOf(t, refusal+cut), name)
 	}
 	require.Equal(t, 2, attemptsOf(t, "error: remote unpack failed: unable to write"+cut), "an unpack that failed may pass")
+	require.Equal(t, 2, attemptsOf(t, "remote: builder: refs/runs/x was pushed already; the commit 0123 is the one that runs"+model.PushAgain+cut),
+		"a ref there is asked for again: the run may wait still")
 }

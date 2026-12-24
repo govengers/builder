@@ -282,7 +282,7 @@ func (c *AgentSocketController) welcome(socket *agentSocket, key uuid.UUID, proj
 func heldRuns(key uuid.UUID, hello *protocol.Hello) []model.HeldRun {
 	held := make([]model.HeldRun, 0, len(hello.Holding))
 	for _, run := range hello.HeldAssignments() {
-		entry := model.HeldRun{Run: run.Assignment, Fence: run.Fence, ResultsFollow: run.UnitResults != nil}
+		entry := model.HeldRun{Run: run.Assignment, Fence: run.Fence, LogBytes: run.LogBytes, ResultsFollow: run.UnitResults != nil}
 		if run.Outcome != nil {
 			entry.Verdict = &model.AgentVerdict{
 				Agent: key, Fence: run.Fence, Digest: run.Digest, LogBytes: run.LogBytes, AgentStages: run.Stages, AgentLoad: run.Load,

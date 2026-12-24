@@ -139,4 +139,16 @@ func TestAServerIsStandbyReadyWhenItLeadsOrIsWarm(t *testing.T) {
 	require.NoError(t, drainer{health: waiting, wait: wait}.drain(t.Context(), &http.Server{ReadHeaderTimeout: time.Second}, nil))
 	require.Equal(t, http.StatusServiceUnavailable, status(standbyRoute), "a draining server")
 	require.Equal(t, http.StatusServiceUnavailable, status(health.ReadinessRoute))
+
+	// among standbys every such refusal says when to come again; liveness is none
+	waiting.standbys, waiting.unavailable = true, unavailableHandler(probes)
+	retryAfter := func(route string) string {
+		recorded := httptest.NewRecorder()
+		waiting.ServeHTTP(recorded, httptest.NewRequestWithContext(t.Context(), http.MethodGet, route, nil))
+		return recorded.Header().Get("Retry-After")
+	}
+	for _, route := range []string{standbyRoute, health.ReadinessRoute, "/api/v1/runs"} {
+		require.Equal(t, retryAfterSeconds, retryAfter(route), route)
+	}
+	require.Empty(t, retryAfter(health.LivenessRoute))
 }

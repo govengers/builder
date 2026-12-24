@@ -173,6 +173,23 @@ func TestAnUploadEndsWithTheRunsBound(t *testing.T) {
 	assert.Equal(t, protocol.Outcome{Verdict: "errored", Summary: "the output cover.out could not be uploaded"}, *outcome)
 }
 
+// An assign sent again counts from the record's assignment, not from this execution's start.
+func TestAnUploadOfAnAssignSentAgainEndsWithTheLeadersBound(t *testing.T) {
+	t.Parallel()
+	executions := executionsWithFiles(t, &refusing{})
+	declares := command(func(assign *protocol.Assign) {
+		assign.Outputs, assign.Timeout = []string{"cover.out"}, 60
+		assign.AssignedSeconds = int64((15*time.Minute+time.Minute+5*time.Minute)/time.Second) - 1
+	})
+	bounded, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	outcome := agent.ResultsOf(bounded, executions, time.Now(), declares, ended(t, model.VerdictGreen, 0, map[string]string{"cover.out": "1"}))
+
+	require.NoError(t, bounded.Err(), "the run's bound ended it, not the test's")
+	require.NotNil(t, outcome)
+}
+
 // An input that is a program is kept by the host: a second follower on it asks the server for
 // nothing (B143, B168).
 func TestAProgramTwoFollowersAreGivenIsFetchedOnce(t *testing.T) {

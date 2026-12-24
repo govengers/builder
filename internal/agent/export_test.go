@@ -101,7 +101,7 @@ func ResultsOf(ctx context.Context, e Executions, began time.Time, assign protoc
 		return refused
 	}
 	defer made.done()
-	_, failed := resultsOf(ctx, began, made, &result)
+	_, failed := resultsOf(ctx, assignedAt(began, assign), made, &result)
 	return failed
 }
 

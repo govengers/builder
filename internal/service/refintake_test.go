@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -765,7 +768,7 @@ func TestTheSilentTailOfAPushStaysWithinOneRecoveryWindow(t *testing.T) {
 	caller.Write("pushed.go", "package pushed\n")
 
 	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
-	require.NoError(t, err, "receive-pack reported the ref: %s", output)
+	require.Error(t, err, "receive-pack reported the ref, and the push was not taken: %s", output)
 	request := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
 	require.Contains(t, request["error"], "could not be accepted", "the count found no free count and the keep failed until the window ended: %v", request)
 	taking, keeping := testapplication.Receive(t, deadlines, testapplication.AwaitDeadline, "deadlines"), testapplication.Receive(t, deadlines, testapplication.AwaitDeadline, "deadlines")
@@ -904,25 +907,65 @@ func TestAPushWhoseCountWindowRanOutBeforeItsCountIsKept(t *testing.T) {
 }
 
 // A count that fails within its part of the window for a reason of its own (here its walk of the
-// tree) still fails the push: only the window's end keeps a push for a later count (B92).
+// tree) still fails the push: only the window's end keeps a push for a later count (B92). The ref
+// landed and the run is not taken: git hears a failure, however receive-pack itself ended.
 func TestACountThatFailsWithinItsWindowFailsThePush(t *testing.T) {
 	t.Parallel()
-	trees := &scriptedTrees{failing: 1}
-	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		RecoveryTimeout: keepingWindow, KeepReserve: keepingReserve,
-	}))
-	project(t, application)
-	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
-	require.NoError(t, err)
-	caller := testapplication.NewCheckout(t)
-	caller.Write("pushed.go", "package pushed\n")
-	output, err := caller.Push(application.Server.URL+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
-	require.NoError(t, err, "receive-pack reported the ref: %s", output)
+	for name, tested := range map[string]struct {
+		remote func(*git.Repositories) service.Remote
+		old    bool // the push comes over HTTP/1.0, where no cut shows
+	}{
+		"receive-pack ended well":                    {},
+		"receive-pack was cut off behind its report": {remote: func(remote *git.Repositories) service.Remote { return cutBehindReport{remote} }},
+		"the push comes over HTTP/1.0":               {old: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			trees := &scriptedTrees{failing: 1}
+			application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
+				RecoveryTimeout: keepingWindow, KeepReserve: keepingReserve, IntakeRemote: tested.remote,
+			}))
+			project(t, application)
+			requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+			require.NoError(t, err)
+			caller := testapplication.NewCheckout(t)
+			caller.Write("pushed.go", "package pushed\n")
+			server := application.Server.URL
+			if tested.old {
+				server = asHTTP10(t, application.Server.Config.Handler)
+			}
+			output, err := caller.Push(server+"/git/builder.git", requested.ID.String(), *requested.PushToken, caller.Snapshot()+":"+requested.RefName)
+			require.Error(t, err, "receive-pack reported the ref, and the push was not taken: %s", output)
+			if tested.old {
+				require.Contains(t, output, "the push was not taken"+model.PushAgain, "told, not cut")
+			}
 
-	pushed := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
-	require.Equal(t, "failure", pushed["outcome"], "failed, not kept: %v", pushed)
-	require.Contains(t, pushed["error"], "a moment's trouble")
-	require.Zero(t, application.Execution.Intake.WaitingCounts(), "not kept for a later count")
+			pushed := application.Events.AwaitFields(t, map[string]string{"name": "http.request", "run.id": requested.ID.String(), "request.path": "/git/builder.git/git-receive-pack"})
+			require.Equal(t, "failure", pushed["outcome"], "failed, not kept: %v", pushed)
+			require.Contains(t, pushed["error"], "a moment's trouble")
+			require.NotContains(t, pushed, "panic", "the cut is meant, and no panic of the request's")
+			require.Zero(t, application.Execution.Intake.WaitingCounts(), "not kept for a later count")
+		})
+	}
+}
+
+// asHTTP10 serves handler as to requests of HTTP/1.0, as behind a proxy that speaks it.
+func asHTTP10(t *testing.T, handler http.Handler) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		request.Proto, request.ProtoMinor = "HTTP/1.0", 0
+		handler.ServeHTTP(writer, request)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// cutBehindReport is git whose receive-pack ends with an error once it reported the ref, as at a
+// pause.
+type cutBehindReport struct{ *git.Repositories }
+
+func (c cutBehindReport) Receive(ctx context.Context, project, run uuid.UUID, input io.Reader, output io.Writer) error {
+	return errors.Join(c.Repositories.Receive(ctx, project, run, input, output), context.Canceled)
 }
 
 // A landed push kept for a later count is forgotten once its run leaves `waiting`, whichever way:

@@ -85,9 +85,11 @@ type AgentGeneration struct {
 // HeldRun is a run an agent holds, with the fence of its assignment (B86) and, when it kept the
 // run's outcome, its report of the run's end.
 type HeldRun struct {
-	Run     uuid.UUID
-	Fence   int64
-	Verdict *AgentVerdict
+	Run   uuid.UUID
+	Fence int64
+	// LogBytes is how long the agent says its log of the run is (B89).
+	LogBytes int64
+	Verdict  *AgentVerdict
 	// ResultsFollow says the verdict names unit results (B123): it is recorded from the finished
 	// the agent sends again with them, never from the hello.
 	ResultsFollow bool

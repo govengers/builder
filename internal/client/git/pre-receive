@@ -41,8 +41,12 @@ if [ "$commands" -ne 1 ]; then
     echo "builder: a push holds exactly one ref, $expected" >&2
     exit 1
 fi
-if git rev-parse --quiet --verify "refs/accepted/${expected#refs/runs/}" > /dev/null; then
-    echo "builder: $expected was pushed already; a run takes one push" >&2
+# A run's ref is not advertised: a retry of a push that landed comes here as a creation again. It
+# is refused, and the intake that follows takes the run with what landed (B66). The refusal asks
+# for the push again (model.PushAgain): the client goes on until the run no longer waits.
+if landed=$(git rev-parse --quiet --verify "$expected" ||
+    git rev-parse --quiet --verify "refs/accepted/${expected#refs/runs/}"); then
+    echo "builder: $expected was pushed already; the commit $landed is the one that runs, push it again" >&2
     exit 1
 fi
 if [ "$(git cat-file -t "$pushed")" != commit ]; then

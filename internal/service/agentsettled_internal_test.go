@@ -38,7 +38,7 @@ func keepASettled(t *testing.T) *keptSettled {
 		kept.events = append(kept.events, name)
 	})
 	dispatch.paused = true
-	dispatch.tell(agent, dispatch.pausesSoFar(), protocol.Settled{Type: protocol.TypeSettled, Assignment: kept.run, Fence: 1})
+	dispatch.tell(agent, dispatch.pausesSoFar(), protocol.Settled{Type: protocol.TypeSettled, Assignment: kept.run, Fence: 1}, nil)
 	require.Empty(t, sent)
 	dispatch.paused = false
 	return kept
@@ -242,7 +242,7 @@ func TestASettledOfAPauseThatIsOverIsDecidedAtOnce(t *testing.T) {
 		return &model.Run{ID: run, State: model.RunStateCancelled}, nil
 	}
 
-	dispatch.tell(agent, dispatch.pausesSoFar()-1, settledFrame(run, 1, model.RunStateCancelled, false))
+	dispatch.tell(agent, dispatch.pausesSoFar()-1, settledFrame(run, 1, model.RunStateCancelled, false), nil)
 
 	select {
 	case frame := <-frames:

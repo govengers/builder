@@ -98,3 +98,105 @@ func TestOnlyWithStandbysIsAConnectionWrappedAndItStaysATCPOne(t *testing.T) {
 	_, err = io.WriteString(client, "more")
 	require.NoError(t, err, "the other direction stays open")
 }
+
+// A drain waits for the requests under way and no longer, and cuts what still carries one; a
+// connection that waits for its next request is not reset.
+func TestADrainWaitsForTheRequestsUnderWayAndCutsWhatIsLeft(t *testing.T) {
+	t.Parallel()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	accepted := newAcceptedConnections(listener)
+	entered, release := make(chan struct{}, 2), make(chan struct{})
+	// the server says that a connection waits for more after its client has the answer
+	idle := make(chan struct{}, 2)
+	observe := func(connection net.Conn, state http.ConnState) {
+		accepted.observe(connection, state)
+		if state == http.StateIdle {
+			idle <- struct{}{}
+		}
+	}
+	server := &http.Server{ReadHeaderTimeout: time.Minute, ConnState: observe, Handler: http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/quick" {
+			return
+		}
+		entered <- struct{}{}
+		if request.URL.Path == "/slow" {
+			<-release
+			return
+		}
+		<-request.Context().Done() // until its connection is gone
+	})}
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(accepted) }()
+	defer func() {
+		require.NoError(t, server.Close())
+		require.ErrorIs(t, <-served, http.ErrServerClosed)
+	}()
+	get := func(path string) <-chan error {
+		done := make(chan error, 1)
+		client := &http.Client{Transport: &http.Transport{}}
+		t.Cleanup(client.CloseIdleConnections)
+		go func() {
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+listener.Addr().String()+path, http.NoBody)
+			if err == nil {
+				var response *http.Response
+				if response, err = client.Do(request); err == nil {
+					err = response.Body.Close()
+				}
+			}
+			done <- err
+		}()
+		return done
+	}
+	require.NoError(t, <-get("/quick")) // leaves a connection that waits for more
+	slow, endless := get("/slow"), get("/endless")
+	<-entered
+	<-entered
+
+	answered := accepted.answered()
+	select {
+	case <-answered:
+		t.Fatal("two requests are under way")
+	default:
+	}
+	close(release)
+	require.NoError(t, <-slow)
+	<-idle
+	<-idle // the quick one's and the slow one's
+	select {
+	case <-answered:
+		t.Fatal("one request is still under way")
+	default:
+	}
+
+	require.Equal(t, 1, accepted.cut(), "the endless one, neither of those that wait for more")
+	require.Error(t, <-endless, "cut, never a clean answer")
+	select {
+	case <-answered:
+	case <-time.After(time.Minute):
+		t.Fatal("nothing is under way any more")
+	}
+}
+
+// A connection a dismissal took stays one the drain's cut resets until its reset is done: a stop
+// between the two must not leave a request under way to be answered.
+func TestACutResetsWhatADismissalTookAndHasNotResetYet(t *testing.T) {
+	t.Parallel()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, listener.Close()) }()
+	accepted := newAcceptedConnections(listener)
+	client, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close()) }()
+	server, err := accepted.Accept()
+	require.NoError(t, err)
+
+	letGo := accepted.take()
+	require.Equal(t, 1, accepted.cut())
+	_, err = client.Read(make([]byte, 1))
+	require.ErrorIs(t, err, syscall.ECONNRESET, "reset by the cut, before the dismissal got to it")
+	letGo()
+	require.Zero(t, accepted.cut(), "and known no longer")
+	require.Error(t, server.Close(), "already closed")
+}

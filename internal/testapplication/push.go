@@ -55,6 +55,14 @@ func (c *Checkout) Run(configuration []string, arguments ...string) (string, err
 const localReceivePack = "--receive-pack=git -c receive.autogc=false receive-pack"
 
 func (c *Checkout) run(input io.Reader, configuration []string, arguments ...string) (string, error) {
+	command := c.command(configuration, arguments...)
+	command.Stdin = input
+	output, err := command.CombinedOutput()
+	return string(output), err
+}
+
+// command is git in the checkout, not yet run, with no configuration of the host's.
+func (c *Checkout) command(configuration []string, arguments ...string) *exec.Cmd {
 	if len(arguments) > 0 && arguments[0] == "push" {
 		arguments = append([]string{"push", localReceivePack}, arguments[1:]...)
 	}
@@ -63,11 +71,9 @@ func (c *Checkout) run(input io.Reader, configuration []string, arguments ...str
 		full = append(full, "-c", entry)
 	}
 	command := exec.CommandContext(c.t.Context(), "git", append(full, arguments...)...) //nolint:gosec // G204: the test's own git
-	command.Stdin = input
 	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0",
 		"GIT_AUTHOR_NAME=builder", "GIT_AUTHOR_EMAIL=builder@example.com", "GIT_COMMITTER_NAME=builder", "GIT_COMMITTER_EMAIL=builder@example.com")
-	output, err := command.CombinedOutput()
-	return string(output), err
+	return command
 }
 
 // Write writes a file of the working tree.
@@ -85,9 +91,18 @@ func (c *Checkout) Snapshot() string {
 	return c.Git("commit-tree", "-m", "snapshot", c.Git("write-tree"))
 }
 
+// Sending is git in the checkout, not yet run, that authenticates over HTTP as the run with its
+// token. The token goes through git's environment, never its arguments.
+func (c *Checkout) Sending(run, token string, arguments ...string) *exec.Cmd {
+	command := c.command(nil, arguments...)
+	command.Env = append(command.Env, "GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0=Authorization: Basic "+base64.StdEncoding.EncodeToString([]byte(run+":"+token)),
+		"GIT_CONFIG_KEY_1=http.followRedirects", "GIT_CONFIG_VALUE_1=false")
+	return command
+}
+
 // Push pushes refspec to the remote URL as the run with its token and answers git's output.
 func (c *Checkout) Push(remote, run, token string, refspecs ...string) (string, error) {
-	credential := base64.StdEncoding.EncodeToString([]byte(run + ":" + token))
-	return c.Run([]string{"http.extraHeader=Authorization: Basic " + credential, "http.followRedirects=false"},
-		append([]string{"push", "--porcelain", remote}, refspecs...)...)
+	output, err := c.Sending(run, token, append([]string{"push", "--porcelain", remote}, refspecs...)...).CombinedOutput()
+	return string(output), err
 }

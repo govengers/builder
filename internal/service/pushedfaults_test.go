@@ -65,7 +65,7 @@ func (k *keeping) requireNoPack(t *testing.T, run uuid.UUID) {
 	require.ErrorIs(t, err, model.ErrNotFound)
 }
 
-func TestAPushThatIsNotQueuedEndsCutOffOnlyWithStandbys(t *testing.T) {
+func TestAPushThatIsNotQueuedEndsCutOffWithAndWithoutStandbys(t *testing.T) {
 	t.Parallel()
 	for name, keeps := range map[string]bool{"with standbys": true, "without": false} {
 		t.Run(name, func(t *testing.T) {
@@ -82,7 +82,7 @@ func TestAPushThatIsNotQueuedEndsCutOffOnlyWithStandbys(t *testing.T) {
 
 			output, err := kept.try(t, kept.request(t), kept.snapshot(t, ""))
 
-			require.Equal(t, keeps, err != nil, output)
+			require.Error(t, err, output)
 		})
 	}
 }

@@ -3,6 +3,8 @@ package leadership_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -158,6 +160,38 @@ func TestAnAbandonedClaimIsAnothersToFinish(t *testing.T) {
 	_, err = records.Raise(t.Context(), test, installation, "aaaaaaaaaaaaaaaa")
 	require.NoError(t, err)
 	require.False(t, claim("one", 0), "raised since, before any confirmation")
+}
+
+// A confirmation the leader gave up as it closed, which the database commits all the same: the
+// trigger stands for a cancel that came too late. It is what moves a left leader's row.
+func TestALeftLeadersRowStandsStillOnceItsSessionsAreGone(t *testing.T) {
+	t.Parallel()
+	url, installation := led(t)
+	test := administration(t, url)
+	_, err := test.Exec(t.Context(), `
+		CREATE FUNCTION commit_late() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			BEGIN PERFORM pg_sleep(1); EXCEPTION WHEN query_canceled THEN PERFORM pg_sleep(1); END;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER commit_late BEFORE UPDATE OF confirmed_at ON leadership
+		FOR EACH ROW WHEN (NEW.confirmed_at IS NOT NULL) EXECUTE FUNCTION commit_late()`)
+	require.NoError(t, err)
+	second := newStandby(t, url, installation, quick())
+	require.NoError(t, second.Acquire(t.Context()))
+	admitted := confirmedAt(t, test)
+	require.Eventually(t, func() bool {
+		var confirming bool
+		err := test.QueryRow(t.Context(), "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1 AND wait_event = 'PgSleep')",
+			second.ApplicationName()+":r").Scan(&confirming)
+		return err == nil && confirming
+	}, leaderEvent, 10*time.Millisecond, "a confirmation is under way")
+	second.Close()
+	require.Equal(t, admitted, confirmedAt(t, test), "Close did not wait for it")
+
+	awaitSessionsGone(t, test, installation)
+
+	require.Greater(t, confirmedAt(t, test), admitted, "it was committed after Close")
 }
 
 // The successor migrates, and so reads, only once every session of a former leader ended.
@@ -332,6 +366,8 @@ func TestAStandbyWaitsNoPrecedenceAfterALostSession(t *testing.T) {
 	lead(t, newStandby(t, url, installation, quick()), nil)
 	timing := quick()
 	timing.Precedence = time.Hour
+	// a connection that is slow on a loaded machine is not one the database did not answer
+	timing.Dial, timing.LookBound = leaderEvent/2, leaderEvent/2
 	second := newStandby(t, url, installation, timing)
 	waiting(t, second)
 	test := administration(t, url)
@@ -339,6 +375,47 @@ func TestAStandbyWaitsNoPrecedenceAfterALostSession(t *testing.T) {
 	before := lockSessionOf(t, test, second)
 	terminate(t, test, before)
 	awaitLockSession(t, test, second, func(pid int32) bool { return pid != 0 && pid != before }, "it queues again")
+}
+
+// One connection the database refused is taken for its outage: the standby leaves the former
+// leader its precedence before it asks again, though the database answers by then.
+func TestOneRefusedConnectionIsAnOutageToAStandby(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	installation := uuid.New()
+	lead(t, newStandby(t, url, installation, quick()), nil)
+	timing := quick()
+	timing.Precedence = 5 * time.Second
+	second := newStandby(t, url, installation, timing)
+	waiting(t, second)
+	test := administration(t, url)
+	awaitLockSession(t, test, second, func(pid int32) bool { return pid != 0 }, "it queues")
+	before := lockSessionOf(t, test, second)
+
+	configuration, err := pgx.ParseConfig(url)
+	require.NoError(t, err)
+	database := pgx.Identifier{configuration.Database}.Sanitize()
+	configuration.Database = "postgres" // a database cannot close itself to connections
+	maintenance, err := pgx.ConnectConfig(t.Context(), configuration)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = maintenance.Close(context.WithoutCancel(t.Context())) })
+	allow := func(connections string) {
+		t.Helper()
+		_, err := maintenance.Exec(t.Context(), "ALTER DATABASE "+database+" ALLOW_CONNECTIONS "+connections)
+		require.NoError(t, err)
+	}
+	allow("false")
+	terminate(t, test, before)
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(second.events.Matching("name", "leadership.standby"), func(event map[string]any) bool {
+			return strings.Contains(fmt.Sprint(event), "connect the leader's lock session")
+		})
+	}, leaderEvent, 10*time.Millisecond, "a connection was refused")
+	allow("true")
+	allowed := time.Now()
+
+	awaitLockSession(t, test, second, func(pid int32) bool { return pid != 0 && pid != before }, "it queues again")
+	require.Greater(t, time.Since(allowed), timing.Precedence-time.Second, "after the former leader's precedence")
 }
 
 // confirmedAt is the row's last confirmation, the zero time before the first.

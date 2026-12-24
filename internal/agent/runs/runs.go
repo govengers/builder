@@ -167,6 +167,9 @@ type Machine struct {
 
 	mutex sync.Mutex
 	pairs map[Pair]*pair
+	// aging says that the welcome's leader has standbys (it sent a FenceSeconds, B85): an
+	// assignment's wait here then counts into its age.
+	aging bool
 	// newest is the highest fence known per run: a lower one's assign is dropped (B83).
 	newest map[uuid.UUID]int64
 	// seenSeq is the highest assign sequence of the current generation processed (B84).
@@ -224,6 +227,7 @@ type Machine struct {
 // pair is one {run, fence}.
 type pair struct {
 	assign    protocol.Assign
+	received  time.Time // when its assign came under a leader that counts ages, else zero
 	state     State
 	stop      context.CancelFunc
 	occupies  bool // from its assignment until its sandbox's release (B84)
@@ -381,6 +385,7 @@ func encode(held protocol.Held) json.RawMessage {
 func (m *Machine) Welcomed(welcome protocol.Welcome) {
 	m.mutex.Lock()
 	m.generation = welcome.Generation
+	m.aging = welcome.FenceSeconds > 0
 	m.outbox = nil
 	m.seenSeq = 0
 	for _, key := range m.hello {
@@ -519,7 +524,11 @@ func (m *Machine) assign(assign protocol.Assign, report bool) {
 			}
 		}
 		m.newest[assign.Assignment] = assign.Fence
-		m.pairs[key] = &pair{assign: assign, state: Received, occupies: true}
+		kept := &pair{assign: assign, state: Received, occupies: true}
+		if m.aging {
+			kept.received = m.options.Now()
+		}
+		m.pairs[key] = kept
 	}
 	if report {
 		m.startWaiting()
@@ -717,6 +726,10 @@ func (m *Machine) start(kept *pair) {
 	ctx, cancel := context.WithCancel(context.Background())
 	kept.state, kept.stop, kept.executing = Preparing, cancel, true
 	assign := kept.assign
+	// the record's clock runs while the assign waits here too
+	if !kept.received.IsZero() {
+		assign.AssignedSeconds += int64(m.options.Now().Sub(kept.received) / time.Second)
+	}
 	m.tellFollow(Pair{Assignment: assign.Assignment, Fence: assign.Fence}, false)
 	m.enqueue(protocol.AssignmentEvent{Type: protocol.TypeAccepted, Assignment: assign.Assignment, Fence: assign.Fence, Sandbox: "cold", At: m.options.Now()}, nil)
 	m.wait.Go(func() {
