@@ -190,6 +190,43 @@ func TestTheExampleDatabase(t *testing.T) {
 	require.Equal(t, map[string]any{"max_wal_size": "2GB", "max_slot_wal_keep_size": "4GB"}, postgresql["parameters"])
 }
 
+// The database's probes are the script's, on the operator's own probes as this release knows them, and the
+// Cluster mounts the script it names.
+func TestTheExampleDatabaseProbe(t *testing.T) {
+	t.Parallel()
+	cluster := ofKind(t, "Cluster")["builder-db"]
+	annotations := cluster["metadata"].(map[string]any)["annotations"].(map[string]any) //nolint:forcetypeassert // a manifest
+	var patch []struct {
+		Op, Path string
+		Value    any
+	}
+	require.NoError(t, json.Unmarshal([]byte(annotations["cnpg.io/podPatch"].(string)), &patch))               //nolint:forcetypeassert // a manifest
+	sources := cluster["spec"].(map[string]any)["projectedVolumeTemplate"].(map[string]any)["sources"].([]any) //nolint:forcetypeassert // a manifest
+	mounted := sources[0].(map[string]any)["configMap"].(map[string]any)["name"].(string)                      //nolint:forcetypeassert // a manifest
+	script := ofKind(t, "ConfigMap")[mounted]["data"].(map[string]any)["database-probe.sh"]                    //nolint:forcetypeassert // a manifest
+	require.NotEmpty(t, script)
+	probes := map[string]corev1.Probe{}
+	for _, operation := range patch {
+		if operation.Op != "replace" {
+			require.Equal(t, "test", operation.Op)
+			continue
+		}
+		// the operator reads the patched pod over its own: a handler it is not told to drop stays beside exec
+		value := operation.Value.(map[string]any) //nolint:forcetypeassert // a manifest
+		dropped, named := value["httpGet"]
+		require.True(t, named && dropped == nil, "%s: httpGet: null", operation.Path)
+		probes[operation.Path] = typed[corev1.Probe](t, value)
+	}
+	require.Len(t, probes, 2)
+	for role, probe := range map[string]corev1.Probe{
+		"liveness": probes["/spec/containers/0/livenessProbe"], "readiness": probes["/spec/containers/0/readinessProbe"],
+	} {
+		require.Equal(t, []string{"bash", "/projected/database-probe.sh", role}, probe.Exec.Command)
+		// three failures, 10 s apart: nothing acts on a stall of 20 s
+		require.EqualValues(t, []int32{10, 10, 3}, []int32{probe.PeriodSeconds, probe.TimeoutSeconds, probe.FailureThreshold}, role)
+	}
+}
+
 // The policies limit what comes in and nothing that goes out, select no pod by accident, and name foreign
 // pods so that an overlay's labels do not spoil the match.
 func TestTheExamplePoliciesLimitOnlyWhatComesIn(t *testing.T) {

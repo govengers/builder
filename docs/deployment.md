@@ -327,6 +327,16 @@ Prerequisites of version 1:
   `application_name = builder:<installation id>:<process id>`, and the leader ends those of a former process
   before it reconciles.
 
+**A primary that hangs** (CloudNativePG). The operator waits without end for a primary whose PostgreSQL stands
+still or whose disk does not write, and the server waits with it. The example's cluster
+(`deploy/kubernetes/overlays/example-server`) therefore replaces the liveness and readiness probes of its
+instances by `database-probe.sh`, with the annotation `cnpg.io/podPatch`: three failures, 10 s apart, end the
+instance, and the operator promotes another. Changing the annotation replaces the instances one by one; editing
+the script alone takes effect without that. At every update of the operator compare its probes with the script:
+where the container, a path, the port or the scheme of its probes changed, the patch no longer applies and no
+new instance pod is made until it is fitted or removed. The script is tested against PostgreSQL in a container
+(`just test-database-probe`); it has not yet been proven against a frozen disk on a cluster.
+
 Leadership: one server per data directory leads one database. The data directory's flock admits one process;
 a second one on the same directory waits for it as a standby, says so on the wide event `startup.data_lock`,
 answers `/api/health` with 200 and `/api/ready` and every other route with 503 until the first one ended. Then it

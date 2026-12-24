@@ -197,6 +197,13 @@ part-rest: generate-check db-check
 test-outage *flags:
     {{postgrestest}} go test -tags outage -race -count=1 -run SixtySecondOutage {{flags}} ./internal/service/...
 
+# The database's probe of the example overlay against a PostgreSQL of the example's image, in a container of it
+test-database-probe runtime="docker":
+    {{runtime}} run --rm --user 26 \
+        -v "{{justfile_directory()}}/deploy/kubernetes/overlays/example-server:/probe" -v "{{justfile_directory()}}/hack:/hack" \
+        "$(sed -n 's/^  imageName: \([^ ]*\).*/\1/p' deploy/kubernetes/overlays/example-server/database.yaml)" \
+        bash /hack/database-probe_test.sh /probe/database-probe.sh
+
 # The sandboxes on a real Docker daemon (build tag docker): verdicts, cancel, the restart reconciliation and the runner as
 # PID 1 (B87); CI's Docker workflow runs it, or a Linux host with Docker before a change of internal/client/docker is merged
 test-docker *flags:

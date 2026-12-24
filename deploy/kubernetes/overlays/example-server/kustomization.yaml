@@ -15,6 +15,13 @@ resources:
   - networkpolicy.yaml
   - podmonitor.yaml
 
+configMapGenerator:
+  # The database's probe (database.yaml). Its name is fixed: the Cluster names it, which Kustomize does not
+  # rewrite. An edit of the script reaches the running instances without a restart.
+  - name: builder-db-probe
+    files: [database-probe.sh]
+    options: {disableNameSuffixHash: true}
+
 images:
   - name: ghcr.io/govengers/builder
     newTag: "0.0.0" # the release
