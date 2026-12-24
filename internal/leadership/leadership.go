@@ -152,6 +152,9 @@ type Leader struct {
 	mutex sync.Mutex
 	state State
 	epoch int64
+	// instance is of the database the lock session was drained on, the one every admitted session
+	// is on.
+	instance time.Time
 	// acquired is when the lock was taken or the server last resumed.
 	acquired time.Time
 	// hooks are Run's, kept for Withdrawn and Restored.
@@ -168,14 +171,15 @@ type Leader struct {
 	fences     map[*fence]struct{}
 
 	timing   Timing
-	reporter *reporter      // the report session of the confirmations and looks, with standbys
-	reports  *reporter      // the report session of the process's own row
-	deposed  atomic.Bool    // another server leads after this one: a confirmation found it, or Depose
-	pace     pace           // how the database answers the reports
-	standing atomic.Int32   // a standing: what the last look learnt of whether this server may lead
-	queued   atomic.Bool    // a lock session is open that asks for the lock
-	stopped  chan struct{}  // closed by Close: ends the reports
-	ongoing  sync.WaitGroup // the reports
+	reporter *reporter                   // the report session of the confirmations and looks, with standbys
+	reports  *reporter                   // the report session of the process's own row
+	latest   atomic.Pointer[lockSession] // the lock session opened last
+	deposed  atomic.Bool                 // another server leads after this one: a confirmation found it, or Depose
+	pace     pace                        // how the database answers the reports
+	standing atomic.Int32                // a standing: what the last look learnt of whether this server may lead
+	queued   atomic.Bool                 // a lock session is open that asks for the lock
+	stopped  chan struct{}               // closed by Close: ends the reports
+	ongoing  sync.WaitGroup              // the reports
 
 	// takeover times the steps of the first one, nil once the server led; of Acquire's and Run's
 	// goroutine alone.
@@ -272,6 +276,7 @@ func (l *Leader) Epoch() int64 {
 func (l *Leader) Acquire(ctx context.Context) (failed error) {
 	defer func() {
 		if failed != nil {
+			l.queued.Store(false) // it asks no longer: no standby that could take over
 			l.endReports()
 		}
 	}()
@@ -338,11 +343,13 @@ func (l *Leader) openLock(ctx context.Context) (*lockSession, error) {
 		if err != nil {
 			return err
 		}
+		session.instance = settings.Instance
 		return l.admitsOwn(settings, l.lockName)
 	})
 	if err != nil {
 		return nil, errors.Join(err, session.close())
 	}
+	l.latest.Store(session)
 	return session, nil
 }
 
@@ -405,8 +412,9 @@ func (l *Leader) lockAndClaim(ctx context.Context) (held drained, stop func(), e
 		return l.claimOn(ctx, session)
 	}
 	lost := reasons{emitter: l.options.Emitter, name: "leadership.standby"}
+	moved := false
 	for again := false; ; again = true {
-		session, err := l.waitForLock(ctx, 0, again)
+		session, err := l.waitForLock(ctx, 0, again, moved)
 		if err != nil {
 			return drained{}, stop, err
 		}
@@ -415,6 +423,7 @@ func (l *Leader) lockAndClaim(ctx context.Context) (held drained, stop func(), e
 		if !errors.Is(err, errRaiseLost) {
 			return held, stop, err
 		}
+		moved = session.givenUp()
 		lost.say(ctx, err) // no raise, so nothing confirms yet
 	}
 }
@@ -437,7 +446,7 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained,
 	stop = func() {}
 	raiseFirst := false
 	if l.options.Standbys {
-		err = l.beforeRaise(ctx, session, true, func(connection *pgx.Conn) (err error) {
+		err = l.beforeRaise(ctx, session, true, func(ctx context.Context, connection *pgx.Conn) (err error) {
 			raiseFirst, err = l.options.Repository.Named(ctx, connection)
 			return err
 		})
@@ -459,8 +468,16 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained,
 	l.mutex.Unlock()
 	l.metrics.epoch.Set(float64(epoch))
 	if l.options.Standbys {
-		stop = l.confirmUntil(epoch)
+		stop = l.confirmUntil(epoch, session.instance)
 	}
+	// what follows runs on one instance of the database, and is cut when that one is no more
+	ctx, release := session.bound(ctx)
+	defer release()
+	defer func() {
+		if err != nil && session.givenUp() {
+			err = fmt.Errorf("%w: %w", errInstanceGone, err)
+		}
+	}()
 	held, err = l.drain(ctx, session)
 	l.takeover.done(ctx, stepDrain)
 	if err == nil && raiseFirst {
@@ -468,7 +485,7 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained,
 		l.takeover.done(ctx, stepMigrate)
 	}
 	if err == nil {
-		err = l.confirmAdmission(ctx)
+		err = l.confirmAdmission(ctx, session.instance)
 		l.takeover.done(ctx, stepConfirm)
 	}
 	return held, stop, err
@@ -478,7 +495,7 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained,
 // that was not answered: not one without standbys, nor one of a database that migrated first.
 func (l *Leader) raise(ctx context.Context, session *lockSession, again bool) (int64, error) {
 	var epoch int64
-	err := l.beforeRaise(ctx, session, again, func(connection *pgx.Conn) error {
+	err := l.beforeRaise(ctx, session, again, func(ctx context.Context, connection *pgx.Conn) error {
 		var err error
 		epoch, err = l.options.Repository.Raise(ctx, connection, l.options.Installation, l.options.Process)
 		if errors.Is(err, repository.ErrForeignLeadership) {
@@ -493,16 +510,19 @@ func (l *Leader) raise(ctx context.Context, session *lockSession, again bool) (i
 
 // beforeRaise runs a claim's question on the lock session before its raise is answered. With
 // again, one that got no answer is errRaiseLost: the connection is closed after it, whatever the
-// error says, or the commit was answered with a warning. A server that stops, and a database that
-// refused, answer as they do.
-func (l *Leader) beforeRaise(ctx context.Context, session *lockSession, again bool, work func(connection *pgx.Conn) error) error {
+// error says, the commit was answered with a warning, or the session was given up for the
+// database's being another instance, which cuts the question. A server that stops, and a database
+// that refused, answer as they do.
+func (l *Leader) beforeRaise(ctx context.Context, session *lockSession, again bool, work func(ctx context.Context, connection *pgx.Conn) error) error {
+	bounded, release := session.bound(ctx)
+	defer release()
 	broken := false
-	err := session.run(ctx, func(connection *pgx.Conn) error {
-		err := work(connection)
+	err := session.run(bounded, func(connection *pgx.Conn) error {
+		err := work(bounded, connection)
 		broken = connection.IsClosed()
 		return err
 	})
-	unanswered := broken || errors.Is(err, errLockSessionGone) || errors.Is(err, database.ErrCommitUnconfirmed)
+	unanswered := broken || session.givenUp() || errors.Is(err, errLockSessionGone) || errors.Is(err, database.ErrCommitUnconfirmed)
 	if err != nil && again && unanswered && ctx.Err() == nil && !errors.Is(err, ErrForeignInstallation) {
 		return fmt.Errorf("%w: %w", errRaiseLost, err)
 	}
@@ -566,6 +586,7 @@ func (l *Leader) own(ready drained) {
 	held := &ownership{session: session, stop: stop, quiet: quiet, done: make(chan struct{})}
 	l.mutex.Lock()
 	l.owner = held
+	l.instance = session.instance
 	l.generation++
 	if l.admitted = !l.deposed.Load(); l.admitted { // a resume under way when Depose came admits nothing
 		l.live.Store(l.generation)
@@ -578,7 +599,7 @@ func (l *Leader) own(ready drained) {
 	l.mutex.Unlock()
 	if l.options.Standbys {
 		epoch := l.Epoch()
-		held.confirming.Go(func() { l.confirm(confirming, epoch, func() { l.renew(held) }) })
+		held.confirming.Go(func() { l.confirm(confirming, epoch, session.instance, func() { l.renew(held) }) })
 		if l.options.Checked != nil {
 			held.guarding.Go(func() { l.guard(watching, held) })
 		}
@@ -828,10 +849,10 @@ func (l *Leader) pause(cause string, hooks Hooks) {
 }
 
 // keep holds on to the lock session of a pause, unless this server handed the leadership over
-// meanwhile: then the lock goes now.
+// meanwhile, or the session is of an instance the database is no more: then it goes now.
 func (l *Leader) keep(session *lockSession) {
 	l.mutex.Lock()
-	over := l.handedOver()
+	over := l.handedOver() || session.givenUp()
 	if !over {
 		l.kept = session
 	}
@@ -886,7 +907,7 @@ func (l *Leader) lockAgain(ctx context.Context, kept *lockSession) (*lockSession
 		return nil, err
 	}
 	if kept == nil && l.options.Standbys {
-		return l.waitForLock(ctx, l.Epoch(), false)
+		return l.waitForLock(ctx, l.Epoch(), false, false)
 	}
 	bounded, cancel := context.WithTimeout(ctx, resumeAttemptTimeout)
 	defer cancel()
@@ -917,12 +938,15 @@ func (l *Leader) resume(ctx context.Context, attempt int) error {
 	defer cancel()
 	var held drained
 	if err == nil {
+		var release context.CancelFunc
+		attemptContext, release = session.bound(attemptContext)
+		defer release()
 		err = l.checkEpoch(attemptContext, session)
 		if err == nil {
 			held, err = l.drain(attemptContext, session)
 		}
 		if err == nil {
-			err = l.confirmAdmission(attemptContext)
+			err = l.confirmAdmission(attemptContext, session.instance)
 		}
 	}
 	if err != nil && session != nil {

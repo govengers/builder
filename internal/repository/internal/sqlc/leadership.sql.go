@@ -199,7 +199,8 @@ func (q *Queries) EndLeaderSession(ctx context.Context, arg EndLeaderSessionPara
 const getAdmission = `-- name: GetAdmission :one
 SELECT epoch, current_setting('application_name')::text AS application_name,
     current_setting('client_min_messages')::text AS client_min_messages,
-    set_config('synchronous_commit', current_setting('synchronous_commit'), false)::text AS synchronous_commit
+    set_config('synchronous_commit', current_setting('synchronous_commit'), false)::text AS synchronous_commit,
+    pg_postmaster_start_time()::timestamptz AS instance
 FROM leadership WHERE singleton
 `
 
@@ -208,10 +209,12 @@ type GetAdmissionRow struct {
 	ApplicationName   string
 	ClientMinMessages string
 	SynchronousCommit string
+	Instance          time.Time
 }
 
 // What a new session of the pool is admitted by (B161). What synchronous_commit is now is set for
-// the session, or a reload of the server's configuration could loosen an admitted one.
+// the session, or a reload of the server's configuration could loosen an admitted one. instance is
+// as in GetSessionSettings.
 func (q *Queries) GetAdmission(ctx context.Context) (GetAdmissionRow, error) {
 	row := q.db.QueryRow(ctx, getAdmission)
 	var i GetAdmissionRow
@@ -220,6 +223,7 @@ func (q *Queries) GetAdmission(ctx context.Context) (GetAdmissionRow, error) {
 		&i.ApplicationName,
 		&i.ClientMinMessages,
 		&i.SynchronousCommit,
+		&i.Instance,
 	)
 	return i, err
 }
@@ -255,7 +259,8 @@ const getSessionSettings = `-- name: GetSessionSettings :one
 SELECT current_setting('application_name')::text AS application_name,
     current_setting('client_min_messages')::text AS client_min_messages,
     set_config('synchronous_commit', current_setting('synchronous_commit'), false)::text AS synchronous_commit,
-    current_setting('idle_in_transaction_session_timeout')::text AS idle_in_transaction
+    current_setting('idle_in_transaction_session_timeout')::text AS idle_in_transaction,
+    pg_postmaster_start_time()::timestamptz AS instance
 `
 
 type GetSessionSettingsRow struct {
@@ -263,10 +268,12 @@ type GetSessionSettingsRow struct {
 	ClientMinMessages string
 	SynchronousCommit string
 	IdleInTransaction string
+	Instance          time.Time
 }
 
 // What is effective in the session, before the tables exist too; synchronous_commit stays, as in
-// GetAdmission.
+// GetAdmission. instance is when the database server that answers started: it tells one instance of
+// the database from another.
 func (q *Queries) GetSessionSettings(ctx context.Context) (GetSessionSettingsRow, error) {
 	row := q.db.QueryRow(ctx, getSessionSettings)
 	var i GetSessionSettingsRow
@@ -275,6 +282,7 @@ func (q *Queries) GetSessionSettings(ctx context.Context) (GetSessionSettingsRow
 		&i.ClientMinMessages,
 		&i.SynchronousCommit,
 		&i.IdleInTransaction,
+		&i.Instance,
 	)
 	return i, err
 }

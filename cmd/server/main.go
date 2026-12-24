@@ -40,7 +40,6 @@ import (
 	"github.com/govengers/telemetry"
 	"github.com/govengers/telemetry/health"
 	wideevent "github.com/govengers/wide-event-logger"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/errgroup"
@@ -684,9 +683,7 @@ func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(er
 	created.audit, failures[3] = postgresadapter.NewAuditStore(&postgresadapter.AuditStoreOptions{Pool: pool})
 	created.listener, failures[4] = postgresadapter.NewListener(&postgresadapter.ListenerOptions{
 		// the change feed's dedicated connection, configured like the pool's (design B1: LISTEN/NOTIFY)
-		Connect: func(ctx context.Context) (*pgx.Conn, error) {
-			return pgx.ConnectConfig(ctx, pool.Config().ConnConfig.Copy())
-		},
+		Connect: leader.Listener(pool),
 		OnError: feedErrors, // LOG-002: a retried connection or a dropped notification is recorded and counted
 	})
 	created.feed = leader.Feed(created.listener) // listens while the server leads (B81)

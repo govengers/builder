@@ -53,7 +53,28 @@ var errLockSessionGone = errors.New("the leader's lock session is gone")
 // goose migrates on it too; a broken connection is never replaced.
 type lockSession struct {
 	database *sql.DB
+	instance time.Time // of the database, set where the session is judged (openLock)
+	// over ends once the database was found to be another instance than this session's: what runs
+	// on the session is cut by it (bound).
+	over   context.Context //nolint:containedctx // the session's own lifetime: what runs on it is cut with it
+	giveUp context.CancelFunc
 }
+
+// bound is ctx, cut once the session is given up.
+func (s *lockSession) bound(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(s.over, cancel)
+	if s.givenUp() {
+		cancel() // AfterFunc would only do it soon
+	}
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// givenUp says whether the database is another instance than the session's.
+func (s *lockSession) givenUp() bool { return s.over.Err() != nil }
 
 // lockConfiguration is the lock session's connection configuration: the server's database URL,
 // its application_name, the settings above and a dialer with the same keepalive probes.
@@ -88,6 +109,7 @@ func openLockSession(ctx context.Context, configuration *pgx.ConnConfig) (*lockS
 	database.SetConnMaxLifetime(0)
 	database.SetConnMaxIdleTime(0)
 	session := &lockSession{database: database}
+	session.over, session.giveUp = context.WithCancel(context.Background())
 	if err := session.run(ctx, func(*pgx.Conn) error { return nil }); err != nil {
 		return nil, errors.Join(fmt.Errorf("connect the leader's lock session: %w", err), session.close())
 	}

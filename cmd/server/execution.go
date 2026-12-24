@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/govengers/livewire/postgresadapter"
 	wideevent "github.com/govengers/wide-event-logger"
-	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/blobs"
@@ -316,9 +315,7 @@ type dispatching struct {
 // Agents of EXECUTION.
 func newDispatcher(options *applicationOptions, businessServices *services, with *dispatching, feedErrors func(err error)) (*service.Dispatcher, error) {
 	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
-		Connect: func(ctx context.Context) (*pgx.Conn, error) {
-			return pgx.ConnectConfig(ctx, options.Pool.Config().ConnConfig.Copy())
-		},
+		Connect: options.Leader.Listener(options.Pool),
 		OnError: feedErrors,
 	})
 	if err != nil {

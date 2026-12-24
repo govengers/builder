@@ -40,6 +40,7 @@ type candidate struct {
 	// are two backends that existed side by side, so a late end hits no successor.
 	session *lockSession
 	away    bool // the database did not answer: a standby is a precedence later once it does
+	moved   bool // the database is another instance: a standby is a report later still
 	looked  time.Time
 	free    time.Time              // since when a candidate with slow storage saw the lock free
 	seen    repository.Observation // the leader as it was seen, unchanged since
@@ -50,9 +51,10 @@ type candidate struct {
 // and ends one that stands still; it asks and ends nobody while this server may not lead; and it
 // goes on after whatever failed. It answers the lock session, the refusal of another installation
 // or of its own session's settings, ErrDeposed for a former leader another one replaced, or ctx's
-// error. away begins it as after an outage of the database.
-func (l *Leader) waitForLock(ctx context.Context, mine int64, away bool) (*lockSession, error) {
-	asking := &candidate{leader: l, mine: mine, away: away}
+// error. away begins it as after an outage of the database, moved as after its instance changed: a
+// former leader asks there at once, a standby only after the former leader's next report.
+func (l *Leader) waitForLock(ctx context.Context, mine int64, away, moved bool) (*lockSession, error) {
+	asking := &candidate{leader: l, mine: mine, away: away, moved: moved}
 	l.queued.Store(false) // a former leader's lost session is no longer one it asks on
 	waiting := reasons{emitter: l.options.Emitter, name: "leadership.standby"}
 	for {
@@ -69,6 +71,10 @@ func (l *Leader) waitForLock(ctx context.Context, mine int64, away bool) (*lockS
 			errors.Is(err, ErrDeposed):
 			asking.drop()
 			return nil, err
+		case asking.session != nil && asking.session.givenUp():
+			asking.drop()
+			asking.moved = true
+			pause = 0 // the database is another instance: what is next, open says
 		default:
 			asking.drop()
 			asking.away = asking.away || errors.Is(err, errNoDatabase)
@@ -191,13 +197,17 @@ func (c *candidate) open(ctx context.Context) error {
 	// The question whether this server may lead reads the record too, and answers no while the
 	// database is away: then no session of this candidate ever failed to connect.
 	unanswered := leader.reporter.failedToConnect.Swap(false)
-	if (c.away || unanswered) && c.mine == 0 {
-		// the former leader is first after an outage of the database
-		if err := sleep(ctx, leader.timing.Precedence); err != nil {
+	if (c.away || c.moved || unanswered) && c.mine == 0 {
+		// the former leader is first after an outage of the database, and on another instance
+		first := leader.timing.Precedence
+		if c.moved {
+			first += leader.timing.Report // it learns of the other instance by a report of its own
+		}
+		if err := sleep(ctx, first); err != nil {
 			return err
 		}
 	}
-	c.away = false
+	c.away, c.moved = false, false
 	bounded, cancel := context.WithTimeout(ctx, leader.timing.LookBound)
 	defer cancel()
 	session, err := leader.openLock(bounded)
@@ -216,6 +226,8 @@ func (c *candidate) open(ctx context.Context) error {
 func (c *candidate) query(ctx context.Context, work func(ctx context.Context, connection *pgx.Conn) error) error {
 	bounded, cancel := context.WithTimeout(ctx, c.leader.timing.LookBound)
 	defer cancel()
+	bounded, release := c.session.bound(bounded)
+	defer release()
 	return c.session.run(bounded, func(connection *pgx.Conn) error { return work(bounded, connection) })
 }
 

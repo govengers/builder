@@ -77,6 +77,8 @@ type SessionSettings struct {
 	ClientMinMessages string
 	SynchronousCommit string
 	IdleInTransaction string // the settings of a session of the leader's own only
+	// Instance is when the database server of the session started: another time is another instance.
+	Instance time.Time
 }
 
 // Admission answers, on a session of the pool, the row's epoch, which proves that no other
@@ -89,6 +91,7 @@ func (r *LeadershipRepository) Admission(ctx context.Context, connection *pgx.Co
 	}
 	return row.Epoch, SessionSettings{
 		ApplicationName: row.ApplicationName, ClientMinMessages: row.ClientMinMessages, SynchronousCommit: row.SynchronousCommit,
+		Instance: row.Instance,
 	}, nil
 }
 
