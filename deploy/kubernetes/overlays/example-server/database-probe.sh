@@ -18,7 +18,9 @@
 set -u
 
 role=${1:?liveness or readiness}
-stale=9 # seconds: a write still under way at the next probe hangs, a merely slow one does not
+# seconds: a write still under way at the next probe hangs. That probe finds it about 10 s old, less where the
+# write began late on a loaded node
+stale=5
 doomed=25 # seconds: between the second failure in a row, at about 20, and the third, at about 30
 look=10 # seconds: a probe stays for its writes until this second of its own; its time limit is 5 s above
 wal=/var/lib/postgresql/wal

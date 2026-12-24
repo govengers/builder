@@ -174,6 +174,23 @@ sleep 3
 [[ $(writers) == 0 && $(ended) == 0 ]] || failed "a slow disk leaves $(writers) writers, $(ended) ended"
 rm "$root/primary"/.database-probe-*
 
+echo "a write the next probe finds only 6 s old, begun late on a loaded node"
+pipe "$root/primary" readiness
+dd if=/dev/zero of="$root/primary/.database-probe-readiness" bs=1 count=1 conv=notrunc,fsync >/dev/null 2>&1 &
+sleep 6
+fails readiness "$primary" 5432 "hangs" "a write 6 s old"
+[[ $(databases) -gt 0 ]] || failed "PostgreSQL killed for a write 6 s old"
+thaw "$root/primary"
+wait $! || true # a pipe takes no fsync
+
+echo "a probe that is killed with its whole process group leaves its write to be seen"
+pipe "$root/primary" readiness
+PGDATA=$primary PGPORT=5432 timeout 3 bash -c "$(<"$probe")" database-probe readiness 2>"$root/said" || true
+sleep 1
+[[ $(writers) == 1 ]] || failed "$(writers) writers after a killed probe, its write wanted"
+thaw "$root/primary"
+sleep 1
+
 echo "a write that hangs"
 hang "$root/primary"
 passes liveness "$primary" 5432 "a write just started"
@@ -262,7 +279,10 @@ passes liveness "$primary" 5432 "a crashed PostgreSQL"
 start "$primary" 5432
 passes liveness "$primary" 5432 "after the crash recovery"
 pg_ctl -D "$primary" -m fast -w stop >/dev/null
+rm -f "$root/primary"/.database-probe-*
 passes liveness "$primary" 5432 "a stopped PostgreSQL"
+passes readiness "$primary" 5432 "a stopped PostgreSQL"
+[[ -z $(compgen -G "$root/primary/.database-probe*") ]] || failed "a stopped PostgreSQL's volume is written"
 pg_ctl -D "$replica" -m fast -w stop >/dev/null
 echo "hot_standby = off" >>"$replica/postgresql.auto.conf"
 pg_ctl -D "$replica" -o "$(options 5433)" -l "$root/log5433" -W start >/dev/null
