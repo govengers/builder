@@ -173,6 +173,41 @@ func TestACatchUpAsksForTheBaseOfATreeOnce(t *testing.T) {
 	}
 }
 
+// basesStuck is a repository whose first writing of the base commits never ends.
+type basesStuck struct {
+	*git.Repositories
+	clock *stepClock
+	after atomic.Bool
+}
+
+func (r *basesStuck) EnsureBaseCommits(ctx context.Context, project uuid.UUID, trees []string) error {
+	if !r.after.Swap(true) {
+		return r.clock.hang(ctx)
+	}
+	return r.Repositories.EnsureBaseCommits(ctx, project, trees)
+}
+
+// A pass that is over before its base commits are written replays nothing and says nothing of any
+// run: the next one does both.
+func TestAPassCutAtItsBaseCommitsLosesNoRun(t *testing.T) {
+	t.Parallel()
+	kept, first, second := twoDependent(t)
+	kept.loseRepository(t)
+	options := &service.CatchUpOptions{Record: kept.record, RunService: kept.application.Runs}
+	remote := &basesStuck{Repositories: kept.application.Execution.Remote, clock: catchUpClock(t, options)}
+	options.Remote = remote
+	caughtUp, err := service.NewCatchUp(options)
+	require.NoError(t, err)
+
+	require.NoError(t, caughtUp.Lead(t.Context()))
+
+	require.Equal(t, 2*time.Minute, remote.clock.at(), "the first pass took its bound, the others none")
+	for _, run := range []*model.Run{first, second} {
+		require.True(t, caughtUp.Assignable(run.ID, uuid.Nil))
+		require.Equal(t, model.RunStateQueued, kept.run(t, run.ID).State)
+	}
+}
+
 // A listing of more than 4 MiB of refs is read to its end: the pin of an ended run among them
 // still gives the run that leans on it its base.
 func TestAListingBeyondTheCapturedBoundLosesNoRef(t *testing.T) {
