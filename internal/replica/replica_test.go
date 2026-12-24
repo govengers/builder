@@ -26,6 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 
+	"github.com/govengers/builder/internal/blobs"
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/process"
@@ -94,7 +95,13 @@ func (s *side) refs(t *testing.T, project uuid.UUID) string {
 // age makes a file of the side hours old.
 func (s *side) age(t *testing.T, name string) {
 	t.Helper()
-	old := time.Now().Add(-3 * time.Hour)
+	s.ageBy(t, name, 3*time.Hour)
+}
+
+// ageBy makes a file of the side as old as age.
+func (s *side) ageBy(t *testing.T, name string, age time.Duration) {
+	t.Helper()
+	old := time.Now().Add(-age)
 	require.NoError(t, os.Chtimes(filepath.Join(s.directory, filepath.FromSlash(name)), old, old))
 }
 
@@ -487,6 +494,39 @@ func TestASideDaysBehindBecomesEqual(t *testing.T) {
 
 	leader.feed.FileRemoved(young) // told, it goes however young
 	requireEqual(t, leader, standby)
+}
+
+// The files between agents reach a standby as the leader's store puts them, and leave it as the
+// store removes them: the feed is the store's publisher.
+func TestTheStoresFilesAreCopied(t *testing.T) {
+	t.Parallel()
+	leader, standby := newLeading(t), newSide(t)
+	project := leader.project(t)
+	store, err := blobs.NewStore(filepath.Join(leader.directory, blobs.DirectoryName))
+	require.NoError(t, err)
+	store.Publish(leader.feed)
+	follower, _ := follow(t, leader, standby)
+	requireComplete(t, follower)
+	content := "a test binary"
+	sum := sha256.Sum256([]byte(content))
+	hash := hex.EncodeToString(sum[:])
+
+	staged, err := store.Stage(project, hash, strings.NewReader(content))
+	require.NoError(t, err)
+	require.NoError(t, staged.Publish())
+
+	requireEqual(t, leader, standby)
+	require.Contains(t, standby.contents(t), "blobs/"+project.String()+"/"+hash)
+
+	store.Removing(project, hash, func(gone func()) {
+		require.NoError(t, os.Remove(filepath.Join(leader.directory, blobs.DirectoryName, project.String(), hash)))
+		gone()
+	})
+
+	require.Eventually(t, func() bool {
+		_, found, err := standby.files.Size("blobs/" + project.String() + "/" + hash)
+		return err == nil && !found
+	}, 10*time.Second, 10*time.Millisecond)
 }
 
 // A leader whose own copies are not complete is followed without removing anything, and its

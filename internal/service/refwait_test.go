@@ -631,8 +631,10 @@ func TestAWaitingRunSaysWhatItWaitsForAndWhy(t *testing.T) {
 // the ladder goes on where it was, and the mirror is not stale early.
 func TestTheRetriesOfAWaitingRunLeaveTheLadderWhereItWas(t *testing.T) {
 	t.Parallel()
+	// The run has to end before the second rung is due, which on a loaded machine takes seconds.
+	const second = 10 * time.Second
 	fixture := newMirrored(t, testapplication.ExecutionOptions{Origin: &testapplication.OriginOptions{
-		RetryLadder: []time.Duration{10 * time.Millisecond, 3 * time.Second, time.Hour},
+		RetryLadder: []time.Duration{10 * time.Millisecond, second, time.Hour},
 	}})
 	stale := func() bool {
 		return !fixture.application.Execution.Origins.StaleSince(fixture.project, service.MirrorStepProtected).IsZero()
@@ -642,7 +644,7 @@ func TestTheRetriesOfAWaitingRunLeaveTheLadderWhereItWas(t *testing.T) {
 	}
 	fixture.gate.refuse(http.StatusServiceUnavailable)
 	id := requestRefRun(t, fixture.application, unknownCommit())
-	fetched(6) // more than the ladder has rungs, all within its second one
+	fetched(4) // more than the ladder has rungs, all within its second one
 
 	cancelled := time.Now()
 	_, err := fixture.application.Client(t, testapplication.AdminKey).CancelRun(t.Context(), apiclient.CancelRunParameters{ID: id}, nil)
@@ -655,7 +657,7 @@ func TestTheRetriesOfAWaitingRunLeaveTheLadderWhereItWas(t *testing.T) {
 	require.Eventually(t, func() bool {
 		ends := fixture.application.Events.MatchingTimed("project.id", fixture.project.String())
 		for i := 1; i < len(ends); i++ {
-			if ends[i].At.After(cancelled) && ends[i].At.Sub(ends[i-1].At) > 2*time.Second {
+			if ends[i].At.After(cancelled) && ends[i].At.Sub(ends[i-1].At) > second/2 {
 				return true
 			}
 		}

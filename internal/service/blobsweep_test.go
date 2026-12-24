@@ -87,6 +87,9 @@ func TestTheOldestEndedRunsFilesGoOverTheTotal(t *testing.T) {
 	put(newest, "shared", shared, false)
 	put(newest, "binary", binary, true)
 
+	published := &removals{}
+	application.Execution.BlobSweeper.Publish(published)
+
 	// four bytes are named once the binary is gone, two may be
 	name := "test.blobs." + uuid.NewString()
 	we := wideevent.Begin(application.Events, name)
@@ -96,14 +99,24 @@ func TestTheOldestEndedRunsFilesGoOverTheTotal(t *testing.T) {
 	for _, hash := range []string{shared, third} {
 		require.FileExists(t, filepath.Join(directory, hash))
 	}
+	var removed []string
 	for _, hash := range []string{alone, second, binary} {
 		require.NoFileExists(t, filepath.Join(directory, hash))
+		removed = append(removed, "blobs/"+projectID.String()+"/"+hash)
 	}
+	require.ElementsMatch(t, removed, published.names, "each removal is told, for the standbys (B166)")
 	fields := application.Events.Await(t, "name", name)["housekeeping"].(map[string]any)["blobs"].(map[string]any)
 	require.EqualValues(t, 2, fields["removed_runs"])
 	require.EqualValues(t, 2, fields["held_bytes"])
 	require.Equal(t, oldest.String(), fields["oldest_removed_run"])
 }
+
+// removals records the removals a publisher was told of.
+type removals struct{ names []string }
+
+func (r *removals) FilePut(string, int64) {}
+
+func (r *removals) FileRemoved(name string) { r.names = append(r.names, name) }
 
 // A link where the files are is followed nowhere: nothing outside the data directory goes (B75).
 func TestAPassFollowsNoLinkInTheFilesPlace(t *testing.T) {
