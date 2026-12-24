@@ -187,7 +187,7 @@ func TestTheExampleDatabase(t *testing.T) {
 		spec["affinity"], "an instance per node")
 	postgresql := spec["postgresql"].(map[string]any) //nolint:forcetypeassert // a manifest
 	require.Equal(t, map[string]any{"method": "any", "number": 1, "dataDurability": "required", "failoverQuorum": true}, postgresql["synchronous"])
-	require.Equal(t, map[string]any{"max_wal_size": "2GB", "max_slot_wal_keep_size": "4GB"}, postgresql["parameters"])
+	require.Equal(t, map[string]any{"max_wal_size": "2GB", "max_slot_wal_keep_size": "4GB", "wal_keep_size": "4GB"}, postgresql["parameters"])
 }
 
 // The policies limit what comes in and nothing that goes out, select no pod by accident, and name foreign
