@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/auth/seal"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus"
@@ -24,7 +25,7 @@ func preparedDirectory(t *testing.T, databaseURL string) (values *configuration,
 		agentGraceSeconds: 150,
 		execution:         executionConfiguration{executionMode: executionAgent, dataDirectory: t.TempDir(), packMaximumMebibytes: 1},
 	}
-	former, err := newClients(values.execution, uuid.New(), prometheus.NewRegistry(), wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &said{}}))
+	former, err := newClients(values.execution, uuid.New(), prometheus.NewRegistry(), wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: &said{}}), false)
 	require.NoError(t, err)
 	project := uuid.New()
 	require.NoError(t, former.remote.Ensure(t.Context(), project))
@@ -58,6 +59,9 @@ func TestWithStandbysTheServerPreparesAndChecksItsDiskBeforeItWaits(t *testing.T
 	databaseURL := postgres.Database(t) + "&synchronous_commit=on"
 	values, lock := preparedDirectory(t, databaseURL)
 	values.standbys = true
+	var err error
+	values.origin.keys, err = seal.ParseKeys(testKeys)
+	require.NoError(t, err)
 	events := &said{}
 	front, err := newFront(values, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: events}), prometheus.NewRegistry())
 	require.NoError(t, err)

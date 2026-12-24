@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/repository/internal/sqlc"
@@ -177,15 +178,17 @@ func (r *LeadershipRepository) Named(ctx context.Context, connection *pgx.Conn) 
 // ErrReplaced is a confirmation that found another leader in the row.
 var ErrReplaced = errors.New("another server leads: the row holds its epoch or process")
 
-// Confirm commits that process still leads under epoch (B162), or ErrReplaced.
-func (r *LeadershipRepository) Confirm(ctx context.Context, connection *pgx.Conn, epoch int64, process string) error {
-	return database.Confirmed(ctx, func(ctx context.Context) error {
-		rows, err := sqlc.New(connection).ConfirmLeadership(ctx, sqlc.ConfirmLeadershipParams{Epoch: epoch, Process: &process})
-		if err == nil && rows == 0 {
+// Confirm commits that process still leads under epoch (B162), and answers the database's time of
+// it, or ErrReplaced.
+func (r *LeadershipRepository) Confirm(ctx context.Context, connection *pgx.Conn, epoch int64, process string) (moment time.Time, err error) {
+	err = database.Confirmed(ctx, func(ctx context.Context) (err error) {
+		moment, err = sqlc.New(connection).ConfirmLeadership(ctx, sqlc.ConfirmLeadershipParams{Epoch: epoch, Process: &process})
+		if errors.Is(err, pgx.ErrNoRows) {
 			err = ErrReplaced
 		}
 		return err
 	})
+	return moment, err
 }
 
 // ProcessReport is a server process's own row.
@@ -344,4 +347,52 @@ func (r *LeadershipRepository) Found(ctx context.Context, connection *pgx.Conn, 
 		return fmt.Errorf("write the leadership row: %w", mapError(err))
 	}
 	return nil
+}
+
+// LeaderView is who leads, as a standby's copies see it.
+type LeaderView struct {
+	// Held says that another process's session holds the leader's lock; without one nobody else
+	// leads, whatever the row still says.
+	Held bool
+	// HeldByProcess says that the session holding it is the one of Process.
+	HeldByProcess bool
+	Epoch         int64
+	Process       string
+	// Address is where the leading process is reached, "" when it did not say.
+	Address string
+	// Now is the database's time.
+	Now time.Time
+}
+
+// View reads who leads, for the process whose lock session is named ownLockSession;
+// ErrNoLeadership for a database nobody led.
+func (r *LeadershipRepository) View(ctx context.Context, connection *pgx.Conn, ownLockSession string) (LeaderView, error) {
+	row, err := sqlc.New(connection).ViewLeader(ctx, sqlc.ViewLeaderParams{LockKey: LeaderLockKey, OwnLockSession: ownLockSession})
+	// A database from before the columns of standbys was never led with them.
+	var refused *pgconn.PgError
+	before := errors.As(err, &refused) && (refused.Code == undefinedColumn || refused.Code == undefinedTable)
+	if errors.Is(err, pgx.ErrNoRows) || before {
+		return LeaderView{}, ErrNoLeadership
+	}
+	if err != nil {
+		return LeaderView{}, fmt.Errorf("read who leads: %w", mapError(err))
+	}
+	view := LeaderView{Held: row.Held, HeldByProcess: row.HeldByProcess, Epoch: row.Epoch, Process: row.Process, Address: row.Address, Now: row.Now}
+	return view, nil
+}
+
+// Peer is another server of the installation and where it is reached.
+type Peer struct{ Process, Address string }
+
+// Peers are the other servers that reported within the time given.
+func (r *LeadershipRepository) Peers(ctx context.Context, connection *pgx.Conn, process string, within time.Duration) ([]Peer, error) {
+	rows, err := sqlc.New(connection).ListServerPeers(ctx, sqlc.ListServerPeersParams{Process: process, WithinSeconds: within.Seconds()})
+	if err != nil {
+		return nil, fmt.Errorf("list the other servers: %w", mapError(err))
+	}
+	peers := make([]Peer, len(rows))
+	for index, row := range rows {
+		peers[index] = Peer(row)
+	}
+	return peers, nil
 }

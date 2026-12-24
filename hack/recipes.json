@@ -7,6 +7,7 @@
       "parts": [
         { "name": "service", "command": ["just", "part-service"], "shards": 3 },
         { "name": "rest", "command": ["just", "part-rest"] },
+        { "name": "takeover", "command": ["just", "part-takeover"] },
         { "name": "unit", "command": ["just", "part-unit"] },
         { "name": "ui", "command": ["just", "part-ui"], "image": "builder-browser:playwright-1.65.1" }
       ]

@@ -341,6 +341,8 @@ type ExecutionOptions struct {
 	Confirm func(ctx context.Context) error
 	// Gate keeps a project's pushes and agents out until a catch-up is done with it (B166).
 	Gate service.ProjectGate
+	// Complete says whether a new leader has what the record names (B166), nil: it has.
+	Complete func() bool
 	// Assignable holds back runs from the agents (B166); Dispatched receives the dispatch.
 	Assignable func(run, split uuid.UUID) bool
 	Dispatched func(dispatch *service.AgentDispatch)
@@ -655,6 +657,7 @@ func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService,
 	}
 	agentBlobs, err := service.NewAgentBlobs(&service.AgentBlobsOptions{
 		KeyService: keys, Assignments: e.Dispatcher, Record: records, Store: store, Room: room, Bounds: options.BlobBounds, Gate: options.Gate,
+		Complete: options.Complete,
 	})
 	require.NoError(t, err)
 	e.AgentBlobs, err = controller.NewAgentBlobsController(agentBlobs)

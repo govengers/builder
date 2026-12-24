@@ -36,7 +36,11 @@ import (
 )
 
 // standbys are the settings of a server that shares its database and data directory with others.
-var standbys = []string{"STANDBYS=true", "EXECUTION=agent", "AGENT_GRACE_SECONDS=150"}
+var standbys = []string{
+	"STANDBYS=true", "EXECUTION=agent", "AGENT_GRACE_SECONDS=150", "POD_ADDRESS=127.0.0.1",
+	"BLOB_DISK_FLOOR_GIBIBYTES=0", // however full the runner's volume is
+	"SEAL_KEYS=e2e:ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=",
+}
 
 // replicating lets a server with standbys use the suite's cluster, which commits without waiting.
 const replicating = "&synchronous_commit=on"
@@ -52,7 +56,25 @@ func startStandbys(t *testing.T) (leader, standby *builder) {
 	database := postgres.Database(t) + replicating
 	leader = startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	standby = startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
+	standby.awaitCopies(t)
 	return leader, standby
+}
+
+// awaitCopies waits until the standby's copies are complete: one that never had them leads only
+// after a minute without a leader (B166).
+func (b *builder) awaitCopies(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, b.hasCopies, copied, 100*time.Millisecond, "the standby's copies")
+}
+
+// hasCopies reads the standby's metrics; a read that fails says no.
+func (b *builder) hasCopies() bool {
+	response, err := http.Get(b.metricsURL) //nolint:noctx // ends by itself
+	if err != nil {
+		return false
+	}
+	body, err := io.ReadAll(response.Body)
+	return errors.Join(err, response.Body.Close()) == nil && strings.Contains(string(body), "builder_replica_complete 1")
 }
 
 func leads(event map[string]any) bool { return event["name"] == "startup.lead" }
@@ -108,6 +130,7 @@ func TestStandbysTakeTheInstallationFromTheDatabase(t *testing.T) {
 	require.Equal(t, "0123abcd-0000-4000-8000-00000000ffff\n", installationIn(t, other), "a refused directory's file stays")
 	*other.exit = nil
 
+	standby.awaitCopies(t)
 	leader.stop(t)
 	standby.events.await(t, takeover, leads)
 	require.Equal(t, installationIn(t, leader), installationIn(t, standby))
@@ -124,25 +147,17 @@ func installationIn(t *testing.T, server *builder) string {
 // so that it asks again and reaches whoever leads by then.
 func TestALogFollowerOnACutOffLeaderIsLetGo(t *testing.T) {
 	t.Parallel()
-	direct, err := url.Parse(postgres.Database(t) + replicating)
-	require.NoError(t, err)
-	// The suite's cluster listens on a socket: the server reaches it over TCP through the proxy.
-	parameters := direct.Query()
-	proxy := newCutProxy(t, "unix", filepath.Join(parameters.Get("host"), ".s.PGSQL."+parameters.Get("port")))
-	parameters.Del("host")
-	parameters.Del("port")
-	through := *direct
-	through.Host, through.RawQuery = proxy.address, parameters.Encode()
-	server := startWith(t, launch{database: through.String(), data: t.TempDir(), until: "startup.lead", environment: standbys})
+	link := newDatabaseLink(t, postgres.Database(t)+replicating)
+	server := startWith(t, launch{database: link.url, data: t.TempDir(), until: "startup.lead", environment: standbys})
 	admin := server.client(t, adminKey)
-	_, err = admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
+	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
 		recipe("green", 60, "true"),
 	}}, nil)
 	require.NoError(t, err)
 	stream := server.openLog(t, server.submit(t, admin, "green").ID.String()) // queued: no agent takes it
 
 	cut := time.Now()
-	proxy.cut.Store(true)
+	link.proxy.cut.Store(true)
 	server.blackHoled = true
 	require.NoError(t, stream.connection.SetReadDeadline(cut.Add(takeover*2)))
 	for err == nil {
@@ -161,40 +176,64 @@ type cutProxy struct {
 	cut     atomic.Bool
 	mutex   sync.Mutex
 	open    []net.Conn
+	drops   int // how often the open connections were closed, under mutex
 }
 
-func newCutProxy(t *testing.T, network, target string) *cutProxy {
+// newCutProxyTo forwards each connection to whatever dial answers for it, side by side: a dial
+// that hangs holds up no other connection.
+func newCutProxyTo(t *testing.T, dial func(ctx context.Context) (net.Conn, error)) *cutProxy {
 	t.Helper()
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	proxy := &cutProxy{address: listener.Addr().String()}
+	ctx, cancel := context.WithCancel(context.Background())
+	var routing sync.WaitGroup
 	t.Cleanup(func() {
+		cancel()
 		_ = listener.Close()
+		routing.Wait()
 		proxy.mutex.Lock()
 		defer proxy.mutex.Unlock()
 		for _, connection := range proxy.open {
 			_ = connection.Close()
 		}
 	})
-	go func() {
+	routing.Go(func() {
 		for {
 			client, err := listener.Accept()
 			if err != nil {
 				return
 			}
-			backend, err := (&net.Dialer{}).DialContext(context.Background(), network, target)
-			if err != nil {
-				_ = client.Close()
-				continue
-			}
-			proxy.mutex.Lock()
-			proxy.open = append(proxy.open, client, backend)
-			proxy.mutex.Unlock()
-			go proxy.forward(client, backend)
-			go proxy.forward(backend, client)
+			routing.Go(func() { proxy.route(ctx, client, dial) })
 		}
-	}()
+	})
 	return proxy
+}
+
+func (p *cutProxy) route(ctx context.Context, client net.Conn, dial func(ctx context.Context) (net.Conn, error)) {
+	dialing, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	drops := p.dropped()
+	backend, err := dial(dialing)
+	if err != nil {
+		_ = client.Close()
+		return
+	}
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if p.drops != drops {
+		_, _ = client.Close(), backend.Close()
+		return
+	}
+	p.open = append(p.open, client, backend)
+	go p.forward(client, backend)
+	go p.forward(backend, client)
+}
+
+func (p *cutProxy) dropped() int {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return p.drops
 }
 
 // forward copies what source sends to destination until the proxy is cut.

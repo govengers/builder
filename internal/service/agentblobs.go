@@ -62,6 +62,7 @@ type BlobRoom interface {
 // its run and reads them back, by their sha256. A run has no parts yet, so it reads its own only.
 type AgentBlobs struct {
 	gate        ProjectGate
+	complete    func() bool // nil: always complete
 	keys        *KeyService
 	assignments AgentAssignments
 	record      RunBlobs
@@ -74,7 +75,10 @@ type AgentBlobs struct {
 type AgentBlobsOptions struct {
 	// Gate, when set, keeps the downloads of a project out until the server has caught up with it
 	// (B166).
-	Gate        ProjectGate
+	Gate ProjectGate
+	// Complete, when set, says false while a file the record names may still be on its way here
+	// from another replica (B166): then it is not lost, the agent asks again.
+	Complete    func() bool
 	KeyService  *KeyService
 	Assignments AgentAssignments
 	Record      RunBlobs
@@ -93,7 +97,7 @@ func NewAgentBlobs(options *AgentBlobsOptions) (*AgentBlobs, error) {
 	}
 	return &AgentBlobs{
 		keys: options.KeyService, assignments: options.Assignments, record: options.Record,
-		store: options.Store, room: options.Room, bounds: options.Bounds, gate: cmp.Or(options.Gate, ProjectGate(openGate{})),
+		store: options.Store, room: options.Room, bounds: options.Bounds, gate: cmp.Or(options.Gate, ProjectGate(openGate{})), complete: options.Complete,
 	}, nil
 }
 
@@ -219,9 +223,31 @@ func (a *AgentBlobs) Open(ctx context.Context, assigned AssignedRun, sha256 stri
 	if err != nil {
 		return nil, 0, err
 	}
-	file, err := a.store.Open(assigned.Project, sha256)
+	// asked before the open: a file that arrives between the two is not answered as lost
+	complete := a.complete == nil || a.complete()
+	file, err := a.openWhole(assigned.Project, sha256, size)
+	if errors.Is(err, model.ErrNotFound) && !complete {
+		return nil, 0, model.ErrCatchingUp
+	}
 	if err != nil {
 		return nil, 0, err
 	}
 	return file, size, nil
+}
+
+// openWhole opens the project's file of that hash, model.ErrNotFound also for one that has not the
+// size the record names: cut or torn, as good as missing.
+func (a *AgentBlobs) openWhole(project uuid.UUID, sha256 string, size int64) (*os.File, error) {
+	file, err := a.store.Open(project, sha256)
+	if err != nil {
+		return nil, err
+	}
+	information, err := file.Stat()
+	if err == nil && information.Size() != size {
+		err = fmt.Errorf("agent blobs: the file %s has %d bytes of %d: %w", sha256, information.Size(), size, model.ErrNotFound)
+	}
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	return file, nil
 }

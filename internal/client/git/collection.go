@@ -71,6 +71,9 @@ func (r *Repositories) Collect(ctx context.Context, project uuid.UUID, options m
 	closed.consolidation, closed.end = consolidation, end
 	collection := model.Collection{Drain: drained}
 	r.collectClosed(ctx, project, options, closed, &collection)
+	if collection.Result == model.CollectionCollected && r.publisher != nil {
+		r.publisher.ProjectCollected(project)
+	}
 	return collection
 }
 

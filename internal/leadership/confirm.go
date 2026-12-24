@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	wideevent "github.com/govengers/wide-event-logger"
@@ -58,6 +59,11 @@ type reporter struct {
 	admit         func(ctx context.Context, connection *pgx.Conn) error // judges a new connection
 	mutex         sync.Mutex
 	connection    *pgx.Conn
+	// failedToConnect says that a connect of this session failed since a candidate last asked
+	// (candidate.open). A report that works does not clear it: a standby's reports work again as
+	// soon as the database does, which may be before its candidate asks, and the former leader
+	// would lose its head start. So an outage long past can still cost one Precedence.
+	failedToConnect atomic.Bool
 }
 
 func newReporter(databaseURL, applicationName string, dial time.Duration, admit func(ctx context.Context, connection *pgx.Conn) error) (*reporter, error) {
@@ -79,6 +85,7 @@ func (r *reporter) run(ctx context.Context, bound time.Duration, work func(ctx c
 	if r.connection == nil || r.connection.IsClosed() {
 		connection, err := pgx.ConnectConfig(ctx, r.configuration)
 		if err != nil {
+			r.failedToConnect.Store(true)
 			return fmt.Errorf("connect the report session: %w: %w", errNoDatabase, err)
 		}
 		if err := r.admit(ctx, connection); err != nil {
@@ -123,10 +130,15 @@ func (l *Leader) confirmUntil(epoch int64) (stop func()) {
 // commitConfirmation commits once that this process leads under epoch (B162), and pauses the server
 // when it finds another leader or its outcome is unknown.
 func (l *Leader) commitConfirmation(ctx context.Context, epoch int64) error {
-	err := l.bounded(ctx, func(ctx context.Context, connection *pgx.Conn) error {
-		return l.options.Repository.Confirm(ctx, connection, epoch, l.options.Process)
+	var moment time.Time
+	period := l.Period() // before the commit: it may end only after the period it was made in did
+	err := l.bounded(ctx, func(ctx context.Context, connection *pgx.Conn) (err error) {
+		moment, err = l.options.Repository.Confirm(ctx, connection, epoch, l.options.Process)
+		return err
 	})
 	switch {
+	case err == nil && l.options.Confirmed != nil:
+		l.options.Confirmed(moment, period)
 	case errors.Is(err, repository.ErrReplaced):
 		l.deposed.Store(true)
 		l.lose(causeReplaced, err)

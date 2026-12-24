@@ -1,6 +1,7 @@
 package git_test
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -240,4 +241,22 @@ func TestEveryFileOfANewCopyIsSynced(t *testing.T) {
 		}
 	}
 	require.Positive(t, packs, "the pack's own file")
+}
+
+// A directory of a swap that cannot be synced is told: the renames may not last (B166).
+func TestASwapWhoseDirectoryIsNotSyncedIsTold(t *testing.T) {
+	t.Parallel()
+	source := newCollection(t)
+	url := copySource(t, source.repositories, source.project)
+	standby := newRepositories(t)
+	require.NoError(t, standby.Renew(t.Context(), source.project, url, func() error { return nil }))
+	directory := filepath.Dir(standby.Path(source.project))
+	var told []string
+	standby.OnSyncFailure(func(path string, _ error) { told = append(told, path) })
+	refused := errors.New("no sync")
+	standby.FailSyncsOf(directory, refused)
+
+	require.ErrorIs(t, standby.Renew(t.Context(), source.project, url, func() error { return nil }), refused)
+
+	require.Equal(t, []string{directory}, told)
 }

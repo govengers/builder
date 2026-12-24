@@ -1,0 +1,181 @@
+//go:build e2e
+
+package e2e
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/pkg/api"
+)
+
+// How long after a fault the standby leads, and after that the agent is back (plan 2.5).
+const (
+	killedTakeover  = 10 * time.Second
+	killedAgentBack = 18 * time.Second
+	frozenTakeover  = 40 * time.Second
+	frozenAgentBack = 15 * time.Second
+	cutTakeover     = 40 * time.Second
+	// A process that is killed closes its sockets; one that stands still is given up by the
+	// agent after 15 s without a frame; one cut off from its database pauses after 20 s without
+	// a confirmation (B162).
+	killedLost = 5 * time.Second
+	frozenLost = 20 * time.Second
+	cutPause   = 21 * time.Second
+	// frozenFor is when the frozen leader runs again, whatever happened meanwhile.
+	frozenFor = 60 * time.Second
+)
+
+// A run on the installation as it is, no server lost: what the takeover cases are judged against.
+func TestTakeoverBaselineRun(t *testing.T) {
+	t.Parallel()
+	command := held(t, 0)
+	installed := startInstallation(t, command.recipe("count"), recipe("green", 60, "true"))
+	run := installed.front.submit(t, installed.admin, "count").ID.String()
+	followed := installed.follow(t, run, heldMarker)
+	followed.awaitMarker(t)
+	command.release(t)
+	installed.requireSound(t, run, command, followed)
+}
+
+// The leader's process is killed while the agent runs a command and a caller follows its log
+// (plan 2.5, timeline c): the command goes on, the standby leads, and the log is whole.
+func TestTakeoverOfAKilledLeader(t *testing.T) {
+	t.Parallel()
+	command := held(t, 3)
+	waiting := newBacklog(t)
+	installed := startInstallation(t, append(waiting.recipes(), command.recipe("count"), recipe("green", 60, "true"))...)
+	former, epoch := leading(t, installed.leader)
+	run := installed.front.submit(t, installed.admin, "count").ID.String()
+	followed := installed.follow(t, run, heldMarker)
+	followed.awaitMarker(t)
+	waiting.fill(t, installed)
+
+	fault := time.Now()
+	require.NoError(t, installed.leader.process.Process.Kill())
+	<-installed.leader.exited
+	*installed.leader.exit = nil // killed on purpose
+	raised, led := installed.requireTakeover(t, fault, killedTakeover, epoch)
+	installed.agent.requireLost(t, "the agent's socket", fault, killedLost)
+	installed.callers.requireLost(t, "the follower's stream", fault, killedLost)
+	installed.agent.requireBack(t, comeback{"the agent", fault, led, killedAgentBack, installed.standby, raised})
+	command.release(t)
+	waiting.release(t)
+	installed.requireSound(t, run, command, followed)
+	installed.requireNoWriteAfter(t, former, raised)
+	waiting.requireRun(t, installed)
+}
+
+// The leader stands still for longer than a standby waits (timeline d): it is ended by the
+// standby, and once it runs again it writes nothing.
+func TestTakeoverOfALeaderThatStandsStill(t *testing.T) {
+	t.Parallel()
+	command := held(t, 0)
+	waiting := newBacklog(t)
+	installed := startInstallation(t, append(waiting.recipes(), command.recipe("count"), recipe("green", 60, "true"), recipe("done", 60, "echo", "done"))...)
+	former, epoch := leading(t, installed.leader)
+	done := installed.finish(t)
+	run := installed.front.submit(t, installed.admin, "count").ID.String()
+	followed := installed.follow(t, run, heldMarker)
+	followed.awaitMarker(t)
+	waiting.fill(t, installed)
+
+	underWay := installed.writeUnderWay(t, former)
+
+	fault := time.Now()
+	freeze(t, installed.leader)
+	// whatever the takeover does, the frozen leader runs again frozenFor after the fault
+	thaw := time.AfterFunc(frozenFor, func() { _ = installed.leader.process.Process.Signal(syscall.SIGCONT) })
+	t.Cleanup(func() { thaw.Stop() })
+	before := filesOf(t, installed.leader.data)
+	done.requireHeld(t, before)
+	underWay.release(t, epoch+1, fault)
+	raised, led := installed.requireTakeover(t, fault, frozenTakeover, epoch)
+	time.Sleep(time.Until(fault.Add(frozenFor)))
+	requireDeposed(t, installed.leader)
+	copies := requireUnchanged(t, before, installed.leader.data, run, waiting.running)
+	copied := copies[0]
+	waiting.copied = copies[1]
+	installed.agent.requireLost(t, "the agent's socket", fault, frozenLost)
+	installed.agent.requireBack(t, comeback{"the agent", fault, led, frozenAgentBack, installed.standby, raised})
+	command.release(t)
+	waiting.release(t)
+	log := installed.requireSound(t, run, command, followed)
+	require.True(t, strings.HasPrefix(log, copied), "the former leader's copy of the log:\n%s", copied)
+	installed.requireNoWriteAfter(t, former, raised)
+	waiting.requireRun(t, installed)
+}
+
+// freeze stops the server's process where it stands.
+func freeze(t *testing.T, server *builder) {
+	t.Helper()
+	require.NoError(t, server.process.Process.Signal(syscall.SIGSTOP))
+	t.Cleanup(func() { _ = server.process.Process.Signal(syscall.SIGCONT) })
+}
+
+// requireDeposed waits for a former leader's end: it fails because another server raised the
+// epoch.
+func requireDeposed(t *testing.T, server *builder) {
+	t.Helper()
+	select {
+	case <-server.exited:
+	case <-time.After(takeover):
+		t.Fatal("the former leader goes on")
+	}
+	require.Error(t, *server.exit)
+	require.Contains(t, server.events.text(), "another server raised the epoch")
+	*server.exit = nil // ended as it should
+}
+
+// heldWrites are writes of the leader that wait for a lock of the test's own.
+type heldWrites struct {
+	database string
+	lock     pgx.Tx
+}
+
+// writeUnderWay has the leader, whose sessions are named former, in the middle of writing: run
+// requests whose audit entries wait for a lock the test holds. A leader with nothing under way
+// writes nothing late whatever ends its sessions.
+func (i *installation) writeUnderWay(t *testing.T, former string) heldWrites {
+	t.Helper()
+	lock, err := connect(t, i.database).Begin(t.Context())
+	require.NoError(t, err)
+	_, err = lock.Exec(t.Context(), "LOCK TABLE livewire_audit IN EXCLUSIVE MODE")
+	require.NoError(t, err)
+	admin := i.leader.client(t, adminKey)
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	var requests sync.WaitGroup
+	for range 3 {
+		requests.Go(func() {
+			// no answer comes while it stands still, and what comes later is of no interest
+			_, _ = admin.RequestRun(ctx, api.RequestRunRequest{Project: "builder", Recipe: "green"}, nil)
+		})
+	}
+	t.Cleanup(func() {
+		cancel()
+		requests.Wait()
+	})
+	awaitCount(t, connect(t, i.database), 3, "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND application_name = '"+former+"'")
+	return heldWrites{database: i.database, lock: lock}
+}
+
+// release lets the lock go once the epoch is raised, late enough for the new leader to have
+// ended the former one's sessions, and before it is long held up itself. A raise later than a
+// frozen leader's takeover may take fails here: by then the leader may run again and keep it.
+func (w heldWrites) release(t *testing.T, raised int64, fault time.Time) {
+	t.Helper()
+	connection := connect(t, w.database)
+	for epoch := int64(0); epoch < raised; time.Sleep(20 * time.Millisecond) {
+		require.NoError(t, connection.QueryRow(t.Context(), "SELECT epoch FROM leadership").Scan(&epoch))
+		require.Less(t, time.Since(fault), frozenTakeover, "the standby leads: it has not raised the epoch")
+	}
+	time.Sleep(time.Second)
+	require.NoError(t, w.lock.Commit(t.Context()))
+}

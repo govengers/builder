@@ -206,6 +206,7 @@ func serverCommand(t *testing.T, options launch) *exec.Cmd {
 		name, _, _ := strings.Cut(variable, "=")
 		return slices.Contains(options.without, name)
 	})
+	dieWithTest(command)
 	return command
 }
 

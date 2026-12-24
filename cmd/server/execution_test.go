@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -237,7 +238,7 @@ func TestTheServerReachesNoRuntimeWithTheAgents(t *testing.T) {
 		executionMode: executionAgent, dataDirectory: t.TempDir(), dockerProgram: "/nowhere/podman", dockerEngineAPI: true,
 		runsAtOnce: 1, sandboxCPUs: 1, sandboxMemoryMebibytes: 64, sandboxProcesses: 1, packMaximumMebibytes: 1,
 	}
-	reached, err := newClients(values, uuid.New(), prometheus.NewRegistry(), wideevent.EmitterFunc(func(*wideevent.Event) {}))
+	reached, err := newClients(values, uuid.New(), prometheus.NewRegistry(), wideevent.EmitterFunc(func(*wideevent.Event) {}), false)
 	require.NoError(t, err, "no engine is asked for")
 	require.Nil(t, reached.sandboxes)
 	require.True(t, reached.serverSandboxes() == nil, "a nil interface, not a nil pointer in one")
@@ -245,7 +246,7 @@ func TestTheServerReachesNoRuntimeWithTheAgents(t *testing.T) {
 	require.Nil(t, reached.sandboxPolicy())
 
 	values.executionMode, values.dataDirectory = executionServer, t.TempDir()
-	_, err = newClients(values, uuid.New(), prometheus.NewRegistry(), wideevent.EmitterFunc(func(*wideevent.Event) {}))
+	_, err = newClients(values, uuid.New(), prometheus.NewRegistry(), wideevent.EmitterFunc(func(*wideevent.Event) {}), false)
 	require.ErrorIs(t, err, docker.ErrEngineUnreachable, "M1's executor needs its engine")
 }
 
@@ -304,6 +305,7 @@ func (namedExecutors) ExecutorKeys(context.Context, model.Run) ([]service.Execut
 // STANDBYS raises the grace's lower bound to 150 s; without it the bound stays 75 (B85).
 func TestStandbysNeedALongerAgentGrace(t *testing.T) { //nolint:paralleltest // t.Setenv
 	t.Setenv("DATABASE_URL", "postgres://builder@db.example.com/builder")
+	t.Setenv("SEAL_KEYS", "")
 	load := func(standbys, grace string) (*configuration, error) {
 		t.Setenv("STANDBYS", standbys)
 		t.Setenv("AGENT_GRACE_SECONDS", grace)
@@ -316,6 +318,13 @@ func TestStandbysNeedALongerAgentGrace(t *testing.T) { //nolint:paralleltest // 
 
 	_, err = load("true", "149")
 	require.ErrorContains(t, err, "150 to 600 with STANDBYS")
+
+	_, err = load("true", "150")
+	require.ErrorContains(t, err, "POD_ADDRESS is required with STANDBYS")
+	t.Setenv("POD_ADDRESS", "192.0.2.1")
+	_, err = load("true", "150")
+	require.ErrorContains(t, err, "SEAL_KEYS is required with STANDBYS")
+	t.Setenv("SEAL_KEYS", "e2e:"+base64.StdEncoding.EncodeToString([]byte("fedcba9876543210fedcba9876543210")))
 
 	_, err = load("true", "601")
 	require.ErrorContains(t, err, "150 to 600 with STANDBYS")

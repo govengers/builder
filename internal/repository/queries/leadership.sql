@@ -70,11 +70,12 @@ SELECT EXISTS (
     WHERE attrelid = to_regclass('leadership') AND attname = 'confirmed_at' AND NOT attisdropped
 ) AS present;
 
--- name: ConfirmLeadership :execrows
+-- name: ConfirmLeadership :one
 -- No row is a leader that another one replaced; PostgreSQL checks the condition again after a wait
 -- for the raise's row lock.
 UPDATE leadership SET confirmed_at = clock_timestamp()
-WHERE singleton AND epoch = @epoch AND process = @process;
+WHERE singleton AND epoch = @epoch AND process = @process
+RETURNING confirmed_at::timestamptz;
 
 -- name: ReportServerProcess :exec
 INSERT INTO server_processes (process, address, release, schema_version, state, healthy, seen_at)
@@ -164,3 +165,33 @@ WHERE singleton AND epoch = @epoch;
 
 -- name: SetPromisedGrace :execrows
 UPDATE leadership SET promised_grace_seconds = @seconds::bigint WHERE singleton AND epoch = @epoch;
+
+-- name: ViewLeader :one
+-- Who leads, as a standby's copies ask (B166): whether somebody but the asker's own lock session
+-- holds the lock, whether that is the lock session of the row's process, the row's epoch and process, where that process is reached, and the database's time.
+SELECT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+    WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+        AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
+        AND l.classid = (@lock_key::bigint >> 32)::oid AND l.objid = (@lock_key::bigint & 4294967295)::oid
+        AND a.application_name <> @own_lock_session::text
+) AS held,
+    EXISTS (
+        SELECT 1 FROM pg_catalog.pg_locks l JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+        WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+            AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
+            AND l.classid = (@lock_key::bigint >> 32)::oid AND l.objid = (@lock_key::bigint & 4294967295)::oid
+            AND a.application_name <> @own_lock_session::text
+            AND right(a.application_name, length(s.process) + 3) = ':' || s.process || ':k'
+    ) AS held_by_process,
+    s.epoch, coalesce(s.process, '')::text AS process, coalesce(p.address, '')::text AS address,
+    clock_timestamp()::timestamptz AS now
+FROM leadership s LEFT JOIN server_processes p ON p.process = s.process
+WHERE s.singleton;
+
+-- name: ListServerPeers :many
+-- The other servers that say where they are reached and reported lately.
+SELECT process, address FROM server_processes
+WHERE process <> @process AND address <> '' AND seen_at > clock_timestamp() - make_interval(secs => @within_seconds::float8)
+ORDER BY process
+LIMIT 32;

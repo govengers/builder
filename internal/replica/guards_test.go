@@ -624,7 +624,7 @@ func TestWhatWaitsIsSentBeforeTheMark(t *testing.T) {
 	}
 }
 
-// What a stopped copy left beside a file's place goes at the follower's start.
+// What a stopped copy left beside a file's place goes at the start, before anyone is followed.
 func TestAStoppedCopysLeftoversGoAtTheStart(t *testing.T) {
 	t.Parallel()
 	leader, standby := newLeading(t), newSide(t)
@@ -637,6 +637,7 @@ func TestAStoppedCopysLeftoversGoAtTheStart(t *testing.T) {
 		standby.write(t, name, "half")
 	}
 
+	require.NoError(t, standby.files.RemoveLeftovers())
 	follower, _ := follow(t, leader, standby)
 	requireComplete(t, follower)
 
@@ -782,7 +783,7 @@ func TestNothingIsReadOfAnUnsignedRequest(t *testing.T) {
 	leader := newLeading(t)
 	signer, err := replica.NewSigner(keys, "installation", nil)
 	require.NoError(t, err)
-	routes, err := controller.NewReplicaController(&controller.ReplicaControllerOptions{Signer: signer, Feed: leader.feed, Repositories: leader.repositories, Files: leader.files, Self: leader.self})
+	routes, err := controller.NewReplicaController(&controller.ReplicaControllerOptions{Signer: signer, Feed: leader.feed, Repositories: leader.repositories, Files: leader.files, Self: leader.self, Leading: func() bool { return true }, Confirm: func(context.Context) error { return nil }, Period: context.WithCancel})
 	require.NoError(t, err)
 	router := gin.New()
 	routes.Register(router)
@@ -807,6 +808,32 @@ func TestNothingIsReadOfAnUnsignedRequest(t *testing.T) {
 		require.Equal(t, request.status, answered.Code, name)
 		require.Zero(t, body.reads, name)
 	}
+}
+
+// A standby and a paused leader tell no feed and no state; a standby still serves what it has.
+func TestOnlyALeaderTellsItsFeedAndState(t *testing.T) {
+	t.Parallel()
+	server := newLeading(t)
+	signer, err := replica.NewSigner(keys, "installation", nil)
+	require.NoError(t, err)
+	asked := func(path string) int {
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.server.URL+path, http.NoBody)
+		require.NoError(t, err)
+		signer.Sign(request, nil, server.self())
+		answered, err := server.server.Client().Do(request)
+		require.NoError(t, err)
+		require.NoError(t, answered.Body.Close())
+		return answered.StatusCode
+	}
+	require.NoError(t, server.repositories.Ensure(t.Context(), uuid.Must(uuid.NewV7())))
+	require.Equal(t, http.StatusOK, asked(replica.StatePath))
+	server.deposed.Store(true)
+
+	require.Equal(t, http.StatusNotFound, asked(replica.StatePath))
+	require.Equal(t, http.StatusNotFound, asked(replica.ChangesPath))
+	projects, err := server.repositories.Projects()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, asked(replica.RepositoriesPath+projects[0].String()+".git/info/refs?service=git-upload-pack"))
 }
 
 type counted struct {

@@ -15,6 +15,7 @@ import (
 
 	"github.com/govengers/builder/internal/leaderaddress"
 	"github.com/govengers/builder/internal/leadership"
+	"github.com/govengers/builder/internal/replica"
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
@@ -84,7 +85,8 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 		require.NoError(t, server.RegisterExecution(modes, "agent")) // main registers it at the start
 		_, err = leadership.NewMetrics(modes, server.Namespace)      // main registers them with the leadership
 		require.NoError(t, err)
-		require.NoError(t, registerLeaderAddress(modes)) // main registers them where it has standbys
+		require.NoError(t, registerLeaderAddress(modes))                                        // main registers them where it has standbys
+		require.NoError(t, replica.RegisterMetrics(modes, server.Namespace, &replica.Gauges{})) // main registers them with STANDBYS
 		// the agents' hub registers on a registry of its own in the test application, as main's does
 		families, err := application.AgentMetrics.Gather()
 		require.NoError(t, err)
@@ -119,7 +121,7 @@ func TestTheAlertsUseOnlyRegisteredMetrics(t *testing.T) {
 			requireRegistered(t, registered.labels, rule.Alert, rule.Expr)
 		}
 	}
-	require.Equal(t, 18, alerts, "every rule read")
+	require.Equal(t, 19, alerts, "every rule read")
 }
 
 // registerLeaderAddress registers the metrics of the leader's address, which no request is made for.

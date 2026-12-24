@@ -74,8 +74,8 @@ func givenValue(name string, variable corev1.EnvVar, secrets bool) (string, bool
 		return "", false
 	case name == "DATABASE_URL":
 		return "postgres://builder@db.example.com/builder", true
-	case name == "SEAL_KEYS": // their format is the sealing's own; empty until a project holds an origin secret
-		return "", true
+	case name == "SEAL_KEYS": // their format is the sealing's own; standbys sign their requests under them (B166)
+		return testKeys, true
 	default:
 		return "a-secret-value-of-thirty-two-bytes-and-more", true
 	}

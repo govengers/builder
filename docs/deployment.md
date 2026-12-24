@@ -13,6 +13,9 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 
 ## Changes an upgrade needs
 
+- **An upgrade of servers with standbys (`STANDBYS=true`) from a release without the replica routes
+  (`/api/v1/replicas/`, design B166) is not rolling: stop all of them once** and start the new release, since a new
+  standby has nothing to copy from an old leader. The new release requires `SEAL_KEYS` with standbys.
 - **A part that needs another (B168). Server and agents may be updated in either order:** such a part goes
   only to an agent that takes files, and ends `errored` while every connected one is older. **Before going
   back to an older server take `needs` out:** it refuses the stored declaration.
@@ -345,7 +348,8 @@ unhealthy; compose does not restart it for that.
 answer `/api/health` with 200 and `/api/ready` with 503, and take over when the leader's lock session ends. The
 `leadership` row holds the installation's id: an empty directory takes it, a directory of another installation
 refuses the start, and so does a damaged `installation-id` file: restore it or remove it. `EXECUTION=server` is
-refused with standbys. The server's own lock and report sessions end after 10 s idle in a transaction
+refused with standbys. `SEAL_KEYS` is required with standbys, the same on every server: the
+requests between them are signed under it. The server's own lock and report sessions end after 10 s idle in a transaction
 (`idle_in_transaction_session_timeout`), and a server refuses to start where a role or database setting overrides it. `POD_ADDRESS`, where set, is the address the
 other servers reach this one at; each server reports it with its release and state in `server_processes`.
 
@@ -368,6 +372,31 @@ A leader whose disk fails in the same way hands over, but only to a standby whos
 says so on the event `leadership.handover`, releases the lock and exits, at the latest 2 s later
 (`shutdown.forced`). With no such standby it stays. A standby whose disk is slow waits until the lock has been free
 for 3 s, so a quick one is first.
+
+A directory of the copies or of the repositories that cannot be synced ends a running server at once, leader and
+standby alike, with the event `storage.sync_failed` (path and error) and then `shutdown.forced`: what was written
+may not last. In the moment before the exit nothing is written down that outlives the process and says the file is
+there: no `copied-until`, no "complete", and no leader's word on a file a standby may give up. What else still
+happens then is harmless, as with a server that crashes: a standby that receives a file checks its size and hash and
+syncs its own copy, and a lead taken just before the exit passes to another server a second later.
+
+A start first syncs the directories of the copies and of the repositories, since it may read the cache of the failed
+write. A walk that cannot finish (a listing, a removal, a link, a sync) ends the start: a failed sync with
+`storage.sync_failed` and `shutdown.forced`, as above, anything else with the event `replica.leftovers`. A start
+that cannot put back a repository a stopped swap moved aside ends too, without an event of its own: the error is its
+last line on standard error.
+
+A standby copies the leader's repositories and files into its own data directory over the routes under
+`/api/v1/replicas/` on the API's port (design B166). A server with `STANDBYS=true` and no
+`POD_ADDRESS` does not start. No public Ingress needs these routes; do not route them. A standby takes over with complete copies, with
+copies that were complete less than 110 minutes ago, or once nobody has led for a minute; so the first start after
+`STANDBYS` is switched on waits up to that minute. Switch `STANDBYS` on only while no run is `waiting` (`SELECT count(*)
+FROM runs WHERE state = 'waiting'` shows 0 after the server's stop): a run kept before that has no stored header,
+and its push is dropped once. `builder_replica_complete` is 1 on a standby whose copies are
+complete, `builder_replica_lag_seconds` says how long ago they were, `builder_replica_short_of_room` that a standby is under
+its disk floor; `BuilderNoCompleteStandby` alerts when none
+has complete copies for 10 minutes. Until a new leader can catch up with the other servers, one that took over
+with copies that were not complete leaves its standbys incomplete.
 
 Metrics: `builder_leadership_state{state}` (1 for `standby`, `leading` or `paused`), `builder_leadership_epoch`,
 `builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`, `unconfirmed`, `replaced`, `handover`),

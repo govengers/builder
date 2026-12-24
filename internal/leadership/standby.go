@@ -188,7 +188,10 @@ func (c *candidate) open(ctx context.Context) error {
 	if err := leader.stillCandidate(ctx, c.mine); err != nil {
 		return err
 	}
-	if c.away && c.mine == 0 {
+	// The question whether this server may lead reads the record too, and answers no while the
+	// database is away: then no session of this candidate ever failed to connect.
+	unanswered := leader.reporter.failedToConnect.Swap(false)
+	if (c.away || unanswered) && c.mine == 0 {
 		// the former leader is first after an outage of the database
 		if err := sleep(ctx, leader.timing.Precedence); err != nil {
 			return err

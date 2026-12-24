@@ -9,8 +9,10 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -59,6 +61,17 @@ type Tree struct {
 	// hashes are the sha256 of the files asked for, each as long as the file stays the same one
 	// (identity).
 	hashes map[string]hashed
+	// sync makes a directory's entries durable; a test's failing disk replaces it.
+	sync func(root *os.Root, name string) error
+	// failed says that a directory could not be synced: the disk failed (B166). onFailure is told
+	// once.
+	failed    atomic.Bool
+	onFailure func(name string, err error)
+	// marking orders the writes of copied-until; copiedUntil is what was last written, kept so
+	// that whoever asks reads no disk.
+	marking     sync.Mutex
+	remembered  sync.RWMutex
+	copiedUntil time.Time
 }
 
 type hashed struct {
@@ -87,7 +100,48 @@ func NewTree(directory string) (*Tree, error) {
 	if !filepath.IsAbs(directory) {
 		return nil, errors.New("replica: an absolute data directory is required")
 	}
-	return &Tree{directory: directory, hashes: map[string]hashed{}}, nil
+	tree := &Tree{directory: directory, hashes: map[string]hashed{}, sync: syncDirectory}
+	// A file that cannot be read is copies that never were whole.
+	if until, err := CopiedUntil(directory); err == nil {
+		tree.copiedUntil = until
+	}
+	return tree, nil
+}
+
+// OnSyncFailure has told the first directory that could not be synced, with the file written
+// there, before the write answers. A failed sync is a failed disk, as a database takes it: the
+// file stays where it is and nobody can tell whether it lasts, so the owner ends the process and
+// the next start reads what is there. Set it before the first write.
+func (t *Tree) OnSyncFailure(told func(name string, err error)) { t.onFailure = told }
+
+// FailSyncs has the directory syncs answer what failing does, nil for as before: the failing
+// disk of a test, which no file system hands out on demand.
+func (t *Tree) FailSyncs(failing func(directory string) error) {
+	t.sync = func(root *os.Root, name string) error {
+		if failing != nil {
+			if err := failing(name); err != nil {
+				return err
+			}
+		}
+		return syncDirectory(root, name)
+	}
+}
+
+// Fail takes a directory sync that failed beside the tree, in the repositories: the same disk.
+func (t *Tree) Fail(name string, err error) {
+	_ = t.noteFailure(name, fmt.Errorf("%w: %w", errUnsynced, err))
+}
+
+// Failed says whether a directory could not be synced: from then on nothing may be built on what
+// is on this disk.
+func (t *Tree) Failed() bool { return t.failed.Load() }
+
+// noteFailure answers err, having noted a failed disk if it is one.
+func (t *Tree) noteFailure(name string, err error) error {
+	if errors.Is(err, errUnsynced) && t.failed.CompareAndSwap(false, true) && t.onFailure != nil {
+		t.onFailure(name, err)
+	}
+	return err
 }
 
 // List answers every copied file.
@@ -208,8 +262,11 @@ func (t *Tree) Put(name string, write func(io.Writer) error) error {
 		return err
 	}
 	defer func() { _ = root.Close() }() // a directory handle
-	return putIn(root, name, write)
+	return t.noteFailure(name, putIn(root, name, write, t.sync))
 }
+
+// errUnsynced is a file in its place whose entry may not be durable.
+var errUnsynced = errors.New("replica: the file's directory was not synced")
 
 // put writes a file of this package's own at the top of the data directory.
 func (t *Tree) put(name string, content []byte) error {
@@ -218,13 +275,13 @@ func (t *Tree) put(name string, content []byte) error {
 		return fmt.Errorf("replica: open the data directory: %w", err)
 	}
 	defer func() { _ = root.Close() }() // a directory handle
-	return putIn(root, name, func(output io.Writer) error {
+	return t.noteFailure(name, putIn(root, name, func(output io.Writer) error {
 		_, err := output.Write(content)
 		return err
-	})
+	}, t.sync))
 }
 
-func putIn(root *os.Root, name string, write func(io.Writer) error) error {
+func putIn(root *os.Root, name string, write func(io.Writer) error, sync func(*os.Root, string) error) error {
 	directory := path.Dir(name)
 	if err := root.MkdirAll(directory, 0o750); err != nil {
 		return fmt.Errorf("replica: create %s: %w", directory, err)
@@ -254,8 +311,8 @@ func putIn(root *os.Root, name string, write func(io.Writer) error) error {
 	}
 	// The entry, and those of the directories that may be new, up to the data directory.
 	for ; ; directory = path.Dir(directory) {
-		if err := syncDirectory(root, directory); err != nil {
-			return err
+		if err := sync(root, directory); err != nil {
+			return fmt.Errorf("%w: %w", errUnsynced, err)
 		}
 		if directory == "." {
 			return nil
@@ -274,10 +331,14 @@ var leftover = func() *regexp.Regexp {
 	return regexp.MustCompile(`^((runs|blobs)/` + id + `/)?` + regexp.QuoteMeta(stagedPrefix) + id + `$`)
 }()
 
-// RemoveLeftovers removes what a copy that was stopped left beside its place. Nothing else may
-// write here meanwhile. A link where a directory of the copied files belongs is refused: what is
-// behind it is not the copies' to remove.
-func (t *Tree) RemoveLeftovers() error {
+// RemoveLeftovers removes what a copy that was stopped left beside its place, and makes the
+// entries of the copies durable: a process that ended on a failed sync (B166) is followed by one
+// that reads the same cache, not the disk. That takes in the directories of the copied files and,
+// whole, the directories of also, below the data directory. Nothing else may write here
+// meanwhile. A link where a directory of the copied files belongs is refused: what is behind it is
+// not the copies' to remove. An error is of a walk that did not finish: only what is not there has
+// nothing to remove or to sync.
+func (t *Tree) RemoveLeftovers(also ...string) error {
 	root, err := os.OpenRoot(t.directory)
 	if err != nil {
 		return fmt.Errorf("replica: open the data directory: %w", err)
@@ -308,6 +369,57 @@ func (t *Tree) RemoveLeftovers() error {
 	for _, place := range places {
 		if err := removeLeftoversIn(root, place); err != nil {
 			return fmt.Errorf("replica: remove the leftovers in %s: %w", place, err)
+		}
+	}
+	return t.syncEntries(root, places, also)
+}
+
+// directoriesBelow answers top and every directory below it; none where there is none.
+func directoriesBelow(root *os.Root, top string) ([]string, error) {
+	information, err := root.Lstat(top)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("replica: inspect %s: %w", top, err)
+	}
+	if !information.IsDir() {
+		return nil, fmt.Errorf("replica: %s is no directory of its own, nothing below it is synced", top)
+	}
+	var directories []string
+	err = fs.WalkDir(root.FS(), top, func(name string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // gone since its directory was read
+		}
+		if err == nil && entry.IsDir() {
+			directories = append(directories, name)
+		}
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("replica: list %s: %w", top, err)
+	}
+	return directories, nil
+}
+
+// syncEntries syncs the directories of places, those of the copied files above them and every
+// directory below those of whole.
+func (t *Tree) syncEntries(root *os.Root, places, whole []string) error {
+	for _, top := range copiedRoots {
+		if slices.ContainsFunc(places, func(place string) bool { return strings.HasPrefix(place, top+"/") }) {
+			places = append(places, top)
+		}
+	}
+	for _, top := range whole {
+		below, err := directoriesBelow(root, top)
+		if err != nil {
+			return err
+		}
+		places = append(places, below...)
+	}
+	for _, place := range places {
+		if err := t.sync(root, place); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return t.noteFailure(place, fmt.Errorf("%w: %w", errUnsynced, err))
 		}
 	}
 	return nil

@@ -1,7 +1,9 @@
 package replica_test
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -143,4 +145,54 @@ func TestNothingIsGivenUpUnderAnIncompleteLeader(t *testing.T) {
 		_, copied := contents[file]
 		return !stays || copied
 	}, 500*time.Millisecond, 10*time.Millisecond)
+}
+
+// A file is given up only on an answer that itself says its server leads and has everything: a
+// leader paused between the files is asked for the next one and refuses, and so does one whose
+// commit fails before it knows that it is paused.
+func TestNoFileIsGivenUpOnTheAnswerOfAPausedLeader(t *testing.T) {
+	t.Parallel()
+	for label, stop := range map[string]func(*leading){
+		"paused":        func(leader *leading) { leader.deposed.Store(true); leader.incomplete.Store(true) },
+		"not confirmed": func(leader *leading) { leader.unconfirmed.Store(true) },
+		"paused during the commit": func(leader *leading) {
+			during := func() { leader.deposed.Store(true) }
+			leader.whileConfirming.Store(&during)
+		},
+		"paused and resumed during the commit": func(leader *leading) {
+			during := leader.periods.ended
+			leader.whileConfirming.Store(&during)
+		},
+	} {
+		t.Run(label, func(t *testing.T) {
+			t.Parallel()
+			leader, standby := newLeading(t), newSide(t)
+			project := leader.project(t)
+			first, second := blobName(project, "first"), blobName(project, "second")
+			leader.write(t, first, "first")
+			leader.write(t, second, "second")
+			volume := &disk{side: standby}
+			volume.others.Store(2 * floor)
+			follower, _ := follow(t, leader, standby, asking(&named{files: map[string]bool{first: true, second: true}}), func(options *replica.FollowerOptions) {
+				options.Room, options.Floor = volume, floor
+				options.Leader = func(context.Context) (replica.Leader, bool) { return leader.address(), !leader.deposed.Load() }
+				options.Poll = 300 * time.Millisecond
+			})
+			requireComplete(t, follower)
+			var asked atomic.Bool
+			stopped := func(_ http.ResponseWriter, request *http.Request) bool {
+				if request.URL.RawQuery == replica.VouchedHashQuery {
+					asked.Store(true)
+					stop(leader) // as it answers the first file's hash
+				}
+				return false
+			}
+			leader.meddle.Store(&stopped)
+
+			volume.others.Store(floor)
+
+			require.Eventually(t, asked.Load, 3*time.Second, 10*time.Millisecond)
+			require.Never(t, func() bool { return !standby.has(first) || !standby.has(second) }, 500*time.Millisecond, 10*time.Millisecond)
+		})
+	}
 }

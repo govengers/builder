@@ -1,6 +1,7 @@
 package replica
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -65,6 +66,15 @@ type Copies interface {
 	Remove(project uuid.UUID) error
 }
 
+// Record says what the record still names (B166): nobody removes that, whatever the leader says.
+// An error removes nothing.
+type Record interface {
+	// Named answers which of these copied files, logs and files between agents, the record names.
+	Named(ctx context.Context, names []string) (map[string]bool, error)
+	// Projects answers which of these projects there are.
+	Projects(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]bool, error)
+}
+
 // Leader is who to follow: the base URL of its own address, the name of its process and its epoch.
 type Leader struct {
 	Address string
@@ -80,6 +90,7 @@ type FollowerOptions struct {
 	Signer       *Signer
 	Repositories Copies
 	Files        *Tree
+	Record       Record
 	Emitter      wideevent.Emitter
 	Poll         time.Duration
 	Stall        time.Duration
@@ -127,8 +138,8 @@ type repair struct {
 
 // NewFollower checks the options.
 func NewFollower(options *FollowerOptions) (*Follower, error) {
-	if options == nil || options.Leader == nil || options.Signer == nil || options.Repositories == nil || options.Files == nil || options.Emitter == nil {
-		return nil, errors.New("replica: FollowerOptions needs Leader, Signer, Repositories, Files and Emitter")
+	if options == nil || options.Leader == nil || options.Signer == nil || options.Repositories == nil || options.Files == nil || options.Record == nil || options.Emitter == nil {
+		return nil, errors.New("replica: FollowerOptions needs Leader, Signer, Repositories, Files, Record and Emitter")
 	}
 	follower := &Follower{options: *options, collected: map[uuid.UUID]bool{}, renewed: map[uuid.UUID]time.Time{}, repairs: map[uuid.UUID]repair{}, lacked: map[string]int64{}}
 	for _, bound := range []struct {
@@ -146,7 +157,7 @@ func NewFollower(options *FollowerOptions) (*Follower, error) {
 // whole list settled, no copy failing again and again, and none waiting for long.
 func (f *Follower) Complete() bool {
 	current := f.current.Load()
-	if current == nil || current.over() || !current.complete.Load() || f.Short() {
+	if current == nil || current.over() || !current.complete.Load() || f.Short() || f.options.Files.Failed() {
 		return false
 	}
 	for _, jobs := range []*queue{current.repositories, current.files} {
@@ -167,21 +178,76 @@ func CopiedUntil(directory string) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, fmt.Errorf("replica: read %s: %w", copiedUntilName, err)
 	}
-	until, err := time.Parse(time.RFC3339Nano, string(content))
+	// A switch of an installation writes the file by hand.
+	until, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(content)))
 	if err != nil {
 		return time.Time{}, fmt.Errorf("replica: %s: %w", copiedUntilName, err)
 	}
 	return until, nil
 }
 
+// MarkCopiedUntil writes, durably, that what the record said up to the database's time until is on
+// this disk: a standby's follower as its copies are whole, a complete leader as it confirms.
+func (t *Tree) MarkCopiedUntil(until time.Time) error {
+	t.marking.Lock()
+	defer t.marking.Unlock()
+	if t.Failed() {
+		return errUnsynced
+	}
+	if err := t.put(copiedUntilName, []byte(until.UTC().Format(time.RFC3339Nano))); err != nil {
+		return err
+	}
+	t.remember(until)
+	return nil
+}
+
+// ForgetCopiedUntil withdraws, durably, that the copies were ever whole: before one of them is
+// given up.
+func (t *Tree) ForgetCopiedUntil() error {
+	t.marking.Lock()
+	defer t.marking.Unlock()
+	t.remember(time.Time{})
+	root, err := os.OpenRoot(t.directory)
+	if err != nil {
+		return fmt.Errorf("replica: open the data directory: %w", err)
+	}
+	defer func() { _ = root.Close() }() // a directory handle
+	if err := root.Remove(copiedUntilName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("replica: remove %s: %w", copiedUntilName, err)
+	}
+	if err := t.sync(root, "."); err != nil {
+		return t.noteFailure(copiedUntilName, fmt.Errorf("%w: %w", errUnsynced, err))
+	}
+	return nil
+}
+
+// CopiedUntil is the time last written, without reading the disk.
+func (t *Tree) CopiedUntil() time.Time {
+	t.remembered.RLock()
+	defer t.remembered.RUnlock()
+	return t.copiedUntil
+}
+
+func (t *Tree) remember(until time.Time) {
+	t.remembered.Lock()
+	defer t.remembered.Unlock()
+	t.copiedUntil = until
+}
+
+// mark writes copied-until unless the follower is short of room by now: what gives files up
+// withdraws it under the same lock.
+func (f *Follower) mark(until time.Time) (marked bool, err error) {
+	f.room.Lock()
+	defer f.room.Unlock()
+	if f.short.Load() {
+		return false, nil
+	}
+	return true, f.options.Files.MarkCopiedUntil(until)
+}
+
 // Run follows whoever leads until ctx ends, one connection at a time, and returns once every copy
 // under way ended.
 func (f *Follower) Run(ctx context.Context) {
-	if err := f.options.Files.RemoveLeftovers(); err != nil {
-		we := wideevent.Begin(f.options.Emitter, "replica.leftovers")
-		we.Failure(err)
-		we.Emit()
-	}
 	for ctx.Err() == nil {
 		pause := f.options.Poll
 		if leader, found := f.options.Leader(ctx); found {
@@ -224,6 +290,7 @@ func (f *Follower) follow(ctx context.Context, leader Leader) {
 	f.current.Store(session)
 	running.Go(func() { f.watch(ctx, leader, end) })
 	running.Go(func() { session.keepRoom(ctx, end) })
+	running.Go(func() { session.acknowledge(ctx) })
 	for _, jobs := range []*queue{session.repositories, session.files} {
 		for range copiesAtOnce {
 			running.Go(func() { jobs.work(ctx, session.done) })
@@ -241,6 +308,8 @@ func (f *Follower) follow(ctx context.Context, leader Leader) {
 var (
 	errLeaderChanged    = errors.New("replica: another server leads")
 	errLeaderIncomplete = errors.New("replica: the leader's copies are not complete")
+	errNotThere         = errors.New("replica: the other server does not have the file")
+	errNotVouched       = errors.New("replica: the leader does not say that it leads with complete copies")
 )
 
 // watch ends the connection once it is lost who leads, or somebody else does.
@@ -276,6 +345,9 @@ type session struct {
 	localFiles     map[string]File
 	listedFiles    map[string]bool
 
+	// reached carries the value of a mark everything before which is done (handover.go).
+	reached chan string
+
 	// The workers read it.
 	leaderComplete atomic.Bool
 	// complete is this connection's own: another's is never set by it.
@@ -300,6 +372,7 @@ type session struct {
 type mark struct {
 	sequence uint64
 	time     time.Time
+	value    string // to say back once reached
 }
 
 func (f *Follower) open(ctx context.Context, leader Leader) (*session, error) {
@@ -322,7 +395,7 @@ func (f *Follower) open(ctx context.Context, leader Leader) (*session, error) {
 	created := &session{
 		follower: f, following: leader, leader: address, relay: started, next: 1,
 		client:       &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		repositories: newQueue(f.options.Retry), files: newQueue(f.options.Retry),
+		repositories: newQueue(f.options.Retry), files: newQueue(f.options.Retry), reached: make(chan string, 1),
 		listedProjects: map[uuid.UUID]bool{}, listedFiles: map[string]bool{}, localFiles: map[string]File{}, stuck: map[string]bool{}, deferred: map[uuid.UUID]*time.Timer{},
 	}
 	for _, file := range local {
@@ -408,7 +481,7 @@ func (s *session) take(line Line) error {
 				return err
 			}
 		}
-		s.mark(line.Time, line.Kind == KindListed)
+		s.mark(line.Time, line.Kind == KindListed, line.Mark)
 		return s.settle()
 	default:
 		// A newer release's line: nothing this one copies.
@@ -674,6 +747,10 @@ func (s *session) removeFile(name string) {
 		if err := s.confirm(ctx); err != nil {
 			return err
 		}
+		named, err := s.follower.options.Record.Named(ctx, []string{name})
+		if err != nil || named[name] {
+			return err // what the record names nobody removes (B166)
+		}
 		return s.follower.options.Files.Remove(name)
 	})
 }
@@ -693,6 +770,10 @@ func (s *session) takeListed() error {
 		if !s.listedProjects[project] {
 			s.add(s.repositories, project.String(), func(ctx context.Context, _ int) error {
 				if err := s.confirm(ctx); err != nil {
+					return err
+				}
+				there, err := s.follower.options.Record.Projects(ctx, []uuid.UUID{project})
+				if err != nil || there[project] {
 					return err
 				}
 				return s.follower.options.Repositories.Remove(project)
@@ -738,7 +819,7 @@ func (s *session) keepsLog(ctx context.Context, name string, here, size int64) (
 	if err != nil {
 		return false, err
 	}
-	leaders, err := s.leadersHash(ctx, name, len(sum))
+	leaders, err := s.leadersHash(ctx, name, len(sum), HashQuery)
 	if err != nil {
 		return false, err
 	}
@@ -756,13 +837,20 @@ func (s *session) longerLog(event, name string, here, size int64) {
 	we.Emit()
 }
 
-// leadersHash asks the leader for the sha256 of its file, of length characters.
-func (s *session) leadersHash(ctx context.Context, name string, length int) (string, error) {
-	response, err := s.get(ctx, FilesPath+name, HashQuery)
+// leadersHash asks the leader for the sha256 of its file, of length characters; query says
+// whether with its word (VouchedHashQuery), which errNotVouched says it did not give.
+func (s *session) leadersHash(ctx context.Context, name string, length int, query string) (string, error) {
+	response, err := s.get(ctx, FilesPath+name, query)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode == http.StatusNotFound {
+		return "", fmt.Errorf("replica: the hash of %s: %w", name, errNotThere)
+	}
+	if response.StatusCode == http.StatusConflict {
+		return "", fmt.Errorf("replica: the hash of %s: %w", name, errNotVouched)
+	}
 	if response.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("replica: the hash of %s: status %d", name, response.StatusCode)
 	}
@@ -826,13 +914,13 @@ func (s *session) add(jobs *queue, key string, run func(context.Context, int) er
 	jobs.add(&job{key: key, sequence: sequence, since: time.Now(), run: run})
 }
 
-func (s *session) mark(moment time.Time, listed bool) {
+func (s *session) mark(moment time.Time, listed bool, value string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 	if listed {
 		s.listSequence = s.next
 	}
-	s.marks = append(s.marks, mark{sequence: s.next, time: moment})
+	s.marks = append(s.marks, mark{sequence: s.next, time: moment, value: value})
 }
 
 // done reports one copy and settles the marks it held back.
@@ -862,8 +950,10 @@ func (s *session) settle() error {
 	defer s.mutex.Unlock()
 	oldest := min(s.repositories.oldest(), s.files.oldest())
 	var reached time.Time
+	var value string
 	for len(s.marks) > 0 && s.marks[0].sequence <= oldest {
 		reached = s.marks[0].time
+		value = cmp.Or(s.marks[0].value, value)
 		s.marks = s.marks[1:]
 	}
 	s.settled = s.settled || s.listSequence > 0 && s.listSequence <= oldest
@@ -872,5 +962,14 @@ func (s *session) settle() error {
 	if !whole || reached.IsZero() || s.over() {
 		return nil
 	}
-	return s.follower.options.Files.put(copiedUntilName, []byte(reached.UTC().Format(time.RFC3339Nano)))
+	if marked, err := s.follower.mark(reached); !marked || err != nil {
+		return err
+	}
+	if value != "" {
+		select {
+		case s.reached <- value:
+		default: // one is being said already
+		}
+	}
+	return nil
 }

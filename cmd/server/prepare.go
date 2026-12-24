@@ -36,7 +36,7 @@ func prepare(values *configuration, installation uuid.UUID, metrics prometheus.R
 	if ready.ui, err = web.Handler(); err != nil {
 		return nil, err
 	}
-	if ready.clients, err = newClients(values.execution, installation, metrics, emitter); err != nil {
+	if ready.clients, err = newClients(values.execution, installation, metrics, emitter, values.standbys); err != nil {
 		return nil, err
 	}
 	ready.clients.mirror = reportMirror(ready.clients.remote, emitter)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/govengers/auth/seal"
 	"github.com/govengers/config/v2"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5"
@@ -30,6 +31,7 @@ import (
 	"github.com/govengers/builder/internal/leaderaddress"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/process"
+	"github.com/govengers/builder/internal/replica"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testdatabase"
@@ -202,7 +204,7 @@ builder_leader_address_published 0
 // LEADER_SERVICE needs what it writes; standbys outside a cluster need none of it (B164).
 // Not parallel: it sets the environment.
 func TestTheLeadersAddressSettings(t *testing.T) {
-	base := map[string]string{"DATABASE_URL": "postgres://builder@db.example.com/builder", "STANDBYS": "true", "AGENT_GRACE_SECONDS": "150"}
+	base := map[string]string{"DATABASE_URL": "postgres://builder@db.example.com/builder", "STANDBYS": "true", "AGENT_GRACE_SECONDS": "150", "SEAL_KEYS": testKeys}
 	cluster := map[string]string{"LEADER_SERVICE": "builder", "POD_NAMESPACE": "installation", "POD_ADDRESS": "2001:db8::1"}
 	for name, expected := range map[string]struct {
 		change  map[string]string
@@ -250,6 +252,13 @@ func TestAWaitingStandbyIsWarm(t *testing.T) {
 			}
 			// with standbys the server prepares what it can before it waits (B160): settings it can do that with
 			values.execution = executionConfiguration{executionMode: executionAgent, dataDirectory: t.TempDir(), packMaximumMebibytes: 1}
+			var err error
+			values.origin.keys, err = seal.ParseKeys(testKeys)
+			require.NoError(t, err)
+			// a standby could take over only with copies that were complete lately (B166)
+			copies, err := replica.NewTree(values.execution.dataDirectory)
+			require.NoError(t, err)
+			require.NoError(t, copies.MarkCopiedUntil(time.Now().Add(-time.Minute)))
 			registry := prometheus.NewRegistry()
 			waiting, err := newFront(values, &testapplication.Events{}, registry)
 			require.NoError(t, err)

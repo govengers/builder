@@ -71,8 +71,8 @@ const maximumAnswerAgeHours = 24 * 366
 // newClients builds the git repositories, with their hook directory written and every stale
 // ref lock removed (B75) and their holds measured, the container
 // runtime's client and the run logs.
-func newClients(values executionConfiguration, installation uuid.UUID, metrics prometheus.Registerer, emitter wideevent.Emitter) (*clients, error) {
-	var created clients
+func newClients(values executionConfiguration, installation uuid.UUID, metrics prometheus.Registerer, emitter wideevent.Emitter, keepPacks bool) (*clients, error) {
+	created := clients{installation: installation}
 	holds, err := git.NewHoldMetrics(metrics, server.Namespace)
 	if err != nil {
 		return nil, err
@@ -83,7 +83,7 @@ func newClients(values executionConfiguration, installation uuid.UUID, metrics p
 	}
 	created.remote, err = git.New(&git.Options{
 		Runner: process.Exec{}, Program: gitProgram, DataDirectory: values.dataDirectory, MaximumPackBytes: int64(values.packMaximumMebibytes) * mebibyte,
-		HoldMetrics: holds, LimitExecutable: executable,
+		HoldMetrics: holds, LimitExecutable: executable, KeepPacks: keepPacks,
 	})
 	if err != nil {
 		return nil, err
@@ -244,9 +244,10 @@ func lockDataDirectory(ctx context.Context, dataDirectory string, emitter wideev
 // clients are what the execution reaches outside the process: git, the container runtime (M1's
 // executor only, EXECUTION=server) and the files of the run logs.
 type clients struct {
-	remote    *git.Repositories
-	sandboxes *docker.Sandboxes // nil with the agents
-	logs      *runlog.Logs
+	installation uuid.UUID
+	remote       *git.Repositories
+	sandboxes    *docker.Sandboxes // nil with the agents
+	logs         *runlog.Logs
 	// mirror is nil when the server's git can mirror an origin, model.ErrMirrorUnavailable with
 	// the reason otherwise (B111).
 	mirror error
@@ -290,6 +291,7 @@ type execution struct {
 	logs         *controller.LogController
 	dispatcher   *service.Dispatcher
 	housekeeping *service.HousekeepingService
+	catchUp      *catchingUp // nil without standbys
 }
 
 // The executions of EXECUTION (B80): M1's executor in the server's process until W8g, or the
@@ -305,6 +307,7 @@ type dispatching struct {
 	executions *service.ExecutionService
 	answers    *service.AnswerService
 	reached    *clients
+	catchUp    *catchingUp // nil without standbys
 }
 
 // newDispatcher wires the dispatcher on a LISTEN connection of its own (livewire's engine owns
@@ -323,6 +326,9 @@ func newDispatcher(options *applicationOptions, businessServices *services, with
 	onAgents, err := agentsOf(options, businessServices, with)
 	if err != nil {
 		return nil, err
+	}
+	if dispatch, ok := onAgents.(*service.AgentDispatch); ok && with.catchUp != nil {
+		with.catchUp.dispatch = dispatch
 	}
 	unitLogs, err := unitLogsOf(options, businessServices, with)
 	if err != nil {
@@ -384,6 +390,7 @@ func agentDispatchOptions(options *applicationOptions, businessServices *service
 		Stages: with.executions, Registerer: options.Metrics, Namespace: server.Namespace, CacheWriters: businessServices.keys,
 		Units:      businessServices.units,
 		Acquired:   options.Leader.AcquiredAt,
+		Assignable: with.catchUp.assignable(),
 		NoAffinity: !options.Execution.affinity,
 		PullWait:   time.Duration(options.Execution.waitingDeadlineSeconds) * time.Second,
 	}
@@ -439,17 +446,16 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 			return nil, err
 		}
 	}
-	remote, sandboxes, logs := reached.remote, reached.serverSandboxes(), reached.logs
+	remote, logs := reached.remote, reached.logs
 	executions, answers, err := newExecutors(options, businessServices, reached)
 	if err != nil {
 		return nil, err
 	}
-	intake, err := service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: businessServices.runs, Failures: executions, ProjectRepository: businessServices.projectRecords,
-		Consolidations: businessServices.housekeepingRecords, Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
-		WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second, Leadership: options.Leader,
-		Origins: businessServices.origins,
-	})
+	catching, err := newCatchUp(options, businessServices, reached)
+	if err != nil {
+		return nil, err
+	}
+	intake, err := newIntake(options, businessServices, reached.remote, executions, catching)
 	if err != nil {
 		return nil, err
 	}
@@ -460,7 +466,8 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	dispatcher, err := newDispatcher(options, businessServices, &dispatching{intake: intake, executions: executions, answers: answers, reached: reached}, feedErrors)
+	with := &dispatching{intake: intake, executions: executions, answers: answers, reached: reached, catchUp: catching}
+	dispatcher, err := newDispatcher(options, businessServices, with, feedErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -469,11 +476,11 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	agentObjects, err := newAgentObjects(businessServices.keys, dispatcher, remote)
+	agentObjects, err := newAgentObjects(businessServices.keys, dispatcher, remote, catching.gate())
 	if err != nil {
 		return nil, err
 	}
-	agentBlobs, blobsController, err := newAgentBlobs(businessServices, dispatcher, reached.room, values.dataDirectory, values.blobDiskFloorGibibytes)
+	agentBlobs, blobsController, err := newAgentBlobs(businessServices, dispatcher, reached.room, options, catching)
 	if err != nil {
 		return nil, err
 	}
@@ -481,16 +488,12 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	housekeepingOptions := housekeepingSettings(values, options.Housekeeping)
-	housekeepingOptions.Record, housekeepingOptions.Remote, housekeepingOptions.Sandboxes = businessServices.housekeepingRecords, remote, sandboxes
-	housekeepingOptions.ExecutionService, housekeepingOptions.Logs, housekeepingOptions.Reconciled = executions, logs, dispatcher.AwaitReconciled
-	housekeepingOptions.Room, housekeepingOptions.Registerer, housekeepingOptions.Namespace = reached.room, options.Metrics, server.Namespace
-	housekeepingOptions.Blobs = agentBlobs
-	housekeeping, err := service.NewHousekeepingService(&housekeepingOptions)
+	housekeeping, err := newHousekeeping(options, businessServices, with, dispatcher, agentBlobs)
 	if err != nil {
 		return nil, err
 	}
-	return &execution{git: gitController, objects: agentObjects, blobs: blobsController, logs: logController, dispatcher: dispatcher, housekeeping: housekeeping}, nil
+	catching.bind(intake, dispatcher)
+	return &execution{git: gitController, objects: agentObjects, blobs: blobsController, logs: logController, dispatcher: dispatcher, housekeeping: housekeeping, catchUp: catching}, nil
 }
 
 // housekeepingSettings are the housekeeping options the settings decide: the data directory, the
@@ -506,8 +509,8 @@ func housekeepingSettings(values executionConfiguration, housekeeping housekeepi
 
 // newAgentObjects wires the routes an agent on another host fetches its objects from (B134), on
 // what the dispatcher's agents hold.
-func newAgentObjects(keys *service.KeyService, holdings service.AgentHoldings, repositories *git.Repositories) (*controller.AgentObjectsController, error) {
-	objects, err := service.NewAgentObjects(&service.AgentObjectsOptions{KeyService: keys, Holdings: holdings, Repositories: repositories})
+func newAgentObjects(keys *service.KeyService, holdings service.AgentHoldings, repositories *git.Repositories, gate service.ProjectGate) (*controller.AgentObjectsController, error) {
+	objects, err := service.NewAgentObjects(&service.AgentObjectsOptions{KeyService: keys, Holdings: holdings, Repositories: repositories, Gate: gate})
 	if err != nil {
 		return nil, err
 	}
@@ -515,21 +518,55 @@ func newAgentObjects(keys *service.KeyService, holdings service.AgentHoldings, r
 }
 
 // newAgentBlobs wires the routes of the files between agents (B144), on what the dispatcher's
-// agents hold.
-func newAgentBlobs(businessServices *services, assignments service.AgentAssignments, room *service.RoomLedger, dataDirectory string, floorGibibytes int) (*service.AgentBlobs, *controller.AgentBlobsController, error) {
-	store, err := blobs.NewStore(filepath.Join(dataDirectory, blobs.DirectoryName))
+// agents hold. options.Publisher, when set, is told of every file put and removed (B166): a sweep of over
+// replica.DefaultBacklog removals makes a standby start over with one list, which costs it no
+// transfer of what it has.
+func newAgentBlobs(businessServices *services, assignments service.AgentAssignments, room *service.RoomLedger, options *applicationOptions, catching *catchingUp) (*service.AgentBlobs, *controller.AgentBlobsController, error) {
+	store, err := blobs.NewStore(filepath.Join(options.Execution.dataDirectory, blobs.DirectoryName))
 	if err != nil {
 		return nil, nil, err
 	}
 	bounds := model.DefaultBlobBounds()
-	bounds.DiskFloor = int64(floorGibibytes) << 30
+	bounds.DiskFloor = int64(options.Execution.blobDiskFloorGibibytes) << 30
 	agentBlobs, err := service.NewAgentBlobs(&service.AgentBlobsOptions{
 		KeyService: businessServices.keys, Assignments: assignments, Record: businessServices.runBlobs, Store: store, Room: room,
-		Bounds: bounds,
+		Bounds: bounds, Gate: catching.gate(), Complete: catching.complete(),
 	})
 	if err != nil {
 		return nil, nil, err
 	}
+	if options.Publisher != nil {
+		agentBlobs.Publish(options.Publisher)
+	}
 	created, err := controller.NewAgentBlobsController(agentBlobs)
 	return agentBlobs, created, err
+}
+
+// newIntake wires the intake of pushes, with standbys keeping their bodies and behind the
+// catch-up's gate.
+func newIntake(options *applicationOptions, businessServices *services, remote *git.Repositories, executions *service.ExecutionService, catching *catchingUp) (*service.IntakeService, error) {
+	intakeOptions := &service.IntakeServiceOptions{
+		RunService: businessServices.runs, Failures: executions, ProjectRepository: businessServices.projectRecords,
+		Consolidations: businessServices.housekeepingRecords, Remote: remote, Registerer: options.Metrics, Namespace: server.Namespace,
+		WaitingDeadline: time.Duration(options.Execution.waitingDeadlineSeconds) * time.Second, Leadership: options.Leader,
+		Origins: businessServices.origins, Gate: catching.gate(),
+	}
+	if options.Standbys { // B167: all four places or none
+		intakeOptions.PushedPacks = businessServices.runRecords
+	}
+	return service.NewIntakeService(intakeOptions)
+}
+
+// newHousekeeping wires the housekeeping pass on what it removes from.
+func newHousekeeping(options *applicationOptions, businessServices *services, with *dispatching, dispatcher *service.Dispatcher, files *service.AgentBlobs) (*service.HousekeepingService, error) {
+	reached, executions := with.reached, with.executions
+	housekeepingOptions := housekeepingSettings(options.Execution, options.Housekeeping)
+	housekeepingOptions.Record, housekeepingOptions.Remote, housekeepingOptions.Sandboxes = businessServices.housekeepingRecords, reached.remote, reached.serverSandboxes()
+	housekeepingOptions.ExecutionService, housekeepingOptions.Logs, housekeepingOptions.Reconciled = executions, reached.logs, dispatcher.AwaitReconciled
+	housekeepingOptions.Room, housekeepingOptions.Registerer, housekeepingOptions.Namespace = reached.room, options.Metrics, server.Namespace
+	housekeepingOptions.Blobs = files
+	if options.Standbys {
+		housekeepingOptions.PushedPacks = businessServices.runRecords
+	}
+	return service.NewHousekeepingService(&housekeepingOptions)
 }

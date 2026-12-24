@@ -213,3 +213,27 @@ tests:
         exp_alerts:
           - exp_labels: {severity: critical, job: builder}
             exp_annotations: {summary: "no server leads"}
+
+  # no standby complete from minute 2 to minute 14; the leader's own series is always 0
+  - name: no standby with complete copies for more than 10 minutes
+    interval: 1m
+    input_series:
+      - series: 'builder_replica_complete{job="builder",instance="a"}'
+        values: "0x20"
+      - series: 'builder_replica_complete{job="builder",instance="b"}'
+        values: "1x1 0x11 1x5"
+    alert_rule_test:
+      - eval_time: 11m
+        alertname: BuilderNoCompleteStandby
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: BuilderNoCompleteStandby
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: builder
+            exp_annotations:
+              summary: "no standby has had complete copies for 10 minutes"
+      - eval_time: 15m
+        alertname: BuilderNoCompleteStandby
+        exp_alerts: []

@@ -370,6 +370,12 @@ func (c *configuration) validateStandbys() error {
 	if c.standbys && (c.agentGraceSeconds < minimumStandbyGraceSeconds || c.agentGraceSeconds > maximumStandbyGraceSeconds) {
 		return fmt.Errorf("AGENT_GRACE_SECONDS must be %d to %d with STANDBYS (design B85)", minimumStandbyGraceSeconds, maximumStandbyGraceSeconds)
 	}
+	if c.standbys && c.podAddress == "" {
+		return errors.New("POD_ADDRESS is required with STANDBYS: a standby copies from the address the leader says (design B166)")
+	}
+	if c.standbys && len(c.origin.keys) == 0 {
+		return errors.New("SEAL_KEYS is required with STANDBYS: the requests between replicas are signed under it (design B166)")
+	}
 	if c.standbys && c.execution.executionMode == executionServer {
 		return errors.New("EXECUTION=server cannot be used with STANDBYS: its sandboxes are this host's (design B160)")
 	}
@@ -477,6 +483,11 @@ type applicationOptions struct {
 	AgentGrace time.Duration
 	// Standbys says that other servers wait to take over (B85).
 	Standbys bool
+	// Publisher, when set, is told of every change of a project's repository and of the files
+	// between agents (B166).
+	Publisher copiesPublisher
+	// CatchUpSources bring a project's objects from the other replicas to a new leader (B166).
+	CatchUpSources []func(ctx context.Context, project uuid.UUID) error
 	// Cut ends the jobs under way at a drain's cut; nil without standbys.
 	Cut context.Context //nolint:containedctx // the process's one cut, a lifetime and no call's
 	// AgentAbsence are the absent agents' series the standby registered; nil: the hub's own.
@@ -506,6 +517,7 @@ type application struct {
 	trust        *service.TrustService
 	agents       *service.AgentHub
 	agentSockets *controller.AgentSocketController
+	catchUp      *catchingUp // nil without standbys
 }
 
 // stores are livewire's Postgres adapters.
@@ -584,6 +596,9 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 		return nil, err
 	}
 	reached := options.Prepared.clients
+	if options.Publisher != nil {
+		reached.remote.Publish(options.Publisher)
+	}
 	businessServices, err := newServices(ctx, options, livewireStores.audit, jobStore, reached.remote)
 	if err != nil {
 		return nil, err
@@ -629,7 +644,7 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 		registry: engine.Registry(), engine: engine, worker: worker, router: router, emitter: options.Emitter, health: options.Health,
 		metrics: options.Metrics, keys: businessServices.keys, runs: businessServices.runs, dispatcher: executing.dispatcher, logStreams: executing.logs,
 		figures: businessServices.figures, facts: businessServices.facts,
-		housekeeping: executing.housekeeping, origins: origins, trust: businessServices.trust, agents: businessServices.agents, agentSockets: agents.sockets,
+		housekeeping: executing.housekeeping, origins: origins, trust: businessServices.trust, agents: businessServices.agents, agentSockets: agents.sockets, catchUp: executing.catchUp,
 	}, nil
 }
 
@@ -688,7 +703,7 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 	var err error
 	if created.trust, err = service.NewTrustService(&service.TrustServiceOptions{
 		Locks: locks, Walker: remote, Projects: projectRepository, Leadership: options.Leader, Emitter: options.Emitter,
-		MaximumPerBranch: options.Origin.trustPerBranch, MaximumPerProject: options.Origin.trustPerProject,
+		AwaitFetch: options.Standbys, MaximumPerBranch: options.Origin.trustPerBranch, MaximumPerProject: options.Origin.trustPerProject,
 		Registerer: options.Metrics, Namespace: server.Namespace,
 	}); err != nil {
 		return nil, err
@@ -782,7 +797,7 @@ func newWorker(
 		Middleware:  jobMiddleware(options.Cut, fenced(options.Leader), wideEvents),
 		Observer:    jobMetrics,
 		Propagators: []jobs.Propagator{jobsauth.Identity()},
-		Schedules:   controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: options.Housekeeping.next(), FactsAt: options.Housekeeping.next()}),
+		Schedules:   controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: options.Housekeeping.next(), FactsAt: options.Housekeeping.next(), KeepsPushes: options.Standbys}),
 	})
 	if err != nil {
 		return nil, err
@@ -833,6 +848,7 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 	front.bound = apiListener.Addr() // before lead reads it
 	group, groupContext := errgroup.WithContext(ctx)
 	apiListener, accepted := dismissable(apiListener, values.standbys)
+	front.accepted = accepted
 	// The engine outlives SIGTERM: live subscribers keep getting the changes that requests commit
 	// during the readiness delay and the drain; it stops after the API drained (LAY-003).
 	engineContext, stopEngine := context.WithCancel(context.WithoutCancel(groupContext))
@@ -851,7 +867,7 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 			return err
 		}
 		if values.standbys {
-			front.drainForStandby(context.WithoutCancel(groupContext), accepted, front)
+			front.drainForStandby(context.WithoutCancel(groupContext), accepted, front, front.handOver)
 			return nil
 		}
 		api := drainer{health: front, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
@@ -875,6 +891,11 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 		group.Go(recovering(func() error { return application.origins.Run(groupContext) }))
 		// The trust index is built at each leading period's start and kept by the fetches (B114).
 		group.Go(recovering(func() error { return application.trust.Run(groupContext) }))
+		if catching := application.catchUp; catching != nil {
+			group.Go(recovering(func() error {
+				return application.leader.WhileLeading(groupContext, catching.lead(groupContext, front.emitter))
+			}))
+		}
 		group.Go(recovering(func() error {
 			// The startup's writes come first, so the worker's first poll finds the pass they
 			// requested (B75), instead of the next one a minute later.

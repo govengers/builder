@@ -111,9 +111,13 @@ type Repositories struct {
 	cutting chan struct{}
 	// cutWaits counts the cuts that wait for a collection's window, without the place.
 	cutWaits atomic.Int32
+	// publisher, when set, is told of every change (Publish).
+	publisher Publisher
 	// stopped is a test's seam: true ends a swap after that step, as a stop of the process would.
 	stopped func(step int) bool
-	// sync syncs one path of a new copy: syncPath, which a test wraps.
+	// unsynced is told a directory of a swap that could not be synced (OnSyncFailure).
+	unsynced func(path string, err error)
+	// sync syncs one path of a copy: syncPath, which a test wraps.
 	sync func(path string) error
 	// checks are what this process knows of its repositories (check.go).
 	checking sync.Mutex
@@ -930,6 +934,7 @@ const mirrorStderrBytes = 64 << 10
 // hooks unless the configuration names them, no submodules and no prompts.
 func (r *Repositories) git(ctx context.Context, directory string, call gitCall) ([]byte, error) {
 	if call.refs != "" {
+		defer r.refsWritten(call.refs)
 		return r.gitWritingRefs(ctx, directory, call)
 	}
 	return r.run(ctx, directory, call)
