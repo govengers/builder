@@ -49,7 +49,8 @@ var defaultTiming = Timing{
 // DefaultTiming is the timing of a server.
 func DefaultTiming() Timing { return defaultTiming }
 
-// errNoDatabase is a report session that could not connect.
+// errNoDatabase is a connection of the leader's own that could not be made, or was lost with no
+// answer. A restart can be over before anything dials, so the lost one has to count too (B160).
 var errNoDatabase = errors.New("the database does not answer")
 
 // reporter is a report session (B165): a connection of its own, so a full pool delays no
@@ -64,11 +65,12 @@ type reporter struct {
 	instance time.Time          // of the database the connection is to, zero without one
 	cancel   context.CancelFunc // of the work under way
 	outdated bool               // the database is another instance than the connection's
-	// failedToConnect says that a connect of this session failed since a candidate last asked
-	// (candidate.open). A report that works does not clear it: a standby's reports work again as
-	// soon as the database does, which may be before its candidate asks, and the former leader
-	// would lose its head start. So an outage long past can still cost one Precedence.
-	failedToConnect atomic.Bool
+	// unanswered says that a connect of this session failed, or its connection was lost over a
+	// statement, since a candidate last asked (candidate.open). A statement that works does not
+	// clear it: a standby's reports work again as soon as the database does, which may be before its
+	// candidate asks, and the former leader would lose its head start. So an outage long past can
+	// still cost one Precedence.
+	unanswered atomic.Bool
 }
 
 func newReporter(databaseURL, applicationName string, dial time.Duration, admit func(ctx context.Context, connection *pgx.Conn) (time.Time, error)) (*reporter, error) {
@@ -108,7 +110,16 @@ func (r *reporter) runOn(ctx context.Context, bound time.Duration, instance time
 	if !instance.IsZero() && !instance.Equal(r.instance) {
 		return errOtherInstance
 	}
-	return work(ctx, r.connection)
+	err := work(ctx, r.connection)
+	r.lost(err, r.connection)
+	return err
+}
+
+// lost notes a statement or a judgement that took the connection with it.
+func (r *reporter) lost(err error, connection *pgx.Conn) {
+	if err != nil && connection.IsClosed() {
+		r.unanswered.Store(true)
+	}
 }
 
 // connect opens and judges the session's connection; the caller holds the mutex.
@@ -118,11 +129,12 @@ func (r *reporter) connect(ctx context.Context) error {
 	r.state.Unlock()
 	connection, err := pgx.ConnectConfig(ctx, r.configuration)
 	if err != nil {
-		r.failedToConnect.Store(true)
+		r.unanswered.Store(true)
 		return fmt.Errorf("connect the report session: %w: %w", errNoDatabase, err)
 	}
 	instance, err := r.admit(ctx, connection)
 	if err != nil {
+		r.lost(err, connection)
 		return errors.Join(err, connection.Close(ctx))
 	}
 	r.connection = connection

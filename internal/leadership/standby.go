@@ -194,10 +194,10 @@ func (c *candidate) open(ctx context.Context) error {
 	if err := leader.stillCandidate(ctx, c.mine); err != nil {
 		return err
 	}
-	// The question whether this server may lead reads the record too, and answers no while the
-	// database is away: then no session of this candidate ever failed to connect.
-	unanswered := leader.reporter.failedToConnect.Swap(false)
-	if (c.away || c.moved || unanswered) && c.mine == 0 {
+	// The question whether this server may lead reads the record too, on a connection of its own,
+	// which may be the only one an outage cut: a look swallows that, the session keeps it.
+	c.away = leader.reporter.unanswered.Swap(false) || c.away
+	if (c.away || c.moved) && c.mine == 0 {
 		// the former leader is first after an outage of the database, and on another instance
 		first := leader.timing.Precedence
 		if c.moved {
@@ -206,8 +206,11 @@ func (c *candidate) open(ctx context.Context) error {
 		if err := sleep(ctx, first); err != nil {
 			return err
 		}
+		// A restart during the wait shows here, on the connection it cut, and the wait starts anew.
+		if err := leader.stillCandidate(ctx, c.mine); err != nil {
+			return err
+		}
 	}
-	c.away, c.moved = false, false
 	bounded, cancel := context.WithTimeout(ctx, leader.timing.LookBound)
 	defer cancel()
 	session, err := leader.openLock(bounded)
@@ -218,6 +221,7 @@ func (c *candidate) open(ctx context.Context) error {
 	if err := c.query(ctx, leader.ownInstallation); err != nil {
 		return err
 	}
+	c.away, c.moved = false, false // only a new session that answered ends an outage
 	leader.queued.Store(true)
 	return nil
 }
@@ -228,7 +232,7 @@ func (c *candidate) query(ctx context.Context, work func(ctx context.Context, co
 	defer cancel()
 	bounded, release := c.session.bound(bounded)
 	defer release()
-	return c.session.run(bounded, func(connection *pgx.Conn) error { return work(bounded, connection) })
+	return c.session.ask(bounded, func(connection *pgx.Conn) error { return work(bounded, connection) })
 }
 
 // stillCandidate fails when this server may not lead now, or, for a former leader, another one
