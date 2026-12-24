@@ -262,11 +262,14 @@ func (r *headerFailsOnce) PushedPack(ctx context.Context, run uuid.UUID) (model.
 }
 
 // slowBases is a repository whose pass spends more than half its bound before the replays.
-type slowBases struct{ *git.Repositories }
+type slowBases struct {
+	*git.Repositories
+	clock *stepClock
+}
 
 func (r slowBases) EnsureBaseCommits(ctx context.Context, project uuid.UUID, trees []string) error {
 	if len(trees) == 0 {
-		time.Sleep(2500 * time.Millisecond) //nolint:forbidigo // the time the pass has used is the case
+		r.clock.spend(2500 * time.Millisecond)
 	}
 	return r.Repositories.EnsureBaseCommits(ctx, project, trees)
 }
@@ -282,9 +285,10 @@ func TestAReplayCutByThePassGoesLast(t *testing.T) {
 		runs = append(runs, kept.push(t, kept.snapshot(t, "")))
 	}
 	kept.loseRepository(t)
+	clock := &stepClock{}
 	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Remote: slowBases{kept.application.Execution.Remote}, Record: stuckHeader{RunRepository: kept.record, stalled: runs[0].ID},
-		RunService: kept.application.Runs, PassBound: 4 * time.Second, ReplayBound: 2 * time.Second,
+		Remote: slowBases{Repositories: kept.application.Execution.Remote, clock: clock}, Record: stuckHeader{RunRepository: kept.record, stalled: runs[0].ID, clock: clock},
+		RunService: kept.application.Runs, PassBound: 4 * time.Second, ReplayBound: 2 * time.Second, WithTimeout: clock.withTimeout,
 	})
 	require.NoError(t, err)
 

@@ -34,8 +34,9 @@ func TestReplaysThatUseUpThePassCostNoOtherRunItsProof(t *testing.T) {
 	kept.loseRepository(t)
 	remote := kept.application.Execution.Remote
 	kept.replay(t, remote, healthy)
+	clock := &stepClock{}
 	caughtUp, later := steppedCatchUp(t, kept, &service.CatchUpOptions{
-		Remote: replayHeld{remote}, PassBound: 2 * time.Second, ReplayBound: time.Second,
+		Remote: replayHeld{Repositories: remote, clock: clock}, PassBound: 2 * time.Second, ReplayBound: time.Second, WithTimeout: clock.withTimeout,
 	})
 
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)

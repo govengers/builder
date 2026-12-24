@@ -161,12 +161,12 @@ func TestATryJudgesARunOnce(t *testing.T) {
 type stuckHeader struct {
 	*repository.RunRepository
 	stalled uuid.UUID
+	clock   *stepClock
 }
 
 func (r stuckHeader) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
 	if run == r.stalled {
-		<-ctx.Done()
-		return model.PushedPack{}, ctx.Err()
+		return model.PushedPack{}, r.clock.hang(ctx)
 	}
 	return r.RunRepository.PushedPack(ctx, run)
 }
@@ -183,9 +183,10 @@ func TestAHangingHeaderCostsNoOtherPushItsReplay(t *testing.T) {
 	}
 	kept.loseRepository(t)
 	var passed atomic.Int64
+	clock := &stepClock{}
 	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Record: stuckHeader{RunRepository: kept.record, stalled: runs[0].ID}, Remote: kept.application.Execution.Remote,
-		RunService: kept.application.Runs, PassBound: 8 * time.Second, ReplayBound: 4 * time.Second,
+		Record: stuckHeader{RunRepository: kept.record, stalled: runs[0].ID, clock: clock}, Remote: kept.application.Execution.Remote,
+		RunService: kept.application.Runs, PassBound: 8 * time.Second, ReplayBound: 4 * time.Second, WithTimeout: clock.withTimeout,
 		Now: func() time.Time { return time.Now().Add(time.Duration(passed.Load())) },
 	})
 	require.NoError(t, err)

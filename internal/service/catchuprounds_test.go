@@ -195,11 +195,13 @@ func (h commitHeld) Whole(ctx context.Context, project uuid.UUID, object string)
 }
 
 // replayHeld is a repository whose replay never ends by itself.
-type replayHeld struct{ *git.Repositories }
+type replayHeld struct {
+	*git.Repositories
+	clock *stepClock
+}
 
-func (replayHeld) Replay(ctx context.Context, _, _ uuid.UUID, _ string, _ io.Reader) error {
-	<-ctx.Done()
-	return ctx.Err()
+func (r replayHeld) Replay(ctx context.Context, _, _ uuid.UUID, _ string, _ io.Reader) error {
+	return r.clock.hang(ctx)
 }
 
 // steppedCatchUp is a catch-up whose clock the test moves.
@@ -242,7 +244,10 @@ func TestAPassOutOfTimeLosesNoRunByProof(t *testing.T) {
 	t.Parallel()
 	kept, first, second := twoDependent(t)
 	kept.loseRepository(t)
-	caughtUp, _ := steppedCatchUp(t, kept, &service.CatchUpOptions{Remote: replayHeld{kept.application.Execution.Remote}, PassBound: 5 * time.Second})
+	clock := &stepClock{}
+	caughtUp, _ := steppedCatchUp(t, kept, &service.CatchUpOptions{
+		Remote: replayHeld{Repositories: kept.application.Execution.Remote, clock: clock}, PassBound: 5 * time.Second, WithTimeout: clock.withTimeout,
+	})
 
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 

@@ -90,13 +90,25 @@ func (c *stepClock) pass() bool {
 	if next < 0 {
 		return false
 	}
-	c.now = next
+	c.goTo(next)
+	return true
+}
+
+// spend is a step that takes this long.
+func (c *stepClock) spend(duration time.Duration) {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.goTo(c.now + duration)
+}
+
+// goTo ends the bounds that end by then; the caller holds the mutex.
+func (c *stepClock) goTo(then time.Duration) {
+	c.now = then
 	for bounded := range c.open {
-		if bounded.ends <= next {
+		if bounded.ends <= then {
 			bounded.end(context.DeadlineExceeded)
 		}
 	}
-	return true
 }
 
 // boundsSeen notes how long the steps of a catch-up still have when they reach the record, the
