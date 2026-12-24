@@ -1,0 +1,44 @@
+# The record's own PostgreSQL (CloudNativePG): three instances on three nodes, no commit without a second one
+# (design B81). The server connects to the primary's service directly, never through a pooler.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: builder-db
+spec:
+  instances: 3
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7 # the version the record was written by, or newer
+  enablePDB: true
+  primaryUpdateMethod: switchover # else an update of the operator costs minutes
+  failoverDelay: 0
+  switchoverDelay: 15
+  smartShutdownTimeout: 0
+  affinity:
+    enablePodAntiAffinity: true
+    podAntiAffinityType: required
+    topologyKey: kubernetes.io/hostname
+  probes:
+    liveness:
+      # It restarts a healthy primary when the cluster's API and one instance are slow at once; a cut-off
+      # primary acknowledges no commit anyway.
+      isolationCheck:
+        enabled: false
+  postgresql:
+    synchronous:
+      method: any
+      number: 1
+      dataDurability: required
+      failoverQuorum: true
+    parameters:
+      max_wal_size: 2GB
+      max_slot_wal_keep_size: 4GB # an instance that is away must not fill the primary's disk
+  bootstrap:
+    initdb:
+      database: builder
+      owner: builder
+  storage:
+    size: 10Gi
+    storageClass: local-path
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi

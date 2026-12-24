@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: builder
+spec:
+  template:
+    spec:
+      containers:
+        - name: server
+          env:
+            - name: BLOB_DISK_FLOOR_GIBIBYTES
+              value: "1" # a runner's disk has little to spare
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

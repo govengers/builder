@@ -1,0 +1,13 @@
+# The suite reaches the leader from outside the cluster by a node's port: a port-forward would need a pod of its
+# own choosing, and the Service has no selector.
+apiVersion: v1
+kind: Service
+metadata:
+  name: builder
+spec:
+  type: NodePort
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      nodePort: 30080

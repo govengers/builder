@@ -48,6 +48,7 @@ import (
 	"github.com/govengers/builder/internal/client/git"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
+	"github.com/govengers/builder/internal/leaderaddress"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/process"
@@ -95,7 +96,13 @@ type configuration struct {
 	// standbys says that other servers wait to take over (B85).
 	standbys bool
 	// podAddress is where the other servers reach this one (POD_ADDRESS), "" when not known.
-	podAddress   string
+	podAddress string
+	// leaderService is the cluster's Service whose address the leader writes (LEADER_SERVICE, B164),
+	// "" for none; podNamespace is its namespace and this pod's.
+	leaderService string
+	podNamespace  string
+	// clusterAPI reaches the cluster's API, for leaderService alone.
+	clusterAPI   func() (*leaderaddress.API, error)
 	execution    executionConfiguration
 	figures      figuresConfiguration
 	housekeeping housekeepingConfiguration
@@ -240,7 +247,7 @@ func run() (output io.Writer, closeOutput func() error, failure error) {
 // loadConfiguration reads and checks the configuration; options nil reads a .env in the
 // working directory as well (config.LoadConfig).
 func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error) {
-	values := &configuration{}
+	values := &configuration{clusterAPI: leaderaddress.InCluster}
 	err := config.LoadConfigWithOptions(append([]config.Value{
 		config.String("DATABASE_URL").NotEmpty().Sensitive().Into(&values.databaseURL),
 		config.Int("DATABASE_MAXIMUM_CONNECTIONS").Default(20).Into(&values.maximumConnections),
@@ -271,6 +278,8 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 		config.Int("AGENT_GRACE_SECONDS").Default(75).Into(&values.agentGraceSeconds), // B85
 		config.Bool("STANDBYS").Default(false).Into(&values.standbys),                 // B85
 		config.String("POD_ADDRESS").Default("").Into(&values.podAddress),
+		config.String("LEADER_SERVICE").Default("").Into(&values.leaderService),
+		config.String("POD_NAMESPACE").Default("").Into(&values.podNamespace),
 		config.String("TIME_ZONE").Default("UTC").Into(&values.figures.timeZoneName),           // the day of the live figures (B43)
 		config.Int("FACT_RETENTION_DAYS").Default(365).Into(&values.figures.factRetentionDays), // how long the fact records stay (B41)
 		config.Int("ANSWER_MAXIMUM_AGE_HOURS").Default(168).Into(&values.execution.answerMaximumAgeHours),
@@ -331,22 +340,10 @@ func (c *configuration) validateStandbys() error {
 	return nil
 }
 
-// peerAddress is host:port of this server's API for the other servers, "" without POD_ADDRESS.
-func (c *configuration) peerAddress() string {
-	if c.podAddress == "" {
-		return ""
-	}
-	_, port, err := net.SplitHostPort(c.listenAddress)
-	if err != nil {
-		return "" // the listener refuses such an address at the start
-	}
-	return net.JoinHostPort(c.podAddress, port)
-}
-
 // validateSections checks the settings that come in groups.
 func (c *configuration) validateSections() error {
 	_, singleSignOnError := c.singleSignOn.options()
-	return errors.Join(c.housekeeping.validate(), c.origin.validate(), singleSignOnError)
+	return errors.Join(c.housekeeping.validate(), c.origin.validate(), c.validateLeaderAddress(), singleSignOnError)
 }
 
 // newEmitter writes the wide events as JSON lines, or for a terminal in development (LOG-013).
@@ -810,6 +807,7 @@ func recordUnready(emitter wideevent.Emitter) func(name string, err error) {
 // stops once the API drained. The router serves, and readiness may pass, only once the start's
 // reconciliation completed (B66); the leader's lock is released last.
 func serve(ctx context.Context, front *front, values *configuration, apiListener, metricsListener net.Listener) error {
+	front.bound = apiListener.Addr() // before lead reads it
 	group, groupContext := errgroup.WithContext(ctx)
 	apiListener, accepted := dismissable(apiListener, values.standbys)
 	// The engine outlives SIGTERM: live subscribers keep getting the changes that requests commit
@@ -853,6 +851,10 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 			// requested (B75), instead of the next one a minute later.
 			if err := front.publish(groupContext, application, values.bootstrapAdminKey); err != nil {
 				return err
+			}
+			// Only now, with the router there to answer, may the clients be sent here (B164).
+			if front.address != nil {
+				group.Go(recovering(func() error { return keepPublished(groupContext, application.leader, front.address) }))
 			}
 			return application.leader.WhileLeading(groupContext, application.worker.Run)
 		}))

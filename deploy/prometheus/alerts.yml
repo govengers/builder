@@ -2,6 +2,7 @@
 # asserts it moves (MET-007). Thresholds are starting points; tune them to the load.
 groups:
   - name: builder
+    interval: 15s # two leaders can last less than a minute
     rules:
       - alert: BuilderRunsErrored
         # The infrastructure, not the trees, ends runs: an image, the runtime, the host (design B63).
@@ -93,3 +94,68 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $value }} runs lost their agent ({{ $labels.reason }}) in 30 minutes"
+      # The server with standbys in a cluster (design B160 to B164). Each sum is by job: two installations,
+      # one beside the other, are two jobs.
+      - alert: BuilderNoLeader
+        # Nothing is dispatched: no server holds the database, or the database is gone and the holder paused.
+        # absent() names the job that is expected: a second installation that must never be missing needs a
+        # line of its own, else one that is healthy hides one that is gone.
+        expr: sum by (job) (builder_leadership_state{state="leading"}) == 0 or absent(builder_leadership_state{job="builder"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "no server leads"
+      - alert: BuilderTwoLeaders
+        # More than one server says it leads: a former leader that has not noticed (design B161). Needs a
+        # scrape every 15 s at most.
+        expr: sum by (job) (builder_leadership_state{state="leading"}) > 1
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} servers say they lead"
+      - alert: BuilderNoWarmStandby
+        # The leader sees no standby that could take over: losing it is an outage (design B164). Only the
+        # leader's figure counts, and only of a server with STANDBYS.
+        expr: builder_leadership_warm_standbys < 1 and on(job, instance) builder_leadership_state{state="leading"} == 1 and on(job, instance) builder_leadership_standbys_enabled == 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "no standby could take over: look at the other servers' pods, their events and logs"
+      - alert: BuilderTakeovers
+        # More than 3 new epochs in 10 minutes: servers that fail one after the other, or a restored database
+        # older than the leader's EndpointSlice, which raises the epoch at each try until it passes (design
+        # B164; docs/deployment.md, "Restoring the database of a server with standbys"). Counted from the
+        # newest epoch, so that a database restored as it should be, lower than before, is none.
+        expr: last_over_time(max by (job) (builder_leadership_epoch > 0)[10m:15s]) - min_over_time(max by (job) (builder_leadership_epoch > 0)[10m:15s]) > 3
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} takeovers in 10 minutes; after a restore of the database: suspend a GitOps controller that restores the scale, scale the servers to 0, wait until no pod is left, delete the EndpointSlice <service>-leader, then scale up"
+      - alert: BuilderLeaderUnpublished
+        # The leader is not named in its Service's slice, so no client reaches it (design B164). A slice whose
+        # epoch cannot be read stays so until somebody deletes it.
+        expr: builder_leader_address_published == 0 and on(job, instance) builder_leadership_state{state="leading"} == 1
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "the leader's address is not published: read the event leader_address.publish; if the slice's epoch cannot be read, delete the EndpointSlice <service>-leader, the leader makes it anew"
+      - alert: BuilderLeaderAddressFailing
+        # Looks at or writes of the slice go on failing: the cluster's API is away, refuses, or the Role lacks a right.
+        expr: increase(builder_leader_address_failures_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "the leader's address has failed to be looked at or written for 5 minutes"
+      - alert: BuilderOtherSlices
+        # A second slice of the Service: its addresses get a share of the requests (design B164).
+        expr: builder_leader_address_other_slices > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} other EndpointSlices of the Service get requests; delete them"

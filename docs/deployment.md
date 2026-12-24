@@ -70,7 +70,9 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `BLOB_DISK_FLOOR_GIBIBYTES` | `20` | Free space of the data volume an upload of a test binary leaves at least (B144): below it the upload is refused (507) and the build ends `errored`. `0` leaves no floor; a negative value stops the server at its start. |
 | `AGENT_GRACE_SECONDS` | `75` | How long after the end of an agent's connection (or the leader's own acquisition) the leader gives the agent's runs away, at least 75 (design B85), with `STANDBYS=true` 150 to 600; `welcome` tells it to the agents, and with standbys also their self-fence, 30 s shorter. A units run that no agent can take ends after twice this, 150 s by default (B143). |
 | `STANDBYS` | `false` | Whether other servers wait to take over: the agents then fence themselves 30 s before the grace and dial at least every 5 s, the server never waits for its standard error (up to 8 MiB of lines are queued, what does not fit is dropped, counted and told; design B173), a server paused for 20 s closes their sockets, and a new leader waits 45 s longer before it gives runs away. Needs `AGENT_GRACE_SECONDS` of 150 to 600. Lowering the grace, or switching this off, takes effect on when runs are given away only once a server starts while no agent holds unfinished work, so late on a busy installation (design B85). |
-| `POD_ADDRESS` | (empty) | The host or IP at which the other servers reach this one; it is reported with the port of `LISTEN_ADDRESS`. Empty: none is reported. |
+| `POD_ADDRESS` | (empty) | The host or IP at which the other servers reach this one; it is reported with the port of `LISTEN_ADDRESS`. Empty: none is reported. Needed, as an IP address, with `LEADER_SERVICE`. |
+| `LEADER_SERVICE` | (empty) | In a cluster: the Service, without a selector and with one port, whose EndpointSlice the leader writes so that its clients reach it (design B164); it needs the pod's `POD_ADDRESS` and `POD_NAMESPACE`, and the port is `LISTEN_ADDRESS`'s. Empty: no address is written, for standbys outside a cluster. |
+| `POD_NAMESPACE` | (empty) | The namespace of `LEADER_SERVICE`, the pod's own. |
 | `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43) and the Insights page's rollups count by (B118), e.g. `Europe/Berlin`. The image carries the zone database. A change computes the rollups of the whole retention again after the next start. |
 | `FACT_RETENTION_DAYS` | `365` | How long the fact records of finished runs are kept (design B41), 1 to 3650: the fact records' maintenance, daily at `HOUSEKEEPING_AT`, drops the day partitions of `run_facts` that end before the oldest retained day of `TIME_ZONE` begins, and the Insights rollups of the days before it (B118). |
 | `ANSWER_MAXIMUM_AGE_HOURS` | `168` | The oldest green run that may answer a run of the same tree, recipe and image from the record (design B74), 1 to 8784: an answer never outlives its evidence for ever. |
@@ -352,11 +354,17 @@ every connection it had accepted. A standby that sees no confirmation for long e
 and records `forced_at` and `forced_by` in the row: alert on a forced takeover. It ends sessions of servers with
 `STANDBYS=true` only, never of `cmd/migrate` or of a server without the setting.
 
+`GET /api/standby` answers 200 where the server leads, or waits and could take over: a report of its own was
+committed within 30 s, it may lead, and its last schema check succeeded and found no newer release. A cluster's
+readiness probe asks it (design B164).
+
 Metrics: `builder_leadership_state{state}` (1 for `standby`, `leading` or `paused`), `builder_leadership_epoch`,
 `builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`, `unconfirmed`, `replaced`) and
 `builder_leadership_drained_sessions_total`, with standbys `builder_leadership_warm` (1 on a standby that could take over)
-and `builder_leadership_warm_standbys` (on the leader, how many could; 0 elsewhere). A server paused for minutes, or one that stays a standby, wants an
-operator.
+and `builder_leadership_warm_standbys` (on the leader, how many could; 0 elsewhere);
+`builder_leadership_standbys_enabled` is 1 on a server with `STANDBYS`. A server paused for minutes, or one that stays a standby, wants an
+operator. The alert `BuilderNoWarmStandby` says that a leader with standbys has had none that could take over for
+5 minutes.
 
 The test of a real 60 s outage under a running run is `just test-outage` (build tag `outage`); it is not part of
 `just check` and runs in no CI job yet.
@@ -375,6 +383,24 @@ may hold an older epoch. In this order:
 A restored or copied data directory keeps the original's `installation-id` (see "What the server's container
 needs").
 
+### Restoring the database of a server with standbys
+
+A restored or new database holds a lower epoch than the slice `builder-leader`. A leader that finds it gives
+the leadership up and never writes again; the next does the same, each raising the epoch by one, until the
+epoch passes the slice's. No client reaches a server meanwhile, and the alert `BuilderTakeovers` fires. So, in
+this order:
+
+1. Stop the agents.
+2. Where a GitOps controller restores the number of replicas, suspend it first. Scale the servers to 0
+   (`kubectl scale statefulset builder --replicas=0`) and wait until no pod is left
+   (`kubectl wait --for=delete pod -l app.kubernetes.io/name=builder --timeout=5m`): the scaling returns at once.
+   `error: no matching resources found` says the same, that no pod is left.
+3. Delete the slice (`kubectl delete endpointslice builder-leader`). Never while a server runs: a former
+   leader could write itself in.
+4. Restore the database. Keep the `leadership` row of the backup.
+5. Scale the servers back to 3.
+6. Start the agents.
+
 ### The leader's address (design B164)
 
 In a cluster the leader names itself in the EndpointSlice `<service>-leader`, its epoch in an annotation. It
@@ -382,9 +408,36 @@ never replaces a slice of a higher epoch, nor one whose epoch it cannot read (th
 `leader_address.publish` says which, `builder_leader_address_published` stays 0). The two are mended differently:
 
 - **The epoch cannot be read.** Delete the slice: the leader makes it anew.
-- **A higher epoch**, as after a database restored to an earlier state. Stop all servers, delete the slice, then
-  start them. Never delete it while one runs: a superseded leader stays out, and an older one could write itself
+- **A higher epoch**, as after a database restored to an earlier state. Suspend a GitOps controller that
+  restores the scale, scale the servers to 0, wait until no pod is left, delete the slice, then scale up ("Restoring the database of a server with standbys"). Never delete it while one runs: a superseded leader stays out, and an older one could write itself
   in.
+
+## The server in a cluster
+
+`deploy/kubernetes/server` is three servers with standbys (`STANDBYS=true`, design B160 to B164): one per node,
+each with a disk of its own, one leading. `deploy/kubernetes/overlays/example-server` names what an
+installation decides: copy `deploy/kubernetes` as a whole out of the repository (the overlay refers to the base
+beside it), or replace that reference by the repository's address with a release as its `ref`, and replace every
+placeholder. Sign-in is off in the example: its four settings belong together. The servers run with
+`READINESS_DELAY_SECONDS=0`: the clients follow the leader's EndpointSlice, not a pod's readiness, so a stopping
+leader has no load balancer to wait for.
+
+- **The database** is a CloudNativePG cluster of three instances that acknowledges no commit without a second
+  one. The server connects to the primary's service, never through a pooler.
+- **The way in.** The Service `builder` has no selector: the leader writes its one EndpointSlice. Two
+  Ingresses, the agents' paths with a rate limit of their own, and a `ServersTransport` whose dial timeout ends
+  the proxy's tries of a dead leader after 2 s. The Service's annotation names it as
+  `<namespace>-<name>@kubernetescrd`, with Traefik's `safeNaming` as `<namespace>_<name>@kubernetescrd`.
+- **Secrets**, made outside of the manifests: `builder-server` with `database-url` (the example takes the
+  database operator's secret instead), `seal-keys` and `bootstrap-admin-key`.
+- **NetworkPolicies** limit only what connects to the servers and the database. Their namespaces and labels of
+  the proxy, Prometheus, the database's operator and the backup are placeholders.
+- **Backups** are the database's. The data directories have three copies and no backup: after the loss of all
+  three the record comes back from the dump and the mirrors from their origins, and the logs and the files of
+  open runs are gone.
+- **Metrics** from all three pods, every 15 s: a standby says that it is one. The example's job is the
+  namespace, `builder`, and `deploy/prometheus/alerts.yml` names it in `absent(...{job="builder"})`: another
+  namespace needs its name there, and every installation beside the first a line of its own.
 
 ## Shutdown
 

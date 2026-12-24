@@ -17,6 +17,7 @@ on:
       - docker/server.Dockerfile
       - test/kubernetes/**
       - hack/kind-cluster.yaml
+      - hack/kind-registry.sh
       - justfile
       - go.mod
       - go.sum
@@ -62,36 +63,8 @@ jobs:
           mkdir -p /tmp/builder-kind
           kind create cluster --config hack/kind-cluster.yaml --wait 3m --kubeconfig "$RUNNER_TEMP/kind.kubeconfig"
           echo "BUILDER_KIND_KUBECONFIG=$RUNNER_TEMP/kind.kubeconfig" >> "$GITHUB_ENV"
-          # A pod in a user namespace of its own mounts its /sys and /proc only if the node holds a mount of each
-          # that nothing covers; a kind node, itself a container, holds none until they are made.
-          docker exec kind-control-plane sh -ec 'mkdir -p /mnt/sys /mnt/proc && mount -t sysfs sysfs /mnt/sys && mount -t proc proc /mnt/proc'
       - name: Registry with this build's images
-        run: |
-          certificates="$RUNNER_TEMP/registry"
-          mkdir -p "$certificates"
-          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=kind-registry \
-            -addext subjectAltName=DNS:kind-registry,DNS:localhost \
-            -keyout "$certificates/tls.key" -out "$certificates/ca.crt"
-          chmod 644 "$certificates/tls.key" "$certificates/ca.crt"
-          docker run -d --name kind-registry --network kind -p 127.0.0.1:5000:5000 -v "$certificates:/certs:ro" \
-            -e REGISTRY_HTTP_TLS_CERTIFICATE=/certs/ca.crt -e REGISTRY_HTTP_TLS_KEY=/certs/tls.key \
-            "$IMAGE_LIBRARY/registry:2"
-          docker exec -i kind-control-plane sh -ec 'mkdir -p /etc/containerd/certs.d/kind-registry:5000 &&
-            cat > /etc/containerd/certs.d/kind-registry:5000/hosts.toml' <<'HOSTS'
-          [host."https://kind-registry:5000"]
-            skip_verify = true
-          HOSTS
-          docker build -f docker/server.Dockerfile --build-arg VERSION=ci -t localhost:5000/builder:ci .
-          docker pull "$IMAGE_LIBRARY/alpine:3.22"
-          docker tag "$IMAGE_LIBRARY/alpine:3.22" localhost:5000/sandbox:ci
-          docker push localhost:5000/builder:ci
-          docker push localhost:5000/sandbox:ci
-          go build -ldflags=-X=main.version=ci -o "$RUNNER_TEMP/builder" ./cmd/builder
-          {
-            echo "BUILDER_KIND_REGISTRY_ADDRESS=$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' kind-registry)"
-            echo "BUILDER_KIND_REGISTRY_CA=$certificates/ca.crt"
-            echo "BUILDER_KIND_CLI=$RUNNER_TEMP/builder"
-          } >> "$GITHUB_ENV"
+        run: hack/kind-registry.sh kind >> "$GITHUB_ENV"
       - name: just test-kubernetes
         run: just test-kubernetes -v
       - name: What the cluster saw

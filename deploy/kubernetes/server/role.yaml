@@ -1,0 +1,18 @@
+# Everything the server may do in the cluster: publish the leader's address (design B164). Nothing on pods,
+# no secrets. Kubernetes cannot limit create or list to a name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: builder
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["create", "list"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    resourceNames: ["builder-leader"]
+    verbs: ["get", "update"]
+  - apiGroups: [""]
+    resources: ["services"]
+    resourceNames: ["builder"]
+    verbs: ["get"]
