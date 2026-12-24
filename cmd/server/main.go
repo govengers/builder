@@ -491,6 +491,8 @@ type applicationOptions struct {
 	Publisher copiesPublisher
 	// CatchUpSources bring a project's objects from the other replicas to a new leader (B166).
 	CatchUpSources []func(ctx context.Context, project uuid.UUID) error
+	// LogSource, when set, asks the other replicas for a log's bytes (B163).
+	LogSource service.LogSource
 	// Cut ends the jobs under way at a drain's cut; nil without standbys.
 	Cut context.Context //nolint:containedctx // the process's one cut, a lifetime and no call's
 	// AgentAbsence are the absent agents' series the standby registered; nil: the hub's own.

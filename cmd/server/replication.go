@@ -74,6 +74,11 @@ type replication struct {
 	// caughtUp is the catch-up's CaughtUp, once there is an application.
 	caughtUp atomic.Pointer[func() bool]
 	signer   *replica.Signer
+	// Of the record, shared by all who ask at once: how it stands, for the epoch a standby answers
+	// under, which each request has read after it came, so no older than one look of its own; and
+	// who is asked for a log, the same for a second.
+	seen       sharedLook[repository.LeaderView]
+	logHolders sharedLook[[]replica.Leader]
 	// repositories are what a catch-up fetches into from the other replicas.
 	repositories *git.Repositories
 	// The leadership's alone (mayLead): the rule of who may lead without complete copies.
@@ -118,6 +123,8 @@ func newReplication(ctx context.Context, front *front, values *configuration, le
 		room: reached.room, floor: int64(values.execution.blobDiskFloorGibibytes) << 30,
 		record: copiesRecord{leader: leader, files: repository.NewCopiesRepository()}, closing: make(chan struct{}), confirmed: make(chan confirmation, 1),
 	}
+	created.seen.look = leader.View
+	created.logHolders.keeps, created.logHolders.look = time.Second, func(ctx context.Context) ([]replica.Leader, error) { return created.peers(ctx, peerLives) }
 	created.end = sync.OnceFunc(func() { close(created.closing) })
 	files.OnSyncFailure(func(name string, err error) {
 		created.end() // the streams to the other replicas, before the exit waits for its output
@@ -182,9 +189,15 @@ func (r *replication) application(ctx context.Context, options *applicationOptio
 }
 
 // join gives the application what it has of this replica: the feed it tells of changes and the
-// other replicas its catch-up asks.
+// other replicas its catch-up and its mending of logs ask.
 func (r *replication) join(options *applicationOptions) {
-	options.Publisher, options.CatchUpSources = r.feed, r.sources()
+	options.Publisher, options.CatchUpSources, options.LogSource = r.feed, r.sources(), r.logs()
+}
+
+// logs are the other replicas as the source of a log's bytes that are short here (B163): those
+// that live, a standby and a former leader alike.
+func (r *replication) logs() *replica.LogSources {
+	return &replica.LogSources{Signer: r.signer, Peers: r.logHolders.get}
 }
 
 // handOverWait is how long a leader that stops waits for one standby to say that it has everything.
@@ -370,7 +383,7 @@ func (r *replication) ServeHTTP(writer http.ResponseWriter, request *http.Reques
 	defer cancel()
 	// A standby answers under the epoch the record shows now: its follower's may be a leader old.
 	if state, _ := r.leader.State(); state != leadership.StateLeading && r.signer.Signed(request) {
-		if seen, err := r.leader.View(ctx); err == nil {
+		if seen, err := r.seen.get(ctx); err == nil {
 			r.epoch.Store(seen.Epoch)
 		}
 	}

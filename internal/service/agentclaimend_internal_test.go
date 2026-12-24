@@ -417,3 +417,32 @@ func (s *slowSource) LogBytes(ctx context.Context, _ uuid.UUID, _, from, length 
 		return nil, ctx.Err()
 	}
 }
+
+// A claim's time may run out while its question still waits for room: the claim waits for the
+// question as for a slow answer, and takes what it brings.
+func TestAClaimsTimeRunsOutWhileItsQuestionWaitsForRoom(t *testing.T) {
+	source := &onceAsked{data: "abcdefgh"}
+	taking, _ := claiming(t, source)
+	dispatch := taking.dispatch
+	expired := make(chan func(), 2)
+	dispatch.afterFunc = func(_ time.Duration, f func()) func() bool { expired <- f; return func() bool { return true } }
+	log := taking.ended(8, time.Second)
+	require.NoError(t, dispatch.mender.room.Acquire(t.Context(), logFetchRoom))
+	claimed := make(chan struct{})
+	go func() {
+		defer close(claimed)
+		dispatch.claimOwed(context.Background(), []OwedLog{log})
+	}()
+
+	(<-expired)()
+	dispatch.mutex.Lock()
+	require.NotNil(t, dispatch.copies[log.ID], "the claim went before its question")
+	dispatch.mutex.Unlock()
+	require.Zero(t, source.asked.Load())
+	dispatch.mender.room.Release(logFetchRoom)
+	<-claimed
+
+	size, err := dispatch.logs.FileSize(log.ID, 1)
+	require.NoError(t, err)
+	require.EqualValues(t, 8, size)
+}
