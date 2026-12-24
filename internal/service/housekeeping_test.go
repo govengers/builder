@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -189,6 +190,44 @@ func TestAPassPrunesTheFilesAndTheRefOfARunPastTheRetentionOnly(t *testing.T) {
 	again := pass(t, application)
 	require.InDelta(t, 0, again["housekeeping"].(map[string]any)["marked"], 0, "a second pass finds nothing to do")
 	require.InDelta(t, 1, removed(t, application, model.RemovedLog), 0)
+}
+
+// removedCopies are the files the standbys were told are gone.
+type removedCopies struct {
+	mutex sync.Mutex
+	names []string
+}
+
+func (r *removedCopies) FileRemoved(name string) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.names = append(r.names, name)
+}
+
+func (r *removedCopies) told() []string {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return slices.Clone(r.names)
+}
+
+// The standbys are told of every generation of a log whose directory a pass removed, behind the
+// removal, and of nothing else (B166).
+func TestAPassTellsTheStandbysOfTheLogsItRemoved(t *testing.T) {
+	t.Parallel()
+	clock, copies := &housekeepingClock{}, &removedCopies{}
+	application, _ := newHousekeeping(t, clock, testapplication.ExecutionOptions{HousekeepingCopies: copies})
+	old, _ := pushedRun(t, application, "package old\n")
+	recent, _ := pushedRun(t, application, "package recent\n")
+	endedAgo(t, application, old, 31*24*time.Hour)
+	directory := filepath.Join(application.Execution.DataDirectory, "runs", old.String())
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "log.3"), []byte("a later attempt's"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(directory, "other"), []byte("no log"), 0o600))
+
+	pass(t, application)
+
+	require.NoDirExists(t, directory)
+	require.ElementsMatch(t, []string{runlog.Name(old, 1), runlog.Name(old, 3)}, copies.told())
+	require.FileExists(t, filepath.Join(application.Execution.DataDirectory, "runs", recent.String(), "log"))
 }
 
 // The caches of an image the project left go once no run used them for two days, but the

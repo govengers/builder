@@ -523,6 +523,8 @@ type application struct {
 	agents       *service.AgentHub
 	agentSockets *controller.AgentSocketController
 	catchUp      *catchingUp // nil without standbys
+	// nameLogs tells the standbys of the logs that ended, nil without standbys.
+	nameLogs func(ctx context.Context) error
 }
 
 // stores are livewire's Postgres adapters.
@@ -900,6 +902,9 @@ func serve(ctx context.Context, front *front, values *configuration, listening l
 			group.Go(recovering(func() error {
 				return application.leader.WhileLeading(groupContext, catching.lead(groupContext, front.emitter))
 			}))
+		}
+		if application.nameLogs != nil {
+			group.Go(recovering(func() error { return application.leader.WhileLeading(groupContext, application.nameLogs) }))
 		}
 		group.Go(recovering(func() error {
 			// The startup's writes come first, so the worker's first poll finds the pass they

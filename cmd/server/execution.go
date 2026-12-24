@@ -335,6 +335,11 @@ func newDispatcher(options *applicationOptions, businessServices *services, with
 	if err != nil {
 		return nil, err
 	}
+	if with.catchUp != nil {
+		with.catchUp.removeOwnLogs = func(ctx context.Context) error {
+			return service.RemoveOwnLogs(ctx, businessServices.runs, unitLogs, with.reached.logs)
+		}
+	}
 	dispatched := dispatcherOptions(options, businessServices, with)
 	dispatched.Agents, dispatched.UnitLogs, dispatched.ChangeFeed = onAgents, unitLogs, options.Leader.Feed(feed)
 	return service.NewDispatcher(dispatched)
@@ -368,6 +373,9 @@ func logServiceOf(options *applicationOptions, businessServices *services, logs 
 	if options.Standbys {
 		if mender, err = service.NewLogMender(logs, options.LogSource); err != nil {
 			return nil, nil, err
+		}
+		if options.Publisher != nil {
+			mender.TellCopies(options.Publisher)
 		}
 	}
 	served, err = service.NewLogService(&service.LogServiceOptions{
@@ -582,6 +590,9 @@ func newHousekeeping(options *applicationOptions, businessServices *services, wi
 	housekeepingOptions.Blobs = files
 	if options.Standbys {
 		housekeepingOptions.PushedPacks = businessServices.runRecords
+	}
+	if options.Publisher != nil {
+		housekeepingOptions.Copies = options.Publisher
 	}
 	return service.NewHousekeepingService(&housekeepingOptions)
 }

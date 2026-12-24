@@ -71,11 +71,18 @@ func (f *Follower) runShort(cause error) {
 }
 
 // forget drops a file from those lacked for room: the leader has it no more.
-func (f *Follower) forget(wanted func(name string) bool) {
+func (f *Follower) forget(name string) {
+	f.room.Lock()
+	defer f.room.Unlock()
+	delete(f.lacked, name)
+}
+
+// forgetUnnamed drops those lacked that the leader's list did not name.
+func (f *Follower) forgetUnnamed(named map[string]bool) {
 	f.room.Lock()
 	defer f.room.Unlock()
 	for name := range f.lacked {
-		if !wanted(name) {
+		if !named[name] {
 			delete(f.lacked, name)
 		}
 	}

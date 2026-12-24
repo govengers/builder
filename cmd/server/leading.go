@@ -547,6 +547,9 @@ func (a *application) leadershipHooks() leadership.Hooks {
 func (a *application) establish(ctx context.Context) error {
 	// S4: service.TakeOverLogs goes here, before the dispatcher unpauses. Nothing here may read a
 	// file a former leader wrote.
+	if err := a.catchUp.atTheRaise(ctx); err != nil {
+		return err
+	}
 	return a.dispatcher.Resume(ctx)
 }
 

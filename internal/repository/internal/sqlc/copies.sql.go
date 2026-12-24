@@ -11,6 +11,102 @@ import (
 	"github.com/google/uuid"
 )
 
+const listLogEnds = `-- name: ListLogEnds :many
+SELECT runs.id, 1::bigint AS generation,
+    (runs.state IN ('finished', 'cancelled')
+        AND NOT EXISTS (SELECT 1 FROM run_unit_logs WHERE run_unit_logs.run_id = runs.id AND NOT run_unit_logs.settled))::boolean AS over,
+    runs.log_bytes
+FROM runs WHERE runs.id = ANY($1::uuid[])
+UNION ALL
+SELECT id, fence, (state <> 'assigned')::boolean, log_bytes
+FROM assignments WHERE id = ANY($1::uuid[]) AND kind <> 'command'
+`
+
+type ListLogEndsRow struct {
+	ID         uuid.UUID
+	Generation int64
+	Over       bool
+	LogBytes   *int64
+}
+
+// How the logs of these runs, builds and units stand (B166). A run's own log is over with its run,
+// a units run's only once the server owes it nothing more. A build's or unit's execution has the
+// generation of its fence; a command's assignment is its run's row.
+func (q *Queries) ListLogEnds(ctx context.Context, ids []uuid.UUID) ([]ListLogEndsRow, error) {
+	rows, err := q.db.Query(ctx, listLogEnds, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLogEndsRow{}
+	for rows.Next() {
+		var i ListLogEndsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Generation,
+			&i.Over,
+			&i.LogBytes,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLogsOverSince = `-- name: ListLogsOverSince :many
+SELECT runs.id, 1::bigint AS generation,
+    (runs.state IN ('finished', 'cancelled')
+        AND NOT EXISTS (SELECT 1 FROM run_unit_logs WHERE run_unit_logs.run_id = runs.id AND NOT run_unit_logs.settled))::boolean AS over,
+    runs.log_bytes
+FROM runs
+WHERE coalesce(runs.finished_at, runs.cancelled_at) >= now() - make_interval(secs => $1::float8)
+UNION ALL
+SELECT assignments.id, assignments.fence, true, assignments.log_bytes
+FROM assignments
+WHERE assignments.state <> 'assigned' AND assignments.kind <> 'command'
+    AND assignments.ended_at >= now() - make_interval(secs => $1::float8)
+`
+
+type ListLogsOverSinceRow struct {
+	ID         uuid.UUID
+	Generation int64
+	Over       bool
+	LogBytes   *int64
+}
+
+// The logs that ended within that long, as ListLogEnds has them, those not over yet too (a units
+// run the server still owes something): what a leader names to its standbys while it leads. Both halves are read through the indexes of the ends. One query without
+// pages, since each page would read the whole window anew: the time bounds it.
+// @sqlc-vet-disable no-unbounded-list
+func (q *Queries) ListLogsOverSince(ctx context.Context, withinSeconds float64) ([]ListLogsOverSinceRow, error) {
+	rows, err := q.db.Query(ctx, listLogsOverSince, withinSeconds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLogsOverSinceRow{}
+	for rows.Next() {
+		var i ListLogsOverSinceRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Generation,
+			&i.Over,
+			&i.LogBytes,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listWantedFiles = `-- name: ListWantedFiles :many
 SELECT run_blobs.run_id, run_blobs.name, runs.project_id, run_blobs.sha256, run_blobs.bytes
 FROM run_blobs JOIN runs ON runs.id = run_blobs.run_id

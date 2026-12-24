@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/runlog"
 )
 
 // Frames of bytes the copy already holds do not put a claim's end off (B163).
@@ -445,4 +447,40 @@ func TestAClaimsTimeRunsOutWhileItsQuestionWaitsForRoom(t *testing.T) {
 	size, err := dispatch.logs.FileSize(log.ID, 1)
 	require.NoError(t, err)
 	require.EqualValues(t, 8, size)
+}
+
+type toldCopies []string
+
+func (c *toldCopies) FilePut(name string, size int64) {
+	*c = append(*c, fmt.Sprintf("%s %d", name, size))
+}
+
+// A log that is whole as its agent reports it finished is told to the copies before the verdict
+// is written; a shorter one and a report under a former fence are not (B166).
+func TestAWholeLogIsToldAsItsAgentFinishes(t *testing.T) {
+	taking, _ := claiming(t, nil)
+	dispatch := taking.dispatch
+	var told toldCopies
+	dispatch.mender.TellCopies(&told)
+	dispatch.ctx = t.Context()
+	log := taking.ended(8, time.Second)
+	dispatch.running[log.ID] = dispatched{agent: log.Agent, fence: log.Fence}
+	registered := verdictKey{run: log.ID, agent: log.Agent}
+	dispatch.verdicts[registered] = &pendingVerdict{wake: make(chan struct{}, 1), stop: make(chan struct{})}
+	finish := func(fence int64) {
+		dispatch.report(log.Agent, 0, protocol.Finished{Assignment: log.ID, Fence: fence, LogBytes: 8}, nil)
+	}
+	send := func(offset int64, data string) {
+		require.NoError(t, dispatch.ReceivedLog(log.Agent, 0, protocol.EncodeLog(protocol.LogBytes{Assignment: log.ID, Fence: log.Fence, Offset: offset, Data: []byte(data)})))
+	}
+
+	send(0, "abcd")
+	finish(log.Fence)
+	require.Empty(t, told, "shorter than the agent says")
+	send(4, "efgh")
+	finish(log.Fence + 1)
+	require.Empty(t, told, "another fence's report")
+	finish(log.Fence)
+
+	require.Equal(t, toldCopies{runlog.Name(log.ID, 1) + " 8"}, told)
 }
