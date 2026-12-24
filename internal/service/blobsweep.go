@@ -147,20 +147,26 @@ func (s *HousekeepingService) sweepProjectBlobs(ctx context.Context, removing re
 		}
 		for _, name := range batch {
 			if !named[name] {
-				s.removeBlob(ctx, removing, directory, filepath.Join(blobs.DirectoryName, project.String(), name), report)
+				s.removeBlob(ctx, removing, directory, storedFile{project: project, name: name}, report)
 			}
 		}
 	}
 	return nil
 }
 
-// removeBlob removes the file at path, in the directory, unless it was used since the grace.
-func (s *HousekeepingService) removeBlob(ctx context.Context, removing remover, directory *os.Root, path string, report *passReport) {
+// storedFile is one file of the store's directory: a project's blob or unfinished upload.
+type storedFile struct {
+	project uuid.UUID
+	name    string
+}
+
+// removeBlob removes the file, in its project's directory, unless it was used since the grace.
+func (s *HousekeepingService) removeBlob(ctx context.Context, removing remover, directory *os.Root, file storedFile, report *passReport) {
 	if ctx.Err() != nil {
 		return
 	}
-	s.blobs.Removing(func() {
-		information, err := directory.Lstat(filepath.Base(path))
+	s.blobs.Removing(file.project, file.name, func(gone func()) {
+		information, err := directory.Lstat(file.name)
 		if errors.Is(err, fs.ErrNotExist) || err == nil && !information.ModTime().Before(s.now().Add(-blobGrace)) {
 			return
 		}
@@ -168,6 +174,6 @@ func (s *HousekeepingService) removeBlob(ctx context.Context, removing remover, 
 			report.failures = append(report.failures, err)
 			return
 		}
-		report.discard(ctx, removing, path, information, model.RemovedBlob)
+		report.discardBlobThen(ctx, removing, filepath.Join(blobs.DirectoryName, file.project.String(), file.name), information, gone)
 	})
 }

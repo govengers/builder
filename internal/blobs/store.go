@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -31,11 +32,23 @@ const (
 // ErrMismatch is content that does not have the hash it was given under.
 var ErrMismatch = errors.New("the content does not have the hash")
 
+// Publisher is told of every blob a store put in place or removed, by its path below the data
+// directory, from where that was done: what a standby copies (design B166). *replica.Feed
+// satisfies it.
+type Publisher interface {
+	FilePut(name string, size int64)
+	FileRemoved(name string)
+}
+
 // Store is the blobs of one data directory.
 type Store struct {
 	directory string
+	// publisher, when set, is told of every blob put and removed (Publish).
+	publisher Publisher
 	// removing holds a blob's last look and its removal together against Keep.
 	removing sync.Mutex
+	// sync makes a directory's entries durable.
+	sync func(directory string) error
 }
 
 // NewStore is the store in directory, which the first write creates.
@@ -43,7 +56,7 @@ func NewStore(directory string) (*Store, error) {
 	if directory == "" {
 		return nil, errors.New("blobs: a directory is required")
 	}
-	return &Store{directory: directory}, nil
+	return &Store{directory: directory, sync: datadir.SyncDirectory}, nil
 }
 
 // Keep answers the size of a blob the project has, and marks it as used now, so no sweep takes it
@@ -118,7 +131,9 @@ func (s *Store) Stage(project uuid.UUID, hash string, content io.Reader) (staged
 	return staged, nil
 }
 
-// Publish puts the staged bytes in place as the project's blob of their hash, durably.
+// Publish puts the staged bytes in place as the project's blob of their hash, durably. The
+// publisher is told once the file is there, whatever the sync after it answers: a retry finds the
+// file and tells nobody.
 func (s *Staged) Publish() error {
 	if s.published {
 		return nil
@@ -134,14 +149,27 @@ func (s *Staged) Publish() error {
 		return fmt.Errorf("blobs: %w", err)
 	}
 	s.published = true
+	if store.publisher != nil {
+		store.publisher.FilePut(published(s.project, s.hash), s.Size)
+	}
 	return store.syncEntries(s.project)
+}
+
+// Publish tells publisher from now on. It is set before anything serves.
+func (s *Store) Publish(publisher Publisher) {
+	s.publisher = publisher
+}
+
+// published is a blob's path below the data directory.
+func published(project uuid.UUID, hash string) string {
+	return path.Join(DirectoryName, project.String(), hash)
 }
 
 // syncEntries makes a blob's entry durable, as the row that names it is: the file's, its project's
 // and the store's, whichever upload made them.
 func (s *Store) syncEntries(project uuid.UUID) error {
 	for _, made := range []string{filepath.Join(s.directory, project.String()), s.directory, filepath.Dir(s.directory)} {
-		if err := datadir.SyncDirectory(made); err != nil {
+		if err := s.sync(made); err != nil {
 			return fmt.Errorf("blobs: sync %s: %w", made, err)
 		}
 	}
@@ -185,12 +213,18 @@ func (s *Store) Size(project uuid.UUID, hash string) (int64, bool, error) {
 	return information.Size(), true, nil
 }
 
-// Removing runs remove with no blob being kept or published meanwhile: a removal looks at a blob
-// last and takes it inside one call.
-func (s *Store) Removing(remove func()) {
+// Removing runs remove, which may take the project's file name, with no blob being kept or
+// published meanwhile: a removal looks at a blob last and takes it inside one call. It calls gone
+// once the file left its place, which is told to the publisher; an unfinished upload was never a
+// blob.
+func (s *Store) Removing(project uuid.UUID, name string, remove func(gone func())) {
 	s.removing.Lock()
 	defer s.removing.Unlock()
-	remove()
+	remove(func() {
+		if s.publisher != nil && !IsUpload(name) {
+			s.publisher.FileRemoved(published(project, name))
+		}
+	})
 }
 
 // IsUpload says whether the name is of a file that was still being written.
