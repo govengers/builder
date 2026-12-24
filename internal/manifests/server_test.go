@@ -174,8 +174,10 @@ func TestTheExampleDatabase(t *testing.T) {
 	require.NoError(t, err)
 	for name, expected := range map[string]any{
 		"instances": float64(3), "enablePDB": true, "primaryUpdateMethod": "switchover", "failoverDelay": float64(0),
-		"switchoverDelay": float64(15), "smartShutdownTimeout": float64(0),
-		"probes": map[string]any{"liveness": map[string]any{"isolationCheck": map[string]any{"enabled": false}}},
+		"switchoverDelay": float64(15), "smartShutdownTimeout": float64(0), "stopDelay": float64(60),
+		"probes": map[string]any{"liveness": map[string]any{
+			"isolationCheck": map[string]any{"enabled": false}, "terminationGracePeriodSeconds": float64(5),
+		}},
 	} {
 		var values map[string]any
 		require.NoError(t, json.Unmarshal(encoded, &values))
