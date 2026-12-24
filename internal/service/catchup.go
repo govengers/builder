@@ -67,6 +67,9 @@ const (
 	catchUpProjectBound = 2 * time.Minute
 	catchUpReplayBound  = time.Minute
 	catchUpProofBound   = 30 * time.Second
+	// catchUpLoadBound bounds the read of what a former leader left: that of the kept pushes, and
+	// each page of the open runs. Every project is closed until they have answered.
+	catchUpLoadBound = 30 * time.Second
 	// catchUpSourceBound bounds one source for one project.
 	catchUpSourceBound = 30 * time.Second
 	// catchUpLostAfter is how long after the catch-up began a run without proof is lost, whatever
@@ -421,6 +424,11 @@ func (c *CatchUp) read(ctx context.Context) (map[uuid.UUID]*leftBehind, catchUpT
 	return maps.Clone(c.pending), catchUpTerm{period: period, began: c.began}, nil
 }
 
+// loading is ctx within the bound of one read of load.
+func (c *CatchUp) loading(ctx context.Context) (context.Context, context.CancelFunc) {
+	return c.within(ctx, catchUpLoadBound)
+}
+
 // load reads what a former leader left: the kept pushes and the open runs, by project.
 func (c *CatchUp) load(ctx context.Context) (map[uuid.UUID]*leftBehind, map[uuid.UUID]bool, error) {
 	projects := map[uuid.UUID]*leftBehind{}
@@ -430,7 +438,9 @@ func (c *CatchUp) load(ctx context.Context) (map[uuid.UUID]*leftBehind, map[uuid
 		}
 		return projects[project]
 	}
-	pushes, err := c.record.KeptPushes(ctx)
+	reading, cancel := c.loading(ctx)
+	defer cancel()
+	pushes, err := c.record.KeptPushes(reading)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -439,7 +449,7 @@ func (c *CatchUp) load(ctx context.Context) (map[uuid.UUID]*leftBehind, map[uuid
 		shareOf(push.Project).pushes = append(shareOf(push.Project).pushes, push.Run)
 		kept[push.Run] = true
 	}
-	runs, err := c.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
+	runs, err := c.runs.InStatesEachPageWithin(ctx, c.loading, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
 	if err != nil {
 		return nil, nil, err
 	}

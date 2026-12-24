@@ -721,55 +721,59 @@ func (r *RunRepository) ProjectLimits(ctx context.Context) (map[uuid.UUID]int, e
 
 // InStates reads every run in the states, oldest first, a page at a time.
 func (r *RunRepository) InStates(ctx context.Context, states ...model.RunState) ([]model.Run, error) {
-	return r.inStates(ctx, 0, states)
+	return r.inStates(ctx, nil, states)
 }
 
-// InStatesEachPageWithin reads every run in the states like InStates, each page within perPage:
-// a bound on one statement, so a long list on a slow database still completes page by page.
-func (r *RunRepository) InStatesEachPageWithin(ctx context.Context, perPage time.Duration, states ...model.RunState) ([]model.Run, error) {
-	return r.inStates(ctx, perPage, states)
+// PageBound gives one page of a read its bound, and what releases it.
+type PageBound func(ctx context.Context) (context.Context, context.CancelFunc)
+
+// InStatesEachPageWithin reads every run in the states like InStates, each page with its
+// assignments within a bound of its own, so a long list on a slow database still completes page by
+// page.
+func (r *RunRepository) InStatesEachPageWithin(ctx context.Context, page PageBound, states ...model.RunState) ([]model.Run, error) {
+	return r.inStates(ctx, page, states)
 }
 
-// inStates reads the runs in the states a page at a time, each page within perPage when it is
-// positive.
-func (r *RunRepository) inStates(ctx context.Context, perPage time.Duration, states []model.RunState) ([]model.Run, error) {
+// inStates reads the runs in the states a page at a time, each within bound where there is one.
+func (r *RunRepository) inStates(ctx context.Context, bound PageBound, states []model.RunState) ([]model.Run, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var runs []model.Run
 	parameters := sqlc.ListRunsInStatesParams{States: enumValues(states), Maximum: openRunsPage}
 	for {
-		read := time.Now()
-		rows, err := r.listPage(ctx, queries, perPage, parameters)
+		page, err := pageInStates(ctx, queries, bound, parameters)
 		if err != nil {
-			return nil, fmt.Errorf("list the runs in %v: %w", states, mapError(err))
-		}
-		page := make([]*model.Run, 0, len(rows))
-		for _, row := range rows {
-			run := withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
-			run.SplitQueuedAt, run.SplitRedAt = timeOf(row.SplitQueuedAt), redSince(read, row.SplitRedAt, row.ReadAt)
-			page = append(page, run)
-		}
-		if err := withAssignments(ctx, queries, page); err != nil {
 			return nil, fmt.Errorf("list the runs in %v: %w", states, err)
 		}
 		for _, run := range page {
 			runs = append(runs, *run)
 		}
-		if len(rows) < openRunsPage {
+		if len(page) < openRunsPage {
 			return runs, nil
 		}
-		last := rows[len(rows)-1].Run
+		last := page[len(page)-1]
 		parameters.AfterCreatedAt, parameters.AfterID = last.CreatedAt, last.ID
 	}
 }
 
-// listPage reads one page of runs in their states, within perPage when it is positive.
-func (r *RunRepository) listPage(ctx context.Context, queries *sqlc.Queries, perPage time.Duration, parameters sqlc.ListRunsInStatesParams) ([]sqlc.ListRunsInStatesRow, error) {
-	if perPage > 0 {
+// pageInStates reads one page of runs in their states with their assignments.
+func pageInStates(ctx context.Context, queries *sqlc.Queries, bound PageBound, parameters sqlc.ListRunsInStatesParams) ([]*model.Run, error) {
+	if bound != nil {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, perPage)
+		ctx, cancel = bound(ctx)
 		defer cancel()
 	}
-	return queries.ListRunsInStates(ctx, parameters)
+	read := time.Now()
+	rows, err := queries.ListRunsInStates(ctx, parameters)
+	if err != nil {
+		return nil, mapError(err)
+	}
+	page := make([]*model.Run, 0, len(rows))
+	for _, row := range rows {
+		run := withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
+		run.SplitQueuedAt, run.SplitRedAt = timeOf(row.SplitQueuedAt), redSince(read, row.SplitRedAt, row.ReadAt)
+		page = append(page, run)
+	}
+	return page, withAssignments(ctx, queries, page)
 }
 
 // NewestJudgedRun reads the newest executed run of the key that the recipe judged green or red,

@@ -601,9 +601,9 @@ func (s *RunService) AdoptRunningAssignments(ctx context.Context) (int64, error)
 }
 
 // InStatesEachPageWithin answers the runs in the states, oldest first, each page of the read
-// within perPage.
-func (s *RunService) InStatesEachPageWithin(ctx context.Context, perPage time.Duration, states ...model.RunState) ([]model.Run, error) {
-	return s.runs.InStatesEachPageWithin(ctx, perPage, states...)
+// within a bound of its own.
+func (s *RunService) InStatesEachPageWithin(ctx context.Context, page repository.PageBound, states ...model.RunState) ([]model.Run, error) {
+	return s.runs.InStatesEachPageWithin(ctx, page, states...)
 }
 
 // Cancel cancels a waiting, queued or running run; the caller must be its requester or an

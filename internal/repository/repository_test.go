@@ -379,7 +379,11 @@ func TestEachPageOfTheOpenRunsIsBoundedOnItsOwn(t *testing.T) {
 		SELECT project_id, recipe, command, timeout_seconds, kind, image, state, commit_hash, requested_by, queued_at
 		FROM runs, generate_series(1, 2000) WHERE id = $1`, first.ID)
 	require.NoError(t, err)
-	// Every statement of this pool tells the deadline it runs under: 2001 runs, 500 a page, are five.
+	_, err = pool.Exec(t.Context(), `UPDATE runs SET state = 'running', started_at = now(), agent_id = $2, agent_session = gen_random_uuid(),
+		assignment_fence = 1 WHERE id = $1`, first.ID, agentKey(t, repositories)) // the oldest, so on the first page
+	require.NoError(t, err)
+	// Every statement of this pool tells the deadline it runs under: 2001 runs, 500 a page, are five,
+	// and one for the assignments of the page with the running run.
 	var mutex sync.Mutex
 	var deadlines []time.Time
 	configuration := pool.Config().Copy()
@@ -400,13 +404,18 @@ func TestEachPageOfTheOpenRunsIsBoundedOnItsOwn(t *testing.T) {
 
 	const perPage = time.Hour
 	started := time.Now()
-	open, err := runs.InStatesEachPageWithin(t.Context(), perPage, model.RunStateQueued)
+	page := func(ctx context.Context) (context.Context, context.CancelFunc) {
+		return context.WithTimeout(ctx, perPage)
+	}
+	open, err := runs.InStatesEachPageWithin(t.Context(), page, model.RunStateQueued, model.RunStateRunning)
 	ended := time.Now()
 	require.NoError(t, err)
 	require.Len(t, open, 2001)
 	mutex.Lock()
 	defer mutex.Unlock()
-	require.Len(t, deadlines, 5, "one statement a page")
+	require.Len(t, deadlines, 6, "one statement a page, and the first page's assignments")
+	require.Equal(t, deadlines[0], deadlines[1], "a page's assignments lie in its bound")
+	deadlines = deadlines[1:]
 	for page, deadline := range deadlines {
 		require.False(t, deadline.Before(started.Add(perPage)), "page %d is bounded by the bound from its start", page)
 		require.False(t, deadline.After(ended.Add(perPage)), "page %d is bounded by the bound from its start", page)

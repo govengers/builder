@@ -182,9 +182,8 @@ type boundRecord struct {
 	calls  boundCalls
 }
 
-// KeptPushes has no bound: it is read once for all projects, before any step of one.
 func (r boundRecord) KeptPushes(ctx context.Context) ([]repository.KeptPush, error) {
-	return r.record.KeptPushes(ctx)
+	return asked(ctx, r.calls, "KeptPushes", func() ([]repository.KeptPush, error) { return r.record.KeptPushes(ctx) })
 }
 
 func (r boundRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
@@ -247,7 +246,7 @@ func lostSplit(t *testing.T) (*keeping, *tableRecord, *model.Run) {
 // lost only by a look that came to its end.
 func TestAStepThatHangsEndsWithItsOwnBound(t *testing.T) {
 	t.Parallel()
-	const pass, replay, proof, source = 2 * time.Minute, time.Minute, 30 * time.Second, 20 * time.Second
+	const load, pass, replay, proof, source = 30 * time.Second, 2 * time.Minute, time.Minute, 30 * time.Second, 20 * time.Second
 	here, gone := keptOrLost(false), keptOrLost(true)
 	type hang struct {
 		of     func(t *testing.T) (*keeping, *tableRecord, *model.Run)
@@ -260,6 +259,8 @@ func TestAStepThatHangsEndsWithItsOwnBound(t *testing.T) {
 		closed bool // and the project is closed until then
 	}
 	hangs := map[string]hang{
+		"the read of the kept pushes":        {of: here, step: "loading", takes: load, again: true, closed: true},
+		"the read of the open runs":          {of: here, step: "loading", turn: 2, takes: load, again: true, closed: true},
 		"the pass":                           {of: here, step: "passes", takes: pass, again: true, closed: true},
 		"the pass, in its second round":      {of: here, step: "passes", second: "Ensure", before: 90 * time.Second, takes: pass, again: true, closed: true},
 		"the listing behind the replays":     {of: here, step: "pass", takes: pass, again: true, closed: true},
@@ -294,12 +295,7 @@ func TestAStepThatHangsEndsWithItsOwnBound(t *testing.T) {
 			remote := kept.application.Execution.Remote
 			options := &service.CatchUpOptions{
 				Record: boundRecord{record: record, calls: calls}, Remote: boundRemote{remote: remote, calls: calls},
-				RunService: faultyRuns(t, kept.application, remote, func(ctx context.Context) error {
-					if !step.clock.asked() { // the open runs are read as KeptPushes is
-						return nil
-					}
-					return calls.at(ctx, "a statement of the record")
-				}),
+				RunService:  faultyRuns(t, kept.application, remote, func(ctx context.Context) error { return calls.at(ctx, "a statement of the record") }),
 				Sources:     []func(context.Context, uuid.UUID) error{func(ctx context.Context, _ uuid.UUID) error { return calls.at(ctx, "a source") }},
 				SourceBound: source,
 			}

@@ -43,7 +43,7 @@ func catchUpClock(t *testing.T, options *service.CatchUpOptions) *stepClock {
 	pass, replay := cmp.Or(options.PassBound, 2*time.Minute), cmp.Or(options.ReplayBound, time.Minute)
 	proof, source := cmp.Or(options.ProofBound, 30*time.Second), cmp.Or(options.SourceBound, 30*time.Second)
 	clock := &stepClock{t: t, bounds: map[string]time.Duration{
-		"passes": pass, "pass": pass, "replay": replay, "lastReplay": replay, "ask": source,
+		"loading": 30 * time.Second, "passes": pass, "pass": pass, "replay": replay, "lastReplay": replay, "ask": source,
 		"proveRuns": proof, "bring": proof, "brought": proof, "markHere": proof, "letOutOne": proof, "current": proof,
 		"lastHeader": proof, "lastProof": proof, "ownRef": proof, "lose": proof, "end": proof,
 	}}
@@ -159,13 +159,6 @@ func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (co
 		defer c.mutex.Unlock()
 		delete(c.open, bounded)
 	}
-}
-
-// asked says whether the server has asked for a bound yet.
-func (c *stepClock) asked() bool {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	return len(c.turns) > 0
 }
 
 // boundedStep is the name of the server's function that asks for a bound, and the place it does so.
