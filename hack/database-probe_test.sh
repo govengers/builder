@@ -26,7 +26,7 @@ failed() {
 }
 
 # run is the probe of role $1 on the instance in $2 at port $3.
-run() { PGDATA=$2 PGPORT=$3 timeout 10 bash "$probe" "$1" 2>"$root/said"; }
+run() { PGDATA=$2 PGPORT=$3 timeout 12 bash -c "$(<"$probe")" database-probe "$1" 2>"$root/said"; } # as the patch runs it
 passes() { run "$@" || failed "$4: $1 failed: $(cat "$root/said")"; }
 fails() {
     ! run "$1" "$2" "$3" || failed "$5: $1 passed"

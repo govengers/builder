@@ -4,25 +4,6 @@ apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
   name: builder-db
-  annotations:
-    # Liveness and readiness are database-probe.sh, so that a primary that hangs ends (the operator waits for
-    # it without end). At every update of the operator compare what its probes do with what the script does:
-    # /healthz and /readyz on port 8000 over TLS, PGDATA and the log's volume. The three "test" operations fail
-    # the patch, and with it every new pod, where the container, a path, the port or the scheme changed.
-    # "httpGet": null is needed: the operator reads the patched pod over its own, which keeps what is not named,
-    # and a probe with both handlers is refused.
-    cnpg.io/podPatch: |
-      [
-        {"op": "test", "path": "/spec/containers/0/name", "value": "postgres"},
-        {"op": "test", "path": "/spec/containers/0/livenessProbe/httpGet", "value": {"path": "/healthz", "port": 8000, "scheme": "HTTPS"}},
-        {"op": "test", "path": "/spec/containers/0/readinessProbe/httpGet", "value": {"path": "/readyz", "port": 8000, "scheme": "HTTPS"}},
-        {"op": "replace", "path": "/spec/containers/0/livenessProbe", "value": {
-          "httpGet": null, "exec": {"command": ["bash", "/projected/database-probe.sh", "liveness"]},
-          "periodSeconds": 10, "timeoutSeconds": 10, "failureThreshold": 3, "terminationGracePeriodSeconds": 5}},
-        {"op": "replace", "path": "/spec/containers/0/readinessProbe", "value": {
-          "httpGet": null, "exec": {"command": ["bash", "/projected/database-probe.sh", "readiness"]},
-          "periodSeconds": 10, "timeoutSeconds": 10, "failureThreshold": 3}}
-      ]
 spec:
   instances: 3
   imageName: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie # the version the record was written by, or newer
@@ -36,9 +17,6 @@ spec:
     enablePodAntiAffinity: true
     podAntiAffinityType: required
     topologyKey: kubernetes.io/hostname
-  projectedVolumeTemplate: # mounted at /projected
-    sources:
-      - configMap: {name: builder-db-probe}
   probes:
     liveness:
       # A hung instance that fails this probe is killed 5 s later, not after the pod's grace.

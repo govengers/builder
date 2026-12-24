@@ -27,7 +27,7 @@ browser_budget_ms := "180000"
 # and files no journey process reads: the record's key leaves them out, except a path a spec claims (TST-020)
 browser_unaffected := "cmd internal pkg test docs docker .github sqlc.yaml openapi.yaml README.md"
 # Generated files, committed; generate-check fails when they differ from what generate writes (TCH-003)
-generated := "internal/repository/internal/sqlc pkg/apiclient pkg/command openapi.yaml ui/src/api"
+generated := "internal/repository/internal/sqlc pkg/apiclient pkg/command openapi.yaml ui/src/api deploy/kubernetes/overlays/example-server/database-probe.yaml"
 
 default:
     @just --list

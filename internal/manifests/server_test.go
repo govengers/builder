@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -190,21 +191,20 @@ func TestTheExampleDatabase(t *testing.T) {
 	require.Equal(t, map[string]any{"max_wal_size": "2GB", "max_slot_wal_keep_size": "4GB"}, postgresql["parameters"])
 }
 
-// The database's probes are the script's, on the operator's own probes as this release knows them, and the
-// Cluster mounts the script it names.
+// The database's probes are the script's, as it stands in the repository, on the operator's own
+// probes as this release knows them.
 func TestTheExampleDatabaseProbe(t *testing.T) {
 	t.Parallel()
-	cluster := ofKind(t, "Cluster")["builder-db"]
-	annotations := cluster["metadata"].(map[string]any)["annotations"].(map[string]any) //nolint:forcetypeassert // a manifest
+	script, err := os.ReadFile("../../deploy/kubernetes/overlays/example-server/database-probe.sh")
+	require.NoError(t, err)
+	// the kubelet rewrites "$$" and "$(NAME)" in a probe's command
+	require.NotRegexp(t, `\$\$|\$\([A-Za-z_][A-Za-z0-9_]*\)`, string(script))
+	annotations := ofKind(t, "Cluster")["builder-db"]["metadata"].(map[string]any)["annotations"].(map[string]any) //nolint:forcetypeassert // a manifest
 	var patch []struct {
 		Op, Path string
 		Value    any
 	}
-	require.NoError(t, json.Unmarshal([]byte(annotations["cnpg.io/podPatch"].(string)), &patch))               //nolint:forcetypeassert // a manifest
-	sources := cluster["spec"].(map[string]any)["projectedVolumeTemplate"].(map[string]any)["sources"].([]any) //nolint:forcetypeassert // a manifest
-	mounted := sources[0].(map[string]any)["configMap"].(map[string]any)["name"].(string)                      //nolint:forcetypeassert // a manifest
-	script := ofKind(t, "ConfigMap")[mounted]["data"].(map[string]any)["database-probe.sh"]                    //nolint:forcetypeassert // a manifest
-	require.NotEmpty(t, script)
+	require.NoError(t, json.Unmarshal([]byte(annotations["cnpg.io/podPatch"].(string)), &patch)) //nolint:forcetypeassert // a manifest
 	probes := map[string]corev1.Probe{}
 	for _, operation := range patch {
 		if operation.Op != "replace" {
@@ -221,9 +221,9 @@ func TestTheExampleDatabaseProbe(t *testing.T) {
 	for role, probe := range map[string]corev1.Probe{
 		"liveness": probes["/spec/containers/0/livenessProbe"], "readiness": probes["/spec/containers/0/readinessProbe"],
 	} {
-		require.Equal(t, []string{"bash", "/projected/database-probe.sh", role}, probe.Exec.Command)
+		require.Equal(t, []string{"bash", "-c", string(script), "database-probe", role}, probe.Exec.Command, "just generate")
 		// three failures, 10 s apart: nothing acts on a stall of 20 s
-		require.EqualValues(t, []int32{10, 10, 3}, []int32{probe.PeriodSeconds, probe.TimeoutSeconds, probe.FailureThreshold}, role)
+		require.EqualValues(t, []int32{10, 12, 3}, []int32{probe.PeriodSeconds, probe.TimeoutSeconds, probe.FailureThreshold}, role)
 	}
 }
 
