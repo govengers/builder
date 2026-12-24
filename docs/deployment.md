@@ -51,7 +51,7 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `OIDC_ADMIN_ROLE` | `builder-admin` | The client role that signs a person in as admin. |
 | `OIDC_MEMBER_ROLE` | `builder-user` | The client role that signs a person in as member. |
 | `DEVELOPMENT_LOGS` | `false` | Wide events for a terminal instead of JSON lines (LOG-013); never in a deployment. |
-| `READINESS_DELAY_SECONDS` | `5` | Seconds `/api/ready` answers 503 before the drain starts, so a load balancer stops sending; 0 to 10. Delay and drain together end within 25 s. |
+| `READINESS_DELAY_SECONDS` | `5` | Seconds `/api/ready` answers 503 before the drain starts, so a load balancer stops sending; 0 to 10. Delay and drain together end within 25 s. With `STANDBYS=true` there is no delay (see [Shutdown](#shutdown)). |
 | `DATA_DIRECTORY` | `/var/lib/builder` | Absolute path of the host's data (layout below). Mount it at the same path on the host and in the server's container: the server hands its paths to the Docker daemon as bind mounts. |
 | `DOCKER_BINARY` | `docker` | The container runtime's command line (Docker or a compatible one), found on `PATH`. |
 | `DOCKER_ENGINE_API` | `false` | The image digest of a queued run's answer lookup (design B74) is one request to the runtime's Engine API instead of a process of the command line, about 60 ms less on a run's way to its slot (B99); the compose file sets `true`. The server resolves one engine at its start, `DOCKER_HOST`'s `unix://` socket, else `/var/run/docker.sock`, and runs every command line pinned to it (`DOCKER_HOST` set, `DOCKER_CONTEXT` removed), so no context, now or later, sends a call elsewhere. A host that is no unix socket, a TLS setting, or a `DOCKER_BINARY` other than `docker` refuses the start. |
@@ -457,6 +457,13 @@ On SIGTERM the server answers readiness with 503, waits `READINESS_DELAY_SECONDS
 within the rest of 25 s, closes the WebSockets with 1001 and stops the live engine and the job worker. Runs executing
 stop: their sandboxes are removed, and the next start finishes a running run `errored`, "the server restarted", and
 executes a queued one again (design B66). Give the container a grace period of at least 30 s.
+
+With `STANDBYS=true` the server hands over instead (design B81): it waits no `READINESS_DELAY_SECONDS`, answers
+new requests 503 with `Retry-After: 1` while it still listens, closes the sockets and the metrics port at once, claims no further job
+and gives the requests and jobs under way at most 3 s. Then it resets every connection that is not idle, cancels the
+work behind them and releases the lock; a job cut that way runs again without the attempt counted. An idle server is
+gone in well under a second. One that would still be there 4 s after the stop ends itself and says so on the event
+`shutdown.forced`; alert on it. An output that hangs holds that end up to about 5 s at the most.
 
 ## Sharing the slots between projects
 

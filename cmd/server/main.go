@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"sync"
 	"syscall"
 	"time"
 	_ "time/tzdata" // TIME_ZONE in the Alpine runtime image, which has no zone files (the compose job runs Europe/Berlin)
@@ -476,6 +477,8 @@ type applicationOptions struct {
 	AgentGrace time.Duration
 	// Standbys says that other servers wait to take over (B85).
 	Standbys bool
+	// Cut ends the jobs under way at a drain's cut; nil without standbys.
+	Cut context.Context //nolint:containedctx // the process's one cut, a lifetime and no call's
 	// AgentAbsence are the absent agents' series the standby registered; nil: the hub's own.
 	AgentAbsence *service.AgentAbsence
 	Origin       originConfiguration
@@ -770,13 +773,13 @@ func newWorker(
 	}
 	worker, err := jobs.NewWorker(&jobs.WorkerOptions{
 		Store:        jobStore,
-		DrainTimeout: workerDrainTimeout,
+		DrainTimeout: workerDrain(options.Standbys),
 		Queues: map[string]jobs.QueueOptions{
 			controller.QueueMaintenance: {Concurrency: maintenanceWorker, PollInterval: maintenancePoll},
 			// one pass at a time per process (B75)
 			model.QueueHousekeeping: {Concurrency: 1, PollInterval: maintenancePoll},
 		},
-		Middleware:  []jobs.Middleware{fenced(options.Leader), wideEvents},
+		Middleware:  jobMiddleware(options.Cut, fenced(options.Leader), wideEvents),
 		Observer:    jobMetrics,
 		Propagators: []jobs.Propagator{jobsauth.Identity()},
 		Schedules:   controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: options.Housekeeping.next(), FactsAt: options.Housekeeping.next()}),
@@ -834,29 +837,35 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 	// during the readiness delay and the drain; it stops after the API drained (LAY-003).
 	engineContext, stopEngine := context.WithCancel(context.WithoutCancel(groupContext))
 	defer stopEngine()
+	// What writes ends with the server's stop; with standbys only at the drain's cut, once no
+	// answer can still pass for a whole one (B160). The engine's context is that cut.
+	writers := groupContext
+	if values.standbys {
+		writers, front.cut = engineContext, engineContext
+		front.api.ConnState = accepted.observe
+		front.api.BaseContext = func(net.Listener) context.Context { return writers }
+	}
 	group.Go(recovering(func() error {
 		defer stopEngine()
 		if err := listen(groupContext, front.api, apiListener); err != nil {
 			return err
 		}
+		if values.standbys {
+			front.drainForStandby(context.WithoutCancel(groupContext), accepted, front)
+			return nil
+		}
 		api := drainer{health: front, readinessDelay: values.readinessDelay(), budget: shutdownLimit - values.readinessDelay(), wait: wait}
 		return api.drain(context.WithoutCancel(groupContext), front.api, front)
 	}))
-	group.Go(recovering(func() error {
-		if err := listen(groupContext, front.metrics, metricsListener); err != nil {
-			return err
-		}
-		metrics := drainer{budget: shutdownLimit, wait: wait}
-		return metrics.drain(context.WithoutCancel(groupContext), front.metrics, nil)
-	}))
+	group.Go(recovering(func() error { return serveMetrics(groupContext, front.metrics, metricsListener, values.standbys) }))
 	group.Go(recovering(func() error {
 		application, err := lead(groupContext, front, values)
 		if err != nil || application == nil {
 			return err
 		}
 		group.Go(recovering(func() error { return application.engine.Run(engineContext) }))
-		group.Go(recovering(func() error { return application.dispatcher.Run(groupContext) }))
-		group.Go(recovering(func() error { return application.agents.Run(groupContext) }))
+		group.Go(recovering(func() error { return application.dispatcher.Run(writers) }))
+		group.Go(recovering(func() error { return application.agents.Run(writers) }))
 		// The figures read and the facts write only while the server leads (B81); a resume runs
 		// them again, and the feed's resynchronisation brings them up to date.
 		group.Go(recovering(func() error { return application.leader.WhileLeading(groupContext, application.figures.Run) }))
@@ -872,23 +881,38 @@ func serve(ctx context.Context, front *front, values *configuration, apiListener
 			if err := front.publish(groupContext, application, values.bootstrapAdminKey); err != nil {
 				return err
 			}
-			// Only now, with the router there to answer, may the clients be sent here (B164).
-			if front.address != nil {
-				group.Go(recovering(func() error { return keepPublished(groupContext, application.leader, front.address) }))
-			}
-			return application.leader.WhileLeading(groupContext, application.worker.Run)
+			front.announce(groupContext, group, application.leader) // the router is there to answer
+			return front.work(groupContext, application)
 		}))
 		// Only a paused leader with standbys dismisses its agents, and then lets go of every
 		// other connection too (B162).
 		if accepted != nil {
 			application.agents.OnDismissal(accepted.take)
 		}
-		return application.leader.Run(groupContext, application.leadershipHooks())
+		return application.leader.Run(writers, application.leadershipHooks())
 	}))
 	err := group.Wait()
+	if values.standbys {
+		_ = front.api.Close() // it answered 503 until now; the lock goes next
+	}
 	// Every writer drained: only now the pool closes and the leader's lock goes (LAY-003, B81).
 	front.close()
+	front.ended()
 	return err
+}
+
+// serveMetrics serves the metrics until ctx ends and then stops their server. Nobody waits for a
+// scrape, so with standbys it is closed at once: an idle connection would hold the lock to the
+// forced end (B160).
+func serveMetrics(ctx context.Context, server *http.Server, listener net.Listener, standbys bool) error {
+	if err := listen(ctx, server, listener); err != nil {
+		return err
+	}
+	if standbys {
+		return server.Close()
+	}
+	metrics := drainer{budget: shutdownLimit, wait: wait}
+	return metrics.drain(context.WithoutCancel(ctx), server, nil)
 }
 
 // httpServer is what drain stops: an *http.Server.
@@ -911,6 +935,21 @@ func (c socketClosers) Close(ctx context.Context) error {
 	for _, closer := range c {
 		failures = append(failures, closer.Close(ctx))
 	}
+	return errors.Join(failures...)
+}
+
+// atOnce are socketClosers closed all at once, as a drain to a standby closes them: it has no
+// time for one to wait for another's clients.
+type atOnce socketClosers
+
+// Close closes each within ctx and answers their failures.
+func (c atOnce) Close(ctx context.Context) error {
+	failures := make([]error, len(c))
+	var closing sync.WaitGroup
+	for index, closer := range c {
+		closing.Go(func() { failures[index] = recovering(func() error { return closer.Close(ctx) })() })
+	}
+	closing.Wait()
 	return errors.Join(failures...)
 }
 

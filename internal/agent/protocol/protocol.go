@@ -536,6 +536,10 @@ type Assign struct {
 	Manifest    []ManifestImage   `json:"manifest"`
 	Fixtures    []json.RawMessage `json:"fixtures"`
 	LogBytes    int64             `json:"logBytes"`
+	// AssignedSeconds is how long ago the record gave the run or unit to the agent, when the
+	// assign is sent: what ends the leader's patience counts from then, also after a welcome
+	// sends the assign again. 0 and absent: now.
+	AssignedSeconds int64 `json:"assignedSeconds,omitempty"`
 }
 
 // The kinds of an assignment (B123, B130).

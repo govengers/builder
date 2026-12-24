@@ -463,7 +463,7 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 			agent.delivered[run.ID] = run.Fence()
 		}
 		if run.TakenBy(hello.Session) && !agent.delivered.has(run.ID, run.Fence()) {
-			assignments = append(assignments, assignFrame(run, 0, d.copySizeLocked(run.ID)))
+			assignments = append(assignments, d.assignFrame(run, 0, d.copySizeLocked(run.ID)))
 			agent.delivered[run.ID] = run.Fence()
 		}
 	}

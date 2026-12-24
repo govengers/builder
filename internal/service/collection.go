@@ -476,7 +476,8 @@ func (s *HousekeepingService) admitWindow(drain time.Duration, long bool) func(c
 // budget is its drain and then its bound, whose clock starts at admission from the measure under
 // the exclusive lock, so a repository that grew during a long drain is still collected; a window
 // that still finds the repository busy records it, and the alert on the oldest failing repository
-// names it.
+// names it. A collection its context ended (a pause, a stop) answers that error: the job runs
+// again.
 func (s *HousekeepingService) Collect(ctx context.Context, payload model.CollectionPayload) error {
 	we := wideevent.FromContext(ctx)
 	drain := collectionDrain
@@ -488,5 +489,8 @@ func (s *HousekeepingService) Collect(ctx context.Context, payload model.Collect
 	if collected.collection.Result.Failing() {
 		we.Err("collection.error", errors.Join(fmt.Errorf("collection of %s: %s", payload.ProjectID, collected.collection.Result), collected.collection.Reason))
 	}
-	return nil
+	if collected.collection.Result == model.CollectionCollected {
+		return nil
+	}
+	return ctx.Err()
 }

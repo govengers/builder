@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"os/exec"
@@ -26,7 +28,7 @@ import (
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/testapplication"
-
+	"github.com/govengers/builder/pkg/apiclient"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 
@@ -141,6 +143,7 @@ func TestALogFollowerOnACutOffLeaderIsLetGo(t *testing.T) {
 
 	cut := time.Now()
 	proxy.cut.Store(true)
+	server.blackHoled = true
 	require.NoError(t, stream.connection.SetReadDeadline(cut.Add(takeover*2)))
 	for err == nil {
 		_, _, err = stream.connection.ReadMessage()
@@ -305,4 +308,170 @@ func TestATakeoverWithManyRepositoriesStaysWithinItsBudget(t *testing.T) {
 	require.NoError(t, err)
 	t.Logf("from the lock to leading: %.3f s", seconds)
 	require.Less(t, seconds, 2.0)
+}
+
+// held is a request the server has begun to read and that never ends.
+type heldRequest struct {
+	unfinished *io.PipeWriter
+	outcome    chan error // nil: refused or cut; else what answered it
+}
+
+func hold(t *testing.T, server *builder) *heldRequest {
+	t.Helper()
+	body, unfinished := io.Pipe()
+	held := &heldRequest{unfinished: unfinished, outcome: make(chan error, 1)}
+	// the server says 100 when its handler reads the body: the request is under way
+	reading := make(chan struct{})
+	traced := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{Got100Continue: func() { close(reading) }})
+	request, err := http.NewRequestWithContext(traced, http.MethodPost, server.baseURL+"/projects", body)
+	require.NoError(t, err)
+	request.Header.Set("Expect", "100-continue")
+	request.Header.Set("Authorization", "Bearer "+adminKey)
+	request.Header.Set("Content-Type", "application/json")
+	go func() {
+		var success error
+		response, err := http.DefaultClient.Do(request)
+		if err == nil {
+			if response.StatusCode < http.StatusInternalServerError {
+				success = fmt.Errorf("answered %s", response.Status)
+			}
+			_ = response.Body.Close()
+		}
+		held.outcome <- success
+	}()
+	select {
+	case <-reading:
+	case <-time.After(takeover):
+		t.Fatal("the server does not read the request")
+	}
+	return held
+}
+
+// neverASuccess gives up the request's half, which its transport waits for, and says that no
+// answer passed for a success.
+func (h *heldRequest) neverASuccess(t *testing.T) {
+	t.Helper()
+	require.NoError(t, h.unfinished.CloseWithError(errors.New("given up")))
+	require.NoError(t, <-h.outcome)
+}
+
+// handOver stops the leader and answers how long the standby took to lead.
+func handOver(t *testing.T, leader, standby *builder) time.Duration {
+	t.Helper()
+	stopped := time.Now()
+	require.NoError(t, leader.process.Process.Signal(syscall.SIGTERM))
+	standby.events.await(t, takeover, leads)
+	took := time.Since(stopped)
+	t.Logf("the standby led %s after the leader's stop", took.Round(time.Millisecond))
+	<-leader.exited
+	require.NoError(t, *leader.exit)
+	return took
+}
+
+// A leader told to stop hands over at once: an idle one in well under its bounds.
+func TestAStoppedIdleLeaderHandsOverAtOnce(t *testing.T) {
+	t.Parallel()
+	leader, standby := startStandbys(t)
+	// an idle connection to the metrics, as a scraper keeps one, holds nothing up
+	metrics, err := url.Parse(leader.metricsURL)
+	require.NoError(t, err)
+	scraper, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", metrics.Host)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = scraper.Close() })
+
+	require.Less(t, handOver(t, leader, standby), 2500*time.Millisecond)
+}
+
+// One with a request that never ends hands over at the cut, and that request gets no answer that
+// could pass for one.
+func TestAStoppedLeaderCutsARequestThatNeverEnds(t *testing.T) {
+	t.Parallel()
+	leader, standby := startStandbys(t)
+	held := hold(t, leader)
+
+	took := handOver(t, leader, standby)
+
+	require.Less(t, took, 6500*time.Millisecond)
+	require.Greater(t, took, 2*time.Second, "it was given its time")
+	held.neverASuccess(t)
+}
+
+// The cut ends what is under way together (B160): a push whose run is not committed yet does not
+// exit 0, a follower of a log is let go of and an upload gets no answer that could pass for one.
+// The test holds the row of the pushed run, so that the push's update of it waits, and nothing else.
+func TestAStoppedLeaderCutsAPushBeforeItsRunIsCommitted(t *testing.T) {
+	t.Parallel()
+	database := postgres.Database(t) + replicating
+	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
+	standby := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
+	admin := leader.client(t, adminKey)
+	_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: []api.Recipe{
+		recipe("check", 60, "true"),
+	}}, nil)
+	require.NoError(t, err)
+	followed := leader.openLog(t, leader.submit(t, admin, "check").ID.String()) // queued: no agent takes it
+	requested, err := admin.RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check"}, nil)
+	require.NoError(t, err)
+	checkout := testapplication.NewCheckout(t)
+	checkout.Write("go.mod", "module example.com/builder\n")
+	checkout.Git("add", "-A")
+	checkout.Git("commit", "--quiet", "-m", "snapshot")
+
+	holder := connect(t, database)
+	locking, err := holder.Begin(t.Context())
+	require.NoError(t, err)
+	_, err = locking.Exec(t.Context(), "SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", requested.ID) // reads pass, its update waits
+	require.NoError(t, err)
+	observer := connect(t, database)
+	push := checkout.Sending(requested.ID.String(), *requested.PushToken, "push", "--quiet", leader.serverURL+"/git/builder.git", "HEAD:"+requested.RefName)
+	pushed := make(chan error, 1)
+	var said []byte
+	go func() {
+		var err error
+		said, err = push.CombinedOutput()
+		pushed <- err
+	}()
+	require.Eventually(t, func() bool {
+		var waits bool
+		err := observer.QueryRow(t.Context(), `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND datname = current_database() AND query LIKE '-- name: MoveRun %')`).Scan(&waits)
+		return err == nil && waits
+	}, takeover, 20*time.Millisecond, "the push waits to queue its run")
+	held := hold(t, leader)
+
+	stopped := time.Now()
+	require.NoError(t, leader.process.Process.Signal(syscall.SIGTERM))
+	select {
+	case <-leader.exited:
+	case <-time.After(takeover):
+		t.Fatal("the leader does not end")
+	}
+	t.Logf("the leader ended %s after its stop", time.Since(stopped).Round(time.Millisecond))
+	require.Less(t, time.Since(stopped), 4500*time.Millisecond, "cut at 3 s, not ended by the last resort")
+	require.NoError(t, *leader.exit)
+	select {
+	case err := <-pushed:
+		require.Error(t, err, "a push whose run was not committed: %s", said)
+	case <-time.After(takeover):
+		t.Fatal("the push goes on")
+	}
+	require.NoError(t, followed.connection.SetReadDeadline(time.Now().Add(takeover)))
+	for err = nil; err == nil; _, _, err = followed.connection.ReadMessage() {
+	}
+	held.neverASuccess(t)
+	require.NoError(t, locking.Rollback(t.Context()))
+
+	standby.events.await(t, takeover, leads)
+	run, err := standby.client(t, adminKey).GetRunsItem(t.Context(), apiclient.RunsItemParameters{ID: requested.ID})
+	require.NoError(t, err)
+	require.Equal(t, api.RunStateWaiting, run.State, "nothing was written after the cut")
+}
+
+// connect is a connection of the test's own to the server's database.
+func connect(t *testing.T, database string) *pgx.Conn {
+	t.Helper()
+	connection, err := pgx.Connect(t.Context(), database)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = connection.Close(context.WithoutCancel(t.Context())) })
+	return connection
 }

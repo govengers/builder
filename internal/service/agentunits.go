@@ -56,9 +56,10 @@ func planningFailed(err error) bool {
 
 // unitFrame is the `assign` of a build or a unit (B123, B130): its run's tree, image and manifest,
 // and its own kind and payload; the error of a payload its row does not hold as written.
-func unitFrame(run model.Run, assignment model.Assignment, seq, logBytes int64) (protocol.Assign, error) {
-	frame := assignFrame(run, seq, logBytes)
+func (d *AgentDispatch) unitFrame(run model.Run, assignment model.Assignment, seq, logBytes int64) (protocol.Assign, error) {
+	frame := d.assignFrame(run, seq, logBytes)
 	frame.Assignment, frame.Fence, frame.Command = assignment.ID, assignment.Fence, nil
+	frame.AssignedSeconds = d.assignedSeconds(assignment.AssignedAt)
 	switch assignment.Kind {
 	case model.AssignmentKindBuild:
 		var build protocol.BuildAssignment
@@ -81,7 +82,7 @@ func unitFrame(run model.Run, assignment model.Assignment, seq, logBytes int64) 
 // sendUnit numbers a build's or unit's assign with the agent's next sequence, marks it delivered
 // and sends it, as sendAssign does a run's; the caller holds the mutex, which it releases.
 func (d *AgentDispatch) sendUnit(agent *dispatchedAgent, run model.Run, assignment model.Assignment) (int64, error) {
-	frame, err := unitFrame(run, assignment, agent.seq+1, d.logSizeLocked(assignment.ID, assignment.Fence))
+	frame, err := d.unitFrame(run, assignment, agent.seq+1, d.logSizeLocked(assignment.ID, assignment.Fence))
 	if err != nil {
 		d.mutex.Unlock()
 		return 0, err
@@ -142,7 +143,7 @@ func (d *AgentDispatch) redeliverUnits(agent *dispatchedAgent, hello model.Agent
 		if !known || d.over(unit.Run) || !agent.lacks(unit) {
 			continue
 		}
-		if frame, err := unitFrame(run, unit, 0, d.logSizeLocked(unit.ID, unit.Fence)); err == nil {
+		if frame, err := d.unitFrame(run, unit, 0, d.logSizeLocked(unit.ID, unit.Fence)); err == nil {
 			assignments = append(assignments, frame)
 		}
 		agent.delivered[unit.ID] = unit.Fence

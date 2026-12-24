@@ -45,6 +45,7 @@ func (s *HousekeepingService) BoundCaches(ctx context.Context) error {
 	if err := s.reconciled(ctx); err != nil {
 		return fmt.Errorf("housekeeping waited for the reconciliation: %w", err)
 	}
+	job := ctx
 	ctx, cancel := context.WithTimeout(ctx, cacheBoundTimeout)
 	defer cancel()
 	data, err := os.OpenRoot(s.data)
@@ -70,7 +71,8 @@ func (s *HousekeepingService) BoundCaches(ctx context.Context) error {
 	}
 	we.Set("housekeeping.cache_evictions", imagecache.EvictionFields(report.cacheEvictions))
 	s.metrics.observeRemovals(report)
-	return errors.Join(failures...)
+	// a job cut short is not done, whatever it had left
+	return errors.Join(job.Err(), errors.Join(failures...))
 }
 
 // boundProject bounds one project's image caches between the passes, if it has any and was not

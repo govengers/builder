@@ -50,9 +50,19 @@ type front struct {
 	address *leaderaddress.Address
 	// checkStorage replaces the check of the data directory in tests; nil is datadir.Probe.
 	checkStorage func(string) error
-	exit         func(code int) // os.Exit, in run behind the output's last write (B173); a test's own
 	// draining says that the server stops: it is no standby to count on (B164).
 	draining atomic.Bool
+	// standby answers until the server leads; unavailable answers a server with standbys that drains.
+	standby     http.Handler
+	unavailable http.Handler
+	standbys    bool
+	exit        func(code int) // os.Exit, in run behind the output's last write (B173); a test's own
+	lastResort  *time.Timer    // ends a drain that did not end; nil before one
+	// cut ends at a drain's cut what writes, and the jobs under way with it; nil without standbys,
+	// where the jobs have a drain of their own.
+	cut context.Context //nolint:containedctx // one lifetime of the process, set before the application is wired
+	// jobs is closed once the job worker's run returned, nil before there is one.
+	jobs atomic.Pointer[chan struct{}]
 
 	// leadership is the leadership's metrics, registered before the wait for the data
 	// directory's lock, so a standby reports itself.
@@ -80,7 +90,10 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 	if err != nil {
 		return nil, err
 	}
-	created := &front{emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics, absence: absence, release: (*datadir.Held).Unlock, exit: os.Exit}
+	created := &front{
+		emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics, absence: absence, release: (*datadir.Held).Unlock,
+		standbys: values.standbys, exit: os.Exit,
+	}
 	if values.leaderService != "" { // registered here, so a standby reports it too
 		if created.address, err = newLeaderAddress(values, emitter, metrics); err != nil {
 			return nil, err
@@ -95,8 +108,8 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 		return nil, err
 	}
 	created.health = probes
-	standby := standbyHandler(probes)
-	created.handler.Store(&standby)
+	created.standby, created.unavailable = standbyHandler(probes), unavailableHandler(probes)
+	created.handler.Store(&created.standby)
 	created.api = newServer(values.listenAddress, created)
 	created.metrics, err = telemetry.NewMetricsServer(&telemetry.MetricsServerOptions{Registry: metrics, Address: values.metricsAddress})
 	if err != nil {
@@ -104,6 +117,9 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 	}
 	return created, nil
 }
+
+// retryAfterSeconds is what a 503 tells a client to wait: another server leads within seconds.
+const retryAfterSeconds = "1"
 
 // standbyRoute is the readiness of a server among standbys in a cluster (B164): it leads,
 // paused or not, or it is warm. /api/ready keeps meaning that it leads.
@@ -118,6 +134,10 @@ func (f *front) SetDraining() {
 // ServeHTTP answers standbyRoute itself, before the leadership and after it, and hands every
 // other request to the standby's handler or the router.
 func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	// whatever a draining server among standbys refuses, the next leader answers soon
+	if f.standbys && f.draining.Load() && request.URL.Path != health.LivenessRoute {
+		writer.Header().Set("Retry-After", retryAfterSeconds)
+	}
 	if request.URL.Path == standbyRoute && (request.Method == http.MethodGet || request.Method == http.MethodHead) {
 		// the application is there from the first leadership on, through every pause
 		if !f.draining.Load() && (f.current.Load() != nil || f.warm()) {
@@ -126,6 +146,12 @@ func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		}
 		_, body := livewire.ResponseFor(errStandby)
 		writeJSON(writer, http.StatusServiceUnavailable, body)
+		return
+	}
+	if f.standbys && f.draining.Load() {
+		// the next leader answers (B160); the listener stays, so that the client hears it
+		writer.Header().Set("Connection", "close")
+		f.unavailable.ServeHTTP(writer, request)
 		return
 	}
 	(*f.handler.Load()).ServeHTTP(writer, request)
@@ -151,15 +177,22 @@ func (f *front) check(checkOf func(running *application) health.Check) health.Ch
 // errStandby is the readiness of a server that waits for its leadership.
 var errStandby = errors.New("standby: the server waits for the data directory's lock or the database's leadership")
 
-// standbyHandler serves the probes and answers every other route 503 with the one error body.
+// standbyHandler is what a server that waits for its leadership serves: unavailableHandler's
+// answers, and to an agent's dial the word that it is not the leader.
 func standbyHandler(probes *health.Health) http.Handler {
+	mux := unavailableHandler(probes)
+	mux.HandleFunc("GET "+controller.AgentSocketRoute, controller.RefuseAgent) // a standby is not the leader: 4503 (B82)
+	return mux
+}
+
+// unavailableHandler serves the probes and answers every other route 503 with the one error body.
+func unavailableHandler(probes *health.Health) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.Handle("GET "+health.LivenessRoute, probes.LivenessHandler())
 	mux.Handle("GET "+health.ReadinessRoute, probes.ReadinessHandler())
-	mux.HandleFunc("GET "+controller.AgentSocketRoute, controller.RefuseAgent) // a standby is not the leader: 4503 (B82)
 	_, body := livewire.ResponseFor(errStandby)
 	mux.HandleFunc("/", func(writer http.ResponseWriter, _ *http.Request) {
-		writer.Header().Set("Retry-After", "1")
+		writer.Header().Set("Retry-After", retryAfterSeconds)
 		writeJSON(writer, http.StatusServiceUnavailable, body)
 	})
 	return mux
@@ -215,7 +248,7 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 		}
 	}
 	wired := values.applicationOptions()
-	wired.Pool, wired.Leader, wired.Installation, wired.Prepared = pool, leader, installation, ready
+	wired.Pool, wired.Leader, wired.Installation, wired.Prepared, wired.Cut = pool, leader, installation, ready, front.cut
 	wired.Health, wired.Emitter, wired.Metrics, wired.AgentAbsence = front.health, front.emitter, front.metricsRegistry, front.absence
 	running, err := newApplication(ctx, wired)
 	if err != nil {
@@ -348,7 +381,11 @@ func (f *front) Close(ctx context.Context) error {
 	if running == nil {
 		return nil
 	}
-	return socketClosers{running.engine, running.logStreams, running.agentSockets}.Close(ctx)
+	sockets := socketClosers{running.engine, running.logStreams, running.agentSockets}
+	if f.standbys {
+		return atOnce(sockets).Close(ctx)
+	}
+	return sockets.Close(ctx)
 }
 
 // close releases, once everything stopped, the pool, then the leadership (the database releases

@@ -3,6 +3,7 @@ package main
 import (
 	"io"
 	"net"
+	"net/http"
 	"sync"
 )
 
@@ -15,6 +16,9 @@ type acceptedConnections struct {
 
 	mutex sync.Mutex
 	open  map[*acceptedConnection]struct{}
+	// awaited are the connections a drain waits for, answeredAll closed once none is left.
+	awaited     map[*acceptedConnection]struct{}
+	answeredAll chan struct{}
 }
 
 func newAcceptedConnections(listener net.Listener) *acceptedConnections {
@@ -45,25 +49,109 @@ func dismissable(listener net.Listener, standbys bool) (net.Listener, *acceptedC
 }
 
 // take takes every connection open now; reset closes those, and no later one, with a reset, so
-// that no client takes a cut answer for a whole one.
+// that no client takes a cut answer for a whole one. Each stays known until its reset is done, so
+// that a drain's cut meanwhile resets it too, or waits for this reset of it.
 func (l *acceptedConnections) take() (reset func()) {
+	taken := l.matching(func(*acceptedConnection) bool { return true })
+	return func() { l.reset(taken) }
+}
+
+// matching are the open connections that match, a snapshot; match runs under the mutex.
+func (l *acceptedConnections) matching(match func(connection *acceptedConnection) bool) []*acceptedConnection {
 	l.mutex.Lock()
-	open := l.open
-	l.open = map[*acceptedConnection]struct{}{}
-	l.mutex.Unlock()
-	return func() {
-		for connection := range open {
-			if tcp, isTCP := connection.Conn.(*net.TCPConn); isTCP {
-				_ = tcp.SetLinger(0) // a socket already closed has nothing to reset
-			}
-			_ = connection.Conn.Close()
+	defer l.mutex.Unlock()
+	var matched []*acceptedConnection
+	for connection := range l.open {
+		if match(connection) {
+			matched = append(matched, connection)
 		}
 	}
+	return matched
+}
+
+// reset resets the connections; once it returned every one of them is reset, whoever did it.
+func (l *acceptedConnections) reset(connections []*acceptedConnection) {
+	for _, connection := range connections {
+		connection.resetting.Do(func() { resetConnection(connection) })
+		l.forget(connection)
+	}
+}
+
+// forget drops a connection that is closed.
+func (l *acceptedConnections) forget(connection *acceptedConnection) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	delete(l.open, connection)
+	l.done(connection)
 }
 
 type acceptedConnection struct {
 	net.Conn
 	of *acceptedConnections
+	// state is the server's last word on it, guarded by the listener's mutex.
+	state http.ConnState
+	// resetting makes one reset of it, which everybody else who resets it waits for.
+	resetting sync.Once
+}
+
+// observe is the server's ConnState: it keeps which connections carry a request, and tells a
+// waiting drain once those it waits for are answered.
+func (l *acceptedConnections) observe(connection net.Conn, state http.ConnState) {
+	accepted, ours := connection.(*acceptedConnection)
+	if !ours {
+		return
+	}
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	accepted.state = state
+	if state != http.StateActive {
+		l.done(accepted)
+	}
+}
+
+// done takes connection off those a drain waits for; the caller holds the mutex.
+func (l *acceptedConnections) done(connection *acceptedConnection) {
+	if _, waited := l.awaited[connection]; !waited {
+		return
+	}
+	delete(l.awaited, connection)
+	if len(l.awaited) == 0 {
+		close(l.answeredAll)
+	}
+}
+
+// answered is closed once every request under way now is answered and its answer written out, or
+// its connection gone or given to a socket. It may be asked once.
+func (l *acceptedConnections) answered() <-chan struct{} {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	l.awaited, l.answeredAll = map[*acceptedConnection]struct{}{}, make(chan struct{})
+	for connection := range l.open {
+		if connection.state == http.StateActive {
+			l.awaited[connection] = struct{}{}
+		}
+	}
+	if len(l.awaited) == 0 {
+		close(l.answeredAll)
+	}
+	return l.answeredAll
+}
+
+// cut resets every connection that carries something, a request under way or a socket, and
+// answers how many; one that only waits for its next request is left to close in order, since a
+// reset could take the last answer with it.
+func (l *acceptedConnections) cut() int {
+	busy := l.matching(func(connection *acceptedConnection) bool { return connection.state != http.StateIdle })
+	l.reset(busy)
+	return len(busy)
+}
+
+// resetConnection closes connection with a reset, so that no client takes a cut answer for a whole one.
+func resetConnection(connection *acceptedConnection) {
+	if tcp, isTCP := connection.Conn.(*net.TCPConn); isTCP {
+		_ = tcp.SetLinger(0) // a socket already closed has nothing to reset
+	}
+	_ = connection.Conn.Close()
 }
 
 // CloseWrite is the TCP connection's, which net/http asks for: the half close behind an answer to
@@ -82,8 +170,6 @@ func (c *acceptedConnection) ReadFrom(source io.Reader) (int64, error) {
 
 // Close implements net.Conn.
 func (c *acceptedConnection) Close() error {
-	c.of.mutex.Lock()
-	delete(c.of.open, c)
-	c.of.mutex.Unlock()
+	c.of.forget(c)
 	return c.Conn.Close()
 }

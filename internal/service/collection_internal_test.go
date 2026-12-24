@@ -473,3 +473,14 @@ func TestTheRoomLedgerReadsTheFreeSpaceUnderItsMutex(t *testing.T) {
 	require.NoError(t, err)
 	release()
 }
+
+// A collection that the server's pause or stop ends is not done: its job hears so, to run again.
+func TestAnInterruptedCollectionIsNotDone(t *testing.T) {
+	t.Parallel()
+	project := uuid.New()
+	service, _, _ := newCollecting(t, map[uuid.UUID]int64{project: 1 << 20})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	require.ErrorIs(t, service.Collect(ctx, model.CollectionPayload{ProjectID: project}), context.Canceled)
+}

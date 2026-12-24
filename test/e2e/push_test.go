@@ -4,7 +4,6 @@ package e2e
 
 import (
 	"context"
-	"encoding/base64"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,12 +49,8 @@ func requestedPush(t *testing.T, server *builder, admin *apiclient.Client) (*api
 	checkout.Write("go.mod", "module example.com/builder\n")
 	checkout.Git("add", "-A")
 	checkout.Git("commit", "--quiet", "-m", "snapshot")
-	authorization := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(requested.ID.String()+":"+*requested.PushToken))
 	return requested, checkout, func() (string, error) {
-		command := exec.CommandContext(t.Context(), "git", "-C", checkout.Directory, "push", server.serverURL+"/git/builder.git", "HEAD:"+requested.RefName)
-		// no configuration of the host's, and the token not among the arguments
-		command.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1",
-			"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=http.extraHeader", "GIT_CONFIG_VALUE_0="+authorization)
+		command := checkout.Sending(requested.ID.String(), *requested.PushToken, "push", server.serverURL+"/git/builder.git", "HEAD:"+requested.RefName)
 		output, err := command.CombinedOutput()
 		return string(output), err
 	}
