@@ -3,7 +3,15 @@ package service_test
 import (
 	"context"
 	"sync"
+	"testing"
 	"time"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/service"
 )
 
 // stepClock is the time of a catch-up's bounds in a test: it stands still until a step that hangs
@@ -89,4 +97,80 @@ func (c *stepClock) pass() bool {
 		}
 	}
 	return true
+}
+
+// boundsSeen notes how long the steps of a catch-up still have when they reach the record, the
+// repository or a source.
+type boundsSeen struct {
+	mutex sync.Mutex
+	left  map[string][]time.Duration
+}
+
+func (b *boundsSeen) note(step string, ctx context.Context) { //nolint:revive // the step names what the context is of
+	left := time.Duration(-1)
+	if ends, bounded := ctx.Deadline(); bounded {
+		left = time.Until(ends)
+	}
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	b.left[step] = append(b.left[step], left)
+}
+
+type boundedRecord struct {
+	*tableRecord
+	seen *boundsSeen
+}
+
+func (r boundedRecord) PushedPackChunk(ctx context.Context, receive uuid.UUID, number int) ([]byte, error) {
+	r.seen.note("replay", ctx)
+	return r.tableRecord.PushedPackChunk(ctx, receive, number)
+}
+
+type boundedRemote struct {
+	*git.Repositories
+	seen *boundsSeen
+}
+
+func (r boundedRemote) EnsureBaseCommits(ctx context.Context, project uuid.UUID, trees []string) error {
+	r.seen.note("pass", ctx)
+	return r.Repositories.EnsureBaseCommits(ctx, project, trees)
+}
+
+func (r boundedRemote) PushedRefs(ctx context.Context, project, run uuid.UUID) (model.PushedRefs, error) {
+	r.seen.note("proof", ctx) // a replay's look too, whose bound is longer
+	return r.Repositories.PushedRefs(ctx, project, run)
+}
+
+// Without options, as the server makes it, every kind of step has its bound of the real clock.
+func TestTheCatchUpsBoundsByDefault(t *testing.T) {
+	t.Parallel()
+	kept, run := waitingKept(t)
+	kept.loseRepository(t)
+	seen := &boundsSeen{left: map[string][]time.Duration{}}
+	record := &tableRecord{RunRepository: kept.record, away: kept.pack(t, run.ID).ReceiveID}
+	passed := time.Duration(0)
+	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
+		Record: boundedRecord{tableRecord: record, seen: seen}, Remote: boundedRemote{Repositories: kept.application.Execution.Remote, seen: seen}, RunService: kept.application.Runs,
+		Sources: []func(context.Context, uuid.UUID) error{func(ctx context.Context, _ uuid.UUID) error {
+			seen.note("source", ctx)
+			return nil
+		}},
+		Now: func() time.Time { return time.Now().Add(passed) },
+	})
+	require.NoError(t, err)
+
+	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
+	passed = 11 * time.Minute // the last look, which has a proof's bound
+	require.NoError(t, caughtUp.Lead(t.Context()))
+
+	const slow = 10 * time.Second // of a loaded host between the bound and the step
+	for step, bound := range map[string]time.Duration{"pass": 2 * time.Minute, "replay": time.Minute, "proof": 30 * time.Second, "source": 30 * time.Second} {
+		require.NotEmpty(t, seen.left[step], step)
+		least := seen.left[step][0]
+		for _, left := range seen.left[step] {
+			least = min(least, left)
+		}
+		require.LessOrEqual(t, least, bound, step)
+		require.Greater(t, least, bound-slow, step)
+	}
 }

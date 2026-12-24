@@ -48,9 +48,19 @@ type tableRecord struct {
 	// away is the receive whose chunks cannot be read, damaged the one whose chunks are not the
 	// header's, hidden the run whose push the record lacks.
 	away, damaged, hidden uuid.UUID
-	// stuck is the receive of a push whose chunks never come: its read lets the clock pass.
+	// stuck is the receive of a push whose chunks never come.
 	stuck uuid.UUID
-	clock stepClock
+	// clock is the time of the bounds, the real one when nil.
+	clock *stepClock
+}
+
+// hang is a step that never answers.
+func (r *tableRecord) hang(ctx context.Context) error {
+	if r.clock != nil {
+		return r.clock.hang(ctx)
+	}
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func (r *tableRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
@@ -62,7 +72,7 @@ func (r *tableRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.Push
 
 func (r *tableRecord) PushedPackChunk(ctx context.Context, receive uuid.UUID, number int) ([]byte, error) {
 	if receive == r.stuck {
-		return nil, r.clock.hang(ctx)
+		return nil, r.hang(ctx)
 	}
 	body, err := r.RunRepository.PushedPackChunk(ctx, receive, number)
 	switch {
@@ -99,7 +109,7 @@ func (r *tableRecord) source(kind string) func(context.Context, uuid.UUID) error
 		case "fails":
 			return errors.New("the origin is away")
 		case "hangs":
-			return r.clock.hang(ctx)
+			return r.hang(ctx)
 		}
 		return nil
 	}
@@ -169,11 +179,43 @@ func TestAPushWhoseReplayRunsOutOfTime(t *testing.T) {
 	}
 }
 
+// The table's clock is a test's. Here each kind of bound cuts a step that hangs on the real one; a
+// proof's does in TestAHangingLastLookEndsWithItsBound.
+func TestTheCatchUpsBoundsOnTheRealClock(t *testing.T) {
+	t.Parallel()
+	for name, one := range map[string]tableCase{
+		"pass":   {push: "replayable", state: "running", source: "answers without it", busy: true, realPass: realBound},
+		"replay": {push: "out of time", state: "running", source: "answers without it", realReplay: realBound},
+		"source": {push: "damaged", state: "running", source: "hangs", realSource: realBound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			catchUpOne(t, one)
+		})
+	}
+}
+
+const realBound = 3 * time.Second
+
+// leadUntil leads and answers the last try's error. Short bounds are there so that a stuck read
+// ends, and a loaded host may miss them with the healthy work too: it asks again, as the server
+// does, until there.
+func leadUntil(t *testing.T, caughtUp *service.CatchUp, short bool, there func() bool) error {
+	t.Helper()
+	left := caughtUp.Lead(t.Context())
+	for end := time.Now().Add(testapplication.AwaitDeadline); short && !there() && time.Now().Before(end); {
+		left = caughtUp.Lead(t.Context())
+	}
+	return left
+}
+
 // tableCase is one of the table. shared is a commit a healthy run of the same tree and base
 // brought before (B67), busy another, older push whose replay takes all of a pass.
 type tableCase struct {
 	push, state, source string
 	shared, busy        bool
+	// one of them set is that bound on the real clock, the others the server's; none is the test's clock.
+	realPass, realReplay, realSource time.Duration
 }
 
 func catchUpOne(t *testing.T, one tableCase) {
@@ -213,7 +255,12 @@ func catchUpOne(t *testing.T, one tableCase) {
 	was := *kept.run(t, run.ID)
 	require.Equal(t, state == "waiting", was.State == model.RunStateWaiting, "a waiting run of the table waits")
 	record := &tableRecord{RunRepository: kept.record}
-	var replayBound time.Duration // the default
+	replayBound, real := one.realReplay, one.realPass+one.realReplay+one.realSource != 0
+	var withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc) // the default
+	if !real {
+		record.clock = &stepClock{}
+		withTimeout = record.clock.withTimeout
+	}
 	if busy {
 		record.stuck, replayBound = kept.pack(t, stuck.ID).ReceiveID, 2*time.Minute // as long as a pass
 	}
@@ -223,7 +270,7 @@ func catchUpOne(t *testing.T, one tableCase) {
 	var passed atomic.Int64
 	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
 		Record: record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs,
-		ReplayBound: replayBound, WithTimeout: record.clock.withTimeout,
+		PassBound: one.realPass, ReplayBound: replayBound, SourceBound: one.realSource, WithTimeout: withTimeout,
 		Admit: kept.application.Execution.Intake.TryAdmit,
 		Woken: func(runs []uuid.UUID) {
 			for _, id := range runs {
@@ -241,7 +288,14 @@ func catchUpOne(t *testing.T, one tableCase) {
 	// A replay that ran out of time is a passing failure: nothing of its project is lost by proof.
 	lost := fault && source == "answers without it" && push != "unreadable for now" && push != "out of time" && !busy
 	held := fault && source != "has it" && !lost
-	left := caughtUp.Lead(t.Context())
+	// The row has what it waits for: its project open and, unless its run is kept back or lost, the
+	// run proven and, a waiting one, taken on.
+	left := leadUntil(t, caughtUp, real, func() bool {
+		if caughtUp.Ready(kept.project) != nil {
+			return false
+		}
+		return held || lost || caughtUp.Assignable(run.ID, uuid.Nil) && (state != "waiting" || kept.run(t, run.ID).State == model.RunStateQueued)
+	})
 
 	require.NoError(t, caughtUp.Ready(kept.project))
 	after := kept.run(t, run.ID)
