@@ -50,9 +50,9 @@ type candidate struct {
 // and ends one that stands still; it asks and ends nobody while this server may not lead; and it
 // goes on after whatever failed. It answers the lock session, the refusal of another installation
 // or of its own session's settings, ErrDeposed for a former leader another one replaced, or ctx's
-// error.
-func (l *Leader) waitForLock(ctx context.Context, mine int64) (*lockSession, error) {
-	asking := &candidate{leader: l, mine: mine}
+// error. away begins it as after an outage of the database.
+func (l *Leader) waitForLock(ctx context.Context, mine int64, away bool) (*lockSession, error) {
+	asking := &candidate{leader: l, mine: mine, away: away}
 	l.queued.Store(false) // a former leader's lost session is no longer one it asks on
 	waiting := reasons{emitter: l.options.Emitter, name: "leadership.standby"}
 	for {

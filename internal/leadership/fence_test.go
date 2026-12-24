@@ -3,6 +3,7 @@ package leadership_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -547,7 +548,11 @@ func TestAReloadLoosensNoAdmittedSession(t *testing.T) {
 	admitted.Release()
 	leader.stop()
 	cancelReplicationWait(t, test) // the successor's raise still waits for a second instance
-	require.ErrorIs(t, <-acquired, database.ErrCommitUnconfirmed)
+	// The warned raise is no leadership: the successor asks again, on a new session, which the
+	// reload did reach and which is refused.
+	require.ErrorIs(t, <-acquired, leadership.ErrSessionSettings)
+	require.Contains(t, fmt.Sprint(successor.events.Matching("name", "leadership.standby")),
+		database.ErrCommitUnconfirmed.Error())
 }
 
 // Without standbys nothing is demanded of synchronous_commit, as before.

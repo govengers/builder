@@ -22,6 +22,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/repository"
 )
 
@@ -267,6 +268,7 @@ func (l *Leader) Epoch() int64 {
 // lock session; writes the row if there is none and raises the epoch; drains every other session
 // of the installation; watches the lock session from then on; and only then admits the pool's
 // sessions. The server leads once Run established it. A start that fails reports itself no more.
+// With standbys one whose raise the database did not answer goes back to waiting for the lock.
 func (l *Leader) Acquire(ctx context.Context) (failed error) {
 	defer func() {
 		if failed != nil {
@@ -280,24 +282,13 @@ func (l *Leader) Acquire(ctx context.Context) (failed error) {
 	}()
 	we.String("leadership.session", l.name)
 	ctx = wideevent.NewContext(ctx, we)
-	var session *lockSession
-	var err error
 	if l.options.Standbys {
 		l.report()
-		session, err = l.waitForLock(ctx, 0)
-	} else {
-		session, err = l.lock(ctx)
 	}
-	if err != nil {
-		return err
-	}
-	if l.options.Standbys {
-		l.takeover = newTakeover(l.metrics, l.AcquiredAt())
-	}
-	held, stopConfirming, err := l.claim(ctx, session)
+	held, stopConfirming, err := l.lockAndClaim(ctx)
 	defer stopConfirming() // the ownership confirms from here on
 	if err != nil {
-		return errors.Join(err, session.close())
+		return err
 	}
 	l.own(held)
 	if l.deposed.Load() {
@@ -396,6 +387,47 @@ func foreign(owner uuid.UUID) error {
 	return fmt.Errorf("the database belongs to installation %s: %w", owner, ErrForeignInstallation)
 }
 
+// errRaiseLost is a claim that ended between the lock and the answer to its raise: the lock
+// session was lost, or a commit was answered with a warning.
+var errRaiseLost = errors.New("the epoch's raise was not answered")
+
+// lockAndClaim takes the lock and claims on it; a claim that fails leaves no lock session. With
+// standbys, one that fails with errRaiseLost waits for the lock again (B160), as after an outage
+// of the database. Whether that raise was committed stays unknown: its epoch is never used, and
+// the next raise, on a session that holds the lock, counts further.
+func (l *Leader) lockAndClaim(ctx context.Context) (held drained, stop func(), err error) {
+	stop = func() {}
+	if !l.options.Standbys {
+		session, err := l.lock(ctx)
+		if err != nil {
+			return drained{}, stop, err
+		}
+		return l.claimOn(ctx, session)
+	}
+	lost := reasons{emitter: l.options.Emitter, name: "leadership.standby"}
+	for again := false; ; again = true {
+		session, err := l.waitForLock(ctx, 0, again)
+		if err != nil {
+			return drained{}, stop, err
+		}
+		l.takeover = newTakeover(l.metrics, l.AcquiredAt())
+		held, stop, err = l.claimOn(ctx, session)
+		if !errors.Is(err, errRaiseLost) {
+			return held, stop, err
+		}
+		lost.say(ctx, err) // no raise, so nothing confirms yet
+	}
+}
+
+// claimOn is claim, which closes the session when it fails.
+func (l *Leader) claimOn(ctx context.Context, session *lockSession) (drained, func(), error) {
+	held, stop, err := l.claim(ctx, session)
+	if err != nil {
+		err = errors.Join(err, session.close())
+	}
+	return held, stop, err
+}
+
 // claim raises the epoch on the lock session, ends the sessions of former leaders and migrates.
 // With standbys that is the order, so the row names the lock's holder while it migrates, no former
 // session writes during the migration, and the leadership is confirmed from the raise on, so that
@@ -405,7 +437,7 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained,
 	stop = func() {}
 	raiseFirst := false
 	if l.options.Standbys {
-		err = session.run(ctx, func(connection *pgx.Conn) (err error) {
+		err = l.beforeRaise(ctx, session, true, func(connection *pgx.Conn) (err error) {
 			raiseFirst, err = l.options.Repository.Named(ctx, connection)
 			return err
 		})
@@ -417,7 +449,7 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained,
 	if err != nil {
 		return drained{}, stop, err
 	}
-	epoch, err := l.raise(ctx, session)
+	epoch, err := l.raise(ctx, session, raiseFirst)
 	l.takeover.done(ctx, stepRaise)
 	if err != nil {
 		return drained{}, stop, err
@@ -442,9 +474,11 @@ func (l *Leader) claim(ctx context.Context, session *lockSession) (held drained,
 	return held, stop, err
 }
 
-func (l *Leader) raise(ctx context.Context, session *lockSession) (int64, error) {
+// raise raises the epoch on the lock session. again is a server that goes back to waiting for one
+// that was not answered: not one without standbys, nor one of a database that migrated first.
+func (l *Leader) raise(ctx context.Context, session *lockSession, again bool) (int64, error) {
 	var epoch int64
-	err := session.run(ctx, func(connection *pgx.Conn) error {
+	err := l.beforeRaise(ctx, session, again, func(connection *pgx.Conn) error {
 		var err error
 		epoch, err = l.options.Repository.Raise(ctx, connection, l.options.Installation, l.options.Process)
 		if errors.Is(err, repository.ErrForeignLeadership) {
@@ -455,6 +489,24 @@ func (l *Leader) raise(ctx context.Context, session *lockSession) (int64, error)
 		return err
 	})
 	return epoch, err
+}
+
+// beforeRaise runs a claim's question on the lock session before its raise is answered. With
+// again, one that got no answer is errRaiseLost: the connection is closed after it, whatever the
+// error says, or the commit was answered with a warning. A server that stops, and a database that
+// refused, answer as they do.
+func (l *Leader) beforeRaise(ctx context.Context, session *lockSession, again bool, work func(connection *pgx.Conn) error) error {
+	broken := false
+	err := session.run(ctx, func(connection *pgx.Conn) error {
+		err := work(connection)
+		broken = connection.IsClosed()
+		return err
+	})
+	unanswered := broken || errors.Is(err, errLockSessionGone) || errors.Is(err, database.ErrCommitUnconfirmed)
+	if err != nil && again && unanswered && ctx.Err() == nil && !errors.Is(err, ErrForeignInstallation) {
+		return fmt.Errorf("%w: %w", errRaiseLost, err)
+	}
+	return err
 }
 
 // drained is a lock session whose drain ended. Only on one are the pool's sessions admitted (own),
@@ -834,7 +886,7 @@ func (l *Leader) lockAgain(ctx context.Context, kept *lockSession) (*lockSession
 		return nil, err
 	}
 	if kept == nil && l.options.Standbys {
-		return l.waitForLock(ctx, l.Epoch())
+		return l.waitForLock(ctx, l.Epoch(), false)
 	}
 	bounded, cancel := context.WithTimeout(ctx, resumeAttemptTimeout)
 	defer cancel()
