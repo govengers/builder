@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import type { RunItem } from '@/api/types'
-import { noParts, partBars, partCommandTime, partFacts, partLabel, partWait } from './parts'
+import { noParts, partBars, partCommandTime, partFacts, partLabel, partWait, unrunFollowers } from './parts'
 
 const at = (seconds: number): string => new Date(Date.UTC(2026, 11, 3, 10, 0, seconds)).toISOString()
 const t0 = Date.parse(at(0))
@@ -14,6 +14,28 @@ function part(change: Partial<RunItem>): RunItem {
 }
 
 describe('parts of a split run', () => {
+  test('a part that needs another is said to wait, then why it never ran', () => {
+    const declared = [{ name: 'build', command: ['just'] }, { name: 'service', command: ['just'], needs: ['build'] }]
+    const build = (change: Partial<RunItem>): RunItem => part({ part: 'build', ...change })
+    expect(unrunFollowers(declared, [build({})], true)).toEqual(['service waits for build'])
+    const red = build({ state: 'finished', finishedAt: at(3), verdict: 'red', timedOut: true })
+    expect(unrunFollowers(declared, [red], true)).toEqual(['service not run: build is red (timed out)'])
+    const cancelled = build({ state: 'cancelled', cancelledAt: at(3), verdict: null })
+    expect(unrunFollowers(declared, [cancelled], false)).toEqual(['service not run: build is cancelled'])
+    const green = build({ state: 'finished', finishedAt: at(3), verdict: 'green' })
+    expect(unrunFollowers(declared, [green], false)).toEqual(['service not run: see the summary of this run'])
+    expect(unrunFollowers(declared, [green], true)).toEqual(['service starts next'])
+    expect(unrunFollowers(declared, [green, part({ part: 'service' })], true)).toEqual([])
+  })
+
+  test('what a part waits for and what kept it follow the order of its needs, green ones left out', () => {
+    const declared = [{ name: 'service', command: ['just'], needs: ['assets', 'build'] }]
+    const red = (name: string): RunItem => part({ part: name, state: 'finished', finishedAt: at(3), verdict: 'red' })
+    expect(unrunFollowers(declared, [red('build'), red('assets')], true)).toEqual(['service not run: assets is red'])
+    const green = part({ part: 'assets', state: 'finished', finishedAt: at(3), verdict: 'green' })
+    expect(unrunFollowers(declared, [green, part({ part: 'build' })], true)).toEqual(['service waits for build'])
+  })
+
   test('a part is named with its shard only when it has several', () => {
     expect(partLabel(part({}))).toBe('unit')
     expect(partLabel(part({ shardIndex: 1, shardTotal: 1 }))).toBe('unit')

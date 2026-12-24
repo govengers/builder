@@ -1,6 +1,6 @@
 // covers: ui/src/pages/Run ui/src/log
 import { expect, test } from '@playwright/test'
-import { api, awaitState, builderRun, createProject, gate, issueKey, requestRun, signIn, unique } from './helpers'
+import { api, awaitState, builderRun, createProject, gate, issueKey, onAgentServer, requestRun, signIn, unique } from './helpers'
 
 test('a waiting run streams its empty log live, and its requester cancels it: the real stream ends', async ({ page }) => {
   const admin = await api()
@@ -213,4 +213,20 @@ test('a member sees the name of the agent a run was taken by, and its short id f
   agentName = undefined
   await page.reload()
   await expect(page.locator('dt:text-is("Agent") + dd')).toHaveText('agent 0000abcd')
+})
+
+// The journeys' server takes `needs`, which the shipped one does not yet (cmd/server, B168).
+onAgentServer('a part that needs another is said to wait for it, and not to run once the run ended without it', async ({ page, agentServer }) => {
+  const admin = await api(agentServer.adminKey, agentServer.base)
+  const project = unique('needs')
+  const parts = [{ name: 'build', command: ['true'], outputs: ['out'] }, { name: 'service', command: ['true'], needs: ['build'] }]
+  const created = await admin.post('projects', { data: { name: project, image: 'example.com/builder/go:1', recipes: [{ name: 'check', parts, timeoutSeconds: 600, kind: 'check' }] } })
+  expect(created.status(), await created.text()).toBe(201)
+  const id = builderRun(project, { server: agentServer }) // no agent runs: the build stays queued
+  await signIn(page, agentServer.adminKey)
+  await page.goto(`/runs/${id}`)
+  await expect(page.locator('[data-followers]')).toHaveText('service waits for build')
+
+  expect((await admin.post(`runs/${id}/cancel`)).status()).toBe(200)
+  await expect(page.locator('[data-followers]')).toHaveText('service not run: build is cancelled')
 })

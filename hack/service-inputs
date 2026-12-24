@@ -1,0 +1,11 @@
+# What the shards of part-service-built may read (design B141, B168), one a line: an exact file, or
+# <directory>/... for all below a directory; hack/shard-tests.sh takes no other shape. The recipe that makes them follow `build` declares these as their inputs.
+go.mod
+go.sum
+justfile
+hack/postgrestest.sh
+hack/shard-tests.sh
+hack/service-inputs
+docs/cli.md
+deploy/prometheus/alerts.yml
+internal/service/...

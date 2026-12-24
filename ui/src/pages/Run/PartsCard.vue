@@ -5,16 +5,17 @@
 import { computed } from 'vue'
 import { RouterLink } from 'vue-router'
 import { live } from '@/api/api'
+import type { RecipePart } from '@/api/types'
 import { useLive } from '@/api/vue'
 import StatusBadge from '@/charts/StatusBadge.vue'
 import { describeError } from '@/errors'
-import { noParts, partBars, partFacts, partLabel } from '@/runs/parts'
+import { noParts, partBars, partFacts, partLabel, unrunFollowers } from '@/runs/parts'
 import { statusOf } from '@/runs/status'
 import Banner from '@/ui/Banner/Banner.vue'
 import Button from '@/ui/Button/Button.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
 
-const props = defineProps<{ id: string; now: number; open: boolean }>()
+const props = defineProps<{ id: string; declared: RecipePart[]; now: number; open: boolean }>()
 const read = useLive(live.runParts, () => ({ id: props.id }))
 const rows = computed(() => {
   const items = read.data.value?.items ?? []
@@ -23,6 +24,7 @@ const rows = computed(() => {
     run, bar: bars[index]!, facts: partFacts(run, props.now),
   }))
 })
+const unrun = computed(() => rows.value.length === 0 ? [] : unrunFollowers(props.declared, read.data.value!.items, props.open))
 const percent = (share: number): string => `${share * 100}%`
 </script>
 
@@ -48,6 +50,9 @@ const percent = (share: number): string => `${share * 100}%`
         </span>
       </li>
     </ol>
+    <ul v-if="unrun.length > 0" class="parts parts__none" data-followers>
+      <li v-for="line in unrun" :key="line">{{ line }}</li>
+    </ul>
   </section>
 </template>
 
