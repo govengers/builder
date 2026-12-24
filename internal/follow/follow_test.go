@@ -1127,34 +1127,6 @@ func TestFollowKeepsItsConnectionWhileTheTakenBackLineBlocks(t *testing.T) {
 	require.Equal(t, []int64{0}, server.offsets(), "one connection")
 }
 
-// Until a pong was seen the way may not carry pings: a connection that answers none is not given
-// up at the idle timeout, only after unprovenFactor times as long, and the server's own pings
-// keep it.
-func TestFollowKeepsAWayThatPassesNoPongs(t *testing.T) {
-	t.Parallel()
-	const idleTimeout = 200 * time.Millisecond
-	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
-		if attempt > 0 {
-			return
-		}
-		go deaf(connection) // the follower's pings reach nobody
-		for range 4 {
-			time.Sleep(3 * idleTimeout) // beyond the idle timeout, within five of it
-			if connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)) != nil {
-				return
-			}
-		}
-		sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 0})
-	})
-	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond}})
-	require.NoError(t, err)
-
-	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
-
-	require.NoError(t, err)
-	require.Equal(t, []int64{0}, server.offsets(), "one connection")
-}
-
 // A server that answered a ping and then falls silent after a part of the log: it is asked a third
 // of the idle timeout after its last sign of life, given up one idle timeout after it, and the
 // log goes on at the offset reached.

@@ -81,7 +81,10 @@ describe('buffer', () => {
 
   test('a 16 MiB line of styles is shown cut, in bounded segments', () => {
     const log = new LogBuffer()
-    const chunk = encode('\u001b[31ma\u001b[32mb'.repeat(65_536))
+    // styles thick where the line is shown, far past maximumSegments, and sparse over the rest: the
+    // work is the line's length, not millions of sequences, which on a busy host outlast the test
+    log.append(encode('\u001b[31ma\u001b[32mb'.repeat(maximumSegments * 16)))
+    const chunk = encode(`${'x'.repeat(65_536)}\u001b[31ma\u001b[32mb`)
     for (let sent = 0; sent < 16 << 20; sent += chunk.byteLength) log.append(chunk)
     log.append(encode('\nnext\n'))
     const line = log.line(0)

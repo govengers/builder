@@ -517,10 +517,19 @@ func refusedStatus(status int) bool {
 	return status >= 400 && status < 500 && status != http.StatusTooManyRequests
 }
 
+// wire is what a frameReader needs of its connection (*websocket.Conn).
+type wire interface {
+	SetReadDeadline(deadline time.Time) error
+	SetPingHandler(handle func(data string) error)
+	SetPongHandler(handle func(data string) error)
+	WriteControl(messageType int, data []byte, deadline time.Time) error
+	NextReader() (messageType int, message io.Reader, err error)
+}
+
 // frameReader reads the frames of one connection. Every sign of life pushes the read deadline
 // out by the idle timeout and the next ping by a third of it: deadlines, not a poll (B1).
 type frameReader struct {
-	connection  *websocket.Conn
+	connection  wire
 	idleTimeout time.Duration
 	life        *life
 	asking      *time.Timer // the next ping, unless the server is heard before
