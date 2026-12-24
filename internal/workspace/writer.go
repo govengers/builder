@@ -45,7 +45,7 @@ func timeOf(id string) (time.Time, error) {
 
 // session writes entries into a workspace as they come: every blob from one `cat-file --batch`
 // asked one object at a time, and every written path handed at once to one `update-index --add
-// --stdin`, which hashes it. It keeps no list of the tree: what it holds grows with the tree's
+// --stdin`, which hashes it and stores nothing (hashing). It keeps no list of the tree: what it holds grows with the tree's
 // depth, never with its entries. Nothing is written through a symlink: root refuses a path that
 // leaves the workspace, and a tree never lists a path below one of its own symlinks.
 //
@@ -98,10 +98,7 @@ func (w *Workspaces) openSession(ctx context.Context, root *os.Root, writing tar
 	opened.done = append(opened.done, w.start(running, gitCall{
 		gitDirectory: writing.source, arguments: []string{"cat-file", "--batch"}, stdin: catFileInput.reader, stdout: catFileOutput.writer,
 	}, catFileInput.reader, catFileOutput.writer))
-	opened.done = append(opened.done, w.start(running, gitCall{
-		directory: writing.directory, arguments: []string{"update-index", "--add", "-z", "--stdin"},
-		environment: []string{"GIT_ATTR_SOURCE=" + emptyTreeOf(writing.tree)}, stdin: indexInput.reader,
-	}, indexInput.reader))
+	opened.done = append(opened.done, w.start(running, hashing(writing.directory, writing.tree, indexInput.reader), indexInput.reader))
 	return opened, nil
 }
 
