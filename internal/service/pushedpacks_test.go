@@ -46,8 +46,14 @@ func (f *failingChunks) WritePushedPack(ctx context.Context, receive uuid.UUID, 
 
 func newKeeping(t *testing.T, options testapplication.ExecutionOptions, failures int32) *keeping {
 	t.Helper()
-	created := &keeping{}
 	options.Idle = true
+	return newDispatchingKeeping(t, options, failures)
+}
+
+// newDispatchingKeeping is newKeeping with a dispatcher that runs, which arms the deadlines.
+func newDispatchingKeeping(t *testing.T, options testapplication.ExecutionOptions, failures int32) *keeping {
+	t.Helper()
+	created := &keeping{}
 	options.PushedPacks = func(record *repository.RunRepository) service.PushedPacks {
 		created.record = record
 		faulty := &failingChunks{RunRepository: record}

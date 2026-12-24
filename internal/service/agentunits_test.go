@@ -150,6 +150,19 @@ func TestAUnitsVerdictIsDecidedWithItsResultsAndTheRunRunsOn(t *testing.T) {
 	require.Equal(t, model.RunStateRunning, awaitRun(t, setup.application, setup.run, func(model.Run) bool { return true }).State, "the run runs on")
 }
 
+// A run lost with its files takes its units with it: none stays assigned to a finished run.
+func TestARunWhoseFilesAreLostLeavesNoUnitAssigned(t *testing.T) {
+	t.Parallel()
+	setup := newUnitsSetup(t, nil)
+
+	require.NoError(t, setup.application.Runs.LoseFiles(t.Context(), setup.run))
+
+	lost := awaitRun(t, setup.application, setup.run, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	require.Equal(t, model.VerdictErrored, lost.Verdict)
+	require.Equal(t, model.SummaryLine(model.SummaryFilesLost), lost.Summary)
+	require.Equal(t, model.AssignmentStateGivenUp, assignmentOf(t, setup.application, setup.unit).State)
+}
+
 // A unit whose agent is lost is given up after the grace: its assignment alone, decided without
 // results, and the run runs on (B85).
 func TestALostAgentsUnitIsGivenUpAlone(t *testing.T) {

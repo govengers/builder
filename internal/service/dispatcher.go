@@ -76,6 +76,8 @@ type Dispatcher struct {
 	// timed, so a restart never reports the wait of a run an earlier process queued.
 	timedQueues map[uuid.UUID]bool
 	createdAt   time.Time
+	// ledAt is when the leading period began, under mutex; retriesFrom reads it (B167).
+	ledAt time.Time
 	// toOffer are the runs released for their offer, in order; offering says one caller drains it.
 	toOffer  []offering
 	offering bool
@@ -560,7 +562,7 @@ func (d *Dispatcher) reconcileWaiting(ctx, server context.Context, waiting []mod
 			queued++
 		case decided.Ended():
 			ended++ // its intake ended it: no deadline, nothing to try again
-		case err == nil, errors.Is(err, ErrPushInFlight):
+		case err == nil, errors.Is(err, ErrPushInFlight), errors.Is(err, ErrPushKept):
 			d.arm(server, run)
 		case planningFailed(err):
 			// Its planning is tried again with backoff, as after its push (B143), not only when
@@ -696,6 +698,7 @@ func (d *Dispatcher) establish(ctx, server context.Context) error {
 	d.mutex.Lock()
 	first := !d.established
 	d.paused = false
+	d.ledAt = d.now()
 	d.mutex.Unlock()
 	d.intake.NewPeriod()
 	we.Bool("reconcile.first", first)
@@ -1579,7 +1582,7 @@ func (d *Dispatcher) awaitPlanning(ctx context.Context, run uuid.UUID) (context.
 
 // intakeAnswered is an intake's error that another try right away would not change.
 func intakeAnswered(err error) bool {
-	return errors.Is(err, ErrPushInFlight) || errors.Is(err, ErrAwaitsOrigin) || isMaintenance(err) || finalError(err)
+	return errors.Is(err, ErrPushInFlight) || errors.Is(err, ErrPushKept) || errors.Is(err, ErrAwaitsOrigin) || isMaintenance(err) || finalError(err)
 }
 
 // isMaintenance is an intake that a collection's window put off (B117).
@@ -1752,13 +1755,10 @@ func (d *Dispatcher) deferred(server context.Context, we *wideevent.Event, run *
 // tryAgain arms the next try of a takeover that failed for a moment (a gate's wait, a read;
 // takenAgain): the run is not ended on that (B66, B92). False once the failures outlast
 // expiryRetryBound, counted from the deadline or from this server's start, whichever is later
-// (a long outage grants a fresh bound): the run ends as not taken.
+// (a long outage grants a fresh bound): the run ends as not taken. With standbys the hour starts
+// with the leading period at the earliest: a standby may have started long before it led.
 func (d *Dispatcher) tryAgain(server context.Context, we *wideevent.Event, run model.Run, current expiry) bool {
-	from := current.due
-	if d.createdAt.After(from) {
-		from = d.createdAt
-	}
-	if !d.now().Before(from.Add(expiryRetryBound)) {
+	if !d.now().Before(d.retriesFrom(current.due).Add(expiryRetryBound)) {
 		we.Bool("run.expire_exhausted", true)
 		return false
 	}
@@ -1766,6 +1766,23 @@ func (d *Dispatcher) tryAgain(server context.Context, we *wideevent.Event, run m
 	we.String("run.expire", "its intake failed for a moment; tried again").Success()
 	d.schedule(server, run, current, expiry{due: current.due, attempt: current.attempt + 1}, retryBackoff(current.attempt))
 	return true
+}
+
+// retriesFrom is when the hour of retries of a takeover whose deadline was due began.
+func (d *Dispatcher) retriesFrom(due time.Time) time.Time {
+	from := due
+	if d.createdAt.After(from) {
+		from = d.createdAt
+	}
+	if !d.intake.KeepsPushes() {
+		return from
+	}
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.ledAt.After(from) {
+		from = d.ledAt
+	}
+	return from
 }
 
 // expiryDisowned is what the event of an expiry says that no longer owns its deadline.
@@ -1955,6 +1972,12 @@ func (d *Dispatcher) redispatch(ctx context.Context, id uuid.UUID) {
 func (d *Dispatcher) Holds(agent, project uuid.UUID) bool {
 	holdings, onAgents := d.agents.(AgentHoldings)
 	return onAgents && holdings.Holds(agent, project)
+}
+
+// Unproven implements AgentHoldings as Holds does.
+func (d *Dispatcher) Unproven(agent, project uuid.UUID) bool {
+	holdings, onAgents := d.agents.(AgentHoldings)
+	return onAgents && holdings.Unproven(agent, project)
 }
 
 // Assigned implements AgentAssignments as Holds does AgentHoldings.

@@ -126,6 +126,7 @@ type IntakeService struct {
 	failures        FailureCounter
 	origins         CommitOrigins // nil: no run waits for a commit
 	record          PushedPacks   // nil: no standby replays a push
+	gate            ProjectGate
 	// admissions serialises the pushes of one run, receive through take, so of two concurrent
 	// pushes only the first can create the run's ref and be taken (B10, B65); one server holds
 	// every push in M1 (B50). An entry lives while someone holds or waits for it.
@@ -194,6 +195,18 @@ type CommitOrigins interface {
 	Forget(run uuid.UUID)
 }
 
+// ErrPushKept answers Reconcile, on a server with standbys, for a run whose push the record holds
+// while its ref is not here: it is neither queued nor without a push, so its deadline does not end
+// it for want of one (B167). The catch-up brings the ref, or ends the run.
+var ErrPushKept = errors.New("the run's push is kept and not here yet")
+
+// TryAdmit takes the run's admission if nobody has it and no push of the run is registered, and
+// answers the function that lets it go; it never waits (B167).
+func (s *IntakeService) TryAdmit(run uuid.UUID) (release func(), admitted bool) {
+	release, err := s.admit(context.Background(), run, false)
+	return release, err == nil
+}
+
 // ErrPushInFlight answers Reconcile while a push of the run is being taken: that push decides.
 var ErrPushInFlight = errors.New("a push of the run is in flight")
 
@@ -232,6 +245,9 @@ type IntakeServiceOptions struct {
 	// PushedPacks, when set, keeps a body of every push that queues a run for the standbys, and
 	// its base ref is written only after the queue's commit (B167).
 	PushedPacks PushedPacks
+	// Gate, when set, keeps the pushes of a project out until the server has caught up with it
+	// (B166).
+	Gate ProjectGate
 }
 
 // NewIntakeService fails without a dependency or when its metric is registered already.
@@ -265,7 +281,7 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	return &IntakeService{
 		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, planning: map[uuid.UUID]planningTries{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
 		recoveryTimeout: recoveryTimeout, reserve: reserve, pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
-		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership, origins: options.Origins, record: options.PushedPacks,
+		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership, origins: options.Origins, record: options.PushedPacks, gate: cmp.Or(options.Gate, ProjectGate(openGate{})),
 	}, nil
 }
 
@@ -391,6 +407,9 @@ func (s *IntakeService) leave(run uuid.UUID, current *admission) {
 // Advertise writes the refs a push of the run sees (B68). With standbys they are read under the
 // run's admission and written once it is let go, so a slow client holds nothing.
 func (s *IntakeService) Advertise(ctx context.Context, push Push, output io.Writer) error {
+	if err := s.gate.Ready(push.Project); err != nil {
+		return &model.MaintenanceError{Until: s.clock().Add(time.Second)} // the git route's 503
+	}
 	if s.record == nil {
 		return s.remote.Advertise(ctx, push.Project, output)
 	}
@@ -462,31 +481,53 @@ func (s *IntakeService) heldToRecord(ctx context.Context, project, run uuid.UUID
 	return tip != "", s.remote.DropPushed(ctx, project, run, stray)
 }
 
+// admitWaiting admits the push to its run, which must still wait: an earlier push of the same
+// token may have queued it meanwhile (B62, B66).
+func (s *IntakeService) admitWaiting(ctx context.Context, push Push) (func(), error) {
+	unlock, err := s.admit(ctx, push.Run, true)
+	if err != nil {
+		return nil, err
+	}
+	// Admitted again under the lock.
+	if current, err := s.runs.ByID(ctx, push.Run); err != nil || current.State != model.RunStateWaiting {
+		unlock()
+		s.pushes.WithLabelValues("late").Inc()
+		wideevent.FromContext(ctx).String("git.push", "late")
+		return nil, errors.Join(err, fmt.Errorf("push to run %s, which no longer waits: %w", push.Run, model.ErrConflict))
+	}
+	return unlock, nil
+}
+
+// clearStrays is heldToRecord before a push is received, with standbys only.
+func (s *IntakeService) clearStrays(ctx context.Context, push Push) error {
+	if s.record == nil {
+		return nil
+	}
+	_, err := s.heldToRecord(ctx, push.Project, push.Run)
+	if err != nil {
+		s.pushes.WithLabelValues("failed").Inc()
+	}
+	return err
+}
+
 // Receive lets receive-pack take the push and, when it created the run's ref, queues the run
 // with the commit and tree the repository holds (B66). A push the hook refused leaves the run
 // waiting; its refusal is in the report receive-pack wrote.
 func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader, output io.Writer) error {
 	we := wideevent.FromContext(ctx)
+	if err := s.gate.Ready(push.Project); err != nil {
+		return s.refuseForMaintenance(ctx, push, err)
+	}
 	// The push's whole budget bounds the wait for the run's admission too.
 	ctx, cancelBudget := context.WithDeadline(ctx, push.Began.Add(PushDuration))
 	defer cancelBudget()
-	unlock, err := s.admit(ctx, push.Run, true)
+	unlock, err := s.admitWaiting(ctx, push)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	// Admitted again under the lock: an earlier push of the same token may have queued the run
-	// meanwhile (B62, B66).
-	if current, err := s.runs.ByID(ctx, push.Run); err != nil || current.State != model.RunStateWaiting {
-		s.pushes.WithLabelValues("late").Inc()
-		we.String("git.push", "late")
-		return errors.Join(err, fmt.Errorf("push to run %s, which no longer waits: %w", push.Run, model.ErrConflict))
-	}
-	if s.record != nil {
-		if _, err := s.heldToRecord(ctx, push.Project, push.Run); err != nil {
-			s.pushes.WithLabelValues("failed").Inc()
-			return err
-		}
+	if err := s.clearStrays(ctx, push); err != nil {
+		return err
 	}
 	// The hold covers receive-pack only: what the push landed is taken with holds of its own
 	// (B117), so the held context ends with it.
@@ -526,7 +567,12 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	// The answer keeps a push that found no free count within what is left of the same window:
 	// receive-pack has ended, so the client hears nothing until the request ends, and the whole
 	// silent tail stays within one recovery window (docs/cli.md: the CLI's stall bound is above it).
-	return s.answer(recovering, push, queued, err, receiveError)
+	answered := s.answer(recovering, push, queued, err, receiveError)
+	if receiveError != nil {
+		// Taken or not: what the client got of the report is not all of it.
+		return errors.Join(answered, fmt.Errorf("%w: %w", ErrReportCut, receiveError))
+	}
+	return answered
 }
 
 // ErrNotTaken is a push whose ref landed and whose run was not taken: its answer must not end as
@@ -541,6 +587,9 @@ const packBudget = 15 * time.Second
 
 // ErrNotKept is a push whose body could not be stored for the standbys: it is not queued.
 var ErrNotKept = errors.New("the push could not be stored for the standbys")
+
+// ErrReportCut is a push whose receive-pack did not end well: its report may be cut short.
+var ErrReportCut = errors.New("receive-pack ended without finishing its report")
 
 // ErrKeptOtherwise is a push of another commit than the one the record keeps for its run: the
 // push fails, since a standby that leads would run the kept one.
@@ -1090,6 +1139,9 @@ func (s *IntakeService) ReconcileWhile(ctx context.Context, run model.Run, owns 
 		s.LeftWaiting(run.ID)
 	}
 	if errors.Is(err, model.ErrNotFound) {
+		if s.record != nil { // past heldToRecord, so the record holds the push
+			return IntakeOutcome{}, fmt.Errorf("%w: run %s", ErrPushKept, run.ID)
+		}
 		return IntakeOutcome{}, nil
 	}
 	if err != nil {

@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -50,6 +51,16 @@ func (r *Repositories) publishedParent(ctx context.Context, path, commit string)
 	return strings.TrimSpace(string(published))
 }
 
+// ErrNotTaken is a replayed push receive-pack refused for want of what it leans on: proof that
+// something is missing. Every other failure of a replay is one of this machine, to be tried again.
+var ErrNotTaken = errors.New("git: the replayed push was not taken")
+
+// reportLacksObjects is what receive-pack's report says of a ref whose objects are not all there.
+const reportLacksObjects = "missing necessary objects"
+
+// ErrOtherCommit is a replayed push whose run's ref names another commit than expected.
+var ErrOtherCommit = errors.New("git: the run's ref names another commit")
+
 // Replay takes a kept body of the run's push into the project's repository (B167): the same
 // receive-pack and hook as the push's, which does not ask for an advertised parent: a replica has
 // the parent's objects from an earlier replay and no base ref for them. The body was proven by
@@ -68,7 +79,9 @@ func (r *Repositories) Replay(ctx context.Context, project, run uuid.UUID, commi
 	path := r.Path(project)
 	var report strings.Builder
 	if _, err := r.git(ctx, "", gitCall{
-		refs: path, configuration: append(r.receiveConfiguration(), "receive.maxInputSize=0"), arguments: []string{"receive-pack", "--stateless-rpc", path},
+		// Without fsck: the body is what an accepted push was made of, checked then, and with fsck
+		// a missing parent ends index-pack, whose report names no missing object.
+		refs: path, configuration: append(r.receiveConfiguration(), "receive.maxInputSize=0", "receive.fsckObjects=false"), arguments: []string{"receive-pack", "--stateless-rpc", path},
 		environment: []string{"BUILDER_PUSH_REF=" + runRefs + run.String(), "BUILDER_REPLAY=1"}, stdin: body, stdout: &report,
 	}); err != nil {
 		return err
@@ -78,11 +91,14 @@ func (r *Repositories) Replay(ctx context.Context, project, run uuid.UUID, commi
 		return err
 	}
 	switch named, _, _ := strings.Cut(string(output), "\n"); named {
+	case "":
+		if !strings.Contains(report.String(), reportLacksObjects) {
+			return fmt.Errorf("git: the replayed push of run %s got no ref at %s: %q", run, commit, report.String())
+		}
+		return fmt.Errorf("%w: run %s got no ref at %s: %q", ErrNotTaken, run, commit, report.String())
 	case commit:
 		return nil
-	case "":
-		return fmt.Errorf("git: the replayed push of run %s made no ref at %s: %q", run, commit, report.String())
 	default:
-		return fmt.Errorf("git: the ref of run %s names %s, not %s", run, named, commit)
+		return fmt.Errorf("%w: run %s names %s, not %s", ErrOtherCommit, run, named, commit)
 	}
 }

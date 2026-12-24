@@ -140,7 +140,7 @@ func (d *AgentDispatch) redeliverUnits(agent *dispatchedAgent, hello model.Agent
 		if !known { // a unit of a run another agent built (B143)
 			run, known = d.unitRuns[unit.Run]
 		}
-		if !known || d.over(unit.Run) || !agent.lacks(unit) {
+		if !known || d.over(unit.Run) || !agent.lacks(unit) || d.heldBack(agent, unit.ID, run) {
 			continue
 		}
 		if frame, err := d.unitFrame(run, unit, 0, d.logSizeLocked(unit.ID, unit.Fence)); err == nil {

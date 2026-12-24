@@ -40,11 +40,14 @@ type dispatchedAgent struct {
 	// free and seenSeq are the agent's last count; assigned the sequences sent since, pending the
 	// assignments being written: its free slots are free less the assigned above seenSeq, less the
 	// pending. delivered are the runs this connection has: assigned on it, in its welcome, or held.
-	free      int
-	seenSeq   int64
-	seq       int64
-	assigned  []int64
-	pending   int
+	free     int
+	seenSeq  int64
+	seq      int64
+	assigned []int64
+	pending  int
+	// withheld are the assignments held back until the run's files are proven (B166): the
+	// record counts them as the agent's, so they take its slots.
+	withheld  map[uuid.UUID]bool
 	delivered deliveries
 	// sending orders the frames sent to the agent: assign in the order of the commits, nothing
 	// before the welcome (early waits until opened).
@@ -88,7 +91,7 @@ func (a *dispatchedAgent) freeSlots() int {
 			unseen++
 		}
 	}
-	return a.free - unseen - a.pending
+	return a.free - unseen - a.pending - len(a.withheld)
 }
 
 // busySlots are the agent's slots that are not free; the caller holds the mutex.
@@ -400,7 +403,11 @@ func (d *AgentDispatch) welcomeSent(agent *dispatchedAgent) {
 	agent.open()
 	d.mutex.Lock()
 	agent.welcomed = true
+	withheld := len(agent.withheld) > 0
 	d.mutex.Unlock()
+	if withheld {
+		d.assign() // the catch-up may have woken the dispatch while the welcome was made
+	}
 	d.confirmDrained(agent.key)
 }
 
@@ -417,7 +424,7 @@ func (d *AgentDispatch) redeliver(agent *dispatchedAgent, hello model.AgentConne
 		if actions.excluded[run.ID] {
 			agent.delivered[run.ID] = run.Fence()
 		}
-		if run.TakenBy(hello.Session) && !agent.delivered.has(run.ID, run.Fence()) {
+		if run.TakenBy(hello.Session) && !agent.delivered.has(run.ID, run.Fence()) && !d.heldBack(agent, run.ID, run) {
 			assignments = append(assignments, d.assignFrame(run, 0, d.copySizeLocked(run.ID)))
 			agent.delivered[run.ID] = run.Fence()
 		}

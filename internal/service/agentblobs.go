@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -60,6 +61,7 @@ type BlobRoom interface {
 // AgentBlobs takes and serves the files between agents (design B144): a run's agent puts files of
 // its run and reads them back, by their sha256. A run has no parts yet, so it reads its own only.
 type AgentBlobs struct {
+	gate        ProjectGate
 	keys        *KeyService
 	assignments AgentAssignments
 	record      RunBlobs
@@ -70,6 +72,9 @@ type AgentBlobs struct {
 
 // AgentBlobsOptions are NewAgentBlobs' dependencies, all required.
 type AgentBlobsOptions struct {
+	// Gate, when set, keeps the downloads of a project out until the server has caught up with it
+	// (B166).
+	Gate        ProjectGate
 	KeyService  *KeyService
 	Assignments AgentAssignments
 	Record      RunBlobs
@@ -88,7 +93,7 @@ func NewAgentBlobs(options *AgentBlobsOptions) (*AgentBlobs, error) {
 	}
 	return &AgentBlobs{
 		keys: options.KeyService, assignments: options.Assignments, record: options.Record,
-		store: options.Store, room: options.Room, bounds: options.Bounds,
+		store: options.Store, room: options.Room, bounds: options.Bounds, gate: cmp.Or(options.Gate, ProjectGate(openGate{})),
 	}, nil
 }
 
@@ -204,6 +209,12 @@ func (a *AgentBlobs) Publish(publisher blobs.Publisher) {
 // Open opens a file of the assignment's run by its hash, model.ErrNotFound when the run has none
 // of it.
 func (a *AgentBlobs) Open(ctx context.Context, assigned AssignedRun, sha256 string) (*os.File, int64, error) {
+	if err := a.gate.Ready(assigned.Project); err != nil {
+		return nil, 0, err
+	}
+	if !a.gate.Assignable(assigned.Run, uuid.Nil) {
+		return nil, 0, model.ErrCatchingUp
+	}
 	size, err := a.record.Size(ctx, assigned.Run, sha256, assigned.holder())
 	if err != nil {
 		return nil, 0, err

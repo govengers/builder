@@ -339,6 +339,11 @@ type Execution struct {
 type ExecutionOptions struct {
 	// Confirm is the dispatcher's DispatcherOptions.Confirm.
 	Confirm func(ctx context.Context) error
+	// Gate keeps a project's pushes and agents out until a catch-up is done with it (B166).
+	Gate service.ProjectGate
+	// Assignable holds back runs from the agents (B166); Dispatched receives the dispatch.
+	Assignable func(run, split uuid.UUID) bool
+	Dispatched func(dispatch *service.AgentDispatch)
 	// BlobBounds bound the files between agents, the server's without a disk floor when zero.
 	BlobBounds model.BlobBounds
 	// BlobsMaximumBytes bounds the files between agents together (B144), no bound when zero.
@@ -552,8 +557,8 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.newExecutors(t, application, repositories, options)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
-		PushedPacks: pushedPacks(options, repositories.Runs),
-		RunService:  application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
+		PushedPacks: pushedPacks(options, repositories.Runs), Gate: options.Gate,
+		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
 		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, Leadership: application.leadership(),
 		PushHoldTimeout: options.PushHoldTimeout, Origins: execution.newOrigins(t, application, repositories, options),
@@ -637,7 +642,7 @@ func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService,
 	var err error
 	e.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: e.Intake, MaximumPackBytes: cmp.Or(options.MaximumPackBytes, MaximumPackBytes)})
 	require.NoError(t, err)
-	objects, err := service.NewAgentObjects(&service.AgentObjectsOptions{KeyService: keys, Holdings: e.Dispatcher, Repositories: e.Remote})
+	objects, err := service.NewAgentObjects(&service.AgentObjectsOptions{KeyService: keys, Holdings: e.Dispatcher, Repositories: e.Remote, Gate: options.Gate})
 	require.NoError(t, err)
 	e.AgentObjects, err = controller.NewAgentObjectsController(objects)
 	require.NoError(t, err)
@@ -649,7 +654,7 @@ func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService,
 		options.BlobBounds.DiskFloor = 0
 	}
 	agentBlobs, err := service.NewAgentBlobs(&service.AgentBlobsOptions{
-		KeyService: keys, Assignments: e.Dispatcher, Record: records, Store: store, Room: room, Bounds: options.BlobBounds,
+		KeyService: keys, Assignments: e.Dispatcher, Record: records, Store: store, Room: room, Bounds: options.BlobBounds, Gate: options.Gate,
 	})
 	require.NoError(t, err)
 	e.AgentBlobs, err = controller.NewAgentBlobsController(agentBlobs)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"maps"
 	"slices"
-	"time"
 
 	"github.com/google/uuid"
 
@@ -82,7 +81,7 @@ func (d *AgentDispatch) splitSlots(slots *unitSlots, waiting []model.WaitingUnit
 		if d.takes(agent) {
 			routes := d.imageRoutes()
 			more, runs = d.queue.share(agent.freeSlots(), d.executingByProject(), without(waiting, quota), func(run *waitingRun) bool {
-				if time.Now().Before(run.notBefore) {
+				if !d.mayGo(run) {
 					return false
 				}
 				taker, _ := d.route(run, routes)

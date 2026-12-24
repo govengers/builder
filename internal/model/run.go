@@ -269,6 +269,9 @@ const SummaryImagesMoved = "the images kept moving"
 // SummaryPlanningFailed ends a units run whose build could not be planned for minutes (B143).
 const SummaryPlanningFailed = "the planning kept failing"
 
+// SummaryFilesLost is a run whose files no server left has (B166).
+const SummaryFilesLost = "its files were lost with a server; start the run again"
+
 // The summaries of a units run its planning ends (B143).
 const (
 	SummaryPlanChanged = "the run's plan changed between its queue and its build"

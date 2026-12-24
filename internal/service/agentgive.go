@@ -136,6 +136,7 @@ func (d *AgentDispatch) drop(id uuid.UUID) {
 		return
 	}
 	d.disarmBackstop(id)
+	d.unwithhold(id)
 	delete(d.tracks, id)
 	delete(d.running, id)
 	delete(d.units, id)
@@ -152,6 +153,7 @@ func (d *AgentDispatch) setAside() {
 		}
 		held.generation = d.generationOf(id, held.fence)
 		d.settling[id] = held
+		d.unwithhold(id)
 		delete(d.running, id)
 		delete(d.units, id)
 		delete(d.commands, id)
@@ -238,7 +240,7 @@ func (d *AgentDispatch) deliverLacking() {
 
 // sendHeld is the one way an assign goes out: of the assignment id the dispatch holds, on its
 // agent's current connection where that lacks it, unless the leadership is paused (the pause's
-// end delivers it) or its run is over. The caller holds the mutex, which is released if, and only
+// end delivers it), its run is over or its run's files are not proven yet (heldBack). The caller holds the mutex, which is released if, and only
 // if, sent is true.
 func (d *AgentDispatch) sendHeld(agent *dispatchedAgent, id uuid.UUID) (seq int64, sent bool, err error) {
 	held, found := d.running[id]
@@ -247,13 +249,13 @@ func (d *AgentDispatch) sendHeld(agent *dispatchedAgent, id uuid.UUID) (seq int6
 	}
 	if unit, isUnit := d.units[id]; isUnit {
 		run, known := d.unitRuns[unit.Run]
-		if !known || d.over(unit.Run) {
+		if !known || d.over(unit.Run) || !agent.lacks(unit) || d.heldBack(agent, id, run) {
 			return 0, false, nil
 		}
 		return d.deliverUnit(agent, run, unit)
 	}
 	run, known := d.commands[id]
-	if !known || run.Fence() != held.fence || agent.delivered.has(id, held.fence) || !run.TakenBy(agent.session) {
+	if !known || run.Fence() != held.fence || agent.delivered.has(id, held.fence) || !run.TakenBy(agent.session) || d.heldBack(agent, id, run) {
 		return 0, false, nil
 	}
 	return d.sendAssign(agent, run), true, nil

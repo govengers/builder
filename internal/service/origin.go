@@ -498,6 +498,7 @@ func (s *OriginService) fetch(run context.Context, project uuid.UUID, number uin
 	ctx, cancel := context.WithTimeout(run, s.limits.Budget)
 	defer cancel()
 	fetch := s.fetchSteps(ctx, project)
+	fetch.PeriodEnded = func() bool { return run.Err() != nil }
 	fetch.Duration = time.Since(began)
 	s.report(project, fetch)
 	if s.ended != nil {
