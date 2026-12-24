@@ -189,9 +189,16 @@ func (a *AgentBlobs) Named(ctx context.Context, project uuid.UUID, hashes []stri
 	return a.record.Named(ctx, project, hashes)
 }
 
-// Removing runs remove with no blob being kept or published meanwhile.
-func (a *AgentBlobs) Removing(remove func()) {
-	a.store.Removing(remove)
+// Removing runs remove, which may take the project's file name, with no blob being kept or
+// published meanwhile.
+func (a *AgentBlobs) Removing(project uuid.UUID, name string, remove func(gone func())) {
+	a.store.Removing(project, name, remove)
+}
+
+// Publish tells publisher of every file put and removed from now on (B166). It is set before
+// anything serves.
+func (a *AgentBlobs) Publish(publisher blobs.Publisher) {
+	a.store.Publish(publisher)
 }
 
 // Open opens a file of the assignment's run by its hash, model.ErrNotFound when the run has none

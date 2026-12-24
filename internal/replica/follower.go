@@ -87,6 +87,10 @@ type FollowerOptions struct {
 	RenewEvery   time.Duration
 	// TransferStall is DefaultTransferStall when zero.
 	TransferStall time.Duration
+	// Room, when set, keeps Floor bytes of the volume free: under them the follower gives up
+	// copies of files and logs (room.go).
+	Room  Room
+	Floor int64
 }
 
 // Follower keeps this server's data directory a copy of the leader's (B166).
@@ -106,6 +110,14 @@ type Follower struct {
 	// checked are the repositories whose objects were found whole, or that were copied whole, since
 	// the connection began.
 	checked map[uuid.UUID]bool
+
+	// short says the volume is under its floor (room.go).
+	short atomic.Bool
+	room  sync.Mutex
+	// lacked are the files the leader has that are not here for room, each with its size.
+	lacked map[string]int64
+	// reserving counts the reservations held for files under way.
+	reserving int
 }
 
 type repair struct {
@@ -118,7 +130,7 @@ func NewFollower(options *FollowerOptions) (*Follower, error) {
 	if options == nil || options.Leader == nil || options.Signer == nil || options.Repositories == nil || options.Files == nil || options.Emitter == nil {
 		return nil, errors.New("replica: FollowerOptions needs Leader, Signer, Repositories, Files and Emitter")
 	}
-	follower := &Follower{options: *options, collected: map[uuid.UUID]bool{}, renewed: map[uuid.UUID]time.Time{}, repairs: map[uuid.UUID]repair{}}
+	follower := &Follower{options: *options, collected: map[uuid.UUID]bool{}, renewed: map[uuid.UUID]time.Time{}, repairs: map[uuid.UUID]repair{}, lacked: map[string]int64{}}
 	for _, bound := range []struct {
 		value    *time.Duration
 		fallback time.Duration
@@ -134,7 +146,7 @@ func NewFollower(options *FollowerOptions) (*Follower, error) {
 // whole list settled, no copy failing again and again, and none waiting for long.
 func (f *Follower) Complete() bool {
 	current := f.current.Load()
-	if current == nil || current.over() || !current.complete.Load() {
+	if current == nil || current.over() || !current.complete.Load() || f.Short() {
 		return false
 	}
 	for _, jobs := range []*queue{current.repositories, current.files} {
@@ -211,6 +223,7 @@ func (f *Follower) follow(ctx context.Context, leader Leader) {
 	session.ended = ctx.Done()
 	f.current.Store(session)
 	running.Go(func() { f.watch(ctx, leader, end) })
+	running.Go(func() { session.keepRoom(ctx, end) })
 	for _, jobs := range []*queue{session.repositories, session.files} {
 		for range copiesAtOnce {
 			running.Go(func() { jobs.work(ctx, session.done) })
@@ -225,7 +238,10 @@ func (f *Follower) follow(ctx context.Context, leader Leader) {
 	}
 }
 
-var errLeaderChanged = errors.New("replica: another server leads")
+var (
+	errLeaderChanged    = errors.New("replica: another server leads")
+	errLeaderIncomplete = errors.New("replica: the leader's copies are not complete")
+)
 
 // watch ends the connection once it is lost who leads, or somebody else does.
 func (f *Follower) watch(ctx context.Context, leader Leader, end context.CancelCauseFunc) {
@@ -378,6 +394,7 @@ func (s *session) take(line Line) error {
 	case KindRemoved:
 		// The word of a leader that is not complete removes nothing: its list, once it is,
 		// does.
+		s.follower.forget(func(name string) bool { return name != line.Path })
 		if s.leaderComplete.Load() {
 			s.removeFile(line.Path)
 		}
@@ -479,7 +496,7 @@ func (s *session) confirm(ctx context.Context) error {
 		return fmt.Errorf("replica: the leader's state: %w", err)
 	}
 	if !state.Complete {
-		return errors.New("replica: the leader's copies are not complete")
+		return errLeaderIncomplete
 	}
 	return s.stillLeads(ctx)
 }
@@ -682,6 +699,7 @@ func (s *session) takeListed() error {
 			})
 		}
 	}
+	s.follower.forget(func(name string) bool { return s.listedFiles[name] })
 	for name, file := range s.localFiles {
 		if !s.listedFiles[name] && time.Since(file.Modified) >= unlistedGrace {
 			s.removeFile(name)
@@ -768,6 +786,11 @@ func (s *session) fetch(ctx context.Context, name string, size int64) error {
 	if kept || err != nil {
 		return err
 	}
+	release, fits, err := s.follower.reserve(name, size)
+	if !fits || err != nil {
+		return err // without room it is lacked: a connection of a time with room lists it again
+	}
+	defer release()
 	response, err := s.get(ctx, FilesPath+name)
 	if err != nil {
 		return err
@@ -844,7 +867,7 @@ func (s *session) settle() error {
 		s.marks = s.marks[1:]
 	}
 	s.settled = s.settled || s.listSequence > 0 && s.listSequence <= oldest
-	whole := s.settled && s.leaderComplete.Load() && len(s.stuck) == 0
+	whole := s.settled && s.leaderComplete.Load() && len(s.stuck) == 0 && !s.follower.Short()
 	s.complete.Store(whole)
 	if !whole || reached.IsZero() || s.over() {
 		return nil

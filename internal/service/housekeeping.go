@@ -44,7 +44,7 @@ type BlobSweeper interface {
 	RemoveExpiredPartFiles(ctx context.Context, kept, preparing time.Duration) (model.BlobTrim, error)
 	NamedBytes(ctx context.Context) (named, open int64, err error)
 	Named(ctx context.Context, project uuid.UUID, hashes []string) (map[string]bool, error)
-	Removing(remove func())
+	Removing(project uuid.UUID, name string, remove func(gone func()))
 }
 
 // HousekeepingRemote is what housekeeping does to the projects' repositories (B75).
@@ -904,6 +904,12 @@ func newPassReport() *passReport {
 func (r *passReport) discard(ctx context.Context, removing remover, path string, inspected fs.FileInfo, kind model.RemovedKind) {
 	removed, err := removing.discard(ctx, path, inspected)
 	r.count(kind, removed, err, path)
+}
+
+// discardBlobThen is discard of a blob, calling moved once it left its path for the trash.
+func (r *passReport) discardBlobThen(ctx context.Context, removing remover, path string, inspected fs.FileInfo, moved func()) {
+	removed, err := removing.discardThen(ctx, path, inspected, moved)
+	r.count(model.RemovedBlob, removed, err, path)
 }
 
 // count records a removal of kind that freed removed bytes, or its failure; an entry that was
