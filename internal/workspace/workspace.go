@@ -3,8 +3,8 @@
 // bytes exactly, mode 0644 or 0755, symlinks as symlinks, and every file's and directory's
 // modification time derived from its object id, so a file keeps its time while its content stays
 // and has the same time in every sandbox. The workspace gets a `.git` of its own holding the
-// tree's objects and the commit its HEAD names; `git update-index` hashes every written file and
-// `git write-tree` must answer the tree, else the workspace does not match it.
+// tree's objects and the commit its HEAD names; `git update-index` hashes every written file,
+// storing none, and `git write-tree` must answer the tree, else the workspace does not match it.
 //
 // It is the one writer of a sandbox's workspace: the agent's execution calls it (W9a's A3), and
 // nothing else writes `/workspace` before the job starts.
@@ -91,8 +91,9 @@ type Preparation struct {
 	Commit string
 }
 
-// Prepare writes the tree into the empty workspace, packs its objects and the commit into the
-// workspace's own `.git`, points HEAD at the commit and proves the workspace equal to the tree.
+// Prepare writes the tree into the empty workspace while its objects and the commit are packed
+// into the workspace's own `.git`, points HEAD at the commit and proves the workspace equal to the
+// tree.
 // An error wrapping ErrTree is the tree's fault, ErrMismatch a workspace that does not match,
 // anything else the preparation's own failure.
 func (w *Workspaces) Prepare(ctx context.Context, preparation Preparation) error {
@@ -105,12 +106,12 @@ func (w *Workspaces) Prepare(ctx context.Context, preparation Preparation) error
 	if err := w.initRepository(ctx, preparation.Directory, objectFormat(preparation.Tree)); err != nil {
 		return err
 	}
-	objects, err := w.writeTree(ctx, preparation)
+	objects, err := w.survey(ctx, preparation)
 	if err != nil {
 		return err
 	}
 	repository := filepath.Join(preparation.Directory, ".git")
-	if err := w.copyObjects(ctx, preparation.Source, repository, objects.objects); err != nil {
+	if err := w.writeBesidePacking(ctx, preparation, objects); err != nil {
 		return err
 	}
 	if err := w.pointHead(ctx, repository, preparation.Commit); err != nil {
@@ -122,29 +123,13 @@ func (w *Workspaces) Prepare(ctx context.Context, preparation Preparation) error
 	return setRootTime(preparation.Directory, preparation.Tree)
 }
 
-// writeTree writes every entry of the tree into the workspace as the listing streams it and
-// hashes each written file into the index; it answers the objects the workspace's `.git` takes.
-func (w *Workspaces) writeTree(ctx context.Context, preparation Preparation) (*objectList, error) {
-	root, err := os.OpenRoot(preparation.Directory)
-	if err != nil {
-		return nil, fmt.Errorf("workspace: open %s: %w", preparation.Directory, err)
-	}
-	defer func() { _ = root.Close() }() // nothing is written through it afterwards
+// survey lists the tree before anything of it is written: it refuses one past the bounds, so that
+// neither half of a preparation puts more on the disk than they allow, and answers the objects the
+// workspace's `.git` takes.
+func (w *Workspaces) survey(ctx context.Context, preparation Preparation) ([]string, error) {
 	objects := newObjectList(preparation.Commit, preparation.Tree)
-	writing, err := w.openSession(ctx, root, target{
-		source: preparation.Source, directory: preparation.Directory, tree: preparation.Tree, timeDirectories: true, maximumBytes: w.bounds.MaximumBytes,
-	})
-	if err != nil {
-		return nil, err
-	}
-	closed := false
-	defer func() {
-		if !closed { // a panic below: git is stopped and waited for before it goes on
-			_ = writing.close(errPanicked)
-		}
-	}()
-	entries, files := int64(0), int64(0)
-	listed := w.eachEntry(ctx, preparation.Source, preparation.Tree, func(listed entry) error {
+	entries, files, bytes := int64(0), int64(0), int64(0)
+	err := w.eachEntry(ctx, preparation.Source, preparation.Tree, func(listed entry) error {
 		if entries++; entries > w.bounds.MaximumEntries() {
 			return fmt.Errorf("%w: more than %d files and directories", ErrTree, w.bounds.MaximumEntries())
 		}
@@ -152,15 +137,71 @@ func (w *Workspaces) writeTree(ctx context.Context, preparation Preparation) (*o
 			if files++; files > w.bounds.MaximumFiles {
 				return fmt.Errorf("%w: more than %d files", ErrTree, w.bounds.MaximumFiles)
 			}
+			if listed.size > w.bounds.MaximumBytes-bytes {
+				return fmt.Errorf("%w: more than %d bytes", ErrTree, w.bounds.MaximumBytes)
+			}
+			bytes += listed.size
 		}
 		objects.add(listed.id)
-		return writing.write(listed)
+		return nil
 	})
-	closed = true
-	if err := writing.close(listed); err != nil {
-		return nil, err
+	return objects.objects, err
+}
+
+// writeBesidePacking runs the two halves of a preparation side by side: the tree's files are
+// written and hashed, and the objects are packed into `.git`. Either's failure ends the other, and
+// neither outlives the call, a panic of the writing included.
+func (w *Workspaces) writeBesidePacking(ctx context.Context, preparation Preparation, objects []string) error {
+	both, end := context.WithCancel(ctx)
+	defer end()
+	packed := goRun(func() error {
+		err := w.copyObjects(both, preparation.Source, filepath.Join(preparation.Directory, ".git"), objects)
+		if err != nil {
+			end()
+		}
+		return err
+	}, func(error) { end() })
+	waited := false
+	defer func() {
+		if !waited { // a panic of the writing: the packing is stopped and waited for before it goes on
+			end()
+			<-packed //nolint:errcheck // the panic goes on; the packing's end says nothing more
+		}
+	}()
+	written := w.writeTree(both, preparation)
+	stoppedByPacking := both.Err() != nil && ctx.Err() == nil // nobody else has ended it yet
+	if written != nil {
+		end()
 	}
-	return objects, nil
+	packing := <-packed
+	waited = true
+	if written != nil && (!stoppedByPacking || errors.Is(written, ErrTree)) {
+		return written
+	}
+	return packing
+}
+
+// writeTree writes every entry of the tree into the workspace as the listing streams it and
+// hashes each written file into the index.
+func (w *Workspaces) writeTree(ctx context.Context, preparation Preparation) error {
+	root, err := os.OpenRoot(preparation.Directory)
+	if err != nil {
+		return fmt.Errorf("workspace: open %s: %w", preparation.Directory, err)
+	}
+	defer func() { _ = root.Close() }() // nothing is written through it afterwards
+	writing, err := w.openSession(ctx, root, target{source: preparation.Source, directory: preparation.Directory, tree: preparation.Tree, timeDirectories: true})
+	if err != nil {
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed { // a panic below: git is stopped and waited for before it goes on
+			_ = writing.close(errPanicked)
+		}
+	}()
+	listed := w.eachEntry(ctx, preparation.Source, preparation.Tree, writing.write)
+	closed = true
+	return writing.close(listed)
 }
 
 func checkPreparation(preparation Preparation) error {

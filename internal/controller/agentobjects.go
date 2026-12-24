@@ -138,6 +138,9 @@ func (c *AgentObjectsController) authorize(ginContext *gin.Context) (uuid.UUID, 
 		ginContext.Header("Retry-After", refusedRetryAfter(err))
 		ginContext.AbortWithStatus(http.StatusServiceUnavailable)
 		return uuid.Nil, false
+	case errors.Is(err, model.ErrKeyUnread):
+		comeAgain(ginContext, err)
+		return uuid.Nil, false
 	case err != nil:
 		writeRouteError(ginContext, err)
 		return uuid.Nil, false
@@ -202,6 +205,13 @@ func readUploadRequest(ginContext *gin.Context) ([]byte, error) {
 		return nil, err
 	}
 	return io.ReadAll(io.LimitReader(source, agentObjectsRequestBytes+1))
+}
+
+// comeAgain refuses a request the server could not decide: 503, to be tried again.
+func comeAgain(ginContext *gin.Context, err error) {
+	wideevent.FromContext(ginContext.Request.Context()).Failure(err)
+	ginContext.Header("Retry-After", agentObjectsRetryAfter)
+	ginContext.AbortWithStatus(http.StatusServiceUnavailable)
 }
 
 // refusedRetryAfter is when a request a repository refuses for the moment (model.ErrObjectsCollected)

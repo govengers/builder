@@ -378,7 +378,7 @@ func TestRunSaysThatItsRequestFailedAndGotThrough(t *testing.T) {
 		harness.api.requestFailure = errors.New("connection refused")
 
 		require.Equal(t, cli.ExitGreen, harness.run(arguments...))
-		require.Contains(t, harness.stderr.String(), "the request of the run failed, trying again for up to 2m0s: connection refused")
+		require.Contains(t, harness.stderr.String(), "the request of the run failed, trying again for up to 5m0s: connection refused")
 		require.Contains(t, harness.stderr.String(), "the server is back")
 		require.NotContains(t, harness.stdout.String(), "trying again")
 	}
@@ -1066,7 +1066,7 @@ func (f *fakeAPI) RequestRun(ctx context.Context, request cli.RunRequest) (cli.R
 		f.onRequest(ctx)
 	}
 	if f.requestFailure != nil {
-		request.Lost(f.requestFailure, 2*time.Minute)
+		request.Lost(f.requestFailure, 5*time.Minute)
 		request.Back()
 	}
 	f.mutex.Lock()

@@ -39,15 +39,15 @@ line on standard error when the server gives no answer (no connection, a proxy's
 or an answer that stopped on its way) and one when it is back, also with `--json`. Ctrl-C works
 during a wait and a handshake. A refusal (401, 403, 404) ends at once, and so does a name that does
 not resolve or a certificate the CLI does not trust before the stream ever opened. The follow ends
-after 2 minutes without progress, whatever the server answered in them, and after 6 answered
+after 5 minutes without progress, whatever the server answered in them, and after 6 answered
 attempts without progress (the attempts without an answer are not counted). After a failure, a
-stream on which the server gives no sign of life is given up with those 2 minutes too. Progress is
+stream on which the server gives no sign of life is given up with those 5 minutes too. Progress is
 a byte of the log, its end, or a stream that stayed open for 5 seconds; one given up as silent
 counts only if the server was heard on it for longer than 15 seconds. The CLI then exits 4 and
 prints the run's id with the command that follows it again; the run itself is not touched.
 
 **Before the run exists,** the request of `builder run` rides out a server that is away in the same
-way: it is sent again after growing waits of at most about 5 seconds, for 2 minutes, and however
+way: it is sent again after growing waits of at most about 5 seconds, for 5 minutes, and however
 often it is sent, exactly one run is made (design B131): every attempt carries the same request id.
 It says one line on standard error at the first failure, with what failed, and one when an answer
 came, also with `--json`. It is tried again when the server gives no answer (no connection, an
@@ -57,14 +57,14 @@ and so does a wrong server URL (a name that does not resolve, a certificate the 
 trust or a TLS handshake it refuses, a redirect, of which only the target's scheme and host are
 said, a port that speaks another protocol than HTTP, a port beyond 65535, a proxy that refuses the
 tunnel with 401, 403 or 407). A wait the server asks for (`Retry-After`) is kept, as far as the
-2 minutes reach. Ctrl-C lets an attempt on its way finish, one without a
+5 minutes reach. Ctrl-C lets an attempt on its way finish, one without a
 connection for a second at most, and ends the wait before the next one. Where the server may have
 made the run already (its answer was lost), the CLI says so and goes on for up to 30 seconds to
 learn it; the same when the snapshot failed. The learned run is cancelled when it is one that is
 pushed to, or with `--cancel-on-interrupt`, also with `--no-follow`; a `--ref` run without that
 flag is named and goes on. A second Ctrl-C ends the CLI at once. A `--ref` run with `--no-follow` that
 was interrupted is named and ends with exit 4, not 0 (B63). Whenever the request ends while the
-server may have made the run (after the 2 minutes without an answer, or after an interrupt), the
+server may have made the run (after the 5 minutes without an answer, or after an interrupt), the
 CLI exits 4, says why and says that a run may have been made: one that waits for its push ends by
 its push deadline, one of `--ref` runs.
 
@@ -185,17 +185,17 @@ for the commit, so nothing is pushed.
 
 Both steps of a push, the read of the server's references and `git push`, ride out a change of
 leader: while no leader answers (HTTP 502, 503 or 504, a connection that is refused, reset or
-stalled, an answer cut on its way or ended in the middle of git's protocol) a step is tried again with backoff for 2 minutes from its first
+stalled, an answer cut on its way or ended in the middle of git's protocol) a step is tried again with backoff for 5 minutes from its first
 such failure, and one line on standard error says so; a leader's own failure that may pass (HTTP
 500 or 429) is tried three times. A read of the server's references
 that is not answered within 10 s counts as unanswered. A server's last word is not tried again,
 also where the connection broke behind it: a pack over the server's bound, a line of the
 server's (`remote: builder: ...`, the receive hook's among them), a 4xx other than 429. One such
 line is the opposite: where it says `, push it again`, the server could not take the push now,
-and the CLI sends it again within the same 2 minutes. Before every further attempt the CLI reads the run: one that left
+and the CLI sends it again within the same 5 minutes. Before every further attempt the CLI reads the run: one that left
 `waiting`, because an attempt whose answer was lost landed or because someone cancelled it, is not
 pushed again, and the CLI goes by what it read there should its next read fail. No attempt begins
-once the 2 minutes are over. An answer cut after `git` was told "ok" counts as unknown, not as success. Where the
+once the 5 minutes are over. An answer cut after `git` was told "ok" counts as unknown, not as success. Where the
 run names a window of the server's object collection that refused the push (design B117: the server
 answers 503 with `Retry-After` and `Builder-Maintenance-Until` after 20 s; git may report it only
 as a broken connection, so the CLI reads the run), the CLI instead pushes again at the window's end when that lies within 30 minutes of
@@ -214,7 +214,7 @@ silent for up to 55 s. A retried push that waits
 behind the same run's earlier push before the server reads it is bounded only by the push
 duration (30 min) and is given up after about 60 s of silence. If the
 snapshot fails, the CLI cancels the run it requested and exits 4. Every push starts with a read of
-the server's references (the pre-flight); if that fails (no leader answers for those 2 minutes, or the server refuses
+the server's references (the pre-flight); if that fails (no leader answers for those 5 minutes, or the server refuses
 the push token), git push is not started, and the CLI cancels the run and exits 4. Once git push
 has started, a pack may have reached the server whatever git reports, so the CLI never cancels
 then: it reads the run once, follows it when it left `waiting` with the snapshot's tree (only the
@@ -369,7 +369,8 @@ server's upload-pack routes (`OBJECTS_FROM=server`, an agent on another host, de
 start on a level its processor lacks, naming both, B130), copies at most `UNIT_OUTPUTS_MAXIMUM_GIBIBYTES` (default 4) of a unit run's build's outputs (B123; past it the build ends errored), and speaks the container runtime's Engine API on `DOCKER_SOCKET`
 (default `/var/run/docker.sock`). It pulls the projects' images its host lacks, from the registries their references
 name, with the login `REGISTRY`, `REGISTRY_USER` and `REGISTRY_PASSWORD` for that one registry (B145,
-docs/deployment.md, "Images the agents pull"), and `DOCKER_VOLUME_DIRECTORY`, optional, a directory on the volume of Docker's images whose free space bounds the pulls too. `PROJECTS`, optional, names the only projects it takes work of, separated by commas (B158). Before it offers a slot it removes what an earlier process left,
+docs/deployment.md, "Images the agents pull"), and `DOCKER_VOLUME_DIRECTORY`, optional, a directory on the volume of Docker's images whose free space bounds the pulls too. `PROJECTS`, optional, names the only projects it takes work of, separated by commas (B158). It is the agent's own wish: what its key may take, an admin
+sets on the server (`builder api set-key-projects`, design B175). Before it offers a slot it removes what an earlier process left,
 bounds each project's image caches to `CACHE_PROJECT_MAXIMUM_GIBIBYTES` (default 10, B70) every 15 minutes, proves the runtime's cgroups with a probe of its own image (`AGENT_IMAGE`, required) read below
 `CGROUP_ROOT` (default `/sys/fs/cgroup`, the host's, read-only), and refuses to start when they
 are not the systemd driver on cgroup v2 (B88). `METRICS_ADDRESS` (default `:9091`) serves
@@ -600,6 +601,10 @@ command per read and mutation (`builder api runs list --sort -createdAt`, `build
 4 on every failure, so its exit never reads as a verdict; the message on standard error names the
 generated command's own code (1 the server failed or could not be reached, 2 usage, 3 the server
 refused with 4xx).
+`set-key-projects --id <key id>` binds an agent key to projects (design B175) with `--body
+'{"projects":["one","two"]}'`, or widens it with `--body '{"everyProject":true}'`; `create-key` takes `projects` too,
+left out for every project.
+
 A body with a secret, such as `update-project`'s `originCredential`, goes on standard input rather than as
 `--body`, which keeps it out of the process list.
 It reads `BUILDER_BASE_URL` (the base URL with `/api/v1`), which defaults to `BUILDER_URL` plus

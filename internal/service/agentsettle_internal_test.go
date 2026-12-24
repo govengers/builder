@@ -281,7 +281,7 @@ func TestAReconnectedAgentIsAskedForTheLogAgain(t *testing.T) {
 	t.Parallel()
 	waiting := newWaitingPair(t)
 	next := &recordingConnection{}
-	again := &dispatchedAgent{key: waiting.agent.key, generation: waiting.agent.generation + 1, connection: next, opened: true}
+	again := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: waiting.agent.key, generation: waiting.agent.generation + 1, connection: next, opened: true}
 	waiting.dispatch.Disconnected(waiting.agent.key, waiting.agent.generation)
 	waiting.dispatch.mutex.Lock()
 	waiting.dispatch.agents[again.key] = again
@@ -444,7 +444,7 @@ func TestAWithdrawalWithinAWelcomeWaitsForTheHellosLog(t *testing.T) {
 		taking.dispatch.Withdraw(cancelled) // the runs are read, nothing of the hello is taken yet
 		return nil, nil
 	}
-	hello := model.AgentConnection{Session: uuid.New(), Capacity: 1, Holding: []model.HeldRun{{
+	hello := model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New(), Capacity: 1, Holding: []model.HeldRun{{
 		Run: taking.id, Fence: 1, LogBytes: 45, Verdict: &model.AgentVerdict{Agent: taking.agent.key, Fence: 1, LogBytes: 45},
 	}}}
 	connection := &recordingConnection{}

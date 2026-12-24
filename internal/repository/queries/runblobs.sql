@@ -1,10 +1,16 @@
 -- name: ShareRunningAssignment :one
 -- The assignment an upload writes for, while it still runs as that agent's with that fence (B144):
 -- shared until the transaction ends, so it cannot settle under the row being written. After the
--- run's lock (LockRunForBlobs), the one lock order (B143).
-SELECT id FROM assignments
-WHERE id = @id AND run_id = @run_id AND agent_id = @agent_id AND fence = @fence AND state = 'assigned'
-FOR SHARE;
+-- run's lock (LockRunForBlobs), the one lock order (B143). None where the agent's key does not
+-- allow the run's project (B175): the write holds the key's row already, so a binding that
+-- committed while the bytes came is seen, and one that comes later waits for this write.
+SELECT assignments.id FROM assignments
+JOIN api_keys ON api_keys.id = assignments.agent_id
+JOIN runs ON runs.id = assignments.run_id
+JOIN projects ON projects.id = runs.project_id
+WHERE assignments.id = @id AND assignments.run_id = @run_id AND assignments.agent_id = @agent_id AND assignments.fence = @fence
+  AND assignments.state = 'assigned' AND (api_keys.projects IS NULL OR projects.name = ANY(api_keys.projects))
+FOR SHARE OF assignments;
 
 -- name: LockRunForBlobs :one
 -- Holds the running run against another upload of its own, so two cannot both fit under its bound

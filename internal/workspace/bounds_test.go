@@ -148,6 +148,11 @@ func TestTheWriterRefusesMoreEntriesThanItsBound(t *testing.T) {
 func TestAPreparationHoldsTheFilesAndBytesBoundsExactly(t *testing.T) {
 	t.Parallel()
 	bounds := model.TreeBounds{MaximumFiles: 10, MaximumBytes: 100}
+	// ten files in ten directories: twice the files in entries, all the entries the bounds allow
+	spread := map[string]string{}
+	for index := range 10 {
+		spread[fmt.Sprintf("d%d/f.txt", index)] = "x"
+	}
 	files := func(count, size int) map[string]string {
 		listed := map[string]string{}
 		for index := range count {
@@ -159,10 +164,12 @@ func TestAPreparationHoldsTheFilesAndBytesBoundsExactly(t *testing.T) {
 		files   map[string]string
 		refusal string
 	}{
-		"at the bounds":   {files: files(10, 10)},
-		"one file more":   {files: files(11, 1), refusal: "more than 10 files"},
-		"one byte more":   {files: map[string]string{"a.txt": strings.Repeat("x", 101)}, refusal: "more than 100 bytes"},
-		"bytes in a link": {files: map[string]string{"a.txt": strings.Repeat("x", 99), "link": "->" + strings.Repeat("l", 2)}, refusal: "more than 100 bytes"},
+		"at the bounds":      {files: files(10, 10)},
+		"at the entry bound": {files: spread},
+		"one file more":      {files: files(11, 1), refusal: "more than 10 files"},
+		"one byte more":      {files: map[string]string{"a.txt": strings.Repeat("x", 101)}, refusal: "more than 100 bytes"},
+		// a file behind the link: the link's bytes count towards what comes after it
+		"bytes in a link": {files: map[string]string{"a.txt": strings.Repeat("x", 98), "link": "->" + strings.Repeat("l", 2), "z.txt": "x"}, refusal: "more than 100 bytes"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -185,15 +192,20 @@ func TestAPreparationHoldsTheFilesAndBytesBoundsExactly(t *testing.T) {
 	}
 }
 
+// legacyTree writes a tree of one file, a.txt, with the legacy mode 100664.
+func (s *source) legacyTree(content string) string {
+	s.t.Helper()
+	raw, err := hex.DecodeString(s.gitInput(content, "hash-object", "-w", "--stdin"))
+	require.NoError(s.t, err)
+	return s.gitInput("100664 a.txt\x00"+string(raw), "hash-object", "-t", "tree", "--literally", "-w", "--stdin")
+}
+
 // A tree whose objects carry the legacy mode 100664 (fsck only warns about it) is written as git
 // reads it, 100644, and proven equal: git reads both trees' modes the same way.
 func TestATreeWithTheLegacyFileModeIsPreparedAndProvenEqual(t *testing.T) {
 	t.Parallel()
 	source := newSource(t, "sha1")
-	blob := source.gitInput("hello\n", "hash-object", "-w", "--stdin")
-	raw, err := hex.DecodeString(blob)
-	require.NoError(t, err)
-	tree := source.gitInput("100664 a.txt\x00"+string(raw), "hash-object", "-t", "tree", "--literally", "-w", "--stdin")
+	tree := source.legacyTree("hello\n")
 	require.Contains(t, source.git("cat-file", "tree", tree), "100664 a.txt", "the object holds the legacy mode")
 	commit := source.git("commit-tree", tree, "-m", "legacy mode")
 	directory := filepath.Join(t.TempDir(), "workspace")

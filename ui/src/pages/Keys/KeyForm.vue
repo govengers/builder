@@ -1,5 +1,6 @@
 <script setup lang="ts">
-// Create an API key in a dialog (an admin's): a name and a role. The request carries the key's id,
+// Create an API key in a dialog (an admin's): a name, a role and, for an agent, the projects it is
+// bound to (B175), none for every project. The request carries the key's id,
 // chosen here (a UUIDv7, D18), and its Idempotency-Key, both prepared once: sent again it makes
 // one key (D16). The server answers the secret once (D91): the dialog shows it with a copy button
 // until the admin closes it, and the page drops it as the dialog closes. While a create is on its
@@ -19,13 +20,14 @@ import Icon from '@/ui/Icon/Icon.vue'
 import Input from '@/ui/Input/Input.vue'
 import Select from '@/ui/Select/Select.vue'
 import { toast } from '@/ui/Toast/toast'
-import { createFailure, revokeFailure, roles, type CreateFailure } from './keys'
+import { createFailure, parseProjects, projectsHint, revokeFailure, roles, type CreateFailure } from './keys'
 
 const open = defineModel<boolean>({ default: false })
 const pair = useLivePair()
 
 const name = ref('')
 const role = ref<CreateKeyRequest['role']>('member')
+const projects = ref('')
 const saving = ref(false)
 const failure = ref<CreateFailure>()
 const issued = ref<IssuedKeyItem>()
@@ -51,6 +53,7 @@ watch(open, (now) => {
   opening++
   name.value = ''
   role.value = 'member'
+  projects.value = ''
   reset()
 }, { immediate: true })
 onBeforeUnmount(() => {
@@ -75,10 +78,12 @@ const locked = computed(() => saving.value || failure.value?.kind === 'unanswere
 
 async function create(): Promise<void> {
   const body: CreateKeyRequest = { name: name.value.trim(), role: role.value }
-  if (prepared.value === undefined || prepared.value.body.name !== body.name || prepared.value.body.role !== body.role) {
-    prepared.value = prepareCall(calls.createKey, body)
+  const bound = role.value === 'agent' ? parseProjects(projects.value) : []
+  if (bound.length > 0) body.projects = bound
+  let request = prepared.value
+  if (request === undefined || request.body.name !== body.name || request.body.role !== body.role || String(request.body.projects) !== String(body.projects)) {
+    request = prepared.value = prepareCall(calls.createKey, body)
   }
-  const request = prepared.value
   const mine = opening
   saving.value = true
   failure.value = undefined
@@ -156,6 +161,9 @@ async function copy(): Promise<void> {
       </Field>
       <Field label="Role" :hint="roleHint" :error="fieldError('role')" required>
         <Select v-model="role" :options="roles" name="role" :disabled="locked" />
+      </Field>
+      <Field v-if="role === 'agent'" label="Projects" :hint="`${projectsHint} Empty: every project.`" :error="fieldError('projects')">
+        <Input v-model="projects" name="projects" autocomplete="off" :disabled="locked" />
       </Field>
     </form>
     <template #actions>

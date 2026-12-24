@@ -24,10 +24,12 @@ const (
 type gitCall struct {
 	directory    string
 	gitDirectory string
-	arguments    []string
-	environment  []string
-	stdin        io.Reader
-	stdout       io.Writer
+	// settings are git's configuration for this call alone, each "name=value".
+	settings    []string
+	arguments   []string
+	environment []string
+	stdin       io.Reader
+	stdout      io.Writer
 }
 
 // run runs git with no configuration but the call's own, no hooks and no prompts (B69, B92): an
@@ -37,6 +39,9 @@ func (w *Workspaces) run(ctx context.Context, call gitCall) ([]byte, error) {
 	arguments := []string{
 		"-c", "core.hooksPath=" + os.DevNull, "-c", "core.attributesFile=" + os.DevNull,
 		"-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "submodule.recurse=false",
+	}
+	for _, setting := range call.settings {
+		arguments = append(arguments, "-c", setting)
 	}
 	switch {
 	case call.gitDirectory != "":
@@ -81,7 +86,10 @@ func (w *Workspaces) initRepository(ctx context.Context, directory string, objec
 
 // copyObjects packs exactly the listed objects of the source, without a revision walk, into the
 // repository: `pack-objects --stdout --window=0` (stored deltas reused, none searched) into
-// `index-pack --stdin` through an operating system pipe (B92). Either's failure kills both.
+// `index-pack --stdin` through an operating system pipe (B92). Either's failure kills both. No
+// time goes into the pack that a workspace does not need: what pack-objects has to write anew, a
+// loose object of the source, is not compressed (what it reuses of the source's packs stays as it
+// is), and nothing is synced, since no workspace is used again after a host crash.
 func (w *Workspaces) copyObjects(ctx context.Context, source, repository string, objects []string) error {
 	pipes, err := openPipes(1)
 	if err != nil {
@@ -91,10 +99,10 @@ func (w *Workspaces) copyObjects(ctx context.Context, source, repository string,
 	packing, cancel := context.WithCancel(ctx)
 	defer cancel()
 	packed := w.start(packing, gitCall{
-		gitDirectory: source, arguments: []string{"pack-objects", "--stdout", "--window=0", "--quiet"},
+		gitDirectory: source, settings: []string{"pack.compression=0"}, arguments: []string{"pack-objects", "--stdout", "--window=0", "--quiet"},
 		stdin: strings.NewReader(strings.Join(objects, "\n") + "\n"), stdout: pack.writer,
 	}, pack.writer)
-	indexed := w.start(packing, gitCall{gitDirectory: repository, arguments: []string{"index-pack", "--stdin"}, stdin: pack.reader}, pack.reader)
+	indexed := w.start(packing, gitCall{gitDirectory: repository, settings: []string{"core.fsync=none"}, arguments: []string{"index-pack", "--stdin"}, stdin: pack.reader}, pack.reader)
 	var failures []error
 	for range 2 {
 		select {
@@ -135,6 +143,17 @@ func (w *Workspaces) pointHead(ctx context.Context, repository, commit string) e
 	return nil
 }
 
+// hashing is the git that hashes the paths it reads, NUL-ended, into the workspace's index, with
+// no attribute of any file (B69). It stores none of them (`--info-only`): the workspace's objects
+// come from the pack alone, so `write-tree` also says when one it looks at is not there
+// (requireIndexTree).
+func hashing(directory, tree string, paths io.Reader) gitCall {
+	return gitCall{
+		directory: directory, arguments: []string{"update-index", "--add", "--info-only", "-z", "--stdin"},
+		environment: []string{"GIT_ATTR_SOURCE=" + emptyTreeOf(tree)}, stdin: paths,
+	}
+}
+
 // proveEqual hashes the written paths into the workspace's index with no attribute of any file
 // (B69) and requires the index to name the tree.
 func (w *Workspaces) proveEqual(ctx context.Context, directory, tree string, paths []string) error {
@@ -143,31 +162,55 @@ func (w *Workspaces) proveEqual(ctx context.Context, directory, tree string, pat
 		input.WriteString(written)
 		input.WriteByte(0)
 	}
-	if _, err := w.run(ctx, gitCall{
-		directory: directory, arguments: []string{"update-index", "--add", "-z", "--stdin"},
-		environment: []string{"GIT_ATTR_SOURCE=" + emptyTreeOf(tree)}, stdin: &input,
-	}); err != nil {
+	if _, err := w.run(ctx, hashing(directory, tree, &input)); err != nil {
 		return fmt.Errorf("workspace: hash the written files: %w", err)
 	}
 	return w.requireIndexTree(ctx, directory, tree)
 }
 
-// requireIndexTree requires `write-tree` to answer the tree: nothing but this package wrote the
+// requireIndexTree requires `write-tree` to answer the tree, else as requireSameTree. It fails
+// where the index names an object `.git` lacks: a file that is not the tree's, or an object of the
+// tree that the pack did not bring. Never a proof then: the tree is asked for once more, lacking
+// objects allowed, only to tell a mismatch from the preparation's own failure.
+//
+// It looks for the objects of every entry after a preparation, and of the directories an apply
+// touched after that: a directory whose tree the index still has cached is not looked into, so an
+// object of it that `.git` lacks goes unnoticed. The files are proven either way.
+func (w *Workspaces) requireIndexTree(ctx context.Context, directory, tree string) error {
+	written, err := w.run(ctx, gitCall{directory: directory, arguments: []string{"write-tree"}})
+	if err == nil {
+		return w.requireSameTree(ctx, directory, tree, strings.TrimSpace(string(written)))
+	}
+	failed := fmt.Errorf("workspace: write the index's tree: %w", err)
+	if ctx.Err() != nil {
+		return failed
+	}
+	written, err = w.run(ctx, gitCall{directory: directory, arguments: []string{"write-tree", "--missing-ok"}})
+	if err != nil {
+		return failed
+	}
+	if err := w.requireSameTree(ctx, directory, tree, strings.TrimSpace(string(written))); errors.Is(err, ErrMismatch) {
+		return err
+	}
+	return failed
+}
+
+// requireSameTree requires the index's tree to be the tree: nothing but this package wrote the
 // workspace and every file it wrote was hashed, so the index describes the workspace, and the
 // tree it names proves the workspace equal to the tree. A tree whose objects carry a mode git no
 // longer writes (100664, which fsck only warns about) is listed, and so written, with the mode git
 // reads it as (100644), so the index's tree has another id: it is equal when git, which reads
 // both trees' modes that way, finds no difference between them.
-func (w *Workspaces) requireIndexTree(ctx context.Context, directory, tree string) error {
-	written, err := w.run(ctx, gitCall{directory: directory, arguments: []string{"write-tree"}})
-	if err != nil {
-		return fmt.Errorf("workspace: write the index's tree: %w", err)
-	}
-	got := strings.TrimSpace(string(written))
+func (w *Workspaces) requireSameTree(ctx context.Context, directory, tree, got string) error {
 	if got == tree {
 		return nil
 	}
-	if _, err := w.run(ctx, gitCall{directory: directory, arguments: []string{"cat-file", "-e", tree + "^{tree}"}}); err != nil {
+	// Asked for an answer, not for an exit status: a git that fails says nothing of the tree.
+	held, err := w.run(ctx, gitCall{directory: directory, arguments: []string{"cat-file", "--batch-check"}, stdin: strings.NewReader(tree + "^{tree}\n")})
+	if err != nil {
+		return fmt.Errorf("workspace: look for %s in the workspace's .git: %w", tree, err)
+	}
+	if strings.HasSuffix(strings.TrimSpace(string(held)), " missing") {
 		return fmt.Errorf("%w: the index names %s, and %s is not in the workspace's .git", ErrMismatch, got, tree)
 	}
 	difference, err := w.run(ctx, gitCall{directory: directory, arguments: []string{"diff-tree", "-r", "--no-renames", "--name-only", "-z", got, tree}})

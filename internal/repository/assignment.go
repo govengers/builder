@@ -67,6 +67,16 @@ func holdAgent(ctx context.Context, queries *sqlc.Queries, agent uuid.UUID) erro
 	return err
 }
 
+// holdBinding holds the key of the agent whose frame is written (FOR SHARE) while it is active and
+// allows the run's project, or fails with model.ErrKeyExcludes (B82, B175).
+func holdBinding(ctx context.Context, queries *sqlc.Queries, agent, run uuid.UUID) error {
+	_, err := queries.ShareKeyAllowingRun(ctx, sqlc.ShareKeyAllowingRunParams{ID: agent, RunID: run})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("agent %s, run %s: %w", agent, run, model.ErrKeyExcludes)
+	}
+	return err
+}
+
 // sameAssignment says whether a move left the assignment as it was: same fence and state.
 func sameAssignment(next, current model.Assignment) bool {
 	return next.ID == current.ID && next.Fence == current.Fence && next.State == current.State
@@ -144,37 +154,51 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operation string, move func(current model.Assignment) (model.Assignment, error),
 	decided func(ctx context.Context, ended model.Assignment) error,
 ) (*model.Assignment, error) {
+	return r.moveAssignment(ctx, id, assignmentMove{operation: operation, move: move, decided: decided})
+}
+
+// FinishAssignment is MoveAssignment to the end agent reported: none where its key does not allow
+// the run's project (model.ErrKeyExcludes, B175).
+func (r *RunRepository) FinishAssignment(ctx context.Context, id, agent uuid.UUID, move func(current model.Assignment) (model.Assignment, error),
+	decided func(ctx context.Context, ended model.Assignment) error,
+) (*model.Assignment, error) {
+	return r.moveAssignment(ctx, id, assignmentMove{operation: "finishAssignment", judge: &agent, move: move, decided: decided})
+}
+
+// assignmentMove is what moveAssignment does: MoveAssignment's operation, move and decided, and
+// judge, the agent whose verdict it writes (nil: no agent's).
+type assignmentMove struct {
+	operation string
+	judge     *uuid.UUID
+	move      func(current model.Assignment) (model.Assignment, error)
+	decided   func(ctx context.Context, ended model.Assignment) error
+}
+
+func (r *RunRepository) moveAssignment(ctx context.Context, id uuid.UUID, how assignmentMove) (*model.Assignment, error) {
 	var moved *model.Assignment
-	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
+	change := Change{Operation: how.operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
 		row, err := assignmentUnderItsRun(ctx, queries, id)
 		if err != nil {
 			return err
 		}
 		current := toAssignment(row)
-		next, err := move(*current)
+		next, err := how.move(*current)
 		if err != nil {
 			return err
 		}
-		kept, err := writeAssignment(ctx, queries, &next, current)
-		if err != nil {
+		if how.judge != nil { // after move: one that is not the agent's is model.ErrConflict, not this
+			if err := holdBinding(ctx, queries, *how.judge, current.Run); err != nil {
+				return err
+			}
+		}
+		if moved, err = writeMovedAssignment(ctx, queries, next, current); err != nil {
 			return err
 		}
-		if !kept {
-			return fmt.Errorf("assignment %s moved meanwhile: %w", id, model.ErrConflict)
-		}
-		row, err = queries.GetAssignment(ctx, id)
-		if err != nil {
-			return err
-		}
-		moved = toAssignment(row)
-		if err := writeBuildImage(ctx, queries, *moved); err != nil {
-			return err
-		}
-		if decided == nil {
+		if how.decided == nil {
 			return nil
 		}
-		if err := decided(ctx, *moved); err != nil {
+		if err := how.decided(ctx, *moved); err != nil {
 			return &model.DecisionError{Cause: err}
 		}
 		return nil
@@ -183,6 +207,24 @@ func (r *RunRepository) MoveAssignment(ctx context.Context, id uuid.UUID, operat
 		return nil, fmt.Errorf("move assignment %s: %w", id, mapError(err))
 	}
 	return moved, nil
+}
+
+// writeMovedAssignment writes next guarded by what move saw of current, and answers the row
+// written; a build's image goes to its run with it.
+func writeMovedAssignment(ctx context.Context, queries *sqlc.Queries, next model.Assignment, current *model.Assignment) (*model.Assignment, error) {
+	kept, err := writeAssignment(ctx, queries, &next, current)
+	if err != nil {
+		return nil, err
+	}
+	if !kept {
+		return nil, fmt.Errorf("assignment %s moved meanwhile: %w", current.ID, model.ErrConflict)
+	}
+	row, err := queries.GetAssignment(ctx, current.ID)
+	if err != nil {
+		return nil, err
+	}
+	written := toAssignment(row)
+	return written, writeBuildImage(ctx, queries, *written)
 }
 
 // assignmentUnderItsRun reads an assignment with its run's row locked first (B143): read before

@@ -23,6 +23,7 @@ export interface AgentItem {
   noRoom: boolean
   projects: string[] | null
   unknownProjects: string[] | null
+  keyProjects: string[] | null
 }
 
 /** github.com/govengers/builder/pkg/api.CreateKeyRequest */
@@ -30,6 +31,7 @@ export interface CreateKeyRequest {
   id?: string
   name: string
   role: Role
+  projects?: string[]
 }
 
 /** github.com/govengers/builder/pkg/api.CreateProjectRequest */
@@ -101,6 +103,7 @@ export interface KeyItem {
   revokedAt: string | null
   cacheWriter: boolean
   singleSignOn: boolean
+  projects: string[] | null
 }
 
 /** github.com/govengers/builder/pkg/api.OriginCredential */
@@ -371,6 +374,12 @@ export interface RunUnitTestCounts {
 /** github.com/govengers/builder/pkg/api.SetKeyCacheWriterRequest */
 export interface SetKeyCacheWriterRequest {
   cacheWriter: boolean
+}
+
+/** github.com/govengers/builder/pkg/api.SetKeyProjectsRequest */
+export interface SetKeyProjectsRequest {
+  projects?: string[]
+  everyProject?: boolean
 }
 
 /** github.com/govengers/builder/pkg/api.Stage */

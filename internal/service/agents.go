@@ -35,6 +35,9 @@ type AgentRecords interface {
 // AgentKeys reads the agents' keys (repository.KeyRepository).
 type AgentKeys interface {
 	ByID(ctx context.Context, id uuid.UUID) (*model.APIKey, error)
+	// AllowsAssignment says whether the key's projects take the assignment's (B175); known is
+	// false where the record has no such assignment.
+	AllowsAssignment(ctx context.Context, id, assignment uuid.UUID) (allowed, known bool, err error)
 }
 
 // AgentLeadership is what the hub reads of the leadership (B81): whether the server leads now,
@@ -87,6 +90,8 @@ type AgentWelcome struct {
 	// Sent, if set, is called once the welcome and its settled frames went out: frames for the
 	// connection wait until then.
 	Sent func()
+	// Scope is what the admitted connection takes (B175): its pool targets are told by it.
+	Scope model.AgentScope
 }
 
 // closeInternalError is the close of a connection the server cannot serve (1011): the agent dials
@@ -102,9 +107,10 @@ const (
 	DisconnectClosed    = "closed"    // the agent closed it, or the network did
 	DisconnectShutdown  = "shutdown"  // the server stops
 	DisconnectUnchecked = "unchecked" // the agent's key could not be checked (1013)
+	DisconnectRebound   = "rebound"   // the key's projects changed (1013, B175)
 )
 
-var disconnectReasons = []string{DisconnectReplaced, DisconnectRevoked, DisconnectIdle, DisconnectMalformed, DisconnectClosed, DisconnectShutdown, DisconnectUnchecked}
+var disconnectReasons = []string{DisconnectReplaced, DisconnectRevoked, DisconnectIdle, DisconnectMalformed, DisconnectClosed, DisconnectShutdown, DisconnectUnchecked, DisconnectRebound}
 
 // The outcomes of a dial, the closed label set of builder_agent_connections_total.
 const (
@@ -201,8 +207,14 @@ type agentLink struct {
 	draining bool
 	// noRoom is what the connection's agent last said of its room: unlike a drain it goes back.
 	noRoom bool
-	// projects are the hello's (B158).
-	projects model.AgentProjects
+	// scope is what the connection takes (B158, B175).
+	scope model.AgentScope
+	// allowed are the frames' gate's answers for this connection, by assignment (B175).
+	allowed map[uuid.UUID]bool
+	// unknown counts the assignments of allowed the record does not have.
+	unknown int
+	// rebound says the connection is closed for its key's projects changing: its end counts so.
+	rebound bool
 }
 
 // AgentHubOptions configure an AgentHub. AgentRecords, AgentKeys, ChangeFeed (the record's
@@ -315,6 +327,9 @@ func (h *AgentHub) Receive(key uuid.UUID, generation int64, frameType string, fr
 	if frameType == protocol.TypePool { // the hub's own: the pool's reports (B91)
 		return h.receivePool(key, generation, frame)
 	}
+	if !h.allowsFrame(key, generation, framesAssignment(frame)) {
+		return nil
+	}
 	if h.observer != nil { // first: a draining agent's slots go before anything is written
 		if err := h.observer.Received(key, generation, frameType, frame); err != nil {
 			return err
@@ -399,7 +414,7 @@ func (h *AgentHub) recordDrains(ctx context.Context) reconcileOutcome {
 // ReceiveLog hands a binary frame of an agent's connection to the observer, if it is the agent's
 // current connection (B89).
 func (h *AgentHub) ReceiveLog(key uuid.UUID, generation int64, frame []byte) error {
-	if h.observer == nil || !h.Current(key, generation) {
+	if h.observer == nil || !h.Current(key, generation) || !h.allowsFrame(key, generation, logsAssignment(frame)) {
 		return nil
 	}
 	return h.observer.ReceivedLog(key, generation, frame)
@@ -620,8 +635,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		return 0, AgentWelcome{}, err
 	}
 	defer unlockKey()
-	generation, forgotten, err := h.connect(ctx, key, hello)
-	hello.Forgotten = forgotten
+	generation, err := h.admission(ctx, key, &hello, connection)
 	if err != nil {
 		return 0, AgentWelcome{}, err
 	}
@@ -640,7 +654,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		connection.Close(protocol.CloseReplaced, "replaced")
 		return generation, AgentWelcome{}, nil
 	}
-	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello), projects: hello.Projects, noRoom: hello.NoRoom})
+	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello), scope: hello.Scope, noRoom: hello.NoRoom})
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
@@ -656,7 +670,44 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 	if err != nil {
 		return 0, AgentWelcome{}, err
 	}
+	welcome.Scope = hello.Scope
 	return generation, welcome, nil
+}
+
+// admission completes the hello with what the server says of it, its scope from the key as read
+// under the key's lock (B175) and a forget of its session (B85), and writes it: the connection's
+// generation. The caller holds the key's lock.
+func (h *AgentHub) admission(ctx context.Context, key uuid.UUID, hello *model.AgentConnection, connection AgentConnection) (int64, error) {
+	bound, err := h.boundProjects(ctx, key, connection)
+	if err != nil {
+		return 0, err
+	}
+	hello.Scope = model.NewAgentScope(bound, hello.Projects)
+	generation, forgotten, err := h.connect(ctx, key, *hello)
+	hello.Forgotten = forgotten
+	return generation, err
+}
+
+// boundProjects reads the projects the key is bound to (B175), under the key's lock. A key the
+// record does not have is bound to none: the record refuses its hello. A key it cannot read
+// refuses the dial as a failed check does.
+func (h *AgentHub) boundProjects(ctx context.Context, id uuid.UUID, connection AgentConnection) (model.KeyProjects, error) {
+	reading, cancel := context.WithTimeout(ctx, agentWriteTimeout)
+	defer cancel()
+	key, err := h.keys.ByID(reading, id)
+	switch {
+	case errors.Is(err, model.ErrNotFound):
+		return model.KeyProjects{}, nil
+	case err == nil:
+		return key.Projects, nil
+	}
+	h.Counted(ConnectionFailed)
+	if admitError := h.Admit(); admitError != nil {
+		connection.Close(protocol.CloseNotLeader, "not the leader")
+		return nil, errors.Join(admitError, err)
+	}
+	connection.Close(protocol.CloseTryAgain, keyUncheckedReason)
+	return nil, fmt.Errorf("read the agent's key: %w", err)
 }
 
 // admitLocked makes link the agent's current connection; the caller holds the hub's mutex.
@@ -671,10 +722,11 @@ func (h *AgentHub) admitLocked(key uuid.UUID, link *agentLink) {
 }
 
 // helloNamed is what a hello names that the record does not hold: the runtime (B150) and the
-// projects (B158).
+// projects (B158), beside the projects its key was bound to then (B175).
 type helloNamed struct {
 	runtime  string
 	projects model.AgentProjects
+	bound    model.KeyProjects
 }
 
 // noteRuntime keeps what a hello names (helloNamed) under its session, so it is read only
@@ -685,7 +737,7 @@ func (h *AgentHub) noteRuntime(key uuid.UUID, hello model.AgentConnection) {
 	if h.runtimes[key] == nil {
 		h.runtimes[key] = map[uuid.UUID]helloNamed{}
 	}
-	h.runtimes[key][hello.Session] = helloNamed{runtime: model.AgentRuntime(hello.Runtime), projects: hello.Projects}
+	h.runtimes[key][hello.Session] = helloNamed{runtime: model.AgentRuntime(hello.Runtime), projects: hello.Projects, bound: hello.Scope.KeyProjects()}
 }
 
 // keepRuntime records that the record holds this session: its runtime stays, and that of the
@@ -709,7 +761,7 @@ func (h *AgentHub) nameUnrecorded(agents []model.Agent) {
 	for index := range agents {
 		agent := &agents[index]
 		named := h.runtimes[agent.KeyID][agent.Session]
-		agent.Runtime, agent.Projects = named.runtime, named.projects
+		agent.Runtime, agent.Projects, agent.KeyProjects = named.runtime, named.projects, named.bound
 		link, connected := h.current[agent.KeyID]
 		agent.NoRoom = connected && link.generation == agent.Generation && link.noRoom
 	}
@@ -737,7 +789,10 @@ func (h *AgentHub) welcome(ctx context.Context, key uuid.UUID, generation int64,
 	if h.observer == nil {
 		return AgentWelcome{Assignments: []protocol.Assign{}}, nil
 	}
-	welcome, err := h.observer.Connected(ctx, key, generation, hello, connection)
+	welcome, err := h.observer.Connected(ctx, key, generation, hello, &knowing{AgentConnection: connection, hub: h, key: key, generation: generation})
+	if err == nil {
+		h.learnWelcome(key, generation, hello, welcome)
+	}
 	if err != nil {
 		if errors.Is(err, errAssignmentsInFlight) || errors.Is(err, errNotConfirmed) {
 			connection.Close(protocol.CloseTryAgain, "the server cannot answer the hello yet; dial again")
@@ -835,9 +890,13 @@ func (h *AgentHub) Disconnect(ctx context.Context, key uuid.UUID, generation int
 		h.absentSince[key] = time.Now()
 		h.pool.forget(key) // its runtime may change before it says hello again
 	}
+	rebound := current && link.rebound
 	h.mutex.Unlock()
 	if !current {
 		return
+	}
+	if rebound && reason == DisconnectUnchecked { // both are a 1013, which is all the socket knows
+		reason = DisconnectRebound
 	}
 	h.disconnect.WithLabelValues(reason).Inc()
 	if h.observer != nil {
@@ -1051,31 +1110,34 @@ func (h *AgentHub) checkKeys(ctx context.Context, keys []uuid.UUID) {
 	we := wideevent.Begin(h.emitter, "agent.keys")
 	defer we.Emit()
 	unit := wideevent.NewContext(ctx, we)
-	closed := 0
+	closed, rebound := 0, 0
 	var failures []error
 	var failed []uuid.UUID
 	defer func() { h.retryChecks(ctx, failed) }()
 	for _, id := range keys {
-		revoked, err := func() (bool, error) {
+		closedFor, err := func() (string, error) {
 			unlockKey, err := h.lockKey(unit, id)
 			if err != nil {
-				return false, err
+				return "", err
 			}
 			defer unlockKey()
 			reading, cancel := context.WithTimeout(unit, agentWriteTimeout) // its own, from the lock on
 			defer cancel()
-			closed, _, err := h.checkKey(reading, id)
-			return closed, err
+			reason, _, err := h.checkKey(reading, id)
+			return reason, err
 		}()
 		if err != nil {
 			failures = append(failures, err)
 			failed = append(failed, id)
 		}
-		if revoked {
+		switch closedFor {
+		case DisconnectRevoked:
 			closed++
+		case DisconnectRebound:
+			rebound++
 		}
 	}
-	we.Int("agents.checked", len(keys)).Int("agents.revoked", closed).Int("agents.check_failed", len(failed))
+	we.Int("agents.checked", len(keys)).Int("agents.revoked", closed).Int("agents.rebound", rebound).Int("agents.check_failed", len(failed))
 	if err := errors.Join(failures...); err != nil {
 		we.Failure(err)
 		return
@@ -1092,13 +1154,14 @@ type keyRefusedError struct {
 func (e *keyRefusedError) Error() string { return "the agent's key: " + e.err.Error() }
 func (e *keyRefusedError) Unwrap() error { return e.err }
 
-// checkKeyLocked closes the agent's connection unless its key is an active agent key, and answers
+// checkKeyLocked closes the agent's connection unless its key is an active agent key bound to
+// what it was admitted with, and answers
 // why it closed it; the caller holds the key's lock. A failed read closes it too: with 4503 while
 // the server does not lead (the dial is refused as at its start), else as checkKey does.
 func (h *AgentHub) checkKeyLocked(ctx context.Context, key uuid.UUID) *keyRefusedError {
 	reading, cancel := context.WithTimeout(ctx, agentWriteTimeout)
 	defer cancel()
-	closed, paused, err := h.checkKey(reading, key)
+	closedFor, paused, err := h.checkKey(reading, key)
 	if paused {
 		h.closeCurrent(key, protocol.CloseNotLeader, "not the leader")
 		return &keyRefusedError{reason: DisconnectUnchecked, err: err}
@@ -1107,34 +1170,71 @@ func (h *AgentHub) checkKeyLocked(ctx context.Context, key uuid.UUID) *keyRefuse
 	case err != nil:
 		wideevent.FromContext(ctx).Err("agent.key_error", err)
 		return &keyRefusedError{reason: DisconnectUnchecked, err: err}
-	case closed:
+	case closedFor == DisconnectRevoked:
 		return &keyRefusedError{reason: DisconnectRevoked, err: model.ErrNotFound}
+	case closedFor == DisconnectRebound:
+		return &keyRefusedError{reason: DisconnectRebound, err: errKeyRebound}
 	}
 	return nil
 }
 
-// checkKey closes the agent's current connection with 4401 unless its key is an active agent key
-// and says whether it closed one; the caller holds the key's lock. A key it cannot read closes
+// checkKey closes the agent's current connection with 4401 unless its key is an active agent key,
+// and with 1013 when the key's projects are no longer those it was admitted with (B175): the next
+// hello takes the new ones. It answers why it closed one, "" for none; the caller holds the key's lock. A key it cannot read closes
 // the connection with 1013 (B82): a check fails closed, and the agent dials again, its key read
 // at the handshake. Not while the server does not lead: a paused leader keeps its agents (B81),
 // and the resume's resynchronisation checks every key again; paused says so, decided once, and
 // err then carries the leadership's error.
-func (h *AgentHub) checkKey(ctx context.Context, id uuid.UUID) (closed, paused bool, err error) {
+func (h *AgentHub) checkKey(ctx context.Context, id uuid.UUID) (closedFor string, paused bool, err error) {
 	key, err := h.keys.ByID(ctx, id)
 	if err != nil && !errors.Is(err, model.ErrNotFound) {
 		if admitError := h.Admit(); admitError != nil {
-			return false, true, errors.Join(admitError, err)
+			return "", true, errors.Join(admitError, err)
 		}
-		h.closeCurrent(id, protocol.CloseTryAgain, "the agent's key could not be checked; dial again")
-		return false, false, err
+		h.closeCurrent(id, protocol.CloseTryAgain, keyUncheckedReason)
+		return "", false, err
 	}
 	if err == nil && key.Active() && key.Role == model.RoleAgent {
-		return false, false, nil
+		if h.closeRebound(id, key.Projects) {
+			return DisconnectRebound, false, nil
+		}
+		return "", false, nil
 	}
 	if h.observer != nil && (err != nil || key.Role == model.RoleAgent) {
 		h.observer.Revoked(id) // an agent's key that was revoked or deleted: its runs end (B82)
 	}
-	return h.closeCurrent(id, protocol.CloseUnauthorized, "the agent's key was revoked"), false, nil
+	if h.closeCurrent(id, protocol.CloseUnauthorized, "the agent's key was revoked") {
+		return DisconnectRevoked, false, nil
+	}
+	return "", false, nil
+}
+
+// errKeyRebound is a key bound anew between the admission of a connection and its check.
+var errKeyRebound = errors.New("the key's projects changed")
+
+// sameKeyProjects says whether two bindings are the same; none (every project) is not the empty one.
+func sameKeyProjects(one, other model.KeyProjects) bool {
+	return (one == nil) == (other == nil) && slices.Equal(one, other)
+}
+
+// keyUncheckedReason closes a connection whose key could not be read.
+const keyUncheckedReason = "the agent's key could not be checked; dial again"
+
+// closeRebound closes the agent's current connection when it was admitted with other projects of
+// its key than bound, and says whether it did.
+func (h *AgentHub) closeRebound(key uuid.UUID, bound model.KeyProjects) bool {
+	h.mutex.Lock()
+	link, found := h.current[key]
+	changed := found && !sameKeyProjects(link.scope.KeyProjects(), bound)
+	if changed {
+		link.rebound = true
+	}
+	h.mutex.Unlock()
+	if !changed {
+		return false
+	}
+	link.connection.Close(protocol.CloseTryAgain, "the key's projects changed; dial again")
+	return true
 }
 
 // closeCurrent closes the agent's current connection with code and says whether it had one.

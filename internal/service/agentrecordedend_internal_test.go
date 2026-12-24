@@ -42,7 +42,7 @@ func TestAMarksFenceComesFromTheRecord(t *testing.T) {
 	} {
 		for way, tell := range map[string]func(dispatch *AgentDispatch, id uuid.UUID, named int64){
 			"a hello": func(dispatch *AgentDispatch, id uuid.UUID, named int64) {
-				_, _, err := dispatch.settledOfHeld(t.Context(), uuid.New(), []model.HeldRun{{Run: id, Fence: named}}, nil)
+				_, _, err := dispatch.settledOfHeld(t.Context(), model.NewAgentScope(nil, nil), uuid.New(), []model.HeldRun{{Run: id, Fence: named}}, nil)
 				require.NoError(t, err)
 			},
 			"a refused report": func(dispatch *AgentDispatch, id uuid.UUID, named int64) {
@@ -193,7 +193,7 @@ func TestADeliveryDuringAWelcomeSendsNoEndedRun(t *testing.T) {
 		dispatch.mutex.Unlock()
 
 		dispatch.mutex.Lock()
-		dispatch.welcomeAssignments(agent, map[uuid.UUID]int64{id: 1}, model.AgentConnection{Session: agent.session}, heldRecord{}, helloActions{})
+		dispatch.welcomeAssignments(agent, map[uuid.UUID]int64{id: 1}, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: agent.session}, heldRecord{}, helloActions{})
 		dispatch.mutex.Unlock()
 
 		agent.sending.Lock()

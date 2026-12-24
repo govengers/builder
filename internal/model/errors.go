@@ -82,3 +82,12 @@ func (v violations) err() error {
 // ErrCatchingUp is a request about a project a new leader has not caught up with yet (B166): it is
 // tried again shortly, as one a collection keeps out is.
 var ErrCatchingUp = fmt.Errorf("the server is catching up after a takeover: %w", ErrObjectsCollected)
+
+// ErrKeyExcludes is what an agent's frame would write of a run its key does not allow, its
+// projects or its revocation (B82, B175): nothing is written. It is no final answer: the key's
+// projects may change back.
+var ErrKeyExcludes = errors.New("the agent's key does not allow the run's project")
+
+// ErrKeyUnread is an agent's request whose key's projects could not be checked (B175): it is
+// refused and tried again, never let through and never answered as not found.
+var ErrKeyUnread = errors.New("the key's projects could not be checked")

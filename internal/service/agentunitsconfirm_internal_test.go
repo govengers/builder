@@ -22,7 +22,7 @@ func TestAWelcomeSendsTheRaisedFenceOfAnAssignmentItsAgentHolds(t *testing.T) {
 	run := unitsRunOn(agent)
 	unit := heldUnitOf(agent, run.ID)
 	unit.Payload, unit.Fence = unitPayload(), 2
-	hello := model.AgentConnection{Holding: []model.HeldRun{{Run: unit.ID, Fence: 1}}}
+	hello := model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Holding: []model.HeldRun{{Run: unit.ID, Fence: 1}}}
 
 	frames := dispatch.redeliver(agent, hello, []model.Run{run}, []model.Assignment{unit}, helloActions{})
 

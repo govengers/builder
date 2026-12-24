@@ -50,7 +50,7 @@ func newGiven(t *testing.T) *given {
 	agent.runs, agent.free = 1, 1
 	hub := hubHolding(agent)
 	hub.grace, hub.checking, hub.checked = time.Minute, map[uuid.UUID]bool{}, make(chan struct{}, 1)
-	hub.current = map[uuid.UUID]*agentLink{agent.key: {}}
+	hub.current = map[uuid.UUID]*agentLink{agent.key: {scope: model.NewAgentScope(nil, nil)}}
 	dispatch.hub = hub
 	dispatch.verdictBackoff = func(int) time.Duration { return time.Millisecond }
 	dispatch.runningRuns = func(context.Context) ([]model.Run, error) {
@@ -572,7 +572,7 @@ func TestAWelcomeSendsNothingItsReadNoLongerShows(t *testing.T) {
 	dispatch.mutex.Unlock()
 
 	dispatch.mutex.Lock()
-	dispatch.welcomeAssignments(fixture.agent, before, model.AgentConnection{Session: fixture.agent.session}, heldRecord{}, helloActions{})
+	dispatch.welcomeAssignments(fixture.agent, before, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: fixture.agent.session}, heldRecord{}, helloActions{})
 	dispatch.mutex.Unlock()
 	dispatch.deliverLacking()
 
@@ -675,7 +675,7 @@ func TestOnlyAFinalEndRefusesALaterFence(t *testing.T) {
 		"a hello naming a rejected fence": func(t *testing.T, fixture *given) {
 			fixture.register(fixture.commandRun(2))
 			fixture.record(func() { fixture.running = []model.Run{fixture.commandRun(2)} })
-			_, _, err := fixture.dispatch.settledOfHeld(t.Context(), fixture.agent.key, []model.HeldRun{{Run: fixture.id, Fence: 1}}, nil)
+			_, _, err := fixture.dispatch.settledOfHeld(t.Context(), model.NewAgentScope(nil, nil), fixture.agent.key, []model.HeldRun{{Run: fixture.id, Fence: 1}}, nil)
 			require.NoError(t, err)
 			fixture.resume(t)
 			require.Contains(t, fixture.dispatch.running, fixture.id)
@@ -740,7 +740,7 @@ func TestAHelloOfARefusedFenceBringsNoCancelledRunBack(t *testing.T) {
 
 	dispatch.mutex.Lock()
 	dispatch.welcomeAssignments(fixture.agent, before,
-		model.AgentConnection{Session: fixture.agent.session, Holding: []model.HeldRun{{Run: fixture.id, Fence: 1}}}, heldRecord{}, helloActions{})
+		model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: fixture.agent.session, Holding: []model.HeldRun{{Run: fixture.id, Fence: 1}}}, heldRecord{}, helloActions{})
 	dispatch.mutex.Unlock()
 	dispatch.deliverLacking()
 

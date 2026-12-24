@@ -31,6 +31,8 @@ type entry struct {
 	mode string
 	id   string
 	path string
+	// size is a file's or a link's length in bytes, 0 for a directory.
+	size int64
 }
 
 func (e entry) isDirectory() bool { return e.mode == modeDirectory }
@@ -39,7 +41,7 @@ func (e entry) isDirectory() bool { return e.mode == modeDirectory }
 // path bound. A longer record is a path no workspace holds, refused before more of it is read.
 const listingBuffer = 8 << 10
 
-// eachEntry hands every entry of tree to visit as `ls-tree -r -t -z` streams it, a directory
+// eachEntry hands every entry of tree to visit as `ls-tree -r -t -l -z` streams it, a directory
 // before its entries, and stops git at the first entry a workspace cannot hold or the first error
 // of visit. It keeps no entry: its memory is one record's.
 func (w *Workspaces) eachEntry(ctx context.Context, source, tree string, visit func(entry) error) error {
@@ -50,7 +52,7 @@ func (w *Workspaces) eachEntry(ctx context.Context, source, tree string, visit f
 	output := pipes[0]
 	listing, stop := context.WithCancel(ctx)
 	defer stop()
-	listed := w.start(listing, gitCall{gitDirectory: source, arguments: []string{"ls-tree", "-r", "-t", "-z", "--full-tree", tree}, stdout: output.writer}, output.writer)
+	listed := w.start(listing, gitCall{gitDirectory: source, arguments: []string{"ls-tree", "-r", "-t", "-l", "-z", "--full-tree", tree}, stdout: output.writer}, output.writer)
 	waited := false
 	defer func() {
 		if !waited { // visit panicked: git is stopped and waited for before the panic goes on
@@ -100,14 +102,23 @@ func readEntries(reader *bufio.Reader, visit func(entry) error) error {
 	}
 }
 
-// parseEntry reads one record of `ls-tree -z`: "<mode> <type> <id>\t<path>".
+// parseEntry reads one record of `ls-tree -l -z`: "<mode> <type> <id> <size>\t<path>", the size
+// padded and "-" for what has none.
 func parseEntry(record string) (entry, error) {
 	header, path, found := strings.Cut(record, "\t")
 	fields := strings.Fields(header)
-	if !found || len(fields) != 3 || path == "" {
+	if !found || len(fields) != 4 || path == "" {
 		return entry{}, fmt.Errorf("workspace: an ls-tree record git did not write: %q", record)
 	}
-	return entry{mode: fields[0], id: fields[2], path: path}, nil
+	listed := entry{mode: fields[0], id: fields[2], path: path}
+	if fields[1] == "blob" {
+		size, err := strconv.ParseInt(fields[3], 10, 64)
+		if err != nil || size < 0 {
+			return entry{}, fmt.Errorf("workspace: ls-tree answered the size %q of %s", fields[3], path)
+		}
+		listed.size = size
+	}
+	return listed, nil
 }
 
 // checkEntry refuses what no workspace can hold, as the tree's own fault (B92).

@@ -906,3 +906,45 @@ func BatchSetKeyCacheWriter(parameters SetKeyCacheWriterParameters, body api.Set
 	call.Body = encoded
 	return call, nil
 }
+
+// SetKeyProjectsParameters are the parameters of SetKeyProjects.
+type SetKeyProjectsParameters struct {
+	// ID: path parameter; required.
+	ID uuid.UUID
+}
+
+func (parameters SetKeyProjectsParameters) wire() (client.Parameters, error) {
+	wire := client.Parameters{}
+	wire.SetPath("id", parameters.ID)
+	return wire, nil
+}
+
+// SetKeyProjects calls POST /api/v1/keys/{id}/projects, answering 200, under the Idempotency-Key of
+// options (D16; a fresh one for nil).
+func (c *Client) SetKeyProjects(ctx context.Context, parameters SetKeyProjectsParameters, body api.SetKeyProjectsRequest, options *client.CallOptions) (*api.KeyItem, error) {
+	wire, err := parameters.wire()
+	if err != nil {
+		return nil, err
+	}
+	var response api.KeyItem
+	if err := c.runtime.Call(ctx, &client.Call{Method: "POST", Path: "/keys/{id}/projects", Parameters: wire, Body: body, IdempotencyKey: idempotencyKey(options)}, &response); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
+// BatchSetKeyProjects is a SetKeyProjects call as one call of a batch (D47, Client.Batch).
+func BatchSetKeyProjects(parameters SetKeyProjectsParameters, body api.SetKeyProjectsRequest) (livewire.BatchCall, error) {
+	call := livewire.BatchCall{Target: "setKeyProjects"}
+	wire, err := parameters.wire()
+	if err != nil {
+		return call, err
+	}
+	call.Parameters = wire
+	encoded, err := json.Marshal(body)
+	if err != nil {
+		return call, err
+	}
+	call.Body = encoded
+	return call, nil
+}

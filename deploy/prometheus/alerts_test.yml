@@ -68,7 +68,7 @@ tests:
         alertname: BuilderNoLeader
         exp_alerts:
           - exp_labels: {severity: critical, job: builder}
-            exp_annotations: {summary: "no server leads", description: &hung "If the database's primary hangs, delete its pod: kubectl delete pod <primary> --grace-period=5 (not proven for a hung disk)."}
+            exp_annotations: {summary: "no server leads", description: &hung "If the database's primary hangs, end PostgreSQL in it, then delete its pod: kubectl exec <primary> -c postgres -- pkill -KILL -x postgres; kubectl delete pod <primary> --grace-period=5 --wait=false. Deleting the pod alone does not help while its disk hangs."}
       - eval_time: 4m
         alertname: BuilderNoLeader
         exp_alerts: []

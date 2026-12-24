@@ -103,7 +103,8 @@ func NewAgentBlobs(options *AgentBlobsOptions) (*AgentBlobs, error) {
 
 // Authorize answers what the assignment of the agent key that secret is, is of:
 // auth.ErrUnauthenticated for anything but an active key of the role agent, model.ErrNotFound for
-// an assignment the agent does not hold, an unknown one alike.
+// an assignment the agent does not hold or one of a project its key does not allow (B175), an
+// unknown one alike.
 func (a *AgentBlobs) Authorize(ctx context.Context, secret string, assignment uuid.UUID) (AssignedRun, error) {
 	key, err := authenticateAgent(ctx, a.keys, secret)
 	if err != nil {
@@ -115,6 +116,9 @@ func (a *AgentBlobs) Authorize(ctx context.Context, secret string, assignment uu
 		return AssignedRun{}, fmt.Errorf("agent blobs: the agent holds no assignment %s: %w", assignment, model.ErrNotFound)
 	}
 	wideevent.FromContext(ctx).UUID("run.id", assigned.Run).UUID("project.id", assigned.Project)
+	if err := allowedByKey(ctx, a.keys, *key, assigned.Project); err != nil {
+		return AssignedRun{}, fmt.Errorf("agent blobs: %w", err)
+	}
 	assigned.Assignment, assigned.Caller = assignment, actor.IdentityOf(*key)
 	return assigned, nil
 }

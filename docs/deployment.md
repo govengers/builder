@@ -13,6 +13,9 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 
 ## Changes an upgrade needs
 
+- **Agent keys bound to projects (design B175). No step to upgrade; a way back needs one.** An older server ignores
+  the list: a bound key is open to every project again, and nothing says so. **Revoke every bound key before going
+  back** (the Keys page shows them), and issue new ones after returning.
 - **An upgrade of servers with standbys (`STANDBYS=true`) from a release without the replica routes
   (`/api/v1/replicas/`, design B166) is not rolling: stop all of them once** and start the new release, since a new
   standby has nothing to copy from an old leader. The new release requires `SEAL_KEYS` with standbys.
@@ -338,8 +341,22 @@ fails for the third time over a write therefore kills PostgreSQL's processes in 
 container is ended. Applying it, and every change of the script, replaces the instances one by one. At every update of
 the operator compare its probes with the script: where the container, a path, the port or the scheme of its probes
 changed, the patch no longer applies and no new instance pod is made until it is fitted or removed: an instance lost
-meanwhile stays lost. The script is tested against PostgreSQL in a container (`just test-database-probe`); it has not
-yet been proven against a frozen disk on a cluster.
+meanwhile stays lost. The script is tested against PostgreSQL in a container (`just test-database-probe`). It was tried
+three times in a kind cluster with operator 1.30.3 and the primary's disk frozen for 180 s: another instance took the
+first commit 59 to 65 s after the freeze, while the disk still hung. On a disk that took over 7 s for each write it
+ended nothing. While a disk is that slow, each write that outlasts its probe leaves an ended `dd` in the container,
+about 6 a minute, since the container's first process collects only ended processes called `postgres`; each takes a
+process number (the kubelet's `podPidsLimit`, where set) until the instance's pod is restarted.
+
+**By hand**, when the primary hangs and nothing takes over, end PostgreSQL in it, then delete its pod:
+
+```sh
+kubectl exec <primary> -c postgres -- pkill -KILL -x postgres
+kubectl delete pod <primary> --grace-period=5 --wait=false
+```
+
+Tried with operator 1.30.3 and a disk frozen for 180 s: another instance took the first commit 21 s after the
+command, while the disk still hung. Deleting the pod alone did not end the outage before the disk answered again.
 
 Leadership: one server per data directory leads one database. The data directory's flock admits one process;
 a second one on the same directory waits for it as a standby, says so on the wide event `startup.data_lock`,
@@ -566,6 +583,13 @@ An agent takes every project's runs and pulls every project's image. `PROJECTS` 
 names, separated by commas (design B158): for a host or a cluster that may only run trusted code. The server gives it
 no other project's work, and the agent refuses it itself. A run of a project no connected agent takes stays `queued`.
 The Fleet page names a restricted agent's projects and marks a name no project has.
+
+`PROJECTS` is the agent's own word, no border: whoever holds the key of an agent can dial without it, get the runs of
+every project, read their repositories and report them green. For a host you do not control, or one with sessions of
+others on it, **bind its key to projects** (design B175): on the Keys page at the key's creation or later ("Projects"),
+or `builder api set-key-projects`. The agent then takes what both its key and its `PROJECTS` allow, and can report on
+nothing else. A change takes effect at once: the server closes the agent's connection and the agent dials again, so
+no restart is needed; its runs of projects it may no longer judge end `errored`.
 
 For a registry that wants a login, set all three on each agent, for an account that may only pull:
 

@@ -440,9 +440,13 @@ func (q *Queries) RemoveRunBlobs(ctx context.Context, ids []uuid.UUID) (RemoveRu
 }
 
 const shareRunningAssignment = `-- name: ShareRunningAssignment :one
-SELECT id FROM assignments
-WHERE id = $1 AND run_id = $2 AND agent_id = $3 AND fence = $4 AND state = 'assigned'
-FOR SHARE
+SELECT assignments.id FROM assignments
+JOIN api_keys ON api_keys.id = assignments.agent_id
+JOIN runs ON runs.id = assignments.run_id
+JOIN projects ON projects.id = runs.project_id
+WHERE assignments.id = $1 AND assignments.run_id = $2 AND assignments.agent_id = $3 AND assignments.fence = $4
+  AND assignments.state = 'assigned' AND (api_keys.projects IS NULL OR projects.name = ANY(api_keys.projects))
+FOR SHARE OF assignments
 `
 
 type ShareRunningAssignmentParams struct {
@@ -454,7 +458,9 @@ type ShareRunningAssignmentParams struct {
 
 // The assignment an upload writes for, while it still runs as that agent's with that fence (B144):
 // shared until the transaction ends, so it cannot settle under the row being written. After the
-// run's lock (LockRunForBlobs), the one lock order (B143).
+// run's lock (LockRunForBlobs), the one lock order (B143). None where the agent's key does not
+// allow the run's project (B175): the write holds the key's row already, so a binding that
+// committed while the bytes came is seen, and one that comes later waits for this write.
 func (q *Queries) ShareRunningAssignment(ctx context.Context, arg ShareRunningAssignmentParams) (uuid.UUID, error) {
 	row := q.db.QueryRow(ctx, shareRunningAssignment,
 		arg.ID,

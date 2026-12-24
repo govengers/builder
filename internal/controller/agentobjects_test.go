@@ -50,20 +50,33 @@ func assignedToAnAgent(t *testing.T) heldRun {
 // assignedOn is assignedToAnAgent on an application of the test's.
 func assignedOn(t *testing.T, application *testapplication.Application) heldRun {
 	t.Helper()
-	newProject(t, application, "builder")
-	_, key := application.IssueAgentKey(t, "agent-1")
+	return assignedRunOf(t, application, "builder", "agent-1")
+}
+
+// assignedRunOf makes the project, and a pushed run of it that an agent of a new key holds.
+func assignedRunOf(t *testing.T, application *testapplication.Application, project, name string) heldRun {
+	t.Helper()
+	newProject(t, application, project)
+	_, key := application.IssueAgentKey(t, name)
 	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	agent.Hello(testapplication.NewHello())
 	agent.Capacity(2, 1, 0)
-	requested := requestRun(t, application, "builder")
+	assign, tree := pushedTo(t, application, agent, project)
+	return heldRun{application: application, agent: agent, key: key, assign: assign, tree: tree}
+}
+
+// pushedTo pushes a run of the project, which the agent takes: its assignment and pushed tree.
+func pushedTo(t *testing.T, application *testapplication.Application, agent *testapplication.FakeAgent, project string) (protocol.Assign, string) {
+	t.Helper()
+	requested := requestRun(t, application, project)
 	caller := testapplication.NewCheckout(t)
 	caller.Write("main.go", "package main\n")
 	commit := caller.Snapshot()
-	output, err := caller.Push(remoteOf(application, "builder"), requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
+	output, err := caller.Push(remoteOf(application, project), requested.ID.String(), *requested.PushToken, commit+":"+requested.RefName)
 	require.NoError(t, err, output)
 	var assign protocol.Assign
 	agent.Read(protocol.TypeAssign, &assign)
-	return heldRun{application: application, agent: agent, key: key, assign: assign, tree: caller.Git("rev-parse", commit+"^{tree}")}
+	return assign, caller.Git("rev-parse", commit+"^{tree}")
 }
 
 // objectsRequest is a request on a project's two routes (B134); the zero value of a field is the

@@ -11,6 +11,12 @@ export const roles: { value: Role; label: string; hint: string }[] = [
   { value: 'agent', label: 'agent', hint: 'only dials the agents’ socket (B82): signs no browser in, reads nothing' },
 ]
 
+/** The project names a field holds: separated by commas or spaces, each once. */
+export const parseProjects = (text: string): string[] => [...new Set(text.split(/[\s,]+/).filter(Boolean))]
+
+/** The hint of the field that binds an agent key to projects (B175). */
+export const projectsHint = 'Project names, separated by commas. The key’s agent takes these only and can report on no other.'
+
 /** What a create that failed leaves the form with. */
 export type CreateFailure =
   /** The call ran, its answer with the secret is gone (D91): revoke that key and create another. */
@@ -44,4 +50,11 @@ export function revokeFailure(error: unknown): string {
   if (error instanceof ApiError && error.code === 'not_found') return 'That key no longer exists.'
   if (isPaused(error)) return `The key was not revoked: ${pausedSentence}.`
   return 'The key was not revoked.'
+}
+
+export function bindFailure(error: unknown): string {
+  if (error instanceof ApiError && error.fields['projects'] !== undefined) return error.fields['projects']
+  if (error instanceof ApiError && error.code === 'not_found') return 'That key no longer exists.'
+  if (isPaused(error)) return `The key’s projects were not changed: ${pausedSentence}.`
+  return 'The key’s projects were not changed.'
 }
