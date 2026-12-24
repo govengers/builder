@@ -122,6 +122,47 @@ func TestAHangingLastLookEndsWithItsBound(t *testing.T) {
 	require.Equal(t, model.RunStateWaiting, kept.run(t, run.ID).State)
 }
 
+// basesOnce is a repository that notes the most often it was asked for one tree's base in one call.
+type basesOnce struct {
+	*git.Repositories
+	most atomic.Int64
+}
+
+func (r *basesOnce) EnsureBaseCommits(ctx context.Context, project uuid.UUID, trees []string) error {
+	times := map[string]int64{}
+	for _, tree := range trees {
+		times[tree]++
+		r.most.Store(max(r.most.Load(), times[tree]))
+	}
+	return r.Repositories.EnsureBaseCommits(ctx, project, trees)
+}
+
+// The refs of many runs on one tree are one base commit to write: each time it is asked for while
+// the repository lacks it is a git process of its own, out of the pass's bound.
+func TestACatchUpAsksForTheBaseOfATreeOnce(t *testing.T) {
+	t.Parallel()
+	kept := newKeeping(t, testapplication.ExecutionOptions{}, 0)
+	kept.caller.Write("main.go", "package main\n")
+	commit := kept.snapshot(t, "")
+	run := kept.push(t, commit)
+	kept.loseRepository(t)
+	remote := kept.application.Execution.Remote
+	require.NoError(t, remote.Ensure(t.Context(), kept.project))
+	for number := range 3 {
+		kept.caller.Git("push", "--quiet", remote.Path(kept.project), fmt.Sprintf("%s:refs/accepted/01912345-1234-7000-8000-%012x", commit, number))
+	}
+	bases := &basesOnce{Repositories: remote}
+	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{Record: kept.record, Remote: bases, RunService: kept.application.Runs})
+	require.NoError(t, err)
+
+	require.NoError(t, caughtUp.Lead(t.Context()))
+
+	require.Equal(t, int64(1), bases.most.Load())
+	base, err := git.BaseCommitID(run.Tree)
+	require.NoError(t, err)
+	kept.caller.Git("-C", remote.Path(kept.project), "cat-file", "-e", base)
+}
+
 // A listing of more than 4 MiB of refs is read to its end: the pin of an ended run among them
 // still gives the run that leans on it its base.
 func TestAListingBeyondTheCapturedBoundLosesNoRef(t *testing.T) {

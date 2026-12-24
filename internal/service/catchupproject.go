@@ -283,6 +283,8 @@ func (p *projectCatchUp) writeBases(ctx context.Context) (map[uuid.UUID]git.RunC
 			}
 		}
 	}
+	slices.Sort(trees)
+	trees = slices.Compact(trees) // many runs of one tree are one commit, whose write is a git each
 	if err := p.remote.EnsureBaseCommits(ctx, p.project, trees); err != nil {
 		p.passing(ctx, fmt.Errorf("write the base commits: %w", err))
 	}
