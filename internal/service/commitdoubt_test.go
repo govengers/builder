@@ -150,7 +150,9 @@ func (d *doubted) execute(t *testing.T, statement string, arguments ...any) {
 }
 
 // nothingUntilConfirmed requires that the agent gets no frame while the leader is paused, then has
-// it resume and requires that its connection ends with nothing about the assignment sent.
+// it resume and requires that its connection ends with nothing about the assignment sent. It returns
+// once the server leads: the connections are closed before it does, and a dial in between is
+// refused.
 func (d *doubted) nothingUntilConfirmed(t *testing.T) {
 	t.Helper()
 	for {
@@ -167,6 +169,7 @@ func (d *doubted) nothingUntilConfirmed(t *testing.T) {
 			var closed *websocket.CloseError
 			require.True(t, errors.As(err, &closed), "the connection ended with %v", err)
 			require.Equal(t, protocol.CloseNotLeader, closed.Code)
+			awaitLeaderState(t, d.application.Leader, leadership.StateLeading)
 			return
 		}
 		requireNothingOfAnAssignment(t, frame)

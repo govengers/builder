@@ -126,7 +126,9 @@ func commitWaits(t *testing.T, test, probe *pgx.Conn) bool {
 	done := make(chan error, 1)
 	pid := probe.PgConn().PID()
 	go func() {
-		_, err := probe.Exec(t.Context(), "SELECT txid_current()") // a transaction id makes its commit a record
+		// A commit waits only for what its transaction wrote before it: a transaction id alone writes
+		// nothing, and waited only as the one of 32768 that extends the commit log.
+		_, err := probe.Exec(t.Context(), "SELECT pg_logical_emit_message(true, 'probe', '')")
 		done <- err
 	}()
 	for {
