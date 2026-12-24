@@ -5,6 +5,33 @@ import { LogBuffer } from './buffer'
 const text = (line: { segments: { text: string }[] }): string => line.segments.map((segment) => segment.text).join('')
 const encode = (value: string): Uint8Array => new TextEncoder().encode(value)
 
+/**
+ * What a run cost, in counts a busy host does not change: the characters its string searches passed
+ * over, and how often and how many bytes it decoded. Seconds would fail with the host's load.
+ */
+function work(run: () => void): { searched: number; decodes: number; decoded: number } {
+  const done = { searched: 0, decodes: 0, decoded: 0 }
+  const indexOf = String.prototype.indexOf
+  const decode = TextDecoder.prototype.decode
+  String.prototype.indexOf = function (this: string, search: string, from = 0): number {
+    const found = indexOf.call(this, search, from)
+    done.searched += Math.max(0, (found === -1 ? this.length : found + 1) - from)
+    return found
+  }
+  TextDecoder.prototype.decode = function (this: TextDecoder, input, options): string {
+    done.decodes++
+    done.decoded += input?.byteLength ?? 0
+    return decode.call(this, input, options)
+  }
+  try {
+    run()
+  } finally {
+    String.prototype.indexOf = indexOf
+    TextDecoder.prototype.decode = decode
+  }
+  return done
+}
+
 /** A buffer fed the text in chunks of the given sizes, the rest in one. */
 function buffer(value: string, ...sizes: number[]): LogBuffer {
   const log = new LogBuffer()
@@ -100,9 +127,10 @@ describe('buffer', () => {
     const before = process.memoryUsage().heapUsed
     const log = new LogBuffer()
     const chunk = encode('x\n'.repeat(32_768))
-    const started = performance.now()
-    for (let sent = 0; sent < 16 << 20; sent += chunk.byteLength) log.append(chunk)
-    expect(performance.now() - started).toBeLessThan(5000)
+    const done = work(() => {
+      for (let sent = 0; sent < 16 << 20; sent += chunk.byteLength) log.append(chunk)
+    })
+    expect(done.decoded).toBeLessThanOrEqual(16 << 20) // every byte once
     Bun.gc(true)
     const grown = process.memoryUsage().heapUsed - before
     expect(log.count).toBe(8 << 20)
@@ -111,12 +139,16 @@ describe('buffer', () => {
     expect(grown).toBeLessThan(160 << 20)
   })
 
-  test('16 MiB of short plain lines in one chunk scan in linear time', () => {
+  test('short plain lines in one chunk are scanned in linear time', () => {
     const log = new LogBuffer()
-    const started = performance.now()
-    log.append(encode('ab\n'.repeat((16 << 20) / 3)))
-    expect(log.count).toBe(Math.floor((16 << 20) / 3))
-    expect(performance.now() - started).toBeLessThan(3000)
+    const block = 'ab\n'.repeat(1 << 16)
+    const done = work(() => {
+      log.append(encode(block))
+      expect(log.count).toBe(1 << 16)
+    })
+    // one search for line feeds and one for escapes over the block, never a search per line to its end
+    expect(done.searched).toBeGreaterThan(block.length / 2)
+    expect(done.searched).toBeLessThan(3 * block.length)
   })
 
   test('a mebibyte in one-byte frames costs about its size', () => {
@@ -124,22 +156,27 @@ describe('buffer', () => {
     Bun.gc(true)
     const before = process.memoryUsage().heapUsed
     const log = new LogBuffer()
-    const started = performance.now()
-    for (let index = 0; index < frames.byteLength; index++) log.append(frames.subarray(index, index + 1))
-    expect(log.count).toBeGreaterThan(61_000)
-    expect(performance.now() - started).toBeLessThan(3000)
+    const done = work(() => {
+      for (let index = 0; index < frames.byteLength; index++) log.append(frames.subarray(index, index + 1))
+      expect(log.count).toBeGreaterThan(61_000)
+    })
+    expect(done.decodes).toBeLessThanOrEqual(2) // decoded in batches, never per frame
+    expect(done.decoded).toBe(1 << 20)
     Bun.gc(true)
     expect(process.memoryUsage().heapUsed - before).toBeLessThan(16 << 20)
     expect(log.size).toBe(1 << 20)
   })
 
-  test('16 MiB of coloured test output parse in a few seconds', () => {
+  test('16 MiB of coloured test output are parsed in linear time', () => {
     const chunk = encode('\u001b[32mok\u001b[0m   github.com/example/project/internal/package 0.123s coverage: 81.2% of statements\n'.repeat(8192))
     const log = new LogBuffer()
-    const started = performance.now()
-    for (let sent = 0; sent < 16 << 20; sent += chunk.byteLength) log.append(chunk)
-    for (let index = 0; index < 200; index++) log.line(index * 700)
-    expect(performance.now() - started).toBeLessThan(5000)
+    const done = work(() => {
+      for (let sent = 0; sent < 16 << 20; sent += chunk.byteLength) log.append(chunk)
+      for (let index = 0; index < 200; index++) log.line(index * 700)
+    })
+    expect(done.decoded).toBeLessThanOrEqual(log.size) // every byte once
+    expect(done.searched).toBeGreaterThan(8 << 20)
+    expect(done.searched).toBeLessThan(3 * (16 << 20))
     expect(log.count).toBeGreaterThan(150_000)
   })
 })

@@ -330,6 +330,16 @@ Prerequisites of version 1:
   `application_name = builder:<installation id>:<process id>`, and the leader ends those of a former process
   before it reconciles.
 
+**By hand**, when the primary hangs and nothing takes over, end PostgreSQL in it, then delete its pod:
+
+```sh
+kubectl exec <primary> -c postgres -- pkill -KILL -x postgres
+kubectl delete pod <primary> --grace-period=5 --wait=false
+```
+
+Tried with operator 1.30.3 and a disk frozen for 180 s: another instance took the first commit 21 s after the
+command, while the disk still hung. Deleting the pod alone did not end the outage before the disk answered again.
+
 Leadership: one server per data directory leads one database. The data directory's flock admits one process;
 a second one on the same directory waits for it as a standby, says so on the wide event `startup.data_lock`,
 answers `/api/health` with 200 and `/api/ready` and every other route with 503 until the first one ended. Then it

@@ -394,20 +394,38 @@ func (h *heldRequest) neverASuccess(t *testing.T) {
 	require.NoError(t, <-h.outcome)
 }
 
-// handOver stops the leader and answers how long the standby took to lead.
-func handOver(t *testing.T, leader, standby *builder) time.Duration {
+// handOver stops the leader and waits until the standby leads and the leader has ended in order.
+func handOver(t *testing.T, leader, standby *builder) {
 	t.Helper()
 	stopped := time.Now()
 	require.NoError(t, leader.process.Process.Signal(syscall.SIGTERM))
 	standby.events.await(t, takeover, leads)
-	took := time.Since(stopped)
-	t.Logf("the standby led %s after the leader's stop", took.Round(time.Millisecond))
+	t.Logf("the standby led %s after the leader's stop", time.Since(stopped).Round(time.Millisecond))
 	<-leader.exited
 	require.NoError(t, *leader.exit)
-	return took
 }
 
-// A leader told to stop hands over at once: an idle one in well under its bounds.
+// The drain's cut (handoverCut of cmd/server): what a stopping leader still has under way is
+// reset then.
+const drainCut = 3 * time.Second
+
+// drainOf is a stopped leader's account of its drain: how long it waited for what was under way
+// and how many connections it reset.
+func drainOf(t *testing.T, leader *builder) (waited time.Duration, cut int) {
+	t.Helper()
+	event := leader.events.await(t, takeover, named("shutdown.handover"))
+	drain, _ := event["shutdown"].(map[string]any)
+	milliseconds, ok := drain["in_flight_ms"].(float64)
+	require.True(t, ok, "%v", event)
+	connections, ok := drain["cut_connections"].(float64)
+	require.True(t, ok, "%v", event)
+	require.NotContains(t, event, "degraded")
+	return time.Duration(milliseconds) * time.Millisecond, int(connections)
+}
+
+// A leader told to stop hands over at once: an idle one waits for none of its bounds. That is
+// shown by what it says and how it ends, not by the time the takeover took, which on a busy host
+// is mostly the next leader's own start.
 func TestAStoppedIdleLeaderHandsOverAtOnce(t *testing.T) {
 	t.Parallel()
 	leader, standby := startStandbys(t)
@@ -418,7 +436,13 @@ func TestAStoppedIdleLeaderHandsOverAtOnce(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = scraper.Close() })
 
-	require.Less(t, handOver(t, leader, standby), 2500*time.Millisecond)
+	handOver(t, leader, standby) // it exited 0: the last resort did not end it
+
+	waited, cut := drainOf(t, leader)
+	require.Zero(t, cut)
+	require.Less(t, waited, drainCut, "the drain did not wait for its cut")
+	acknowledged := leader.events.await(t, takeover, named("replica.handover"))
+	require.Equal(t, map[string]any{"acknowledged": true}, acknowledged["replica"], "the wait for the standby did not run out")
 }
 
 // One with a request that never ends hands over at the cut, and that request gets no answer that
@@ -428,10 +452,11 @@ func TestAStoppedLeaderCutsARequestThatNeverEnds(t *testing.T) {
 	leader, standby := startStandbys(t)
 	held := hold(t, leader)
 
-	took := handOver(t, leader, standby)
+	handOver(t, leader, standby) // it exited 0: cut at drainCut, not ended by the last resort
 
-	require.Less(t, took, 6500*time.Millisecond)
-	require.Greater(t, took, 2*time.Second, "it was given its time")
+	waited, cut := drainOf(t, leader)
+	require.GreaterOrEqual(t, waited, drainCut, "it was given its time")
+	require.Positive(t, cut)
 	held.neverASuccess(t)
 }
 
@@ -486,8 +511,7 @@ func TestAStoppedLeaderCutsAPushBeforeItsRunIsCommitted(t *testing.T) {
 		t.Fatal("the leader does not end")
 	}
 	t.Logf("the leader ended %s after its stop", time.Since(stopped).Round(time.Millisecond))
-	require.Less(t, time.Since(stopped), 4500*time.Millisecond, "cut at 3 s, not ended by the last resort")
-	require.NoError(t, *leader.exit)
+	require.NoError(t, *leader.exit, "cut at drainCut, not ended by the last resort")
 	select {
 	case err := <-pushed:
 		require.Error(t, err, "a push whose run was not committed: %s", said)
