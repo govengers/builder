@@ -268,7 +268,7 @@ func TestEveryEndToEndTestRunsInExactlyOnePart(t *testing.T) {
 	require.Contains(t, justfile, "\n"+`test-takeover: e2e-build (_e2e-suite ("-run " + takeover_cases + " -parallel " + takeover_parallel) "takeover")`+"\n")
 	require.Contains(t, body(t, justfile, "test-e2e"), `_e2e-suite "-skip {{takeover_cases}}"`)
 	pattern := regexp.MustCompile(declared[1])
-	apart := []string{"takeover_test.go", "faults_test.go", "standbyfaults_test.go", "quiet_test.go", "gone_test.go"}
+	apart := []string{"takeover_test.go", "faults_test.go", "standbyfaults_test.go", "output_test.go", "quiet_test.go", "gone_test.go"}
 	files, err := filepath.Glob("../e2e/*_test.go")
 	require.NoError(t, err)
 	taken := 0

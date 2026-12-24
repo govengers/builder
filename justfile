@@ -246,7 +246,7 @@ _e2e-suite flags="" report="e2e":
     go tool covdata percent -i=sandbox/coverage
     "{{just_executable()}}" test-budget sandbox/{{report}}.json
 
-# The takeover cases of the end-to-end suite, two servers and an agent, wait out real timeouts: they are a part of
+# The takeover cases of the end-to-end suite, servers with standbys mostly, wait out real timeouts: they are a part of
 # their own, which test-e2e leaves out (test/recipes holds the division)
 takeover_cases := "^TestTakeover"
 # The cases spend their time waiting, so all run at once: the default, one per processor, queues them behind each other
