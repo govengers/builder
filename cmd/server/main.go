@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -176,10 +177,12 @@ func main() {
 	if probing {
 		os.Exit(probe(os.Stderr, probeTimeout))
 	}
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	output, closeOutput, err := run()
+	if err != nil {
+		_, _ = fmt.Fprintln(output, err)
+		exit(1, closeOutput)
 	}
+	_ = closeOutput() // the queued lines go out within its bound, or the process ends without them
 }
 
 // parseArguments answers whether the command line asks for `probe`; anything else than no
@@ -198,33 +201,40 @@ func parseArguments(arguments []string) (bool, error) {
 // run bootstraps every layer in order (LAY-002) and serves until SIGTERM, or until the server's
 // leadership ends (B81). The listeners serve first, as a standby: liveness answers, readiness and
 // every other route 503, while the server waits for the data directory's lock and the database's,
-// migrates and drains; then the server leads and the router takes over.
-func run() error {
+// migrates and drains; then the server leads and the router takes over. It answers where the server
+// writes, for main to say a failure, and what writes that out.
+func run() (output io.Writer, closeOutput func() error, failure error) {
+	output, closeOutput = os.Stderr, func() error { return nil }
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	values, err := loadConfiguration(nil)
 	if err != nil {
-		return err
+		return output, closeOutput, err
 	}
 	config.Print()
-	gin.SetMode(gin.ReleaseMode) // gin's route listing is not the service's log
-	emitter, err := newEmitter(values.developmentLogs)
-	if err != nil {
-		return err
-	}
+	gin.SetMode(gin.ReleaseMode)       // gin's route listing is not the service's log
 	metrics := telemetry.NewRegistry() // the service's own registry with the runtime collectors (MET-002)
+	written, closeWritten, err := newOutput(values.standbys, metrics)
+	if err != nil {
+		return output, closeOutput, err
+	}
+	output, closeOutput = written, closeWritten
+	emitter, err := newEmitter(values.developmentLogs, output)
+	if err != nil {
+		return output, closeOutput, err
+	}
 	if err := reportExecution(emitter, metrics, values.execution); err != nil {
-		return err
+		return output, closeOutput, err
 	}
 	front, err := newFront(values, emitter, metrics)
 	if err != nil {
-		return err
+		return output, closeOutput, err
 	}
 	apiListener, metricsListener, err := bind(ctx, emitter, front.api, front.metrics)
 	if err != nil {
-		return err
+		return output, closeOutput, err
 	}
-	return serve(ctx, front, values, apiListener, metricsListener)
+	return output, closeOutput, serve(ctx, front, values, apiListener, metricsListener)
 }
 
 // loadConfiguration reads and checks the configuration; options nil reads a .env in the
@@ -340,11 +350,11 @@ func (c *configuration) validateSections() error {
 }
 
 // newEmitter writes the wide events as JSON lines, or for a terminal in development (LOG-013).
-func newEmitter(development bool) (wideevent.Emitter, error) {
+func newEmitter(development bool, output io.Writer) (wideevent.Emitter, error) {
 	if development {
-		return wideevent.NewDevEmitter(&wideevent.DevEmitterOptions{Writer: os.Stderr})
+		return wideevent.NewDevEmitter(&wideevent.DevEmitterOptions{Writer: output})
 	}
-	return wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: server.NewRefusalLevels(os.Stderr)}), nil
+	return wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: server.NewRefusalLevels(output)}), nil
 }
 
 // openDatabase opens the pool of the leader's sessions (B81: named by installation and process,
