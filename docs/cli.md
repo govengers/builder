@@ -210,7 +210,8 @@ after its report it stays silent while it counts, accepts and queues the push, a
 milliseconds (up to 10 s for the recovery of a stale ref lock that kept the push's ref out, B75,
 then one recovery window, B66), under the 60 s of the low-speed rule, so a busy server is no stall. A server with standbys sends
 its report only once the push is stored for them, and its recovery window is 15 s longer, so it is
-silent for up to 55 s. A retried push that waits
+silent for up to 55 s. Where the server first waits for the end of the push's body (at most 3 s),
+that time comes out of the recovery window, so both bounds hold. A retried push that waits
 behind the same run's earlier push before the server reads it is bounded only by the push
 duration (30 min) and is given up after about 60 s of silence. If the
 snapshot fails, the CLI cancels the run it requested and exits 4. Every push starts with a read of
