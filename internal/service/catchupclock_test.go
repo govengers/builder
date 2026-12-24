@@ -1,7 +1,12 @@
 package service_test
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -14,12 +19,32 @@ import (
 	"github.com/govengers/builder/internal/service"
 )
 
-// stepClock is the time of a catch-up's bounds in a test: it stands still until a step that hangs
-// lets it pass, so a loaded host cuts no healthy step and no test waits a bound out.
+// stepClock is the time of a server's bounds in a test: it stands still until a step that hangs
+// lets it pass, so a loaded host cuts no healthy step and no test waits a bound out. It fails the
+// test at every bound that is not the one its step is to have, since a healthy step notices none.
 type stepClock struct {
+	t *testing.T
+	// bounds is what each function that bounds a step is to ask for.
+	bounds map[string]time.Duration
+
 	mutex sync.Mutex
 	now   time.Duration
 	open  map[*boundContext]struct{}
+}
+
+// catchUpClock is the clock of a catch-up with these options; it holds each step to the bound they
+// name, or to the default.
+func catchUpClock(t *testing.T, options *service.CatchUpOptions) *stepClock {
+	t.Helper()
+	pass, replay := cmp.Or(options.PassBound, 2*time.Minute), cmp.Or(options.ReplayBound, time.Minute)
+	proof, source := cmp.Or(options.ProofBound, 30*time.Second), cmp.Or(options.SourceBound, 30*time.Second)
+	clock := &stepClock{t: t, bounds: map[string]time.Duration{
+		"passes": pass, "pass": pass, "replay": replay, "lastReplay": replay, "ask": source,
+		"proveRuns": proof, "bring": proof, "brought": proof, "markHere": proof, "letOutOne": proof, "current": proof,
+		"lastHeader": proof, "lastProof": proof, "ownRef": proof, "lose": proof, "end": proof,
+	}}
+	options.WithTimeout = clock.withTimeout
+	return clock
 }
 
 // boundContext ends with its parent, its cancel or its clock.
@@ -33,12 +58,38 @@ type boundContext struct {
 	err   error
 }
 
+// nearestBound is the key under which a context answers the boundContext it is or lies in.
+type nearestBound struct{}
+
+func (b *boundContext) Value(key any) any {
+	if key == (nearestBound{}) {
+		return b
+	}
+	return b.Context.Value(key)
+}
+
 func (b *boundContext) Done() <-chan struct{} { return b.done }
 
+// Err ends the context first where its parent has ended: the parent's end arrives on a goroutine
+// of its own, and a step must not see itself alive under it meanwhile.
 func (b *boundContext) Err() error {
+	if above := endedAbove(b.Context); above != nil {
+		b.end(above)
+	}
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 	return b.err
+}
+
+// endedAbove is why ctx has ended, asked of the bound it lies in too, whose end may not have
+// arrived at ctx yet.
+func endedAbove(ctx context.Context) error {
+	if bound, within := ctx.Value(nearestBound{}).(*boundContext); within {
+		if err := bound.Err(); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
 }
 
 func (b *boundContext) end(err error) {
@@ -50,8 +101,12 @@ func (b *boundContext) end(err error) {
 	}
 }
 
-// withTimeout is service.CatchUpOptions.WithTimeout.
+// withTimeout is the WithTimeout of the options of a catch-up or an intake.
 func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (context.Context, context.CancelFunc) {
+	step := boundedStep()
+	if wanted, known := c.bounds[step]; !known || bound != wanted {
+		c.t.Errorf("%s bounds its step by %s, want %s (0s: no bound known of it)", step, bound, wanted)
+	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 	bounded := &boundContext{Context: parent, ends: c.now + bound, done: make(chan struct{})}
@@ -59,7 +114,10 @@ func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (co
 		c.open = map[*boundContext]struct{}{}
 	}
 	c.open[bounded] = struct{}{}
-	stop := context.AfterFunc(parent, func() { bounded.end(parent.Err()) })
+	stop := context.AfterFunc(parent, func() { bounded.end(endedAbove(parent)) })
+	if bounded.Err() == nil && bound <= 0 {
+		bounded.end(context.DeadlineExceeded)
+	}
 	return bounded, func() {
 		stop()
 		bounded.end(context.Canceled)
@@ -69,9 +127,31 @@ func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (co
 	}
 }
 
-// hang is a step that never answers: the time passes, bound by bound, until its context ends.
+// boundedStep is the name of the server's function that asks for a bound.
+func boundedStep() string {
+	callers := make([]uintptr, 16)
+	frames := runtime.CallersFrames(callers[:runtime.Callers(2, callers)])
+	for {
+		frame, more := frames.Next()
+		if !strings.HasSuffix(frame.File, "_test.go") && strings.Contains(frame.Function, "/internal/service.") {
+			return frame.Function[strings.LastIndex(frame.Function, ".")+1:]
+		}
+		if !more {
+			return "nobody"
+		}
+	}
+}
+
+// hang is a step that never answers: the time passes, bound by bound, until one that ctx lies in
+// ends. Asked of that bound and not of ctx, which may hear of the end later.
 func (c *stepClock) hang(ctx context.Context) error {
-	for ctx.Err() == nil && c.pass() {
+	bound, within := ctx.Value(nearestBound{}).(*boundContext)
+	for within && bound.Err() == nil {
+		within = c.pass()
+	}
+	if !within && ctx.Err() == nil {
+		c.t.Errorf("a step that hangs has no bound that ends it")
+		return errors.New("the step hangs without a bound")
 	}
 	<-ctx.Done()
 	return ctx.Err()
@@ -101,6 +181,13 @@ func (c *stepClock) spend(duration time.Duration) {
 	c.goTo(c.now + duration)
 }
 
+// at is how much time has passed.
+func (c *stepClock) at() time.Duration {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	return c.now
+}
+
 // goTo ends the bounds that end by then; the caller holds the mutex.
 func (c *stepClock) goTo(then time.Duration) {
 	c.now = then
@@ -108,6 +195,32 @@ func (c *stepClock) goTo(then time.Duration) {
 		if bounded.ends <= then {
 			bounded.end(context.DeadlineExceeded)
 		}
+	}
+}
+
+func TestTheClockEndsWhatLiesInABoundThatEnded(t *testing.T) {
+	t.Parallel()
+	clock := &stepClock{t: t, bounds: map[string]time.Duration{"nobody": time.Second}}
+	outer, cancel := clock.withTimeout(t.Context(), time.Second)
+	defer cancel()
+	between, cancelBetween := context.WithCancel(outer)
+	defer cancelBetween()
+	inner, cancelInner := clock.withTimeout(between, time.Second)
+	defer cancelInner()
+	clock.spend(500 * time.Millisecond)
+	require.NoError(t, inner.Err())
+
+	require.ErrorIs(t, clock.hang(between), context.DeadlineExceeded)
+
+	require.Equal(t, time.Second, clock.at(), "no further than the bound")
+	require.ErrorIs(t, inner.Err(), context.DeadlineExceeded)
+	late, cancelLate := clock.withTimeout(between, time.Second)
+	defer cancelLate()
+	require.ErrorIs(t, late.Err(), context.DeadlineExceeded, "made under an ended bound")
+	select {
+	case <-late.Done():
+	default:
+		require.Fail(t, "made under an ended bound and not done")
 	}
 }
 
@@ -126,6 +239,21 @@ func (b *boundsSeen) note(step string, ctx context.Context) { //nolint:revive //
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 	b.left[step] = append(b.left[step], left)
+}
+
+// require holds the least that each step had left to its bound, less what a loaded host takes
+// between the two.
+func (b *boundsSeen) require(t *testing.T, bounds map[string]time.Duration) {
+	t.Helper()
+	const slow = 10 * time.Second
+	b.mutex.Lock()
+	defer b.mutex.Unlock()
+	for step, bound := range bounds {
+		require.NotEmpty(t, b.left[step], step)
+		least := slices.Min(b.left[step])
+		require.LessOrEqual(t, least, bound, step)
+		require.Greater(t, least, bound-slow, step)
+	}
 }
 
 type boundedRecord struct {
@@ -175,14 +303,5 @@ func TestTheCatchUpsBoundsByDefault(t *testing.T) {
 	passed = 11 * time.Minute // the last look, which has a proof's bound
 	require.NoError(t, caughtUp.Lead(t.Context()))
 
-	const slow = 10 * time.Second // of a loaded host between the bound and the step
-	for step, bound := range map[string]time.Duration{"pass": 2 * time.Minute, "replay": time.Minute, "proof": 30 * time.Second, "source": 30 * time.Second} {
-		require.NotEmpty(t, seen.left[step], step)
-		least := seen.left[step][0]
-		for _, left := range seen.left[step] {
-			least = min(least, left)
-		}
-		require.LessOrEqual(t, least, bound, step)
-		require.Greater(t, least, bound-slow, step)
-	}
+	seen.require(t, map[string]time.Duration{"pass": 2 * time.Minute, "replay": time.Minute, "proof": 30 * time.Second, "source": 30 * time.Second})
 }

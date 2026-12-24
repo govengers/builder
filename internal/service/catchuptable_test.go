@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -261,22 +262,21 @@ func catchUpOne(t *testing.T, one tableCase) {
 	was := *kept.run(t, run.ID)
 	require.Equal(t, state == "waiting", was.State == model.RunStateWaiting, "a waiting run of the table waits")
 	record := &tableRecord{RunRepository: kept.record}
-	replayBound, real := one.realReplay, one.realPass+one.realReplay+one.realSource != 0
-	var withTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc) // the default
-	if !real {
-		record.clock = &stepClock{}
-		withTimeout = record.clock.withTimeout
-	}
-	if busy {
-		record.stuck, replayBound = kept.pack(t, stuck.ID).ReceiveID, 2*time.Minute // as long as a pass
+	real := one.realPass+one.realReplay+one.realSource != 0
+	replayBound := one.realReplay
+	switch {
+	case busy: // no shorter than a pass
+		record.stuck, replayBound = kept.pack(t, stuck.ID).ReceiveID, 2*time.Minute+time.Second
+	case push == "out of time": // so short that a pass is never over
+		replayBound = 3 * time.Second
 	}
 	record.fault(push, pack.ReceiveID, base.ID)
 	kept.loseRepository(t)
 	trees.armed.Store(false) // the intake that takes a replayed push over counts it
 	var passed atomic.Int64
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
+	options := &service.CatchUpOptions{
 		Record: record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs,
-		PassBound: one.realPass, ReplayBound: replayBound, SourceBound: one.realSource, WithTimeout: withTimeout,
+		PassBound: one.realPass, ReplayBound: replayBound, SourceBound: cmp.Or(one.realSource, 20*time.Second), // not a proof's
 		Admit: kept.application.Execution.Intake.TryAdmit,
 		Woken: func(runs []uuid.UUID) {
 			for _, id := range runs {
@@ -286,7 +286,11 @@ func catchUpOne(t *testing.T, one tableCase) {
 		},
 		Now:     func() time.Time { return time.Now().Add(time.Duration(passed.Load())) },
 		Sources: []func(context.Context, uuid.UUID) error{record.source(source)},
-	})
+	}
+	if !real {
+		record.clock = catchUpClock(t, options)
+	}
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 
 	// Where another run's push brings the commit, only a base that is gone keeps it away.

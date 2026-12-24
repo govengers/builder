@@ -244,10 +244,9 @@ func TestAPassOutOfTimeLosesNoRunByProof(t *testing.T) {
 	t.Parallel()
 	kept, first, second := twoDependent(t)
 	kept.loseRepository(t)
-	clock := &stepClock{}
-	caughtUp, _ := steppedCatchUp(t, kept, &service.CatchUpOptions{
-		Remote: replayHeld{Repositories: kept.application.Execution.Remote, clock: clock}, PassBound: 5 * time.Second, WithTimeout: clock.withTimeout,
-	})
+	options := &service.CatchUpOptions{PassBound: 5 * time.Second}
+	options.Remote = replayHeld{Repositories: kept.application.Execution.Remote, clock: catchUpClock(t, options)}
+	caughtUp, _ := steppedCatchUp(t, kept, options)
 
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 

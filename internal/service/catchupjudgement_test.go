@@ -183,12 +183,12 @@ func TestAHangingHeaderCostsNoOtherPushItsReplay(t *testing.T) {
 	}
 	kept.loseRepository(t)
 	var passed atomic.Int64
-	clock := &stepClock{}
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Record: stuckHeader{RunRepository: kept.record, stalled: runs[0].ID, clock: clock}, Remote: kept.application.Execution.Remote,
-		RunService: kept.application.Runs, PassBound: 8 * time.Second, ReplayBound: 4 * time.Second, WithTimeout: clock.withTimeout,
+	options := &service.CatchUpOptions{
+		Remote: kept.application.Execution.Remote, RunService: kept.application.Runs, PassBound: 8 * time.Second, ReplayBound: 4 * time.Second,
 		Now: func() time.Time { return time.Now().Add(time.Duration(passed.Load())) },
-	})
+	}
+	options.Record = stuckHeader{RunRepository: kept.record, stalled: runs[0].ID, clock: catchUpClock(t, options)}
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 	require.NoError(t, caughtUp.Ready(kept.project))

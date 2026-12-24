@@ -1019,9 +1019,7 @@ func (p *projectCatchUp) lastProof(ctx context.Context, run model.Run, pack mode
 	refs, err := p.remote.RunCommits(listing, p.project)
 	failing(err)
 	if pack.Tip != "" && !p.left.here[run.ID] {
-		step, stop := p.within(ctx, p.bounds.replay)
-		defer stop()
-		p.bring(ctx, step, run, pack, refs[run.ID])
+		p.lastReplay(ctx, run, pack, refs[run.ID])
 	}
 	if _, other := p.left.other[run.ID]; other || p.left.here[run.ID] || run.State == model.RunStateWaiting {
 		return
@@ -1033,6 +1031,13 @@ func (p *projectCatchUp) lastProof(ctx context.Context, run model.Run, pack mode
 	if err == nil && held {
 		p.markHere(proving, run)
 	}
+}
+
+// lastReplay is the kept push's replay of the last look, within the bound of one.
+func (p *projectCatchUp) lastReplay(ctx context.Context, run model.Run, pack model.PushedPack, listed git.RunCommit) {
+	step, cancel := p.within(ctx, p.bounds.replay)
+	defer cancel()
+	p.bring(ctx, step, run, pack, listed)
 }
 
 // ownRef reads the run's own refs: whether one names its commit, a waiting run's that of its kept
