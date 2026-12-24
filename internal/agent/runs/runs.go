@@ -188,6 +188,8 @@ type Machine struct {
 	// for none.
 	draining  bool
 	drainedBy int64
+	// noRoom is the agent short of disk space: it has no free slot, and what it holds goes on.
+	noRoom bool
 	// releases are the kept releases not yet reflected by a delivered capacity (B84).
 	releases map[Pair]protocol.Released
 	// removals are the store's removals, done in order outside the lock and retried until they
@@ -336,7 +338,7 @@ func (m *Machine) Hello(session uuid.UUID, version string, limits protocol.Limit
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	hello := protocol.Hello{
-		Type: protocol.TypeHello, Session: session, Version: version, Limits: limits, Capacity: protocol.Capacity{Runs: m.slots(), Draining: m.draining},
+		Type: protocol.TypeHello, Session: session, Version: version, Limits: limits, Capacity: protocol.Capacity{Runs: m.slots(), Draining: m.draining, NoRoom: m.noRoom},
 		Occupied: m.occupied(), Holding: []json.RawMessage{}, Abandoned: []protocol.AssignmentFence{},
 		Capabilities: []string{protocol.CapabilityPartFiles},
 	}
@@ -969,6 +971,18 @@ func (m *Machine) Stop(ctx context.Context) {
 	}
 }
 
+// SetNoRoom says whether the agent is short of disk space: it reports no free slot meanwhile. A
+// run under way is not touched, and an assignment already on its way is still executed.
+func (m *Machine) SetNoRoom(noRoom bool) {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+	if m.noRoom == noRoom {
+		return
+	}
+	m.noRoom = noRoom
+	m.enqueueCapacity()
+}
+
 // Drain takes the agent out of service without ending a run: it reports no slot from now on and
 // says that it drains. An assignment already on its way is still executed.
 func (m *Machine) Drain() {
@@ -1117,11 +1131,11 @@ func (m *Machine) enqueueCapacity() {
 	occupied := m.occupied()
 	// occupied reports the truth and may exceed Runs when the leader over-assigns; free clamps at 0
 	free := max(0, m.slots()-len(occupied))
-	if m.stopped || m.cleaning {
+	if m.stopped || m.cleaning || m.noRoom {
 		free = 0
 	}
 	reflected := slices.Collect(maps.Keys(m.releases))
-	m.enqueue(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: m.slots(), Free: free, SeenSeq: m.seenSeq, Occupied: occupied, Draining: m.draining}, func() {
+	m.enqueue(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: m.slots(), Free: free, SeenSeq: m.seenSeq, Occupied: occupied, Draining: m.draining, NoRoom: m.noRoom}, func() {
 		for _, key := range reflected {
 			delete(m.releases, key)
 			m.enqueueRemoval(removal{name: "runs.remove_released", key: key, remove: m.options.Store.RemoveReleased})

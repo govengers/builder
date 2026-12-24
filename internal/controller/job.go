@@ -69,12 +69,15 @@ type ScheduleOptions struct {
 	HousekeepingAt func(now time.Time) time.Time
 	// FactsAt is the daily maintenance of the fact records' partitions and their catch-up (B41).
 	FactsAt func(now time.Time) time.Time
+	// KeepsPushes schedules the sweep of the kept bodies of pushes (B167), of a server with
+	// standbys alone.
+	KeepsPushes bool
 }
 
 // Schedules are the maintenance jobs, the fact records' maintenance and the housekeeping pass every worker enqueues once per
 // period with every other worker (JOB-009); pass them as WorkerOptions.Schedules.
 func Schedules(options *ScheduleOptions) []jobs.Schedule {
-	return []jobs.Schedule{
+	schedules := []jobs.Schedule{
 		{Name: filterSweepKind.Name(), Next: jobs.Every(sweepInterval), Job: filterSweepKind.New(struct{}{}, nil)},
 		{Name: idempotencySweepKind.Name(), Next: jobs.Every(sweepInterval), Job: idempotencySweepKind.New(struct{}{}, nil)},
 		{Name: auditMaintainKind.Name(), Next: jobs.Every(maintainInterval), Job: auditMaintainKind.New(struct{}{}, nil)},
@@ -86,6 +89,10 @@ func Schedules(options *ScheduleOptions) []jobs.Schedule {
 		{Name: model.BlobTotalKind.Name(), Next: jobs.Every(model.BlobTotalInterval), Job: model.BlobTotalKind.New(struct{}{}, nil)},
 		{Name: model.CacheBoundKind.Name(), Next: jobs.Every(model.CacheBoundInterval), Job: model.CacheBoundKind.New(struct{}{}, nil)},
 	}
+	if options.KeepsPushes {
+		schedules = append(schedules, jobs.Schedule{Name: model.PushedPackSweepKind.Name(), Next: jobs.Every(model.PushedPackSweepInterval), Job: model.PushedPackSweepKind.New(struct{}{}, nil)})
+	}
+	return schedules
 }
 
 // Register registers the handler of every job kind on the worker.
@@ -109,6 +116,7 @@ func (c *JobController) Register(worker *jobs.Worker) error {
 		}),
 		jobs.Handle(worker, model.BlobTotalKind, maintenance(c.housekeeping.KeepBlobTotal)),
 		jobs.Handle(worker, model.CacheBoundKind, maintenance(c.housekeeping.BoundCaches)),
+		jobs.Handle(worker, model.PushedPackSweepKind, maintenance(c.housekeeping.SweepPushedPacks)),
 		jobs.Handle(worker, model.ConsolidationKind, func(ctx context.Context, job *jobs.Job[model.ConsolidationPayload]) error {
 			return c.housekeeping.Consolidate(ctx, job.Payload.ProjectID)
 		}),

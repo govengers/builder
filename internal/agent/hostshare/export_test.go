@@ -22,6 +22,11 @@ func AnnounceStart(store *Store, announce func(supervisor int)) {
 	store.afterStart = announce
 }
 
+// BeforeAside makes store call hook before it takes a generation nobody reads out of its name.
+func BeforeAside(store *Store, hook func()) {
+	store.beforeAside = hook
+}
+
 // BoundStore replaces store's bounds: bytes, the first pack's multiple and packs.
 func BoundStore(store *Store, bytes, wholes int64, packs int) {
 	store.bounds = storeBounds{bytes: bytes, wholes: wholes, packs: packs}

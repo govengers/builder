@@ -43,6 +43,9 @@ type QueueSteps struct {
 	Unreadable func(current model.Run) (model.Run, error)
 	// Then, when set, judges a run that is no split run once it is queued, and may move it on.
 	Then func(ctx context.Context, queued model.Run) error
+	// Pack, when set, is the header of the run's push, written in the queue's transaction (B167);
+	// none for a run a newer one of its line replaced as it was queued.
+	Pack *model.PushedPack
 }
 
 // Queue moves a run to queued as move says, and, in the same transaction, begins a split run
@@ -79,6 +82,9 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, steps QueueStep
 			}
 			return errNoChange
 		}
+		if err := keepQueuedPack(ctx, queries, next, steps.Pack); err != nil {
+			return err
+		}
 		if queued, err = afterQueue(ctx, queries, id, steps); err != nil {
 			return err
 		}
@@ -88,6 +94,14 @@ func (r *RunRepository) Queue(ctx context.Context, id uuid.UUID, steps QueueStep
 		return nil, fmt.Errorf("queue run %s: %w", id, mapError(err))
 	}
 	return queued, nil
+}
+
+// keepQueuedPack writes the header of the push of a run that is queued (B167).
+func keepQueuedPack(ctx context.Context, queries *sqlc.Queries, queued model.Run, pack *model.PushedPack) error {
+	if pack == nil || queued.State != model.RunStateQueued {
+		return nil
+	}
+	return insertPushedPack(ctx, queries, queued.ProjectID, queued.ID, *pack)
 }
 
 // afterQueue is what follows a run's queue in its transaction: a split run begins, any other is

@@ -117,6 +117,10 @@ func (objectsAtHand) Fetch(context.Context, uuid.UUID, string, ...string) (strin
 }
 func (objectsAtHand) Unpin(uuid.UUID, string) {}
 
+func (objectsAtHand) Idle() ([]*hostshare.IdleStore, error) { return nil, nil }
+
+func (objectsAtHand) RemoveReplaced(context.Context) error { return nil }
+
 func (objectsAtHand) RemoveUnread(context.Context) error { return nil }
 
 func (objectsAtHand) UnpinAllBut(context.Context, func(string) bool) error { return nil }

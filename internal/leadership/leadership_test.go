@@ -345,6 +345,36 @@ func TestALeaderThatFindsTheEpochRaisedOnItsReturnExits(t *testing.T) {
 	require.Empty(t, leader.resumed, "a deposed leader reconciles nothing")
 }
 
+func TestADeposedLeaderLeadsNoMore(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	leader := lead(t, newCandidate(t, url, uuid.New(), ""), nil)
+	fenced, release := leader.FenceContext(t.Context())
+	defer release()
+
+	leader.Depose(errors.New("another server leads"))
+
+	require.Error(t, fenced.Err(), "the work in flight ends with it")
+	state, _ := leader.State()
+	require.NotEqual(t, leadership.StateLeading, state)
+	testapplication.Receive(t, leader.paused, leaderEvent, "the pause")
+	testapplication.Send(t, leader.resumes, struct{}{}, leaderEvent, "leader.resumes")
+	require.ErrorIs(t, testapplication.Receive(t, leader.ended, leaderEvent, "the leader's end"), leadership.ErrDeposed)
+	testapplication.Send(t, leader.ended, nil, leaderEvent, "leader.ended") // for the cleanup
+	require.Empty(t, leader.resumed)
+}
+
+// A resume that is past its questions when the leadership is given up admits nothing.
+func TestATakeUnderWayAtDeposeAdmitsNothing(t *testing.T) {
+	t.Parallel()
+	candidate := newCandidate(t, postgres.Database(t), uuid.New(), "")
+
+	admitted, err := leadership.TakeAfterDepose(t.Context(), candidate.Leader)
+
+	require.NoError(t, err)
+	require.False(t, admitted)
+}
+
 func TestAPausedLeaderAdmitsNoSessionAndResumesWithItsEpoch(t *testing.T) {
 	t.Parallel()
 	url := postgres.Database(t)

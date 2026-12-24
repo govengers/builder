@@ -217,6 +217,22 @@ func (s *Sandboxes) Remove(_ context.Context, run uuid.UUID) error {
 	return nil
 }
 
+// pushedPacks is where the intake of a test application keeps the bodies of pushes, nil for none.
+// packSweeper sweeps the kept bodies of pushes only where they are kept.
+func packSweeper(options ExecutionOptions, runs *repository.RunRepository) service.PackSweeper {
+	if options.PushedPacks == nil {
+		return nil
+	}
+	return runs
+}
+
+func pushedPacks(options ExecutionOptions, runs *repository.RunRepository) service.PushedPacks {
+	if options.PushedPacks == nil {
+		return nil
+	}
+	return options.PushedPacks(runs)
+}
+
 // intakeRemote is the remote the intake of a test application works with.
 func intakeRemote(options ExecutionOptions, remote *git.Repositories) service.Remote {
 	if options.IntakeRemote != nil {
@@ -420,6 +436,11 @@ type ExecutionOptions struct {
 	// PushHoldTimeout bounds a push's wait for its hold of the repository's objects, 20 s when
 	// zero (B117).
 	PushHoldTimeout time.Duration
+	// MaximumPackBytes bounds a push, the package's MaximumPackBytes when zero.
+	MaximumPackBytes int64
+	// PushedPacks, when set, keeps the bodies of pushes in what it answers of the record, as a
+	// server with standbys does (B167).
+	PushedPacks func(record *repository.RunRepository) service.PushedPacks
 }
 
 // trees are the trees the run service counts in: the options' replacement, or the remote.
@@ -458,8 +479,8 @@ func newRemote(t *testing.T, options ExecutionOptions) *Execution {
 	holds, err := git.NewHoldMetrics(execution.registerer(options), server.Namespace)
 	require.NoError(t, err)
 	execution.Remote, err = git.New(&git.Options{
-		Runner: process.Exec{}, Program: cmp.Or(options.GitProgram, "git"), DataDirectory: data, MaximumPackBytes: MaximumPackBytes, MaximumBaseRefs: options.MaximumBaseRefs,
-		HoldMetrics: holds, UploadHoldWait: options.UploadHoldWait,
+		Runner: process.Exec{}, Program: cmp.Or(options.GitProgram, "git"), DataDirectory: data, MaximumPackBytes: cmp.Or(options.MaximumPackBytes, MaximumPackBytes), MaximumBaseRefs: options.MaximumBaseRefs,
+		HoldMetrics: holds, UploadHoldWait: options.UploadHoldWait, KeepPacks: options.PushedPacks != nil,
 	})
 	require.NoError(t, err)
 	require.NoError(t, execution.Remote.Prepare())
@@ -531,7 +552,8 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	execution.newExecutors(t, application, repositories, options)
 	execution.Intake, err = service.NewIntakeService(&service.IntakeServiceOptions{
-		RunService: application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
+		PushedPacks: pushedPacks(options, repositories.Runs),
+		RunService:  application.Runs, Failures: execution.Executions, ProjectRepository: repositories.Projects, Remote: intakeRemote(options, execution.Remote),
 		Consolidations: repositories.Housekeeping, Registerer: metrics, Namespace: server.Namespace, WaitingDeadline: waitingDeadline(options), Now: options.Now,
 		RecoveryTimeout: options.RecoveryTimeout, KeepReserve: options.KeepReserve, Leadership: application.leadership(),
 		PushHoldTimeout: options.PushHoldTimeout, Origins: execution.newOrigins(t, application, repositories, options),
@@ -567,7 +589,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		execution.runOrigins(t, application)
 	}
 	room := service.NewRoomLedger(execution.DataDirectory)
-	execution.BlobSweeper = execution.newRemoteControllers(t, application.Keys, repositories.RunBlobs, room, options.BlobBounds)
+	execution.BlobSweeper = execution.newRemoteControllers(t, application.Keys, repositories.RunBlobs, room, options)
 	execution.LogStream, err = controller.NewLogController(&controller.LogControllerOptions{LogService: execution.LogService, WriteTimeout: options.LogWriteTimeout, Holder: application.Identities})
 	require.NoError(t, err)
 	retention := options.Retention
@@ -577,7 +599,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	execution.Housekeeping, err = service.NewHousekeepingService(&service.HousekeepingServiceOptions{
 		Record: repositories.Housekeeping, Remote: execution.Remote, Sandboxes: execution.serverSandboxes(options), ExecutionService: execution.Executions, Logs: execution.Logs,
 		Reconciled: execution.Dispatcher.AwaitReconciled, DataDirectory: execution.DataDirectory, Retention: retention,
-		Room: room, Blobs: execution.BlobSweeper, Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes, ServerExecutes: !options.AgentExecution && !options.OnAgents,
+		Room: room, Blobs: execution.BlobSweeper, PushedPacks: packSweeper(options, repositories.Runs), Registerer: metrics, Namespace: server.Namespace, Now: options.HousekeepingNow, BeforeOpen: options.BeforeOpen, CacheProjectMaximumBytes: options.CacheProjectMaximumBytes, ServerExecutes: !options.AgentExecution && !options.OnAgents,
 		BlobsMaximumBytes: options.BlobsMaximumBytes,
 	})
 	require.NoError(t, err)
@@ -610,10 +632,10 @@ func (a *Application) AwaitIntake(t *testing.T, run uuid.UUID) *model.Run {
 
 // newRemoteControllers wires the routes of git's protocol, the push of a run and what an agent
 // on another host fetches its objects from (B134), and those of the files between agents (B144).
-func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService, records service.RunBlobs, room *service.RoomLedger, bounds model.BlobBounds) *service.AgentBlobs {
+func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService, records service.RunBlobs, room *service.RoomLedger, options ExecutionOptions) *service.AgentBlobs {
 	t.Helper()
 	var err error
-	e.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: e.Intake, MaximumPackBytes: MaximumPackBytes})
+	e.Git, err = controller.NewGitController(&controller.GitControllerOptions{IntakeService: e.Intake, MaximumPackBytes: cmp.Or(options.MaximumPackBytes, MaximumPackBytes)})
 	require.NoError(t, err)
 	objects, err := service.NewAgentObjects(&service.AgentObjectsOptions{KeyService: keys, Holdings: e.Dispatcher, Repositories: e.Remote})
 	require.NoError(t, err)
@@ -621,13 +643,13 @@ func (e *Execution) newRemoteControllers(t *testing.T, keys *service.KeyService,
 	require.NoError(t, err)
 	store, err := blobs.NewStore(filepath.Join(e.DataDirectory, blobs.DirectoryName))
 	require.NoError(t, err)
-	// Without bounds of the test's: the server's, but no floor under the machine's free disk.
-	if bounds == (model.BlobBounds{}) {
-		bounds = model.DefaultBlobBounds()
-		bounds.DiskFloor = 0
+	// Without options.BlobBounds of the test's: the server's, but no floor under the machine's free disk.
+	if options.BlobBounds == (model.BlobBounds{}) {
+		options.BlobBounds = model.DefaultBlobBounds()
+		options.BlobBounds.DiskFloor = 0
 	}
 	agentBlobs, err := service.NewAgentBlobs(&service.AgentBlobsOptions{
-		KeyService: keys, Assignments: e.Dispatcher, Record: records, Store: store, Room: room, Bounds: bounds,
+		KeyService: keys, Assignments: e.Dispatcher, Record: records, Store: store, Room: room, Bounds: options.BlobBounds,
 	})
 	require.NoError(t, err)
 	e.AgentBlobs, err = controller.NewAgentBlobsController(agentBlobs)

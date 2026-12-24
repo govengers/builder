@@ -2,6 +2,7 @@ package controller_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/govengers/livewire/livewiretest"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/generated"
 	"github.com/govengers/builder/internal/model"
@@ -59,6 +61,7 @@ func gateReads(run *api.RequestedRunItem) []livewiretest.Read {
 		{Target: "runParts", Parameters: map[string]string{"id": run.ID.String()}},
 		{Target: "runUnits", Parameters: map[string]string{"id": run.ID.String()}},
 		{Target: "runUnitCounts", Parameters: map[string]string{"id": run.ID.String()}},
+		{Target: "projectRoom", Parameters: map[string]string{"name": "builder"}},
 	}
 }
 
@@ -108,6 +111,14 @@ func TestEveryWriteReachesTheSubscriptionsOfItsTables(t *testing.T) {
 				application.DialAgent(t, testapplication.AgentDial{Key: key}).Hello(hello)
 				return nil
 			}},
+			// An agent's room changes with its report and is in no table of the record (B172).
+			{Table: service.AgentRoomsTable, Commit: func(ctx context.Context) error {
+				_, key := application.IssueAgentKey(t, "agent-"+uuid.NewString())
+				agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+				agent.Hello(testapplication.NewHello())
+				agent.Send(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: 2, Occupied: []uuid.UUID{}, NoRoom: true})
+				return awaitNoRoom(ctx, admin, "builder")
+			}},
 			// The rollups change after the facts' batch of a run that ended (B118): a run with a
 			// commit the server lacks ends errored at its intake.
 			{Table: "run_rollups", Commit: func(ctx context.Context) error {
@@ -155,6 +166,21 @@ func insertUnit(ctx context.Context, application *testapplication.Application, i
 		return err
 	}
 	return units.Insert(ctx, []model.RunUnit{model.NewRunUnit(*run, "example.com/a", "a")})
+}
+
+// awaitNoRoom waits, bounded, until no agent has room for the project.
+func awaitNoRoom(ctx context.Context, admin *apiclient.Client, project string) error {
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		room, err := admin.GetProjectRoom(ctx, apiclient.ProjectRoomParameters{Name: project})
+		if err != nil || room.NoRoom {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return errors.New("the agent's report was not taken")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // todaysRuns is how many runs the rollup of every project holds today.

@@ -32,7 +32,12 @@ type dispatchedAgent struct {
 	// to this connection, confirming that the record is being read for it; writes counts the ended
 	// writes of the agent's assignments.
 	draining, confirmed, confirming bool
-	writes                          int
+	// noRoom is an agent that offers no slot for lack of free space (B172): it takes no new work
+	// while it says so, and what it holds goes on.
+	noRoom bool
+	// roomSince is when it last had room again: its pulls stood still until then.
+	roomSince time.Time
+	writes    int
 	// free and seenSeq are the agent's last count; assigned the sequences sent since, pending the
 	// assignments being written: its free slots are free less the assigned above seenSeq, less the
 	// pending. delivered are the runs this connection has: assigned on it, in its welcome, or held.
@@ -327,11 +332,12 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	agent := &dispatchedAgent{
-		key: key, generation: generation, session: hello.Session, projects: hello.Projects, partFiles: hello.PartFiles, connection: connection, runs: hello.Capacity, draining: hello.Draining, delivered: deliveries{},
+		key: key, generation: generation, session: hello.Session, projects: hello.Projects, partFiles: hello.PartFiles, connection: connection, runs: hello.Capacity, draining: hello.Draining, noRoom: hello.NoRoom, delivered: deliveries{},
 		greeting: true,
 	}
 	d.mutex.Lock()
 	d.agents[key] = agent
+	d.disarmRoomless() // at once: the agent may be gone again before anything is assigned
 	d.unstrand(agent)
 	before := d.heldBefore(key)
 	d.mutex.Unlock()
@@ -779,9 +785,17 @@ func (d *AgentDispatch) counted(key uuid.UUID, generation int64, capacity protoc
 	agent, found := d.agents[key]
 	if found && agent.generation == generation {
 		agent.runs, agent.free, agent.seenSeq = capacity.Runs, capacity.Free, max(agent.seenSeq, capacity.SeenSeq)
+		if agent.noRoom && !capacity.NoRoom { // unlike a drain it goes back
+			agent.roomSince = time.Now()
+		}
+		agent.noRoom = capacity.NoRoom
+		if agent.noRoom {
+			agent.free = 0 // whatever a report says beside it
+		}
 		if agent.draining = agent.draining || capacity.Draining; agent.draining {
 			agent.runs, agent.free = 0, 0 // whatever a report says, before the record says so
 		}
+		d.disarmRoomless() // by all the report says: one that drains keeps no run waiting
 		agent.assigned = slices.DeleteFunc(agent.assigned, func(seq int64) bool { return seq <= agent.seenSeq })
 	}
 	d.mutex.Unlock()

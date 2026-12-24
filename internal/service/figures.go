@@ -206,54 +206,11 @@ func (s *FiguresService) Snapshot(project string) model.RunFigures {
 // applied a change, never before. Every callback runs on the goroutine that called Run, the
 // feed's, as livewire.ChangeFeed asks.
 func (s *FiguresService) Feed(inner livewire.ChangeFeed) livewire.ChangeFeed {
-	return figuresFeed{inner: inner, figures: s}
-}
-
-type figuresFeed struct {
-	inner   livewire.ChangeFeed
-	figures *FiguresService
-}
-
-func (f figuresFeed) Run(ctx context.Context, onChange func(livewire.Change), onResync func()) error {
-	feeding, cancel := context.WithCancel(ctx)
-	defer cancel()
-	callbacks := make(chan func())
-	forward := func(callback func()) {
-		select {
-		case callbacks <- callback:
-		case <-feeding.Done():
-		}
-	}
-	ended := make(chan error, 1)
-	go func() {
-		defer func() {
-			if recovered := recover(); recovered != nil { // CON-001
-				ended <- fmt.Errorf("the change feed panicked: %v", recovered)
-			}
-		}()
-		ended <- f.inner.Run(feeding,
-			func(change livewire.Change) { forward(func() { onChange(change) }) },
-			func() { forward(onResync) })
-	}()
-	for {
-		select {
-		case callback := <-callbacks:
-			callback()
-		case <-f.figures.changed:
-			onChange(livewire.Change{Table: FiguresTable, Operation: livewire.ChangeUpdate})
-		case err := <-ended:
-			return err
-		}
-	}
+	return announcedFeed{inner: inner, table: FiguresTable, announced: s.changed}
 }
 
 // announce asks the feed for one change of FiguresTable; announcements not yet taken merge.
-func (s *FiguresService) announce() {
-	select {
-	case s.changed <- struct{}{}:
-	default:
-	}
-}
+func (s *FiguresService) announce() { signal(s.changed) }
 
 func (s *FiguresService) signal() {
 	select {

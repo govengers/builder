@@ -2,6 +2,7 @@ package leadership
 
 import (
 	"context"
+	"errors"
 	"net"
 
 	"github.com/jackc/pgx/v5"
@@ -31,6 +32,19 @@ func LockSessionSettings(ctx context.Context, databaseURL string, names []string
 		return nil
 	})
 	return shown, err
+}
+
+// TakeAfterDepose takes a lock session for a leader that was given up meanwhile, as the end of a resume
+// does, and answers whether that admitted it.
+func TakeAfterDepose(ctx context.Context, leader *Leader) (admitted bool, err error) {
+	session, err := leader.openLock(ctx)
+	if err != nil {
+		return false, err
+	}
+	leader.Depose(errors.New("another server leads"))
+	leader.own(drained{session: session})
+	defer leader.disown()
+	return leader.isAdmitted(), nil
 }
 
 // LockKeepAlive is the keepalive configuration of the lock session's client socket.

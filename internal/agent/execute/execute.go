@@ -183,10 +183,16 @@ type Executor struct {
 	neighbours neighbourhood
 
 	cacheUses *imagecache.Uses // the image caches the sandboxes mount, which SweepCaches leaves alone
+	// discarding are the paths of the caches moved aside whose removal is under way: two tasks
+	// remove caches, and neither takes the other's for an interrupted one's.
+	discarding sync.Map
 	// cacheBound is each project's bound of its image caches, cacheSizes what BoundCaches measured
 	// last.
 	cacheBound int64
 	cacheSizes imagecache.Sizes
+	// listing is the listing of UnusedEntries that was cut short, nil after a whole one.
+	listingMutex sync.Mutex
+	listing      *listing
 }
 
 // New checks the options.
@@ -785,6 +791,7 @@ func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 			return fmt.Errorf("the cache %s: %w", cache.Name, err)
 		}
 	}
+	e.markDownloads(assignment.Project)
 	used, imageCaches := time.Now(), model.ImageCaches(e.cachesDirectory(), assignment.Project, box.image)
 	if err := os.Chtimes(imageCaches, used, used); err != nil { // the use a later sweep reads (B70)
 		return fmt.Errorf("mark the use of the image's caches %s: %w (the agent's user must own that directory: "+

@@ -56,7 +56,8 @@ if [ "$#" -gt 1 ]; then
     echo "builder: a snapshot has at most one parent" >&2
     exit 1
 fi
-if [ "$#" -eq 1 ] && ! git for-each-ref --format='%(objectname)' refs/bases/ | grep -qx "$1"; then
+# A replay (B167) brings a push the server took already; the server alone sets BUILDER_REPLAY.
+if [ "$#" -eq 1 ] && [ -z "${BUILDER_REPLAY:-}" ] && ! git for-each-ref --format='%(objectname)' refs/bases/ | grep -qx "$1"; then
     echo "builder: the parent of a snapshot must be one of the advertised base refs" >&2
     exit 1
 fi

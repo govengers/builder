@@ -36,6 +36,10 @@ type Objects interface {
 	// RemoveUnread removes the stores no pin reads that a fetch no longer takes, and what an earlier
 	// removal left. It answers the stores it could not take out of their names.
 	RemoveUnread(ctx context.Context) error
+	// Idle lists the stores of the projects no pin reads, for an agent that gives way on a full disk
+	// (B172), and RemoveReplaced removes the stores an interrupted removal left moved aside.
+	Idle() ([]*IdleStore, error)
+	RemoveReplaced(ctx context.Context) error
 	// Load reads the stores an earlier agent left; the agent calls it once, holding its data
 	// directory, before it takes work.
 	Load() error
@@ -95,6 +99,9 @@ type Store struct {
 	// fails on, and every lock file found at the start of a turn is stale.
 	fetching sync.Map // uuid.UUID -> chan struct{} of capacity 1
 	// readers are the generation each caller's pin reads (generations.go).
+	// retiring is held from the look at which generations are read until those that are not left
+	// their names: a project whose generations all went numbers its next from the start again.
+	retiring     sync.Mutex
 	readersMutex sync.Mutex
 	readers      map[reader]string
 	// accounts are the stores' sizes, kept as running totals: every store is read whole once, at Load
@@ -106,6 +113,8 @@ type Store struct {
 	// afterStart is a test's seam (export_test.go): it runs once a fetch's supervisor started, with
 	// its pid.
 	afterStart func(supervisor int)
+	// beforeAside is another: it runs before a generation nobody reads is taken out of its name.
+	beforeAside func()
 }
 
 // account is one store's size: its bytes, its packs and the files of its packs directory known.
@@ -136,7 +145,7 @@ func New(options *Options) (*Store, error) {
 	if resolved.Timeout <= 0 {
 		resolved.Timeout = defaultTimeout
 	}
-	store := &Store{options: resolved, afterStart: func(int) {}, accounts: map[string]*account{}, readers: map[reader]string{}, bounds: defaultStoreBounds}
+	store := &Store{options: resolved, afterStart: func(int) {}, beforeAside: func() {}, accounts: map[string]*account{}, readers: map[reader]string{}, bounds: defaultStoreBounds}
 	store.bytes = prometheus.NewGauge(prometheus.GaugeOpts{
 		Namespace: resolved.Namespace, Subsystem: "agent", Name: "store_bytes",
 		Help: "Bytes of the agent's object stores, all projects together; each fetch's own store is on its wide event. A store over its bounds hands over to a new one (design B146).",

@@ -370,15 +370,25 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 // Such a run was never queued to execute, so it keeps no line and replaces no other run (B142). A step that finds the
 // run in another state than it decided on is model.ErrConflict and nothing is written.
 func (r *RunRepository) MoveRefused(ctx context.Context, id uuid.UUID, moves ...func(current model.Run) (model.Run, error)) (*model.Run, error) {
-	return r.endAtIntake(ctx, "refuseRun", id, moves)
+	return r.endAtIntake(ctx, "refuseRun", id, intakeEnd{refused: true}, moves)
 }
 
-// MoveUnplanned is MoveRefused for a run whose planning failed for good (B143).
-func (r *RunRepository) MoveUnplanned(ctx context.Context, id uuid.UUID, moves ...func(current model.Run) (model.Run, error)) (*model.Run, error) {
-	return r.endAtIntake(ctx, "endUnplannedRun", id, moves)
+// MoveUnplanned is MoveRefused for a run whose planning failed for good (B143). Its tree was
+// counted within the bounds and is a base, so pack, the header of its push, is written with it
+// (B167), nil for none.
+func (r *RunRepository) MoveUnplanned(ctx context.Context, id uuid.UUID, pack *model.PushedPack, moves ...func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	return r.endAtIntake(ctx, "endUnplannedRun", id, intakeEnd{pack: pack}, moves)
 }
 
-func (r *RunRepository) endAtIntake(ctx context.Context, operation string, id uuid.UUID, moves []func(current model.Run) (model.Run, error)) (*model.Run, error) {
+// intakeEnd is what becomes of the push of a run that its intake ends: a refused tree becomes no
+// base, so a header kept for it goes in the same transaction (the database's trigger does not see
+// a refusal that queues the run first); an unplanned run's header is written, nil for none.
+type intakeEnd struct {
+	refused bool
+	pack    *model.PushedPack
+}
+
+func (r *RunRepository) endAtIntake(ctx context.Context, operation string, id uuid.UUID, end intakeEnd, moves []func(current model.Run) (model.Run, error)) (*model.Run, error) {
 	var refused *model.Run
 	change := Change{Operation: operation, Parameters: map[string]string{"id": id.String()}}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
@@ -391,8 +401,16 @@ func (r *RunRepository) endAtIntake(ctx context.Context, operation string, id uu
 			return err
 		}
 		var err error
-		refused, err = getRun(ctx, queries, id)
-		return err
+		if refused, err = getRun(ctx, queries, id); err != nil {
+			return err
+		}
+		switch {
+		case end.refused:
+			return queries.DeletePushedPack(ctx, id)
+		case end.pack != nil:
+			return insertPushedPack(ctx, queries, refused.ProjectID, id, *end.pack)
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%s %s: %w", operation, id, mapError(err))

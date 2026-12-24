@@ -2,6 +2,7 @@ package controller
 
 import (
 	"compress/gzip"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -84,9 +85,28 @@ func (c *GitController) advertise(ginContext *gin.Context) {
 	header.Set("Cache-Control", "no-cache")
 	ginContext.Status(http.StatusOK)
 	ctx := ginContext.Request.Context()
-	if err := c.intake.Advertise(ctx, push, ginContext.Writer); err != nil {
+	switch err := c.intake.Advertise(ctx, push, ginContext.Writer); {
+	case err == nil:
+	case ginContext.Writer.Written() || !c.intake.KeepsPushes(): // without standbys as ever
 		wideevent.FromContext(ctx).Failure(err)
+	default:
+		c.writeDiscoveryError(ginContext, err)
 	}
+}
+
+// writeDiscoveryError answers a discovery that failed on a server with standbys: an internal
+// failure with 503, not 500, since the client tries a 500 three times and then cancels its run,
+// and a 503 it waits out. What is refused stays 401.
+func (c *GitController) writeDiscoveryError(ginContext *gin.Context, err error) {
+	if errors.Is(err, auth.ErrUnauthenticated) {
+		writeRouteError(ginContext, err)
+		return
+	}
+	wideevent.FromContext(ginContext.Request.Context()).Failure(err)
+	ginContext.Header("Retry-After", "1")
+	ginContext.Header("Content-Type", "text/plain; charset=utf-8")
+	ginContext.Abort()
+	ginContext.String(http.StatusServiceUnavailable, "the discovery failed, try again\n")
 }
 
 func (c *GitController) receive(ginContext *gin.Context) {
@@ -130,7 +150,7 @@ func (c *GitController) receive(ginContext *gin.Context) {
 	// Every write goes out at once: receive-pack's keepalives, sent while it checks the pack and
 	// runs the hook, are what keeps a client's stall bound from ending a push that is being
 	// worked on (docs/cli.md); a buffer would hold them back.
-	err := c.intake.Receive(ctx, push, input, flushingWriter{ginContext.Writer})
+	err := c.takePush(ctx, ginContext, push, input)
 	we.Int64("git.request_bytes", body.count)
 	var maintenance *model.MaintenanceError
 	switch {
@@ -141,6 +161,62 @@ func (c *GitController) receive(ginContext *gin.Context) {
 		writeRouteError(ginContext, livewire.Invalid(map[string]string{"body": "a gzip stream"}))
 	case err != nil:
 		we.Failure(err)
+	}
+}
+
+// takePush answers the push with receive-pack's report. With standbys the report waits until the
+// push is taken and kept (B167), and a push that is not says why in its place; what cannot be
+// said so ends the answer cut short, and is answered nil.
+func (c *GitController) takePush(ctx context.Context, ginContext *gin.Context, push service.Push, input io.Reader) error {
+	output := flushingWriter{ginContext.Writer}
+	if !c.intake.KeepsPushes() {
+		return c.intake.Receive(ctx, push, input, output)
+	}
+	report := &heldReport{to: output}
+	err := c.intake.Receive(ctx, push, input, report)
+	var maintenance *model.MaintenanceError
+	switch {
+	case err == nil:
+		if err := report.release(); err != nil {
+			wideevent.FromContext(ctx).Err("git.report_error", err)
+		}
+		return nil
+	case errors.As(err, &maintenance), errors.Is(err, model.ErrInvalid):
+		return err // refused before receive-pack said a word
+	case report.refuse(notTaken(err)):
+		wideevent.FromContext(ctx).Failure(err)
+		return nil
+	}
+	wideevent.FromContext(ctx).Failure(err)
+	cutShort(ginContext, err)
+	return nil
+}
+
+// notTaken is what a push that is not taken is told.
+func notTaken(err error) string {
+	switch {
+	case errors.Is(err, service.ErrNotKept):
+		return "builder: the server could not store this push for its standbys" + model.PushAgain
+	case errors.Is(err, service.ErrKeptOtherwise):
+		return "builder: this run is kept with another commit, start a new run"
+	}
+	return "builder: the push was not taken" + model.PushAgain
+}
+
+// cutShort ends the answer of a push that was not taken, on a server with standbys: its client
+// must not count it as landed, since this server may be the only one that has it (B167). Where no
+// side band can say so (heldReport), receive-pack's "ok" may be out already, so the connection is
+// cut; git then reports a failure,
+// over HTTP/1.1 and HTTP/2. Before the first byte a status says it.
+func cutShort(ginContext *gin.Context, err error) {
+	switch {
+	case ginContext.Writer.Written():
+		panic(http.ErrAbortHandler)
+	case errors.Is(err, model.ErrConflict):
+		writeRouteError(ginContext, err)
+	default:
+		ginContext.Writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		ginContext.String(http.StatusServiceUnavailable, "the push was not taken, try again\n")
 	}
 }
 
@@ -177,6 +253,8 @@ func (c *GitController) authenticate(ginContext *gin.Context, forPush bool) (ser
 	switch {
 	case errors.Is(err, model.ErrNotFound):
 		writeRouteError(ginContext, livewire.NotFound())
+	case err != nil && !forPush && c.intake.KeepsPushes(): // a discovery
+		c.writeDiscoveryError(ginContext, err)
 	case err != nil:
 		writeRouteError(ginContext, err)
 	default:

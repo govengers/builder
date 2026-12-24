@@ -118,6 +118,7 @@ func (s *Store) bringInto(ctx context.Context, project uuid.UUID, directory, pin
 	if err := s.pinLocally(ctx, directory, holder, commits, fetched); err != nil {
 		return err
 	}
+	s.markUse(ctx, directory)
 	s.readersMutex.Lock()
 	defer s.readersMutex.Unlock()
 	s.readers[holder] = directory

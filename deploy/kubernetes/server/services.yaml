@@ -1,0 +1,25 @@
+# Where clients go (design B164): no selector, so the only address is the one the leader writes into the
+# EndpointSlice builder-leader. Exactly one port.
+apiVersion: v1
+kind: Service
+metadata:
+  name: builder
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+# The replicas among themselves, ready or not: the StatefulSet's governing service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: builder-replicas
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: builder
+  ports:
+    - name: http
+      port: 8080

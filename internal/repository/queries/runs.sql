@@ -236,7 +236,8 @@ SELECT pg_advisory_xact_lock(@key::bigint);
 
 -- name: LockQueuedRun :one
 -- Takes the row lock of a run an answer is about to move (design B74), before its guarded
--- statement checks the source's age: a move that holds the row (a cancel) is waited for first.
+-- statement checks the source's age, or of a run whose push is about to be kept (B167): a move
+-- that holds the row (a cancel) is waited for first.
 SELECT state FROM runs WHERE id = @id FOR NO KEY UPDATE;
 
 -- name: KeepSourceFiles :one

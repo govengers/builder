@@ -1,12 +1,14 @@
 package service
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -23,9 +25,17 @@ import (
 // the source of a run's workspace (B69).
 type Remote interface {
 	Advertise(ctx context.Context, project uuid.UUID, output io.Writer) error
+	AdvertiseOwn(ctx context.Context, project, run uuid.UUID, output io.Writer) error
 	Receive(ctx context.Context, project, run uuid.UUID, input io.Reader, output io.Writer) error
 	Snapshot(ctx context.Context, project, run uuid.UUID) (model.Snapshot, error)
 	Accept(ctx context.Context, project, run uuid.UUID, snapshot model.Snapshot, base bool) error
+	// DropPushed drops the refs of a push that is not to be taken, Unbased are the runs of the
+	// project whose push is here without a base (B167).
+	DropPushed(ctx context.Context, project, run uuid.UUID, stray model.PushedRefs) error
+	PushedRefs(ctx context.Context, project, run uuid.UUID) (model.PushedRefs, error)
+	Unbased(ctx context.Context, project uuid.UUID) (map[uuid.UUID]bool, error)
+	// PublishBase names the base of an accepted push, once its run is queued (B167).
+	PublishBase(ctx context.Context, project, run uuid.UUID, tree string) error
 	RetireBases(ctx context.Context, project uuid.UUID, open func(ctx context.Context, runs []uuid.UUID) (map[uuid.UUID]bool, error)) error
 	Unpin(ctx context.Context, project, run uuid.UUID) error
 	// Hold takes a shared hold of the project's objects for a span of git work (B117).
@@ -44,6 +54,9 @@ type Remote interface {
 	SnapshotCommit(ctx context.Context, project uuid.UUID, tree string) (string, error)
 	// SnapshotCommitID is the id SnapshotCommit answers, computed without writing anything.
 	SnapshotCommitID(tree string) (string, error)
+	// PackOf writes a body of the run's push made from the repository, Replay takes a body into
+	// it (B167).
+	PackOf(ctx context.Context, project, run uuid.UUID, commit string, output io.Writer) (string, error)
 	PackCount(project uuid.UUID) (int, error)
 }
 
@@ -73,8 +86,20 @@ type Push struct {
 	InterruptInput func()
 	// release ends the push's registration against the run's deadline (Authenticate, Done).
 	release func()
+	// gone ends with the push's request: its body is made for no client that left (B167).
+	gone <-chan struct{}
 	// stages are what its receive measured (B8), queued with its run whenever its intake is taken.
 	stages model.Stages
+}
+
+// PushedPacks is the record of the bodies of pushes (B167).
+type PushedPacks interface {
+	PackChunks
+	// KeepPushedPack writes the header of a push kept for a count.
+	KeepPushedPack(ctx context.Context, project, run uuid.UUID, pack model.PushedPack) error
+	PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error)
+	// KeptPushes are the pushes the record holds, oldest first.
+	KeptPushes(ctx context.Context) ([]repository.KeptPush, error)
 }
 
 // PushDuration bounds one push from its authentication to its admission, upload included: a
@@ -102,6 +127,7 @@ type IntakeService struct {
 	packs           prometheus.Histogram
 	failures        FailureCounter
 	origins         CommitOrigins // nil: no run waits for a commit
+	record          PushedPacks   // nil: no standby replays a push
 	// admissions serialises the pushes of one run, receive through take, so of two concurrent
 	// pushes only the first can create the run's ref and be taken (B10, B65); one server holds
 	// every push in M1 (B50). An entry lives while someone holds or waits for it.
@@ -205,6 +231,9 @@ type IntakeServiceOptions struct {
 	// Origins, when set, brings commits a run with ref names before its project's mirror has them
 	// (B113); without it such a run is errored at once.
 	Origins CommitOrigins
+	// PushedPacks, when set, keeps a body of every push that queues a run for the standbys, and
+	// its base ref is written only after the queue's commit (B167).
+	PushedPacks PushedPacks
 }
 
 // NewIntakeService fails without a dependency or when its metric is registered already.
@@ -231,10 +260,14 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	if options.KeepReserve < 0 || options.KeepReserve >= recoveryTimeout {
 		return nil, fmt.Errorf("intake service: KeepReserve %s must lie within RecoveryTimeout %s", options.KeepReserve, recoveryTimeout)
 	}
+	reserve := cmp.Or(options.KeepReserve, defaultKeepReserve(recoveryTimeout))
+	if options.PushedPacks != nil {
+		reserve += packBudget // the body's making is kept free of the count (B167)
+	}
 	return &IntakeService{
 		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, planning: map[uuid.UUID]planningTries{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
-		recoveryTimeout: recoveryTimeout, reserve: cmp.Or(options.KeepReserve, defaultKeepReserve(recoveryTimeout)), pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
-		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership, origins: options.Origins,
+		recoveryTimeout: recoveryTimeout, reserve: reserve, pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
+		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership, origins: options.Origins, record: options.PushedPacks,
 	}, nil
 }
 
@@ -357,9 +390,119 @@ func (s *IntakeService) leave(run uuid.UUID, current *admission) {
 	}
 }
 
-// Advertise writes the refs a push of the run sees (B68).
+// Advertise writes the refs a push of the run sees (B68). With standbys they are read under the
+// run's admission and written once it is let go: what the client sees is what the record holds, or
+// it would take a ref another push is about to lose for stored and skip its own (B167).
 func (s *IntakeService) Advertise(ctx context.Context, push Push, output io.Writer) error {
-	return s.remote.Advertise(ctx, push.Project, output)
+	if s.record == nil {
+		return s.remote.Advertise(ctx, push.Project, output)
+	}
+	advertised, err := s.advertisedUnderAdmission(ctx, push)
+	if err != nil {
+		return err
+	}
+	_, err = output.Write(advertised)
+	return err
+}
+
+// advertisedUnderAdmission is the advertisement with no other run's ref, and with no ref of this
+// one that does not stand for its stored push. A run that no longer waits, cancelled meanwhile, is
+// shown nothing: its push is refused as at its authentication. The advertisement itself is the
+// listing: git is asked again only after a ref it showed was dropped, and what it says then is held
+// to the same: a ref a late hook wrote again fails the discovery, which is tried again.
+func (s *IntakeService) advertisedUnderAdmission(ctx context.Context, push Push) ([]byte, error) {
+	unlock, err := s.admit(ctx, push.Run, true)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	var advertised bytes.Buffer
+	for dropped := false; ; dropped = true {
+		advertised.Reset()
+		if err := s.remote.AdvertiseOwn(ctx, push.Project, push.Run, &advertised); err != nil {
+			return nil, err
+		}
+		run, err := s.runs.ByID(ctx, push.Run)
+		if err != nil {
+			return nil, err
+		}
+		if run.State != model.RunStateWaiting {
+			wideevent.FromContext(ctx).String("authn.reason", "the run waits for no push")
+			return nil, auth.ErrUnauthenticated
+		}
+		shown := advertisedCommit(advertised.Bytes(), push.Run)
+		if shown == "" {
+			return advertised.Bytes(), nil
+		}
+		tip, err := s.storedTip(ctx, push.Run)
+		if err != nil || tip == shown {
+			return advertised.Bytes(), err
+		}
+		if dropped {
+			return nil, fmt.Errorf("the dropped ref of run %s is back at %s", push.Run, shown)
+		}
+		if _, err := s.heldToRecord(ctx, push.Project, push.Run); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// advertisedCommit is the commit an advertisement names the run's pushed ref with, empty for none.
+// The advertisement is read packet by packet: each is four hex digits of its length and, but for a
+// flush, a line of the commit, a blank and the ref, the first one with the capabilities after a
+// zero byte.
+func advertisedCommit(advertisement []byte, run uuid.UUID) string {
+	const lengthBytes = 4
+	name := model.Run{ID: run}.RefName()
+	for len(advertisement) >= lengthBytes {
+		length, err := strconv.ParseUint(string(advertisement[:lengthBytes]), 16, 16)
+		size := max(int(length), lengthBytes)
+		if err != nil || size > len(advertisement) {
+			break
+		}
+		line, _, _ := bytes.Cut(advertisement[lengthBytes:size], []byte{0})
+		if commit, ref, found := bytes.Cut(bytes.TrimSuffix(line, []byte("\n")), []byte(" ")); found && string(ref) == name {
+			return string(commit)
+		}
+		advertisement = advertisement[size:]
+	}
+	return ""
+}
+
+// storedTip is the commit of the push the record holds of the run, empty for none.
+func (s *IntakeService) storedTip(ctx context.Context, run uuid.UUID) (string, error) {
+	kept, err := s.record.PushedPack(ctx, run)
+	if errors.Is(err, model.ErrNotFound) {
+		return "", nil
+	}
+	return kept.Tip, err
+}
+
+// heldToRecord holds a waiting run's refs to its stored push, the only truth about a push with
+// standbys (B167): a ref that names another commit, every ref without a header, is dropped, so it
+// is never advertised, counted, queued or made into a header. So "told no" and "not queued" hang
+// on one fact, and no cleanup after a failure has to succeed. recorded says whether the record
+// holds a push. The caller holds the run's admission.
+func (s *IntakeService) heldToRecord(ctx context.Context, project, run uuid.UUID) (recorded bool, err error) {
+	tip, err := s.storedTip(ctx, run)
+	if err != nil {
+		return false, err
+	}
+	refs, err := s.remote.PushedRefs(ctx, project, run)
+	if err != nil {
+		return false, err
+	}
+	var stray model.PushedRefs
+	if refs.Pushed != tip {
+		stray.Pushed = refs.Pushed
+	}
+	if refs.Accepted != tip {
+		stray.Accepted = refs.Accepted
+	}
+	if stray == (model.PushedRefs{}) {
+		return tip != "", nil
+	}
+	return tip != "", s.remote.DropPushed(ctx, project, run, stray)
 }
 
 // Receive lets receive-pack take the push and, when it created the run's ref, queues the run
@@ -381,6 +524,12 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		s.pushes.WithLabelValues("late").Inc()
 		we.String("git.push", "late")
 		return errors.Join(err, fmt.Errorf("push to run %s, which no longer waits: %w", push.Run, model.ErrConflict))
+	}
+	if s.record != nil {
+		if _, err := s.heldToRecord(ctx, push.Project, push.Run); err != nil {
+			s.pushes.WithLabelValues("failed").Inc()
+			return err
+		}
 	}
 	// The hold covers receive-pack only: what the push landed is taken with holds of its own
 	// (B117), so the held context ends with it.
@@ -408,6 +557,7 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 		// reported): it is taken all the same, so a retry finds the run queued.
 		we.Err("git.receive_error", receiveError)
 	}
+	push.gone = ctx.Done()
 	recovering, stopRecovering := s.recovery(ctx)
 	defer stopRecovering()
 	received := s.clock()
@@ -420,6 +570,99 @@ func (s *IntakeService) Receive(ctx context.Context, push Push, input io.Reader,
 	// receive-pack has ended, so the client hears nothing until the request ends, and the whole
 	// silent tail stays within one recovery window (docs/cli.md: the CLI's stall bound is above it).
 	return s.answer(recovering, push, queued, err, receiveError)
+}
+
+// packBudget bounds the making of a push's body and the writing of its chunks, tries again
+// included (B167); it comes on top of the recovery window.
+const packBudget = 15 * time.Second
+
+// ErrNotKept is a push whose body could not be stored for the standbys: it is not queued.
+var ErrNotKept = errors.New("the push could not be stored for the standbys")
+
+// ErrKeptOtherwise is a push of another commit than the one the record keeps for its run: the
+// push fails, since a standby that leads would run the kept one.
+var ErrKeptOtherwise = errors.New("the run's push is kept with another commit")
+
+// keptPush says whether the record holds the run's push already (B167). One of another commit is
+// ErrKeptOtherwise: a retry brought something else, and the run's refs with it are dropped.
+func (s *IntakeService) keptPush(ctx context.Context, push Push, snapshot model.Snapshot) (bool, error) {
+	if s.record == nil {
+		return false, nil
+	}
+	kept, err := s.record.PushedPack(ctx, push.Run)
+	switch {
+	case errors.Is(err, model.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	case kept.Tip != snapshot.Commit:
+		conflict := fmt.Errorf("%w: run %s has %s, not %s", ErrKeptOtherwise, push.Run, kept.Tip, snapshot.Commit)
+		return false, errors.Join(conflict, s.remote.Discard(ctx, push.Project, push.Run))
+	}
+	return true, nil
+}
+
+// headerFor is the header to write with the queue of the run's push (B167): nil when the record
+// has it already, else one of a body made from the repository, so it brings all that the queued
+// commit needs beyond its parent.
+func (s *IntakeService) headerFor(ctx context.Context, push Push, snapshot model.Snapshot) (*model.PushedPack, error) {
+	if s.record == nil {
+		return nil, nil //nolint:nilnil // no header to write is an answer
+	}
+	if kept, err := s.keptPush(ctx, push, snapshot); err != nil || kept {
+		return nil, err
+	}
+	bounded, cancel := s.packing(ctx, push.gone)
+	defer cancel()
+	var pack model.PushedPack
+	// A failure for a passing reason is tried again within the budget.
+	if _, err := retry(bounded, func() error {
+		var err error
+		pack, err = s.makeBody(bounded, push, snapshot)
+		return err
+	}, func(error) bool { return false }); err != nil {
+		return nil, fmt.Errorf("%w: run %s: %w", ErrNotKept, push.Run, err)
+	}
+	// The request or the server may have ended while the chunks were committed: looked at once
+	// more before the header, whose commit is the decision and cannot be given up.
+	if err := bounded.Err(); err != nil {
+		return nil, fmt.Errorf("%w: run %s: %w", ErrNotKept, push.Run, err)
+	}
+	return &pack, nil
+}
+
+// makeBody is one try of the body of the run's push: made from the repository and written, all
+// its chunks in one transaction.
+func (s *IntakeService) makeBody(ctx context.Context, push Push, snapshot model.Snapshot) (model.PushedPack, error) {
+	receive := uuid.Must(uuid.NewV7())
+	var pack model.PushedPack
+	err := s.record.WritePushedPack(ctx, receive, func(chunk func([]byte) error) error {
+		body := newPackWriter(chunk)
+		parent, made := s.remote.PackOf(ctx, push.Project, push.Run, snapshot.Commit, body)
+		var written error
+		pack, written = body.finish()
+		pack.Parent = parent
+		return errors.Join(made, written)
+	})
+	pack.ReceiveID, pack.Tip, pack.Tree = receive, snapshot.Commit, snapshot.Tree
+	return pack, err
+}
+
+// packing is ctx bounded by packBudget and ended by the server's stop and by gone, the end of the
+// push's request.
+func (s *IntakeService) packing(ctx context.Context, gone <-chan struct{}) (context.Context, context.CancelFunc) {
+	bounded, cancel := context.WithTimeout(ctx, packBudget)
+	go func() {
+		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
+		select {
+		case <-s.stopping:
+			cancel()
+		case <-gone:
+			cancel()
+		case <-bounded.Done():
+		}
+	}()
+	return bounded, cancel
 }
 
 // receive runs receive-pack on the push's body through a pipe the intake owns: os/exec then never
@@ -581,6 +824,9 @@ func (s *IntakeService) keepForCount(keeping context.Context, push Push) error {
 	if s.overdue(push) {
 		return s.refuse(keeping, push)
 	}
+	if err := s.keepHeader(keeping, push, snapshot); err != nil {
+		return err
+	}
 	s.mutex.Lock()
 	s.waitingCounts[push.Run] = push
 	later := s.countLater
@@ -589,6 +835,31 @@ func (s *IntakeService) keepForCount(keeping context.Context, push Push) error {
 		later(push.Run)
 	}
 	return nil
+}
+
+// writeBaseOnceQueued writes the base ref that waited for the queue's commit (B167). One that
+// keeps failing is Reaccept's at the next start.
+func (s *IntakeService) writeBaseOnceQueued(ctx context.Context, push Push, snapshot model.Snapshot) {
+	if s.record == nil {
+		return // accepted with its base already
+	}
+	publish := func() error { return s.remote.PublishBase(ctx, push.Project, push.Run, snapshot.Tree) }
+	if _, err := retry(ctx, publish, func(error) bool { return false }); err != nil {
+		wideevent.FromContext(ctx).Err("git.base_error", err).Bool("degraded", true)
+		return
+	}
+	s.retireBases(ctx, push.Project)
+}
+
+// keepHeader writes the header of a push kept for a count (B167): its client is told it landed.
+func (s *IntakeService) keepHeader(ctx context.Context, push Push, snapshot model.Snapshot) error {
+	writes, release := fence(ctx, s.leader)
+	defer release()
+	header, err := s.headerFor(writes, push, snapshot)
+	if err != nil || header == nil {
+		return err
+	}
+	return s.record.KeepPushedPack(writes, push.Project, push.Run, *header)
 }
 
 // AwaitingCommit are the runs that wait for a fetch of their origin.
@@ -688,7 +959,11 @@ var ErrNotAccepted = errors.New("the push could not be accepted")
 // recovery is the context of taking a push once the request may be gone: the request's values,
 // at most recoveryTimeout, and ended by the server's shutdown (Stop).
 func (s *IntakeService) recovery(ctx context.Context) (context.Context, func()) {
-	recovering, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.recoveryTimeout)
+	budget := s.recoveryTimeout
+	if s.record != nil {
+		budget += packBudget // the body's making comes on top of the count and the queue (B167)
+	}
+	recovering, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	done := make(chan struct{})
 	go func() {
 		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
@@ -827,6 +1102,18 @@ func (s *IntakeService) ReconcileWhile(ctx context.Context, run model.Run, owns 
 		s.LeftWaiting(run.ID)
 		return IntakeOutcome{Run: current}, nil
 	}
+	if s.record != nil {
+		// Only a push the record holds is taken (B167), and never made into one here: a ref that a
+		// late hook writes after this look waits for the next one.
+		recorded, err := s.heldToRecord(ctx, run.ProjectID, run.ID)
+		if err != nil {
+			return IntakeOutcome{}, err
+		}
+		if !recorded {
+			s.LeftWaiting(run.ID)
+			return IntakeOutcome{}, nil
+		}
+	}
 	push := s.waitingCount(run)
 	decided, err := s.take(ctx, push, 0, false) // it never keeps: its caller's whole window counts
 	if err == nil {
@@ -879,6 +1166,11 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 	if err := leading(); err != nil {
 		return nil, err
 	}
+	// A retry that brings another commit than the kept one is refused before it is counted, so it
+	// neither ends the run nor replaces what the record holds (B167).
+	if _, err := s.keptPush(ctx, push, snapshot); err != nil {
+		return nil, err
+	}
 	if s.overdue(push) {
 		return nil, s.refuse(ctx, push)
 	}
@@ -905,7 +1197,10 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 	// its count. It is tried again with backoff for as long as this taking may take (it is safe
 	// to repeat); one that keeps failing leaves the run waiting with its pushed ref, for the
 	// deadline's recovery.
-	if err := s.accept(ctx, push, snapshot, counted.Refusal == nil); err != nil {
+	// With standbys the base waits for the queue's commit (B167): another push may lean on a base,
+	// whose pack must then be in the record. P(T) itself is written by the accept either way.
+	base := counted.Refusal == nil
+	if err := s.accept(ctx, push, snapshot, base && s.record == nil); err != nil {
 		return nil, err
 	}
 	if err := leading(); err != nil { // the count and the accept may have run into a pause
@@ -919,6 +1214,9 @@ func (s *IntakeService) take(ctx context.Context, push Push, keepReserve time.Du
 	decided, err := s.queuePushed(ctx, push, snapshot, counted)
 	if err != nil {
 		return nil, err
+	}
+	if base {
+		s.writeBaseOnceQueued(ctx, push, snapshot)
 	}
 	s.consolidateIfNeeded(ctx, push.Project)
 	return decided, nil
@@ -938,7 +1236,13 @@ func (s *IntakeService) queuePushed(ctx context.Context, push Push, snapshot mod
 	if s.overdue(push) {
 		return nil, s.refuse(ctx, push)
 	}
-	decided, err := s.decide(writes, push.Run, snapshot, counted, Arrival{Stages: push.stages, Parts: parts})
+	var header *model.PushedPack
+	if counted.Refusal == nil { // a refused tree makes no base and is not kept
+		if header, err = s.headerFor(writes, push, snapshot); err != nil {
+			return nil, err
+		}
+	}
+	decided, err := s.decide(writes, push.Run, snapshot, counted, Arrival{Stages: push.stages, Parts: parts, Pack: header})
 	if errors.Is(err, model.ErrConflict) {
 		return nil, errors.Join(err, s.remote.Discard(ctx, push.Project, push.Run))
 	}
@@ -1170,7 +1474,7 @@ func (s *IntakeService) decide(ctx context.Context, run uuid.UUID, snapshot mode
 			return queued, err
 		}
 		wideevent.FromContext(ctx).Err("run.planning_error", err)
-		ended, endError := s.runs.QueueUnplanned(ctx, run, snapshot, arrival.Totals, arrival.Stages)
+		ended, endError := s.runs.QueueUnplanned(ctx, run, snapshot, arrival)
 		if endError != nil {
 			return nil, fmt.Errorf("%w; its end: %w", err, endError)
 		}
@@ -1330,6 +1634,68 @@ func (s *IntakeService) Reaccept(ctx context.Context, run model.Run) error {
 	s.retireBases(ctx, run.ProjectID)
 	return nil
 }
+
+// ReacceptKept writes the base refs a stopped server did not get to (B167): with standbys a base
+// follows the queue's commit. open are the queued and running runs; the runs the record holds a
+// push of are looked at too, ended or not, since others may push on their trees. Each project's
+// refs are listed once, and only a run whose base is missing, none retired, is accepted again,
+// normally none: this runs before the server leads.
+func (s *IntakeService) ReacceptKept(ctx context.Context, open []model.Run) []error {
+	if s.record == nil {
+		return nil // accepted with their bases before they were queued
+	}
+	runs := map[uuid.UUID]map[uuid.UUID]*model.Run{} // by project; nil for a run not read yet
+	candidatesOf := func(project uuid.UUID) map[uuid.UUID]*model.Run {
+		if runs[project] == nil {
+			runs[project] = map[uuid.UUID]*model.Run{}
+		}
+		return runs[project]
+	}
+	var failures []error
+	kept, err := s.record.KeptPushes(ctx)
+	if err != nil {
+		failures = append(failures, err)
+	}
+	for _, push := range kept {
+		candidatesOf(push.Project)[push.Run] = nil
+	}
+	for _, run := range open {
+		if run.Pushed {
+			candidatesOf(run.ProjectID)[run.ID] = &run
+		}
+	}
+	for project, candidates := range runs {
+		failures = append(failures, s.reacceptIn(ctx, project, candidates)...)
+	}
+	return failures
+}
+
+// reacceptIn accepts again the runs of candidates whose base the project's repository lacks.
+func (s *IntakeService) reacceptIn(ctx context.Context, project uuid.UUID, candidates map[uuid.UUID]*model.Run) []error {
+	unbased, err := s.remote.Unbased(ctx, project)
+	if err != nil {
+		return []error{fmt.Errorf("the bases of project %s: %w", project, err)}
+	}
+	var failures []error
+	for id, run := range candidates {
+		if !unbased[id] {
+			continue
+		}
+		if run == nil {
+			if run, err = s.runs.ByID(ctx, id); err != nil {
+				failures = append(failures, err)
+				continue
+			}
+		}
+		if err := s.Reaccept(ctx, *run); err != nil {
+			failures = append(failures, fmt.Errorf("accept the push of run %s again: %w", id, err))
+		}
+	}
+	return failures
+}
+
+// KeepsPushes says whether the bodies of pushes are kept for standbys (B167).
+func (s *IntakeService) KeepsPushes() bool { return s.record != nil }
 
 // accept accepts a counted push, with its base for a tree within the bounds, tried again with
 // backoff for as long as its taking may take, then keeps the bases bounded (B68, B92).

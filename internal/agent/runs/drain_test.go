@@ -144,3 +144,25 @@ func TestADrainReadsAnswerAndConnectionTogether(t *testing.T) {
 	require.False(t, between, "the next connection was welcomed while this one's answer was judged")
 	<-reconnected
 }
+
+// Without room the agent offers no slot and says why, ends no run it holds, and offers its slots
+// again once it has room.
+func TestAMachineWithoutRoomOffersNoSlot(t *testing.T) {
+	t.Parallel()
+	agent := newMachine(t, 2, nil)
+	agent.welcome(1)
+	agent.Deliver()
+	run := uuid.New()
+	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, run, 1, 1)))
+	agent.wire.await(t, startedOf(run, 1))
+	agent.SetNoRoom(true)
+	require.Eventually(t, func() bool { return lastCapacity(agent.wire.sent()).NoRoom }, 5*time.Second, 5*time.Millisecond)
+	require.Zero(t, lastCapacity(agent.wire.sent()).Free)
+	require.Equal(t, 2, lastCapacity(agent.wire.sent()).Runs, "its slots are still its slots")
+	require.True(t, agent.Hello(uuid.New(), "test", protocol.Limits{}).Capacity.NoRoom)
+
+	agent.SetNoRoom(false)
+	require.Eventually(t, func() bool { report := lastCapacity(agent.wire.sent()); return !report.NoRoom && report.Free == 1 }, 5*time.Second, 5*time.Millisecond)
+	agent.executions.end(runs.Pair{Assignment: run, Fence: 1})
+	agent.wire.await(t, finishedOf(run))
+}

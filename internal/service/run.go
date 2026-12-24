@@ -653,6 +653,9 @@ type Arrival struct {
 	// Parts are the split run's part runs when the intake cut their trees (B141), nil for the
 	// ones the declaration makes of the run's own tree.
 	Parts []model.Run
+	// Pack is the header of the push that brought the tree, written with the queue (B167); nil
+	// for none.
+	Pack *model.PushedPack
 }
 
 // ShardCounts are the shard counts of the split run's parts with a target (B135); trees names
@@ -674,7 +677,7 @@ func (s *RunService) QueueArrived(ctx context.Context, id uuid.UUID, snapshot mo
 		return run.PartRuns(commit), nil
 	}
 	return s.runs.Queue(ctx, id, repository.QueueSteps{
-		Move: queuedWith(snapshot, &arrived.Totals, arrived.Stages), PartsOf: partsOfRun, Then: s.unitsQueued,
+		Move: queuedWith(snapshot, &arrived.Totals, arrived.Stages), PartsOf: partsOfRun, Then: s.unitsQueued, Pack: arrived.Pack,
 		Unreadable: func(current model.Run) (model.Run, error) {
 			return s.finishedBy(current, model.Errored(model.SummaryUnreadableParts))
 		},
@@ -705,8 +708,8 @@ func (s *RunService) QueueRefused(ctx context.Context, id uuid.UUID, snapshot mo
 
 // QueueUnplanned queues a waiting run whose planning kept failing at its queue and ends it errored
 // in the same transaction, without planning it again (B143).
-func (s *RunService) QueueUnplanned(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, totals model.TreeTotals, stages model.Stages) (*model.Run, error) {
-	return s.runs.MoveUnplanned(ctx, id, queuedWith(snapshot, &totals, stages), func(current model.Run) (model.Run, error) {
+func (s *RunService) QueueUnplanned(ctx context.Context, id uuid.UUID, snapshot model.Snapshot, arrived Arrival) (*model.Run, error) {
+	return s.runs.MoveUnplanned(ctx, id, arrived.Pack, queuedWith(snapshot, &arrived.Totals, arrived.Stages), func(current model.Run) (model.Run, error) {
 		return s.finishedBy(current, model.Errored(model.SummaryPlanningFailed))
 	})
 }

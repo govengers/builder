@@ -1,0 +1,120 @@
+# Three servers, one per node, each with a disk of its own: one leads, two wait (design B160). A pod whose node
+# is gone waits for it; the other two go on.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: builder
+spec:
+  replicas: 3
+  serviceName: builder-replicas
+  podManagementPolicy: Parallel
+  minReadySeconds: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: builder
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: builder
+    spec:
+      serviceAccountName: builder
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: builder
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch # else every start walks the whole volume
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: ghcr.io/govengers/builder:latest # the overlay pins the release
+          env:
+            - name: STANDBYS
+              value: "true"
+            - name: EXECUTION
+              value: agent # a server's own sandboxes would be its host's
+            - name: AGENT_GRACE_SECONDS
+              value: "150" # 150 to 600 with standbys (design B85)
+            - name: POD_ADDRESS
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: LEADER_SERVICE
+              value: builder # the Service whose EndpointSlice the leader writes (design B164)
+            - name: READINESS_DELAY_SECONDS
+              value: "0" # clients follow that slice, not the pod's readiness: waiting would only hold up the next leader
+            - name: DATA_DIRECTORY
+              value: /var/lib/builder
+            - name: BLOB_DISK_FLOOR_GIBIBYTES
+              value: "30"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: builder-server # made outside of these manifests
+                  key: database-url
+            - name: SEAL_KEYS
+              valueFrom:
+                secretKeyRef: {name: builder-server, key: seal-keys, optional: true}
+            - name: BOOTSTRAP_ADMIN_KEY
+              valueFrom:
+                secretKeyRef: {name: builder-server, key: bootstrap-admin-key, optional: true}
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9090
+          # Neither the database nor the data directory: a stall of theirs must not restart three servers.
+          livenessProbe:
+            httpGet: {path: /api/health, port: http}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+            terminationGracePeriodSeconds: 5 # a frozen process ignores SIGTERM
+          # A leader or a warm standby. It routes nothing: updates and the budget count it.
+          readinessProbe:
+            httpGet: {path: /api/standby, port: http}
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              memory: 6Gi # about 1 KiB per git object and 256 MiB (design B117); no CPU limit
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/builder
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi

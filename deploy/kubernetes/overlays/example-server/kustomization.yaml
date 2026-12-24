@@ -1,0 +1,24 @@
+# An installation of the server in a cluster. Keep a copy outside of this repository and fill in the values:
+# every name here is a placeholder. Copy deploy/kubernetes as a whole, or replace ../../server below by
+# https://github.com/govengers/builder//deploy/kubernetes/server?ref=<release>. The secrets builder-server and builder-db-app are not made here.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# also in the annotations of ingress.yaml and of the patch of the Service, and the job deploy/prometheus/alerts.yml
+# expects (absent(...{job="builder"}))
+namespace: builder
+
+resources:
+  - ../../server
+  - database.yaml
+  - ingress.yaml
+  - networkpolicy.yaml
+  - podmonitor.yaml
+
+images:
+  - name: ghcr.io/govengers/builder
+    newTag: "0.0.0" # the release
+
+patches:
+  - path: server.yaml
+  - path: service.yaml

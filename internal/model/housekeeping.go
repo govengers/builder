@@ -170,6 +170,14 @@ var CacheBoundKind = jobs.NewKind[struct{}]("housekeeping.cache_bound", &jobs.Ki
 // gigabytes an hour at most, so its caches stay within a few gigabytes of their bound.
 const CacheBoundInterval = 15 * time.Minute
 
+// PushedPackSweepKind removes the kept bodies of pushes nothing replays any more (B167), every
+// PushedPackSweepInterval on the housekeeping queue; a failed one is left to the next.
+var PushedPackSweepKind = jobs.NewKind[struct{}]("housekeeping.pushed_packs", &jobs.KindOptions{Queue: QueueHousekeeping, MaximumAttempts: 1})
+
+// PushedPackSweepInterval is how often the kept pushes are swept: they are bulky, and go at an
+// age of hours.
+const PushedPackSweepInterval = 10 * time.Minute
+
 // ConsolidationPayload names the project whose repository's packs a consolidation merges.
 type ConsolidationPayload struct {
 	ProjectID uuid.UUID `json:"projectId"`

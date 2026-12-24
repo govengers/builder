@@ -84,6 +84,10 @@ type Options struct {
 	// UploadHoldWait bounds UploadPack's wait for its hold, uploadHoldWait when zero; a test waits
 	// less.
 	UploadHoldWait time.Duration
+	// KeepPacks is a server whose pushes standbys replay (B167). Git's writes reach the disk
+	// before it answers, refs and loose objects too, which git's default does not: a ref found
+	// after a power cut must be a true one.
+	KeepPacks bool
 }
 
 // Repositories are the projects' bare repositories under <data>/git and the hook directory
@@ -96,6 +100,7 @@ type Repositories struct {
 	maximumPackBytes int64
 	maximumBases     int
 	staging          string
+	keepPacks        bool
 	limitExecutable  string
 	dataDirectory    string
 	home             string
@@ -131,7 +136,7 @@ func New(options *Options) (*Repositories, error) {
 		runner: options.Runner, program: options.Program, maximumPackBytes: options.MaximumPackBytes,
 		maximumBases: cmp.Or(options.MaximumBaseRefs, defaultMaximumBaseRefs), holdMetrics: options.HoldMetrics,
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
-		staging: filepath.Join(options.DataDirectory, stagingDirectory), limitExecutable: options.LimitExecutable,
+		staging: filepath.Join(options.DataDirectory, stagingDirectory), limitExecutable: options.LimitExecutable, keepPacks: options.KeepPacks,
 		dataDirectory: options.DataDirectory, home: filepath.Join(options.DataDirectory, homeDirectory), uploadWait: cmp.Or(options.UploadHoldWait, uploadHoldWait),
 		checkWait: checkTimeout, recoveryWait: recoveryWait, cutting: make(chan struct{}, 1), sync: syncPath, checks: map[uuid.UUID]check{},
 	}, nil
@@ -338,6 +343,17 @@ const serviceAdvertisement = "001f# service=git-receive-pack\n0000"
 // Advertise writes the answer of `GET info/refs?service=git-receive-pack`: the refs a push sees,
 // refs/accepted hidden, and receive-pack's capabilities.
 func (r *Repositories) Advertise(ctx context.Context, project uuid.UUID, output io.Writer) error {
+	return r.advertise(ctx, project, r.receiveConfiguration(), output)
+}
+
+// AdvertiseOwn is Advertise with no other run's ref: a push learns nothing of them, and none to
+// another run's ref hears "up to date" (B167).
+func (r *Repositories) AdvertiseOwn(ctx context.Context, project, run uuid.UUID, output io.Writer) error {
+	hidden := append(r.receiveConfiguration(), "receive.hideRefs="+runRefs, "receive.hideRefs=!"+runRefs+run.String())
+	return r.advertise(ctx, project, hidden, output)
+}
+
+func (r *Repositories) advertise(ctx context.Context, project uuid.UUID, configuration []string, output io.Writer) error {
 	if err := r.Ensure(ctx, project); err != nil {
 		return err
 	}
@@ -345,7 +361,7 @@ func (r *Repositories) Advertise(ctx context.Context, project uuid.UUID, output 
 		return fmt.Errorf("git: write the advertisement: %w", err)
 	}
 	_, err := r.git(ctx, "", gitCall{
-		configuration: r.receiveConfiguration(), arguments: []string{"receive-pack", "--stateless-rpc", "--advertise-refs", r.Path(project)}, stdout: output,
+		configuration: configuration, arguments: []string{"receive-pack", "--stateless-rpc", "--advertise-refs", r.Path(project)}, stdout: output,
 	})
 	return err
 }
@@ -506,12 +522,21 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	if !strings.Contains(string(output), runRefs+run.String()+" ") && !strings.Contains(string(output), acceptedRefs+run.String()+" ") {
 		return nil
 	}
+	// With standbys P(T) is written with every accept, so a commit an assignment names is there
+	// before its run is queued, where only the base's ref waits for the queue (B167).
 	written := ""
-	if base {
-		written, err = r.writeBase(ctx, path, snapshot.Tree)
+	if base || r.keepPacks {
+		if written, err = r.writeBase(ctx, path, snapshot.Tree); err != nil {
+			return err
+		}
 	}
-	if err != nil {
-		return err
+	if base && r.keepPacks {
+		// A base that was retired stays so: a second accept must not bring it back (B75).
+		retired, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", retiredRefs + "*/" + run.String()}})
+		if err != nil {
+			return err
+		}
+		base = len(retired) == 0
 	}
 	var commands strings.Builder
 	commands.WriteString("start\n")
@@ -525,6 +550,93 @@ func (r *Repositories) Accept(ctx context.Context, project, run uuid.UUID, snaps
 	commands.WriteString("prepare\ncommit\n")
 	_, err = r.git(ctx, path, gitCall{refs: path, arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
 	return err
+}
+
+// PublishBase names the run's base ref, the commit P(T) its accept wrote: what a server with
+// standbys does once the run is queued (B167), in one git, since the push waits for it.
+func (r *Repositories) PublishBase(ctx context.Context, project, run uuid.UUID, tree string) error {
+	commit, err := BaseCommitID(tree)
+	if err != nil {
+		return err
+	}
+	unlock, err := r.lockBases(ctx, project)
+	if err != nil {
+		return fmt.Errorf("publish the base of run %s: %w", run, err)
+	}
+	defer unlock()
+	ctx, release, err := r.Hold(ctx, project, model.HoldIntake)
+	if err != nil {
+		return err
+	}
+	defer release()
+	path := r.Path(project)
+	_, err = r.git(ctx, path, gitCall{refs: path, arguments: []string{"update-ref", baseRefs + run.String(), commit}})
+	return err
+}
+
+// DropPushed drops the refs of a push of the run that is not to be taken (B167), those stray
+// names, each only while it names that commit, in one git.
+func (r *Repositories) DropPushed(ctx context.Context, project, run uuid.UUID, stray model.PushedRefs) error {
+	if err := r.Ensure(ctx, project); err != nil {
+		return err
+	}
+	path := r.Path(project)
+	var commands strings.Builder
+	if stray.Pushed != "" {
+		fmt.Fprintf(&commands, "delete %s%s %s\n", runRefs, run, stray.Pushed)
+	}
+	if stray.Accepted != "" {
+		fmt.Fprintf(&commands, "delete %s%s %s\n", acceptedRefs, run, stray.Accepted)
+	}
+	_, err := r.git(ctx, path, gitCall{refs: path, arguments: []string{"update-ref", "--stdin"}, stdin: strings.NewReader(commands.String())})
+	return err
+}
+
+// PushedRefs are the commits the run's pushed and accepted refs name.
+func (r *Repositories) PushedRefs(ctx context.Context, project, run uuid.UUID) (model.PushedRefs, error) {
+	if err := r.Ensure(ctx, project); err != nil {
+		return model.PushedRefs{}, err
+	}
+	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", runRefs + run.String(), acceptedRefs + run.String()}})
+	if err != nil {
+		return model.PushedRefs{}, err
+	}
+	var refs model.PushedRefs
+	for line := range strings.Lines(string(output)) {
+		name, commit, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if strings.HasPrefix(name, runRefs) {
+			refs.Pushed = commit
+		} else {
+			refs.Accepted = commit
+		}
+	}
+	return refs, nil
+}
+
+// Unbased are the runs of the project whose push is here, pushed or accepted, with no base ref
+// and none retired, read in one listing (B167).
+func (r *Repositories) Unbased(ctx context.Context, project uuid.UUID) (map[uuid.UUID]bool, error) {
+	if err := r.Ensure(ctx, project); err != nil {
+		return nil, err
+	}
+	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", runRefs, acceptedRefs, baseRefs, retiredRefs}})
+	if err != nil {
+		return nil, err
+	}
+	unbased, based := map[uuid.UUID]bool{}, map[uuid.UUID]bool{}
+	for line := range strings.Lines(string(output)) {
+		ref := strings.TrimSpace(line)
+		run, err := uuid.Parse(ref[strings.LastIndex(ref, "/")+1:])
+		switch {
+		case err != nil:
+		case strings.HasPrefix(ref, runRefs), strings.HasPrefix(ref, acceptedRefs):
+			unbased[run] = true
+		default:
+			based[run] = true
+		}
+	}
+	maps.DeleteFunc(unbased, func(run uuid.UUID, _ bool) bool { return based[run] })
+	return unbased, nil
 }
 
 // lockBases takes the project's lock of its base refs, a channel, so a wait ends with ctx
@@ -791,6 +903,9 @@ func (r *Repositories) run(ctx context.Context, directory string, call gitCall) 
 		return nil, fmt.Errorf("%w: %s in a process group of its own", errUnfencedRefWriter, call.arguments[0])
 	}
 	arguments := []string{"-c", "core.hooksPath=" + os.DevNull, "-c", "submodule.recurse=false"}
+	if r.keepPacks {
+		arguments = append(arguments, "-c", "core.fsync=committed,loose-object,reference")
+	}
 	for _, entry := range call.configuration {
 		arguments = append(arguments, "-c", entry)
 	}

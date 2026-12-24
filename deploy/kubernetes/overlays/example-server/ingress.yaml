@@ -1,0 +1,61 @@
+# The way in, for Traefik. The agents' paths have a rate limit of their own: all clients share one bucket
+# where the proxy sees one address, and agents fetching a build's files at once would spend the people's.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: builder
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: builder-builder-ratelimit@kubernetescrd
+spec:
+  tls:
+    - hosts: ["builder.example.com"]
+      secretName: builder-tls
+  rules:
+    - host: builder.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend: {service: {name: builder, port: {name: http}}}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: builder-agents
+  annotations:
+    traefik.ingress.kubernetes.io/router.middlewares: builder-builder-agents-ratelimit@kubernetescrd
+spec:
+  tls:
+    - hosts: ["builder.example.com"]
+      secretName: builder-tls
+  rules:
+    - host: builder.example.com
+      http:
+        paths:
+          - path: /api/v1/agents
+            pathType: Prefix
+            backend: {service: {name: builder, port: {name: http}}}
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: builder-ratelimit
+spec:
+  rateLimit: {average: 100, burst: 200}
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: builder-agents-ratelimit
+spec:
+  rateLimit: {average: 1000, burst: 2000}
+---
+# A dial to a dead leader's address fails after 2 s. No bound for the answer's header: a push may be silent
+# for long.
+apiVersion: traefik.io/v1alpha1
+kind: ServersTransport
+metadata:
+  name: builder
+spec:
+  forwardingTimeouts:
+    dialTimeout: 2s

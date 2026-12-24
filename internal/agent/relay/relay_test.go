@@ -379,7 +379,7 @@ func TestCloseEndsCopiesBetweenFrames(t *testing.T) {
 		copying.Close()
 		close(closed)
 	}()
-	time.Sleep(20 * time.Millisecond) // Close is waiting for the frame held at the gate
+	relay.AwaitClosing(copying) // and waits for the frame held at the gate
 	close(slow.gate)
 	<-closed
 	held, ends := slow.copied(0)

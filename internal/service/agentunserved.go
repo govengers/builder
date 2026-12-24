@@ -17,10 +17,10 @@ import (
 // it. A first deadline with no agent eligible ends nothing: a last wait replaces it. A pull only
 // lengthens: a last deadline that finds no agent eligible but one still pulling the run's image
 // ends nothing, until pullWait after the run was queued, as a whole run waits for a pull (B145).
-// At the last
-// deadline the source ends the run if, in the transaction that would end it, the wait and its
-// period still stand and no agent is eligible. Every other look removes the wait and looks at the
-// run anew.
+// While an agent only lacks room for the run (awaitsRoom, B172) no deadline runs: it is the one
+// thing that takes a wait back which already runs. At the last deadline the source ends the run if,
+// in the transaction that would end it, the wait and its period still stand and no agent is
+// eligible. Every other look removes the wait and looks at the run anew.
 
 // unservedWait is one wait of a units run: its timer, and whether it follows a deadline at which
 // no agent was eligible. Another wait is another value.
@@ -29,12 +29,23 @@ type unservedWait struct {
 	stop func() bool
 }
 
-// watchUnserved arms the wait of every units run that lacks one and needs it; the caller holds the
-// mutex.
+// disarmRoomless takes back the wait of every units run that only waits for an agent's room; the
+// caller holds the mutex.
+func (d *AgentDispatch) disarmRoomless() {
+	for id := range d.unserved {
+		if run, known := d.unitRuns[id]; known && d.awaitsRoom(run) {
+			d.disarmUnserved(id)
+		}
+	}
+}
+
+// watchUnserved arms the wait of every units run that lacks one and needs it, and takes back that of
+// a run that waits for room; the caller holds the mutex.
 func (d *AgentDispatch) watchUnserved() {
 	if d.source == nil || len(d.unitRuns) == 0 {
 		return
 	}
+	d.disarmRoomless()
 	held := map[uuid.UUID]bool{}
 	for _, assignment := range d.units {
 		held[assignment.Run] = true
@@ -46,8 +57,12 @@ func (d *AgentDispatch) watchUnserved() {
 	}
 }
 
-// served says whether some connected agent may take a unit of run; the caller holds the mutex.
+// served says whether some connected agent may take a unit of run, now or once it has room. The
+// caller holds the mutex.
 func (d *AgentDispatch) served(run model.Run) bool {
+	if d.awaitsRoom(run) {
+		return true
+	}
 	workers := d.workersOn(run.Project)
 	if d.hub == nil {
 		return len(workers) > 0
@@ -55,15 +70,31 @@ func (d *AgentDispatch) served(run model.Run) bool {
 	return d.hub.mayTakeAny(run, workers...)
 }
 
+// awaitsRoom says whether a connected agent takes the run's project and runs under its policy but
+// has no room (B172). Its images are not asked for: an agent without room pulls none, and what
+// cleans up its host's images may have taken the run's. The caller holds the mutex.
+func (d *AgentDispatch) awaitsRoom(run model.Run) bool {
+	roomless := d.roomlessOf(run.Project)
+	if d.hub == nil {
+		return len(roomless) > 0
+	}
+	return d.hub.runsUnderAny(run, roomless...)
+}
+
 // pullLeft is how much longer the run's wait may stretch for an agent that pulls its image: none
-// without one, or past pullWait after the run was queued. The caller holds the mutex.
+// without one, or past pullWait after the run was queued, or after such an agent had room again,
+// before which it pulled nothing. The caller holds the mutex.
 func (d *AgentDispatch) pullLeft(run model.Run) time.Duration {
 	if d.pullWait <= 0 || d.hub == nil || run.QueuedAt == nil {
 		return 0
 	}
-	left := time.Until(run.QueuedAt.Add(d.pullWait))
-	if left <= 0 || !d.hub.pullsImageAny(run, d.workersOn(run.Project)...) {
-		return 0
+	var left time.Duration
+	for _, key := range d.hub.pullImage(run, d.workersOn(run.Project)...) {
+		from := *run.QueuedAt
+		if since := d.agents[key].roomSince; since.After(from) {
+			from = since
+		}
+		left = max(left, time.Until(from.Add(d.pullWait)))
 	}
 	return left
 }
@@ -164,11 +195,11 @@ func (d *AgentDispatch) stillUnserved(run model.Run, wait *unservedWait, period 
 
 // whyUnserved is why no agent is eligible for a run of the project; the caller holds the mutex.
 func (d *AgentDispatch) whyUnserved(project string) string {
-	if len(d.workersOn(project)) > 0 {
+	if len(d.workersOn(project)) > 0 || len(d.roomlessOf(project)) > 0 {
 		return model.SummaryNoAgent
 	}
 	for _, agent := range d.agents {
-		if agent.takesProject(project) { // one that takes new work would be among the workers
+		if agent.takesProject(project) { // one that takes new work would be among those above
 			return model.SummaryAgentsDraining(project)
 		}
 	}

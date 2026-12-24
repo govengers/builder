@@ -32,6 +32,8 @@ type Agent struct {
 	ForgottenAt      *time.Time
 	// Pulling are the images the agent's newest pool report says it pulls or is to pull (B145).
 	Pulling []string
+	// NoRoom says that the agent offers no slot: its file system has too little free space.
+	NoRoom bool
 }
 
 // Connected says whether the agent's current connection has not ended.
@@ -63,6 +65,8 @@ type AgentConnection struct {
 	Capacity  int
 	// Draining says that the agent drains (B153).
 	Draining bool
+	// NoRoom says that the agent offers no slot for lack of room.
+	NoRoom bool
 	// Holding are the runs the agent holds an outcome or a running sandbox of (B86): welcome does
 	// not deliver them again. Abandoned are the runs it stopped for a lost leader (B85).
 	Holding   []HeldRun
@@ -92,3 +96,19 @@ type HeldRun struct {
 // RunningOfAgentMaximum is how many of an agent's running runs one read of the record answers: a
 // read that comes back with that many may not be all of them.
 const RunningOfAgentMaximum = 1000
+
+// NoRoomFor says whether connected agents would take new work of the project and none of them has
+// room for it (B172). A draining agent, of capacity 0, takes none anyway.
+func NoRoomFor(agents []Agent, project string) bool {
+	without := false
+	for _, agent := range agents {
+		if agent.DisconnectedAt != nil || agent.Capacity == 0 || !agent.Projects.Takes(project) {
+			continue
+		}
+		if !agent.NoRoom {
+			return false
+		}
+		without = true
+	}
+	return without
+}

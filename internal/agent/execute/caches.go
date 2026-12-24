@@ -76,7 +76,7 @@ func (e *Executor) sweepCaches(ctx context.Context, now time.Time) (int, error) 
 		return 0, err
 	}
 	removed := 0
-	var failures []error
+	failures := []error{e.removeAside(ctx, e.cachesDirectory())} // each project's own go with its sweep
 	for _, entry := range entries {
 		project, err := uuid.Parse(entry.Name())
 		if err != nil || !entry.IsDir() {
@@ -98,7 +98,7 @@ func (e *Executor) sweepCaches(ctx context.Context, now time.Time) (int, error) 
 // its images' caches.
 func (e *Executor) sweepProject(ctx context.Context, project uuid.UUID, now time.Time) (int, error) {
 	directory := filepath.Join(e.cachesDirectory(), project.String())
-	removed, err := sweepLegacy(ctx, directory)
+	removed, err := e.sweepLegacy(ctx, directory)
 	if ctx.Err() != nil {
 		return removed, errors.Join(err, ctx.Err())
 	}
@@ -108,7 +108,7 @@ func (e *Executor) sweepProject(ctx context.Context, project uuid.UUID, now time
 
 // sweepLegacy removes a project's per-image caches an agent before the split kept per project,
 // which nothing mounts, and what an interrupted sweep moved aside there.
-func sweepLegacy(ctx context.Context, directory string) (int, error) {
+func (e *Executor) sweepLegacy(ctx context.Context, directory string) (int, error) {
 	removed := 0
 	var failures []error
 	for _, cache := range model.SandboxCaches {
@@ -119,14 +119,14 @@ func sweepLegacy(ctx context.Context, directory string) (int, error) {
 			continue
 		}
 		if _, err := os.Lstat(filepath.Join(directory, cache.Name)); err == nil {
-			if err := discard(directory, cache.Name, func() {}); err != nil {
+			if err := e.discard(directory, cache.Name, func() {}); err != nil {
 				failures = append(failures, err)
 			} else {
 				removed++
 			}
 		}
 	}
-	return removed, errors.Join(append(failures, removeAside(directory))...)
+	return removed, errors.Join(append(failures, e.removeAside(ctx, directory))...)
 }
 
 // sweepImages removes the expired image caches of one project's images directory.
@@ -139,7 +139,7 @@ func (e *Executor) sweepImages(ctx context.Context, project uuid.UUID, imagesDir
 		return 0, err
 	}
 	defer func() { _ = images.Close() }() // a directory handle
-	failures := []error{removeAside(imagesDirectory)}
+	failures := []error{e.removeAside(ctx, imagesDirectory)}
 	expired, err := imagecache.Expired(ctx, images, now)
 	if err != nil {
 		return 0, errors.Join(append(failures, err)...)
@@ -155,7 +155,7 @@ func (e *Executor) sweepImages(ctx context.Context, project uuid.UUID, imagesDir
 		if !claimed {
 			continue // in use, or used since the decision
 		}
-		if err := discard(imagesDirectory, name, done); err != nil {
+		if err := e.discard(imagesDirectory, name, done); err != nil {
 			failures = append(failures, err)
 			continue
 		}
@@ -167,27 +167,42 @@ func (e *Executor) sweepImages(ctx context.Context, project uuid.UUID, imagesDir
 // discard moves a cache directory of parent aside, then calls moved (a sandbox that wants it again
 // makes a fresh one from then on) and removes it, whatever a job left in it (removeTree); moved is
 // called on every way out.
-func discard(parent, name string, moved func()) error {
-	aside := removingPrefix + name + "-" + uuid.NewString()
-	err := os.Rename(filepath.Join(parent, name), filepath.Join(parent, aside))
+func (e *Executor) discard(parent, name string, moved func()) error {
+	aside := filepath.Join(parent, removingPrefix+name+"-"+uuid.NewString())
+	e.discarding.Store(aside, true) // before it is there: another task's removeAside leaves it to this one
+	defer e.discarding.Delete(aside)
+	err := os.Rename(filepath.Join(parent, name), aside)
 	moved()
 	if err != nil {
 		return err
 	}
-	return removeTree(filepath.Join(parent, aside))
+	return removeTree(aside)
 }
 
-// removeAside removes what an interrupted sweep moved aside in directory.
-func removeAside(directory string) error {
+// removeAside removes what an interrupted removal moved aside in directory, until ctx ends; one under
+// way is its own task's.
+func (e *Executor) removeAside(ctx context.Context, directory string) error {
 	entries, err := os.ReadDir(directory)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // another task took the whole directory
+	}
 	if err != nil {
 		return err
 	}
 	var failures []error
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), removingPrefix) {
-			failures = append(failures, removeTree(filepath.Join(directory, entry.Name())))
+		aside := filepath.Join(directory, entry.Name())
+		if !strings.HasPrefix(entry.Name(), removingPrefix) {
+			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		if _, underWay := e.discarding.LoadOrStore(aside, true); underWay {
+			continue
+		}
+		failures = append(failures, removeTree(aside))
+		e.discarding.Delete(aside)
 	}
 	return errors.Join(failures...)
 }

@@ -257,3 +257,38 @@ func TestAFailedRemovalStaysCounted(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, left, 1, "what could not go was still counted")
 }
+
+// Only a binary nothing holds is idle, and one taken since the listing stays (B172).
+func TestOnlyAnIdleBinaryIsRemoved(t *testing.T) {
+	t.Parallel()
+	files := &servedFiles{kept: map[string]string{}}
+	binaries := newBinaries(t, t.TempDir(), files, 0)
+	held, free, taken := files.has("held"), files.has("free"), files.has("taken")
+	paths := map[string]string{}
+	take := func(hash string) func() {
+		path, release, err := binaries.Take(t.Context(), uuid.New(), hash)
+		require.NoError(t, err)
+		paths[hash] = path
+		return release
+	}
+	defer take(held)()
+	take(free)()
+	take(taken)()
+
+	idle := binaries.Idle()
+	require.Len(t, idle, 2)
+	take(taken)() // used between the listing and the removal
+	removed := 0
+	for _, binary := range idle {
+		gone, err := binary.Remove(t.Context())
+		require.NoError(t, err)
+		if gone {
+			removed++
+		}
+	}
+
+	require.Equal(t, 1, removed)
+	require.FileExists(t, paths[held])
+	require.FileExists(t, paths[taken])
+	require.NoFileExists(t, paths[free])
+}

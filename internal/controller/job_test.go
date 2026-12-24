@@ -3,6 +3,7 @@ package controller_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -162,4 +163,17 @@ func TestTheCacheBoundRunsEveryFewMinutes(t *testing.T) {
 	now := time.Date(2026, 12, 3, 3, 30, 0, 0, time.UTC)
 	require.Equal(t, now.Add(model.CacheBoundInterval), bound.Next(now))
 	require.Equal(t, 15*time.Minute, model.CacheBoundInterval)
+}
+
+// The kept pushes are bulky: they are swept every ten minutes, not by the daily pass (B167).
+func TestThePushedPacksAreSweptEveryTenMinutes(t *testing.T) {
+	t.Parallel()
+	swept := func(schedule jobs.Schedule) bool { return schedule.Name == model.PushedPackSweepKind.Name() }
+	require.False(t, slices.ContainsFunc(schedules(), swept), "a server without standbys sweeps nothing")
+	keeping := controller.Schedules(&controller.ScheduleOptions{HousekeepingAt: jobs.DailyAt(3, 30, time.UTC), FactsAt: jobs.DailyAt(3, 30, time.UTC), KeepsPushes: true})
+	index := slices.IndexFunc(keeping, swept)
+	require.GreaterOrEqual(t, index, 0)
+	sweep := keeping[index]
+	now := time.Date(2026, 12, 3, 12, 1, 0, 0, time.UTC)
+	require.Equal(t, time.Date(2026, 12, 3, 12, 10, 0, 0, time.UTC), sweep.Next(now))
 }

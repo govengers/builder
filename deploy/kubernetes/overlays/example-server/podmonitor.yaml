@@ -1,0 +1,17 @@
+# All three servers: a standby says that it is one.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: builder
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: builder
+  podMetricsEndpoints:
+    - port: metrics
+      interval: 15s # "two leaders for 15 s" needs it
+      # The job is the installation's namespace: the alerts sum and expect by job, so two installations,
+      # one beside the other, stay apart.
+      relabelings:
+        - sourceLabels: [__meta_kubernetes_namespace]
+          targetLabel: job

@@ -383,3 +383,6 @@ func (d *Dispatcher) TakeUnit(assignment model.Assignment) {
 func (d *Dispatcher) UnitEnded(id, agent uuid.UUID, fence int64) {
 	d.agents.(*AgentDispatch).unitEnded(model.Assignment{ID: id, Fence: fence, State: model.AssignmentStateFinished}, agent, fence)
 }
+
+// ReserveOfTheRecoveryWindow is what an intake keeps of its recovery window for after the count.
+func (s *IntakeService) ReserveOfTheRecoveryWindow() time.Duration { return s.keepReserve() }

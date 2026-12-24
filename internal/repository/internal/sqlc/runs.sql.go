@@ -1959,7 +1959,8 @@ SELECT state FROM runs WHERE id = $1 FOR NO KEY UPDATE
 `
 
 // Takes the row lock of a run an answer is about to move (design B74), before its guarded
-// statement checks the source's age: a move that holds the row (a cancel) is waited for first.
+// statement checks the source's age, or of a run whose push is about to be kept (B167): a move
+// that holds the row (a cancel) is waited for first.
 func (q *Queries) LockQueuedRun(ctx context.Context, id uuid.UUID) (string, error) {
 	row := q.db.QueryRow(ctx, lockQueuedRun, id)
 	var state string

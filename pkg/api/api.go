@@ -252,6 +252,12 @@ type ProjectParameters struct {
 	Name string `path:"name"`
 }
 
+// ProjectRoomItem says whether a project's runs wait for room: agents take the project and none of
+// them has room on its disk. Which agents those are only the agents' list tells, to admins.
+type ProjectRoomItem struct {
+	NoRoom bool `json:"noRoom"`
+}
+
 // RunItem is a run as every read answers it. Command, timeoutSeconds, kind and image are what the
 // run copied when it was requested (design B61); imageDigest is null until a sandbox started.
 // Verdict and the times of the states it has not reached are null; exitCode is null until the
@@ -578,6 +584,7 @@ type AgentItem struct {
 	DisconnectedAt *time.Time `json:"disconnectedAt"`
 	ForgottenAt    *time.Time `json:"forgottenAt"` // when an admin declared it gone (B85)
 	Pulling        []string   `json:"pulling"`     // the images it pulls or is to pull (B145)
+	NoRoom         bool       `json:"noRoom"`      // it offers no slot: too little free space
 	// Projects are the only projects the agent takes work of (B158), empty for every project;
 	// UnknownProjects those among them no project has the name of.
 	Projects        []string `json:"projects"`

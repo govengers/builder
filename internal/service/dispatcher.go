@@ -411,6 +411,7 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 		we.Failure(err)
 		return err
 	}
+	open := slices.Clone(running) // before the runs that are kept or split are left out
 	// A run the agents keep waits for its agent (B85, B86); the others are finished as B66 says.
 	running = slices.DeleteFunc(running, d.agents.Keeps)
 	running = slices.DeleteFunc(running, model.Run.Split) // nothing executes them: their parts do (B136)
@@ -420,6 +421,7 @@ func (d *Dispatcher) reconcile(ctx, server context.Context) error {
 		we.Failure(err)
 		return err
 	}
+	failures = append(failures, d.intake.ReacceptKept(ctx, append(open, queued...))...)
 	failures = append(failures, d.reconcileQueued(ctx, server, queued)...)
 	failures = append(failures, d.reconcileKeptStages(ctx, append(running, queued...))...)
 	waiting, err := d.runs.InStates(ctx, model.RunStateWaiting)

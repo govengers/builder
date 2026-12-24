@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/datadir"
+	"github.com/govengers/builder/internal/leaderaddress"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/server"
@@ -38,8 +40,13 @@ type front struct {
 	metricsRegistry *prometheus.Registry
 	handler         atomic.Pointer[http.Handler]
 	current         atomic.Pointer[application]
-	// warm says that a server that waits has done all it can before it may lead (B164).
-	warm atomic.Bool
+	// couldLead answers what keeps a server that waits from taking over (B164), nil before it waits
+	// for the database's lock and without STANDBYS.
+	couldLead atomic.Pointer[func() error]
+	// bound is the address the API's listener took, nil before it listens.
+	bound net.Addr
+	// address names the leader in the cluster's Service (B164), nil without LEADER_SERVICE.
+	address *leaderaddress.Address
 	// draining says that the server stops: it is no standby to count on (B164).
 	draining atomic.Bool
 
@@ -70,6 +77,11 @@ func newFront(values *configuration, emitter wideevent.Emitter, metrics *prometh
 		return nil, err
 	}
 	created := &front{emitter: emitter, metricsRegistry: metrics, leadership: leadershipMetrics, absence: absence, release: (*datadir.Held).Unlock}
+	if values.leaderService != "" { // registered here, so a standby reports it too
+		if created.address, err = newLeaderAddress(values, emitter, metrics); err != nil {
+			return nil, err
+		}
+	}
 	probes, err := health.New(&health.Options{Checks: map[string]health.Check{
 		"leadership": created.check(func(running *application) health.Check { return running.leader.Ready }),
 		"database":   created.check(func(running *application) health.Check { return running.ping }),
@@ -104,7 +116,7 @@ func (f *front) SetDraining() {
 func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 	if request.URL.Path == standbyRoute && (request.Method == http.MethodGet || request.Method == http.MethodHead) {
 		// the application is there from the first leadership on, through every pause
-		if !f.draining.Load() && (f.current.Load() != nil || f.warm.Load()) {
+		if !f.draining.Load() && (f.current.Load() != nil || f.warm()) {
 			f.health.LivenessHandler().ServeHTTP(writer, request)
 			return
 		}
@@ -113,6 +125,12 @@ func (f *front) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
 		return
 	}
 	(*f.handler.Load()).ServeHTTP(writer, request)
+}
+
+// warm says whether this server, which waits, is one to count on: it could take over now.
+func (f *front) warm() bool {
+	couldLead := f.couldLead.Load()
+	return couldLead != nil && (*couldLead)() == nil
 }
 
 // check is a readiness check of the application, which fails while the server is a standby.
@@ -160,11 +178,17 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	}
 	leader, err := leadership.New(&leadership.Options{
 		DatabaseURL: values.databaseURL, Installation: installation, Migrate: database.MigrateSession,
-		Standbys: values.standbys, Release: version, Address: values.peerAddress(),
+		Standbys: values.standbys, Release: version, Address: peerAddress(values.podAddress, front.bound),
 		Repository: repository.NewLeadershipRepository(), Emitter: front.emitter, Metrics: front.leadership,
 	})
 	if err != nil {
 		return nil, err
+	}
+	// From here on the server only waits for the database's lock: among standbys it is one to count on
+	// while it could take that over (B164).
+	if values.standbys {
+		couldLead := leader.CouldLead
+		front.couldLead.Store(&couldLead)
 	}
 	if err := leader.Acquire(ctx); err != nil {
 		return nil, stopped(ctx, err)

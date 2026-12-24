@@ -39,8 +39,9 @@ const (
 	retryPause = time.Second
 	// keepPause is the wait between looks at a slice that is as it should be.
 	keepPause = 10 * time.Second
-	// publishBound is the longest one look and write may take.
-	publishBound = 5 * time.Second
+	// callBound is the longest one request to the API may take. Each has its own: a slow API must
+	// still get the Service read, the slice read and the write, one after the other.
+	callBound = 10 * time.Second
 	// sayInterval is how often an unchanged failure is said again.
 	sayInterval = time.Minute
 )
@@ -78,6 +79,16 @@ type Address struct {
 	// superseded is the epoch up to which this server writes no more, nil while it may. It
 	// outlives the slice.
 	superseded atomic.Pointer[supersession]
+	// known is what a look that failed had read, for the next try; Run's goroutine alone uses it.
+	known known
+}
+
+// known are the Service and the slice as last read, nil where not; absent says that the read found no
+// slice.
+type known struct {
+	served *service
+	held   *endpointSlice
+	absent bool
 }
 
 // supersession is the epoch a slice held that superseded this server, and why.
@@ -125,8 +136,10 @@ func New(options *Options) (*Address, error) {
 // caller does when it leads no longer: a write that failed is tried again after a second, and a
 // slice that went or was changed is written again. While the cluster's API is away it goes on
 // trying and the server leads on. It ends with ErrSuperseded where a slice holds a higher epoch,
-// which the caller takes as the loss of its leadership, and with nil when ctx ended.
-func (a *Address) Run(ctx context.Context, epoch int64) error {
+// which the caller takes as the loss of its leadership, and with nil when ctx ended. It calls
+// superseded with that error before it says anything of it: the caller withdraws the leadership there,
+// which no telling that blocks may hold up.
+func (a *Address) Run(ctx context.Context, epoch int64, superseded func(why error)) error {
 	defer a.published.Set(0)
 	var said report
 	for {
@@ -136,7 +149,11 @@ func (a *Address) Run(ctx context.Context, epoch int64) error {
 			a.published.Set(1)
 			others, err = a.otherSlices(ctx, wanted, epoch)
 		}
-		if ctx.Err() != nil {
+		if errors.Is(err, ErrSuperseded) {
+			superseded(err)
+		}
+		// A higher epoch is passed on even where ctx ended meanwhile: a pause must not swallow it.
+		if ctx.Err() != nil && !errors.Is(err, ErrSuperseded) {
 			return nil
 		}
 		wait := a.options.Keep
@@ -195,8 +212,6 @@ func (a *Address) say(said report, epoch int64, written bool, others []string, e
 // remove; it publishes all the same. The leader's own, listed, is judged as a read of it: another
 // server may have written it since.
 func (a *Address) otherSlices(ctx context.Context, wanted endpointSlice, epoch int64) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, publishBound)
-	defer cancel()
 	var listed sliceList
 	err := a.options.API.do(ctx, asked{
 		method: http.MethodGet, path: slicesPath(a.options.Namespace), take: &listed,
@@ -226,39 +241,55 @@ func (a *Address) otherSlices(ctx context.Context, wanted endpointSlice, epoch i
 }
 
 // publish looks at the slice once and writes it where it does not name this server; it answers
-// what the slice is to be, and whether it wrote.
+// what the slice is to be, and whether it wrote. A look that the API did not answer keeps what it
+// had read, so the next one goes on from there: the write is tried with it, and the API refuses one
+// whose slice has changed since.
 func (a *Address) publish(ctx context.Context, epoch int64) (wanted endpointSlice, written bool, err error) {
 	if latched := a.superseded.Load(); latched != nil && epoch <= latched.epoch {
 		a.published.Set(0)
 		return wanted, false, latched.why
 	}
-	ctx, cancel := context.WithTimeout(ctx, publishBound)
-	defer cancel()
-	var served service
-	if err := a.options.API.do(ctx, asked{method: http.MethodGet, path: servicePath(a.options.Namespace, a.options.Service), take: &served}); err != nil {
-		return wanted, false, fmt.Errorf("leaderaddress: read the Service: %w", err)
+	defer func() {
+		var refused *statusError
+		// an answer, success or refusal, ends what was kept
+		if err == nil || errors.As(err, &refused) || errors.Is(err, errNotFound) || errors.Is(err, ErrSuperseded) {
+			a.known = known{}
+		}
+	}()
+	if a.known.served == nil {
+		var served service
+		if err := a.options.API.do(ctx, asked{method: http.MethodGet, path: servicePath(a.options.Namespace, a.options.Service), take: &served}); err != nil {
+			return wanted, false, fmt.Errorf("leaderaddress: read the Service: %w", err)
+		}
+		a.known.served = &served
 	}
-	wanted, err = a.slice(served, epoch)
+	wanted, err = a.slice(*a.known.served, epoch)
 	if err != nil {
+		a.known = known{}
 		return wanted, false, err
 	}
 	collection := slicesPath(a.options.Namespace)
 	object := collection + "/" + url.PathEscape(wanted.Metadata.Name)
-	var held endpointSlice
-	err = a.options.API.do(ctx, asked{method: http.MethodGet, path: object, take: &held})
-	if errors.Is(err, errNotFound) {
-		a.published.Set(0)
-		if err := a.options.API.do(ctx, asked{method: http.MethodPost, path: collection, send: wanted}); err != nil {
-			return wanted, false, fmt.Errorf("leaderaddress: create the slice: %w", err)
+	if a.known.held == nil && !a.known.absent {
+		if err = a.read(ctx, object); errors.Is(err, errNotFound) {
+			a.known.absent, err = true, nil
 		}
-		return wanted, true, nil
+		if err != nil {
+			return wanted, false, fmt.Errorf("leaderaddress: read the slice: %w", err)
+		}
 	}
-	if err != nil {
-		return wanted, false, fmt.Errorf("leaderaddress: read the slice: %w", err)
+	if a.known.absent { // an unanswered create is tried again as it is, a conflict has the slice read
+		err = a.create(ctx, collection, wanted)
+		return wanted, err == nil, err
 	}
+	held := *a.known.held
 	current, err := a.judge(held, wanted, epoch)
-	if err != nil || current {
+	if err != nil {
+		a.known = known{} // a slice nothing may be written over is read anew: an operator may delete it
 		return wanted, false, err
+	}
+	if current {
+		return wanted, false, nil
 	}
 	wanted.Metadata.ResourceVersion = held.Metadata.ResourceVersion
 	// The server's own fields are written over what was read: what others added stays.
@@ -268,6 +299,25 @@ func (a *Address) publish(ctx context.Context, epoch int64) (wanted endpointSlic
 		return wanted, false, fmt.Errorf("leaderaddress: replace the slice: %w", err)
 	}
 	return wanted, true, nil
+}
+
+// read keeps the slice at object as the one known.
+func (a *Address) read(ctx context.Context, object string) error {
+	var held endpointSlice
+	if err := a.options.API.do(ctx, asked{method: http.MethodGet, path: object, take: &held}); err != nil {
+		return err
+	}
+	a.known.held = &held
+	return nil
+}
+
+// create writes the slice where there is none.
+func (a *Address) create(ctx context.Context, collection string, wanted endpointSlice) error {
+	a.published.Set(0)
+	if err := a.options.API.do(ctx, asked{method: http.MethodPost, path: collection, send: wanted}); err != nil {
+		return fmt.Errorf("leaderaddress: create the slice: %w", err)
+	}
+	return nil
 }
 
 // over is held with own's entries written over it.

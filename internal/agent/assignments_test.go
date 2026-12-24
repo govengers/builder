@@ -26,6 +26,7 @@ import (
 	"github.com/govengers/builder/internal/agent"
 	"github.com/govengers/builder/internal/agent/checkout"
 	"github.com/govengers/builder/internal/agent/containers"
+	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/agent/socket"
@@ -73,6 +74,12 @@ func (f fakeExecutions) RemoveOrphanLogs(held func(uuid.UUID) bool) error {
 		f.sweep(held)
 	}
 	return nil
+}
+
+func (fakeExecutions) RemoveInterrupted(context.Context) error { return nil }
+
+func (fakeExecutions) Unused(context.Context, bool) (execute.Unused, error) {
+	return execute.Unused{}, nil
 }
 
 func (fakeExecutions) Background(context.Context) error { return nil }

@@ -201,6 +201,8 @@ type asked struct {
 
 // do sends a request; the context bounds it.
 func (a *API) do(ctx context.Context, asked asked) (err error) {
+	ctx, cancel := context.WithTimeout(ctx, callBound)
+	defer cancel()
 	token, err := os.ReadFile(a.tokenFile)
 	if err != nil {
 		return fmt.Errorf("read the service account's token: %w", err)

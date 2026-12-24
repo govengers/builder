@@ -39,6 +39,8 @@ type Executions interface {
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
 	Resync(ctx context.Context)
+	// RemoveInterrupted and Unused are what a full disk's cleanup takes (roomKeeper).
+	unusedSpace
 	// Settled ends what the agent keeps of a pair past its execution: a build's binaries, once the
 	// build is settled after every unit of its run (B120).
 	Settled(pair runs.Pair)
@@ -116,6 +118,36 @@ type executions struct {
 	link func(source, destination string) error
 	// buildOutputsBytes bounds a build's outputs (B123).
 	buildOutputsBytes int64
+}
+
+// RemoveInterrupted removes the caches and object stores an interrupted removal left moved aside.
+func (e *executions) RemoveInterrupted(ctx context.Context) error {
+	return errors.Join(e.executor.RemoveLeftCaches(ctx), e.objects.RemoveReplaced(ctx))
+}
+
+// Unused lists the entries of caches and the downloads unused for an hour, or, whole, all caches,
+// object stores and test binaries nothing uses now.
+func (e *executions) Unused(ctx context.Context, whole bool) (execute.Unused, error) {
+	if !whole {
+		return e.executor.UnusedEntries(ctx, time.Now())
+	}
+	unused, err := e.executor.UnusedCaches()
+	if err != nil {
+		unused.Unreadable = append(unused.Unreadable, err) // the stores go all the same
+	}
+	stores, err := e.objects.Idle()
+	if err != nil {
+		unused.Unreadable = append(unused.Unreadable, err)
+	}
+	for _, store := range stores {
+		unused.Removables = append(unused.Removables, store)
+	}
+	if e.binaries != nil {
+		for _, binary := range e.binaries.Idle() {
+			unused.Removables = append(unused.Removables, binary)
+		}
+	}
+	return unused, nil
 }
 
 // Settled removes a build's binaries once it is settled (B120); what a failed removal leaves goes at
@@ -438,7 +470,12 @@ func (e *executions) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
 }
 
 func (e *executions) RemoveLeftovers(ctx context.Context) error {
-	return e.executor.RemoveLeftovers(ctx)
+	if err := e.executor.RemoveLeftovers(ctx); err != nil {
+		return err
+	}
+	// what an interrupted removal of caches left; every sweep tries again and says what stays
+	_ = e.executor.RemoveLeftCaches(ctx)
+	return nil
 }
 
 func (e *executions) ContainerDied(containerID string) { e.executor.ContainerDied(containerID) }

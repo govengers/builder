@@ -109,6 +109,12 @@ type agentSettings struct {
 	objectsFrom string
 	// architecture is what the hello names, from the two levels and this host (B130).
 	architecture protocol.Architecture
+	// diskLowGibibytes is the free space under which the agent gives way, 0 for never.
+	diskLowGibibytes int
+	// diskFloorGibibytes is the free space under which it drops all it can do without.
+	diskFloorGibibytes int
+	// cacheMaximumGibibytes bounds the caches of all projects together, 0 for no bound.
+	cacheMaximumGibibytes int
 	// login is the account of the one registry the agent pulls from with it (B145), or empty.
 	login engine.Login
 	// dockerVolumeDirectory is a directory on the volume of Docker's images (B145), or empty.
@@ -123,6 +129,22 @@ func metricsAddressSetting(into *string) config.Value {
 // runtimeSetting is what runs the sandboxes, read first and alone: it says which settings the agent has.
 func runtimeSetting(into *string) config.Value {
 	return config.String("RUNTIME").Default("docker").Into(into)
+}
+
+// checkBounds checks the settings that are counts and bounds.
+func (s *agentSettings) checkBounds() error {
+	if s.runsAtOnce < 1 || s.sandboxCPUs < 1 || s.sandboxMemoryMebibytes < 1 || s.sandboxProcesses < 1 || s.unitOutputsGibibytes < 1 {
+		return errors.New("RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES and " +
+			"UNIT_OUTPUTS_MAXIMUM_GIBIBYTES must be at least 1")
+	}
+	const maximum = 1 << 20
+	if s.diskLowGibibytes < 0 || s.diskLowGibibytes > maximum || s.cacheMaximumGibibytes < 0 || s.cacheMaximumGibibytes > maximum {
+		return errors.New("DISK_LOW_GIBIBYTES and CACHE_TOTAL_MAXIMUM_GIBIBYTES must be 0 to 1048576")
+	}
+	if s.diskFloorGibibytes < 0 || s.diskFloorGibibytes > 0 && s.diskFloorGibibytes >= s.diskLowGibibytes {
+		return errors.New("DISK_FLOOR_GIBIBYTES must be 0 or under DISK_LOW_GIBIBYTES")
+	}
+	return nil
 }
 
 // loadAgentSettings reads the agent's settings from the environment (CFG-006).
@@ -156,6 +178,9 @@ func loadAgentSettings() (*agentSettings, error) {
 		config.String("UNIT_GOAMD64").Default("v1").Into(&values.unitGoAMD64),                                // the unit binaries' level on amd64, B130
 		config.String("UNIT_GOARM64").Default("v8.0").Into(&values.unitGoARM64),                              // and on arm64
 		config.Int("UNIT_OUTPUTS_MAXIMUM_GIBIBYTES").Default(4).Into(&values.unitOutputsGibibytes),           // a build's outputs, B123
+		config.Int("DISK_LOW_GIBIBYTES").Default(0).Into(&values.diskLowGibibytes),                           // free space under which no new run, 0: never
+		config.Int("DISK_FLOOR_GIBIBYTES").Default(0).Into(&values.diskFloorGibibytes),                       // free space under which all unused goes, 0: never
+		config.Int("CACHE_TOTAL_MAXIMUM_GIBIBYTES").Default(0).Into(&values.cacheMaximumGibibytes),           // all projects' caches together, 0: no bound
 	}
 	if values.runtime == model.RuntimeKubernetes {
 		declared = append(declared, values.cluster.settings()...)
@@ -177,9 +202,8 @@ func loadAgentSettings() (*agentSettings, error) {
 	if err := values.checkRuntimeSettings(); err != nil {
 		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
-	if values.runsAtOnce < 1 || values.sandboxCPUs < 1 || values.sandboxMemoryMebibytes < 1 || values.sandboxProcesses < 1 || values.unitOutputsGibibytes < 1 {
-		return nil, errors.New("the agent's settings: RUNS_AT_ONCE, SANDBOX_CPUS, SANDBOX_MEMORY_MEBIBYTES, SANDBOX_PROCESSES and " +
-			"UNIT_OUTPUTS_MAXIMUM_GIBIBYTES must be at least 1")
+	if err := values.checkBounds(); err != nil {
+		return nil, fmt.Errorf("the agent's settings: %w", err)
 	}
 	if values.objectsFrom != objectsDirectory && values.objectsFrom != objectsServer {
 		return nil, fmt.Errorf("the agent's settings: OBJECTS_FROM is %q, not %s or %s", values.objectsFrom, objectsDirectory, objectsServer)
@@ -232,7 +256,9 @@ func (s *agentSettings) limits() protocol.Limits {
 func (s *agentSettings) host(options *agent.HostOptions) *agent.HostOptions {
 	options.ServerURL, options.Key, options.Runs = s.serverURL, s.key, s.runsAtOnce
 	options.Limits, options.Projects, options.Architecture = s.limits(), s.projects, s.architecture
-	options.RuntimeName = s.runtime
+	options.RuntimeName, options.DiskLowBytes = s.runtime, int64(s.diskLowGibibytes)<<30
+	options.DiskFloorBytes = int64(s.diskFloorGibibytes) << 30
+	options.CacheMaximumBytes = int64(s.cacheMaximumGibibytes) << 30
 	return options
 }
 

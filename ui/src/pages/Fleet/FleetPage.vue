@@ -44,7 +44,7 @@ const runningTotal = computed(() => running.total.value ?? running.items.value.l
 /** The one list holds the oldest runsLimit running runs of all agents; past it each agent's count is of those shown. */
 const cut = computed(() => runningTotal.value > running.items.value.length)
 const connected = computed(() => agents.items.value.filter((agent) => agent.disconnectedAt === null))
-const slots = computed(() => connected.value.reduce((sum, agent) => sum + agent.capacity, 0))
+const slots = computed(() => connected.value.reduce((sum, agent) => sum + (agent.noRoom ? 0 : agent.capacity), 0))
 const forbidden = computed(() => agents.error.value instanceof ApiError && agents.error.value.code === 'forbidden')
 const error = computed(() => (forbidden.value ? undefined : (agents.error.value ?? running.error.value)))
 

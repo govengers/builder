@@ -1,0 +1,7 @@
+# The sandboxes' priority class, which the agent's start check needs: below every other pod's, preempting none.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: builder-sandbox
+value: -100
+preemptionPolicy: Never
