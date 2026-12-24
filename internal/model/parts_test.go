@@ -190,6 +190,9 @@ func TestASplitRunHoldsOnlyTheCommandsItDeclares(t *testing.T) {
 	t.Parallel()
 	split := model.Run{Recipe: model.Recipe{Parts: []model.Part{{Name: "unit", Command: []string{"just", "unit"}, Shards: 1, Timeout: time.Minute}}}}
 	require.True(t, split.Holds(split.PartRuns("")))
+	require.False(t, split.PartRuns("")[0].First)
+	split.First = true
+	require.True(t, split.PartRuns("")[0].First, "a part goes first as its split run does (B174)")
 	for name, change := range map[string]func(part *model.Run){
 		"another command": func(part *model.Run) { part.Recipe.Command = []string{"just", "integration"} },
 		"another timeout": func(part *model.Run) { part.Recipe.Timeout = time.Hour },

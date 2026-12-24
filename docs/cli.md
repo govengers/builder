@@ -133,6 +133,7 @@ the process list, the configuration files and every output.
 | `--no-follow` | stop after the push (exit 0) and print how to follow the run |
 | `--cancel-on-interrupt` | on Ctrl-C, cancel the run (exit 3) instead of leaving it running |
 | `--fresh` | execute the recipe even when the record could answer the run |
+| `--first` | go first among the project's waiting runs; see below |
 | `--no-supersede` | keep the runs of this worktree and branch that have not started |
 
 A run without `--ref` names where you work: a hash over an id that `builder` writes once into the
@@ -142,6 +143,16 @@ their summary naming the run that replaced them, and a command still following o
 them exits 3. A run that is executing is never touched. With `--no-follow` the run is read once
 after its push: when that read fails, the command says that the run's state is unknown and exits 4. A server of an earlier release does not
 know the line: the run is requested without it and replaces nothing.
+
+A run with `--first` goes first within its project (design B174): when a slot is the project's,
+its waiting work (the parts and units of the run included) goes before the project's other waiting
+work, several such runs oldest first. It passes work that has waited less than 30 minutes when the
+run is queued, never older work. It stops nothing that runs. Between projects each counts with the
+age of what it would start next, so a project that uses `--first` may wait longer for its turn than
+its oldest run would have. While slots are handed out, another project loses at most one tie for
+each run or unit that jumped ahead. As slots free, the order may differ further from the one without
+`--first`; between projects it is still made by who executes fewest.
+A server of an earlier release refuses the request.
 
 A recipe split into parts may give a part `inputs`, for example `["go.mod", "go.sum", "internal/..."]`.
 That part then sees only the files they name, so a change elsewhere answers it from the record. A

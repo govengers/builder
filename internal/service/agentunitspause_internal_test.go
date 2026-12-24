@@ -405,6 +405,24 @@ func TestASlotOfARunThatWentElsewhereGoesToTheUnits(t *testing.T) {
 	}, 10*time.Second, 5*time.Millisecond)
 }
 
+// A call whose agent takes nothing anymore shares no slot, and gives no queued run one either:
+// that is assign's, for whose turn it is then (B139).
+func TestACallOfAnAgentThatTakesNothingAssignsNoRun(t *testing.T) {
+	t.Parallel()
+	dispatch, agent, _ := servingDispatch(t, &recordingConnection{})
+	other := &dispatchedAgent{key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	dispatch.agents[other.key] = other
+	other.runs, other.free = 2, 2 // the calling agent has no slot
+	dispatch.queue.add(waitingRun{run: uuid.New(), project: uuid.New()})
+
+	quota := dispatch.splitSlots(&unitSlots{agent: agent, period: dispatch.period, offered: map[uuid.UUID]int{}}, nil)
+
+	require.Empty(t, quota)
+	dispatch.mutex.Lock()
+	defer dispatch.mutex.Unlock()
+	require.Empty(t, dispatch.writing)
+}
+
 // A units run whose project is at its limit waits for a slot, not for an agent: no wait for one is
 // armed (B139, B143).
 func TestARunAtItsProjectsLimitWaitsForNoAgent(t *testing.T) {

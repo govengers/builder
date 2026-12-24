@@ -57,6 +57,20 @@ func TestAPIClientRequestsARun(t *testing.T) {
 	require.Empty(t, requested.Run.Verdict)
 }
 
+func TestAPIClientAsksToGoFirst(t *testing.T) {
+	var received map[string]any
+	apiClient := newAPIClient(t, func(writer http.ResponseWriter, request *http.Request) {
+		require.NoError(t, json.NewDecoder(request.Body).Decode(&received))
+		writer.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(writer, `{"id":"`+runID+`","run":`+runJSON+`,"refName":"refs/runs/`+runID+`","pushToken":null}`)
+	})
+
+	_, err := apiClient.RequestRun(t.Context(), cli.RunRequest{Project: "project", Recipe: "check", First: true, RequestID: uuid.New()})
+
+	require.NoError(t, err)
+	require.Equal(t, true, received["first"])
+}
+
 func TestAPIClientSendsTheRef(t *testing.T) {
 	var received map[string]any
 	apiClient := newAPIClient(t, func(writer http.ResponseWriter, request *http.Request) {

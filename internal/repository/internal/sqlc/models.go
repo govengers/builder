@@ -209,6 +209,7 @@ type Run struct {
 	FirstFailure       []byte
 	UntestedPackages   *int64
 	ExcludedPackages   *int64
+	FirstInProject     bool
 }
 
 type RunBlob struct {

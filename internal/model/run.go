@@ -125,6 +125,9 @@ type Run struct {
 	TreeTotals *TreeTotals
 	// Fresh is a run its requester asked to execute whatever the record holds (B74).
 	Fresh bool
+	// First is a run its requester asked to go first within its project (B174); a part has its
+	// split run's.
+	First bool
 	// Line is where its requester works (B127), empty for none.
 	Line string
 	// AnsweredFrom is the executed run whose verdict answered this one, SavedSeconds that run's
@@ -624,6 +627,7 @@ type NewRun struct {
 	Recipe  string
 	Ref     *string
 	Fresh   bool // execute whatever the record holds (B74)
+	First   bool // go first within the project (B174)
 	// RequestID is the client's id of this request, nil without one: a request repeated with the
 	// same key, project and request id answers the run the first one created (B131).
 	RequestID *uuid.UUID
@@ -765,6 +769,21 @@ func roughAge(age time.Duration) string {
 	default:
 		return fmt.Sprintf("%d d", int(age/(24*time.Hour)))
 	}
+}
+
+// FirstLead is how much earlier a first run takes its turn within its project than it was queued
+// (B174): it passes what waits less than this long, never anything older. Half an hour, since a
+// queue of several long runs keeps work waiting for more than a quarter of an hour, and that is
+// the work a first run is meant to pass.
+const FirstLead = 30 * time.Minute
+
+// RankedAt is what waiting work queued at queued takes its turn by within its own project: a
+// first run's as if FirstLead older (B174).
+func RankedAt(queued time.Time, first bool) time.Time {
+	if first {
+		return queued.Add(-FirstLead)
+	}
+	return queued
 }
 
 // TurnAt is the time a run that is queued since queued takes its turn at a free slot by (B139):

@@ -24,6 +24,7 @@ const otherCommit = "89abcdef0123456789abcdef0123456789abcdef"
 type ask struct {
 	recipe string
 	fresh  bool
+	first  bool
 	commit *string
 	token  []byte
 }
@@ -62,13 +63,13 @@ func newRequester(t *testing.T, repositories *testapplication.Repositories, look
 func (r requester) request(ctx context.Context, requestID uuid.UUID, asked ask) (repository.CreatedRun, error) {
 	var repeat *repository.Repeat
 	if r.lookedUp {
-		repeat = &repository.Repeat{RequestedBy: r.caller, RequestID: requestID, Recipe: asked.recipe, Fresh: asked.fresh, Commit: asked.commit, PushTokenHash: asked.token}
+		repeat = &repository.Repeat{RequestedBy: r.caller, RequestID: requestID, Recipe: asked.recipe, Fresh: asked.fresh, First: asked.first, Commit: asked.commit, PushTokenHash: asked.token}
 	}
 	return r.runs.Request(ctx, r.project, repeat, func(project model.Project) (repository.NewRunParameters, error) {
 		recipe, found := project.Recipe(asked.recipe)
 		require.True(r.t, found)
 		return repository.NewRunParameters{
-			Recipe: recipe, Image: project.Image, Fresh: asked.fresh, State: model.RunStateWaiting, Commit: asked.commit,
+			Recipe: recipe, Image: project.Image, Fresh: asked.fresh, First: asked.first, State: model.RunStateWaiting, Commit: asked.commit,
 			PushTokenHash: asked.token, RequestedBy: r.caller, RequestID: &requestID,
 		}, nil
 	})
@@ -91,6 +92,8 @@ func TestARepeatThatAsksSomethingElseIsAConflict(t *testing.T) {
 		{name: "another recipe", first: pushOf("check"), second: pushOf("lint")},
 		{name: "fresh", first: pushOf("check"), second: ask{recipe: "check", fresh: true, token: secret.Hash("fresh")}},
 		{name: "no longer fresh", first: ask{recipe: "check", fresh: true, token: secret.Hash("fresh")}, second: pushOf("check")},
+		{name: "first", first: pushOf("check"), second: ask{recipe: "check", first: true, token: secret.Hash("first")}},
+		{name: "no longer first", first: ask{recipe: "check", first: true, token: secret.Hash("first")}, second: pushOf("check")},
 		{name: "another ref", first: refOf(commitHash), second: refOf(otherCommit)},
 		{name: "a push under a ref's id", first: refOf(commitHash), second: pushOf("check")},
 		{name: "a ref under a push's id", first: pushOf("check"), second: refOf(commitHash)},

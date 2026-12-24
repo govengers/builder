@@ -52,9 +52,7 @@ func (d *AgentDispatch) handOut(ctx context.Context, slots *unitSlots, take func
 			return created, err
 		}
 		take(created)
-		for index := range waiting {
-			waiting[index].Units -= handed[waiting[index].Project]
-		}
+		takeUnits(waiting, handed)
 		waiting = slices.DeleteFunc(waiting, func(units model.WaitingUnits) bool { return handed[units.Project] < quota[units.Project] })
 	}
 	return nil, nil
@@ -77,7 +75,7 @@ func (d *AgentDispatch) splitSlots(slots *unitSlots, waiting []model.WaitingUnit
 	}
 	for {
 		var more map[uuid.UUID]int
-		runs := 0
+		runs := map[uuid.UUID]int{} // never nil: assignGranted takes any number then
 		if d.takes(agent) {
 			routes := d.imageRoutes()
 			more, runs = d.queue.share(agent.freeSlots(), d.executingByProject(), without(waiting, quota), func(run *waitingRun) bool {
@@ -94,7 +92,7 @@ func (d *AgentDispatch) splitSlots(slots *unitSlots, waiting []model.WaitingUnit
 			agent.pending += count
 			d.countOffered(slots, project, count)
 		}
-		if d.assignAtMost(runs) == 0 && len(more) == 0 {
+		if d.assignGranted(runs) == 0 && len(more) == 0 {
 			d.turnAway(slots, without(waiting, quota))
 			return quota
 		}
@@ -161,9 +159,7 @@ func (d *AgentDispatch) forgetTurnedAway(key uuid.UUID) {
 // without is waiting less the units quota already holds a slot for.
 func without(waiting []model.WaitingUnits, quota map[uuid.UUID]int) []model.WaitingUnits {
 	left := slices.Clone(waiting)
-	for index := range left {
-		left[index].Units -= quota[left[index].Project]
-	}
+	takeUnits(left, quota)
 	return left
 }
 

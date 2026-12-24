@@ -242,7 +242,7 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 	var repeat *repository.Repeat
 	if run.RequestID != nil {
 		repeat = &repository.Repeat{
-			RequestedBy: caller.KeyID, RequestID: *run.RequestID, Recipe: run.Recipe, Fresh: run.Fresh, Commit: run.Ref, PushTokenHash: token.Hash,
+			RequestedBy: caller.KeyID, RequestID: *run.RequestID, Recipe: run.Recipe, Fresh: run.Fresh, First: run.First, Commit: run.Ref, PushTokenHash: token.Hash,
 		}
 	}
 	created, err := s.runs.Request(ctx, run.Project, repeat, func(project model.Project) (repository.NewRunParameters, error) {
@@ -254,7 +254,7 @@ func (s *RunService) Request(ctx context.Context, run model.NewRun) (*model.Requ
 			return repository.NewRunParameters{}, &model.ValidationError{Fields: map[string]string{"recipe": fmt.Sprintf("recipe %s %s", recipe.Name, reason)}}
 		}
 		return repository.NewRunParameters{
-			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
+			ID: id, Recipe: recipe, Image: project.Image, Fresh: run.Fresh, First: run.First, State: model.RunStateWaiting, Commit: run.Ref, PushTokenHash: token.Hash,
 			RequestedBy: caller.KeyID, RequestID: run.RequestID, Line: run.Line,
 		}, nil
 	})

@@ -315,7 +315,7 @@ func insertPartRun(ctx context.Context, queries *sqlc.Queries, part model.Run) (
 		ID: id, ProjectID: part.ProjectID, Recipe: part.Recipe.Name, Command: part.Recipe.Command,
 		TimeoutSeconds: int32(part.Recipe.Timeout / time.Second), //nolint:gosec // G115: model.Part bounds the timeout to a day
 		Kind:           string(part.Recipe.Kind), Image: part.Image, CommitHash: &part.Commit, TreeHash: &part.Tree,
-		RequestedBy: part.RequestedBy, Fresh: part.Fresh, ParentRun: part.ParentRun, Part: &part.Part,
+		RequestedBy: part.RequestedBy, Fresh: part.Fresh, FirstInProject: part.First, ParentRun: part.ParentRun, Part: &part.Part,
 		PartFiles: partFilesColumn(part.Files),
 	}
 	parameters.ShardIndex, parameters.ShardTotal = shardColumns(part.Shard)

@@ -198,6 +198,7 @@ export interface RequestRunRequest {
   recipe: string
   ref?: string
   fresh?: boolean
+  first?: boolean
   requestId?: string
   line?: string
 }
@@ -270,6 +271,7 @@ export interface RunItem {
   stages: RunStages
   stageDurations: StageDuration[] | null
   fresh: boolean
+  first: boolean
   replayed: boolean
   sourceRun: string | null
   savedSeconds: number | null

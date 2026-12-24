@@ -134,6 +134,24 @@ func (u userAgent) RoundTrip(request *http.Request) (*http.Response, error) {
 	return u.base.RoundTrip(request)
 }
 
+// requestBody is what the request of a run sends.
+func requestBody(request RunRequest) api.RequestRunRequest {
+	body := api.RequestRunRequest{Project: request.Project, Recipe: request.Recipe, RequestID: &request.RequestID}
+	if request.Ref != "" {
+		body.Ref = &request.Ref
+	}
+	if request.Fresh {
+		body.Fresh = &request.Fresh
+	}
+	if request.First {
+		body.First = &request.First
+	}
+	if request.Line != "" {
+		body.Line = &request.Line
+	}
+	return body
+}
+
 // RequestRun requests a run under the request's id, and sends the request again with the same
 // id while the server is away or gives no answer, as long as the client's patience: the server
 // answers a repeat with the run the first request created, so a retry never makes a second run
@@ -142,16 +160,7 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 	if request.RequestID == uuid.Nil {
 		return RequestedRun{}, errors.New("the request of a run needs a request id")
 	}
-	body := api.RequestRunRequest{Project: request.Project, Recipe: request.Recipe, RequestID: &request.RequestID}
-	if request.Ref != "" {
-		body.Ref = &request.Ref
-	}
-	if request.Fresh {
-		body.Fresh = &request.Fresh
-	}
-	if request.Line != "" {
-		body.Line = &request.Line
-	}
+	body := requestBody(request)
 	attempts := ctx
 	if request.FinishAttempts {
 		outliving, stop := outlive(ctx, c.recovery)
