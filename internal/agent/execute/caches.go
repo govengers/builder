@@ -168,7 +168,7 @@ func (e *Executor) sweepImages(ctx context.Context, project uuid.UUID, imagesDir
 // makes a fresh one from then on) and removes it, whatever a job left in it (removeTree); moved is
 // called on every way out.
 func (e *Executor) discard(parent, name string, moved func()) error {
-	aside := filepath.Join(parent, removingPrefix+name+"-"+uuid.NewString())
+	aside := asidePath(parent, name)
 	e.discarding.Store(aside, true) // before it is there: another task's removeAside leaves it to this one
 	defer e.discarding.Delete(aside)
 	err := os.Rename(filepath.Join(parent, name), aside)
@@ -177,6 +177,11 @@ func (e *Executor) discard(parent, name string, moved func()) error {
 		return err
 	}
 	return removeTree(aside)
+}
+
+// asidePath is a fresh path of parent's entry name, moved aside.
+func asidePath(parent, name string) string {
+	return filepath.Join(parent, removingPrefix+name+"-"+uuid.NewString())
 }
 
 // removeAside removes what an interrupted removal moved aside in directory, until ctx ends; one under

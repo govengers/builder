@@ -24,6 +24,15 @@ func WithSlowStart(options Options, slow time.Duration) Options {
 	return options
 }
 
+// WithHost replaces the host's boot number and its syncfs (B177).
+func WithHost(options Options, bootID func() (string, error), syncFilesystem func(*os.File) error) Options {
+	options.bootID, options.syncFilesystem = bootID, syncFilesystem
+	return options
+}
+
+// HoldSandbox holds a sandbox as an execution under way does.
+func HoldSandbox(executor *Executor) { executor.newSandbox(uuid.New()) }
+
 // SetDecode replaces the session's decoding of the runner's frames.
 func (s *Session) SetDecode(decode func(frame protocol.Frame) (protocol.Message, error)) {
 	s.decode = decode

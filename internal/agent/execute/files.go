@@ -76,6 +76,12 @@ func writeDurably(directory, name string, value any) error {
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", name, err)
 	}
+	return writeFileDurably(directory, name, data)
+}
+
+// writeFileDurably replaces directory's file name with data: a reader finds the old content or the
+// whole new one, and the new one is on the drive once it answers nil.
+func writeFileDurably(directory, name string, data []byte) error {
 	temporary, err := createIn(directory, name)
 	if err != nil {
 		return err

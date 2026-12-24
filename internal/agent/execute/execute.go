@@ -169,6 +169,9 @@ type Options struct {
 	slowStart      time.Duration
 	openLog        func(run uuid.UUID) (logFile, error)
 	diedTaken      func() // told when the supervision takes a die event before `exited`; a test's handshake
+	// bootID and syncFilesystem are the host's (B177), the tests' seams.
+	bootID         func() (string, error)
+	syncFilesystem func(directory *os.File) error
 }
 
 // Executor executes assignments in cold sandboxes (B86 to B90).
@@ -191,6 +194,8 @@ type Executor struct {
 	// last.
 	cacheBound int64
 	cacheSizes imagecache.Sizes
+	// cachesUse is what SaveCaches needs, nil until UseCaches marked the caches in use.
+	cachesUse *cachesUse
 	// listing is the listing of UnusedEntries that was cut short, nil after a whole one.
 	listingMutex sync.Mutex
 	listing      *listing
@@ -208,6 +213,12 @@ func New(options Options) (*Executor, error) {
 	if options.openLog == nil {
 		logs := options.Logs
 		options.openLog = func(run uuid.UUID) (logFile, error) { return logs.Create(run) }
+	}
+	if options.bootID == nil {
+		options.bootID = hostBootID
+	}
+	if options.syncFilesystem == nil {
+		options.syncFilesystem = syncFilesystemOf
 	}
 	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
 	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)

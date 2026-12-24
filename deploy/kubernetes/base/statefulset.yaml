@@ -22,7 +22,7 @@ spec:
         options:
           - name: ndots
             value: "1"
-      terminationGracePeriodSeconds: 30 # the agent's stop ends within 25 s (B86)
+      terminationGracePeriodSeconds: 90 # the agent's stop ends within 25 s (B86) and saves its caches within 60 s (B177)
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000 # the sandboxes' user (B90): they share the claim's files
