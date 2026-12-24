@@ -238,6 +238,7 @@ func TestTheExampleDatabaseProbe(t *testing.T) {
 	require.Greater(t, liveness.FailureThreshold, readiness.FailureThreshold)
 	// PostgreSQL is killed by the third readiness probe that fails for a write, no earlier one: a write is as old
 	// as the periods since it started
+	require.Contains(t, string(script), "conv=notrunc,fsync", "a write that does not wait for the disk finds no hung one")
 	after := regexp.MustCompile(`(?m)^doomed=(\d+) `).FindStringSubmatch(string(script))
 	require.Len(t, after, 2, "the script's doomed=<seconds>")
 	age, err := strconv.Atoi(after[1])

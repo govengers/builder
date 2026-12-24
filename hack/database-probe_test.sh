@@ -174,10 +174,12 @@ sleep 3
 [[ $(writers) == 0 && $(ended) == 0 ]] || failed "a slow disk leaves $(writers) writers, $(ended) ended"
 rm "$root/primary"/.database-probe-*
 
-echo "a write the next probe finds only 6 s old, begun late on a loaded node"
+echo "a write 2 s old passes; one the next probe finds only 6 s old, begun late on a loaded node, does not"
 pipe "$root/primary" readiness
 dd if=/dev/zero of="$root/primary/.database-probe-readiness" bs=1 count=1 conv=notrunc,fsync >/dev/null 2>&1 &
-sleep 6
+sleep 2
+passes readiness "$primary" 5432 "a write 2 s old"
+sleep 4
 fails readiness "$primary" 5432 "hangs" "a write 6 s old"
 [[ $(databases) -gt 0 ]] || failed "PostgreSQL killed for a write 6 s old"
 thaw "$root/primary"
@@ -223,6 +225,13 @@ sleep 1
 [[ $(databases) == 0 ]] || failed "$(databases) processes of PostgreSQL live after a write hung for 25 s"
 fails liveness "$primary" 5432 "hangs" "a hung write after the kill"
 fails readiness "$primary" 5432 "hangs" "a hung write after the kill"
+sleep 60 &
+other=$! # the number of the killed PostgreSQL, now another process's
+sed -i "1s/.*/$other/" "$primary/postmaster.pid"
+fails readiness "$primary" 5432 "hangs" "a hung write, the old number reused"
+sleep 1
+kill -0 "$other" 2>/dev/null || failed "the probe kills the process that has the old number of PostgreSQL"
+kill "$other"
 thaw "$root/primary"
 sleep 1
 [[ $(writers) == 0 ]] || failed "a writer stays after the thaw"
@@ -271,6 +280,18 @@ sleep 1
 [[ $(($(left) - before)) == 2 && $(($(ended) - writes)) == 2 && $(writers) == 0 ]] ||
     failed "2 writes that outlasted their probe leave $(($(left) - before)) ended processes, $(writers) writers"
 rm "$root/primary"/.database-probe-*
+
+echo "a dd that takes long to load from the system's disk is no hung write"
+mkdir "$root/loading"
+printf '#!/bin/bash\nsleep 60\nexec /usr/bin/dd "$@"\n' >"$root/loading/dd"
+chmod +x "$root/loading/dd"
+for probe_number in 1 2 3 4; do # each stays 10 s for its write
+    PATH=$root/loading:$PATH passes readiness "$primary" 5432 "a dd still loading, probe $probe_number"
+done
+pg_ctl -D "$primary" status >/dev/null || failed "PostgreSQL killed for a dd that was still loading"
+for process in /proc/[0-9]*; do
+    if [[ $(cat "$process/comm" 2>/dev/null) == dd ]]; then kill -KILL "${process#/proc/}" 2>/dev/null || true; fi
+done
 
 echo "a crash, a stop and a start that rejects connections"
 kill -KILL "$postmaster"

@@ -19,7 +19,7 @@ set -u
 
 role=${1:?liveness or readiness}
 # seconds: a write still under way at the next probe hangs. That probe finds it about 10 s old, less where the
-# write began late on a loaded node
+# write began late on a loaded node; there a write of 5 to 9 s can fail one probe
 stale=5
 doomed=25 # seconds: between the second failure in a row, at about 20, and the third, at about 30
 look=10 # seconds: a probe stays for its writes until this second of its own; its time limit is 5 s above
@@ -59,14 +59,20 @@ postmaster() {
 }
 
 # writing says whether a write into the file $1 is still under way, and puts its age into age, in
-# hundredths of a second.
+# hundredths of a second. A writer counts only once its input is /dev/zero: dd opens that first and the
+# volume's file second. Until then it loads itself from the system's disk; a stall of that disk is no hung
+# volume, so such a writer is ended, and the probe starts another.
 # It looks at the processes: the probe keeps nothing that could be full or hang.
 writing() {
     local process name arguments status uptime
     for process in /proc/[0-9]*; do
-        read -r name 2>/dev/null <"$process/comm" && [[ $name == dd ]] || continue
+        read -r name 2>/dev/null <"$process/comm" && [[ $name == dd || $name == setsid ]] || continue # setsid becomes dd
         mapfile -d '' -t arguments 2>/dev/null <"$process/cmdline" # empty once it has ended
         [[ " ${arguments[*]} " == *" of=$1 "* ]] || continue
+        if [[ ! $process/fd/0 -ef /dev/zero ]]; then
+            kill -KILL "${process#/proc/}" 2>/dev/null
+            continue
+        fi
         read -r -a status 2>/dev/null <"$process/stat" || continue
         read -r uptime _ </proc/uptime
         age=$((10#${uptime/./} - status[21])) # both since the boot, in hundredths
@@ -79,7 +85,8 @@ writing() {
 # stuck in the disk ends when the disk answers, before it runs again: it acknowledges nothing any more.
 end_postgres() {
     local first process name
-    read -r first 2>/dev/null <"$PGDATA/postmaster.pid" && kill -KILL "$first" 2>/dev/null
+    # the file outlives a killed PostgreSQL, and its number may be another process's by then
+    postmaster && read -r first 2>/dev/null <"$PGDATA/postmaster.pid" && kill -KILL "$first" 2>/dev/null
     for process in /proc/[0-9]*; do
         read -r name 2>/dev/null <"$process/comm" && [[ $name == postgres ]] && kill -KILL "${process#/proc/}" 2>/dev/null
     done

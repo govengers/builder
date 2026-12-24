@@ -344,10 +344,14 @@ changed, the patch no longer applies and no new instance pod is made until it is
 meanwhile stays lost. The script is tested against PostgreSQL in a container (`just test-database-probe`). It was tried
 three times in a kind cluster with operator 1.30.3 and the primary's disk frozen for 180 s: another instance took the
 first commit 59 to 65 s after the freeze, while the disk still hung. On a disk that took over 7 s for each write it
-ended nothing. While a disk is that slow, each write that outlasts its probe leaves an ended `dd` in the container,
-about 6 a minute, since the container's first process collects only ended processes called `postgres`; each takes a
-process number until the instance's pod is restarted. Where the kubelet sets no `podPidsLimit`, the pod has no limit of
-its own and only the node's apply, a million processes or more: months at that rate.
+ended nothing: a write that ends within its own probe is never looked at. While a disk is that slow, each write that
+outlasts its probe leaves an ended `dd` in the container, about 6 a minute, since the container's first process collects
+only ended processes called `postgres`; each takes a process number until the instance's pod is restarted. Where the
+kubelet sets no `podPidsLimit`, the pod has no limit of its own and only the node's apply, a million processes or more:
+months at that rate. Two limits. Where a probe looks at a hung write 5 s or more later than usual, the kill can come
+with the second failure; the pod may then still count as ready, and nothing takes over until the disk answers. On a node
+where starting a process takes more than 15 s, the probes fail by their time limit, and PostgreSQL can be restarted
+although it is healthy.
 
 **By hand**, when the primary hangs and nothing takes over, end PostgreSQL in it, then delete its pod:
 
