@@ -390,6 +390,9 @@ func toRun(item api.RunItem) Run {
 		run.AgentID = item.AgentID.String()
 	}
 	run.Part, run.ShardIndex, run.ShardTotal, run.Split = valueOf(item.Part), item.ShardIndex, item.ShardTotal, item.Parts != nil && item.ParentRun == nil
+	if run.Split {
+		run.Declared = item.Parts
+	}
 	return run
 }
 

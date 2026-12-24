@@ -243,6 +243,10 @@ The files agents pass to each other (design B144) live in `blobs/` of the data d
 the server refuses an upload that would leave the volume under 20 GiB free, so give it that much beside what the
 runs need.
 
+With `STANDBYS=true` a standby that restarted reads every object of its repositories once before it counts as
+complete (design B166), which takes minutes for a big one (measured on a laptop: 1.45 million objects in
+600 MiB, 5.5 minutes, two repositories at a time).
+
 Housekeeping (design B75) keeps the data directory bounded: a pass daily at `HOUSEKEEPING_AT` and after every
 start removes the files of every run that ended more than `RUN_RETENTION_DAYS` ago (`runs/<run id>/` with its log)
 and its refs, the directories under `runs/` that no run owns, the workspaces ended runs left, the caches of

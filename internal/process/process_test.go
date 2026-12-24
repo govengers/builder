@@ -79,6 +79,22 @@ func TestTheCapturingWriterHasNoReadFromThatWouldBypassItsBound(t *testing.T) {
 	require.False(t, readsFrom, "io.Copy would call ReadFrom and never the bounded Write")
 }
 
+// A program that succeeds with more than is captured has not answered: its caller gets no shorter
+// answer to work with.
+func TestACutStandardOutputIsAnError(t *testing.T) {
+	t.Parallel()
+	script := fmt.Sprintf("head -c %d /dev/zero", process.MaximumCaptured+1)
+
+	_, err := process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", script}})
+
+	require.ErrorIs(t, err, process.ErrOutputCut)
+	whole, err := process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", fmt.Sprintf("head -c %d /dev/zero", process.MaximumCaptured)}})
+	require.NoError(t, err)
+	require.Len(t, whole.Stdout, process.MaximumCaptured)
+	_, err = process.Exec{}.Run(t.Context(), process.Invocation{Program: "sh", Arguments: []string{"-c", script}, Stdout: io.Discard})
+	require.NoError(t, err, "a caller's own writer takes it all")
+}
+
 func TestAnInvocationBoundsItsStandardErrorBelowTheGeneralBound(t *testing.T) {
 	t.Parallel()
 	script := "head -c 200000 /dev/zero >&2; head -c 200000 /dev/zero; exit 1"

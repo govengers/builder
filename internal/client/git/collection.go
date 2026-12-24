@@ -221,34 +221,29 @@ var errDangling = errors.New("a ref names a missing object")
 func (r *Repositories) checkRefs(ctx context.Context, path string) error {
 	listing, cancel := context.WithTimeout(ctx, r.checkWait)
 	defer cancel()
-	refs, err := r.git(listing, path, gitCall{arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)"}})
-	if err != nil {
-		return err
-	}
 	var objects strings.Builder
 	names := map[string]string{}
-	for line := range strings.Lines(string(refs)) {
-		object, name, found := strings.Cut(strings.TrimSpace(line), " ")
-		if found {
+	err := r.lines(listing, path, gitCall{arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)"}}, func(line []byte) error {
+		if object, name, found := strings.Cut(string(line), " "); found {
 			objects.WriteString(object + "\n")
 			names[object] = name
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if objects.Len() == 0 {
 		return nil
 	}
 	checking, cancelCheck := context.WithTimeout(ctx, r.checkWait)
 	defer cancelCheck()
-	answers, err := r.git(checking, path, gitCall{arguments: []string{"cat-file", "--batch-check=%(objectname)"}, stdin: strings.NewReader(objects.String())})
-	if err != nil {
-		return err
-	}
-	for line := range strings.Lines(string(answers)) {
-		if object, missing := strings.CutSuffix(strings.TrimSpace(line), " missing"); missing {
+	return r.lines(checking, path, gitCall{arguments: []string{"cat-file", "--batch-check=%(objectname)"}, stdin: strings.NewReader(objects.String())}, func(line []byte) error {
+		if object, missing := strings.CutSuffix(string(line), " missing"); missing {
 			return fmt.Errorf("%w: %s names %s", errDangling, names[object], object)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // countObjects reads the repository's objects with `git count-objects -v`.

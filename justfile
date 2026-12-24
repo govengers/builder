@@ -161,6 +161,20 @@ part-service:
     {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/service.json --raw-command -- hack/shard-tests.sh ./internal/service -json -race
     "{{just_executable()}}" test-budget sandbox/service.json
 
+# The tests of internal/service built once, for the shards of part-service-built (design B168). Without the symbols
+# (-s -w), which go test leaves out by itself and go test -c does not
+part-build:
+    mkdir -p sandbox
+    go test -c -race -ldflags="-s -w" -o sandbox/service.test ./internal/service
+
+# part-service by the program the part `build` left, which is where the part that needs it finds it. The tree of such a
+# part will hold only hack/service-inputs: a shard whose tests open another file of the repository is red, and the file is
+# added there. part-service stays until the project's recipe on the server needs `build`
+part-service-built binary="/opt/builder/inputs/build/sandbox/service.test":
+    mkdir -p sandbox
+    {{postgrestest}} {{gotestsum}} --format testname --jsonfile sandbox/service.json --raw-command -- hack/shard-tests.sh -binary "{{binary}}" -inputs hack/service-inputs ./internal/service -json
+    "{{just_executable()}}" test-budget sandbox/service.json
+
 # Every other package's unit tests
 part-unit:
     mkdir -p sandbox
@@ -401,7 +415,7 @@ ui-e2e *flags: ui-install
     # frontend and the other programs side by side, then the server, which embeds the frontend
     rm -rf sandbox/ui-e2e && mkdir -p sandbox/ui-e2e
     JUST="{{just_executable()}}" hack/side-by-side.sh _ui-e2e-bundle _ui-e2e-programs
-    go build -buildvcs=false -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ ./cmd/server
+    go build -buildvcs=false -tags journeys -ldflags "-X main.version=e2e" -o sandbox/ui-e2e/ ./cmd/server
     selection=$("{{just_executable()}}" browser-select)
     # the inputs: every path git tracks or does not ignore, outside browser_unaffected, and every path a spec claims even
     # below it (its change selects the spec; claims read as browser-select reads them, one trailing slash dropped)

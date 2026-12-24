@@ -137,7 +137,7 @@ const mono = new Set(['Command', 'Commit', 'Tree', 'Image', 'Image digest'])
         <ImagePull v-if="run.state === 'queued' && isAdmin()" :image="run.image" />
       </section>
       <StageBar :run="run" :now="now" />
-      <PartsCard v-if="run.parts" :key="run.id" :id="run.id" :now="now" :open="isOpen(run)" />
+      <PartsCard v-if="run.parts" :key="run.id" :id="run.id" :declared="run.parts" :now="now" :open="isOpen(run)" />
       <UnitsCard v-if="run.units" :key="run.id" :id="run.id" :now="now" :open="isOpen(run)" :first-failure="run.firstFailure" />
 
       <div class="grid">

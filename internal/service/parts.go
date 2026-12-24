@@ -418,7 +418,7 @@ func (s *PartsService) open(parent model.Run, parts []model.Run) (int64, error) 
 			for _, part := range parts {
 				labels = append(labels, part.PartLabel())
 			}
-			_, err = fmt.Fprintf(log, "[builder] %d parts: %s\n", len(parts), strings.Join(labels, ", "))
+			_, err = fmt.Fprintf(log, "[builder] %d parts: %s%s\n", len(parts), strings.Join(labels, ", "), parent.Followers(parts).Waiting())
 		}
 		size = log.Size()
 		return err

@@ -1,7 +1,7 @@
 // The parts of a split run (design B135, B136) as its page lists them: each is a run of its own.
 // Pure functions of the parts and `now` (milliseconds).
 import { agentLabel } from './agent'
-import type { RunItem } from '@/api/types'
+import type { RecipePart, RunItem } from '@/api/types'
 import { between, endedAt, formatClock } from './time'
 
 /** The part's name, with its shard when the part has several: "unit 2/4". */
@@ -45,6 +45,26 @@ export function partFacts(run: RunItem, now: number): string[] {
 /** What stands for the parts of a split run that has none: before it is queued, or for good. */
 export function noParts(open: boolean): string {
   return open ? 'The parts start when the run is queued.' : 'No part of this run was started.'
+}
+
+/**
+ * What stands for the declared parts that wait for others (design B168) and have no run yet:
+ * "service waits for build", or once none can come "service not run: build is red".
+ */
+export function unrunFollowers(declared: readonly RecipePart[], parts: readonly RunItem[], open: boolean): string[] {
+  return declared.flatMap(({ name, needs }) => {
+    if (!needs?.length || parts.some((run) => run.part === name)) return []
+    // in the order of `needs`, as the server names it
+    const needed = needs.map((need) => parts.find((run) => run.part === need))
+    const blocker = needed.find((run) => run !== undefined && endedAt(run) !== undefined && run.verdict !== 'green')
+    if (blocker) {
+      const verdict = blocker.state === 'cancelled' ? 'cancelled' : blocker.verdict
+      return [`${name} not run: ${blocker.part} is ${verdict}${blocker.timedOut ? ' (timed out)' : ''}`]
+    }
+    if (!open) return [`${name} not run: see the summary of this run`]
+    const awaited = needs.filter((_, index) => needed[index]?.verdict !== 'green')
+    return [awaited.length > 0 ? `${name} waits for ${awaited.join(' and ')}` : `${name} starts next`]
+  })
 }
 
 /** A part's place on the one time axis of its split run, each value a share from 0 to 1. */

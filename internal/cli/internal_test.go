@@ -11,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/pkg/api"
 )
 
 func TestExitCodeOf(t *testing.T) {
@@ -222,4 +225,17 @@ func TestTheEndShowsTheServersStageTable(t *testing.T) {
 	stdout.Reset()
 	newJSONReporter(&stdout, io.Discard, &outputFailures{}).ended(runOutcome{Run: Run{ID: "run-2", State: RunStateCancelled}})
 	require.Contains(t, stdout.String(), `"stages":[]`, "no stages is an empty list, never null")
+}
+
+// The declaration is a split run's alone, and toRun is what says which run is one: a part run of one,
+// and a run of a single command, carry none (B168).
+func TestASplitRunAsTheAPIAnswersItKeepsItsDeclaredParts(t *testing.T) {
+	declared := []api.RecipePart{{Name: "build"}, {Name: "service", Needs: []string{"build"}}}
+
+	split := toRun(api.RunItem{Parts: declared})
+	require.True(t, split.Split)
+	require.Equal(t, declared, split.Declared)
+
+	require.Nil(t, toRun(api.RunItem{Parts: declared, ParentRun: new(uuid.UUID{1})}).Declared)
+	require.Empty(t, toRun(api.RunItem{}).Declared)
 }

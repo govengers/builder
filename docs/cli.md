@@ -498,6 +498,43 @@ Splitting the tests of one package changes what they may assume:
 - Subtests stay with their test: a package whose time sits in one test does not get faster.
 - A coverage threshold over the whole package cannot be judged by one shard.
 
+## Building a thing once for several parts
+
+A part may name, in `needs`, parts declared before it that have `outputs` (design B168). It is
+queued once they ended green, and finds their files read-only below
+`/opt/builder/inputs/<part>/`. The server does not take `needs` yet: it refuses a recipe that
+declares it, until it does all the decision asks.
+
+```json
+{
+  "name": "check",
+  "kind": "check",
+  "timeoutSeconds": 1200,
+  "parts": [
+    {"name": "build", "command": ["go", "test", "-c", "-race", "-ldflags=-s -w", "-o", "sandbox/service.test", "./internal/service"], "outputs": ["sandbox/service.test"]},
+    {"name": "service", "command": ["hack/run-tests.sh", "/opt/builder/inputs/build/sandbox/service.test"], "shards": 3, "needs": ["build"], "inputs": ["go.mod", "go.sum", "hack/run-tests.sh", "internal/service/..."]},
+    {"name": "lint", "command": ["just", "lint"]}
+  ]
+}
+```
+
+A needed part has one shard and no `needs` of its own, a part needs at most 4, and the closing
+part neither needs nor is needed. A needed part's files go to the parts that need it, not to the
+closing part. If it is not green they never run and the run is not green; the log says why, and the table after `builder run` names each with what kept it.
+
+Prepare a thing this way when all three hold:
+
+1. building it takes at least 20 s and at least three runs would build the same;
+2. it is few files, at most about 200 MB together;
+3. the run is not later by more than a few seconds: the parts that need it start when it has been
+   built and handed over, so it adds about 4 s to their path, less what each of them saves beyond
+   the build itself.
+
+It saves slot and processor time, so it helps where runs wait; on an idle fleet a run gets no
+faster. A program run directly is never answered from Go's test cache: declare `inputs` on the
+parts that need it, so that a tree which changes neither them nor the files is answered from the
+record. The command must fail when a file is missing, never build it itself.
+
 ## Talking to the server
 
 What the CLI sends, for the server's side (design "API of M1", B64, B72):
