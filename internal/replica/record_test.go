@@ -26,6 +26,7 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/replica"
 	"github.com/govengers/builder/internal/service"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 func asking(record *named) func(*replica.FollowerOptions) {
@@ -58,9 +59,9 @@ func TestNobodyRemovesWhatTheRecordNames(t *testing.T) {
 			standby.age(t, file)
 			standby.age(t, log)
 			follow(t, leader, standby, asking(record(file, log, project)))
-			require.Never(t, func() bool { return !standby.has(file) || !standby.has(log) }, 300*time.Millisecond, 10*time.Millisecond)
+			testwait.Never(t, func() bool { return !standby.has(file) || !standby.has(log) }, 300*time.Millisecond, 10*time.Millisecond)
 			leader.feed.FileRemoved(file)
-			require.Never(t, func() bool { return !standby.has(file) }, 300*time.Millisecond, 10*time.Millisecond)
+			testwait.Never(t, func() bool { return !standby.has(file) }, 300*time.Millisecond, 10*time.Millisecond)
 			_, err := os.Stat(standby.repositories.Path(project))
 			require.NoError(t, err)
 		})
@@ -232,7 +233,7 @@ func TestRoomAgainMarksNothingBeforeItIsCopiedAgain(t *testing.T) {
 	volume.others.Store(floor + 2000)
 	testapplication.Receive(t, again, testapplication.AwaitDeadline, "room again")
 
-	require.Never(t, follower.Complete, 300*time.Millisecond, 10*time.Millisecond)
+	testwait.Never(t, follower.Complete, 300*time.Millisecond, 10*time.Millisecond)
 	require.True(t, standby.files.CopiedUntil().IsZero())
 
 	close(release)
@@ -329,7 +330,7 @@ func TestAStandbyWhoseDiskDoesNotSyncMarksNothing(t *testing.T) {
 		t.Fatal("nobody was told")
 	}
 	require.True(t, standby.files.Failed())
-	require.Never(t, follower.Complete, 500*time.Millisecond, 20*time.Millisecond)
+	testwait.Never(t, follower.Complete, 500*time.Millisecond, 20*time.Millisecond)
 	require.Error(t, standby.files.MarkCopiedUntil(time.Now()))
 	require.Zero(t, standby.files.CopiedUntil())
 	require.Empty(t, told, "told once")

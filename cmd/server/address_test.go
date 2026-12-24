@@ -35,6 +35,7 @@ import (
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testdatabase"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 var postgres = testdatabase.NewServer()
@@ -187,7 +188,7 @@ func TestTheAddressIsPublishedForAsLongAsTheServerLeads(t *testing.T) {
 		return cluster.taken() == before
 	}, time.Minute, time.Millisecond)
 	cluster.remove()
-	require.Never(t, func() bool { return cluster.epoch() != "" }, 200*time.Millisecond, 10*time.Millisecond, "a paused leader wrote")
+	testwait.Never(t, func() bool { return cluster.epoch() != "" }, 200*time.Millisecond, 10*time.Millisecond, "a paused leader wrote")
 
 	resumes <- struct{}{}
 	require.Eventually(t, func() bool { return cluster.epoch() == "1" }, time.Minute, 10*time.Millisecond, "a resumed leader writes again")
@@ -275,7 +276,7 @@ func TestAWaitingStandbyIsWarm(t *testing.T) {
 			if standbys {
 				require.Eventually(t, waiting.warm, time.Minute, 10*time.Millisecond)
 			} else {
-				require.Never(t, waiting.warm, time.Second, 10*time.Millisecond)
+				testwait.Never(t, waiting.warm, time.Second, 10*time.Millisecond)
 			}
 
 			stop()

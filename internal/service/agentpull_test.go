@@ -9,6 +9,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // A run whose image an agent pulls stays queued; once no agent brings it, an agent takes the run
@@ -39,7 +40,7 @@ func TestARunWaitsForItsImagesPullAndEndsWithItsReason(t *testing.T) {
 	agent.Capacity(2, 1, 0)
 
 	run := requestRef(t, application, commit)
-	require.Never(t, func() bool {
+	testwait.Never(t, func() bool {
 		waiting, err := application.Runs.ByID(t.Context(), run)
 		return err != nil || waiting.State != model.RunStateQueued
 	}, 500*time.Millisecond, 20*time.Millisecond)

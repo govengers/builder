@@ -14,6 +14,7 @@ import (
 
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/replica"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // disk is a volume of a standby: what others leave of it, less the files copied there.
@@ -85,7 +86,7 @@ func TestAStandbyUnderItsFloorGivesUpFilesThenOldLogs(t *testing.T) {
 
 	// What it gave up would fit, but not with the floor and room to spare.
 	volume.others.Store(floor + 1000 + floor/10 - 1)
-	require.Never(t, func() bool { return !follower.Short() }, 500*time.Millisecond, 10*time.Millisecond)
+	testwait.Never(t, func() bool { return !follower.Short() }, 500*time.Millisecond, 10*time.Millisecond)
 	require.NotContains(t, standby.contents(t), file)
 
 	volume.others.Store(floor + 2000)
@@ -114,7 +115,7 @@ func TestAStandbyGivesUpOldLogsWhenItsFilesAreNotEnough(t *testing.T) {
 	require.EventuallyWithT(t, func(check *assert.CollectT) {
 		assert.NotContains(check, standby.contents(check), file)
 	}, 10*time.Second, 10*time.Millisecond)
-	require.Never(t, func() bool { _, there := standby.contents(t)[old]; return !there }, 300*time.Millisecond, 10*time.Millisecond)
+	testwait.Never(t, func() bool { _, there := standby.contents(t)[old]; return !there }, 300*time.Millisecond, 10*time.Millisecond)
 
 	standby.ageBy(t, old, 8*24*time.Hour)
 	require.EventuallyWithT(t, func(check *assert.CollectT) {
@@ -139,7 +140,7 @@ func TestNothingIsGivenUpUnderAnIncompleteLeader(t *testing.T) {
 
 	require.Eventually(t, follower.Short, 10*time.Second, 10*time.Millisecond)
 	volume.others.Store(floor) // under the floor now, with a copy to give up
-	require.Never(t, func() bool {
+	testwait.Never(t, func() bool {
 		contents := standby.contents(t)
 		_, stays := contents[kept]
 		_, copied := contents[file]
@@ -192,7 +193,7 @@ func TestNoFileIsGivenUpOnTheAnswerOfAPausedLeader(t *testing.T) {
 			volume.others.Store(floor)
 
 			require.Eventually(t, asked.Load, 3*time.Second, 10*time.Millisecond)
-			require.Never(t, func() bool { return !standby.has(first) || !standby.has(second) }, 500*time.Millisecond, 10*time.Millisecond)
+			testwait.Never(t, func() bool { return !standby.has(first) || !standby.has(second) }, 500*time.Millisecond, 10*time.Millisecond)
 		})
 	}
 }

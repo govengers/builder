@@ -22,6 +22,7 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -817,7 +818,7 @@ func TestAWaitingSplitRunKeepsItsPartsImagesTargets(t *testing.T) {
 	recipes := []api.Recipe{{Name: "check", Parts: []api.RecipePart{{Name: "journeys", Command: []string{"just", "journeys"}}}, TimeoutSeconds: 600, Kind: api.RecipeKindCheck}}
 	_, err = client.UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Recipes: recipes}, nil)
 	require.NoError(t, err)
-	require.Never(t, func() bool {
+	testwait.Never(t, func() bool {
 		targets, _ := application.Agents.PoolTargets(nil)
 		return len(targets) != 2
 	}, 500*time.Millisecond, 20*time.Millisecond, "the dropped image stays with its waiting run")

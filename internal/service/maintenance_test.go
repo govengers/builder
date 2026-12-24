@@ -19,6 +19,7 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -343,12 +344,8 @@ func TestAReplacedDeadlineThatFiredEndsNothing(t *testing.T) {
 
 	timer.fire(0) // the first deadline's timer, fired before its stop
 	timer.fire(0)
-	require.Never(t, func() bool {
-		// The look may outlive the test by one tick (require.Never leaves its last one running), so
-		// not the test's context, but a bound of its own: the pool's close in the cleanup waits for it.
-		look, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
-		defer cancel()
-		run, err := application.Runs.ByID(look, requested.ID)
+	testwait.Never(t, func() bool {
+		run, err := application.Runs.ByID(t.Context(), requested.ID)
 		return err == nil && run.State != model.RunStateWaiting
 	}, 500*time.Millisecond, 50*time.Millisecond, "the later deadline decides")
 	require.Equal(t, model.RunStateWaiting, mustRun(t, application, requested.ID).State)

@@ -24,6 +24,7 @@ import (
 
 	"github.com/govengers/builder/internal/controller"
 	"github.com/govengers/builder/internal/replica"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // meddling answers the requests whose path ends in suffix with answer.
@@ -296,7 +297,7 @@ func TestAHealedRepositoryIsCheckedBeforeItIsFetchedInto(t *testing.T) {
 		_, err := os.Stat(filepath.Join(path, "HEAD"))
 		return err == nil
 	}, 10*time.Second, 10*time.Millisecond, "healed")
-	require.Never(t, follower.Complete, 500*time.Millisecond, 10*time.Millisecond)
+	testwait.Never(t, follower.Complete, 500*time.Millisecond, 10*time.Millisecond)
 	require.Equal(t, held, standby.refs(t, project), "nothing was fetched into it")
 	runs, err := standby.repositories.HeldRuns(t.Context(), project)
 	require.Error(t, err)
@@ -508,9 +509,9 @@ func TestAConnectionThatIsOverIsNotComplete(t *testing.T) {
 	lost.Store(true)
 
 	require.Eventually(t, func() bool { return !follower.Complete() }, 10*time.Second, 10*time.Millisecond)
-	require.Never(t, follower.Complete, 200*time.Millisecond, 10*time.Millisecond)
+	testwait.Never(t, follower.Complete, 200*time.Millisecond, 10*time.Millisecond)
 	holding.release <- struct{}{}
-	require.Never(t, follower.Complete, 200*time.Millisecond, 10*time.Millisecond)
+	testwait.Never(t, follower.Complete, 200*time.Millisecond, 10*time.Millisecond)
 	stop()
 }
 

@@ -61,6 +61,7 @@ type builder struct {
 type serverEvents struct {
 	mutex   sync.Mutex
 	lines   [][]byte
+	at      []time.Time   // when the suite read each line
 	changed chan struct{} // closed and replaced by every add; nil until someone waits
 }
 
@@ -68,6 +69,7 @@ func (e *serverEvents) add(line []byte) {
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
 	e.lines = append(e.lines, append([]byte(nil), line...))
+	e.at = append(e.at, time.Now())
 	if e.changed != nil {
 		close(e.changed)
 		e.changed = nil
@@ -98,6 +100,23 @@ func (e *serverEvents) await(t *testing.T, deadline time.Duration, matches func(
 			t.Fatal("no matching event from the server")
 		}
 	}
+}
+
+// readAt answers when the first event that matches was read from the server, which says nothing
+// of when it happened: a server writes an event as its work ends, and the suite reads at once.
+// Unlike a look at the clock after await it does not move with a busy test.
+func (e *serverEvents) readAt(t *testing.T, matches func(event map[string]any) bool) time.Time {
+	t.Helper()
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	for index, line := range e.lines {
+		var event map[string]any
+		if json.Unmarshal(line, &event) == nil && matches(event) {
+			return e.at[index]
+		}
+	}
+	t.Fatal("no matching event from the server")
+	return time.Time{}
 }
 
 // all answers every event so far, decoded.

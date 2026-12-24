@@ -20,6 +20,7 @@ import (
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // journalRead follows the run's log to its end while others write it.
@@ -444,7 +445,7 @@ func TestAFailingListingOfOwedLogsSaysSoOnce(t *testing.T) {
 	defer stop()
 	events := setup.application.Events
 	events.AwaitCount(t, "name", "run.unit_log_list", 1)
-	require.Never(t, func() bool { return len(events.Matching("name", "run.unit_log_list")) > 1 }, 3*time.Second, 100*time.Millisecond)
+	testwait.Never(t, func() bool { return len(events.Matching("name", "run.unit_log_list")) > 1 }, 3*time.Second, 100*time.Millisecond)
 
 	_, err = setup.application.Pool.Exec(t.Context(), "ALTER TABLE inaccessible RENAME TO run_unit_logs")
 	require.NoError(t, err)

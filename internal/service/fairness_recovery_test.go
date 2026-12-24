@@ -18,6 +18,7 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -176,7 +177,7 @@ func (u takenUp) requireItStillCounts(t *testing.T, server *testapplication.Appl
 	t.Helper()
 	_, requestOther := secondProject(t, server)
 	second := requestRef(t, server, u.commit)
-	require.Never(t, func() bool {
+	testwait.Never(t, func() bool {
 		run, err := server.Runs.ByID(context.WithoutCancel(t.Context()), second)
 		return err == nil && run.State != model.RunStateQueued
 	}, 500*time.Millisecond, 20*time.Millisecond, "the project executes its one run")

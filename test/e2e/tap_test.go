@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/json"
 	"net"
 	"strings"
 	"sync"
@@ -61,17 +60,20 @@ func welcomed(sent []byte) (epoch int64, stood, gone bool) {
 		return 0, false, false
 	}
 	var welcome protocol.Welcome
-	if json.Unmarshal(message, &welcome) != nil || welcome.Type != protocol.TypeWelcome {
+	if protocol.Decode(message, &welcome) != nil || welcome.Type != protocol.TypeWelcome {
 		return 0, false, true
 	}
 	return welcome.Epoch, true, false
 }
 
 // firstMessage puts the first message together from a server's WebSocket frames (RFC 6455, 5.2),
-// which are not masked; control frames may come between its parts.
+// which are not masked; control frames may come between its parts. A first message that is no
+// text is empty, and so no welcome.
 func firstMessage(frames []byte) (message []byte, whole bool) {
+	const opcode, text = 0x0f, 0x1
+	binaryFirst := false
 	for len(frames) >= 2 {
-		final, control := frames[0]&0x80 != 0, frames[0]&0x08 != 0
+		final, control, kind := frames[0]&0x80 != 0, frames[0]&0x08 != 0, frames[0]&opcode
 		length, header := int(frames[1]&0x7f), 2
 		switch {
 		case length == 126 && len(frames) >= 4:
@@ -89,8 +91,12 @@ func firstMessage(frames []byte) (message []byte, whole bool) {
 		if control {
 			continue
 		}
+		binaryFirst = binaryFirst || (message == nil && kind != 0 && kind != text)
 		message = append(message, payload...)
 		if final {
+			if binaryFirst {
+				return nil, true
+			}
 			return message, true
 		}
 	}
@@ -219,7 +225,7 @@ func (p *tap) requireBack(t *testing.T, wanted comeback) {
 		}
 		return false
 	}, lateTakeover, 100*time.Millisecond, "%s is back", wanted.what)
-	t.Logf("%s was back %s after the server could take it", wanted.what, answered.Sub(wanted.since).Round(100*time.Millisecond))
+	t.Logf("%s was back %s into its time", wanted.what, answered.Sub(wanted.since).Round(100*time.Millisecond))
 	require.LessOrEqual(t, answered.Sub(wanted.since), wanted.bound, "%s is back", wanted.what)
 }
 

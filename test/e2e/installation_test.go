@@ -325,6 +325,7 @@ func leadingWithin(t *testing.T, server *builder, wait time.Duration) (session s
 // it runs. Every start of it is noted there too: a command run twice writes the same log.
 type heldCommand struct {
 	directory string
+	quiet     bool // it writes nothing while it waits
 	exit      int
 }
 
@@ -337,10 +338,14 @@ func held(t *testing.T, exit int) heldCommand {
 const heldMarker = "held\n"
 
 func (c heldCommand) recipe(name string) api.Recipe {
+	ticks := "echo tick $t; t=$((t+1)); "
+	if c.quiet {
+		ticks = ""
+	}
 	script := `echo started >> "$0/starts"
 i=0; while [ $i -lt 20 ]; do echo line $i; i=$((i+1)); sleep 0.1; done
 echo held
-t=0; while [ ! -e "$0/release" ]; do echo tick $t; t=$((t+1)); sleep 0.2; done
+t=0; while [ ! -e "$0/release" ]; do ` + ticks + `sleep 0.2; done
 echo released
 echo $t > "$0/ticks"
 exit ` + strconv.Itoa(c.exit)
@@ -531,7 +536,7 @@ func (i *installation) requireSound(t *testing.T, run string, command heldComman
 func (i *installation) requireTakeover(t *testing.T, fault time.Time, bound time.Duration, epoch int64) (raised int64, led time.Time) {
 	t.Helper()
 	_, raised = leadingWithin(t, i.standby, lateTakeover)
-	led = time.Now()
+	led = i.standby.events.readAt(t, leads)
 	t.Logf("the standby led after %s", led.Sub(fault).Round(100*time.Millisecond))
 	require.LessOrEqual(t, led.Sub(fault), bound, "the standby leads")
 	require.Equal(t, epoch+1, raised, "one takeover, one epoch")

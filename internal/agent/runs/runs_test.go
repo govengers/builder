@@ -21,6 +21,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/internal/units"
 )
 
@@ -1755,6 +1756,6 @@ func TestAPairWhoseImageMovedIsRejectedUntilTheNextFence(t *testing.T) {
 	finished := agent.wire.await(t, finishedOf(run)).(protocol.Finished)
 	require.Equal(t, int64(2), finished.Fence)
 	agent.Deliver()
-	require.Never(t, func() bool { return count(agent.wire.sent(), staleOf(run, 1)) > 3 }, 100*time.Millisecond, 10*time.Millisecond,
+	testwait.Never(t, func() bool { return count(agent.wire.sent(), staleOf(run, 1)) > 3 }, 100*time.Millisecond, 10*time.Millisecond,
 		"the next fence retired the rejected pair")
 }

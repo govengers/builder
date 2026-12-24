@@ -13,6 +13,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -126,7 +127,7 @@ var splitExecutors = map[string]func(t *testing.T) splitQueue{"server": splitOnS
 func (q splitQueue) one(t *testing.T) startedPart {
 	t.Helper()
 	part := q.next()
-	require.Never(t, func() bool {
+	testwait.Never(t, func() bool {
 		executing, _ := q.application.Execution.Dispatcher.Counts()
 		return executing > 1
 	}, 200*time.Millisecond, 20*time.Millisecond, "never two parts at once")

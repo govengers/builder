@@ -20,6 +20,7 @@ import (
 	"github.com/govengers/builder/internal/process"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
+	"github.com/govengers/builder/internal/testwait"
 )
 
 // mirrorGraph is a mirror's protected heads and the first-parent chains of its commits, as the
@@ -636,7 +637,7 @@ func (f *trustFixture) withdrawFrom(t *testing.T, branch, head string) {
 // never requires the commit's tree never to read clean for a moment.
 func (f *trustFixture) never(t *testing.T, commit, why string) {
 	t.Helper()
-	require.Never(t, func() bool { return f.trustOf(commit) == model.TrustClean }, 200*time.Millisecond, 10*time.Millisecond, "%s: %s", commit, why)
+	testwait.Never(t, func() bool { return f.trustOf(commit) == model.TrustClean }, 200*time.Millisecond, 10*time.Millisecond, "%s: %s", commit, why)
 }
 
 func TestASecondWithdrawalFromAnotherHeadReplacesTheFirst(t *testing.T) {
@@ -753,7 +754,7 @@ func TestAnIndexWaitsForTheFirstFetchWithStandbys(t *testing.T) {
 	fixture := newTrustFixtureWith(t, &leadingOnce{}, true, [2]int{100, 1000})
 	fixture.graph.move("main", fixture.graph.commit("", "a1", "a2"))
 	fixture.run(t)
-	require.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
+	testwait.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
 
 	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1})
 
@@ -769,7 +770,7 @@ func TestAFetchOfAFormerPeriodMarksNothingAsFetched(t *testing.T) {
 
 	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1, PeriodEnded: func() bool { return true }})
 
-	require.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
+	testwait.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
 	fixture.trust.Ended(fixture.project, service.OriginFetch{Generation: 1, PeriodEnded: func() bool { return false }})
 	fixture.awaitTrust(t, "a2", model.TrustClean)
 }
@@ -781,7 +782,7 @@ func TestNoRebuildRunsBeforeTheFirstFetchWithStandbys(t *testing.T) {
 	fixture.graph.move("main", fixture.graph.commit("", "a1", "a2"))
 	fixture.run(t)
 	never := func() {
-		require.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
+		testwait.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
 	}
 
 	fixture.trust.Rebuild(fixture.project)
@@ -803,7 +804,7 @@ func TestNothingOfAnOlderOriginsFetchIsInstalledForTheNewOne(t *testing.T) {
 	fixture.graph.move("main", fixture.graph.commit("", "a1", "a2"))
 	fixture.run(t)
 	never := func() {
-		require.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
+		testwait.Never(t, func() bool { return fixture.trustOf("a2") != model.TrustSnapshot }, 200*time.Millisecond, 10*time.Millisecond)
 	}
 	fixture.projects.mutex.Lock()
 	fixture.projects.failures = 3 // the reconcile of the fetch's end fails, its retries wait
