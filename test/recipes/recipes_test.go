@@ -4,6 +4,8 @@ package recipes_test
 
 import (
 	"encoding/json"
+	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +22,13 @@ import (
 
 // header is a recipe's first line in the justfile: its name, its parameters, its dependencies.
 var header = regexp.MustCompile(`(?m)^(_?[a-z][a-z0-9-]*)( [^:=\n]*)?:([^=\n]*)$`)
+
+// generatedPackages is the justfile's list of the packages that hold generated Go files, generatedFile the line
+// that makes a file one.
+var (
+	generatedPackages = regexp.MustCompile(`(?m)^generated_packages := "([^"]*)"$`)
+	generatedFile     = regexp.MustCompile(`(?m)^// Code generated .* DO NOT EDIT\.$`)
+)
 
 // sideBySide is the list of the recipes part-rest runs side by side.
 var sideBySide = regexp.MustCompile(`(?m)^side_by_side := "([^"]*)"$`)
@@ -99,8 +108,8 @@ func TestPartBuildBuildsWhatPartServiceBuiltRuns(t *testing.T) {
 	require.NotContains(t, body(t, justfile, "part-service-built"), "go test")
 }
 
-// go test -c runs no vet: the lint beside the build does, on the test files too. The lines of `lint` that
-// vet every package are run as they stand, on a module whose one fault is in a test file.
+// go test -c runs no vet: the lint beside the build does, on the test files too. The linter is run as the
+// recipe `lint` does, on a module whose one fault for vet is in a test file, or in one of the tag e2e.
 func TestLintFailsOnAFaultInATestFile(t *testing.T) {
 	read, err := os.ReadFile("../../justfile")
 	require.NoError(t, err)
@@ -108,28 +117,64 @@ func TestLintFailsOnAFaultInATestFile(t *testing.T) {
 	beside := sideBySide.FindStringSubmatch(justfile)
 	require.NotNil(t, beside)
 	require.Contains(t, strings.Fields(beside[1]), "lint")
-	var vets []string
-	for line := range strings.Lines(body(t, justfile, "lint")) {
-		if strings.HasSuffix(strings.TrimSpace(line), "go vet ./...") {
-			vets = append(vets, line)
-		}
+	require.Contains(t, body(t, justfile, "lint"), "golangci-lint run --allow-serial-runners ./...\n")
+	if _, err := exec.LookPath("golangci-lint"); err != nil {
+		t.Skip("golangci-lint is not installed, and so lint fails here")
 	}
-	require.NotEmpty(t, vets)
+	settings, err := os.ReadFile("../../.golangci.yml") // read here, so that a change of it is a new test for go's cache
+	require.NoError(t, err)
 
-	vet := func(test string) error {
+	lint := func(test, endToEnd string) (string, error) {
 		module := t.TempDir()
 		for name, content := range map[string]string{
-			"go.mod": "module example.com/vetted\n\ngo 1.24\n", "a.go": "package vetted\n",
-			"a_test.go": "package vetted\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { " + test + " }\n",
+			".golangci.yml": string(settings),
+			"go.mod":        "module example.com/vetted\n\ngo 1.24\n", "a.go": "// Package vetted is linted.\npackage vetted\n",
+			"a_test.go":   "package vetted\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { " + test + " }\n",
+			"e2e_test.go": "//go:build e2e\n\npackage vetted\n\nimport \"testing\"\n\nfunc TestB(t *testing.T) { " + endToEnd + " }\n",
 		} {
 			require.NoError(t, os.WriteFile(filepath.Join(module, name), []byte(content), 0o600))
 		}
-		command := exec.CommandContext(t.Context(), "sh", "-e", "-c", strings.Join(vets, ""))
+		// parallel: the lock of the recipe's flag is the user's, and another checkout may hold it
+		command := exec.CommandContext(t.Context(), "golangci-lint", "run", "--allow-parallel-runners", "./...")
 		command.Dir, command.Env = module, append(os.Environ(), "GOWORK=off", "GOFLAGS=")
-		return command.Run()
+		output, err := command.CombinedOutput()
+		return string(output), err
 	}
-	require.NoError(t, vet(`t.Logf("%s", "")`))
-	require.Error(t, vet(`t.Logf("%d", "")`), "lint does not vet the test files")
+	const sound, fault = `t.Logf("%s", "")`, `t.Logf("%d", "")`
+	output, err := lint(sound, sound)
+	require.NoError(t, err, output)
+	for name, tests := range map[string][2]string{"a test file": {fault, sound}, "a file of the tag e2e": {sound, fault}} {
+		output, err := lint(tests[0], tests[1])
+		require.Error(t, err, "lint does not vet %s", name)
+		require.Contains(t, output, "(govet)", name)
+	}
+}
+
+// The linter reports nothing in generated files, so the recipe `lint` vets each package that holds one.
+func TestLintVetsEveryPackageWithGeneratedCode(t *testing.T) {
+	read, err := os.ReadFile("../../justfile")
+	require.NoError(t, err)
+	justfile := string(read)
+	require.Contains(t, body(t, justfile, "lint"), "go vet {{generated_packages}}\n")
+	declared := generatedPackages.FindStringSubmatch(justfile)
+	require.NotNil(t, declared, "generated_packages")
+	holding := map[string]bool{}
+	require.NoError(t, filepath.WalkDir("../..", func(path string, entry fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case entry.IsDir() && slices.Contains([]string{".git", "node_modules", "sandbox", "testdata"}, entry.Name()):
+			return filepath.SkipDir
+		case entry.IsDir() || filepath.Ext(path) != ".go":
+			return nil
+		}
+		source, err := os.ReadFile(path) //nolint:gosec // G304: a source file of this repository
+		if generatedFile.Match(source) {
+			holding["./"+filepath.ToSlash(filepath.Dir(strings.TrimPrefix(path, "../../")))] = true
+		}
+		return err
+	}))
+	require.ElementsMatch(t, slices.Collect(maps.Keys(holding)), strings.Fields(declared[1]))
 }
 
 // What the shards of part-service-built may read is one list: the tree they will see, which holds
@@ -223,7 +268,7 @@ func TestEveryEndToEndTestRunsInExactlyOnePart(t *testing.T) {
 	require.Contains(t, justfile, "\n"+`test-takeover: e2e-build (_e2e-suite ("-run " + takeover_cases + " -parallel " + takeover_parallel) "takeover")`+"\n")
 	require.Contains(t, body(t, justfile, "test-e2e"), `_e2e-suite "-skip {{takeover_cases}}"`)
 	pattern := regexp.MustCompile(declared[1])
-	apart := []string{"takeover_test.go", "faults_test.go", "standbyfaults_test.go", "quiet_test.go", "gone_test.go"}
+	apart := []string{"takeover_test.go", "faults_test.go", "standbyfaults_test.go", "output_test.go", "quiet_test.go", "gone_test.go"}
 	files, err := filepath.Glob("../e2e/*_test.go")
 	require.NoError(t, err)
 	taken := 0

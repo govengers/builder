@@ -2,6 +2,7 @@ package leadership_test
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -421,9 +422,21 @@ func TestAStandbyThatMayNotLeadLeavesTheLockAlone(t *testing.T) {
 	require.NoError(t, testapplication.Receive(t, acquired, leaderEvent, "the acquisition"))
 }
 
-// Servers that start together on an empty database take one installation id, the row's: 50 times.
+// Servers that start together on an empty database take one installation id, the row's: 50 times,
+// ten in each of five databases side by side.
 func TestServersSettleOneInstallation(t *testing.T) {
 	t.Parallel()
+	for number := range 5 {
+		t.Run(fmt.Sprintf("database %d", number+1), func(t *testing.T) {
+			t.Parallel()
+			settleTogether(t, 10)
+		})
+	}
+}
+
+// settleTogether has two servers settle at once on a database of its own, for as many rounds.
+func settleTogether(t *testing.T, rounds int) {
+	t.Helper()
 	url := postgres.Database(t)
 	settle := func(candidate uuid.UUID) (uuid.UUID, error) {
 		return leadership.Installation(t.Context(), &leadership.SettleOptions{
@@ -438,7 +451,7 @@ func TestServersSettleOneInstallation(t *testing.T) {
 	require.Equal(t, first, later, "the row decides")
 
 	test := administration(t, url)
-	for round := range 50 {
+	for round := range rounds {
 		_, err := test.Exec(t.Context(), "DELETE FROM leadership")
 		require.NoError(t, err)
 		candidates := []uuid.UUID{uuid.New(), uuid.New()}

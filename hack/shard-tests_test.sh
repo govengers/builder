@@ -3,6 +3,8 @@
 # and example runs in exactly one of them. Run by `just script-test`.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
+# A program built with -race sleeps 1 s before it exits, for the races of goroutines that go on; the tests here start none
+export GORACE=atexit_sleep_ms=0
 
 failures=0
 expect() {

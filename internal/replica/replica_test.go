@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -140,9 +141,17 @@ func logName() string {
 func (s *side) contents(check assert.TestingT) map[string]string {
 	files, err := s.files.List()
 	assert.NoError(check, err)
+	return s.read(check, files)
+}
+
+// read is what the listed files hold. One that is gone since it was listed is in no contents.
+func (s *side) read(check assert.TestingT, files []replica.File) map[string]string {
 	contents := map[string]string{}
 	for _, file := range files {
 		content, err := os.ReadFile(filepath.Join(s.directory, filepath.FromSlash(file.Path)))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
 		assert.NoError(check, err)
 		contents[file.Path] = string(content)
 	}
@@ -620,7 +629,7 @@ func TestAnIncompleteLeaderRemovesNothing(t *testing.T) {
 
 	follower, _ := follow(t, leader, standby)
 	require.Eventually(t, func() bool { _, ok := standby.contents(t)[blobName(project, "there")]; return ok }, 30*time.Second, 20*time.Millisecond)
-	require.Eventually(t, func() bool { return strings.Contains(standby.refs(t, project), "refs/bases/") }, 30*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return strings.Contains(standby.listRefs(t, project), "refs/bases/") }, 30*time.Second, 20*time.Millisecond)
 	// Another change and several lines of life later nothing is gone.
 	leader.commit(t, project, "refs/bases/"+uuid.Must(uuid.NewV7()).String(), "later")
 	leader.feed.ProjectCollected(project) // no fresh copy on its word either
@@ -629,7 +638,7 @@ func TestAnIncompleteLeaderRemovesNothing(t *testing.T) {
 	leader.write(t, marker, "told after the removal")
 	leader.feed.FilePut(marker, int64(len("told after the removal")))
 	require.Eventually(t, func() bool { _, ok := standby.contents(t)[marker]; return ok }, 30*time.Second, 20*time.Millisecond)
-	require.Eventually(t, func() bool { return strings.Count(standby.refs(t, project), "refs/bases/") == 2 }, 30*time.Second, 20*time.Millisecond)
+	require.Eventually(t, func() bool { return strings.Count(standby.listRefs(t, project), "refs/bases/") == 2 }, 30*time.Second, 20*time.Millisecond)
 
 	require.Contains(t, standby.refs(t, project), only)
 	require.DirExists(t, standby.repositories.Path(other))
