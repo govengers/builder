@@ -175,6 +175,9 @@ func (h *humanReporter) log(string) io.WriteCloser {
 
 func (h *humanReporter) ended(outcome runOutcome) {
 	h.line("%s", humanSummary(outcome))
+	if moved := outcome.Run.Moved; moved != nil {
+		h.line("moved from agent %s, which could not prepare its sandbox: %s", moved.AgentName, moved.Reason)
+	}
 	if failure := outcome.Run.FirstFailure; failure != nil && !h.toldFailure {
 		h.line("%s", firstFailureLine(outcome.Run.ID, *failure))
 	}

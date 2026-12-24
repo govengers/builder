@@ -477,6 +477,9 @@ type Result struct {
 	// Load is the load on the command (B133), nil when its end was not measured: it did not start,
 	// or the runner ended without `exited`.
 	Load *model.Load
+	// Unprepared is set when the sandbox could not be prepared and the reason may pass elsewhere:
+	// the step it failed at. The command never started then.
+	Unprepared *model.Unprepared
 	// DiskFull says that a volume the sandbox writes to was out of room while the command ran
 	// (B179): what its job reports as its own failure may be the disk's.
 	DiskFull bool
@@ -520,7 +523,11 @@ func (e *Executor) Execute(ctx context.Context, assignment Assignment) Result {
 		if e.options.Logged != nil {
 			e.options.Logged.Ended(assignment.ID, assignment.Fence, 0) // the pair's last word of its log
 		}
-		return Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
+		result := Result{Outcome: errored("the run's log could not be opened: " + err.Error())}
+		if ctx.Err() == nil { // the execution's first write to the disk; a stop's failure says nothing
+			result.Unprepared = &model.Unprepared{Stage: model.PreparationDirectory}
+		}
+		return result
 	}
 	result, logErr := e.inSandbox(ctx, assignment, writer)
 	if runsAgain(ctx, assignment, result) {
@@ -557,6 +564,9 @@ func (e *Executor) inSandbox(ctx context.Context, assignment Assignment, writer 
 	if err != nil {
 		result.Outcome = prepareFailed(err)
 		result.Stale = errors.Is(err, errStale)
+		if ctx.Err() == nil { // a stop's failure says nothing
+			result.Unprepared = unpreparedOf(err)
+		}
 		return result, nil
 	}
 	var logErr error
@@ -613,6 +623,7 @@ func (e *Executor) again(ctx context.Context, assignment Assignment, first Resul
 	}
 	_, noted := writer.Write([]byte(assignment.Again.Note))
 	result, logErr := e.inSandbox(ctx, second, writer)
+	result.Unprepared = nil // the first one's command ran
 	return result, errors.Join(noted, logErr)
 }
 
@@ -751,7 +762,7 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 		return box, &SummaryError{Summary: model.SummaryImageMissing + assignment.Image, Err: err} // as M1 names it
 	}
 	if err != nil {
-		return box, fmt.Errorf("look the image up: %w", err)
+		return box, failedAt(model.PreparationImage, fmt.Errorf("look the image up: %w", err))
 	}
 	box.image = imageID
 	if assignment.Digest != "" && imageID != assignment.Digest {
@@ -760,25 +771,22 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 	// The sandbox uses its image's caches from here until its container is gone: the sweep leaves
 	// them alone, and one it is removing is waited for and made afresh (B70).
 	if err := e.cacheUses.Acquire(ctx, assignment.Sandbox, imagecache.Key(assignment.Project, model.ImageCacheName(imageID))); err != nil {
-		return box, fmt.Errorf("wait for the removal of the image's caches: %w", err)
+		return box, failedAt(model.PreparationCache, fmt.Errorf("wait for the removal of the image's caches: %w", err))
 	}
 	if err := e.layOut(box, assignment); err != nil {
-		return box, err
+		return box, err // layOut says at which step
 	}
 	box.laidOut = true
 	labels := e.labels(assignment)
 	box.network = sandboxName(assignment.Sandbox)
 	stage := time.Now()
 	if err := e.options.Runtime.CreateNetwork(ctx, box.network, labels); err != nil {
-		return box, err
+		return box, failedAt(model.PreparationNetwork, err)
 	}
 	stages.Network = timed(stage)
 	stage = time.Now()
 	if err := e.options.Checkout(ctx, assignment, filepath.Join(box.directory, workspaceDirectory)); err != nil {
-		if _, ok := errors.AsType[*SummaryError](err); ok {
-			return box, err
-		}
-		return box, fmt.Errorf("check out the workspace: %w", err)
+		return box, checkoutFailed(err)
 	}
 	stages.Checkout = timed(stage)
 	copied, err := placeInputs(filepath.Join(box.directory, inputsDirectory), assignment.Inputs)
@@ -787,13 +795,17 @@ func (e *Executor) prepare(ctx context.Context, assignment Assignment, stages *S
 			Int64("execute.inputs", int64(len(assignment.Inputs))).Success().Emit()
 	}
 	if errors.Is(err, ErrInputChanged) {
-		return box, &SummaryError{Summary: err.Error(), Err: err} // "the input is not the file its hash names: <name>"
+		// "the input is not the file its hash names: <name>"
+		return box, failedAt(model.PreparationChangedInput, &SummaryError{Summary: err.Error(), Err: err})
 	}
 	if err != nil {
-		return box, fmt.Errorf("place the job's inputs: %w", err)
+		return box, failedAt(model.PreparationInputs, fmt.Errorf("place the job's inputs: %w", err))
 	}
 	if err := e.startContainer(ctx, box, assignment.ID, e.spec(assignment, box, labels), stages); err != nil {
-		return box, err
+		if errors.Is(err, containers.ErrImageHome) {
+			return box, err // the image's fault on every host, as a missing one: no step
+		}
+		return box, failedAt(model.PreparationContainer, err)
 	}
 	box.claimed = time.Now()
 	stages.Claim = between(began, box.claimed)
@@ -824,23 +836,23 @@ func (s *sandbox) layDirectories() error {
 // layOut makes the sandbox's directories and M1's cache directories and listens for its runner.
 func (e *Executor) layOut(box *sandbox, assignment Assignment) error {
 	if err := box.layDirectories(); err != nil {
-		return err
+		return failedAt(model.PreparationDirectory, err)
 	}
 	session, err := Listen(filepath.Join(box.directory, "socket", "agent.sock"))
 	if err != nil {
-		return err
+		return failedAt(model.PreparationDirectory, err)
 	}
 	box.session = session
 	for _, cache := range model.SandboxCaches { // the sandbox's user writes them, as M1's (B70)
 		if err := os.MkdirAll(e.cacheDirectory(assignment.Project, box.image, cache), 0o750); err != nil {
-			return fmt.Errorf("the cache %s: %w", cache.Name, err)
+			return failedAt(model.PreparationCache, fmt.Errorf("the cache %s: %w", cache.Name, err))
 		}
 	}
 	e.markDownloads(assignment.Project)
 	used, imageCaches := time.Now(), model.ImageCaches(e.cachesDirectory(), assignment.Project, box.image)
 	if err := os.Chtimes(imageCaches, used, used); err != nil { // the use a later sweep reads (B70)
-		return fmt.Errorf("mark the use of the image's caches %s: %w (the agent's user must own that directory: "+
-			"give it back to that user, or remove it, which starts the image's caches afresh)", imageCaches, err)
+		return failedAt(model.PreparationCache, fmt.Errorf("mark the use of the image's caches %s: %w (the agent's user must own that directory: "+
+			"give it back to that user, or remove it, which starts the image's caches afresh)", imageCaches, err))
 	}
 	return nil
 }

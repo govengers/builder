@@ -207,6 +207,8 @@ type agentLink struct {
 	draining bool
 	// noRoom is what the connection's agent last said of its room: unlike a drain it goes back.
 	noRoom bool
+	// unprepared is what the connection's agent last said of why it holds its slots back.
+	unprepared string
 	// scope is what the connection takes (B158, B175).
 	scope model.AgentScope
 	// allowed are the frames' gate's answers for this connection, by assignment (B175).
@@ -267,19 +269,10 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 		defer hub.mutex.Unlock()
 		return float64(len(hub.current))
 	})
-	without := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
-		Namespace: options.Namespace, Name: "agents_no_room", Help: "Connected agents that offer no slot for lack of free space.",
-	}, func() float64 {
-		hub.mutex.Lock()
-		defer hub.mutex.Unlock()
-		count := 0
-		for _, link := range hub.current {
-			if link.noRoom {
-				count++
-			}
-		}
-		return float64(count)
-	})
+	without := hub.countedAgents(options.Namespace, "agents_no_room", "Connected agents that offer no slot for lack of free space.",
+		func(link *agentLink) bool { return link.noRoom })
+	held := hub.countedAgents(options.Namespace, "agents_unprepared", "Connected agents that hold their slots back after sandboxes they could not prepare.",
+		func(link *agentLink) bool { return link.unprepared != "" })
 	hub.dials = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: options.Namespace, Name: "agent_connections_total", Help: "Agent dials by outcome.",
 	}, []string{"outcome"})
@@ -292,7 +285,7 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	for _, reason := range disconnectReasons {
 		hub.disconnect.WithLabelValues(reason)
 	}
-	for _, collector := range []prometheus.Collector{hub.connected, without, hub.dials, hub.disconnect} {
+	for _, collector := range []prometheus.Collector{hub.connected, without, held, hub.dials, hub.disconnect} {
 		if err := options.Registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("agent hub: register metrics: %w", err)
 		}
@@ -306,6 +299,21 @@ func NewAgentHub(options *AgentHubOptions) (*AgentHub, error) {
 	}
 	absence.hub.Store(hub)
 	return hub, nil
+}
+
+// countedAgents is the gauge of the connected agents that counted says of.
+func (h *AgentHub) countedAgents(namespace, name, help string, counted func(*agentLink) bool) prometheus.GaugeFunc {
+	return prometheus.NewGaugeFunc(prometheus.GaugeOpts{Namespace: namespace, Name: name, Help: help}, func() float64 {
+		h.mutex.Lock()
+		defer h.mutex.Unlock()
+		count := 0
+		for _, link := range h.current {
+			if counted(link) {
+				count++
+			}
+		}
+		return float64(count)
+	})
 }
 
 // Dials are the dials by outcome (builder_agent_connections_total), for the tests.
@@ -359,8 +367,8 @@ func (h *AgentHub) noteCapacity(key uuid.UUID, generation int64, frame []byte) {
 		link.draining, h.undrained[key] = true, generation
 		signal(h.drains)
 	}
-	if report.NoRoom != link.noRoom {
-		link.noRoom = report.NoRoom
+	if report.NoRoom != link.noRoom || model.SummaryLine(report.Unprepared) != link.unprepared {
+		link.noRoom, link.unprepared = report.NoRoom, model.SummaryLine(report.Unprepared)
 		signal(h.roomed)
 	}
 }
@@ -654,7 +662,7 @@ func (h *AgentHub) Connect(ctx context.Context, key uuid.UUID, hello model.Agent
 		connection.Close(protocol.CloseReplaced, "replaced")
 		return generation, AgentWelcome{}, nil
 	}
-	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello), scope: hello.Scope, noRoom: hello.NoRoom})
+	h.admitLocked(key, &agentLink{connection: connection, generation: generation, session: hello.Session, policy: h.policyOf(hello), scope: hello.Scope, noRoom: hello.NoRoom, unprepared: model.SummaryLine(hello.Unprepared)})
 	h.mutex.Unlock()
 	h.Counted(ConnectionAccepted)
 	if replaced != nil {
@@ -712,7 +720,7 @@ func (h *AgentHub) boundProjects(ctx context.Context, id uuid.UUID, connection A
 
 // admitLocked makes link the agent's current connection; the caller holds the hub's mutex.
 func (h *AgentHub) admitLocked(key uuid.UUID, link *agentLink) {
-	if link.noRoom {
+	if link.noRoom || link.unprepared != "" {
 		signal(h.roomed) // the record has the connection already and may have been read without this
 	}
 	h.seen[key] = link.generation
@@ -764,6 +772,9 @@ func (h *AgentHub) nameUnrecorded(agents []model.Agent) {
 		agent.Runtime, agent.Projects, agent.KeyProjects = named.runtime, named.projects, named.bound
 		link, connected := h.current[agent.KeyID]
 		agent.NoRoom = connected && link.generation == agent.Generation && link.noRoom
+		if connected && link.generation == agent.Generation {
+			agent.Unprepared = link.unprepared
+		}
 	}
 }
 

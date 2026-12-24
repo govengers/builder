@@ -71,6 +71,8 @@ type Assignment struct {
 	// Payload is what a build's or unit's assign carries beside its run's (B123, B130), as the
 	// protocol encodes it; nil for an M3 command.
 	Payload json.RawMessage
+	// Moved, a command's, is why its run left its first agent; nil for one that did not.
+	Moved *Moved
 }
 
 // FinishedOn answers the assignment finished as its agent reported it under fence (B83): a report

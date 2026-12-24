@@ -98,7 +98,7 @@ func (s *Session) forward(writer http.ResponseWriter, request *http.Request, rou
 		http.Error(writer, "the request is over the relay's bound", http.StatusRequestEntityTooLarge)
 		return
 	case err != nil:
-		s.fail(err)
+		s.failUnlessHungUp(request, err)
 		http.Error(writer, "the origin's answer was refused or did not come", http.StatusBadGateway)
 		return
 	}
@@ -107,10 +107,23 @@ func (s *Session) forward(writer http.ResponseWriter, request *http.Request, rou
 	writer.Header().Set("Cache-Control", "no-cache")
 	writer.WriteHeader(http.StatusOK)
 	if err := copyAnswer(requestContext, writer, answer); err != nil {
-		s.fail(err)
+		s.failUnlessHungUp(request, err)
 		// The status is sent; only a broken connection tells git that the answer is incomplete.
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// errWriteToGit is an answer git no longer took.
+var errWriteToGit = errors.New("origin: write to git")
+
+// failUnlessHungUp records a request's failure as the session's, but not one that followed from
+// git hanging up: its end of the answer closed, or its request gone while the session was open.
+// Git ends for reasons of its own host, a full disk among them, and the origin is not at fault.
+func (s *Session) failUnlessHungUp(request *http.Request, err error) {
+	if errors.Is(err, errWriteToGit) || request.Context().Err() != nil && s.ended() == nil {
+		return
+	}
+	s.fail(err)
 }
 
 // copyAnswer streams an answer to git, flushing as it comes so that keepalives reach git too.
@@ -121,7 +134,7 @@ func copyAnswer(ctx context.Context, writer http.ResponseWriter, answer *answerB
 		count, err := answer.Read(buffer)
 		if count > 0 {
 			if _, writeErr := writer.Write(buffer[:count]); writeErr != nil {
-				return fmt.Errorf("origin: write to git: %w", writeErr)
+				return fmt.Errorf("%w: %w", errWriteToGit, writeErr)
 			}
 			if flusher != nil {
 				flusher.Flush()

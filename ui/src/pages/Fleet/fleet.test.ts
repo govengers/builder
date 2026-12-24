@@ -6,7 +6,7 @@ import { agentState, forgetFailure, forgettable, projectsLine, runsByAgent, slot
 
 const agent = (change: Partial<AgentItem>): AgentItem => ({
   id: 'a', name: 'agent-1', session: 's', version: '1', runtime: 'docker', projects: [], keyProjects: [], unknownProjects: [], cpus: 4, memoryBytes: 8 << 30, processes: 4096, capacity: 2, generation: 1,
-  connectedAt: '2026-12-05T10:00:00Z', disconnectedAt: null, forgottenAt: null, pulling: [], noRoom: false, ...change,
+  connectedAt: '2026-12-05T10:00:00Z', disconnectedAt: null, forgottenAt: null, pulling: [], noRoom: false, unprepared: '', ...change,
 })
 
 test('an agent is connected, gone or forgotten by its record; only a gone one may be forgotten', () => {

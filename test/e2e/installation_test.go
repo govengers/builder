@@ -122,7 +122,8 @@ func ready(server *builder) bool {
 }
 
 // startAgent starts the built agent on a runtime of its own; both end with the test.
-func startAgent(t *testing.T, serverURL, key string) {
+// runtimeEnvironment adds variables (KEY=value) to the runtime's.
+func startAgent(t *testing.T, serverURL, key string, runtimeEnvironment ...string) {
 	t.Helper()
 	binary, engine := os.Getenv("E2E_CLI"), os.Getenv("E2E_FAKEENGINE")
 	require.NotEmpty(t, binary, "E2E_CLI names the builder binary: just test-e2e")
@@ -131,7 +132,8 @@ func startAgent(t *testing.T, serverURL, key string) {
 	require.NoError(t, err)
 	t.Cleanup(func() { removeTree(t, data) })
 	socket, cgroups := filepath.Join(data, "engine.sock"), filepath.Join(data, "cgroups")
-	runtimeSaid := startProcess(t, "the runtime", 0, []string{engine}, "FAKEENGINE_SOCKET="+socket, "FAKEENGINE_CGROUPS="+cgroups)
+	runtimeSaid := startProcess(t, "the runtime", 0, []string{engine},
+		append([]string{"FAKEENGINE_SOCKET=" + socket, "FAKEENGINE_CGROUPS=" + cgroups}, runtimeEnvironment...)...)
 	require.Eventually(t, func() bool { return strings.Contains(runtimeSaid.text(), "listening") }, 30*time.Second, 20*time.Millisecond)
 	// a stopped agent ends with 128 plus SIGTERM, so that its host starts it again
 	startProcess(t, "the agent", 128+int(syscall.SIGTERM), []string{binary, "agent"},

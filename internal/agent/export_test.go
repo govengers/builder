@@ -15,6 +15,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/agent/runs"
 	"github.com/govengers/builder/internal/datadir"
+	"github.com/govengers/builder/internal/model"
 )
 
 // SlowSender makes host call sending before it writes each frame, as a slow connection would.
@@ -41,7 +42,8 @@ type JobView struct {
 	Directory   string
 	Timeout     time.Duration
 	Inputs      []execute.Input
-	Modes       []fs.FileMode // of the placed inputs, in their order
+	Modes       []fs.FileMode     // of the placed inputs, in their order
+	Unprepared  *model.Unprepared // of a refused job
 }
 
 // JobOf is the job executions build for assign, or the outcome it ends with before anything runs;
@@ -49,7 +51,7 @@ type JobView struct {
 func JobOf(e Executions, assign protocol.Assign) (JobView, *protocol.Outcome) {
 	made, refused := e.(*executions).jobOf(context.Background(), assign)
 	if refused != nil {
-		return JobView{}, refused
+		return JobView{Unprepared: made.unprepared}, refused
 	}
 	defer made.done()
 	return JobView{Command: made.command, Environment: made.environment, Directory: made.directory, Timeout: made.timeout, Inputs: made.inputs}, nil

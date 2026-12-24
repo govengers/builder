@@ -125,6 +125,13 @@ func (s *Store) bringInto(ctx context.Context, project uuid.UUID, directory, pin
 	return nil
 }
 
+// garbled says whether git's failure names bytes that are not the protocol's, which a source that
+// goes on sending brings: git hangs up then, and the relay blames nobody (B176).
+func garbled(err error) bool {
+	said := err.Error()
+	return strings.Contains(said, "protocol error") || strings.Contains(said, "bad line length")
+}
+
 // sourceError marks a fetch's failure that is the source's, which no other store would spare.
 type sourceError struct{ error }
 
@@ -187,6 +194,9 @@ func (s *Store) fetchInto(ctx context.Context, project uuid.UUID, store, pin str
 	// which the source names as unreachable.
 	if err != nil && failed != nil && ctx.Err() == nil && !errors.Is(err, ErrTimedOut) && !errors.Is(err, ErrCommitMissing) {
 		return sourceError{fmt.Errorf("%w (git: %v)", failed, err)} //nolint:errorlint // git's text must not classify what the source named
+	}
+	if err != nil && garbled(err) {
+		return sourceError{err} // the source sent on what git rejects
 	}
 	if remote.MissingIsFinal && errors.Is(err, ErrCommitMissing) {
 		return fmt.Errorf("%w: %w", ErrCommitFinal, err)

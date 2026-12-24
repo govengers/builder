@@ -22,7 +22,9 @@ type waitingRun struct {
 	// take; strandedSince is since when no connected one can, the zero time while one can.
 	follows       bool
 	strandedSince time.Time
-	queuedAt      time.Time
+	// moved is why the run left an agent, which it never goes to again; nil for one that did not.
+	moved    *model.Moved
+	queuedAt time.Time
 	// splitQueuedAt is when a part's split run was queued, zero for a run that is no part.
 	splitQueuedAt time.Time
 	// first is a run that goes first within its project (B174).

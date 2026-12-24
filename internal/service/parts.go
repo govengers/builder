@@ -834,6 +834,9 @@ func partLine(part model.Run) string {
 	case part.Verdict != model.VerdictGreen && part.Summary != "":
 		line += ": " + part.Summary
 	}
+	if moved := part.Moved(); moved != nil {
+		line += ", moved from " + moved.Name + ": " + moved.Reason
+	}
 	return line + "\n"
 }
 

@@ -55,7 +55,7 @@ func (d *AgentDispatch) route(run *waitingRun, routes imageRoutes) (agent *dispa
 	last := d.warm.last(run.affinity)
 	reported := false
 	for _, candidate := range d.agents {
-		if !candidate.takesProject(run.projectName) || !candidate.canTake(run) {
+		if !candidate.takesProject(run.projectName) || !candidate.canTake(run) || run.left(candidate.key) {
 			continue // B158, B168: it neither takes the run nor counts as a holder of its image
 		}
 		holds := routes.holds[candidate.key][image]
@@ -117,8 +117,12 @@ func (d *AgentDispatch) mayTake(key uuid.UUID, run model.Run) bool {
 // worksOn says whether the agent takes new work of the project: one it names (B158), while it
 // does not drain (B147) and has room on its disk (B172).
 func (a *dispatchedAgent) worksOn(project string) bool {
-	return a.willWorkOn(project) && !a.noRoom
+	return a.willWorkOn(project) && !a.lacksRoom()
 }
+
+// lacksRoom says whether the agent takes nothing for now: its disk has no room (B172), or it holds
+// every slot back after sandboxes it could not prepare.
+func (a *dispatchedAgent) lacksRoom() bool { return a.noRoom || a.unprepared != "" && a.free == 0 }
 
 // willWorkOn is worksOn apart from the room, which comes back.
 func (a *dispatchedAgent) willWorkOn(project string) bool {
@@ -141,7 +145,7 @@ func (d *AgentDispatch) workersOn(project string) []uuid.UUID {
 func (d *AgentDispatch) roomlessOf(project string) []uuid.UUID {
 	keys := []uuid.UUID{}
 	for key, agent := range d.agents {
-		if agent.noRoom && agent.willWorkOn(project) {
+		if agent.lacksRoom() && agent.willWorkOn(project) {
 			keys = append(keys, key)
 		}
 	}

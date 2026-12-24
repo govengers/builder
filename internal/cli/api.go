@@ -65,6 +65,8 @@ type Run struct {
 	StartedAt   *time.Time `json:"startedAt,omitempty"`
 	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
 	CancelledAt *time.Time `json:"cancelledAt,omitempty"`
+	// Moved is why the run left its first agent, nil for one that did not move.
+	Moved *api.MovedItem `json:"moved,omitempty"`
 	// FirstFailure is a units run's first red unit (design B124), nil without one.
 	FirstFailure *api.FirstFailure `json:"firstFailure,omitempty"`
 	// StageDurations are the server's times of the stages the run passed (design B8).

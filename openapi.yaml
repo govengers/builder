@@ -95,6 +95,9 @@
             "nullable": true,
             "type": "array"
           },
+          "unprepared": {
+            "type": "string"
+          },
           "version": {
             "type": "string"
           }
@@ -115,6 +118,7 @@
           "forgottenAt",
           "pulling",
           "noRoom",
+          "unprepared",
           "projects",
           "unknownProjects",
           "keyProjects"
@@ -1966,6 +1970,26 @@
         ],
         "type": "object"
       },
+      "MovedItem": {
+        "properties": {
+          "agentId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "agentName": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "agentId",
+          "agentName",
+          "reason"
+        ],
+        "type": "object"
+      },
       "OriginCredential": {
         "properties": {
           "token": {
@@ -3149,6 +3173,15 @@
             "nullable": true,
             "type": "string"
           },
+          "moved": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/MovedItem"
+              }
+            ],
+            "nullable": true,
+            "type": "object"
+          },
           "parentRun": {
             "format": "uuid",
             "nullable": true,
@@ -3308,6 +3341,7 @@
           "waitingFor",
           "waitingFailure",
           "agentId",
+          "moved",
           "agentName",
           "load"
         ],

@@ -41,7 +41,8 @@ func RunStates() []RunState {
 var runTransitions = map[RunState][]RunState{
 	RunStateWaiting: {RunStateQueued, RunStateFinished, RunStateCancelled},
 	RunStateQueued:  {RunStateRunning, RunStateFinished, RunStateCancelled},
-	RunStateRunning: {RunStateFinished, RunStateCancelled},
+	// back to the queue only when its agent could not prepare its sandbox (MoveOff)
+	RunStateRunning: {RunStateQueued, RunStateFinished, RunStateCancelled},
 }
 
 // CanBecome says whether a run in this state may move to next.
@@ -255,6 +256,7 @@ func (r Run) Assigned(take Take) (Run, error) {
 	moved.AgentID = &agent
 	moved.Assignment = &Assignment{
 		ID: r.ID, Run: r.ID, Kind: AssignmentKindCommand, Agent: agent, Session: session, Fence: r.Fence() + 1, State: AssignmentStateAssigned,
+		Moved: r.Moved(),
 	}
 	moved.ImageDigest, moved.WorkspaceCommit, moved.ExecutionPolicy = digest, take.WorkspaceCommit, r.Policy(take.ExecutionPolicy)
 	moved.Stages.SlotGranted = &take.Taken // B99: the queue ends when the run's agent is taken
@@ -262,7 +264,8 @@ func (r Run) Assigned(take Take) (Run, error) {
 }
 
 // MaximumReassignments bounds how often a run whose image moved is assigned again (B83): its fence
-// counts its assignments, and a run leaves queued once.
+// counts its assignments, and the two steps a move off an agent adds (B176): the given up
+// assignment's and the next agent's.
 const MaximumReassignments = 3
 
 // SummaryImageMissing begins the summary of a run whose image its executor does not hold, and
@@ -312,7 +315,11 @@ func (r Run) ImageMoved(agent uuid.UUID, fence int64, digest string) (Run, error
 	if !imageDigestPattern.MatchString(digest) {
 		return Run{}, violations{"digest": "an image digest such as sha256:<hex>"}.err()
 	}
-	if r.Fence() > MaximumReassignments {
+	bound := int64(MaximumReassignments)
+	if r.Moved() != nil {
+		bound += movedFenceSteps
+	}
+	if r.Fence() > bound {
 		return r.Finished(Outcome{Verdict: VerdictErrored, Summary: SummaryImagesMoved})
 	}
 	moved := r
@@ -391,6 +398,8 @@ type AgentVerdict struct {
 	// SandboxKind is the sandbox the agent ran it in, `ready` or `cold`, as its accepted said; empty
 	// when the leader did not see it.
 	SandboxKind string
+	// Unprepared is what the agent says of a sandbox it could not prepare, nil for none.
+	Unprepared *Unprepared
 }
 
 // The summaries of a run the server ended on its own (B66).
@@ -455,6 +464,9 @@ func (r Run) Queued(snapshot Snapshot) (Run, error) {
 	}
 	if err := broken.err(); err != nil {
 		return Run{}, err
+	}
+	if r.State == RunStateRunning { // only MoveOff takes a running run back to the queue (B176)
+		return Run{}, fmt.Errorf("run %s is running, it cannot be queued with another snapshot: %w", r.ID, ErrConflict)
 	}
 	moved, err := r.moved(RunStateQueued)
 	moved.Commit, moved.Tree = snapshot.Commit, snapshot.Tree

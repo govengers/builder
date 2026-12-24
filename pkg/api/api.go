@@ -327,6 +327,9 @@ type RunItem struct {
 	// AgentID is the key of the agent the run was assigned to (design B83), null for a run no
 	// agent took (it waits, was answered from the record, or the server executed it itself).
 	AgentID *uuid.UUID `json:"agentId"`
+	// Moved is why the run left its first agent, which could not prepare its sandbox, so its
+	// command never started; null for a run that did not move.
+	Moved *MovedItem `json:"moved"`
 	// AgentName is the name of that agent's key, null with agentId.
 	AgentName *string `json:"agentName"`
 	// Load is the load on the run's command (design B133), null when unknown: a run no agent
@@ -572,6 +575,13 @@ type SetKeyCacheWriterRequest struct {
 	CacheWriter bool `json:"cacheWriter"`
 }
 
+// MovedItem is why a run left its first agent: the agent's key and name, and its reason.
+type MovedItem struct {
+	AgentID   uuid.UUID `json:"agentId"`
+	AgentName string    `json:"agentName"`
+	Reason    string    `json:"reason"`
+}
+
 // SetKeyProjectsRequest binds an agent key to projects (design B175). Exactly one of the two
 // fields is given, so that a field left out never widens a key.
 type SetKeyProjectsRequest struct {
@@ -598,6 +608,9 @@ type AgentItem struct {
 	ForgottenAt    *time.Time `json:"forgottenAt"` // when an admin declared it gone (B85)
 	Pulling        []string   `json:"pulling"`     // the images it pulls or is to pull (B145)
 	NoRoom         bool       `json:"noRoom"`      // it offers no slot: too little free space
+	// Unprepared says why it holds its slots back after sandboxes it could not prepare, empty
+	// while it does not.
+	Unprepared string `json:"unprepared"`
 	// Projects are the only projects the agent takes work of (B158), empty for every project;
 	// UnknownProjects those among them no project has the name of.
 	Projects        []string `json:"projects"`

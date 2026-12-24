@@ -132,10 +132,12 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 			}
 			continue
 		}
-		if finished.LogBytes == 0 {
+		finished = unpreparedErrored(finished)
+		moving := d.movesOff(verdict.key, finished)
+		if finished.LogBytes == 0 && !moving { // a moved run's log is its next agent's to write
 			d.keepEmptyLog(verdict.key, run, finished.Fence)
 		}
-		written, err := d.writeVerdict(ctx, verdict, finished)
+		written, err := d.writeVerdict(ctx, verdict, finished, moving)
 		if err != nil && d.reportedAgain(verdict, reports) {
 			continue // a newer report came meanwhile: it is written next, at once
 		}
@@ -170,6 +172,8 @@ func (d *AgentDispatch) verdictDone(
 			d.unitEnded(*written.end.assignment, verdict.key, finished.Fence)
 		case written.end.run != nil:
 			d.learntEnd(run, endOfRun(*written.end.run))
+		case written.end.moved != nil:
+			d.movedOff(ctx, *written.end.moved, verdict.key, finished.Fence)
 		}
 		we.Success()
 	case unit && errors.Is(err, model.ErrConflict):
@@ -179,6 +183,7 @@ func (d *AgentDispatch) verdictDone(
 		// A run the record moved past, or an assignment the dispatch no longer has (a build's or
 		// unit's that ended): the record says which, and an ended one is settled.
 		d.forget(registered, verdict)
+		d.movedAlready(ctx, verdict.key, finished)
 		if !d.settleRepeated(ctx, verdict.key, verdict.generation, finished) && errors.Is(err, model.ErrNotFound) {
 			we.Failure(err)
 			break
@@ -254,6 +259,7 @@ type writtenVerdict struct {
 type writtenEnd struct {
 	assignment *model.Assignment
 	run        *model.Run
+	moved      *model.Run // queued again for another agent (agentmove.go)
 }
 
 // withPullFailure names, for a run that ended without its image, why the agent's pull of it failed,
@@ -267,12 +273,30 @@ func (d *AgentDispatch) withPullFailure(agent uuid.UUID, outcome model.Outcome) 
 	return outcome
 }
 
+// withFirstReason names, for a moved run whose second agent could not prepare its sandbox either,
+// what both said.
+func (d *AgentDispatch) withFirstReason(finished protocol.Finished, outcome model.Outcome) model.Outcome {
+	if finished.Unprepared == nil {
+		return outcome
+	}
+	d.mutex.Lock()
+	moved := d.commands[finished.Assignment].Moved()
+	d.mutex.Unlock()
+	if moved != nil {
+		outcome.Summary = model.BothReasons(outcome.Summary, *moved)
+	}
+	return outcome
+}
+
 // writeVerdict is one attempt of a verdict's write, fenced and bounded.
-func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdict, finished protocol.Finished) (writtenEnd, error) {
+func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdict, finished protocol.Finished, moving bool) (writtenEnd, error) {
 	writing, release := d.hub.fence(ctx)
 	defer release()
 	attempt, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
+	if moving {
+		return d.moveOff(attempt, verdict.key, finished)
+	}
 	agentStages, err := model.ParseAgentStages(finished.Stages)
 	if err != nil { // the verdict is recorded all the same, without the agent's times
 		wideevent.FromContext(ctx).Err("run.agent_stages_error", err).Bool("degraded", true)
@@ -283,7 +307,7 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdic
 	}
 	reported := model.AgentVerdict{
 		Agent: verdict.key, Fence: finished.Fence, Digest: finished.Digest, LogBytes: finished.LogBytes,
-		Outcome:     d.withPullFailure(verdict.key, finished.Outcome.Model()),
+		Outcome:     d.withFirstReason(finished, d.withPullFailure(verdict.key, finished.Outcome.Model())),
 		Stages:      model.Stages{Delivered: d.delivered(finished.Assignment), Reported: new(verdict.reported), Agent: agentStages},
 		SandboxKind: d.sandboxKind(finished.Assignment), Load: load,
 	}

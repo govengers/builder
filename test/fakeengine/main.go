@@ -5,6 +5,9 @@
 // cgroup files the agent reads (B88) below FAKEENGINE_CGROUPS. Every image exists; its id is the
 // SHA-256 of its name. Linux only, as the runner is.
 //
+// FAKEENGINE_SLOW_CREATE, a duration, has the creation of every sandbox answer that late, as a
+// host whose disk is busy does; a caller that left by then gets no container.
+//
 // It is a test double, not a sandbox: nothing is isolated or limited.
 package main
 
@@ -56,7 +59,13 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	engine := &engine{cgroups: cgroups, containers: map[string]*container{}, events: make(chan event, 256)}
+	var slow time.Duration
+	if value := os.Getenv("FAKEENGINE_SLOW_CREATE"); value != "" {
+		if slow, err = time.ParseDuration(value); err != nil {
+			return fmt.Errorf("FAKEENGINE_SLOW_CREATE: %w", err)
+		}
+	}
+	engine := &engine{slowCreate: slow, cgroups: cgroups, containers: map[string]*container{}, events: make(chan event, 256)}
 	server := &http.Server{Handler: engine.routes(), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
@@ -92,6 +101,16 @@ type container struct {
 	finished time.Time
 }
 
+// isSandbox says whether the container is a run's sandbox: it mounts a workspace.
+func (c *container) isSandbox() bool {
+	for _, mount := range c.spec.HostConfig.Mounts {
+		if mount.Target == "/workspace" {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *container) running() bool { return c.process != nil && c.finished.IsZero() }
 
 // event is one report of the event stream.
@@ -106,6 +125,7 @@ type event struct {
 
 type engine struct {
 	cgroups    string
+	slowCreate time.Duration
 	mutex      sync.Mutex
 	containers map[string]*container // by id
 	events     chan event
@@ -165,6 +185,13 @@ func (e *engine) create(writer http.ResponseWriter, request *http.Request) {
 	if err := json.NewDecoder(request.Body).Decode(&created.spec); err != nil {
 		refuse(writer, http.StatusBadRequest, err.Error())
 		return
+	}
+	if e.slowCreate > 0 && created.isSandbox() { // the start check's probe is none
+		select {
+		case <-time.After(e.slowCreate):
+		case <-request.Context().Done():
+			return
+		}
 	}
 	e.mutex.Lock()
 	e.containers[created.id] = created

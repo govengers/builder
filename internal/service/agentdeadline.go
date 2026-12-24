@@ -474,7 +474,7 @@ func heldBy(running []model.Run, units []model.Assignment) []model.Assignment {
 func finishedOf(run uuid.UUID, verdict model.AgentVerdict) protocol.Finished {
 	return protocol.Finished{
 		Type: protocol.TypeFinished, Assignment: run, Fence: verdict.Fence, Digest: verdict.Digest, LogBytes: verdict.LogBytes, Stages: verdict.AgentStages, Load: verdict.AgentLoad,
-		Outcome: protocol.OutcomeOf(verdict.Outcome),
+		Outcome: protocol.OutcomeOf(verdict.Outcome), Unprepared: verdict.Unprepared,
 	}
 }
 

@@ -90,6 +90,14 @@ func (r *RunRepository) Announce(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
+// AnnounceQueued is Announce of a queued run.
+func (r *RunRepository) AnnounceQueued(ctx context.Context, id uuid.UUID) error {
+	if err := sqlc.New(r.transactions.pool).AnnounceQueuedRun(ctx, id); err != nil {
+		return fmt.Errorf("announce run %s: %w", id, err)
+	}
+	return nil
+}
+
 // List reads one page of runs under the query's filter, sort and page.
 func (r *RunRepository) List(ctx context.Context, listQuery *query.ListQuery) (*livewire.Page[model.Run], error) {
 	page, err := postgresadapter.ListPage(ctx, r.transactions.pool, runSQL, listQuery, hydrateRuns)
@@ -565,7 +573,10 @@ func oneAgent(next, current model.Run) error {
 		return nil
 	}
 	agent := next.Assignment.Agent
-	if next.AgentID == nil || *next.AgentID != agent || (current.AgentID != nil && *current.AgentID != agent) {
+	// a run moved off an agent is queued with that agent's given-up assignment: the one thing
+	// another agent takes over
+	leftBehind := current.State == model.RunStateQueued && current.Moved() != nil
+	if next.AgentID == nil || *next.AgentID != agent || (current.AgentID != nil && *current.AgentID != agent && !leftBehind) {
 		return fmt.Errorf("run %s's assignment names agent %s, not the run's: %w", next.ID, agent, model.ErrInvalid)
 	}
 	return nil
@@ -959,15 +970,24 @@ func loadFrom(column []byte) *model.Load {
 	return load
 }
 
-// hydrateRuns reads a page's runs by id (postgresadapter.Hydrate).
+// hydrateRuns reads a page's runs by id (postgresadapter.Hydrate), with their assignments, which
+// say why a run left its first agent.
 func hydrateRuns(ctx context.Context, database postgresadapter.DBTX, rows []postgresadapter.PageRow) (map[uuid.UUID]model.Run, error) {
-	found, err := sqlc.New(database).ListRunsByIDs(ctx, postgresadapter.PageIDs(rows))
+	queries := sqlc.New(database)
+	found, err := queries.ListRunsByIDs(ctx, postgresadapter.PageIDs(rows))
 	if err != nil {
 		return nil, err
 	}
-	runs := make(map[uuid.UUID]model.Run, len(found))
+	page := make([]*model.Run, 0, len(found))
 	for _, row := range found {
-		runs[row.Run.ID] = *withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
+		page = append(page, withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName))
+	}
+	if err := withAssignments(ctx, queries, page); err != nil {
+		return nil, err
+	}
+	runs := make(map[uuid.UUID]model.Run, len(page))
+	for _, run := range page {
+		runs[run.ID] = *run
 	}
 	return runs, nil
 }

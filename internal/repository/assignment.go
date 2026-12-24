@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -39,7 +40,7 @@ func writeAssignment(ctx context.Context, queries *sqlc.Queries, next, current *
 		ID: next.ID, RunID: next.Run, Kind: string(next.Kind), Unit: optionalText(next.Unit), AgentID: next.Agent, AgentSession: next.Session, Fence: next.Fence,
 		State: string(next.State), Verdict: optionalText(string(next.Outcome.Verdict)), Summary: next.Outcome.Summary, TimedOut: next.Outcome.TimedOut,
 		ImageDigest: optionalText(next.ImageDigest), LogBytes: next.LogBytes, DeliveredAt: next.Delivered, ReportedAt: next.Reported,
-		AgentStages: agentStagesOf(next.AgentStages), Load: loadColumnOf(next.Load), SandboxKind: optionalText(next.SandboxKind), Payload: next.Payload,
+		AgentStages: agentStagesOf(next.AgentStages), Load: loadColumnOf(next.Load), SandboxKind: optionalText(next.SandboxKind), Payload: payloadOf(*next),
 		ExpectedFence: expectedFence, ExpectedState: expectedState,
 	}
 	if next.Attempt > 0 {
@@ -133,8 +134,33 @@ func toAssignment(row sqlc.Assignment) *model.Assignment {
 	if row.SandboxID != nil {
 		assignment.SandboxID = *row.SandboxID
 	}
-	assignment.Payload = row.Payload
+	setPayload(assignment, row.Payload)
 	return assignment
+}
+
+// commandPayload is what a command's assignment keeps in its payload column; a build's and unit's
+// column holds what their assign carries.
+type commandPayload struct {
+	Moved *model.Moved `json:"moved,omitempty"`
+}
+
+func payloadOf(assignment model.Assignment) json.RawMessage {
+	if assignment.Kind != model.AssignmentKindCommand || assignment.Moved == nil {
+		return assignment.Payload
+	}
+	payload, _ := json.Marshal(commandPayload{Moved: assignment.Moved}) //nolint:errchkjson // strings and an id always encode
+	return payload
+}
+
+func setPayload(assignment *model.Assignment, payload json.RawMessage) {
+	if assignment.Kind != model.AssignmentKindCommand {
+		assignment.Payload = payload
+		return
+	}
+	var kept commandPayload
+	if json.Unmarshal(payload, &kept) == nil {
+		assignment.Moved = kept.Moved
+	}
 }
 
 // MoveAssignment reads an assignment, asks move for its next state and writes it guarded by the

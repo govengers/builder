@@ -64,6 +64,7 @@ type fakeRuntime struct {
 	lookups  []string                              // the references Digest was asked
 	started  atomic.Pointer[time.Time]             // what the started callback was told
 	checkErr error                                 // what the checkout answers
+	netErr   error                                 // what the network's creation answers
 	options  func(execute.Options) execute.Options // shapes the executor's options last, if set
 
 	failKills    int           // the next kills that fail
@@ -106,7 +107,7 @@ func (r *fakeRuntime) CreateNetwork(_ context.Context, name string, _ map[string
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.networks = append(r.networks, name)
-	return nil
+	return r.netErr
 }
 
 func (r *fakeRuntime) RemoveNetwork(_ context.Context, name string) error {

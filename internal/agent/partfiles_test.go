@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent"
+	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/agent/execute"
 	"github.com/govengers/builder/internal/agent/hostshare"
 	"github.com/govengers/builder/internal/agent/protocol"
@@ -346,6 +349,114 @@ func TestAProgramWithOtherBytesNeverRuns(t *testing.T) {
 	execution := executions.Execute(t.Context(), follower, func(time.Time) { t.Error("the command was started") })
 
 	require.Equal(t, protocol.Outcome{Verdict: "errored", Summary: "the input is not the file its hash names: build/test"}, execution.Outcome)
+	require.Equal(t, &model.Unprepared{Stage: model.PreparationChangedInput}, execution.Unprepared)
+	require.False(t, execution.Prepared)
 	_, err = execution.Release(t.Context())
 	require.NoError(t, err)
+}
+
+// fullDisk are files the host cannot store.
+type fullDisk struct{ fakeFiles }
+
+func (*fullDisk) Get(_ context.Context, _ uuid.UUID, _, destination string, _ bool) error {
+	return &fs.PathError{Op: "write", Path: destination, Err: syscall.ENOSPC}
+}
+
+// An input the host could not store names the step `fetch`; one the server has not names none.
+func TestAnInputTheHostCannotStoreNamesAStep(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		files hostshare.Files
+		want  *model.Unprepared
+	}{
+		"a full disk":   {files: &fullDisk{}, want: &model.Unprepared{Stage: model.PreparationFetch}},
+		"no such input": {files: &fakeFiles{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			executions := agent.ExecutionsOf(agent.ExecutionsOptions{
+				Executor: executorOf(t, runtimeNever{}), Runtime: runtimeNever{}, Files: test.files, Objects: &objectsAtHand{},
+			})
+			execution := executions.Execute(t.Context(), command(func(assign *protocol.Assign) {
+				assign.Inputs = []model.PartInput{{Name: "lint/a", SHA256: "h1"}}
+			}), func(time.Time) {})
+			require.Equal(t, "the input lint/a could not be fetched", execution.Outcome.Summary)
+			require.Equal(t, test.want, execution.Unprepared)
+			_, err := execution.Release(t.Context())
+			require.NoError(t, err)
+		})
+	}
+}
+
+// runtimeStarts starts a sandbox whose runner never speaks: the execution is stopped once it runs.
+type runtimeStarts struct {
+	runtimePrepares
+	stop context.CancelFunc
+}
+
+func (runtimeStarts) CreateContainer(context.Context, containers.ContainerSpec) (string, error) {
+	return "id", nil
+}
+
+func (r runtimeStarts) StartContainer(context.Context, string) error {
+	time.AfterFunc(200*time.Millisecond, r.stop) // the container's start is over
+	return nil
+}
+
+// A sandbox that started and whose command's start was never told counts as prepared at its end.
+func TestASandboxThatStartedIsPrepared(t *testing.T) {
+	t.Parallel()
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	runtime := runtimeStarts{stop: stop}
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executorOf(t, runtime), Runtime: runtime, Objects: &objectsAtHand{}})
+	execution := executions.Execute(ctx, command(func(assign *protocol.Assign) {
+		assign.Image, assign.Timeout, assign.Command = "golang:1", 60, []string{"true"}
+	}), func(time.Time) { t.Error("the command was started") })
+	require.True(t, execution.Prepared, execution.Outcome.Summary)
+	require.Nil(t, execution.Unprepared)
+}
+
+// executorOf is an executor over runtime whose checkout writes nothing.
+func executorOf(t *testing.T, runtime execute.Runtime) *execute.Executor {
+	t.Helper()
+	data, err := os.MkdirTemp("/tmp", "parts") // a unix socket's path is short
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(data) })
+	return executorIn(t, data, runtime)
+}
+
+// executorIn is executorOf in the agent's data directory data.
+func executorIn(t *testing.T, data string, runtime execute.Runtime) *execute.Executor {
+	t.Helper()
+	logs, err := runlog.New(&runlog.Options{DataDirectory: filepath.Join(data, "agent")})
+	require.NoError(t, err)
+	runner := filepath.Join(data, "builder")
+	require.NoError(t, os.WriteFile(runner, []byte("the runner"), 0o700)) //nolint:gosec // G306: executable
+	executor, err := execute.New(execute.Options{
+		DataDirectory: data, Shutdown: context.Background(), Instance: "instance-1", RunnerBinary: runner,
+		Runtime: runtime, Cgroups: execute.Cgroups{Root: t.TempDir()}, Logs: logs,
+		Checkout: func(context.Context, execute.Assignment, string) error { return nil },
+	})
+	require.NoError(t, err)
+	return executor
+}
+
+// A part whose directory for files cannot be made, as on a full disk, names that step.
+func TestAPartWhoseFilesCannotBePlacedNamesAStep(t *testing.T) {
+	t.Parallel()
+	data := t.TempDir()
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{Executor: executorIn(t, data, runtimeNever{}), Runtime: runtimeNever{}, Files: &fakeFiles{}})
+	follower := command(func(assign *protocol.Assign) {
+		assign.Inputs = []model.PartInput{{Name: "lint/a", SHA256: "h1"}}
+	})
+	blocked := execute.RunDirectory(filepath.Join(data, "agent"), follower.Assignment)
+	require.NoError(t, os.MkdirAll(filepath.Dir(blocked), 0o750))
+	require.NoError(t, os.WriteFile(blocked, nil, 0o600)) // no directory can be made there
+
+	job, refused := agent.JobOf(executions, follower)
+
+	require.NotNil(t, refused)
+	require.Equal(t, "the part's files could not be placed", refused.Summary)
+	require.Equal(t, &model.Unprepared{Stage: model.PreparationDirectory}, job.Unprepared)
 }

@@ -25,7 +25,7 @@ func TestRunStateCanBecome(t *testing.T) {
 	legal := map[model.RunState][]model.RunState{
 		model.RunStateWaiting: {model.RunStateQueued, model.RunStateFinished, model.RunStateCancelled},
 		model.RunStateQueued:  {model.RunStateRunning, model.RunStateFinished, model.RunStateCancelled},
-		model.RunStateRunning: {model.RunStateFinished, model.RunStateCancelled},
+		model.RunStateRunning: {model.RunStateQueued, model.RunStateFinished, model.RunStateCancelled},
 	}
 	for _, current := range model.RunStates() {
 		for _, next := range model.RunStates() {
@@ -57,6 +57,8 @@ func TestRunMoves(t *testing.T) {
 	running, err := queued.Started(started())
 	require.NoError(t, err)
 	require.Equal(t, imageDigest, running.ImageDigest)
+	_, err = running.Queued(model.Snapshot{Commit: treeHash, Tree: treeHash})
+	require.ErrorIs(t, err, model.ErrConflict, "a running run is not queued anew: only MoveOff does that")
 	_, err = queued.Finished(model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1)})
 	require.ErrorIs(t, err, model.ErrConflict, "a queued run never ran: only errored")
 	errored, err := queued.Finished(model.Outcome{Verdict: model.VerdictErrored, Summary: "the commit is not in the project's repository"})

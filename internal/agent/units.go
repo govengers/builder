@@ -52,6 +52,8 @@ type job struct {
 	done    func()
 	// again, nil for most jobs, is the second execution after a kill for memory.
 	again *execute.Again
+	// unprepared is set on a refused job whose files failed on the host.
+	unprepared *model.Unprepared
 }
 
 // timeoutPanic watches a log for the panic of Go's own test timer, anywhere in it: a test that
@@ -158,7 +160,8 @@ func (e *executions) buildJob(assign protocol.Assign) (job, *protocol.Outcome) {
 	}
 	plan, err := e.executor.WritePlan(assign.Assignment, build.Plan)
 	if err != nil {
-		return job{}, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's plan could not be written"}
+		return job{unprepared: &model.Unprepared{Stage: model.PreparationDirectory}},
+			&protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's plan could not be written"}
 	}
 	// no more than there is to compile: one candidate is never compiled beside another
 	workers := min(compileWorkers(e.limits), max(1, len(build.Plan.Candidates)))
@@ -302,7 +305,7 @@ func (e *executions) unitJob(ctx context.Context, assign protocol.Assign) (job, 
 	binary, release, err := e.binaries.Take(ctx, assign.Assignment, unit.Binary.SHA256)
 	if err != nil {
 		wideevent.FromContext(ctx).Err("binaries.take_error", err)
-		return job{}, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's test binary " + name + " could not be fetched: " + transferFault(ctx, err)}
+		return job{unprepared: unfetched(ctx, err)}, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the unit's test binary " + name + " could not be fetched: " + transferFault(ctx, err)}
 	}
 	command := append([]string{units.InputsDirectory + "/" + name}, unitFlags...)
 	command = append(command, "-test.timeout="+strconv.FormatInt(unit.TimeoutSeconds, 10)+"s")

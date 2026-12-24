@@ -187,11 +187,11 @@ func (d *AgentDispatch) drain(key uuid.UUID) {
 	d.drained = make(chan struct{})
 }
 
-// rebindCopy hands the run's log copy from the fence whose image moved to the next one (B89): a
-// build's refused assignment wrote nothing, and its successor's log starts at the same path. The
-// caller holds the mutex.
+// rebindCopy hands the run's log copy from a fence that wrote nothing, its image moved or its
+// sandbox never prepared, to the next one, of the same agent or another (B89): the successor's log
+// starts at the same path. The caller holds the mutex.
 func (d *AgentDispatch) rebindCopy(run, key uuid.UUID, refused, next int64) {
-	if current := d.copies[run]; current != nil && current.agent == key && current.fence == refused && !current.ending {
-		current.fence, current.end, current.asked = next, -1, -1
+	if current := d.copies[run]; current != nil && current.fence == refused && !current.ending {
+		current.agent, current.fence, current.end, current.asked = key, next, -1, -1
 	}
 }
