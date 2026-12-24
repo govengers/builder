@@ -168,7 +168,8 @@ func (p *projectCatchUp) passes(ctx context.Context) error {
 // step's other failure is its own.
 func (p *projectCatchUp) pass(whole, ctx context.Context) (moved bool, err error) {
 	p.failed, p.absent = nil, map[uuid.UUID]bool{}
-	// Whatever the pass returns with: a run that is here waits for no other's read or listing.
+	// Whatever the pass returns with. What is here is let out in one step per pass (letOut), so it
+	// waits for the reads of the others, one that hangs or fails at most.
 	defer p.letOut(whole)
 	// A server that never saw the project has no repository of it yet.
 	if err := p.remote.Ensure(ctx, p.project); err != nil {
@@ -661,8 +662,22 @@ func (p *projectCatchUp) wanted(ctx context.Context, run model.Run) (model.Snaps
 }
 
 // letOut lets out every run that is here and not out yet, a split run before its parts, and those
-// whose state the last try could not read last.
+// whose state the last try could not read last. They are held back no longer all at once: a free
+// slot takes the run whose turn it is among those that may be given (B174), so runs that left one by
+// one would give it to the oldest before a run that goes first. A read that fails or runs out ends
+// the step there, so no run waits for more than one of them; those whose read did come last, and the
+// others do not wait for them.
 func (p *projectCatchUp) letOut(ctx context.Context) {
+	var out []uuid.UUID
+	var waiting []uuid.UUID // those out that wait, for their intake
+	let := func() {
+		p.release(out)
+		if len(waiting) > 0 && !p.over() {
+			p.woken(waiting)
+		}
+		out, waiting = nil, nil
+	}
+	defer let()
 	runs := map[uuid.UUID]model.Run{}
 	ids := make([]uuid.UUID, 0, len(p.left.runs))
 	for _, run := range p.left.runs {
@@ -673,60 +688,83 @@ func (p *projectCatchUp) letOut(ctx context.Context) {
 		if p.over() || ctx.Err() != nil {
 			return
 		}
-		if !p.left.here[id] || p.left.out[id] || p.left.ended[id] {
+		if !p.due(id, runs) {
 			continue
 		}
-		// A part goes out behind its split run, where that was open when the period began.
-		if parent := runs[id].ParentRun; parent != nil {
-			if _, open := runs[*parent]; open && !p.left.out[*parent] {
-				continue
-			}
+		if p.left.slowOuts[id] {
+			let() // its read failed before: what is ready does not wait for it
 		}
-		if err := p.letOutOne(ctx, runs[id]); err != nil {
+		state, err := p.letOutOne(ctx, runs[id])
+		if err != nil {
 			p.passing(ctx, fmt.Errorf("let out run %s: %w", id, err))
+		}
+		if p.left.slowOuts[id] {
+			let() // its read failed now: what is ready has waited for one bound, no second one
+		}
+		if p.left.out[id] {
+			out = append(out, id)
+		}
+		if state == model.RunStateWaiting {
+			waiting = append(waiting, id)
 		}
 	}
 }
 
+// due says whether a run of runs is to be let out now: it is here, not out or over, and no part
+// whose split run, open when the period began, is still in.
+func (p *projectCatchUp) due(id uuid.UUID, runs map[uuid.UUID]model.Run) bool {
+	if !p.left.here[id] || p.left.out[id] || p.left.ended[id] {
+		return false
+	}
+	parent := runs[id].ParentRun
+	if parent == nil {
+		return true
+	}
+	_, open := runs[*parent]
+	return !open || p.left.out[*parent]
+}
+
 // letOutOne is the one door out, the only one that gives a held run out: its state is read first, within the bound of a
-// proof. A run that is over is held for good instead. A run that waits is handed to its intake,
-// after its admission, under which it was read, is let go. A cancellation behind that read meets a
-// run that is out already, and its withdrawal reaches the agent as for every other run.
-func (p *projectCatchUp) letOutOne(ctx context.Context, run model.Run) error {
+// proof. A run that is over is held for good instead. It answers the state of a run it marked out;
+// one that waits is handed to its intake by the caller, after its admission, under which it was
+// read, is let go. A cancellation behind that read meets a run that is out, and its withdrawal
+// reaches the agent as for every other run.
+func (p *projectCatchUp) letOutOne(ctx context.Context, run model.Run) (model.RunState, error) {
 	release := func() {}
 	if run.State == model.RunStateWaiting {
 		held, admitted := p.admit(run.ID)
 		if !admitted {
-			return errors.New("a push is in flight")
+			return "", errors.New("a push is in flight")
 		}
 		release = held
 	}
+	defer release()
 	reading, cancel := context.WithTimeout(ctx, p.bounds.proof)
 	defer cancel()
 	current, err := p.runs.ByID(reading, run.ID)
 	p.left.slowOuts[run.ID] = err != nil
-	if err != nil || current.State.Ended() {
-		release()
-		if err == nil {
-			p.bury(run.ID)
-		}
-		return err
+	if err != nil {
+		return "", err
+	}
+	if current.State.Ended() {
+		p.bury(run.ID)
+		return "", nil
 	}
 	p.left.out[run.ID] = true
-	p.release(run.ID)
-	release()
-	if current.State == model.RunStateWaiting {
-		p.woken([]uuid.UUID{run.ID})
-	}
-	return nil
+	return current.State, nil
 }
 
-// release holds the run back no longer. Only a run let out leaves the held ones: one that
+// release holds the runs back no longer. Only a run let out leaves the held ones: one that
 // ended may still have an assignment out, which its withdrawal has not reached yet.
-func (p *projectCatchUp) release(run uuid.UUID) {
+func (p *projectCatchUp) release(runs []uuid.UUID) {
+	if len(runs) == 0 {
+		return
+	}
 	p.mutex.Lock()
 	if p.led.period == p.period { // the leadership this try began in
-		delete(p.former, run)
+		for _, run := range runs {
+			delete(p.former, run)
+		}
 	}
 	p.mutex.Unlock()
 	p.wake()
