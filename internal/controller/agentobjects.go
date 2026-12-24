@@ -84,7 +84,7 @@ func (c *AgentObjectsController) advertise(ginContext *gin.Context) {
 	if !ok {
 		return
 	}
-	c.answer(ginContext, uploadPackAdvertisementType, func(ctx context.Context, output io.Writer) error {
+	streamPack(ginContext, uploadPackAdvertisementType, func(ctx context.Context, output io.Writer) error {
 		return c.objects.Advertise(ctx, project, output)
 	})
 }
@@ -107,7 +107,7 @@ func (c *AgentObjectsController) upload(ginContext *gin.Context) {
 		writeRouteError(ginContext, livewire.Invalid(map[string]string{"body": "no request of a fetch"}))
 		return
 	}
-	c.answer(ginContext, uploadPackResultType, func(ctx context.Context, output io.Writer) error {
+	streamPack(ginContext, uploadPackResultType, func(ctx context.Context, output io.Writer) error {
 		return c.objects.Upload(ctx, project, bytes.NewReader(body), output)
 	})
 }
@@ -195,45 +195,4 @@ func readUploadRequest(ginContext *gin.Context) ([]byte, error) {
 		return nil, err
 	}
 	return io.ReadAll(io.LimitReader(source, agentObjectsRequestBytes+1))
-}
-
-// answer streams what serve writes. A failure after the first byte aborts the connection: an
-// answer that ended well would read as complete, and git's failure as final. ctx's end (a
-// leadership's) also ends a write no reader takes: git waits on it, and holds the repository.
-func (c *AgentObjectsController) answer(ginContext *gin.Context, contentType string, serve func(ctx context.Context, output io.Writer) error) {
-	header := ginContext.Writer.Header()
-	header.Set("Content-Type", contentType)
-	header.Set("Cache-Control", "no-cache")
-	ginContext.Status(http.StatusOK)
-	ctx := ginContext.Request.Context()
-	we := wideevent.FromContext(ctx)
-	sent := &countingWriter{writer: flushingWriter{ginContext.Writer}}
-	connection := http.NewResponseController(ginContext.Writer)
-	stop := atContextsEnd(ctx, func() {
-		if err := connection.SetWriteDeadline(time.Now()); err != nil {
-			we.Err("objects.deadline_error", err)
-		}
-	})
-	err := serve(ctx, sent)
-	if stop() && sent.count == 0 { // nothing is out yet: the error's answer still goes
-		if deadlineError := connection.SetWriteDeadline(time.Now().Add(agentObjectsErrorDuration)); deadlineError != nil {
-			we.Err("objects.deadline_error", deadlineError)
-		}
-	}
-	we.Int64("objects.sent_bytes", sent.count)
-	switch {
-	case err == nil:
-		return
-	case sent.count > 0:
-		we.Failure(err)
-		panic(http.ErrAbortHandler)
-	case errors.Is(err, model.ErrObjectsCollected):
-		we.Err("objects.collected", err)
-		header.Set("Retry-After", agentObjectsRetryAfter)
-		header.Del("Content-Type")
-		ginContext.AbortWithStatus(http.StatusServiceUnavailable)
-	default:
-		header.Del("Content-Type")
-		writeRouteError(ginContext, err)
-	}
 }

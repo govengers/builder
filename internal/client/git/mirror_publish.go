@@ -39,14 +39,14 @@ func (r *Repositories) MirrorHeads(ctx context.Context, project uuid.UUID) (map[
 	if err := r.Ensure(ctx, project); err != nil {
 		return nil, err
 	}
-	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)", mirrorRefs}})
+	heads := map[string]string{}
+	err := r.lines(ctx, r.Path(project), gitCall{arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)", mirrorRefs}}, func(line []byte) error {
+		id, name, _ := strings.Cut(string(line), " ")
+		heads[strings.TrimPrefix(name, mirrorRefs)] = id
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	heads := map[string]string{}
-	for line := range strings.Lines(string(output)) {
-		id, name, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
-		heads[strings.TrimPrefix(name, mirrorRefs)] = id
 	}
 	return heads, nil
 }
@@ -60,7 +60,7 @@ func (r *Repositories) MarkMirror(ctx context.Context, project uuid.UUID, urlGen
 	if err != nil {
 		return false, err
 	}
-	if err := r.hideMirror(ctx, project); err != nil {
+	if err := r.hideMirror(ctx, r.Path(project)); err != nil {
 		return false, err
 	}
 	current, err := r.refValue(ctx, project, mirrorGenerationRef)
@@ -78,8 +78,8 @@ func (r *Repositories) MarkMirror(ctx context.Context, project uuid.UUID, urlGen
 // configuration, so every git that serves it reads it; written once, before the first mirror ref.
 // The write runs as a ref writer does: a killed git leaves config.lock, and without its removal
 // (RemoveStaleRefLocks) every later fetch of the project would fail on it.
-func (r *Repositories) hideMirror(ctx context.Context, project uuid.UUID) error {
-	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"config", "--get-all", "transfer.hideRefs"}})
+func (r *Repositories) hideMirror(ctx context.Context, repository string) error {
+	output, err := r.git(ctx, repository, gitCall{arguments: []string{"config", "--get-all", "transfer.hideRefs"}})
 	if err != nil && process.ExitCode(err) != 1 { // 1: the key is not set
 		return err
 	}
@@ -88,7 +88,7 @@ func (r *Repositories) hideMirror(ctx context.Context, project uuid.UUID) error 
 			return nil
 		}
 	}
-	_, err = r.git(ctx, r.Path(project), gitCall{refs: r.Path(project), arguments: []string{"config", "--add", "transfer.hideRefs", mirrorNamespace}})
+	_, err = r.git(ctx, repository, gitCall{refs: repository, arguments: []string{"config", "--add", "transfer.hideRefs", mirrorNamespace}})
 	return err
 }
 
