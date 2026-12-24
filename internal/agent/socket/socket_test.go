@@ -602,11 +602,25 @@ func TestAReplacedConnectionBacksOffPastTheHoldingCap(t *testing.T) {
 		welcome(conn)
 		closeWith(protocol.CloseReplaced)(conn)
 	})
-	side := run(t, fake.server.URL, "bld_key", quick)
-	side.holding.Store(true)
-	time.Sleep(2 * time.Second)
-	gap, _ := fake.largestGap()
-	require.Greater(t, gap, 250*time.Millisecond, "past the 0.1 s holding cap")
+	waits := make(chan time.Duration)
+	run(t, fake.server.URL, "bld_key", quick, func(options *socket.Options) {
+		options.Holding = func() bool { return true }
+		options.Wait = func(ctx context.Context, wait time.Duration) error {
+			select {
+			case waits <- wait:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+
+	var waited []time.Duration
+	for range 4 { // 50 ms, doubled three times
+		waited = append(waited, <-waits)
+	}
+
+	require.Equal(t, quick.BackoffCap, waited[3], "past the 0.1 s holding cap, after %v", waited)
 }
 
 // A greeting the agent rejects shows no leader: malformed welcomes, dial after dial, do not hold
