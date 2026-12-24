@@ -892,7 +892,7 @@ type DigestOf func(project uuid.UUID, reference string) string
 // read by reference: the run is assigned to it again with its image's, or ends errored "the images
 // kept moving", in one write guarded by state, agent and fence.
 func (s *RunService) ImageMovedOnAgent(ctx context.Context, id, agent uuid.UUID, fence int64, digests map[string]string) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "imageMoved", func(current model.Run) (model.Run, error) {
+	return s.runs.MoveForAgent(ctx, id, agent, "imageMoved", func(current model.Run) (model.Run, error) {
 		moved, err := current.ImageMoved(agent, fence, digests[current.Image])
 		moved.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return moved, err
@@ -902,7 +902,7 @@ func (s *RunService) ImageMovedOnAgent(ctx context.Context, id, agent uuid.UUID,
 // FinishOnAgent records the verdict an agent reported for its assignment (B83, B86): the
 // run's own agent and fence only, the digest of the image the agent ran.
 func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict) (*model.Run, error) {
-	return s.ended(s.runs.Move(ctx, id, "finishRun", func(current model.Run) (model.Run, error) {
+	return s.ended(s.runs.MoveForAgent(ctx, id, verdict.Agent, "finishRun", func(current model.Run) (model.Run, error) {
 		finished, err := current.FinishedOn(verdict)
 		finished.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return finished, err
@@ -913,7 +913,7 @@ func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict mo
 // guarded by its agent, fence and state; decided, when set, runs in the same transaction. Its run
 // does not move.
 func (s *RunService) FinishAssignmentOnAgent(ctx context.Context, id uuid.UUID, verdict model.AgentVerdict, decided func(ctx context.Context, ended model.Assignment) error) (*model.Assignment, error) {
-	return s.runs.MoveAssignment(ctx, id, "finishAssignment", func(current model.Assignment) (model.Assignment, error) {
+	return s.runs.FinishAssignment(ctx, id, verdict.Agent, func(current model.Assignment) (model.Assignment, error) {
 		return current.FinishedOn(verdict)
 	}, decided)
 }

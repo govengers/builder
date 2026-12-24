@@ -1,6 +1,6 @@
 // covers: ui/src/pages/Keys
 import { expect, test, type Page } from '@playwright/test'
-import { api, hookSocket, signIn, unique, type Frame } from './helpers'
+import { api, createProject, hookSocket, signIn, unique, type Frame } from './helpers'
 
 /** Creates a key of the name and role through the page's dialog, up to its answer. */
 async function startCreate(page: Page, name: string, role = 'member'): Promise<void> {
@@ -210,4 +210,29 @@ test('a key an admin made a cache writer shows it, live (B94)', async ({ page })
   const set = await client.post(`keys/${id}/cache-writer`, { data: { cacheWriter: true } })
   expect(set.status()).toBe(200)
   await expect(row.locator('[data-cache-writer]')).toHaveText('cache writer')
+})
+
+test('an admin binds an agent key to a project at its creation and widens it again (B175)', async ({ page }) => {
+  const project = unique('bound')
+  await createProject(await api(), project)
+  await signIn(page)
+  await page.goto('/keys')
+  const name = unique('bound-agent')
+  await page.getByRole('button', { name: 'New key' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByLabel('Name').fill(name)
+  await dialog.getByLabel('Role').selectOption('agent')
+  await dialog.getByLabel('Projects').fill(project)
+  await dialog.getByRole('button', { name: 'Create key' }).click()
+  await dialog.getByRole('button', { name: 'I copied it' }).click()
+  const row = page.locator(`[data-key="${name}"]`)
+  await expect(row.locator('[data-projects]')).toHaveText(`only ${project}`)
+
+  await row.getByRole('button', { name: `Projects of ${name}` }).click()
+  await dialog.getByLabel('Projects').fill(`${project}, no-such-project`)
+  await dialog.getByRole('button', { name: 'Bind' }).click()
+  await expect(dialog.getByText('no project is named no-such-project')).toBeVisible()
+  await dialog.getByRole('button', { name: 'Every project' }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(row.locator('[data-projects]')).toHaveCount(0)
 })

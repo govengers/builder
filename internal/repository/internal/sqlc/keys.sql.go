@@ -26,7 +26,7 @@ func (q *Queries) CountActiveAdminKeys(ctx context.Context) (int64, error) {
 }
 
 const getAPIKey = `-- name: GetAPIKey :one
-SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer
+SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer, projects
 FROM api_keys WHERE id = $1
 `
 
@@ -43,6 +43,7 @@ func (q *Queries) GetAPIKey(ctx context.Context, id uuid.UUID) (ApiKey, error) {
 		&i.RevokedBy,
 		&i.RevokedAt,
 		&i.CacheWriter,
+		&i.Projects,
 	)
 	return i, err
 }
@@ -60,7 +61,7 @@ func (q *Queries) GetAPIKeyCacheWriter(ctx context.Context, id uuid.UUID) (bool,
 }
 
 const getActiveAPIKeyByHash = `-- name: GetActiveAPIKeyByHash :one
-SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer
+SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer, projects
 FROM api_keys WHERE key_hash = $1 AND revoked_at IS NULL
 `
 
@@ -77,12 +78,13 @@ func (q *Queries) GetActiveAPIKeyByHash(ctx context.Context, keyHash []byte) (Ap
 		&i.RevokedBy,
 		&i.RevokedAt,
 		&i.CacheWriter,
+		&i.Projects,
 	)
 	return i, err
 }
 
 const getActiveAPIKeyByID = `-- name: GetActiveAPIKeyByID :one
-SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer
+SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer, projects
 FROM api_keys WHERE id = $1 AND revoked_at IS NULL
 `
 
@@ -99,14 +101,15 @@ func (q *Queries) GetActiveAPIKeyByID(ctx context.Context, id uuid.UUID) (ApiKey
 		&i.RevokedBy,
 		&i.RevokedAt,
 		&i.CacheWriter,
+		&i.Projects,
 	)
 	return i, err
 }
 
 const insertAPIKey = `-- name: InsertAPIKey :one
-INSERT INTO api_keys (id, name, role, key_hash, created_by)
-VALUES (coalesce($1::uuid, uuidv7()), $2, $3, $4, $5)
-RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer
+INSERT INTO api_keys (id, name, role, key_hash, created_by, projects)
+VALUES (coalesce($1::uuid, uuidv7()), $2, $3, $4, $5, $6::text[])
+RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer, projects
 `
 
 type InsertAPIKeyParams struct {
@@ -115,6 +118,7 @@ type InsertAPIKeyParams struct {
 	Role      string
 	KeyHash   []byte
 	CreatedBy *uuid.UUID
+	Projects  []string
 }
 
 // The key's id is its creator's when it chose one (a client id, D18), else the database's.
@@ -125,6 +129,7 @@ func (q *Queries) InsertAPIKey(ctx context.Context, arg InsertAPIKeyParams) (Api
 		arg.Role,
 		arg.KeyHash,
 		arg.CreatedBy,
+		arg.Projects,
 	)
 	var i ApiKey
 	err := row.Scan(
@@ -137,6 +142,7 @@ func (q *Queries) InsertAPIKey(ctx context.Context, arg InsertAPIKeyParams) (Api
 		&i.RevokedBy,
 		&i.RevokedAt,
 		&i.CacheWriter,
+		&i.Projects,
 	)
 	return i, err
 }
@@ -166,8 +172,47 @@ func (q *Queries) InsertBootstrapAPIKey(ctx context.Context, arg InsertBootstrap
 	return result.RowsAffected(), nil
 }
 
+const isProjectNamed = `-- name: IsProjectNamed :one
+SELECT EXISTS (SELECT 1 FROM projects WHERE id = $1 AND name = ANY($2::text[]))
+`
+
+type IsProjectNamedParams struct {
+	ID    uuid.UUID
+	Names []string
+}
+
+// Whether the project of that id has one of the names (design B175).
+func (q *Queries) IsProjectNamed(ctx context.Context, arg IsProjectNamedParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isProjectNamed, arg.ID, arg.Names)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const keyAllowsAssignment = `-- name: KeyAllowsAssignment :one
+SELECT coalesce(api_keys.projects IS NULL OR projects.name = ANY(api_keys.projects), false)::boolean AS allowed
+FROM api_keys
+JOIN assignments ON assignments.id = $1
+JOIN runs ON runs.id = assignments.run_id
+JOIN projects ON projects.id = runs.project_id
+WHERE api_keys.id = $2
+`
+
+type KeyAllowsAssignmentParams struct {
+	Assignment uuid.UUID
+	ID         uuid.UUID
+}
+
+// Whether the key's projects take the assignment's (B175); no row for an assignment there is none of.
+func (q *Queries) KeyAllowsAssignment(ctx context.Context, arg KeyAllowsAssignmentParams) (bool, error) {
+	row := q.db.QueryRow(ctx, keyAllowsAssignment, arg.Assignment, arg.ID)
+	var allowed bool
+	err := row.Scan(&allowed)
+	return allowed, err
+}
+
 const listAPIKeys = `-- name: ListAPIKeys :many
-SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer
+SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer, projects
 FROM api_keys ORDER BY created_at DESC, id DESC LIMIT 1000
 `
 
@@ -190,6 +235,7 @@ func (q *Queries) ListAPIKeys(ctx context.Context) ([]ApiKey, error) {
 			&i.RevokedBy,
 			&i.RevokedAt,
 			&i.CacheWriter,
+			&i.Projects,
 		); err != nil {
 			return nil, err
 		}
@@ -202,7 +248,7 @@ func (q *Queries) ListAPIKeys(ctx context.Context) ([]ApiKey, error) {
 }
 
 const lockAPIKey = `-- name: LockAPIKey :one
-SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer
+SELECT id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer, projects
 FROM api_keys WHERE id = $1 FOR UPDATE
 `
 
@@ -219,6 +265,7 @@ func (q *Queries) LockAPIKey(ctx context.Context, id uuid.UUID) (ApiKey, error) 
 		&i.RevokedBy,
 		&i.RevokedAt,
 		&i.CacheWriter,
+		&i.Projects,
 	)
 	return i, err
 }
@@ -243,7 +290,7 @@ func (q *Queries) LockActiveAdminKeys(ctx context.Context) (int64, error) {
 const revokeAPIKey = `-- name: RevokeAPIKey :one
 UPDATE api_keys SET revoked_at = now(), revoked_by = $1
 WHERE id = $2 AND revoked_at IS NULL
-RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer
+RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer, projects
 `
 
 type RevokeAPIKeyParams struct {
@@ -264,6 +311,7 @@ func (q *Queries) RevokeAPIKey(ctx context.Context, arg RevokeAPIKeyParams) (Api
 		&i.RevokedBy,
 		&i.RevokedAt,
 		&i.CacheWriter,
+		&i.Projects,
 	)
 	return i, err
 }
@@ -271,7 +319,7 @@ func (q *Queries) RevokeAPIKey(ctx context.Context, arg RevokeAPIKeyParams) (Api
 const setAPIKeyCacheWriter = `-- name: SetAPIKeyCacheWriter :one
 UPDATE api_keys SET cache_writer = $1
 WHERE id = $2 AND revoked_at IS NULL
-RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer
+RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer, projects
 `
 
 type SetAPIKeyCacheWriterParams struct {
@@ -293,6 +341,37 @@ func (q *Queries) SetAPIKeyCacheWriter(ctx context.Context, arg SetAPIKeyCacheWr
 		&i.RevokedBy,
 		&i.RevokedAt,
 		&i.CacheWriter,
+		&i.Projects,
+	)
+	return i, err
+}
+
+const setAPIKeyProjects = `-- name: SetAPIKeyProjects :one
+UPDATE api_keys SET projects = $1::text[]
+WHERE id = $2
+RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer, projects
+`
+
+type SetAPIKeyProjectsParams struct {
+	Projects []string
+	ID       uuid.UUID
+}
+
+// Binds a key to projects, NULL for every project (design B175); the caller holds the key's row.
+func (q *Queries) SetAPIKeyProjects(ctx context.Context, arg SetAPIKeyProjectsParams) (ApiKey, error) {
+	row := q.db.QueryRow(ctx, setAPIKeyProjects, arg.Projects, arg.ID)
+	var i ApiKey
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Role,
+		&i.KeyHash,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.RevokedBy,
+		&i.RevokedAt,
+		&i.CacheWriter,
+		&i.Projects,
 	)
 	return i, err
 }
@@ -308,6 +387,30 @@ func (q *Queries) ShareActiveAPIKey(ctx context.Context, id uuid.UUID) (uuid.UUI
 	var id_2 uuid.UUID
 	err := row.Scan(&id_2)
 	return id_2, err
+}
+
+const shareKeyAllowingRun = `-- name: ShareKeyAllowingRun :one
+SELECT api_keys.id FROM api_keys
+JOIN runs ON runs.id = $1
+JOIN projects ON projects.id = runs.project_id
+WHERE api_keys.id = $2 AND api_keys.revoked_at IS NULL
+  AND (api_keys.projects IS NULL OR projects.name = ANY(api_keys.projects))
+FOR SHARE OF api_keys
+`
+
+type ShareKeyAllowingRunParams struct {
+	RunID uuid.UUID
+	ID    uuid.UUID
+}
+
+// Holds the agent's key, if it is active and allows the run's project (B82, B175), until what that
+// agent's frame has written commits: a revocation or a binding that committed first is seen, one
+// that comes later waits.
+func (q *Queries) ShareKeyAllowingRun(ctx context.Context, arg ShareKeyAllowingRunParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, shareKeyAllowingRun, arg.RunID, arg.ID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
 }
 
 const swapWriteKind = `-- name: SwapWriteKind :one
@@ -329,12 +432,39 @@ func (q *Queries) SwapWriteKind(ctx context.Context, kind string) (SwapWriteKind
 	return i, err
 }
 
+const unknownProjectNames = `-- name: UnknownProjectNames :many
+SELECT named::text FROM unnest($1::text[]) AS named
+WHERE NOT EXISTS (SELECT 1 FROM projects WHERE projects.name = named)
+ORDER BY named LIMIT 100
+`
+
+// The names among @names, a key's at most 100 (00076), that no project has.
+func (q *Queries) UnknownProjectNames(ctx context.Context, names []string) ([]string, error) {
+	rows, err := q.db.Query(ctx, unknownProjectNames, names)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var named string
+		if err := rows.Scan(&named); err != nil {
+			return nil, err
+		}
+		items = append(items, named)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const upsertPersonAPIKey = `-- name: UpsertPersonAPIKey :one
 INSERT INTO api_keys (id, name, role, key_hash)
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (id) DO UPDATE SET name = excluded.name, role = excluded.role
 WHERE api_keys.revoked_at IS NULL
-RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer
+RETURNING id, name, role, key_hash, created_by, created_at, revoked_by, revoked_at, cache_writer, projects
 `
 
 type UpsertPersonAPIKeyParams struct {
@@ -364,6 +494,7 @@ func (q *Queries) UpsertPersonAPIKey(ctx context.Context, arg UpsertPersonAPIKey
 		&i.RevokedBy,
 		&i.RevokedAt,
 		&i.CacheWriter,
+		&i.Projects,
 	)
 	return i, err
 }

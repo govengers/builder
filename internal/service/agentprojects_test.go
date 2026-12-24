@@ -2,6 +2,7 @@ package service_test
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
+	"github.com/govengers/builder/pkg/apiclient"
 )
 
 // connectRestrictedAgent dials an agent of a new key that takes only the projects.
@@ -25,6 +27,52 @@ func connectRestrictedAgent(t *testing.T, application *testapplication.Applicati
 	hello.Projects = projects
 	welcome := agent.Hello(hello)
 	return &answerAgent{FakeAgent: agent, key: keyID, keyOf: key, hello: hello, welcome: welcome}
+}
+
+// restriction is a source of what a connection takes less than every project: the agent's own
+// PROJECTS (B158), or the list its key is bound to (B175). The cases of B158 run with both.
+type restriction struct {
+	name string
+	// restrict lets the agent of the key named name take project alone, from its next hello on.
+	restrict func(t *testing.T, application *testapplication.Application, name string, hello *protocol.Hello, project string)
+}
+
+func restrictions() []restriction {
+	return []restriction{
+		{name: "PROJECTS", restrict: func(_ *testing.T, _ *testapplication.Application, _ string, hello *protocol.Hello, project string) {
+			hello.Projects = model.AgentProjects{project}
+		}},
+		{name: "the key", restrict: func(t *testing.T, application *testapplication.Application, name string, _ *protocol.Hello, project string) {
+			t.Helper()
+			ensureProject(t, application, project)
+			bindKey(t, application, name, project)
+		}},
+	}
+}
+
+// ensureProject creates the project unless there is one of the name: a key is bound to projects
+// that exist only.
+func ensureProject(t *testing.T, application *testapplication.Application, name string) {
+	t.Helper()
+	admin := application.Client(t, testapplication.AdminKey)
+	projects, err := admin.GetProjects(t.Context(), apiclient.ProjectsListQuery{})
+	require.NoError(t, err)
+	if !slices.ContainsFunc(projects.Items, func(project api.ProjectItem) bool { return project.Name == name }) {
+		secondProject(t, application)
+	}
+}
+
+// bindKey binds the key named name to the projects, to every one without a project.
+func bindKey(t *testing.T, application *testapplication.Application, name string, projects ...string) {
+	t.Helper()
+	admin := application.Client(t, testapplication.AdminKey)
+	keys, err := admin.GetKeys(t.Context())
+	require.NoError(t, err)
+	index := slices.IndexFunc(keys.Items, func(key api.KeyItem) bool { return key.Name == name })
+	require.GreaterOrEqual(t, index, 0, "no key %s", name)
+	_, err = admin.SetKeyProjects(t.Context(), apiclient.SetKeyProjectsParameters{ID: keys.Items[index].ID},
+		api.SetKeyProjectsRequest{Projects: projects, EveryProject: len(projects) == 0}, nil)
+	require.NoError(t, err)
 }
 
 // A restricted agent is welcomed with the targets of its projects alone, gets their runs, and no
@@ -103,7 +151,10 @@ func TestTheSharesOfTwoBacklogsWithAProjectOnlyOneAgentTakes(t *testing.T) {
 // call that made it answered, and a welcome before that lacks it.
 func awaitTargets(t *testing.T, application *testapplication.Application, count int) {
 	t.Helper()
-	require.Eventually(t, func() bool { targets, _ := application.Agents.PoolTargets(nil); return len(targets) == count },
+	require.Eventually(t, func() bool {
+		targets, _ := application.Agents.PoolTargets(model.NewAgentScope(nil, nil))
+		return len(targets) == count
+	},
 		5*time.Second, 10*time.Millisecond)
 }
 
@@ -152,8 +203,20 @@ func TestOnlyAnAgentThatTakesTheProjectAnswersForIt(t *testing.T) {
 	require.NoError(t, agent.Connection.Close())
 	require.Eventually(t, func() bool { return application.Agents.PoolDigest(agent.key, projectID, "example.com/sandbox:1") == "" },
 		5*time.Second, 10*time.Millisecond)
+	second, _ := secondProject(t, application)
+	awaitTargets(t, application, 2)
 	foreign := connectRestrictedAgent(t, application, "agent-2", "other")
-	foreign.report(t, application, projectID, digest) // a digest it holds all the same
+	// A digest it holds all the same: the server drops the report's foreign part (B175), and no
+	// other agent's green answers for it.
+	foreign.Send(protocol.Pool{Type: protocol.TypePool, Generation: foreign.welcome.PoolGeneration, Projects: []protocol.PoolProject{
+		{Project: projectID, Digests: map[string]string{"example.com/sandbox:1": digest}},
+		{Project: second, Digests: map[string]string{"example.com/sandbox:1": digest}},
+	}})
+	require.Eventually(t, func() bool {
+		return application.Agents.PoolDigest(foreign.key, second, "example.com/sandbox:1") == digest
+	},
+		5*time.Second, 10*time.Millisecond)
+	require.Empty(t, application.Agents.PoolDigest(foreign.key, projectID, "example.com/sandbox:1"))
 	third := requestRef(t, application, commit)
 	require.Contains(t, answerOf(t, application, third)["reason"], "no executor holds the image")
 }
@@ -162,6 +225,16 @@ func TestOnlyAnAgentThatTakesTheProjectAnswersForIt(t *testing.T) {
 // welcome, also when the session is the same.
 func TestAHelloThatNamesFewerProjectsEndsItsPinnedRun(t *testing.T) {
 	t.Parallel()
+	for _, source := range restrictions() {
+		t.Run(source.name, func(t *testing.T) {
+			t.Parallel()
+			aHelloEndsItsForeignRun(t, source)
+		})
+	}
+}
+
+func aHelloEndsItsForeignRun(t *testing.T, source restriction) {
+	t.Helper()
 	application := onAgents(t)
 	_, key := application.IssueAgentKey(t, "agent-1")
 	hello := testapplication.NewHello()
@@ -173,7 +246,7 @@ func TestAHelloThatNamesFewerProjectsEndsItsPinnedRun(t *testing.T) {
 	var assign protocol.Assign
 	first.Read(protocol.TypeAssign, &assign)
 
-	hello.Projects = model.AgentProjects{"other"}
+	source.restrict(t, application, "agent-1", &hello, "other")
 	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
 	require.Empty(t, again.Hello(hello).Assignments)
 
@@ -189,56 +262,63 @@ type plannerProxy struct{ *service.UnitPlanner }
 func TestNoUnitIsMadeForAConnectionThatDoesNotTakeItsProject(t *testing.T) {
 	t.Parallel()
 	for name, sameSession := range map[string]bool{"the same session": true, "a new session": false} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			proxy := &plannerProxy{}
-			afterFunc, armed := deadlines()
-			application := testapplication.NewWithExecution(t, postgres,
-				testapplication.ExecutionOptions{OnAgents: true, AgentUnits: proxy, AgentAfterFunc: afterFunc})
-			runs, stored, planner := treePlanner(t, application, moduleTree{})
-			proxy.UnitPlanner = planner // before any agent dials, so before anything asks
-			hello := testapplication.NewHello()
-			setup := queueUnitsRun(t, application, hello)
-			require.NoError(t, runs.InOneTransaction(t.Context(), "queueRun", func(ctx context.Context) error {
-				run, err := runs.ByID(ctx, setup.run)
-				if err != nil {
-					return err
-				}
-				return planner.RunQueued(ctx, *run)
-			}))
-			build := builds(t, setup.agent)
-			finishBuildWithUnits(t, setup.agent, build)
-			require.Eventually(t, func() bool {
-				waiting, err := stored.Queued(t.Context(), setup.run, nil, 10)
-				return err == nil && len(waiting) == 2
-			}, 20*time.Second, 20*time.Millisecond)
-			require.NoError(t, setup.agent.Connection.Close())
-			if !sameSession {
-				hello.Session = uuid.New()
-			}
-			hello.Projects = model.AgentProjects{"other"}
-			again := application.DialAgent(t, testapplication.AgentDial{Key: setup.key})
-			again.Hello(hello)
-			again.Capacity(2, 2, 0)
-			requireNoAssign(t, again)
-			require.Zero(t, unitRows(t, setup))
-
-			// the application under test waits for no image, so a unit's waiting deadlines are
-			// armed as already due
-			due := func(delay time.Duration) bool { return delay < 0 }
-			awaitTimer(t, armed, due).work() // the first waiting deadline
-			awaitTimer(t, armed, due).work() // the last one
-
-			endedWith(t, application, setup.run, "no connected agent takes project builder")
-			ended, err := application.Runs.ByID(t.Context(), setup.run)
-			require.NoError(t, err)
-			require.Equal(t, model.VerdictErrored, ended.Verdict)
-			waiting, err := stored.Queued(t.Context(), setup.run, nil, 10)
-			require.NoError(t, err)
-			require.Empty(t, waiting, "the waiting units are cancelled with the run")
-			require.Zero(t, unitRows(t, setup))
-		})
+		for _, source := range restrictions() {
+			t.Run(name+", "+source.name, func(t *testing.T) {
+				t.Parallel()
+				noUnitForAForeignConnection(t, source, sameSession)
+			})
+		}
 	}
+}
+
+func noUnitForAForeignConnection(t *testing.T, source restriction, sameSession bool) {
+	t.Helper()
+	proxy := &plannerProxy{}
+	afterFunc, armed := deadlines()
+	application := testapplication.NewWithExecution(t, postgres,
+		testapplication.ExecutionOptions{OnAgents: true, AgentUnits: proxy, AgentAfterFunc: afterFunc})
+	runs, stored, planner := treePlanner(t, application, moduleTree{})
+	proxy.UnitPlanner = planner // before any agent dials, so before anything asks
+	hello := testapplication.NewHello()
+	setup := queueUnitsRun(t, application, hello)
+	require.NoError(t, runs.InOneTransaction(t.Context(), "queueRun", func(ctx context.Context) error {
+		run, err := runs.ByID(ctx, setup.run)
+		if err != nil {
+			return err
+		}
+		return planner.RunQueued(ctx, *run)
+	}))
+	build := builds(t, setup.agent)
+	finishBuildWithUnits(t, setup.agent, build)
+	require.Eventually(t, func() bool {
+		waiting, err := stored.Queued(t.Context(), setup.run, nil, 10)
+		return err == nil && len(waiting) == 2
+	}, 20*time.Second, 20*time.Millisecond)
+	require.NoError(t, setup.agent.Connection.Close())
+	if !sameSession {
+		hello.Session = uuid.New()
+	}
+	source.restrict(t, application, "agent-1", &hello, "other")
+	again := application.DialAgent(t, testapplication.AgentDial{Key: setup.key})
+	again.Hello(hello)
+	again.Capacity(2, 2, 0)
+	requireNoAssign(t, again)
+	require.Zero(t, unitRows(t, setup))
+
+	// the application under test waits for no image, so a unit's waiting deadlines are
+	// armed as already due
+	due := func(delay time.Duration) bool { return delay < 0 }
+	awaitTimer(t, armed, due).work() // the first waiting deadline
+	awaitTimer(t, armed, due).work() // the last one
+
+	endedWith(t, application, setup.run, "no connected agent takes project builder")
+	ended, err := application.Runs.ByID(t.Context(), setup.run)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictErrored, ended.Verdict)
+	waiting, err := stored.Queued(t.Context(), setup.run, nil, 10)
+	require.NoError(t, err)
+	require.Empty(t, waiting, "the waiting units are cancelled with the run")
+	require.Zero(t, unitRows(t, setup))
 }
 
 // finishBuildWithUnits ends the build green with two test binaries and no free slot for them.
@@ -259,6 +339,16 @@ func finishBuildWithUnits(t *testing.T, agent *testapplication.FakeAgent, build 
 // agent built: the welcome does not give it that agent again (B158).
 func TestAUnitOfARunAnotherAgentBuiltIsNotGivenAgain(t *testing.T) {
 	t.Parallel()
+	for _, source := range restrictions() {
+		t.Run(source.name, func(t *testing.T) {
+			t.Parallel()
+			aForeignUnitIsNotGivenAgain(t, source)
+		})
+	}
+}
+
+func aForeignUnitIsNotGivenAgain(t *testing.T, source restriction) {
+	t.Helper()
 	plan := &planOf{units: 1}
 	afterFunc, _ := deadlines()
 	setup := unitsRunWith(t, plan, afterFunc, testapplication.NewHello())
@@ -276,7 +366,7 @@ func TestAUnitOfARunAnotherAgentBuiltIsNotGivenAgain(t *testing.T) {
 	other.Read(protocol.TypeAssign, &unit)
 
 	require.NoError(t, other.Connection.Close())
-	hello.Projects = model.AgentProjects{"other"}
+	source.restrict(t, setup.application, "agent-2", &hello, "other")
 	again := setup.application.DialAgent(t, testapplication.AgentDial{Key: key})
 
 	require.Empty(t, again.Hello(hello).Assignments)
@@ -287,6 +377,16 @@ func TestAUnitOfARunAnotherAgentBuiltIsNotGivenAgain(t *testing.T) {
 // it does a whole run; neither the welcome nor a later offer gives it that agent again (B158).
 func TestAHelloThatDropsTheProjectGivesUpTheDeliveredUnits(t *testing.T) {
 	t.Parallel()
+	for _, source := range restrictions() {
+		t.Run(source.name, func(t *testing.T) {
+			t.Parallel()
+			droppingTheProjectGivesUpItsUnits(t, source)
+		})
+	}
+}
+
+func droppingTheProjectGivesUpItsUnits(t *testing.T, source restriction) {
+	t.Helper()
 	plan := &planOf{units: 3}
 	hello := testapplication.NewHello()
 	afterFunc, _ := deadlines()
@@ -295,7 +395,7 @@ func TestAHelloThatDropsTheProjectGivesUpTheDeliveredUnits(t *testing.T) {
 	require.Eventually(t, func() bool { return unitRows(t, setup) == 2 }, 20*time.Second, 20*time.Millisecond)
 
 	require.NoError(t, setup.agent.Connection.Close())
-	hello.Projects = model.AgentProjects{"other"}
+	source.restrict(t, setup.application, "agent-1", &hello, "other")
 	again := setup.application.DialAgent(t, testapplication.AgentDial{Key: setup.key})
 	require.Empty(t, again.Hello(hello).Assignments)
 	again.Capacity(2, 2, 0)
@@ -321,6 +421,16 @@ func refusedUnits(plan *planOf) (refused int) {
 // longer, another one that does gets the units.
 func TestAnotherAgentGetsTheUnitsOfABuildAgentThatDropsTheProject(t *testing.T) {
 	t.Parallel()
+	for _, source := range restrictions() {
+		t.Run(source.name, func(t *testing.T) {
+			t.Parallel()
+			anotherAgentGetsTheUnits(t, source)
+		})
+	}
+}
+
+func anotherAgentGetsTheUnits(t *testing.T, source restriction) {
+	t.Helper()
 	plan := &planOf{units: 1}
 	hello := testapplication.NewHello()
 	afterFunc, _ := deadlines()
@@ -329,7 +439,7 @@ func TestAnotherAgentGetsTheUnitsOfABuildAgentThatDropsTheProject(t *testing.T) 
 	finishBuild(setup.agent, build, 0)
 	require.Eventually(t, func() bool { return len(plan.decisions()) == 1 }, 20*time.Second, 20*time.Millisecond)
 	require.NoError(t, setup.agent.Connection.Close())
-	hello.Projects = model.AgentProjects{"other"}
+	source.restrict(t, setup.application, "agent-1", &hello, "other")
 	foreign := setup.application.DialAgent(t, testapplication.AgentDial{Key: setup.key})
 	foreign.Hello(hello)
 	foreign.Capacity(2, 2, 0)

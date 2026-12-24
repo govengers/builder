@@ -102,6 +102,7 @@ func (s *KeyService) SignInPerson(ctx context.Context, person model.Person) (*mo
 
 // Create issues a key; its secret is in the answer only.
 func (s *KeyService) Create(ctx context.Context, key model.NewAPIKey) (*model.IssuedAPIKey, error) {
+	key.Projects = key.Projects.Sorted()
 	if err := key.Validate(); err != nil {
 		return nil, err
 	}
@@ -129,6 +130,29 @@ func (s *KeyService) Revoke(ctx context.Context, id uuid.UUID) (*model.APIKey, e
 func (s *KeyService) SetCacheWriter(ctx context.Context, id uuid.UUID, cacheWriter bool) (*model.APIKey, error) {
 	wideevent.FromContext(ctx).UUID("key.id", id).Bool("key.cache_writer", cacheWriter)
 	return s.keys.SetCacheWriter(ctx, id, cacheWriter)
+}
+
+// SetProjects binds an active agent key to the projects (B175); model.EveryProject unbinds it. A
+// revoked or unknown key is model.ErrNotFound.
+func (s *KeyService) SetProjects(ctx context.Context, id uuid.UUID, binding model.ProjectBinding) (*model.APIKey, error) {
+	projects, err := binding.Projects()
+	if err != nil {
+		return nil, err
+	}
+	we := wideevent.FromContext(ctx).UUID("key.id", id).Bool("key.every_project", projects == nil)
+	if projects != nil {
+		we.String("key.projects", strings.Join(projects, ","))
+	}
+	return s.keys.SetProjects(ctx, id, projects)
+}
+
+// Allows says whether the key's projects, when it is bound to any, hold the project of that id
+// (B175).
+func (s *KeyService) Allows(ctx context.Context, key model.APIKey, project uuid.UUID) (bool, error) {
+	if key.Projects == nil {
+		return true, nil
+	}
+	return s.keys.ProjectNamed(ctx, project, key.Projects)
 }
 
 // CacheWriter says whether the key's green runs write the overlay caches now (B94): false for a

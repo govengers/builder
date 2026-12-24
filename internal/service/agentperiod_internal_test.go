@@ -111,7 +111,7 @@ func TestAWelcomeNeverSettlesAPairItsRowShowsHeld(t *testing.T) {
 			return &model.Assignment{ID: id, Agent: agent.key, Fence: 1, State: model.AssignmentStateAssigned}, nil
 		}
 
-		settled, _, err := dispatch.settledOfHeld(t.Context(), agent.key, []model.HeldRun{{Run: id, Fence: 1}}, nil)
+		settled, _, err := dispatch.settledOfHeld(t.Context(), model.NewAgentScope(nil, nil), agent.key, []model.HeldRun{{Run: id, Fence: 1}}, nil)
 
 		require.NoError(t, err, name)
 		require.Empty(t, settled, name)
@@ -214,7 +214,7 @@ func TestAWelcomeThatAPauseOvertookTakesNothing(t *testing.T) {
 		return nil, nil
 	}
 
-	_, err := dispatch.Connected(t.Context(), agent.key, 2, model.AgentConnection{Session: agent.session}, &recordingConnection{})
+	_, err := dispatch.Connected(t.Context(), agent.key, 2, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: agent.session}, &recordingConnection{})
 
 	require.ErrorIs(t, err, errNotConfirmed)
 	require.NotContains(t, dispatch.running, id)
@@ -240,7 +240,7 @@ func TestALateImageMoveDoesNotReplaceWhatWasConfirmed(t *testing.T) {
 			before.Assignment.State, moved.Assignment.State = model.AssignmentStateAssigned, model.AssignmentStateAssigned
 			given.running = []model.Run{before}
 			dispatch.hub.standbys = standbys
-			dispatch.hub.current[agent.key] = &agentLink{generation: agent.generation, connection: given.connection}
+			dispatch.hub.current[agent.key] = &agentLink{scope: model.NewAgentScope(nil, nil), generation: agent.generation, connection: given.connection}
 			dispatch.registerRun(before, agent.key)
 			dispatch.inflight[agent.key]++
 			dispatch.readRun = func(context.Context, uuid.UUID) (*model.Run, error) { return &before, nil }
@@ -250,7 +250,7 @@ func TestALateImageMoveDoesNotReplaceWhatWasConfirmed(t *testing.T) {
 				require.Empty(t, dispatch.Resumed(t.Context()))
 				dispatch.Pause(false)
 				// the agent's new connection, whose hello the record may have answered before this
-				dispatch.hub.current = map[uuid.UUID]*agentLink{agent.key: {generation: agent.generation, connection: anew}}
+				dispatch.hub.current = map[uuid.UUID]*agentLink{agent.key: {scope: model.NewAgentScope(nil, nil), generation: agent.generation, connection: anew}}
 				return &moved, nil
 			}
 			dispatch.mutex.Lock()

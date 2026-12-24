@@ -188,6 +188,8 @@ func (c *AgentBlobsController) authorize(ginContext *gin.Context) (service.Assig
 	switch {
 	case errors.Is(err, model.ErrNotFound):
 		writeRouteError(ginContext, livewire.NotFound())
+	case errors.Is(err, model.ErrKeyUnread):
+		comeAgain(ginContext, err)
 	case err != nil:
 		writeRouteError(ginContext, err)
 	default:

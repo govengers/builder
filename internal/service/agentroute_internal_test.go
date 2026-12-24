@@ -40,7 +40,7 @@ func newRouting(wait time.Duration) routing {
 
 // connect adds an agent of the key that starts with first and has free slots.
 func (routes routing) connect(first byte, free int) *dispatchedAgent {
-	agent := &dispatchedAgent{key: uuid.UUID{first}, runs: free, free: free}
+	agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.UUID{first}, runs: free, free: free}
 	routes.agents[agent.key] = agent
 	return agent
 }
@@ -171,7 +171,7 @@ func TestAWalkReadsOneStateOfTheReports(t *testing.T) {
 func TestAPoolFrameOfAReplacedConnectionPublishesNothing(t *testing.T) {
 	t.Parallel()
 	key, project := uuid.New(), uuid.New()
-	hub := &AgentHub{pool: newAgentPool(nil, time.Minute), current: map[uuid.UUID]*agentLink{key: {generation: 2}}}
+	hub := &AgentHub{pool: newAgentPool(nil, time.Minute), current: map[uuid.UUID]*agentLink{key: {scope: model.NewAgentScope(nil, nil), generation: 2}}}
 	frame := []byte(`{"type":"pool","generation":1,"projects":[{"project":"` + project.String() + `","digests":{"` + routedImage + `":"sha256:` + strings.Repeat("a", 64) + `"}}]}`)
 
 	require.NoError(t, hub.receivePool(key, 1, frame))
@@ -423,7 +423,7 @@ func TestAReportDuringTheWriteOfThePullsIsWrittenToo(t *testing.T) {
 	records := &writingRecords{}
 	hub := &AgentHub{
 		records: records, emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}), pulled: make(chan struct{}, 1),
-		pool: newAgentPool(nil, time.Minute), current: map[uuid.UUID]*agentLink{key: {generation: 2}},
+		pool: newAgentPool(nil, time.Minute), current: map[uuid.UUID]*agentLink{key: {scope: model.NewAgentScope(nil, nil), generation: 2}},
 	}
 	records.during = func() {
 		require.False(t, hub.pool.report(key, protocol.Pool{}), "it equals what the record held before")
@@ -517,7 +517,7 @@ func TestAFailedWriteOfThePullsIsTriedAgain(t *testing.T) {
 	records := &refusingRecords{refusals: 1}
 	hub := &AgentHub{
 		records: records, emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}),
-		pool: newAgentPool(nil, time.Minute), current: map[uuid.UUID]*agentLink{key: {generation: 2}},
+		pool: newAgentPool(nil, time.Minute), current: map[uuid.UUID]*agentLink{key: {scope: model.NewAgentScope(nil, nil), generation: 2}},
 	}
 	require.True(t, hub.pool.report(key, protocol.Pool{Pulls: []protocol.PoolPull{{Image: routedImage, State: protocol.PullPulling}}}))
 

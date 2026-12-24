@@ -69,7 +69,7 @@ func AssertAReturnedPlaceReachesTheTurnedAway(t *testing.T, against ReturnedPlac
 	delete(dispatch.agents, placeholder.key)
 	dispatch.attemptTimeout = 10 * time.Second
 	connect := func(key uuid.UUID, run model.Run) *dispatchedAgent {
-		agent := &dispatchedAgent{key: key, session: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true, runs: 1, free: 1}
+		agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: key, session: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true, runs: 1, free: 1}
 		dispatch.agents[key] = agent
 		dispatch.hub.pool.report(key, protocol.Pool{Projects: []protocol.PoolProject{{Project: run.ProjectID, Digests: map[string]string{run.Image: run.ImageDigest}}}})
 		return agent
@@ -147,7 +147,7 @@ func placesGivenBackAtOnce(t *testing.T, repetition int) {
 	t.Helper()
 	dispatch, first, _ := servingDispatch(t, &recordingConnection{})
 	connect := func() *dispatchedAgent {
-		agent := &dispatchedAgent{key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+		agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
 		dispatch.agents[agent.key] = agent
 		dispatch.hub.pool.report(agent.key, knownPool())
 		return agent
@@ -266,7 +266,7 @@ func callsThatGetNoUnit(t *testing.T, failure error, repetition int) {
 	dispatch, placeholder, _ := servingDispatch(t, &recordingConnection{})
 	delete(dispatch.agents, placeholder.key)
 	connect := func(slots int) *dispatchedAgent {
-		agent := &dispatchedAgent{key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true, runs: slots, free: slots}
+		agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true, runs: slots, free: slots}
 		dispatch.agents[agent.key] = agent
 		dispatch.hub.pool.report(agent.key, knownPool())
 		return agent

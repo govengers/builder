@@ -263,7 +263,7 @@ func TestAStaleWrittenAfterAResumeIsSent(t *testing.T) {
 	t.Parallel()
 	connection := &recordingConnection{}
 	dispatch, agent, _ := servingDispatch(t, connection)
-	dispatch.hub = &AgentHub{current: map[uuid.UUID]*agentLink{agent.key: {}}, pool: newAgentPool(nil, 0)}
+	dispatch.hub = &AgentHub{current: map[uuid.UUID]*agentLink{agent.key: {scope: model.NewAgentScope(nil, nil)}}, pool: newAgentPool(nil, 0)}
 	dispatch.verdictBackoff = func(int) time.Duration { return time.Millisecond }
 	run := unitsRunOn(agent)
 	build := heldUnitOf(agent, run.ID)
@@ -347,7 +347,7 @@ func TestAHeldDispatchAsksTheSourceForNoUnit(t *testing.T) {
 func TestAProjectsLimitHoldsAcrossTwoCalls(t *testing.T) {
 	t.Parallel()
 	dispatch, first, _ := servingDispatch(t, &recordingConnection{})
-	second := &dispatchedAgent{key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	second := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
 	dispatch.agents[second.key] = second
 	first.runs, first.free, second.runs, second.free = 2, 2, 2, 2
 	project := uuid.New()
@@ -374,8 +374,8 @@ func TestAProjectsLimitHoldsAcrossTwoCalls(t *testing.T) {
 func TestASlotOfARunThatWentElsewhereGoesToTheUnits(t *testing.T) {
 	t.Parallel()
 	dispatch, spare, _ := servingDispatch(t, &recordingConnection{})
-	agent := &dispatchedAgent{key: uuid.UUID{1}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
-	other := &dispatchedAgent{key: uuid.UUID{2}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.UUID{1}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	other := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.UUID{2}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
 	delete(dispatch.agents, spare.key)
 	dispatch.agents[agent.key], dispatch.agents[other.key] = agent, other
 	agent.runs, agent.free, other.runs, other.free = 2, 2, 2, 2
@@ -410,7 +410,7 @@ func TestASlotOfARunThatWentElsewhereGoesToTheUnits(t *testing.T) {
 func TestACallOfAnAgentThatTakesNothingAssignsNoRun(t *testing.T) {
 	t.Parallel()
 	dispatch, agent, _ := servingDispatch(t, &recordingConnection{})
-	other := &dispatchedAgent{key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	other := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
 	dispatch.agents[other.key] = other
 	other.runs, other.free = 2, 2 // the calling agent has no slot
 	dispatch.queue.add(waitingRun{run: uuid.New(), project: uuid.New()})
@@ -478,7 +478,7 @@ func TestAPlaceGivenBackUnusedIsOfferedToTheOtherAgent(t *testing.T) {
 func placeGivenBack(t *testing.T, leave func(*AgentDispatch, *dispatchedAgent)) {
 	t.Helper()
 	dispatch, first, _ := servingDispatch(t, &recordingConnection{})
-	second := &dispatchedAgent{key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	second := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
 	dispatch.agents[second.key] = second
 	dispatch.hub.pool.report(second.key, knownPool())
 	first.runs, first.free, second.runs, second.free = 1, 1, 1, 1
@@ -527,8 +527,8 @@ func placeGivenBack(t *testing.T, leave func(*AgentDispatch, *dispatchedAgent)) 
 func TestARunThatWentElsewhereLeavesItsSlotToTheOlderUnit(t *testing.T) {
 	t.Parallel()
 	dispatch, spare, _ := servingDispatch(t, &recordingConnection{})
-	agent := &dispatchedAgent{key: uuid.UUID{2}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
-	other := &dispatchedAgent{key: uuid.UUID{1}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.UUID{2}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
+	other := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.UUID{1}, connection: &recordingConnection{}, delivered: deliveries{}, opened: true}
 	delete(dispatch.agents, spare.key)
 	dispatch.agents[agent.key], dispatch.agents[other.key] = agent, other
 	agent.runs, agent.free, other.runs, other.free = 2, 2, 1, 1

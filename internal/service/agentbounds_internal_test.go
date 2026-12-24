@@ -278,7 +278,7 @@ func TestTheGraceIsKeptBeforeAWelcomeTellsAFenceOfIt(t *testing.T) {
 	dispatch, absent, _ := boundsDispatch(t, true)
 	dispatch.promises = record
 
-	_, err := dispatch.Connected(t.Context(), absent, 1, model.AgentConnection{}, &recordingConnection{})
+	_, err := dispatch.Connected(t.Context(), absent, 1, model.AgentConnection{Scope: model.NewAgentScope(nil, nil)}, &recordingConnection{})
 	require.ErrorContains(t, err, "no database")
 	require.NotContains(t, dispatch.agents, absent)
 
@@ -306,7 +306,7 @@ func pausedHub(standbys bool, connections ...*closedConnection) (*AgentHub, *[]*
 		}
 	}
 	for _, connection := range connections {
-		hub.current[uuid.New()] = &agentLink{connection: connection}
+		hub.current[uuid.New()] = &agentLink{scope: model.NewAgentScope(nil, nil), connection: connection}
 	}
 	return hub, armed
 }
@@ -491,7 +491,7 @@ func TestAWelcomeThatAPauseOvertookIsRefused(t *testing.T) {
 	connection := &closedWith{}
 	hub := &AgentHub{observer: dispatch}
 
-	_, err := hub.welcome(t.Context(), absent, 1, model.AgentConnection{}, connection)
+	_, err := hub.welcome(t.Context(), absent, 1, model.AgentConnection{Scope: model.NewAgentScope(nil, nil)}, connection)
 
 	require.ErrorIs(t, err, errNotConfirmed)
 	require.Equal(t, protocol.CloseTryAgain, connection.code)

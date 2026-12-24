@@ -65,9 +65,23 @@ func authenticateAgent(ctx context.Context, keys *KeyService, secret string) (*m
 	return key, nil
 }
 
+// allowedByKey refuses a project the agent's key is not bound to as one that does not exist
+// (B175): a key bound while its agent holds work of the project reaches it no longer, whether or
+// not the agent dialed again.
+func allowedByKey(ctx context.Context, keys *KeyService, agent model.APIKey, project uuid.UUID) error {
+	allowed, err := keys.Allows(ctx, agent, project)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%w: %w", model.ErrKeyUnread, err)
+	case !allowed:
+		return fmt.Errorf("the key is not bound to the project %s: %w", project, model.ErrNotFound)
+	}
+	return nil
+}
+
 // Authorize answers the agent key that secret is: auth.ErrUnauthenticated for anything but an
 // active key of the role agent, model.ErrNotFound for a project the agent holds no running
-// assignment of, an unknown one alike, so a caller learns nothing of the projects.
+// assignment of or its key does not allow, an unknown one alike, so a caller learns nothing of the projects.
 func (a *AgentObjects) Authorize(ctx context.Context, secret string, project uuid.UUID) (uuid.UUID, error) {
 	agent, err := authenticateAgent(ctx, a.keys, secret)
 	if err != nil {
@@ -77,6 +91,9 @@ func (a *AgentObjects) Authorize(ctx context.Context, secret string, project uui
 	wideevent.FromContext(ctx).UUID("agent.key", key).UUID("project.id", project)
 	if !a.holdings.Holds(key, project) {
 		return uuid.Nil, fmt.Errorf("agent objects: no running assignment of the project %s: %w", project, model.ErrNotFound)
+	}
+	if err := allowedByKey(ctx, a.keys, *agent, project); err != nil {
+		return uuid.Nil, fmt.Errorf("agent objects: %w", err)
 	}
 	// To an agent "the commit is not there" is final, "come again" is not (B166).
 	if a.holdings.Unproven(key, project) {

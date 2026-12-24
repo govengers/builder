@@ -204,7 +204,7 @@ func TestAChangedProjectImageLeavesAQueuedRunItsAgent(t *testing.T) {
 	}
 	setImage(secondImage)
 	require.Eventually(t, func() bool {
-		targets, _ := application.Agents.PoolTargets(nil)
+		targets, _ := application.Agents.PoolTargets(model.NewAgentScope(nil, nil))
 		return len(targets) == 2
 	}, 10*time.Second, 10*time.Millisecond, "the former image stays with its open run")
 

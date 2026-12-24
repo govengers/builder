@@ -237,7 +237,7 @@ func (c *AgentSocketController) open(ctx context.Context, request *http.Request,
 		socket.Close(websocket.CloseInternalServerErr, "the record refused the connection")
 		return uuid.Nil, 0, ""
 	}
-	c.welcome(socket, key.ID, hello.Projects, generation, admitted)
+	c.welcome(socket, key.ID, generation, admitted)
 	return key.ID, generation, service.ConnectionAccepted
 }
 
@@ -255,8 +255,8 @@ func (c *AgentSocketController) sayHello(ctx context.Context, hello *protocol.He
 
 // welcome sends the welcome and the settled frames that follow it (B82, B86); then the frames
 // the hub kept for the connection go.
-func (c *AgentSocketController) welcome(socket *agentSocket, key uuid.UUID, projects model.AgentProjects, generation int64, admitted service.AgentWelcome) {
-	targets, poolGeneration := c.hub.PoolTargets(projects) // the pool's targets as they stand (B91); a change follows as its own frame
+func (c *AgentSocketController) welcome(socket *agentSocket, key uuid.UUID, generation int64, admitted service.AgentWelcome) {
+	targets, poolGeneration := c.hub.PoolTargets(admitted.Scope) // the pool's targets as they stand (B91); a change follows as its own frame
 	frames := []any{protocol.Welcome{
 		Type: protocol.TypeWelcome, Epoch: c.hub.Epoch(), Generation: generation, GraceSeconds: int(c.hub.Grace() / time.Second),
 		FenceSeconds: protocol.FenceBound(c.hub.Fence() / time.Second),

@@ -82,7 +82,7 @@ func TestAUnitGoesOnlyToAnAgentThatReportedItsImage(t *testing.T) {
 	dispatch, agent, _ := servingDispatch(t, &recordingConnection{})
 	run := unitsRunOn(agent)
 	run.ImageDigest = "sha256:known"
-	silent := &dispatchedAgent{key: uuid.New(), delivered: deliveries{}}
+	silent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), delivered: deliveries{}}
 	dispatch.agents[silent.key] = silent
 
 	require.NoError(t, dispatch.fitUnit(agent, run))
@@ -332,7 +332,7 @@ func TestAnAgentOfAnotherDigestLengthensNoWait(t *testing.T) {
 	t.Parallel()
 	dispatch, agent, source := waitingDispatch(t)
 	dispatch.imageWait = time.Hour
-	other := &dispatchedAgent{key: uuid.New(), delivered: deliveries{}}
+	other := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), delivered: deliveries{}}
 	comes, goes := comesAndGoes(dispatch, other)
 	delete(dispatch.agents, agent.key)
 	dispatch.assign()
@@ -438,10 +438,10 @@ func (o *poolSignal) PoolChanged() {
 func TestARunAlwaysHeldByOneAgentIsNeverUnserved(t *testing.T) {
 	t.Parallel()
 	dispatch, agent, source := waitingDispatch(t)
-	other := &dispatchedAgent{key: uuid.New(), delivered: deliveries{}}
+	other := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), delivered: deliveries{}}
 	dispatch.agents[other.key] = other
 	hub := dispatch.hub
-	hub.current = map[uuid.UUID]*agentLink{agent.key: {policy: "same"}, other.key: {policy: "same"}}
+	hub.current = map[uuid.UUID]*agentLink{agent.key: {scope: model.NewAgentScope(nil, nil), policy: "same"}, other.key: {scope: model.NewAgentScope(nil, nil), policy: "same"}}
 	run := source.run
 	run.ProjectID, run.Image, run.ImageDigest = uuid.New(), "example.com/test:v1", "sha256:"+strings.Repeat("a", 64)
 	run.ExecutionPolicy = run.Shard.Policy("same")

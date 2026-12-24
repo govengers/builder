@@ -13,8 +13,8 @@ import (
 // were: no later look at the dispatch delivers or gives it up for it again (B158).
 func TestADeliveryRefusedForItsProjectIsCountedForTheAgent(t *testing.T) {
 	t.Parallel()
-	agent := &dispatchedAgent{key: uuid.New(), session: uuid.New(), delivered: deliveries{}, projects: model.AgentProjects{"other"}}
-	another := &dispatchedAgent{key: uuid.New(), session: agent.session, delivered: deliveries{}}
+	agent := &dispatchedAgent{key: uuid.New(), session: uuid.New(), delivered: deliveries{}, scope: model.NewAgentScope(nil, model.AgentProjects{"other"})}
+	another := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), session: agent.session, delivered: deliveries{}}
 	assignment := model.Assignment{ID: uuid.New(), Agent: agent.key, Session: agent.session, Fence: 1}
 	dispatch := &AgentDispatch{
 		agents:  map[uuid.UUID]*dispatchedAgent{agent.key: agent},

@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/govengers/auth"
@@ -109,7 +110,7 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 	if err != nil {
 		return nil, err
 	}
-	return registry, registry.Add(append(append(declarations.projectDeclarations(), declarations.unitDeclarations()...),
+	return registry, registry.Add(slices.Concat(declarations.projectDeclarations(), declarations.unitDeclarations(), []livewire.Declaration{
 		declarations.runResource(),
 		declarations.agentRunResource(),
 		livewire.NewList("runParts", "/runs/{id}/parts", &livewire.ListOptions[api.RunItem, api.RunParameters]{
@@ -148,23 +149,33 @@ func newRegistry(declarations *controllers, observer livewire.Observer, startUni
 			Description: "Declares an agent gone (design B85), one that was stopped and will not come back: refused while it has a current connection. A later hello of its session is told to stop every run it holds.",
 			Check:       isAdmin, Handle: declarations.forgetAgent,
 		}),
+	}, declarations.keyDeclarations())...)
+}
+
+// keyDeclarations are the API keys' resource and its mutations.
+func (c *controllers) keyDeclarations() []livewire.Declaration {
+	return []livewire.Declaration{
 		livewire.NewList("keys", "/keys", &livewire.ListOptions[api.KeyItem, livewire.NoParameters]{
 			Description: "The newest API keys, revoked ones included, at most 1000.",
-			Tables:      []string{"api_keys"}, Read: isAdmin, Load: declarations.listKeys,
+			Tables:      []string{"api_keys"}, Read: isAdmin, Load: c.listKeys,
 		}),
 		livewire.NewMutation("createKey", http.MethodPost, "/keys", &livewire.MutationOptions[livewire.NoParameters, api.CreateKeyRequest, api.IssuedKeyItem]{
 			Description: "Issues an API key; the answer shows the key once. The caller may choose the key's id (a UUIDv7), so it knows the key it made when the answer is lost.",
-			Check:       isAdmin, Status: http.StatusCreated, SecretResponse: true, ClientID: livewire.UUIDv7, Handle: declarations.createKey,
+			Check:       isAdmin, Status: http.StatusCreated, SecretResponse: true, ClientID: livewire.UUIDv7, Handle: c.createKey,
 		}),
 		livewire.NewMutation(MutationRevokeKey, http.MethodDelete, "/keys/{id}", &livewire.MutationOptions[api.KeyParameters, livewire.NoBody, api.KeyItem]{
 			Description: "Revokes an API key; the last active admin key cannot be revoked. A batch with revokeKey may contain only revokeKey calls (400 otherwise): a key rotation is two requests, create, then revoke.",
-			Check:       isAdmin, Handle: declarations.revokeKey,
+			Check:       isAdmin, Handle: c.revokeKey,
 		}),
 		livewire.NewMutation("setKeyCacheWriter", http.MethodPost, "/keys/{id}/cache-writer", &livewire.MutationOptions[api.KeyParameters, api.SetKeyCacheWriterRequest, api.KeyItem]{
 			Description: "Sets whether an active key's green runs write the overlay caches' next generation (design B94): the agents promote such a run's cache writes for every later run of its project. Until W5b's clean writer replaces it, set it only on a key that runs trusted trees, the default branch's checks.",
-			Check:       isAdmin, Handle: declarations.setKeyCacheWriter,
+			Check:       isAdmin, Handle: c.setKeyCacheWriter,
 		}),
-	)...)
+		livewire.NewMutation("setKeyProjects", http.MethodPost, "/keys/{id}/projects", &livewire.MutationOptions[api.KeyParameters, api.SetKeyProjectsRequest, api.KeyItem]{
+			Description: "Binds an active agent key to projects (design B175): `projects`, 1 to 100 names of projects that exist, or `everyProject` to widen it again. Its agent's connection is closed and the next hello takes the new list; runs it may no longer judge end errored.",
+			Check:       isAdmin, Handle: c.setKeyProjects,
+		}),
+	}
 }
 
 // projectDeclarations are the projects' resource and its mutations.
@@ -427,7 +438,7 @@ func (c *controllers) listKeys(ctx context.Context, _ *livewire.NoParameters) ([
 }
 
 func (c *controllers) createKey(ctx context.Context, _ *livewire.NoParameters, body *api.CreateKeyRequest) (*api.IssuedKeyItem, error) {
-	issued, err := c.keys.Create(ctx, model.NewAPIKey{ID: body.ID, Name: body.Name, Role: model.Role(body.Role)})
+	issued, err := c.keys.Create(ctx, model.NewAPIKey{ID: body.ID, Name: body.Name, Role: model.Role(body.Role), Projects: body.Projects})
 	if err != nil {
 		return nil, responseError(err)
 	}
@@ -444,6 +455,14 @@ func (c *controllers) forgetAgent(ctx context.Context, parameters *api.AgentPara
 
 func (c *controllers) revokeKey(ctx context.Context, parameters *api.KeyParameters, _ *livewire.NoBody) (*api.KeyItem, error) {
 	key, err := c.keys.Revoke(ctx, parameters.ID)
+	if err != nil {
+		return nil, responseError(err)
+	}
+	return new(toKeyItem(*key)), nil
+}
+
+func (c *controllers) setKeyProjects(ctx context.Context, parameters *api.KeyParameters, body *api.SetKeyProjectsRequest) (*api.KeyItem, error) {
+	key, err := c.keys.SetProjects(ctx, parameters.ID, model.ProjectBinding{Only: body.Projects, EveryProject: body.EveryProject})
 	if err != nil {
 		return nil, responseError(err)
 	}

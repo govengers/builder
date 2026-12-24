@@ -13,6 +13,9 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 
 ## Changes an upgrade needs
 
+- **Agent keys bound to projects (design B175). No step to upgrade; a way back needs one.** An older server ignores
+  the list: a bound key is open to every project again, and nothing says so. **Revoke every bound key before going
+  back** (the Keys page shows them), and issue new ones after returning.
 - **An upgrade of servers with standbys (`STANDBYS=true`) from a release without the replica routes
   (`/api/v1/replicas/`, design B166) is not rolling: stop all of them once** and start the new release, since a new
   standby has nothing to copy from an old leader. The new release requires `SEAL_KEYS` with standbys.
@@ -552,6 +555,13 @@ An agent takes every project's runs and pulls every project's image. `PROJECTS` 
 names, separated by commas (design B158): for a host or a cluster that may only run trusted code. The server gives it
 no other project's work, and the agent refuses it itself. A run of a project no connected agent takes stays `queued`.
 The Fleet page names a restricted agent's projects and marks a name no project has.
+
+`PROJECTS` is the agent's own word, no border: whoever holds the key of an agent can dial without it, get the runs of
+every project, read their repositories and report them green. For a host you do not control, or one with sessions of
+others on it, **bind its key to projects** (design B175): on the Keys page at the key's creation or later ("Projects"),
+or `builder api set-key-projects`. The agent then takes what both its key and its `PROJECTS` allow, and can report on
+nothing else. A change takes effect at once: the server closes the agent's connection and the agent dials again, so
+no restart is needed; its runs of projects it may no longer judge end `errored`.
 
 For a registry that wants a login, set all three on each agent, for an account that may only pull:
 

@@ -14,7 +14,7 @@ import (
 // a command recipe's run; each of them changes it (B74, B83).
 func TestAnAgentsRunsPolicyCoversItsBoundsAndCaches(t *testing.T) {
 	t.Parallel()
-	agent := model.AgentConnection{Version: "1", GoArch: "amd64", GoLevel: "v1", Limits: model.AgentLimits{CPUs: 2, MemoryBytes: 1 << 30, Processes: 512}}
+	agent := model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Version: "1", GoArch: "amd64", GoLevel: "v1", Limits: model.AgentLimits{CPUs: 2, MemoryBytes: 1 << 30, Processes: 512}}
 	bounds := model.TreeBounds{MaximumFiles: 9, MaximumBytes: 7}
 	expected := model.ExecutionPolicy{
 		Sandbox: model.AgentSandboxPolicy(agent), WorkspaceBytes: 7, WorkspaceFiles: 9, LogHead: 15 << 20, LogTail: 1 << 20, Caches: model.SandboxCaches,

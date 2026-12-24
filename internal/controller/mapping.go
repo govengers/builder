@@ -173,7 +173,7 @@ func toRunLoad(load *model.Load) *api.RunLoad {
 func toAgentItem(agent model.Agent) api.AgentItem {
 	return api.AgentItem{
 		Pulling: append([]string{}, agent.Pulling...), NoRoom: agent.NoRoom, ID: agent.KeyID, Name: agent.Name, Session: agent.Session, Version: agent.Version, Runtime: agent.Runtime, CPUs: agent.Limits.CPUs,
-		Projects: listed(agent.Projects), UnknownProjects: listed(agent.UnknownProjects),
+		Projects: listed(agent.Projects), UnknownProjects: listed(agent.UnknownProjects), KeyProjects: listed(agent.KeyProjects),
 		MemoryBytes: agent.Limits.MemoryBytes, Processes: agent.Limits.Processes, Capacity: agent.Capacity, Generation: agent.Generation,
 		ConnectedAt: agent.ConnectedAt, DisconnectedAt: agent.DisconnectedAt, ForgottenAt: agent.ForgottenAt,
 	}
@@ -182,7 +182,7 @@ func toAgentItem(agent model.Agent) api.AgentItem {
 func toKeyItem(key model.APIKey) api.KeyItem {
 	return api.KeyItem{
 		ID: key.ID, Name: key.Name, Role: api.Role(key.Role), CreatedBy: key.CreatedBy, CreatedAt: key.CreatedAt, RevokedAt: key.RevokedAt,
-		CacheWriter: key.CacheWriter, SingleSignOn: key.SingleSignOn(),
+		CacheWriter: key.CacheWriter, SingleSignOn: key.SingleSignOn(), Projects: listed(key.Projects),
 	}
 }
 

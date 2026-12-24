@@ -2,6 +2,7 @@ package repository_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
@@ -156,4 +157,60 @@ func TestAnAssignmentsSandboxKindIsReadyOrCold(t *testing.T) {
 	require.Equal(t, "23514", refused.Code)
 	_, err = pool.Exec(t.Context(), "UPDATE assignments SET sandbox_kind = 'cold' WHERE id = $1", unit)
 	require.NoError(t, err)
+}
+
+// The verdict of an agent whose key does not allow the run's project is not written, neither a
+// run's nor a build's or unit's, nor is its `stale`, nor of a revoked key; a key that allows it
+// writes it (B82, B175).
+func TestAVerdictOfAProjectTheAgentsKeyExcludesIsNotWritten(t *testing.T) {
+	t.Parallel()
+	repositories, pool := testapplication.NewRepositories(t, postgres)
+	agent := agentKey(t, repositories)
+	_, unit := unitAssigned(t, repositories, pool, agent)
+	command := assigned(t, repositories, agent, uuid.New())
+	bind := func(projects string) {
+		t.Helper()
+		_, err := pool.Exec(t.Context(), "UPDATE api_keys SET projects = "+projects+" WHERE id = $1", agent)
+		require.NoError(t, err)
+	}
+	finish := func() (unitErr, commandErr error) {
+		_, unitErr = repositories.Runs.FinishAssignment(t.Context(), unit, agent, finishUnit(agent), nil)
+		_, commandErr = repositories.Runs.MoveForAgent(t.Context(), command.ID, agent, "finishRun", func(current model.Run) (model.Run, error) {
+			return current.FinishedOn(model.AgentVerdict{Agent: agent, Fence: current.Fence(), Outcome: model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)}})
+		})
+		return unitErr, commandErr
+	}
+
+	bind("'{another}'")
+	unitErr, commandErr := finish()
+
+	require.ErrorIs(t, unitErr, model.ErrKeyExcludes)
+	require.ErrorIs(t, commandErr, model.ErrKeyExcludes)
+	held, err := repositories.Runs.AssignmentByID(t.Context(), unit)
+	require.NoError(t, err)
+	require.Equal(t, model.AssignmentStateAssigned, held.State)
+
+	_, err = repositories.Runs.MoveForAgent(t.Context(), command.ID, agent, "imageMoved", func(current model.Run) (model.Run, error) {
+		return current.ImageMoved(agent, current.Fence(), "sha256:"+strings.Repeat("0", 64))
+	})
+	require.ErrorIs(t, err, model.ErrKeyExcludes, "a stale writes no more than a verdict")
+	for assignment, known := range map[uuid.UUID]bool{unit: true, command.ID: true, uuid.New(): false} {
+		allowed, found, err := repositories.Keys.AllowsAssignment(t.Context(), agent, assignment)
+		require.NoError(t, err)
+		require.False(t, allowed)
+		require.Equal(t, known, found)
+	}
+
+	bind("ARRAY(SELECT name FROM projects)")
+	_, err = pool.Exec(t.Context(), "UPDATE api_keys SET revoked_at = now(), revoked_by = id WHERE id = $1", agent)
+	require.NoError(t, err)
+	unitErr, commandErr = finish()
+	require.ErrorIs(t, unitErr, model.ErrKeyExcludes, "a revoked key")
+	require.ErrorIs(t, commandErr, model.ErrKeyExcludes, "a revoked key")
+	_, err = pool.Exec(t.Context(), "UPDATE api_keys SET revoked_at = NULL, revoked_by = NULL WHERE id = $1", agent)
+	require.NoError(t, err)
+	unitErr, commandErr = finish()
+
+	require.NoError(t, unitErr)
+	require.NoError(t, commandErr)
 }

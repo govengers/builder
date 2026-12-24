@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 )
@@ -229,6 +230,38 @@ func TestTakeoverKeepsARunThatGoesFirstAhead(t *testing.T) {
 	require.True(t, ahead.First)
 	require.False(t, behind.First)
 	require.True(t, ahead.StartedAt.Before(*behind.StartedAt), "first at %s, the earlier one at %s", ahead.StartedAt, behind.StartedAt)
+}
+
+// A key bound to projects by the API keeps its agent to them, also at the next leader, which has
+// the list only from the record (B175).
+func TestTakeoverKeepsAKeyBoundToItsProjects(t *testing.T) {
+	t.Parallel()
+	database := postgres.Database(t) + replicating
+	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
+	next := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.listen", environment: standbys})
+	admin := leader.client(t, adminKey)
+	for _, name := range []string{"builder", "other"} {
+		_, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{Name: name, Image: unitsImage, Recipes: []api.Recipe{recipe("check", 60, "true")}}, nil)
+		require.NoError(t, err)
+	}
+	key, err := admin.CreateKey(t.Context(), api.CreateKeyRequest{Name: "agent-1", Role: api.RoleAgent}, nil)
+	require.NoError(t, err)
+	_, err = admin.SetKeyProjects(t.Context(), apiclient.SetKeyProjectsParameters{ID: key.ID}, api.SetKeyProjectsRequest{Projects: []string{"other"}}, nil)
+	require.NoError(t, err)
+	next.awaitCopies(t)
+
+	require.NoError(t, leader.process.Process.Kill())
+	<-leader.exited
+	*leader.exit = nil // killed on purpose
+	leadingWithin(t, next, lateTakeover)
+	agent := testapplication.DialAgentAt(t, next.serverURL, testapplication.AgentDial{Key: key.Key})
+
+	targets := agent.Hello(testapplication.NewHello()).PoolTargets
+	require.Len(t, targets, 1)
+	require.Equal(t, "other", targets[0].ProjectName)
+	listed, err := next.client(t, adminKey).GetAgents(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{"other"}, listed.Items[0].KeyProjects)
 }
 
 // freeze stops the server's process where it stands.
