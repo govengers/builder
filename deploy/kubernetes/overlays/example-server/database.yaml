@@ -6,18 +6,21 @@ metadata:
   name: builder-db
 spec:
   instances: 3
-  imageName: ghcr.io/cloudnative-pg/postgresql:18.7 # the version the record was written by, or newer
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie # the version the record was written by, or newer
   enablePDB: true
   primaryUpdateMethod: switchover # else an update of the operator costs minutes
   failoverDelay: 0
   switchoverDelay: 15
   smartShutdownTimeout: 0
+  stopDelay: 60 # a deleted instance whose PostgreSQL does not stop is killed after a minute, not after 30
   affinity:
     enablePodAntiAffinity: true
     podAntiAffinityType: required
     topologyKey: kubernetes.io/hostname
   probes:
     liveness:
+      # A hung instance that fails this probe is killed 5 s later, not after the pod's grace.
+      terminationGracePeriodSeconds: 5
       # It restarts a healthy primary when the cluster's API and one instance are slow at once; a cut-off
       # primary acknowledges no commit anyway.
       isolationCheck:

@@ -115,6 +115,9 @@ groups:
           severity: critical
         annotations:
           summary: "no server leads"
+          description: >-
+            If the database's primary hangs, delete its pod:
+            kubectl delete pod <primary> --grace-period=5 (not proven for a hung disk).
       - alert: BuilderTwoLeaders
         # More than one server says it leads: a former leader that has not noticed (design B161). Needs a
         # scrape every 15 s at most.
