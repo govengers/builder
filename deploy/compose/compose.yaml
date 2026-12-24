@@ -120,7 +120,7 @@ services:
       ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES: ${ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES:-8192}
       # The UI's session cookie without Secure: plain HTTP on a host other than localhost only (docs/ui.md).
       SESSION_INSECURE_COOKIE: ${SESSION_INSECURE_COOKIE:-false}
-      GOMEMLIMIT: ${GOMEMLIMIT:-920MiB}
+      GOMEMLIMIT: ${GOMEMLIMIT:-1860MiB}
     ports:
       # The API and the WebSocket in plain HTTP, on loopback unless BUILDER_BIND names the address a TLS proxy
       # reaches it on. The metrics port 9090 stays unpublished: scrape it from the compose network.
@@ -132,7 +132,7 @@ services:
       - type: bind
         source: ${DATA_DIRECTORY:-/var/lib/builder}
         target: ${DATA_DIRECTORY:-/var/lib/builder}
-    mem_limit: ${BUILDER_MEMORY:-1g}
+    mem_limit: ${BUILDER_MEMORY:-2g}
     healthcheck:
       # `server probe` asks /api/ready from inside the container; it needs no shell or curl in the image.
       test: ["CMD", "/server", "probe"]
@@ -209,7 +209,7 @@ services:
       REGISTRY_PASSWORD: ${REGISTRY_PASSWORD:-}
       # An empty volume of Docker's, so the pulls see the free space of Docker's own disk (B145).
       DOCKER_VOLUME_DIRECTORY: /docker-volume
-      GOMEMLIMIT: ${GOMEMLIMIT_AGENT:-920MiB}
+      GOMEMLIMIT: ${GOMEMLIMIT_AGENT:-1860MiB}
     volumes:
       # At the host's paths: the agent hands them to the Docker daemon as the sandboxes' mounts (B80). Its own
       # directory and the caches read-write, the server's repositories read-only (B92, B117). Both writable
@@ -235,7 +235,7 @@ services:
         source: docker-volume
         target: /docker-volume
         read_only: true
-    mem_limit: ${BUILDER_AGENT_MEMORY:-1g}
+    mem_limit: ${BUILDER_AGENT_MEMORY:-2g}
     healthcheck:
       test: ["CMD", "/builder", "agent", "probe"]
       interval: 10s

@@ -821,6 +821,9 @@ Lost connections, as measured on two hosts: a killed agent is noticed after abou
   `DEVELOPMENT_LOGS`) are fixed in `compose.yaml`, the rest come from `.env` with the defaults of the table.
   The tests of `cmd/server` (`configuration_test.go`) fail when the server's declarations, this table, the
   compose file and `.env.example` disagree on a name or a default.
+- The server's and the agent's containers have 2 GiB each (`BUILDER_MEMORY`, `BUILDER_AGENT_MEMORY`), far more
+  than the processes use: the kernel's cache of the checkouts' files and inodes counts against the limit too, and
+  at 1 GiB a host with 8 places ran into it all the time, so every checkout waited for the kernel to reclaim.
 - PostgreSQL publishes no port. A sandbox's egress is open in M1 (design B70), so nothing private may be
   reachable on the host's addresses.
 - The server mounts `/var/lib/builder` at the same path (design "Layout of a host's data") and runs as

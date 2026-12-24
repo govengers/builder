@@ -68,7 +68,7 @@ services:
       REGISTRY_PASSWORD: ${REGISTRY_PASSWORD:-}
       # An empty volume of Docker's, so the pulls see the free space of Docker's own disk (B145).
       DOCKER_VOLUME_DIRECTORY: /docker-volume
-      GOMEMLIMIT: ${GOMEMLIMIT_AGENT:-920MiB}
+      GOMEMLIMIT: ${GOMEMLIMIT_AGENT:-1860MiB}
     volumes:
       # At the host's paths: the agent hands them to the Docker daemon as the sandboxes' mounts (B80). Its own
       # directory and the caches; both exist, owned by 1000:1000, before the agent starts.
@@ -92,7 +92,7 @@ services:
     # /metrics for a Prometheus on another host; it has no authentication, so never on a public address.
     ports:
       - "${AGENT_METRICS_BIND:-127.0.0.1}:9091:9091"
-    mem_limit: ${BUILDER_AGENT_MEMORY:-1g}
+    mem_limit: ${BUILDER_AGENT_MEMORY:-2g}
     healthcheck:
       test: ["CMD", "/builder", "agent", "probe"]
       interval: 10s
