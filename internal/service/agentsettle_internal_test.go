@@ -181,7 +181,7 @@ func TestFramesAreTakenAfterTheCopiesBoundWhileTheSettledWaits(t *testing.T) {
 	t.Parallel()
 	waiting := newWaitingPair(t)
 	waiting.dispatch.mutex.Lock()
-	waiting.dispatch.closeCopy(waiting.id)
+	waiting.dispatch.finishCopy(waiting.id)
 	waiting.dispatch.mutex.Unlock()
 
 	waiting.logBytes(t, 0, 45)

@@ -77,6 +77,7 @@ func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *d
 	t.Helper()
 	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}, opened: true}
 	return &AgentDispatch{
+		hub:    &AgentHub{},
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]dispatched{},
 		inflight: map[uuid.UUID]int{}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]int64{}, takenMeanwhile: map[uuid.UUID]bool{},
 		verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, logs: newLogs(t), copies: map[uuid.UUID]*runCopy{},
@@ -276,7 +277,7 @@ func TestTheStartTakesUpTheCopiesOfRunsThatJustEnded(t *testing.T) {
 		return []model.Run{
 			{ID: recent, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 3}, CancelledAt: &endedRecently},
 			{ID: old, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}, FinishedAt: &endedLongAgo},
-			{ID: reported, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}, FinishedAt: &endedRecently, Stages: model.Stages{LogBytes: new(int64(0))}},
+			{ID: reported, AgentID: &agent.key, Assignment: &model.Assignment{Fence: 1}, FinishedAt: &endedRecently, Stages: model.Stages{LogBytes: new(int64(0)), Reported: &endedRecently}},
 			givenUpRun(lost, agent.key, model.SummaryLostAgent, endedRecently),
 			givenUpRun(restarted, agent.key, model.SummaryAgentRestarted, endedRecently),
 			givenUpRun(revoked, agent.key, model.SummaryAgentRevoked, endedRecently),

@@ -35,6 +35,7 @@ type PartsService struct {
 	emitter     wideevent.Emitter
 	leader      Leadership
 	logOwed     func(run uuid.UUID) bool
+	mender      *LogMender
 	partLogWait time.Duration
 	workers     runWorkers
 	mutex       sync.Mutex
@@ -54,6 +55,9 @@ type PartsServiceOptions struct {
 	Emitter    wideevent.Emitter
 	Leadership Leadership
 	LogOwed    func(run uuid.UUID) bool
+	// Mender claims a part's short log before it goes into the split run's (design B163); nil
+	// without standbys.
+	Mender *LogMender
 }
 
 // defaultPartLogWait bounds the wait for an ended part's whole log: an agent's copy closes within
@@ -70,8 +74,8 @@ func NewPartsService(options *PartsServiceOptions) (*PartsService, error) {
 		logOwed = func(uuid.UUID) bool { return false }
 	}
 	service := &PartsService{
-		logOwed: logOwed,
-		runs:    options.RunService, remote: options.Remote, logs: options.Logs, emitter: options.Emitter, leader: options.Leadership,
+		logOwed: logOwed, mender: options.Mender,
+		runs: options.RunService, remote: options.Remote, logs: options.Logs, emitter: options.Emitter, leader: options.Leadership,
 		partLogWait: defaultPartLogWait, late: map[uuid.UUID]time.Time{}, written: map[uuid.UUID]bool{},
 	}
 	service.workers = runWorkers{emitter: options.Emitter, leader: options.Leadership, event: "run.merge_parts", settle: service.Settle, final: finalError}
@@ -219,12 +223,7 @@ func (s *PartsService) Settle(ctx context.Context, id uuid.UUID) error {
 // waits on the logs' changes.
 func (s *PartsService) awaitLogs(ctx context.Context, parent uuid.UUID, late failedLogs) error {
 	again := s.workers.again(parent)
-	s.mutex.Lock()
-	wait := s.partLogWait
-	for part := range late {
-		wait = min(wait, s.partLogWait-time.Since(s.late[part]))
-	}
-	s.mutex.Unlock()
+	wait := s.waitFor(late)
 	waiting, stop := context.WithTimeout(ctx, max(wait, 0))
 	var followers sync.WaitGroup
 	defer followers.Wait()
@@ -233,7 +232,11 @@ func (s *PartsService) awaitLogs(ctx context.Context, parent uuid.UUID, late fai
 	for _, log := range late {
 		followers.Go(func() {
 			// no size is above the bound: it answers once the log is complete or pruned
-			_, _, _ = log.follower.Wait(waiting, math.MaxInt64) // the next look reads what happened
+			above := int64(math.MaxInt64)
+			if log.awaited > 0 {
+				above = log.awaited - 1
+			}
+			_, _, _ = log.follower.Wait(waiting, above) // the next look reads what happened
 			complete <- struct{}{}
 		})
 	}
@@ -245,6 +248,19 @@ func (s *PartsService) awaitLogs(ctx context.Context, parent uuid.UUID, late fai
 	case <-complete:
 	}
 	return nil
+}
+
+// waitFor is how long until one of the late logs is taken as far as it got.
+func (s *PartsService) waitFor(late failedLogs) time.Duration {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	wait := s.partLogWait
+	for part := range late {
+		if since, found := s.late[part]; found { // timed by the merge itself, without standbys
+			wait = min(wait, s.partLogWait-time.Since(since))
+		}
+	}
+	return wait
 }
 
 // overdue says whether the merge has waited for the part's log for partLogWait: it is taken as
@@ -318,8 +334,9 @@ func (s *PartsService) abort(ctx context.Context, parent model.Run, parts []mode
 }
 
 // merge takes the ended parts into the split run's log, inserts the followers that are due by
-// then, which it says with inserted, and, once all parts are in, finishes the split run. It answers the logs, still followed, of the ended parts it left out because theirs is not
-// complete yet; the caller closes them.
+// then, which it says with inserted, and, once all parts are in, finishes the split run. It answers
+// the logs, still followed, of the ended parts it left out because theirs is not complete yet; the
+// caller closes them.
 func (s *PartsService) merge(ctx context.Context, parent model.Run, parts []model.Run) (late failedLogs, inserted bool, err error) {
 	pending := slices.DeleteFunc(slices.Clone(parts), func(part model.Run) bool { return !part.Unmerged() })
 	slices.SortStableFunc(pending, func(left, right model.Run) int { return endedAt(left).Compare(endedAt(right)) })
@@ -460,6 +477,10 @@ func (s *PartsService) takeAll(ctx context.Context, parent model.Run, parts, pen
 type failedLog struct {
 	follower *runlog.Follower
 	size     int64
+	// awaited is the length a late log is waited for to reach, 0 where its end is.
+	awaited int64
+	// lacking is how many bytes of the recorded length are not here (B163).
+	lacking int64
 	// unended says the log's last line has no line break, which its block adds.
 	unended bool
 }
@@ -479,44 +500,81 @@ func (l failedLogs) close() error {
 // A log an agent still owes is not ended here: the dispatcher ends it once its copy says so.
 func (s *PartsService) failedLogs(ctx context.Context, pending []model.Run) (logs, late failedLogs, err error) {
 	logs, late = failedLogs{}, failedLogs{}
+	s.claim(ctx, pending)
 	for _, part := range pending {
 		if part.Verdict == model.VerdictGreen || s.isWritten(part.ID) {
 			continue
 		}
-		follower, err := s.logs.Follow(part.ID)
-		if errors.Is(err, runlog.ErrPruned) {
-			continue
-		}
-		if err != nil {
+		if err := s.openPartLog(ctx, part, logs, late); err != nil {
 			return logs, late, err
 		}
-		// followed before the question, so the end of one owed now reaches the follower
-		owed := s.logOwed(part.ID)
-		if !owed {
-			s.logs.End(part.ID) // the part ended: what is left is its writer's close
-		}
-		size, complete, err := follower.State()
-		switch {
-		case err != nil: // pruned since it was opened: the part's line alone
-			if err := follower.Close(); err != nil {
-				return logs, late, err
-			}
-			continue
-		case complete:
-		case s.overdue(part.ID):
-			wideevent.FromContext(ctx).Bool("run.part_log_incomplete", true)
-		default:
-			late[part.ID] = failedLog{follower: follower}
-			continue
-		}
-		logs[part.ID] = failedLog{follower: follower, size: size}
-		unended, err := unendedLine(follower, size)
-		if err != nil {
-			return logs, late, fmt.Errorf("read the log of part %s: %w", part.ID, err)
-		}
-		logs[part.ID] = failedLog{follower: follower, size: size, unended: unended}
 	}
 	return logs, late, nil
+}
+
+// claim has the logs of the failed parts that are short here claimed, all at once.
+func (s *PartsService) claim(ctx context.Context, parts []model.Run) {
+	var short []OwedLog
+	for _, part := range parts {
+		if log, found := runLogOf(part); found && part.Verdict != model.VerdictGreen && !s.isWritten(part.ID) {
+			short = append(short, log)
+		}
+	}
+	s.mender.Claim(ctx, short...)
+}
+
+// openPartLog puts one failed part's log into logs, or into late while more of it is waited for:
+// while its writer has it, and on a server with standbys, where its length is recorded, only while
+// it is claimed and shorter (design B163).
+func (s *PartsService) openPartLog(ctx context.Context, part model.Run, logs, late failedLogs) error {
+	follower, err := s.logs.Follow(part.ID)
+	if errors.Is(err, runlog.ErrPruned) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// followed before the question, so the end of one owed now reaches the follower
+	owed := s.logOwed(part.ID)
+	state, recorded, err := s.owedPart(part)
+	if errors.Is(err, runlog.ErrPruned) {
+		return follower.Close()
+	}
+	if err != nil {
+		return errors.Join(err, follower.Close())
+	}
+	if !owed {
+		s.logs.End(part.ID) // the part ended: what is left is its writer's close
+	}
+	size, complete, err := follower.State()
+	switch {
+	case err != nil: // pruned since it was opened: the part's line alone
+		return follower.Close()
+	case complete || recorded > 0 && !state.waiting:
+	case s.mender == nil && s.overdue(part.ID):
+		wideevent.FromContext(ctx).Bool("run.part_log_incomplete", true)
+	default:
+		late[part.ID] = failedLog{follower: follower, awaited: recorded}
+		return nil
+	}
+	whole := failedLog{follower: follower, size: size, lacking: max(state.want-size, 0)}
+	logs[part.ID] = whole
+	if whole.unended, err = unendedLine(follower, size); err != nil {
+		return fmt.Errorf("read the log of part %s: %w", part.ID, err)
+	}
+	logs[part.ID] = whole
+	return nil
+}
+
+// owedPart is how a part's claimed log stands on a server with standbys, and its recorded length,
+// 0 without one.
+func (s *PartsService) owedPart(part model.Run) (Owing, int64, error) {
+	log, found := runLogOf(part)
+	if s.mender == nil || !found || log.Length == nil {
+		return Owing{}, 0, nil
+	}
+	state, err := s.mender.Owed(log)
+	return state, state.want, err
 }
 
 // unendedLine says whether the log of size bytes ends within a line.
@@ -595,11 +653,9 @@ func (s *PartsService) take(ctx context.Context, parent uuid.UUID, part model.Ru
 
 // writeBlock appends an ended part's line, and a failed one's log, to the split run's log.
 func (s *PartsService) writeBlock(parent uuid.UUID, part model.Run, log failedLog, limit int64) error {
-	block := bytes.NewBufferString(partLine(part))
-	if log.size > 0 {
-		if err := partLog(block, part, log, limit); err != nil {
-			return err
-		}
+	block := &bytes.Buffer{}
+	if err := partBlock(block, part, log, limit); err != nil {
+		return err
 	}
 	return s.append(parent, func(writer *runlog.Writer) error {
 		_, err := writer.Write(block.Bytes())
@@ -621,6 +677,20 @@ func (s *PartsService) setWritten(part uuid.UUID, written bool) {
 		return
 	}
 	delete(s.written, part)
+}
+
+// partBlock appends an ended part's block to block: its line, and a failed one's log.
+func partBlock(block *bytes.Buffer, part model.Run, log failedLog, limit int64) error {
+	block.WriteString(partLine(part))
+	if log.size > 0 {
+		if err := partLog(block, part, log, limit); err != nil {
+			return err
+		}
+	}
+	if log.lacking > 0 {
+		fmt.Fprintf(block, "[builder] %d bytes of this part's log are missing here\n", log.lacking)
+	}
+	return nil
 }
 
 // partLine says how a part ended.

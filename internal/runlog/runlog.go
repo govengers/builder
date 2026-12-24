@@ -77,6 +77,7 @@ func keyOf(run uuid.UUID, generation int64) logKey {
 type entry struct {
 	size      int64
 	writing   bool
+	late      bool // its writer is waited for by nobody
 	ended     bool
 	followers int
 	// pruned: housekeeping took the log (B75); its followers end and no new one starts while
@@ -174,7 +175,7 @@ func (l *Logs) claim(key logKey, size int64) error {
 	if current.writing {
 		return fmt.Errorf("runlog: the log of run %s has a writer already: %w", key.run, ErrWriting)
 	}
-	current.writing, current.size, current.released = true, size, make(chan struct{})
+	current.writing, current.late, current.size, current.released = true, false, size, make(chan struct{})
 	return nil
 }
 
@@ -356,11 +357,32 @@ func (l *Logs) held(key logKey, parent uuid.UUID) (Look, error) {
 	if current == nil {
 		return Look{}, nil
 	}
-	look := Look{Claimed: current.writing, Changed: current.changed}
-	if current.writing {
+	look := Look{Claimed: current.writing && !current.late, Changed: current.changed}
+	if look.Claimed {
 		look.Size, look.Released = current.size, current.released
 	}
 	return look, nil
+}
+
+// late takes the claim off a log whose writer stays.
+func (l *Logs) late(key logKey) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if current, found := l.entries[key]; found && current.writing && !current.late {
+		current.late = true
+		close(current.released)
+		current.wake()
+	}
+}
+
+// awaited gives the log of a writer that stays its claim back.
+func (l *Logs) awaited(key logKey) {
+	l.mutex.Lock()
+	defer l.mutex.Unlock()
+	if current, found := l.entries[key]; found && current.writing && current.late {
+		current.late, current.released = false, make(chan struct{})
+		current.wake()
+	}
 }
 
 // Wake wakes what waits on the run's log: the record says more of it.
@@ -428,7 +450,9 @@ func (l *Logs) closed(key logKey, size int64) {
 		return
 	}
 	current.size, current.writing = size, false
-	close(current.released)
+	if !current.late {
+		close(current.released)
+	}
 	current.wake()
 	l.release(key, current)
 }
@@ -436,4 +460,10 @@ func (l *Logs) closed(key logKey, size int64) {
 func (e *entry) wake() {
 	close(e.changed)
 	e.changed = make(chan struct{})
+}
+
+// FileSize is the size of the file of one generation of a log, 0 without one, whatever its writer
+// has counted.
+func (l *Logs) FileSize(run uuid.UUID, generation int64) (int64, error) {
+	return l.sizeOf(keyOf(run, generation))
 }

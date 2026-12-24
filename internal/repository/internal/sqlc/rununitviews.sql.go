@@ -193,7 +193,7 @@ func (q *Queries) GetAttemptStanding(ctx context.Context, arg GetAttemptStanding
 const getRunUnitJournal = `-- name: GetRunUnitJournal :one
 SELECT runs.state AS run_state, run_files.pruned_at AS files_pruned_at, run_unit_logs.length, run_unit_logs.build_done,
     run_unit_logs.settled, build.id AS build_id, build.fence AS build_fence, build.state AS build_state,
-    build.agent_stages AS build_stages
+    build.agent_stages AS build_stages, build.log_bytes AS build_log_bytes
 FROM runs
 LEFT JOIN run_files ON run_files.run_id = runs.id
 LEFT JOIN run_unit_logs ON run_unit_logs.run_id = runs.id
@@ -213,6 +213,7 @@ type GetRunUnitJournalRow struct {
 	BuildFence    *int64
 	BuildState    *string
 	BuildStages   []byte
+	BuildLogBytes *int64
 }
 
 // What the writer and a reader of a units run's own log go by, read in one statement: the run, its
@@ -230,6 +231,7 @@ func (q *Queries) GetRunUnitJournal(ctx context.Context, runID uuid.UUID) (GetRu
 		&i.BuildFence,
 		&i.BuildState,
 		&i.BuildStages,
+		&i.BuildLogBytes,
 	)
 	return i, err
 }
@@ -265,7 +267,8 @@ func (q *Queries) ListRunUnitLogsOwed(ctx context.Context, arg ListRunUnitLogsOw
 
 const listUnloggedRunUnits = `-- name: ListUnloggedRunUnits :many
 SELECT run_units.unit, run_units.attempt, run_units.assignment_id, run_units.outcome, run_units.source, run_units.notice,
-    run_units.duration_ms, run_units.log, api_keys.name AS agent_name, assignments.log_bytes, assignments.fence
+    run_units.duration_ms, run_units.log, api_keys.name AS agent_name, assignments.log_bytes, assignments.fence,
+    assignments.agent_id, assignments.state AS assignment_state, assignments.ended_at, assignments.summary
 FROM run_units
 LEFT JOIN assignments ON assignments.id = run_units.assignment_id
 LEFT JOIN api_keys ON api_keys.id = assignments.agent_id
@@ -283,21 +286,25 @@ type ListUnloggedRunUnitsParams struct {
 }
 
 type ListUnloggedRunUnitsRow struct {
-	Unit         string
-	Attempt      int64
-	AssignmentID *uuid.UUID
-	Outcome      *string
-	Source       *string
-	Notice       *string
-	DurationMs   *int64
-	Log          *string
-	AgentName    *string
-	LogBytes     *int64
-	Fence        *int64
+	Unit            string
+	Attempt         int64
+	AssignmentID    *uuid.UUID
+	Outcome         *string
+	Source          *string
+	Notice          *string
+	DurationMs      *int64
+	Log             *string
+	AgentName       *string
+	LogBytes        *int64
+	Fence           *int64
+	AgentID         *uuid.UUID
+	AssignmentState *string
+	EndedAt         *time.Time
+	Summary         *string
 }
 
 // The run's decided attempts whose line its log lacks, in the order they ended (B128), with what
-// the line says and how much log their agent reported.
+// the line says and what their assignment says of its log, for the whole page at once.
 func (q *Queries) ListUnloggedRunUnits(ctx context.Context, arg ListUnloggedRunUnitsParams) ([]ListUnloggedRunUnitsRow, error) {
 	rows, err := q.db.Query(ctx, listUnloggedRunUnits, arg.RunID, arg.Maximum)
 	if err != nil {
@@ -319,6 +326,10 @@ func (q *Queries) ListUnloggedRunUnits(ctx context.Context, arg ListUnloggedRunU
 			&i.AgentName,
 			&i.LogBytes,
 			&i.Fence,
+			&i.AgentID,
+			&i.AssignmentState,
+			&i.EndedAt,
+			&i.Summary,
 		); err != nil {
 			return nil, err
 		}

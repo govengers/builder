@@ -103,6 +103,13 @@ func (c *Copier) Append(offset int64, data []byte) (size int64, err error) {
 // bounds it is protocol.MaximumLogBytes, the agent's own.
 func (l *Logs) CopyBound() int64 { return int64(l.head + l.tail + copySlack) }
 
+// Late says that nobody waits for what the copy still takes: followers and Look see the log as
+// one no writer claims, while its bytes go on being written.
+func (c *Copier) Late() { c.logs.late(c.log) }
+
+// Awaited undoes Late: what is still to come is waited for again.
+func (c *Copier) Awaited() { c.logs.awaited(c.log) }
+
 // Size is the bytes the copy holds.
 func (c *Copier) Size() int64 { return c.written.Load() }
 

@@ -22,7 +22,7 @@ func (r *RunRepository) UnitJournal(ctx context.Context, run uuid.UUID) (*model.
 		journal.Length, journal.BuildDone, journal.Owed = *row.Length, *row.BuildDone, !*row.Settled
 	}
 	if row.BuildID != nil {
-		journal.Build = &model.BuildLogSource{ID: *row.BuildID, Fence: *row.BuildFence, State: model.AssignmentState(*row.BuildState), Stages: agentStagesFrom(row.BuildStages)}
+		journal.Build = &model.BuildLogSource{ID: *row.BuildID, Fence: *row.BuildFence, State: model.AssignmentState(*row.BuildState), Stages: agentStagesFrom(row.BuildStages), LogBytes: row.BuildLogBytes}
 	}
 	return journal, nil
 }

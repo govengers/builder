@@ -1,6 +1,7 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,9 +27,13 @@ type LogService struct {
 	readers prometheus.Gauge
 	dropped prometheus.Counter
 	logOwed func(run uuid.UUID) bool
+	mender  *LogMender
 	// found, nil outside tests, is called once a unit's attempt is read, before its log is
 	// followed.
 	found func()
+	// standingRead, nil outside tests, is called once a waiting reader read how an attempt stands,
+	// before it looks at the log again.
+	standingRead func()
 }
 
 // LogServiceOptions are the dependencies of a LogService; all are required but Leadership, nil for
@@ -40,7 +45,10 @@ type LogServiceOptions struct {
 	Leadership Leadership
 	// LogOwed says whether an agent may still send bytes of an ended run's log (Agents.OwesLog);
 	// nil where no log is owed.
-	LogOwed    func(run uuid.UUID) bool
+	LogOwed func(run uuid.UUID) bool
+	// Mender claims an ended log that is short here before it is read, and says at its end what
+	// is missing (design B163); nil on a server without standbys.
+	Mender     *LogMender
 	Registerer prometheus.Registerer
 	Namespace  string
 }
@@ -51,7 +59,7 @@ func NewLogService(options *LogServiceOptions) (*LogService, error) {
 		return nil, errors.New("log service: RunService, Logs and Registerer are required")
 	}
 	service := &LogService{
-		runs: options.RunService, units: options.Units, logs: options.Logs, leader: options.Leadership, logOwed: options.LogOwed,
+		runs: options.RunService, units: options.Units, logs: options.Logs, leader: options.Leadership, logOwed: options.LogOwed, mender: options.Mender,
 		readers: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: options.Namespace, Subsystem: "log", Name: "readers", Help: "Readers following a run's log now.",
 		}),
@@ -97,6 +105,10 @@ type LogReader struct {
 	generation int64
 	// wait, nil for the log of a run that is not a units run, waits by the record (B128).
 	wait func(ctx context.Context, offset int64) (int64, bool, error)
+	// log is the id the log is stored under; short what a complete one lacks, nil for nothing to
+	// say (design B163).
+	log   uuid.UUID
+	short *shortfall
 }
 
 // readerLook bounds how long a waiting reader of a units run's logs goes without asking the
@@ -138,7 +150,13 @@ func (s *LogService) Follow(ctx context.Context, run uuid.UUID) (*LogReader, err
 		reader.answer = []byte(current.AnswerLine())
 	case current.IsUnits():
 		reader.wait = reader.waitJournal
-	case current.State.Ended() && (s.logOwed == nil || !s.logOwed(run)):
+	case current.State.Ended():
+		if log, found := runLogOf(*current); found && s.mender != nil {
+			s.mender.Claim(ctx, log) // short here after a takeover (design B163)
+		}
+		if s.logOwed != nil && s.logOwed(run) {
+			break
+		}
 		// A log an agent still owes is not ended here: the dispatcher ends it (B89). Ending it would
 		// complete it, for this reader and for a split run's merge, before its first byte.
 		s.logs.End(run)
@@ -170,7 +188,7 @@ func (s *LogService) follow(ctx context.Context, run, log uuid.UUID, generation 
 		return nil, nil, errors.Join(fmt.Errorf("the log of run %s: %w", run, model.ErrFilesPruned), follower.Close())
 	}
 	s.readers.Inc()
-	return &LogReader{Follower: follower, run: run, service: s}, current, nil
+	return &LogReader{Follower: follower, run: run, log: log, service: s}, current, nil
 }
 
 // Wait blocks until the log holds more than offset bytes, or is complete, and answers its size
@@ -186,6 +204,9 @@ func (r *LogReader) Wait(ctx context.Context, offset int64) (int64, bool, error)
 		wait = r.Follower.Wait
 	}
 	size, complete, err := wait(ctx, offset)
+	if err == nil && complete && r.service.mender != nil {
+		err = r.measure(ctx, size)
+	}
 	if err != nil || !complete || size > 0 || r.Kind != "" {
 		return size, complete, err
 	}
@@ -225,9 +246,93 @@ func (r *LogReader) waitJournal(ctx context.Context, offset int64) (int64, bool,
 	}
 }
 
+// shortfall is what a complete log of size bytes may lack.
+type shortfall struct {
+	length, size int64
+	// lost is a log given up with its agent, of which the record has no length.
+	lost bool
+}
+
+// agentStopped is what a reader is told of a log whose agent was given up: there is no length to
+// count against.
+const agentStopped = "\n[builder] the agent did not finish this run: the end of its log may be missing\n"
+
+// measure holds a complete log of size bytes against what the record says of it. A units run's is
+// measured by its journal.
+func (r *LogReader) measure(ctx context.Context, size int64) error {
+	if r.answer != nil {
+		return nil
+	}
+	var length *int64
+	var lost bool
+	if r.Kind != "" {
+		assignment, err := r.service.runs.AssignmentByID(ctx, r.log)
+		if err != nil || assignment.Fence != r.generation {
+			return err
+		}
+		length, lost = assignment.LogBytes, lostItsLog(assignment.State, assignment.Outcome.Summary)
+	} else {
+		run, err := r.service.read(ctx, r.run)
+		if err != nil || run.IsUnits() {
+			return err
+		}
+		length, lost = run.Stages.LogBytes, owesNoLogEnd(*run)
+	}
+	switch {
+	case length != nil:
+		r.short = &shortfall{length: min(*length, r.service.logs.CopyBound()), size: size}
+	case lost:
+		r.short = &shortfall{size: size, lost: true}
+	}
+	return nil
+}
+
+// Lacking is the line a reader that stands at offset gets before the end frame of a log this server
+// does not have whole, nil for none. It is never part of the log (design B163).
+func (r *LogReader) Lacking(offset int64) []byte {
+	if r.short == nil {
+		return nil
+	}
+	if missing := r.short.length - max(offset, r.short.size); missing > 0 {
+		return fmt.Appendf(nil, "\n[builder] %d bytes of this log are missing here\n", missing)
+	}
+	if r.short.lost {
+		return []byte(agentStopped)
+	}
+	return nil
+}
+
+// PastEndIsEnd says whether an offset past the end of the complete log is answered with its end
+// frame: a reader may have read more of it from the former leader (design B163).
+func (r *LogReader) PastEndIsEnd() bool { return r.service.mender != nil }
+
+// claimAttempt claims the log of an execution the record shows ended, and says whether it did.
+func (r *LogReader) claimAttempt(ctx context.Context) (bool, error) {
+	assignment, err := r.service.runs.AssignmentByID(ctx, r.log)
+	if err != nil {
+		return false, err
+	}
+	log, ended := assignmentLogOf(*assignment)
+	if !ended || assignment.Fence != r.generation {
+		return false, nil
+	}
+	r.service.mender.Claim(ctx, log)
+	return true, nil
+}
+
+// claimEnded claims the log once the record shows the execution ended, unless claimed says that is
+// done; it says whether it is now.
+func (r *LogReader) claimEnded(ctx context.Context, standing model.AttemptStanding, claimed bool) (bool, error) {
+	if claimed || standing.State == model.AssignmentStateAssigned {
+		return claimed, nil
+	}
+	return r.claimAttempt(ctx)
+}
+
 // waitAttempt is Wait of a build's or unit's log, the file of one fence of its assignment: more
 // comes while the record says the attempt is under way or somebody claims to write it.
 func (r *LogReader) waitAttempt(ctx context.Context, assignment uuid.UUID, offset int64) (int64, bool, error) {
+	claimed := r.service.mender == nil
 	for {
 		look, err := r.service.logs.Look(assignment, r.generation, r.run)
 		if err != nil || look.Size > offset {
@@ -239,21 +344,30 @@ func (r *LogReader) waitAttempt(ctx context.Context, assignment uuid.UUID, offse
 		if err != nil {
 			return 0, false, err
 		}
-		// after the record: a log nobody claims now, of an attempt the record ended, is final
-		look, err = r.service.logs.Look(assignment, r.generation, r.run)
-		if err != nil || look.Size > offset {
-			return look.Size, false, err
+		if r.service.standingRead != nil {
+			r.service.standingRead()
 		}
-		switch judgeAttempt(*standing, r.generation, look.Claimed) {
+		if claimed, err = r.claimEnded(ctx, *standing, claimed); err != nil {
+			return 0, false, err
+		}
+		// after the record: a log nobody claims now, of an attempt the record ended, is final
+		now, err := r.service.logs.Look(assignment, r.generation, r.run)
+		if err != nil || now.Size > offset {
+			return now.Size, false, err
+		}
+		switch judgeAttempt(*standing, r.generation, now.Claimed) {
 		case logTakenBack:
-			return look.Size, false, ErrTakenBack
+			return now.Size, false, ErrTakenBack
 		case logPruned, logComplete:
 			ending := attemptEnding(*standing)
 			r.ending = func(context.Context) (LogEnding, error) { return ending, nil }
-			return look.Size, true, nil
+			return now.Size, true, nil
 		case logComing, logClaimed:
 		}
-		if err := awaitChange(ctx, look.Changed, look.Released); err != nil {
+		// the channels taken before the record was read, so what changed meanwhile wakes; a
+		// claim made since has its own
+		changed, released := cmp.Or(look.Changed, now.Changed), cmp.Or(look.Released, now.Released)
+		if err := awaitChange(ctx, changed, released); err != nil {
 			return look.Size, false, err
 		}
 	}

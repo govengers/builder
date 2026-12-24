@@ -128,16 +128,24 @@ func (r *RunUnitRepository) Unlogged(ctx context.Context, run uuid.UUID) ([]mode
 	}
 	views := make([]model.RunUnitView, len(rows))
 	for index, row := range rows {
-		views[index] = viewOf(viewColumns{
-			run: run, unit: row.Unit, attempt: row.Attempt, assignment: row.AssignmentID, outcome: row.Outcome, source: row.Source,
-			notice: row.Notice, durationMs: row.DurationMs, log: row.Log, agent: row.AgentName,
-		})
-		views[index].LogBytes = row.LogBytes
-		if row.Fence != nil {
-			views[index].LogFence = *row.Fence
-		}
+		views[index] = lineView(run, row)
 	}
 	return views, nil
+}
+
+// lineView is what an attempt's line in its run's log says.
+func lineView(run uuid.UUID, row sqlc.ListUnloggedRunUnitsRow) model.RunUnitView {
+	view := viewOf(viewColumns{
+		run: run, unit: row.Unit, attempt: row.Attempt, assignment: row.AssignmentID, outcome: row.Outcome, source: row.Source,
+		notice: row.Notice, durationMs: row.DurationMs, log: row.Log, agent: row.AgentName,
+	})
+	if row.AssignmentID != nil && row.Fence != nil && row.AgentID != nil && row.AssignmentState != nil && row.Summary != nil {
+		view.Execution = &model.Assignment{
+			ID: *row.AssignmentID, Run: run, Agent: *row.AgentID, Fence: *row.Fence, State: model.AssignmentState(*row.AssignmentState),
+			EndedAt: row.EndedAt, Outcome: model.Outcome{Summary: *row.Summary}, LogBytes: row.LogBytes,
+		}
+	}
+	return view
 }
 
 // CommitLog counts a part appended to a run's log and marks the units whose lines are in it, all

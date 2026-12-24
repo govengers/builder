@@ -323,7 +323,7 @@ func TestASettledUnitsCopyIsOfItsOwnFence(t *testing.T) {
 	dispatch.takeUnitRun(run)
 	dispatch.takeUnit(unit, dispatch.unitRuns)
 	dispatch.mutex.Lock()
-	dispatch.closeCopy(unit.ID) // as a server that did not open one yet
+	dispatch.finishCopy(unit.ID) // as a server that did not open one yet
 	dispatch.mutex.Unlock()
 	dispatch.Pause(true)
 	recordOf(dispatch, func() []model.Run { return []model.Run{run} }, func() []model.Assignment { return nil })

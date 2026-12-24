@@ -145,7 +145,7 @@ func TestAnOldFencesEndLeavesTheNewerFencesLog(t *testing.T) {
 	retry()
 
 	require.Equal(t, int64(2), dispatch.running[unit.ID].fence)
-	defer dispatch.closeCopy(unit.ID)
+	defer dispatch.finishCopy(unit.ID)
 	for _, frame := range []struct {
 		key   uuid.UUID
 		fence int64

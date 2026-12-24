@@ -156,6 +156,8 @@ type DispatcherOptions struct {
 	Agents Agents
 	// UnitLogs writes the logs of units runs (B128), nil where none is executed.
 	UnitLogs *UnitLogService
+	// Mender makes a part's log whole before it is merged (design B163); nil without standbys.
+	Mender *LogMender
 	// Leadership, when set, leads the dispatcher (B81): it starts paused, its first Resume is the
 	// start's reconciliation, and its writes are fenced by the leadership. Without one, Run
 	// reconciles at its start and nothing pauses.
@@ -174,6 +176,7 @@ func hostAfterFunc(delay time.Duration, work func()) (stop func() bool) {
 // still owed.
 func dispatcherParts(options *DispatcherOptions, logOwed func(run uuid.UUID) bool) (*PartsService, error) {
 	return NewPartsService(&PartsServiceOptions{
+		Mender:     options.Mender,
 		RunService: options.RunService, Remote: options.IntakeService.remote, Logs: options.Logs, Emitter: options.Emitter, Leadership: options.Leadership, LogOwed: logOwed,
 	})
 }

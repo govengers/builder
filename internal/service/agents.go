@@ -80,7 +80,10 @@ type AgentObserver interface {
 // ended (B83, B86).
 type AgentWelcome struct {
 	Assignments []protocol.Assign
-	Settled     []protocol.Settled
+	// Resends ask for the bytes of the logs of held pairs that this server lacks; they go before
+	// the settled frames.
+	Resends []protocol.Resend
+	Settled []protocol.Settled
 	// Sent, if set, is called once the welcome and its settled frames went out: frames for the
 	// connection wait until then.
 	Sent func()

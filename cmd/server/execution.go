@@ -303,6 +303,7 @@ const (
 
 // dispatching are the services the dispatcher dispatches through.
 type dispatching struct {
+	mender     *service.LogMender
 	intake     *service.IntakeService
 	executions *service.ExecutionService
 	answers    *service.AnswerService
@@ -343,6 +344,7 @@ func newDispatcher(options *applicationOptions, businessServices *services, with
 func dispatcherOptions(options *applicationOptions, businessServices *services, with *dispatching) *service.DispatcherOptions {
 	values := options.Execution
 	return &service.DispatcherOptions{
+		Mender:     with.mender,
 		RunService: businessServices.runs, IntakeService: with.intake, ExecutionService: with.executions, AnswerService: with.answers,
 		Sandboxes: with.reached.serverSandboxes(), Logs: with.reached.logs, Leadership: options.Leader, Confirm: options.Leader.Confirm, Emitter: options.Emitter,
 		Slots: values.runsAtOnce, WaitingDeadline: time.Duration(values.waitingDeadlineSeconds) * time.Second,
@@ -356,8 +358,24 @@ func dispatcherOptions(options *applicationOptions, businessServices *services, 
 func unitLogsOf(options *applicationOptions, businessServices *services, with *dispatching) (*service.UnitLogService, error) {
 	return service.NewUnitLogService(&service.UnitLogServiceOptions{
 		RunRepository: businessServices.runRecords, RunUnitRepository: businessServices.unitRecords, Logs: with.reached.logs,
-		Emitter: options.Emitter, Leadership: options.Leader,
+		Emitter: options.Emitter, Leadership: options.Leader, Mender: with.mender,
 	})
+}
+
+// logServiceOf serves the logs to their readers. Only a server with standbys makes ended logs
+// whole after a takeover (B163), with the mender it answers too; no other server is asked for a log
+// yet.
+func logServiceOf(options *applicationOptions, businessServices *services, logs *runlog.Logs) (served *service.LogService, mender *service.LogMender, err error) {
+	if options.Standbys {
+		if mender, err = service.NewLogMender(logs, nil); err != nil {
+			return nil, nil, err
+		}
+	}
+	served, err = service.NewLogService(&service.LogServiceOptions{
+		RunService: businessServices.runs, Units: businessServices.unitViews, Logs: logs, Leadership: options.Leader, Registerer: options.Metrics,
+		Namespace: server.Namespace, LogOwed: businessServices.slots.owesLog, Mender: mender,
+	})
+	return served, mender, err
 }
 
 // agentsOf are the dispatcher's Agents of EXECUTION=agent, nil for M1's executor (B80).
@@ -389,6 +407,7 @@ func agentDispatchOptions(options *applicationOptions, businessServices *service
 		AgentHub: businessServices.agents, RunService: businessServices.runs, Logs: with.reached.logs, Emitter: options.Emitter,
 		Stages: with.executions, Registerer: options.Metrics, Namespace: server.Namespace, CacheWriters: businessServices.keys,
 		Units:      businessServices.units,
+		Mender:     with.mender,
 		Acquired:   options.Leader.AcquiredAt,
 		Assignable: with.catchUp.assignable(),
 		NoAffinity: !options.Execution.affinity,
@@ -459,14 +478,11 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 	if err != nil {
 		return nil, err
 	}
-	logService, err := service.NewLogService(&service.LogServiceOptions{
-		RunService: businessServices.runs, Units: businessServices.unitViews, Logs: logs, Leadership: options.Leader, Registerer: options.Metrics, Namespace: server.Namespace,
-		LogOwed: businessServices.slots.owesLog,
-	})
+	logService, mender, err := logServiceOf(options, businessServices, logs)
 	if err != nil {
 		return nil, err
 	}
-	with := &dispatching{intake: intake, executions: executions, answers: answers, reached: reached, catchUp: catching}
+	with := &dispatching{mender: mender, intake: intake, executions: executions, answers: answers, reached: reached, catchUp: catching}
 	dispatcher, err := newDispatcher(options, businessServices, with, feedErrors)
 	if err != nil {
 		return nil, err

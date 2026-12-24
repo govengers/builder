@@ -27,15 +27,28 @@ type runCopy struct {
 	ending     bool
 	stop       func() bool // the logCompletion timer of an ended run
 	end        int64       // the length of the agent's closed file (logEnd), -1 before
+	// length is the recorded length of a log claimed for it, nil otherwise (B163); holds is what
+	// the copy has grown to, at grewAt: a frame that adds nothing is no growth.
+	length  *int64
+	claimed bool // for a log short here: it stays while its bytes arrive
+	holds   int64
+	grewAt  time.Time
 	// asked is the offset the last resend asked for, at askedAt, of the agent's connection
 	// askedOf: a gap is asked for once of a connection until the copy moves past it or
 	// resendAgain passed, and the next connection is asked anew.
 	asked, askedOf int64
 	askedAt        time.Time
+	// asking says that the claim's one question to the other servers is out, which has its own
+	// bound, and overdue that the claim's time ran out meanwhile.
+	asking, overdue bool
 }
 
 // resendAgain is how long a resend of one offset stands before it is asked again.
 const resendAgain = 2 * time.Second
+
+// copySettling is how long after its last byte a copy whose bound passed stays, while its bytes
+// arrive (B163).
+const copySettling = 5 * time.Second
 
 // logCompletion bounds how long the copy of an ended run waits for the agent's logEnd (B89).
 const logCompletion = 60 * time.Second
@@ -86,7 +99,10 @@ func (d *AgentDispatch) claimLog(id uuid.UUID, owner dispatched, generation int6
 	}
 	if current.copier == nil {
 		if copier, err := d.logs.Copy(id, current.generation); err == nil {
-			current.copier = copier // another writer has the log otherwise: none of this owner
+			current.copier, current.holds = copier, copier.Size() // another writer has the log otherwise: none of this owner
+			if state := d.claims[logClaimKey{id, current.fence}]; state == claimOver || state == logWhole {
+				copier.Late() // nothing of it is waited for: bytes are taken, nobody waits for them
+			}
 		}
 	}
 	return current
@@ -154,9 +170,20 @@ func (d *AgentDispatch) copied(run uuid.UUID, measured *runCopy, size int64) {
 		}
 	}
 	send = d.decide(settlePair{agent: measured.agent, assignment: run, fence: measured.fence})
-	if current := d.copies[run]; current != nil && current == measured && current.ending && current.end >= 0 && size >= current.end {
-		d.closeCopy(run)
+	if current := d.copies[run]; current != nil && current == measured {
+		if size > current.holds {
+			current.holds, current.grewAt = size, time.Now()
+		}
+		if current.ending && current.complete(size) {
+			d.finishCopy(run)
+		}
 	}
+}
+
+// complete says whether a copy of size bytes has all that is to come: what the agent's logEnd
+// named, or the recorded length it was claimed for.
+func (c *runCopy) complete(size int64) bool {
+	return c.end >= 0 && size >= c.end || c.length != nil && size >= *c.length
 }
 
 // copySize is the bytes the leader has of the run's log: its copy's, else its file's (a copy of an
@@ -309,6 +336,9 @@ func lostItsLog(state model.AssignmentState, summary string) bool {
 
 // endCopyIn is endCopy with the completion's bound after delay; the caller holds the mutex.
 func (d *AgentDispatch) endCopyIn(run uuid.UUID, owner dispatched, delay time.Duration) {
+	if _, claimed := d.claims[logClaimKey{run, owner.fence}]; claimed {
+		return // a claim has the log's copy, or nothing is waited for (B163)
+	}
 	d.endLogIn(run, owner, cmp.Or(owner.generation, d.generationOf(run, owner.fence)), delay)
 }
 
@@ -319,7 +349,7 @@ func (d *AgentDispatch) endLogIn(run uuid.UUID, owner dispatched, generation int
 		if current.fence > owner.fence {
 			return
 		}
-		d.closeCopy(run)
+		d.finishCopy(run)
 	}
 	current := d.claimLog(run, owner, generation) // the followers wait for its end, not for none
 	if current.ending {
@@ -329,16 +359,28 @@ func (d *AgentDispatch) endLogIn(run uuid.UUID, owner dispatched, generation int
 	if d.stopped {
 		return // the server stops: nothing is armed after
 	}
+	d.armCopyEnd(run, current, delay)
+	if current.copier != nil && current.complete(current.copier.Size()) {
+		d.finishCopy(run)
+	}
+}
+
+// armCopyEnd closes the ended copy after delay, a claimed one not within copySettling of its last
+// byte. The caller holds the mutex.
+func (d *AgentDispatch) armCopyEnd(run uuid.UUID, current *runCopy, delay time.Duration) {
 	current.stop = d.afterFunc(delay, func() {
 		d.mutex.Lock()
 		defer d.mutex.Unlock()
-		if d.copies[run] == current {
-			d.closeCopy(run)
+		switch left := copySettling - time.Since(current.grewAt); {
+		case d.copies[run] != current:
+		case current.asking && !d.stopped:
+			current.overdue = true // the claim's question ends it, with what comes (answered)
+		case current.claimed && left > 0 && !d.stopped:
+			d.armCopyEnd(run, current, left)
+		default:
+			d.finishCopy(run)
 		}
 	})
-	if current.end >= 0 && current.copier != nil && current.copier.Size() >= current.end {
-		d.closeCopy(run)
-	}
 }
 
 // releaseLost closes the copy of a build's or unit's log given up with its agent, which sends
@@ -365,22 +407,34 @@ func (d *AgentDispatch) OwesLog(run uuid.UUID) bool {
 }
 
 // closeCopyUpTo closes the run's copy for an end of fence. A later fence's copy is another
-// taking's and stays: an end may be read, or retried, after the unit was taken again (B143). The
-// caller holds the mutex.
+// taking's and stays: an end may be read, or retried, after the unit was taken again (B143). So does
+// the copy of a standing claim, which asks the other servers and ends itself (B163). The caller
+// holds the mutex.
 func (d *AgentDispatch) closeCopyUpTo(run uuid.UUID, fence int64) {
-	if current := d.copies[run]; current != nil && current.fence <= fence {
-		d.closeCopy(run)
+	if current := d.copies[run]; current != nil && current.fence <= fence && !d.standingLocked(logClaimKey{run, current.fence}) {
+		d.finishCopy(run)
 	}
 }
 
-// closeCopy closes the run's copy, so B72's end frame follows its last byte; the caller holds the
-// mutex.
-func (d *AgentDispatch) closeCopy(run uuid.UUID) {
+// finishCopy ends the run's copy, in whatever way it ends, so B72's end frame follows its last
+// byte; the caller holds the mutex. An ended copy's claim is over with it, and a logEnd the copy
+// reached is remembered for this leading period: a file that has as much is claimed by nobody, also
+// where the record counts more (B163).
+func (d *AgentDispatch) finishCopy(run uuid.UUID) {
 	current := d.copies[run]
 	if current == nil {
 		return
 	}
+	key := logClaimKey{run, current.fence}
+	if d.mender != nil && current.end >= 0 && d.logSizeLocked(run, current.generation) >= min(current.end, d.logs.CopyBound()) {
+		d.reached[key] = min(current.end, d.logs.CopyBound())
+		d.rememberLocked(key)
+	}
 	delete(d.copies, run)
+	if d.standingLocked(key) && current.ending {
+		d.claims[key] = claimOver // over, and remembered: nobody makes it anew
+		d.rememberLocked(key)
+	}
 	if current.stop != nil {
 		current.stop()
 	}
@@ -391,4 +445,10 @@ func (d *AgentDispatch) closeCopy(run uuid.UUID) {
 			we.Emit()
 		}
 	}
+}
+
+func (d *AgentDispatch) logCopyFailed(run uuid.UUID, err error) {
+	we := wideevent.Begin(d.emitter, "run.log_copy")
+	we.UUID("run.id", run).Failure(err)
+	we.Emit()
 }

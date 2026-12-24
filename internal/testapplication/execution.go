@@ -310,6 +310,7 @@ func (s *Sandboxes) RemoveLeftover(ctx context.Context, leftover model.Leftover)
 
 // Execution is the git remote, the executor and the log stream of a test application.
 type Execution struct {
+	Mender        *service.LogMender
 	DataDirectory string
 	Remote        *git.Repositories
 	Sandboxes     *Sandboxes
@@ -423,6 +424,8 @@ type ExecutionOptions struct {
 	// AgentAfterFunc arms the agents' graces and backstops (B85), nil is time.AfterFunc.
 	OnAgents       bool
 	AgentAfterFunc func(delay time.Duration, work func()) func() bool
+	// LogSource is the other servers' copies of a log, of a server with standbys (B163).
+	LogSource service.LogSource
 	// AgentStandbys wires the hub as of a server with standbys: its grace is AgentStandbyGrace.
 	AgentStandbys bool
 	// AgentImageWait bounds a run's wait for an agent that reported its image; zero is no wait,
@@ -566,10 +569,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 		PushHoldTimeout: options.PushHoldTimeout, Origins: execution.newOrigins(t, application, repositories, options),
 	})
 	require.NoError(t, err)
-	execution.LogService, err = service.NewLogService(&service.LogServiceOptions{
-		RunService: application.Runs, Units: application.UnitViews, Logs: execution.Logs, Leadership: application.leadership(), Registerer: metrics, Namespace: server.Namespace, LogOwed: execution.owesLog,
-	})
-	require.NoError(t, err)
+	execution.serveLogs(t, application, options, metrics)
 	pool := application.Pool
 	feed, err := postgresadapter.NewListener(&postgresadapter.ListenerOptions{
 		Connect: func(ctx context.Context) (*pgx.Conn, error) {
@@ -579,6 +579,7 @@ func newExecution(t *testing.T, application *Application, repositories *Reposito
 	require.NoError(t, err)
 	deadline, slots := cmp.Or(options.WaitingDeadline, 10*time.Minute), cmp.Or(options.Slots, 4)
 	execution.Dispatcher, err = service.NewDispatcher(&service.DispatcherOptions{
+		Mender:     execution.Mender,
 		UnitLogs:   execution.newUnitLogs(t, application, repositories, options),
 		RunService: application.Runs, IntakeService: execution.Intake, ExecutionService: execution.Executions, AnswerService: execution.Answers, Sandboxes: execution.serverSandboxes(options),
 		Logs: execution.Logs, ChangeFeed: application.feed(feed), Emitter: application.Events, Slots: slots, WaitingDeadline: deadline,
@@ -682,8 +683,23 @@ func (e *Execution) newUnitLogs(t *testing.T, application *Application, reposito
 	units, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: application.Pool})
 	require.NoError(t, err)
 	written, err := service.NewUnitLogService(&service.UnitLogServiceOptions{
-		RunRepository: repositories.Runs, RunUnitRepository: units, Logs: e.Logs, Emitter: application.Events, Leadership: application.leadership(),
+		RunRepository: repositories.Runs, RunUnitRepository: units, Logs: e.Logs, Emitter: application.Events, Leadership: application.leadership(), Mender: e.Mender,
 	})
 	require.NoError(t, err)
 	return written
+}
+
+// serveLogs wires the logs' readers, with the mender of a server with standbys (B163).
+func (e *Execution) serveLogs(t *testing.T, application *Application, options ExecutionOptions, metrics prometheus.Registerer) {
+	t.Helper()
+	var err error
+	if options.AgentStandbys {
+		e.Mender, err = service.NewLogMender(e.Logs, options.LogSource)
+		require.NoError(t, err)
+	}
+	e.LogService, err = service.NewLogService(&service.LogServiceOptions{
+		RunService: application.Runs, Units: application.UnitViews, Logs: e.Logs, Leadership: application.leadership(), Registerer: metrics,
+		Namespace: server.Namespace, LogOwed: e.owesLog, Mender: e.Mender,
+	})
+	require.NoError(t, err)
 }

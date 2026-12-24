@@ -84,6 +84,7 @@ func (a *Application) agentDispatch(t *testing.T, options ExecutionOptions, exec
 		AgentHub:      a.Agents, RunService: a.Runs, Logs: execution.Logs, Emitter: a.Events, RecordAttemptTimeout: options.RecordAttemptTimeout,
 		Assignable: options.Assignable, Stages: execution.Executions, Registerer: metrics, Namespace: server.Namespace,
 		AfterFunc: options.AgentAfterFunc, ImageWait: cmp.Or(options.AgentImageWait, -1), PullWait: options.AgentPullWait, VerdictBackoff: options.AgentVerdictBackoff, Units: options.AgentUnits, CacheWriters: a.Keys,
+		Mender: execution.Mender,
 	})
 	require.NoError(t, err)
 	if options.Dispatched != nil {

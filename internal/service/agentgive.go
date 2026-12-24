@@ -186,7 +186,7 @@ func (d *AgentDispatch) takeUnit(assignment model.Assignment, runs map[uuid.UUID
 		d.forgetUnit(assignment.ID, held)
 	}
 	if current := d.copies[assignment.ID]; current != nil && current.fence < assignment.Fence {
-		d.closeCopy(assignment.ID)
+		d.finishCopy(assignment.ID)
 	}
 	d.taken(assignment.ID)
 	d.disarmUnserved(assignment.Run) // an agent has the run: it waits for none (B143)

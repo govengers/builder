@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -448,4 +449,38 @@ func TestAFailingListingOfOwedLogsSaysSoOnce(t *testing.T) {
 	_, err = setup.application.Pool.Exec(t.Context(), "ALTER TABLE inaccessible RENAME TO run_unit_logs")
 	require.NoError(t, err)
 	setup.completes(t)
+}
+
+// A reader that waits for an attempt's log subscribes before it reads the record: an end that
+// comes between that read and its look wakes it, not the next look by the clock.
+func TestAnEndBetweenAReadersReadAndItsWaitWakesIt(t *testing.T) {
+	t.Parallel()
+	setup := newRuled(t)
+	logs := setup.application.Execution.LogService
+	var armed atomic.Bool
+	var once sync.Once
+	logs.OnStandingRead(func() {
+		if armed.Load() { // the build ends without another byte
+			once.Do(func() { setup.endBuild(t, "built\n", "green", 0) })
+		}
+	})
+	setup.agent.SendLog(protocol.LogBytes{Assignment: setup.build.Assignment, Fence: setup.build.Fence, Data: []byte("built\n")})
+	reader, err := logs.FollowBuild(t.Context(), setup.run)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, reader.Close()) }()
+	offset, complete := int64(0), false
+	for offset < int64(len("built\n")) {
+		offset, complete, err = reader.Wait(t.Context(), offset)
+		require.NoError(t, err)
+	}
+	require.False(t, complete)
+	armed.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second) // below the look by the clock
+	defer cancel()
+
+	offset, complete, err = reader.Wait(ctx, offset)
+
+	require.NoError(t, err)
+	require.True(t, complete)
+	require.Equal(t, int64(len("built\n")), offset)
 }

@@ -52,9 +52,10 @@ LIMIT 1;
 
 -- name: ListUnloggedRunUnits :many
 -- The run's decided attempts whose line its log lacks, in the order they ended (B128), with what
--- the line says and how much log their agent reported.
+-- the line says and what their assignment says of its log, for the whole page at once.
 SELECT run_units.unit, run_units.attempt, run_units.assignment_id, run_units.outcome, run_units.source, run_units.notice,
-    run_units.duration_ms, run_units.log, api_keys.name AS agent_name, assignments.log_bytes, assignments.fence
+    run_units.duration_ms, run_units.log, api_keys.name AS agent_name, assignments.log_bytes, assignments.fence,
+    assignments.agent_id, assignments.state AS assignment_state, assignments.ended_at, assignments.summary
 FROM run_units
 LEFT JOIN assignments ON assignments.id = run_units.assignment_id
 LEFT JOIN api_keys ON api_keys.id = assignments.agent_id
@@ -105,7 +106,7 @@ WHERE run_unit_logs.run_id = @run_id AND NOT settled AND (
 -- log's row, and its build, the latest if it was given out again.
 SELECT runs.state AS run_state, run_files.pruned_at AS files_pruned_at, run_unit_logs.length, run_unit_logs.build_done,
     run_unit_logs.settled, build.id AS build_id, build.fence AS build_fence, build.state AS build_state,
-    build.agent_stages AS build_stages
+    build.agent_stages AS build_stages, build.log_bytes AS build_log_bytes
 FROM runs
 LEFT JOIN run_files ON run_files.run_id = runs.id
 LEFT JOIN run_unit_logs ON run_unit_logs.run_id = runs.id

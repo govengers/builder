@@ -336,7 +336,8 @@ func (c *LogController) send(ctx context.Context, connection *websocket.Conn, re
 			c.close(connection, websocket.CloseGoingAway, "the stream ended")
 			return offset, err
 		}
-		if offset > size {
+		// only a reader of a complete log gets an end past it (design B163)
+		if offset > size && (!complete || !reader.PastEndIsEnd()) {
 			c.close(connection, websocket.ClosePolicyViolation, offsetBeyondTheLog)
 			return offset, nil
 		}
@@ -348,9 +349,23 @@ func (c *LogController) send(ctx context.Context, connection *websocket.Conn, re
 			return offset, err
 		}
 		if complete {
-			return offset, c.end(ctx, connection, reader, offset)
+			return c.finishStream(ctx, connection, reader, offset)
 		}
 	}
+}
+
+// finishStream sends what a complete log may still owe its reader, the line that says what is
+// missing, and the end frame. The frame names the offset the reader has reached by its own count,
+// that line included.
+func (c *LogController) finishStream(ctx context.Context, connection *websocket.Conn, reader *service.LogReader, offset int64) (int64, error) {
+	if line := reader.Lacking(offset); line != nil {
+		if err := c.write(connection, websocket.BinaryMessage, line); err != nil {
+			reader.Dropped()
+			return offset, err
+		}
+		offset += int64(len(line))
+	}
+	return offset, c.end(ctx, connection, reader, offset)
 }
 
 // errStreamEnded is a stream sendBytes closed with its final frame.
