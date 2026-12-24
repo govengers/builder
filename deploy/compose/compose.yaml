@@ -67,6 +67,7 @@ services:
       DATABASE_MAXIMUM_CONNECTIONS: ${DATABASE_MAXIMUM_CONNECTIONS:-20}
       LISTEN_ADDRESS: ":8080"
       METRICS_ADDRESS: ":9090"
+      REPLICA_ADDRESS: ":8081" # listens with STANDBYS only, which compose does not publish
       # Needed only until another admin key exists (README.md, "The bootstrap admin key").
       BOOTSTRAP_ADMIN_KEY: ${BOOTSTRAP_ADMIN_KEY:-}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}

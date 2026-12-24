@@ -2,8 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +15,7 @@ import (
 	"github.com/govengers/jobs"
 	jobspostgres "github.com/govengers/jobs/postgresadapter"
 	"github.com/govengers/jobs/wideeventadapter"
+	"github.com/govengers/livewire"
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
@@ -211,9 +212,8 @@ func pair(t *testing.T, accepted *acceptedConnections) (client, server net.Conn)
 	return client, server
 }
 
-// A replica's request is neither waited for nor cut, and the standbys get their turn once the rest
-// is cut: what was answered by then is all there is (B166).
-func TestTheCutSparesTheReplicasAndTheHandOverComesBehindIt(t *testing.T) {
+// The leader hands over behind the cut: what was answered by then is all there is (B166).
+func TestTheHandOverComesBehindTheCut(t *testing.T) {
 	t.Parallel()
 	values := &configuration{listenAddress: "127.0.0.1:0", metricsAddress: "127.0.0.1:0", standbys: true}
 	front, err := newFront(values, &testapplication.Events{}, prometheus.NewRegistry())
@@ -225,9 +225,6 @@ func TestTheCutSparesTheReplicasAndTheHandOverComesBehindIt(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
 	accepted := newAcceptedConnections(listener)
 	pushing, _ := pair(t, accepted)
-	following, replica := pair(t, accepted)
-	release := accepted.spare(replica.RemoteAddr().String())
-	defer release()
 	handedOver := false
 
 	front.drainForStandby(t.Context(), accepted, socketsThatHang{release: closed()}, func(context.Context) {
@@ -236,12 +233,6 @@ func TestTheCutSparesTheReplicasAndTheHandOverComesBehindIt(t *testing.T) {
 	})
 
 	require.True(t, handedOver)
-	_, err = replica.Write([]byte("here"))
-	require.NoError(t, err)
-	answer := make([]byte, 4)
-	require.NoError(t, following.SetReadDeadline(time.Now().Add(time.Minute)))
-	_, err = io.ReadFull(following, answer)
-	require.NoError(t, err)
 }
 
 func closed() chan struct{} {
@@ -250,31 +241,35 @@ func closed() chan struct{} {
 	return channel
 }
 
-// A draining leader still answers its standbys, on a connection the cut leaves alone.
-func TestADrainingServerStillServesTheReplicas(t *testing.T) {
+// The routes between replicas have a port of their own, which answers them through a drain; the
+// API's port, which an Ingress routes to, has none of them (B166).
+func TestOnlyTheReplicasPortServesTheRoutesBetweenReplicas(t *testing.T) {
 	t.Parallel()
 	values := &configuration{listenAddress: "127.0.0.1:0", metricsAddress: "127.0.0.1:0", standbys: true}
 	front, err := newFront(values, &testapplication.Events{}, prometheus.NewRegistry())
 	require.NoError(t, err)
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, listener.Close()) })
-	front.accepted = newAcceptedConnections(listener)
-	_, server := pair(t, front.accepted)
+	answer := func(handler http.Handler, path string) int {
+		answered := httptest.NewRecorder()
+		handler.ServeHTTP(answered, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+		if answered.Code == http.StatusNotFound {
+			var body livewire.ErrorBody
+			require.NoError(t, json.Unmarshal(answered.Body.Bytes(), &body))
+			require.Equal(t, livewire.CodeNotFound, body.Code, path)
+		}
+		return answered.Code
+	}
+	replicas := front.replicaServer.Handler
+	require.Equal(t, http.StatusServiceUnavailable, answer(replicas, replicaRoutes+"changes"), "not there yet")
 	copies, _ := standbyReplication(t)
-	spared := 0
 	copies.routes = http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		spared = front.accepted.cut()
 		writer.WriteHeader(http.StatusNoContent)
 	})
 	front.replicas.Store(copies)
+
+	require.Equal(t, http.StatusNotFound, answer(front, replicaRoutes+"changes"), "the API's port")
+	require.Equal(t, http.StatusNoContent, answer(replicas, replicaRoutes+"changes"))
+	require.Equal(t, http.StatusNotFound, answer(replicas, "/api/v1/projects"), "nothing else is there")
 	front.SetDraining()
-	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, replicaRoutes+"changes", nil)
-	request.RemoteAddr = server.RemoteAddr().String()
-	answered := httptest.NewRecorder()
-
-	front.ServeHTTP(answered, request)
-
-	require.Equal(t, http.StatusNoContent, answered.Code)
-	require.Zero(t, spared, "the replica's connection was not cut")
+	require.Equal(t, http.StatusNotFound, answer(front, replicaRoutes+"changes"), "a draining server's API port")
+	require.Equal(t, http.StatusNoContent, answer(replicas, replicaRoutes+"changes"), "a draining leader still answers")
 }

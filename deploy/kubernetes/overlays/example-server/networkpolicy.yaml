@@ -27,7 +27,7 @@ spec:
             matchExpressions:
               - { key: app.kubernetes.io/name, operator: In, values: ["builder"] }
       ports:
-        - { protocol: TCP, port: 8080 }
+        - { protocol: TCP, port: 8081 }
     - from:
         - namespaceSelector:
             matchLabels:

@@ -310,7 +310,7 @@ func TestAServingLeaderPublishesAndEndsOnAHigherEpoch(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	ended := make(chan error, 1)
-	go func() { ended <- serve(ctx, front, values, api, metrics) }()
+	go func() { ended <- serve(ctx, front, values, listeners{api: api, metrics: metrics}) }()
 
 	require.Eventually(t, func() bool { return cluster.epoch() == "1" }, time.Minute, 10*time.Millisecond)
 	require.NotNil(t, front.current.Load(), "published with the router in place")
@@ -407,4 +407,30 @@ func terminateSessions(t *testing.T, url, name string) {
 	defer func() { _ = administration.Close(context.WithoutCancel(t.Context())) }()
 	_, err = administration.Exec(t.Context(), "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE application_name = $1", name)
 	require.NoError(t, err)
+}
+
+// A port that cannot be opened closes those opened before it: the API's address is free again.
+func TestATakenReplicaAddressClosesTheOtherListeners(t *testing.T) {
+	t.Parallel()
+	listen := func(address string) (net.Listener, error) {
+		return (&net.ListenConfig{}).Listen(t.Context(), "tcp", address)
+	}
+	occupied, err := listen("127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = occupied.Close() })
+	events := &said{}
+
+	_, err = bind(t.Context(), wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: events}),
+		newServer("127.0.0.1:0", nil), newServer("127.0.0.1:0", nil), newServer(occupied.Addr().String(), nil))
+
+	require.ErrorContains(t, err, occupied.Addr().String())
+	var event struct {
+		Listen struct{ API, Metrics string } `json:"listen"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(events.String()), &event))
+	for _, address := range []string{event.Listen.API, event.Listen.Metrics} {
+		reopened, err := listen(address)
+		require.NoError(t, err, "%s is still open", address)
+		t.Cleanup(func() { _ = reopened.Close() })
+	}
 }

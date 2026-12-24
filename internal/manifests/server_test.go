@@ -213,7 +213,7 @@ func TestTheExamplePoliciesLimitOnlyWhatComesIn(t *testing.T) {
 			}
 		}
 	}
-	for name, expected := range map[string][]int{"builder": {8080, 9090}, "builder-db": {5432, 8000, 9187}} {
+	for name, expected := range map[string][]int{"builder": {8080, 8081, 9090}, "builder-db": {5432, 8000, 9187}} {
 		open := slices.Compact(slices.Sorted(slices.Values(ports[name])))
 		require.Equal(t, expected, open, name)
 	}
@@ -286,7 +286,7 @@ func TestEveryReferenceOfTheExampleHasItsTarget(t *testing.T) {
 	clients := typed[corev1.Service](t, services[environment["LEADER_SERVICE"].Value])
 	replicas := typed[corev1.Service](t, services[set.Spec.ServiceName])
 	require.True(t, labels.SelectorFromSet(replicas.Spec.Selector).Matches(pod), "the governing Service's pods")
-	require.EqualValues(t, ports["http"], replicas.Spec.Ports[0].Port)
+	require.EqualValues(t, ports["replicas"], replicas.Spec.Ports[0].Port)
 	require.EqualValues(t, ports["http"], clients.Spec.Ports[0].TargetPort.IntValue())
 
 	ingresses := ofKind(t, "Ingress")
@@ -340,7 +340,9 @@ func TestEveryReferenceOfTheExampleHasItsTarget(t *testing.T) {
 	}
 	servers := typed[networkingv1.NetworkPolicy](t, policies["builder"])
 	require.True(t, selects(&servers.Spec.PodSelector, pod), "the servers' policy")
-	require.True(t, admits(servers, ports["http"]), "the standbys reach the leader")
+	require.True(t, admits(servers, ports["replicas"]), "the standbys reach the leader")
+	require.NotContains(t, []int32{clients.Spec.Ports[0].Port, int32(clients.Spec.Ports[0].TargetPort.IntValue())}, ports["replicas"], //nolint:gosec // G115: a port
+		"the Service an Ingress names does not lead to the routes between replicas")
 	for _, rule := range servers.Spec.Ingress {
 		for _, open := range rule.Ports {
 			require.Contains(t, slices.Collect(maps.Values(ports)), int32(open.Port.IntValue())) //nolint:gosec // G115: a port

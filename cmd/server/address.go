@@ -66,8 +66,9 @@ func newLeaderAddress(values *configuration, emitter wideevent.Emitter, metrics 
 	})
 }
 
-// peerAddress is host:port at which the other servers reach this one's API: the pod's address and
-// the port the listener really took; "" without POD_ADDRESS or a listener.
+// peerAddress is host:port at which the other servers reach this one's replica routes: the pod's
+// address and the port the listener really took; "" without POD_ADDRESS or a listener, so without
+// standbys. The cluster's slice names the API's port instead (published).
 func peerAddress(podAddress string, bound net.Addr) string {
 	listening, ok := bound.(*net.TCPAddr)
 	if podAddress == "" || !ok {

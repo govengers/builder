@@ -50,6 +50,8 @@ type builder struct {
 	process   *exec.Cmd
 	// metricsURL is the server's /metrics, known with its address.
 	metricsURL string
+	// replicas is the address of the replicas' port, "" without STANDBYS.
+	replicas string
 	// blackHoled says that the test cut the server's database off: a call that goes nowhere may
 	// hold its stop up until it ends itself.
 	blackHoled bool
@@ -124,8 +126,9 @@ func (e *serverEvents) text() string {
 type startupEvent struct {
 	Name   string `json:"name"`
 	Listen struct {
-		API     string `json:"api"`
-		Metrics string `json:"metrics"`
+		API      string `json:"api"`
+		Metrics  string `json:"metrics"`
+		Replicas string `json:"replicas"` // "" without STANDBYS
 	} `json:"listen"`
 }
 
@@ -196,7 +199,7 @@ func serverCommand(t *testing.T, options launch) *exec.Cmd {
 	require.NotEmpty(t, fakeDocker, "E2E_FAKEDOCKER names the fake container runtime: just test-e2e")
 	command.Env = append(os.Environ(),
 		"DATABASE_URL="+options.database, "BOOTSTRAP_ADMIN_KEY="+adminKey,
-		"LISTEN_ADDRESS=127.0.0.1:0", "METRICS_ADDRESS=127.0.0.1:0", "READINESS_DELAY_SECONDS=0",
+		"LISTEN_ADDRESS=127.0.0.1:0", "METRICS_ADDRESS=127.0.0.1:0", "REPLICA_ADDRESS=127.0.0.1:0", "READINESS_DELAY_SECONDS=0",
 		// The fake runtime runs a sandbox's command as a process on this host (test/fakedocker), under
 		// M1's executor, which the default no longer is (W8g); a test's environment may name the agents.
 		"DATA_DIRECTORY="+options.data, "DOCKER_BINARY="+fakeDocker, "FAKEDOCKER_STATE="+t.TempDir(), "EXECUTION=server",
@@ -257,6 +260,7 @@ func (b *builder) readEvents(events io.Reader, until string, reached chan<- stri
 		if event.Name == "startup.listen" && event.Listen.API != "" {
 			address = event.Listen.API
 			b.metricsURL = "http://" + event.Listen.Metrics + "/metrics"
+			b.replicas = event.Listen.Replicas
 		}
 		if event.Name == until && address != "" {
 			reached <- address

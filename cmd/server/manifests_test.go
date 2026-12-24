@@ -1,7 +1,10 @@
 package main
 
 import (
+	"net"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,13 +17,13 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// renderedEnvironment is the server's container environment as Kustomize renders the example overlay: the
-// base, the overlay and every patch of it.
-func renderedEnvironment(t *testing.T) []corev1.EnvVar {
+// renderedServer is the server's container as Kustomize renders the example overlay: the base, the
+// overlay and every patch of it.
+func renderedServer(t *testing.T) corev1.Container {
 	t.Helper()
 	rendered, err := krusty.MakeKustomizer(krusty.MakeDefaultOptions()).Run(filesys.MakeFsOnDisk(), "../../deploy/kubernetes/overlays/example-server")
 	require.NoError(t, err)
-	var environments [][]corev1.EnvVar
+	var containers []corev1.Container
 	for _, resource := range rendered.Resources() {
 		if resource.GetKind() != "StatefulSet" {
 			continue
@@ -30,10 +33,10 @@ func renderedEnvironment(t *testing.T) []corev1.EnvVar {
 		var set appsv1.StatefulSet
 		require.NoError(t, yaml.Unmarshal(content, &set))
 		require.Len(t, set.Spec.Template.Spec.Containers, 1)
-		environments = append(environments, set.Spec.Template.Spec.Containers[0].Env)
+		containers = append(containers, set.Spec.Template.Spec.Containers[0])
 	}
-	require.Len(t, environments, 1)
-	return environments[0]
+	require.Len(t, containers, 1)
+	return containers[0]
 }
 
 // The server starts with what the example overlay gives it, whether the optional secrets are there or not.
@@ -44,10 +47,10 @@ func TestTheExampleOverlaysConfigurationLoads(t *testing.T) {
 		t.Setenv(name, "") // restores it after the test
 		require.NoError(t, os.Unsetenv(name))
 	}
-	environment := renderedEnvironment(t)
+	server := renderedServer(t)
 	for name, secrets := range map[string]bool{"with every secret": true, "with the database's alone": false} {
 		t.Run(name, func(t *testing.T) {
-			for _, variable := range environment {
+			for _, variable := range server.Env {
 				if value, given := givenValue(variable.Name, variable, secrets); given {
 					t.Setenv(variable.Name, value)
 				}
@@ -57,6 +60,12 @@ func TestTheExampleOverlaysConfigurationLoads(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Zero(t, values.readinessDelay(), "0 is no delay, not the default's 5 s")
+			// what the servers' policy and Service open is where the server listens for the others
+			_, listened, err := net.SplitHostPort(values.replicaAddress)
+			require.NoError(t, err)
+			replicas := slices.IndexFunc(server.Ports, func(port corev1.ContainerPort) bool { return port.Name == "replicas" })
+			require.GreaterOrEqual(t, replicas, 0, "the container names the replicas' port")
+			require.Equal(t, strconv.Itoa(int(server.Ports[replicas].ContainerPort)), listened)
 		})
 	}
 }

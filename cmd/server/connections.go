@@ -90,29 +90,8 @@ type acceptedConnection struct {
 	of *acceptedConnections
 	// state is the server's last word on it, guarded by the listener's mutex.
 	state http.ConnState
-	// spared are the requests under way on it that a drain neither waits for nor cuts.
-	spared int
 	// resetting makes one reset of it, which everybody else who resets it waits for.
 	resetting sync.Once
-}
-
-// spare takes the connection of that remote address out of a drain's wait and cut until release:
-// it carries a replica's request.
-func (l *acceptedConnections) spare(remote string) (release func()) {
-	found := l.matching(func(connection *acceptedConnection) bool { return connection.RemoteAddr().String() == remote })
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	for _, connection := range found {
-		connection.spared++
-		l.done(connection)
-	}
-	return func() {
-		l.mutex.Lock()
-		defer l.mutex.Unlock()
-		for _, connection := range found {
-			connection.spared--
-		}
-	}
 }
 
 // observe is the server's ConnState: it keeps which connections carry a request, and tells a
@@ -148,7 +127,7 @@ func (l *acceptedConnections) answered() <-chan struct{} {
 	defer l.mutex.Unlock()
 	l.awaited, l.answeredAll = map[*acceptedConnection]struct{}{}, make(chan struct{})
 	for connection := range l.open {
-		if connection.state == http.StateActive && connection.spared == 0 {
+		if connection.state == http.StateActive {
 			l.awaited[connection] = struct{}{}
 		}
 	}
@@ -158,12 +137,12 @@ func (l *acceptedConnections) answered() <-chan struct{} {
 	return l.answeredAll
 }
 
-// cut resets every connection that carries something, a request under way or a socket, and is not
-// spared, and answers how many; one that only waits for its next request is left to close in order, since a
-// reset could take the last answer with it.
+// cut resets every connection that carries something, a request under way or a socket, and answers
+// how many; one that only waits for its next request is left to close in order, since a reset could
+// take the last answer with it.
 func (l *acceptedConnections) cut() int {
 	busy := l.matching(func(connection *acceptedConnection) bool {
-		return connection.state != http.StateIdle && connection.spared == 0
+		return connection.state != http.StateIdle
 	})
 	l.reset(busy)
 	return len(busy)

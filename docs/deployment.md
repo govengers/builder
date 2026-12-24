@@ -16,6 +16,10 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 - **An upgrade of servers with standbys (`STANDBYS=true`) from a release without the replica routes
   (`/api/v1/replicas/`, design B166) is not rolling: stop all of them once** and start the new release, since a new
   standby has nothing to copy from an old leader. The new release requires `SEAL_KEYS` with standbys.
+- **The routes between servers have a port of their own (`REPLICA_ADDRESS`, `:8081`).** A NetworkPolicy or a
+  firewall of your own must let the servers reach each other there, or a standby copies nothing. To update from a
+  release that served them on the API's port without stopping all servers, keep both ports open between them until
+  every server is updated. The example manifests (`deploy/kubernetes`) open the new port only.
 - **A part that needs another (B168). Server and agents may be updated in either order:** such a part goes
   only to an agent that takes files, and ends `errored` while every connected one is older. **Before going
   back to an older server take `needs` out:** it refuses the stored declaration.
@@ -45,6 +49,7 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `DATABASE_MAXIMUM_CONNECTIONS` | `20` | Size of the connection pool (DAT-020), 1 to 1000. |
 | `LISTEN_ADDRESS` | `:8080` | Address of the API and the WebSocket (`/api/v1/...`), and of the probes `/api/health` and `/api/ready`. Port 0 takes a free port; the wide event `startup.listen` names it. |
 | `METRICS_ADDRESS` | `:9090` | Internal listener of `/metrics` (Prometheus). Never expose it. |
+| `REPLICA_ADDRESS` | `:8081` | With `STANDBYS`: the address of the routes between the servers (`/api/v1/replicas/`, design B166), and of nothing else. Only the other servers need it; route no Ingress to it. Without `STANDBYS` nothing listens there. |
 | `BOOTSTRAP_ADMIN_KEY` | empty, sensitive | The first admin API key, at least 32 bytes without surrounding spaces, e.g. `openssl rand -base64 32`. Stored as its SHA-256 only while no active admin key exists; never logged. A start without an active admin key and without this variable fails. |
 | `ALLOWED_ORIGINS` | empty | Comma-separated origins besides the server's own that a browser may call it from: its WebSockets and its writes, which carry the UI's session cookie. Every origin listed here is trusted to act as whoever is signed in to the UI, with that key's rights; list only origins you control. Empty allows only the server's own origin. |
 | `OIDC_ISSUER` | empty | The identity provider's issuer URL, https (http on a loopback host only). With the three below it turns single sign-on on; only some of the four set stop the start. See "Single sign-on". |
@@ -73,7 +78,7 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 | `BLOB_DISK_FLOOR_GIBIBYTES` | `20` | Free space of the data volume an upload of a test binary leaves at least (B144): below it the upload is refused (507) and the build ends `errored`. `0` leaves no floor; a negative value stops the server at its start. |
 | `AGENT_GRACE_SECONDS` | `75` | How long after the end of an agent's connection (or the leader's own acquisition) the leader gives the agent's runs away, at least 75 (design B85), with `STANDBYS=true` 150 to 600; `welcome` tells it to the agents, and with standbys also their self-fence, 30 s shorter. A units run that no agent can take ends after twice this, 150 s by default (B143). |
 | `STANDBYS` | `false` | Whether other servers wait to take over: the agents then fence themselves 30 s before the grace and dial at least every 5 s, the server never waits for its standard error (up to 8 MiB of lines are queued, what does not fit is dropped, counted and told; design B173), a server paused for 20 s closes their sockets, and a new leader waits 45 s longer before it gives runs away. Needs `AGENT_GRACE_SECONDS` of 150 to 600. Lowering the grace, or switching this off, takes effect on when runs are given away only once a server starts while no agent holds unfinished work, so late on a busy installation (design B85). After a takeover a log that no server has whole says how much of it was lost (design B163). |
-| `POD_ADDRESS` | (empty) | The host or IP at which the other servers reach this one; it is reported with the port of `LISTEN_ADDRESS`. Empty: none is reported. Needed, as an IP address, with `LEADER_SERVICE`. |
+| `POD_ADDRESS` | (empty) | The host or IP at which the other servers reach this one; with `STANDBYS` it is reported with the port of `REPLICA_ADDRESS`. Empty, or without `STANDBYS`: none is reported. Needed, as an IP address, with `LEADER_SERVICE`. |
 | `LEADER_SERVICE` | (empty) | In a cluster: the Service, without a selector and with one port, whose EndpointSlice the leader writes so that its clients reach it (design B164); it needs the pod's `POD_ADDRESS` and `POD_NAMESPACE`, and the port is `LISTEN_ADDRESS`'s. Empty: no address is written, for standbys outside a cluster. |
 | `POD_NAMESPACE` | (empty) | The namespace of `LEADER_SERVICE`, the pod's own. |
 | `TIME_ZONE` | `UTC` | The IANA time zone whose day the Live page's figures count as "today" (design B43) and the Insights page's rollups count by (B118), e.g. `Europe/Berlin`. The image carries the zone database. A change computes the rollups of the whole retention again after the next start. |
@@ -387,8 +392,10 @@ that cannot put back a repository a stopped swap moved aside ends too, without a
 last line on standard error.
 
 A standby copies the leader's repositories and files into its own data directory over the routes under
-`/api/v1/replicas/` on the API's port (design B166). A server with `STANDBYS=true` and no
-`POD_ADDRESS` does not start. No public Ingress needs these routes; do not route them. A standby takes over with complete copies, with
+`/api/v1/replicas/` (design B166). They have a port of their own, `REPLICA_ADDRESS` (`:8081`), which only
+the servers need to reach: no Service or Ingress for clients names it, and the API's port answers these
+routes 404. A server with `STANDBYS=true` and no
+`POD_ADDRESS` does not start. A standby takes over with complete copies, with
 copies that were complete less than 110 minutes ago, or once nobody has led for a minute; so the first start after
 `STANDBYS` is switched on waits up to that minute. Switch `STANDBYS` on only while no run is `waiting` (`SELECT count(*)
 FROM runs WHERE state = 'waiting'` shows 0 after the server's stop): a run kept before that has no stored header,
