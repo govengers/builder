@@ -184,7 +184,7 @@ func (h *humanReporter) ended(outcome runOutcome) {
 	for _, line := range stageTable(outcome.Run.StageDurations) {
 		h.line("%s", line)
 	}
-	for _, line := range partTable(outcome.Parts) {
+	for _, line := range partTable(outcome.Run.Declared, outcome.Parts) {
 		h.line("%s", line)
 	}
 }

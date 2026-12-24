@@ -8,6 +8,7 @@ import (
 
 	"github.com/govengers/builder/internal/cli"
 	"github.com/govengers/builder/internal/follow"
+	"github.com/govengers/builder/pkg/api"
 )
 
 // splitHarness has a split run with a part of one shard and one of two, the second shard red.
@@ -46,6 +47,25 @@ func TestASplitRunsPartsFollowItsVerdictAsATable(t *testing.T) {
   unit/2  timed out     1m4s    1.5s
 `)
 	require.Equal(t, []string{runID}, harness.api.partReads)
+}
+
+// A declared part that needs another and never ran has a line in the table, with what kept it: the
+// first of its needs that is not green, else the run's summary (B168).
+func TestTheTableNamesThePartsThatNeverRan(t *testing.T) {
+	harness := splitHarness(t)
+	harness.api.run.Declared = []api.RecipePart{
+		{Name: "lint"},
+		{Name: "build"},
+		{Name: "unit"},
+		{Name: "service", Needs: []string{"build", "lint"}},
+		{Name: "report", Needs: []string{"build"}},
+	}
+	harness.api.parts[0].Verdict, harness.api.parts[0].TimedOut = cli.VerdictRed, true
+
+	harness.run("run", "check")
+
+	require.Contains(t, harness.stderr.String(), "  service  not run          -       -  lint is timed out\n")
+	require.Contains(t, harness.stderr.String(), "  report   not run          -       -  see the summary\n")
 }
 
 func TestTheTableNamesTheAgentsWhereAgentsRanParts(t *testing.T) {

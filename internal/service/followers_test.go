@@ -72,7 +72,9 @@ func TestFollowersAreQueuedBehindTheirGreenPartNotBehindTheOthers(t *testing.T) 
 	require.True(t, parts["build"].Files.Prepares)
 	require.Equal(t, []model.PartInput{{Name: "build/sandbox/test", SHA256: split.hash}}, parts["service 2/2"].Files.Inputs)
 	require.NotEqual(t, parts["build"].ExecutionPolicy, parts["service 2/2"].ExecutionPolicy)
-	require.Contains(t, logOf(t, split.application, split.id), "[builder] then service 1/2, service 2/2\n")
+	log := logOf(t, split.application, split.id)
+	require.Contains(t, log, "[builder] 2 parts: build, slow; service waits for build\n")
+	require.Contains(t, log, "[builder] then service 1/2, service 2/2\n")
 }
 
 // A red preparing part has no followers, the others run to their end, and the log says why (B168).

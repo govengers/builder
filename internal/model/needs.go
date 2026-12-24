@@ -45,6 +45,16 @@ func (f Followers) Coming() int {
 	return runs
 }
 
+// Waiting says what the followers that may still be inserted wait for, for the split run's first
+// line: "; service waits for build".
+func (f Followers) Waiting() string {
+	var waiting strings.Builder
+	for _, part := range slices.Concat(f.Due, f.Held) {
+		waiting.WriteString("; " + part.Name + " waits for " + strings.Join(part.Needs, " and "))
+	}
+	return waiting.String()
+}
+
 // Lines are the split run's log lines of the followers that never run.
 func (f Followers) Lines() string {
 	var lines strings.Builder

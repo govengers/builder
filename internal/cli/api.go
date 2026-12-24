@@ -75,8 +75,9 @@ type Run struct {
 	Part       string `json:"-"`
 	ShardIndex *int   `json:"-"`
 	ShardTotal *int   `json:"-"`
-	// Split is a run whose recipe is split into parts.
-	Split bool `json:"-"`
+	// Split is a run whose recipe is split into parts, Declared what a split run declares.
+	Split    bool             `json:"-"`
+	Declared []api.RecipePart `json:"-"`
 	// AgentID is the agent that executed the run, empty where none did.
 	AgentID string `json:"-"`
 	// Load is the load on the run's command (design B133), nil when unknown.
