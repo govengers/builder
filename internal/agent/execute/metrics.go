@@ -17,6 +17,7 @@ const (
 	evidenceMemoryMissing = "memory_missing"
 	evidenceNoReport      = "no_report"
 	evidenceNoStart       = "no_start"
+	evidenceDiskFull      = "disk_full"
 	evidenceStopped       = "stopped"
 )
 
@@ -40,7 +41,7 @@ func newMetrics(registerer prometheus.Registerer, namespace string) (*metrics, e
 		}, []string{"kind"}),
 	}
 	for _, kind := range []string{
-		evidenceFast, evidenceSlow, evidenceEventsLost, evidenceMemoryGone, evidenceMemoryMissing, evidenceNoReport, evidenceNoStart, evidenceStopped,
+		evidenceFast, evidenceSlow, evidenceEventsLost, evidenceMemoryGone, evidenceMemoryMissing, evidenceNoReport, evidenceNoStart, evidenceStopped, evidenceDiskFull,
 	} {
 		created.evidence.WithLabelValues(kind)
 	}
@@ -65,6 +66,9 @@ func (m *metrics) observe(evidence Evidence) {
 		count(evidenceNoStart)
 	case evidence.NoReport:
 		count(evidenceNoReport)
+	}
+	if evidence.DiskFull {
+		count(evidenceDiskFull)
 	}
 	if evidence.EventsLost {
 		count(evidenceEventsLost)

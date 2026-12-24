@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/runner/protocol"
 )
@@ -32,6 +33,12 @@ func WithHost(options Options, bootID func() (string, error), syncFilesystem fun
 
 // HoldSandbox holds a sandbox as an execution under way does.
 func HoldSandbox(executor *Executor) { executor.newSandbox(uuid.New()) }
+
+// WithSpace replaces the look at a volume's space and how often a command's volumes are looked at.
+func WithSpace(options Options, look func(directory string) (datadir.Space, error), every time.Duration) Options {
+	options.spaceOf, options.diskLook = look, every
+	return options
+}
 
 // SetDecode replaces the session's decoding of the runner's frames.
 func (s *Session) SetDecode(decode func(frame protocol.Frame) (protocol.Message, error)) {

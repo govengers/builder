@@ -21,6 +21,7 @@ import (
 
 	"github.com/govengers/builder/internal/agent/containers"
 	"github.com/govengers/builder/internal/cgroup"
+	"github.com/govengers/builder/internal/datadir"
 	"github.com/govengers/builder/internal/homecopy"
 	"github.com/govengers/builder/internal/imagecache"
 	"github.com/govengers/builder/internal/model"
@@ -161,6 +162,9 @@ type Options struct {
 	// Logged, optional, learns each execution's log: opened (fresh at the run's path) and then ended
 	// with the length its outcome names; the log relay copies a pair's log by it (B89).
 	Logged LogEvents
+	// RuntimeVolume, optional, is a directory on the volume the sandboxes' own layers lie on, where
+	// that is another than the data directory's (Docker's): watched beside it (B179).
+	RuntimeVolume string
 
 	// startTimeout, releaseBackoff and slowStart are the constants' values; the tests shorten
 	// them (export_test.go). openLog opens a run's log, Logs.Create unless a test fails it.
@@ -168,6 +172,8 @@ type Options struct {
 	releaseBackoff time.Duration
 	slowStart      time.Duration
 	openLog        func(run uuid.UUID) (logFile, error)
+	spaceOf        func(directory string) (datadir.Space, error)
+	diskLook       time.Duration
 	diedTaken      func() // told when the supervision takes a die event before `exited`; a test's handshake
 	// bootID and syncFilesystem are the host's (B177), the tests' seams.
 	bootID         func() (string, error)
@@ -223,6 +229,10 @@ func New(options Options) (*Executor, error) {
 	options.startTimeout = cmp.Or(options.startTimeout, startTimeout)
 	options.releaseBackoff = cmp.Or(options.releaseBackoff, releaseBackoff)
 	options.slowStart = cmp.Or(options.slowStart, slowStart)
+	options.diskLook = cmp.Or(options.diskLook, diskLook)
+	if options.spaceOf == nil {
+		options.spaceOf = datadir.SpaceOf
+	}
 	metrics, err := newMetrics(options.Registerer, options.Namespace)
 	if err != nil {
 		return nil, err
@@ -467,6 +477,9 @@ type Result struct {
 	// Load is the load on the command (B133), nil when its end was not measured: it did not start,
 	// or the runner ended without `exited`.
 	Load *model.Load
+	// DiskFull says that a volume the sandbox writes to was out of room while the command ran
+	// (B179): what its job reports as its own failure may be the disk's.
+	DiskFull bool
 	// Stale is set when the image's id the runtime read is not the one Assignment.Digest names
 	// (B83): the sandbox ran nothing, Digest is the id read, and Outcome says so.
 	Stale bool
@@ -551,6 +564,16 @@ func (e *Executor) inSandbox(ctx context.Context, assignment Assignment, writer 
 	if evidence.Stopped {
 		e.terminate(box) // the self-fence and the stop: the sandbox ends before any log I/O (B85, B86)
 	}
+	// after the sandbox's end where it was stopped, which no look at a volume may delay; a stopped
+	// execution's verdict needs none
+	if follow != nil {
+		if evidence.Stopped {
+			follow.disks.end()
+		} else {
+			evidence.DiskFull = follow.disks.wasFull(ctx)
+		}
+	}
+	result.DiskFull = evidence.DiskFull
 	collected := time.Now()
 	result.Outcome, result.Exited = Verdict(evidence), evidence.Exited != nil
 	e.metrics.observe(evidence)
@@ -1126,8 +1149,10 @@ func (e *Executor) supervise(ctx context.Context, box *sandbox, assignment Assig
 	// the handoff: what the cgroup counted and who was there before the job (B133)
 	follow.baseline = e.options.Evidence.Baseline(box.container)
 	follow.neighbours = e.neighbours.watch()
-	defer follow.neighbours() // a command without `exited` ends its watch here
+	defer follow.neighbours()        // a command without `exited` ends its watch here
+	follow.disks = e.watchDisks(ctx) // the caller's to end (inSandbox)
 	if err := box.session.Send(protocol.Job{Command: assignment.Command, Environment: assignment.Environment, Directory: assignment.Directory}, time.Now().Add(sendTimeout)); err != nil {
+		follow.disks.end()
 		return e.ended(ctx, box), nil
 	}
 	return follow.run(ctx), follow
@@ -1161,6 +1186,7 @@ type following struct {
 	baseline    cgroup.Counters
 	neighbours  func() (most int) // ends the watch and answers it
 	load        *model.Load       // measured at `exited`
+	disks       *diskWatch        // the looks at the volumes, from the job on (B179)
 }
 
 // exited takes the runner's `exited`: the load is read first, while the cgroup is there, then

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -171,7 +172,7 @@ func (e *executions) buildJob(assign protocol.Assign) (job, *protocol.Outcome) {
 		again: again, command: buildCommand(workers), environment: model.UnitJobVariables(assign.Run, assign.Assignment, build.Environment),
 		timeout: time.Duration(assign.Timeout) * time.Second, inputs: []execute.Input{{Name: units.PlanName, Path: plan}},
 		results: func(ctx context.Context, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
-			return e.buildResults(ctx, assign.Assignment, result)
+			return e.buildResults(ctx, assign.Assignment, build.Plan.Candidates, result)
 		},
 		done: func() { _ = e.executor.RemovePlan(assign.Assignment) }, // what is left is the next start's (RemoveOrphanLogs)
 	}, nil
@@ -182,7 +183,9 @@ func (e *executions) buildJob(assign protocol.Assign) (job, *protocol.Outcome) {
 // bytes are the build's errored "the build's outputs exceed <n> GiB"; others the job made unreadable
 // or past their bounds leave it without a report, so its candidates did not report; the agent's own
 // faults are errored.
-func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result *execute.Result) (json.RawMessage, *protocol.Outcome) {
+func (e *executions) buildResults(
+	ctx context.Context, build uuid.UUID, candidates []string, result *execute.Result,
+) (json.RawMessage, *protocol.Outcome) {
 	if result.Outputs != "" { // also a build that did not run to its end: then its times matter most
 		steps := execute.ReadBuildSteps(result.Outputs)
 		result.Stages.List, result.Stages.Compile = steps.List, steps.Compile
@@ -205,6 +208,11 @@ func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result *
 	case err != nil:
 		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's outputs could not be kept"}
 	}
+	// a build reports a compile that met a full disk as the tree's own failure and ends 0, so the
+	// exit status says nothing of it (B179)
+	if result.DiskFull && lacksACandidate(kept.Report, candidates) {
+		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: execute.SummaryDiskFull}
+	}
 	began = time.Now()
 	fault, err := e.giveBinaries(ctx, build, kept.Binaries)
 	uploaded := time.Since(began)
@@ -218,6 +226,23 @@ func (e *executions) buildResults(ctx context.Context, build uuid.UUID, result *
 		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: "the build's results exceed the frame's bound"}
 	}
 	return encoded, nil
+}
+
+// lacksACandidate says whether the leader would read a unit of the build as `red`: a candidate
+// reported as failed, or not reported.
+func lacksACandidate(report json.RawMessage, candidates []string) bool {
+	var entries []units.ReportEntry
+	if json.Unmarshal(report, &entries) != nil {
+		return len(candidates) > 0
+	}
+	reported := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		if entry.State == units.StateFailed {
+			return true
+		}
+		reported[entry.Directory] = true
+	}
+	return slices.ContainsFunc(candidates, func(candidate string) bool { return !reported[candidate] })
 }
 
 // giveBinaries stores every binary of the build on the server, within the preparation's budget; a

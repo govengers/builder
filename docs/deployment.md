@@ -617,6 +617,13 @@ agent"). Under `DISK_LOW_GIBIBYTES` it takes no new work: the fleet page shows i
 `builder_agents_no_room` counts such agents. A run that only missing room keeps from the agents waits as long as that
 lasts, and its page says that no agent has room at the moment; admins see which.
 
+A run that fails while a volume of the agent's (`<data>/agent`, `<data>/cache`) or Docker's has less than 1 GiB or
+1 % of its inodes free is `errored`, not `red` (design B179): the failure may be the disk's. Run it again once there
+is room; a job that fills the disk itself ends so every time. Such a host keeps taking runs unless it gives way:
+`DISK_LOW_GIBIBYTES` is 0, off, by default (the Kubernetes base sets 20), so set it above 1. It counts the free
+bytes of `<data>/agent`'s volume only, so a volume out of inodes, or a full cache or Docker volume of its own, keeps
+taking runs until an operator frees room.
+
 Nothing is pulled while the volume of the agent's data directory, or that of Docker's images, has less than 20 GiB
 free. `DOCKER_VOLUME_DIRECTORY` names a directory in the agent's container that lies on Docker's volume; the compose
 files mount an empty Docker volume there, read-only, and only its free space is read. With the containerd image

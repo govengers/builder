@@ -75,6 +75,14 @@ jobs:
         run: docker version
       - name: just test-docker
         run: just test-docker
+      # Design B179 on a real file system it may fill, which builder's own sandbox cannot make: a tmpfs a little
+      # over the 1 GiB under which a volume counts as full, so about 150 MB fill it.
+      - name: A run on a full file system is not red
+        run: |
+          small="$RUNNER_TEMP/small"
+          mkdir "$small"
+          sudo mount -t tmpfs -o size=1152m,mode=1777 tmpfs "$small"
+          BUILDER_SMALL_FILESYSTEM="$small" go test -count=1 -v -run FilledFileSystem ./internal/agent/execute/
       # also after failed tests, which must not hide a lock that drifted from the launcher
       - name: The launcher used the pinned PostgreSQL
         if: ${{ !cancelled() && steps.fetch.outcome == 'success' }}
