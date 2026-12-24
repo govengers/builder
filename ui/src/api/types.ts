@@ -21,6 +21,7 @@ export interface AgentItem {
   forgottenAt: string | null
   pulling: string[] | null
   noRoom: boolean
+  unprepared: string
   projects: string[] | null
   unknownProjects: string[] | null
   keyProjects: string[] | null
@@ -104,6 +105,13 @@ export interface KeyItem {
   cacheWriter: boolean
   singleSignOn: boolean
   projects: string[] | null
+}
+
+/** github.com/govengers/builder/pkg/api.MovedItem */
+export interface MovedItem {
+  agentId: string
+  agentName: string
+  reason: string
 }
 
 /** github.com/govengers/builder/pkg/api.OriginCredential */
@@ -283,6 +291,7 @@ export interface RunItem {
   waitingFor: WaitingFor | null
   waitingFailure: string | null
   agentId: string | null
+  moved: MovedItem | null
   agentName: string | null
   load: RunLoad | null
 }

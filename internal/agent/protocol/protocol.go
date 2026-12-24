@@ -138,6 +138,9 @@ type Capacity struct {
 	Draining bool `json:"draining,omitempty"`
 	// NoRoom says that the agent takes no new run for lack of disk space.
 	NoRoom bool `json:"noRoom,omitempty"`
+	// Unprepared says why the agent holds back its slots after sandboxes it could not prepare,
+	// empty while it does not.
+	Unprepared string `json:"unprepared,omitempty"`
 }
 
 // AssignmentFence names one assignment of a run: the run and its fence (B83).
@@ -233,6 +236,7 @@ type Held struct {
 	Stages      json.RawMessage   `json:"stages"`
 	Load        json.RawMessage   `json:"load,omitempty"`
 	UnitResults *ResultsReference `json:"unitResults,omitempty"`
+	Unprepared  *model.Unprepared `json:"unprepared,omitempty"`
 }
 
 // HeldAssignments are the entries of the hello's holding list (B86).
@@ -492,6 +496,9 @@ type CapacityReport struct {
 	// NoRoom says that the agent takes no new run for lack of disk space; its slots count none
 	// free meanwhile.
 	NoRoom bool `json:"noRoom,omitempty"`
+	// Unprepared says why the agent holds back its slots after sandboxes it could not prepare,
+	// empty while it does not: it counts none free then, or one to try with.
+	Unprepared string `json:"unprepared,omitempty"`
 }
 
 func (c *CapacityReport) validate() error {
@@ -724,6 +731,9 @@ type Finished struct {
 	Stages      json.RawMessage   `json:"stages"`
 	Load        json.RawMessage   `json:"load,omitempty"`
 	UnitResults *ResultsReference `json:"unitResults,omitempty"`
+	// Unprepared says that the agent could not prepare the run's sandbox, so its command never
+	// started; absent otherwise and from agents that do not tell.
+	Unprepared *model.Unprepared `json:"unprepared,omitempty"`
 }
 
 func (f *Finished) validate() error {

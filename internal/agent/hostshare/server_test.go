@@ -184,6 +184,7 @@ func TestAFetchFromTheServerNamesWhatFailed(t *testing.T) {
 			_, err := store.Fetch(t.Context(), server.project, "run", commit)
 
 			require.Error(t, err)
+			require.False(t, hostshare.OfTheHost(err), "no failure of the server's counts against the host: %v", err)
 			named := []error{hostshare.ErrHeld, hostshare.ErrUnavailable, hostshare.ErrNoRepository, hostshare.ErrCommitMissing}
 			for _, sentinel := range named {
 				require.Equal(t, slices.Contains(tried.is, sentinel), errors.Is(err, sentinel), "%v: %v", sentinel, err)

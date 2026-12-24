@@ -12,6 +12,17 @@ import (
 	"github.com/google/uuid"
 )
 
+const announceQueuedRun = `-- name: AnnounceQueuedRun :exec
+UPDATE runs SET id = id WHERE id = $1 AND state = 'queued'
+`
+
+// A write that changes nothing but notifies the live reads of a queued run: a run moved off an
+// agent is offered again by it (B176).
+func (q *Queries) AnnounceQueuedRun(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, announceQueuedRun, id)
+	return err
+}
+
 const announceWaitingRun = `-- name: AnnounceWaitingRun :exec
 UPDATE runs SET id = id WHERE id = $1 AND state = 'waiting'
 `
@@ -2106,9 +2117,14 @@ UPDATE runs SET
     answered_from = $36, saved_seconds = $37,
     workspace_commit = $38, execution_policy = $39,
     agent_id = $40,
-    queued_at = CASE WHEN $1::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
+    -- a run moved off an agent (running to queued) keeps its place in the queue and has no start
+    queued_at = CASE WHEN $1::text = 'queued' AND $41::text <> 'running' THEN clock_timestamp() ELSE queued_at END,
     -- an agent's run assigned again keeps its start (B83)
-    started_at = CASE WHEN $1::text = 'running' AND $41::text <> 'running' THEN clock_timestamp() ELSE started_at END,
+    started_at = CASE
+        WHEN $1::text = 'running' AND $41::text <> 'running' THEN clock_timestamp()
+        WHEN $1::text = 'queued' AND $41::text = 'running' THEN NULL
+        ELSE started_at
+    END,
     -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
     -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
     -- before it (design B74).

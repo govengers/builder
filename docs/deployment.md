@@ -29,6 +29,10 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
   firewall of your own must let the servers reach each other there, or a standby copies nothing. To update from a
   release that served them on the API's port without stopping all servers, keep both ports open between them until
   every server is updated. The example manifests (`deploy/kubernetes`) open the new port only.
+- **A command run whose sandbox cannot be prepared goes to another agent (B176). Server and agents may be updated in
+  either order:** an older agent says nothing of it, and an older server ignores what a newer one says. **Go back
+  to an older server only while no moved run is queued** (`builder api runs list` shows no queued run with `moved`): it
+  cannot give such a run to an agent again.
 - **A part that needs another (B168). Server and agents may be updated in either order:** such a part goes
   only to an agent that takes files, and ends `errored` while every connected one is older. **Before going
   back to an older server take `needs` out:** it refuses the stored declaration.
@@ -183,6 +187,7 @@ included; restrict it in the `DOCKER-USER` chain or in a firewall outside the ho
 | `agents_connected` | | agents with a current connection to the leader (B82) |
 | `agents_absent` | | agents with a key that is not revoked, not forgotten since their last connection, and no current connection to the leader (B152). An agent that is gone for good is forgotten (Fleet page) or its key revoked |
 | `agents_absent_seconds` | | for how long the one of them that is absent the longest has been so without a break, as this leader saw it (a new leader counts anew); the alert `BuilderAgentGone` fires above 600 |
+| `agents_unprepared` | | connected agents that hold their slots back because their sandboxes cannot be prepared (design B176) |
 | `runs_lost_total` | `reason` | runs the leader ended for a lost agent or an agent that did not report (B85, B86) |
 | `settled_uncopied_total` | | with `STANDBYS=true`, agents told to forget a log after 5 s without a standby that had it on its disk (design B166): a standby is behind |
 | `output_dropped_lines_total` | | with `STANDBYS=true`, lines of the server's output dropped because standard error did not take them and the queue was full (design B173) |
@@ -642,6 +647,13 @@ agent"). Under `DISK_LOW_GIBIBYTES` it takes no new work: the fleet page shows i
 `builder_agents_no_room` counts such agents. A run that only missing room keeps from the agents waits as long as that
 lasts, and its page says that no agent has room at the moment; admins see which.
 
+An agent that could not prepare two sandboxes in a row, of different runs, holds its slots back and offers one
+after 30 s, doubling to 5 minutes, until one is prepared (design B176). Not every two failures count: one at the
+caches, a workspace that does not match its tree or a changed input never does, and two fetches or checkouts of one
+tree, or two containers of one image, only where one of them ran out of time. `builder api agents list` says why under
+`unprepared`, and `builder_agents_unprepared` counts such agents. Its events `agent.health` and the runs' summaries
+name the step; a host that stays so has a fault of its own (a full or slow disk, a broken Docker).
+
 A run that fails while a volume of the agent's (`<data>/agent`, `<data>/cache`) or Docker's has less than 1 GiB or
 1 % of its inodes free is `errored`, not `red` (design B179): the failure may be the disk's. Run it again once there
 is room; a job that fills the disk itself ends so every time. Such a host keeps taking runs unless it gives way:
@@ -943,6 +955,8 @@ Lost connections, as measured on two hosts: a killed agent is noticed after abou
 - Behind a reverse proxy the WebSocket and git pushes need no request timeout, no idle timeout on upgraded
   connections and no body limit. The proxy speaks HTTP/1.1 to the server: only there does a cut answer
   show as one.
+- A run that moved off a sick host (design B176) and is still queued at a rollback cannot be given to an agent
+  by the earlier release, which refuses another agent than the one the run names: cancel it and start it again.
 - A rollback past migration 00041 (the agents' `assignments`, design B123) keeps the table, and the server
   of the earlier release reads the runs' own columns: a run the newer server assigned to an agent reads to
   it as another session's, so the agent's next hello ends it `errored` "the agent restarted"; its verdict is

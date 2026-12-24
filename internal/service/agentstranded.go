@@ -27,9 +27,15 @@ const strandedPass = time.Second
 // the redelivery of what it was given: a session is one process of one release.
 func (a *dispatchedAgent) canTake(run *waitingRun) bool { return a.partFiles || !run.follows }
 
+// A run that left an agent (agentmove.go) ends the same way once no other connected agent is
+// there for it, with no agent at all too: it must not wait for the one it left.
+
 // stranded says whether only agents that cannot take run are there for it; the caller holds the
 // mutex.
 func (d *AgentDispatch) stranded(run *waitingRun) bool {
+	if run.moved != nil && !d.anotherStays(run) {
+		return true
+	}
 	others := false
 	for _, agent := range d.agents {
 		if !run.follows || !agent.takesProject(run.projectName) {
@@ -41,6 +47,25 @@ func (d *AgentDispatch) stranded(run *waitingRun) bool {
 		others = true
 	}
 	return others
+}
+
+// anotherStays says whether a connected agent the run did not leave takes its project and can take
+// it, once it has room or a free slot.
+func (d *AgentDispatch) anotherStays(run *waitingRun) bool {
+	for _, agent := range d.agents {
+		if !run.left(agent.key) && agent.willWorkOn(run.projectName) && agent.canTake(run) {
+			return true
+		}
+	}
+	return false
+}
+
+// strandedSummary is the end of a run stranded too long.
+func (w *waitingRun) strandedSummary() string {
+	if w.moved == nil {
+		return model.SummaryNoAgentTakesFiles
+	}
+	return model.BothReasons(model.SummaryNoOtherAgent, *w.moved)
 }
 
 // watchStranded passes over the queued runs until ctx ends.
@@ -97,23 +122,24 @@ func (d *AgentDispatch) overdueStranded() (overdue []uuid.UUID) {
 	return overdue
 }
 
-// stillOverdue says whether the run of that id is still queued and stranded for too long.
-func (d *AgentDispatch) stillOverdue(id uuid.UUID) bool {
+// stillOverdue says whether the run of that id is still queued and stranded for too long, and with
+// what it ends then.
+func (d *AgentDispatch) stillOverdue(id uuid.UUID) (summary string, overdue bool) {
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	for position := range d.queue.waiting {
 		if run := &d.queue.waiting[position]; run.run == id {
-			return d.serving() && d.strandedTooLong(run)
+			return run.strandedSummary(), d.serving() && d.strandedTooLong(run)
 		}
 	}
-	return false
+	return "", false
 }
 
 // unstrand starts anew the wait of the queued runs an agent that just connected can take: a pass
 // need not see it. The caller holds the mutex.
 func (d *AgentDispatch) unstrand(agent *dispatchedAgent) {
 	for position := range d.queue.waiting {
-		if run := &d.queue.waiting[position]; agent.takesProject(run.projectName) && agent.canTake(run) {
+		if run := &d.queue.waiting[position]; agent.takesProject(run.projectName) && agent.canTake(run) && !run.left(agent.key) {
 			run.strandedSince = time.Time{}
 		}
 	}
@@ -138,7 +164,8 @@ func (d *AgentDispatch) strandedTooLong(run *waitingRun) bool {
 func (d *AgentDispatch) endStranded(ctx context.Context, id uuid.UUID) {
 	writing, release := d.hub.fence(ctx)
 	defer release()
-	if !d.stillOverdue(id) {
+	summary, overdue := d.stillOverdue(id)
+	if !overdue {
 		return
 	}
 	we := wideevent.Begin(d.emitter, "run.stranded")
@@ -146,7 +173,7 @@ func (d *AgentDispatch) endStranded(ctx context.Context, id uuid.UUID) {
 	we.UUID("run.id", id)
 	bounded, cancel := context.WithTimeout(writing, d.attemptTimeout)
 	defer cancel()
-	if _, err := d.endErrored(bounded, id, model.SummaryNoAgentTakesFiles); err != nil && !errors.Is(err, model.ErrConflict) && !errors.Is(err, model.ErrNotFound) {
+	if _, err := d.endErrored(bounded, id, summary); err != nil && !errors.Is(err, model.ErrConflict) && !errors.Is(err, model.ErrNotFound) {
 		we.Failure(err)
 		return
 	}

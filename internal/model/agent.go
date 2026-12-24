@@ -36,6 +36,9 @@ type Agent struct {
 	Pulling []string
 	// NoRoom says that the agent offers no slot: its file system has too little free space.
 	NoRoom bool
+	// Unprepared says why the agent holds its slots back after sandboxes it could not prepare,
+	// empty while it does not.
+	Unprepared string
 }
 
 // Connected says whether the agent's current connection has not ended.
@@ -69,6 +72,9 @@ type AgentConnection struct {
 	Draining bool
 	// NoRoom says that the agent offers no slot for lack of room.
 	NoRoom bool
+	// Unprepared is why the agent holds its slots back after failed preparations, empty while it
+	// does not.
+	Unprepared string
 	// Holding are the runs the agent holds an outcome or a running sandbox of (B86): welcome does
 	// not deliver them again. Abandoned are the runs it stopped for a lost leader (B85).
 	Holding   []HeldRun

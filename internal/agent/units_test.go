@@ -422,3 +422,29 @@ func TestABuildHasNoMoreWorkersThanCandidates(t *testing.T) {
 		require.Equal(t, command, job.Command, "%d candidates", candidates)
 	}
 }
+
+// A unit whose test binary the host cannot store and a build whose plan it cannot write name the
+// step.
+func TestAUnitRunsJobTheHostCannotPlaceNamesAStep(t *testing.T) {
+	t.Parallel()
+	unitAgent := newUnitAgent(t)
+	binaries, err := hostshare.NewBinaries(&hostshare.BinariesOptions{Directory: filepath.Join(t.TempDir(), "binaries"), Files: &fullDisk{}})
+	require.NoError(t, err)
+	require.NoError(t, binaries.Load())
+	executions := agent.ExecutionsOf(agent.ExecutionsOptions{
+		Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"}, Binaries: binaries, Objects: &objectsAtHand{},
+	})
+	execution := executions.Execute(t.Context(), unitAgent.unit(func(*protocol.UnitAssignment) {}), func(time.Time) {})
+	require.Equal(t, &model.Unprepared{Stage: model.PreparationFetch}, execution.Unprepared)
+
+	build := protocol.Assign{
+		Type: protocol.TypeAssign, Assignment: uuid.New(), Fence: 1, Kind: protocol.KindBuild, Run: uuid.New(),
+		Build: &protocol.BuildAssignment{Plan: units.Plan{Candidates: []string{"."}}, Environment: model.GoEnvironment{GoArch: "amd64", GoAMD64: "v1"}},
+	}
+	blocked := execute.RunDirectory(filepath.Join(unitAgent.data, "agent"), build.Assignment)
+	require.NoError(t, os.MkdirAll(filepath.Dir(blocked), 0o750))
+	require.NoError(t, os.WriteFile(blocked, nil, 0o600)) // no directory can be made there
+	job, refused := agent.JobOf(unitAgent.executions, build)
+	require.NotNil(t, refused)
+	require.Equal(t, &model.Unprepared{Stage: model.PreparationDirectory}, job.Unprepared, refused.Summary)
+}

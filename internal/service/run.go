@@ -289,6 +289,11 @@ func (s *RunService) Announce(ctx context.Context, run uuid.UUID) error {
 	return s.runs.Announce(ctx, run)
 }
 
+// AnnounceQueued has the record tell of a queued run again, so that it is offered anew.
+func (s *RunService) AnnounceQueued(ctx context.Context, run uuid.UUID) error {
+	return s.runs.AnnounceQueued(ctx, run)
+}
+
 // TreeCount is a tree counted at intake (B92): its totals, nil when the count stopped at a bound
 // it passed (then they are unknown and nothing is stored); and Refusal, the reason a tree over the
 // bounds or with a submodule is errored, nil for a tree within them.
@@ -907,6 +912,15 @@ func (s *RunService) FinishOnAgent(ctx context.Context, id uuid.UUID, verdict mo
 		finished.ServerVersion = cmp.Or(current.ServerVersion, s.version)
 		return finished, err
 	}))
+}
+
+// MoveOffAgent queues the run again for another agent than moved names, which holds it with fence
+// and could not prepare its sandbox; guarded as its verdict is, on the agent's key too: one revoked
+// or bound to other projects meanwhile moves nothing.
+func (s *RunService) MoveOffAgent(ctx context.Context, id uuid.UUID, moved model.Moved, fence int64) (*model.Run, error) {
+	return s.runs.MoveForAgent(ctx, id, moved.Agent, "moveRunOff", func(current model.Run) (model.Run, error) {
+		return current.MoveOff(moved, fence)
+	})
 }
 
 // FinishAssignmentOnAgent writes a build's or unit's end as its agent reported it (B83, B123):

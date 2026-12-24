@@ -222,3 +222,44 @@ func TestTheLeavingOfAnOmittedWaitIsADeadline(t *testing.T) {
 	service.state.waitsOmittedUntil = now.Add(time.Hour)
 	require.Equal(t, now.Add(time.Hour), service.nextDeadline(false), "no wait counted and no change: the deadline still comes")
 }
+
+// A read of an earlier state is older, but a run queued again at a higher fence is not (B176).
+func TestARunQueuedAgainIsNotAnOlderRead(t *testing.T) {
+	t.Parallel()
+	require.True(t, olderState(model.RunStateQueued, 1, model.RunStateRunning, 1))
+	require.False(t, olderState(model.RunStateQueued, 2, model.RunStateRunning, 1))
+	require.False(t, olderState(model.RunStateRunning, 1, model.RunStateQueued, 0))
+	require.True(t, olderState(model.RunStateRunning, 1, model.RunStateQueued, 2), "a late read of its first agent")
+	require.False(t, olderState(model.RunStateFinished, 0, model.RunStateRunning, 1), "a read without the assignment")
+	require.True(t, olderState(model.RunStateQueued, 0, model.RunStateRunning, 1))
+}
+
+// A run that moved counts its queue wait once, to its second slot, whatever read comes late, and
+// no state twice.
+func TestFiguresCountAMovedRunOnce(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	queued := now.Add(-10 * time.Minute)
+	read := func(state model.RunState, fence int64, slot time.Duration) model.Run {
+		run := model.Run{
+			ID: uuid.UUID{1}, Project: "builder", State: state, CreatedAt: queued, QueuedAt: &queued,
+			Assignment: &model.Assignment{Fence: fence},
+		}
+		if slot != 0 {
+			run.Stages.SlotGranted = new(queued.Add(slot))
+		}
+		return run
+	}
+	figures := newFiguresState(startOfDay(now, time.UTC), time.UTC)
+	window := now.Add(-time.Hour)
+	first := read(model.RunStateRunning, 1, time.Minute)
+	for _, run := range []model.Run{first, read(model.RunStateQueued, 2, 0), first} {
+		figures.apply([]model.Run{run}, window)
+	}
+	all := figures.scopes[""]
+	require.Equal(t, []int{1, 0}, []int{all.queued, all.running})
+	figures.apply([]model.Run{read(model.RunStateRunning, 3, 4*time.Minute)}, window)
+	require.Equal(t, []int{0, 1}, []int{all.queued, all.running})
+	require.Equal(t, 1, all.waits.len())
+	require.Equal(t, 4*time.Minute, queueWait(figures.entries[first.ID]))
+}

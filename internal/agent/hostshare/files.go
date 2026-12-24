@@ -280,7 +280,7 @@ func (f *serverFiles) send(ctx context.Context, hash string, asked outgoing) (*h
 		after, _ := retryafter.Of(response.Header)
 		return nil, fmt.Errorf("%w: %w", ErrUnavailable, &origin.StatusError{Status: status, RetryAfter: after})
 	default:
-		return nil, fmt.Errorf("hostshare: the server refused the file with status %d", status)
+		return nil, fmt.Errorf("%w with status %d", errFileRefused, status)
 	}
 }
 

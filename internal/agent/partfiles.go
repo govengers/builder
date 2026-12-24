@@ -45,11 +45,15 @@ func (e *executions) withPartFiles(ctx context.Context, assign protocol.Assign, 
 	}
 	directory, err := e.executor.FilesDirectory(assign.Assignment)
 	if err != nil {
-		return refuse("the part's files could not be placed")
+		made, refused := refuse("the part's files could not be placed")
+		made.unprepared = &model.Unprepared{Stage: model.PreparationDirectory}
+		return made, refused
 	}
-	inputs, missing := e.fetchInputs(ctx, assign, directory)
+	inputs, missing, err := e.fetchInputs(ctx, assign, directory)
 	if missing != "" {
-		return refuse("the input " + missing + " could not be fetched")
+		made, refused := refuse("the input " + missing + " could not be fetched")
+		made.unprepared = unfetched(ctx, err)
+		return made, refused
 	}
 	command.inputs = append(command.inputs, inputs...)
 	if len(assign.Outputs) > 0 {
@@ -64,8 +68,8 @@ func (e *executions) withPartFiles(ctx context.Context, assign protocol.Assign, 
 // fetchInputs fetches the assignment's inputs, inputsAtOnce side by side, each placed with its
 // hash to be checked. They come through the host's store (B143), so followers on one host bring
 // each once (B168). missing names the first input, in the assignment's order, that could not be
-// fetched.
-func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, directory string) (inputs []execute.Input, missing string) {
+// fetched, and err is why.
+func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, directory string) (inputs []execute.Input, missing string, err error) {
 	inputs = make([]execute.Input, len(assign.Inputs))
 	failed := make([]error, len(assign.Inputs))
 	turns := make(chan struct{}, inputsAtOnce)
@@ -87,9 +91,9 @@ func (e *executions) fetchInputs(ctx context.Context, assign protocol.Assign, di
 	fetches.Wait()
 	if index := slices.IndexFunc(failed, func(err error) bool { return err != nil }); index >= 0 {
 		wideevent.FromContext(ctx).Err("files.input_error", failed[index])
-		return nil, assign.Inputs[index].Name
+		return nil, assign.Inputs[index].Name, failed[index]
 	}
-	return inputs, ""
+	return inputs, "", nil
 }
 
 // fetchInput brings one input to path, a file of the assignment's own, so the store holds it no

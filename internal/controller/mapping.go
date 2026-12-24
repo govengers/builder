@@ -109,7 +109,7 @@ func toRunItem(run model.Run) api.RunItem {
 		Summary: run.Summary, RequestedBy: run.RequestedBy, RequestedByName: run.RequestedByName, CancelledBy: run.CancelledBy, CreatedAt: run.CreatedAt,
 		QueuedAt: run.QueuedAt, StartedAt: run.StartedAt, FinishedAt: run.FinishedAt, CancelledAt: run.CancelledAt,
 		Fresh: run.Fresh, First: run.First, Replayed: run.AnsweredFrom != nil, SourceRun: run.AnsweredFrom, SavedSeconds: run.SavedSeconds,
-		FilesPrunedAt: run.FilesPrunedAt, MaintenanceUntil: run.MaintenanceUntil, AgentID: run.AgentID,
+		FilesPrunedAt: run.FilesPrunedAt, MaintenanceUntil: run.MaintenanceUntil, AgentID: run.AgentID, Moved: toMovedItem(run.Moved()),
 		Load: toRunLoad(run.Load),
 	}
 	if failure := run.FirstFailure; failure != nil {
@@ -170,9 +170,16 @@ func toRunLoad(load *model.Load) *api.RunLoad {
 	return item
 }
 
+func toMovedItem(moved *model.Moved) *api.MovedItem {
+	if moved == nil {
+		return nil
+	}
+	return &api.MovedItem{AgentID: moved.Agent, AgentName: moved.Name, Reason: moved.Reason}
+}
+
 func toAgentItem(agent model.Agent) api.AgentItem {
 	return api.AgentItem{
-		Pulling: append([]string{}, agent.Pulling...), NoRoom: agent.NoRoom, ID: agent.KeyID, Name: agent.Name, Session: agent.Session, Version: agent.Version, Runtime: agent.Runtime, CPUs: agent.Limits.CPUs,
+		Pulling: append([]string{}, agent.Pulling...), NoRoom: agent.NoRoom, Unprepared: agent.Unprepared, ID: agent.KeyID, Name: agent.Name, Session: agent.Session, Version: agent.Version, Runtime: agent.Runtime, CPUs: agent.Limits.CPUs,
 		Projects: listed(agent.Projects), UnknownProjects: listed(agent.UnknownProjects), KeyProjects: listed(agent.KeyProjects),
 		MemoryBytes: agent.Limits.MemoryBytes, Processes: agent.Limits.Processes, Capacity: agent.Capacity, Generation: agent.Generation,
 		ConnectedAt: agent.ConnectedAt, DisconnectedAt: agent.DisconnectedAt, ForgottenAt: agent.ForgottenAt,

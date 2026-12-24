@@ -382,6 +382,13 @@ container's healthcheck. It executes each assignment in a cold sandbox (B86 to B
 executes the runs itself (`EXECUTION=server`) refuses its hello with 4410; the agent dials again at its
 backoff and says so once a minute.
 
+An agent that could not prepare two sandboxes in a row, of different runs, offers no slot for 30 s, then one, the
+wait doubling to 5 minutes until one is prepared (design B176). Failures at the caches, a workspace that does not
+match its tree and a changed input never count; two fetches or checkouts of one tree, or two containers of one image,
+count only where one ran out of time. A command run whose sandbox could not be prepared goes to another agent once; its
+report then says on standard error `moved from agent <name>, which could not prepare its sandbox: <reason>`. A build or a unit of a split run does not move: it ends
+errored.
+
 Three settings bound what the agent takes of its disk (B172), all in GiB, all 0, off, by default.
 `DISK_LOW_GIBIBYTES`: while the data directory's volume has less free, the agent offers no slot, begins no pull and
 removes what no sandbox uses and none used for an hour, the longest unused first across all projects: entries of image

@@ -82,9 +82,14 @@ UPDATE runs SET
     answered_from = @answered_from, saved_seconds = @saved_seconds,
     workspace_commit = @workspace_commit, execution_policy = @execution_policy,
     agent_id = @agent_id,
-    queued_at = CASE WHEN @state::text = 'queued' THEN clock_timestamp() ELSE queued_at END,
+    -- a run moved off an agent (running to queued) keeps its place in the queue and has no start
+    queued_at = CASE WHEN @state::text = 'queued' AND @expected_state::text <> 'running' THEN clock_timestamp() ELSE queued_at END,
     -- an agent's run assigned again keeps its start (B83)
-    started_at = CASE WHEN @state::text = 'running' AND @expected_state::text <> 'running' THEN clock_timestamp() ELSE started_at END,
+    started_at = CASE
+        WHEN @state::text = 'running' AND @expected_state::text <> 'running' THEN clock_timestamp()
+        WHEN @state::text = 'queued' AND @expected_state::text = 'running' THEN NULL
+        ELSE started_at
+    END,
     -- clock_timestamp(), not the transaction's start: an executed finish takes the key's lock
     -- first (LockAnswerKey), and its time must order it after the finishes that held the lock
     -- before it (design B74).
@@ -536,3 +541,8 @@ SELECT maximum_running FROM projects WHERE id = @id;
 -- A write that changes nothing but notifies the live reads of a waiting run (B113): what they
 -- answer of it besides its row changed.
 UPDATE runs SET id = id WHERE id = @id AND state = 'waiting';
+
+-- name: AnnounceQueuedRun :exec
+-- A write that changes nothing but notifies the live reads of a queued run: a run moved off an
+-- agent is offered again by it (B176).
+UPDATE runs SET id = id WHERE id = @id AND state = 'queued';

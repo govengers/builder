@@ -386,6 +386,7 @@ func toRun(item api.RunItem) Run {
 		Load:           item.Load,
 		FirstFailure:   item.FirstFailure,
 		Agent:          valueOf(item.AgentName),
+		Moved:          item.Moved,
 		Replayed:       item.Replayed, SavedSeconds: item.SavedSeconds, MaintenanceUntil: item.MaintenanceUntil,
 		WaitingFor: string(valueOf(item.WaitingFor)), WaitingFailure: valueOf(item.WaitingFailure),
 	}

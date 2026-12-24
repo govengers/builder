@@ -24,6 +24,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
 )
 
 // Pair names one assignment of a run: the run and its fence (B83).
@@ -79,6 +80,10 @@ type Execution struct {
 	// UTF-8 and within protocol.MaximumUnitResultsBytes, cutting optional detail with a notice (W11
 	// slice 2): results the frame cannot carry turn the outcome errored here.
 	UnitResults json.RawMessage
+	// Unprepared, set when the sandbox could not be prepared, is where (the command never started);
+	// Prepared says that a sandbox was prepared. Neither for a run that was stopped.
+	Unprepared *model.Unprepared
+	Prepared   bool
 	// Stale, set when the runtime read another digest than the manifest's for one of its images
 	// (B83), are the digests read by reference: nothing ran, the pair is rejected, not decided.
 	Stale   map[string]string
@@ -136,6 +141,9 @@ type Options struct {
 	Cleaning bool
 	Follow   func(pair Pair, restored bool)
 	Settled  func(pair Pair, why Ending)
+	// Withhold is how long no slot is offered after sandboxes that could not be prepared, at first
+	// (health.go); 0 for withholdFirst.
+	Withhold time.Duration
 }
 
 // Ending is why the leader wants no more of a pair's log (B89).
@@ -193,6 +201,8 @@ type Machine struct {
 	drainedBy int64
 	// noRoom is the agent short of disk space: it has no free slot, and what it holds goes on.
 	noRoom bool
+	// health holds the slots back after sandboxes that could not be prepared.
+	health health
 	// releases are the kept releases not yet reflected by a delivered capacity (B84).
 	releases map[Pair]protocol.Released
 	// removals are the store's removals, done in order outside the lock and retried until they
@@ -235,6 +245,7 @@ type pair struct {
 	held      *protocol.Held
 	results   *protocol.UnitResults // the results held names, sent just before its finished (B123)
 	stale     *protocol.Stale       // a rejected pair's refusal (B83)
+	started   bool                  // its execution told the sandbox's start
 	told      bool                  // Settled learned the pair: once, whatever its state then
 	settling  bool                  // its Settled is queued or running: the run's next pair waits for its return
 }
@@ -342,7 +353,7 @@ func (m *Machine) Hello(session uuid.UUID, version string, limits protocol.Limit
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 	hello := protocol.Hello{
-		Type: protocol.TypeHello, Session: session, Version: version, Limits: limits, Capacity: protocol.Capacity{Runs: m.slots(), Draining: m.draining, NoRoom: m.noRoom},
+		Type: protocol.TypeHello, Session: session, Version: version, Limits: limits, Capacity: protocol.Capacity{Runs: m.slots(), Draining: m.draining, NoRoom: m.noRoom, Unprepared: m.health.reason},
 		Occupied: m.occupied(), Holding: []json.RawMessage{}, Abandoned: []protocol.AssignmentFence{},
 		Capabilities: []string{protocol.CapabilityPartFiles},
 	}
@@ -525,6 +536,7 @@ func (m *Machine) assign(assign protocol.Assign, report bool) {
 		}
 		m.newest[assign.Assignment] = assign.Fence
 		kept := &pair{assign: assign, state: Received, occupies: true}
+		m.health.take(Pair{Assignment: assign.Assignment, Fence: assign.Fence})
 		if m.aging {
 			kept.received = m.options.Now()
 		}
@@ -545,6 +557,7 @@ func (m *Machine) retire(key Pair, kept *pair) {
 	switch kept.state {
 	case Received:
 		kept.state, kept.occupies = Settled, false
+		m.health.dropProbe(key)
 	case Preparing, Running:
 		kept.state = Stopping
 		kept.stop()
@@ -577,6 +590,7 @@ func (m *Machine) settle(settled protocol.Settled) {
 		switch kept.state {
 		case Received:
 			kept.state, kept.occupies = Settled, false
+			m.health.dropProbe(key)
 			m.enqueueCapacity()
 		case Preparing, Running:
 			kept.state = Stopping
@@ -737,6 +751,8 @@ func (m *Machine) start(kept *pair) {
 		execution := m.options.Executor.Execute(ctx, assign, func(startedAt time.Time) {
 			m.mutex.Lock()
 			defer m.mutex.Unlock()
+			kept.started = true
+			m.prepared()
 			if kept.state == Preparing {
 				kept.state = Running
 				m.enqueue(protocol.AssignmentEvent{Type: protocol.TypeStarted, Assignment: assign.Assignment, Fence: assign.Fence, At: startedAt}, nil)
@@ -752,12 +768,13 @@ func (m *Machine) start(kept *pair) {
 // its release is kept and sent, and its slot frees (B84).
 func (m *Machine) ended(kept *pair, execution Execution) {
 	m.mutex.Lock()
+	m.judgeHealth(kept, execution)
 	decide := kept.state.executes()
 	switch {
 	case decide && m.stopped:
 		// the agent's stop ended it: its verdict says so, whatever the executor saw (B86)
 		kept.state = Deciding
-		execution.Outcome = protocol.Outcome{Verdict: "errored", Summary: SummaryAgentStopped}
+		execution.Outcome, execution.Unprepared = protocol.Outcome{Verdict: "errored", Summary: SummaryAgentStopped}, nil
 	case decide && execution.Stale != nil:
 		// B83: it ran nothing; the leader assigns it again with the digests read, or ends it
 		decide = false
@@ -801,7 +818,7 @@ func (m *Machine) decide(kept *pair, execution Execution) bool {
 	key := Pair{Assignment: assign.Assignment, Fence: assign.Fence}
 	held := protocol.Held{
 		Assignment: assign.Assignment, Fence: assign.Fence, Outcome: &execution.Outcome, Digest: execution.Digest, LogBytes: execution.LogBytes,
-		Stages: execution.Stages, Load: execution.Load,
+		Stages: execution.Stages, Load: execution.Load, Unprepared: execution.Unprepared,
 	}
 	results, ok := m.keepResults(key, assign.Kind, &held, execution.UnitResults)
 	if !ok {
@@ -960,6 +977,7 @@ func (m *Machine) Fence() {
 		case kept.state == Received:
 			kept.state, kept.occupies = Abandoned, false
 			m.abandoned[key] = abandonment{fence: m.fences}
+			m.health.dropProbe(key)
 		case kept.state.executes():
 			kept.state = Abandoned
 			kept.stop()
@@ -1122,6 +1140,9 @@ func (m *Machine) Holding() bool {
 // what is left (B86). It cancels no execution: Stop or Fence first, then Close, then Wait.
 func (m *Machine) Close() {
 	m.closeOnce.Do(func() {
+		m.mutex.Lock()
+		m.health.stop()
+		m.mutex.Unlock()
 		close(m.closing)
 		m.endClose()
 	})
@@ -1165,8 +1186,9 @@ func (m *Machine) enqueueCapacity() {
 	if m.stopped || m.cleaning || m.noRoom {
 		free = 0
 	}
+	free = m.health.free(free)
 	reflected := slices.Collect(maps.Keys(m.releases))
-	m.enqueue(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: m.slots(), Free: free, SeenSeq: m.seenSeq, Occupied: occupied, Draining: m.draining, NoRoom: m.noRoom}, func() {
+	m.enqueue(protocol.CapacityReport{Type: protocol.TypeCapacity, Runs: m.slots(), Free: free, SeenSeq: m.seenSeq, Occupied: occupied, Draining: m.draining, NoRoom: m.noRoom, Unprepared: m.health.reason}, func() {
 		for _, key := range reflected {
 			delete(m.releases, key)
 			m.enqueueRemoval(removal{name: "runs.remove_released", key: key, remove: m.options.Store.RemoveReleased})
@@ -1303,7 +1325,7 @@ func finished(held protocol.Held) protocol.Finished {
 	}
 	return protocol.Finished{
 		Type: protocol.TypeFinished, Assignment: held.Assignment, Fence: held.Fence, Outcome: outcome, Digest: held.Digest, LogBytes: held.LogBytes,
-		Stages: held.Stages, Load: held.Load, UnitResults: held.UnitResults,
+		Stages: held.Stages, Load: held.Load, UnitResults: held.UnitResults, Unprepared: held.Unprepared,
 	}
 }
 

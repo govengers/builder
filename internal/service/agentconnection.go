@@ -34,6 +34,9 @@ type dispatchedAgent struct {
 	// noRoom is an agent that offers no slot for lack of free space (B172): it takes no new work
 	// while it says so, and what it holds goes on.
 	noRoom bool
+	// unprepared says why the agent holds its slots back after sandboxes it could not prepare,
+	// empty while it does not: it counts none free then, or one to try with.
+	unprepared string
 	// roomSince is when it last had room again: its pulls stood still until then.
 	roomSince time.Time
 	writes    int
@@ -266,7 +269,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	agent := &dispatchedAgent{
-		key: key, generation: generation, session: hello.Session, scope: hello.Scope, partFiles: hello.PartFiles, connection: connection, runs: hello.Capacity, draining: hello.Draining, noRoom: hello.NoRoom, delivered: deliveries{},
+		key: key, generation: generation, session: hello.Session, scope: hello.Scope, partFiles: hello.PartFiles, connection: connection, runs: hello.Capacity, draining: hello.Draining, noRoom: hello.NoRoom, unprepared: hello.Unprepared, delivered: deliveries{},
 		greeting: true,
 	}
 	d.mutex.Lock()
@@ -920,16 +923,17 @@ func (d *AgentDispatch) counted(key uuid.UUID, generation int64, capacity protoc
 	d.mutex.Lock()
 	agent, found := d.agents[key]
 	if found && agent.generation == generation {
+		lacked := agent.lacksRoom()
 		agent.runs, agent.free, agent.seenSeq = capacity.Runs, capacity.Free, max(agent.seenSeq, capacity.SeenSeq)
-		if agent.noRoom && !capacity.NoRoom { // unlike a drain it goes back
-			agent.roomSince = time.Now()
-		}
-		agent.noRoom = capacity.NoRoom
+		agent.noRoom, agent.unprepared = capacity.NoRoom, capacity.Unprepared
 		if agent.noRoom {
 			agent.free = 0 // whatever a report says beside it
 		}
 		if agent.draining = agent.draining || capacity.Draining; agent.draining {
 			agent.runs, agent.free = 0, 0 // whatever a report says, before the record says so
+		}
+		if lacked && !agent.lacksRoom() { // unlike a drain it goes back
+			agent.roomSince = time.Now()
 		}
 		d.disarmRoomless() // by all the report says: one that drains keeps no run waiting
 		agent.assigned = slices.DeleteFunc(agent.assigned, func(seq int64) bool { return seq <= agent.seenSeq })

@@ -672,7 +672,7 @@ func (r *RunRepository) Parts(ctx context.Context, parent uuid.UUID) ([]model.Ru
 const SplitRunsBatch = 100
 
 // WithParts reads the runs of at most SplitRunsBatch ids and the parts of each, in declared
-// order, in two reads whatever their number.
+// order, in three reads whatever their number.
 func (r *RunRepository) WithParts(ctx context.Context, ids []uuid.UUID) ([]model.Run, map[uuid.UUID][]model.Run, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	rows, err := queries.ListRunsByID(ctx, ids)
@@ -687,10 +687,16 @@ func (r *RunRepository) WithParts(ctx context.Context, ids []uuid.UUID) ([]model
 	for _, row := range rows {
 		runs = append(runs, *withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName))
 	}
-	parts := make(map[uuid.UUID][]model.Run, len(runs))
+	read := make([]*model.Run, 0, len(partRows))
 	for _, row := range partRows {
-		part := *withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName)
-		parts[*part.ParentRun] = append(parts[*part.ParentRun], part)
+		read = append(read, withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName))
+	}
+	if err := withAssignments(ctx, queries, read); err != nil { // why a part left its first agent
+		return nil, nil, fmt.Errorf("list the parts of %d runs: %w", len(ids), mapError(err))
+	}
+	parts := make(map[uuid.UUID][]model.Run, len(runs))
+	for _, part := range read {
+		parts[*part.ParentRun] = append(parts[*part.ParentRun], *part)
 	}
 	return runs, parts, nil
 }

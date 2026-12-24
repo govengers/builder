@@ -209,9 +209,10 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	if err != nil {
 		fetched := time.Since(began)
 		return runs.Execution{
-			Outcome: protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: fetchSummary(err)},
-			Stages:  execute.Stages{Fetch: &fetched}.JSON(),
-			Release: func(context.Context) (runs.Release, error) { unpin(); return runs.Release{}, nil }, // a partial fetch's pin
+			Outcome:    protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: fetchSummary(err)},
+			Stages:     execute.Stages{Fetch: &fetched}.JSON(),
+			Unprepared: unfetched(ctx, err),
+			Release:    func(context.Context) (runs.Release, error) { unpin(); return runs.Release{}, nil }, // a partial fetch's pin
 		}
 	}
 	bounded, cancel := context.WithDeadline(ctx, budget) // a unit's binary comes within it too
@@ -220,7 +221,7 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 	fetched := time.Since(began)
 	if refused != nil {
 		return runs.Execution{
-			Outcome: *refused, Stages: execute.Stages{Fetch: &fetched}.JSON(),
+			Outcome: *refused, Stages: execute.Stages{Fetch: &fetched}.JSON(), Unprepared: job.unprepared,
 			Release: func(context.Context) (runs.Release, error) { unpin(); return runs.Release{}, nil },
 		}
 	}
@@ -238,8 +239,10 @@ func (e *executions) Execute(ctx context.Context, assign protocol.Assign, starte
 		outcome, results = *failed, nil
 	}
 	return runs.Execution{
-		Stale:   staleOf(assign, result),
-		Outcome: outcome, Digest: result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(), Load: result.LoadJSON(), UnitResults: results,
+		Stale:      staleOf(assign, result),
+		Unprepared: result.Unprepared,
+		Prepared:   result.Stages.Claim != nil,
+		Outcome:    outcome, Digest: result.Digest, LogBytes: result.LogBytes, Stages: result.Stages.JSON(), Load: result.LoadJSON(), UnitResults: results,
 		Release: func(ctx context.Context) (runs.Release, error) {
 			if err := result.Release(ctx); err != nil {
 				return runs.Release{}, err
@@ -329,6 +332,15 @@ func untilPassed(ctx context.Context, try func() error) error {
 		}
 		wait = min(2*wait, fetchBackoffCap)
 	}
+}
+
+// unfetched is what a fetch's failure says of the host: the step `fetch` where it failed there, nil
+// where the server or the repository failed it, or the execution was stopped.
+func unfetched(ctx context.Context, err error) *model.Unprepared {
+	if ctx.Err() != nil || !hostshare.OfTheHost(err) {
+		return nil
+	}
+	return &model.Unprepared{Stage: model.PreparationFetch, Timeout: errors.Is(err, hostshare.ErrTimedOut) || errors.Is(err, context.DeadlineExceeded)}
 }
 
 // retriedFetch says whether a later try may succeed: the commit not there yet (B117, unless the

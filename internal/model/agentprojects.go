@@ -17,6 +17,10 @@ type AgentProjects []string
 // Takes says whether an agent restricted to p takes work of the project.
 func (p AgentProjects) Takes(project string) bool { return len(p) == 0 || slices.Contains(p, project) }
 
+// SummaryNoOtherAgent ends a run that left an agent which could not prepare its sandbox, once no
+// other connected agent is there for it.
+const SummaryNoOtherAgent = "no other agent takes the run"
+
 // SummaryForeignProject ends a run that reached an agent which does not take its project (B158).
 func SummaryForeignProject(project string) string {
 	return SummaryLine(SummaryForeignProjectPrefix + project)

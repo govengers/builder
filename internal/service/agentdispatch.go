@@ -331,7 +331,7 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), first: offered.First, project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, moved: offered.Moved(), offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
 }
@@ -362,6 +362,9 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	}
 	delete(d.settling, run)
 	complete := func() {}
+	if !found && ended.Moved() != nil {
+		d.closeCopyUpTo(run, ended.Fence()) // what the agent it left may have opened
+	}
 	if log, owed := runLogOf(ended); found && owed {
 		log.Fence = held.fence
 		complete = d.owedLocked(log)

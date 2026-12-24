@@ -117,7 +117,7 @@ func (s *FiguresService) Observe(_ context.Context, runs []model.Run) {
 	s.state.apply(runs, s.now().Add(-queueWaitWindow))
 	if s.duringRebuild != nil {
 		for _, run := range runs {
-			if known, found := s.duringRebuild[run.ID]; !found || stateRank(run.State) >= stateRank(known.State) {
+			if known, found := s.duringRebuild[run.ID]; !found || !olderState(run.State, run.Fence(), known.State, known.Fence()) {
 				s.duringRebuild[run.ID] = run
 			}
 		}
@@ -357,6 +357,7 @@ type figureRun struct {
 	slotGranted    *time.Time
 	saved          time.Duration // the execution an answer from the record saved (B74)
 	part           bool          // a part of a split run (B136): its verdict is not counted
+	fence          int64         // of its assignment: a raised one is a newer state (olderState)
 	verdictSampled bool          // its time to verdict is a sample of today's
 	waitCounted    bool          // its queue wait is a sample of the last hour's
 }
@@ -382,7 +383,7 @@ func newFiguresState(today time.Time, zone *time.Location) *figuresState {
 func (f *figuresState) apply(runs []model.Run, windowStart time.Time) {
 	for _, run := range runs {
 		known, found := f.entries[run.ID]
-		if found && stateRank(run.State) < stateRank(known.state) {
+		if found && olderState(run.State, run.Fence(), known.state, known.fence) {
 			continue
 		}
 		next := toFigureRun(run)
@@ -573,8 +574,17 @@ func nextStartOfDay(day time.Time, zone *time.Location) time.Time {
 	}
 }
 
-// stateRank orders the states a run passes; a run never moves to a lower rank (B62), and an ended
-// one ranks highest.
+// olderState says whether a read of a run is older than what is known of it: one of an earlier
+// fence, or an earlier state of the same one. A run queued again has a higher fence (B176). A
+// read without the run's assignment names no fence, 0, and its state alone decides.
+func olderState(state model.RunState, fence int64, known model.RunState, knownFence int64) bool {
+	if fence > 0 && knownFence > 0 && fence != knownFence {
+		return fence < knownFence
+	}
+	return stateRank(state) < stateRank(known) && fence <= knownFence
+}
+
+// stateRank orders the states a run passes; an ended one ranks highest.
 func stateRank(state model.RunState) int {
 	if !slices.Contains([]model.RunState{model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning}, state) {
 		return len(model.RunStates())
@@ -593,7 +603,7 @@ func toFigureRun(run model.Run) figureRun {
 	}
 	return figureRun{
 		id: run.ID, project: run.Project, state: run.State, verdict: run.Verdict, requestedAt: run.CreatedAt, endedAt: ended,
-		queuedAt: run.QueuedAt, slotGranted: run.Stages.SlotGranted, saved: saved, part: run.IsPart(),
+		queuedAt: run.QueuedAt, slotGranted: run.Stages.SlotGranted, saved: saved, part: run.IsPart(), fence: run.Fence(),
 	}
 }
 

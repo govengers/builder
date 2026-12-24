@@ -131,10 +131,13 @@ type Target struct {
 
 // Session is the relay of one fetch: a listener on loopback that lives until Close.
 type Session struct {
-	relay   *Relay
-	target  Target
-	token   string
-	cancel  context.CancelFunc
+	relay  *Relay
+	target Target
+	token  string
+	cancel context.CancelFunc
+	// ended says why the requests' context ended, the caller's end or the session's close; nil
+	// while the session is open.
+	ended   func() error
 	server  *http.Server
 	served  chan error
 	address string
@@ -169,6 +172,7 @@ func (r *Relay) Open(ctx context.Context, target Target) (*Session, error) {
 		target:  target,
 		token:   token,
 		cancel:  cancel,
+		ended:   sessionContext.Err,
 		served:  make(chan error, 1),
 		address: listener.Addr().String(),
 	}
