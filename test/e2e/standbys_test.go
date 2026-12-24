@@ -5,11 +5,16 @@ package e2e
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -264,4 +269,40 @@ func TestADirectoryOfAnotherInstallationWritesNothing(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, string(output), "the data directory to")
 	require.Equal(t, before, xmin(), "foreign server updated the row")
+}
+
+// The failover budget's share of the server: from the lock to leading in under 2 s, with 200
+// repositories on the standby's disk, which it has looked through before it waits (B160).
+func TestATakeoverWithManyRepositoriesStaysWithinItsBudget(t *testing.T) {
+	t.Parallel()
+	database := postgres.Database(t) + replicating
+	leader := startWith(t, launch{database: database, data: t.TempDir(), until: "startup.lead", environment: standbys})
+	admin := leader.client(t, adminKey)
+	data := t.TempDir()
+	for number := range 200 {
+		project, err := admin.CreateProject(t.Context(), api.CreateProjectRequest{
+			Name: fmt.Sprintf("project-%03d", number), Image: "example.com/sandbox:1",
+			Recipes: []api.Recipe{recipe("check", 60, "true")},
+		}, nil)
+		require.NoError(t, err)
+		repository := filepath.Join(data, "git", project.ID.String()+".git")
+		output, err := exec.CommandContext(t.Context(), "git", "init", "--bare", "--quiet", repository).CombinedOutput()
+		require.NoError(t, err, string(output))
+	}
+	standby := startWith(t, launch{database: database, data: data, until: "startup.listen", environment: standbys})
+	require.Eventually(t, func() bool {
+		return strings.Contains(standby.metrics(t), "builder_leadership_warm 1\n")
+	}, takeover, 100*time.Millisecond)
+
+	require.NoError(t, leader.process.Process.Kill())
+	<-leader.exited
+	*leader.exit = nil // killed on purpose
+	standby.events.await(t, takeover, leads)
+
+	total := regexp.MustCompile(`(?m)^builder_takeover_seconds\{step="total"\} (\S+)$`).FindStringSubmatch(standby.metrics(t))
+	require.NotNil(t, total, "the takeover is timed")
+	seconds, err := strconv.ParseFloat(total[1], 64)
+	require.NoError(t, err)
+	t.Logf("from the lock to leading: %.3f s", seconds)
+	require.Less(t, seconds, 2.0)
 }

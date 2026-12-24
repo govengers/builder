@@ -30,6 +30,13 @@ func newOutput(standbys bool, registerer prometheus.Registerer) (io.Writer, func
 // exit writes the output out, within its bound, and ends the process: every forced end of a server
 // that may have queued lines goes through it.
 func exit(status int, closeOutput func() error) {
-	_ = closeOutput() // what did not go out within the bound is lost with the process
-	os.Exit(status)
+	writtenThen(closeOutput, os.Exit)(status)
+}
+
+// writtenThen ends a process by end once its output is written out, or given up on.
+func writtenThen(closeOutput func() error, end func(status int)) func(status int) {
+	return func(status int) {
+		_ = closeOutput() // what did not go out within the bound is lost with the process
+		end(status)
+	}
 }

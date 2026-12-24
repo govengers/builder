@@ -256,9 +256,12 @@ func TestTheLeaderCountsTheStandbysThatCouldTakeOver(t *testing.T) {
 	url := postgres.Database(t)
 	installation := uuid.New()
 	first := lead(t, newStandby(t, url, installation, quick()), nil)
-	var may atomic.Bool
+	var may, inTime atomic.Bool
 	may.Store(true)
-	second := newStandbyWith(t, url, installation, quick(), func(options *leadership.Options) { options.MayLead = may.Load })
+	inTime.Store(true)
+	second := newStandbyWith(t, url, installation, quick(), func(options *leadership.Options) {
+		options.MayLead, options.Healthy = may.Load, inTime.Load
+	})
 	waiting(t, second)
 	gauge := func(server *candidate, name string) func() float64 {
 		return func() float64 {
@@ -282,6 +285,12 @@ func TestTheLeaderCountsTheStandbysThatCouldTakeOver(t *testing.T) {
 	}
 	read(leaderSees, 1, "one warm standby")
 	read(standbyIs, 1, "it says so itself")
+	inTime.Store(false)
+	read(leaderSees, 0, "its storage answers too slowly, it counts no longer")
+	read(standbyIs, 0, "and says so")
+	require.NoError(t, second.CouldLead(), "though it could take over")
+	inTime.Store(true)
+	read(standbyIs, 1, "quick again")
 	may.Store(false)
 	read(leaderSees, 0, "held back, it counts no longer")
 	read(standbyIs, 0, "and says so")

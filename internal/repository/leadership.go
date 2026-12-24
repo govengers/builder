@@ -195,7 +195,7 @@ type ProcessReport struct {
 	Release string
 	Schema  int64 // the newest migration of its release
 	State   string
-	Healthy bool // it could take over (B164)
+	Healthy bool // it could take over (B164), and a failing leader may hand over to it
 }
 
 // Report writes the process's own row and forgets those gone for a day, each a statement of its
@@ -274,6 +274,38 @@ func (r *LeadershipRepository) Claim(ctx context.Context, connection *pgx.Conn, 
 		rows, err = sqlc.New(connection).ClaimForcedTakeover(ctx, sqlc.ClaimForcedTakeoverParams{
 			Process: process, Epoch: seen.Epoch, ConfirmedAt: confirmedAt(seen),
 			CooldownSeconds: times.Cooldown.Seconds(), AbandonedSeconds: times.Abandoned.Seconds(),
+		})
+		return err
+	})
+	return rows > 0 && err == nil, err
+}
+
+// Standbys are who a leader may hand over to: none within Cooldown of the last mark, only a
+// server that reported within Fresh and is connected under SessionPrefix.
+type Standbys struct {
+	SessionPrefix string
+	Cooldown      time.Duration
+	Fresh         time.Duration
+}
+
+// LockHeld says whether a session holds the leader's lock.
+func (r *LeadershipRepository) LockHeld(ctx context.Context, connection *pgx.Conn) (bool, error) {
+	held, err := sqlc.New(connection).LeaderLockHeld(ctx, LeaderLockKey)
+	if err != nil {
+		return false, fmt.Errorf("look at the leader's lock: %w", mapError(err))
+	}
+	return held, nil
+}
+
+// ClaimHandover marks that the leader under epoch, process, hands over: only while another server
+// reported that it is a healthy standby and whose lock session, named prefix + its process id +
+// ":k", is connected, as times allow.
+func (r *LeadershipRepository) ClaimHandover(ctx context.Context, connection *pgx.Conn, epoch int64, process string, standbys Standbys) (bool, error) {
+	var rows int64
+	err := database.Confirmed(ctx, func(ctx context.Context) (err error) {
+		rows, err = sqlc.New(connection).ClaimHandover(ctx, sqlc.ClaimHandoverParams{
+			Process: process, Epoch: epoch, SessionPrefix: standbys.SessionPrefix,
+			CooldownSeconds: standbys.Cooldown.Seconds(), FreshSeconds: standbys.Fresh.Seconds(),
 		})
 		return err
 	})

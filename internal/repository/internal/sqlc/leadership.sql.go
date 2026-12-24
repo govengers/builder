@@ -44,6 +44,42 @@ func (q *Queries) ClaimForcedTakeover(ctx context.Context, arg ClaimForcedTakeov
 	return result.RowsAffected(), nil
 }
 
+const claimHandover = `-- name: ClaimHandover :execrows
+UPDATE leadership SET forced_at = clock_timestamp(), forced_by = $1::text
+WHERE singleton AND epoch = $2 AND process = $1::text
+    AND (forced_at IS NULL OR forced_at < clock_timestamp() - make_interval(secs => $3::float8))
+    AND EXISTS (SELECT 1 FROM server_processes s
+        JOIN pg_catalog.pg_stat_activity a
+            ON a.application_name = $4::text || s.process || ':k' AND a.datname = current_database()
+        WHERE s.process <> $1::text AND s.state = 'standby' AND s.healthy
+            AND s.seen_at > clock_timestamp() - make_interval(secs => $5::float8))
+`
+
+type ClaimHandoverParams struct {
+	Process         string
+	Epoch           int64
+	CooldownSeconds float64
+	SessionPrefix   string
+	FreshSeconds    float64
+}
+
+// A leader whose own storage fails marks the handover as a forced takeover is marked, at most
+// once in the cooldown, and only while a standby that reported lately that it is healthy is still
+// there: its lock session, which it keeps while it asks, is connected now (B160).
+func (q *Queries) ClaimHandover(ctx context.Context, arg ClaimHandoverParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimHandover,
+		arg.Process,
+		arg.Epoch,
+		arg.CooldownSeconds,
+		arg.SessionPrefix,
+		arg.FreshSeconds,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const confirmLeadership = `-- name: ConfirmLeadership :execrows
 UPDATE leadership SET confirmed_at = clock_timestamp()
 WHERE singleton AND epoch = $1 AND process = $2
@@ -255,6 +291,23 @@ func (q *Queries) InsertLeadership(ctx context.Context, installationID uuid.UUID
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const leaderLockHeld = `-- name: LeaderLockHeld :one
+SELECT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_locks l
+    WHERE l.locktype = 'advisory' AND l.granted AND l.objsubid = 1
+        AND l.database = (SELECT d.oid FROM pg_catalog.pg_database d WHERE d.datname = current_database())
+        AND l.classid = ($1::bigint >> 32)::oid AND l.objid = ($1::bigint & 4294967295)::oid
+) AS held
+`
+
+// Whether any session holds the leader's lock: what a candidate that lets others go first sees.
+func (q *Queries) LeaderLockHeld(ctx context.Context, lockKey int64) (bool, error) {
+	row := q.db.QueryRow(ctx, leaderLockHeld, lockKey)
+	var held bool
+	err := row.Scan(&held)
+	return held, err
 }
 
 const leadershipStandbyColumns = `-- name: LeadershipStandbyColumns :one

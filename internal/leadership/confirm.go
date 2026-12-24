@@ -254,16 +254,18 @@ func (l *Leader) report() {
 func (l *Leader) reportOnce(ctx context.Context) error {
 	state, _ := l.State()
 	schema, _ := database.NewestMigration() // 0 for a list that fails, as at the start it would
+	// one answer for the row and for the server's own gauge
+	quick := l.options.Healthy == nil || l.options.Healthy()
 	l.pace.begin()
 	err := l.reports.run(ctx, l.timing.ConfirmBound, func(ctx context.Context, connection *pgx.Conn) error {
 		return l.options.Repository.Report(ctx, connection, repository.ProcessReport{
 			Process: l.options.Process, Address: l.options.Address, Release: l.options.Release, Schema: schema, State: string(state),
-			Healthy: l.barred() == nil,
+			Healthy: l.barred() == nil && quick,
 		})
 	})
 	l.pace.answered(err)
 	l.metrics.warm.Set(0)
-	if state == StateStandby && l.CouldLead() == nil {
+	if state == StateStandby && quick && l.CouldLead() == nil {
 		l.metrics.warm.Set(1)
 	}
 	if err != nil || state != StateLeading {
