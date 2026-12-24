@@ -47,6 +47,8 @@ type front struct {
 	bound net.Addr
 	// address names the leader in the cluster's Service (B164), nil without LEADER_SERVICE.
 	address *leaderaddress.Address
+	// checkStorage replaces the check of the data directory in tests; nil is datadir.Probe.
+	checkStorage func(string) error
 	// draining says that the server stops: it is no standby to count on (B164).
 	draining atomic.Bool
 
@@ -176,19 +178,21 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	if err != nil {
 		return nil, stopped(ctx, err)
 	}
-	leader, err := leadership.New(&leadership.Options{
-		DatabaseURL: values.databaseURL, Installation: installation, Migrate: database.MigrateSession,
-		Standbys: values.standbys, Release: version, Address: peerAddress(values.podAddress, front.bound),
-		Repository: repository.NewLeadershipRepository(), Emitter: front.emitter, Metrics: front.leadership,
-	})
-	if err != nil {
-		return nil, err
+	var ready *prepared
+	prepareNow := func() (err error) {
+		ready, err = prepare(values, installation, front.metricsRegistry, front.emitter)
+		return err
 	}
-	// From here on the server only waits for the database's lock: among standbys it is one to count on
-	// while it could take that over (B164).
+	// With standbys all of it happens before the wait, so a takeover waits for none of it; without
+	// them it follows the leadership, as it always did (B160).
 	if values.standbys {
-		couldLead := leader.CouldLead
-		front.couldLead.Store(&couldLead)
+		if err := prepareNow(); err != nil {
+			return nil, err
+		}
+	}
+	leader, err := newLeader(ctx, front, values, installation)
+	if err != nil {
+		return nil, stopped(ctx, err)
 	}
 	if err := leader.Acquire(ctx); err != nil {
 		return nil, stopped(ctx, err)
@@ -203,18 +207,43 @@ func lead(ctx context.Context, front *front, values *configuration) (*applicatio
 	front.mutex.Lock()
 	front.pool = pool
 	front.mutex.Unlock()
-	singleSignOn, err := values.singleSignOn.options()
-	if err != nil {
-		return nil, err
+	if !values.standbys {
+		if err := prepareNow(); err != nil {
+			return nil, err
+		}
 	}
-	options := values.applicationOptions()
-	options.Pool, options.Leader, options.Installation, options.SingleSignOn = pool, leader, installation, singleSignOn
-	options.Health, options.Emitter, options.Metrics, options.AgentAbsence = front.health, front.emitter, front.metricsRegistry, front.absence
-	running, err := newApplication(ctx, options)
+	wired := values.applicationOptions()
+	wired.Pool, wired.Leader, wired.Installation, wired.Prepared = pool, leader, installation, ready
+	wired.Health, wired.Emitter, wired.Metrics, wired.AgentAbsence = front.health, front.emitter, front.metricsRegistry, front.absence
+	running, err := newApplication(ctx, wired)
 	if err != nil {
 		return nil, stopped(ctx, err) // a stop during the start's reads (the seal keys' check) is no failed start
 	}
 	return running, nil
+}
+
+// newLeader is this server's side of the leadership, which its own disk decides about where
+// there are standbys (B160).
+func newLeader(ctx context.Context, front *front, values *configuration, installation uuid.UUID) (*leadership.Leader, error) {
+	options := &leadership.Options{
+		DatabaseURL: values.databaseURL, Installation: installation, Migrate: database.MigrateSession,
+		Standbys: values.standbys, Release: version, Address: peerAddress(values.podAddress, front.bound),
+		Repository: repository.NewLeadershipRepository(), Emitter: front.emitter, Metrics: front.leadership,
+	}
+	if err := guardByStorage(ctx, values, front.emitter, options, front.checkStorage); err != nil {
+		return nil, err
+	}
+	leader, err := leadership.New(options)
+	if err != nil {
+		return nil, err
+	}
+	// The server waits for the database's lock next: among standbys it is one to count on while it
+	// could take that over (B164).
+	if values.standbys {
+		couldLead := leader.CouldLead
+		front.couldLead.Store(&couldLead)
+	}
+	return leader, nil
 }
 
 // applicationOptions is what the settings say of the application; lead adds what it wired.

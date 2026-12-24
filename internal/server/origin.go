@@ -1,13 +1,30 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
+	"net/url"
 	pathpkg "path"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/govengers/auth"
 )
+
+// CheckTrustedOrigins says whether the server can trust these origins (ALLOWED_ORIGINS): each is
+// scheme://host[:port] with http or https. The router and the engine are built once the server
+// leads, so the settings are checked with this before. A refused entry is named by its position
+// alone: it may hold a password or a token, and so may the parser's error.
+func CheckTrustedOrigins(origins []string) error {
+	for index, origin := range origins {
+		parsed, err := url.Parse(origin)
+		if err != nil || parsed.Scheme != "http" && parsed.Scheme != "https" || parsed.User != nil ||
+			http.NewCrossOriginProtection().AddTrustedOrigin(origin) != nil {
+			return fmt.Errorf("ALLOWED_ORIGINS: entry %d is not scheme://host[:port] with http or https (no user, path, query or fragment)", index+1)
+		}
+	}
+	return nil
+}
 
 // newCrossOrigin refuses a browser's cross-origin request under /api/ and /auth/ (AUTH-002): a
 // write (every method but GET, HEAD and OPTIONS) and a WebSocket upgrade. The session cookie is

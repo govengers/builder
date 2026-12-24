@@ -9,6 +9,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -56,7 +57,6 @@ import (
 	"github.com/govengers/builder/internal/server"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/units"
-	"github.com/govengers/builder/internal/web"
 )
 
 // version is set at build time with -ldflags "-X main.version=<version>" (DEP-005).
@@ -314,13 +314,47 @@ func loadConfiguration(options *config.LoadConfigOptions) (*configuration, error
 	if values.figures.timeZone, err = time.LoadLocation(values.figures.timeZoneName); err != nil {
 		return nil, fmt.Errorf("TIME_ZONE %q: %w", values.figures.timeZoneName, err)
 	}
-	if err := values.validateSections(); err != nil {
+	if err := values.validateMagnitudes(); err != nil {
 		return nil, err
 	}
-	if err := values.validateStandbys(); err != nil {
+	if err := cmp.Or(values.validateSections(), values.validateStandbys()); err != nil {
 		return nil, err
 	}
 	return values, values.execution.validate()
+}
+
+// The largest size and the longest time a setting may ask for. Far beyond any host, they are what
+// keeps the conversions into bytes and durations, and the sums made of those, from overflowing.
+const (
+	maximumSettingBytes    = 1 << 50 // 1 PiB
+	maximumSettingDuration = 100 * 365 * 24 * time.Hour
+)
+
+// validateMagnitudes bounds the settings that are converted into bytes or durations, before any of
+// them is: an overflow would show once the server leads.
+func (c *configuration) validateMagnitudes() error {
+	const mebibytes, gibibytes = maximumSettingBytes >> 20, maximumSettingBytes >> 30
+	const seconds = int(maximumSettingDuration / time.Second)
+	var failures []error
+	for _, setting := range []struct {
+		name           string
+		value, maximum int
+	}{
+		{"SANDBOX_MEMORY_MEBIBYTES", c.execution.sandboxMemoryMebibytes, mebibytes},
+		{"SANDBOX_TMPFS_MEBIBYTES", c.execution.sandboxTmpfsMebibytes, mebibytes},
+		{"PACK_MAXIMUM_MEBIBYTES", c.execution.packMaximumMebibytes, mebibytes},
+		{"WORKSPACE_MAXIMUM_MEBIBYTES", c.execution.workspaceMaximumMebibytes, mebibytes},
+		{"ORIGIN_PACK_MAXIMUM_MEBIBYTES", c.origin.packMaximumMebibytes, mebibytes},
+		{"ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES", c.origin.repositoryMaximumMebibytes, mebibytes},
+		{"BLOB_DISK_FLOOR_GIBIBYTES", c.execution.blobDiskFloorGibibytes, gibibytes},
+		{"WAITING_DEADLINE_SECONDS", c.execution.waitingDeadlineSeconds, seconds},
+		{"ORIGIN_FETCH_INTERVAL_SECONDS", c.origin.fetchIntervalSeconds, seconds},
+	} {
+		if setting.value > setting.maximum {
+			failures = append(failures, fmt.Errorf("%s must be at most %d", setting.name, setting.maximum))
+		}
+	}
+	return errors.Join(failures...)
 }
 
 // validateStandbys checks the agents' grace and what STANDBYS needs of the other values.
@@ -340,10 +374,12 @@ func (c *configuration) validateStandbys() error {
 	return nil
 }
 
-// validateSections checks the settings that come in groups.
+// validateSections checks the settings that come in groups, and those that only the leader puts to
+// use: nothing may fail on a setting once the server has taken the leadership (B160).
 func (c *configuration) validateSections() error {
 	_, singleSignOnError := c.singleSignOn.options()
-	return errors.Join(c.housekeeping.validate(), c.origin.validate(), c.validateLeaderAddress(), singleSignOnError)
+	return errors.Join(c.housekeeping.validate(), c.origin.validate(), c.validateLeaderAddress(), singleSignOnError,
+		server.CheckTrustedOrigins(c.allowedOrigins), service.CheckBootstrapKey(c.bootstrapAdminKey))
 }
 
 // newEmitter writes the wide events as JSON lines, or for a terminal in development (LOG-013).
@@ -431,8 +467,8 @@ type applicationOptions struct {
 	Execution      executionConfiguration
 	// InsecureSessionCookie drops the Secure attribute of the browser's session cookie.
 	InsecureSessionCookie bool
-	// SingleSignOn lets people sign in at an identity provider; nil: keys only.
-	SingleSignOn *authentication.SingleSignOnOptions
+	// Prepared is what was built before the leadership.
+	Prepared     *prepared
 	Figures      figuresConfiguration
 	Housekeeping housekeepingConfiguration
 	// AgentGrace is B85's grace, which welcome tells the agents.
@@ -543,13 +579,14 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 	if err != nil {
 		return nil, err
 	}
-	reached, businessServices, err := newClientsAndServices(ctx, options, livewireStores, jobStore)
+	reached := options.Prepared.clients
+	businessServices, err := newServices(ctx, options, livewireStores.audit, jobStore, reached.remote)
 	if err != nil {
 		return nil, err
 	}
 	identities, err := authentication.New(&authentication.Options{
 		KeyService: businessServices.keys, Observer: authginadapter.Observe, InsecureCookie: options.InsecureSessionCookie,
-		SingleSignOn: options.SingleSignOn,
+		SingleSignOn: options.Prepared.singleSignOn,
 	})
 	if err != nil {
 		return nil, err
@@ -575,14 +612,10 @@ func newApplication(ctx context.Context, options *applicationOptions) (*applicat
 	if err != nil {
 		return nil, err
 	}
-	ui, err := web.Handler()
-	if err != nil {
-		return nil, err
-	}
 	router, err := server.NewRouter(&server.Options{
 		Engine: engine, Public: publicRoutes(executing.git.Register, executing.objects.Register, executing.blobs.Register, webhooks.Register), Agents: agents.sockets.Register, Authenticated: executing.logs.Register, Authentication: identities, Emitter: options.Emitter, Metrics: options.Metrics,
 		Health: options.Health, Version: options.Version, Available: options.Leader.Available, Fence: options.Leader.FenceContext,
-		UI: ui, TrustedOrigins: options.AllowedOrigins,
+		UI: options.Prepared.ui, TrustedOrigins: options.AllowedOrigins,
 	})
 	if err != nil {
 		return nil, err
@@ -625,20 +658,8 @@ func newStores(pool *pgxpool.Pool, leader *leadership.Leader, feedErrors func(er
 	return &created, errors.Join(failures[:]...)
 }
 
-// newClientsAndServices builds the clients before the services that use them (LAY-002): the run
-// service pins commits and counts trees in the git repositories (B75, B92), the mirror publishes
-// into them (B111).
-func newClientsAndServices(ctx context.Context, options *applicationOptions, livewireStores *stores, jobStore *jobspostgres.Store) (*clients, *services, error) {
-	reached, err := newClients(options.Execution, options.Installation, options.Metrics, options.Emitter)
-	if err != nil {
-		return nil, nil, err
-	}
-	businessServices, err := newServices(ctx, options, livewireStores.audit, jobStore, reached.remote)
-	return reached, businessServices, err
-}
-
-// newServices builds the business services; the run service pins commits and counts trees in
-// remote (B75, B92).
+// newServices builds the business services, on the clients built before them (LAY-002): the run
+// service pins commits and counts trees in remote (B75, B92), the mirror publishes into it (B111).
 func newServices(ctx context.Context, options *applicationOptions, auditor repository.Auditor, jobStore *jobspostgres.Store, remote *git.Repositories) (*services, error) {
 	pool := options.Pool
 	keyRepository, keyFailure := repository.NewKeyRepository(&repository.KeyRepositoryOptions{Pool: pool, Auditor: auditor})
@@ -653,6 +674,7 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 		return nil, err
 	}
 	created := services{
+		secrets:    options.Prepared.secrets,
 		runRecords: runRepository, projectRecords: projectRepository, housekeepingRecords: housekeepingRepository, agentRecords: agentRepository,
 		keyRecords: keyRepository, runBlobs: runBlobRepository, slots: &dispatcherSlots{}, origins: &originRequests{},
 	}
@@ -670,9 +692,6 @@ func newServices(ctx context.Context, options *applicationOptions, auditor repos
 	if created.fetcher, created.publisher, err = newMirror(&options.Origin, mirrorParts{
 		remote: remote, projects: projectRepository, consolidations: housekeepingRepository, locks: locks, trust: created.trust,
 	}); err != nil {
-		return nil, err
-	}
-	if created.secrets, err = newOriginSecrets(&options.Origin); err != nil {
 		return nil, err
 	}
 	if err := requireSealKeys(ctx, created.secrets, projectRepository, options.Emitter); err != nil {

@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"testing"
 
 	"github.com/google/uuid"
@@ -376,4 +378,45 @@ func TestTheDispatchersConfirmTheLeadershipAndKeepThePromisedGrace(t *testing.T)
 	agents, err := promisingDispatchOptions(options, &services{}, with)
 	require.NoError(t, err)
 	require.NotNil(t, agents.GracePromises)
+}
+
+// A setting only the leader puts to use stops the start before any leadership: a server that
+// failed on it later would have raised the epoch first (B160).
+func TestASettingOfTheLeadersIsCheckedAtTheStart(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("DATABASE_URL", "postgres://builder@db.example.com/builder")
+	load := func(name, value string) error {
+		t.Setenv(name, value)
+		defer t.Setenv(name, "")
+		_, err := loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
+		return err
+	}
+	for _, origin := range []string{"https://example.com/path", "example.com", "ftp://example.com", "https://someone@example.com", "https://example.com/"} {
+		require.ErrorContains(t, load("ALLOWED_ORIGINS", origin), "ALLOWED_ORIGINS", origin)
+	}
+	require.NoError(t, load("ALLOWED_ORIGINS", "https://example.com,http://localhost:5173"))
+	require.ErrorContains(t, load("BOOTSTRAP_ADMIN_KEY", "short"), "BOOTSTRAP_ADMIN_KEY")
+}
+
+// A size or a time too large to be converted stops the start at loading, before any leadership;
+// the largest accepted is converted without overflowing.
+func TestAnAbsurdMagnitudeStopsTheStart(t *testing.T) { //nolint:paralleltest // t.Setenv
+	t.Setenv("DATABASE_URL", "postgres://builder@db.example.com/builder")
+	for name, maximum := range map[string]int{
+		"SANDBOX_MEMORY_MEBIBYTES": 1 << 30, "SANDBOX_TMPFS_MEBIBYTES": 1 << 30, "PACK_MAXIMUM_MEBIBYTES": 1 << 30,
+		"WORKSPACE_MAXIMUM_MEBIBYTES": 1 << 30, "ORIGIN_PACK_MAXIMUM_MEBIBYTES": 1 << 30,
+		"ORIGIN_REPOSITORY_MAXIMUM_MEBIBYTES": 1 << 30, "BLOB_DISK_FLOOR_GIBIBYTES": 1 << 20,
+		"WAITING_DEADLINE_SECONDS": 100 * 365 * 24 * 3600, "ORIGIN_FETCH_INTERVAL_SECONDS": 100 * 365 * 24 * 3600,
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, value := range []int{maximum + 1, math.MaxInt} {
+				t.Setenv(name, strconv.Itoa(value))
+				_, err := loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
+				require.ErrorContains(t, err, name+" must be at most "+strconv.Itoa(maximum))
+			}
+		})
+	}
+	t.Setenv("WAITING_DEADLINE_SECONDS", strconv.Itoa(100*365*24*3600))
+	t.Setenv("BLOB_DISK_FLOOR_GIBIBYTES", strconv.Itoa(1<<20))
+	_, err := loadConfiguration(&config.LoadConfigOptions{DisableDotEnv: true})
+	require.NoError(t, err)
 }

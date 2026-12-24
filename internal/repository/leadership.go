@@ -195,7 +195,7 @@ type ProcessReport struct {
 	Release string
 	Schema  int64 // the newest migration of its release
 	State   string
-	Healthy bool // it could take over (B164)
+	Healthy bool // it could take over (B164), and a failing leader may hand over to it
 }
 
 // Report writes the process's own row and forgets those gone for a day, each a statement of its

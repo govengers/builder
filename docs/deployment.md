@@ -358,6 +358,11 @@ and records `forced_at` and `forced_by` in the row: alert on a forced takeover. 
 committed within 30 s, it may lead, and its last schema check succeeded and found no newer release. A cluster's
 readiness probe asks it (design B164).
 
+With standbys every server also checks its own data directory, from the start on: every 5 s it writes, syncs and
+reads back a file there. After two checks in a row that failed or took over 10 s (at the start: after one) it does
+not queue for the leadership and says so on the event `storage.health`, until a check passes again. A server whose
+disk cannot be written therefore waits as a standby instead of leading.
+
 Metrics: `builder_leadership_state{state}` (1 for `standby`, `leading` or `paused`), `builder_leadership_epoch`,
 `builder_leadership_pauses_total{cause}` (`lock_session`, `statement`, `unsettled`, `establish`, `unconfirmed`, `replaced`) and
 `builder_leadership_drained_sessions_total`, with standbys `builder_leadership_warm` (1 on a standby that could take over)

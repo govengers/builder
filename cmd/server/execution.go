@@ -69,7 +69,7 @@ func (c executionConfiguration) treeBounds() model.TreeBounds {
 const maximumAnswerAgeHours = 24 * 366
 
 // newClients builds the git repositories, with their hook directory written and every stale
-// ref lock removed before anything serves (B75) and their holds measured, the container
+// ref lock removed (B75) and their holds measured, the container
 // runtime's client and the run logs.
 func newClients(values executionConfiguration, installation uuid.UUID, metrics prometheus.Registerer, emitter wideevent.Emitter) (*clients, error) {
 	var created clients
@@ -91,7 +91,7 @@ func newClients(values executionConfiguration, installation uuid.UUID, metrics p
 	if err := created.remote.Prepare(); err != nil {
 		return nil, err
 	}
-	// The server leads and nothing admitted a push or a fetch yet. A git that outlived the
+	// Nothing admits a push or a fetch yet. A git that outlived the
 	// previous server still holds its repository's refs lock, which is then skipped; every other
 	// ref lock is stale.
 	if err := service.RemoveStaleRefLocks(context.Background(), created.remote, emitter); err != nil {
@@ -439,7 +439,6 @@ func newExecution(options *applicationOptions, businessServices *services, reach
 			return nil, err
 		}
 	}
-	reached.mirror = reportMirror(reached.remote, options.Emitter)
 	remote, sandboxes, logs := reached.remote, reached.serverSandboxes(), reached.logs
 	executions, answers, err := newExecutors(options, businessServices, reached)
 	if err != nil {

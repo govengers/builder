@@ -21,6 +21,15 @@ import (
 // key: about 190 bits in the base64 a generator prints.
 const minimumBootstrapKeyLength = 32
 
+// CheckBootstrapKey says whether the configuration's first admin key can be stored; "" is none.
+// It is stored once the server leads, so the settings are checked with this before.
+func CheckBootstrapKey(key string) error {
+	if key != "" && (len(key) < minimumBootstrapKeyLength || strings.TrimSpace(key) != key) {
+		return fmt.Errorf("BOOTSTRAP_ADMIN_KEY: at least %d bytes without surrounding spaces: %w", minimumBootstrapKeyLength, model.ErrInvalid)
+	}
+	return nil
+}
+
 // ErrNoAdminKey is a start without an active admin key and without one in the configuration:
 // nobody could manage builder.
 var ErrNoAdminKey = errors.New("no active admin key: set BOOTSTRAP_ADMIN_KEY for the first start")
@@ -48,8 +57,8 @@ func NewKeyService(options *KeyServiceOptions) (*KeyService, error) {
 // key exists afterwards.
 func (s *KeyService) EnsureBootstrapAdmin(ctx context.Context, key string) error {
 	if key != "" {
-		if len(key) < minimumBootstrapKeyLength || strings.TrimSpace(key) != key {
-			return fmt.Errorf("BOOTSTRAP_ADMIN_KEY: at least %d bytes without surrounding spaces: %w", minimumBootstrapKeyLength, model.ErrInvalid)
+		if err := CheckBootstrapKey(key); err != nil {
+			return err
 		}
 		stored, err := s.keys.EnsureBootstrapAdmin(ctx, secret.Hash(key))
 		if err != nil {

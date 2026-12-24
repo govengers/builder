@@ -109,7 +109,10 @@ type Options struct {
 	Address string
 	// MayLead, if set, is asked before a server queues for the lock, while it waits and once more
 	// with the lock in hand: while it answers false, the server leads nothing and ends nobody.
-	MayLead      func() bool
+	MayLead func() bool
+	// Healthy, if set, is asked at every report of a server with standbys: whether it is one a
+	// leader whose own storage fails may hand over to. Unset, it is.
+	Healthy      func() bool
 	Timing       *Timing
 	DatabaseURL  string
 	Installation uuid.UUID

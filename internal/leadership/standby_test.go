@@ -464,3 +464,26 @@ func TestThePromisedGraceIsWrittenByTheLeaderOnly(t *testing.T) {
 	require.NoError(t, promises.SetPromisedGrace(t.Context(), 0))
 	require.Zero(t, kept())
 }
+
+// Every report says whether this server is one a leader whose own storage fails may hand over to.
+func TestAServerReportsWhetherItIsOneToHandOverTo(t *testing.T) {
+	t.Parallel()
+	url := postgres.Database(t)
+	installation := uuid.New()
+	var healthy atomic.Bool
+	healthy.Store(true)
+	server := lead(t, newStandbyWith(t, url, installation, quick(), func(options *leadership.Options) { options.Healthy = healthy.Load }), nil)
+	test := administration(t, url)
+	reported := func(want bool) func() bool {
+		return func() bool {
+			var got bool
+			err := test.QueryRow(t.Context(), "SELECT healthy FROM server_processes WHERE process = $1", server.Process()).Scan(&got)
+			return err == nil && got == want
+		}
+	}
+	require.Eventually(t, reported(true), leaderEvent, 10*time.Millisecond)
+
+	healthy.Store(false)
+
+	require.Eventually(t, reported(false), leaderEvent, 10*time.Millisecond)
+}

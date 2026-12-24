@@ -258,7 +258,7 @@ func (l *Leader) reportOnce(ctx context.Context) error {
 	err := l.reports.run(ctx, l.timing.ConfirmBound, func(ctx context.Context, connection *pgx.Conn) error {
 		return l.options.Repository.Report(ctx, connection, repository.ProcessReport{
 			Process: l.options.Process, Address: l.options.Address, Release: l.options.Release, Schema: schema, State: string(state),
-			Healthy: l.barred() == nil,
+			Healthy: l.barred() == nil && (l.options.Healthy == nil || l.options.Healthy()),
 		})
 	})
 	l.pace.answered(err)

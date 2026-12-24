@@ -248,7 +248,8 @@ func TestAWaitingStandbyIsWarm(t *testing.T) {
 				databaseURL: url, maximumConnections: 4, listenAddress: ":8080", metricsAddress: ":9090", standbys: standbys,
 				leaderService: "builder", podNamespace: "installation", podAddress: "192.0.2.1", clusterAPI: (&sliceAPI{}).reach(t),
 			}
-			values.execution.dataDirectory = t.TempDir()
+			// with standbys the server prepares what it can before it waits (B160): settings it can do that with
+			values.execution = executionConfiguration{executionMode: executionAgent, dataDirectory: t.TempDir(), packMaximumMebibytes: 1}
 			registry := prometheus.NewRegistry()
 			waiting, err := newFront(values, &testapplication.Events{}, registry)
 			require.NoError(t, err)
