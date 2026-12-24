@@ -1,6 +1,7 @@
 package service_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -48,8 +49,19 @@ type tableRecord struct {
 	// away is the receive whose chunks cannot be read, damaged the one whose chunks are not the
 	// header's, hidden the run whose push the record lacks.
 	away, damaged, hidden uuid.UUID
-	// stuck is the receive of another push, whose chunks never come.
+	// stuck is the receive of a push whose chunks never come.
 	stuck uuid.UUID
+	// clock is the time of the bounds, the real one when nil.
+	clock *stepClock
+}
+
+// hang is a step that never answers.
+func (r *tableRecord) hang(ctx context.Context) error {
+	if r.clock != nil {
+		return r.clock.hang(ctx)
+	}
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func (r *tableRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
@@ -61,8 +73,7 @@ func (r *tableRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.Push
 
 func (r *tableRecord) PushedPackChunk(ctx context.Context, receive uuid.UUID, number int) ([]byte, error) {
 	if receive == r.stuck {
-		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, r.hang(ctx)
 	}
 	body, err := r.RunRepository.PushedPackChunk(ctx, receive, number)
 	switch {
@@ -76,9 +87,8 @@ func (r *tableRecord) PushedPackChunk(ctx context.Context, receive uuid.UUID, nu
 	return body, err
 }
 
-// fault makes the record fail as the named push of the table does, and answers the bound of its
-// replay.
-func (r *tableRecord) fault(push string, receive, base uuid.UUID, bound time.Duration) time.Duration {
+// fault makes the record fail as the named push of the table does.
+func (r *tableRecord) fault(push string, receive, base uuid.UUID) {
 	switch push {
 	case "unreadable for now":
 		r.away = receive
@@ -88,9 +98,7 @@ func (r *tableRecord) fault(push string, receive, base uuid.UUID, bound time.Dur
 		r.damaged = receive
 	case "out of time":
 		r.stuck = receive
-		return 3 * time.Second
 	}
-	return bound
 }
 
 // source is the named source of the table; the one that has the push heals the record.
@@ -102,34 +110,53 @@ func (r *tableRecord) source(kind string) func(context.Context, uuid.UUID) error
 		case "fails":
 			return errors.New("the origin is away")
 		case "hangs":
-			<-ctx.Done()
-			return ctx.Err()
+			return r.hang(ctx)
 		}
 		return nil
 	}
 }
 
 // The catch-up's one procedure (B167), every push against every state of its run and every kind of
-// source: kept, held back or lost, and the project open after the first pass in each.
-func TestTheCatchUpsProcedure(t *testing.T) {
+// source: kept, held back or lost, and the project open after the first pass in each. A push is a test of
+// its own, since the shards of a check divide the tests and not their rows.
+func TestTheCatchUpsProcedureBaseGone(t *testing.T) {
 	t.Parallel()
-	for _, push := range []string{"replayable", "unreadable for now", "base gone", "damaged"} {
-		for _, state := range []string{"waiting", "queued", "running", "ended"} {
-			for _, source := range []string{"has it", "answers without it", "fails", "hangs"} {
-				t.Run(push+", "+state+", a source that "+source+", another push's replay using up the pass", func(t *testing.T) {
-					t.Parallel()
-					catchUpOne(t, tableCase{push: push, state: state, source: source, busy: true})
-				})
-				for _, shared := range []bool{false, true} {
-					name := push + ", " + state + ", a source that " + source
-					if shared {
-						name += ", the commit another run's too"
-					}
-					t.Run(name, func(t *testing.T) {
-						t.Parallel()
-						catchUpOne(t, tableCase{push: push, state: state, source: source, shared: shared})
-					})
+	catchUpRows(t, "base gone")
+}
+
+func TestTheCatchUpsProcedureDamaged(t *testing.T) {
+	t.Parallel()
+	catchUpRows(t, "damaged")
+}
+
+func TestTheCatchUpsProcedureReplayable(t *testing.T) {
+	t.Parallel()
+	catchUpRows(t, "replayable")
+}
+
+func TestTheCatchUpsProcedureUnreadableForNow(t *testing.T) {
+	t.Parallel()
+	catchUpRows(t, "unreadable for now")
+}
+
+// catchUpRows are the table's rows of one push.
+func catchUpRows(t *testing.T, push string) {
+	t.Helper()
+	for _, state := range []string{"waiting", "queued", "running", "ended"} {
+		for _, source := range []string{"has it", "answers without it", "fails", "hangs"} {
+			t.Run(push+", "+state+", a source that "+source+", another push's replay using up the pass", func(t *testing.T) {
+				t.Parallel()
+				catchUpOne(t, tableCase{push: push, state: state, source: source, busy: true})
+			})
+			for _, shared := range []bool{false, true} {
+				name := push + ", " + state + ", a source that " + source
+				if shared {
+					name += ", the commit another run's too"
 				}
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					catchUpOne(t, tableCase{push: push, state: state, source: source, shared: shared})
+				})
 			}
 		}
 	}
@@ -153,15 +180,39 @@ func TestAPushWhoseReplayRunsOutOfTime(t *testing.T) {
 	}
 }
 
+// The table's clock is a test's. Here each kind of bound cuts a step that hangs on the real one; a
+// proof's does in TestAHangingLastLookEndsWithItsBound.
+func TestTheCatchUpsBoundsOnTheRealClock(t *testing.T) {
+	t.Parallel()
+	for name, one := range map[string]tableCase{
+		"pass":   {push: "replayable", state: "running", source: "answers without it", busy: true, realPass: realBound},
+		"replay": {push: "out of time", state: "running", source: "answers without it", realReplay: realBound},
+		"source": {push: "damaged", state: "running", source: "hangs", realSource: realBound},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			catchUpOne(t, one)
+		})
+	}
+}
+
+const realBound = 3 * time.Second
+
 // leadUntil leads and answers the last try's error. Short bounds are there so that a stuck read
 // ends, and a loaded host may miss them with the healthy work too: it asks again, as the server
 // does, until there.
 func leadUntil(t *testing.T, caughtUp *service.CatchUp, short bool, there func() bool) error {
 	t.Helper()
-	left := caughtUp.Lead(t.Context())
-	for end := time.Now().Add(testapplication.AwaitDeadline); short && !there() && time.Now().Before(end); {
-		left = caughtUp.Lead(t.Context())
+	if !short {
+		return caughtUp.Lead(t.Context())
 	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*testapplication.AwaitDeadline) // a try takes several bounds
+	defer cancel()
+	left := caughtUp.Lead(ctx)
+	for !there() && ctx.Err() == nil {
+		left = caughtUp.Lead(ctx)
+	}
+	require.NoError(t, ctx.Err(), "a step does not end with its bound, or the row never has what it waits for")
 	return left
 }
 
@@ -170,6 +221,8 @@ func leadUntil(t *testing.T, caughtUp *service.CatchUp, short bool, there func()
 type tableCase struct {
 	push, state, source string
 	shared, busy        bool
+	// one of them set is that bound on the real clock, the others the server's; none is the test's clock.
+	realPass, realReplay, realSource time.Duration
 }
 
 func catchUpOne(t *testing.T, one tableCase) {
@@ -209,17 +262,21 @@ func catchUpOne(t *testing.T, one tableCase) {
 	was := *kept.run(t, run.ID)
 	require.Equal(t, state == "waiting", was.State == model.RunStateWaiting, "a waiting run of the table waits")
 	record := &tableRecord{RunRepository: kept.record}
-	var passBound, replayBound time.Duration // the defaults
-	if busy {
-		record.stuck, passBound, replayBound = kept.pack(t, stuck.ID).ReceiveID, 3*time.Second, 3*time.Second
+	real := one.realPass+one.realReplay+one.realSource != 0
+	replayBound := one.realReplay
+	switch {
+	case busy: // no shorter than a pass
+		record.stuck, replayBound = kept.pack(t, stuck.ID).ReceiveID, 2*time.Minute+time.Second
+	case push == "out of time": // so short that a pass is never over
+		replayBound = 3 * time.Second
 	}
-	replayBound = record.fault(push, pack.ReceiveID, base.ID, replayBound)
+	record.fault(push, pack.ReceiveID, base.ID)
 	kept.loseRepository(t)
 	trees.armed.Store(false) // the intake that takes a replayed push over counts it
 	var passed atomic.Int64
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Record: record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs, SourceBound: 100 * time.Millisecond,
-		PassBound: passBound, ReplayBound: replayBound,
+	options := &service.CatchUpOptions{
+		Record: record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs,
+		PassBound: one.realPass, ReplayBound: replayBound, SourceBound: cmp.Or(one.realSource, 20*time.Second), // not a proof's
 		Admit: kept.application.Execution.Intake.TryAdmit,
 		Woken: func(runs []uuid.UUID) {
 			for _, id := range runs {
@@ -229,7 +286,11 @@ func catchUpOne(t *testing.T, one tableCase) {
 		},
 		Now:     func() time.Time { return time.Now().Add(time.Duration(passed.Load())) },
 		Sources: []func(context.Context, uuid.UUID) error{record.source(source)},
-	})
+	}
+	if !real {
+		record.clock = catchUpClock(t, options)
+	}
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 
 	// Where another run's push brings the commit, only a base that is gone keeps it away.
@@ -239,7 +300,7 @@ func catchUpOne(t *testing.T, one tableCase) {
 	held := fault && source != "has it" && !lost
 	// The row has what it waits for: its project open and, unless its run is kept back or lost, the
 	// run proven and, a waiting one, taken on.
-	left := leadUntil(t, caughtUp, passBound != 0 || replayBound != 0, func() bool {
+	left := leadUntil(t, caughtUp, real, func() bool {
 		if caughtUp.Ready(kept.project) != nil {
 			return false
 		}

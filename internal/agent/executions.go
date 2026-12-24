@@ -36,6 +36,11 @@ type Executions interface {
 	Background(ctx context.Context) error
 	UnpinStale(ctx context.Context, held func(pair runs.Pair) bool) (malformed []string, err error)
 	Prove(ctx context.Context) error
+	// UseCaches, RemoveSetAsideCaches and SaveCaches keep or drop the caches an earlier process
+	// left (B177).
+	UseCaches(ctx context.Context) (execute.CachesStart, error)
+	RemoveSetAsideCaches(ctx context.Context) error
+	SaveCaches(ctx context.Context) error
 	ContainerDied(containerID string)
 	ContainerOOM(containerID string)
 	Resync(ctx context.Context)
@@ -165,6 +170,16 @@ func (e *executions) Background(ctx context.Context) error {
 	caching.Wait()
 	return errors.Join(unpinned, swept, bounded)
 }
+
+func (e *executions) UseCaches(ctx context.Context) (execute.CachesStart, error) {
+	return e.executor.UseCaches(ctx)
+}
+
+func (e *executions) RemoveSetAsideCaches(ctx context.Context) error {
+	return e.executor.RemoveLeftCaches(ctx)
+}
+
+func (e *executions) SaveCaches(ctx context.Context) error { return e.executor.SaveCaches(ctx) }
 
 func (e *executions) Prove(ctx context.Context) error {
 	id, err := e.runtime.Digest(ctx, e.probeImage)
@@ -475,13 +490,10 @@ func (e *executions) RemoveOrphanLogs(held func(run uuid.UUID) bool) error {
 	return e.executor.RemoveOrphanLogs(held)
 }
 
+// RemoveLeftovers leaves the caches an earlier process set aside: no place waits for their
+// removal, which may take long (RemoveSetAsideCaches, once the start is done).
 func (e *executions) RemoveLeftovers(ctx context.Context) error {
-	if err := e.executor.RemoveLeftovers(ctx); err != nil {
-		return err
-	}
-	// what an interrupted removal of caches left; every sweep tries again and says what stays
-	_ = e.executor.RemoveLeftCaches(ctx)
-	return nil
+	return e.executor.RemoveLeftovers(ctx)
 }
 
 func (e *executions) ContainerDied(containerID string) { e.executor.ContainerDied(containerID) }

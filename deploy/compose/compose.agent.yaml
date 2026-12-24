@@ -99,8 +99,8 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
-    # The agent's stop ends within 25 s (B86).
-    stop_grace_period: 30s
+    # The agent's stop ends within 25 s (B86), then writes its caches to the drive for at most 60 s (B177).
+    stop_grace_period: 90s
     logging:
       driver: json-file
       options:

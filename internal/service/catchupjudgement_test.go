@@ -3,6 +3,8 @@ package service_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -157,43 +159,62 @@ func TestATryJudgesARunOnce(t *testing.T) {
 	require.Equal(t, model.RunStateWaiting, kept.run(t, run.ID).State, "a look that hangs leaves the run to the next try")
 }
 
-// stuckHeader is a record whose header of one run's push never comes.
-type stuckHeader struct {
+// stuckHeaders is a record in which the headers of some runs' pushes never come; it notes when the
+// others are read first.
+type stuckHeaders struct {
 	*repository.RunRepository
-	stalled uuid.UUID
+	stalled []uuid.UUID
+	clock   *stepClock
+	read    map[uuid.UUID]time.Duration
 }
 
-func (r stuckHeader) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
-	if run == r.stalled {
-		<-ctx.Done()
-		return model.PushedPack{}, ctx.Err()
+func (r *stuckHeaders) PushedPack(ctx context.Context, run uuid.UUID) (model.PushedPack, error) {
+	if slices.Contains(r.stalled, run) {
+		return model.PushedPack{}, r.clock.hang(ctx)
+	}
+	if _, again := r.read[run]; !again && r.read != nil {
+		r.read[run] = r.clock.at()
 	}
 	return r.RunRepository.PushedPack(ctx, run)
 }
 
 // The reads of a replay lie in its bound, and a replay that ran out of time goes last: a header
-// that never comes takes no other push's replay.
+// that never comes takes no other push's replay, and several that take a whole pass take none of
+// the next.
 func TestAHangingHeaderCostsNoOtherPushItsReplay(t *testing.T) {
 	t.Parallel()
-	kept := newKeeping(t, testapplication.ExecutionOptions{}, 0)
-	var runs []*model.Run
-	for _, content := range []string{"stuck", "healthy"} {
-		kept.caller.Write("main.go", "package main // "+content+"\n")
-		runs = append(runs, kept.push(t, kept.snapshot(t, "")))
-	}
-	kept.loseRepository(t)
-	var passed atomic.Int64
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Record: stuckHeader{RunRepository: kept.record, stalled: runs[0].ID}, Remote: kept.application.Execution.Remote,
-		RunService: kept.application.Runs, PassBound: 8 * time.Second, ReplayBound: 4 * time.Second,
-		Now: func() time.Time { return time.Now().Add(time.Duration(passed.Load())) },
-	})
-	require.NoError(t, err)
-	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
-	require.NoError(t, caughtUp.Ready(kept.project))
+	const pass, replay = 8 * time.Second, 4 * time.Second
+	for name, test := range map[string]struct {
+		stuck int
+		after time.Duration // the healthy push's header is read
+	}{"one": {1, replay}, "a pass full of them": {2, pass}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			kept := newKeeping(t, testapplication.ExecutionOptions{}, 0)
+			var stuck []uuid.UUID
+			for number := range test.stuck {
+				kept.caller.Write("main.go", fmt.Sprintf("package main // stuck %d\n", number))
+				stuck = append(stuck, kept.push(t, kept.snapshot(t, "")).ID)
+			}
+			kept.caller.Write("main.go", "package main // healthy\n")
+			healthy := kept.push(t, kept.snapshot(t, ""))
+			kept.loseRepository(t)
+			options := &service.CatchUpOptions{Remote: kept.application.Execution.Remote, RunService: kept.application.Runs, PassBound: pass, ReplayBound: replay}
+			record := &stuckHeaders{RunRepository: kept.record, stalled: stuck, clock: catchUpClock(t, options), read: map[uuid.UUID]time.Duration{}}
+			options.Record = record
+			caughtUp, err := service.NewCatchUp(options)
+			require.NoError(t, err)
 
-	require.True(t, caughtUp.Assignable(runs[1].ID, uuid.Nil), "replayed and proven in the first try")
-	require.False(t, caughtUp.Assignable(runs[0].ID, uuid.Nil))
+			require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
+
+			require.NoError(t, caughtUp.Ready(kept.project))
+			require.True(t, caughtUp.Assignable(healthy.ID, uuid.Nil), "replayed and proven in the first try")
+			for _, run := range stuck {
+				require.False(t, caughtUp.Assignable(run, uuid.Nil))
+			}
+			require.Equal(t, test.after, record.read[healthy.ID], "when the healthy push had its turn")
+		})
+	}
 }
 
 // A lost split run ends its outstanding parts first, one whose files are here too: a family ends
@@ -221,7 +242,10 @@ func TestALostSplitRunEndsItsProvenPartToo(t *testing.T) {
 	kept.caller.Git("push", "--quiet", path, pin+":"+pin)
 	require.ErrorIs(t, remote.Whole(t.Context(), kept.project, parent.Commit), model.ErrNotFound)
 	require.NoError(t, remote.Whole(t.Context(), kept.project, part.Commit))
-	caughtUp := kept.catchUp(t, nil)
+	options := &service.CatchUpOptions{Record: kept.record, Remote: remote, RunService: application.Runs}
+	catchUpClock(t, options) // no table row is a split run, whose end has a bound of its own
+	caughtUp, err := service.NewCatchUp(options)
+	require.NoError(t, err)
 
 	require.NoError(t, caughtUp.Lead(t.Context()))
 

@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -261,11 +262,14 @@ func (r *headerFailsOnce) PushedPack(ctx context.Context, run uuid.UUID) (model.
 }
 
 // slowBases is a repository whose pass spends more than half its bound before the replays.
-type slowBases struct{ *git.Repositories }
+type slowBases struct {
+	*git.Repositories
+	clock *stepClock
+}
 
 func (r slowBases) EnsureBaseCommits(ctx context.Context, project uuid.UUID, trees []string) error {
 	if len(trees) == 0 {
-		time.Sleep(2500 * time.Millisecond) //nolint:forbidigo // the time the pass has used is the case
+		r.clock.spend(2500 * time.Millisecond)
 	}
 	return r.Repositories.EnsureBaseCommits(ctx, project, trees)
 }
@@ -281,10 +285,11 @@ func TestAReplayCutByThePassGoesLast(t *testing.T) {
 		runs = append(runs, kept.push(t, kept.snapshot(t, "")))
 	}
 	kept.loseRepository(t)
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Remote: slowBases{kept.application.Execution.Remote}, Record: stuckHeader{RunRepository: kept.record, stalled: runs[0].ID},
-		RunService: kept.application.Runs, PassBound: 4 * time.Second, ReplayBound: 2 * time.Second,
-	})
+	options := &service.CatchUpOptions{RunService: kept.application.Runs, PassBound: 4 * time.Second, ReplayBound: 2 * time.Second}
+	clock := catchUpClock(t, options)
+	options.Remote = slowBases{Repositories: kept.application.Execution.Remote, clock: clock}
+	options.Record = &stuckHeaders{RunRepository: kept.record, stalled: []uuid.UUID{runs[0].ID}, clock: clock}
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 
 	require.Eventually(t, func() bool {
@@ -406,4 +411,194 @@ func TestAnUnreadableHeaderStopsNoOtherPush(t *testing.T) {
 	require.NoError(t, caughtUp.Ready(kept.project))
 	require.True(t, caughtUp.Assignable(newer.ID, uuid.Nil))
 	require.False(t, caughtUp.Assignable(older.ID, uuid.Nil))
+}
+
+// What a former leader left of a project is let out in one step (B174): a free slot takes the run
+// whose turn it is among the ones that may be given, so while the runs of the project leave one by
+// one, the oldest is given before a run that goes first.
+func TestTheRunsOfAProjectAreLetOutInOneStep(t *testing.T) {
+	t.Parallel()
+	kept, first, second := twoDependent(t)
+	kept.loseRepository(t)
+	var caughtUp *service.CatchUp
+	var seen [][2]bool
+	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
+		Record: kept.record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs,
+		Wake: func() {
+			seen = append(seen, [2]bool{caughtUp.Assignable(first.ID, uuid.Nil), caughtUp.Assignable(second.ID, uuid.Nil)})
+		},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, caughtUp.Lead(t.Context()))
+
+	requireCaughtUp(t, kept, caughtUp, first, second)
+	require.Contains(t, seen, [2]bool{true, true})
+	require.NotContains(t, seen, [2]bool{true, false}, "the older run alone")
+	require.NotContains(t, seen, [2]bool{false, true}, "the younger run alone")
+}
+
+// runReads are the reads of single runs: hangs is asked as each begins, with how often the run has
+// been read by then, and a read it hangs stands until its bound.
+type runReads struct {
+	read  map[uuid.UUID]int
+	hangs func(run uuid.UUID, read int) bool
+}
+
+func (r *runReads) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "-- name: GetRun :one") {
+		if run, ok := data.Args[0].(uuid.UUID); ok {
+			r.read[run]++
+			if r.hangs(run, r.read[run]) {
+				<-ctx.Done()
+			}
+		}
+	}
+	return ctx
+}
+
+func (r *runReads) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// tracedRuns is a run service of its own over the application's record, whose reads hangs sees.
+func tracedRuns(t *testing.T, kept *keeping, hangs func(run uuid.UUID, read int) bool) *service.RunService {
+	t.Helper()
+	config := kept.application.Pool.Config().Copy()
+	config.ConnConfig.Tracer = &runReads{read: map[uuid.UUID]int{}, hangs: hangs}
+	pool, err := pgxpool.NewWithConfig(t.Context(), config)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	record, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: pool, Auditor: kept.application.Audit})
+	require.NoError(t, err)
+	remote := kept.application.Execution.Remote
+	runs, err := service.NewRunService(&service.RunServiceOptions{
+		RunRepository: record, Pins: remote, Trees: remote, TreeBounds: model.TreeBounds{MaximumFiles: 10000, MaximumBytes: 1000000},
+	})
+	require.NoError(t, err)
+	return runs
+}
+
+// A read that hangs at a letting out holds what was ready before it for its bound, and no longer:
+// the reads behind it find those runs let out.
+func TestAHungReadHoldsTheReadyRunsForOneBound(t *testing.T) {
+	t.Parallel()
+	kept, ready, hanging := twoDependent(t)
+	kept.caller.Write("third", "behind the one that hangs")
+	behind := kept.push(t, kept.snapshot(t, ""))
+	kept.loseRepository(t)
+	var caughtUp *service.CatchUp
+	var assignable []bool // the ready run, as the letting out of the last one read it
+	// each run's first read is its replay's, its second the letting out's
+	runs := tracedRuns(t, kept, func(run uuid.UUID, read int) bool {
+		if run == behind.ID && read == 2 {
+			assignable = append(assignable, caughtUp.Assignable(ready.ID, uuid.Nil))
+		}
+		return run == hanging.ID && read == 2
+	})
+	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{Record: kept.record, Remote: kept.application.Execution.Remote, RunService: runs, ProofBound: time.Second})
+	require.NoError(t, err)
+
+	_ = caughtUp.Lead(t.Context()) // the hung read is its failure, the next pass lets that run out
+
+	require.Equal(t, []bool{true}, assignable)
+}
+
+// A run whose read hung at its letting out is let out last, and what is ready by then does not
+// wait for its read.
+func TestARunWhoseReadHungHoldsNoOtherBackAgain(t *testing.T) {
+	t.Parallel()
+	kept, hanging, other := twoDependent(t)
+	kept.loseRepository(t)
+	brought := false
+	record := &faultyRecord{RunRepository: kept.record, hidden: func(run uuid.UUID) bool { return run == other.ID && !brought }}
+	var caughtUp *service.CatchUp
+	var assignable []bool // the other run, as each hanging read began once the source had brought it
+	// the first read of the hanging run is its replay's
+	runs := tracedRuns(t, kept, func(run uuid.UUID, read int) bool {
+		if run != hanging.ID || read == 1 {
+			return false
+		}
+		if brought {
+			assignable = append(assignable, caughtUp.Assignable(other.ID, uuid.Nil))
+		}
+		return true
+	})
+	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
+		Record: record, Remote: kept.application.Execution.Remote, RunService: runs, ProofBound: time.Second,
+		Sources: []func(context.Context, uuid.UUID) error{func(context.Context, uuid.UUID) error { brought = true; return nil }},
+	})
+	require.NoError(t, err)
+
+	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
+
+	require.NotEmpty(t, assignable)
+	require.NotContains(t, assignable, false, "a run that is here waits for no hanging read")
+}
+
+// A leadership that ends while runs are let out hands none of them to the intake.
+func TestALeadershipThatEndedWhileLettingOutWakesNoIntake(t *testing.T) {
+	t.Parallel()
+	kept, run := waitingKept(t)
+	kept.loseRepository(t)
+	var caughtUp *service.CatchUp
+	var woken []uuid.UUID
+	ended := false
+	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
+		Record: kept.record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs,
+		Woken: func(runs []uuid.UUID) { woken = append(woken, runs...) },
+		Wake: func() {
+			if !ended && caughtUp.Assignable(run.ID, uuid.Nil) {
+				ended = true
+				caughtUp.Forget()
+			}
+		},
+	})
+	require.NoError(t, err)
+
+	_ = caughtUp.Lead(t.Context()) // of the leadership that ends under it
+
+	require.True(t, ended)
+	require.Empty(t, woken)
+}
+
+// An admission refused at a letting out costs no time and does not end the step: the ready runs on
+// both sides of it are let out together.
+func TestARefusedAdmissionDoesNotSplitTheStep(t *testing.T) {
+	t.Parallel()
+	var trees *cutOnce
+	kept := newKeeping(t, testapplication.ExecutionOptions{Trees: func(remote *git.Repositories) service.Trees {
+		trees = &cutOnce{Repositories: remote}
+		return trees
+	}}, 0)
+	kept.caller.Write("main.go", "package main\n")
+	trees.cut.Store(true) // the first count goes through
+	older := kept.push(t, kept.snapshot(t, ""))
+	trees.cut.Store(false)
+	kept.caller.Write("second", "waits for its count")
+	waiting := kept.push(t, kept.snapshot(t, ""))
+	kept.caller.Write("third", "behind the one that waits")
+	younger := kept.push(t, kept.snapshot(t, ""))
+	require.Equal(t, model.RunStateWaiting, waiting.State)
+	kept.loseRepository(t)
+	var caughtUp *service.CatchUp
+	var seen [][2]bool
+	admissions := 0
+	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
+		Record: kept.record, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs,
+		Admit: func(id uuid.UUID) (func(), bool) {
+			if id == waiting.ID {
+				admissions++
+			}
+			return func() {}, id != waiting.ID || admissions != 2 // its replay's, then its letting out's
+		},
+		Wake: func() {
+			seen = append(seen, [2]bool{caughtUp.Assignable(older.ID, uuid.Nil), caughtUp.Assignable(younger.ID, uuid.Nil)})
+		},
+	})
+	require.NoError(t, err)
+
+	_ = caughtUp.Lead(t.Context()) // the refusal is its failure
+
+	require.GreaterOrEqual(t, admissions, 2)
+	require.Contains(t, seen, [2]bool{true, true})
+	require.NotContains(t, seen, [2]bool{true, false}, "the older run alone")
 }

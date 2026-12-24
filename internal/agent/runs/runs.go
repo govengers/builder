@@ -920,6 +920,24 @@ func (m *Machine) leftover(delta int) {
 	m.leftovers += delta
 }
 
+// AwaitExecutions waits until every execution ended, its sandbox removed, or answers ctx's end.
+func (m *Machine) AwaitExecutions(ctx context.Context) error {
+	for {
+		m.mutex.Lock()
+		executing := m.anyPair(func(kept *pair) bool { return kept.executing })
+		changed := m.changed
+		m.mutex.Unlock()
+		if !executing {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // Leftovers is how many sandboxes are left that the agent keeps removing: it is not ready
 // meanwhile (B86, B101).
 func (m *Machine) Leftovers() int {

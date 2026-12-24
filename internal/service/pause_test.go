@@ -387,7 +387,9 @@ func withholdingConnections(dial pgconn.DialFunc) pgconn.DialFunc {
 	}
 }
 
-// withholding is a connection whose reads, once held, wait until the test fails them.
+// withholding is a connection whose reads, once held, wait until the test fails them, and so does
+// a read that was under way then: pgx leaves one behind on a connection whose write was slow (its
+// background reader), which would hand the client the answer the test holds back.
 type withholding struct {
 	net.Conn
 	held   atomic.Bool
@@ -399,11 +401,51 @@ func (c *withholding) hold() { c.held.Store(true) }
 func (c *withholding) fail() { close(c.failed) }
 
 func (c *withholding) Read(buffer []byte) (int, error) {
-	if c.held.Load() {
-		<-c.failed
-		return 0, io.ErrUnexpectedEOF
+	if !c.held.Load() {
+		if read, err := c.Conn.Read(buffer); !c.held.Load() {
+			return read, err
+		}
 	}
+	<-c.failed
+	return 0, io.ErrUnexpectedEOF
+}
+
+// enteredReads says when a read of the connection begins.
+type enteredReads struct {
+	net.Conn
+	entered chan struct{}
+}
+
+func (c enteredReads) Read(buffer []byte) (int, error) {
+	c.entered <- struct{}{}
 	return c.Conn.Read(buffer)
+}
+
+func TestAReadUnderWayWhenTheHoldBeginsHandsNothingOut(t *testing.T) {
+	t.Parallel()
+	client, database := net.Pipe()
+	t.Cleanup(func() { _, _ = client.Close(), database.Close() })
+	entered := make(chan struct{}, 1)
+	connection := &withholding{Conn: enteredReads{Conn: client, entered: entered}, failed: make(chan struct{})}
+	type answer struct {
+		read int
+		err  error
+	}
+	read := make(chan answer, 1)
+	go func() {
+		n, err := connection.Read(make([]byte, 16))
+		read <- answer{n, err}
+	}()
+	<-entered
+
+	connection.hold()
+	_, err := database.Write([]byte("committed")) // returns once the read under way has taken it
+	require.NoError(t, err)
+	connection.fail()
+
+	got := testapplication.Receive(t, read, time.Minute, "the read's end")
+	require.ErrorIs(t, got.err, io.ErrUnexpectedEOF)
+	require.Zero(t, got.read)
 }
 
 func TestAStartWhoseCommitTimedOutIsSettledByTheDrainBeforeItIsReadBack(t *testing.T) {
