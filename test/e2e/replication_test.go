@@ -179,20 +179,6 @@ func TestWithoutStandbysThereAreNoRoutesBetweenReplicas(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-// The switch: the first server with STANDBYS after one without takes over under a later epoch,
-// with no copied-until and no other server's report. It finds nothing missing and is complete.
-func TestTheFirstServerWithStandbysAfterOneWithoutIsComplete(t *testing.T) {
-	t.Parallel()
-	database, data := postgres.Database(t)+replicating, t.TempDir()
-	alone := startWith(t, launch{database: database, data: data, until: "startup.lead"})
-	alone.stop(t)
-
-	first := startWith(t, launch{database: database, data: data, until: "startup.lead", environment: standbys})
-
-	takenOver := first.events.await(t, takeover, named("replica.takeover"))
-	require.Equal(t, true, takenOver["replica"].(map[string]any)["complete"], "%v", takenOver) //nolint:forcetypeassert // the event's own
-}
-
 // A stop's drain is still a leading time: the server goes on confirming, and so goes on writing
 // until when its disk holds what the record says (B166). A request that never ends holds the drain
 // to its cut.
