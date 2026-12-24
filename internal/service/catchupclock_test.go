@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,8 +28,8 @@ type stepClock struct {
 	// bounds is what each function that bounds a step is to ask for.
 	bounds map[string]time.Duration
 
+	now   atomic.Int64 // how much time has passed; it moves under the mutex
 	mutex sync.Mutex
-	now   time.Duration
 	open  map[*boundContext]struct{}
 }
 
@@ -49,17 +50,38 @@ func catchUpClock(t *testing.T, options *service.CatchUpOptions) *stepClock {
 
 // boundContext ends with its parent, its cancel or its clock.
 type boundContext struct {
-	context.Context //nolint:containedctx // it is a context: the parent's values and deadline
+	context.Context //nolint:containedctx // it is a context: the parent's values
 
-	ends time.Duration
-	done chan struct{}
+	clock *stepClock
+	ends  time.Duration
+	done  chan struct{}
 
 	mutex sync.Mutex
 	err   error
 }
 
+// Deadline is what the bound has left on its clock, from now on: a server that keeps a part of its
+// window reads it.
+func (b *boundContext) Deadline() (time.Time, bool) {
+	deadline := time.Now().Add(b.ends - b.clock.at())
+	if above, bounded := b.Context.Deadline(); bounded && above.Before(deadline) {
+		return above, true
+	}
+	return deadline, true
+}
+
 // nearestBound is the key under which a context answers the boundContext it is or lies in.
 type nearestBound struct{}
+
+// boundOf is the bound that ends ctx, nil when none does. A context detached from its bound
+// (context.WithoutCancel) still answers the key, but has no deadline.
+func boundOf(ctx context.Context) *boundContext {
+	if _, bounded := ctx.Deadline(); !bounded {
+		return nil
+	}
+	bound, _ := ctx.Value(nearestBound{}).(*boundContext)
+	return bound
+}
 
 func (b *boundContext) Value(key any) any {
 	if key == (nearestBound{}) {
@@ -84,7 +106,7 @@ func (b *boundContext) Err() error {
 // endedAbove is why ctx has ended, asked of the bound it lies in too, whose end may not have
 // arrived at ctx yet.
 func endedAbove(ctx context.Context) error {
-	if bound, within := ctx.Value(nearestBound{}).(*boundContext); within {
+	if bound := boundOf(ctx); bound != nil {
 		if err := bound.Err(); err != nil {
 			return err
 		}
@@ -109,7 +131,7 @@ func (c *stepClock) withTimeout(parent context.Context, bound time.Duration) (co
 	}
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	bounded := &boundContext{Context: parent, ends: c.now + bound, done: make(chan struct{})}
+	bounded := &boundContext{Context: parent, clock: c, ends: c.at() + bound, done: make(chan struct{})}
 	if c.open == nil {
 		c.open = map[*boundContext]struct{}{}
 	}
@@ -145,7 +167,8 @@ func boundedStep() string {
 // hang is a step that never answers: the time passes, bound by bound, until one that ctx lies in
 // ends. Asked of that bound and not of ctx, which may hear of the end later.
 func (c *stepClock) hang(ctx context.Context) error {
-	bound, within := ctx.Value(nearestBound{}).(*boundContext)
+	bound := boundOf(ctx)
+	within := bound != nil
 	for within && bound.Err() == nil {
 		within = c.pass()
 	}
@@ -178,19 +201,15 @@ func (c *stepClock) pass() bool {
 func (c *stepClock) spend(duration time.Duration) {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	c.goTo(c.now + duration)
+	c.goTo(c.at() + duration)
 }
 
 // at is how much time has passed.
-func (c *stepClock) at() time.Duration {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-	return c.now
-}
+func (c *stepClock) at() time.Duration { return time.Duration(c.now.Load()) }
 
 // goTo ends the bounds that end by then; the caller holds the mutex.
 func (c *stepClock) goTo(then time.Duration) {
-	c.now = then
+	c.now.Store(int64(then))
 	for bounded := range c.open {
 		if bounded.ends <= then {
 			bounded.end(context.DeadlineExceeded)
@@ -221,6 +240,37 @@ func TestTheClockEndsWhatLiesInABoundThatEnded(t *testing.T) {
 	case <-late.Done():
 	default:
 		require.Fail(t, "made under an ended bound and not done")
+	}
+}
+
+// The server keeps a part of a window by its deadline, and gives what outlasts a window one of its own.
+func TestTheClocksBoundsHaveADeadlineAndLetGo(t *testing.T) {
+	t.Parallel()
+	clock := &stepClock{t: t, bounds: map[string]time.Duration{"nobody": time.Hour}}
+	bounded, cancel := clock.withTimeout(t.Context(), time.Hour)
+	defer cancel()
+	clock.spend(20 * time.Minute)
+	deadline, has := bounded.Deadline()
+	require.True(t, has)
+	require.WithinDuration(t, time.Now().Add(40*time.Minute), deadline, time.Minute)
+	shorter, cancelShorter := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancelShorter()
+	within, cancelWithin := clock.withTimeout(shorter, time.Hour)
+	defer cancelWithin()
+	above, _ := shorter.Deadline()
+	deadline, _ = within.Deadline()
+	require.Equal(t, above, deadline, "the one above comes first")
+
+	clock.spend(40 * time.Minute)
+
+	require.ErrorIs(t, bounded.Err(), context.DeadlineExceeded)
+	detached := context.WithoutCancel(bounded)
+	cancellable, cancelIt := context.WithCancel(detached)
+	defer cancelIt()
+	for name, parent := range map[string]context.Context{"detached": detached, "detached, with a cancel": cancellable} {
+		own, cancelOwn := clock.withTimeout(parent, time.Hour)
+		require.NoError(t, own.Err(), name)
+		cancelOwn()
 	}
 }
 
