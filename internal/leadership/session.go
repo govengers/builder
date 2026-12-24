@@ -132,6 +132,17 @@ func (s *lockSession) run(ctx context.Context, work func(connection *pgx.Conn) e
 	})
 }
 
+// ask is run that also says whether the session was lost over it, with no answer from the
+// database: its connection is closed after work, whatever the error says, or was before.
+func (s *lockSession) ask(ctx context.Context, work func(connection *pgx.Conn) error) (lost bool, err error) {
+	err = s.run(ctx, func(connection *pgx.Conn) error {
+		err := work(connection)
+		lost = connection.IsClosed()
+		return err
+	})
+	return lost || errors.Is(err, errLockSessionGone), err
+}
+
 // wait blocks until the lock session's connection breaks or ctx ends: the database's end of the
 // session reaches it as an error at once, a vanished peer within the keepalive bound. No
 // statement runs meanwhile (B1: an event, not a poll).
