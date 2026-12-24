@@ -290,6 +290,35 @@ func TestAStaleAndLogBytesOfAnExcludedProjectAreNotTaken(t *testing.T) {
 	}
 }
 
+// A `finished` a bound agent sends while the leader is paused is taken as any agent's: the
+// connection stays, and the run is settled once the server leads again (B81, B175).
+func TestABoundAgentsVerdictSentDuringAPauseSettlesTheRunAfterIt(t *testing.T) {
+	t.Parallel()
+	application, observer, resumes := pausedLeading(t)
+	_, commit := project(t, application)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	bindKey(t, application, "agent-1", "builder")
+	agent := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	agent.Hello(testapplication.NewHello())
+	agent.Capacity(1, 1, 0)
+	run := requestRef(t, application, commit)
+	var assign protocol.Assign
+	agent.Read(protocol.TypeAssign, &assign)
+	terminateLockSession(t, observer, application.Leader)
+	awaitLeaderState(t, application.Leader, leadership.StatePaused)
+
+	agent.Send(protocol.AssignmentEvent{Type: protocol.TypeStarted, Assignment: run, Fence: assign.Fence, At: time.Now()})
+	finishBuild(agent, assign, 0)
+	resumes <- struct{}{}
+
+	var settled protocol.Settled
+	agent.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, run, settled.Assignment)
+	require.Equal(t, string(model.RunStateFinished), settled.State)
+	ended := awaitRun(t, application, run, func(run model.Run) bool { return run.State.Ended() })
+	require.Equal(t, model.VerdictGreen, ended.Verdict)
+}
+
 // A bound key learns nothing about a run of another project its hello names: it is as unknown as
 // one the record does not have (B175). A frame that names it is refused at the gate.
 func TestABoundKeyIsToldNothingOfAnotherProjectsRun(t *testing.T) {

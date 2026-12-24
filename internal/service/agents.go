@@ -211,10 +211,8 @@ type agentLink struct {
 	scope model.AgentScope
 	// allowed are the frames' gate's answers for this connection, by assignment (B175).
 	allowed map[uuid.UUID]bool
-	// unknown counts the assignments of allowed the record does not have; unsaid says that the gate
-	// dropped a frame it could not check while the server was paused.
+	// unknown counts the assignments of allowed the record does not have.
 	unknown int
-	unsaid  bool
 	// rebound says the connection is closed for its key's projects changing: its end counts so.
 	rebound bool
 }
@@ -463,15 +461,8 @@ func (h *AgentHub) Paused() {
 }
 
 // Restored tells the hub that the server leads (leadership.Hooks.Restored): it ends a pause's
-// dismissal of the agents, and has those say anew what the gate dropped unchecked. It runs under
-// the leader's mutex, so it takes no lock of the hub's itself.
-func (h *AgentHub) Restored() {
-	h.dismissal.disarm()
-	go func() {
-		defer func() { _ = recover() }() // CON-001: a panic here only leaves connections open
-		h.sayAgain()
-	}()
-}
+// dismissal of the agents.
+func (h *AgentHub) Restored() { h.dismissal.disarm() }
 
 // dismiss closes the agents for the pause of that number, unless it ended meanwhile: the number
 // is checked and the connections are taken under one lock, so a later connection is not closed.
@@ -798,7 +789,10 @@ func (h *AgentHub) welcome(ctx context.Context, key uuid.UUID, generation int64,
 	if h.observer == nil {
 		return AgentWelcome{Assignments: []protocol.Assign{}}, nil
 	}
-	welcome, err := h.observer.Connected(ctx, key, generation, hello, connection)
+	welcome, err := h.observer.Connected(ctx, key, generation, hello, &knowing{AgentConnection: connection, hub: h, key: key, generation: generation})
+	if err == nil {
+		h.learnWelcome(key, generation, hello, welcome)
+	}
 	if err != nil {
 		if errors.Is(err, errAssignmentsInFlight) || errors.Is(err, errNotConfirmed) {
 			connection.Close(protocol.CloseTryAgain, "the server cannot answer the hello yet; dial again")
