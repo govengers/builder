@@ -115,6 +115,7 @@ const defaultPushHoldTimeout = 20 * time.Second
 // and tree itself and queues the run.
 type IntakeService struct {
 	recoveryTimeout time.Duration
+	within          func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
 	reserve         time.Duration // of the recovery window, for keepForCount
 	pushHoldTimeout time.Duration
 	runs            *RunService
@@ -232,6 +233,9 @@ type IntakeServiceOptions struct {
 	// RecoveryTimeout bounds the taking of a push after its client went, its accept's retries
 	// included; 30 s when zero.
 	RecoveryTimeout time.Duration
+	// WithTimeout gives that taking and the making of a push's body their bounds, context.WithTimeout
+	// when nil.
+	WithTimeout func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc)
 	// KeepReserve is the part of a push's recovery window kept for keeping a push that found no
 	// free count (B92); defaultKeepReserve of RecoveryTimeout when zero. Tests with a short window
 	// set their own, so the keep's git calls never race a busy runner.
@@ -278,7 +282,12 @@ func NewIntakeService(options *IntakeServiceOptions) (*IntakeService, error) {
 	if options.PushedPacks != nil {
 		reserve += packBudget // the body's making is kept free of the count (B167)
 	}
+	within := options.WithTimeout
+	if within == nil {
+		within = context.WithTimeout
+	}
 	return &IntakeService{
+		within:     within,
 		admissions: map[uuid.UUID]*admission{}, waitingCounts: map[uuid.UUID]Push{}, planning: map[uuid.UUID]planningTries{}, deadline: options.WaitingDeadline, now: options.Now, stopping: make(chan struct{}),
 		recoveryTimeout: recoveryTimeout, reserve: reserve, pushHoldTimeout: cmp.Or(options.PushHoldTimeout, defaultPushHoldTimeout),
 		runs: options.RunService, projects: options.ProjectRepository, remote: options.Remote, consolidations: options.Consolidations, pushes: pushes, packs: packs, failures: options.Failures, leader: options.Leadership, origins: options.Origins, record: options.PushedPacks, gate: cmp.Or(options.Gate, ProjectGate(openGate{})),
@@ -663,7 +672,7 @@ func (s *IntakeService) makeBody(ctx context.Context, push Push, snapshot model.
 // packing is ctx bounded by packBudget and ended by the server's stop and by gone, the end of the
 // push's request.
 func (s *IntakeService) packing(ctx context.Context, gone <-chan struct{}) (context.Context, context.CancelFunc) {
-	bounded, cancel := context.WithTimeout(ctx, packBudget)
+	bounded, cancel := s.within(ctx, packBudget)
 	go func() {
 		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
 		select {
@@ -975,7 +984,7 @@ func (s *IntakeService) recovery(ctx context.Context) (context.Context, func()) 
 	if s.record != nil {
 		budget += packBudget // the body's making comes on top of the count and the queue (B167)
 	}
-	recovering, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
+	recovering, cancel := s.within(context.WithoutCancel(ctx), budget)
 	done := make(chan struct{})
 	go func() {
 		defer func() { _ = recover() }() // CON-001: a panic here only ends the watch
