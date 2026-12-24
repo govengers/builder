@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/pkg/api"
 )
 
@@ -22,13 +24,9 @@ var header = regexp.MustCompile(`(?m)^(_?[a-z][a-z0-9-]*)( [^:=\n]*)?:([^=\n]*)$
 // sideBySide is the list of the recipes part-rest runs side by side.
 var sideBySide = regexp.MustCompile(`(?m)^side_by_side := "([^"]*)"$`)
 
-func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
-	justfile, err := os.ReadFile("../../justfile")
-	require.NoError(t, err)
-	dependencies := map[string][]string{}
-	for _, match := range header.FindAllStringSubmatch(string(justfile), -1) {
-		dependencies[match[1]] = strings.Fields(match[3])
-	}
+// declaredRecipes are the recipes of hack/recipes.json by name.
+func declaredRecipes(t *testing.T) map[string]api.Recipe {
+	t.Helper()
 	file, err := os.Open("../../hack/recipes.json")
 	require.NoError(t, err)
 	defer func() { require.NoError(t, file.Close()) }()
@@ -42,6 +40,17 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 	for _, recipe := range declared.Recipes {
 		recipes[recipe.Name] = recipe
 	}
+	return recipes
+}
+
+func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
+	justfile, err := os.ReadFile("../../justfile")
+	require.NoError(t, err)
+	dependencies := map[string][]string{}
+	for _, match := range header.FindAllStringSubmatch(string(justfile), -1) {
+		dependencies[match[1]] = strings.Fields(match[3])
+	}
+	recipes := declaredRecipes(t)
 
 	var parts, checks []string
 	for _, part := range recipes["check"].Parts {
@@ -74,6 +83,126 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 	require.Equal(t, []string{"just", "vulncheck"}, recipes["vulncheck"].Command)
 	checks = append(checks, "vulncheck")
 	require.ElementsMatch(t, dependencies["check-sandbox"], checks)
+}
+
+// part-service-built runs the program part-build left (B168). No part of the recipe needs another until
+// the API takes `needs`: what the two recipes of the justfile do is held here already.
+func TestPartBuildBuildsWhatPartServiceBuiltRuns(t *testing.T) {
+	read, err := os.ReadFile("../../justfile")
+	require.NoError(t, err)
+	justfile := string(read)
+	require.Contains(t, body(t, justfile, "part-build"), `go test -c -race -ldflags="-s -w" -o sandbox/service.test ./internal/service`+"\n")
+	require.Contains(t, justfile, `part-service-built binary="/opt/builder/inputs/build/sandbox/service.test":`)
+	require.Contains(t, body(t, justfile, "part-service-built"), `hack/shard-tests.sh -binary "{{binary}}" -inputs hack/service-inputs ./internal/service -json`)
+	require.NotContains(t, body(t, justfile, "part-service-built"), "go test")
+}
+
+// go test -c runs no vet: the lint beside the build does, on the test files too. The lines of `lint` that
+// vet every package are run as they stand, on a module whose one fault is in a test file.
+func TestLintFailsOnAFaultInATestFile(t *testing.T) {
+	read, err := os.ReadFile("../../justfile")
+	require.NoError(t, err)
+	justfile := string(read)
+	beside := sideBySide.FindStringSubmatch(justfile)
+	require.NotNil(t, beside)
+	require.Contains(t, strings.Fields(beside[1]), "lint")
+	var vets []string
+	for line := range strings.Lines(body(t, justfile, "lint")) {
+		if strings.HasSuffix(strings.TrimSpace(line), "go vet ./...") {
+			vets = append(vets, line)
+		}
+	}
+	require.NotEmpty(t, vets)
+
+	vet := func(test string) error {
+		module := t.TempDir()
+		for name, content := range map[string]string{
+			"go.mod": "module example.com/vetted\n\ngo 1.24\n", "a.go": "package vetted\n",
+			"a_test.go": "package vetted\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) { " + test + " }\n",
+		} {
+			require.NoError(t, os.WriteFile(filepath.Join(module, name), []byte(content), 0o600))
+		}
+		command := exec.CommandContext(t.Context(), "sh", "-e", "-c", strings.Join(vets, ""))
+		command.Dir, command.Env = module, append(os.Environ(), "GOWORK=off", "GOFLAGS=")
+		return command.Run()
+	}
+	require.NoError(t, vet(`t.Logf("%s", "")`))
+	require.Error(t, vet(`t.Logf("%d", "")`), "lint does not vet the test files")
+}
+
+// What the shards of part-service-built may read is one list: the tree they will see, which holds
+// what they run beside the tests' own files. Every line names something that is there.
+func TestTheServiceShardsInputsNameWhatIsThere(t *testing.T) {
+	read, err := os.ReadFile("../../hack/service-inputs")
+	require.NoError(t, err)
+	var patterns []string
+	for line := range strings.Lines(string(read)) {
+		if line = strings.TrimSuffix(line, "\n"); line != "" && !strings.HasPrefix(line, "#") { // as the script reads it
+			patterns = append(patterns, line)
+		}
+	}
+	for _, needed := range []string{"go.mod", "justfile", "hack/postgrestest.sh", "hack/shard-tests.sh", "hack/service-inputs", "internal/service/parts.go"} {
+		require.True(t, model.ReadsInput(patterns, needed), "%s is not among the inputs of the service shards", needed)
+	}
+	for _, pattern := range patterns {
+		found, err := filepath.Glob("../../" + strings.TrimSuffix(pattern, "/..."))
+		require.NoError(t, err)
+		require.NotEmpty(t, found, "%s names nothing", pattern)
+	}
+	// the list is the only one: a part that runs the built program declares it and nothing else
+	for name, recipe := range declaredRecipes(t) {
+		for _, part := range recipe.Parts {
+			if slices.Contains(part.Command, "part-service-built") {
+				require.ElementsMatch(t, patterns, part.Inputs, "the inputs of %s of %s differ from hack/service-inputs", part.Name, name)
+			}
+		}
+	}
+}
+
+// The script holds the reads of part-service-built to hack/service-inputs by a matcher of its own: on both
+// shapes it takes it accepts what a tree cut by model.ReadsInput holds and nothing else, and the shapes it
+// does not take it refuses.
+func TestShardTestsMatchesInputsAsTheCutTreeDoes(t *testing.T) {
+	script, err := filepath.Abs("../../hack/shard-tests.sh")
+	require.NoError(t, err)
+	root := t.TempDir()
+	paths := []string{
+		"go.mod", "a.go", "é.dat", "fixtures/é.dat", "fixtures/ab.dat", "fixtures/.hidden", "fixtures/a^b.dat", "fixtures/a+b.dat",
+		"fixtures/a{1}.dat", "fixtures/deep/é.dat", "fixtures/ab.dat ", "internal/service/parts.go", "internal/service/testdata/nested/one", "internal/services.go",
+	}
+	log := "# test log\n"
+	for _, path := range paths {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, filepath.Dir(path)), 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(root, path), nil, 0o600))
+		log += "open " + path + "\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(root, "testlog"), []byte(log), 0o600))
+	unlisted := func(pattern string) (string, error) {
+		require.NoError(t, os.WriteFile(filepath.Join(root, "inputs"), []byte(pattern+"\n"), 0o600))
+		command := exec.CommandContext(t.Context(), script, "-unlisted", "inputs", "testlog", ".")
+		command.Dir = root
+		output, err := command.Output()
+		return string(output), err
+	}
+
+	for _, pattern := range []string{
+		"go.mod", "é.dat", "fixtures/é.dat", "fixtures/ab.dat", "fixtures/a^b.dat", "fixtures/a+b.dat", "fixtures/a{1}.dat",
+		"fixtures/...", "fixtures/deep/...", "internal/service/parts.go", "internal/service/...", "internal/...",
+	} {
+		output, err := unlisted(pattern)
+		require.NoError(t, err, pattern)
+		outside := strings.Split(strings.TrimSuffix(output, "\n"), "\n")
+		for _, path := range paths {
+			require.Equal(t, model.ReadsInput([]string{pattern}, path), !slices.Contains(outside, path), "pattern %s, path %q", pattern, path)
+		}
+	}
+	for _, pattern := range []string{
+		"*", "*.go", "fixtures/*", "fixtures/*.dat", "fixtures/??.dat", "fixtures/[ab].dat", `fixtures/a\*`, "internal/*/testdata", "inter*/...",
+		"/go.mod", "fixtures//a", "./go.mod", "fixtures/..", "internal/service", "gone.dat", "gone/...", "go.mod/...", "go.mod ", "",
+	} {
+		_, err := unlisted(pattern)
+		require.Error(t, err, "the shape %q is taken", pattern)
+	}
 }
 
 // requireUIPartRunsTestTypescriptAndTheJourneys holds part-ui, which runs neither recipe by its name: it takes them apart

@@ -121,6 +121,115 @@ for index in 1 2; do
 done
 expect "a failing test fails its shard with -args" 1 "$failed"
 
+# A binary built once, without its symbols and with the race detector as part-build builds it, runs
+# the same tests in the same shards, and nothing is built where it is missing.
+build() {
+    (cd "$scratch" && GOWORK=off GOFLAGS= go test -c -race -ldflags='-s -w' -o "$2" "$1")
+}
+# binary_shard runs the given shard of 2 or more of pkg by the built binary with the flags after it
+binary_shard() {
+    local index="$1" total="$2"
+    shift 2
+    (cd "$scratch" && BUILDER_SHARD_INDEX="$index" BUILDER_SHARD_TOTAL="$total" "$here/shard-tests.sh" -binary pkg.test ./pkg "$@")
+}
+build ./pkg pkg.test
+for total in 1 3; do
+    for index in $(seq 1 "$total"); do
+        binary_shard "$index" "$total" -test.v 2> /dev/null | sed -nE 's/^=== RUN +([^/]+)$/\1/p' > "$scratch/binary-$total-$index"
+    done
+    expect "$total shards of the binary run each test once" "$all" "$(cat "$scratch/binary-$total-"* | sorted)"
+done
+expect "the events name the package" "example.com/shards/pkg" \
+    "$(binary_shard 1 2 -json 2> /dev/null | sed -nE 's/.*"Package":"([^"]*)".*/\1/p' | sort -u)"
+expect "a go flag is refused" 2 "$(binary_shard 1 2 -count=1 > /dev/null 2>&1 && echo 0 || echo $?)"
+expect "no binary, nothing run" "1 shard-tests: gone.test is no test binary" \
+    "$(cd "$scratch" && { "$here/shard-tests.sh" -binary gone.test ./pkg > output 2>&1 && code=0 || code=$?; echo "$code $(cat output)"; })"
+
+printf 'package fails\n\nimport "testing"\n\nfunc TestRaces(t *testing.T) {\n\tvalue, done := 0, make(chan struct{})\n\tgo func() { value++; close(done) }()\n\tvalue++\n\t<-done\n}\n' > "$scratch/fails/b_test.go"
+build ./fails fails.test
+for flags in "" -json; do
+    failed=0
+    : > "$scratch/output"
+    for index in 1 2; do
+        (cd "$scratch" && BUILDER_SHARD_INDEX="$index" BUILDER_SHARD_TOTAL=2 \
+            "$here/shard-tests.sh" -binary fails.test ./fails $flags >> "$scratch/output" 2>&1) || failed=$((failed + 1))
+    done
+    expect "a failing test and a race fail their shards $flags" 2 "$failed"
+    expect "the failure names its line $flags" yes "$(grep -q 'a_test.go:5' "$scratch/output" && echo yes || echo no)"
+    expect "the race names its line $flags" yes "$(grep -qE 'b_test.go:[0-9]+' "$scratch/output" && echo yes || echo no)"
+done
+
+mkdir "$scratch/empty"
+printf 'package empty\n\nimport "testing"\n\nfunc helper(*testing.T) {}\n' > "$scratch/empty/a_test.go"
+build ./empty empty.test
+expect "a binary without tests fails" 1 "$(cd "$scratch" && "$here/shard-tests.sh" -binary empty.test ./empty > /dev/null 2>&1 && echo 0 || echo $?)"
+
+# Every flag that leaves tests of the shard out makes it red, whichever it is (and never silently green).
+for flags in -test.list=. -test.count=0; do
+    expect "the binary with $flags is red" 1 "$(cd "$scratch" && { "$here/shard-tests.sh" -binary pkg.test ./pkg "$flags" > /dev/null 2>&1 && echo 0 || echo $?; })"
+done
+for flags in "" -json; do
+    for flag in -test.list=. -test.count=0; do
+        expect "a shard of the binary with $flag $flags is red" 1 "$(binary_shard 1 2 $flag $flags > /dev/null 2>&1 && echo 0 || echo $?)"
+    done
+    expect "a shard of the binary is green $flags" 0 "$(binary_shard 1 2 $flags > /dev/null 2>&1 && echo 0 || echo $?)"
+done
+
+# A part that needs the one that built the binary sees its inputs alone: a test that reads another file
+# and goes on without it is found by what the binary logs.
+mkdir -p "$scratch/reads/testdata" "$scratch/elsewhere"
+echo listed > "$scratch/reads/testdata/listed"
+echo other > "$scratch/elsewhere/other"
+cat > "$scratch/reads/a_test.go" <<'GO'
+package reads
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestReadsItsOwn(t *testing.T) { _, _ = os.ReadFile("testdata/listed") }
+
+func TestListsItsOwn(t *testing.T) { _, _ = os.ReadDir(os.Getenv("READS_DIRECTORY")) }
+
+// TestPutsADirectoryThere turns the file it is given into a directory and lists that.
+func TestPutsADirectoryThere(t *testing.T) {
+	if file := os.Getenv("READS_REPLACES"); file != "" {
+		_ = os.Remove(file)
+		_ = os.Mkdir(file, 0o700)
+		_, _ = os.ReadDir(file)
+	}
+}
+
+func TestReadsAnother(t *testing.T) { _, _ = os.ReadFile(filepath.Join("..", os.Getenv("READS_ANOTHER"), "other")) }
+GO
+build ./reads reads.test
+# reads prints the exit status and the unlisted files of one shard that reads below $1, held to the lines after it
+reads() {
+    local below="$1"
+    shift
+    printf '%s\n' "$@" > "$scratch/inputs"
+    (cd "$scratch" && { READS_ANOTHER="$below" "$here/shard-tests.sh" -binary reads.test -inputs inputs ./reads > output 2>&1 && code=0 || code=$?
+        echo "$code $(sed -n '/does not list:/,$p' output | sed 1d | paste -sd ' ' -)"; })
+}
+expect "a file that is not listed is named" "1 elsewhere/other" "$(reads elsewhere go.mod 'reads/...')"
+expect "a file the tree lacks is named too" "1 gone/other" "$(reads gone go.mod 'reads/...')"
+expect "listed files leave it green" "0 " "$(reads elsewhere go.mod 'reads/...' elsewhere/other)"
+expect "an exact path lists that file alone" "1 reads/testdata/listed" "$(reads elsewhere go.mod elsewhere/other)"
+expect "a list without a pattern is refused" "1 " "$(reads elsewhere '# none' '')"
+# the directory is above a listed file: it may be asked for, not listed
+expect "a directory above a listed file is not listed" "1 reads/testdata" "$(READS_DIRECTORY=testdata reads elsewhere go.mod reads/testdata/listed elsewhere/other)"
+expect "a directory is listed below its subtree" "0 " "$(READS_DIRECTORY=testdata reads elsewhere go.mod 'reads/...' 'elsewhere/other')"
+expect "an exact line is a file after the tests too" "1 " "$(READS_REPLACES=../elsewhere/other reads elsewhere go.mod reads/testdata/listed elsewhere/other)"
+rm -r "$scratch/elsewhere/other" && echo other > "$scratch/elsewhere/other"
+for shape in 'reads/*' 'reads/?' 'reads/[a]' 'reads\a' '/reads' 'reads//a' './reads' 'reads/..' reads reads/gone 'gone/...' 'go.mod/...' 'go.mod '; do
+    expect "the shape $shape is refused" "1 " "$(reads elsewhere "$shape")"
+done
+for flag in -test.run=TestReadsItsOwn/none -test.skip=TestReadsAnother; do
+    expect "$flag is refused with one shard" 2 "$(cd "$scratch" && { "$here/shard-tests.sh" -binary reads.test ./reads "$flag" > /dev/null 2>&1 && echo 0 || echo $?; })"
+done
+
 if [ "$failures" -ne 0 ]; then
     echo "$failures failures" >&2
     exit 1

@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/govengers/builder/pkg/api"
 )
 
 // The parts of a split run (design B135, B136): `log --part` follows one, and the table after a
@@ -93,7 +97,7 @@ const (
 
 // partTable is one aligned line per part, in declared order, under a heading; none without parts.
 // The agent's column is there only when an agent ran one.
-func partTable(parts []Run) []string {
+func partTable(declared []api.RecipePart, parts []Run) []string {
 	if len(parts) == 0 {
 		return nil
 	}
@@ -110,6 +114,9 @@ func partTable(parts []Run) []string {
 		}
 		onAgents = onAgents || part.AgentID != ""
 		rows = append(rows, []string{partName(part), verdict, timeCell(stageTime(part, stageCommand)), timeCell(stageTime(part, stageQueue)), dash(part.AgentID), note})
+	}
+	for _, never := range unrunFollowers(declared, parts) {
+		rows = append(rows, []string{never.name, "not run", "-", "-", "-", never.reason})
 	}
 	widths := make([]int, len(rows[0]))
 	for _, row := range rows {
@@ -133,6 +140,34 @@ func partTable(parts []Run) []string {
 		lines = append(lines, strings.TrimRight(line, " "))
 	}
 	return lines
+}
+
+// unrunPart is a declared part that needs others and has no run (design B168), and why.
+type unrunPart struct{ name, reason string }
+
+// unrunFollowers are those of a split run that ended, each with the first of its needs that ended
+// other than green, as the server names it; else the run's summary says.
+func unrunFollowers(declared []api.RecipePart, parts []Run) []unrunPart {
+	named := func(name string) []Run {
+		return slices.DeleteFunc(slices.Clone(parts), func(part Run) bool { return part.Part != name })
+	}
+	var unrun []unrunPart
+	for _, part := range declared {
+		if len(part.Needs) == 0 || len(named(part.Name)) > 0 {
+			continue
+		}
+		reason := "see the summary"
+		for _, need := range part.Needs {
+			runs := named(need)
+			if len(runs) == 0 || runs[0].State != RunStateFinished && runs[0].State != RunStateCancelled || runs[0].Verdict == VerdictGreen {
+				continue
+			}
+			reason = need + " is " + cmp.Or(verdictWord(runs[0]), string(runs[0].State))
+			break
+		}
+		unrun = append(unrun, unrunPart{name: part.Name, reason: reason})
+	}
+	return unrun
 }
 
 func timeCell(duration *time.Duration) string {
