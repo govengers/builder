@@ -1,6 +1,7 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -51,16 +51,23 @@ func (r *Repositories) RunRefs(ctx context.Context, project uuid.UUID) ([]uuid.U
 	if err := r.ensure(ctx, project, r.recoveryWait); err != nil {
 		return nil, err
 	}
-	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", acceptedRefs, runRefs, pinRefs}})
-	if err != nil {
-		return nil, err
-	}
+	return r.runsOf(ctx, project, acceptedRefs, runRefs, pinRefs)
+}
+
+// runsOf answers the runs that have a ref in one of the namespaces.
+func (r *Repositories) runsOf(ctx context.Context, project uuid.UUID, namespaces ...string) ([]uuid.UUID, error) {
 	var runs []uuid.UUID
-	for _, ref := range strings.Fields(string(output)) {
-		name := ref[strings.LastIndexByte(ref, '/')+1:]
-		if run, err := uuid.Parse(name); err == nil && run.String() == name && !slices.Contains(runs, run) {
+	seen := map[uuid.UUID]bool{}
+	err := r.lines(ctx, r.Path(project), gitCall{arguments: append([]string{"for-each-ref", "--format=%(refname)"}, namespaces...)}, func(line []byte) error {
+		name := string(line[bytes.LastIndexByte(line, '/')+1:])
+		if run, err := uuid.Parse(name); err == nil && run.String() == name && !seen[run] {
+			seen[run] = true
 			runs = append(runs, run)
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return runs, nil
 }
@@ -85,20 +92,21 @@ func (r *Repositories) DeleteRunRefs(ctx context.Context, project uuid.UUID, run
 // ExpireRetired deletes the retired base refs of the project retired before, and answers how
 // many (B75).
 func (r *Repositories) ExpireRetired(ctx context.Context, project uuid.UUID, before time.Time) (int, error) {
-	output, err := r.git(ctx, r.Path(project), gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", retiredRefs}})
-	if err != nil {
-		return 0, err
-	}
 	var commands strings.Builder
 	commands.WriteString("start\n")
 	expired := 0
-	for _, ref := range strings.Fields(string(output)) {
+	err := r.lines(ctx, r.Path(project), gitCall{arguments: []string{"for-each-ref", "--format=%(refname)", retiredRefs}}, func(line []byte) error {
+		ref := string(line)
 		seconds, _, _ := strings.Cut(strings.TrimPrefix(ref, retiredRefs), "/")
 		retiredAt, err := strconv.ParseInt(seconds, 10, 64)
 		if err == nil && time.Unix(retiredAt, 0).Before(before) {
 			fmt.Fprintf(&commands, "delete %s\n", ref)
 			expired++
 		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
 	}
 	if expired == 0 {
 		return 0, nil
