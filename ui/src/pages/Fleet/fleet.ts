@@ -31,16 +31,35 @@ export const stateVariants = { connected: 'success', draining: 'warning', noRoom
 /** Whether an admin may forget the agent: gone, not yet forgotten (the server refuses a connected one, B85). */
 export const forgettable = (agent: AgentItem): boolean => agentState(agent) === 'gone'
 
+/**
+ * The projects the agent takes: those its PROJECTS names (B158) within those its key is bound to
+ * (B175), either list empty for no restriction of its own; null for every project.
+ */
+export function takenProjects(agent: AgentItem): string[] | null {
+  const named = agent.projects ?? []
+  const bound = agent.keyProjects ?? []
+  if (bound.length === 0) return named.length === 0 ? null : named
+  return named.length === 0 ? bound : named.filter((name) => bound.includes(name))
+}
+
 /** The connected agents that take the project and offer no slot for lack of room, by name. */
 export const withoutRoom = (agents: readonly AgentItem[], project: string): string[] =>
-  agents
-    .filter((agent) => agentState(agent) === 'noRoom' && (!agent.projects?.length || agent.projects.includes(project)))
-    .map((agent) => agent.name)
+  agents.filter((agent) => agentState(agent) === 'noRoom' && (takenProjects(agent)?.includes(project) ?? true)).map((agent) => agent.name)
 
-/** The projects a restricted agent takes (B158), a name no project has said to be unknown. */
+/**
+ * The projects a restricted agent takes, a name no project has said to be unknown, and why where
+ * it is its key that leaves it less than its PROJECTS names.
+ */
 export function projectsLine(agent: AgentItem): string {
   const unknown = agent.unknownProjects ?? []
-  return `only ${(agent.projects ?? []).map((name) => (unknown.includes(name) ? `${name} (no such project)` : name)).join(', ')}`
+  const list = (names: readonly string[]): string => names.map((name) => (unknown.includes(name) ? `${name} (no such project)` : name)).join(', ')
+  const named = agent.projects ?? []
+  const bound = agent.keyProjects ?? []
+  const taken = takenProjects(agent) ?? []
+  const takes = taken.length === 0 ? 'no project' : `only ${list(taken)}`
+  if (bound.length === 0 || (named.length > 0 && taken.length === named.length)) return takes
+  if (named.length === 0) return `${takes} (its key is bound to them)`
+  return `${takes} (PROJECTS names ${list(named)}; its key allows ${bound.join(', ')})`
 }
 
 /** The running runs by the agent they are assigned to, each list in the order it came (oldest first). */

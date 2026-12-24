@@ -5,7 +5,7 @@ import { pausedSentence } from '@/errors'
 import { agentState, forgetFailure, forgettable, projectsLine, runsByAgent, slotsLine, withoutRoom } from './fleet'
 
 const agent = (change: Partial<AgentItem>): AgentItem => ({
-  id: 'a', name: 'agent-1', session: 's', version: '1', runtime: 'docker', projects: [], unknownProjects: [], cpus: 4, memoryBytes: 8 << 30, processes: 4096, capacity: 2, generation: 1,
+  id: 'a', name: 'agent-1', session: 's', version: '1', runtime: 'docker', projects: [], keyProjects: [], unknownProjects: [], cpus: 4, memoryBytes: 8 << 30, processes: 4096, capacity: 2, generation: 1,
   connectedAt: '2026-12-05T10:00:00Z', disconnectedAt: null, forgottenAt: null, pulling: [], noRoom: false, ...change,
 })
 
@@ -59,4 +59,12 @@ test('an agent\'s slots line is exact while every running run is held, and says 
 
 test('a restricted agent\'s projects are named, one no project has said to be unknown', () => {
   expect(projectsLine(agent({ projects: ['one', 'two'], unknownProjects: ['two'] }))).toBe('only one, two (no such project)')
+})
+
+test('a bound key leaves an agent less than every project, and the line says why', () => {
+  expect(projectsLine(agent({ keyProjects: ['one'] }))).toBe('only one (its key is bound to them)')
+  expect(projectsLine(agent({ projects: ['one'], keyProjects: ['one', 'two'] }))).toBe('only one')
+  expect(projectsLine(agent({ projects: ['one', 'three'], keyProjects: ['one'] }))).toBe('only one (PROJECTS names one, three; its key allows one)')
+  expect(projectsLine(agent({ projects: ['three'], keyProjects: ['one'] }))).toBe('no project (PROJECTS names three; its key allows one)')
+  expect(withoutRoom([agent({ name: 'bound', noRoom: true, keyProjects: ['other'] }), agent({ name: 'mine', noRoom: true, keyProjects: ['mine'] })], 'mine')).toEqual(['mine'])
 })

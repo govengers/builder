@@ -106,6 +106,10 @@ func (activeKeys) ByID(_ context.Context, id uuid.UUID) (*model.APIKey, error) {
 	return &model.APIKey{ID: id, Role: model.RoleAgent}, nil
 }
 
+func (activeKeys) AllowsAssignment(context.Context, uuid.UUID, uuid.UUID) (bool, bool, error) {
+	return false, false, nil
+}
+
 // quietFeed delivers nothing until ctx ends.
 type quietFeed struct{}
 
@@ -150,12 +154,12 @@ func TestAnAgentsGenerationNeverGoesBack(t *testing.T) {
 	key := uuid.New()
 	newer, older := &recordedConnection{}, &recordedConnection{}
 
-	generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, newer)
+	generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New()}, newer)
 	require.NoError(t, err)
 	require.Equal(t, int64(2), generation)
 	hub.Disconnect(t.Context(), key, 2, service.DisconnectClosed)
 
-	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, older)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New()}, older)
 	require.NoError(t, err)
 	require.Equal(t, protocol.CloseReplaced, older.closed(), "generation 1 after generation 2 is closed")
 	require.False(t, hub.Current(key, 1))
@@ -183,14 +187,14 @@ func TestTheListOfAgentsNamesTheirRuntimes(t *testing.T) {
 		return []string{agents[0].Runtime, agents[1].Runtime, agents[2].Runtime}
 	}
 
-	_, _, err = hub.Connect(t.Context(), docker, model.AgentConnection{Session: dockerSession}, &recordedConnection{})
+	_, _, err = hub.Connect(t.Context(), docker, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: dockerSession}, &recordedConnection{})
 	require.NoError(t, err)
-	_, _, err = hub.Connect(t.Context(), cluster, model.AgentConnection{Session: clusterSession, Runtime: model.RuntimeKubernetes}, &recordedConnection{})
+	_, _, err = hub.Connect(t.Context(), cluster, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: clusterSession, Runtime: model.RuntimeKubernetes}, &recordedConnection{})
 	require.NoError(t, err)
 	hub.Disconnect(t.Context(), cluster, 1, service.DisconnectClosed)
 	require.Equal(t, []string{model.RuntimeDocker, model.RuntimeKubernetes, ""}, runtimes())
 
-	_, _, err = hub.Connect(t.Context(), docker, model.AgentConnection{Session: uuid.New(), Runtime: model.RuntimeKubernetes}, &recordedConnection{})
+	_, _, err = hub.Connect(t.Context(), docker, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New(), Runtime: model.RuntimeKubernetes}, &recordedConnection{})
 	require.ErrorIs(t, err, errRecordAway)
 	require.Equal(t, []string{model.RuntimeDocker, model.RuntimeKubernetes, ""}, runtimes(), "the record still holds the Docker session")
 }
@@ -207,10 +211,10 @@ func TestAListReadBeforeAReplacementKeepsItsRuntime(t *testing.T) {
 		Grace: time.Minute, Registerer: prometheus.NewRegistry(),
 	})
 	require.NoError(t, err)
-	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: session}, &recordedConnection{})
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: session}, &recordedConnection{})
 	require.NoError(t, err)
 	records.read = func() {
-		_, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New(), Runtime: model.RuntimeKubernetes}, &recordedConnection{})
+		_, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New(), Runtime: model.RuntimeKubernetes}, &recordedConnection{})
 		require.NoError(t, err)
 	}
 
@@ -226,6 +230,10 @@ func (unreadableKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
 	return nil, errors.New("the database is away")
 }
 
+func (unreadableKeys) AllowsAssignment(context.Context, uuid.UUID, uuid.UUID) (bool, bool, error) {
+	return false, false, nil
+}
+
 // A key the hub cannot read after the connect closes the connection with 1013: a key check fails
 // closed, and the agent dials again (B82).
 func TestAnAgentWhoseKeyCannotBeCheckedIsToldToDialAgain(t *testing.T) {
@@ -239,7 +247,7 @@ func TestAnAgentWhoseKeyCannotBeCheckedIsToldToDialAgain(t *testing.T) {
 	connection := &recordedConnection{}
 
 	key := uuid.New()
-	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New()}, connection)
 	require.Error(t, err, "no welcome")
 	require.Equal(t, protocol.CloseTryAgain, connection.closed())
 	require.False(t, hub.Current(key, 1), "the closed connection is no connection")
@@ -250,6 +258,10 @@ type revokedKeys struct{}
 
 func (revokedKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
 	return nil, model.ErrNotFound
+}
+
+func (revokedKeys) AllowsAssignment(context.Context, uuid.UUID, uuid.UUID) (bool, bool, error) {
+	return false, false, nil
 }
 
 // A revocation that commits between the connect's write and its registration is seen by the final
@@ -265,7 +277,7 @@ func TestARevocationAfterTheConnectsWriteLeavesNoConnection(t *testing.T) {
 	connection := &recordedConnection{}
 	key := uuid.New()
 
-	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New()}, connection)
 	require.ErrorIs(t, err, model.ErrNotFound)
 	require.Equal(t, protocol.CloseUnauthorized, connection.closed())
 	require.False(t, hub.Current(key, 1))
@@ -312,7 +324,7 @@ func TestAReconciliationDoesNotHoldBackAConnect(t *testing.T) {
 
 	connecting, stop := context.WithTimeout(t.Context(), time.Second)
 	defer stop()
-	_, _, err = hub.Connect(connecting, uuid.New(), model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+	_, _, err = hub.Connect(connecting, uuid.New(), model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New()}, &recordedConnection{})
 	require.NoError(t, err)
 }
 
@@ -363,7 +375,7 @@ func TestAConnectAPauseEndedIsRefusedAsNotTheLeader(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	_, _, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+	_, _, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New()}, &recordedConnection{})
 	require.ErrorIs(t, err, leadership.ErrNotLeading)
 }
 
@@ -445,6 +457,10 @@ func (k *revocableKeys) ByID(_ context.Context, id uuid.UUID) (*model.APIKey, er
 	return &model.APIKey{ID: id, Role: model.RoleAgent}, nil
 }
 
+func (*revocableKeys) AllowsAssignment(context.Context, uuid.UUID, uuid.UUID) (bool, bool, error) {
+	return false, false, nil
+}
+
 // changingFeed resynchronises once, then delivers the changes a test sends.
 type changingFeed struct{ changes chan livewire.Change }
 
@@ -475,7 +491,7 @@ func TestARevocationDoesNotWaitForAReconciliation(t *testing.T) {
 	})
 	require.NoError(t, err)
 	key, connection := uuid.New(), &recordedConnection{}
-	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, connection)
+	_, _, err = hub.Connect(t.Context(), key, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New()}, connection)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -515,7 +531,7 @@ func TestAKeyReadThatFailedInAPauseRefusesTheDialAsNotTheLeader(t *testing.T) {
 	require.NoError(t, err)
 	connection := &recordedConnection{}
 
-	_, _, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, connection)
+	_, _, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New()}, connection)
 	require.ErrorIs(t, err, leadership.ErrNotLeading)
 	require.Equal(t, protocol.CloseNotLeader, connection.closed())
 }
@@ -528,6 +544,10 @@ func (k *flakyKeys) ByID(context.Context, uuid.UUID) (*model.APIKey, error) {
 		return nil, errors.New("the database is away")
 	}
 	return nil, model.ErrNotFound
+}
+
+func (*flakyKeys) AllowsAssignment(context.Context, uuid.UUID, uuid.UUID) (bool, bool, error) {
+	return false, false, nil
 }
 
 // revocations is an observer that owns the runs of one agent and records its revocations.
@@ -626,7 +646,7 @@ func TestTheAbsentAgentsAreTheKnownOnesWithoutAConnection(t *testing.T) {
 		})
 		require.NoError(t, err)
 		connect := func(key uuid.UUID) int64 {
-			generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New()}, &recordedConnection{})
+			generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New()}, &recordedConnection{})
 			require.NoError(t, err)
 			return generation
 		}
@@ -675,7 +695,7 @@ func TestADrainingAgentsCapacityIsRecordedOnce(t *testing.T) {
 		ran := make(chan error, 1)
 		go func() { ran <- hub.Run(ctx) }()
 		key := uuid.New()
-		generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New(), Capacity: 2}, &recordedConnection{})
+		generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New(), Capacity: 2}, &recordedConnection{})
 		require.NoError(t, err)
 		report := func(generation int64, draining bool) {
 			data, err := json.Marshal(protocol.CapacityReport{Type: protocol.TypeCapacity, Occupied: []uuid.UUID{}, Draining: draining})
@@ -734,7 +754,7 @@ func TestAnAgentsRoomIsItsCurrentConnections(t *testing.T) {
 		}
 		expect(false, 0, "not connected")
 
-		generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Session: uuid.New(), Capacity: 2, NoRoom: true}, &recordedConnection{})
+		generation, _, err := hub.Connect(t.Context(), key, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New(), Capacity: 2, NoRoom: true}, &recordedConnection{})
 		require.NoError(t, err)
 		expect(true, 1, "the hello says it")
 		report(generation, true)
@@ -754,4 +774,37 @@ builder_agents_no_room 1
 		cancel()
 		require.ErrorIs(t, <-ran, context.Canceled)
 	})
+}
+
+// reboundKeys are keys bound anew between the hub's two reads of them.
+type reboundKeys struct{ reads atomic.Int64 }
+
+func (k *reboundKeys) ByID(_ context.Context, id uuid.UUID) (*model.APIKey, error) {
+	key := &model.APIKey{ID: id, Role: model.RoleAgent}
+	if k.reads.Add(1) > 1 {
+		key.Projects = model.KeyProjects{"builder"}
+	}
+	return key, nil
+}
+
+func (*reboundKeys) AllowsAssignment(context.Context, uuid.UUID, uuid.UUID) (bool, bool, error) {
+	return false, false, nil
+}
+
+// A key bound anew after the admission read it closes the connection for a new hello, before any
+// welcome (B175).
+func TestAKeyBoundAnewDuringTheAdmissionIsReadAgain(t *testing.T) {
+	t.Parallel()
+	hub, err := service.NewAgentHub(&service.AgentHubOptions{
+		AgentRecords: &scriptedRecords{generations: []int64{1}}, AgentKeys: &reboundKeys{}, ChangeFeed: quietFeed{},
+		Emitter: &testapplication.Events{}, Grace: time.Minute, Registerer: prometheus.NewRegistry(),
+		PoolProjects: noProjects{}, ExecutionPolicy: anyPolicy,
+	})
+	require.NoError(t, err)
+	connection := &recordedConnection{}
+
+	_, _, err = hub.Connect(t.Context(), uuid.New(), model.AgentConnection{Session: uuid.New()}, connection)
+
+	require.Error(t, err, "no welcome")
+	require.Equal(t, protocol.CloseTryAgain, connection.code)
 }

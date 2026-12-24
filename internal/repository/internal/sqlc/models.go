@@ -37,6 +37,7 @@ type ApiKey struct {
 	RevokedBy   *uuid.UUID
 	RevokedAt   *time.Time
 	CacheWriter bool
+	Projects    []string
 }
 
 type Assignment struct {

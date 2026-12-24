@@ -19,7 +19,7 @@ func strandedDispatch(t *testing.T, followers int, end func(context.Context, uui
 	t.Helper()
 	dispatch := &AgentDispatch{
 		ctx: t.Context(), hub: &AgentHub{}, attemptTimeout: time.Second, imageWait: time.Minute, endErrored: end,
-		emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}), agents: map[uuid.UUID]*dispatchedAgent{uuid.New(): {}},
+		emitter: wideevent.EmitterFunc(func(*wideevent.Event) {}), agents: map[uuid.UUID]*dispatchedAgent{uuid.New(): {scope: model.NewAgentScope(nil, nil)}},
 	}
 	for range followers {
 		dispatch.queue.add(waitingRun{run: uuid.New(), follows: true, strandedSince: time.Now().Add(-time.Minute)})
@@ -66,7 +66,7 @@ func TestARunIsNotEndedOnceAnAgentCanTakeIt(t *testing.T) {
 		return &model.Run{}, nil
 	})
 	current := uuid.New()
-	dispatch.agents[current] = &dispatchedAgent{partFiles: true}
+	dispatch.agents[current] = &dispatchedAgent{scope: model.NewAgentScope(nil, nil), partFiles: true}
 
 	dispatch.endStranded(t.Context(), dispatch.queue.waiting[0].run)
 	dispatch.endStrandedRuns(t.Context())
@@ -93,7 +93,7 @@ func TestAnAgentsConnectionStartsTheWaitAnew(t *testing.T) {
 	dispatch.queue.add(waitingRun{run: uuid.New(), follows: true, strandedSince: time.Now().Add(-time.Hour)})
 	current := uuid.New()
 
-	_, err := dispatch.Connected(t.Context(), current, 1, model.AgentConnection{PartFiles: true, Capacity: 1}, &recordingConnection{})
+	_, err := dispatch.Connected(t.Context(), current, 1, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), PartFiles: true, Capacity: 1}, &recordingConnection{})
 	require.ErrorContains(t, err, "the record is away")
 	delete(dispatch.agents, current) // gone again, the older one is left
 	require.Contains(t, dispatch.agents, older.key)

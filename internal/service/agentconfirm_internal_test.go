@@ -236,7 +236,7 @@ func TestAWelcomeOfAConnectionGoneMeanwhileIsRefused(t *testing.T) {
 		return nil
 	}}
 
-	_, err := dispatch.Connected(t.Context(), agent.key, 2, model.AgentConnection{Session: uuid.New()}, told)
+	_, err := dispatch.Connected(t.Context(), agent.key, 2, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: uuid.New()}, told)
 
 	require.ErrorIs(t, err, errNotConfirmed)
 }

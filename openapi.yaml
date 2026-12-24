@@ -46,6 +46,13 @@
             "format": "uuid",
             "type": "string"
           },
+          "keyProjects": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "memoryBytes": {
             "format": "int64",
             "type": "integer"
@@ -109,7 +116,8 @@
           "pulling",
           "noRoom",
           "projects",
-          "unknownProjects"
+          "unknownProjects",
+          "keyProjects"
         ],
         "type": "object"
       },
@@ -1498,6 +1506,12 @@
           "name": {
             "type": "string"
           },
+          "projects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "role": {
             "$ref": "#/components/schemas/Role"
           }
@@ -1887,6 +1901,13 @@
           "name": {
             "type": "string"
           },
+          "projects": {
+            "items": {
+              "type": "string"
+            },
+            "nullable": true,
+            "type": "array"
+          },
           "revokedAt": {
             "format": "date-time",
             "nullable": true,
@@ -1907,7 +1928,8 @@
           "createdAt",
           "revokedAt",
           "cacheWriter",
-          "singleSignOn"
+          "singleSignOn",
+          "projects"
         ],
         "type": "object"
       },
@@ -5055,6 +5077,20 @@
         ],
         "type": "object"
       },
+      "SetKeyProjectsRequest": {
+        "properties": {
+          "everyProject": {
+            "type": "boolean"
+          },
+          "projects": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "Stage": {
         "enum": [
           "request",
@@ -5999,6 +6035,81 @@
             "call"
           ],
           "target": "setKeyCacheWriter"
+        }
+      }
+    },
+    "/api/v1/keys/{id}/projects": {
+      "post": {
+        "description": "Binds an active agent key to projects (design B175): `projects`, 1 to 100 names of projects that exist, or `everyProject` to widen it again. Its agent's connection is closed and the next hello takes the new list; runs it may no longer judge end errored.",
+        "operationId": "setKeyProjects",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Replays the recorded answer of the same key (D16); a UUID v7 by the generated clients.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetKeyProjectsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeyItem"
+                }
+              }
+            },
+            "description": "The mutation's answer."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "tags": [
+          "setKeyProjects"
+        ],
+        "x-websocket": {
+          "ops": [
+            "call"
+          ],
+          "target": "setKeyProjects"
         }
       }
     },

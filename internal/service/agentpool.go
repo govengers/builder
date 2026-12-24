@@ -268,7 +268,7 @@ func (h *AgentHub) refreshPool(ctx context.Context) {
 	h.mutex.Unlock()
 	for _, link := range links {
 		own := *frame
-		own.Targets = targetsFor(link.projects, frame.Targets)
+		own.Targets = targetsFor(link.scope, frame.Targets)
 		_ = link.connection.Send(own) // a failed send ends the connection; the next welcome names the targets
 	}
 	if h.observer != nil {
@@ -295,9 +295,9 @@ func (h *AgentHub) PoolWelcomed(key uuid.UUID, generation, sent int64) {
 	h.mutex.Lock()
 	link, found := h.current[key]
 	current := found && link.generation == generation
-	var projects model.AgentProjects
+	var scope model.AgentScope
 	if current {
-		link.welcomed, projects = true, link.projects
+		link.welcomed, scope = true, link.scope
 	}
 	h.mutex.Unlock()
 	if !current {
@@ -305,15 +305,15 @@ func (h *AgentHub) PoolWelcomed(key uuid.UUID, generation, sent int64) {
 	}
 	targets, now := h.pool.Targets()
 	if now > sent {
-		_ = link.connection.Send(protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: now, Targets: targetsFor(projects, targets)})
+		_ = link.connection.Send(protocol.PoolTargets{Type: protocol.TypePoolTargets, Generation: now, Targets: targetsFor(scope, targets)})
 	}
 }
 
-// PoolTargets answers the pool's targets for an agent that takes projects, and their generation,
+// PoolTargets answers the pool's targets for a connection of that scope, and their generation,
 // for a welcome (B91).
-func (h *AgentHub) PoolTargets(projects model.AgentProjects) ([]protocol.PoolTarget, int64) {
+func (h *AgentHub) PoolTargets(scope model.AgentScope) ([]protocol.PoolTarget, int64) {
 	targets, generation := h.pool.Targets()
-	return targetsFor(projects, targets), generation
+	return targetsFor(scope, targets), generation
 }
 
 // PoolDigest answers the digest of reference the agent last reported for project, empty without one
@@ -431,7 +431,7 @@ func (h *AgentHub) receivePool(key uuid.UUID, generation int64, frame []byte) er
 	link, found := h.current[key]
 	current := found && link.generation == generation
 	if current {
-		changed = h.pool.report(key, pool)
+		changed = h.pool.report(key, h.withinScope(link.scope, pool))
 	}
 	h.mutex.Unlock()
 	if changed {

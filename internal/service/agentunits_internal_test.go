@@ -62,7 +62,7 @@ func TestAUnitEndedWhileAWelcomeIsPreparedIsNotTakenBack(t *testing.T) {
 
 	end := dispatch.beginRead() // the welcome's read of the record: the unit is held
 	dispatch.unitEnded(finishedAt(unit, 1), agent.key, 1)
-	dispatch.redeliver(agent, model.AgentConnection{}, nil, []model.Assignment{unit}, helloActions{})
+	dispatch.redeliver(agent, model.AgentConnection{Scope: model.NewAgentScope(nil, nil)}, nil, []model.Assignment{unit}, helloActions{})
 	end()
 
 	require.NotContains(t, dispatch.units, unit.ID)
@@ -83,7 +83,7 @@ func TestAWelcomeTakesTheAgentsUnits(t *testing.T) {
 	unit := heldUnitOf(agent, run.ID)
 	unit.Payload = json.RawMessage(`{"build":"` + uuid.NewString() + `","binary":{"index":1,"sha256":"` + strings.Repeat("a", 64) + `"},"directory":".","flags":[],"timeoutSeconds":60}`)
 
-	frames := dispatch.redeliver(agent, model.AgentConnection{}, []model.Run{run}, []model.Assignment{unit}, helloActions{})
+	frames := dispatch.redeliver(agent, model.AgentConnection{Scope: model.NewAgentScope(nil, nil)}, []model.Run{run}, []model.Assignment{unit}, helloActions{})
 
 	require.Equal(t, unit, dispatch.units[unit.ID])
 	require.Equal(t, dispatched{agent: agent.key, fence: 1}, dispatch.running[unit.ID])
@@ -117,7 +117,7 @@ func TestAUnitOfAnAbsentAgentArmsItsGrace(t *testing.T) {
 	dispatch, agent := newDispatchOf(t, &recordingConnection{})
 	dispatch.hub = &AgentHub{grace: time.Minute, pool: newAgentPool(nil, time.Minute)}
 	run := model.Run{ID: uuid.New(), State: model.RunStateRunning, Recipe: model.Recipe{Timeout: time.Hour}}
-	absent := heldUnitOf(&dispatchedAgent{key: uuid.New()}, run.ID)
+	absent := heldUnitOf(&dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New()}, run.ID)
 	present := heldUnitOf(agent, run.ID)
 
 	dispatch.mutex.Lock()

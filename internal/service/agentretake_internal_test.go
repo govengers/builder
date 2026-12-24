@@ -21,7 +21,7 @@ func TestTheDispatchTakesAKeptAssignmentAgain(t *testing.T) {
 		}
 	}
 	dispatch := &AgentDispatch{logs: newLogs(t), copies: map[uuid.UUID]*runCopy{}, createAssignment: record(&created), takeAgain: record(&taken)}
-	agent := &dispatchedAgent{key: uuid.New(), session: uuid.New()}
+	agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), session: uuid.New()}
 	kept := uuid.New()
 
 	first, err := dispatch.createUnit(t.Context(), agent, NewAssignment{Run: uuid.New(), Unit: "a", Attempt: 1})

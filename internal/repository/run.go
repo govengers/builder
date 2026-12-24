@@ -293,6 +293,12 @@ func (r *RunRepository) Move(ctx context.Context, id uuid.UUID, operation string
 	return r.move(ctx, id, operation, move, moveOptions{})
 }
 
+// MoveForAgent is Move as a frame of agent asks it, its verdict or its `stale`: none where its key
+// is revoked or does not allow the run's project (model.ErrKeyExcludes, B175).
+func (r *RunRepository) MoveForAgent(ctx context.Context, id, agent uuid.UUID, operation string, move func(current model.Run) (model.Run, error)) (*model.Run, error) {
+	return r.move(ctx, id, operation, move, moveOptions{judge: &agent})
+}
+
 // MoveEndingUnits is Move of a run whose build and units end with it: after runs in the move's
 // transaction once it wrote, with the run as it is then; its error rolls the move back, and a move
 // that wrote nothing runs no after. The run's row is locked before it is read, the order of its
@@ -323,8 +329,10 @@ func lockAnswerKey(ctx context.Context, queries *sqlc.Queries, current, next mod
 type maintenanceGuard struct{ until *time.Time }
 
 // moveOptions are a move's additions: guard, the run's maintenance end it expects (nil: none),
-// lockRun, its row locked before it is read, and after, run in its transaction once it wrote (nil: none).
+// lockRun, its row locked before it is read, after, run in its transaction once it wrote (nil: none),
+// and judge, the agent whose frame asks for it (nil: no agent's).
 type moveOptions struct {
+	judge   *uuid.UUID
 	guard   *maintenanceGuard
 	lockRun bool
 	after   func(ctx context.Context, moved model.Run) error
@@ -344,6 +352,11 @@ func (r *RunRepository) move(ctx context.Context, id uuid.UUID, operation string
 		current, next, err := decideMove(ctx, queries, id, move)
 		if err != nil {
 			return err
+		}
+		if options.judge != nil { // after move, as moveAssignment
+			if err := holdBinding(ctx, queries, *options.judge, id); err != nil {
+				return err
+			}
 		}
 		if err := lockAnswerKey(ctx, queries, *current, next); err != nil {
 			return err

@@ -52,6 +52,8 @@ type APIKey struct {
 	// CacheWriter says the key's green runs write the overlay caches' next generation (B94), an
 	// admin's setting until W5b's clean writer replaces it.
 	CacheWriter bool
+	// Projects are the only projects an agent key takes work of (B175), nil for every project.
+	Projects KeyProjects
 }
 
 // Active says whether the key still authenticates.
@@ -63,7 +65,12 @@ type NewAPIKey struct {
 	ID   *uuid.UUID
 	Name string
 	Role Role
+	// Projects bind an agent key to projects (B175), nil for every project.
+	Projects KeyProjects
 }
+
+// RuleProjectsOfAgentKeys refuses projects on a key of another role.
+const RuleProjectsOfAgentKeys = "only an agent key is bound to projects"
 
 // Validate names the fields of the key that break a rule.
 func (k NewAPIKey) Validate() error {
@@ -76,6 +83,14 @@ func (k NewAPIKey) Validate() error {
 	}
 	if !k.Role.Valid() {
 		broken.add("role", "admin, member or agent")
+	}
+	if k.Projects != nil {
+		switch err := k.Projects.Check(); {
+		case k.Role != RoleAgent:
+			broken.add("projects", RuleProjectsOfAgentKeys)
+		case err != nil:
+			broken.add("projects", err.Error())
+		}
 	}
 	return broken.err()
 }

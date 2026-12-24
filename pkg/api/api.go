@@ -562,11 +562,21 @@ type KeyItem struct {
 	// SingleSignOn says the key is the row of a person who signs in at the identity provider and
 	// holds no API key (design B159).
 	SingleSignOn bool `json:"singleSignOn"`
+	// Projects are the only projects an agent key may take work of (design B175), empty for every
+	// project.
+	Projects []string `json:"projects"`
 }
 
 // SetKeyCacheWriterRequest sets whether a key's green runs write the overlay caches (design B94).
 type SetKeyCacheWriterRequest struct {
 	CacheWriter bool `json:"cacheWriter"`
+}
+
+// SetKeyProjectsRequest binds an agent key to projects (design B175). Exactly one of the two
+// fields is given, so that a field left out never widens a key.
+type SetKeyProjectsRequest struct {
+	Projects     []string `json:"projects,omitzero"`
+	EveryProject bool     `json:"everyProject,omitempty"`
 }
 
 // AgentItem is an agent as the record knows it (design B82): its key, the session and version
@@ -592,6 +602,9 @@ type AgentItem struct {
 	// UnknownProjects those among them no project has the name of.
 	Projects        []string `json:"projects"`
 	UnknownProjects []string `json:"unknownProjects"`
+	// KeyProjects are the only projects the agent's key may take work of (design B175), empty for
+	// every project; the agent takes those of them that Projects allows.
+	KeyProjects []string `json:"keyProjects"`
 }
 
 // AgentParameters name one agent by its key.
@@ -607,6 +620,9 @@ type CreateKeyRequest struct {
 	ID   *uuid.UUID `json:"id,omitempty"`
 	Name string     `json:"name" validate:"required"`
 	Role Role       `json:"role" validate:"required,oneof=admin member agent"`
+	// Projects binds an agent key to these projects only (design B175), 1 to 100 names of projects
+	// that exist; left out, the key takes every project.
+	Projects []string `json:"projects,omitzero"`
 }
 
 // IssuedKeyItem is a key just issued; Key is shown this once.

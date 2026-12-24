@@ -225,7 +225,7 @@ func TestAnEndReadAcrossAPauseIsNotMarked(t *testing.T) {
 	for name, look := range map[string]func(t *testing.T, held *overtakenUnit){
 		"after a refused write": func(t *testing.T, held *overtakenUnit) { held.dispatch.markAsRecorded(t.Context(), held.unit.ID) },
 		"at a welcome": func(t *testing.T, held *overtakenUnit) {
-			_, _, err := held.dispatch.settledOfHeld(t.Context(), held.agent.key, []model.HeldRun{{Run: held.unit.ID, Fence: held.unit.Fence}}, nil)
+			_, _, err := held.dispatch.settledOfHeld(t.Context(), model.NewAgentScope(nil, nil), held.agent.key, []model.HeldRun{{Run: held.unit.ID, Fence: held.unit.Fence}}, nil)
 			require.NoError(t, err)
 		},
 	} {
@@ -372,11 +372,11 @@ func TestASettlementThatMissedTheNewHelloHasTheAgentAskAnew(t *testing.T) {
 					}
 					held.dispatch.Pause(false)
 					held.dispatch.hub.mutex.Lock()
-					held.dispatch.hub.current = map[uuid.UUID]*agentLink{held.agent.key: {connection: anew}}
+					held.dispatch.hub.current = map[uuid.UUID]*agentLink{held.agent.key: {scope: model.NewAgentScope(nil, nil), connection: anew}}
 					held.dispatch.hub.mutex.Unlock()
 					held.dispatch.mutex.Lock()
 					defer held.dispatch.mutex.Unlock()
-					held.dispatch.agents[held.agent.key] = &dispatchedAgent{key: held.agent.key, generation: held.agent.generation + 1, connection: anew, delivered: deliveries{}}
+					held.dispatch.agents[held.agent.key] = &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: held.agent.key, generation: held.agent.generation + 1, connection: anew, delivered: deliveries{}}
 				})
 
 				if leading {

@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
@@ -27,7 +28,7 @@ func TestAUnitsRunOfAChangedProjectImageFindsItsAgent(t *testing.T) {
 	_, err := application.Client(t, testapplication.AdminKey).UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Image: &image}, nil)
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		targets, _ := application.Agents.PoolTargets(nil)
+		targets, _ := application.Agents.PoolTargets(model.NewAgentScope(nil, nil))
 		return len(targets) == 2
 	}, 10*time.Second, 10*time.Millisecond, "the former image stays with its running run")
 	holdsImageAt(builder, setup.project, "") // the builder lost it

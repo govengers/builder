@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // The API keys (an admin's page): the live list, newest first, revoked ones included (the server
 // answers at most 1000); create one with its role and see its secret once (KeyForm), revoke one
-// behind a confirmation. One revocation at a time: a batch with revokeKey may only revoke, and a
+// behind a confirmation; bind an agent key to projects (KeyProjects, B175). One revocation at a time: a batch with revokeKey may only revoke, and a
 // key rotation is two requests, create, then revoke (docs/ui.md). Revoking the key this browser
 // signed in with ends this session too (4401), and the page goes to sign-in. A person who signs
 // in at the identity provider has a row too (B159): revoking it keeps them out for good.
@@ -24,6 +24,7 @@ import PageHeader from '@/ui/PageHeader/PageHeader.vue'
 import Skeleton from '@/ui/Skeleton/Skeleton.vue'
 import { toast } from '@/ui/Toast/toast'
 import KeyForm from './KeyForm.vue'
+import KeyProjects from './KeyProjects.vue'
 import { revokeDescription, revokeFailure } from './keys'
 
 const pair = useLivePair()
@@ -34,6 +35,7 @@ const revoking = ref<KeyItem>()
 const confirming = ref<KeyItem>()
 watch(revoking, (key) => { if (key !== undefined) confirming.value = key })
 const busy = ref(false)
+const binding = ref<KeyItem>()
 const forbidden = computed(() => keys.error.value instanceof ApiError && keys.error.value.code === 'forbidden')
 const own = (key: KeyItem): boolean => key.id === identity.value?.userId
 
@@ -77,10 +79,12 @@ async function revoke(): Promise<void> {
               <Badge size="sm" :data-role="key.role">{{ key.role }}</Badge>
               <Badge v-if="key.singleSignOn" size="sm" data-single-sign-on title="A person who signs in at the identity provider, without an API key">single sign-on</Badge>
               <Badge v-if="key.cacheWriter" size="sm" data-cache-writer title="Its green runs write the overlay caches (B94)">cache writer</Badge>
+              <Badge v-if="key.projects?.length" size="sm" data-projects title="Its agent takes these projects only (B175)">only {{ key.projects.join(', ') }}</Badge>
             </td>
             <td class="num">{{ formatDateTime(key.createdAt) }}</td>
             <td class="num">{{ key.revokedAt === null ? '-' : formatDateTime(key.revokedAt) }}</td>
             <td class="actions">
+              <Button v-if="key.role === 'agent' && key.revokedAt === null && isAdmin()" variant="ghost" size="sm" data-action="bindKey" :label="`Projects of ${key.name}`" @click="binding = key">Projects</Button>
               <Button v-if="key.revokedAt === null && isAdmin()" variant="ghost" size="sm" data-action="revokeKey" :label="`Revoke ${key.name}`" @click="revoking = key">
                 <template #icon><Icon name="trash" /></template>Revoke
               </Button>
@@ -90,6 +94,7 @@ async function revoke(): Promise<void> {
       </table>
     </div>
     <KeyForm v-model="creating" />
+    <KeyProjects v-model="binding" />
     <Dialog :model-value="revoking !== undefined" :title="`Revoke the ${confirming?.role} key ${confirming?.name}?`" variant="danger"
       :description="confirming && revokeDescription(confirming.singleSignOn, own(confirming))"
       @update:model-value="(open) => { if (!open) revoking = undefined }">

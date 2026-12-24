@@ -1,7 +1,7 @@
 -- name: InsertAPIKey :one
 -- The key's id is its creator's when it chose one (a client id, D18), else the database's.
-INSERT INTO api_keys (id, name, role, key_hash, created_by)
-VALUES (coalesce(sqlc.narg(id)::uuid, uuidv7()), @name, @role, @key_hash, @created_by)
+INSERT INTO api_keys (id, name, role, key_hash, created_by, projects)
+VALUES (coalesce(sqlc.narg(id)::uuid, uuidv7()), @name, @role, @key_hash, @created_by, sqlc.narg(projects)::text[])
 RETURNING *;
 
 -- name: UpsertPersonAPIKey :one
@@ -52,6 +52,26 @@ FROM api_keys WHERE id = @id AND revoked_at IS NULL;
 -- that committed first leaves no row, one that comes later waits for the write.
 SELECT id FROM api_keys WHERE id = @id AND revoked_at IS NULL FOR SHARE;
 
+-- name: KeyAllowsAssignment :one
+-- Whether the key's projects take the assignment's (B175); no row for an assignment there is none of.
+SELECT coalesce(api_keys.projects IS NULL OR projects.name = ANY(api_keys.projects), false)::boolean AS allowed
+FROM api_keys
+JOIN assignments ON assignments.id = @assignment
+JOIN runs ON runs.id = assignments.run_id
+JOIN projects ON projects.id = runs.project_id
+WHERE api_keys.id = @id;
+
+-- name: ShareKeyAllowingRun :one
+-- Holds the agent's key, if it is active and allows the run's project (B82, B175), until what that
+-- agent's frame has written commits: a revocation or a binding that committed first is seen, one
+-- that comes later waits.
+SELECT api_keys.id FROM api_keys
+JOIN runs ON runs.id = @run_id
+JOIN projects ON projects.id = runs.project_id
+WHERE api_keys.id = @id AND api_keys.revoked_at IS NULL
+  AND (api_keys.projects IS NULL OR projects.name = ANY(api_keys.projects))
+FOR SHARE OF api_keys;
+
 -- name: LockAPIKey :one
 SELECT *
 FROM api_keys WHERE id = @id FOR UPDATE;
@@ -84,3 +104,19 @@ RETURNING *;
 -- name: GetAPIKeyCacheWriter :one
 -- Whether the key's green runs write the overlay caches now (design B94); false for a revoked key.
 SELECT coalesce((SELECT cache_writer FROM api_keys WHERE id = @id AND revoked_at IS NULL), false)::boolean;
+
+-- name: SetAPIKeyProjects :one
+-- Binds a key to projects, NULL for every project (design B175); the caller holds the key's row.
+UPDATE api_keys SET projects = sqlc.narg(projects)::text[]
+WHERE id = @id
+RETURNING *;
+
+-- name: UnknownProjectNames :many
+-- The names among @names, a key's at most 100 (00076), that no project has.
+SELECT named::text FROM unnest(@names::text[]) AS named
+WHERE NOT EXISTS (SELECT 1 FROM projects WHERE projects.name = named)
+ORDER BY named LIMIT 100;
+
+-- name: IsProjectNamed :one
+-- Whether the project of that id has one of the names (design B175).
+SELECT EXISTS (SELECT 1 FROM projects WHERE id = @id AND name = ANY(@names::text[]));

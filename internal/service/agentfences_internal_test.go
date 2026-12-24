@@ -21,7 +21,7 @@ func TestAnEndHasEveryOfferOnItsWayAskedAgain(t *testing.T) {
 	dispatch, agent, _ := servingDispatch(t, &recordingConnection{})
 	unit := heldUnitOf(agent, uuid.New())
 	dispatch.units[unit.ID], dispatch.running[unit.ID] = unit, dispatched{agent: agent.key, fence: 1}
-	another := &dispatchedAgent{key: uuid.New(), delivered: deliveries{}}
+	another := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), delivered: deliveries{}}
 	dispatch.agents[another.key] = another
 	other := &unitOffer{}
 	dispatch.offering[another.key] = other

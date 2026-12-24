@@ -64,7 +64,7 @@ func TestNoAssignGoesOutWhileItsRunsFilesAreNotProven(t *testing.T) {
 			dispatch.mutex.Lock()
 			fixture.agent.delivered = deliveries{}
 			dispatch.mutex.Unlock()
-			frames := dispatch.redeliver(fixture.agent, model.AgentConnection{Session: fixture.agent.session}, fixture.running, fixture.units, helloActions{})
+			frames := dispatch.redeliver(fixture.agent, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), Session: fixture.agent.session}, fixture.running, fixture.units, helloActions{})
 			require.Empty(t, frames, "a welcome")
 			dispatch.mutex.Lock()
 			assert.Equal(t, fixture.agent.free-1, fixture.agent.freeSlots(), "it takes its slot")

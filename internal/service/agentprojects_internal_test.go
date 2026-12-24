@@ -18,7 +18,7 @@ func TestTheRouteNeverGoesToAnAgentThatDoesNotTakeTheProject(t *testing.T) {
 	routes := newRouting(time.Hour)
 	held := map[string]string{routedImage: "sha256:a"}
 	restricted := routes.connect(1, 9)
-	restricted.projects = model.AgentProjects{"own"}
+	restricted.scope = only("own")
 	open := routes.connect(2, 1)
 	routes.reports(restricted, held)
 
@@ -57,7 +57,7 @@ func TestARestrictedAgentIsPreferredAtEqualFreeSlots(t *testing.T) {
 	routes := newRouting(time.Hour)
 	open := routes.connect(1, 1)
 	restricted := routes.connect(2, 1)
-	restricted.projects = model.AgentProjects{"own"}
+	restricted.scope = only("own")
 	run := routes.run()
 	run.projectName = "own"
 	run.offered = time.Now().Add(-2 * time.Hour)
@@ -76,9 +76,9 @@ func TestAnAgentsTargetsAreThoseOfItsProjects(t *testing.T) {
 	t.Parallel()
 	targets := []protocol.PoolTarget{{ProjectName: "own", Image: "a"}, {ProjectName: "other", Image: "b"}}
 
-	require.Equal(t, targets, targetsFor(nil, targets), "an agent without the setting takes every project")
-	require.Equal(t, targets[:1], targetsFor(model.AgentProjects{"own"}, targets))
-	require.Empty(t, targetsFor(model.AgentProjects{"later"}, targets))
+	require.Equal(t, targets, targetsFor(model.NewAgentScope(nil, nil), targets), "an agent without the setting takes every project")
+	require.Equal(t, targets[:1], targetsFor(only("own"), targets))
+	require.Empty(t, targetsFor(only("later"), targets))
 	require.Len(t, targets, 2, "the pool's own list stays whole")
 }
 
@@ -87,7 +87,7 @@ func TestNoAssignIsSentForAnotherProject(t *testing.T) {
 	t.Parallel()
 	routes := newRouting(time.Hour)
 	agent := routes.connect(1, 2)
-	agent.projects = model.AgentProjects{"own"}
+	agent.scope = only("own")
 	agent.delivered, agent.session = deliveries{}, uuid.New()
 	run := model.Run{ID: uuid.New(), Project: "other"}
 
@@ -104,3 +104,6 @@ func TestNoAssignIsSentForAnotherProject(t *testing.T) {
 	require.Zero(t, agent.seq, "nothing numbered, nothing sent")
 	require.True(t, agent.delivered.has(assignment.ID, 1), "not tried again")
 }
+
+// only is the scope of an agent that names the projects, its key bound to none.
+func only(projects ...string) model.AgentScope { return model.NewAgentScope(nil, projects) }

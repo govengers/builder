@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -90,9 +91,18 @@ func (r *KeyRepository) CountActiveAdmins(ctx context.Context) (int, error) {
 // Create stores a key by its hash; outside the engine with an audit row of its own (INT-001).
 func (r *KeyRepository) Create(ctx context.Context, key model.NewAPIKey, keyHash []byte) (*model.APIKey, error) {
 	var created *model.APIKey
-	change := Change{Operation: "createKey", Parameters: map[string]string{"name": key.Name, "role": string(key.Role)}}
+	parameters := map[string]string{"name": key.Name, "role": string(key.Role)}
+	if key.Projects != nil {
+		parameters["projects"] = strings.Join(key.Projects, ",")
+	}
+	change := Change{Operation: "createKey", Parameters: parameters}
 	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
-		row, err := queries.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{ID: key.ID, Name: key.Name, Role: string(key.Role), KeyHash: keyHash, CreatedBy: callerKeyID(ctx)})
+		if err := checkProjectNames(ctx, queries, key.Projects); err != nil {
+			return err
+		}
+		row, err := queries.InsertAPIKey(ctx, sqlc.InsertAPIKeyParams{
+			ID: key.ID, Name: key.Name, Role: string(key.Role), KeyHash: keyHash, CreatedBy: callerKeyID(ctx), Projects: key.Projects,
+		})
 		created = toAPIKey(row)
 		return err
 	})
@@ -116,6 +126,76 @@ func (r *KeyRepository) SetCacheWriter(ctx context.Context, id uuid.UUID, cacheW
 		return nil, fmt.Errorf("set key %s's cache writer: %w", id, mapError(err))
 	}
 	return changed, nil
+}
+
+// AllowsAssignment says whether the key's projects take the assignment's (B175); known is false
+// where there is no such assignment.
+func (r *KeyRepository) AllowsAssignment(ctx context.Context, id, assignment uuid.UUID) (allowed, known bool, err error) {
+	allowed, err = sqlc.New(r.transactions.database(ctx)).KeyAllowsAssignment(ctx, sqlc.KeyAllowsAssignmentParams{ID: id, Assignment: assignment})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, fmt.Errorf("read what key %s allows of assignment %s: %w", id, assignment, mapError(err))
+	}
+	return allowed, true, nil
+}
+
+// SetProjects binds an agent key to projects, nil for every project (design B175), with an audit
+// row of its own (INT-001); a revoked or unknown key is model.ErrNotFound, a key of another role
+// and a name no project has are a *model.ValidationError.
+func (r *KeyRepository) SetProjects(ctx context.Context, id uuid.UUID, projects model.KeyProjects) (*model.APIKey, error) {
+	var changed *model.APIKey
+	parameters := map[string]string{"id": id.String(), "everyProject": "true"}
+	if projects != nil {
+		parameters = map[string]string{"id": id.String(), "projects": strings.Join(projects, ",")}
+	}
+	change := Change{Operation: "setKeyProjects", Parameters: parameters}
+	err := r.transactions.write(ctx, change, func(ctx context.Context, queries *sqlc.Queries) error {
+		locked, err := queries.LockAPIKey(ctx, id)
+		switch {
+		case err != nil:
+			return err
+		case locked.RevokedAt != nil:
+			return model.ErrNotFound
+		case model.Role(locked.Role) != model.RoleAgent:
+			return &model.ValidationError{Fields: map[string]string{"projects": model.RuleProjectsOfAgentKeys}}
+		}
+		if err := checkProjectNames(ctx, queries, projects); err != nil {
+			return err
+		}
+		row, err := queries.SetAPIKeyProjects(ctx, sqlc.SetAPIKeyProjectsParams{ID: id, Projects: projects})
+		changed = toAPIKey(row)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("set key %s's projects: %w", id, mapError(err))
+	}
+	return changed, nil
+}
+
+// ProjectNamed says whether the project of that id has one of the names.
+func (r *KeyRepository) ProjectNamed(ctx context.Context, project uuid.UUID, names []string) (bool, error) {
+	named, err := sqlc.New(r.transactions.database(ctx)).IsProjectNamed(ctx, sqlc.IsProjectNamedParams{ID: project, Names: names})
+	if err != nil {
+		return false, fmt.Errorf("project %s's name: %w", project, err)
+	}
+	return named, nil
+}
+
+// checkProjectNames refuses a name no project has: a typing mistake would silently take nothing.
+func checkProjectNames(ctx context.Context, queries *sqlc.Queries, projects model.KeyProjects) error {
+	if projects == nil {
+		return nil
+	}
+	unknown, err := queries.UnknownProjectNames(ctx, projects)
+	if err != nil {
+		return err
+	}
+	if len(unknown) > 0 {
+		return &model.ValidationError{Fields: map[string]string{"projects": "no project is named " + strings.Join(unknown, ", ")}}
+	}
+	return nil
 }
 
 // CacheWriter says whether the key's green runs write the overlay caches now (design B94): false
@@ -215,7 +295,7 @@ func callerKeyID(ctx context.Context) *uuid.UUID {
 func toAPIKey(row sqlc.ApiKey) *model.APIKey {
 	return &model.APIKey{
 		ID: row.ID, Name: row.Name, Role: model.Role(row.Role), CreatedBy: row.CreatedBy, CreatedAt: row.CreatedAt, RevokedAt: row.RevokedAt,
-		CacheWriter: row.CacheWriter,
+		CacheWriter: row.CacheWriter, Projects: row.Projects,
 	}
 }
 

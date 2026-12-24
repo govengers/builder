@@ -23,8 +23,8 @@ type dispatchedAgent struct {
 	key        uuid.UUID
 	generation int64
 	session    uuid.UUID
-	projects   model.AgentProjects // the hello's (B158)
-	partFiles  bool                // the hello's (B168)
+	scope      model.AgentScope // what the connection takes (B158, B175)
+	partFiles  bool             // the hello's (B168)
 	connection AgentConnection
 	runs       int
 	// draining is an agent that takes no assignment any more (B153); confirmed that `drained` went
@@ -266,7 +266,7 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 		return AgentWelcome{}, err
 	}
 	agent := &dispatchedAgent{
-		key: key, generation: generation, session: hello.Session, projects: hello.Projects, partFiles: hello.PartFiles, connection: connection, runs: hello.Capacity, draining: hello.Draining, noRoom: hello.NoRoom, delivered: deliveries{},
+		key: key, generation: generation, session: hello.Session, scope: hello.Scope, partFiles: hello.PartFiles, connection: connection, runs: hello.Capacity, draining: hello.Draining, noRoom: hello.NoRoom, delivered: deliveries{},
 		greeting: true,
 	}
 	d.mutex.Lock()
@@ -307,9 +307,37 @@ func (d *AgentDispatch) readHeld(
 	}
 	held := heldBy(read.running, read.units)
 	actions = reconcileHello(hello, held)
-	refuseForeign(hello.Projects, d.projectsOfRuns(read.running), heldBy(read.running, read.units), &actions)
-	read.forgotten, read.records, err = d.settledOfHeld(reading, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
+	names := d.projectsOfRuns(read.running)
+	if hello.Scope.KeyProjects() != nil {
+		if err = d.nameHeldRuns(reading, held, names); err != nil {
+			return read, actions, err
+		}
+	}
+	refuseByKey(hello.Scope, names, held, &actions)
+	refuseForeign(hello.Scope, names, held, &actions)
+	read.forgotten, read.records, err = d.settledOfHeld(reading, hello.Scope, key, append(slices.Clone(hello.Holding), hello.Abandoned...), held)
 	return read, actions, err
+}
+
+// nameHeldRuns completes names with the run of every held assignment the dispatch does not know,
+// from the record, so that a key bound to projects fails closed (B175). A run it cannot read
+// leaves the hello unanswered: nothing is delivered and nothing given up on a guess. A run the
+// record does not have is of no project the key allows.
+func (d *AgentDispatch) nameHeldRuns(ctx context.Context, held []model.Assignment, names map[uuid.UUID]string) error {
+	for _, assignment := range held {
+		if _, known := names[assignment.Run]; known {
+			continue
+		}
+		run, err := d.readRun(ctx, assignment.Run)
+		switch {
+		case errors.Is(err, model.ErrNotFound):
+		case err != nil:
+			return fmt.Errorf("%w: read the run of the held assignment %s: %w", errNotConfirmed, assignment.ID, err)
+		default:
+			names[assignment.Run] = run.Project
+		}
+	}
+	return nil
 }
 
 // decideWelcome decides all a welcome tells under one hold of the mutex, so that no pause and no
@@ -616,7 +644,7 @@ func (d *AgentDispatch) awaitAssignments(ctx context.Context, key uuid.UUID) err
 // is unknown. The last three are also reported (agent.unknown_run): a database that lost a commit
 // shows. records are the rows that say so.
 func (d *AgentDispatch) settledOfHeld(
-	ctx context.Context, key uuid.UUID, holding []model.HeldRun, assigned []model.Assignment,
+	ctx context.Context, scope model.AgentScope, key uuid.UUID, holding []model.HeldRun, assigned []model.Assignment,
 ) ([]protocol.Settled, map[uuid.UUID]*model.Run, error) {
 	settled, records := []protocol.Settled{}, map[uuid.UUID]*model.Run{}
 	for _, held := range holding {
@@ -648,7 +676,7 @@ func (d *AgentDispatch) settledOfHeld(
 		frame := protocol.Settled{
 			Type: protocol.TypeSettled, Assignment: run.ID, Fence: held.Fence, State: string(run.State), Promote: d.promotes(ctx, *run, key, held.Fence),
 		}
-		settled = append(settled, frame)
+		settled = append(settled, withinKey(scope, *run, frame))
 		if !run.State.Ended() { // an ended one only lost its settled, or the grace gave it away
 			d.unknownRun(key, held, "the record shows it "+string(run.State)+", not as this agent's assignment of this fence")
 		}

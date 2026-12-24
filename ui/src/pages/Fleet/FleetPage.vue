@@ -119,7 +119,7 @@ function retry(): void {
         <dl class="facts">
           <dt>Version</dt><dd class="mono">{{ agent.version }}</dd>
           <template v-if="agent.runtime"><dt>Runtime</dt><dd>{{ agent.runtime }}</dd></template>
-          <template v-if="agent.projects?.length"><dt>Projects</dt><dd data-fact="projects">{{ projectsLine(agent) }}</dd></template>
+          <template v-if="agent.projects?.length || agent.keyProjects?.length"><dt>Projects</dt><dd data-fact="projects">{{ projectsLine(agent) }}</dd></template>
           <dt>Limits of a sandbox</dt><dd class="num">{{ agent.cpus }} CPUs · {{ formatBytes(agent.memoryBytes, 'en') }} · {{ agent.processes }} processes</dd>
           <dt>Connection</dt><dd class="num">generation {{ agent.generation }} · since {{ formatDateTime(agent.connectedAt) }}</dd>
           <template v-if="agent.disconnectedAt"><dt>Gone</dt><dd class="num">{{ formatDateTime(agent.disconnectedAt) }}</dd></template>

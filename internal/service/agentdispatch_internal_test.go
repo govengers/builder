@@ -26,7 +26,7 @@ func TestARunEndedDuringItsAssignmentsWriteIsNeverSent(t *testing.T) {
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]dispatched{run: {agent: key}},
 		inflight: map[uuid.UUID]int{key: 1}, drained: make(chan struct{}), ended: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, settling: map[uuid.UUID]dispatched{}, endedMeanwhile: map[uuid.UUID]int64{}, takenMeanwhile: map[uuid.UUID]bool{},
 	}
-	agent := &dispatchedAgent{key: key, pending: 1}
+	agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: key, pending: 1}
 	drained := dispatch.drained
 
 	dispatch.Withdraw(model.Run{ID: run, State: model.RunStateCancelled})
@@ -56,7 +56,7 @@ func (c *brokenConnection) Close(code int, _ string) { c.code = code }
 func TestAnAssignThatCannotBeSentClosesTheConnection(t *testing.T) {
 	t.Parallel()
 	connection := &brokenConnection{}
-	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}, opened: true}
+	agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), connection: connection, delivered: deliveries{}, opened: true}
 	dispatch := &AgentDispatch{agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, logs: newLogs(t)}
 
 	dispatch.mutex.Lock()
@@ -75,7 +75,7 @@ func (*recordingConnection) Close(int, string)      {}
 // newDispatchOf is a dispatch with one connected agent whose welcome went out.
 func newDispatchOf(t *testing.T, connection AgentConnection) (*AgentDispatch, *dispatchedAgent) {
 	t.Helper()
-	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}, opened: true}
+	agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), connection: connection, delivered: deliveries{}, opened: true}
 	return &AgentDispatch{
 		hub:    &AgentHub{},
 		agents: map[uuid.UUID]*dispatchedAgent{agent.key: agent}, running: map[uuid.UUID]dispatched{}, writing: map[uuid.UUID]dispatched{},
@@ -108,7 +108,7 @@ func TestAnAssignmentAResumeFoundInFlightIsStillSentByItsWrite(t *testing.T) {
 func TestNothingIsSentBeforeTheWelcome(t *testing.T) {
 	t.Parallel()
 	connection := &recordingConnection{}
-	agent := &dispatchedAgent{key: uuid.New(), connection: connection, delivered: deliveries{}}
+	agent := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), connection: connection, delivered: deliveries{}}
 	first, second := uuid.New(), uuid.New()
 
 	agent.send(protocol.Settled{Type: protocol.TypeSettled, Assignment: first, Fence: 1, State: string(model.RunStateCancelled)})

@@ -22,11 +22,13 @@ type Agent struct {
 	// hello, and UnknownProjects those among them the server has no project of.
 	Projects        AgentProjects
 	UnknownProjects []string
-	Limits          AgentLimits
-	Capacity        int
-	Generation      int64
-	ConnectedAt     time.Time
-	DisconnectedAt  *time.Time
+	// KeyProjects are what that session's key was bound to at its admission (B175).
+	KeyProjects    KeyProjects
+	Limits         AgentLimits
+	Capacity       int
+	Generation     int64
+	ConnectedAt    time.Time
+	DisconnectedAt *time.Time
 	// ForgottenAt is when an admin declared the agent gone (B85), ForgottenSession its session then.
 	ForgottenSession *uuid.UUID
 	ForgottenAt      *time.Time
@@ -74,6 +76,9 @@ type AgentConnection struct {
 	// Forgotten is the forget (its time) whose session this hello is (B85); nil for an ordinary
 	// hello.
 	Forgotten *time.Time
+	// Scope is what the connection takes of its key's projects and Projects (B175): the server's,
+	// set at the admission.
+	Scope AgentScope
 }
 
 // AgentGeneration is one connection of an agent in the record: its key and generation.
@@ -104,7 +109,7 @@ const RunningOfAgentMaximum = 1000
 func NoRoomFor(agents []Agent, project string) bool {
 	without := false
 	for _, agent := range agents {
-		if agent.DisconnectedAt != nil || agent.Capacity == 0 || !agent.Projects.Takes(project) {
+		if agent.DisconnectedAt != nil || agent.Capacity == 0 || !NewAgentScope(agent.KeyProjects, agent.Projects).Takes(project) {
 			continue
 		}
 		if !agent.NoRoom {

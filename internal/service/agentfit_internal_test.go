@@ -15,9 +15,9 @@ import (
 func TestAUnitGoesOnlyToAnAgentThatFitsItsRun(t *testing.T) {
 	t.Parallel()
 	dispatch, fitting, _ := servingDispatch(t, &recordingConnection{})
-	other := &dispatchedAgent{key: uuid.New(), delivered: deliveries{}}
+	other := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New(), delivered: deliveries{}}
 	dispatch.agents[other.key] = other
-	dispatch.hub.current = map[uuid.UUID]*agentLink{fitting.key: {policy: "p1"}, other.key: {policy: "p2"}}
+	dispatch.hub.current = map[uuid.UUID]*agentLink{fitting.key: {scope: model.NewAgentScope(nil, nil), policy: "p1"}, other.key: {scope: model.NewAgentScope(nil, nil), policy: "p2"}}
 	dispatch.hub.pool.report(other.key, knownPool())
 	run := unitsRunOn(fitting)
 	run.ImageDigest, run.ExecutionPolicy = "sha256:known", run.Shard.Policy("p1")

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { ApiError, NetworkError, notReplayable } from '@/api/runtime'
 import { pausedSentence } from '@/errors'
-import { createFailure, revokeDescription, revokeFailure } from './keys'
+import { bindFailure, createFailure, parseProjects, revokeDescription, revokeFailure } from './keys'
 
 describe('a create that failed', () => {
   test('whose secret is gone asks to revoke that key and create another', () => {
@@ -31,4 +31,14 @@ test('revoking a person says that they cannot sign in again', () => {
   expect(revokeDescription(true, false)).toBe('This person can no longer sign in, and this cannot be undone.')
   expect(revokeDescription(true, true)).toStartWith('This is you')
   expect(revokeDescription(false, false)).not.toContain('sign in')
+})
+
+test('a field of projects is read as names, each once', () => {
+  expect(parseProjects(' one, two  one,,three ')).toEqual(['one', 'two', 'three'])
+  expect(parseProjects(' , ')).toEqual([])
+})
+
+test('a refused binding says what the field says', () => {
+  expect(bindFailure(new ApiError(400, { code: 'invalid_request', message: 'invalid', fields: { projects: 'no project is named x' } }))).toBe('no project is named x')
+  expect(bindFailure(new ApiError(404, { code: 'not_found', message: 'not found' }))).toBe('That key no longer exists.')
 })

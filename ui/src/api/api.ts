@@ -257,6 +257,15 @@ export function setKeyCacheWriter(client: runtime.Client, parameters: SetKeyCach
   return client.call(calls.setKeyCacheWriter, parameters, body, options)
 }
 
+export interface SetKeyProjectsParameters {
+  id: string
+}
+
+/** POST /api/v1/keys/{id}/projects, answering 200. */
+export function setKeyProjects(client: runtime.Client, parameters: SetKeyProjectsParameters, body: types.SetKeyProjectsRequest, options?: runtime.CallOptions): Promise<types.KeyItem> {
+  return client.call(calls.setKeyProjects, parameters, body, options)
+}
+
 /** Every mutation, for LiveConnection.call (the socket, with its optimistic effect, D36) and runtime.batchCall. */
 export const calls = {
   createProject: runtime.mutation<CreateProjectParameters, types.CreateProjectRequest, types.ProjectItem>({ name: 'createProject', method: 'POST', path: '/projects', pathParameters: [], body: true, content: true }),
@@ -270,6 +279,7 @@ export const calls = {
   createKey: runtime.mutation<CreateKeyParameters, types.CreateKeyRequest, types.IssuedKeyItem>({ name: 'createKey', method: 'POST', path: '/keys', pathParameters: [], body: true, content: true, clientID: 7 }),
   revokeKey: runtime.mutation<RevokeKeyParameters, undefined, types.KeyItem>({ name: 'revokeKey', method: 'DELETE', path: '/keys/{id}', pathParameters: ['id'], body: false, content: true }),
   setKeyCacheWriter: runtime.mutation<SetKeyCacheWriterParameters, types.SetKeyCacheWriterRequest, types.KeyItem>({ name: 'setKeyCacheWriter', method: 'POST', path: '/keys/{id}/cache-writer', pathParameters: ['id'], body: true, content: true }),
+  setKeyProjects: runtime.mutation<SetKeyProjectsParameters, types.SetKeyProjectsRequest, types.KeyItem>({ name: 'setKeyProjects', method: 'POST', path: '/keys/{id}/projects', pathParameters: ['id'], body: true, content: true }),
 } as const
 
 /** Every upload (D17), REST only. */

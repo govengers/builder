@@ -123,7 +123,7 @@ func TestAPullThatNeverEndsStopsAtThePullDeadline(t *testing.T) {
 func TestAPullThatMovesToAnotherAgentIsNeverMissed(t *testing.T) {
 	t.Parallel()
 	dispatch, one, source := pullingDispatch(t, time.Hour)
-	other := &dispatchedAgent{key: uuid.New()}
+	other := &dispatchedAgent{scope: model.NewAgentScope(nil, nil), key: uuid.New()}
 	dispatch.agents[other.key] = other
 	run, hub := dispatch.unitRuns[source.run.ID], dispatch.hub
 	report := func(agent *dispatchedAgent, pool protocol.Pool) {
@@ -176,7 +176,7 @@ func TestAnAgentThatTakesNoWorkOfTheProjectServesNoUnitsRun(t *testing.T) {
 		agent   func(*dispatchedAgent)
 		summary func(project string) string
 	}{
-		"other project": {func(agent *dispatchedAgent) { agent.projects = []string{"other"} }, model.SummaryNoAgentTakes},
+		"other project": {func(agent *dispatchedAgent) { agent.scope = only("other") }, model.SummaryNoAgentTakes},
 		"draining":      {func(agent *dispatchedAgent) { agent.draining = true }, model.SummaryAgentsDraining},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -244,7 +244,7 @@ func TestOnlyAnAgentThatTakesTheRunKeepsItWaitingForRoom(t *testing.T) {
 		summary func(project string) string
 	}{
 		"draining":      {func(_ *AgentDispatch, agent *dispatchedAgent, _ model.Run) { agent.draining = true }, model.SummaryAgentsDraining},
-		"other project": {func(_ *AgentDispatch, agent *dispatchedAgent, _ model.Run) { agent.projects = []string{"other"} }, model.SummaryNoAgentTakes},
+		"other project": {func(_ *AgentDispatch, agent *dispatchedAgent, _ model.Run) { agent.scope = only("other") }, model.SummaryNoAgentTakes},
 		"other policy": {func(dispatch *AgentDispatch, _ *dispatchedAgent, run model.Run) {
 			run.ExecutionPolicy = "another agent's"
 			dispatch.unitRuns[run.ID] = run
@@ -328,7 +328,7 @@ func TestAHelloWithoutRoomTakesARunningWaitBack(t *testing.T) {
 	source.expire(t)
 	last := source.armed[len(source.armed)-1]
 
-	_, err := dispatch.Connected(t.Context(), agent.key, agent.generation, model.AgentConnection{NoRoom: true}, &recordingConnection{})
+	_, err := dispatch.Connected(t.Context(), agent.key, agent.generation, model.AgentConnection{Scope: model.NewAgentScope(nil, nil), NoRoom: true}, &recordingConnection{})
 	require.ErrorIs(t, err, gone, "its welcome fails with the record")
 	goes()
 	last()
