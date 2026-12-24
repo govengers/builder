@@ -186,6 +186,8 @@ type Leader struct {
 	takeover *takeover
 	// stayed says that the last wish to hand over was refused and told; the guard's alone.
 	stayed bool
+	// paused is when the last pause began; Run's goroutine alone.
+	paused time.Time
 	// gone is closed once this server handed the leadership over: it never asks for it again.
 	gone chan struct{}
 }
@@ -829,6 +831,7 @@ func (l *Leader) lead(generation uint64) error {
 // a write of unknown outcome or a failed establishment, and the resume drains on it, so no
 // migration (cmd/migrate) and no other process takes the lock meanwhile. A lost one is closed.
 func (l *Leader) pause(cause string, hooks Hooks) {
+	l.paused = time.Now()
 	l.metrics.pauses.WithLabelValues(cause).Inc()
 	l.mutex.Lock()
 	if l.admitted {
@@ -849,8 +852,9 @@ func (l *Leader) pause(cause string, hooks Hooks) {
 }
 
 // keep holds on to the lock session of a pause, unless this server handed the leadership over
-// meanwhile, or the session is of an instance the database is no more: then it goes now.
-func (l *Leader) keep(session *lockSession) {
+// meanwhile, or the session is of an instance the database is no more: then it goes now, and keep
+// says so.
+func (l *Leader) keep(session *lockSession) (kept bool) {
 	l.mutex.Lock()
 	over := l.handedOver() || session.givenUp()
 	if !over {
@@ -860,6 +864,7 @@ func (l *Leader) keep(session *lockSession) {
 	if over {
 		_ = session.close()
 	}
+	return !over
 }
 
 // resumeWithBackoff tries to resume until it succeeds, ctx ends or the leadership is gone.
@@ -925,8 +930,8 @@ func (l *Leader) lockAgain(ctx context.Context, kept *lockSession) (*lockSession
 
 // resume is one attempt to hold the lock again after a pause (a unit of work with its own wide
 // event): the lock session the pause kept, else a fresh one that takes the lock; the epoch checked,
-// the drain, the watch and the admission. A kept session that fails the attempt is closed, so the
-// next attempt takes the lock afresh.
+// the drain, the watch and the admission. A session that fails the attempt is closed, so the next
+// attempt takes the lock afresh; one whose drain only left a session is kept (keepUndrained).
 func (l *Leader) resume(ctx context.Context, attempt int) error {
 	we := wideevent.Begin(l.options.Emitter, "leadership.resume")
 	defer we.Emit()
@@ -950,7 +955,12 @@ func (l *Leader) resume(ctx context.Context, attempt int) error {
 		}
 	}
 	if err != nil && session != nil {
-		err = errors.Join(err, session.close())
+		switch {
+		case !l.keepUndrained(err):
+			err = errors.Join(err, session.close())
+		case l.keep(session):
+			we.Bool("leadership.lock_still_kept", true)
+		}
 	}
 	switch {
 	case errors.Is(err, ErrDeposed), errors.Is(err, ErrForeignInstallation):
@@ -963,6 +973,17 @@ func (l *Leader) resume(ctx context.Context, attempt int) error {
 	l.own(held)
 	we.Success()
 	return nil
+}
+
+// keepUndrained says whether a failed attempt to resume holds on to its lock: with standbys, when
+// all that failed is that a session of this installation did not end. Such a one is stuck in the
+// database's storage and nothing ends it sooner; a standby that took the lock would wait for the
+// same session. A try that fails from half of Still after the pause began gives the lock up all the
+// same, and the server asks for it like everybody: a standby waits the whole of Still before it ends
+// a leader that stands still, and a lock given up first costs no such forced takeover, which allows
+// no other one, nor a hand-over, within its cooldown.
+func (l *Leader) keepUndrained(err error) bool {
+	return l.options.Standbys && errors.Is(err, ErrUndrained) && time.Since(l.paused) < l.timing.Still/2
 }
 
 // checkEpoch goes on only if the row still holds this process's epoch (B81).

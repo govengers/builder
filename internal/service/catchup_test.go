@@ -90,7 +90,9 @@ func TestARunWhoseFilesNoServerHasEndsErrored(t *testing.T) {
 // withoutPushes is a record that kept no push.
 type withoutPushes struct{ *repository.RunRepository }
 
-func (withoutPushes) KeptPushes(context.Context) ([]repository.KeptPush, error) { return nil, nil }
+func (withoutPushes) KeptPushes(context.Context, repository.PageBound) ([]repository.KeptPush, error) {
+	return nil, nil
+}
 
 // otherBody is a record whose kept push of a run brings another commit than the run's.
 type otherBody struct {

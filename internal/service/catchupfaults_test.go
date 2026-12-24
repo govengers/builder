@@ -48,8 +48,8 @@ func (f *faultyRecord) PushedPack(ctx context.Context, run uuid.UUID) (model.Pus
 	return f.RunRepository.PushedPack(ctx, run)
 }
 
-func (f *faultyRecord) KeptPushes(ctx context.Context) ([]repository.KeptPush, error) {
-	kept, err := f.RunRepository.KeptPushes(ctx)
+func (f *faultyRecord) KeptPushes(ctx context.Context, page repository.PageBound) ([]repository.KeptPush, error) {
+	kept, err := f.RunRepository.KeptPushes(ctx, page)
 	if f.reversed {
 		slices.Reverse(kept)
 	}
@@ -295,6 +295,45 @@ func TestAPushThatCannotBeTakenIsProvenByTheCommitLyingElsewhere(t *testing.T) {
 	require.NoError(t, caughtUp.Lead(t.Context()))
 
 	requireCaughtUp(t, kept, caughtUp, run)
+}
+
+// unreadTwice is a record whose kept pushes cannot be read the first two times.
+type unreadTwice struct {
+	*repository.RunRepository
+	failed int
+}
+
+func (u *unreadTwice) KeptPushes(ctx context.Context, page repository.PageBound) ([]repository.KeptPush, error) {
+	if u.failed < 2 {
+		u.failed++
+		return nil, errInterrupted
+	}
+	return u.RunRepository.KeptPushes(ctx, page)
+}
+
+// While the record is not read every project is closed, and the metric says since when.
+func TestAnUnreadRecordShowsSinceWhenEveryProjectIsClosed(t *testing.T) {
+	t.Parallel()
+	kept := newKeeping(t, testapplication.ExecutionOptions{}, 0)
+	registry := prometheus.NewRegistry()
+	now := time.Unix(1_000_000, 0)
+	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
+		Record: &unreadTwice{RunRepository: kept.record}, Remote: kept.application.Execution.Remote, RunService: kept.application.Runs,
+		Registerer: registry, Now: func() time.Time { return now },
+	})
+	require.NoError(t, err)
+	since := func() float64 { return gauge(t, registry, "catch_up_closed_since_timestamp_seconds") }
+	require.Zero(t, since(), "nobody leads")
+
+	require.ErrorIs(t, caughtUp.Lead(t.Context()), errInterrupted)
+	require.Equal(t, 1_000_000.0, since())
+	now = now.Add(time.Minute)
+	require.ErrorIs(t, caughtUp.Lead(t.Context()), errInterrupted)
+	require.Equal(t, 1_000_000.0, since(), "the first try's time")
+	caughtUp.Forget()
+	require.Zero(t, since(), "the leadership ended")
+	require.NoError(t, caughtUp.Lead(t.Context()))
+	require.Zero(t, since(), "nothing is left")
 }
 
 // A source that hangs holds back the runs without proof and nothing else: every project is open
