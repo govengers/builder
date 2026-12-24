@@ -147,3 +147,22 @@ func (r *Repositories) HoldCut() func() {
 
 // CutsWaiting is how many cuts wait for a collection's window.
 func (r *Repositories) CutsWaiting() int32 { return r.cutWaits.Load() }
+
+// SwapSteps is how many steps a swap of a copy has to be stopped after.
+const SwapSteps = swapReplaced
+
+// OnSync tells visit every path a new copy syncs before it takes the former one's place.
+func (r *Repositories) OnSync(visit func(path string)) {
+	r.sync = func(path string) error {
+		visit(path)
+		return syncPath(path)
+	}
+}
+
+// StopSwapsAfter ends every swap of a copy after the step, as a stop of the process would.
+func (r *Repositories) StopSwapsAfter(step int) {
+	r.stopped = func(reached int) bool { return reached == step }
+}
+
+// FailSync makes every sync through the seam fail with err.
+func (r *Repositories) FailSync(err error) { r.sync = func(string) error { return err } }

@@ -85,8 +85,12 @@ type Runner interface {
 	Run(ctx context.Context, invocation Invocation) (Result, error)
 }
 
+// ErrOutputCut is a program that succeeded and printed more on its standard output than is
+// captured: what was kept is not its answer.
+var ErrOutputCut = errors.New("process: the standard output was longer than the captured bound")
+
 // The bounds of a captured output: a program that prints more is cut, never buffered without
-// a limit.
+// a limit, and an answer that was cut is an error.
 const (
 	maximumCaptured = 4 << 20
 	// waitDelay is how long a killed program's pipes may stay open before Run gives up on them.
@@ -127,6 +131,9 @@ func (Exec) Run(ctx context.Context, invocation Invocation) (Result, error) {
 	if err != nil {
 		return result, fmt.Errorf("run %s %s: %w", invocation.Program, first(invocation.Arguments), err)
 	}
+	if invocation.Stdout == nil && stdout.cut {
+		return result, fmt.Errorf("run %s %s: %w", invocation.Program, first(invocation.Arguments), ErrOutputCut)
+	}
 	return result, nil
 }
 
@@ -162,6 +169,7 @@ type limitedBuffer struct {
 	buffer   bytes.Buffer
 	limit    int
 	keepTail bool
+	cut      bool   // something was dropped, without keepTail
 	tail     []byte // the last bytes past the head, at most twice the tail's half while written
 	past     int    // how many bytes came past the head
 }
@@ -177,6 +185,7 @@ func (b *limitedBuffer) Write(data []byte) (int, error) {
 		b.buffer.Write(data[:taken])
 		data = data[taken:]
 	}
+	b.cut = b.cut || !b.keepTail && len(data) > 0
 	if !b.keepTail || len(data) == 0 {
 		return written, nil
 	}

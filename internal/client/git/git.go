@@ -106,6 +106,13 @@ type Repositories struct {
 	cutting chan struct{}
 	// cutWaits counts the cuts that wait for a collection's window, without the place.
 	cutWaits atomic.Int32
+	// stopped is a test's seam: true ends a swap after that step, as a stop of the process would.
+	stopped func(step int) bool
+	// sync syncs one path of a new copy: syncPath, which a test wraps.
+	sync func(path string) error
+	// checks are what this process knows of its repositories (check.go).
+	checking sync.Mutex
+	checks   map[uuid.UUID]check
 	// windows are the ends of the collection windows this server runs, by project (B117).
 	windows sync.Map // uuid.UUID -> time.Time
 	// uploadWait is UploadPack's bound of its hold's wait; checkWait bounds each command of the
@@ -126,7 +133,7 @@ func New(options *Options) (*Repositories, error) {
 		repositories: filepath.Join(options.DataDirectory, "git"), hooks: filepath.Join(options.DataDirectory, "hooks"),
 		staging: filepath.Join(options.DataDirectory, stagingDirectory), limitExecutable: options.LimitExecutable,
 		dataDirectory: options.DataDirectory, home: filepath.Join(options.DataDirectory, homeDirectory), uploadWait: cmp.Or(options.UploadHoldWait, uploadHoldWait),
-		checkWait: checkTimeout, recoveryWait: recoveryWait, cutting: make(chan struct{}, 1),
+		checkWait: checkTimeout, recoveryWait: recoveryWait, cutting: make(chan struct{}, 1), sync: syncPath, checks: map[uuid.UUID]check{},
 	}, nil
 }
 
@@ -150,7 +157,8 @@ func (r *Repositories) Prepare() error {
 	if err := os.Rename(staged, hook); err != nil {
 		return fmt.Errorf("git: install the pre-receive hook: %w", err)
 	}
-	return nil
+	// A copy a stop caught in the middle of its swap, before anything serves (B166).
+	return r.RecoverCopies()
 }
 
 // Path is the bare repository of a project; paths carry the project's id, never its name (B60).
@@ -201,9 +209,15 @@ func (r *Repositories) ensure(ctx context.Context, project uuid.UUID, bound time
 		}
 		return fmt.Errorf("git: wait to make %s: %w", path, err)
 	}
+	// A copy's swap that did not finish may have left the place empty (B166): its former
+	// repository comes back, never an empty one in its stead.
+	if err := r.recoverCopy(project); err != nil {
+		return err
+	}
 	if whole(path) {
 		return nil
 	}
+	defer r.unchecked(project) // healed or made: another repository than any that was checked
 	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
 		return r.heal(ctx, path, making, refsWait())
 	}
@@ -528,15 +542,15 @@ func (r *Repositories) lockBases(ctx context.Context, project uuid.UUID) (func()
 
 // baseRefs answers the base refs of the repository at path with the objects they name.
 func (r *Repositories) baseRefs(ctx context.Context, path string) (map[string]string, error) {
-	output, err := r.git(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", baseRefs}})
-	if err != nil {
-		return nil, err
-	}
 	bases := map[string]string{}
-	for line := range strings.Lines(string(output)) {
-		if ref, object, found := strings.Cut(strings.TrimSpace(line), " "); found {
+	err := r.lines(ctx, path, gitCall{arguments: []string{"for-each-ref", "--format=%(refname) %(objectname)", baseRefs}}, func(line []byte) error {
+		if ref, object, found := strings.Cut(string(line), " "); found {
 			bases[ref] = object
 		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return bases, nil
 }

@@ -149,6 +149,9 @@ func (r *Repositories) RemoveScratch(directory string) error {
 
 // CleanStaging removes every scratch repository, the leftovers of a former server (B111).
 func (r *Repositories) CleanStaging() error {
+	if err := r.RecoverCopies(); err != nil {
+		return err
+	}
 	if _, err := os.Lstat(r.staging); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -450,21 +453,21 @@ func soleObjectStore(directory string) (string, error) {
 // each a valid branch name.
 func (r *Repositories) scratchHeads(ctx context.Context, directory string, fetch MirrorFetch) (map[string]string, error) {
 	branches := fetch.Branches
-	output, err := r.git(ctx, directory, gitCall{
+	heads := map[string]string{}
+	err := r.lines(ctx, directory, gitCall{
 		configuration: scratchConfiguration, arguments: []string{"for-each-ref", "--format=%(objectname) %(refname)", headRefs},
 		limits: &fetch.Limits,
+	}, func(line []byte) error {
+		id, name, _ := strings.Cut(string(line), " ")
+		branch := strings.TrimPrefix(name, headRefs)
+		if !model.ValidBranchName(branch) {
+			return &model.FetchRejectedError{Check: model.RejectionNames, Detail: fmt.Sprintf("branch %q", model.OriginExcerpt(branch))}
+		}
+		heads[branch] = id
+		return nil
 	})
 	if err != nil {
 		return nil, err
-	}
-	heads := map[string]string{}
-	for line := range strings.Lines(string(output)) {
-		id, name, _ := strings.Cut(strings.TrimSuffix(line, "\n"), " ")
-		branch := strings.TrimPrefix(name, headRefs)
-		if !model.ValidBranchName(branch) {
-			return nil, &model.FetchRejectedError{Check: model.RejectionNames, Detail: fmt.Sprintf("branch %q", model.OriginExcerpt(branch))}
-		}
-		heads[branch] = id
 	}
 	asked := slices.Sorted(slices.Values(branches))
 	if got := slices.Sorted(maps.Keys(heads)); !slices.Equal(got, asked) {
@@ -649,6 +652,17 @@ func (r *Repositories) walkObjects(ctx context.Context, directory, input string,
 		return err
 	}
 	return lines.close()
+}
+
+// lines runs git and hands every line of its output to visit as git prints it: a listing grows
+// with the repository, past what is captured of an output.
+func (r *Repositories) lines(ctx context.Context, directory string, call gitCall, visit func(line []byte) error) error {
+	writer := &lineWriter{line: visit}
+	call.stdout = writer
+	if _, err := r.git(ctx, directory, call); err != nil {
+		return errors.Join(writer.err, err)
+	}
+	return writer.close()
 }
 
 // lineWriter hands every complete line written to it to line; the first error stops it.
