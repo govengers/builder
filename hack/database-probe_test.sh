@@ -112,6 +112,20 @@ done
 [[ -f $root/primary/.database-probe-liveness && -f $root/primary/.database-probe-readiness ]] ||
     failed "the primary's volume was not written by both roles"
 
+echo "a failing probe collects its writes too, also a slow one"
+manager "500 Internal Server Error"
+for role in liveness readiness; do
+    pipe "$root/primary" "$role"
+    (sleep 2 && cat "$root/primary/.database-probe-$role" >/dev/null) &
+    reader=$!
+    fails "$role" "$primary" 5432 "instance manager" "an unhealthy manager, a slow disk"
+    wait "$reader"
+done
+sleep 1
+[[ $(ended) == 0 && $(writers) == 0 ]] || failed "failed probes leave $(writers) writers, $(ended) ended"
+rm "$root/primary"/.database-probe-*
+manager "200 OK"
+
 echo "a healthy replica, and one whose disk hangs"
 passes liveness "$replica" 5433 "a healthy replica"
 passes readiness "$replica" 5433 "a healthy replica"
@@ -162,19 +176,22 @@ fails liveness "$primary" 5432 "hangs" "a hung write"
 fails readiness "$primary" 5432 "hangs" "a hung write"
 fails liveness "$primary" 5432 "hangs" "a hung write, again"
 [[ $(writers) == 2 ]] || failed "$(writers) writers after five probes of a hung write, one of each role wanted"
-[[ $(databases) -gt 0 ]] || failed "PostgreSQL killed for a write younger than 25 s"
+[[ $(databases) -gt 0 ]] || failed "PostgreSQL killed for a write younger than 29 s"
 
-echo "a write that has hung for 25 s: the readiness probe kills PostgreSQL, the liveness probe does not"
-sleep 14 # both roles' writes are older than 25 s now
-fails liveness "$primary" 5432 "hangs" "a long hung write, liveness"
+echo "a write that has hung for 29 s: the third failure of readiness kills PostgreSQL, liveness never does"
+sleep 15 # the readiness probe's write is about 27 s old: its second failure in a row, were it 10 s apart
+fails readiness "$primary" 5432 "hangs" "a hung write, before the third failure"
 sleep 1 # a killed process takes a moment to end
+[[ $(databases) -gt 0 ]] || failed "PostgreSQL killed for a write younger than 29 s"
+sleep 3
+fails liveness "$primary" 5432 "hangs" "a long hung write, liveness"
+sleep 1
 [[ $(databases) -gt 0 ]] || failed "the liveness probe kills PostgreSQL"
-manager "500 Internal Server Error" # whatever else is wrong, the write is looked at
-fails readiness "$primary" 5432 "killing PostgreSQL" "a long hung write"
-grep -q "instance manager" "$root/said" || failed "the manager's failure is not said: $(cat "$root/said")"
+manager "500 Internal Server Error" # the write is looked at first, whatever the manager says
+fails readiness "$primary" 5432 "PostgreSQL is ended" "a long hung write"
 manager "200 OK"
 sleep 1
-[[ $(databases) == 0 ]] || failed "$(databases) processes of PostgreSQL live after a write hung for 25 s"
+[[ $(databases) == 0 ]] || failed "$(databases) processes of PostgreSQL live after a write hung for 29 s"
 fails liveness "$primary" 5432 "hangs" "a hung write after the kill"
 fails readiness "$primary" 5432 "hangs" "a hung write after the kill"
 thaw "$root/primary"
