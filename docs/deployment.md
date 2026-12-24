@@ -16,6 +16,12 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 - **Agent keys bound to projects (design B175). No step to upgrade; a way back needs one.** An older server ignores
   the list: a bound key is open to every project again, and nothing says so. **Revoke every bound key before going
   back** (the Keys page shows them), and issue new ones after returning.
+- **An agent's caches are kept only when marked (design B177). Its first start of this version empties them**, unless
+  you mark them by hand before it ("The agent's caches after a host stopped without warning"), so update one host
+  after the other. Take the new compose files or manifests too: the agent's stop grace is 90 s now. **Before going
+  back to an earlier release: stop the agent, then remove `<data>/agent/caches-used`, then start the earlier one.**
+  The earlier release uses the caches and leaves the file as it is, and an agent that still runs writes it again at
+  its stop.
 - **An upgrade of servers with standbys (`STANDBYS=true`) from a release without the replica routes
   (`/api/v1/replicas/`, design B166) is not rolling: stop all of them once** and start the new release, since a new
   standby has nothing to copy from an old leader. The new release requires `SEAL_KEYS` with standbys.
@@ -549,7 +555,7 @@ sandboxes. The switch, on one host:
    host's cgroups (B88) and dials the server; the Fleet page shows it connected, and the next run executes on it.
    From now on every plain command (`pull`, `up -d`, `logs`) takes the agent with the server.
 
-Back to M1's executor: `docker compose -p builder stop agent`; in `.env` set `EXECUTION=server`, put the
+Back to M1's executor: `docker compose -p builder stop agent`; remove `<data>/agent/caches-used` (design B177); in `.env` set `EXECUTION=server`, put the
 `COMPOSE_FILE` line back and remove `COMPOSE_PROFILES`; then `docker compose -p builder up -d`. The runs the agent
 held end as at an agent's restart (B86). A server with `EXECUTION=server` refuses every agent's hello with 4410, so
 an agent left running says why it gets no run, once a minute.
@@ -626,6 +632,39 @@ design B134). It needs:
 - The images of the runs it shall take: a run goes to an agent that has its image.
 - A synchronised clock, and a network where the server is near: the bounds of a lost connection (B85) allow the way
   1 s. A proxy in between must pass a connection's reset on, not limit request bodies and not buffer answers.
+
+## The agent's caches after a host stopped without warning
+
+A power cut or a crash of a host can leave files of an agent's caches empty under their right names, and neither Go's
+module cache nor bun's checks its files: a check can then fail in every run on that host, or rarely pass wrongly. So
+an agent keeps `<data>/cache` only if the host has not started again since it last used it, or if it could write it
+to the drive at its last stop (design B177). Else it empties it before it offers a slot, and the first run of each
+project and image on that host takes a few minutes longer. The start's event `agent.caches` says what was decided
+and why; the stop's event `agent.stop` says whether the caches were saved (`agent.caches.saved`) and, if not, why.
+
+The stop waits until its last sandbox is gone and then writes to the drive, both within 60 s behind the 25 s it takes
+otherwise, so
+the agent's stop grace is 90 s (`stop_grace_period`, `terminationGracePeriodSeconds`). A shorter one costs the caches
+at the next restart of the host, never a wrong result.
+
+In a cluster the data lies on the agent's claim and the boot number is the node's, so the same rule holds: a pod
+that restarts or moves on its node keeps its caches, and a node that crashed loses them.
+
+The mark is the file `<data>/agent/caches-used`, one line: the host's boot number and `in use` or `saved`. To keep
+good caches across the first start of this version, stop the agent, and on its host, as root:
+
+```
+sync && echo "$(cat /proc/sys/kernel/random/boot_id) saved" > <data>/agent/caches-used
+```
+
+A write to the drive that fails removes the mark, and the next start empties the caches. Whether Docker still answers
+an agent while a busy host reboots is not tried: if it does not, the agent cannot end its sandboxes, saves nothing, and
+every reboot of a busy host costs the caches. That costs time, never a wrong result.
+
+The server's own execution (`EXECUTION=server`) uses the same `cache/` and does not do this: it leaves a mark as it
+is. **When a host switches to it, stop the agent, then remove `<data>/agent/caches-used`,** and only then start what
+takes its place: the same order as before going back to an earlier release. An agent that still runs writes the file
+again at its stop.
 
 ## An agent in a cluster
 

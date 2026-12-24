@@ -54,7 +54,9 @@ type HostOptions struct {
 	Rhythm socket.Rhythm
 	// StopBound bounds the agent's stop, zero for B86's 25 s; PoolRhythm how often the pool reads
 	// its targets' digests again, zero for PoolRhythm (B83).
-	StopBound  time.Duration
+	StopBound time.Duration
+	// SaveBound bounds what follows it, the save of the caches (B177), zero for 60 s.
+	SaveBound  time.Duration
 	PoolRhythm time.Duration
 	// Drain, nil for an agent that is never drained, takes the agent out of service once it is
 	// closed: no new run, what it holds finished, then its stop (under a drainSayer it stays
@@ -122,6 +124,9 @@ type Host struct {
 	drained atomic.Bool
 	// cleaned is the start's removal of what an earlier process left, done (B86).
 	cleaned atomic.Bool
+	// cachesMarked is set once the start marked the caches in use (B177): from then on a stop
+	// saves them.
+	cachesMarked atomic.Bool
 	// cleanedSignal is closed once cleaned is set.
 	cleanedSignal chan struct{}
 	// sending, nil but in tests, is called before each frame is written: a slow sender.
@@ -275,6 +280,7 @@ func (h *Host) greeted(side runtimeSide, machine *runs.Machine, pool *pool) []ta
 	tasks := []task{
 		func(running context.Context) error { return h.prepare(running, side, machine) },
 		side.executions.Background,
+		h.removeSetAside(side.executions),
 		side.watch,
 		pool.run,
 	}
@@ -417,6 +423,7 @@ func (h *Host) stop(ctx context.Context, drain <-chan struct{}, machine *runs.Ma
 		if closed == socket.StopTimedOut || closed == socket.StopEnded {
 			we.Bool("degraded", true) // the leader may lack what it had not read: the next start sends a kept outcome's log again
 		}
+		h.saveCaches(machine, we)
 		we.Success()
 		return errStopDone
 	}
@@ -505,6 +512,9 @@ func (r *relayed) settled(pair runs.Pair, why runs.Ending) {
 // container's usual termination grace.
 const stopBound = 25 * time.Second
 
+// savingBound bounds the write of the caches to the drive that follows the stop (B177).
+const savingBound = 60 * time.Second
+
 // errStopDone ends the agent's tasks once its stop is done.
 var errStopDone = errors.New("the agent stopped")
 
@@ -532,6 +542,9 @@ func (h *Host) prepare(ctx context.Context, side runtimeSide, machine *runs.Mach
 	if err := h.removeLeftovers(ctx, executions, machine); err != nil {
 		return err
 	}
+	if err := h.useCaches(ctx, executions); err != nil {
+		return err
+	}
 	if err := executions.Prove(ctx); err != nil {
 		return fmt.Errorf("agent: the start check of the runtime's sandbox: %w", err)
 	}
@@ -544,6 +557,62 @@ func (h *Host) prepare(ctx context.Context, side runtimeSide, machine *runs.Mach
 	machine.Cleaned()
 	close(h.cleanedSignal) // behind the report: the removals begin
 	return nil
+}
+
+// useCaches keeps or drops what an earlier process left in the caches and marks them in use
+// (B177), before the first sandbox; an error refuses the agent's start.
+func (h *Host) useCaches(ctx context.Context, executions Executions) error {
+	we := wideevent.Begin(h.options.Emitter, "agent.caches")
+	defer we.Emit()
+	start, err := executions.UseCaches(ctx)
+	we.Bool("agent.caches.kept", start.Kept).String("agent.caches.reason", start.Reason).Int("agent.caches.removed", start.Removed)
+	if err != nil {
+		we.Failure(err)
+		return fmt.Errorf("agent: the caches: %w", err)
+	}
+	h.cachesMarked.Store(true)
+	if start.Unwritten != nil {
+		we.Bool("degraded", true).String("agent.caches.unwritten", start.Unwritten.Error())
+	}
+	we.Success()
+	return nil
+}
+
+// removeSetAside is the task that removes what useCaches moved aside, once the start is done.
+func (h *Host) removeSetAside(executions Executions) task {
+	return func(ctx context.Context) error {
+		select {
+		case <-h.cleanedSignal:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := executions.RemoveSetAsideCaches(ctx); err != nil && ctx.Err() == nil {
+			h.failing("agent.caches_removal_failed")(err) // the hourly sweep of the caches tries again
+		}
+		return nil
+	}
+}
+
+// saveCaches marks the caches saved at the agent's stop (B177): within its bound it waits until no
+// run executes any more, the removal of a sandbox may outlast the stop's, and writes them to the
+// drive. What it cannot save the next start after a restart of the host removes: so a stop while
+// the start's proof still holds its sandbox saves nothing.
+func (h *Host) saveCaches(machine *runs.Machine, we *wideevent.Event) {
+	if !h.cachesMarked.Load() {
+		return
+	}
+	saving, cancel := context.WithTimeout(context.Background(), cmp.Or(h.options.SaveBound, savingBound))
+	defer cancel()
+	err := machine.AwaitExecutions(saving)
+	if err != nil {
+		err = fmt.Errorf("a run still executes: %w", err)
+	} else {
+		err = h.runtime.Load().executions.SaveCaches(saving)
+	}
+	we.Bool("agent.caches.saved", err == nil)
+	if err != nil {
+		we.Bool("degraded", true).String("agent.caches.unsaved", err.Error())
+	}
 }
 
 // removeLeftovers removes what an earlier process of the agent left in the runtime (B86) and the

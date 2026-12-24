@@ -48,6 +48,9 @@ type fakeExecutions struct {
 	unpinStale      func(held func(runs.Pair) bool) // the stale pins' removal, if set
 	unpinStaleError error                           // what it answers
 	malformedPins   []string                        // and the pins it kept as malformed
+	useCaches       func() error                    // the start's decision of the caches, if set
+	saveCaches      func(ctx context.Context)       // told when the stop saves them, if set
+	removeSetAside  func()                          // told when the set-aside caches are removed, if set
 }
 
 func (fakeExecutions) LogBytes(runs.Pair) int64 { return 0 }
@@ -62,6 +65,27 @@ func (f fakeExecutions) RemoveLeftovers(ctx context.Context) error {
 }
 
 func (f fakeExecutions) Prove(context.Context) error { return f.proof }
+
+func (f fakeExecutions) UseCaches(context.Context) (execute.CachesStart, error) {
+	if f.useCaches != nil {
+		return execute.CachesStart{}, f.useCaches()
+	}
+	return execute.CachesStart{}, nil
+}
+
+func (f fakeExecutions) RemoveSetAsideCaches(context.Context) error {
+	if f.removeSetAside != nil {
+		f.removeSetAside()
+	}
+	return nil
+}
+
+func (f fakeExecutions) SaveCaches(ctx context.Context) error {
+	if f.saveCaches != nil {
+		f.saveCaches(ctx)
+	}
+	return nil
+}
 
 func (f fakeExecutions) UnpinStale(_ context.Context, held func(runs.Pair) bool) ([]string, error) {
 	if f.unpinStale != nil {
@@ -715,7 +739,7 @@ func TestABlockedRemovalEndsWithTheStopsBound(t *testing.T) {
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: time.Second,
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(executor, nil), Store: newMemoryStore(), StopBound: time.Second, SaveBound: time.Second,
 		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -935,7 +959,7 @@ func TestAStopDuringTheProbesRemovalKeepsItsBound(t *testing.T) {
 		WorkspaceBounds: &checkout.Bounds{},
 		ServerURL:       application.Server.URL, Key: key, Runtime: dockerAt(runtimeSocket), Runs: 1,
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: newEvents().emitter(),
-		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(), StopBound: time.Second,
+		Registerer: telemetry.NewRegistry(), Namespace: "builder", Store: newMemoryStore(), StopBound: time.Second, SaveBound: time.Second,
 		Executions: func(shutdown context.Context, _ agent.Identity, _ containers.Runtime) (agent.Executions, error) {
 			return proofWaitingOnShutdown{fakeExecutions: fakeExecutions{Executor: greenRuns{}}, shutdown: shutdown, proving: proving}, nil
 		},
