@@ -34,6 +34,24 @@ func LockSessionSettings(ctx context.Context, databaseURL string, names []string
 	return shown, err
 }
 
+// BeforeStatements has hook run before every statement on the leader's lock and report sessions
+// that are opened from now on, on the statement's own goroutine.
+func BeforeStatements(leader *Leader, hook func(connection *pgx.Conn, statement string)) {
+	for _, configuration := range []*pgx.ConnConfig{leader.configuration, leader.reporter.configuration} {
+		configuration.Tracer = hooked{QueryTracer: configuration.Tracer, hook: hook}
+	}
+}
+
+type hooked struct {
+	pgx.QueryTracer
+	hook func(connection *pgx.Conn, statement string)
+}
+
+func (h hooked) TraceQueryStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	h.hook(connection, data.SQL)
+	return h.QueryTracer.TraceQueryStart(ctx, connection, data)
+}
+
 // TakeAfterDepose takes a lock session for a leader that was given up meanwhile, as the end of a resume
 // does, and answers whether that admitted it.
 func TakeAfterDepose(ctx context.Context, leader *Leader) (admitted bool, err error) {
