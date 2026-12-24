@@ -3,6 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
+	"os"
 	"time"
 
 	"github.com/google/uuid"
@@ -127,6 +130,28 @@ func (m *LogMender) Owed(log OwedLog) (Owing, error) {
 	return Owing{waiting: look.Claimed && look.Size < want, changed: look.Changed, released: look.Released, want: want}, nil
 }
 
+// Replace takes a log the server writes itself, a split or units run's, from another server where
+// that one is longer and this one shorter than the record's length, and says whether it did: its
+// blocks can stand in another order there, so it is taken whole and never continued.
+func (m *LogMender) Replace(ctx context.Context, run uuid.UUID, length int64) (replaced bool, err error) {
+	if m == nil || m.source == nil {
+		return false, nil
+	}
+	look, err := m.logs.Look(run, 1, uuid.Nil)
+	if err != nil || look.Claimed || look.Size >= length {
+		return false, err
+	}
+	replaced, err = m.logs.Place(ctx, run, func(put func([]byte) error) (err error) {
+		// written within take: the memory's room is held until the bytes are on the disk
+		m.fetch(ctx, OwedLog{ID: run, Generation: 1}, 0, length, func(fetched []byte) { err = put(fetched) })
+		return err
+	})
+	if err != nil {
+		return false, fmt.Errorf("replace the log of run %s: %w", run, err)
+	}
+	return replaced, nil
+}
+
 // fetch hands take what the other servers have of a log, if they have anything: nothing where none
 // is asked or the question fails. It waits for room first, and the question's time begins then;
 // the room is free again once take returns. Somebody who goes away meanwhile changes nothing.
@@ -149,4 +174,30 @@ func (m *LogMender) fetch(ctx context.Context, log OwedLog, from, length int64, 
 	if len(fetched) > 0 {
 		take(fetched)
 	}
+}
+
+// RemoveOwnLogs removes this server's files of the logs it writes itself: those of the running
+// split runs and of the units runs whose log is owed. A server that was not the leader has at most
+// an old part of one, in an order that may differ; it writes them anew. It is run at a raise, before
+// anything is served (B163).
+func RemoveOwnLogs(ctx context.Context, runs *RunService, unitLogs *UnitLogService, logs *runlog.Logs) error {
+	split, err := runs.SplitRunsDue(ctx)
+	if err != nil {
+		return err
+	}
+	owed, err := unitLogs.Pending(ctx)
+	if err != nil {
+		return err
+	}
+	for _, due := range split {
+		if !due.State.Ended() { // an ended one's log is whole where it is, and not written again
+			owed = append(owed, due.ID)
+		}
+	}
+	for _, id := range owed {
+		if err := os.Remove(logs.Path(id)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove the log of run %s: %w", id, err)
+		}
+	}
+	return nil
 }

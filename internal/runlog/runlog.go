@@ -51,13 +51,15 @@ type Options struct {
 // Logs are the logs of the runs under <data>/runs.
 type Logs struct {
 	directory string
-	head      int
-	tail      int
-	sync      func(file *os.File) error
-	write     func(file *os.File, data []byte) (int, error)
-	made      func() // nil outside tests: called between a log's directory and its file
-	mutex     sync.Mutex
-	entries   map[logKey]*entry
+	// unplaced holds the files Place has not put into their place yet.
+	unplaced string
+	head     int
+	tail     int
+	sync     func(file *os.File) error
+	write    func(file *os.File, data []byte) (int, error)
+	made     func() // nil outside tests: called between a log's directory and its file
+	mutex    sync.Mutex
+	entries  map[logKey]*entry
 	// pruning are the runs whose prune housekeeping announced and whose mark has not committed
 	// yet, or has but is not settled: no follower starts and no end is admitted (B75).
 	pruning map[uuid.UUID]bool
@@ -88,6 +90,9 @@ type entry struct {
 	parent   uuid.UUID
 	changed  chan struct{} // closed and replaced by every change
 	released chan struct{} // closed once the writer is gone, nil before the first
+	// placing closes once the log that is coming into its place is there or dropped (Place), nil
+	// while none is.
+	placing chan struct{}
 }
 
 // ErrPruned is a log housekeeping announced it takes (B75): its followers end with it, until the
@@ -99,7 +104,7 @@ func New(options *Options) (*Logs, error) {
 	if options == nil || !filepath.IsAbs(options.DataDirectory) {
 		return nil, errors.New("runlog: Options needs an absolute DataDirectory")
 	}
-	logs := &Logs{directory: filepath.Join(options.DataDirectory, "runs"), head: HeadBytes, tail: TailBytes, entries: map[logKey]*entry{}, pruning: map[uuid.UUID]bool{}}
+	logs := &Logs{directory: filepath.Join(options.DataDirectory, "runs"), unplaced: filepath.Join(options.DataDirectory, unplaced), head: HeadBytes, tail: TailBytes, entries: map[logKey]*entry{}, pruning: map[uuid.UUID]bool{}}
 	if options.Head > 0 {
 		logs.head = options.Head
 	}
@@ -113,6 +118,10 @@ func New(options *Options) (*Logs, error) {
 	logs.sync = options.Sync
 	if logs.sync == nil {
 		logs.sync = (*os.File).Sync
+	}
+	// what a process that died in Place left: nobody writes a log yet
+	if err := os.RemoveAll(logs.unplaced); err != nil {
+		return nil, fmt.Errorf("runlog: remove the logs left unplaced: %w", err)
 	}
 	return logs, nil
 }
@@ -424,7 +433,7 @@ func (l *Logs) entryOf(key logKey) *entry {
 
 // release forgets an entry that has neither writer nor follower; the caller holds the mutex.
 func (l *Logs) release(key logKey, current *entry) {
-	if !current.writing && current.followers == 0 && l.entries[key] == current {
+	if !current.writing && current.followers == 0 && current.placing == nil && l.entries[key] == current {
 		delete(l.entries, key)
 	}
 }

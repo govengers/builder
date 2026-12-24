@@ -14,6 +14,7 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
+	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 )
 
@@ -88,4 +89,23 @@ func TestAUnitsRunsLogIsTheLeaders(t *testing.T) {
 	require.Equal(t, "broken.go:1: undefined: x", lines[2])
 	require.Regexp(t, `^\[builder\] FAIL example\.com/shop/u1 on agent-1 - whole log: builder log `, lines[3])
 	require.Equal(t, "--- FAIL: TestA", lines[4])
+
+	// A server that takes over without the file claims every log the writing anew takes before it
+	// makes a line: the build's and each red unit's at once (B163).
+	mender, err := service.NewLogMender(application.Execution.Logs, nil)
+	require.NoError(t, err)
+	var claims [][]service.OwedLog
+	mender.OnClaim(func(logs []service.OwedLog) { claims = append(claims, logs) })
+	runs, err := repository.NewRunRepository(&repository.RunRepositoryOptions{Pool: application.Pool, Auditor: application.Audit})
+	require.NoError(t, err)
+	anew, err := service.NewUnitLogService(&service.UnitLogServiceOptions{RunRepository: runs, RunUnitRepository: units, Logs: application.Execution.Logs, Emitter: application.Events, Mender: mender})
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(application.Execution.Logs.Path(setup.run)))
+	_, err = application.Pool.Exec(t.Context(), "UPDATE run_unit_logs SET settled = false WHERE run_id = $1", setup.run)
+	require.NoError(t, err)
+
+	require.NoError(t, anew.Settle(t.Context(), setup.run))
+
+	require.NotEmpty(t, claims)
+	require.Len(t, claims[0], 2, "the build's and the red unit's")
 }

@@ -153,7 +153,7 @@ func TestAMergeAsksOnceForAShortPart(t *testing.T) {
 	logs, late, err := parts.failedLogs(t.Context(), []model.Run{{
 		ID: part.ID, State: model.RunStateFinished, AgentID: &part.Agent, FinishedAt: part.EndedAt, Verdict: model.VerdictRed,
 		Stages: model.Stages{LogBytes: part.Length},
-	}})
+	}}, false)
 
 	require.NoError(t, err)
 	defer func() { require.NoError(t, errors.Join(logs.close(), late.close())) }()

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,12 +30,8 @@ func (s *PartsService) queueFollowers(ctx context.Context, parent model.Run, par
 		return false, err
 	}
 	wideevent.FromContext(ctx).Int("run.followers_queued", len(queued)).Duration("run.followers_wait", time.Since(neededEnd(parts, due)))
-	labels := make([]string, 0, len(queued))
-	for _, run := range queued {
-		labels = append(labels, run.PartLabel())
-	}
 	return true, s.append(parent.ID, func(log *runlog.Writer) error {
-		_, err := log.Write([]byte("[builder] then " + strings.Join(labels, ", ") + "\n"))
+		_, err := log.Write([]byte(followedLine(queued)))
 		return err
 	})
 }

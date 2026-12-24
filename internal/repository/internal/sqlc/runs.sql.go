@@ -1873,10 +1873,10 @@ func (q *Queries) ListShardTimings(ctx context.Context, arg ListShardTimingsPara
 }
 
 const listSplitRunsDue = `-- name: ListSplitRunsDue :many
-SELECT due.id FROM (
-    SELECT id FROM runs WHERE state = 'running' AND parts IS NOT NULL
+SELECT due.id, due.state FROM (
+    SELECT id, state FROM runs WHERE state = 'running' AND parts IS NOT NULL
     UNION
-    SELECT parent.id FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
+    SELECT parent.id, parent.state FROM runs AS part JOIN runs AS parent ON parent.id = part.parent_run
     WHERE part.state IN ('waiting', 'queued', 'running') AND parent.state IN ('finished', 'cancelled')
 ) AS due
 WHERE due.id > $1::uuid
@@ -1889,21 +1889,26 @@ type ListSplitRunsDueParams struct {
 	Maximum int32
 }
 
+type ListSplitRunsDueRow struct {
+	ID    uuid.UUID
+	State string
+}
+
 // The split runs a start and a resynchronisation look at again (design B138): every running one,
 // and every ended one that still has an open part, one page after the id after.
-func (q *Queries) ListSplitRunsDue(ctx context.Context, arg ListSplitRunsDueParams) ([]uuid.UUID, error) {
+func (q *Queries) ListSplitRunsDue(ctx context.Context, arg ListSplitRunsDueParams) ([]ListSplitRunsDueRow, error) {
 	rows, err := q.db.Query(ctx, listSplitRunsDue, arg.After, arg.Maximum)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []uuid.UUID{}
+	items := []ListSplitRunsDueRow{}
 	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
+		var i ListSplitRunsDueRow
+		if err := rows.Scan(&i.ID, &i.State); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

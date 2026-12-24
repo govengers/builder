@@ -66,6 +66,20 @@ WHERE run_units.run_id = @run_id AND run_units.state = 'decided' AND NOT EXISTS 
 ORDER BY run_units.decided_at, run_units.unit, run_units.attempt
 LIMIT @maximum;
 
+-- name: ListLoggedRunUnits :many
+-- The run's attempts whose line its log holds, in the order they ended: what a log whose file was
+-- lost is written anew from.
+SELECT run_units.unit, run_units.attempt, run_units.assignment_id, run_units.outcome, run_units.source, run_units.notice,
+    run_units.duration_ms, run_units.log, api_keys.name AS agent_name, assignments.log_bytes, assignments.fence,
+    assignments.agent_id, assignments.state AS assignment_state, assignments.ended_at, assignments.summary
+FROM run_units
+JOIN run_unit_lines ON run_unit_lines.run_id = run_units.run_id AND run_unit_lines.unit = run_units.unit AND run_unit_lines.attempt = run_units.attempt
+LEFT JOIN assignments ON assignments.id = run_units.assignment_id
+LEFT JOIN api_keys ON api_keys.id = assignments.agent_id
+WHERE run_units.run_id = @run_id
+ORDER BY run_units.decided_at, run_units.unit, run_units.attempt
+LIMIT @maximum OFFSET @skip::bigint;
+
 -- name: MarkRunUnitLogged :exec
 INSERT INTO run_unit_lines (run_id, unit, attempt) VALUES (@run_id, @unit, @attempt) ON CONFLICT DO NOTHING;
 

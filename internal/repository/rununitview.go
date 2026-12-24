@@ -133,6 +133,20 @@ func (r *RunUnitRepository) Unlogged(ctx context.Context, run uuid.UUID) ([]mode
 	return views, nil
 }
 
+// Logged is the attempts of run whose line its log holds, in the order they ended, a page from
+// the skip-th on, empty once none is left.
+func (r *RunUnitRepository) Logged(ctx context.Context, run uuid.UUID, skip int) ([]model.RunUnitView, error) {
+	rows, err := r.read(ctx).ListLoggedRunUnits(ctx, sqlc.ListLoggedRunUnitsParams{RunID: run, Skip: int64(skip), Maximum: unloggedPage})
+	if err != nil {
+		return nil, fmt.Errorf("list the logged units of run %s: %w", run, mapError(err))
+	}
+	views := make([]model.RunUnitView, len(rows))
+	for index, row := range rows {
+		views[index] = lineView(run, sqlc.ListUnloggedRunUnitsRow(row))
+	}
+	return views, nil
+}
+
 // lineView is what an attempt's line in its run's log says.
 func lineView(run uuid.UUID, row sqlc.ListUnloggedRunUnitsRow) model.RunUnitView {
 	view := viewOf(viewColumns{

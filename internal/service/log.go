@@ -20,14 +20,15 @@ import (
 // LogService serves the log of a run to its readers (B72): from an offset, then live, until the
 // run ended and every byte was read. Any API key reads any run's log, as it reads the run.
 type LogService struct {
-	runs    *RunService
-	units   *RunUnitViewService
-	logs    *runlog.Logs
-	leader  Leadership
-	readers prometheus.Gauge
-	dropped prometheus.Counter
-	logOwed func(run uuid.UUID) bool
-	mender  *LogMender
+	runs        *RunService
+	units       *RunUnitViewService
+	logs        *runlog.Logs
+	leader      Leadership
+	readers     prometheus.Gauge
+	dropped     prometheus.Counter
+	logOwed     func(run uuid.UUID) bool
+	settleSplit func(run uuid.UUID)
+	mender      *LogMender
 	// found, nil outside tests, is called once a unit's attempt is read, before its log is
 	// followed.
 	found func()
@@ -46,6 +47,9 @@ type LogServiceOptions struct {
 	// LogOwed says whether an agent may still send bytes of an ended run's log (Agents.OwesLog);
 	// nil where no log is owed.
 	LogOwed func(run uuid.UUID) bool
+	// SettleSplit asks the merge of an ended split run whose log has nothing yet to write what it
+	// begins with and end it (Dispatcher.SettleSplit); nil where no split run is merged.
+	SettleSplit func(run uuid.UUID)
 	// Mender claims an ended log that is short here before it is read, and says at its end what
 	// is missing (design B163); nil on a server without standbys.
 	Mender     *LogMender
@@ -59,7 +63,7 @@ func NewLogService(options *LogServiceOptions) (*LogService, error) {
 		return nil, errors.New("log service: RunService, Logs and Registerer are required")
 	}
 	service := &LogService{
-		runs: options.RunService, units: options.Units, logs: options.Logs, leader: options.Leadership, logOwed: options.LogOwed, mender: options.Mender,
+		runs: options.RunService, units: options.Units, logs: options.Logs, leader: options.Leadership, logOwed: options.LogOwed, settleSplit: options.SettleSplit, mender: options.Mender,
 		readers: prometheus.NewGauge(prometheus.GaugeOpts{
 			Namespace: options.Namespace, Subsystem: "log", Name: "readers", Help: "Readers following a run's log now.",
 		}),
@@ -151,17 +155,66 @@ func (s *LogService) Follow(ctx context.Context, run uuid.UUID) (*LogReader, err
 	case current.IsUnits():
 		reader.wait = reader.waitJournal
 	case current.State.Ended():
-		if log, found := runLogOf(*current); found && s.mender != nil {
-			s.mender.Claim(ctx, log) // short here after a takeover (design B163)
+		if err := s.takeUp(ctx, reader, *current); err != nil {
+			return nil, errors.Join(err, reader.Close())
 		}
 		if s.logOwed != nil && s.logOwed(run) {
 			break
 		}
 		// A log an agent still owes is not ended here: the dispatcher ends it (B89). Ending it would
 		// complete it, for this reader and for a split run's merge, before its first byte.
+		unbegun, err := s.unbegun(*current)
+		if err != nil {
+			return nil, errors.Join(err, reader.Close())
+		}
+		if unbegun { // its merge writes what it begins with, then ends it (B163)
+			s.settleSplit(run)
+			break
+		}
 		s.logs.End(run)
 	}
 	return reader, nil
+}
+
+// unbegun says whether the ended run is a split run whose log has nothing yet.
+func (s *LogService) unbegun(run model.Run) (bool, error) {
+	if s.settleSplit == nil || !run.Split() {
+		return false, nil
+	}
+	size, err := s.logs.FileSize(run.ID, 1)
+	return size == 0, err
+}
+
+// takeUp has an ended run's log, short here, made whole before it is read on a server with
+// standbys: an agent's is claimed, a split run's own is taken from another server (design B163).
+func (s *LogService) takeUp(ctx context.Context, reader *LogReader, run model.Run) error {
+	if s.mender == nil {
+		return nil
+	}
+	if log, found := runLogOf(run); found {
+		s.mender.Claim(ctx, log)
+		return nil
+	}
+	// A split run without a recorded length is written from the record by its merge, and asked of
+	// no other server: an older part placed first would keep the record's beginning out.
+	if !run.Split() || run.Stages.LogBytes == nil {
+		return nil
+	}
+	length := *run.Stages.LogBytes
+	if _, err := s.mender.Replace(ctx, run.ID, length); err != nil {
+		if errors.Is(err, runlog.ErrPruned) {
+			return fmt.Errorf("the log of run %s: %w", run.ID, model.ErrFilesPruning)
+		}
+		return err
+	}
+	// followed anew, also where another reader replaced it meanwhile: that reads the file's size
+	follower, err := s.logs.Follow(run.ID)
+	if err != nil {
+		return err
+	}
+	old := reader.Follower
+	reader.Follower = follower
+	return old.Close()
 }
 
 // follow starts reading one generation of the log stored under log, the run's own id or an
@@ -224,26 +277,78 @@ func (r *LogReader) Wait(ctx context.Context, offset int64) (int64, bool, error)
 // waitJournal is Wait of a units run's log: the record counts what there is to read, and the log
 // is complete once the run ended and nothing more comes into it.
 func (r *LogReader) waitJournal(ctx context.Context, offset int64) (int64, bool, error) {
+	replace := r.service.mender != nil
 	for {
 		// looked at first, so what the record counts after its read wakes the wait
 		look, err := r.service.logs.Look(r.run, 1, uuid.Nil)
 		if err != nil {
 			return 0, false, err
 		}
-		journal, err := awaitRead(ctx, r.service, func(ctx context.Context) (*model.UnitJournal, error) {
-			return r.service.runs.UnitJournal(ctx, r.run)
-		})
+		size, complete, err := r.journalSize(ctx, &replace)
 		if err != nil {
 			return 0, false, err
 		}
-		complete := journal.FilesPruned || journal.RunState.Ended() && !journal.Owed
-		if journal.Length > offset || complete {
-			return journal.Length, complete, nil
+		if size > offset || complete {
+			return size, complete, nil
 		}
 		if err := awaitChange(ctx, look.Changed, nil); err != nil {
-			return journal.Length, false, err
+			return size, false, err
 		}
 	}
+}
+
+// journalSize is how much of a units run's log can be read now and whether that is all of it.
+// replace is cleared once the ended run's log was asked of another server.
+func (r *LogReader) journalSize(ctx context.Context, replace *bool) (int64, bool, error) {
+	journal, err := awaitRead(ctx, r.service, func(ctx context.Context) (*model.UnitJournal, error) {
+		return r.service.runs.UnitJournal(ctx, r.run)
+	})
+	if err != nil {
+		return 0, false, err
+	}
+	complete := journal.FilesPruned || journal.RunState.Ended() && !journal.Owed
+	switch {
+	case journal.FilesPruned:
+		return journal.Length, complete, nil
+	case r.service.mender != nil && complete && *replace:
+		*replace = false
+		return r.replacedJournal(ctx, journal.Length)
+	}
+	return r.heldJournal(journal.Length, complete)
+}
+
+// replacedJournal is heldJournal of an ended run's log after its file was taken from another
+// server where that one has more of it.
+func (r *LogReader) replacedJournal(ctx context.Context, length int64) (int64, bool, error) {
+	if _, err := r.service.mender.Replace(ctx, r.run, length); err != nil {
+		return 0, false, err
+	}
+	return r.heldJournal(length, true)
+}
+
+// heldJournal is how much of the length the record counts of a units run's log can be read from
+// its file, with and without standbys: nothing while the file is shorter, one written anew after a
+// takeover or a lost disk, and what there is once the log is complete (design B163). It costs a
+// wait one stat.
+func (r *LogReader) heldJournal(length int64, complete bool) (int64, bool, error) {
+	look, err := r.service.logs.Look(r.run, 1, uuid.Nil)
+	if err != nil {
+		return 0, false, err
+	}
+	here, err := r.service.logs.FileSize(r.run, 1)
+	if err != nil {
+		return 0, false, err
+	}
+	switch {
+	case here >= length:
+		return length, complete, nil
+	case complete && look.Claimed: // somebody writes it anew
+		return 0, false, nil
+	case complete:
+		r.short = &shortfall{length: length, size: here}
+		return here, true, nil
+	}
+	return 0, false, nil
 }
 
 // shortfall is what a complete log of size bytes may lack.

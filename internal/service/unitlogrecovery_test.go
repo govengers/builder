@@ -408,8 +408,38 @@ func TestALogLostWhileItsBuildIsCopiedGoesOnAtItsByte(t *testing.T) {
 	setup.settle(t)
 
 	log := setup.log(t)
-	require.Len(t, log, len(head)+len("tail\n"))
-	require.True(t, strings.HasSuffix(log, "\x00\ntail\n"), "%q", log)
+	require.Equal(t, head+"tail\n", log, "written anew from the build's log")
+}
+
+// A server that took over without the units run's file writes it anew: the build's share and the
+// lines the record counts, byte for byte, and goes on behind them.
+func TestAUnitsRunsLostLogIsWrittenAnew(t *testing.T) {
+	t.Parallel()
+	setup := newRuled(t)
+	setup.endBuild(t, "built\n", "green", 0)
+	application := setup.application
+	run := awaitRun(t, application, setup.run, func(model.Run) bool { return true })
+	add := func(name string) {
+		unit, err := model.NewRunUnit(run, "example.com/shop/"+name, name).Decided(model.UnitDecision{
+			Outcome: model.VerdictRed, Source: model.UnitBuild, Notice: model.UnitCompileFailed, Log: name + ".go:1: undefined: x",
+		})
+		require.NoError(t, err)
+		require.NoError(t, setup.units.Insert(t.Context(), []model.RunUnit{unit}))
+	}
+	add("first")
+	require.True(t, service.Waits(setup.written.Settle(t.Context(), setup.run)), "the run still runs")
+	before := setup.log(t)
+	require.Contains(t, before, "example.com/shop/first")
+	require.NoError(t, os.Remove(application.Execution.Logs.Path(setup.run)))
+	add("second")
+	_, err := application.Runs.Finish(t.Context(), setup.run, model.Outcome{Verdict: model.VerdictRed}, model.Stages{})
+	require.NoError(t, err)
+
+	setup.settle(t)
+
+	log := setup.log(t)
+	require.True(t, strings.HasPrefix(log, before), "%q", log)
+	require.True(t, strings.HasPrefix(log[len(before):], "[builder] FAIL example.com/shop/second "), "%q", log)
 }
 
 // A log written while the record cannot take its end is settled by the next attempt.

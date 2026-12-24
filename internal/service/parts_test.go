@@ -395,6 +395,30 @@ func TestAPartWhoseMarkWasLostIsWrittenAgainAndCountedOnce(t *testing.T) {
 	require.Equal(t, 1, strings.Count(log, "[builder] 2 parts: "), log)
 }
 
+// A server that took over without the split run's file writes it anew from the record and the
+// parts' logs, and goes on behind it.
+func TestASplitRunsLostLogIsWrittenAnew(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
+	_, commit := splitProject(t, application, api.RecipePart{Name: "lint"}, api.RecipePart{Name: "test"})
+	id, parts := queuedSplit(t, application, commit)
+	merger := newMerger(t, application)
+	finishPart(t, application, parts[0], model.Outcome{Verdict: model.VerdictRed, ExitCode: new(1), Summary: "exit status 1"})
+	require.NoError(t, merger.Settle(t.Context(), id))
+	before := logOf(t, application, id)
+	require.NoError(t, os.Remove(application.Execution.Logs.Path(id)))
+
+	require.NoError(t, merger.Settle(t.Context(), id))
+	require.Equal(t, before, logOf(t, application, id), "byte for byte")
+	require.NoError(t, os.Remove(application.Execution.Logs.Path(id)))
+	finishPart(t, application, parts[1], model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
+	require.NoError(t, merger.Settle(t.Context(), id))
+
+	log := logOf(t, application, id)
+	require.True(t, strings.HasPrefix(log, before), log)
+	require.Equal(t, 1, strings.Count(log, "[builder] ok test "), log)
+}
+
 // A failed part's log goes into the split run's log whole as long as it fits there, and is cut,
 // its beginning and its end, only when it does not (B138).
 func TestAFailedPartsLogIsCutOnlyWhenTheSplitRunsLogIsFull(t *testing.T) {

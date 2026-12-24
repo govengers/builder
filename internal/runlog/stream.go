@@ -209,6 +209,13 @@ func (f *Follower) ReadAt(data []byte, offset int64) (int, error) {
 		return 0, err
 	}
 	read, err := f.file.ReadAt(data, offset)
+	// Another file took the log's place with more in it (Place): what was told lies there.
+	if errors.Is(err, io.EOF) && f.swapped() {
+		if err := errors.Join(f.file.Close(), f.reopen()); err != nil {
+			return 0, err
+		}
+		read, err = f.file.ReadAt(data, offset)
+	}
 	if errors.Is(err, io.EOF) && read > 0 {
 		return read, nil
 	}
@@ -216,7 +223,8 @@ func (f *Follower) ReadAt(data []byte, offset int64) (int, error) {
 }
 
 // Stat describes the file the follower reads, opened at its first read: the one whose bytes it
-// answers, even if another file took the log's path since.
+// answers, even if another file took the log's path since, until a read past its end opens that
+// one.
 func (f *Follower) Stat() (os.FileInfo, error) {
 	if err := f.open(); err != nil {
 		return nil, err
@@ -228,6 +236,18 @@ func (f *Follower) open() error {
 	if f.file != nil {
 		return nil
 	}
+	return f.reopen()
+}
+
+// swapped says whether the log's path holds another file than the one the follower reads.
+func (f *Follower) swapped() bool {
+	own, failed := f.file.Stat()
+	there, err := os.Stat(f.logs.path(f.log))
+	return failed == nil && err == nil && !os.SameFile(own, there)
+}
+
+// reopen opens the file at the log's path.
+func (f *Follower) reopen() error {
 	file, err := os.Open(f.logs.path(f.log))
 	if err != nil {
 		return fmt.Errorf("runlog: open the log of run %s: %w", f.log.run, err)

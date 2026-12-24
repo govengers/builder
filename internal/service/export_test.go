@@ -390,3 +390,14 @@ func (s *IntakeService) ReserveOfTheRecoveryWindow() time.Duration { return s.ke
 // OnStandingRead calls hook once a waiting reader of an attempt's log read how the attempt stands.
 // Set it before the service is read from.
 func (s *LogService) OnStandingRead(hook func()) { s.standingRead = hook }
+
+// OnClaim calls hook with every claim asked of the mender's dispatch, before it is made.
+func (m *LogMender) OnClaim(hook func(logs []OwedLog)) {
+	claim := m.claim
+	m.claim = func(ctx context.Context, logs []OwedLog) {
+		hook(logs)
+		if claim != nil {
+			claim(ctx, logs)
+		}
+	}
+}
