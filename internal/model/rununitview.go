@@ -13,12 +13,10 @@ type RunUnitView struct {
 	AgentID    *uuid.UUID
 	AgentName  string
 	AssignedAt *time.Time
-	// LogBytes is the length of the log its agent reported at its end, nil before; read for the
-	// run's log alone (B128).
-	LogBytes *int64
-	// LogFence is its assignment's fence, which names its log, 0 without one; read for the run's
-	// log alone.
-	LogFence int64
+	// Execution is what the read for the run's log alone has of the attempt's assignment, nil
+	// without one: its agent, fence, state, end and summary, and the length of the log its agent
+	// reported at its end, which say what of its log is owed (B128, B163).
+	Execution *Assignment
 	// Tests is what is shown of the attempt's tests, nil without results and in the read for the
 	// run's log; the decision of a view carries none.
 	Tests *RunUnitTestSummary

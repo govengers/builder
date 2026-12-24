@@ -27,6 +27,7 @@ type UnitLogService struct {
 	units   *repository.RunUnitRepository
 	logs    *runlog.Logs
 	emitter wideevent.Emitter
+	mender  *LogMender
 	workers runWorkers
 	// copying, nil outside tests, is called as the build's log is about to be followed.
 	copying func()
@@ -46,6 +47,8 @@ type UnitLogServiceOptions struct {
 	Logs              *runlog.Logs
 	Emitter           wideevent.Emitter
 	Leadership        Leadership
+	// Mender makes a build's or unit's log whole before it goes into the run's (design B163).
+	Mender *LogMender
 }
 
 // NewUnitLogService fails without a dependency.
@@ -54,7 +57,7 @@ func NewUnitLogService(options *UnitLogServiceOptions) (*UnitLogService, error) 
 		return nil, errors.New("unit log service: RunRepository, RunUnitRepository, Logs and Emitter are required")
 	}
 	service := &UnitLogService{
-		runs: options.RunRepository, units: options.RunUnitRepository, logs: options.Logs, emitter: options.Emitter,
+		runs: options.RunRepository, units: options.RunUnitRepository, logs: options.Logs, emitter: options.Emitter, mender: options.Mender,
 	}
 	service.workers = runWorkers{emitter: options.Emitter, leader: options.Leadership, event: "run.unit_log", settle: service.Settle}
 	service.listing = runWorkers{emitter: options.Emitter, leader: options.Leadership, event: "run.unit_log_list", settle: service.listOwed}
@@ -138,6 +141,55 @@ func (s *UnitLogService) Settle(ctx context.Context, id uuid.UUID) (err error) {
 	return s.settle(ctx, id)
 }
 
+// ended claims an ended execution's log and says the length the record has of it, 0 where none
+// is; a pendingError while it is claimed and shorter than that (design B163). Nothing of one the
+// record still holds assigned, and nothing without standbys.
+func (s *UnitLogService) ended(ctx context.Context, assignment uuid.UUID, fence int64) (want int64, err error) {
+	if s.mender == nil {
+		return 0, nil
+	}
+	current, err := s.runs.AssignmentByID(ctx, assignment)
+	if err != nil || current.Fence != fence {
+		return 0, err
+	}
+	return s.claimed(ctx, *current)
+}
+
+// claimed is ended of an execution as it was read.
+func (s *UnitLogService) claimed(ctx context.Context, execution model.Assignment) (want int64, err error) {
+	log, found := assignmentLogOf(execution)
+	if s.mender == nil || !found {
+		return 0, nil
+	}
+	s.mender.Claim(ctx, log)
+	state, err := s.mender.Owed(log)
+	if err != nil {
+		return 0, err
+	}
+	if state.waiting {
+		return state.want, &pendingError{wake: wakeOn(state.changed, state.released)}
+	}
+	return state.want, nil
+}
+
+// claimUnits claims the logs the units' entries will take, all at once.
+func (s *UnitLogService) claimUnits(ctx context.Context, units []model.RunUnitView) {
+	if s.mender == nil {
+		return
+	}
+	var logs []OwedLog
+	for _, unit := range units {
+		red := unit.Decision.Outcome == model.VerdictRed || unit.Decision.Notice == model.UnitFlaky
+		if !red || unit.Decision.Log != "" || unit.Execution == nil {
+			continue
+		}
+		if log, found := assignmentLogOf(*unit.Execution); found {
+			logs = append(logs, log)
+		}
+	}
+	s.mender.Claim(ctx, logs...)
+}
+
 // settle ends the run's log if the record says nothing more comes, and only then wakes its
 // readers.
 func (s *UnitLogService) settle(ctx context.Context, id uuid.UUID) error {
@@ -159,6 +211,23 @@ type unitLog struct {
 	file      *runlog.Journal
 	length    int64
 	buildDone bool
+}
+
+// isPending says whether the error is that something is still to come.
+func isPending(err error) bool {
+	_, pending := errors.AsType[*pendingError](err)
+	return pending
+}
+
+// wakeOn waits for a log's growth or the release of its claim.
+func wakeOn(grown, released <-chan struct{}) func(context.Context) {
+	return func(ctx context.Context) {
+		select {
+		case <-grown:
+		case <-released:
+		case <-ctx.Done():
+		}
+	}
 }
 
 // resume brings the file to what the record counts. What lies past it was never shown and is
@@ -222,6 +291,10 @@ func (w *unitLog) appendBuild(ctx context.Context, journal *model.UnitJournal) (
 	if w.service.copying != nil {
 		w.service.copying()
 	}
+	want, owed := w.service.ended(ctx, build.ID, build.Fence)
+	if owed != nil && !isPending(owed) {
+		return owed
+	}
 	// The record was read first: a log nobody claims now, of a build that no longer writes by that
 	// read, has its final size.
 	follower, err := w.service.logs.FollowUnder(build.ID, build.Fence, w.run)
@@ -244,67 +317,69 @@ func (w *unitLog) appendBuild(ctx context.Context, journal *model.UnitJournal) (
 			return err
 		}
 	}
+	if owed != nil {
+		return owed // its end is still coming
+	}
 	if !complete {
 		grown, released := look.Changed, look.Released
 		if w.length >= buildHeadBytes {
 			grown = nil // only its end matters now
 		}
-		return &pendingError{wake: func(ctx context.Context) {
-			select {
-			case <-grown:
-			case <-released:
-			case <-ctx.Done():
-			}
-		}}
+		return &pendingError{wake: wakeOn(grown, released)}
 	}
-	tail, err := w.buildTail(follower, look.Size)
+	rest, err := w.buildRest(follower, build, w.length, look.Size, max(want-look.Size, 0))
 	if err != nil {
 		return fmt.Errorf("copy the log of build %s: %w", build.ID, err)
 	}
-	steps, err := stepsLine(follower, look.Size, build.Stages)
-	if err != nil {
-		return fmt.Errorf("copy the log of build %s: %w", build.ID, err)
-	}
-	tail = append(tail, steps...)
-	return w.append(ctx, tail, true, nil)
+	return w.append(ctx, rest, true, nil)
 }
 
-// buildTail is what follows the head of a complete build's log of size bytes: its last bytes,
+// buildRest is what follows the head bytes of a build's log that is over, of size bytes and missing
+// more: its tail, what is missing, and its steps. Writing the log and writing it anew render it
+// here alike.
+func (w *unitLog) buildRest(follower *runlog.Follower, build *model.BuildLogSource, head, size, missing int64) ([]byte, error) {
+	rest, err := w.buildTail(follower, head, size)
+	if err != nil {
+		return nil, err
+	}
+	said := build.Stages.BuildSummary()
+	if missing == 0 && said == "" {
+		return rest, nil
+	}
+	if size > 0 { // on lines of their own, also where the log ends within one
+		last := make([]byte, 1)
+		if _, err := follower.ReadAt(last, size-1); err != nil {
+			return nil, err
+		}
+		if last[0] != '\n' {
+			rest = append(rest, '\n')
+		}
+	}
+	if missing > 0 {
+		rest = fmt.Appendf(rest, "[builder] %d bytes of the build's log are missing here\n", missing)
+	}
+	if said != "" {
+		rest = fmt.Appendf(rest, "[builder] build steps: %s\n", said)
+	}
+	return rest, nil
+}
+
+// buildTail is what follows the head bytes of a complete build's log of size bytes: its last bytes,
 // after the line that says what was left out between.
-func (w *unitLog) buildTail(follower *runlog.Follower, size int64) ([]byte, error) {
-	if size <= w.length {
+func (w *unitLog) buildTail(follower *runlog.Follower, head, size int64) ([]byte, error) {
+	if size <= head {
 		return nil, nil
 	}
-	from := max(w.length, size-buildTailBytes)
+	from := max(head, size-buildTailBytes)
 	var tail []byte
-	if from > w.length {
-		tail = fmt.Appendf(nil, "\n[builder] %d bytes of the build's log were cut here; read it whole: builder log %s --build\n", from-w.length, w.run)
+	if from > head {
+		tail = fmt.Appendf(nil, "\n[builder] %d bytes of the build's log were cut here; read it whole: builder log %s --build\n", from-head, w.run)
 	}
 	rest := make([]byte, size-from)
 	if _, err := follower.ReadAt(rest, from); err != nil {
 		return nil, err
 	}
 	return append(tail, rest...), nil
-}
-
-// stepsLine is the line naming a build's steps behind its log of size bytes, on a line of its own
-// also where the log ends within one; nothing for a build without step times.
-func stepsLine(follower *runlog.Follower, size int64, stages model.AgentStages) ([]byte, error) {
-	said := stages.BuildSummary()
-	if said == "" {
-		return nil, nil
-	}
-	var line []byte
-	if size > 0 {
-		last := make([]byte, 1)
-		if _, err := follower.ReadAt(last, size-1); err != nil {
-			return nil, err
-		}
-		if last[0] != '\n' {
-			line = append(line, '\n')
-		}
-	}
-	return fmt.Appendf(line, "[builder] build steps: %s\n", said), nil
 }
 
 // frameChunk is how much of the build's log is copied at once.
@@ -317,9 +392,10 @@ func (w *unitLog) appendUnits(ctx context.Context) error {
 		if err != nil || len(pending) == 0 {
 			return err
 		}
+		w.service.claimUnits(ctx, pending)
 		var page []byte
 		for _, unit := range pending {
-			entry, err := w.service.entry(unit, w.file.Room()-int64(len(page)))
+			entry, err := w.service.entry(ctx, unit, w.file.Room()-int64(len(page)))
 			if err != nil {
 				return err
 			}
@@ -337,18 +413,18 @@ const unitTailBytes = 256 << 10
 // entry is a decided unit's part of the run's log: its line, and the log of a red or flaky one as
 // far as the server has it, which is never waited for. A log goes in whole if it fits the room the
 // run's log has left (B71), else its end if that fits, else the line says it is not there.
-func (s *UnitLogService) entry(unit model.RunUnitView, room int64) ([]byte, error) {
+func (s *UnitLogService) entry(ctx context.Context, unit model.RunUnitView, room int64) ([]byte, error) {
 	decision := unit.Decision
 	if decision.Outcome != model.VerdictRed && decision.Notice != model.UnitFlaky {
 		return []byte(unitLine(unit, "") + "\n"), nil
 	}
 	log, missing := []byte(decision.Log), ""
-	if decision.Log == "" && unit.Assignment != nil {
+	if decision.Log == "" && unit.Execution != nil {
 		var err error
-		if log, err = s.unitLog(unit.Run, *unit.Assignment, unit.LogFence); err != nil {
+		if log, err = s.wholeUnitLog(ctx, unit.Run, *unit.Execution); err != nil {
 			return nil, err
 		}
-		switch reported := unit.LogBytes; {
+		switch reported := unit.Execution.LogBytes; {
 		case reported != nil && int64(len(log)) < *reported:
 			missing = fmt.Sprintf("its log is cut at %d of %d bytes", len(log), *reported)
 		case len(log) == 0:
@@ -396,6 +472,15 @@ func (s *UnitLogService) unitLog(run, assignment uuid.UUID, fence int64) (log []
 		return nil, fmt.Errorf("read the log of assignment %s: %w", assignment, err)
 	}
 	return log, nil
+}
+
+// wholeUnitLog is unitLog of the assignment that decided the unit, once it is owed no more (design
+// B163).
+func (s *UnitLogService) wholeUnitLog(ctx context.Context, run uuid.UUID, execution model.Assignment) ([]byte, error) {
+	if _, err := s.claimed(ctx, execution); err != nil {
+		return nil, err
+	}
+	return s.unitLog(run, execution.ID, execution.Fence)
 }
 
 // unitLine is the unit's one line: how it ended, what is special about it, its time and agent,

@@ -386,3 +386,7 @@ func (d *Dispatcher) UnitEnded(id, agent uuid.UUID, fence int64) {
 
 // ReserveOfTheRecoveryWindow is what an intake keeps of its recovery window for after the count.
 func (s *IntakeService) ReserveOfTheRecoveryWindow() time.Duration { return s.keepReserve() }
+
+// OnStandingRead calls hook once a waiting reader of an attempt's log read how the attempt stands.
+// Set it before the service is read from.
+func (s *LogService) OnStandingRead(hook func()) { s.standingRead = hook }

@@ -41,6 +41,8 @@ type BuildLogSource struct {
 	State AssignmentState
 	// Stages are its agent's, known with its verdict.
 	Stages AgentStages
+	// LogBytes is the recorded length of its log, nil where none is (B89).
+	LogBytes *int64
 }
 
 // AttemptStanding is what the record says of one build's or unit's assignment, read at once: what

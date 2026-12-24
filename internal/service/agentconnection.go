@@ -259,11 +259,11 @@ func (d *AgentDispatch) Connected(ctx context.Context, key uuid.UUID, generation
 	if err := d.confirmRead(ctx, period); err != nil { // what the welcome tells rests on that read
 		return AgentWelcome{}, fmt.Errorf("%w: %w", errNotConfirmed, err)
 	}
-	assignments, settled, taken := d.decideWelcome(agent, before, hello, read, actions)
+	welcome, taken := d.decideWelcome(agent, before, hello, read, actions)
 	if !taken { // a welcome names what the agent may forget: the agent dials again once the server leads
 		return AgentWelcome{}, errNotConfirmed
 	}
-	welcome := AgentWelcome{Assignments: assignments, Settled: settled, Sent: func() { d.welcomeSent(agent) }}
+	welcome.Sent = func() { d.welcomeSent(agent) }
 	d.act(key, generation, actions)
 	d.deliverLacking() // what was registered after the welcome's read follows the welcome
 	return welcome, nil
@@ -296,7 +296,7 @@ func (d *AgentDispatch) readHeld(
 // is no longer its agent's.
 func (d *AgentDispatch) decideWelcome(
 	agent *dispatchedAgent, before map[uuid.UUID]int64, hello model.AgentConnection, read heldRecord, actions helloActions,
-) (assignments []protocol.Assign, settled []protocol.Settled, taken bool) {
+) (welcome AgentWelcome, taken bool) {
 	var asks []func()
 	defer func() { // once unlocked
 		for _, ask := range asks {
@@ -306,12 +306,13 @@ func (d *AgentDispatch) decideWelcome(
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	if d.overtaken(read.period) || d.agents[agent.key] != agent {
-		return nil, nil, false
+		return welcome, false
 	}
 	// in this order: welcomeSettled takes out of read.forgotten what waits for its log
-	assignments = d.welcomeAssignments(agent, before, hello, read, actions)
-	settled, asks = d.welcomeSettled(agent, read.forgotten, read.records, hello.Abandoned)
-	return assignments, settled, true
+	welcome.Assignments = d.welcomeAssignments(agent, before, hello, read, actions)
+	welcome.Resends = d.askLackingLocked(agent, hello.Holding, read.records) // a settled waits for what it asks
+	welcome.Settled, asks = d.welcomeSettled(agent, read.forgotten, read.records, hello.Abandoned)
+	return welcome, true
 }
 
 // welcomeSettled answers the welcome's `settled` frames that go with it, and what asks for the logs
@@ -591,7 +592,7 @@ func (d *AgentDispatch) awaitAssignments(ctx context.Context, key uuid.UUID) err
 // the assignments the record shows it to hold with that fence (B86), with the record's state: one
 // that ended (its `settled` was lost), runs under another agent or fence, went back to queued, or
 // is unknown. The last three are also reported (agent.unknown_run): a database that lost a commit
-// shows.
+// shows. records are the rows that say so.
 func (d *AgentDispatch) settledOfHeld(
 	ctx context.Context, key uuid.UUID, holding []model.HeldRun, assigned []model.Assignment,
 ) ([]protocol.Settled, map[uuid.UUID]*model.Run, error) {
@@ -652,6 +653,58 @@ func (d *AgentDispatch) shownHeld(ctx context.Context, run model.Run, key uuid.U
 		return false, err
 	}
 	return assignment.IsOf(key, held.Fence), nil
+}
+
+// askLackingLocked answers the `resend` of every held log this server has less of than the agent (B89):
+// a server that took over has what the former leader copied, or nothing. records are the rows of
+// what the agent no longer holds by the record (takeEndedLocked). The caller holds the mutex.
+func (d *AgentDispatch) askLackingLocked(agent *dispatchedAgent, holding []model.HeldRun, records map[uuid.UUID]*model.Run) []protocol.Resend {
+	key, resends := agent.key, []protocol.Resend{}
+	for _, held := range holding {
+		id, run := held.Run, records[held.Run]
+		var generation int64
+		switch {
+		case run == nil: // running, as the welcome delivered or found it
+			if owner, owned := d.running[id]; !owned || owner.agent != key || owner.fence != held.Fence {
+				continue
+			}
+			generation = d.generationOf(id, held.Fence)
+		case run.State.Ended() && run.Assignment != nil && !anothers(*run, key, held.Fence):
+			generation = logGeneration(run, held.Fence)
+		default:
+			continue
+		}
+		size := d.logSizeLocked(id, generation)
+		if size >= min(held.LogBytes, d.logs.CopyBound()) {
+			continue
+		}
+		if run != nil {
+			d.takeEndedLocked(key, held, *run, generation)
+		}
+		if current := d.copies[id]; current != nil {
+			current.asked, current.askedOf, current.askedAt = size, agent.generation, time.Now()
+		}
+		resends = append(resends, protocol.Resend{Type: protocol.TypeResend, Assignment: id, Offset: size})
+	}
+	return resends
+}
+
+// takeEndedLocked takes up again the copy of an ended run's log the agent holds, for
+// logCompletion, so that its bytes are taken. Long after the run's end nobody waits for them,
+// unless the log's claim still stands, which its own timer alone ends. The caller holds the mutex.
+func (d *AgentDispatch) takeEndedLocked(key uuid.UUID, held model.HeldRun, run model.Run, generation int64) {
+	claim := logClaimKey{held.Run, held.Fence}
+	_, claimed := d.claims[claim]
+	ended := endedAt(run)
+	late := d.mender != nil && !claimed && d.claimLeft(&ended) <= 0
+	d.endLogIn(held.Run, dispatched{agent: key, fence: held.Fence}, generation, logCompletion)
+	if late {
+		d.quietLocked(claim)
+	}
+	// the length of a pair with an outcome is final: its copy ends once it has it
+	if current := d.copies[held.Run]; current != nil && current.length == nil && (held.Verdict != nil || held.ResultsFollow) {
+		current.length = new(min(held.LogBytes, d.logs.CopyBound()))
+	}
 }
 
 // unknownRun reports a run an agent holds that the record does not show as its running assignment

@@ -646,16 +646,18 @@ func readFrom(t *testing.T, reader *service.LogReader, offset int64) string {
 	for {
 		size, complete, err := reader.Wait(ctx, offset)
 		require.NoError(t, err)
-		chunk := make([]byte, size-offset)
-		count, err := reader.ReadAt(chunk, offset)
-		if count == 0 && errors.Is(err, io.EOF) {
-			err = nil
+		chunk := make([]byte, max(size-offset, 0))
+		count := 0
+		if len(chunk) > 0 { // a log without a file has nothing to read
+			if count, err = reader.ReadAt(chunk, offset); count == 0 && errors.Is(err, io.EOF) {
+				err = nil
+			}
+			require.NoError(t, err)
 		}
-		require.NoError(t, err)
 		read.Write(chunk[:count])
 		offset += int64(count)
-		if complete && offset == size {
-			return read.String()
+		if complete && offset >= size {
+			return read.String() + string(reader.Lacking(offset)) // as the stream sends it before its end
 		}
 	}
 }

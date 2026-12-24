@@ -157,7 +157,11 @@ func (d *AgentDispatch) readUnitEnded(ctx context.Context, ended model.Assignmen
 func (d *AgentDispatch) endUnit(period uint64, ended model.Assignment, key uuid.UUID, fence int64) {
 	id, end := ended.ID, endOfAssignment(ended)
 	d.markEndedMeanwhile(id, end) // a welcome or a resume that read it held does not take it back
-	var built uuid.UUID           // the run whose build ended, its image not known here
+	complete := func() {}
+	if log, owed := assignmentLogOf(ended); owed {
+		complete = d.owedLocked(log) // before the copy of the unit ends with it
+	}
+	var built uuid.UUID // the run whose build ended, its image not known here
 	// An end of a later fence ends an earlier one the dispatch still has, too.
 	var other int64 // a registered fence that goes and is not the one the agent knows
 	if held, found := d.running[id]; found && held.agent == key && endMark(held.fence) <= end {
@@ -172,6 +176,7 @@ func (d *AgentDispatch) endUnit(period uint64, ended model.Assignment, key uuid.
 	}
 	agent := d.agents[key]
 	d.mutex.Unlock()
+	complete()
 	if built != uuid.Nil {
 		d.readImage(built) // before the first unit is offered
 	}

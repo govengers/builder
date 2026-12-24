@@ -263,6 +263,9 @@ func (c *AgentSocketController) welcome(socket *agentSocket, key uuid.UUID, proj
 		Assignments:  admitted.Assignments, PoolTargets: targets, PoolGeneration: poolGeneration,
 		WorkspaceBounds: &protocol.WorkspaceBounds{MaximumFiles: c.bounds.MaximumFiles, MaximumBytes: c.bounds.MaximumBytes},
 	}}
+	for _, resend := range admitted.Resends { // before `settled`, at which the agent deletes its log
+		frames = append(frames, resend)
+	}
 	for _, settled := range admitted.Settled {
 		frames = append(frames, settled)
 	}

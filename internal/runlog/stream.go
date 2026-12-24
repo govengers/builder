@@ -179,7 +179,7 @@ func (f *Follower) State() (size int64, complete bool, err error) {
 
 // stateLocked is the size and completeness of the log; the caller holds the mutex.
 func (f *Follower) stateLocked() (int64, bool) {
-	return f.entry.size, f.entry.ended && !f.entry.writing
+	return f.entry.size, f.entry.ended && (!f.entry.writing || f.entry.late)
 }
 
 // AdmitEnd says whether the follower may send the log's end: not once housekeeping took the log

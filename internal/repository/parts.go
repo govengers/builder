@@ -646,15 +646,24 @@ func partBlobs(ctx context.Context, queries *sqlc.Queries, parent uuid.UUID, par
 	return files, nil
 }
 
-// Parts reads a split run's parts in declared order, none for any other run.
+// Parts reads a split run's parts in declared order with their assignments, which say whose log
+// is whose (B163), none for any other run.
 func (r *RunRepository) Parts(ctx context.Context, parent uuid.UUID) ([]model.Run, error) {
-	rows, err := sqlc.New(r.transactions.database(ctx)).ListPartRuns(ctx, parent)
+	queries := sqlc.New(r.transactions.database(ctx))
+	rows, err := queries.ListPartRuns(ctx, parent)
 	if err != nil {
 		return nil, fmt.Errorf("list the parts of run %s: %w", parent, mapError(err))
 	}
 	parts := make([]model.Run, 0, len(rows))
 	for _, row := range rows {
 		parts = append(parts, *withNames(toRun(row.Run, row.Project, row.FilesPrunedAt), row.RequestedByName, row.AgentName))
+	}
+	pointers := make([]*model.Run, len(parts))
+	for index := range parts {
+		pointers[index] = &parts[index]
+	}
+	if err := withAssignments(ctx, queries, pointers); err != nil {
+		return nil, fmt.Errorf("list the parts of run %s: %w", parent, mapError(err))
 	}
 	return parts, nil
 }

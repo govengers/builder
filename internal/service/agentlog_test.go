@@ -318,3 +318,75 @@ func TestTheLogOfAnAssignmentAdoptedAtAHigherFenceIsTaken(t *testing.T) {
 		})
 	}
 }
+
+// A server that has less of a held pair's log than its agent asks for the rest at the welcome: of
+// a running run from where its file ends, and of an ended one before the `settled` at which the
+// agent deletes it, whose bytes it still takes.
+func TestAWelcomeAsksForTheLogItLacks(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("hello ")})
+	path := application.Execution.Logs.Path(assign.Assignment)
+	reads := func(want string) {
+		require.Eventually(t, func() bool {
+			data, err := os.ReadFile(path) //nolint:gosec // G304: the test's own log
+			return err == nil && string(data) == want
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+	reads("hello ")
+	hello.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + assign.Assignment.String() + `","fence":1,"digest":"","logBytes":11,"stages":{}}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(hello)
+	var resend protocol.Resend
+	again.Read(protocol.TypeResend, &resend)
+	require.Equal(t, protocol.Resend{Type: protocol.TypeResend, Assignment: assign.Assignment, Offset: 6}, resend)
+	again.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 6, Data: []byte("world")})
+	reads("hello world")
+}
+
+// The former leader is gone with its disk after the verdict: the agent that still holds the pair is
+// asked for the whole log, then told `settled` only once all of it is here (B163).
+func TestAnEndedRunsLostLogIsAskedForBeforeItIsSettled(t *testing.T) {
+	t.Parallel()
+	application := onAgents(t)
+	_, key := application.IssueAgentKey(t, "agent-1")
+	hello := testapplication.NewHello()
+	agent, assign := assigned(t, application, key, hello)
+	agent.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("done")})
+	exit := 0
+	agent.Send(protocol.Finished{
+		Type: protocol.TypeFinished, Assignment: assign.Assignment, Fence: assign.Fence, LogBytes: 4, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit},
+	})
+	awaitRun(t, application, assign.Assignment, func(run model.Run) bool { return run.State == model.RunStateFinished })
+	agent.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence, Bytes: 4})
+	path := application.Execution.Logs.Path(assign.Assignment)
+	follower, err := application.Execution.Logs.Follow(assign.Assignment)
+	require.NoError(t, err)
+	waiting, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for complete := false; !complete; {
+		_, complete, err = follower.Wait(waiting, 4)
+		require.NoError(t, err)
+	}
+	require.NoError(t, follower.Close())
+	require.NoError(t, os.Remove(path))
+
+	hello.Holding = []json.RawMessage{json.RawMessage(`{"assignment":"` + assign.Assignment.String() + `","fence":1,"digest":"","logBytes":4,"stages":{},"outcome":{"verdict":"green","exitCode":0}}`)}
+	again := application.DialAgent(t, testapplication.AgentDial{Key: key})
+	again.Hello(hello)
+	var resend protocol.Resend
+	again.Read(protocol.TypeResend, &resend)
+	require.Zero(t, resend.Offset)
+	again.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Data: []byte("do")})
+	again.SendLog(protocol.LogBytes{Assignment: assign.Assignment, Fence: assign.Fence, Offset: 2, Data: []byte("ne")})
+	var settled protocol.Settled
+	again.Read(protocol.TypeSettled, &settled)
+	require.Equal(t, assign.Assignment, settled.Assignment)
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the test's own log
+	require.NoError(t, err)
+	require.Equal(t, "done", string(data), "no settled before the last byte")
+	again.Send(protocol.LogEnd{Type: protocol.TypeLogEnd, Assignment: assign.Assignment, Fence: assign.Fence, Bytes: 4})
+}

@@ -122,7 +122,18 @@ type AgentDispatch struct {
 	heldUnitsOf func(ctx context.Context, agent uuid.UUID) ([]model.Assignment, error)
 	// readAssignment reads an assignment of the record (RunService.AssignmentByID).
 	readAssignment func(ctx context.Context, id uuid.UUID) (*model.Assignment, error)
-	source         UnitsSource
+	// mender is the other servers' logs on a server with standbys, else nil (B163); ledSince is
+	// when this leading period took up the ended logs, claims what is known
+	// of the logs claimed in it.
+	mender   *LogMender
+	ledSince time.Time
+	claims   map[logClaimKey]claimState
+	reached  map[logClaimKey]int64 // the length an agent's logEnd named of a copy that reached it
+	// decided is when what is known of a log was last decided, swept when the old ones were
+	// forgotten (rememberLocked).
+	decided map[logClaimKey]time.Time
+	swept   time.Time
+	source  UnitsSource
 	// createAssignment writes a unit's new assignment in the source's transaction (ctx's).
 	createAssignment func(ctx context.Context, assignment model.Assignment) (*model.Assignment, error)
 	// takeAgain writes a given-up unit's assignment held again, in the same transaction (B143).
@@ -245,6 +256,9 @@ type AgentDispatchOptions struct {
 	// GracePromises keeps in the record the grace the agents' fences were told from, so that a
 	// leader with a smaller one still honours it (B85); nil keeps none.
 	GracePromises GracePromises
+	// Mender claims the ended logs that are short here, for the readers and merges of a server
+	// with standbys (B163); nil without.
+	Mender *LogMender
 }
 
 // StageObserver observes the stage durations of a run that finished (ExecutionService).
@@ -273,6 +287,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		ended:    map[uuid.UUID]bool{}, endedMeanwhile: map[uuid.UUID]int64{}, takenMeanwhile: map[uuid.UUID]bool{}, verdicts: map[verdictKey]*pendingVerdict{}, pendingResults: map[resultsKey]pendingResult{}, forgetting: map[uuid.UUID]*forgottenHello{},
 		settling: map[uuid.UUID]dispatched{}, readRun: options.RunService.ByID, takeRun: options.RunService.Assign,
 		runningOf: options.RunService.RunningOfAgent, moveImage: options.RunService.ImageMovedOnAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
+		mender: options.Mender, ledSince: time.Now(), claims: map[logClaimKey]claimState{}, reached: map[logClaimKey]int64{}, decided: map[logClaimKey]time.Time{},
 		finishUnit: options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
 		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
 		createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endErrored: options.RunService.EndQueued, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
@@ -293,6 +308,9 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		dispatch.afterFunc = hostAfterFunc
 	}
 	options.AgentHub.SetObserver(dispatch)
+	if options.Mender != nil {
+		options.Mender.claim = dispatch.claimOwed
+	}
 	return dispatch, nil
 }
 
@@ -336,6 +354,11 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 		held, found = pending, true // its settled goes now, below
 	}
 	delete(d.settling, run)
+	complete := func() {}
+	if log, owed := runLogOf(ended); found && owed {
+		log.Fence = held.fence
+		complete = d.owedLocked(log)
+	}
 	if found {
 		if owesNoLogEnd(ended) {
 			d.closeCopyUpTo(run, held.fence)
@@ -351,6 +374,7 @@ func (d *AgentDispatch) Withdraw(ended model.Run) {
 	_, units := d.unitRuns[run]
 	period, leading := d.period, d.leadingContext()
 	d.mutex.Unlock()
+	complete()
 	if found && agent != nil {
 		frame := settledFrame(run, held.fence, ended.State, false)
 		if d.standbys() {
@@ -607,10 +631,23 @@ func (d *AgentDispatch) runningWithAssignments(ctx context.Context) ([]model.Run
 // split run merged without the copies would close its log before a part's last bytes (B138).
 func (d *AgentDispatch) recoverCopies(ctx context.Context) []error {
 	now := time.Now()
+	since := now.Add(-logCompletion)
+	if d.mender != nil { // what a former leader left short (B163)
+		since = now.Add(-takeoverWindow)
+		d.mutex.Lock()
+		d.ledSince = now
+		clear(d.claims)
+		clear(d.reached)
+		clear(d.decided)
+		d.mutex.Unlock()
+	}
 	// each list on its own; one that cannot be read fails the start, which is tried again: the
 	// returning frames of its logs would be refused
-	ended, runsError := d.endedSince(ctx, now.Add(-logCompletion))
-	units, unitsError := d.endedUnitsSince(ctx, now.Add(-logCompletion))
+	ended, runsError := d.endedSince(ctx, since)
+	units, unitsError := d.endedUnitsSince(ctx, since)
+	if d.mender != nil {
+		d.claimOwed(ctx, recoveredLogs(ended, units))
+	}
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 	d.recoverUnitCopiesLocked(units, now)
@@ -805,6 +842,7 @@ func (d *AgentDispatch) settle(ctx context.Context, run uuid.UUID, held dispatch
 	}
 	delete(d.settling, run)
 	agent := d.agents[held.agent]
+	complete := func() {}
 	current := read.run
 	ended := current != nil && current.State.Ended()
 	// A registration still to come, or made since the resume, does not bring back what the record
@@ -815,19 +853,41 @@ func (d *AgentDispatch) settle(ctx context.Context, run uuid.UUID, held dispatch
 	}
 	// An old fence's end never touches the copy of a newer one, registered since the read.
 	if ended && d.running[run].fence <= held.fence {
-		if current.Fence() > held.fence { // the record is past the fence set aside: no copy of it anew
-			d.closeCopyUpTo(run, held.fence)
-		} else {
-			d.endCopyOf(*current, held) // as Withdraw's would (B89)
-		}
-		if !current.IsUnits() { // a units run's log is its one writer's (B128)
-			d.logs.End(run) // no change of it comes: B72's followers end with the copy
-		}
+		complete = d.endSettledLocked(*current, held)
 	}
 	d.mutex.Unlock()
+	complete()
 	if ended && agent != nil {
 		d.tellRead(ctx, agent, read.period, settledFrame(run, held.fence, current.State, false), current)
 	}
+}
+
+// settledLogOf is the log a run read at a resume owes. A build's or unit's reads as a run without
+// an agent, which its assignment says (readEnd).
+func settledLogOf(current model.Run) (OwedLog, bool) {
+	if current.AgentID == nil && current.Assignment != nil {
+		return assignmentLogOf(*current.Assignment)
+	}
+	return runLogOf(current)
+}
+
+// endSettledLocked ends the copy of a run the record shows ended, held under held, and answers what
+// completes its claim, to be called without the lock. The caller holds the mutex.
+func (d *AgentDispatch) endSettledLocked(current model.Run, held dispatched) (complete func()) {
+	complete = func() {}
+	if current.Fence() > held.fence { // the record is past the fence set aside: no copy of it anew
+		d.closeCopyUpTo(current.ID, held.fence)
+	} else {
+		if log, owed := settledLogOf(current); owed {
+			log.Fence = held.fence
+			complete = d.owedLocked(log)
+		}
+		d.endCopyOf(current, held) // as Withdraw's would (B89)
+	}
+	if !current.IsUnits() { // a units run's log is its one writer's (B128)
+		d.logs.End(current.ID) // no change of it comes: B72's followers end with the copy
+	}
+	return complete
 }
 
 // Run implements Agents: the dispatch's writes run on ctx until it ends.
@@ -929,6 +989,7 @@ func (d *AgentDispatch) endPeriod() {
 		d.writing[run] = written
 	}
 	clear(d.ended)
+	d.forgetDecidedLogs()
 	if d.settleStop != nil {
 		d.settleStop() // its retry ran on the period's context
 		d.settleArmed, d.settleStop = false, nil
