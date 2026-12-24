@@ -27,6 +27,7 @@ func TestADrainedMachineFinishesWhatItHolds(t *testing.T) {
 	require.Zero(t, lastCapacity(agent.wire.sent()).Runs)
 	require.Zero(t, lastCapacity(agent.wire.sent()).Free)
 	require.Equal(t, protocol.Capacity{Draining: true}, agent.Hello(uuid.New(), "test", protocol.Limits{}).Capacity)
+	require.Equal(t, []string{protocol.CapabilityPartFiles}, agent.Hello(uuid.New(), "test", protocol.Limits{}).Capabilities, "a follower goes to no agent without it")
 	require.NoError(t, agent.Frame(protocol.TypeAssign, assignFrame(t, late, 1, 2)))
 	agent.wire.await(t, startedOf(late, 1))
 

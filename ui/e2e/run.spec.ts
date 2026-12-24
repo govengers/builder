@@ -215,7 +215,6 @@ test('a member sees the name of the agent a run was taken by, and its short id f
   await expect(page.locator('dt:text-is("Agent") + dd')).toHaveText('agent 0000abcd')
 })
 
-// The journeys' server takes `needs`, which the shipped one does not yet (cmd/server, B168).
 onAgentServer('a part that needs another is said to wait for it, and not to run once the run ended without it', async ({ page, agentServer }) => {
   const admin = await api(agentServer.adminKey, agentServer.base)
   const project = unique('needs')

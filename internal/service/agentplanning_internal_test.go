@@ -28,7 +28,7 @@ func TestAPlanningThatFailsForGoodEndsItsRun(t *testing.T) {
 
 	var ended []uuid.UUID
 	var broken error
-	dispatch := &AgentDispatch{attemptTimeout: time.Second, endUnplanned: func(_ context.Context, id uuid.UUID) (*model.Run, error) {
+	dispatch := &AgentDispatch{attemptTimeout: time.Second, endErrored: func(_ context.Context, id uuid.UUID, _ string) (*model.Run, error) {
 		ended = append(ended, id)
 		return nil, broken
 	}}

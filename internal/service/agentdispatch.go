@@ -126,8 +126,8 @@ type AgentDispatch struct {
 	createAssignment func(ctx context.Context, assignment model.Assignment) (*model.Assignment, error)
 	// takeAgain writes a given-up unit's assignment held again, in the same transaction (B143).
 	takeAgain func(ctx context.Context, taken model.Assignment) (*model.Assignment, error)
-	// endUnplanned ends a queued run whose planning failed for good (RunService.EndUnplanned).
-	endUnplanned func(ctx context.Context, id uuid.UUID) (*model.Run, error)
+	// endErrored ends a queued run no agent is given (RunService.EndQueued).
+	endErrored func(ctx context.Context, id uuid.UUID, summary string) (*model.Run, error)
 	// unitRuns are the running units runs the dispatch knows, by run; offering the agents whose
 	// source call runs.
 	unitRuns map[uuid.UUID]model.Run
@@ -265,7 +265,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 		runningOf: options.RunService.RunningOfAgent, moveImage: options.RunService.ImageMovedOnAgent, giveUpOn: options.RunService.GiveUpOnAgent, recordSandbox: options.RunService.RecordSandbox,
 		finishUnit: options.RunService.FinishAssignmentOnAgent, giveUpUnit: options.RunService.GiveUpAssignmentOnAgent,
 		heldUnits: options.RunService.HeldUnitAssignments, heldUnitsOf: options.RunService.HeldUnitAssignmentsOfAgent, source: options.Units,
-		createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endUnplanned: options.RunService.EndUnplanned, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
+		createAssignment: options.RunService.CreateAssignment, takeAgain: options.RunService.TakeAssignmentAgain, endErrored: options.RunService.EndQueued, unitRuns: map[uuid.UUID]model.Run{}, offering: map[uuid.UUID]*unitOffer{},
 		readAssignment:  options.RunService.AssignmentByID,
 		endedSince:      options.RunService.EndedOnAgentsSince,
 		endedUnitsSince: options.RunService.UnitAssignmentsEndedSince,
@@ -296,7 +296,7 @@ func (d *AgentDispatch) Offer(offered model.Run, queuedAt time.Time) {
 		d.mutex.Unlock()
 		return
 	}
-	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), offered: time.Now()})
+	d.queue.add(waitingRun{run: run, queuedAt: queuedAt, splitQueuedAt: offered.SplitQueuedAt, split: splitOf(offered), project: offered.ProjectID, projectName: offered.Project, image: offered.Image, affinity: affinityOf(offered), follows: len(offered.Files.Needs) > 0, offered: time.Now()})
 	d.mutex.Unlock()
 	d.assign()
 }
@@ -609,6 +609,7 @@ func (d *AgentDispatch) Resumed(ctx context.Context) []error {
 	// What the period before counted against a run's planning or its image ends with it (B143).
 	for position := range d.queue.waiting {
 		d.queue.waiting[position].planningTries = planningTries{}
+		d.queue.waiting[position].strandedSince = time.Time{}
 	}
 	for run := range d.unserved { // waited anew from here
 		d.disarmUnserved(run)
@@ -775,6 +776,7 @@ func (d *AgentDispatch) Run(ctx context.Context) error {
 		go d.giveUpAll(ctx, runEnd{agent: key, summary: model.SummaryAgentRevoked})
 	}
 	go d.recordReleases(ctx)
+	go d.watchStranded(ctx)
 	d.assign()
 	d.confirmAllDrained()
 	<-ctx.Done()
@@ -871,6 +873,7 @@ func (d *AgentDispatch) assignAtMost(most int) (taken int) {
 		}
 		agent, _ := d.route(&next, routes)
 		next.last = d.warm.last(next.affinity)
+		next.strandedSince = time.Time{} // should the write fail, its wait starts anew
 		agent.pending++
 		d.writing[next.run] = dispatched{agent: agent.key, project: next.project}
 		d.inflight[agent.key]++

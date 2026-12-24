@@ -365,6 +365,25 @@ func TestARedSplitRunAlsoNamesTheErroredPartThatKeptAFollower(t *testing.T) {
 	require.Equal(t, "service not run: build is errored; closing not run: build is errored; 1 of 2 parts red: lint", outcome.Summary)
 }
 
+// Each needed part that kept a follower from running is named once, in declared order (B168).
+func TestTheSummaryNamesEveryNeededPartThatFailed(t *testing.T) {
+	t.Parallel()
+	split := preparedRun()
+	split.Recipe.Parts = []model.Part{
+		{Name: "build", Shards: 1, Outputs: []string{"a"}},
+		{Name: "generate", Shards: 1, Outputs: []string{"b"}},
+		{Name: "service", Shards: 1, Needs: []string{"generate", "build"}},
+		{Name: "report", Shards: 1, Needs: []string{"build"}},
+	}
+	parts := begun(split)
+	require.Len(t, parts, 2)
+	parts[0], parts[1] = ended(parts[0], model.VerdictRed), ended(parts[1], model.VerdictErrored)
+
+	summary := model.MergeParts(split, len(parts), parts).Summary
+
+	require.True(t, strings.HasPrefix(summary, "service not run: build is red; service not run: generate is errored; "), summary)
+}
+
 // declaredRuns are the runs a split run of parts has once every part has run.
 func declaredRuns(parts []model.Part) []model.Run {
 	var declared []model.Run

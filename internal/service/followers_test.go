@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	livewireclient "github.com/govengers/livewire/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -249,28 +248,31 @@ func TestAGreenFollowerAnswersFromTheRecord(t *testing.T) {
 	require.Equal(t, "3 parts green, 3 from the record", again.Summary)
 }
 
-// Until the server does all of B168 the API takes no recipe with needs, at its creation or later.
-func TestARecipeWithNeedsIsRefusedByBothRoutes(t *testing.T) {
+// A recipe with needs is taken at a project's creation and by a change of it, and is stored whole.
+func TestARecipeWithNeedsIsTakenByBothRoutes(t *testing.T) {
 	t.Parallel()
-	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true, RefusePartNeeds: true})
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{Idle: true})
 	client := application.Client(t, testapplication.AdminKey)
 	needing := []api.Recipe{{Name: "check", TimeoutSeconds: 600, Kind: api.RecipeKindCheck, Parts: []api.RecipePart{
 		{Name: "build", Command: []string{"true"}, Outputs: []string{"out"}}, {Name: "service", Command: []string{"true"}, Needs: []string{"build"}},
 	}}}
+	stored := func(name string) []string {
+		project, err := client.GetProjectsItem(t.Context(), apiclient.ProjectsItemParameters{Name: name})
+		require.NoError(t, err)
+		require.Len(t, project.Recipes, 1)
+		require.Len(t, project.Recipes[0].Parts, 2)
+		return project.Recipes[0].Parts[1].Needs
+	}
 
-	_, created := client.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: needing}, nil)
-	requireRefusedField(t, created, "recipes[0].parts[1].needs")
-	_, err := client.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1"}, nil)
+	_, err := client.CreateProject(t.Context(), api.CreateProjectRequest{Name: "builder", Image: "example.com/sandbox:1", Recipes: needing}, nil)
 	require.NoError(t, err)
-	_, updated := client.UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "builder"}, api.UpdateProjectRequest{Recipes: needing}, nil)
-	requireRefusedField(t, updated, "recipes[0].parts[1].needs")
-}
+	_, err = client.CreateProject(t.Context(), api.CreateProjectRequest{Name: "other", Image: "example.com/sandbox:1"}, nil)
+	require.NoError(t, err)
+	_, err = client.UpdateProject(t.Context(), apiclient.UpdateProjectParameters{Name: "other"}, api.UpdateProjectRequest{Recipes: needing}, nil)
+	require.NoError(t, err)
 
-func requireRefusedField(t *testing.T, err error, field string) {
-	t.Helper()
-	var refusal *livewireclient.Error
-	require.ErrorAs(t, err, &refusal)
-	require.Contains(t, refusal.Fields, field)
+	require.Equal(t, []string{"build"}, stored("builder"))
+	require.Equal(t, []string{"build"}, stored("other"))
 }
 
 // A follower whose record lost one of its inputs, or holds other bytes or another mode for it,

@@ -884,14 +884,15 @@ func (s *RunService) TakeAssignmentAgain(ctx context.Context, taken model.Assign
 	}, nil)
 }
 
-// EndUnplanned ends a queued run errored whose planning kept failing (B143); one that is not queued
-// any more is model.ErrConflict.
-func (s *RunService) EndUnplanned(ctx context.Context, id uuid.UUID) (*model.Run, error) {
-	return s.runs.Move(ctx, id, "endUnplannedRun", func(current model.Run) (model.Run, error) {
+// EndQueued ends a queued run errored that no agent is given, as summary says why: its planning
+// kept failing (B143), or none can take its files (B168). One that is not queued any more is
+// model.ErrConflict.
+func (s *RunService) EndQueued(ctx context.Context, id uuid.UUID, summary string) (*model.Run, error) {
+	return s.runs.Move(ctx, id, "endQueuedRun", func(current model.Run) (model.Run, error) {
 		if current.State != model.RunStateQueued {
-			return model.Run{}, fmt.Errorf("end run %s unplanned: it is %s: %w", id, current.State, model.ErrConflict)
+			return model.Run{}, fmt.Errorf("end queued run %s: it is %s: %w", id, current.State, model.ErrConflict)
 		}
-		return s.finishedBy(current, model.Errored(model.SummaryPlanningFailed))
+		return s.finishedBy(current, model.Errored(summary))
 	})
 }
 

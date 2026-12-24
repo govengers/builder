@@ -230,6 +230,7 @@ func NewHello() protocol.Hello {
 		Type: protocol.TypeHello, Session: uuid.New(), Version: "test", Architecture: protocol.Architecture{GoArch: "amd64", GoAMD64: "v1"},
 		Limits:   protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512},
 		Capacity: protocol.Capacity{Runs: 2}, Occupied: []uuid.UUID{}, Holding: []json.RawMessage{}, Abandoned: []protocol.AssignmentFence{},
+		Capabilities: []string{protocol.CapabilityPartFiles},
 	}
 }
 

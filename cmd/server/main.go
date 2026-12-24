@@ -681,7 +681,6 @@ func newEngine(
 		return nil, err
 	}
 	registry, err := controller.NewRegistry(&controller.RegistryOptions{
-		PartNeeds:      partNeeds,
 		ProjectService: businessServices.projects, RunService: businessServices.runs, KeyService: businessServices.keys, HousekeepingService: housekeeping,
 		FiguresService: businessServices.figures, InsightsService: businessServices.insights, AgentHub: businessServices.agents,
 		RunUnitViewService: businessServices.unitViews,

@@ -211,7 +211,14 @@ type Hello struct {
 	Abandoned []AssignmentFence `json:"abandoned"`
 	// Projects are the only projects the agent takes work of (B158); absent for every project.
 	Projects model.AgentProjects `json:"projects,omitempty"`
+	// Capabilities are what the agent can do beyond the protocol's version; a server ignores one
+	// it does not know.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
+
+// CapabilityPartFiles says that the agent gives a sandbox the files of `assign.inputs` (B168). An
+// agent from before drops them without a word, so no part that needs another goes to one.
+const CapabilityPartFiles = "part_files"
 
 // Held is an entry of a hello's holding list (B86): a run with its fence and, when the agent kept
 // its outcome, the outcome and the digest of the image it ran.

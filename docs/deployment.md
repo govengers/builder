@@ -13,6 +13,9 @@ host's agent, which executes the runs (design B80, B101; "Switching to agents" b
 
 ## Changes an upgrade needs
 
+- **A part that needs another (B168). Server and agents may be updated in either order:** such a part goes
+  only to an agent that takes files, and ends `errored` while every connected one is older. **Before going
+  back to an older server take `needs` out:** it refuses the stored declaration.
 - **The server removes the stale locks of its repositories and completes half-made ones (B75). No step for a
   compose or Kubernetes deployment:** an update replaces the container or the pod, so every git of the old server
   has ended before the new one starts. **A binary run without a container:** before the first start of this

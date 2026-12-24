@@ -7,7 +7,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 
 	"github.com/google/uuid"
@@ -63,9 +62,6 @@ type RegistryOptions struct {
 	StartUnit livewire.UnitStarter
 	// CommitWaits, when set, says why a waiting run's commit is not there yet (B113).
 	CommitWaits CommitWaits
-	// PartNeeds admits recipes whose parts declare needs (B168). Off until the server does all
-	// B168 asks of them; a test turns it on.
-	PartNeeds bool
 }
 
 // CommitWaits answer the waits of the runs for their commits (service.OriginService).
@@ -81,7 +77,7 @@ func NewRegistry(options *RegistryOptions) (*livewire.Registry, error) {
 	}
 	return newRegistry(&controllers{
 		projects: options.ProjectService, runs: options.RunService, keys: options.KeyService, housekeeping: options.HousekeepingService,
-		figures: options.FiguresService, insightsService: options.InsightsService, agents: options.AgentHub, commitWaits: options.CommitWaits, unitViews: options.RunUnitViewService, partNeeds: options.PartNeeds,
+		figures: options.FiguresService, insightsService: options.InsightsService, agents: options.AgentHub, commitWaits: options.CommitWaits, unitViews: options.RunUnitViewService,
 	}, options.Observer, options.StartUnit)
 }
 
@@ -106,7 +102,6 @@ type controllers struct {
 	agents          *service.AgentHub
 	commitWaits     CommitWaits // nil: the server fetches no origin
 	unitViews       *service.RunUnitViewService
-	partNeeds       bool
 }
 
 func newRegistry(declarations *controllers, observer livewire.Observer, startUnit livewire.UnitStarter) (*livewire.Registry, error) {
@@ -291,9 +286,6 @@ func (c *controllers) listRunParts(ctx context.Context, parameters *api.RunParam
 }
 
 func (c *controllers) createProject(ctx context.Context, _ *livewire.NoParameters, body *api.CreateProjectRequest) (*api.ProjectItem, error) {
-	if err := c.refuseNeeds(body.Recipes); err != nil {
-		return nil, responseError(err)
-	}
 	project, err := c.projects.Create(ctx, model.NewProject{
 		Name: body.Name, Image: body.Image, OriginURL: body.OriginURL, Recipes: toRecipes(body.Recipes),
 		OriginSettings: model.OriginSettings{DefaultBranch: body.DefaultBranch, ProtectedBranches: body.ProtectedBranches, WarmRecipes: body.WarmRecipes},
@@ -331,9 +323,6 @@ func (c *controllers) updateProject(ctx context.Context, parameters *api.Project
 		change.Credential = &model.OriginCredential{User: body.OriginCredential.User, Token: body.OriginCredential.Token}
 	}
 	if body.Recipes != nil {
-		if err := c.refuseNeeds(body.Recipes); err != nil {
-			return nil, responseError(err)
-		}
 		change.Recipes = toRecipes(body.Recipes)
 	}
 	project, err := c.projects.Update(ctx, parameters.Name, change)
@@ -341,25 +330,6 @@ func (c *controllers) updateProject(ctx context.Context, parameters *api.Project
 		return nil, responseError(err)
 	}
 	return new(toProjectItem(*project)), nil
-}
-
-// refuseNeeds refuses the needs of a part while the server does not take them.
-func (c *controllers) refuseNeeds(recipes []api.Recipe) error {
-	if c.partNeeds {
-		return nil
-	}
-	fields := map[string]string{}
-	for index, recipe := range recipes {
-		for position, part := range recipe.Parts {
-			if part.Needs != nil {
-				fields[fmt.Sprintf("recipes[%d].parts[%d].needs", index, position)] = "this server does not run a part that needs another yet; leave needs out"
-			}
-		}
-	}
-	if len(fields) == 0 {
-		return nil
-	}
-	return &model.ValidationError{Fields: fields}
 }
 
 // replacement is a list a change replaces: nil when the request leaves it (absent, or JSON null),
