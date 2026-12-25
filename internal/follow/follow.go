@@ -535,8 +535,9 @@ type frameReader struct {
 	idleTimeout time.Duration
 	life        *life
 	asking      *time.Timer // the next ping, put off by what is heard
-	askedBy     time.Time   // the first ping's moment at the latest
-	asked       atomic.Bool // a ping went out
+	// askBy is the next ping's moment at the latest until a pong is seen, in Unix nanoseconds:
+	// the ping's goroutine moves it on, the reader's reads it.
+	askBy atomic.Int64
 }
 
 // prepare sets the first read deadline and takes pongs as signs of life.
@@ -571,20 +572,20 @@ func (r *frameReader) extendDeadline() {
 
 // askForLife pings a server that has been silent for a third of the idle timeout: its own pings
 // come every 30 s only, and a dead or frozen one sends nothing at all. A healthy server answers
-// at once. Each connection is also asked that long after it opened at the latest, whatever it
-// hears: a log that is never quiet that long would be asked no other time, and no pong would bind
-// it to the idle timeout. Not as it opens: a server done with a short log closes without waiting
+// at once. Until a pong is seen it is also asked every such third, whatever is heard: a log that
+// is never quiet that long would be asked no other time, a pong can be lost, and without one the
+// connection is not bound to the idle timeout. Not as it opens: a server done with a short log closes without waiting
 // for the reader, and a ping that reaches it then resets the connection, the log's end with it.
 // A connection bounded by the patience that has not been heard from is asked halfway through what
 // is left at the latest. The returned function stops the schedule.
 func (r *frameReader) askForLife() (stop func()) {
-	r.askedBy = time.Now().Add(r.quietBeforeAsking())
+	r.askBy.Store(time.Now().Add(r.quietBeforeAsking()).UnixNano())
 	wait := r.quietBeforeAsking()
 	if !r.life.silentUntil.IsZero() {
 		wait = min(wait, time.Until(r.life.silentUntil)/2)
 	}
 	r.asking = time.AfterFunc(wait, func() {
-		r.asked.Store(true)
+		r.askBy.Store(time.Now().Add(r.quietBeforeAsking()).UnixNano())
 		_ = r.connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(pongTimeout)) // a failed write shows in the next read
 	})
 	return func() { r.asking.Stop() }
@@ -594,10 +595,10 @@ func (r *frameReader) quietBeforeAsking() time.Duration { return r.idleTimeout /
 
 // untilAsking is the time to the next ping after a sign of life.
 func (r *frameReader) untilAsking() time.Duration {
-	if r.asked.Load() {
+	if *r.life.ponged {
 		return r.quietBeforeAsking()
 	}
-	return min(r.quietBeforeAsking(), time.Until(r.askedBy))
+	return min(r.quietBeforeAsking(), time.Until(time.Unix(0, r.askBy.Load())))
 }
 
 // sendPongs sends the server pongs of the follower's own, on one schedule for as long as the
