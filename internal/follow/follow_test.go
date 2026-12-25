@@ -167,7 +167,7 @@ func TestFollowGivesUpASilentConnectionAtTheIdleDeadline(t *testing.T) {
 
 func TestFollowKeepsAConnectionThatPings(t *testing.T) {
 	t.Parallel()
-	const idleTimeout = 250 * time.Millisecond
+	const idleTimeout = livingBound
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
 		// A ping every 25 ms for three idle timeouts: each ping pushes the deadline out. The gap
 		// between pings is a tenth of the deadline, so a runner busy under -race, which can hold
@@ -196,7 +196,14 @@ func TestFollowGivesUpAfterTheMaximumAttempts(t *testing.T) {
 		deaf(connection)
 	})
 
-	_, err := newFollower(t, server).Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+	// no connection here is to live, so the idle timeout is short
+	follower, err := follow.New(&follow.Options{
+		ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: 100 * time.Millisecond,
+		Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond, MaximumBackoff: 5 * time.Millisecond},
+	})
+	require.NoError(t, err)
+
+	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
 
 	require.ErrorContains(t, err, "gave up after 3 attempts at offset 0")
 	require.Len(t, server.offsets(), 3)
@@ -542,12 +549,17 @@ func (l *logServer) authorizations() []string {
 	return append([]string(nil), l.keys...)
 }
 
+// livingBound is the least a test gives a connection that is to live, the client's idle timeout
+// or a server's patience: a busy machine leaves a process without time for about a second, and a
+// shorter bound takes that for silence.
+const livingBound = time.Second
+
 func newFollower(t *testing.T, server *logServer) *follow.Follower {
 	t.Helper()
 	follower, err := follow.New(&follow.Options{
 		ServerURL:   server.server.URL,
 		APIKey:      apiKey,
-		IdleTimeout: 100 * time.Millisecond, Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond, MaximumBackoff: 5 * time.Millisecond},
+		IdleTimeout: livingBound, Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond, MaximumBackoff: 5 * time.Millisecond},
 	})
 	require.NoError(t, err)
 	return follower
@@ -609,7 +621,7 @@ func answer(connection *websocket.Conn, atLeast time.Duration) bool {
 // quiet.
 func TestFollowKeepsAServerThatAnswersItsPings(t *testing.T) {
 	t.Parallel()
-	const idleTimeout = 600 * time.Millisecond
+	const idleTimeout = livingBound
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, _ int) {
 		if answer(connection, 3*idleTimeout) {
 			sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 0})
@@ -639,7 +651,7 @@ func (w *slowOutput) Write(data []byte) (int, error) {
 // The time the output takes is no silence of the server.
 func TestFollowKeepsItsConnectionWhileTheOutputBlocks(t *testing.T) {
 	t.Parallel()
-	const idleTimeout = 600 * time.Millisecond
+	const idleTimeout = livingBound
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
 		if attempt > 0 {
 			return // a second connection: the assertions below say so
@@ -665,7 +677,7 @@ func TestFollowKeepsItsConnectionWhileTheOutputBlocks(t *testing.T) {
 // answered on for longer than the idle timeout was progress.
 func TestFollowOutlivesAQuietRunsDeadConnections(t *testing.T) {
 	t.Parallel()
-	const idleTimeout = 600 * time.Millisecond
+	const idleTimeout = livingBound
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
 		if attempt == 3 {
 			sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: 0})
@@ -1049,7 +1061,7 @@ func TestFollowDoesNotCountASilentEndAsProgressAfterAPing(t *testing.T) {
 		deaf(connection)
 	})
 	follower, err := follow.New(&follow.Options{
-		ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: 500 * time.Millisecond,
+		ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: livingBound,
 		Limits: patience.Limits{MaximumAttempts: 3, InitialBackoff: time.Millisecond, MaximumBackoff: 10 * time.Millisecond},
 	})
 	require.NoError(t, err)
@@ -1064,7 +1076,7 @@ func TestFollowDoesNotCountASilentEndAsProgressAfterAPing(t *testing.T) {
 // of its own.
 func TestFollowKeepsTheServerWhileTheOutputBlocks(t *testing.T) {
 	t.Parallel()
-	const idleTimeout, serversPatience = 600 * time.Millisecond, 900 * time.Millisecond
+	const idleTimeout, serversPatience = livingBound, livingBound * 3 / 2
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
 		if attempt > 0 {
 			return // a second connection: the assertions below say so
@@ -1105,7 +1117,7 @@ func TestFollowKeepsTheServerWhileTheOutputBlocks(t *testing.T) {
 // the server.
 func TestFollowKeepsItsConnectionWhileTheTakenBackLineBlocks(t *testing.T) {
 	t.Parallel()
-	const idleTimeout = 100 * time.Millisecond
+	const idleTimeout = livingBound // the line still blocks past five of them
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
 		if attempt > 0 {
 			return
@@ -1191,7 +1203,7 @@ func (w *firstWritesSlow) Write(data []byte) (int, error) {
 // long as one long write does: the pongs go on across them.
 func TestFollowKeepsTheServerWhileManyShortWritesBlock(t *testing.T) {
 	t.Parallel()
-	const idleTimeout, serversPatience, writes = 900 * time.Millisecond, 1200 * time.Millisecond, 10
+	const idleTimeout, serversPatience, writes = livingBound, livingBound * 4 / 3, 10
 	payload := bytes.Repeat([]byte("x"), 1<<20) // one frame, so many writes with no frame read between them
 	through := make(chan struct{})
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
@@ -1233,7 +1245,7 @@ func TestFollowKeepsTheServerWhileManyShortWritesBlock(t *testing.T) {
 // its start, after one that was answered, is given up at the idle timeout, not five times later.
 func TestFollowRemembersAPongAcrossConnections(t *testing.T) {
 	t.Parallel()
-	const idleTimeout = 500 * time.Millisecond
+	const idleTimeout = livingBound
 	var silentSince atomic.Int64
 	redialed := make(chan time.Time, 1)
 	server := newLogServer(t, func(connection *websocket.Conn, _ int64, attempt int) {
