@@ -8,6 +8,9 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 image := "ghcr.io/govengers/builder"
 version := `git describe --tags --always --dirty 2>/dev/null || echo dev`
 gotestsum := "go tool gotestsum"
+# Go compiles without debug data (DWARF) in every recipe: it is a fifth of the build cache, go test leaves it out of its
+# binaries anyway, and failures, panics and races name file and line without it. For a debugger, build outside of just
+export GOFLAGS := trim(env("GOFLAGS", "") + " -gcflags=all=-dwarf=false")
 # One PostgreSQL for the whole run, at an address stable per checkout (TST-016, TST-019)
 # The launcher, behind hack/postgrestest.sh: it makes the tmpfs target of the sandbox image's link first (B70, B90)
 postgrestest := "hack/postgrestest.sh"
