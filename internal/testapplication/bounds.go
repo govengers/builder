@@ -34,16 +34,11 @@ var callers = map[string]string{
 	"(*socket).spawn.":       "answers what a socket asks for",
 }
 
-// LogStreamDetacher is the entry of detachers for the log's stream, which a test that follows a
-// unit's log holds in use.
-const LogStreamDetacher = "internal/controller.(*LogController).serve"
-
 // detachers are the functions that cut a caller's context loose from its request
 // (context.WithoutCancel), named by a part of their name, each with what ends the wait instead. A
 // caller's detached context passes with one of them on the stack only.
 var detachers = map[string]string{
 	"github.com/govengers/livewire.(*Engine).": "livewire runs a call to its end once begun: nothing but the database ends it",
-	LogStreamDetacher:                          "the log's stream ends it when its reader is gone or the server stops",
 }
 
 // agentSocket begins the functions of the agents' socket, which no caller's end cuts.

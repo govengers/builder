@@ -122,7 +122,6 @@ func TestTheCLIReadsUnitAndBuildLogsFromTheServer(t *testing.T) {
 	require.Eventually(t, func() bool { return strings.Contains(whole.stderr.String(), "TestA") }, 20*time.Second, 20*time.Millisecond)
 	stop()
 	<-whole.done
-	require.NotContains(t, application.UnusedExemptions(), testapplication.LogStreamDetacher, "the log's stream reads on a context of its own")
 }
 
 // runningCLI is one `builder` command on a goroutine of its own, its output readable meanwhile.

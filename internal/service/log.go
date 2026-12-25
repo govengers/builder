@@ -126,11 +126,20 @@ var ErrTakenBack = errors.New("the unit was taken back from its agent")
 // ErrUnitWaits is a unit no agent has taken yet: its log comes (AwaitLog).
 var ErrUnitWaits = fmt.Errorf("the unit waits for an agent: %w", model.ErrNotFound)
 
-// AwaitLog asks follow again, on the backoff ladder, while it answers ErrUnitWaits.
+// AwaitLog asks follow again, on the backoff ladder, while it answers ErrUnitWaits. ctx is the
+// reader's, which no request's end cuts, so each look has a bound of its own; one it cut is
+// looked again at the next turn.
 func AwaitLog(ctx context.Context, follow func(ctx context.Context) (*LogReader, error)) (*LogReader, error) {
+	return awaitLog(ctx, recordAttemptTimeout, follow)
+}
+
+func awaitLog(ctx context.Context, bound time.Duration, follow func(ctx context.Context) (*LogReader, error)) (*LogReader, error) {
 	for rung := 1; ; rung++ {
-		reader, err := follow(ctx)
-		if !errors.Is(err, ErrUnitWaits) {
+		looking, cancel := context.WithTimeout(ctx, bound)
+		reader, err := follow(looking)
+		cut := err != nil && errors.Is(looking.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		cancel()
+		if !cut && !errors.Is(err, ErrUnitWaits) {
 			return reader, err
 		}
 		if err := sleep(ctx, min(retryBackoff(rung), readerLook)); err != nil {
