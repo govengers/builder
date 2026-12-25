@@ -1,51 +1,63 @@
 #!/usr/bin/env bash
-# hack/e2e-suite.sh against a binary of its own: what the binary gets, and that each way a suite ends is the
-# package's outcome and the script's status, the ways without a last line of the binary's included.
+# hack/e2e-suite.sh with the planted outcomes of hack/testdata/e2e-suite, read by gotestsum as the suite's
+# recipe reads it: what is bad ends red and names its test, a run without a test is not green, and the binary
+# gets the flags it must. Run by `just script-test`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+go test -c -buildvcs=false -o "$work/suite.test" ./hack/testdata/e2e-suite
 
-cat > "$work/suite" <<'SUITE'
-#!/usr/bin/env bash
-printf '%s\n' "$@" > "$ARGUMENTS"
-printf '\026=== RUN   TestA\n' # a marked line first: test2json then takes marked lines alone for its own
-case "$END" in
-    pass) printf '\026PASS\n' ;;
-    exit) exit 2 ;;
-    kill) kill -9 $$ ;;
-esac
-SUITE
-chmod +x "$work/suite"
-
+failures=0
 fail() {
     echo "e2e-suite_test: $1" >&2
-    cat "$work/events" "$work/arguments" >&2
-    exit 1
+    cat "$work/output" >&2
+    failures=1
 }
 
-# ends runs the script over a suite that ends as $1 says and holds its status and the package's outcome.
-ends() {
-    local status=0
-    END="$1" ARGUMENTS="$work/arguments" hack/e2e-suite.sh "$work/suite" -run '^TestA' -v -test.v -parallel=4 \
-        > "$work/events" 2> /dev/null || status=$?
-    [ "$status" -eq "$2" ] || fail "$1: status $status, not $2"
-    grep -q "\"Action\":\"$3\",\"Package\":\"github.com/govengers/builder/test/e2e\",\"Elapsed\"" "$work/events" ||
-        fail "$1: the package's outcome is not $3"
+# suite runs the planted suite with go test's flags "${@}" and leaves its status, output and events.
+suite() {
+    status=0
+    go tool gotestsum --format testname --jsonfile "$work/events" --raw-command -- \
+        hack/e2e-suite.sh "$work/suite.test" "$@" > "$work/output" 2>&1 || status=$?
 }
 
-ends pass 0 pass
-ends exit 1 fail
-ends kill 1 fail
+# package_is holds the package's own outcome, which gotestsum's status follows.
+package_is() {
+    grep -q "\"Action\":\"$1\",\"Package\":\"github.com/govengers/builder/test/e2e\",\"Elapsed\"" "$work/events" ||
+        fail "$2: the package's outcome is not $1"
+}
 
-diff - "$work/arguments" <<'ARGUMENTS' || fail "the flags the binary got"
--test.v=test2json
--test.paniconexit0
--test.count=1
--test.shuffle=on
--test.timeout=10m
--test.run
-^TestA
--test.parallel=4
-ARGUMENTS
+# red holds a run to a red end that names the test $1.
+red() {
+    local name="$1"
+    shift
+    suite "$@"
+    [ "$status" -ne 0 ] || fail "$name: green"
+    grep -q "=== FAIL: test/e2e $name " "$work/output" || fail "$name: not named among the failed"
+    package_is fail "$name"
+}
+
+red TestFail -run '^TestFail$'
+red TestSub/inner -run '^TestSub$'
+red TestPanic -run '^TestPanic$'
+red TestExitZero -run '^TestExitZero$'
+red TestExitThree -run '^TestExitThree$'
+red TestHang -run '^TestHang$' -timeout 2s
+# -v would take the marks from the events, by which a failed test is told from its output
+red TestFail -v -test.v -run '^TestFail$'
+
+suite -run '^TestPass$'
+[ "$status" -eq 0 ] || fail "a passing test: status $status"
+package_is pass "a passing test"
+
+for flags in "-run ^TestNone$" "-run ^TestPass$ -skip ^TestPass$"; do
+    # shellcheck disable=SC2086 # the flags are words
+    suite $flags
+    [ "$status" -ne 0 ] || fail "$flags: green without a test"
+    grep -q "no test ran" "$work/output" || fail "$flags: does not say that no test ran"
+    package_is fail "$flags"
+done
+
+[ "$failures" -eq 0 ] || exit 1
 echo "e2e-suite: ok"
