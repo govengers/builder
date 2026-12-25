@@ -143,7 +143,7 @@ func TestAKeptPushWhoseBodyNeverEndsIsTaken(t *testing.T) {
 	kept, remote, answered := slowLink(t, func(_, answered <-chan struct{}) error {
 		select {
 		case <-answered:
-		case <-time.After(longPastTheEnd):
+		case <-time.After(longPastTheEnd): //nolint:forbidigo // the lateness is what is tested
 		}
 		return io.EOF
 	})

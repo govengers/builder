@@ -400,16 +400,16 @@ func TestTheDismissalTakesWhatIsOpenAtOnceAndWaitsForNoBlockedClose(t *testing.T
 	blocked := make(chan struct{})
 	connection := &closedConnection{blocked: blocked}
 	hub, armed := pausedHub(true, connection)
-	resumed, reset := make(chan struct{}), make(chan struct{})
+	reset := make(chan struct{})
 	hub.OnDismissal(func() func() {
-		go func() {
-			defer close(resumed)
-			hub.Restored()
-		}()
-		select {
-		case <-resumed:
-			t.Error("a resume came between the pause's check and the snapshot")
-		case <-time.After(100 * time.Millisecond): //nolint:forbidigo // that nothing happens has no event
+		// a resume takes the dismissal's lock and a new connection the hub's: neither comes between
+		if hub.dismissal.mutex.TryLock() {
+			hub.dismissal.mutex.Unlock()
+			t.Error("a resume can come between the pause's check and the snapshot")
+		}
+		if hub.mutex.TryLock() {
+			hub.mutex.Unlock()
+			t.Error("a connection can come while the snapshot is taken")
 		}
 		return func() { close(reset) }
 	})
@@ -426,7 +426,6 @@ func TestTheDismissalTakesWhatIsOpenAtOnceAndWaitsForNoBlockedClose(t *testing.T
 	}
 	close(blocked)
 	<-dismissed
-	<-resumed
 }
 
 // A leader with standbys that pauses tells no agent to forget what it read ended (B162).

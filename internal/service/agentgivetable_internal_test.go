@@ -341,7 +341,7 @@ func TestAGivenAssignmentIsSentOnceAndWatchedAtItsFence(t *testing.T) {
 				close(read)
 				select {
 				case <-done:
-				case <-time.After(50 * time.Millisecond): // a writer that waits for the pause's end
+				case <-time.After(50 * time.Millisecond): //nolint:forbidigo // room for a writer that waits for the pause's end, nothing is asserted
 				}
 			}
 			fixture.resume(t)

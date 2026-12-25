@@ -90,10 +90,15 @@ func TestARestrictedAgentGetsItsProjectsAlone(t *testing.T) {
 	agent.Capacity(4, 4, 0)
 
 	foreign := requestRef(t, application, commit)
-	time.Sleep(time.Second) //nolint:forbidigo // past the image wait: nothing happens is what the test shows
-	requireQueued(t, application, foreign)
+	require.Eventually(t, func() bool {
+		_, waiting := application.Execution.Dispatcher.Counts()
+		return waiting == 1
+	}, testapplication.AwaitDeadline, 5*time.Millisecond)
+	time.Sleep(time.Second) //nolint:forbidigo // past the image wait, which has to pass; a later look is as good
 	own := requestOther()
 	require.Equal(t, "other", agent.assigned(t, own).ProjectName)
+	_, waiting := application.Execution.Dispatcher.Counts()
+	require.Equal(t, 1, waiting, "the walk that took the own run passed the foreign one over")
 	requireQueued(t, application, foreign)
 
 	listed, err := application.Client(t, testapplication.AdminKey).GetAgents(t.Context())
@@ -138,12 +143,14 @@ func TestTheSharesOfTwoBacklogsWithAProjectOnlyOneAgentTakes(t *testing.T) {
 		_, waiting := application.Execution.Dispatcher.Counts()
 		return waiting == 3
 	}, 10*time.Second, 10*time.Millisecond)
-	time.Sleep(time.Second) //nolint:forbidigo // past the image wait of each: none is passed over for it
+	time.Sleep(time.Second) //nolint:forbidigo // past the image wait of each, which has to pass: none is passed over for it
 
 	restricted.Capacity(1, 1, 0)
 	restricted.assigned(t, firstOther)
 	open.Capacity(1, 1, 0)
 	open.assigned(t, own) // secondOther is the restricted agent's to take next
+	_, waiting := application.Execution.Dispatcher.Counts()
+	require.Equal(t, 1, waiting)
 	requireQueued(t, application, secondOther)
 }
 
@@ -477,11 +484,11 @@ func unitRows(t *testing.T, setup unitsRunSetup) (rows int) {
 	return rows
 }
 
-// requireNoAssign reads the agent's frames for a second: none of them assigns.
+// requireNoAssign reads the agent's frames until noEventWait brings none: none of them assigns.
 func requireNoAssign(t *testing.T, agent *testapplication.FakeAgent) {
 	t.Helper()
 	for {
-		frame, err := agent.Next(time.Second)
+		frame, err := agent.Next(noEventWait) // no event says that no assign is still to come
 		if err != nil {
 			return
 		}

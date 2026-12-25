@@ -145,10 +145,8 @@ func TestACapacityThatCrossesAnAssignmentFreesNoSlotTwice(t *testing.T) {
 	require.Equal(t, first, assign.Assignment)
 
 	second := requestRef(t, application, commit)
-	agent.Capacity(2, 1, 0)            // counted before it processed seq 1: still one free in its eyes
-	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
-	waiting := awaitRun(t, application, second, func(model.Run) bool { return true })
-	require.Equal(t, model.RunStateQueued, waiting.State, "the one free slot is seq 1's")
+	agent.Capacity(2, 1, 0)                            // counted before it processed seq 1: still one free in its eyes
+	requireStillWaiting(t, application, agent, second) // the one free slot is seq 1's
 
 	agent.Capacity(2, 1, 1) // processed seq 1, one slot still free
 	agent.Read(protocol.TypeAssign, &assign)
@@ -263,7 +261,8 @@ func TestAnotherAgentCannotFinishARun(t *testing.T) {
 
 	red, green := 1, 0
 	other.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "red", ExitCode: &red}})
-	time.Sleep(300 * time.Millisecond) //nolint:forbidigo // nothing happens is what the test shows
+	other.AwaitTaken() // the report is taken: it is on its way, to its end without a verdict
+	require.Eventually(t, func() bool { return !application.Execution.Dispatcher.VerdictPending(run) }, testapplication.AwaitDeadline, 5*time.Millisecond)
 	require.Equal(t, model.RunStateRunning, awaitRun(t, application, run, func(model.Run) bool { return true }).State)
 	owner.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: assign.Fence, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &green}})
 	finished := awaitRun(t, application, run, func(run model.Run) bool { return run.State == model.RunStateFinished })

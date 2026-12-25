@@ -49,6 +49,25 @@ func (d *Dispatcher) OffersInFlight() int {
 // Lists says whether a listing of the owed logs runs or was asked for.
 func (s *UnitLogService) Lists() bool { return s.listing.again(uuid.Nil) != nil }
 
+// Held says whether the project's lock is taken now.
+func (l *ProjectLocks) Held(project uuid.UUID) bool {
+	token, known := l.locks.Load(project)
+	return known && len(token.(chan struct{})) == 1 //nolint:forcetypeassert // the map holds these only
+}
+
+// VerdictPending says whether a report of the run is on its way to its verdict.
+func (d *Dispatcher) VerdictPending(run uuid.UUID) bool {
+	agents := d.agents.(*AgentDispatch)
+	agents.mutex.Lock()
+	defer agents.mutex.Unlock()
+	for registered := range agents.verdicts {
+		if registered.run == run {
+			return true
+		}
+	}
+	return false
+}
+
 // OnFound calls hook once FollowUnit read the attempt, before it follows the attempt's log.
 func (s *LogService) OnFound(hook func()) { s.found = hook }
 
