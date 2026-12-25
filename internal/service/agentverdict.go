@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"time"
 
@@ -141,7 +142,7 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 		if err != nil && d.reportedAgain(verdict, reports) {
 			continue // a newer report came meanwhile: it is written next, at once
 		}
-		if d.verdictDone(ctx, registered, verdict, finished, writtenVerdict{end: written, err: err}) {
+		if d.verdictDone(ctx, registered, verdict, finished, writtenVerdict{end: written, err: err, reports: reports}) {
 			return
 		}
 		we.Err("run.finish_error", err)
@@ -153,7 +154,9 @@ func (d *AgentDispatch) finish(ctx context.Context, registered verdictKey, verdi
 
 // verdictDone takes a verdict's attempt that wrote, or that the record refused for good, and says
 // whether the verdict is done: written (a build's or unit's settled at once, an M3 run's by its
-// run's end), refused for an assignment the record moved past (settled), or failed for good.
+// run's end), refused for an assignment the record moved past (settled), or failed for good. A
+// refusal or failure speaks of the report that was written alone: another one that came since
+// stays registered, and the verdict is not done.
 func (d *AgentDispatch) verdictDone(
 	ctx context.Context, registered verdictKey, verdict *pendingVerdict, finished protocol.Finished, written writtenVerdict,
 ) bool {
@@ -164,6 +167,7 @@ func (d *AgentDispatch) verdictDone(
 		return true
 	}
 	_, unit := d.unitAssignment(run)
+	done := true
 	switch {
 	case err == nil:
 		d.forget(registered, verdict)
@@ -177,12 +181,12 @@ func (d *AgentDispatch) verdictDone(
 		}
 		we.Success()
 	case unit && errors.Is(err, model.ErrConflict):
-		return d.unitRefused(ctx, registered, verdict, finished)
+		return d.unitRefused(ctx, registered, verdict, finished, written.reports)
 	case errors.Is(err, model.ErrConflict) || errors.Is(err, model.ErrNotFound):
 		d.markAsRecorded(ctx, run)
 		// A run the record moved past, or an assignment the dispatch no longer has (a build's or
 		// unit's that ended): the record says which, and an ended one is settled.
-		d.forget(registered, verdict)
+		done = d.forgetUnlessReported(registered, verdict, written.reports, finished)
 		d.movedAlready(ctx, verdict.key, finished)
 		if !d.settleRepeated(ctx, verdict.key, verdict.generation, finished) && errors.Is(err, model.ErrNotFound) {
 			we.Failure(err)
@@ -190,18 +194,19 @@ func (d *AgentDispatch) verdictDone(
 		}
 		we.Bool("run.finish_repeated", true).Success()
 	case finalError(err):
-		d.forget(registered, verdict)
+		done = d.forgetUnlessReported(registered, verdict, written.reports, finished)
 		we.Failure(err)
 	default:
 		return false
 	}
-	return true
+	return done
 }
 
 // unitRefused takes a build's or unit's verdict its guard refused, by what the record shows: an
 // ended one is settled under the fence the agent named; one still held is another fence's or
-// agent's report, answered nothing. It says whether the verdict is done: not while the read fails.
-func (d *AgentDispatch) unitRefused(ctx context.Context, registered verdictKey, verdict *pendingVerdict, finished protocol.Finished) bool {
+// agent's report, answered nothing. It says whether the verdict is done: not while the read fails,
+// nor when the agent reported something else since reports.
+func (d *AgentDispatch) unitRefused(ctx context.Context, registered verdictKey, verdict *pendingVerdict, finished protocol.Finished, reports int) bool {
 	we := wideevent.FromContext(ctx)
 	reading, cancel := context.WithTimeout(ctx, d.attemptTimeout)
 	defer cancel()
@@ -210,17 +215,17 @@ func (d *AgentDispatch) unitRefused(ctx context.Context, registered verdictKey, 
 		we.Err("run.settle_error", err)
 		return false
 	}
-	d.forget(registered, verdict)
+	done := d.forgetUnlessReported(registered, verdict, reports, finished)
 	if assignment.Held() {
 		if assignment.Agent != verdict.key || assignment.Fence != finished.Fence {
 			d.forgetUndue(settlePair{agent: verdict.key, assignment: registered.run, fence: finished.Fence}, verdict.generation)
 		}
 		we.Bool("run.finish_refused", true).Success()
-		return true
+		return done
 	}
 	d.readUnitEnded(ctx, *assignment, verdict.key, finished.Fence)
 	we.Bool("run.finish_repeated", true).Success()
-	return true
+	return done
 }
 
 // awaitVerdict waits before a verdict's next attempt: its backoff, or a wake (a resume, a newer
@@ -253,6 +258,8 @@ func (d *AgentDispatch) reportedAgain(verdict *pendingVerdict, reports int) bool
 type writtenVerdict struct {
 	end writtenEnd
 	err error
+	// reports is how often the verdict had been reported when the written report was taken.
+	reports int
 }
 
 // writtenEnd is the row a verdict's write left: a build's or unit's assignment, or an M3 run.
@@ -315,7 +322,7 @@ func (d *AgentDispatch) writeVerdict(ctx context.Context, verdict *pendingVerdic
 		ended, err := d.finishUnit(attempt, finished.Assignment, reported, d.decidedOf(verdict.results))
 		return writtenEnd{assignment: ended}, err
 	}
-	written, err := d.runs.FinishOnAgent(attempt, finished.Assignment, reported)
+	written, err := d.finishOnAgent(attempt, finished.Assignment, reported)
 	if err == nil {
 		d.stages.ObserveStages(wideevent.FromContext(ctx), written) // B99: with the stages the leader saw
 	}
@@ -329,6 +336,22 @@ func (d *AgentDispatch) forget(registered verdictKey, verdict *pendingVerdict) {
 	if d.verdicts[registered] == verdict {
 		delete(d.verdicts, registered)
 	}
+}
+
+// forgetUnlessReported is forget for the report written, which the record refused. Another one
+// the agent sent since reports, as of another fence, stays to be written; a repeat of the same
+// one would only be refused again. It says whether it forgot.
+func (d *AgentDispatch) forgetUnlessReported(registered verdictKey, verdict *pendingVerdict, reports int, written protocol.Finished) bool {
+	d.mutex.Lock()
+	defer d.mutex.Unlock()
+	if d.verdicts[registered] != verdict {
+		return true
+	}
+	if verdict.reports != reports && !reflect.DeepEqual(verdict.finished, written) {
+		return false
+	}
+	delete(d.verdicts, registered)
+	return true
 }
 
 // settleRepeated answers a `finished` the record refused with `settled`, if the record has moved

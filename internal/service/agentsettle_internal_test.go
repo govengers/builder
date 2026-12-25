@@ -269,7 +269,7 @@ func TestARefusedReportOfAUnitAnotherHoldsLeavesNoEntry(t *testing.T) {
 	taking.dispatch.mutex.Unlock()
 	registered := verdictKey{run: taking.id, agent: taking.agent.key}
 
-	require.True(t, taking.dispatch.unitRefused(t.Context(), registered, &pendingVerdict{key: taking.agent.key}, finished))
+	require.True(t, taking.dispatch.unitRefused(t.Context(), registered, &pendingVerdict{key: taking.agent.key}, finished, 0))
 
 	require.Empty(t, taking.connection.frames)
 	require.Empty(t, taking.dispatch.settles)
