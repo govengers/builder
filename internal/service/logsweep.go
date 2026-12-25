@@ -35,6 +35,8 @@ type LogSweep struct {
 	// Named tells the standbys of a log that is whole here.
 	Named   func(name string, size int64)
 	Emitter wideevent.Emitter
+	// WithTimeout is context.WithTimeout but in a test.
+	WithTimeout boundedBy
 }
 
 // sweep is what one leading period knows of the logs that ended within the window: the first
@@ -42,8 +44,9 @@ type LogSweep struct {
 // end committed late; what was not over then is asked by its id until it is. A log named at its
 // recorded length is done, any other is looked at here again and again until the window is over.
 type sweep struct {
-	with LogSweep
-	logs *EndedLogs
+	with   LogSweep
+	within boundedBy
+	logs   *EndedLogs
 	// looked is when the last look that answered began, zero before the first.
 	looked     time.Time
 	open, done map[string]*sweptLog
@@ -61,7 +64,7 @@ type sweptLog struct {
 // ends with its context.
 func (e *EndedLogs) Sweep(with LogSweep) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
-		period := &sweep{with: with, logs: e, open: map[string]*sweptLog{}, done: map[string]*sweptLog{}}
+		period := &sweep{with: with, within: boundedByDefault(with.WithTimeout), logs: e, open: map[string]*sweptLog{}, done: map[string]*sweptLog{}}
 		every := time.NewTicker(logSweepEvery)
 		defer every.Stop()
 		for {
@@ -97,7 +100,7 @@ func (s *sweep) look(ctx context.Context, began time.Time) {
 	if !s.looked.IsZero() {
 		within = min(within, began.Sub(s.looked)+logSweepMargin)
 	}
-	ends, err := s.with.Ended(ctx, within)
+	ends, err := s.ended(ctx, within)
 	if err != nil {
 		s.failed(ctx, err)
 		return
@@ -119,6 +122,20 @@ func (s *sweep) look(ctx context.Context, began time.Time) {
 	}
 }
 
+// ended is one bounded read of the logs that ended.
+func (s *sweep) ended(ctx context.Context, within time.Duration) ([]model.LogEnd, error) {
+	ctx, cancel := s.within(ctx, recordAttemptTimeout)
+	defer cancel()
+	return s.with.Ended(ctx, within)
+}
+
+// page is one bounded read of how the logs of these runs stand.
+func (s *sweep) page(ctx context.Context, runs []uuid.UUID) ([]model.LogEnd, error) {
+	ctx, cancel := s.within(ctx, recordAttemptTimeout)
+	defer cancel()
+	return s.logs.record(ctx, runs)
+}
+
 // lookAgain asks how the logs stand that ended and were not over: a units run is over once the
 // server owes it nothing, which may be long after its end.
 func (s *sweep) lookAgain(ctx context.Context) {
@@ -129,7 +146,7 @@ func (s *sweep) lookAgain(ctx context.Context) {
 		}
 	}
 	for page := range slices.Chunk(owed, logEndsPage) {
-		ends, err := s.logs.record(ctx, page)
+		ends, err := s.page(ctx, page)
 		if err != nil {
 			s.failed(ctx, err)
 			return
