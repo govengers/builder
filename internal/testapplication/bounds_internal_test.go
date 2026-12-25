@@ -2,6 +2,8 @@ package testapplication
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -78,5 +80,36 @@ func TestTheWatchReportsWhatHasNoBound(t *testing.T) {
 		own := newBoundWatch(silentTracer{})
 		send(own, context.Background())
 		require.Empty(t, own.unbounded(), "%s of the test's own", name)
+	}
+}
+
+// A caller's goroutine is let through on its request's context, which the caller's end cuts, and
+// not on one cut loose from it, outside the detachers.
+func TestAContextCutLooseFromARequestIsReported(t *testing.T) {
+	t.Parallel()
+	for name, one := range map[string]struct {
+		on       func(request context.Context) context.Context
+		reported int
+	}{
+		"the request's": {func(request context.Context) context.Context { return request }, 0},
+		"one cut loose": {context.WithoutCancel, 1},
+		"one below that": {func(request context.Context) context.Context {
+			below, release := context.WithCancel(context.WithoutCancel(request))
+			t.Cleanup(release)
+			return below
+		}, 1},
+	} {
+		watched := newBoundWatch(silentTracer{})
+		served := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, request *http.Request) {
+			watched.TraceQueryStart(one.on(request.Context()), nil, pgx.TraceQueryStartData{SQL: "SELECT 1"})
+		}))
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, served.URL, nil)
+		require.NoError(t, err)
+		response, err := served.Client().Do(request)
+		require.NoError(t, err)
+		require.NoError(t, response.Body.Close())
+		served.Close()
+
+		require.Len(t, watched.unbounded(), one.reported, name)
 	}
 }
