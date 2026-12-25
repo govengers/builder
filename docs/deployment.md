@@ -361,10 +361,11 @@ only ended processes called `postgres`; each takes a process number until the in
 kubelet sets no `podPidsLimit`, the pod has no limit of its own, only the node's applies, about 8,000 per GiB of memory:
 that is weeks at that rate, and then the whole node cannot start processes. A `dd` ended while it was still loading
 stays as an ended process too. Two limits. Where a probe looks at a hung write 5 s or more later than usual, the kill
-can come with the second failure; the pod may then still count as ready, and the operator waits. PostgreSQL has ended by
-then, so the first command below fails; the second one, deleting the pod, lets the operator go on (read in the
-operator's source, not tried). On a node where starting a program takes about 8 s or more, the question to the instance
-manager fails by its time limit, and after four such probes in a row a healthy PostgreSQL is restarted.
+can come with the second failure. Tried with the primary's disk frozen and PostgreSQL ended by hand before the first
+readiness failure: readiness still failed three times, and the operator failed over by itself. Should it wait all the
+same, the pod still ready, delete the pod: `kubectl delete pod <primary> --grace-period=5 --wait=false` (not tried for
+this case). On a node where starting a program takes about 8 s or more, the question to the instance manager fails by
+its time limit, and after four such probes in a row a healthy PostgreSQL is restarted.
 
 **By hand**, when the primary hangs and nothing takes over, end PostgreSQL in it, then delete its pod:
 
@@ -388,9 +389,19 @@ anew:
    same instance twice, and not the broken one.
 2. On that primary, `select application_name, state from pg_stat_replication` has to show the third instance as
    `streaming`. Otherwise stop: the broken one may be needed.
-3. `kubectl annotate pod <broken> alpha.cnpg.io/unrecoverable=true`. The operator deletes the instance's volumes and
-   pod and makes it anew; it refuses for the primary. A storage class that keeps its volumes leaves the old one on the
-   node, to be removed by hand.
+3. Where the storage class keeps its volumes (reclaim policy `Retain`), set the volumes of the broken instance, and
+   only those, to `Delete`, or they stay on the node: `kubectl get pv` names them by their claims, `<broken>` and
+   `<broken>-wal` where the log has a volume of its own; then for each
+   `kubectl patch pv <volume> -p '{"spec":{"persistentVolumeReclaimPolicy":"Delete"}}'`.
+4. `kubectl annotate pod <broken> alpha.cnpg.io/unrecoverable=true`. The operator deletes the instance's volumes and
+   pod and makes it anew from the primary, under the same name; it refuses for the primary.
+5. If it does not stream after a minute, run `select phase from pg_stat_progress_basebackup` on the primary. Where it
+   says "waiting for checkpoint to finish", run `CHECKPOINT` there: the copy begins with a checkpoint that PostgreSQL
+   spreads over up to 4.5 minutes on a busy database, and one by hand ends the wait at the price of a burst of writes.
+
+Tried with operator 1.30.3 and a database of 3 GB: the instance streamed again 52 s after the annotation, and no
+commit acknowledged meanwhile was lost. Step 5 was not needed there; `CHECKPOINT` ending the wait was tried with
+PostgreSQL alone.
 
 Leadership: one server per data directory leads one database. The data directory's flock admits one process;
 a second one on the same directory waits for it as a standby, says so on the wide event `startup.data_lock`,
