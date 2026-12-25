@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/client/git"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
@@ -361,6 +362,37 @@ func TestACountItsCallersDeadlineCutIsNotAnotherRunsAnswer(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, model.RunStateQueued, taken.State, "the waiter counted again, never errored by the leader's cut")
 	require.NotNil(t, taken.TreeTotals)
+}
+
+// hungTrees answers no walk before its context ends.
+type hungTrees struct{ *git.Repositories }
+
+func (h hungTrees) Walk(ctx context.Context, _ uuid.UUID, _ string, _ model.TreeBounds) (model.TreeTotals, error) {
+	<-ctx.Done()
+	return model.TreeTotals{}, ctx.Err()
+}
+
+// A count cut by a bound its caller has without a deadline ran out of the caller's time, not of
+// its own: the run says how long it had, never the count's timeout, which did not pass.
+func TestACountCutByItsCallersBoundDoesNotNameTheCountsTimeout(t *testing.T) {
+	t.Parallel()
+	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
+		Idle: true, CountTimeout: heldCountTimeout,
+		Trees: func(remote *git.Repositories) service.Trees { return hungTrees{remote} },
+	})
+	_, commit := project(t, application)
+	waiting := requestWaiting(t, application, commit)
+	ctx, cancel := database.BoundContext(t.Context(), 2*time.Second)
+	defer cancel()
+
+	_, err := application.Execution.Intake.Reconcile(ctx, waiting)
+
+	require.NoError(t, err)
+	ended, err := application.Runs.ByID(t.Context(), waiting.ID)
+	require.NoError(t, err)
+	require.Equal(t, model.VerdictErrored, ended.Verdict)
+	require.Contains(t, ended.Summary, "not within")
+	require.NotContains(t, ended.Summary, heldCountTimeout.String())
 }
 
 // deadlineTrees answers every walk at once, with no files, and hands over its context's deadline.

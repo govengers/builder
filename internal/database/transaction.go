@@ -28,32 +28,6 @@ func CommitContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithDeadline(context.WithoutCancel(ctx), deadline)
 }
 
-// BoundContext is ctx cancelled after bound, with context.DeadlineExceeded as its cause, for work
-// that commits. It carries no deadline, unlike context.WithTimeout: CommitContext takes a deadline
-// for the commit's own, so a commit that began late in the bound got less than CommitTimeout, and a
-// slow database left its outcome unknown. Here the statements are cut at bound, and a commit that
-// began keeps its time.
-func BoundContext(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc) {
-	cut := time.Now().Add(bound)
-	if above, bounded := BoundOf(ctx); bounded && above.Before(cut) {
-		cut = above
-	}
-	bounded, cancel := context.WithCancelCause(context.WithValue(ctx, boundKey{}, cut))
-	timer := time.AfterFunc(bound, func() { cancel(context.DeadlineExceeded) })
-	return bounded, func() {
-		timer.Stop()
-		cancel(context.Canceled)
-	}
-}
-
-type boundKey struct{}
-
-// BoundOf is when BoundContext cuts ctx, and whether one of its contexts lies above ctx.
-func BoundOf(ctx context.Context) (time.Time, bool) {
-	cut, bounded := ctx.Value(boundKey{}).(time.Time)
-	return cut, bounded
-}
-
 // Beginner begins a transaction: a pool, a connection taken from one, a pgx connection.
 type Beginner interface {
 	Begin(ctx context.Context) (pgx.Tx, error)

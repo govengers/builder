@@ -2,6 +2,7 @@ package database_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -31,13 +32,63 @@ func TestABoundCutsStatementsAndLeavesACommitItsTime(t *testing.T) {
 	})
 
 	require.NoError(t, err, "the commit took longer than the bound had left")
-	require.ErrorIs(t, context.Cause(bounded), context.DeadlineExceeded)
+	require.ErrorIs(t, bounded.Err(), context.DeadlineExceeded)
 
 	short, stop := database.BoundContext(t.Context(), 100*time.Millisecond)
 	defer stop()
 	began := time.Now()
 	_, err = connection.Exec(short, "SELECT pg_sleep(30)")
 
-	require.Error(t, err)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "a cut statement does not look like a stop")
 	require.Less(t, time.Since(began), 10*time.Second, "a statement that hangs is cut")
+}
+
+// Whoever asks a context why it ended tells a cut by its bound from a stop, also through the
+// children the standard library makes of it.
+func TestABoundsEndReadsAsADeadlineAndAStopAsACancel(t *testing.T) {
+	t.Parallel()
+	ended := func(t *testing.T, ctx context.Context, want error) {
+		t.Helper()
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Second):
+			t.Fatal("the context did not end")
+		}
+		require.ErrorIs(t, ctx.Err(), want)
+		require.ErrorIs(t, context.Cause(ctx), want)
+	}
+	above, stop := context.WithCancelCause(t.Context())
+	defer stop(nil)
+
+	bounded, cancel := database.BoundContext(above, 50*time.Millisecond)
+	defer cancel()
+	cancelled, drop := context.WithCancel(bounded)
+	defer drop()
+	timed, release := context.WithTimeout(bounded, time.Hour)
+	defer release()
+	for _, ctx := range []context.Context{bounded, cancelled, timed} {
+		ended(t, ctx, context.DeadlineExceeded)
+	}
+	_, deadlined := bounded.Deadline()
+	require.False(t, deadlined)
+	stop(errors.New("later"))
+	require.ErrorIs(t, context.Cause(bounded), context.DeadlineExceeded, "the parent's later end changes nothing")
+
+	stopping, end := context.WithCancel(t.Context())
+	followed, unfollow := database.BoundContext(stopping, time.Hour)
+	defer unfollow()
+	child, forget := context.WithCancel(followed)
+	defer forget()
+	end()
+	require.ErrorIs(t, followed.Err(), context.Canceled, "at once, not a moment later")
+	ended(t, followed, context.Canceled)
+	ended(t, child, context.Canceled)
+
+	late, over := database.BoundContext(stopping, time.Hour)
+	defer over()
+	require.ErrorIs(t, late.Err(), context.Canceled)
+
+	released, give := database.BoundContext(t.Context(), time.Hour)
+	give()
+	ended(t, released, context.Canceled)
 }

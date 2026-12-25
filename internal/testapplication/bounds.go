@@ -141,7 +141,7 @@ func (a *Application) UnusedExemptions() []string {
 // Resume resumes the dispatcher as the leadership does: with the bound of one attempt.
 func (a *Application) Resume(t *testing.T, dispatcher *service.Dispatcher) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), leadership.ResumeAttemptTimeout)
+	ctx, cancel := database.BoundContext(context.WithoutCancel(t.Context()), leadership.ResumeAttemptTimeout)
 	defer cancel()
 	require.NoError(t, dispatcher.Resume(ctx))
 }

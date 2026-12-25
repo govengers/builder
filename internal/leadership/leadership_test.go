@@ -1081,3 +1081,30 @@ func TestAcquiredAtIsTakenWithTheLock(t *testing.T) {
 	require.NoError(t, testapplication.Receive(t, acquired, leaderEvent, "the acquisition"))
 	require.True(t, leader.AcquiredAt().Before(read))
 }
+
+// Establishing commits, so its bound is no deadline, which a commit would take for its own.
+func TestEstablishingIsBoundedWithoutADeadline(t *testing.T) {
+	t.Parallel()
+	leader := newStandby(t, testdatabase.NewRestartable(t).URL(), uuid.New(), quick())
+	require.NoError(t, leader.Acquire(t.Context()))
+	ctx, stop := context.WithCancel(context.WithoutCancel(t.Context()))
+	established, ended := make(chan context.Context, 1), make(chan error, 1)
+	go func() {
+		ended <- leader.Run(ctx, leadership.Hooks{Establish: func(ctx context.Context) error {
+			established <- ctx
+			return nil
+		}})
+	}()
+	t.Cleanup(func() {
+		stop()
+		require.NoError(t, testapplication.Receive(t, ended, leaderEvent, "the leader's end"))
+		leader.Close()
+	})
+
+	given := testapplication.Receive(t, established, leaderEvent, "the establishment")
+
+	_, deadline := given.Deadline()
+	require.False(t, deadline)
+	_, bounded := database.BoundOf(given)
+	require.True(t, bounded)
+}

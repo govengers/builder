@@ -777,7 +777,8 @@ func (l *Leader) establish(ctx context.Context, hooks Hooks, attempt int) error 
 	l.takeover.done(ctx, stepWire)
 	fenced, release, generation := l.Fence(ctx)
 	defer release()
-	bounded, cancel := context.WithTimeout(fenced, ResumeAttemptTimeout)
+	// no deadline: establishing commits, and a commit keeps its time
+	bounded, cancel := database.BoundContext(fenced, ResumeAttemptTimeout)
 	defer cancel()
 	var err error
 	if hooks.Establish != nil {

@@ -164,7 +164,7 @@ func requireSealKeys(ctx context.Context, secrets *service.OriginSecrets, projec
 	we := wideevent.Begin(emitter, "startup.seal_keys")
 	defer we.Emit()
 	sealed, err := projects.SealedSecrets(ctx)
-	if err != nil && ctx.Err() != nil {
+	if err != nil && errors.Is(ctx.Err(), context.Canceled) {
 		we.Bool("seal_keys.stopped", true) // the server stops: no failure of its start
 		return err
 	}
@@ -183,6 +183,19 @@ func requireSealKeys(ctx context.Context, secrets *service.OriginSecrets, projec
 	}
 	we.Success()
 	return nil
+}
+
+// sealKeysRead is requireSealKeys at the start, whose read is bounded and, when the bound cut it,
+// made again. The leadership's Run, which would resume a paused server, is not running yet.
+func sealKeysRead(ctx context.Context, options *applicationOptions, secrets *service.OriginSecrets, projects sealedProjects) error {
+	for {
+		cut, err := withinBound(ctx, options.StartupBound, func(ctx context.Context) error {
+			return requireSealKeys(ctx, secrets, projects, options.Emitter)
+		})
+		if !cut {
+			return err
+		}
+	}
 }
 
 // originRequests hands the projects' fetch requests and the intake's waits to the origin service,

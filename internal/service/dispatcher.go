@@ -18,6 +18,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
@@ -290,7 +291,7 @@ func (d *Dispatcher) Run(parent context.Context) error {
 	}()
 	if !d.led {
 		// Without a leadership the start is its own attempt, with the bound of one.
-		attempt, ended := context.WithTimeout(ctx, leadership.ResumeAttemptTimeout)
+		attempt, ended := database.BoundContext(ctx, leadership.ResumeAttemptTimeout)
 		err := d.establish(attempt, ctx)
 		ended()
 		if err != nil {
