@@ -8,6 +8,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 )
 
@@ -106,7 +107,9 @@ func (d *AgentDispatch) movedOff(ctx context.Context, run model.Run, key uuid.UU
 	if agent != nil {
 		d.tellRead(ctx, agent, period, settledFrame(run.ID, fence, run.State, false), &run)
 	}
-	if err := d.runs.AnnounceQueued(ctx, run.ID); err != nil { // the next resync offers it then
+	announcing, cancel := database.BoundContext(ctx, d.attemptTimeout)
+	defer cancel()
+	if err := d.runs.AnnounceQueued(announcing, run.ID); err != nil { // the next resync offers it then
 		we.Err("run.announce_error", err).Bool("degraded", true)
 	}
 	d.assign()

@@ -118,7 +118,7 @@ func (h *AgentHub) markUnknownProjects(ctx context.Context, agents []model.Agent
 	if !slices.ContainsFunc(agents, func(agent model.Agent) bool { return len(agent.Projects) > 0 }) {
 		return nil
 	}
-	images, err := h.pool.projects.Images(ctx)
+	images, err := h.pool.projects.ImagesEachPageWithin(ctx, withinAttempt)
 	if err != nil {
 		return err
 	}

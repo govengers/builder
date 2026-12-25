@@ -14,11 +14,12 @@ import (
 
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 )
 
 // PoolProjects reads the pool's targets from the record: the images every project runs (B91, B135).
 type PoolProjects interface {
-	Images(ctx context.Context) ([]model.ProjectImage, error)
+	ImagesEachPageWithin(ctx context.Context, page repository.PageBound) ([]model.ProjectImage, error)
 }
 
 // agentPool is the leader's side of the agents' pool (B83, B91), the first step of W9b: the
@@ -84,7 +85,7 @@ func (p *agentPool) Targets() ([]protocol.PoolTarget, int64) {
 // refresh reads the targets from the record; changed, they get the next generation and the frame
 // that announces them, nil otherwise.
 func (p *agentPool) refresh(ctx context.Context) (*protocol.PoolTargets, error) {
-	images, err := p.projects.Images(ctx)
+	images, err := p.projects.ImagesEachPageWithin(ctx, withinAttempt)
 	if err != nil {
 		return nil, fmt.Errorf("the pool's targets: %w", err)
 	}
