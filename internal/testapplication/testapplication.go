@@ -150,7 +150,7 @@ func New(t *testing.T, database *postgrestest.Server, changes ...Option) *Applic
 // NewWithExecution is New with the execution configured.
 func NewWithExecution(t *testing.T, database *postgrestest.Server, options ExecutionOptions, changes ...Option) *Application {
 	t.Helper()
-	return build(t, foundation{pool: testdatabase.Pool(t, database), events: &Events{}}, options, changes...)
+	return build(t, foundation{pool: watchedPool(t, testdatabase.Pool(t, database)), events: &Events{}}, options, changes...)
 }
 
 // foundation is what an application is built on: its pool, the leader that leads its database (nil
@@ -426,6 +426,7 @@ func NewLeading(t *testing.T, options LeadingOptions) *Application {
 	t.Cleanup(leader.Close) // after the pool's close and the application's stop, which run first
 	configuration, err := database.PoolConfig(options.URL, 8, leader)
 	require.NoError(t, err)
+	watch(t, configuration) // innermost: observingTracer passes no batch or copy on
 	if options.BeforeStatement != nil {
 		configuration.ConnConfig.Tracer = observingTracer{QueryTracer: configuration.ConnConfig.Tracer, before: options.BeforeStatement}
 	}
