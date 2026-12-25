@@ -413,6 +413,10 @@ session, so `cmd/migrate` stays refused while the server is paused. On SIGTERM t
 while it drains, and releases the lock last. The compose health check (`server probe`) reports a paused server
 unhealthy; compose does not restart it for that.
 
+A single server (`STANDBYS=false`) does not pause for a PostgreSQL that stops answering while its machine still
+does, unless a commit was under way: writes then wait, `/api/ready` answers 503, and restarting PostgreSQL ends
+the wait.
+
 ### Standbys
 
 `STANDBYS=true` on two or more servers with one database and a data directory each: one leads, the others wait,

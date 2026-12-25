@@ -107,13 +107,15 @@ func TestAPausedLeaderGivesItsLockUpByItself(t *testing.T) {
 	const still = 14 * time.Second
 	one := newUndrained(t, still, time.Hour)
 	paused := time.Now()
-	row := func() (epoch int64, confirmed time.Time) {
+	// confirmed_at is empty from a successor's raise until its first confirmation
+	row := func() (epoch int64, confirmed *time.Time) {
 		require.NoError(t, one.test.QueryRow(t.Context(), "SELECT epoch, confirmed_at FROM leadership").Scan(&epoch, &confirmed))
 		return epoch, confirmed
 	}
 	// a confirmation sent just before the pause has ended once the first try has
 	attempts(t, one.former, 1)
 	before, confirmed := row()
+	require.NotNil(t, confirmed, "the leader confirmed before its pause")
 	pool := newPool(t, one.former)
 
 	for {

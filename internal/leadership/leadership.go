@@ -169,6 +169,8 @@ type Leader struct {
 	lost       chan string                     // the cause of a loss the next watch takes; one at a time
 	sessions   map[*pgx.Conn]uint64
 	fences     map[*fence]struct{}
+	// sockets are the open sockets of the pool's sessions, for the cut a withdrawal orders.
+	sockets map[*fencedConnection]struct{}
 
 	timing   Timing
 	reporter *reporter                   // the report session of the confirmations and looks, with standbys
@@ -235,7 +237,7 @@ func New(options *Options) (*Leader, error) {
 		state: StateStandby, changed: make(chan struct{}), lost: make(chan string, 1),
 		pace:     pace{fast: timing.Fast},
 		gone:     make(chan struct{}),
-		sessions: map[*pgx.Conn]uint64{}, fences: map[*fence]struct{}{},
+		sessions: map[*pgx.Conn]uint64{}, sockets: map[*fencedConnection]struct{}{}, fences: map[*fence]struct{}{},
 	}
 	if resolved.Standbys {
 		dialBound(configuration, timing.Dial)
@@ -706,7 +708,8 @@ func (l *Leader) withdrawLocked() {
 }
 
 // abandonLocked admits no new session, makes every open one a pre-pause session, ends every fenced
-// context and the confirmations of the leadership; the caller holds the mutex.
+// context and the confirmations of the leadership, and orders the sockets' cut; the caller holds
+// the mutex.
 func (l *Leader) abandonLocked() {
 	l.generation++
 	l.admitted = false
@@ -718,6 +721,7 @@ func (l *Leader) abandonLocked() {
 		held.cancel(ErrNotLeading)
 	}
 	clear(l.fences)
+	l.closeSocketsLocked()
 }
 
 // Run establishes the leadership Acquire took, keeps it and resumes it after every pause, until
