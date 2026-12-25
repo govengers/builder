@@ -141,7 +141,7 @@ func TestAResumeReadsTheLimitsBeforeAnyRunStarts(t *testing.T) {
 	}
 	limitToOne(t, application, "builder")
 
-	require.NoError(t, dispatcher.Resume(context.WithoutCancel(t.Context())))
+	application.Resume(t, dispatcher)
 
 	agents.started(t)
 	agents.requireNoStart(t)
