@@ -7,8 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/govengers/builder/internal/testapplication"
@@ -30,39 +33,87 @@ func (s socketsThatHang) Close(context.Context) error {
 	return nil
 }
 
-// drained is a server with standbys that carries one connection with a request under way, drained
-// to its cut with sockets and, if not nil, a job worker that runs until jobs is closed. It
-// answers the connection's client's end and how long the drain took.
-func drained(t *testing.T, sockets socketCloser, running *chan struct{}) (client net.Conn, took time.Duration, events *said) {
+// cuttable is a server with standbys and its listener, for a drain inside a bubble. exit records
+// a last resort that fired, since ending the process would take every other test with it, and lets
+// go of what the drain waits for: the test then fails, where a drain that hangs for good would end
+// the whole run.
+type cuttable struct {
+	front    *front
+	accepted *acceptedConnections
+	events   *said
+	forced   atomic.Int32
+	// held is what the drain under test waits for, closed by the test's end or the last resort.
+	held func()
+}
+
+// newCuttable is made outside the bubble, as every socket of the drain is: a read deadline set
+// inside one would count from the bubble's clock.
+func newCuttable(t *testing.T) *cuttable {
 	t.Helper()
-	events = &said{}
+	server := &cuttable{events: &said{}}
 	values := &configuration{listenAddress: "127.0.0.1:0", metricsAddress: "127.0.0.1:0", standbys: true}
-	front, err := newFront(values, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: events}), prometheus.NewRegistry())
+	var err error
+	server.front, err = newFront(values, wideevent.NewJSONEmitter(&wideevent.JSONEmitterOptions{Writer: server.events}), prometheus.NewRegistry())
 	require.NoError(t, err)
-	front.exit = func(int) { panic("the drain ran into the last resort") }
-	t.Cleanup(front.ended)
-	if running != nil {
-		front.jobs.Store(running)
+	server.front.exit = func(int) {
+		server.forced.Add(1)
+		if server.held != nil {
+			server.held()
+		}
 	}
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, listener.Close()) })
-	accepted := newAcceptedConnections(listener)
-	client, err = (&net.Dialer{}).DialContext(t.Context(), "tcp", listener.Addr().String())
+	server.accepted = newAcceptedConnections(listener)
+	return server
+}
+
+// hold is a channel the drain under test waits on, made inside the bubble.
+func (c *cuttable) hold(t *testing.T) chan struct{} {
+	t.Helper()
+	held := make(chan struct{})
+	c.held = sync.OnceFunc(func() { close(held) })
+	t.Cleanup(c.held)
+	return held
+}
+
+// drain runs the drain inside a bubble, up to its cut with sockets, and answers how long it took
+// on the bubble's clock: the drain's own waits and nothing of the host's load.
+func (c *cuttable) drain(t *testing.T, sockets socketCloser, handOver func(context.Context)) time.Duration {
+	t.Helper()
+	// A test that fails in the middle of the drain leaves connections the drain waits for, on a
+	// channel of the bubble, which their close outside it would end the whole run on.
+	defer func() {
+		if t.Failed() {
+			c.accepted.take()()
+		}
+	}()
+	started := time.Now()
+	c.front.drainForStandby(t.Context(), c.accepted, sockets, handOver)
+	took := time.Since(started)
+	c.front.ended() // the last resort is a second behind the cut
+	// one that fired all the same is over once its last word's bound is
+	time.Sleep(lastWordBound) //nolint:forbidigo // the bubble's clock
+	require.Zero(t, c.forced.Load(), "the drain ran into the last resort")
+	return took
+}
+
+// client is a connection the server accepted, the client's end and the server's. A read of the
+// client's end ends after a minute, whatever the test expects of it.
+func (c *cuttable) client(t *testing.T) (client, server net.Conn) {
+	t.Helper()
+	client, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", c.accepted.Addr().String())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
-	_, err = accepted.Accept()
+	server, err = c.accepted.Accept()
 	require.NoError(t, err)
-
-	started := time.Now()
-	front.drainForStandby(t.Context(), accepted, sockets, front.handOver)
-	front.ended() // the last resort is a second behind the cut
-	return client, time.Since(started), events
+	t.Cleanup(func() { _ = server.Close() })
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Minute)))
+	return client, server
 }
 
 func requireReset(t *testing.T, client net.Conn) {
 	t.Helper()
-	require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Minute)))
 	_, err := client.Read(make([]byte, 1))
 	require.ErrorIs(t, err, syscall.ECONNRESET)
 }
@@ -70,24 +121,30 @@ func requireReset(t *testing.T, client net.Conn) {
 // A socket whose close hangs holds the cut up no longer than its time.
 func TestTheCutDoesNotWaitForASocketThatDoesNotClose(t *testing.T) {
 	t.Parallel()
-	release := make(chan struct{})
-	defer close(release)
+	server := newCuttable(t)
+	client, _ := server.client(t)
 
-	client, took, events := drained(t, socketsThatHang{release: release}, nil)
+	synctest.Test(t, func(t *testing.T) {
+		took := server.drain(t, socketsThatHang{release: server.hold(t)}, server.front.handOver)
 
-	require.InDelta(t, handoverCut.Seconds(), took.Seconds(), 1)
-	require.Contains(t, events.String(), `"sockets_unclosed":true`)
+		require.Equal(t, handoverCut, took)
+	})
+	require.Contains(t, server.events.String(), `"sockets_unclosed":true`)
 	requireReset(t, client)
 }
 
 // A job under way has until the cut, as a request has.
 func TestTheCutWaitsForAJobUnderWayUntilItsTimeIsOver(t *testing.T) {
 	t.Parallel()
-	running := make(chan struct{})
+	server := newCuttable(t)
+	client, _ := server.client(t)
 
-	client, took, _ := drained(t, atOnce{}, &running)
+	synctest.Test(t, func(t *testing.T) {
+		running := server.hold(t)
+		server.front.jobs.Store(&running)
 
-	require.InDelta(t, handoverCut.Seconds(), took.Seconds(), 1)
+		require.Equal(t, handoverCut, server.drain(t, atOnce{}, server.front.handOver))
+	})
 	requireReset(t, client)
 }
 
@@ -95,12 +152,16 @@ func TestTheCutWaitsForAJobUnderWayUntilItsTimeIsOver(t *testing.T) {
 // reset all the same.
 func TestTheCutOfAnIdleServerIsAtOnce(t *testing.T) {
 	t.Parallel()
-	done := make(chan struct{})
-	close(done)
+	server := newCuttable(t)
+	client, _ := server.client(t)
 
-	client, took, _ := drained(t, atOnce{}, &done)
+	synctest.Test(t, func(t *testing.T) {
+		done := make(chan struct{})
+		close(done)
+		server.front.jobs.Store(&done)
 
-	require.Less(t, took, handoverCut/2)
+		require.Zero(t, server.drain(t, atOnce{}, server.front.handOver))
+	})
 	requireReset(t, client)
 }
 
@@ -199,40 +260,23 @@ func TestAJobCutByADrainIsReadyAgainInTheRecord(t *testing.T) {
 	require.NotEqual(t, "failure", event["outcome"], "snoozed, not failed: %v", event)
 }
 
-// pair is a connection of accepted with a request under way: the client's end and the server's.
-func pair(t *testing.T, accepted *acceptedConnections) (client, server net.Conn) {
-	t.Helper()
-	client, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", accepted.Addr().String())
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = client.Close() })
-	server, err = accepted.Accept()
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = server.Close() })
-	accepted.observe(server, http.StateActive)
-	return client, server
-}
-
 // The leader hands over behind the cut: what was answered by then is all there is (B166).
 func TestTheHandOverComesBehindTheCut(t *testing.T) {
 	t.Parallel()
-	values := &configuration{listenAddress: "127.0.0.1:0", metricsAddress: "127.0.0.1:0", standbys: true}
-	front, err := newFront(values, &testapplication.Events{}, prometheus.NewRegistry())
-	require.NoError(t, err)
-	front.exit = func(int) { panic("the drain ran into the last resort") }
-	t.Cleanup(front.ended)
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, listener.Close()) })
-	accepted := newAcceptedConnections(listener)
-	pushing, _ := pair(t, accepted)
-	handedOver := false
+	server := newCuttable(t)
+	pushing, accepted := server.client(t)
+	server.accepted.observe(accepted, http.StateActive)
 
-	front.drainForStandby(t.Context(), accepted, socketsThatHang{release: closed()}, func(context.Context) {
-		requireReset(t, pushing)
-		handedOver = true
+	synctest.Test(t, func(t *testing.T) {
+		handedOver := false
+
+		server.drain(t, socketsThatHang{release: closed()}, func(context.Context) {
+			requireReset(t, pushing)
+			handedOver = true
+		})
+
+		require.True(t, handedOver)
 	})
-
-	require.True(t, handedOver)
 }
 
 func closed() chan struct{} {
