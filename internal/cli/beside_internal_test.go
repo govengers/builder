@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptrace"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -12,12 +13,33 @@ import (
 	"github.com/govengers/livewire/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/govengers/builder/internal/netfail"
 )
 
 // sending is what one of the two requests does: it answers after its wait, never for a zero one.
 type sending struct {
 	after time.Duration
 	err   error
+	// written has the request reach a connection.
+	written bool
+}
+
+// answer is the request that s describes, named name.
+func (s sending) answer(ctx context.Context, name string) (string, error) {
+	if trace := httptrace.ContextClientTrace(ctx); s.written && trace != nil {
+		trace.WroteRequest(httptrace.WroteRequestInfo{})
+	}
+	var answers <-chan time.Time
+	if s.after > 0 {
+		answers = time.After(s.after)
+	}
+	select {
+	case <-answers:
+		return name, s.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
 }
 
 func TestARequestBesideAnother(t *testing.T) {
@@ -46,6 +68,9 @@ func TestARequestBesideAnother(t *testing.T) {
 		{name: "keeps the first one's failure", first: sending{after: 9 * time.Second, err: away}, second: sending{after: time.Second, err: away}, took: 9 * time.Second, requests: 2, failure: away},
 		{name: "keeps the first one's failure over a refusal only the second one heard", first: sending{after: 9 * time.Second, err: away}, second: sending{after: time.Second, err: refused}, took: 9 * time.Second, requests: 2, failure: away},
 		{name: "keeps the first one's failure that the second one outlasts", first: sending{after: 6 * time.Second, err: away}, second: sending{after: 3 * time.Second, err: broken}, took: 8 * time.Second, requests: 2, failure: away},
+		{name: "tells of the second one, which may have made a run, over the first one's answer", first: sending{after: 6 * time.Second, err: broken, written: true}, second: sending{after: 3 * time.Second, err: away, written: true}, took: 8 * time.Second, requests: 2, failure: away},
+		{name: "tells of it also where it failed before the first one answered", first: sending{after: 9 * time.Second, err: broken, written: true}, second: sending{after: time.Second, err: away, written: true}, took: 9 * time.Second, requests: 2, failure: away},
+		{name: "keeps the first one's answer over a second one never written", first: sending{after: 6 * time.Second, err: broken, written: true}, second: sending{after: 3 * time.Second, err: away}, took: 8 * time.Second, requests: 2, failure: broken},
 		{name: "waits after the first one's rate limit", first: sending{after: 6 * time.Second, err: limited}, second: sending{after: 2 * time.Second}, took: 7 * time.Second, requests: 2, answered: "second"},
 		{name: "waits after the first one's server failure", first: sending{after: 6 * time.Second, err: broken}, second: sending{after: 2 * time.Second}, took: 7 * time.Second, requests: 2, answered: "second"},
 	}
@@ -62,20 +87,10 @@ func TestARequestBesideAnother(t *testing.T) {
 				began := time.Now()
 
 				answered, err := beside(ctx, func(ctx context.Context) (string, error) {
-					name, does := "first", testCase.first
 					if requests.Add(1) > 1 {
-						name, does = "second", testCase.second
+						return testCase.second.answer(ctx, "second")
 					}
-					var answers <-chan time.Time
-					if does.after > 0 {
-						answers = time.After(does.after)
-					}
-					select {
-					case <-answers:
-						return name, does.err
-					case <-ctx.Done():
-						return "", ctx.Err()
-					}
+					return testCase.first.answer(ctx, "first")
 				})
 
 				assert.Equal(t, testCase.took, time.Since(began))
@@ -105,5 +120,34 @@ func TestNoRequestBesideAnotherOnceTheCallerGaveUp(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, int32(1), requests.Load())
+	})
+}
+
+// A server that is slow for every request gets one second request per row, not one per attempt.
+func TestARowSendsOneSecondRequestOverItsAttempts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		attempts := 0
+		row := ride{doubt: (*netfail.Trust)(nil).Doubt(), classify: func(error) (bool, bool) { return true, true }, lost: func(error, time.Duration) {}}
+
+		_, err := row.run(t.Context(), t.Context(), func(ctx context.Context) error {
+			attempts++
+			current, rides := ctx.Value(exchangeKey{}).(*exchange)
+			require.True(t, rides)
+			current.sent.Store(true)
+			_, err := beside(ctx, func(context.Context) (string, error) {
+				requests.Add(1)
+				time.Sleep(8 * time.Second)
+				if attempts < 3 {
+					return "", errors.New("away")
+				}
+				return "answered", nil
+			})
+			return err
+		})
+
+		require.NoError(t, err)
+		assert.Equal(t, 3, attempts)
+		assert.Equal(t, int32(4), requests.Load())
 	})
 }

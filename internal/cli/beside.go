@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +30,8 @@ type answer[T any] struct {
 	value T
 	err   error
 	first bool
+	// mayHaveRun says that the request, which failed, may have taken effect all the same.
+	mayHaveRun bool
 }
 
 // beside makes send, and when its request was written and no answer came after secondAfter,
@@ -36,9 +39,10 @@ type answer[T any] struct {
 // answered by the one that took over, and nothing slow is cut off (B181). A ride sends one
 // such second request at most, so a server that is slow because it is overloaded is not asked
 // every few seconds. The first success wins and the other request is given up. A failure waits
-// for the other request, unless it is the first one's refusal that both get alike; of two
-// failures the first request's stands, since what became of it is what the ride must know. Only
-// for requests under a ride: a run's request under its id, and reads.
+// for the other request, unless it is the first one's refusal that both get alike. Of two
+// failures, whatever may still have made a run wins over whatever surely has not, and else the
+// first request's stands. Only for requests under a ride: a run's request under its id, and
+// reads.
 func beside[T any](ctx context.Context, send func(context.Context) (T, error)) (T, error) {
 	current, rides := ctx.Value(exchangeKey{}).(*exchange)
 	if !rides || current.second == nil {
@@ -51,14 +55,7 @@ func beside[T any](ctx context.Context, send func(context.Context) (T, error)) (
 	defer giveUp()
 	answers := make(chan answer[T], 2)
 	ask := func(first bool) {
-		asked.Go(func() {
-			got := answer[T]{first: first}
-			got.err = recovering(func() (err error) {
-				got.value, err = send(sending)
-				return err
-			})()
-			answers <- got
-		})
+		asked.Go(func() { answers <- request(sending, first, send) })
 	}
 	ask(true)
 	open := 1
@@ -84,17 +81,45 @@ func beside[T any](ctx context.Context, send func(context.Context) (T, error)) (
 				held = &got
 				continue
 			}
-			if !got.first && held != nil {
-				got = *held
+			if held != nil {
+				got = telling(*held, got)
 			}
 			return got.value, got.err
 		}
 	}
 }
 
+// request makes one of the two requests and says what became of it.
+func request[T any](ctx context.Context, first bool, send func(context.Context) (T, error)) answer[T] {
+	got := answer[T]{first: first}
+	var written atomic.Bool // of this request alone: the exchange says it of either
+	own := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{WroteRequest: func(wrote httptrace.WroteRequestInfo) {
+		if wrote.Err == nil {
+			written.Store(true)
+		}
+	}})
+	got.err = recovering(func() (err error) {
+		got.value, err = send(own)
+		return err
+	})()
+	got.mayHaveRun = got.err != nil && fateOf(got.err, written.Load()) == unknownFate
+	return got
+}
+
 // claim takes the ride's one second request, unless it is gone or none may be sent any more.
 func (s *second) claim() bool {
 	return s.ended() == nil && s.spent.CompareAndSwap(false, true)
+}
+
+// telling is the one of two failed requests whose failure the ride hears.
+func telling[T any](one, other answer[T]) answer[T] {
+	if !one.first {
+		one, other = other, one
+	}
+	if other.mayHaveRun && !one.mayHaveRun {
+		return other
+	}
+	return one
 }
 
 // alike says that a failure is a refusal of the request itself, which the other one of the two
