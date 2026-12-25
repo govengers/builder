@@ -127,7 +127,7 @@ func startHostRecorded(
 		Limits: protocol.Limits{CPUs: 2, Memory: 1 << 30, Processes: 512}, Version: "test", Emitter: recorded.emitter(),
 		Registerer: telemetry.NewRegistry(), Namespace: "builder", Executions: fakeExecutionsOf(loggingRuns{logs: logs, output: runs.output, executed: runs.executed, untilCancelled: runs.untilCancelled, relay: built}, nil),
 		Store:  newMemoryStore(),
-		Rhythm: socket.Rhythm{PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond},
+		Rhythm: quickRhythm,
 		Relay: func(sender *socket.Socket) agent.Relay {
 			copying, err := relay.New(relay.Options{Logs: logs, Sender: through(sender), Emitter: recorded.emitter()})
 			require.NoError(t, err)
@@ -240,10 +240,10 @@ func TestAStopMidCopyDeliversTheLog(t *testing.T) {
 		return err == nil && bytes.Equal(output, copied)
 	}, liveness, 10*time.Millisecond, "the stop flushed the cancelled run's tail") {
 		recorded.mutex.Lock()
-		defer recorded.mutex.Unlock()
 		for _, fields := range recorded.fields { // what the agent and its relay said, for the diagnosis
 			t.Log(fields)
 		}
+		recorded.mutex.Unlock() // the test goes on to read them
 	}
 	recorded.mutex.Lock()
 	defer recorded.mutex.Unlock()

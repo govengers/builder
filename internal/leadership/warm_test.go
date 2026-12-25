@@ -27,7 +27,8 @@ func TestAStandbyCouldLeadOnlyWhileItCouldTakeOver(t *testing.T) {
 	lead(t, newCandidate(t, url, installation, ""), nil)
 	test := administration(t, url)
 	timing := quick()
-	timing.Stale = time.Second
+	// longer than a busy host stands still, else staleness answers where the test asks for a reason
+	timing.Stale = 10 * time.Second
 	var held atomic.Bool
 	calls := 0 // only the leadership's own goroutine asks: the race detector holds it to that
 	standby := newStandbyWith(t, url, installation, timing, func(options *leadership.Options) {

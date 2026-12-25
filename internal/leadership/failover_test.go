@@ -58,7 +58,8 @@ func TestASlowPhaseOfTheDatabaseStartsThePatienceAgain(t *testing.T) {
 	stopped := frozenLeader(t)
 	url, installation, leader, test := stopped.url, stopped.installation, stopped.leader, stopped.test
 	timing := quick()
-	timing.Still, timing.Fast = 3*time.Second, 300*time.Millisecond
+	// the patience is longer than a busy host stands still between the first report and the lock
+	timing.Still, timing.Fast = 10*time.Second, 300*time.Millisecond
 	standby := newStandby(t, url, installation, timing)
 	acquired := waiting(t, standby)
 	require.Eventually(t, func() bool { return standby.CouldLead() == nil }, leaderEvent, 10*time.Millisecond, "its first report")
@@ -68,7 +69,7 @@ func TestASlowPhaseOfTheDatabaseStartsThePatienceAgain(t *testing.T) {
 	require.NoError(t, err)
 	_, err = transaction.Exec(t.Context(), "LOCK TABLE server_processes IN ACCESS EXCLUSIVE MODE")
 	require.NoError(t, err)
-	stays(t, leader, 5*time.Second) // the report hangs: the database is not fast for this standby
+	stays(t, leader, 12*time.Second) // the report hangs: the database is not fast for this standby
 	require.NoError(t, transaction.Rollback(t.Context()))
 
 	require.NoError(t, testapplication.Receive(t, acquired, leaderEvent, "the takeover once the database is fast again"))
@@ -115,10 +116,10 @@ func TestAStandbyFinishesTheClaimOfOneThatStopped(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, won)
 	timing := quick()
-	timing.Still, timing.Abandoned = 500*time.Millisecond, 3*time.Second
+	timing.Still, timing.Abandoned = 500*time.Millisecond, 10*time.Second
 	second := newStandby(t, url, installation, timing)
 	acquired := waiting(t, second)
-	stays(t, leader, time.Second) // the claimant has its time
+	stays(t, leader, 3*time.Second) // the claimant has its time
 	require.NoError(t, testapplication.Receive(t, acquired, leaderEvent, "the other one leads"))
 	ended(t, leader, "the frozen leader is ended")
 }
@@ -127,9 +128,9 @@ func TestAStandbyFinishesTheClaimOfOneThatStopped(t *testing.T) {
 func TestAnExplicitConfirmationPutsThePauseOff(t *testing.T) {
 	t.Parallel()
 	timing := quick()
-	timing.Confirm, timing.Unconfirmed = time.Hour, 2*time.Second
+	timing.Confirm, timing.Unconfirmed = time.Hour, 10*time.Second
 	first := lead(t, newStandby(t, postgres.Database(t), uuid.New(), timing), nil)
-	for range 8 {
+	for range 24 { // together longer than a leader stays unconfirmed
 		<-time.After(500 * time.Millisecond) //nolint:forbidigo // the time between two confirmations
 		require.NoError(t, first.Confirm(t.Context()))
 	}

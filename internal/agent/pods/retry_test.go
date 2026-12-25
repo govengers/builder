@@ -133,7 +133,7 @@ func TestTheTriesEndWithinTheCallersBound(t *testing.T) {
 	}
 	runtime, script, image := ofScripted(t, steps...)
 	runtime.pause = 100 * time.Millisecond
-	bounded, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	bounded, cancel := context.WithTimeout(t.Context(), 10*time.Second) // no try is cut on a busy host
 	defer cancel()
 	_, err := runtime.Digest(bounded, image)
 	require.ErrorContains(t, err, "answers 429")

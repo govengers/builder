@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -232,26 +233,28 @@ func TestThePoolReportsADigestThatMovedWithinItsRhythm(t *testing.T) {
 // lookups of a pass running at once: the report waits about one bound, not one per hanging image (B83).
 func TestHangingLookupsDelayAReportByTheirBoundOnly(t *testing.T) {
 	t.Parallel()
-	first, second, third := uuid.New(), uuid.New(), uuid.New()
-	runtime := &poolRuntime{digests: map[string]string{"example.com/a:1": digestOf("a"), "example.com/b:1": "hangs", "example.com/c:1": "hangs"}}
-	wire := &poolWire{generation: 1}
-	pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}), time.Hour)
-	pool.send = wire.send
-	pool.welcomed(protocol.Welcome{Generation: 1, PoolGeneration: 1, PoolTargets: []protocol.PoolTarget{
-		{Project: first, Image: "example.com/a:1"}, {Project: second, Image: "example.com/b:1"}, {Project: third, Image: "example.com/c:1"},
-	}})
-	pool.mutex.Lock()
-	pool.delivering = true
-	pool.mutex.Unlock()
-	began := time.Now()
-	pool.report(t.Context(), true)
-	require.Less(t, time.Since(began), poolPassBound+time.Second, "one bound for both hanging lookups")
-	require.Len(t, wire.sent(), 1)
-	require.Equal(t, []protocol.PoolProject{
-		{Project: first, Digests: map[string]string{"example.com/a:1": digestOf("a")}},
-		{Project: second, Digests: map[string]string{}},
-		{Project: third, Digests: map[string]string{}},
-	}, wire.sent()[0].Projects, "a hanging image without a digest: no answer from it")
+	synctest.Test(t, func(t *testing.T) {
+		first, second, third := uuid.New(), uuid.New(), uuid.New()
+		runtime := &poolRuntime{digests: map[string]string{"example.com/a:1": digestOf("a"), "example.com/b:1": "hangs", "example.com/c:1": "hangs"}}
+		wire := &poolWire{generation: 1}
+		pool := newPool(runtime.digest, wideevent.EmitterFunc(func(*wideevent.Event) {}), time.Hour)
+		pool.send = wire.send
+		pool.welcomed(protocol.Welcome{Generation: 1, PoolGeneration: 1, PoolTargets: []protocol.PoolTarget{
+			{Project: first, Image: "example.com/a:1"}, {Project: second, Image: "example.com/b:1"}, {Project: third, Image: "example.com/c:1"},
+		}})
+		pool.mutex.Lock()
+		pool.delivering = true
+		pool.mutex.Unlock()
+		began := time.Now()
+		pool.report(t.Context(), true)
+		require.Equal(t, poolPassBound, time.Since(began), "one bound for both hanging lookups")
+		require.Len(t, wire.sent(), 1)
+		require.Equal(t, []protocol.PoolProject{
+			{Project: first, Digests: map[string]string{"example.com/a:1": digestOf("a")}},
+			{Project: second, Digests: map[string]string{}},
+			{Project: third, Digests: map[string]string{}},
+		}, wire.sent()[0].Projects, "a hanging image without a digest: no answer from it")
+	})
 }
 
 // What the runtime lacks is told for pulling; an image whose lookup failed is not.
