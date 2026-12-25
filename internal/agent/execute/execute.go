@@ -359,7 +359,7 @@ func (e *Executor) RemoveLeftovers(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list the leftover networks: %w", err)
 	}
-	directory := filepath.Join(e.options.DataDirectory, "agent", "sandboxes")
+	directory := e.sandboxesDirectory()
 	entries, err := os.ReadDir(directory)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("list the leftover sandbox directories: %w", err)
@@ -480,9 +480,9 @@ type Result struct {
 	// Unprepared is set when the sandbox could not be prepared and the reason may pass elsewhere:
 	// the step it failed at. The command never started then.
 	Unprepared *model.Unprepared
-	// DiskFull says that a volume the sandbox writes to was out of room while the command ran
-	// (B179): what its job reports as its own failure may be the disk's.
-	DiskFull bool
+	// OutOfRoom is set when something the sandbox writes to was out of room while the command ran
+	// (B179): what its job reports as its own failure may be that, and this is then the summary.
+	OutOfRoom string
 	// Stale is set when the image's id the runtime read is not the one Assignment.Digest names
 	// (B83): the sandbox ran nothing, Digest is the id read, and Outcome says so.
 	Stale bool
@@ -580,10 +580,10 @@ func (e *Executor) inSandbox(ctx context.Context, assignment Assignment, writer 
 		if evidence.Stopped {
 			follow.disks.end()
 		} else {
-			evidence.DiskFull = follow.disks.wasFull(ctx)
+			evidence.OutOfRoom = follow.disks.wasFull(ctx)
 		}
 	}
-	result.DiskFull = evidence.DiskFull
+	result.OutOfRoom = evidence.OutOfRoom
 	collected := time.Now()
 	result.Outcome, result.Exited = Verdict(evidence), evidence.Exited != nil
 	e.metrics.observe(evidence)
@@ -740,7 +740,7 @@ func (e *Executor) newSandbox(id uuid.UUID) *sandbox {
 	defer e.mutex.Unlock()
 	e.held[id.String()] = true
 	return &sandbox{
-		sandbox: id, id: id.String(), directory: filepath.Join(e.options.DataDirectory, "agent", "sandboxes", id.String()), died: make(chan struct{}),
+		sandbox: id, id: id.String(), directory: filepath.Join(e.sandboxesDirectory(), id.String()), died: make(chan struct{}),
 	}
 }
 
