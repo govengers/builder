@@ -113,7 +113,7 @@ func TestAMovedRunsCutAnnouncementIsMadeAgain(t *testing.T) {
 			OnAgents: true, RecordAttemptTimeout: time.Minute, AgentVerdictBackoff: func(int) time.Duration { return 10 * time.Millisecond },
 		},
 	})
-	// the first announcement's bound ends when the test says so, no later one's
+	// the test itself ends the first announcement's bound, never a later one's
 	done := make(chan struct{})
 	var bounds atomic.Int32
 	application.Execution.Dispatcher.BoundAnnouncements(func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc) {
