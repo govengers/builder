@@ -45,6 +45,10 @@ func boundEndsInCommit(t *testing.T, pool *pgxpool.Pool, table string, cut func(
 		}
 		cut()
 		held++
+		// A commit that is rightly not on the bound never looks at it, so no event says the cut
+		// was seen. A faulty one hears of it through goroutines that race the release: the wait
+		// only makes that fault easier to catch, correct work passes without it.
+		time.Sleep(100 * time.Millisecond) //nolint:forbidigo // nothing answers that a context was not watched
 		// The held commit gets the lock first, and this session again once it is over.
 		_, err = holder.Exec(t.Context(), "SELECT pg_advisory_unlock($1)", lock)
 		require.NoError(t, err)

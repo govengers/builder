@@ -384,6 +384,9 @@ type outOfTime struct {
 
 func (o outOfTime) Done() <-chan struct{} { return o.done }
 
+// String names what it wraps, by which the watch over unbounded statements knows the bound.
+func (o outOfTime) String() string { return fmt.Sprintf("%T", o.Context) }
+
 func (o outOfTime) Err() error {
 	select {
 	case <-o.done:

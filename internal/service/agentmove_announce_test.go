@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
 )
@@ -108,19 +110,41 @@ func TestAMovedRunsCutAnnouncementIsMadeAgain(t *testing.T) {
 	application := testapplication.NewLeading(t, testapplication.LeadingOptions{
 		URL: postgres.Database(t), Events: &testapplication.Events{}, WrapDial: commit.wrap,
 		Execution: testapplication.ExecutionOptions{
-			OnAgents: true, RecordAttemptTimeout: 2 * time.Second, AgentVerdictBackoff: func(int) time.Duration { return 10 * time.Millisecond },
+			OnAgents: true, RecordAttemptTimeout: time.Minute, AgentVerdictBackoff: func(int) time.Duration { return 10 * time.Millisecond },
 		},
 	})
-	// the first announcement outlasts its bound
+	// the first announcement's bound ends when the test says so, no later one's
+	done := make(chan struct{})
+	var bounds atomic.Int32
+	application.Execution.Dispatcher.BoundAnnouncements(func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc) {
+		assert.Equal(t, time.Minute, bound, "the bound of one write of the record")
+		bounded, cancel := database.BoundContext(ctx, time.Hour)
+		if bounds.Add(1) == 1 {
+			return outOfTime{bounded, done}, cancel
+		}
+		return bounded, cancel
+	})
+	// the first announcement is held in its statement
+	const lock = 4911228
 	_, err := application.Pool.Exec(t.Context(), `CREATE SEQUENCE announcements;
 CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
-IF current_query() LIKE '%AnnounceQueuedRun%' THEN IF nextval('announcements') = 1 THEN PERFORM pg_sleep(5); END IF; END IF; RETURN NEW; END $$;
+IF current_query() LIKE '%AnnounceQueuedRun%' THEN IF nextval('announcements') = 1 THEN PERFORM pg_advisory_xact_lock(4911228); END IF; END IF; RETURN NEW; END $$;
 CREATE TRIGGER linger BEFORE UPDATE ON runs FOR EACH ROW WHEN (OLD.* IS NOT DISTINCT FROM NEW.*) EXECUTE FUNCTION linger()`)
+	require.NoError(t, err)
+	holder := connect(t, application.Pool.Config().ConnString())
+	_, err = holder.Exec(t.Context(), "SELECT pg_advisory_lock($1)", lock)
 	require.NoError(t, err)
 	first, second, assign := twoAgents(t, application)
 	second.Capacity(1, 1, 0)
 
 	first.Send(unprepared(assign, model.PreparationContainer, "it failed"))
+	require.Eventually(t, func() bool {
+		var waiting bool
+		scanned := holder.QueryRow(context.WithoutCancel(t.Context()), `SELECT EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+			AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`).Scan(&waiting)
+		return scanned == nil && waiting
+	}, testapplication.AwaitDeadline, 10*time.Millisecond, "the first announcement is held")
+	close(done)
 
 	var again protocol.Assign
 	second.Read(protocol.TypeAssign, &again)

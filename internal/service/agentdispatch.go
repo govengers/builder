@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 	"github.com/govengers/builder/internal/sharedlook"
@@ -38,7 +39,9 @@ type AgentDispatch struct {
 	logs           *runlog.Logs
 	emitter        wideevent.Emitter
 	attemptTimeout time.Duration
-	verdictBackoff func(attempt int) time.Duration
+	// announcingWithin bounds one announcement of a moved run, for a test to end it.
+	announcingWithin func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+	verdictBackoff   func(attempt int) time.Duration
 
 	mutex  sync.Mutex
 	ctx    context.Context //nolint:containedctx // Run's, which the writes it starts outlive their callers on
@@ -286,7 +289,7 @@ func NewAgentDispatch(options *AgentDispatchOptions) (*AgentDispatch, error) {
 	dispatch := &AgentDispatch{
 		assignable: options.Assignable, hub: options.AgentHub, runs: options.RunService, cacheWriters: options.CacheWriters, logs: options.Logs, emitter: options.Emitter, copies: map[uuid.UUID]*runCopy{},
 		tracks: map[uuid.UUID]*runTrack{}, metrics: metrics, stages: options.Stages,
-		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), verdictBackoff: retryBackoff,
+		attemptTimeout: cmp.Or(options.RecordAttemptTimeout, recordAttemptTimeout), verdictBackoff: retryBackoff, announcingWithin: database.BoundContext,
 		imageWait: cmp.Or(options.ImageWait, options.AgentHub.Grace()), pullWait: options.PullWait,
 		agents: map[uuid.UUID]*dispatchedAgent{}, running: map[uuid.UUID]dispatched{}, units: map[uuid.UUID]model.Assignment{},
 		writing: map[uuid.UUID]dispatched{}, inflight: map[uuid.UUID]int{}, drained: make(chan struct{}),
