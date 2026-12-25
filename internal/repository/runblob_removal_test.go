@@ -117,6 +117,12 @@ func (e endedRuns) watched(t *testing.T, part string, then func()) *repository.R
 	return blobs
 }
 
+// asServed is the repository of the files as the server makes it, with its bound of a statement.
+func (e endedRuns) asServed(t *testing.T) *repository.RunBlobRepository {
+	t.Helper()
+	return e.watched(t, "no query holds this", nil)
+}
+
 // The total and what goes are of one snapshot: a file an open run replaces while a removal looks
 // takes no more runs' files with it, and what is said to be freed is never below nothing (B144).
 func TestARemovalTakesNoMoreForAFileReplacedWhileItLooks(t *testing.T) {
@@ -358,7 +364,7 @@ func TestASlowTransactionIsTakenInHalves(t *testing.T) {
 	t.Parallel()
 	runs := newEndedRuns(t)
 	ids := runs.add(t, 4, time.Hour)
-	repository.SetRemovalStatementTime(runs.repositories.RunBlobs, "1s") // the server's
+	blobs := runs.asServed(t)
 	// each file takes 0.1 s to delete, the last run's longer than a statement may
 	_, err := runs.pool.Exec(t.Context(), `
 		CREATE FUNCTION slow_blobs() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -366,7 +372,7 @@ func TestASlowTransactionIsTakenInHalves(t *testing.T) {
 		CREATE TRIGGER slow_blobs BEFORE DELETE ON run_blobs FOR EACH ROW EXECUTE FUNCTION slow_blobs();`)
 	require.NoError(t, err)
 
-	trim, err := runs.repositories.RunBlobs.RemoveOverTotal(t.Context(), 0)
+	trim, err := blobs.RemoveOverTotal(t.Context(), 0)
 
 	require.NoError(t, err)
 	require.Equal(t, ids[:3], trim.Runs)
