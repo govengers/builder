@@ -386,7 +386,7 @@ func closeWith(code int) func(conn *websocket.Conn) {
 // stop ends a dial in the handshake at once.
 func TestAStalledHandshakeIsAbandonedWithinTheDialsDeadline(t *testing.T) {
 	t.Parallel()
-	listener, accepted := silentServer(t)
+	listener, accepted, _ := silentServer(t)
 	short := quick
 	short.WelcomeTimeout = 500 * time.Millisecond
 	side := run(t, "http://"+listener, "bld_key", short)
@@ -401,10 +401,11 @@ func TestAStalledHandshakeIsAbandonedWithinTheDialsDeadline(t *testing.T) {
 	side.stop()
 
 	// a dial's deadline of an hour: only the stop can end it
-	listener, accepted = silentServer(t)
+	listener, accepted, hangUp := silentServer(t)
 	patient := quick
 	patient.WelcomeTimeout = time.Hour
 	waiting := run(t, "http://"+listener, "bld_key", patient)
+	t.Cleanup(hangUp) // before the socket's stop: one that does not end the dial fails, not hangs
 	testapplication.Receive(t, accepted, testapplication.AwaitDeadline, "the dial")
 	stopped := make(chan struct{})
 	go func() {
@@ -414,9 +415,9 @@ func TestAStalledHandshakeIsAbandonedWithinTheDialsDeadline(t *testing.T) {
 	testapplication.Receive(t, stopped, testapplication.AwaitDeadline, "a stop ends the handshake at once")
 }
 
-// silentServer accepts connections, holds them open and says nothing; accepted gets the time of
-// each.
-func silentServer(t *testing.T) (address string, accepted <-chan time.Time) {
+// silentServer accepts connections, holds them open and says nothing until hangUp or the test's
+// end; accepted gets the time of each.
+func silentServer(t *testing.T) (address string, accepted <-chan time.Time, hangUp func()) {
 	t.Helper()
 	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -437,14 +438,15 @@ func silentServer(t *testing.T) (address string, accepted <-chan time.Time) {
 			}
 		}
 	}()
-	t.Cleanup(func() {
+	hangUp = sync.OnceFunc(func() {
 		require.NoError(t, listener.Close())
 		<-ended
 		for _, connection := range held {
 			_ = connection.Close()
 		}
 	})
-	return listener.Addr().String(), times
+	t.Cleanup(hangUp)
+	return listener.Addr().String(), times, hangUp
 }
 
 // A welcomed connection that then carries no frame for the idle bound is ended by the agent, which
@@ -937,7 +939,7 @@ func TestAWelcomedConnectionClosedByALeaderIsDialledAgainAtOnce(t *testing.T) {
 			side.holding.Store(holding)
 			waited := (<-returned).Sub(<-closed)
 			t.Logf("dialled again %s after the 4503", waited)
-			require.Less(t, waited, 10*time.Second) // well below the grown backoff's 30 s
+			require.Less(t, waited, 4*time.Second) // below the standby cap, 5 s, that a wait not begun anew would take
 		})
 	}
 }
