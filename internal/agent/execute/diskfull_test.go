@@ -20,29 +20,38 @@ import (
 
 var roomy = datadir.Space{Bytes: 100 << 30, Inodes: 1000, FreeInodes: 500}
 
-// A command that fails while a volume the sandbox writes to is out of room is `errored`, never
+// A command that fails while a volume the sandbox writes to, or the sandboxes' mount, is out of room is `errored`, never
 // `red`, whether the look that saw it came before, during or after it; a green one stays green, and
 // with room a failure is the command's own (B179).
 func TestAFailureOnAFullDiskIsNotRed(t *testing.T) {
 	t.Parallel()
 	const during, before, after = "during", "before", "after"
+	const disk, mount = execute.SummaryDiskFull, execute.SummaryWorkspacesFull
+	noBytes := datadir.Space{}
 	for name, test := range map[string]struct {
 		full    datadir.Space
 		when    string
 		status  int
 		volume  string // the one out of room, below the data directory
+		also    string // a second one that is, when set
 		verdict model.Verdict
+		found   string // what the result says was out of room, the summary of an errored run
 	}{
-		"no bytes during the command":  {datadir.Space{Bytes: 1<<30 - 1}, during, 1, "agent", model.VerdictErrored},
-		"no inodes during the command": {datadir.Space{Bytes: 100 << 30, Inodes: 1000, FreeInodes: 9}, during, 1, "agent", model.VerdictErrored},
-		"full as the command starts":   {datadir.Space{}, before, 1, "agent", model.VerdictErrored},
-		"full as the command ends":     {datadir.Space{}, after, 1, "agent", model.VerdictErrored},
-		"the caches' volume":           {datadir.Space{}, during, 1, "cache", model.VerdictErrored},
-		"the data directory's own":     {datadir.Space{}, during, 1, ".", model.VerdictRed},
-		"the runtime's volume":         {datadir.Space{}, during, 1, "runtime", model.VerdictErrored},
-		"a green run":                  {datadir.Space{}, during, 0, "agent", model.VerdictGreen},
-		"just enough room":             {datadir.Space{Bytes: 1 << 30, Inodes: 1000, FreeInodes: 10}, during, 1, "agent", model.VerdictRed},
-		"no inodes counted":            {datadir.Space{Bytes: 100 << 30}, during, 1, "agent", model.VerdictRed},
+		"no bytes during the command":    {datadir.Space{Bytes: 1<<30 - 1}, during, 1, "agent", "", model.VerdictErrored, disk},
+		"no inodes during the command":   {datadir.Space{Bytes: 100 << 30, Inodes: 1000, FreeInodes: 9}, during, 1, "agent", "", model.VerdictErrored, disk},
+		"full as the command starts":     {noBytes, before, 1, "agent", "", model.VerdictErrored, disk},
+		"full as the command ends":       {noBytes, after, 1, "agent", "", model.VerdictErrored, disk},
+		"the caches' volume":             {noBytes, during, 1, "cache", "", model.VerdictErrored, disk},
+		"the data directory's own":       {noBytes, during, 1, ".", "", model.VerdictRed, ""},
+		"the runtime's volume":           {noBytes, during, 1, "runtime", "", model.VerdictErrored, disk},
+		"a green run":                    {noBytes, during, 0, "agent", "", model.VerdictGreen, disk},
+		"just enough room":               {datadir.Space{Bytes: 1 << 30, Inodes: 1000, FreeInodes: 10}, during, 1, "agent", "", model.VerdictRed, ""},
+		"no inodes counted":              {datadir.Space{Bytes: 100 << 30}, during, 1, "agent", "", model.VerdictRed, ""},
+		"the workspace mount":            {noBytes, during, 1, "agent/sandboxes", "", model.VerdictErrored, mount},
+		"the mount at the command's end": {noBytes, after, 1, "agent/sandboxes", "", model.VerdictErrored, mount},
+		"a green run on a full mount":    {noBytes, during, 0, "agent/sandboxes", "", model.VerdictGreen, mount},
+		// without a mount the sandboxes' directory is as full as the agent's volume it lies on
+		"both, the disk is named": {noBytes, during, 1, "agent/sandboxes", "agent", model.VerdictErrored, disk},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -53,7 +62,7 @@ func TestAFailureOnAFullDiskIsNotRed(t *testing.T) {
 			full.Store(test.when == before)
 			look := func(directory string) (datadir.Space, error) {
 				looks.Add(1)
-				if directory == filepath.Join(data, test.volume) && full.Load() {
+				if (directory == filepath.Join(data, test.volume) || test.also != "" && directory == filepath.Join(data, test.also)) && full.Load() {
 					return test.full, nil
 				}
 				return roomy, nil
@@ -93,9 +102,9 @@ func TestAFailureOnAFullDiskIsNotRed(t *testing.T) {
 			})
 
 			assert.Equal(t, test.verdict, result.Outcome.Verdict, result.Outcome.Summary)
-			assert.Equal(t, test.verdict != model.VerdictRed, result.DiskFull, "what the caller judges a build and a part's outputs by")
+			assert.Equal(t, test.found, result.OutOfRoom, "what the caller judges a build and a part's outputs by")
 			if test.verdict == model.VerdictErrored {
-				assert.Equal(t, execute.SummaryDiskFull, result.Outcome.Summary)
+				assert.Equal(t, test.found, result.Outcome.Summary)
 			}
 			require.NoError(t, result.Release(t.Context()))
 		})

@@ -676,6 +676,13 @@ is room; a job that fills the disk itself ends so every time. Such a host keeps 
 bytes of `<data>/agent`'s volume only, so a volume out of inodes, or a full cache or Docker volume of its own, keeps
 taking runs until an operator frees room.
 
+A host may mount a memory disk (tmpfs) on `<data>/agent/sandboxes`, so that the workspaces are not written to its
+drive; mount it before Docker and the agent start. One mount serves all places. What a job writes there counts
+towards its sandbox's memory, so a job that writes too much ends `errored`, "killed for memory"; the checkout and the
+copies of a job's inputs count towards the agent's (`BUILDER_AGENT_MEMORY` in the compose files: give it more). A run
+that fails while the mount is out of room, by the same marks as a disk, is `errored` "the runner's workspace mount
+(agent/sandboxes) was full during the run". `DISK_LOW_GIBIBYTES` does not count the mount.
+
 Nothing is pulled while the volume of the agent's data directory, or that of Docker's images, has less than 20 GiB
 free. `DOCKER_VOLUME_DIRECTORY` names a directory in the agent's container that lies on Docker's volume; the compose
 files mount an empty Docker volume there, read-only, and only its free space is read. With the containerd image

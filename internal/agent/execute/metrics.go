@@ -67,7 +67,7 @@ func (m *metrics) observe(evidence Evidence) {
 	case evidence.NoReport:
 		count(evidenceNoReport)
 	}
-	if evidence.DiskFull {
+	if evidence.OutOfRoom != "" {
 		count(evidenceDiskFull)
 	}
 	if evidence.EventsLost {
