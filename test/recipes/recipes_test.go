@@ -79,6 +79,7 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 			require.Contains(t, body(t, string(justfile), name), "hack/side-by-side.sh {{side_by_side}}")
 			run := strings.Fields(string(beside[1]))
 			require.Subset(t, run, dependencies["lint"], "the halves of lint")
+			require.Equal(t, "\n", body(t, string(justfile), "lint"), "a command of lint itself runs in no part")
 			checks = append(checks, "lint")
 			checks = append(checks, slices.DeleteFunc(run, func(recipe string) bool { return slices.Contains(dependencies["lint"], recipe) })...)
 		case "part-takeover":
