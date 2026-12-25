@@ -19,6 +19,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
@@ -312,7 +313,10 @@ func (c *AgentSocketController) agentKey(ctx context.Context, request *http.Requ
 	if !found || strings.TrimSpace(presented) == "" {
 		return nil, fmt.Errorf("no bearer key: %w", errNotAnAgentKey)
 	}
-	key, err := c.keys.Authenticate(ctx, strings.TrimSpace(presented))
+	// The dial is a request in name only: nothing of the agent's end cuts its reads.
+	reading, cancel := database.BoundContext(ctx, agentWriteTimeout)
+	defer cancel()
+	key, err := c.keys.Authenticate(reading, strings.TrimSpace(presented))
 	if err != nil {
 		return nil, err
 	}

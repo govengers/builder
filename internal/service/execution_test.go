@@ -163,9 +163,9 @@ func TestARunWithARefRecordsItsDigest(t *testing.T) {
 // asAdmin is a context acting as the bootstrap admin.
 func asAdmin(t *testing.T, application *testapplication.Application) context.Context {
 	t.Helper()
-	key, err := application.Keys.Authenticate(t.Context(), testapplication.AdminKey)
+	key, err := application.Keys.Authenticate(testapplication.Bounded(t), testapplication.AdminKey)
 	require.NoError(t, err)
-	return auth.WithIdentity(t.Context(), actor.IdentityOf(*key))
+	return auth.WithIdentity(testapplication.Bounded(t), actor.IdentityOf(*key))
 }
 
 func TestALaunchThatFindsItsRunCancelledRemovesWhatItCreated(t *testing.T) {

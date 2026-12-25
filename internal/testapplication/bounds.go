@@ -19,47 +19,23 @@ import (
 	"github.com/govengers/builder/internal/service"
 )
 
-// unboundedOnPurpose are the functions that start a wait without a bound, each with its reason: a
-// statement of a goroutine with one of them on its stack may be without. A name is part of the
-// function's full name. An entry nothing uses fails TestEveryExemptionFromTheBoundsIsUsed.
+// callers are the goroutines that answer a caller, named by a part of the name of the function
+// they started with, each with its reason: what they send on a context made of the caller's request may
+// be without a bound. An entry nothing uses fails TestEveryExemptionFromTheBoundsIsUsed.
 //
-// Besides these only a test's own goroutines and waits are let through. The end-to-end suite runs
-// the built binary and is not watched.
-var unboundedOnPurpose = map[string]string{
-	"livewire.(*socket).guarded":                              "what a socket asks for ends with the socket",
-	"(*handlers).call.":                                       "a caller's action over HTTP ends with its request",
-	"(*handlers).read.":                                       "a caller's read over HTTP ends with its request",
-	"(*handlers).batch":                                       "a caller's batch over HTTP ends with its request",
-	"internal/authentication.(*Authentication).resolve":       "the lookup of a caller's key ends with its request",
-	"internal/controller.(*GitController).advertise":          "a git request ends with its caller",
-	"internal/controller.(*GitController).authenticate":       "a git request ends with its caller",
-	"internal/controller.(*LogController).serve":              "a log's reader ends it with its request",
-	"internal/controller.(*AgentBlobsController).upload":      "an agent's transfer ends with its request",
-	"internal/controller.(*AgentBlobsController).download":    "an agent's transfer ends with its request",
-	"internal/controller.(*AgentObjectsController).advertise": "an agent's fetch ends with its request",
-	"internal/controller.(*AgentObjectsController).upload":    "an agent's fetch ends with its request",
-	"internal/controller.(*AgentSocketController).agentKey":   "an agent's dial ends with the agent's request",
+// Not every such wait does end with the caller: livewire detaches a call from its request, a write
+// so that it is not lost with it, and no bound follows. This list does not close that gap.
+//
+// Besides these only a test's own goroutines and waits are let through. Every other goroutine of
+// the server is held to a bound, and so is the agents' socket: it answers a request only in name.
+// The end-to-end suite runs the built binary and is not watched.
+var callers = map[string]string{
+	"net/http.(*conn).serve": "answers an HTTP request",
+	"(*socket).spawn.":       "answers what a socket asks for",
 }
 
-// listed is the entry of unboundedOnPurpose that names function.
-func listed(function string) (string, bool) {
-	for entry := range unboundedOnPurpose {
-		if strings.Contains(function, entry) {
-			return entry, true
-		}
-	}
-	return "", false
-}
-
-// ofATest says whether a goroutine that started in function of file is a test's own.
-func ofATest(function, file string) bool {
-	return function == "testing.tRunner" || strings.HasSuffix(file, "_test.go") || strings.HasPrefix(function, "github.com/stretchr/testify/")
-}
-
-// awaiting says whether the function is a test's wait for something.
-func awaiting(function string) bool {
-	return strings.Contains(function, "/internal/testapplication.") && strings.Contains(function, ".Await")
-}
+// agentSocket begins the functions of the agents' socket, which no caller's end cuts.
+const agentSocket = "github.com/govengers/builder/internal/controller.(*AgentSocketController)."
 
 // tracer is all of the pool's own tracer.
 type tracer interface {
@@ -68,71 +44,129 @@ type tracer interface {
 	pgx.CopyFromTracer
 }
 
-// boundWatch holds every statement a goroutine of the server sends to a bound: a deadline, or
-// database.BoundContext's. One without would hang for as long as the database does not answer.
+// boundWatch holds every statement, batch and copy a goroutine of the server sends to a bound: a
+// deadline, or database.BoundContext's. One without would hang for as long as the database does
+// not answer.
 type boundWatch struct {
 	tracer
 
 	mutex sync.Mutex
 	found map[string]bool
-	used  map[string]bool // the entries of unboundedOnPurpose that let a statement through
+	used  map[string]bool // the entries of callers that let a statement through
+}
+
+func newBoundWatch(traced tracer) *boundWatch {
+	return &boundWatch{tracer: traced, found: map[string]bool{}, used: map[string]bool{}}
 }
 
 func (w *boundWatch) TraceQueryStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if _, deadline := ctx.Deadline(); !deadline {
-		if _, bounded := database.BoundOf(ctx); !bounded {
-			w.note(data.SQL)
-		}
-	}
+	w.check(ctx, data.SQL)
 	return w.tracer.TraceQueryStart(ctx, connection, data)
 }
 
-// note keeps where an unbounded statement came from, unless its goroutine may send it so.
-func (w *boundWatch) note(statement string) {
-	callers := make([]uintptr, 128)
-	frames := runtime.CallersFrames(callers[:runtime.Callers(3, callers)])
-	var ours []string
-	var exempt []string
-	var root runtime.Frame // where the goroutine started
-	for {
-		frame, more := frames.Next()
-		if strings.HasSuffix(frame.File, "_test.go") || awaiting(frame.Function) { // a test's own call, or its wait
-			return
+func (w *boundWatch) TraceBatchStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	statement := "a batch"
+	if queued := data.Batch.QueuedQueries; len(queued) > 0 {
+		statement = "a batch: " + queued[0].SQL
+	}
+	w.check(ctx, statement)
+	return w.tracer.TraceBatchStart(ctx, connection, data)
+}
+
+func (w *boundWatch) TraceCopyFromStart(ctx context.Context, connection *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
+	w.check(ctx, "a copy into "+data.TableName.Sanitize())
+	return w.tracer.TraceCopyFromStart(ctx, connection, data)
+}
+
+// named is the context's name, which lists what it was made by, newest last.
+func named(ctx context.Context) string {
+	if stringer, ok := ctx.(fmt.Stringer); ok {
+		return stringer.String()
+	}
+	return fmt.Sprintf("%T", ctx)
+}
+
+// bounded says whether ctx ends by itself: by a deadline, or by database.BoundContext with no
+// context.WithoutCancel after it, which hides the end and keeps the values, the bound among them.
+func bounded(ctx context.Context) bool {
+	if _, deadline := ctx.Deadline(); deadline {
+		return true
+	}
+	_, within := database.BoundOf(ctx)
+	name := named(ctx)
+	return within && strings.LastIndex(name, ".WithoutCancel") < strings.LastIndex(name, "boundContext")
+}
+
+// goroutine is what the watch reads off the stack of a statement's goroutine.
+type goroutine struct {
+	root   string   // the function it began with
+	ours   []string // the server's own frames, innermost first
+	test   bool     // a test's own goroutine, or one in a test's wait
+	agents bool     // the agents' socket is on it
+}
+
+func readGoroutine() goroutine {
+	var read goroutine
+	var rootFile string
+	pointers := make([]uintptr, 256)
+	frames := runtime.CallersFrames(pointers[:runtime.Callers(3, pointers)])
+	for more := true; more; {
+		var frame runtime.Frame
+		frame, more = frames.Next()
+		function := frame.Function
+		read.test = read.test || strings.Contains(function, "/internal/testapplication.") && strings.Contains(function, ".Await")
+		read.agents = read.agents || strings.HasPrefix(function, agentSocket)
+		if rest, mine := strings.CutPrefix(function, "github.com/govengers/builder/"); mine && !strings.HasPrefix(rest, "internal/testapplication.") {
+			read.ours = append(read.ours, fmt.Sprintf("%s:%d", rest, frame.Line))
 		}
-		if entry, found := listed(frame.Function); found {
-			exempt = append(exempt, entry)
+		if !strings.HasPrefix(function, "runtime.") && !strings.HasPrefix(function, "sync.") {
+			read.root, rootFile = function, frame.File
 		}
-		if rest, mine := strings.CutPrefix(frame.Function, "github.com/govengers/builder/"); mine && !strings.HasPrefix(rest, "internal/testapplication.") {
-			ours = append(ours, fmt.Sprintf("%s:%d", rest, frame.Line))
-		}
-		if !strings.HasPrefix(frame.Function, "runtime.") && !strings.HasPrefix(frame.Function, "sync.") {
-			root = frame
-		}
-		if !more {
-			break
-		}
+	}
+	read.test = read.test || read.root == "testing.tRunner" || strings.HasSuffix(rootFile, "_test.go") || strings.HasPrefix(read.root, "github.com/stretchr/testify/")
+	return read
+}
+
+// check keeps where a statement without a bound came from, unless its goroutine may send it so.
+func (w *boundWatch) check(ctx context.Context, statement string) {
+	if bounded(ctx) {
+		return
+	}
+	sender := readGoroutine()
+	if sender.test {
+		return
 	}
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
-	for _, entry := range exempt {
-		w.used[entry] = true
-	}
-	if len(exempt) > 0 || ofATest(root.Function, root.File) {
-		return
+	// every context made of a request's carries the server's value
+	if !sender.agents && strings.Contains(named(ctx), "net/http context value http-server") {
+		for caller := range callers {
+			if strings.Contains(sender.root, caller) {
+				w.used[caller] = true
+				return
+			}
+		}
 	}
 	first, _, _ := strings.Cut(statement, "\n")
-	w.found[fmt.Sprintf("BOUNDS %s | %.60s", strings.Join(ours, " < "), first)] = true
+	w.found[fmt.Sprintf("BOUNDS %s [%s] | %.60s", strings.Join(sender.ours, " < "), sender.root, first)] = true
 }
 
-// UnusedExemptions are the entries of the list of unbounded statements that let none of this
-// application's through.
+// unbounded are the statements the watch found without a bound.
+func (w *boundWatch) unbounded() []string {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	return slices.Sorted(maps.Keys(w.found))
+}
+
+// UnusedExemptions are the entries of callers that let none of this application's statements
+// through.
 func (a *Application) UnusedExemptions() []string {
 	a.bounds.mutex.Lock()
 	defer a.bounds.mutex.Unlock()
 	var unused []string
-	for _, entry := range slices.Sorted(maps.Keys(unboundedOnPurpose)) {
-		if !a.bounds.used[entry] {
-			unused = append(unused, entry)
+	for _, caller := range slices.Sorted(maps.Keys(callers)) {
+		if !a.bounds.used[caller] {
+			unused = append(unused, caller)
 		}
 	}
 	return unused
@@ -152,12 +186,10 @@ func watch(t *testing.T, configuration *pgxpool.Config) *boundWatch {
 	t.Helper()
 	traced, whole := configuration.ConnConfig.Tracer.(tracer)
 	require.True(t, whole, "the pool's tracer")
-	watched := &boundWatch{tracer: traced, found: map[string]bool{}, used: map[string]bool{}}
+	watched := newBoundWatch(traced)
 	configuration.ConnConfig.Tracer = watched
 	t.Cleanup(func() {
-		watched.mutex.Lock()
-		defer watched.mutex.Unlock()
-		for _, one := range slices.Sorted(maps.Keys(watched.found)) {
+		for _, one := range watched.unbounded() {
 			t.Errorf("a statement without a bound: %s", one)
 		}
 	})
@@ -173,4 +205,22 @@ func watchedPool(t *testing.T, pool *pgxpool.Pool) (*pgxpool.Pool, *boundWatch) 
 	require.NoError(t, err)
 	t.Cleanup(watched.Close)
 	return watched, bounds
+}
+
+// Bounded is the context a test's hook gives the server where the server calls the hook: it runs
+// on the server's goroutine, so what it asks of the server is held to a bound like the rest.
+func Bounded(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), AwaitDeadline)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// asServer runs work on a goroutine that is not a test's own, as the server's are.
+func asServer(work func()) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		work()
+	}()
+	<-done
 }

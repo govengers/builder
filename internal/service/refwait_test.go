@@ -1282,7 +1282,7 @@ func TestAMirrorThatFlipsTwiceIsLookedIntoAgainWithBackoff(t *testing.T) {
 	t.Parallel()
 	fixture := newMirrored(t, testapplication.ExecutionOptions{})
 	change := func(statement string) {
-		_, err := fixture.application.Pool.Exec(t.Context(), statement+", origin_generation = origin_generation + 1, origin_url_generation = origin_url_generation + 1")
+		_, err := fixture.application.Pool.Exec(testapplication.Bounded(t), statement+", origin_generation = origin_generation + 1, origin_url_generation = origin_url_generation + 1")
 		assert.NoError(t, err)
 	}
 	var misses atomic.Int32
