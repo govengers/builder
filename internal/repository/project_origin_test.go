@@ -37,6 +37,15 @@ func TestTheMirroredProjectsAreReadPageByPageInAnySchemeCase(t *testing.T) {
 
 	require.NoError(t, err)
 	require.ElementsMatch(t, mirrored, read, "three pages, the last one short; every https origin, whatever its scheme's case")
+
+	var pages int
+	paged, err := projects.MirroredIDsEachPageWithin(ctx, func(ctx context.Context) (context.Context, context.CancelFunc) {
+		pages++
+		return context.WithCancel(ctx)
+	})
+	require.NoError(t, err)
+	require.ElementsMatch(t, mirrored, paged)
+	require.Equal(t, 3, pages, "each page has a bound of its own, not the whole list one")
 }
 
 func TestTheOriginSettingsAndGenerationsAreStored(t *testing.T) {

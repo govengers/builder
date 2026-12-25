@@ -71,6 +71,12 @@ func TestABoundsEndReadsAsADeadlineAndAStopAsACancel(t *testing.T) {
 	}
 	_, deadlined := bounded.Deadline()
 	require.False(t, deadlined)
+	timing, expire := context.WithTimeout(t.Context(), time.Hour)
+	defer expire()
+	under, leave := database.BoundContext(timing, time.Hour)
+	defer leave()
+	_, deadlined = under.Deadline()
+	require.False(t, deadlined, "a parent's deadline would be taken for a commit's own")
 	stop(errors.New("later"))
 	require.ErrorIs(t, context.Cause(bounded), context.DeadlineExceeded, "the parent's later end changes nothing")
 

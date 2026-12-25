@@ -724,11 +724,18 @@ const splitRunsPage = 1000
 // SplitRunsDue answers every split run that is running, and every ended one with an open part,
 // each with its state.
 func (r *RunRepository) SplitRunsDue(ctx context.Context) ([]model.DueRun, error) {
+	return r.SplitRunsDueEachPageWithin(ctx, nil)
+}
+
+// SplitRunsDueEachPageWithin is SplitRunsDue with each page within a bound of its own.
+func (r *RunRepository) SplitRunsDueEachPageWithin(ctx context.Context, bound PageBound) ([]model.DueRun, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var due []model.DueRun
 	after := uuid.Nil
 	for {
-		page, err := queries.ListSplitRunsDue(ctx, sqlc.ListSplitRunsDueParams{After: after, Maximum: splitRunsPage})
+		reading, cancel := bound.of(ctx)
+		page, err := queries.ListSplitRunsDue(reading, sqlc.ListSplitRunsDueParams{After: after, Maximum: splitRunsPage})
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("list the split runs due: %w", mapError(err))
 		}

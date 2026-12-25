@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/govengers/builder/internal/agent/protocol"
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/runlog"
@@ -186,6 +187,31 @@ func TestASettledRunsLogIsNotOpenedAgain(t *testing.T) {
 	for _, run := range []uuid.UUID{setup.run, uuid.New()} {
 		require.NoError(t, setup.written.Settle(t.Context(), run))
 	}
+}
+
+// A commit that settles a log keeps its own time: one cut with the bound would settle the log in
+// the record while its caller, which wakes the readers, is told that it did not.
+func TestSettlingALogIsNotCutInItsCommit(t *testing.T) {
+	t.Parallel()
+	setup := newRuled(t)
+	setup.endBuild(t, "broken\n", "red", 1)
+	setup.decideAndFinish(t)
+	setup.settle(t)
+	pool := setup.application.Pool
+	_, err := pool.Exec(t.Context(), "UPDATE run_unit_logs SET settled = false WHERE run_id = $1", setup.run)
+	require.NoError(t, err)
+	_, err = pool.Exec(t.Context(), `CREATE FUNCTION linger() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(1.5); RETURN NULL; END';
+		CREATE CONSTRAINT TRIGGER linger AFTER UPDATE ON run_unit_logs DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION linger()`)
+	require.NoError(t, err)
+	units, err := repository.NewRunUnitRepository(&repository.RunUnitRepositoryOptions{Pool: pool})
+	require.NoError(t, err)
+	bounded, cancel := database.BoundContext(t.Context(), time.Second)
+	defer cancel()
+
+	settled, err := units.SettleLog(bounded, setup.run)
+
+	require.NoError(t, err)
+	require.True(t, settled)
 }
 
 // A build's log that cannot be opened is still claimed: neither its readers nor the run's log
