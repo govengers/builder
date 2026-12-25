@@ -240,10 +240,10 @@ func TestAStopMidCopyDeliversTheLog(t *testing.T) {
 		return err == nil && bytes.Equal(output, copied)
 	}, liveness, 10*time.Millisecond, "the stop flushed the cancelled run's tail") {
 		recorded.mutex.Lock()
-		defer recorded.mutex.Unlock()
 		for _, fields := range recorded.fields { // what the agent and its relay said, for the diagnosis
 			t.Log(fields)
 		}
+		recorded.mutex.Unlock() // the test goes on to read them
 	}
 	recorded.mutex.Lock()
 	defer recorded.mutex.Unlock()
