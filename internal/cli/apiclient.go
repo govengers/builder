@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -66,10 +67,10 @@ const defaultRecovery = 30 * time.Second
 // runsPageSize is how many runs `builder runs` lists.
 const runsPageSize = 50
 
-// serverTransport is the standard transport with connections that notice a silent server.
-func serverTransport() *http.Transport {
+// serverTransport is the standard transport with connections that notice a silent server,
+// dialled raced (B181) with dialer.
+func serverTransport(dialer *net.Dialer) *http.Transport {
 	standard := http.DefaultTransport.(*http.Transport).Clone() //nolint:forcetypeassert // net/http's own
-	dialer := serverconn.Dialer(connectTimeout)
 	transport := serverconn.Transport(standard, dialer)
 	transport.DialContext = serverconn.Raced(dialer)
 	return transport
@@ -78,7 +79,7 @@ func serverTransport() *http.Transport {
 // ProbeDefaultRequests has the process's default transport notice a silent server: the generated
 // commands (`builder api`) build their client themselves and take no transport.
 func ProbeDefaultRequests() {
-	http.DefaultTransport = serverTransport()
+	http.DefaultTransport = serverTransport(serverconn.Dialer(connectTimeout))
 }
 
 // NewAPIClient answers a client, or an error for a missing key or a server URL that is not http
@@ -102,7 +103,7 @@ func NewAPIClient(options *APIClientOptions) (*APIClient, error) {
 	}
 	transport := options.Transport
 	if transport == nil {
-		transport = serverTransport()
+		transport = serverTransport(serverconn.Dialer(connectTimeout))
 	}
 	generated, err := apiclient.New(&client.Options{
 		BaseURL: server.JoinPath("api", "v1").String(),
