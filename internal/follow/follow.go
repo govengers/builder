@@ -110,8 +110,9 @@ type Options struct {
 	// Unit is the unit whose log is followed, none for a run's log.
 	Unit Unit
 	// IdleTimeout is how long a connection may give no sign of life (data, ping or pong) before it
-	// is given up and resumed (default 15 s, B72). After a third of it the follower pings, so that
-	// a quiet server answers and a dead or frozen one is noticed. The bound holds once a pong was
+	// is given up and resumed (default 15 s, B72). The follower pings as a connection opens and
+	// after a third of it without a sign, so that a quiet server answers and a dead or frozen one
+	// is noticed. The bound holds once a pong was
 	// seen in this follow: until then the way may not carry pings, and a connection has
 	// unprovenFactor times as long. The time the output takes is no silence. The follower sends
 	// pongs of its own every third of it, so that the server keeps a connection whose output
@@ -565,18 +566,22 @@ func (r *frameReader) extendDeadline() {
 	_ = r.connection.SetReadDeadline(deadline) // fails only on a closed connection, which the next read reports
 }
 
-// askForLife pings a server that has been silent for a third of the idle timeout: its own pings
-// come every 30 s only, and a dead or frozen one sends nothing at all. A healthy server answers
-// at once. A connection bounded by the patience that has not been heard from is asked halfway
+// askForLife pings the server as the connection opens, and again once it has been silent for a
+// third of the idle timeout: its own pings come every 30 s only, and a dead or frozen one sends
+// nothing at all. A healthy server answers at once. The first ping is for the pong: a log that is
+// never quiet that long is asked no other time, and no pong would bind it to the idle timeout.
+// A connection bounded by the patience that has not been heard from is asked halfway
 // through what is left at the latest. The returned function stops the schedule.
 func (r *frameReader) askForLife() (stop func()) {
 	wait := r.quietBeforeAsking()
 	if !r.life.silentUntil.IsZero() {
 		wait = min(wait, time.Until(r.life.silentUntil)/2)
 	}
-	r.asking = time.AfterFunc(wait, func() {
+	ping := func() {
 		_ = r.connection.WriteControl(websocket.PingMessage, nil, time.Now().Add(pongTimeout)) // a failed write shows in the next read
-	})
+	}
+	r.asking = time.AfterFunc(wait, ping)
+	ping()
 	return func() { r.asking.Stop() }
 }
 

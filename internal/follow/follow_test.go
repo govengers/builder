@@ -1257,6 +1257,50 @@ func TestFollowRemembersAPongAcrossConnections(t *testing.T) {
 	require.Less(t, (<-redialed).Sub(time.Unix(0, silentSince.Load())), 3*idleTimeout, "not the 5 times of a way that passes no pongs")
 }
 
+// A log that writes without a pause of a third of the idle timeout is never quiet enough to be
+// asked, so each connection is asked as it opens: the pong binds it to the idle timeout although
+// none of this follow was answered before (the first drops unread). Once its server falls silent
+// it is given up after that, not five times later.
+func TestFollowBindsABusyConnectionToTheIdleTimeout(t *testing.T) {
+	t.Parallel()
+	const idleTimeout = time.Second
+	var silentSince atomic.Int64
+	redialed := make(chan time.Time, 1)
+	server := newLogServer(t, func(connection *websocket.Conn, offset int64, attempt int) {
+		switch attempt {
+		case 0:
+			_ = connection.UnderlyingConn().Close()
+		case 1:
+			var silent atomic.Bool
+			connection.SetPingHandler(func(data string) error {
+				if silent.Load() {
+					return nil
+				}
+				return connection.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+			})
+			gone := make(chan struct{})
+			go func() { waitForClient(connection); close(gone) }()
+			for range 20 {
+				sendBinary(t, connection, "x")
+				time.Sleep(idleTimeout / 10)
+			}
+			silent.Store(true)
+			silentSince.Store(time.Now().UnixNano())
+			<-gone
+		default:
+			redialed <- time.Now()
+			sendEnd(t, connection, follow.End{State: "finished", Verdict: "green", ExitCode: new(0), Offset: offset})
+		}
+	})
+	follower, err := follow.New(&follow.Options{ServerURL: server.server.URL, APIKey: apiKey, IdleTimeout: idleTimeout, Limits: patience.Limits{MaximumAttempts: 4, InitialBackoff: time.Millisecond}})
+	require.NoError(t, err)
+
+	_, err = follower.Follow(t.Context(), runID, 0, &bytes.Buffer{}, follow.Events{})
+
+	require.NoError(t, err)
+	require.Less(t, (<-redialed).Sub(time.Unix(0, silentSince.Load())), 2*idleTimeout, "not the 5 times of a way that passes no pongs")
+}
+
 // The handshake of a log says the release of the CLI, as its other requests do.
 func TestFollowNamesItsReleaseInTheHandshake(t *testing.T) {
 	t.Parallel()
