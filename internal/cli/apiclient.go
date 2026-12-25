@@ -69,7 +69,10 @@ const runsPageSize = 50
 // serverTransport is the standard transport with connections that notice a silent server.
 func serverTransport() *http.Transport {
 	standard := http.DefaultTransport.(*http.Transport).Clone() //nolint:forcetypeassert // net/http's own
-	return serverconn.Transport(standard, serverconn.Dialer(connectTimeout))
+	dialer := serverconn.Dialer(connectTimeout)
+	transport := serverconn.Transport(standard, dialer)
+	transport.DialContext = serverconn.Raced(dialer)
+	return transport
 }
 
 // ProbeDefaultRequests has the process's default transport notice a silent server: the generated
@@ -181,13 +184,19 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 			unresolved = unresolved || open
 			return open
 		},
-		searching: request.Searching, recovery: c.recovery, doubt: c.trust.Doubt(),
+		searching: request.Searching, recovery: c.recovery, doubt: c.trust.Doubt(), alone: request.Alone,
 	}
 	if row.lost == nil {
 		row.lost = func(error, time.Duration) {}
 	}
+	send := func(attempt context.Context) (*api.RequestedRunItem, error) {
+		sent := body // a second request may still be on its way while the line is dropped
+		return beside(attempt, func(ctx context.Context) (*api.RequestedRunItem, error) {
+			return c.client.RequestRun(ctx, sent, nil)
+		})
+	}
 	open, err := row.run(ctx, attempts, func(attempt context.Context) (err error) {
-		requested, err = c.client.RequestRun(attempt, body, nil)
+		requested, err = send(attempt)
 		if body.Line != nil && unknownToServer(err, "line") {
 			// a server of an earlier release, which supersedes nothing: the same request without it
 			body.Line = nil
@@ -195,7 +204,7 @@ func (c *APIClient) RequestRun(ctx context.Context, request RunRequest) (Request
 			if ended := ctx.Err(); ended != nil && !unresolved {
 				return ended // a caller who gave up is owed no further request while nothing is open
 			}
-			requested, err = c.client.RequestRun(attempt, body, nil)
+			requested, err = send(attempt)
 		}
 		if err == nil && requested.Run.ID == uuid.Nil {
 			return errNoRun

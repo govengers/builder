@@ -131,6 +131,9 @@ type RunRequest struct {
 	Searching func(recovery time.Duration)
 	// Back, when set, hears of the answer that follows a Lost.
 	Back func()
+	// Alone sends one request at a time: no second one beside a request whose answer is late
+	// (B181). The repeat that asks for a new push token sets it.
+	Alone bool
 }
 
 // RequestedRun is a run just requested: the ref its snapshot goes to and the push token, which

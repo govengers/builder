@@ -339,7 +339,10 @@ func (r *runVerb) pushTarget(requested RequestedRun, attempt *pushAttempt) push.
 // renewPushToken repeats the run's request and answers the new push token, when the server
 // answered with the same run still waiting for its push.
 func (r *runVerb) renewPushToken(ctx context.Context, runID string) (string, bool) {
-	repeated, err := r.requestRun(ctx, r.pushRunRequest())
+	// alone: a second request would replace the token this one answers
+	request := r.pushRunRequest()
+	request.Alone = true
+	repeated, err := r.requestRun(ctx, request)
 	if err != nil || repeated.Run.ID != runID || repeated.PushToken == "" {
 		return "", false
 	}

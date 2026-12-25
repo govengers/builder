@@ -492,7 +492,7 @@ func (f *Follower) dialAbortable(ctx context.Context, address string, header htt
 	dialer := *f.dialer
 	stop := func() bool { return false }
 	dialer.NetDialContext = func(dialContext context.Context, network, host string) (net.Conn, error) {
-		connection, err := serverconn.Dialer(0).DialContext(dialContext, network, host)
+		connection, err := serverconn.Raced(serverconn.Dialer(0))(dialContext, network, host)
 		if err == nil {
 			stop = context.AfterFunc(ctx, func() { _ = connection.Close() })
 		}

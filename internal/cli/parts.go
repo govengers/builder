@@ -53,7 +53,7 @@ func (l logVerb) part(ctx context.Context, runID, name string) (string, error) {
 	}
 	var parts []Run
 	err := l.lookUp(ctx, runID, func(ctx context.Context) (err error) {
-		parts, err = l.api.RunParts(ctx, runID)
+		parts, err = beside(ctx, func(ctx context.Context) ([]Run, error) { return l.api.RunParts(ctx, runID) })
 		return err
 	})
 	if err != nil {

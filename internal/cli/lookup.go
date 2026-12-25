@@ -41,6 +41,9 @@ type ride struct {
 	recovery  time.Duration
 	// doubt bounds the certificates that do not verify, which the patience would outlast longer.
 	doubt *netfail.Doubt
+	// alone keeps every request of the row by itself; else one of them may get a second beside
+	// it (see beside).
+	alone bool
 }
 
 // connectGrace is how long an attempt without a connection goes on once its row was to end.
@@ -55,6 +58,12 @@ func (r ride) run(ctx, attempts context.Context, attempt func(context.Context) e
 	budget := patience.New(r.limits)
 	ending := &ending{ride: r}
 	defer ending.watch(ctx, attempts)()
+	if !r.alone {
+		ending.second = &second{ended: ctx.Err, final: func(err error) bool {
+			_, again := r.classify(err)
+			return !again
+		}}
+	}
 	told := false
 	var answered *client.Error // the last refusal the row went on after
 	for {
@@ -82,7 +91,7 @@ func (r ride) run(ctx, attempts context.Context, attempt func(context.Context) e
 			told = true
 			r.lost(err, r.doubt.Patience(unverified, r.limits.WithDefaults().Patience))
 		}
-		failure := patience.Failure{Since: started, Unanswered: unanswered, Cause: err, Cut: spent, RetryAfter: current.asked}
+		failure := patience.Failure{Since: started, Unanswered: unanswered, Cause: err, Cut: spent, RetryAfter: time.Duration(current.asked.Load())}
 		if err = pauseAfter(waits, budget, failure); err != nil {
 			return open, keepingAnswer(err, answered)
 		}
@@ -100,6 +109,8 @@ func (r ride) answersAgain(told bool) {
 // that has no connection.
 type ending struct {
 	ride ride
+	// second is the row's one second request, nil for a row whose requests go alone.
+	second *second
 
 	mutex   sync.Mutex
 	ended   bool // the row is over: nothing is said or cut any more
@@ -146,7 +157,7 @@ func (e *ending) watch(ctx, attempts context.Context) (stop func()) {
 func (e *ending) once(attempts context.Context, budget *patience.Budget, attempt func(context.Context) error) (*exchange, bool, error) {
 	bounded, stop := budget.Bound(attempts)
 	defer stop()
-	current := &exchange{}
+	current := &exchange{second: e.second}
 	carrying, cut := context.WithCancel(context.WithValue(bounded, exchangeKey{}, current))
 	defer cut()
 	e.mutex.Lock()
@@ -205,7 +216,9 @@ func outlive(ctx context.Context, bound time.Duration) (context.Context, context
 // request was written whole, and the wait the answer asked for.
 type exchange struct {
 	connected, sent atomic.Bool
-	asked           time.Duration
+	// asked is the wait in nanoseconds; two requests of one attempt may answer at once.
+	asked  atomic.Int64
+	second *second
 }
 
 // anew forgets what the attempt carried on ctx learned, before it sends a second request: what
@@ -214,7 +227,7 @@ func anew(ctx context.Context) {
 	if current, rides := ctx.Value(exchangeKey{}).(*exchange); rides {
 		current.connected.Store(false)
 		current.sent.Store(false)
-		current.asked = 0
+		current.asked.Store(0)
 	}
 }
 
@@ -242,7 +255,7 @@ func (h heed) RoundTrip(request *http.Request) (*http.Response, error) {
 	}))
 	response, err := h.base.RoundTrip(request)
 	if err == nil {
-		current.asked = askedWait(response.Header.Get("Retry-After"), time.Now())
+		current.asked.Store(int64(askedWait(response.Header.Get("Retry-After"), time.Now())))
 	}
 	return response, err
 }

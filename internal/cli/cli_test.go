@@ -327,7 +327,9 @@ func TestRunAsksAgainWhenItsPushTokenWasReplaced(t *testing.T) {
 	require.Equal(t, cli.ExitGreen, exit)
 	require.Len(t, harness.api.requests, 2, "asked once more")
 	require.Equal(t, harness.api.requestIDs[0], harness.api.requestIDs[1], "under the same request id")
-	require.Equal(t, harness.api.requests[0], harness.api.requests[1], "for the same run")
+	again := harness.api.requests[0]
+	again.Alone = true // no second request beside it, which would replace the new token
+	require.Equal(t, again, harness.api.requests[1], "for the same run")
 	require.Equal(t, []string{pushToken, "replaced-token"}, pushTokens(harness.pushes), "then pushed with the new token")
 	require.Empty(t, harness.api.cancels)
 }
