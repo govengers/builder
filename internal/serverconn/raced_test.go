@@ -89,6 +89,7 @@ func TestARacedDial(t *testing.T) {
 		{name: "closes a connection that comes second", after: map[int]time.Duration{0: 3 * time.Second, 1: 0}, deaf: map[int]bool{0: true}, took: 2 * time.Second, attempts: 2, closed: 1},
 		{name: "fails at once when the only attempt is refused", after: map[int]time.Duration{0: 0}, fails: map[int]error{0: refused}, attempts: 1, failure: refused},
 		{name: "outlives a refusal while another attempt is on its way", after: map[int]time.Duration{1: 0, 0: 3 * time.Second}, fails: map[int]error{1: refused}, took: 3 * time.Second, attempts: 2},
+		{name: "says why its oldest attempt failed", after: map[int]time.Duration{0: 3 * time.Second, 1: 500 * time.Millisecond}, fails: map[int]error{0: refused, 1: errors.New("no such host")}, took: 3 * time.Second, attempts: 2, failure: refused},
 		{name: "ends at the dialer's limit", limit: 5 * time.Second, took: 5 * time.Second, attempts: 3, failure: context.DeadlineExceeded},
 	}
 	for _, testCase := range testCases {

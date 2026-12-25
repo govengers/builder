@@ -44,21 +44,25 @@ func raced(dial DialContext, limit, every time.Duration) DialContext {
 type race struct {
 	results chan dialled
 	over    chan struct{} // closed once nobody takes a result any more
+	started int
 	pending int
 }
 
 // dialled is what one attempt ended with.
 type dialled struct {
+	attempt    int // from 0, in the order of their start
 	connection net.Conn
 	err        error
 }
 
 func (r *race) start(dial func() (net.Conn, error)) {
+	attempt := r.started
+	r.started++
 	r.pending++
 	go func() {
 		connection, err := dial()
 		select {
-		case r.results <- dialled{connection, err}:
+		case r.results <- dialled{attempt, connection, err}:
 		case <-r.over:
 			if connection != nil {
 				_ = connection.Close() // another attempt won
@@ -68,11 +72,12 @@ func (r *race) start(dial func() (net.Conn, error)) {
 }
 
 // first answers the first attempt that connects, starting another one every while ctx lasts, or,
-// once none is on its way, the failure of the first that failed.
+// once none is on its way, the failure of the oldest one that failed: it had the longest to
+// get through, and what a later one met need not be what keeps the server away.
 func (r *race) first(ctx context.Context, every time.Duration, attempt func()) (net.Conn, error) {
 	again := time.NewTicker(every)
 	defer again.Stop()
-	var failed error
+	var failed *dialled
 	for {
 		select {
 		case <-again.C:
@@ -83,11 +88,11 @@ func (r *race) first(ctx context.Context, every time.Duration, attempt func()) (
 			if got.err == nil {
 				return got.connection, nil
 			}
-			if failed == nil {
-				failed = got.err
+			if failed == nil || got.attempt < failed.attempt {
+				failed = &got
 			}
 			if r.pending--; r.pending == 0 {
-				return nil, failed
+				return nil, failed.err
 			}
 		}
 	}
