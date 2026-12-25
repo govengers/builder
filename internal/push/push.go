@@ -71,6 +71,9 @@ type Options struct {
 	// AdvertisementTimeout bounds one read of the server's references (default 10 s). A read that
 	// runs out of it counts as one nobody answered.
 	AdvertisementTimeout time.Duration
+	// ConnectTimeout is how long the first git push waits for a connection before git is ended
+	// and started again (default 5 s); it doubles after each one ended so.
+	ConnectTimeout time.Duration
 	// UserAgent, when set, names the release in every request of git, after git's own product
 	// name, so that the server's events say who is behind.
 	UserAgent string
@@ -85,6 +88,7 @@ const (
 type Pusher struct {
 	limits               patience.Limits
 	advertisementTimeout time.Duration
+	connectTimeout       time.Duration
 	userAgent            string
 }
 
@@ -104,7 +108,11 @@ func New(options *Options) (*Pusher, error) {
 	if bound <= 0 {
 		bound = defaultAdvertisementTimeout
 	}
-	return &Pusher{limits: limits.WithDefaults(), advertisementTimeout: bound, userAgent: options.UserAgent}, nil
+	connect := options.ConnectTimeout
+	if connect <= 0 {
+		connect = defaultConnectTimeout
+	}
+	return &Pusher{limits: limits.WithDefaults(), advertisementTimeout: bound, connectTimeout: connect, userAgent: options.UserAgent}, nil
 }
 
 // Push pushes the snapshot from the repository that holds directory to target as
@@ -207,8 +215,12 @@ func (s pushSession) send(ctx context.Context, commit string) error {
 		Arguments:   []string{"push", "--quiet", "--no-verify", s.remote, commit + ":refs/runs/" + s.target.RunID},
 		Environment: s.environment(),
 	}
+	trace, bound := filepath.Join(s.scratch, "trace"), s.pusher.connectTimeout
 	return s.retrying(ctx, func() error {
-		_, err := git.Run(ctx, invocation)
+		err := sendConnected(ctx, invocation, trace, bound)
+		if errors.Is(err, errSilent) {
+			bound *= 2 // a connection that is only slow gets through, later
+		}
 		return err
 	})
 }

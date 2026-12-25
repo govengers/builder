@@ -60,7 +60,8 @@ way: it is sent again after growing waits of at most about 5 seconds, for 5 minu
 often it is sent, exactly one run is made (design B131): every attempt carries the same request id.
 A request, or a read of `builder log`, that was sent and has no answer within 5 seconds is sent
 once more beside the first, and the first answer counts; and while no connection to the server is
-there, another attempt to connect starts every 2 seconds (design B181).
+there, another attempt to connect starts every 2 seconds. A `git push` that has no connection
+after 5 seconds is started again, and waits twice as long each time (design B181).
 It says one line on standard error at the first failure, with what failed, and one when an answer
 came, also with `--json`. It is tried again when the server gives no answer (no connection, an
 attempt without an answer for 30 seconds, a proxy's 502, 503 or 504), and up to 6 times when an
