@@ -7,10 +7,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 
+	"github.com/govengers/builder/internal/database"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/service"
@@ -148,32 +150,48 @@ func TestARollupComputedAgainIsTheSame(t *testing.T) {
 }
 
 // The cost of a batch's pass at a busy day's volume (B118): today's facts read and the day's
-// rollups written again. 2000 runs is several times the deployed instance's busiest day.
+// rollups written again. 2000 runs is several times the deployed instance's busiest day. What
+// is compared is the statements, which do not grow with the day's runs below a page of them, not
+// the pass's duration, which is the host's: that is held to the attempt's bound only. How the
+// adding up grows is the model's test (TestADaysRollUpGrowsWithItsRunsNotTheirSquare).
 func TestABatchPassAtADaysVolumeIsBounded(t *testing.T) {
 	t.Parallel()
 	today := time.Date(2026, 12, 10, 0, 0, 0, 0, berlin)
-	fixture := newRollupFixture(t, today.Add(23*time.Hour), 1)
-	runs := make([]model.Run, 0, 2000)
-	for index := range 2000 {
-		finished := today.Add(time.Duration(index) * 40 * time.Second)
-		verdict := []model.Verdict{model.VerdictGreen, model.VerdictRed, model.VerdictGreen, model.VerdictErrored}[index%4]
-		runs = append(runs, model.Run{
-			ID: uuid.New(), ProjectID: fixture.project, Project: "shop", State: model.RunStateFinished, Verdict: verdict,
-			Recipe: model.Recipe{Name: fmt.Sprintf("recipe-%d", index%20), Kind: model.RecipeKindCheck}, RequestedBy: uuid.New(),
-			CreatedAt: finished.Add(-time.Minute), FinishedAt: &finished,
-		})
+	statementsOfAPass := func(volume int) int {
+		fixture := newRollupFixture(t, today.Add(23*time.Hour), 1)
+		runs := make([]model.Run, 0, volume)
+		for index := range volume {
+			finished := today.Add(time.Duration(index) * 40 * time.Second)
+			verdict := []model.Verdict{model.VerdictGreen, model.VerdictRed, model.VerdictGreen, model.VerdictErrored}[index%4]
+			runs = append(runs, model.Run{
+				ID: uuid.New(), ProjectID: fixture.project, Project: "shop", State: model.RunStateFinished, Verdict: verdict,
+				Recipe: model.Recipe{Name: fmt.Sprintf("recipe-%d", index%20), Kind: model.RecipeKindCheck}, RequestedBy: uuid.New(),
+				CreatedAt: finished.Add(-time.Minute), FinishedAt: &finished,
+			})
+		}
+		_, err := fixture.repositories.Facts.Record(t.Context(), runs, nil)
+		require.NoError(t, err)
+		fixture.facts.RollUp(t.Context()) // the backfill of the retention
+		ctx, count := database.CountQueries(t.Context())
+		fixture.facts.RollUp(ctx) // a batch's pass: today only
+		pass := lastRollUp(t, fixture.events)
+		require.EqualValues(t, 1, pass["days"])
+		milliseconds, err := strconv.ParseInt(fmt.Sprint(pass["duration_ms"]), 10, 64)
+		require.NoError(t, err)
+		t.Logf("a batch's pass over a day of %d runs took %d ms", volume, milliseconds)
+		require.Less(t, milliseconds, service.FactAttemptTimeout.Milliseconds(), "within the attempt's bound")
+		require.Equal(t, volume, fixture.day(t, "", today).Runs)
+
+		counted := wideevent.Begin(fixture.events, "counted")
+		count.Record(counted)
+		counted.Emit()
+		statements, err := strconv.Atoi(fmt.Sprint(fixture.events.Await(t, "name", "counted")["db"].(map[string]any)["queries"]))
+		require.NoError(t, err)
+		return statements
 	}
-	_, err := fixture.repositories.Facts.Record(t.Context(), runs, nil)
-	require.NoError(t, err)
-	fixture.facts.RollUp(t.Context()) // the backfill of the retention
-	fixture.facts.RollUp(t.Context()) // a batch's pass: today only
-	pass := lastRollUp(t, fixture.events)
-	require.EqualValues(t, 1, pass["days"])
-	t.Logf("a batch's pass over a day of 2000 runs took %v ms", pass["duration_ms"])
-	milliseconds, err := strconv.ParseInt(fmt.Sprint(pass["duration_ms"]), 10, 64)
-	require.NoError(t, err)
-	require.Less(t, milliseconds, int64(2000), "well within the attempt's bound")
-	require.Equal(t, 2000, fixture.day(t, "", today).Runs)
+	of20, of2000 := statementsOfAPass(20), statementsOfAPass(2000)
+	require.Positive(t, of20, "the pass's statements are counted")
+	require.Equal(t, of20, of2000, "no statement per run")
 }
 
 // lastRollUp is the rollups' fields of the latest rollup pass's event, which succeeded.

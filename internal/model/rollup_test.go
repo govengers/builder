@@ -202,3 +202,35 @@ func TestAPartCountsItsStagesOnly(t *testing.T) {
 	require.Equal(t, model.StageTotal{Milliseconds: 20, Runs: 2}, rollups[0].Stages[model.StageCommand])
 	require.Nil(t, states[0].OpenSince, "a red part opens no fix loop")
 }
+
+// The cost of adding up a day grows with its runs, not with their square (B118): eight times the
+// runs of a day take about eight times as long, a quadratic step would take about 64 times. Both
+// days are measured here, in turns, and each counts its fastest round, so a busy host slows both
+// alike. The test is not parallel, so that the other tests of the package do not run beside it.
+func TestADaysRollUpGrowsWithItsRunsNotTheirSquare(t *testing.T) { //nolint:paralleltest // it measures durations
+	starts, ends := day(0)
+	factsOf := func(runs int) []model.RollupFact {
+		facts := make([]model.RollupFact, 0, runs)
+		for index := range runs {
+			// two recipes: a step that looks back over a recipe's runs shows as well
+			recipe := []string{"check", "release"}[index%2]
+			verdict := []model.Verdict{model.VerdictGreen, model.VerdictRed, model.VerdictRed, model.VerdictGreen}[index%4]
+			facts = append(facts, fact(shop, recipe, starts.Add(time.Duration(index)*time.Second), verdict))
+		}
+		return facts
+	}
+	small, large := factsOf(2000), factsOf(16_000)
+	took := func(facts []model.RollupFact) time.Duration {
+		started := time.Now()
+		rollups, _ := model.RollUpDay(starts, ends, ends, facts, nil)
+		duration := time.Since(started)
+		require.Equal(t, len(facts), scopeOf(t, rollups, shop).Runs)
+		return duration
+	}
+	fastestSmall, fastestLarge := took(small), took(large)
+	for range 4 {
+		fastestSmall, fastestLarge = min(fastestSmall, took(small)), min(fastestLarge, took(large))
+	}
+	t.Logf("2000 runs took %v, 16 000 took %v", fastestSmall, fastestLarge)
+	require.Less(t, fastestLarge, 24*fastestSmall, "eight times the runs: far from 64 times the work")
+}
