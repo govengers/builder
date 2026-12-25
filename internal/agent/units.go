@@ -213,8 +213,8 @@ func (e *executions) buildResults(
 	}
 	// a build reports a compile that met a full disk as the tree's own failure and ends 0, so the
 	// exit status says nothing of it (B179)
-	if result.DiskFull && lacksACandidate(kept.Report, candidates) {
-		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: execute.SummaryDiskFull}
+	if result.OutOfRoom != "" && lacksACandidate(kept.Report, candidates) {
+		return nil, &protocol.Outcome{Verdict: string(model.VerdictErrored), Summary: result.OutOfRoom}
 	}
 	began = time.Now()
 	fault, err := e.giveBinaries(ctx, build, kept.Binaries)

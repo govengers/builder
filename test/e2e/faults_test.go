@@ -117,7 +117,7 @@ func TestTakeoverOfALeaderCutOffItsDatabase(t *testing.T) {
 	installed.callers.requireBack(t, comeback{"the follower", fault, fault, cutBack, installed.standby, 0})
 	cut.heal()
 	requireDeposed(t, installed.leader)
-	copies := requireUnchanged(t, before, installed.leader.data, run, waiting.running)
+	copies := requireUnchanged(t, before, installed.leader.data, fault, run, waiting.running)
 	copied := copies[0]
 	waiting.copied = copies[1]
 	command.release(t)

@@ -148,7 +148,7 @@ func TestAFullDiskAndAFailedStepAreNeverBothSaid(t *testing.T) {
 		runtime.options, runtime.checkErr = full, errors.New("write: no space left on device")
 	})
 	require.Equal(t, &model.Unprepared{Stage: model.PreparationCheckout}, prepared.Unprepared)
-	require.False(t, prepared.DiskFull)
+	require.Empty(t, prepared.OutOfRoom)
 	require.Contains(t, prepared.Outcome.Summary, "no space left on device")
 
 	ran, _, _ := executesOn(t, time.Minute, func(_ *testing.T, runner *fakeRunner) {
@@ -157,7 +157,7 @@ func TestAFullDiskAndAFailedStepAreNeverBothSaid(t *testing.T) {
 		runner.echo()
 	}, func(runtime *fakeRuntime) { runtime.options = full })
 	require.Nil(t, ran.Unprepared)
-	require.True(t, ran.DiskFull)
+	require.Equal(t, execute.SummaryDiskFull, ran.OutOfRoom)
 	require.Equal(t, execute.SummaryDiskFull, ran.Outcome.Summary)
 }
 
