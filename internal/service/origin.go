@@ -151,7 +151,7 @@ type OriginServiceOptions struct {
 	ChangeFeed livewire.ChangeFeed
 	// Secrets open a private origin's credential for the relay; nil fetches every origin without one.
 	Secrets *OriginSecrets
-	// WithTimeout is context.WithTimeout but in a test.
+	// WithTimeout is database.BoundContext but in a test.
 	WithTimeout boundedBy
 }
 

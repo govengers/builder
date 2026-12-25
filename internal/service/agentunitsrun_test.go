@@ -19,7 +19,6 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/internal/units"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
@@ -534,11 +533,14 @@ func TestALimitOfOneHandsOutOneUnit(t *testing.T) {
 				second.Hello(testapplication.NewHello())
 				holdsImage(second, setup.project)
 				second.Capacity(2, 2, 0)
+				second.AwaitTaken()
 			}
 			setup.agent.Capacity(4, 2, 0)
+			setup.agent.AwaitTaken() // every slot was offered
 
-			require.Eventually(t, func() bool { return handed() > 0 }, 10*time.Second, 5*time.Millisecond)
-			testwait.Never(t, func() bool { return handed() > limit }, 2*time.Second, 20*time.Millisecond)
+			require.Eventually(t, func() bool { return handed() > 0 && application.Execution.Dispatcher.OffersInFlight() == 0 },
+				testapplication.AwaitDeadline, 5*time.Millisecond)
+			require.Equal(t, limit, handed())
 		})
 	}
 }

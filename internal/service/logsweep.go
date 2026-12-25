@@ -35,7 +35,7 @@ type LogSweep struct {
 	// Named tells the standbys of a log that is whole here.
 	Named   func(name string, size int64)
 	Emitter wideevent.Emitter
-	// WithTimeout is context.WithTimeout but in a test.
+	// WithTimeout is database.BoundContext but in a test.
 	WithTimeout boundedBy
 }
 

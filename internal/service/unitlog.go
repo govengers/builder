@@ -50,7 +50,7 @@ type UnitLogServiceOptions struct {
 	Leadership        Leadership
 	// Mender makes a build's or unit's log whole before it goes into the run's (design B163).
 	Mender *LogMender
-	// WithTimeout is context.WithTimeout but in a test.
+	// WithTimeout is database.BoundContext but in a test.
 	WithTimeout boundedBy
 }
 
@@ -104,7 +104,7 @@ func (s *UnitLogService) listOwed(ctx context.Context, _ uuid.UUID) error {
 func (s *UnitLogService) step(ctx context.Context, call func(ctx context.Context) error) error {
 	ctx, cancel := s.within(ctx, recordAttemptTimeout)
 	defer cancel()
-	return cutBy(ctx, call(ctx))
+	return call(ctx)
 }
 
 // reading is ctx within the bound of one page of a read.

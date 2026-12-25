@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -584,23 +585,26 @@ func TestAWelcomeSendsNothingItsReadNoLongerShows(t *testing.T) {
 // A pause's end sends what is held before it offers slots: it counts against them (B84).
 func TestAPausesEndSendsWhatIsHeldBeforeItOffersItsSlot(t *testing.T) {
 	t.Parallel()
-	fixture := newGiven(t)
-	fixture.id, fixture.run = uuid.New(), uuid.New()
-	dispatch := fixture.dispatch
-	other := unitsRunOn(fixture.agent)
-	dispatch.unitRuns[other.ID] = other
-	calls := make(chan struct{}, 4)
-	dispatch.source = emptyHanded{calls: calls, resume: func() {}}
-	build := fixture.buildRun(1)
-	dispatch.mutex.Lock()
-	dispatch.paused = true
-	dispatch.takeBuild(build)
-	dispatch.mutex.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		fixture := newGiven(t)
+		fixture.id, fixture.run = uuid.New(), uuid.New()
+		dispatch := fixture.dispatch
+		other := unitsRunOn(fixture.agent)
+		dispatch.unitRuns[other.ID] = other
+		calls := make(chan struct{}, 4)
+		dispatch.source = emptyHanded{calls: calls, resume: func() {}}
+		build := fixture.buildRun(1)
+		dispatch.mutex.Lock()
+		dispatch.paused = true
+		dispatch.takeBuild(build)
+		dispatch.mutex.Unlock()
 
-	dispatch.Pause(false)
+		dispatch.Pause(false)
 
-	require.Len(t, fixture.sent(), 1)
-	testwait.Never(t, func() bool { return len(calls) > 0 }, 200*time.Millisecond, 20*time.Millisecond, "its one slot is taken")
+		require.Len(t, fixture.sent(), 1)
+		// the bubble's time: a loaded host delays no call past the look
+		testwait.Never(t, func() bool { return len(calls) > 0 }, time.Minute, time.Second, "its one slot is taken")
+	})
 }
 
 // A mark goes once no read is open that began before it, though reads overlap without end.

@@ -115,6 +115,7 @@ type FakeAgent struct {
 	waiting func()
 	// closeHeard is closed when the server's close frame came to an agent that withholds its answer.
 	closeHeard chan struct{}
+	pongs      chan string
 }
 
 // AgentDial are a fake agent's dial: its key, and the subprotocols it offers (the version's when
@@ -167,6 +168,14 @@ func newFakeAgent(t *testing.T, connection *websocket.Conn, dial AgentDial) *Fak
 	if dial.Silent {
 		connection.SetPingHandler(func(string) error { return nil })
 	}
+	agent.pongs = make(chan string, 8)
+	connection.SetPongHandler(func(data string) error {
+		select {
+		case agent.pongs <- data:
+		default: // nobody awaits so many
+		}
+		return nil
+	})
 	if dial.WithholdClose {
 		connection.SetCloseHandler(func(int, string) error { close(agent.closeHeard); return nil })
 	}
@@ -282,6 +291,28 @@ func (f *FakeAgent) SendUnlessClosed(frame any) {
 	f.t.Helper()
 	if err := f.Connection.WriteJSON(frame); err != nil && !errors.Is(err, websocket.ErrCloseSent) {
 		require.NoError(f.t, err)
+	}
+}
+
+// AwaitTaken returns once the server has dealt with every frame sent before: it answers a ping
+// only when it reads it, which is behind the handling of each earlier frame. What a frame starts on
+// a goroutine of the server's own is not waited for. One goroutine of a test at a time.
+func (f *FakeAgent) AwaitTaken() {
+	f.t.Helper()
+	nonce := uuid.NewString()
+	require.NoError(f.t, f.Connection.WriteControl(websocket.PingMessage, []byte(nonce), time.Now().Add(5*time.Second)))
+	deadline := time.After(AwaitDeadline)
+	for {
+		select {
+		case answered := <-f.pongs:
+			if answered == nonce {
+				return
+			}
+		case <-f.ended:
+			f.t.Fatal("the connection ended before the server took its frames")
+		case <-deadline:
+			f.t.Fatal("the server did not answer the ping")
+		}
 	}
 }
 

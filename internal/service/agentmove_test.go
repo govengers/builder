@@ -2,6 +2,8 @@ package service_test
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"slices"
 	"testing"
@@ -13,7 +15,6 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -149,11 +150,13 @@ func TestTheFirstAgentsLateLogIsNotTheRuns(t *testing.T) {
 	var settled protocol.Settled
 	first.Read(protocol.TypeSettled, &settled)
 	first.SendLog(protocol.LogBytes{Assignment: run, Fence: assign.Fence, Data: []byte("late")})
-	first.Capacity(1, 1, assign.Seq) // its frames are taken in order
-	testwait.Never(t, func() bool {
-		data, err := os.ReadFile(application.Execution.Logs.Path(run))
-		return err == nil && len(data) > 0
-	}, 300*time.Millisecond, 20*time.Millisecond, "nothing of it is kept while the run waits")
+	first.Capacity(1, 1, assign.Seq)
+	first.AwaitTaken() // the late bytes are dealt with: they are written, or dropped, as they are read
+	data, err := os.ReadFile(application.Execution.Logs.Path(run))
+	if !errors.Is(err, fs.ErrNotExist) {
+		require.NoError(t, err)
+	}
+	require.Empty(t, string(data), "nothing of it is kept while the run waits")
 	second.Capacity(1, 1, 0)
 	var again protocol.Assign
 	second.Read(protocol.TypeAssign, &again)
@@ -161,7 +164,7 @@ func TestTheFirstAgentsLateLogIsNotTheRuns(t *testing.T) {
 	exit := 0
 	second.Send(protocol.Finished{Type: protocol.TypeFinished, Assignment: run, Fence: again.Fence, LogBytes: 4, Outcome: protocol.Outcome{Verdict: "green", ExitCode: &exit}})
 	awaitRun(t, application, run, ended)
-	data, err := os.ReadFile(application.Execution.Logs.Path(run))
+	data, err = os.ReadFile(application.Execution.Logs.Path(run))
 	require.NoError(t, err)
 	require.Equal(t, "done", string(data))
 }

@@ -1,7 +1,6 @@
 package service_test
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -18,7 +17,6 @@ import (
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -177,14 +175,20 @@ func (u takenUp) requireItStillCounts(t *testing.T, server *testapplication.Appl
 	t.Helper()
 	_, requestOther := secondProject(t, server)
 	second := requestRef(t, server, u.commit)
-	testwait.Never(t, func() bool {
-		run, err := server.Runs.ByID(context.WithoutCancel(t.Context()), second)
-		return err == nil && run.State != model.RunStateQueued
-	}, 500*time.Millisecond, 20*time.Millisecond, "the project executes its one run")
+	require.Eventually(t, func() bool {
+		_, waiting := server.Execution.Dispatcher.Counts()
+		return waiting == 1
+	}, 10*time.Second, 5*time.Millisecond, "the project executes its one run")
+	// The walk that gives the other project's run out passes the older second one over.
 	other := requestOther()
 	var assign protocol.Assign
 	agent.Read(protocol.TypeAssign, &assign)
 	require.Equal(t, other, assign.Assignment)
+	agent.Capacity(3, 2, assign.Seq)
+	agent.AwaitTaken() // and the walk of this report
+	_, waiting := server.Execution.Dispatcher.Counts()
+	require.Equal(t, 1, waiting, "the project executes its one run")
+	require.Equal(t, model.RunStateQueued, mustRun(t, server, second).State)
 
 	owner := back()
 	exit := 0

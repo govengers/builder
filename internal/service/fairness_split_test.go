@@ -13,7 +13,6 @@ import (
 	"github.com/govengers/builder/internal/agent/protocol"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 	"github.com/govengers/builder/pkg/apiclient"
 )
@@ -47,6 +46,8 @@ type splitQueue struct {
 	project     uuid.UUID
 	commit      string
 	next        func() startedPart
+	// walk has the dispatch look at what waits once more, nil where it gives out as it takes up.
+	walk func()
 }
 
 func limitedSplit(t *testing.T, application *testapplication.Application) (uuid.UUID, string) {
@@ -102,10 +103,17 @@ func splitOnAgent(t *testing.T) splitQueue {
 	agent.Capacity(3, 3, 0)
 	project, commit := limitedSplit(t, application)
 	agent.report(t, application, project, digestOfTests) // what a part on record needs to answer the next
-	return splitQueue{application: application, project: project, commit: commit, next: func() startedPart {
+	free := func(slots int, seen int64) {
+		agent.Capacity(3, slots, seen)
+		agent.AwaitTaken()
+	}
+	var seen int64
+	walk := func() { free(2, seen) }
+	return splitQueue{application: application, project: project, commit: commit, walk: walk, next: func() startedPart {
 		var assign protocol.Assign
 		agent.Read(protocol.TypeAssign, &assign)
-		agent.Capacity(3, 2, assign.Seq)
+		seen = assign.Seq
+		agent.Capacity(3, 2, seen)
 		return startedPart{run: assign.Assignment, finish: func(green bool) {
 			exit, verdict := 0, "green"
 			if !green {
@@ -127,10 +135,25 @@ var splitExecutors = map[string]func(t *testing.T) splitQueue{"server": splitOnS
 func (q splitQueue) one(t *testing.T) startedPart {
 	t.Helper()
 	part := q.next()
-	testwait.Never(t, func() bool {
-		executing, _ := q.application.Execution.Dispatcher.Counts()
-		return executing > 1
-	}, 200*time.Millisecond, 20*time.Millisecond, "never two parts at once")
+	record := func(state model.RunState) (parts int) {
+		require.NoError(t, q.application.Pool.QueryRow(t.Context(),
+			"SELECT count(*) FROM runs WHERE parent_run IS NOT NULL AND state = $1", state).Scan(&parts))
+		return parts
+	}
+	// Once every part the record shows queued waits in the dispatcher, each walk from here on has
+	// them to choose from: a part given out beside this one is recorded running by then.
+	allWaiting := func() {
+		require.Eventually(t, func() bool {
+			_, waiting := q.application.Execution.Dispatcher.Counts()
+			return waiting == record(model.RunStateQueued)
+		}, testapplication.AwaitDeadline, 5*time.Millisecond)
+	}
+	allWaiting()
+	if q.walk != nil {
+		q.walk() // the last part may have been queued here ahead of its own walk
+		allWaiting()
+	}
+	require.Equal(t, 1, record(model.RunStateRunning), "never two parts at once")
 	return part
 }
 

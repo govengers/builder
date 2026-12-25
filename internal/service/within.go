@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/govengers/builder/internal/database"
@@ -17,12 +16,4 @@ func boundedByDefault(given boundedBy) boundedBy {
 		return database.BoundContext
 	}
 	return given
-}
-
-// cutBy is err with the bound that cut its call, of which a cancelled context says nothing.
-func cutBy(ctx context.Context, err error) error {
-	if err != nil && errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-		return errors.Join(context.DeadlineExceeded, err)
-	}
-	return err
 }

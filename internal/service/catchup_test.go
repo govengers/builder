@@ -16,7 +16,6 @@ import (
 	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
-	"github.com/govengers/builder/internal/testwait"
 	"github.com/govengers/builder/pkg/api"
 )
 
@@ -201,18 +200,31 @@ func TestARunHeldBackIsGivenToAnAgentOnceItsFilesAreProven(t *testing.T) {
 	t.Parallel()
 	var proven atomic.Bool
 	var dispatch *service.AgentDispatch
+	refused := make(chan struct{}, 1)
+	assignable := func(uuid.UUID, uuid.UUID) bool {
+		if proven.Load() {
+			return true
+		}
+		select {
+		case refused <- struct{}{}:
+		default:
+		}
+		return false
+	}
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, Assignable: func(uuid.UUID, uuid.UUID) bool { return proven.Load() }, Dispatched: func(created *service.AgentDispatch) { dispatch = created },
+		OnAgents: true, Assignable: assignable, Dispatched: func(created *service.AgentDispatch) { dispatch = created },
 	})
 	projectID, commit := project(t, application)
 	agent := connectAnswerAgent(t, application, "agent-1")
 	agent.holds(t, application, projectID, firstImage)
 	agent.Capacity(1, 1, 0)
+	agent.AwaitTaken()
 	run := requestRef(t, application, commit)
-	testwait.Never(t, func() bool {
-		current, err := application.Runs.ByID(context.Background(), run)
-		return err == nil && current.State != model.RunStateQueued
-	}, 300*time.Millisecond, 20*time.Millisecond)
+	testapplication.Receive(t, refused, testapplication.AwaitDeadline, "the walk's question")
+	// Counts waits for the walk that asked: a run it gave out all the same no longer waits.
+	_, waiting := dispatch.Counts()
+	require.Equal(t, 1, waiting)
+	require.Equal(t, model.RunStateQueued, mustRun(t, application, run).State)
 
 	proven.Store(true)
 	dispatch.Reconsider()

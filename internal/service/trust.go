@@ -78,7 +78,7 @@ type TrustServiceOptions struct {
 	// Registerer takes builder_trust_index_commits; nil registers nothing.
 	Registerer prometheus.Registerer
 	Namespace  string
-	// WithTimeout is context.WithTimeout but in a test.
+	// WithTimeout is database.BoundContext but in a test.
 	WithTimeout boundedBy
 }
 
