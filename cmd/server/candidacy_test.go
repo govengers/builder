@@ -188,6 +188,34 @@ func TestAConfirmationOfAnEndedPeriodMarksNothing(t *testing.T) {
 	testwait.Never(t, func() bool { return !copies.files.CopiedUntil().IsZero() }, 500*time.Millisecond, 10*time.Millisecond)
 }
 
+// What a leader writes is the confirmation's time, not the time of the write (B166): that may
+// come long after what the record said then.
+func TestTheMarkIsTheTimeOfTheConfirmation(t *testing.T) {
+	t.Parallel()
+	copies, _ := standbyReplication(t)
+	leader := copies.leader
+	// once the leader is closed, by the next defer, nothing is marked any more: this waits for a
+	// write under way, which else races the removal of the directory
+	defer func() { require.NoError(t, copies.files.ForgetCopiedUntil()) }()
+	ctx, cancel := context.WithCancel(t.Context())
+	require.NoError(t, leader.Acquire(ctx))
+	done := make(chan error, 1)
+	go func() { done <- leader.Run(ctx, leadership.Hooks{Pause: func() { <-ctx.Done() }}) }()
+	// Run's end alone leaves the leader admitted and confirming
+	defer func() { cancel(); require.NoError(t, <-done); leader.Close() }()
+	require.NoError(t, leader.Await(ctx))
+
+	copies.filled.Store(true)
+	caught := func() bool { return true }
+	copies.caughtUp.Store(&caught)
+	confirmed := time.Now().Add(-time.Hour)
+	// noted again and again: the leader's own confirmations take the same way
+	require.Eventually(t, func() bool {
+		copies.noteConfirmed(confirmation{confirmed, leader.Period()})
+		return copies.files.CopiedUntil().Equal(confirmed)
+	}, testapplication.AwaitDeadline, time.Millisecond)
+}
+
 // A directory that cannot be synced ends the server: one event, the exit, and until then it is no
 // candidate and holds nothing whole (B166).
 func TestADiskThatDoesNotSyncEndsTheServer(t *testing.T) {
