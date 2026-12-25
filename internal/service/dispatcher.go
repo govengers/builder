@@ -18,6 +18,7 @@ import (
 	wideevent "github.com/govengers/wide-event-logger"
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/govengers/builder/internal/leadership"
 	"github.com/govengers/builder/internal/model"
 	"github.com/govengers/builder/internal/runlog"
 )
@@ -288,7 +289,11 @@ func (d *Dispatcher) Run(parent context.Context) error {
 		close(d.ended)
 	}()
 	if !d.led {
-		if err := d.establish(ctx, ctx); err != nil {
+		// Without a leadership the start is its own attempt, with the bound of one.
+		attempt, ended := context.WithTimeout(ctx, leadership.ResumeAttemptTimeout)
+		err := d.establish(attempt, ctx)
+		ended()
+		if err != nil {
 			if parent.Err() != nil {
 				return nil // the server stopped while it reconciled; the next start reconciles again
 			}
