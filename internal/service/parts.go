@@ -38,6 +38,7 @@ type PartsService struct {
 	mender      *LogMender
 	partLogWait time.Duration
 	workers     runWorkers
+	within      boundedBy
 	mutex       sync.Mutex
 	// late are the ended parts whose log is not complete yet, since when the merge found it so.
 	late map[uuid.UUID]time.Time
@@ -58,6 +59,8 @@ type PartsServiceOptions struct {
 	// Mender claims a part's short log before it goes into the split run's (design B163); nil
 	// without standbys.
 	Mender *LogMender
+	// WithTimeout is database.BoundContext but in a test.
+	WithTimeout boundedBy
 }
 
 // defaultPartLogWait bounds the wait for an ended part's whole log: an agent's copy closes within
@@ -74,7 +77,7 @@ func NewPartsService(options *PartsServiceOptions) (*PartsService, error) {
 		logOwed = func(uuid.UUID) bool { return false }
 	}
 	service := &PartsService{
-		logOwed: logOwed, mender: options.Mender,
+		logOwed: logOwed, mender: options.Mender, within: boundedByDefault(options.WithTimeout),
 		runs: options.RunService, remote: options.Remote, logs: options.Logs, emitter: options.Emitter, leader: options.Leadership,
 		partLogWait: defaultPartLogWait, late: map[uuid.UUID]time.Time{}, written: map[uuid.UUID]bool{},
 	}
@@ -93,13 +96,14 @@ func (s *PartsService) Submit(ctx context.Context, parent uuid.UUID, spawn func(
 // declares. It reads them in batches, and answers the split runs due, which the caller submits
 // for their merge. A start, a resume and a resynchronisation call it before they recover or offer
 // a run. A server that executes runs itself first ends those that move files between parts (B140).
+// Each page, batch and write has a bound of its own.
 func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
 	if s.runs.serverExecutes {
 		if err := s.refuseFiles(ctx); err != nil {
 			return nil, err
 		}
 	}
-	listed, err := s.runs.SplitRunsDue(ctx)
+	listed, err := s.runs.splitRunsDueEachPageWithin(ctx, s.reading)
 	if err != nil {
 		return nil, err
 	}
@@ -109,58 +113,86 @@ func (s *PartsService) Recover(ctx context.Context) ([]uuid.UUID, error) {
 	}
 	var failures []error
 	for batch := range slices.Chunk(due, repository.SplitRunsBatch) {
-		parents, parts, err := s.runs.withParts(ctx, batch)
+		var parents []model.Run
+		var parts map[uuid.UUID][]model.Run
+		err := s.step(ctx, func(ctx context.Context) (err error) {
+			parents, parts, err = s.runs.withParts(ctx, batch)
+			return err
+		})
 		if err != nil {
 			return due, errors.Join(append(failures, err)...)
 		}
 		for _, parent := range parents {
-			switch {
-			case !parent.Split():
-			case parent.State.Ended():
-				failures = append(failures, s.end(ctx, parent, parts[parent.ID]))
-			case parent.State == model.RunStateRunning:
-				summary, err := s.unfit(ctx, parent, parts[parent.ID])
-				if err == nil && summary != "" {
-					err = s.refuse(ctx, parent, parts[parent.ID], summary)
-				}
-				failures = append(failures, err)
-			}
+			failures = append(failures, s.recover(ctx, parent, parts[parent.ID]))
 		}
 	}
 	return due, errors.Join(failures...)
 }
 
-// refuseFiles ends errored every split run that has not ended and moves files between its parts:
-// one a server that ran agents left. Executed here, its closing part would be judged without them.
+// step is one read of the record, or one write to it, within a bound of its own: never one over a
+// loop, so a slow database gets through a split run of any size.
+func (s *PartsService) step(ctx context.Context, call func(ctx context.Context) error) error {
+	ctx, cancel := s.within(ctx, recordAttemptTimeout)
+	defer cancel()
+	return call(ctx)
+}
+
+// reading is ctx within the bound of one page of a read.
+func (s *PartsService) reading(ctx context.Context) (context.Context, context.CancelFunc) {
+	return s.within(ctx, recordAttemptTimeout)
+}
+
+// recover is what Recover does for one split run.
+func (s *PartsService) recover(ctx context.Context, parent model.Run, parts []model.Run) error {
+	switch {
+	case !parent.Split():
+		return nil
+	case parent.State.Ended():
+		return s.end(ctx, parent, parts)
+	case parent.State != model.RunStateRunning:
+		return nil
+	}
+	summary, err := s.unfit(ctx, parent, parts)
+	if err != nil || summary == "" {
+		return err
+	}
+	return s.refuse(ctx, parent, parts, summary)
+}
+
 func (s *PartsService) refuseFiles(ctx context.Context) error {
-	open, err := s.runs.InStates(ctx, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
+	open, err := s.runs.InStatesEachPageWithin(ctx, s.reading, model.RunStateWaiting, model.RunStateQueued, model.RunStateRunning)
 	if err != nil {
 		return err
 	}
 	var failures []error
 	for _, run := range open {
-		if !run.Split() || !run.Recipe.MovesFiles() {
-			continue
+		if run.Split() && run.Recipe.MovesFiles() {
+			failures = append(failures, s.refuseFile(ctx, run))
 		}
-		ended, err := s.endMovingFiles(ctx, run)
-		if errors.Is(err, model.ErrConflict) {
-			continue // ended meanwhile
-		}
-		if err != nil {
-			failures = append(failures, err)
-			continue
-		}
-		parts, err := s.runs.partsOf(ctx, run.ID)
-		if err == nil {
-			err = s.end(ctx, *ended, parts)
-		}
-		failures = append(failures, err)
 	}
 	return errors.Join(failures...)
 }
 
-// endMovingFiles ends the run errored; one that still waits for its first push has no commit a
-// verdict could be of, and is cancelled as a waiting run is that never gets one (B66).
+// refuseFile ends one split run that moves files, and what is open of it.
+func (s *PartsService) refuseFile(ctx context.Context, run model.Run) error {
+	var ended *model.Run
+	err := s.step(ctx, func(ctx context.Context) (err error) {
+		ended, err = s.endMovingFiles(ctx, run)
+		return err
+	})
+	if errors.Is(err, model.ErrConflict) {
+		return nil // ended meanwhile
+	}
+	if err != nil {
+		return err
+	}
+	parts, err := s.partsOf(ctx, run.ID)
+	if err != nil {
+		return err
+	}
+	return s.end(ctx, *ended, parts)
+}
+
 func (s *PartsService) endMovingFiles(ctx context.Context, run model.Run) (*model.Run, error) {
 	if run.State == model.RunStateWaiting && run.Commit == "" {
 		return s.runs.AbortWaiting(ctx, run.ID, model.SummaryMovesFiles)
@@ -168,16 +200,41 @@ func (s *PartsService) endMovingFiles(ctx context.Context, run model.Run) (*mode
 	return s.runs.Finish(ctx, run.ID, model.Errored(model.SummaryMovesFiles), model.Stages{})
 }
 
+func (s *PartsService) byID(ctx context.Context, id uuid.UUID) (run *model.Run, err error) {
+	err = s.step(ctx, func(ctx context.Context) (err error) {
+		run, err = s.runs.ByID(ctx, id)
+		return err
+	})
+	return run, err
+}
+
+func (s *PartsService) partsOf(ctx context.Context, id uuid.UUID) (parts []model.Run, err error) {
+	err = s.step(ctx, func(ctx context.Context) (err error) {
+		parts, err = s.runs.partsOf(ctx, id)
+		return err
+	})
+	return parts, err
+}
+
+// finishRun ends the split run in the record.
+func (s *PartsService) finishRun(ctx context.Context, id uuid.UUID, outcome model.Outcome, stages model.Stages) (run *model.Run, err error) {
+	err = s.step(ctx, func(ctx context.Context) (err error) {
+		run, err = s.runs.Finish(ctx, id, outcome, stages)
+		return err
+	})
+	return run, err
+}
+
 // read reads a split run that runs or ended, with its parts; nil for any other run.
 func (s *PartsService) read(ctx context.Context, id uuid.UUID) (*model.Run, []model.Run, error) {
-	parent, err := s.runs.ByID(ctx, id)
+	parent, err := s.byID(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
 	if !parent.Split() || parent.State != model.RunStateRunning && !parent.State.Ended() {
 		return nil, nil, nil
 	}
-	parts, err := s.runs.partsOf(ctx, id)
+	parts, err := s.partsOf(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -190,35 +247,36 @@ func (s *PartsService) read(ctx context.Context, id uuid.UUID) (*model.Run, []mo
 // is asked for, so a cancel or another part's end never waits behind that log.
 func (s *PartsService) Settle(ctx context.Context, id uuid.UUID) error {
 	for {
-		parent, parts, err := s.read(ctx, id)
-		switch {
-		case err != nil || parent == nil:
-			return err
-		case parent.State.Ended():
-			return s.end(ctx, *parent, parts)
+		late, again, err := s.look(ctx, id)
+		if err == nil && !again && len(late) > 0 {
+			err, again = s.awaitLogs(ctx, id, late), true
 		}
-		summary, err := s.unfit(ctx, *parent, parts)
-		if err != nil {
-			return err
-		}
-		if summary != "" {
-			return s.refuse(ctx, *parent, parts, summary)
-		}
-		late, inserted, err := s.merge(ctx, *parent, parts)
-		if err == nil && inserted {
-			// read again: a follower's run may have ended as it was queued
-			if err := late.close(); err != nil {
-				return err
-			}
-			continue
-		}
-		if err != nil || len(late) == 0 {
-			return errors.Join(err, late.close())
-		}
-		if err := errors.Join(s.awaitLogs(ctx, id, late), late.close()); err != nil {
+		if err = errors.Join(err, late.close()); err != nil || !again {
 			return err
 		}
 	}
+}
+
+// look is one pass of Settle. It answers the logs it waits for, still
+// followed, or that the split run is to be read again.
+func (s *PartsService) look(ctx context.Context, id uuid.UUID) (late failedLogs, again bool, err error) {
+	parent, parts, err := s.read(ctx, id)
+	switch {
+	case err != nil || parent == nil:
+		return nil, false, err
+	case parent.State.Ended():
+		return nil, false, s.end(ctx, *parent, parts)
+	}
+	summary, err := s.unfit(ctx, *parent, parts)
+	if err != nil {
+		return nil, false, err
+	}
+	if summary != "" {
+		return nil, false, s.refuse(ctx, *parent, parts, summary)
+	}
+	late, inserted, err := s.merge(ctx, *parent, parts)
+	// read again: a follower's run may have ended as it was queued
+	return late, err == nil && inserted, err
 }
 
 // awaitLogs waits until one of the late logs, followed since the merge found it incomplete, is
@@ -292,7 +350,7 @@ func (s *PartsService) unfit(ctx context.Context, parent model.Run, parts []mode
 	if !parent.Holds(parts) {
 		return model.SummaryUnreadableParts, nil
 	}
-	err := s.runs.GivenWhole(ctx, parent)
+	err := s.step(ctx, func(ctx context.Context) error { return s.runs.GivenWhole(ctx, parent) })
 	if broken, lacks := errors.AsType[model.PartInputsError](err); lacks {
 		return string(broken), nil
 	}
@@ -302,7 +360,7 @@ func (s *PartsService) unfit(ctx context.Context, parent model.Run, parts []mode
 // refuse ends a running split run errored whose parts it cannot read, or are not the ones it has,
 // and cancels what is open of them.
 func (s *PartsService) refuse(ctx context.Context, parent model.Run, parts []model.Run, summary string) error {
-	ended, err := s.runs.Finish(ctx, parent.ID, model.Errored(summary), model.Stages{})
+	ended, err := s.finishRun(ctx, parent.ID, model.Errored(summary), model.Stages{})
 	if errors.Is(err, model.ErrConflict) {
 		return nil // cancelled meanwhile: its change settles it again
 	}
@@ -339,14 +397,17 @@ func (s *PartsService) abort(ctx context.Context, parent model.Run, parts []mode
 	for _, part := range parts {
 		s.forget(part.ID)
 		for !part.State.Ended() {
-			_, err := s.runs.Abort(ctx, part.ID, model.SummaryParentEnded(parent))
+			err := s.step(ctx, func(ctx context.Context) error {
+				_, err := s.runs.Abort(ctx, part.ID, model.SummaryParentEnded(parent))
+				return err
+			})
 			if err == nil {
 				break
 			}
 			if !errors.Is(err, model.ErrConflict) || ctx.Err() != nil {
 				return err
 			}
-			current, err := s.runs.ByID(ctx, part.ID)
+			current, err := s.byID(ctx, part.ID)
 			if err != nil {
 				return err
 			}
@@ -373,7 +434,7 @@ func (s *PartsService) merge(ctx context.Context, parent model.Run, parts []mode
 	}
 	// read again: what was marked now, and what ended meanwhile (its change submits the run again)
 	declared := len(parts)
-	parts, err = s.runs.partsOf(ctx, parent.ID)
+	parts, err = s.partsOf(ctx, parent.ID)
 	if err != nil {
 		return late, false, err
 	}
@@ -400,7 +461,7 @@ func (s *PartsService) finish(ctx context.Context, parent model.Run, declared in
 			return err
 		}
 		closing.Commit = commit
-		err = s.runs.InsertClosing(ctx, closing) // its end brings the split run here again
+		err = s.step(ctx, func(ctx context.Context) error { return s.runs.InsertClosing(ctx, closing) }) // its end brings the split run here again
 		refused, over := errors.AsType[model.PartInputsError](err)
 		if !over {
 			return err
@@ -428,7 +489,7 @@ func (s *PartsService) conclude(ctx context.Context, parent uuid.UUID, outcome m
 	if err := s.append(parent, func(log *runlog.Writer) error { size = log.Size(); return nil }); err != nil {
 		return err
 	}
-	_, err := s.runs.Finish(ctx, parent, outcome, model.Stages{LogBytes: &size})
+	_, err := s.finishRun(ctx, parent, outcome, model.Stages{LogBytes: &size})
 	if errors.Is(err, model.ErrConflict) {
 		return nil // cancelled meanwhile: its cancel stands
 	}
@@ -761,7 +822,7 @@ func (s *PartsService) take(ctx context.Context, parent uuid.UUID, part model.Ru
 		}
 		s.setWritten(part.ID, true)
 	}
-	if err := s.runs.MarkPartMerged(ctx, part.ID); err != nil {
+	if err := s.step(ctx, func(ctx context.Context) error { return s.runs.MarkPartMerged(ctx, part.ID) }); err != nil {
 		return err
 	}
 	s.setWritten(part.ID, false)

@@ -22,7 +22,11 @@ func (s *PartsService) queueFollowers(ctx context.Context, parent model.Run, par
 	if err != nil {
 		return false, fmt.Errorf("prepare the followers of run %s: %w", parent.ID, err)
 	}
-	queued, err := s.runs.InsertFollowers(ctx, parent.ID, insertions)
+	var queued []model.Run
+	err = s.step(ctx, func(ctx context.Context) (err error) {
+		queued, err = s.runs.InsertFollowers(ctx, parent.ID, insertions)
+		return err
+	})
 	if refused, over := errors.AsType[model.PartInputsError](err); over {
 		return false, s.conclude(ctx, parent.ID, model.Errored(string(refused)), "[builder] "+string(refused)+"\n")
 	}
@@ -67,8 +71,11 @@ func (s *PartsService) insertions(ctx context.Context, parent model.Run, followe
 	if err != nil {
 		return nil, err
 	}
-	counts, err := s.runs.ShardCounts(ctx, parent, trees)
-	if err != nil {
+	var counts map[string]int
+	if err := s.step(ctx, func(ctx context.Context) (err error) {
+		counts, err = s.runs.ShardCounts(ctx, parent, trees)
+		return err
+	}); err != nil {
 		return nil, err
 	}
 	split := parent.WithShards(counts)

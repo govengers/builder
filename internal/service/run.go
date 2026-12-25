@@ -196,6 +196,11 @@ func (s *RunService) SplitRunsDue(ctx context.Context) ([]model.DueRun, error) {
 	return s.runs.SplitRunsDue(ctx)
 }
 
+// splitRunsDueEachPageWithin is SplitRunsDue with each page within a bound of its own.
+func (s *RunService) splitRunsDueEachPageWithin(ctx context.Context, page repository.PageBound) ([]model.DueRun, error) {
+	return s.runs.SplitRunsDueEachPageWithin(ctx, page)
+}
+
 // Get answers the run the query names.
 func (s *RunService) Get(ctx context.Context, listQuery *query.ListQuery) (*model.Run, error) {
 	return s.runs.Get(ctx, listQuery)

@@ -271,8 +271,8 @@ func TestCancellingASplitRunCancelsItsOpenParts(t *testing.T) {
 	require.Equal(t, model.RunStateCancelled, run.State)
 }
 
-// queuedSplit is a split run queued while no dispatcher runs: the record a stopped server left.
-func queuedSplit(t *testing.T, application *testapplication.Application, commit string) (uuid.UUID, []model.Run) {
+// queuedByItsPush requests a run of the commit and queues it as its push would.
+func queuedByItsPush(t *testing.T, application *testapplication.Application, commit string) uuid.UUID {
 	t.Helper()
 	requested, err := application.Client(t, testapplication.AdminKey).RequestRun(t.Context(), api.RequestRunRequest{Project: "builder", Recipe: "check", Ref: &commit}, nil)
 	require.NoError(t, err)
@@ -286,10 +286,17 @@ func queuedSplit(t *testing.T, application *testapplication.Application, commit 
 	// a repeated queue of the same snapshot changes nothing (B66)
 	_, err = application.Runs.Queue(t.Context(), requested.ID, model.Snapshot{Commit: commit, Tree: tree}, model.TreeTotals{Files: 1, Bytes: 1}, model.Stages{})
 	require.NoError(t, err)
-	parts, err := application.Runs.Parts(t.Context(), requested.ID)
+	return requested.ID
+}
+
+// queuedSplit is a split run queued while no dispatcher runs: the record a stopped server left.
+func queuedSplit(t *testing.T, application *testapplication.Application, commit string) (uuid.UUID, []model.Run) {
+	t.Helper()
+	id := queuedByItsPush(t, application, commit)
+	parts, err := application.Runs.Parts(t.Context(), id)
 	require.NoError(t, err)
 	require.Len(t, parts, 2)
-	return requested.ID, parts
+	return id, parts
 }
 
 // finishPart runs a part of an idle application to its end.

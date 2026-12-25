@@ -146,7 +146,7 @@ func (s *OriginService) compareChanges(ctx context.Context, changes *projectChan
 // ladder's rungs, its last one repeating, until it succeeds or the leading period ends.
 func (s *OriginService) mirroredIDs(ctx context.Context, name string) []uuid.UUID {
 	for attempt := 0; ; attempt++ {
-		ids, err := s.projects.MirroredIDs(ctx)
+		ids, err := s.projects.MirroredIDsEachPageWithin(ctx, s.reading)
 		if err == nil {
 			return ids
 		}
@@ -161,13 +161,20 @@ func (s *OriginService) mirroredIDs(ctx context.Context, name string) []uuid.UUI
 	}
 }
 
+// reading is ctx within the bound of one read of the record.
+func (s *OriginService) reading(ctx context.Context) (context.Context, context.CancelFunc) {
+	return s.within(ctx, recordAttemptTimeout)
+}
+
 // compare answers moved for a project whose mirrored origin the service has not seen at its
 // current origin generation, which the caller then requests a fetch of; a project gone or no
 // longer mirrored loses its retries and stale status. A failed read answers read false: the project's webhook target is dropped until a read
 // succeeds (fail closed: a rotated or cleared secret must not keep verifying), and the caller
 // compares it again.
 func (s *OriginService) compare(ctx context.Context, id uuid.UUID) (moved, read bool) {
-	project, err := s.projects.ByID(ctx, id)
+	reading, cancel := s.within(ctx, recordAttemptTimeout)
+	defer cancel()
+	project, err := s.projects.ByID(reading, id)
 	if err != nil && !errors.Is(err, model.ErrNotFound) {
 		s.forgetTarget(id)
 		s.unsee(id) // the read that succeeds asks for a fetch: deliveries are refused until then

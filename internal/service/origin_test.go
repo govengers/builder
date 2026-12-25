@@ -15,6 +15,7 @@ import (
 
 	"github.com/govengers/builder/internal/client/origin"
 	"github.com/govengers/builder/internal/model"
+	"github.com/govengers/builder/internal/repository"
 	"github.com/govengers/builder/internal/service"
 	"github.com/govengers/builder/internal/testapplication"
 )
@@ -76,7 +77,7 @@ func (p *heldProjects) ByID(ctx context.Context, id uuid.UUID) (*model.Project, 
 	return &model.Project{ID: id}, nil
 }
 
-func (p *heldProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) {
+func (p *heldProjects) MirroredIDsEachPageWithin(context.Context, repository.PageBound) ([]uuid.UUID, error) {
 	if p.mirroredFailures.Add(-1) >= 0 {
 		return nil, errors.New("the record is down")
 	}
@@ -425,7 +426,7 @@ func (p *generationsProjects) fail(failing bool) {
 	p.failing = failing
 }
 
-func (p *generationsProjects) MirroredIDs(context.Context) ([]uuid.UUID, error) {
+func (p *generationsProjects) MirroredIDsEachPageWithin(context.Context, repository.PageBound) ([]uuid.UUID, error) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
 	ids := make([]uuid.UUID, 0, len(p.generations))
