@@ -30,7 +30,7 @@ var (
 	generatedFile     = regexp.MustCompile(`(?m)^// Code generated .* DO NOT EDIT\.$`)
 )
 
-// sideBySide is the list of the recipes part-rest runs side by side.
+// sideBySide is the list of the recipes part-rest-beside runs side by side.
 var sideBySide = regexp.MustCompile(`(?m)^side_by_side := "([^"]*)"$`)
 
 // declaredRecipes are the recipes of hack/recipes.json by name.
@@ -71,12 +71,16 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 		switch name {
 		case "part-build": // the program part-service-built runs, no check of its own
 		case "part-service-built", "part-unit": // together the recipe `test`
-		case "part-rest":
+		case "part-generated":
 			checks = append(checks, dependencies[name]...)
+		case "part-rest-beside":
 			beside := sideBySide.FindSubmatch(justfile)
-			require.NotNil(t, beside, "part-rest's recipes side by side")
-			require.Contains(t, string(justfile), "hack/side-by-side.sh {{side_by_side}}")
-			checks = append(checks, strings.Fields(string(beside[1]))...)
+			require.NotNil(t, beside, "part-rest-beside's recipes side by side")
+			require.Contains(t, body(t, string(justfile), name), "hack/side-by-side.sh {{side_by_side}}")
+			run := strings.Fields(string(beside[1]))
+			require.Subset(t, run, dependencies["lint"], "the halves of lint")
+			checks = append(checks, "lint")
+			checks = append(checks, slices.DeleteFunc(run, func(recipe string) bool { return slices.Contains(dependencies["lint"], recipe) })...)
 		case "part-takeover":
 			checks = append(checks, dependencies[name]...)
 		case "part-ui": // on the browser image: test-typescript, and the journeys, which check-sandbox cannot run
@@ -95,6 +99,8 @@ func TestThePartsOfCheckRunWhatCheckSandboxRuns(t *testing.T) {
 	require.Equal(t, []string{"just", "vulncheck"}, recipes["vulncheck"].Command)
 	checks = append(checks, "vulncheck")
 	require.ElementsMatch(t, dependencies["check-sandbox"], checks)
+	// a live recipe without the part `generated` still runs all of it in one part
+	require.Equal(t, []string{"generate-check", "db-check", "part-rest-beside"}, dependencies["part-rest"])
 }
 
 // part-service-built runs the program part-build left (B168).
@@ -124,8 +130,9 @@ func TestLintFailsOnAFaultInATestFile(t *testing.T) {
 	justfile := string(read)
 	beside := sideBySide.FindStringSubmatch(justfile)
 	require.NotNil(t, beside)
-	require.Contains(t, strings.Fields(beside[1]), "lint")
-	require.Contains(t, body(t, justfile, "lint"), "golangci-lint run --allow-serial-runners ./...\n")
+	require.Subset(t, strings.Fields(beside[1]), []string{"lint-vet", "lint-golangci"})
+	require.Contains(t, justfile, "\nlint: lint-vet lint-golangci\n")
+	require.Contains(t, body(t, justfile, "lint-golangci"), "golangci-lint run --allow-serial-runners ./...\n")
 	if _, err := exec.LookPath("golangci-lint"); err != nil {
 		t.Skip("golangci-lint is not installed, and so lint fails here")
 	}
@@ -163,7 +170,7 @@ func TestLintVetsEveryPackageWithGeneratedCode(t *testing.T) {
 	read, err := os.ReadFile("../../justfile")
 	require.NoError(t, err)
 	justfile := string(read)
-	require.Contains(t, body(t, justfile, "lint"), "go vet {{generated_packages}}\n")
+	require.Contains(t, body(t, justfile, "lint-vet"), "go vet {{generated_packages}}\n")
 	declared := generatedPackages.FindStringSubmatch(justfile)
 	require.NotNil(t, declared, "generated_packages")
 	holding := map[string]bool{}

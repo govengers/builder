@@ -7,10 +7,11 @@
       "parts": [
         { "name": "build", "command": ["just", "part-build"], "outputs": ["sandbox/service.test"] },
         { "name": "unit", "command": ["just", "part-unit"] },
-        { "name": "rest", "command": ["just", "part-rest"] },
+        { "name": "rest", "command": ["just", "part-rest-beside"] },
         { "name": "takeover", "command": ["just", "part-takeover"] },
         { "name": "service", "command": ["just", "part-service-built"], "shards": 8, "needs": ["build"], "inputs": ["go.mod", "go.sum", "justfile", "hack/postgrestest.sh", "hack/shard-tests.sh", "hack/service-inputs", "docs/cli.md", "deploy/prometheus/alerts.yml", "internal/agent/protocol/protocol.go", "internal/service/..."] },
-        { "name": "ui", "command": ["just", "part-ui"], "image": "builder-browser:playwright-1.65.1" }
+        { "name": "ui", "command": ["just", "part-ui"], "image": "builder-browser:playwright-1.65.1" },
+        { "name": "generated", "command": ["just", "part-generated"] }
       ]
     },
     { "name": "coverage", "kind": "full", "timeoutSeconds": 1800, "command": ["just", "test"] },

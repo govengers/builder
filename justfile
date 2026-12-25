@@ -51,12 +51,17 @@ generate-check: generate
 # The linter runs go vet's analyzers itself (govet), on test files and with the tag e2e too, but reports nothing in
 # generated code: only the packages that hold some are vetted here (test/recipes), and what other tags build.
 # Vet and lint with the govengers baseline (.golangci.yml, copied from govengers/standards)
-lint: sandbox-versions
+lint: lint-vet lint-golangci
+
+# The two halves of `lint`, apart so that part-rest-beside runs them side by side
+lint-vet: sandbox-versions
     go vet {{generated_packages}}
     go vet -tags docker ./test/docker/...
     go vet -tags kubernetes ./test/kubernetes/...
     go vet -tags outage ./internal/service/...
     go vet -tags outputsheap ./internal/agent/execute/...
+
+lint-golangci:
     golangci-lint run --allow-serial-runners ./...
 
 # The PostgreSQL the sandbox image bakes in belongs to the postgrestest of go.mod: a bump of one without
@@ -191,15 +196,23 @@ part-unit:
 
 part-takeover: test-takeover
 
-# The recipes of part-rest that run side by side (hack/side-by-side.sh): none writes a file another one reads. The
+# The recipes of part-rest-beside that run side by side (hack/side-by-side.sh): none writes a file another one reads. The
 # shortest first, since their output comes in this order.
-side_by_side := "alerts-test lint script-test test-e2e"
+side_by_side := "alerts-test lint-vet script-test lint-golangci test-e2e"
 
-# generate-check and db-check first and alone, since they write the generated files again, which every compiler
-# reads; then the end-to-end suite beside lint and the short checks, each command with the time it began at, since
-# their output comes only at each one's end
-part-rest: generate-check db-check
+# generate-check and db-check write the generated files again, which every compiler reads: a part of their own, on a
+# tree of its own, so that nothing beside them waits for them
+part-generated: generate-check db-check
+
+# The end-to-end suite beside lint and the short checks, on the generated files as committed, which part-generated
+# holds to what `just generate` writes; each command with the time it began at, since their output comes only at each
+# one's end
+part-rest-beside:
     JUST_TIMESTAMP=true JUST="{{just_executable()}}" hack/side-by-side.sh {{side_by_side}}
+
+# Both in one part, for a project whose recipe on the server does not have the part `generated` yet: it goes when the
+# live recipe has it
+part-rest: generate-check db-check part-rest-beside
 
 # The database away for 60 s of wall time under a running run (build tag outage, design B81, plan W8b): a minute
 # long, so not in `test`; run it before a change of internal/leadership or the pause is merged
