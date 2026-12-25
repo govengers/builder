@@ -247,17 +247,17 @@ func (p *agentPool) Digest(agent, project uuid.UUID, reference string) string {
 }
 
 // refreshPool reads the targets again and sends a change to every current connection (B91); a
-// failed read is said and leaves the targets as they were, until the next change or resynchronisation.
-func (h *AgentHub) refreshPool(ctx context.Context) {
+// failed read is said, leaves the targets as they were and is tried again (refreshPoolUntil).
+func (h *AgentHub) refreshPool(ctx context.Context) reconcileOutcome {
 	frame, err := h.pool.refresh(ctx)
 	if err != nil {
 		we := wideevent.Begin(h.emitter, "agent.pool_targets")
 		we.Bool("degraded", true).Failure(err)
 		we.Emit()
-		return
+		return reconcileFailed
 	}
 	if frame == nil {
-		return
+		return reconciled
 	}
 	h.mutex.Lock()
 	links := make([]*agentLink, 0, len(h.current))
@@ -275,17 +275,21 @@ func (h *AgentHub) refreshPool(ctx context.Context) {
 	if h.observer != nil {
 		h.observer.PoolChanged()
 	}
+	return reconciled
 }
 
-// refreshPoolUntil refreshes the pool's targets at every wake until ctx ends (AgentHub.Run).
-func (h *AgentHub) refreshPoolUntil(ctx context.Context, wake <-chan struct{}) {
+// refreshPoolUntil refreshes the pool's targets at every wake until ctx ends (AgentHub.Run); a
+// refresh that failed wakes itself again after a backoff.
+func (h *AgentHub) refreshPoolUntil(ctx context.Context, wake chan struct{}) {
 	defer func() { _ = recover() }() // CON-001: a panic here only ends the pool's refreshes
+	retry := newAgentRetry(func() { signal(wake) })
+	defer retry.stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-wake:
-			h.refreshPool(ctx)
+			retry.after(h.refreshPool(ctx))
 		}
 	}
 }
