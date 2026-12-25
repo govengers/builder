@@ -16,10 +16,11 @@ import (
 )
 
 // scripted dials as the test says: attempt n takes after[n] and then fails with fails[n] or
-// connects. An attempt without an entry hangs until it is given up.
+// connects. An attempt without an entry hangs until it is given up; a deaf one is not.
 type scripted struct {
 	after map[int]time.Duration
 	fails map[int]error
+	deaf  map[int]bool
 
 	mutex    sync.Mutex
 	attempts int
@@ -47,9 +48,13 @@ func (s *scripted) dial(ctx context.Context, _, _ string) (net.Conn, error) {
 	if after, set := s.after[attempt]; set {
 		answers = time.After(after)
 	}
+	given := ctx.Done()
+	if s.deaf[attempt] {
+		given = nil
+	}
 	select {
 	case <-answers:
-	case <-ctx.Done():
+	case <-given:
 		return nil, ctx.Err()
 	}
 	if err := s.fails[attempt]; err != nil {
@@ -70,6 +75,7 @@ func TestARacedDial(t *testing.T) {
 		name     string
 		after    map[int]time.Duration
 		fails    map[int]error
+		deaf     map[int]bool
 		limit    time.Duration
 		took     time.Duration
 		attempts int
@@ -80,7 +86,7 @@ func TestARacedDial(t *testing.T) {
 		{name: "that hangs is answered by the next attempt", after: map[int]time.Duration{1: 0}, took: 2 * time.Second, attempts: 2},
 		{name: "goes on starting attempts", after: map[int]time.Duration{3: 0}, took: 6 * time.Second, attempts: 4},
 		{name: "keeps a slow attempt", after: map[int]time.Duration{0: 9 * time.Second}, limit: 30 * time.Second, took: 9 * time.Second, attempts: 5},
-		{name: "closes a connection that comes second", after: map[int]time.Duration{0: 2 * time.Second, 1: 0}, took: 2 * time.Second, attempts: 2, closed: 1},
+		{name: "closes a connection that comes second", after: map[int]time.Duration{0: 3 * time.Second, 1: 0}, deaf: map[int]bool{0: true}, took: 2 * time.Second, attempts: 2, closed: 1},
 		{name: "fails at once when the only attempt is refused", after: map[int]time.Duration{0: 0}, fails: map[int]error{0: refused}, attempts: 1, failure: refused},
 		{name: "outlives a refusal while another attempt is on its way", after: map[int]time.Duration{1: 0, 0: 3 * time.Second}, fails: map[int]error{1: refused}, took: 3 * time.Second, attempts: 2},
 		{name: "ends at the dialer's limit", limit: 5 * time.Second, took: 5 * time.Second, attempts: 3, failure: context.DeadlineExceeded},
@@ -88,7 +94,7 @@ func TestARacedDial(t *testing.T) {
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				script := &scripted{after: testCase.after, fails: testCase.fails}
+				script := &scripted{after: testCase.after, fails: testCase.fails, deaf: testCase.deaf}
 				dial := serverconn.RacedEvery(script.dial, testCase.limit, 2*time.Second)
 				began := time.Now()
 
@@ -97,6 +103,7 @@ func TestARacedDial(t *testing.T) {
 				assert.Equal(t, testCase.took, time.Since(began))
 				require.ErrorIs(t, err, testCase.failure)
 				assert.Equal(t, testCase.failure == nil, connection != nil)
+				time.Sleep(time.Minute) // a deaf attempt ends in its own time
 				synctest.Wait()
 				attempts, closed := script.counts()
 				assert.Equal(t, testCase.attempts, attempts)
