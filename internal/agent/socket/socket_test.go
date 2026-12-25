@@ -1,6 +1,7 @@
 package socket_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net"
@@ -40,9 +41,10 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(postgres.Main(m))
 }
 
-// quick is a rhythm short enough for the tests.
+// quick is a rhythm short enough for the tests. A dial's deadline is past what a busy host stands
+// still; a test of that deadline shortens it.
 var quick = socket.Rhythm{
-	PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, WelcomeTimeout: 500 * time.Millisecond,
+	PingInterval: 200 * time.Millisecond, IdleTimeout: time.Second, WelcomeTimeout: 5 * time.Second,
 	BackoffFirst: 50 * time.Millisecond, BackoffCap: 400 * time.Millisecond, HoldingCap: 100 * time.Millisecond, FenceAfter: time.Hour,
 }
 
@@ -243,9 +245,9 @@ func TestAStallingServerIsDialledAgainAndTheAgentFences(t *testing.T) {
 	var dials atomic.Int32
 	server := stallingServer(t, &dials)
 	rhythm := quick
-	rhythm.FenceAfter = 1500 * time.Millisecond
+	rhythm.FenceAfter, rhythm.WelcomeTimeout = 1500*time.Millisecond, 500*time.Millisecond
 	side := run(t, server.URL, "bld_key", rhythm)
-	require.Eventually(t, func() bool { return dials.Load() >= 3 }, 5*time.Second, 10*time.Millisecond,
+	require.Eventually(t, func() bool { return dials.Load() >= 3 }, 8*time.Second, 10*time.Millisecond,
 		"each dial abandoned after 0.5 s, the next at once")
 	require.Eventually(t, func() bool { return side.fences.Load() == 1 }, 5*time.Second, 10*time.Millisecond, "fenced")
 	time.Sleep(2 * rhythm.FenceAfter)
@@ -385,7 +387,9 @@ func closeWith(code int) func(conn *websocket.Conn) {
 func TestAStalledHandshakeIsAbandonedWithinTheDialsDeadline(t *testing.T) {
 	t.Parallel()
 	listener, accepted := silentServer(t)
-	side := run(t, "http://"+listener, "bld_key", quick)
+	short := quick
+	short.WelcomeTimeout = 500 * time.Millisecond
+	side := run(t, "http://"+listener, "bld_key", short)
 	// The shortest gap between two dials is one a busy host did not stretch.
 	last := testapplication.Receive(t, accepted, testapplication.AwaitDeadline, "the first dial")
 	shortest := time.Hour
@@ -1138,7 +1142,7 @@ func TestTheWaitAfterARefusedHandshake(t *testing.T) {
 	t.Parallel()
 	const second = time.Second
 	rhythm := quick
-	rhythm.BackoffCap, rhythm.StandbyCap, rhythm.WelcomeTimeout = 10*second, 2*second, 500*time.Millisecond
+	rhythm.BackoffCap, rhythm.StandbyCap = 10*second, 2*second
 	for name, row := range map[string]struct {
 		standbys, holding, stalls bool
 		status                    int
@@ -1164,8 +1168,9 @@ func TestTheWaitAfterARefusedHandshake(t *testing.T) {
 				fence = 570
 			}
 			rhythm := rhythm
-			if row.standbyCap > 0 {
-				rhythm.StandbyCap = row.standbyCap
+			rhythm.StandbyCap = cmp.Or(row.standbyCap, rhythm.StandbyCap)
+			if row.stalls {
+				rhythm.WelcomeTimeout = 2 * second // the deadline that ends the stalled dial
 			}
 			server := welcomesThenRefuses(t, fence, row.status, row.retryAfter, row.stalls)
 			waits := make(chan time.Duration, 1)
@@ -1189,7 +1194,7 @@ func TestTheWaitAfterARefusedHandshake(t *testing.T) {
 				require.GreaterOrEqual(t, wait, row.atLeast)
 				require.LessOrEqual(t, wait, row.atMost)
 				require.Positive(t, wait)
-			case <-time.After(5 * second):
+			case <-time.After(testapplication.AwaitDeadline):
 				t.Fatal("no wait after the refusal")
 			}
 		})
