@@ -447,7 +447,7 @@ func withinBound(ctx context.Context, bound time.Duration, call func(ctx context
 // housekeeping request; all are idempotent. The facts' maintenance never stops the start. Any other
 // failure fails it.
 func (a *application) startupTasks(ctx context.Context, emitter wideevent.Emitter, bootstrapAdminKey string, bound time.Duration) error {
-	maintained := false // once: a schedule runs it again, and a cut one may have paused the server
+	maintained := false // once: one that pauses the server, run again, may do so for ever; its schedule runs it
 	for {
 		if err := a.leader.Await(ctx); err != nil {
 			return err
