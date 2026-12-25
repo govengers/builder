@@ -19,6 +19,9 @@ import (
 // RunBlobRepository stores which files a run has (design B144).
 type RunBlobRepository struct {
 	transactions transactions
+	// statementTime is removalStatementTime, which a test raises where the files are its subject
+	// and not the time.
+	statementTime string
 }
 
 // RunBlobRepositoryOptions are the dependencies of a RunBlobRepository; both are required.
@@ -36,7 +39,7 @@ func NewRunBlobRepository(options *RunBlobRepositoryOptions) (*RunBlobRepository
 	if err != nil {
 		return nil, err
 	}
-	return &RunBlobRepository{transactions: created}, nil
+	return &RunBlobRepository{transactions: created, statementTime: removalStatementTime}, nil
 }
 
 // Record gives the writer's run the file, replacing one of its name, and calls publish, which puts
@@ -241,7 +244,7 @@ func (r *RunBlobRepository) removeBatch(ctx context.Context, operation string, b
 		if err := queries.SetLocalLockTimeout(ctx, removalLockWait); err != nil {
 			return err
 		}
-		if err := queries.SetLocalStatementTimeout(ctx, removalStatementTime); err != nil {
+		if err := queries.SetLocalStatementTimeout(ctx, r.statementTime); err != nil {
 			return err
 		}
 		// Locked first: the removal's snapshot follows the locks, so it sees an answer that held one.

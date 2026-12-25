@@ -38,6 +38,9 @@ func newEndedRuns(t *testing.T) endedRuns {
 		return current.Finished(model.Outcome{Verdict: model.VerdictGreen, ExitCode: new(0)})
 	})
 	require.NoError(t, err)
+	// a loaded host takes longer for a removal's statement than the server allows it, which would
+	// leave a run to the next removal
+	repository.SetRemovalStatementTime(repositories.RunBlobs, "1min")
 	return endedRuns{repositories: repositories, pool: pool, green: *green}
 }
 
@@ -355,10 +358,11 @@ func TestASlowTransactionIsTakenInHalves(t *testing.T) {
 	t.Parallel()
 	runs := newEndedRuns(t)
 	ids := runs.add(t, 4, time.Hour)
-	// each file takes 0.3 s to delete, the last run's longer than a statement may
+	repository.SetRemovalStatementTime(runs.repositories.RunBlobs, "1s") // the server's
+	// each file takes 0.1 s to delete, the last run's longer than a statement may
 	_, err := runs.pool.Exec(t.Context(), `
 		CREATE FUNCTION slow_blobs() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN PERFORM pg_sleep(CASE WHEN OLD.run_id = '`+ids[3].String()+`' THEN 1.5 ELSE 0.3 END); RETURN OLD; END $$;
+		BEGIN PERFORM pg_sleep(CASE WHEN OLD.run_id = '`+ids[3].String()+`' THEN 1.5 ELSE 0.1 END); RETURN OLD; END $$;
 		CREATE TRIGGER slow_blobs BEFORE DELETE ON run_blobs FOR EACH ROW EXECUTE FUNCTION slow_blobs();`)
 	require.NoError(t, err)
 

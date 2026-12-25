@@ -13,6 +13,9 @@ func SetUnlockTimeout(timeout time.Duration) time.Duration {
 	return before
 }
 
+// SetRemovalStatementTime bounds what a statement of a removal of files may take.
+func SetRemovalStatementTime(r *RunBlobRepository, bound string) { r.statementTime = bound }
+
 // RunSQL is what the filterable reads of runs read from, for a test of their plans.
 var RunSQL = runSQL
 
