@@ -148,7 +148,7 @@ func TestAWaitingRunsReplayedPushIsTaken(t *testing.T) {
 		Admit: kept.application.Execution.Intake.TryAdmit,
 		Woken: func(runs []uuid.UUID) {
 			for _, id := range runs {
-				_, err := kept.application.Execution.Intake.Reconcile(context.Background(), *kept.run(t, id))
+				_, err := kept.application.Execution.Intake.Reconcile(testapplication.Bounded(t), *kept.run(t, id))
 				assert.NoError(t, err)
 			}
 		},
@@ -201,12 +201,12 @@ func TestALandedPushIsTakenAtACatchUp(t *testing.T) {
 type commitHeld struct {
 	*git.Repositories
 	commit string
+	clock  *stepClock
 }
 
 func (h commitHeld) Whole(ctx context.Context, project uuid.UUID, object string) error {
 	if object == h.commit {
-		<-ctx.Done()
-		return ctx.Err()
+		return h.clock.hang(ctx)
 	}
 	return h.Repositories.Whole(ctx, project, object)
 }
@@ -243,7 +243,9 @@ func TestAHangingProofOpensItsProjectAndLosesItsRunOnlyByTime(t *testing.T) {
 	kept.caller.Git("push", "--quiet", remote.Path(kept.project), commit+":refs/heads/seed")
 	run := takeRef(t, kept.application, commit)
 	require.NoError(t, remote.Unpin(t.Context(), kept.project, run.ID))
-	caughtUp, later := steppedCatchUp(t, kept, &service.CatchUpOptions{Remote: commitHeld{Repositories: remote, commit: commit}, ProofBound: 100 * time.Millisecond})
+	options := &service.CatchUpOptions{}
+	options.Remote = commitHeld{Repositories: remote, commit: commit, clock: catchUpClock(t, options)}
+	caughtUp, later := steppedCatchUp(t, kept, options)
 
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 

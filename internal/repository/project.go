@@ -402,11 +402,18 @@ func (r *ProjectRepository) MirroredIDsEachPageWithin(ctx context.Context, bound
 // Images answers the pool's targets (B91), page by page: each project's images and those of its
 // open runs.
 func (r *ProjectRepository) Images(ctx context.Context) ([]model.ProjectImage, error) {
+	return r.ImagesEachPageWithin(ctx, nil)
+}
+
+// ImagesEachPageWithin is Images with each page within a bound of its own.
+func (r *ProjectRepository) ImagesEachPageWithin(ctx context.Context, bound PageBound) ([]model.ProjectImage, error) {
 	queries := sqlc.New(r.transactions.database(ctx))
 	var images []model.ProjectImage
 	after := uuid.Nil
 	for {
-		page, err := queries.ListProjectImages(ctx, sqlc.ListProjectImagesParams{After: after, PageSize: r.mirroredPage})
+		reading, cancel := bound.of(ctx)
+		page, err := queries.ListProjectImages(reading, sqlc.ListProjectImagesParams{After: after, PageSize: r.mirroredPage})
+		cancel()
 		if err != nil {
 			return nil, fmt.Errorf("projects' images: %w", mapError(err))
 		}

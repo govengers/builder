@@ -280,7 +280,7 @@ func TestAResumeListsTheOwedLogs(t *testing.T) {
 	testwait.Never(t, func() bool { return !owed() }, noClockListing, 100*time.Millisecond)
 
 	application.Execution.Dispatcher.Pause()
-	require.NoError(t, application.Execution.Dispatcher.Resume(t.Context()))
+	application.Resume(t, application.Execution.Dispatcher)
 
 	require.Eventually(t, func() bool { return !owed() }, 30*time.Second, 100*time.Millisecond)
 }

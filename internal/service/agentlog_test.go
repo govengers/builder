@@ -281,7 +281,7 @@ func TestTheLogOfAnAssignmentAdoptedAtAHigherFenceIsTaken(t *testing.T) {
 		},
 		"by a resume": func(t *testing.T, application *testapplication.Application, _ string, _ protocol.Hello, agent *testapplication.FakeAgent) *testapplication.FakeAgent {
 			application.Execution.Dispatcher.Pause()
-			require.NoError(t, application.Execution.Dispatcher.Resume(t.Context()))
+			application.Resume(t, application.Execution.Dispatcher)
 			var assign protocol.Assign
 			agent.Read(protocol.TypeAssign, &assign)
 			return agent
