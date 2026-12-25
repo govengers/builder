@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the end-to-end suite by the test binary `just e2e-build` compiled, so that it is not linked a second time, and
 # writes the events `go test -json` would write. The first argument is the binary; the others are go test's test
-# flags (-run, -skip, -parallel, ...). The binary gets what go test gives one: every test anew and shuffled, a test
+# flags (-run, -skip, -parallel, ...), of which -v is dropped: the binary writes every event anyway, and -test.v
+# would take from them what marks them. The binary gets what go test gives one: every test anew and shuffled, a test
 # that ends the process with status 0 is a failure, and a suite still running after 10 minutes is ended.
 set -euo pipefail
 binary="$1"
@@ -9,6 +10,7 @@ shift
 flags=()
 for argument in "$@"; do
     case "$argument" in
+        -v | -v=* | -test.v | -test.v=*) ;;
         -test.*) flags+=("$argument") ;;
         -*) flags+=("-test.${argument#-}") ;;
         *) flags+=("$argument") ;;

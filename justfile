@@ -544,6 +544,7 @@ script-test:
     hack/browser-select_test.sh
     hack/shard-tests_test.sh
     hack/side-by-side_test.sh
+    hack/e2e-suite_test.sh
 
 # Everything CI runs on a change, in one go
 check: lint generate-check db-check openapi-check script-test alerts-test test test-e2e test-takeover test-typescript ui-e2e vulncheck
