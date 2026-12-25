@@ -14,8 +14,8 @@ import (
 )
 
 // A try that a bound cut is reported as out of time: whoever takes the report drops a cancel,
-// which is the leadership's end. The bounds are the ones a catch-up takes for itself, shortened;
-// a clock of a test's own answers as it likes.
+// which is the leadership's end. The bounds are the ones a catch-up takes for itself, the one of
+// the step that hangs shortened; a clock of a test's own answers as it likes.
 func TestATryABoundCutIsReportedAsOutOfTime(t *testing.T) {
 	t.Parallel()
 	for _, hung := range []string{"the record", "a source"} {
@@ -31,12 +31,18 @@ func TestATryABoundCutIsReportedAsOutOfTime(t *testing.T) {
 					<-ctx.Done()
 					return ctx.Err()
 				}},
-				WithTimeout: func(ctx context.Context, _ time.Duration) (context.Context, context.CancelFunc) {
-					return database.BoundContext(ctx, 2*time.Second)
-				},
+				SourceBound: time.Second,
 			}
 			if hung == "the record" {
 				options.Sources = nil
+				// The load's bound is no option: it alone is 30 s once the others are a minute.
+				options.ProofBound, options.SourceBound = time.Minute, time.Minute
+				options.WithTimeout = func(ctx context.Context, bound time.Duration) (context.Context, context.CancelFunc) {
+					if bound == 30*time.Second {
+						bound = 2 * time.Second
+					}
+					return database.BoundContext(ctx, bound)
+				}
 				transaction, err := kept.application.Pool.Begin(t.Context())
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = transaction.Rollback(context.WithoutCancel(t.Context())) })

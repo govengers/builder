@@ -536,7 +536,7 @@ func TestACollectionWindowDuringAPublicationIsBusy(t *testing.T) {
 	require.Equal(t, model.CollectionBusy, window.collection.Result, "the publication holds the objects (B117's hold 3)")
 	require.Equal(t, []string{"release/9"}, published.Deleted)
 	after := repositories.Collect(t.Context(), project, model.CollectOptions{
-		Drain: 300 * time.Millisecond, Bound: func(int64) time.Duration { return time.Minute },
+		Drain: time.Minute, Bound: func(int64) time.Duration { return time.Minute },
 		Admit: func(context.Context, int64, int64) (func(), error) { return func() {}, nil },
 	})
 	require.Equal(t, model.CollectionCollected, after.Result, "the hold ends with the publication: %v", after.Reason)

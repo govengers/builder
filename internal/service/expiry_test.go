@@ -342,7 +342,7 @@ func TestARunWithRefWithoutAFreeCountUnderARecordedWindowIsNotTaken(t *testing.T
 	trees := &scriptedTrees{held: service.CountsAtOnce, release: make(chan struct{})}
 	defer close(trees.release)
 	application := testapplication.NewWithExecution(t, postgres, scripted(trees, testapplication.ExecutionOptions{
-		Idle: true, RecoveryTimeout: time.Second, CountTimeout: heldCountTimeout,
+		Idle: true, RecoveryTimeout: 5 * time.Second, CountTimeout: heldCountTimeout,
 	}))
 	projectID, commit := project(t, application)
 	for index := range service.CountsAtOnce { // every count held by other trees

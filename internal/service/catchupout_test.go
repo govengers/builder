@@ -105,6 +105,7 @@ func TestAWaitingRunLetOutLaterIsStillWoken(t *testing.T) {
 // stuckState holds the state read after every proof but the healthy run's until its context ends.
 type stuckState struct {
 	*git.Repositories
+	clock   *stepClock
 	healthy string
 	armed   atomic.Bool
 	hung    atomic.Int32
@@ -119,9 +120,9 @@ func (r *stuckState) EnsureBaseCommits(ctx context.Context, project uuid.UUID, t
 
 func (r *stuckState) fault(ctx context.Context) error {
 	if r.armed.Swap(false) {
-		<-ctx.Done()
+		err := r.clock.hang(ctx)
 		r.hung.Add(1)
-		return ctx.Err()
+		return err
 	}
 	return nil
 }
@@ -138,10 +139,10 @@ func TestAHangingStateReadAtTheLettingOutCostsNoProof(t *testing.T) {
 		healthy = kept.push(t, kept.snapshot(t, ""))
 	}
 	remote := &stuckState{Repositories: kept.application.Execution.Remote, healthy: healthy.Tree}
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Record: withoutPushes{kept.record}, Remote: remote, RunService: faultyRuns(t, kept.application, remote.Repositories, remote.fault),
-		ProofBound: time.Second, PassBound: 4 * time.Second,
-	})
+	options := &service.CatchUpOptions{Record: withoutPushes{kept.record}, RunService: faultyRuns(t, kept.application, remote.Repositories, remote.fault)}
+	remote.clock = catchUpClock(t, options)
+	options.Remote = remote
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 
 	for range 3 {
@@ -441,6 +442,7 @@ func TestTheRunsOfAProjectAreLetOutInOneStep(t *testing.T) {
 // runReads are the reads of single runs: hangs is asked as each begins, with how often the run has
 // been read by then, and a read it hangs stands until its bound.
 type runReads struct {
+	clock *stepClock
 	read  map[uuid.UUID]int
 	hangs func(run uuid.UUID, read int) bool
 }
@@ -450,7 +452,7 @@ func (r *runReads) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 		if run, ok := data.Args[0].(uuid.UUID); ok {
 			r.read[run]++
 			if r.hangs(run, r.read[run]) {
-				<-ctx.Done()
+				_ = r.clock.hang(ctx)
 			}
 		}
 	}
@@ -460,10 +462,10 @@ func (r *runReads) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 func (r *runReads) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 // tracedRuns is a run service of its own over the application's record, whose reads hangs sees.
-func tracedRuns(t *testing.T, kept *keeping, hangs func(run uuid.UUID, read int) bool) *service.RunService {
+func tracedRuns(t *testing.T, kept *keeping, clock *stepClock, hangs func(run uuid.UUID, read int) bool) *service.RunService {
 	t.Helper()
 	config := kept.application.Pool.Config().Copy()
-	config.ConnConfig.Tracer = &runReads{read: map[uuid.UUID]int{}, hangs: hangs}
+	config.ConnConfig.Tracer = &runReads{clock: clock, read: map[uuid.UUID]int{}, hangs: hangs}
 	pool, err := pgxpool.NewWithConfig(t.Context(), config)
 	require.NoError(t, err)
 	t.Cleanup(pool.Close)
@@ -488,13 +490,16 @@ func TestAHungReadHoldsTheReadyRunsForOneBound(t *testing.T) {
 	var caughtUp *service.CatchUp
 	var assignable []bool // the ready run, as the letting out of the last one read it
 	// each run's first read is its replay's, its second the letting out's
-	runs := tracedRuns(t, kept, func(run uuid.UUID, read int) bool {
+	options := &service.CatchUpOptions{Record: kept.record}
+	clock := catchUpClock(t, options)
+	runs := tracedRuns(t, kept, clock, func(run uuid.UUID, read int) bool {
 		if run == behind.ID && read == 2 {
 			assignable = append(assignable, caughtUp.Assignable(ready.ID, uuid.Nil))
 		}
 		return run == hanging.ID && read == 2
 	})
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{Record: kept.record, Remote: kept.application.Execution.Remote, RunService: runs, ProofBound: time.Second})
+	options.Remote, options.RunService = kept.application.Execution.Remote, runs
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 
 	_ = caughtUp.Lead(t.Context()) // the hung read is its failure, the next pass lets that run out
@@ -513,7 +518,12 @@ func TestARunWhoseReadHungHoldsNoOtherBackAgain(t *testing.T) {
 	var caughtUp *service.CatchUp
 	var assignable []bool // the other run, as each hanging read began once the source had brought it
 	// the first read of the hanging run is its replay's
-	runs := tracedRuns(t, kept, func(run uuid.UUID, read int) bool {
+	options := &service.CatchUpOptions{
+		Record:  record,
+		Sources: []func(context.Context, uuid.UUID) error{func(context.Context, uuid.UUID) error { brought = true; return nil }},
+	}
+	clock := catchUpClock(t, options)
+	runs := tracedRuns(t, kept, clock, func(run uuid.UUID, read int) bool {
 		if run != hanging.ID || read == 1 {
 			return false
 		}
@@ -522,10 +532,8 @@ func TestARunWhoseReadHungHoldsNoOtherBackAgain(t *testing.T) {
 		}
 		return true
 	})
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Record: record, Remote: kept.application.Execution.Remote, RunService: runs, ProofBound: time.Second,
-		Sources: []func(context.Context, uuid.UUID) error{func(context.Context, uuid.UUID) error { brought = true; return nil }},
-	})
+	options.Remote, options.RunService = kept.application.Execution.Remote, runs
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)

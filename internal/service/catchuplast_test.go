@@ -88,13 +88,13 @@ func takenOnByTheIntake(t *testing.T, held bool) {
 // refsHeld is a repository whose look at one run's pushed refs hangs while held.
 type refsHeld struct {
 	*git.Repositories
-	held atomic.Bool
+	clock *stepClock
+	held  atomic.Bool
 }
 
 func (r *refsHeld) PushedRefs(ctx context.Context, project, run uuid.UUID) (model.PushedRefs, error) {
 	if r.held.Load() {
-		<-ctx.Done()
-		return model.PushedRefs{}, ctx.Err()
+		return model.PushedRefs{}, r.clock.hang(ctx)
 	}
 	return r.Repositories.PushedRefs(ctx, project, run)
 }
@@ -107,10 +107,13 @@ func TestAHangingLastLookEndsWithItsBound(t *testing.T) {
 	remote := &refsHeld{Repositories: kept.application.Execution.Remote}
 	record := &tableRecord{RunRepository: kept.record, away: kept.pack(t, run.ID).ReceiveID}
 	var passed atomic.Int64
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Remote: remote, Record: record, RunService: kept.application.Runs, PassBound: 4 * time.Second, ReplayBound: 2 * time.Second, ProofBound: time.Second,
+	options := &service.CatchUpOptions{
+		Record: record, RunService: kept.application.Runs,
 		Now: func() time.Time { return time.Now().Add(time.Duration(passed.Load())) },
-	})
+	}
+	remote.clock = catchUpClock(t, options)
+	options.Remote = remote
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 	passed.Store(int64(11 * time.Minute))

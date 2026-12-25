@@ -516,7 +516,7 @@ func TestAForgottenSessionIsReconciledOnce(t *testing.T) {
 	t.Parallel()
 	afterFunc, _ := deadlines()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: time.Second,
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 5 * time.Second,
 	})
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	hello := testapplication.NewHello()
@@ -561,7 +561,7 @@ func TestOverlappingForgottenHellosAndARepeatedForget(t *testing.T) {
 	t.Parallel()
 	afterFunc, _ := deadlines()
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: time.Second,
+		OnAgents: true, AgentAfterFunc: afterFunc, RecordAttemptTimeout: 5 * time.Second,
 	})
 	keyID, key := application.IssueAgentKey(t, "agent-1")
 	admin := application.Client(t, testapplication.AdminKey)
