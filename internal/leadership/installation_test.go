@@ -81,16 +81,13 @@ func TestALookForTheInstallationIsBounded(t *testing.T) {
 		require.Error(t, <-done, "given up with the test")
 	}()
 	admin := administration(t, url)
-	var dur float64
+	var first time.Time
 	require.Eventually(t, func() bool {
-		err := admin.QueryRow(ctx, "select extract(epoch from (clock_timestamp()-query_start))::float8 from pg_stat_activity where "+waitingLook).Scan(&dur)
-		return err == nil && dur > 0
+		return admin.QueryRow(ctx, "select query_start from pg_stat_activity where "+waitingLook+" and clock_timestamp() > query_start limit 1").Scan(&first) == nil
 	}, leaderEvent, 10*time.Millisecond)
 	// The first look is given up: its wait ends, while the lock is held on. How old it got is what
 	// a busy host stretches, so the bound's length is asserted where it is set.
 	require.Equal(t, 2*time.Second, leadership.DefaultTiming().LookBound)
-	var first time.Time
-	require.NoError(t, admin.QueryRow(ctx, "select query_start from pg_stat_activity where "+waitingLook+" limit 1").Scan(&first))
 	require.Eventually(t, func() bool {
 		var waits bool
 		err := admin.QueryRow(ctx, "select exists (select from pg_stat_activity where "+waitingLook+" and query_start = $1)", first).Scan(&waits)

@@ -57,6 +57,7 @@ func newCuttable(t *testing.T) *cuttable {
 	require.NoError(t, err)
 	server.front.exit = func(int) {
 		server.forced.Add(1)
+		server.accepted.take()() // and the requests it waits for
 		if server.held != nil {
 			server.held()
 		}
