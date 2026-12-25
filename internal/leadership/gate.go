@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync/atomic"
 	"time"
 
 	"github.com/govengers/livewire"
@@ -27,8 +26,10 @@ var ErrNotLeading = errors.New("the server does not lead its installation now: i
 // the client's side: no new session, and no session taken from the pool, so no new statement starts
 // on it); fenced on their socket: a session sends nothing once the admission it opened in was
 // withdrawn, so a transaction borrowed before a withdrawal cannot commit after it, whatever
-// context it runs on (livewire detaches its writes from the request's); and watched: a statement
-// whose current session broke under it pauses the server like the loss of the lock session.
+// context it runs on (livewire detaches its writes from the request's); closed a while after that
+// withdrawal (closeSocketsLocked), so nothing waits for its answer for ever; and watched: a
+// statement whose current session broke under it pauses the server like the loss of the lock
+// session.
 // Every connection made from a copy of the configuration's ConnConfig, the change feeds' among
 // them, carries the name, the admission and the fence.
 func (l *Leader) ConfigurePool(configuration *pgxpool.Config) {
@@ -43,7 +44,7 @@ func (l *Leader) ConfigurePool(configuration *pgxpool.Config) {
 		if err != nil {
 			return nil, err
 		}
-		return &fencedConnection{Conn: connection, live: &l.live, generation: generation}, nil
+		return l.fenced(connection, generation), nil
 	}
 	configuration.AfterConnect = l.register
 	configuration.BeforeClose = l.forget
@@ -60,12 +61,12 @@ func (l *Leader) ConfigurePool(configuration *pgxpool.Config) {
 // refused this way rolled back, its outcome is known.
 type fencedConnection struct {
 	net.Conn
-	live       *atomic.Uint64
+	leader     *Leader
 	generation uint64
 }
 
 func (c *fencedConnection) Write(data []byte) (int, error) {
-	if c.live.Load() != c.generation && !bytes.Equal(data, terminate) {
+	if c.leader.live.Load() != c.generation && !bytes.Equal(data, terminate) {
 		return 0, ErrNotLeading
 	}
 	return c.Conn.Write(data)
