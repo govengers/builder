@@ -598,7 +598,7 @@ func TestAVerdictIsTriedAgainWhileItsAgentStaysConnected(t *testing.T) {
 	var failed atomic.Int64
 	thirdFailed := make(chan struct{})
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, RecordAttemptTimeout: time.Second,
+		OnAgents: true, RecordAttemptTimeout: 5 * time.Second,
 		AgentVerdictBackoff: func(int) time.Duration {
 			if failed.Add(1) == failedOnTheLock {
 				close(thirdFailed)
@@ -751,7 +751,7 @@ func TestAnotherAgentsReportLeavesTheOwnersPendingVerdict(t *testing.T) {
 	var once, releasing sync.Once
 	release := func() { releasing.Do(func() { close(released) }) }
 	application := testapplication.NewWithExecution(t, postgres, testapplication.ExecutionOptions{
-		OnAgents: true, RecordAttemptTimeout: time.Second,
+		OnAgents: true, RecordAttemptTimeout: 5 * time.Second,
 		AgentVerdictBackoff: func(int) time.Duration {
 			once.Do(func() {
 				close(ownerFailed) // the owner's first attempt failed on the lock

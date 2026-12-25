@@ -431,3 +431,9 @@ func (m *LogMender) OnClaim(hook func(logs []OwedLog)) {
 		}
 	}
 }
+
+// BoundAnnouncements bounds the announcements of moved runs by within, for tests outside the
+// package.
+func (d *Dispatcher) BoundAnnouncements(within func(context.Context, time.Duration) (context.Context, context.CancelFunc)) {
+	d.agents.(*AgentDispatch).announcingWithin = within
+}

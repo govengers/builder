@@ -114,6 +114,7 @@ func TestAWaitingRunGetsTheCommitAnotherRunBrought(t *testing.T) {
 // countedStall is a repository whose look at one run's pushed refs hangs while held, and counts.
 type countedStall struct {
 	*git.Repositories
+	clock   *stepClock
 	stalled uuid.UUID
 	held    atomic.Bool
 	looks   atomic.Int32
@@ -122,8 +123,7 @@ type countedStall struct {
 func (r *countedStall) PushedRefs(ctx context.Context, project, run uuid.UUID) (model.PushedRefs, error) {
 	if r.held.Load() && run == r.stalled {
 		r.looks.Add(1)
-		<-ctx.Done()
-		return model.PushedRefs{}, ctx.Err()
+		return model.PushedRefs{}, r.clock.hang(ctx)
 	}
 	return r.Repositories.PushedRefs(ctx, project, run)
 }
@@ -140,14 +140,17 @@ func TestATryJudgesARunOnce(t *testing.T) {
 	// Without its push in the record only the judgement looks at the run's pushed refs.
 	record := &tableRecord{RunRepository: kept.record, hidden: run.ID}
 	var passed atomic.Int64
-	caughtUp, err := service.NewCatchUp(&service.CatchUpOptions{
-		Record: record, Remote: remote, RunService: kept.application.Runs, Admit: kept.application.Execution.Intake.TryAdmit,
-		ProofBound: 5 * time.Second, Sources: []func(context.Context, uuid.UUID) error{
+	options := &service.CatchUpOptions{
+		Record: record, RunService: kept.application.Runs, Admit: kept.application.Execution.Intake.TryAdmit,
+		Sources: []func(context.Context, uuid.UUID) error{
 			func(context.Context, uuid.UUID) error { return errors.New("the source is away") },
 			func(context.Context, uuid.UUID) error { return errors.New("the source is away") },
 		},
 		Now: func() time.Time { return time.Now().Add(time.Duration(passed.Load())) },
-	})
+	}
+	remote.clock = catchUpClock(t, options)
+	options.Remote = remote
+	caughtUp, err := service.NewCatchUp(options)
 	require.NoError(t, err)
 	require.ErrorIs(t, caughtUp.Lead(t.Context()), model.ErrCatchingUp)
 	passed.Store(int64(11 * time.Minute))
